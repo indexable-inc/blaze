@@ -1,5 +1,6 @@
 {
   "crate": "blaze-native-object",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": null,
@@ -12,6 +13,7 @@
   },
   "conclusions": [
     "H426 moved object, elf and macho together. blaze-native re-exports all three modules and object::Platform.",
-    "Production dependencies include only blaze-ar and blaze-own. Static review only."
+    "Production dependencies include only blaze-ar and blaze-own. Static review only.",
+    "H454 static audit only. ELF and Mach-O readers, relocation widths and archive errors remain available through the native re-exports."
   ]
 }

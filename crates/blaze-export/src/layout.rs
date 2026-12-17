@@ -473,23 +473,6 @@ pub(crate) fn in_poll(r: &RecordView<'_>, at: u32) -> bool {
     lo > 0 && at < r.poll(lo - 1).at.saturating_add(8)
 }
 
-/// Whether two `bzcode10` records lay out and unwind identically wherever they are placed.
-fn same(a: &RecordView<'_>, b: &RecordView<'_>) -> bool {
-    a.code() == b.code()
-        && a.relro() == b.relro()
-        && a.targets() == b.targets()
-        && (0..a.targets()).all(|k| a.target(k) == b.target(k))
-        && a.relocs() == b.relocs()
-        && (0..a.relocs()).all(|k| a.reloc(k) == b.reloc(k))
-        && a.words() == b.words()
-        && (0..a.words()).all(|k| a.word(k) == b.word(k))
-        && a.polls() == b.polls()
-        && (0..a.polls()).all(|k| a.poll(k) == b.poll(k))
-        && a.unwind_frame() == b.unwind_frame()
-        && a.unwind_rows() == b.unwind_rows()
-        && (0..a.unwind_rows()).all(|k| a.unwind_row(k) == b.unwind_row(k))
-}
-
 /// Whether the GOT pair whose `adrp` is relocation `k` of `r` is the call triple `adrp xN, word;
 /// ldr xN, [xN, word]; blr xN` (`N` 16 or 17, adjacent, the `ldr` the next relocation, of the same
 /// target). Its `adrp` then becomes a `nop` when relaxed to a direct `bl`.
@@ -3553,7 +3536,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     } else {
         let icf_plan = icf::fold_records_fixed_point_par(
             members, order.as_slice(), by_symbol.as_slice(), data, by_target.as_slice(),
-            data_dedup, init_plan.pinned_exports, is_x86_64, runner,
+            data_dedup, init_plan.pinned_exports, is_x86_64, runner, crate::plant::NoPlant,
         )?;
         icf_plan.param_groups.free();
         (icf_plan.rep, icf_plan.stats)

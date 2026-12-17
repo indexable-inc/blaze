@@ -1,5 +1,6 @@
 {
   "crate": "blaze-dwarf",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": null,
@@ -12,6 +13,7 @@
   },
   "conclusions": [
     "H426 moved the codec and its unit tests from blaze-export. The blaze_export::dwarf adapter translates placed functions, and export integration tests stay with that adapter.",
-    "Production dependencies include only blaze-code, blaze-leb128 and blaze-own. Static review only."
+    "Production dependencies include only blaze-code, blaze-leb128 and blaze-own. Static review only.",
+    "H454 static audit only. Line table types, placement inputs, allocator scopes and test imports match the export adapter."
   ]
 }

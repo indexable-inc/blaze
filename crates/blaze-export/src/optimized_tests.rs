@@ -1,7 +1,7 @@
 //! The tests of export at the optimized tier (optimized.rs): `bzcode10` records written to
 //! Mach-O and ELF executables (whose file the smoke example runs: exit status 42); a `bzcode10`
 //! record whose calls are `Branch26` placed with direct `bl`s and one stub for a C name; a poll
-//! removed with its page left unbound. Each test prints the line its doc comment names.
+//! removed with its page left unbound.
 
 use blaze_code::a64::{adrp_ldr_target, bl_target, branch_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
@@ -25,7 +25,7 @@ use crate::check::{self, CheckError};
 use crate::error::ExportError;
 use crate::icf;
 use crate::export::{
-    DeltaResult, export_records, export_records_par, export_records_par_macho_delta,
+    DeltaResult, export_records, export_records_par, export_records_par_macho_delta, export_with_plant,
     export_records_par_with_slots,
 };
 use crate::input::{
@@ -38,7 +38,7 @@ use crate::par::SequentialExportRunner;
 use crate::elf;
 #[cfg(feature = "native")]
 use crate::native_so;
-use crate::plant::{self, Plant};
+use crate::plant::{NoPlant, Plant};
 use crate::tests::ThreadExportRunner;
 
 const STP: u32 = 0xA9BF_7BFD;
@@ -200,19 +200,12 @@ fn optimized_equals_export_for_converted_records() {
     let (e, f) = export_seq_and_par(&[("main", reader.as_slice())], &data, Platform::MacosArm64);
     assert_eq!(&e[..], &f[..], "the Mach-O files with data differ");
     check::macho(&f).unwrap();
-    println!(
-        "optimized: today's programs from bzcode10 records: macho {} bytes, elf {} bytes, data {} bytes",
-        b.len(),
-        d.len(),
-        f.len()
-    );
 }
 
 /// A `bzcode02` record as the optimized tier makes it: `main` calls `second` and the C library's
 /// `exit` by `bl` (`Branch26`). `second` is reached by a direct `bl`; `exit` by a `bl` to its one
 /// stub, whose GOT pair reads `exit`'s word; the file passes the Mach-O checker with one bind.
-/// Without the stub the `bl` would have no address to reach. Prints
-/// `optimized: main calls second by bl, exit by bl to its stub at <S>, which reads the GOT word at <G>; 1 bind`.
+/// Without the stub the `bl` would have no address to reach.
 #[test]
 fn branch_calls_are_direct_and_c_names_get_one_stub() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -263,17 +256,12 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut file_par, &runner) }.unwrap();
     assert_eq!(file.as_slice(), file_par.as_slice());
 
-    println!(
-        "optimized: main calls second by bl, exit by bl to its stub at {stub:#x}, which reads the GOT word at {:#x}; {} bind",
-        laid.got_at, facts.binds
-    );
     with alloc = alloc { laid.free() };
 }
 
 /// A loop's poll (`adrp x16, poll@PAGE; ldr xzr, [x16, poll@PAGEOFF]`, its relocations naming
 /// the runtime's poll page as a C name) becomes two `nop`s and the page is not bound: an exported
-/// file never tiers up. Kept, the poll would name a page no loader can bind. Prints
-/// `optimized: the poll is two nops and its page is not bound (0 imports)`.
+/// file never tiers up. Kept, the poll would name a page no loader can bind.
 #[test]
 fn polls_are_removed_and_their_page_is_not_bound() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -294,7 +282,6 @@ fn polls_are_removed_and_their_page_is_not_bound() {
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
     assert_eq!((at(laid.entry + 4), at(laid.entry + 8)), (NOP, NOP));
     assert_eq!(laid.imports.len(), 0);
-    println!("optimized: the poll is two nops and its page is not bound ({} imports)", laid.imports.len());
     with alloc = alloc { laid.free() };
 }
 
@@ -642,17 +629,17 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
 
     // Control 1: Wrong `e_machine`.
     let mut wrong_machine = guard_bytes(CapVec::new());
-    plant::with(Plant::WrongElfMachine, || {
-        with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut wrong_machine) }.unwrap();
-    });
+    with alloc = alloc {
+        export_with_plant(&prog, Platform::LinuxX86_64, &mut wrong_machine, Plant::WrongElfMachine)
+    }.unwrap();
     assert!(check::elf_x86_64(&wrong_machine).is_err(), "WrongElfMachine must be caught by elf_x86_64");
     assert!(check::elf(&wrong_machine).is_err(), "WrongElfMachine with x86-64 PT_INTERP/relocs must fail check::elf");
 
     // Control 2: Wrong relocation architecture codes inside EM_X86_64.
     let mut wrong_reloc = guard_bytes(CapVec::new());
-    plant::with(Plant::WrongElfRelocArch, || {
-        with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut wrong_reloc) }.unwrap();
-    });
+    with alloc = alloc {
+        export_with_plant(&prog, Platform::LinuxX86_64, &mut wrong_reloc, Plant::WrongElfRelocArch)
+    }.unwrap();
     assert!(
         matches!(check::elf_x86_64(&wrong_reloc), Err(CheckError::Field { what: "a relocation's type", .. })),
         "WrongElfRelocArch must be caught by elf_x86_64"
@@ -902,7 +889,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             );
             let plan = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
-                    &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner,
+                    &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner, NoPlant,
                 ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
@@ -926,7 +913,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             let pinned_plan = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &data, &by_target, Some(&pinned_dedup),
-                    &[sym("leaf_b")], false, &runner,
+                    &[sym("leaf_b")], false, &runner, NoPlant,
                 ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
@@ -936,7 +923,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
 
             let recursive_only = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
-                    &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
+                    &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner, NoPlant,
                 ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
@@ -1008,9 +995,9 @@ fn the_oracle_catches_merge_non_identical_icf() {
         let mut by_symbol = order;
         by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
         with alloc = alloc {
-            let fold = || LinearGuard::new(
+            let clean = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
-                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
+                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner, NoPlant,
                 ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
@@ -1019,11 +1006,16 @@ fn the_oracle_catches_merge_non_identical_icf() {
                     &members, &order, &by_symbol, &[], &[], None, plan.rep.as_slice(),
                 )
             };
-            let clean = fold();
             assert_eq!(clean.rep.as_slice(), &[0, 1, 2, 3]);
             assert_eq!(verify(&clean), Ok(()));
 
-            let planted = plant::with(Plant::MergeNonIdenticalIcf, fold);
+            let planted = LinearGuard::new(
+                icf::fold_records_fixed_point_par(
+                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
+                    Plant::MergeNonIdenticalIcf,
+                ).unwrap(),
+                move |v| with alloc = alloc { v.free() },
+            );
             assert_eq!(planted.rep.as_slice(), &[0, 0, 2, 3]);
             assert_eq!(verify(&planted), Err(icf::VerifyError::InvalidFold { canonical: 0, member: 1 }));
         }

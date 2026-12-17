@@ -1,5 +1,6 @@
 {
   "crate": "blaze-ar",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": null,
@@ -12,6 +13,7 @@
   },
   "conclusions": [
     "H426 moved the archive reader and its tests from blaze-native. The blaze_native::ar path remains available.",
-    "Production dependencies include only blaze-coff and blaze-own. Static review only."
+    "Production dependencies include only blaze-coff and blaze-own. Static review only.",
+    "H454 static audit only. Archive types, member names and allocator effects match the native resolver and object reader."
   ]
 }

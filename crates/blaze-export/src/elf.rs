@@ -5,7 +5,7 @@
 //! table; `R_AARCH64_RELATIVE` 1027, `R_AARCH64_GLOB_DAT` 1025, `R_AARCH64_ABS64` 257), and
 //! glibc's `<elf.h>` for the GNU program headers and `DT_FLAGS_1`.
 //!
-//! The file has no section headers: a loader reads program headers only.
+//! Loaders use program headers. Section headers expose provenance, line tables and custom sections.
 //!
 //! | load | holds | protection |
 //! |---|---|---|
@@ -43,7 +43,7 @@ use super::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, SequentialExportRunner, VecImageSink,
     resize_zero, usize_to_u64,
 };
-use super::plant::{self, Plant};
+use super::plant::{NoPlant, Plant, Planted};
 
 /// Linux AArch64 maximum page alignment (64 KiB).
 pub const PAGE: u64 = 0x1_0000;
@@ -617,10 +617,11 @@ pub(crate) fn write_native_with_producer_for_direct_par_into_sink<R: ExportRunne
     sink: &mut S,
     runner: &R,
     times: &mut ExportLinkTimes,
+    plant: impl Planted<Plant>,
 ) -> Result<Result<([u8; 16], u64), ExportError>, S::Error> using alloc: Alloc<'_> {
     write_image_par_into_sink(
         arch, laid, Some((members, text_plan)), eh, debug_line_bytes, native, producer,
-        ElfKind::Executable(mode), seed, sink, runner, times,
+        ElfKind::Executable(mode), seed, sink, runner, times, plant,
     )
 }
 
@@ -716,7 +717,7 @@ fn write_image_par<R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
-    match write_image_par_into_sink(arch, laid, text_emit, eh, &[], native, producer, kind, seed, &mut sink, runner, times) {
+    match write_image_par_into_sink(arch, laid, text_emit, eh, &[], native, producer, kind, seed, &mut sink, runner, times, NoPlant) {
         Ok(image) => image.map(|(id, _)| id),
         Err(never) => match never {},
     }
@@ -735,8 +736,9 @@ fn write_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     sink: &mut S,
     runner: &R,
     times: &mut ExportLinkTimes,
+    plant: impl Planted<Plant>,
 ) -> Result<Result<([u8; 16], u64), ExportError>, S::Error> using alloc: Alloc<'_> {
-    match plan_and_write_image_par(arch, laid, text_emit, eh, debug_line_bytes, native, producer, kind, seed, sink, runner, times) {
+    match plan_and_write_image_par(arch, laid, text_emit, eh, debug_line_bytes, native, producer, kind, seed, sink, runner, times, plant) {
         Ok(image) => image,
         Err(error) => Ok(Err(error)),
     }
@@ -755,10 +757,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     sink: &mut S,
     runner: &R,
     times: &mut ExportLinkTimes,
+    plant: impl Planted<Plant>,
 ) -> Result<Result<Result<([u8; 16], u64), ExportError>, S::Error>, ExportError> using alloc: Alloc<'_> {
     let page = arch.page();
     let interp = arch.interp();
-    let reloc_arch = if arch == ElfArch::X86_64 && plant::on(Plant::WrongElfRelocArch) {
+    let reloc_arch = if arch == ElfArch::X86_64 && plant.has(Plant::WrongElfRelocArch) {
         ElfArch::Aarch64
     } else {
         arch
@@ -1242,7 +1245,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             cur_rela += RELA_BYTES;
         }
     }
-    if relative != 0 && plant::on(Plant::CorruptRelocAddend) {
+    if relative != 0 && plant.has(Plant::CorruptRelocAddend) {
         let addend_at = rela_start_usize + 16;
         let addend = bytes::rd_u64(&meta, addend_at).ok_or(bad_range)?;
         bytes::put64(&mut meta, addend_at, addend.wrapping_add(8)).ok_or(bad_range)?;
@@ -1514,7 +1517,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         - u64::from(tls_phdr.is_none())
         - native_missing;
     let phnum16 = u16::try_from(phnum).map_err(|cause| ExportError::Integer { cause, what: "e_phnum", len: phnum })?;
-    let machine = if arch == ElfArch::X86_64 && plant::on(Plant::WrongElfMachine) {
+    let machine = if arch == ElfArch::X86_64 && plant.has(Plant::WrongElfMachine) {
         EM_AARCH64
     } else {
         arch.machine()

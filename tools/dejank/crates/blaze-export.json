@@ -1,5 +1,6 @@
 {
   "crate": "blaze-export",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 4187,
@@ -301,6 +302,27 @@
         "crates/blaze-export/src/tests.rs",
         "tools/dejank/crates/blaze-export.json"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H454",
+      "severity": "P1",
+      "summary": "Remove host I/O, wall clocks and thread-local controls from exporter unit tests.",
+      "mechanism": "Pass plants directly to ELF, Mach-O and ICF controls. Reverse worker partitions with atomic ticks, assert formatted diagnostics in memory and retain structural checks without executing binaries.",
+      "files": [
+        "crates/blaze-export/src/eh_out_tests.rs",
+        "crates/blaze-export/src/elf.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/icf_adapter.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/lib.rs",
+        "crates/blaze-export/src/linker_diff.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/native_merge.rs",
+        "crates/blaze-export/src/optimized_tests.rs",
+        "crates/blaze-export/src/plant.rs",
+        "crates/blaze-export/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -328,7 +350,8 @@
     "H354 moved decoded DWARF line ranges to cap::Vec and removed the remaining integer casts from export code and tests. The public decoder signature and signing, DWARF and ICF boundaries are unchanged. No compilation or tests ran.",
     "H379 fixed 20 of 39 wildcard map_err sites. The other 19 translate payload-free conversions, layout size failures or search misses. Six of 31 let _ sites discarded formatting results. The warmup export already handled errors and set_slot_abi_hash returns bool. Source review covered default and native paths, without compilation or tests.",
     "H403 switched all five native merge library cleanups to drop_with_alloc_elems while keeping Merged::free and MergedElf::free. Checked field widths and explicit search misses replace redundant error conversions. Mach-O string table narrowing retains the conversion cause and length.",
-    "H426 retained the sign, dwarf and icf adapters and crate root exports. Signature verification still calls blaze-sha256 directly. Static review found no unchecked production indexing. The UUID command table test now uses cfg(test) and checked bytes::set32 writes. No builds or tests ran."
+    "H426 retained the sign, dwarf and icf adapters and crate root exports. Signature verification still calls blaze-sha256 directly. Static review found no unchecked production indexing. The UUID command table test now uses cfg(test) and checked bytes::set32 writes. No builds or tests ran.",
+    "H454 static audit only. Library and unit tests use no_std. Public entry points retain their signatures and use NoPlant. The large export fixture compares bytes and metadata across worker counts."
   ],
   "h403_audit": {
     "wildcard_map_err": 19,

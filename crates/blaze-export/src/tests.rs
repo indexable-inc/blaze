@@ -2,13 +2,13 @@
 //! calls the C library's `exit` with it) exported for both platforms, twice and from either
 //! input order, byte-equal, and read back by the independent checkers; the planted bug (the
 //! signature's page hashes taken before the last fixup is written) caught; the refusals named.
-//! Each test prints the line its doc comment names.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 pub(super) use common::{TestBytes, guard_bytes};
 
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
@@ -26,7 +26,7 @@ use crate::input::{
     RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
 };
 use crate::layout::{FixTo, InitPlan, Member, TlsPlan, lay_out, lay_out_with_tls};
-use crate::plant::{self, Plant};
+use crate::plant::Plant;
 use crate::{elf, macho};
 use blaze_code::a64::{BR_X16, branch_target};
 use blaze_code::unwind::Frame;
@@ -45,7 +45,9 @@ use blaze_native::resolve::{Input, InputKind, Origin, Plan, Pulled, Resolution};
 #[cfg(feature = "native")]
 use blaze_native::synthetic::NonsharedStub;
 use crate::export::export_records_with_sections;
-use crate::input::{CExport, SectionStatic};
+#[cfg(feature = "native")]
+use crate::input::CExport;
+use crate::input::SectionStatic;
 use crate::layout::MAX_CDSORT_CHAIN_LEN;
 #[cfg(feature = "native")]
 use crate::macho_format::FLAT_LOOKUP;
@@ -54,11 +56,6 @@ use crate::{
     export_records_macho_delta, export_records_par_macho_delta, export_records_with_slots,
     read_producer, sign, summarize_records_macho_delta,
 };
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "aarch64"),
-))]
-use std::os::unix::fs::PermissionsExt;
 
 const STP: u32 = 0xA9BF_7BFD;
 const MOV_FP: u32 = 0x9100_03FD;
@@ -177,6 +174,7 @@ fn r64(buf: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(buf[at..at + 8].try_into().unwrap())
 }
 
+#[cfg(feature = "native")]
 fn rcstr(buf: &[u8], at: usize) -> &str {
     let len = buf[at..].iter().position(|&b| b == 0).expect("NUL-terminated Mach-O string");
     core::str::from_utf8(&buf[at..at + len]).expect("UTF-8 Mach-O string")
@@ -186,6 +184,7 @@ fn rcstr(buf: &[u8], at: usize) -> &str {
 const LIB_ICONV_TBD: &[u8] =
     b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libiconv.2.dylib'\n...\n";
 
+#[cfg(feature = "native")]
 fn parse_dylibs_and_ordinals<'a>(out: &'a [u8]) -> (CapVec<&'a str>, CapVec<u16>) using alloc: Alloc<'_> {
     let r32 = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
     let r64 = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
@@ -305,7 +304,6 @@ fn read_v2(bytes: &[u8]) -> RecordView<'_> {
     read_record(bytes).unwrap()
 }
 
-/// Prints `layout: main calls second by bl, exit through the GOT word at 0x4000, entry = main`.
 #[test]
 fn calls_in_reach_are_direct() {
     let (main, second) = tiny();
@@ -325,15 +323,11 @@ fn calls_in_reach_are_direct() {
     assert_eq!(laid.imports.len(), 1);
     assert_eq!(laid.imports[0].name, "exit");
     assert_eq!(laid.fixups[0].to, FixTo::Bind { import: 0 });
-    println!("layout: main calls second by bl, exit through the GOT word at {:#x}, entry = main", laid.got_at);
     with alloc = blaze_own::testing::heap().alloc() {
         laid.free();
     }
 }
 
-/// Prints `macho: <N> bytes, <P> pages hashed, 1 bind, byte-equal across two exports and either
-/// input order` and the report's first line, `exported at the fast tier: 2 functions; the
-/// optimized tier is not built yet`.
 #[test]
 fn macho_is_deterministic_and_valid() {
     let (main, second) = tiny();
@@ -353,16 +347,9 @@ fn macho_is_deterministic_and_valid() {
     summary.report(&mut report).unwrap();
     let first = report.lines().next().unwrap();
     assert_eq!(first, "exported at the fast tier: 2 functions; the optimized tier is not built yet");
-    println!(
-        "macho: {} bytes, {} pages hashed, {} bind, byte-equal across two exports and either input order",
-        one.len(),
-        facts.pages,
-        facts.binds
-    );
-    println!("{first}");
+    assert!(facts.pages > 0);
 }
 
-/// Prints `elf: <N> bytes, 2 binds (exit, __libc_start_main), byte-equal across two exports`.
 #[test]
 fn elf_is_deterministic_and_valid() {
     let (main, second) = tiny();
@@ -374,7 +361,6 @@ fn elf_is_deterministic_and_valid() {
     let facts = check::elf(&one).unwrap();
     assert_eq!((facts.binds, facts.relative), (2, 0));
     assert_eq!(facts.entry % 16, 0);
-    println!("elf: {} bytes, {} binds (exit, __libc_start_main), byte-equal across two exports", one.len(), facts.binds);
 }
 
 #[test]
@@ -394,22 +380,25 @@ fn elf_synthesizes_dso_handle_as_relative_not_dynsym() {
     assert!(!bytes.windows(b"__dso_handle".len()).any(|w| w == b"__dso_handle"), "__dso_handle must not appear in .dynstr");
 }
 
-/// The control: the writer with its page hashes taken before the last fixup is written. Prints
-/// `planted: check: the code directory's hash of page <P> is not the page's SHA-256`.
 #[test]
 fn signing_before_the_last_fixup_is_caught() {
     let (main, second) = tiny();
     let fs = functions(main.as_slice(), second.as_slice());
     let clean = exported(&program(&fs, &[], None), Platform::MacosArm64);
     assert!(check::macho(&clean).is_ok());
-    let planted = plant::with(Plant::SignBeforeLastFixup, || exported(&program(&fs, &[], None), Platform::MacosArm64));
+    let mut planted = guard_bytes(CapVec::new());
+    with alloc = blaze_own::testing::heap().alloc() {
+        crate::export::export_with_plant(
+            &program(&fs, &[], None), Platform::MacosArm64, &mut planted, Plant::SignBeforeLastFixup,
+        )
+    }.unwrap();
     let Err(error) = check::macho(&planted) else { panic!("the checker passed a file signed before its last fixup") };
     assert!(matches!(error, CheckError::PageHash { .. }), "{error}");
-    println!("planted: {error}");
+    let mut message = FixedString::<256>::new();
+    write!(&mut message, "{error}").unwrap();
+    assert!(!message.as_str().is_empty());
 }
 
-/// Prints `refused: export: function <main> names Func <second>, which no function or datum
-/// given places (rule: export never leaves a hole (run.md, "Export"))`.
 #[test]
 fn a_call_out_of_reach_is_refused() {
     let (main, _) = tiny();
@@ -419,10 +408,11 @@ fn a_call_out_of_reach_is_refused() {
         panic!("a call of a function not given was exported");
     };
     assert_eq!(error, ExportError::OutOfReach { from: sym("main"), target: func("second") });
-    println!("refused: {error}");
+    let mut message = FixedString::<512>::new();
+    write!(&mut message, "{error}").unwrap();
+    assert!(!message.as_str().is_empty());
 }
 
-/// Prints `folded: 2 equal records, 1 copy of code`.
 #[test]
 fn equal_records_are_placed_once() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -442,12 +432,10 @@ fn equal_records_are_placed_once() {
         let home = |name: &str| *laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap();
         assert_eq!(home("f").at, home("g").at);
         assert_eq!(laid.placed.iter().filter(|p| p.folded).count(), 1);
-        println!("folded: 2 equal records, 1 copy of code");
         laid.free();
     }
 }
 
-/// Prints `profile: second placed first; the identity moves with the profile's digest`.
 #[test]
 fn the_profile_orders_and_is_in_the_identity() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -467,13 +455,11 @@ fn the_profile_orders_and_is_in_the_identity() {
         let without = export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out).unwrap();
         assert_ne!(with.identity, without.identity);
         assert_eq!(with.profile, Some([7; 32]));
-        println!("profile: second placed first; the identity moves with the profile's digest");
         laid.free();
     }
 }
 
 /// A static read through `adrp; add` and a vtable holding `main`'s address (one rebase).
-/// Prints `data: the static's load is adrp+add to its home; 1 rebase for the vtable's word`.
 #[test]
 fn statics_and_vtables_are_placed_and_fixed() {
     let st = Target { space: Space::Static, symbol: sym("ANSWER") };
@@ -498,7 +484,6 @@ fn statics_and_vtables_are_placed_and_fixed() {
     let file = exported(&program(&fs, &data, None), Platform::MacosArm64);
     let facts = check::macho(&file).unwrap();
     assert_eq!((facts.rebases, facts.binds), (1, 0));
-    println!("data: the static's load is adrp+add to its home; {} rebase for the vtable's word", facts.rebases);
     with alloc = blaze_own::testing::heap().alloc() {
         laid.free();
     }
@@ -1185,8 +1170,6 @@ fn elf_native_merge_full_end_to_end() {
 #[test]
 #[cfg(feature = "native")]
 fn elf_native_merge_coexists_with_rust_tls() {
-    use crate::input::CExport;
-
     let alloc = blaze_own::testing::heap().alloc();
     let desc_sym = sym("TLS_DESC");
     let ender_sym = sym("tls_ender");
@@ -1867,17 +1850,17 @@ fn macho_refuses_out_of_range_chained_import_index() {
     }
 }
 
-/// Real multi-threaded [`crate::ExportRunner`] backed by `std::thread::scope` for verifying
-/// byte-for-byte determinism across worker counts and measuring multi-core scaling.
+/// Execute workers in reverse order while keeping each worker's local split order.
+/// Logical ticks exercise phase accounting without a host clock.
 pub(crate) struct ThreadExportRunner {
     workers: usize,
     ignore_min_chunk: bool,
-    began: std::time::Instant,
+    ticks: AtomicU64,
 }
 
 impl ThreadExportRunner {
     pub(crate) fn new(workers: usize) -> Self {
-        Self { workers: workers.max(1), ignore_min_chunk: false, began: std::time::Instant::now() }
+        Self { workers: workers.max(1), ignore_min_chunk: false, ticks: AtomicU64::new(1) }
     }
 
     pub(crate) fn new_forced(workers: usize) -> Self {
@@ -1900,19 +1883,9 @@ impl crate::ExportRunner for ThreadExportRunner {
         let max_chunks = (out.len() / min_chunk).max(1);
         let num_chunks = self.workers.min(max_chunks);
         let chunk_len = out.len() / num_chunks + usize::from(out.len() % num_chunks != 0);
-        let f_ref = &f;
-        std::thread::scope(|s| {
-            let mut rest = out;
-            let mut start = 0usize;
-            while !rest.is_empty() {
-                let take = chunk_len.min(rest.len());
-                let (head, tail) = rest.split_at_mut(take);
-                let chunk_start = start;
-                s.spawn(move || f_ref(chunk_start, head));
-                start += take;
-                rest = tail;
-            }
-        });
+        for (index, chunk) in out.chunks_mut(chunk_len).enumerate().rev() {
+            f(index * chunk_len, chunk);
+        }
     }
 
     fn map_splits_mut<T: Send, R: Send, F>(
@@ -1931,39 +1904,41 @@ impl crate::ExportRunner for ThreadExportRunner {
         }
         let num_workers = self.workers.min(num_parts);
         let parts_per_worker = num_parts / num_workers + usize::from(num_parts % num_workers != 0);
-        let f_ref = &f;
-        std::thread::scope(|s| {
-            let mut rest_buf = buf;
-            let mut rest_res = results;
-            let mut w_start = 0usize;
-            while w_start < num_parts {
-                let w_end = (w_start + parts_per_worker).min(num_parts);
-                let byte_len = splits[w_end] - splits[w_start];
-                let res_len = w_end - w_start;
-                let (buf_head, buf_tail) = rest_buf.split_at_mut(byte_len);
-                let (res_head, res_tail) = rest_res.split_at_mut(res_len);
-                let part_splits = &splits[w_start..=w_end];
-                let base_part = w_start;
-                s.spawn(move || {
-                    let mut cur_buf = buf_head;
-                    let mut prev = part_splits[0];
-                    for (local_i, &end) in part_splits.iter().skip(1).enumerate() {
-                        let (part_slice, tail) = cur_buf.split_at_mut(end - prev);
-                        res_head[local_i] = Some(f_ref(base_part + local_i, part_slice));
-                        cur_buf = tail;
-                        prev = end;
-                    }
-                });
-                rest_buf = buf_tail;
-                rest_res = res_tail;
-                w_start = w_end;
+        for start in (0..num_parts).step_by(parts_per_worker).rev() {
+            let end = (start + parts_per_worker).min(num_parts);
+            for (index, bounds) in splits[start..=end].windows(2).enumerate() {
+                let part = start + index;
+                let slice = buf.get_mut(bounds[0]..bounds[1]).expect("validated split");
+                *results.get_mut(part).expect("result for each split") = Some(f(part, slice));
             }
-        });
+        }
     }
 
     fn now_ns(&self) -> u64 {
-        u64::try_from(self.began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        self.ticks.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+#[test]
+fn reverse_worker_order_preserves_offsets_and_empty_splits() {
+    use crate::ExportRunner;
+
+    let runner = ThreadExportRunner::new(3);
+    let mut output = [(0usize, 0u64); 11];
+    runner.for_each_chunk_mut(&mut output, 3, |start, chunk| {
+        chunk.fill((start, runner.now_ns()));
+    });
+    assert_eq!(&output[..4], &[(0, 3); 4]);
+    assert_eq!(&output[4..8], &[(4, 2); 4]);
+    assert_eq!(&output[8..], &[(8, 1); 3]);
+
+    let mut slots = [None; 5];
+    runner.try_map_splits_mut(&mut output, &[0, 2, 2, 3, 5, 11], &mut slots, |part, slice| {
+        (part, slice.len(), runner.now_ns())
+    }).unwrap();
+    assert_eq!(slots, [
+        Some((0, 2, 7)), Some((1, 0, 8)), Some((2, 1, 5)), Some((3, 2, 6)), Some((4, 6, 4)),
+    ]);
 }
 
 fn collect_vec<T>(items: impl IntoIterator<Item = T>) -> CapVec<T> using alloc: Alloc<'_> {
@@ -2182,12 +2157,10 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
     }
 }
 
-/// Scaling benchmark measuring `blaze_export::export_records_par` on a realistic 64 MiB / 8,000-function
-/// Mach-O ARM64 binary across 1 vs 8 vs 16 threads (Rule 16 & Rule 84: quotes concurrency count
-/// and per-core throughput).
+/// Exercise 64 MiB of Mach-O input across one, four, eight and sixteen worker partitions.
 #[test]
 #[ignore]
-fn export_par_scaling_benchmark() {
+fn export_par_64mib_determinism() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         // 8,000 functions × ~8 KiB = ~64 MiB Mach-O binary (~16,400 4 KiB sign pages, 32 reloc splits).
@@ -2222,50 +2195,18 @@ fn export_par_scaling_benchmark() {
             producer: None,
         };
 
-        // Warm up JIT/caches across parallel code paths before measuring warm 1 vs 4 vs 8 vs 16 scaling.
-        {
-            let mut warm = guard_bytes(CapVec::new());
-            let warm_runner = ThreadExportRunner::new(8);
-            crate::export_records_par(&prog, Platform::MacosArm64, &mut warm, &warm_runner)
-                .expect("warmup export_records_par succeeds");
-        }
-
-        let mut baseline_bytes: Option<TestBytes> = None;
-        let mut seq_ms = 0.0f64;
-        for workers in [1u16, 4, 8, 16] {
-            let runner = ThreadExportRunner::new(usize::from(workers));
+        let mut baseline = guard_bytes(CapVec::new());
+        let (expected, _) = crate::export_records_par(
+            &prog, Platform::MacosArm64, &mut baseline, &ThreadExportRunner::new(1),
+        ).expect("single-worker export");
+        for workers in [4, 8, 16] {
+            let runner = ThreadExportRunner::new(workers);
             let mut out = guard_bytes(CapVec::new());
-            let t0 = std::time::Instant::now();
             let (exp, times) = crate::export_records_par(&prog, Platform::MacosArm64, &mut out, &runner)
-                .expect("export_records_par succeeds");
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let mb = f64::from(u32::try_from(exp.len).expect("64 MiB fixture")) / (1024.0 * 1024.0);
-            let mb_per_s_total = mb / (elapsed_ms / 1000.0);
-            let mb_per_s_per_core = mb_per_s_total / f64::from(workers);
-            if workers == 1 {
-                seq_ms = elapsed_ms;
-                baseline_bytes = Some(out);
-            } else {
-                assert_eq!(
-                    out.as_slice(),
-                    baseline_bytes.as_ref().unwrap().as_slice(),
-                    "bit-identical mismatch at {workers} workers"
-                );
-            }
-            let ms = |ns| std::time::Duration::from_nanos(ns).as_secs_f64() * 1000.0;
-            let speedup = seq_ms / elapsed_ms;
-            eprintln!(
-                "export_par ({num_fns} fns, {mb:.1} MiB) workers={workers:>2}: wall={elapsed_ms:6.1}ms ({speedup:4.2}x) | {mb_per_s_total:7.1} MB/s ({mb_per_s_per_core:6.1} MB/s/core) | eh_room={:.1}ms order={:.1}ms fold={:.1}ms reloc={:.1}ms fixups={:.1}ms eh={:.1}ms write={:.1}ms uuid={:.1}ms sign={:.1}ms",
-                ms(times.eh_room_ns),
-                ms(times.order_ns),
-                ms(times.fold_ns),
-                ms(times.reloc_ns),
-                ms(times.fixups_ns),
-                ms(times.eh_sections_ns),
-                ms(times.write_ns),
-                ms(times.uuid_ns),
-                ms(times.sign_ns),
-            );
+                .expect("multi-worker export");
+            assert_eq!(exp, expected, "metadata mismatch at {workers} workers");
+            assert_eq!(out.as_slice(), baseline.as_slice(), "byte mismatch at {workers} workers");
+            assert!(times.fold_ns + times.reloc_ns + times.write_ns + times.sign_ns > 0);
         }
         sym_names.free();
         funcs.free();
@@ -4074,7 +4015,7 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
 /// symbols on BOTH ELF (`__start_<sec>` / `__stop_<sec>`) and Mach-O
 /// (`\x01section$start$<SEG>$<SEC>` / `\x01section$end$<SEG>$<SEC>`, with/without `\x01` or `_`),
 /// including contiguous multi-item placement, empty 0-element distributed slices (`start == end`),
-/// byte-exact determinism under shuffled inputs, real section headers, and live execution on macOS.
+/// byte-exact determinism under shuffled inputs and real section headers.
 #[test]
 fn linkme_distributed_slice_elf_and_macho_end_to_end() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -4289,7 +4230,7 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         assert_ne!(elem_targets[1], elem_targets[2]);
         assert_ne!(elem_targets[0], elem_targets[2]);
 
-        // ---- 2. Mach-O (MacosArm64) + LIVE EXECUTION ON APPLE SILICON ----
+        // ---- 2. Mach-O (MacosArm64) ----
         let mac_bounds_words = [
             DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: sym("MAC_START") }), addend: 0 },
             DataWord { at: 8, target: Some(Target { space: Space::Outside, symbol: sym("MAC_END") }), addend: 0 },
@@ -4346,14 +4287,6 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         let (_, linkme_sz) = found_linkme_sect.expect("Mach-O __DATA must emit __linkme section_64");
         assert_eq!(linkme_sz, 16, "__DATA,__linkme must hold 2 contiguous 8-byte function pointers");
 
-        // LIVE EXECUTION PROOF on Apple Silicon macOS: run the exported Mach-O binary!
-        // It verifies empty_start == empty_end != 0, iterates start..end calling one() + two(), and exits 42!
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let code = run_exported_binary("blaze_linkme_e2e", &mac_out_a[..], &[], false);
-            assert_eq!(code, 42, "Mach-O distributed slice binary must call one()(10) + two()(32) = 42");
-        }
-
         // ---- 3. Empty distributed slice (0 elements, plain `export`) on BOTH platforms ----
         let empty_only_elf_data = [Data {
             target: Target { space: Space::Static, symbol: sym("SLICE_BOUNDS") },
@@ -4382,11 +4315,6 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
             .expect("empty Mach-O distributed slice exports cleanly");
         assert_eq!(exp_empty_mac.imports, 0);
         assert_eq!(check::macho(&empty_mac).expect("check::macho empty slice").binds, 0);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let code = run_exported_binary("blaze_linkme_empty_e2e", &empty_mac[..], &[], false);
-            assert_eq!(code, 0, "empty Mach-O distributed slice binary must iterate 0 elements and exit 0");
-        }
 
         // ---- 4. Refusals ----
         let mut err_out = guard_bytes(CapVec::new());
@@ -5281,63 +5209,12 @@ fn assert_elf_headers_zero_interp_zero_needed(bytes: &[u8]) -> (u64, u64) {
     (rela_vaddr, rela_len)
 }
 
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "aarch64")
-))]
-fn run_exported_binary(tag: &str, bin_bytes: &[u8], args: &[&str], verify_static_pie_readelf: bool) -> i32 {
-    let mut name = FixedString::<96>::new();
-    if let Err(err) = write!(&mut name, "{tag}-{}", std::process::id()) {
-        panic!("format temp filename: {err}");
-    }
-    let path = std::env::temp_dir().join(name.as_str());
-    if let Err(err) = std::fs::write(&path, bin_bytes) {
-        panic!("write exported binary: {err}");
-    }
-    if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
-        panic!("chmod exported binary: {err}");
-    }
-    if verify_static_pie_readelf {
-        // Cross-check with system `readelf -l -d` when installed on PATH.
-        let output = std::process::Command::new("readelf").args(["-l", "-d"]).arg(&path).output();
-        if let Some(readelf) = output.ok().filter(|result| result.status.success()) {
-            let text = core::str::from_utf8(&readelf.stdout).unwrap_or("");
-            assert!(!text.contains("INTERP"), "readelf -l must report ZERO PT_INTERP:\n{text}");
-            assert!(!text.contains("(NEEDED)"), "readelf -d must report ZERO DT_NEEDED:\n{text}");
-            assert!(
-                text.contains("R_AARCH64") || text.contains("(RELA)") || text.contains("PIE"),
-                "readelf -l -d must recognize PIE:\n{text}"
-            );
-        }
-    }
-    let status = std::process::Command::new(&path).args(args).status();
-    let rm_res = std::fs::remove_file(&path);
-    let status = match status {
-        Ok(s) => s,
-        Err(err) => panic!("exec exported binary failed: {err} (cleanup={rm_res:?})"),
-    };
-    if let Err(err) = rm_res {
-        panic!("cleanup temp exported binary: {err}");
-    }
-    match status.code() {
-        Some(code) => code,
-        None => panic!("exported binary terminated by signal: {status:?}"),
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn run_static_pie_linux_a64(tag: &str, elf_bytes: &[u8], args: &[&str]) -> i32 {
-    run_exported_binary(tag, elf_bytes, args, true)
-}
-
 /// End-to-end AArch64 static-PIE ELF proof:
 /// - Zero `PT_INTERP`, zero `DT_NEEDED`, zero external undefined symbols.
 /// - Contains BOTH a relocated data pointer (`PTR_TO_DATA -> DATA_VAL(10)`) and a relocated
 ///   function pointer (`FN_PTR -> add_32`), forcing two `R_AARCH64_RELATIVE` entries in `.rela.dyn`.
-/// - On Linux AArch64, actually executes the binary under kernel ASLR and asserts exit code `42`
-///   (and verifies zero `PT_INTERP` / zero `DT_NEEDED` via ELF header parsing and `readelf -l -d`).
 #[test]
-fn elf_static_pie_aarch64_self_relocates_and_executes_42() {
+fn elf_static_pie_aarch64_self_relocation_descriptor() {
     let alloc = blaze_own::testing::heap().alloc();
     let data_val_target = Target { space: Space::Static, symbol: sym("DATA_VAL") };
     let ptr_to_data_target = Target { space: Space::Static, symbol: sym("PTR_TO_DATA") };
@@ -5419,21 +5296,11 @@ fn elf_static_pie_aarch64_self_relocates_and_executes_42() {
     assert_eq!(r64(&elf_a, desc_off + 16), rela_len);
     assert_eq!(r64(&elf_a, desc_off + 24), 0);
     assert_eq!(r64(&elf_a, desc_off + 32), 0);
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let code = run_static_pie_linux_a64("self-reloc-42", &elf_a, &[]);
-        assert_eq!(code, 42, "StaticPie AArch64 binary must self-relocate PTR_TO_DATA + FN_PTR under ASLR and exit 42");
-    }
 }
 
-/// End-to-end AArch64 static-PIE proof of `.init_array` execution AND `argc`/`argv` forwarding:
-/// - `.init_array` constructor (`ctor`) writes `30` into writable static `ACCUM` (via relocated
-///   `R_AARCH64_RELATIVE` initializer pointer).
-/// - `main(argc, argv, envp)` returns `ACCUM + argc * 4`; invoked with 2 extra args (`argc = 3`),
-///   exits with `30 + 12 = 42`!
+/// The static PIE's initializer slot must have a relative relocation to the constructor.
 #[test]
-fn elf_static_pie_aarch64_init_array_and_argc_live() {
+fn elf_static_pie_aarch64_init_array_relocation() {
     let alloc = blaze_own::testing::heap().alloc();
     let accum_target = Target { space: Space::Static, symbol: sym("ACCUM") };
     let init_slot_sym = sym("INIT_SLOT");
@@ -5473,18 +5340,11 @@ fn elf_static_pie_aarch64_init_array_and_argc_live() {
     assert_eq!(facts.relative, 1, ".init_array entry emits 1 R_AARCH64_RELATIVE");
     assert!(matches!(facts.init_array, Some((_, 8))), "DT_INIT_ARRAY must hold 8-byte initializer pointer");
     assert_elf_headers_zero_interp_zero_needed(&elf_bytes);
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let code = run_static_pie_linux_a64("init-argc-42", &elf_bytes, &["one", "two"]);
-        assert_eq!(code, 42, "StaticPie must run .init_array (30) and forward argc=3 (30 + 3*4 = 42)");
-    }
 }
 
-/// Static-PIE ELF with ZERO relocations and `Entry::RustMain` (omits `meta` `PT_LOAD` and `DT_RELA`,
-/// skips the relocation loop cleanly, and exits `0` via raw `exit_group`).
+/// A RustMain static PIE with zero relocations omits DT_RELA.
 #[test]
-fn elf_static_pie_aarch64_zero_relocs_rust_main_live() {
+fn elf_static_pie_aarch64_zero_relocs_rust_main() {
     let alloc = blaze_own::testing::heap().alloc();
     let main_rec = rec(&[RET], &[], &[]);
     let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast }];
@@ -5502,12 +5362,6 @@ fn elf_static_pie_aarch64_zero_relocs_rust_main_live() {
     assert_eq!((facts.relative, facts.binds, facts.needed, facts.has_interp), (0, 0, 0, false));
     let (rela_vaddr, rela_len) = assert_elf_headers_zero_interp_zero_needed(&elf_bytes);
     assert_eq!((rela_vaddr, rela_len), (0, 0));
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let code = run_static_pie_linux_a64("zero-reloc-rust-main", &elf_bytes, &[]);
-        assert_eq!(code, 0, "zero-reloc RustMain StaticPie must exit 0");
-    }
 }
 
 /// Structural and machine-code verification of an x86-64 (`EM_X86_64`) static-PIE ELF:

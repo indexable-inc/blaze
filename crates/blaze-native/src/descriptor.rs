@@ -376,7 +376,7 @@ mod tests {
     }
 
     /// The descriptor's bytes read back as written; BNL1 is refused by its tag, another tag by
-    /// its value. Prints "descriptor: BNL2 round-trips in 48 bytes; BNL1 refused as Old".
+    /// its value.
     #[test]
     fn descriptor_round_trips_and_bnl1_is_old() {
         let d = Descriptor {
@@ -396,11 +396,9 @@ mod tests {
         assert_eq!(Descriptor { magic: 7, ..d }.check(), Err(DescriptorError::Magic { got: 7 }));
         assert_eq!(u64::try_from(core::mem::size_of::<Descriptor>()), Ok(LEN));
         assert_eq!(u64::try_from(core::mem::size_of::<PointerRow>()), Ok(POINTER_ROW_LEN));
-        std::println!("descriptor: BNL2 round-trips in {} bytes; BNL1 refused as Old", bytes.len());
     }
 
-    /// The names table answers each word's name and nothing past the count. Prints
-    /// "descriptor: names [_a, _bc] in word order".
+    /// The names table answers each word's name and nothing past the count.
     #[test]
     fn names_in_word_order() {
         // Two rows, then "_a", "_bc".
@@ -414,7 +412,6 @@ mod tests {
         assert_eq!(names.get(0), Some(&b"_a"[..]));
         assert_eq!(names.get(1), Some(&b"_bc"[..]));
         assert_eq!(names.get(2), None);
-        std::println!("descriptor: names [_a, _bc] in word order");
     }
 
     /// A minimal arm64 `MH_DYLIB`: one `__DATA` segment at address 0x4000, file offset 0x100,
@@ -483,9 +480,7 @@ mod tests {
 
     /// The store-hit reader finds the descriptor at `__DATA,__data` through the load commands
     /// and the names through the segment's address-to-file map; BNL1 is refused by its tag; a
-    /// dylib read as a Linux record is refused at its ELF magic, by name. Prints "descriptor:
-    /// read 2 names [_a, _bc] from a dylib's bytes; BNL1 Old; a dylib read as ELF refused at
-    /// e_ident".
+    /// dylib read as a Linux record is refused at its ELF magic, by name.
     #[test]
     fn read_finds_names_in_a_dylib() {
         let file = dylib(MAGIC);
@@ -499,6 +494,5 @@ mod tests {
             Err(DescriptorError::ElfField { field: "e_ident[EI_MAG0..=EI_MAG3]", got: 0xfeed_facf })
         );
         assert_eq!(read(&file[..0x110], Platform::MacosArm64).map(|(d, _)| d), Err(DescriptorError::Truncated { what: "the descriptor", at: 0x100 }));
-        std::println!("descriptor: read 2 names [_a, _bc] from a dylib's bytes; BNL1 Old; a dylib read as ELF refused at e_ident");
     }
 }

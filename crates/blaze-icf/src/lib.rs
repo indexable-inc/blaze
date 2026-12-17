@@ -131,7 +131,6 @@ pub struct IcfPlan {
 }
 
 impl IcfPlan {
-    #[cfg(any(test, feature = "testing"))]
     pub fn free(self) using alloc: Alloc<'_> {
         self.rep.free();
         self.param_groups.free();
@@ -354,7 +353,7 @@ fn hash_positions<J: HashJobs>(
             }
         }
     })?;
-    if entries.iter().any(|entry| !entry.hashed) {
+    if entries.iter().enumerate().any(|(pos, entry)| !entry.hashed || idx(entry.pos) != pos) {
         return Err(J::Error::from(FoldError::Incomplete("ICF hash position")));
     }
     entries.sort_unstable_by_key(|entry| (entry.hash, entry.pos));
@@ -591,7 +590,8 @@ fn discover_param_groups(
         let mut add_group = |pos, diff_reloc_idx, member_count: u32| -> Result<(), FoldError> {
             let merged = member_count - 1;
             let code_len = records.member(pos).ok_or(FoldError::Incomplete("ICF group"))?.record.code().len();
-            let saved_bytes = u64::from(merged).checked_mul(usize_to_u64(code_len - thunk_bytes))
+            let savings = code_len.checked_sub(thunk_bytes).ok_or(FoldError::Incomplete("ICF group code size"))?;
+            let saved_bytes = u64::from(merged).checked_mul(usize_to_u64(savings))
                 .ok_or(FoldError::Limit("ICF group bytes", u64::MAX))?;
             groups.try_push(ParamMergeGroup {
                 canonical_pos: pos, member_count, diff_reloc_idx, saved_bytes,
@@ -1016,7 +1016,8 @@ fn refine_splits(
                 for edge in at(rev_edges.as_slice(), start..end)? {
                     #[cfg(any(test, feature = "testing"))]
                     {
-                        _work.touches += 1;
+                        _work.touches = _work.touches.checked_add(1)
+                            .ok_or(FoldError::Limit("ICF refinement touches", u64::MAX))?;
                     }
                     let cid = *at(part.class_of, idx(edge.caller))?;
                     if at(part.classes.as_slice(), idx(cid))?.len > 1 {
@@ -1173,6 +1174,30 @@ pub fn verify(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn copied_hash_cannot_replace_a_missing_position() {
+    struct Duplicate;
+    impl HashJobs for Duplicate {
+        type Error = FoldError;
+
+        fn dispatch(
+            &self, entries: &mut [Entry], job: impl Fn(&mut [Entry]) + Sync,
+        ) -> Result<(), Self::Error> {
+            let [first, second] = entries else { return Err(FoldError::Incomplete("expected two slots")) };
+            job(core::slice::from_mut(first));
+            *second = *first;
+            Ok(())
+        }
+    }
+
+    let mut entries = [Entry::default(); 2];
+    assert_eq!(
+        hash_positions(&Duplicate, &mut entries, |_| Some(Digest::new())),
+        Err(FoldError::Incomplete("ICF hash position")),
+    );
 }
 
 #[cfg(test)]

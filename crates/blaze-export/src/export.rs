@@ -40,6 +40,7 @@ use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, ImageSink,
     OffsetSink, OutputImage, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
+use crate::plant::{NoPlant, Plant, Planted};
 use crate::start::{main_of, start_with_mode, tls_init_only};
 use crate::{elf, macho, pe};
 
@@ -551,7 +552,7 @@ pub fn export_records_par_into_sink_with_slots_and_link_mode<'a, R: ExportRunner
 where S::Error: Send {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner,
+            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner, NoPlant,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -588,7 +589,7 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
 ) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner,
+            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner, NoPlant,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -611,10 +612,38 @@ pub fn export_records_par_vec<'a, R: ExportRunner>(
     slots: Option<IncrementalLayoutConfig>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
+    export_vec_with_plant(program, sections, debug_lines, platform, link_mode, out, slots, runner, NoPlant)
+}
+
+#[cfg(test)]
+pub(crate) fn export_with_plant(
+    program: &RecordsProgramIn<'_>,
+    platform: Platform,
+    out: &mut Vec<u8>,
+    plant: impl Planted<Plant>,
+) -> Result<Exported, ExportError> using alloc: Alloc<'_> {
+    with_export_output(out, |out| {
+        export_vec_with_plant(
+            program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &SequentialExportRunner, plant,
+        ).map(|(exported, _, _)| exported)
+    })
+}
+
+fn export_vec_with_plant<'a, R: ExportRunner>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    debug_lines: Option<&DebugLineInfo<'_>>,
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    out: &mut Vec<u8>,
+    slots: Option<IncrementalLayoutConfig>,
+    runner: &R,
+    plant: impl Planted<Plant>,
+) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
     match export_records_par_inner(
         program, sections, debug_lines, platform, link_mode,
-        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), runner,
+        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), runner, plant,
     ) {
         Ok(export) => Ok(export),
         Err(EmitError::Export(error)) => Err(error),
@@ -655,6 +684,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     sink: &mut S,
     capture_slots: bool,
     runner: &R,
+    plant: impl Planted<Plant>,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), EmitError<S::Error>> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
     let capture_slots = capture_slots && !platform.is_windows();
@@ -891,6 +921,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &mut observed,
                 runner,
                 &mut times,
+                plant,
             ).map_err(EmitError::Storage)??;
             (eh.functions, identity, bound, 0)
         }
@@ -954,6 +985,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &mut observed,
                 runner,
                 &mut times,
+                plant,
             ).map_err(EmitError::Storage)??;
             (eh.functions, identity, bound, fn_got_rela_at)
         }

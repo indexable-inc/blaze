@@ -1105,7 +1105,6 @@ mod tests {
         }
     }
 
-    /// Prints `word_becomes_direct_address: word cell 0x18030 and C pointer 0x18020 rebase to 0x5000`.
     #[test]
     fn word_becomes_direct_address() {
         let alloc = alloc();
@@ -1122,11 +1121,9 @@ mod tests {
             // Control: no export of that name, the word is refused by its index.
             let libs = super::libraries(&img).unwrap();
             assert_eq!(merge(&program, &img, &[], libs).map(|m| m.free()).err(), Some(MergeError::RustWordMissing { word: 0 }));
-            println!("word_becomes_direct_address: word cell {:#x} and C pointer {:#x} rebase to 0x5000", 0xC030 + SHIFT, 0xC020 + SHIFT);
         }
     }
 
-    /// Prints `merged_program_has_init_and_import: __mod_init_func at 0x18038, 2 flat imports after 1 of the program, libraries ["/usr/lib/libc++.1.dylib"]`.
     #[test]
     fn merged_program_has_init_and_import() {
         let alloc = alloc();
@@ -1146,15 +1143,9 @@ mod tests {
             assert_eq!(m.libraries.len(), 1);
             assert_eq!(m.libraries[0].as_str(), "/usr/lib/libc++.1.dylib");
             assert_eq!((m.text_at, m.data_at), (PROGRAM_END, 0x8000 + SHIFT));
-            println!(
-                "merged_program_has_init_and_import: __mod_init_func at {:#x}, 2 flat imports after 1 of the program, libraries [{:?}]",
-                init.at,
-                m.libraries[0].as_str()
-            );
         }
     }
 
-    /// Prints `two_exports_of_one_name_refused: TwoExports { .. }`.
     #[test]
     fn two_exports_of_one_name_refused() {
         let alloc = alloc();
@@ -1168,14 +1159,12 @@ mod tests {
             let libs = super::libraries(&img).unwrap();
             let e = merge(&program, &img, &two, libs).map(|m| m.free()).err();
             assert_eq!(e, Some(MergeError::TwoExports { first: Symbol::of_name("a::rust_six"), second: Symbol::of_name("b::rust_six") }));
-            println!("two_exports_of_one_name_refused: TwoExports {{ .. }}");
         }
     }
 
     /// A program import the image defines binds to it directly and leaves the import table; the
     /// image's binds number after the rows left. Control: an import the image does not define
-    /// stays a row and the image's binds start after both. Prints
-    /// `program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to 0x10000; the image's binds start at row 1; control: at row 2`.
+    /// stays a row and the image's binds start after both.
     #[test]
     fn program_import_the_image_defines_is_direct() {
         let alloc = alloc();
@@ -1197,10 +1186,6 @@ mod tests {
             assert_eq!(rows, 0, "control: a name the image does not define stays an import");
             assert_eq!(first, Some(Chain::Bind { import: 2 }));
             assert_eq!(bound, Some(4));
-            println!(
-                "program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to {:#x}; the image's binds start at row 1; control: at row 2",
-                0x4000 + SHIFT
-            );
         }
     }
 
@@ -1230,8 +1215,7 @@ mod tests {
     /// The image's rows join the file's ONE `__unwind_info` and its eh_frame the ONE
     /// `__eh_frame` (main's ruling (a)). Control: without the image's rows (`None`), the native
     /// function has no entry and the personality array is empty: a C++ throw in it would find
-    /// no handler. Prints `native_rows_join_the_one_unwind_info: 1 personality, DWARF entry at
-    /// eh_frame+.. for 0x10004; control: 0 entries for it`.
+    /// no handler.
     #[test]
     fn native_rows_join_the_one_unwind_info() {
         let alloc = alloc();
@@ -1283,10 +1267,6 @@ mod tests {
                 }
             }
             assert_eq!(covered, 0, "control: the C function is not covered without the image's rows");
-            println!(
-                "native_rows_join_the_one_unwind_info: 1 personality, DWARF entry at eh_frame+{fde:#x} for {:#x}; control: 0 entries for it",
-                0x4004 + SHIFT
-            );
         }
     }
 }

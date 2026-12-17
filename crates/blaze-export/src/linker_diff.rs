@@ -661,7 +661,7 @@ fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
 #[cfg(test)]
 mod tests {
     use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary, usize_to_u64};
-    use crate::plant::{self, Plant};
+    use crate::plant::{NoPlant, Plant, Planted};
     use crate::tests::{functions, program, tiny};
     use crate::{Data, DataPlace, DataWord, Platform};
     use blaze_code::record::{Space, Symbol, Target};
@@ -673,6 +673,10 @@ mod tests {
     ];
 
     fn fixture(platform: Platform) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
+        fixture_with_plant(platform, NoPlant)
+    }
+
+    fn fixture_with_plant(platform: Platform, plant: impl Planted<Plant>) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
         fn release(#[blaze::consumes] bytes: Vec<u8>) {
             bytes.drop_with(blaze_own::testing::heap().alloc());
         }
@@ -697,10 +701,7 @@ mod tests {
         let release_bytes: fn(Vec<u8>) = release;
         let mut bytes = LinearGuard::new(Vec::new(), release_bytes);
         with alloc = blaze_own::testing::heap().alloc() {
-            crate::export::export_records_par_vec(
-                &input, &[], None, platform, crate::ElfLinkMode::DynamicGlibc, &mut bytes, None,
-                &crate::SequentialExportRunner,
-            ).unwrap();
+            crate::export::export_with_plant(&input, platform, &mut bytes, plant).unwrap();
         }
         bytes
     }
@@ -818,7 +819,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for (platform, _, _) in PLATFORMS {
             let clean = fixture(platform);
-            let corrupt = plant::with(Plant::CorruptRelocAddend, || fixture(platform));
+            let corrupt = fixture_with_plant(platform, Plant::CorruptRelocAddend);
             let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
             let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
             assert!(!diff.identical);
@@ -846,7 +847,7 @@ mod tests {
     fn the_oracle_catches_signing_before_the_last_fixup() {
         let alloc = blaze_own::testing::heap().alloc();
         let clean = fixture(Platform::MacosArm64);
-        let corrupt = plant::with(Plant::SignBeforeLastFixup, || fixture(Platform::MacosArm64));
+        let corrupt = fixture_with_plant(Platform::MacosArm64, Plant::SignBeforeLastFixup);
         let image = LinearGuard::new(parse_binary(&corrupt, alloc).unwrap(), move |image| image.drop_with(alloc));
         assert!(image.integrity.code_signature_present);
         assert!(!image.integrity.code_signature_valid);

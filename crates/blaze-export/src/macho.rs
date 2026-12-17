@@ -53,7 +53,7 @@ use super::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, SequentialExportRunner, VecImageSink,
     resize_zero, usize_to_u64,
 };
-use super::plant::{self, Plant};
+use super::plant::{NoPlant, Plant, Planted};
 use super::{sign, synthetic};
 
 /// `__TEXT`'s address in an unslid image: past `__PAGEZERO`'s 4 GiB, as ld64 places it.
@@ -508,12 +508,6 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         slots.push(entry.ok_or(ChainError::Incomplete { what: "Mach-O chained pointers" })??);
     }
     LinearGuard::dismiss(encoded).free();
-    if plant::on(Plant::CorruptRelocAddend) {
-        if let Some((_, word)) = slots.iter_mut().find(|(_, word)| *word >> 63 == 0) {
-            let target_mask = (1 << 36) - 1;
-            *word = (*word & !target_mask) | (word.wrapping_add(8) & target_mask);
-        }
-    }
 
     let alignment = ChainTooLarge { cause: None, what: "chained fixups alignment", len: u64::MAX, at: None };
     let mut blob = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
@@ -1121,10 +1115,11 @@ pub(crate) fn write_native_with_producer_direct_par_into_sink<R: ExportRunner, S
     sink: &mut S,
     runner: &R,
     times: &mut ExportLinkTimes,
+    plant: impl Planted<Plant>,
 ) -> Result<Result<[u8; 16], ExportError>, S::Error> using alloc: Alloc<'_> {
     write_image_par_into_sink(
         laid, Some((members, text_plan)), eh, debug_line_bytes, native, symbol_names, identifier, producer,
-        OutputKind::Executable, seed, sink, runner, times,
+        OutputKind::Executable, seed, sink, runner, times, plant,
     )
 }
 
@@ -1212,7 +1207,7 @@ fn write_image_par<R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
-    match write_image_par_into_sink(laid, text_emit, eh, &[], native, symbol_names, identifier, producer, kind, seed, &mut sink, runner, times) {
+    match write_image_par_into_sink(laid, text_emit, eh, &[], native, symbol_names, identifier, producer, kind, seed, &mut sink, runner, times, NoPlant) {
         Ok(image) => image,
         Err(never) => match never {},
     }
@@ -1232,8 +1227,9 @@ fn write_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     sink: &mut S,
     runner: &R,
     times: &mut ExportLinkTimes,
+    plant: impl Planted<Plant>,
 ) -> Result<Result<[u8; 16], ExportError>, S::Error> using alloc: Alloc<'_> {
-    match plan_and_write_image_par(laid, text_emit, eh, debug_line_bytes, native, symbol_names, identifier, producer, kind, seed, sink, runner, times) {
+    match plan_and_write_image_par(laid, text_emit, eh, debug_line_bytes, native, symbol_names, identifier, producer, kind, seed, sink, runner, times, plant) {
         Ok(image) => image,
         Err(error) => Ok(Err(error)),
     }
@@ -1253,6 +1249,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     sink: &mut S,
     runner: &R,
     times: &mut ExportLinkTimes,
+    plant: impl Planted<Plant>,
 ) -> Result<Result<Result<[u8; 16], ExportError>, S::Error>, ExportError> using alloc: Alloc<'_> {
     let t_write = runner.now_ns();
     if producer.as_bytes().contains(&0) {
@@ -1551,7 +1548,13 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     )?;
     LinearGuard::dismiss(chain_segments).free();
     let fixups_blob = LinearGuard::new(fixups_blob, move |v| v.drop_with(alloc));
-    let slots = LinearGuard::new(slots, move |v| v.drop_with(alloc));
+    let mut slots = LinearGuard::new(slots, move |v| v.drop_with(alloc));
+    if plant.has(Plant::CorruptRelocAddend) {
+        if let Some((_, word)) = slots.iter_mut().find(|(_, word)| *word >> 63 == 0) {
+            let target_mask = (1 << 36) - 1;
+            *word = (*word & !target_mask) | (word.wrapping_add(8) & target_mask);
+        }
+    }
     let kept_imports = LinearGuard::new(kept_imports, move |v| v.drop_with(alloc));
     let import_row_of = LinearGuard::new(import_row_of, move |v| v.drop_with(alloc));
     let active_libraries = LinearGuard::new(active_libraries, move |v| v.drop_with(alloc));
@@ -1994,7 +1997,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let file_of = |at: u64| native.map_or(Ok(at), |m| m.file_of(at, native_file).map_err(ExportError::Native));
         #[cfg(not(feature = "native"))]
         let file_of = |at: u64| Ok::<u64, ExportError>(at);
-        let late = plant::on(Plant::SignBeforeLastFixup) && !slots.is_empty();
+        let late = plant.has(Plant::SignBeforeLastFixup) && !slots.is_empty();
         let written = if late { slots.len() - 1 } else { slots.len() };
         for &(at, value) in slots.iter().take(written) {
             out.copy(file_of(at)?, &value.to_le_bytes(), runner)?;

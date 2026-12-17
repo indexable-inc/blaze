@@ -1,5 +1,6 @@
 {
   "crate": "blaze-native",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 4187,
@@ -199,6 +200,18 @@
         "crates/blaze-native/src/resolve.rs",
         "tools/dejank/crates/blaze-native.json"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H454",
+      "severity": "P1",
+      "summary": "Remove the test dependency on Rust std from native source.",
+      "mechanism": "Keep descriptor assertions without printing and propagate mangling allocation failures with guarded cleanup.",
+      "files": [
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/resolve.rs"
+      ]
     }
   ],
   "open": [],
@@ -224,7 +237,8 @@
     "H354 removed the remaining integer casts from descriptor tests. Production vectors already use cap::Vec with explicit allocator teardown. Public APIs and the archive, ELF and Mach-O reader boundaries are unchanged. No compilation or tests ran.",
     "H379 audited 130 wildcard map_err sites and corrected 82 lossy mappings, including 65 allocation paths. One let _ binding held a u32 symbol index and was removed. There were no ignored Results, macro definitions, macro exports or allow/expect attributes. Workspace source searches found no external uses of the four formerly unit Alloc variants or exhaustive matches requiring changes. No builds or tests ran.",
     "H403 preserved integer conversion causes and field context. DescriptorError retains its existing variants and fields because blaze-launch-rt matches it exhaustively and blaze-export tests construct exact truncation errors.",
-    "H426 preserved the ar, object, elf, macho and Platform paths through re-exports. Native layout uses the relocation width from blaze-native-object. Static review only."
+    "H426 preserved the ar, object, elf, macho and Platform paths through re-exports. Native layout uses the relocation width from blaze-native-object. Static review only.",
+    "H454 static audit only. Library and descriptor tests use no_std. Archive and object re-exports preserve existing paths."
   ],
   "h403_audit": {
     "wildcard_map_err": 58,
