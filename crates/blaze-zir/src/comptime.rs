@@ -685,7 +685,7 @@ pub fn extract_explicit_impl_items<'a>(
             return LinearGuard::dismiss(out);
         }
     }
-    if !ranges.as_slice().is_sorted_by_key(|range| range.start) {
+    if ranges.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a.start > b.start)) {
         ranges.sort_unstable_by_key(|range| range.start);
     }
     let mut past = 0;

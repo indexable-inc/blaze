@@ -406,7 +406,7 @@ impl Machine<'_, '_, '_, '_> {
                             if let Some(parsed) = fmt_spec(spec_text) {
                                 for count in [parsed.width, parsed.precision].into_iter().flatten() {
                                     if let Count::Name(word) = count {
-                                        let off = word.as_ptr().addr() - spec_text.as_ptr().addr();
+                                        let off = word.as_ptr() as usize - spec_text.as_ptr() as usize;
                                         let ws = c + 1 + off;
                                         let we = ws + word.len();
                                         self.fmt_named(&mut names, &mut captured, word, Range::new(base + idx(ws), base + idx(we)));
@@ -515,7 +515,7 @@ impl Machine<'_, '_, '_, '_> {
                         for count in [parsed.width, parsed.precision].into_iter().flatten() {
                             match count {
                                 Count::Name(word) => {
-                                    let start = word.as_ptr().addr() - spec_text.as_ptr().addr();
+                                    let start = word.as_ptr() as usize - spec_text.as_ptr() as usize;
                                     let (ws, we) = (spec_v.start + start, spec_v.start + start + word.len());
                                     self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), end(we)));
                                 }

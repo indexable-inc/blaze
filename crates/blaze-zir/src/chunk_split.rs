@@ -204,7 +204,8 @@ fn scan_mega_file<'a>(
 using alloc: Alloc<'a> {
     let bytes = text.as_bytes();
     // A tiny target on one large item must not reserve one range per byte.
-    let est_chunks = bytes.len().div_ceil(target_chunk_bytes).clamp(1, 4096);
+    let est_chunks = (bytes.len() / target_chunk_bytes + usize::from(bytes.len() % target_chunk_bytes != 0))
+        .clamp(1, 4096);
     let mut chunks = guard(
         Vec::<Range>::try_with_capacity(est_chunks).map_err(|_| ChunkSplitError::AllocFailed)?,
         alloc,

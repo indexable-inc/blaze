@@ -572,7 +572,8 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
         }
     }
     if frame.kind == K::ATTR && frame.item != NONE
-        && parents.last().is_some_and(|p| p.own_item || p.kind == K::ITEM_LIST)
+        && parents.last().is_some_and(|p| p.own_item
+            || matches!(p.kind, K::ITEM_LIST | K::ASSOC_ITEM_LIST | K::EXTERN_ITEM_LIST))
     {
         let metadata = attribute_metadata(file, frame.token, at, *file.item_metadata.get(frame.item as usize).ok_or(INVALID_ROW)?);
         *file.item_metadata.get_mut(frame.item as usize).ok_or(INVALID_ROW)? = metadata;

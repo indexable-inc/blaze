@@ -872,14 +872,15 @@ fn record_view_borrows_the_encoded_columns() {
             view.item_sig_hash.as_ptr().cast(), view.token_ranges.as_ptr().cast()]
         {
             assert!(mapped.as_ptr_range().contains(&column));
-            assert_eq!(column.addr() & 7, 0);
+            assert_eq!(column as usize & 7, 0);
         }
-        let lines = view.line_starts.as_ptr().addr() - mapped.as_ptr().addr();
-        let source = view.strings.as_ptr().addr() - mapped.as_ptr().addr();
-        let kind = view.item_kind.as_ptr().addr() - mapped.as_ptr().addr();
-        let flags = view.flags.as_ptr().addr() - mapped.as_ptr().addr();
+        let base = mapped.as_ptr() as usize;
+        let lines = view.line_starts.as_ptr() as usize - base;
+        let source = view.strings.as_ptr() as usize - base;
+        let kind = view.item_kind.as_ptr() as usize - base;
+        let flags = view.flags.as_ptr() as usize - base;
         let token = view.tags.iter().position(|&tag| tag == ZirTag::Token as u8).unwrap();
-        let item_flags_at = view.item_flags.as_ptr().addr() - mapped.as_ptr().addr();
+        let item_flags_at = view.item_flags.as_ptr() as usize - base;
         for end in [0, blaze_format::HEADER_LEN - 1, n - 1] {
             assert!(matches!(ZirFlatView::from_bytes(&mapped[..end]),
                 Err(ZirRecordError::Format(FormatError::Header(_)))));
@@ -1140,6 +1141,27 @@ fn item_attributes_are_structured_and_borrowed_after_round_trip() {
                 _ => assert_eq!(metadata, ItemMetadata::default()),
             }
             assert_eq!(file.item_flags[item] & item_flags::HAS_NON_INERT_ATTR, 0);
+        }
+    }
+}
+
+#[test]
+fn inner_attributes_belong_to_the_list_owner() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let file = guard(ZirFile::parse(r#"
+            #[blaze::reflect] trait T { #![blaze::linear] fn f(); }
+            impl T for S { #![blaze::sans_io] #[blaze::pure] fn f() {} }
+            unsafe extern "C" { #![blaze::noalloc] fn g(); }
+        "#).expect("inner attributes"), alloc);
+        let expected = [
+            blaze_flags::REFLECT | blaze_flags::LINEAR, 0,
+            blaze_flags::SANS_IO, blaze_flags::PURE,
+            blaze_flags::NOALLOC, 0,
+        ];
+        assert_eq!(file.item_count(), expected.len());
+        for (item, flags) in expected.into_iter().enumerate() {
+            assert_eq!(file.item_metadata(item).blaze, flags, "item {item}");
         }
     }
 }

@@ -116,12 +116,12 @@ fn batches<'r, 'a>(
     if count == 0 || count > ranges.len() || ranges.len() != rows.len() {
         return None;
     }
-    let cap = len.div_ceil(count).max(1);
+    let cap = (len / count + usize::from(len % count != 0)).max(1);
     let weight = |range: Range| range.to_usize().len().clamp(1, cap);
     let mut remaining = ranges.iter().copied().map(weight).try_fold(0usize, usize::checked_add)?;
     let mut jobs = guard(Vec::<Job<'r, 'a>>::with_capacity(count), alloc);
     for jobs_left in (1..=count).rev() {
-        let target = remaining.div_ceil(jobs_left);
+        let target = remaining / jobs_left + usize::from(remaining % jobs_left != 0);
         let mut end = 1;
         let mut bytes = weight(*ranges.first()?);
         while end <= ranges.len().checked_sub(jobs_left)? && bytes < target {

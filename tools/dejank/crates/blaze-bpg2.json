@@ -46,6 +46,7 @@
     "blaze-bpg2 is extracted as a standalone #![no_std] crate shared by blaze-emit and blaze-cli (#3900).",
     "BPG2 wire encode/decode validates exact checked lengths, BLAKE3 digests, strictly canonical unique keys, fallible reservations, and checked block terminator lookups with zero remaining P0/P1 findings (#3915).",
     "Wave-3 H178 (#4060) eliminated remaining encoding expect paths and hardened corrupt-profile capacity/length/allocation checks in blaze-bpg2.",
-    "H227 static audit confirmed exact length and digest checks before decode reservations, checked sizing from existing tables, linear row walks, sort-based coalescing and binary-search layout queries."
+    "H227 static audit confirmed exact length and digest checks before decode reservations, checked sizing from existing tables, linear row walks, sort-based coalescing and binary-search layout queries.",
+    "H251 static audit matched blaze-blake3 hashing, blaze-code Symbol, blaze-lir body, block and builder APIs, and blaze-own vectors and guards against origin/main. No listed Stage-0 constructs or new issues found in record bounds, saturating merges or equal-hit tie breaking."
   ]
 }

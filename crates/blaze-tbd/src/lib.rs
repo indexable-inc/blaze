@@ -108,7 +108,7 @@ pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
         }
         let Some((key, value)) = line.split_once(':') else { continue };
         let value = value.trim();
-        match key {
+        match key.trim_end_matches([' ', '\t']) {
             "tbd-version" => set(&mut version, (value, at), at)?,
             "install-name" => set(&mut install, (value, at), at)?,
             "targets" => {
@@ -174,7 +174,7 @@ fn scalar(value: &str) -> Option<&str> {
         let inner = inner.strip_suffix('"')?;
         return (!inner.contains(['"', '\\'])).then_some(inner);
     }
-    (!value.is_empty() && !value.contains(" #")).then_some(value)
+    (!value.is_empty() && !value.contains(" #") && !value.contains("\t#")).then_some(value)
 }
 
 /// Whether the flow list that opens `value` (on line `at`) and runs on over `lines` names arm64
@@ -298,7 +298,7 @@ install-name:    '/usr/lib/system/libcache.dylib'\n\
     fn other_forms_are_refused_by_name() {
         let good = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n...\n";
         assert_eq!(name(good), Ok("/usr/lib/libz.1.dylib"));
-        let cases: [(&str, TbdError); 8] = [
+        let cases: [(&str, TbdError); 10] = [
             ("{\"tapi_tbd_version\": 5}", TbdError::NotTapi),
             ("--- !tapi-tbd\ntbd-version: 3\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n", TbdError::Version { line: 2 }),
             ("--- !tapi-tbd\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n", TbdError::NoVersion),
@@ -307,6 +307,8 @@ install-name:    '/usr/lib/system/libcache.dylib'\n\
             ("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos,\n", TbdError::Targets { line: 3 }),
             ("--- !tapi-tbd\ntbd-version: 4\ninstall-name: '/usr/lib/libz.1.dylib'\n", TbdError::NoTargets),
             ("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/a'\ninstall-name: '/b'\n", TbdError::Twice { line: 5 }),
+            ("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: /a\ninstall-name : /b\n", TbdError::Twice { line: 5 }),
+            ("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: /a\t# comment\n", TbdError::InstallName { line: 4 }),
         ];
         for (text, refused) in cases {
             assert_eq!(name(text), Err(refused), "{text}");

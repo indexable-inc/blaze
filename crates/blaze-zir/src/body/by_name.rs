@@ -513,7 +513,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// Joins an expansion's reads to the body's list, or names the bound it would pass.
     fn join_reads(&mut self, reads: &Reads<'_>) -> Result<(), ReadLimit> {
         if self.reads.list().len().checked_add(reads.list().len())
-            .and_then(|n| u32::try_from(n).ok()).is_none_or(|n| n > self.read_cap) {
+            .and_then(|n| u32::try_from(n).ok()).map_or(true, |n| n > self.read_cap) {
             return Err(ReadLimit::Cap(self.read_cap));
         }
         self.reads.extend(reads).map_err(ReadLimit::Table)

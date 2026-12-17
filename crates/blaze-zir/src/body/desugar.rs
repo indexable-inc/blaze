@@ -641,13 +641,13 @@ impl Machine<'_, '_, '_, '_> {
         }
     }
 
-    /// An `async fn`'s body: its parameters (`pats`, the written patterns) become the coroutine's
+    /// An async or generator function's parameters (`pats`, the written patterns) become the coroutine's
     /// moved arguments. Returns the body's root and the fn's parameter patterns, in `ids`.
-    pub(crate) fn async_fn(&mut self, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) {
-        with alloc = self.scratch_allocator() { self.async_fn_in(pats, body, r) }
+    pub(crate) fn coroutine_fn(&mut self, kind: CoroutineKind, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) {
+        with alloc = self.scratch_allocator() { self.coroutine_fn_in(kind, pats, body, r) }
     }
 
-    fn async_fn_in(&mut self, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) using alloc: Alloc<'_> {
+    fn coroutine_fn_in(&mut self, kind: CoroutineKind, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) using alloc: Alloc<'_> {
         let mut stmts = LinearGuard::new(Vec::new(), move |v: Vec<StmtId>| with alloc = alloc { v.free() });
         let mut params = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         for (n, &orig) in pats.iter().enumerate() {
@@ -699,14 +699,14 @@ impl Machine<'_, '_, '_, '_> {
         // roughly equivalent to: fn example<'a>(x: &'a str) -> impl Future<Output = usize> + 'a
         // { async move { .. } }". The root is that `async move` block (the same node a written
         // one lowers to: `Machine::block`), holding the parameters' `let`s and the written body.
-        // The head still says the fn is async (`sig::ASYNC`) and keeps the written return type
-        // at `head::TY`: what the block's output is checked against.
+        // Generator functions use the corresponding move block. The head keeps the
+        // written modifiers and return type.
         let inner = self.block_of(&stmts, Some(body), BlockKind::Plain, r);
         let c = Closure {
             params: List { start: 0, len: 0 },
             ret: None,
             body: inner,
-            kind: CoroutineKind::Async,
+            kind,
             source: CoroutineSource::Block,
             capture_by_value: true,
             konst: false,

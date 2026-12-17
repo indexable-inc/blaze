@@ -58,9 +58,21 @@ fn kind(view: ZirView<'_>, item: usize) -> ItemKind {
 
 fn signature_nodes<'a>(view: ZirView<'a>, item: usize) -> impl Iterator<Item = usize> + 'a {
     let range = view.item_sig_range.get(item).copied().unwrap_or_default().as_range();
+    let end = range.end;
     range.take_while(move |&inst| inst < view.tags.len()).filter(move |&inst| {
         view.inst_item.get(inst).is_some_and(|&owner| owner as usize == item)
-            && view.tags.get(inst).is_some_and(|&tag| tag != ZirTag::Token as u8 && tag != ZirTag::MacroCall as u8)
+            && view.tags.get(inst).is_some_and(|&tag| {
+                if tag != ZirTag::Token as u8 {
+                    return tag != ZirTag::MacroCall as u8;
+                }
+                // Unlike async, gen has no instruction flag. The parser emits
+                // the modifier and fn as adjacent tokens, even across trivia.
+                view.data.get(inst) == Some(&(K::GEN_KW as u64))
+                    && inst + 1 < end
+                    && view.tags.get(inst + 1) == Some(&(ZirTag::Token as u8))
+                    && view.data.get(inst + 1) == Some(&(K::FN_KW as u64))
+                    && view.inst_item.get(inst + 1) == view.inst_item.get(inst)
+            })
     })
 }
 
@@ -176,7 +188,7 @@ fn item_exports_body_with_cache(
             // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
             if flags & (inst_flags::CONST | inst_flags::ASYNC) != 0
                 || signature_nodes(view, item).any(|inst| {
-                    ([K::TYPE_PARAM as u16, K::CONST_PARAM as u16, K::IMPL_TRAIT_TYPE as u16]
+                    ([K::TYPE_PARAM as u16, K::CONST_PARAM as u16, K::IMPL_TRAIT_TYPE as u16, K::GEN_KW as u16]
                         .contains(&(view.data.get(inst).map_or(0, |&data| (data & 0xffff) as u16))))
                         || ((view.tags.get(inst).is_some_and(|&tag| tag == ZirTag::Attr as u8
                             || tag == ZirTag::CfgGate as u8)) && is_inline_attr(view, inst))
@@ -190,7 +202,7 @@ fn item_exports_body_with_cache(
             }
             let owner = parent as usize;
             let owner_kind = kind(view, owner);
-            if owner_kind == ItemKind::Trait && view.item_body_range.get(item).is_none_or(|body| !body.is_empty()) {
+            if owner_kind == ItemKind::Trait && view.item_body_range.get(item).map_or(true, |body| !body.is_empty()) {
                 return true;
             }
             // Only methods directly owned by a generic `impl` or `trait` inherit its type/const
@@ -990,14 +1002,20 @@ mod tests {
     }
 
     #[test]
-    fn async_body_changes_propagate() {
+    fn coroutine_body_changes_propagate() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let old = guard(ZirFile::parse("async fn f() { a(); }").expect("old"), alloc);
-            let new = guard(ZirFile::parse("async fn f() { b(); }").expect("new"), alloc);
-            let plan = guard(verify_early_cutoff(old.view(), new.view()), alloc);
-            assert_eq!(plan.decisions[0].verdict, ItemCutoff::SignatureChanged);
-            assert!(plan.decisions[0].propagates_to_dependents);
+            for (before, after) in [
+                ("async fn f() { a(); }", "async fn f() { b(); }"),
+                ("gen fn f() -> u8 { yield 1; }", "gen fn f() -> u8 { yield 2; }"),
+                ("async gen fn f() -> u8 { yield 1; }", "async gen fn f() -> u8 { yield 2; }"),
+            ] {
+                let old = guard(ZirFile::parse(before).expect("old"), alloc);
+                let new = guard(ZirFile::parse(after).expect("new"), alloc);
+                let plan = guard(verify_early_cutoff(old.view(), new.view()), alloc);
+                assert_eq!(plan.decisions[0].verdict, ItemCutoff::SignatureChanged, "{before}");
+                assert!(plan.decisions[0].propagates_to_dependents, "{before}");
+            }
         }
     }
 

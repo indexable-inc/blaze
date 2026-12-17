@@ -1509,6 +1509,11 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
             0,
             alloc,
         );
+        // Every edge must resolve once. Dropping an unknown producer would
+        // let its consumer run before the dependency was satisfied.
+        if forward.values.len() != edges_in.len() {
+            return Err(CycleError);
+        }
         let mut in_degree = Vec::from_elem_in(0usize, n, alloc);
         for &to in forward.values.iter() {
             let slot = usize::try_from(to).map_err(|_| CycleError)?;
@@ -2769,7 +2774,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_work_ids_cannot_be_dispatched_independently() {
+    fn work_ids_must_be_unique_and_resolve_every_edge() {
         let frame = test_frame();
         let unit = WorkUnit {
             id: WorkUnitId(u32::MAX),
@@ -2779,6 +2784,13 @@ mod tests {
         };
         let other = WorkUnit { item_id: ItemId(1), ..unit };
         assert!(matches!(StreamingCoordinator::new(&[unit, other], &[], &frame), Err(CycleError)));
+        let missing = WorkUnitId(0);
+        for edge in [
+            WorkEdge { from: missing, to: unit.id },
+            WorkEdge { from: unit.id, to: missing },
+        ] {
+            assert!(matches!(StreamingCoordinator::new(&[unit], &[edge], &frame), Err(CycleError)));
+        }
     }
 
     /// Rule-23 Test 1a (Graph Core):

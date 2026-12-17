@@ -87,15 +87,17 @@ impl Layout {
         // even a 32-bit address space, and every excess fits i32.
         let bits = usize::try_from(nodes).map_err(|_| BpTreeError::TooManyNodes)?
             .checked_mul(2).ok_or(BpTreeError::TooManyNodes)?;
-        let blocks = bits.div_ceil(BLOCK);
-        let leaves = HEADER + bits.div_ceil(64) * 8;
+        let blocks = bits / BLOCK + usize::from(bits % BLOCK != 0);
+        let words = bits / 64 + usize::from(bits % 64 != 0);
+        let leaves = HEADER + words * 8;
         let internal = leaves + blocks * 6;
         let len = internal + blocks.saturating_sub(1) * 12;
         Ok(Self { nodes, bits, leaves, internal, len })
     }
 
     fn root(self) -> Segment {
-        Segment { block: 0, blocks: self.bits.div_ceil(BLOCK), slot: 0 }
+        let blocks = self.bits / BLOCK + usize::from(self.bits % BLOCK != 0);
+        Segment { block: 0, blocks, slot: 0 }
     }
 }
 
