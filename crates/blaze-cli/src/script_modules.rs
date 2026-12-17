@@ -564,7 +564,7 @@ mod tests {
         .expect("run prod_a");
         match res_a {
             Did::Done(made) => assert_eq!(made.out, ContentId::of(OUT_DOMAIN, sha.as_bytes())),
-            _ => panic!("expected Did::Done for prod_a"),
+            Did::Need(_) | Did::Failed(_) | Did::FailedSaying(..) | Did::Hole(..) => panic!("expected Did::Done for prod_a"),
         }
 
         // The same broad hit must be ignored after a coordinator miss or when the exact
@@ -615,7 +615,7 @@ mod tests {
                     "expected refusal to name asked producer `{hex_b}`, got: {words}"
                 );
             }
-            _ => panic!("expected Did::FailedSaying miss for upgraded prod_b"),
+            Did::Done(_) | Did::Need(_) | Did::Failed(_) | Did::Hole(..) => panic!("expected Did::FailedSaying miss for upgraded prod_b"),
         }
 
         // A stale record is a miss. Multiple revisions may coexist in the same store.
@@ -749,7 +749,7 @@ mod tests {
                     "lookup under BLAZE_HOME must never fall back to HOME/.blaze, got: {words}"
                 );
             }
-            _ => panic!("expected miss when record exists only under HOME/.blaze"),
+            Did::Done(_) | Did::Need(_) | Did::Failed(_) | Did::Hole(..) => panic!("expected miss when record exists only under HOME/.blaze"),
         }
 
         // 2. Seed a distinct record directly under `$BLAZE_HOME/build-script/modules/` -> MUST HIT
@@ -780,7 +780,7 @@ mod tests {
                 ContentId::of(OUT_DOMAIN, sha.as_bytes()),
                 "must resolve build-script module from BLAZE_HOME, never HOME/.blaze"
             ),
-            _ => panic!("expected Did::Done from BLAZE_HOME"),
+            Did::Need(_) | Did::Failed(_) | Did::FailedSaying(..) | Did::Hole(..) => panic!("expected Did::Done from BLAZE_HOME"),
         }
     }
 }

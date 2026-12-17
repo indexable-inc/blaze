@@ -33,6 +33,35 @@ use core::fmt;
 use blaze_own::cap::{BTreeMap, String, Vec};
 use blaze_own::{Alloc, DropWith, replace_linear};
 
+#[cfg(test)]
+mod test_support {
+    use core::fmt::Debug;
+
+    #[track_caller]
+    pub(crate) fn must_some<#[blaze::linear] T>(value: Option<T>) -> T {
+        match value {
+            Some(value) => value,
+            None => panic!("expected Some, got None"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_ok<#[blaze::linear] T, #[blaze::linear] E: Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected Ok, got Err({error:?})"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_err<#[blaze::linear] T: Debug, #[blaze::linear] E>(result: Result<T, E>) -> E {
+        match result {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        }
+    }
+}
+
 /// Canonical CLI flag selecting all workspace members (`--workspace`, rule 30).
 pub const FLAG_WORKSPACE: &str = "--workspace";
 
@@ -61,6 +90,9 @@ pub struct FlagSpec {
     pub value_hint: Option<String>,
     pub description: String,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FlagSpec>() == 96);
 
 impl FlagSpec {
     pub fn primary(&self) -> &str {
@@ -104,6 +136,9 @@ pub struct SubcommandSpec {
     pub description: String,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SubcommandSpec>() == 48);
+
 impl SubcommandSpec {
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         Self {
@@ -138,6 +173,9 @@ pub struct CliSpec<'a> {
     pub source: SpecSource,
     alloc: Alloc<'a>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CliSpec<'static>>() == 88);
 
 impl fmt::Debug for CliSpec<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

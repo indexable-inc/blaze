@@ -150,7 +150,15 @@ impl Tree {
             // Not of the checkout's files: never moved by an edit here.
             LeafKind::ScriptGit => String::new(),
             LeafKind::ScriptFile if path.starts_with('/') => String::new(),
-            _ => std::format!("{:?}", self.ver(path)),
+            LeafKind::Slot
+            | LeafKind::Manifest
+            | LeafKind::HomeListing
+            | LeafKind::MacroFiles
+            | LeafKind::MacroFile
+            | LeafKind::MacroFolder
+            | LeafKind::ScriptFile
+            | LeafKind::ScriptStat
+            | LeafKind::DepProbes => std::format!("{:?}", self.ver(path)),
         }
     }
 
@@ -251,11 +259,12 @@ fn case(tape: &Tape, plant: JournalPlant) -> Result<(), Broke> {
                 names.clear();
             }
         }
-        Answer::Reset | Answer::Future => {
-            now = match answer {
-                Answer::Reset => Cursor::FsEvents { event: 5, volume: [2; 16] },
-                _ => Cursor::FsEvents { event: 999, volume: [1; 16] },
-            };
+        Answer::Reset => {
+            now = Cursor::FsEvents { event: 5, volume: [2; 16] };
+            names.retain(|_| tape.coin("an event told after the break"));
+        }
+        Answer::Future => {
+            now = Cursor::FsEvents { event: 999, volume: [1; 16] };
             names.retain(|_| tape.coin("an event told after the break"));
         }
         Answer::NoPlace => {

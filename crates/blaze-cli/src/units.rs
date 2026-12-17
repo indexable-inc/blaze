@@ -4255,7 +4255,8 @@ version = \"1.0.4\"
             let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
             let made = match blaze_drive::unit_graph_task::run(graph.inputs(), lock.lock, NoRecords, blaze_fetch::pack::PackView::open_source_put, unheld, heap.alloc()) {
                 Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
-                other => panic!("expected Made unit graph for excluded [patch.crates-io], got {}", match other { Err(e) => format!("{e}"), _ => "non-Made".into() }),
+                Err(error) => panic!("excluded [patch.crates-io] graph failed: {error}"),
+                Ok(_) => panic!("expected Made unit graph for excluded [patch.crates-io]"),
             };
             let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
             assert!(decoded.graph.units.iter().any(|u| u.name.as_str() == "cfg-if"));
@@ -4330,7 +4331,8 @@ version = \"0.2.0\"
             let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
             let made = match blaze_drive::unit_graph_task::run(graph.inputs(), lock.lock, NoRecords, blaze_fetch::pack::PackView::open_source_put, unheld, heap.alloc()) {
                 Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
-                other => panic!("expected Made unit graph for nested workspace, got {}", match other { Err(e) => format!("{e}"), _ => "non-Made".into() }),
+                Err(error) => panic!("nested workspace graph failed: {error}"),
+                Ok(_) => panic!("expected Made unit graph for nested workspace"),
             };
             let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
             assert!(decoded.graph.units.iter().any(|u| u.name.as_str() == "inner"));
@@ -4384,7 +4386,8 @@ cfg-if = { path = \"../outside/cfg-if\" }
             Err(blaze_drive::unit_graph_task::UnitGraphTaskError::Resolve(blaze_unit_graph::UnitError::PathOutsideAnchor { package, dep, path })) => {
                 assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../outside/cfg-if"));
             }
-            other => panic!("expected PathOutsideAnchor for outside-anchor [patch.crates-io], got {}", match other { Err(e) => format!("{e}"), _ => "Ok".into() }),
+            Err(error) => panic!("expected PathOutsideAnchor for outside-anchor [patch.crates-io], got {error}"),
+            Ok(_) => panic!("accepted outside-anchor [patch.crates-io]"),
         }
     }
 

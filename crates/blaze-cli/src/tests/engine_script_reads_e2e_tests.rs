@@ -413,8 +413,14 @@ mod parallel {
     }
 
     fn times(events: &[Event], task: Name) -> (u64, u64) {
-        let mut starts = events.iter().filter_map(|event| match *event { Event::Start(n, t) if n == task => Some(t), _ => None });
-        let mut ends = events.iter().filter_map(|event| match *event { Event::End(n, t) if n == task => Some(t), _ => None });
+        let mut starts = events.iter().filter_map(|event| match *event {
+            Event::Start(n, t) => (n == task).then_some(t),
+            Event::Enter(..) | Event::End(..) => None,
+        });
+        let mut ends = events.iter().filter_map(|event| match *event {
+            Event::End(n, t) => (n == task).then_some(t),
+            Event::Enter(..) | Event::Start(..) => None,
+        });
         let (Some(start), Some(end)) = (starts.next(), ends.next()) else { panic!("missing start or end for {task}") };
         assert_eq!((starts.next(), ends.next()), (None, None), "{task} must start and finish exactly once");
         (start, end)
@@ -674,8 +680,8 @@ mod parallel {
                     "seed {seed}: pkg task {reader} entered before its cfg existed");
             }
             deliveries.insert(clock.events.iter().filter_map(|event| match *event {
-                Event::End(task, _) if task.kind == Kind::CrateScope => Some(task),
-                _ => None,
+                Event::End(task, _) => (task.kind == Kind::CrateScope).then_some(task),
+                Event::Enter(..) | Event::Start(..) => None,
             }).collect::<std::vec::Vec<_>>());
         }
         assert!(deliveries.len() > 1, "the 100 seeds must actually change the order completed results arrive");

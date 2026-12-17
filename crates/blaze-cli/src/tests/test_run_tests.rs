@@ -217,7 +217,7 @@ impl<'t> SimZygote<'t> {
         }
         let mut next = match (self.placed, self.placed_at) {
             (false, Some(at)) => Some(at),
-            _ => None,
+            (true, Some(_)) | (_, None) => None,
         };
         let mut take = |at: Nanos| next = Some(next.map_or(at, |next: Nanos| next.min(at)));
         for child in self.children.iter().filter(|child| !child.gone) {
@@ -269,7 +269,7 @@ impl<'t> SimZygote<'t> {
                         let entered = [FnName([u8::try_from(child.row).expect("fixture id fits u8") + 1; 32])];
                         let outcome = match child.script {
                             Script::Panic => Outcome::Panicked { message: "boom", at: None },
-                            _ => Outcome::Returned,
+                            Script::Pass | Script::Signal | Script::NoReport | Script::Hang => Outcome::Returned,
                         };
                         let report = Report { row: child.row, outcome, keep: Ok(()), entered: &entered, reads: &[] };
                         let bytes = wire::encode(&report, g).expect("a sim report encodes");
@@ -293,7 +293,9 @@ impl<'t> SimZygote<'t> {
                         let ends = match script {
                             Script::Hang => None,
                             Script::Pass if self.stagger => Some(t.after(Nanos(BUDGET.0 * 3 / 4))),
-                            _ => Some(t.after(Nanos(1_000_000 + self.tape.below(BUDGET.0 / 2, "duration")))),
+                            Script::Pass | Script::Panic | Script::Signal | Script::NoReport => {
+                                Some(t.after(Nanos(1_000_000 + self.tape.below(BUDGET.0 / 2, "duration"))))
+                            }
                         };
                         with alloc = Alloc::global() { self.children.push(SimChild { child, row, script, ends, killed: None, gone: false }); }
                     }
@@ -407,7 +409,7 @@ impl Zygotes for SimZygote<'_> {
                     let now = self.now;
                     self.internal(now);
                 }
-                _ => {
+                Some(_) | None => {
                     self.now = self.now.max(until);
                     return Ok(());
                 }
@@ -543,7 +545,7 @@ fn drive<Z: Zygotes>(runner: &mut Runner<'static, Z>, width: u32, n: usize) -> R
     }
     match (&driven.status, &driven.stopped) {
         (None, None) => Err(Broke::Harness(format!("the request did not end in {STEPS} steps"))),
-        _ => Ok(driven),
+        (Some(_), Some(_) | None) | (None, Some(_)) => Ok(driven),
     }
 }
 

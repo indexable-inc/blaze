@@ -237,7 +237,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         bstd::error::ignored(refusal, CheckedRefusal);
         let omit = match plant {
             Plant::OmitReach(kind) => stable.tasks.iter().find(|(name, _)| name.kind == kind).map(|(_, key)| *key),
-            _ => None,
+            Plant::None | Plant::IgnoreMissingStoredHead | Plant::DeduplicateCurrentHead => None,
         };
         let a = save(&writer, "stable", &stable_kept, omit).expect("save stable");
         let other_writer = open(6);

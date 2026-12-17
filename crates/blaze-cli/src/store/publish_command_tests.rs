@@ -126,7 +126,7 @@ fn files(cx: &Cx, dir: &Dir<ReadWrite>, at: &str, into: &mut StdVec<(String, Std
                 dir.read_all(cx, &path(name), &mut bytes).expect("a file read");
                 into.push((named, bytes.as_slice().to_vec()));
             }
-            _ => {}
+            EntryKind::Gone | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {}
         }
     }
 }

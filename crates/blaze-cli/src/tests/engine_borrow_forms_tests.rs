@@ -368,7 +368,9 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
                             out.push('\'');
                             out.push_str(suffix);
                         }
-                        _ => out.push_str(text),
+                        LitKind::Byte | LitKind::Integer | LitKind::Float | LitKind::StrRaw(_)
+                        | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr | LitKind::CStrRaw(_)
+                        | LitKind::Err | LitKind::DocStrRaw(_) => out.push_str(text),
                     }
                     prev_joint = false;
                 }

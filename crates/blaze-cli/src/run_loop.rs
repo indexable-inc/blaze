@@ -810,7 +810,7 @@ mod tests {
                             break;
                         }
                     }
-                    _ => break,
+                    Ok(channel::Read::Bytes(_) | channel::Read::Closed | channel::Read::Deadline) | Err(_) => break,
                 }
             }
             if self.peer_got.len() >= self.ahead_len {

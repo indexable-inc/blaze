@@ -93,6 +93,13 @@ pub type ContextSketch = SpaceSavingSketch<CallContextKey, CONTEXT_SKETCH_CAP>;
 const _: () = assert!(core::mem::size_of::<FnCallsiteSketch>() <= 4096);
 const _: () = assert!(core::mem::size_of::<ContextSketch>() <= 4096);
 
+// Each slot adds two u64 counts and a u32 fingerprint to a 40- or 96-byte key.
+// The total and length occupy another 16 bytes including tail padding.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FnCallsiteSketch>() == 3856);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ContextSketch>() == 3728);
+
 fn entry_is_better<K: Ord>(
     a_count: u64,
     a_err: u64,

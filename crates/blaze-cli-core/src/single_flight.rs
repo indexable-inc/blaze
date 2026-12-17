@@ -25,6 +25,9 @@ pub struct FlightKey {
     pub digest: [u8; 32],
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FlightKey>() == 33);
+
 fn inflight_lock_rel_path(key: FlightKey) -> String {
     let kind = match key.kind {
         FlightKind::CodeKey => "code",
@@ -41,6 +44,9 @@ pub struct SingleFlightStats {
     pub single_flight_waited: u64,
     pub single_flight_saved_compiles: u64,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SingleFlightStats>() == 16);
 
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static SAVED: AtomicU64 = AtomicU64::new(0);
@@ -781,8 +787,8 @@ mod tests {
         std::fs::create_dir_all(wrong_key.parent().ok_or("missing handoff parent")?)?;
         std::fs::copy(driver.handoff_path(KEY), wrong_key)?;
         assert_eq!(
-            driver.load_handoff_bytes(different).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+            driver.load_handoff_bytes(different).map_err(|err| err.kind()),
+            Err(io::ErrorKind::InvalidData),
         );
         Ok(())
     }

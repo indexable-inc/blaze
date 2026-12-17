@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H530 extracted listing and member records, unit identities, body coverage, name sections and expansion texts.",
-    "H530 used static review only. No builds or tests ran."
+    "H530 used static review only. No builds or tests ran.",
+    "H544 audited hot struct layouts and added a guarded 64-bit size pin for DirEntry (12 B). Static review only."
   ]
 }

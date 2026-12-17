@@ -384,9 +384,11 @@ fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::cap::String;
     use blaze_own::{DropWith, Erased, Inline};
 
-    use super::*;
+    use super::{parse_fish_completions_in, parse_man_output_in, parse_man_summary_in};
+    use crate::test_support::must_some;
 
     #[test]
     fn fish_stops_at_command_boundaries_and_rejects_missing_values() {
@@ -460,7 +462,7 @@ complete -c fd -n __fish_use_subcommand -a 'show|more'
             "S\x08SY\x08YN\x08NO\x08OP\x08PS\x08SI\x08IS\x08S\n",
             "     ls [-ABCFGHILPRSTUWZadfgklmnpqrstux1] [file ...]\n",
         );
-        let summary = parse_man_summary_in(bsd, alloc).expect("summary");
+        let summary = must_some(parse_man_summary_in(bsd, alloc));
         assert_eq!(summary.as_str(), "list directory contents with metadata");
         summary.drop_with(alloc);
     }
@@ -473,13 +475,13 @@ complete -c fd -n __fish_use_subcommand -a 'show|more'
 
         // ANSI colored header + em-dash + immediate SYNOPSIS without blank line
         let ansi = "\x1b[1mName\x1b[0m\n     git-log \u{2014} Show commit logs\nSYNOPSIS\n     git log\n";
-        let summary = parse_man_summary_in(ansi, alloc).expect("summary");
+        let summary = must_some(parse_man_summary_in(ansi, alloc));
         assert_eq!(summary.as_str(), "Show commit logs");
         summary.drop_with(alloc);
 
         // En-dash separator
         let en = "NAME\n     rg \u{2013} recursively search the current directory for lines matching a pattern\n\nDESCRIPTION\n";
-        let s2 = parse_man_summary_in(en, alloc).expect("en-dash summary");
+        let s2 = must_some(parse_man_summary_in(en, alloc));
         assert_eq!(
             s2.as_str(),
             "recursively search the current directory for lines matching a pattern"
@@ -488,7 +490,7 @@ complete -c fd -n __fish_use_subcommand -a 'show|more'
 
         // No dash separator returns full trimmed line
         let plain = "NAME\n     standalone summary line without dashes\n\nDESCRIPTION\n";
-        let s3 = parse_man_summary_in(plain, alloc).expect("plain summary");
+        let s3 = must_some(parse_man_summary_in(plain, alloc));
         assert_eq!(s3.as_str(), "standalone summary line without dashes");
         s3.drop_with(alloc);
 
@@ -506,8 +508,8 @@ complete -c fd -n __fish_use_subcommand -a 'show|more'
             long_page.push_str("\n\nDESCRIPTION\n");
             let summary = parse_man_summary_in(long_page.as_str(), alloc);
             long_page.free();
-            summary
-        }.expect("truncated");
+            must_some(summary)
+        };
         assert!(s4.as_str().len() <= 220);
         assert!(s4.as_str().len() >= 215);
         s4.drop_with(alloc);

@@ -43,6 +43,9 @@ pub struct CommandToken<'a> {
     pub for_flag: Option<String>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CommandToken<'static>>() == 128);
+
 /// One structured detail row inside a [`TokenExplanation`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
@@ -50,6 +53,9 @@ pub struct ExplainLine {
     pub tag: String,
     pub text: String,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ExplainLine>() == 48);
 
 /// Structured explanation for a single [`CommandToken`].
 pub struct TokenExplanation<'a> {
@@ -60,6 +66,9 @@ pub struct TokenExplanation<'a> {
     pub details: Vec<ExplainLine>,
     pub source_note: String,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TokenExplanation<'static>>() == 120);
 
 // Tokens and explanations escape to the shell, whose hover paths can return
 // early. Keep one allocator per independent result for ordinary Drop.
@@ -155,6 +164,9 @@ struct RawSpan {
     end: usize,
     kind: RawKind,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RawSpan>() == 24);
 
 /// Scan `source` into [`CommandToken`]s preserving exact UTF-8 byte spans `(start, end)`.
 ///
@@ -1206,10 +1218,12 @@ fn curated_subcommand_summary(cmd: &str, sub: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Erased, Inline};
+    use blaze_own::cap::String;
+    use blaze_own::{Alloc, DropWith, Erased, Inline};
 
-    use super::*;
-    use crate::SubcommandSpec;
+    use super::{TokenRole, explain_token_in, tokenize_command_spans};
+    use crate::test_support::must_some;
+    use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
 
     fn make_flag(
         long: Option<&str>,
@@ -1278,16 +1292,15 @@ mod tests {
         }
 
         // Subcommand explanation from man_summary
-        let sub_exp = explain_token_in(&toks[1], None, Some("Show commit logs"), None, alloc)
-            .expect("subcommand explanation");
+        let sub_exp =
+            must_some(explain_token_in(&toks[1], None, Some("Show commit logs"), None, alloc));
         assert_eq!(sub_exp.badge, "SUBCOMMAND");
         assert_eq!(sub_exp.title.as_str(), "git log");
         assert_eq!(sub_exp.summary.as_str(), "Show commit logs");
         assert_eq!(sub_exp.source_note.as_str(), "man git-log");
 
         // FlagValue explanation for `4` after `-n`
-        let val_exp = explain_token_in(&toks[3], Some(&spec), None, None, alloc)
-            .expect("flag value explanation");
+        let val_exp = must_some(explain_token_in(&toks[3], Some(&spec), None, None, alloc));
         assert_eq!(val_exp.badge, "VALUE");
         assert_eq!(val_exp.title.as_str(), "4");
         assert_eq!(val_exp.summary.as_str(), "Argument for -n <number>");
@@ -1300,8 +1313,7 @@ mod tests {
         assert_eq!(val_exp.source_note.as_str(), "man git-log");
 
         // Flag explanation for `--stat`
-        let flag_exp = explain_token_in(&toks[4], Some(&spec), None, None, alloc)
-            .expect("stat flag explanation");
+        let flag_exp = must_some(explain_token_in(&toks[4], Some(&spec), None, None, alloc));
         assert_eq!(flag_exp.badge, "FLAG");
         assert_eq!(flag_exp.title.as_str(), "--stat");
         assert_eq!(flag_exp.summary.as_str(), "Generate a diffstat");
@@ -1340,8 +1352,7 @@ mod tests {
             ));
         }
 
-        let exp = explain_token_in(&toks[1], Some(&spec), None, None, alloc)
-            .expect("combined flag explanation");
+        let exp = must_some(explain_token_in(&toks[1], Some(&spec), None, None, alloc));
         assert_eq!(exp.badge, "FLAG");
         assert_eq!(exp.title.as_str(), "-rf");
         assert_eq!(exp.details.len(), 2);
@@ -1393,8 +1404,7 @@ mod tests {
             ));
         }
 
-        let depth_exp = explain_token_in(&toks[2], Some(&spec), None, None, alloc)
-            .expect("--depth=1 explanation");
+        let depth_exp = must_some(explain_token_in(&toks[2], Some(&spec), None, None, alloc));
         assert_eq!(depth_exp.badge, "FLAG");
         assert_eq!(depth_exp.title.as_str(), "--depth=1");
         assert!(depth_exp.summary.as_str().contains("shallow clone"));
@@ -1402,8 +1412,7 @@ mod tests {
         assert_eq!(depth_exp.source_note.as_str(), "git clone --help");
 
         // `upstream` has role Arg, but `spec` says `--origin` takes `<name>` -> explained as VALUE!
-        let origin_val_exp = explain_token_in(&toks[4], Some(&spec), None, None, alloc)
-            .expect("spec-driven arg value");
+        let origin_val_exp = must_some(explain_token_in(&toks[4], Some(&spec), None, None, alloc));
         assert_eq!(origin_val_exp.badge, "VALUE");
         assert_eq!(origin_val_exp.summary.as_str(), "Argument for --origin <name>");
         assert_eq!(origin_val_exp.details[0].tag.as_str(), "--origin");
@@ -1433,19 +1442,18 @@ mod tests {
         assert_eq!(toks[5].role, TokenRole::Flag);
         assert_eq!(toks[5].cmd_base.as_str(), "sort-by");
 
-        let pipe_exp = explain_token_in(&toks[2], None, None, None, alloc).expect("pipe");
+        let pipe_exp = must_some(explain_token_in(&toks[2], None, None, None, alloc));
         assert_eq!(pipe_exp.badge, "PIPE");
         assert_eq!(pipe_exp.title.as_str(), "|");
         assert_eq!(pipe_exp.source_note.as_str(), "shell syntax");
 
-        let builtin_exp = explain_token_in(
+        let builtin_exp = must_some(explain_token_in(
             &toks[3],
             None,
             None,
             Some("Sort structured table rows by column"),
             alloc,
-        )
-        .expect("builtin");
+        ));
         assert_eq!(builtin_exp.badge, "BUILTIN");
         assert_eq!(builtin_exp.title.as_str(), "sort-by");
         assert_eq!(builtin_exp.source_note.as_str(), "blaze-sh builtin");
@@ -1474,11 +1482,11 @@ mod tests {
         assert_eq!(ctoks[10].role, TokenRole::Command); // echo
         assert_eq!(ctoks[11].role, TokenRole::Variable); // $HOME
 
-        let redir_exp = explain_token_in(&ctoks[8], None, None, None, alloc).expect("redir");
+        let redir_exp = must_some(explain_token_in(&ctoks[8], None, None, None, alloc));
         assert_eq!(redir_exp.badge, "REDIR");
         assert!(redir_exp.summary.as_str().contains("stderr"));
 
-        let var_exp = explain_token_in(&ctoks[11], None, None, None, alloc).expect("var");
+        let var_exp = must_some(explain_token_in(&ctoks[11], None, None, None, alloc));
         assert_eq!(var_exp.badge, "VAR");
         assert!(var_exp.summary.as_str().contains("home directory"));
         ctoks.drop_with(alloc);
@@ -1509,7 +1517,7 @@ mod tests {
                 description: String::from_str("Execute all unit and integration tests"),
             });
         }
-        let sub_exp = explain_token_in(&toks[1], Some(&spec), None, None, alloc).expect("sub");
+        let sub_exp = must_some(explain_token_in(&toks[1], Some(&spec), None, None, alloc));
         assert_eq!(sub_exp.badge, "SUBCOMMAND");
         assert_eq!(sub_exp.title.as_str(), "cargo test");
         assert_eq!(
@@ -1530,7 +1538,7 @@ mod tests {
             ));
         }
         let cmd_exp =
-            explain_token_in(&custom_toks[0], Some(&custom_spec), None, None, alloc).expect("cmd");
+            must_some(explain_token_in(&custom_toks[0], Some(&custom_spec), None, None, alloc));
         assert_eq!(cmd_exp.badge, "COMMAND");
         assert_eq!(cmd_exp.summary.as_str(), "Command with 1 flags");
         assert_eq!(cmd_exp.source_note.as_str(), "fish completions");
@@ -1578,46 +1586,41 @@ mod tests {
         assert_eq!(wtoks[4].cmd_base.as_str(), "ls");
 
         // Command precedence: builtin > man_summary > curated
-        let e_builtin = explain_token_in(
+        let e_builtin = must_some(explain_token_in(
             &wtoks[3],
             None,
             Some("man ls summary"),
             Some("builtin ls summary"),
             alloc,
-        )
-        .expect("builtin priority");
+        ));
         assert_eq!(e_builtin.badge, "BUILTIN");
         assert_eq!(e_builtin.summary.as_str(), "builtin ls summary");
         assert_eq!(e_builtin.source_note.as_str(), "blaze-sh builtin");
 
         let e_man =
-            explain_token_in(&wtoks[3], None, Some("man ls summary"), None, alloc).expect("man");
+            must_some(explain_token_in(&wtoks[3], None, Some("man ls summary"), None, alloc));
         assert_eq!(e_man.badge, "COMMAND");
         assert_eq!(e_man.summary.as_str(), "man ls summary");
         assert_eq!(e_man.source_note.as_str(), "man ls");
 
-        let e_curated = explain_token_in(&wtoks[3], None, None, None, alloc).expect("curated");
+        let e_curated = must_some(explain_token_in(&wtoks[3], None, None, None, alloc));
         assert_eq!(e_curated.badge, "COMMAND");
         assert_eq!(e_curated.summary.as_str(), "List directory contents");
 
         // `||`, `;`, `>`, `$in` explanations
-        assert!(explain_token_in(&toks[4], None, None, None, alloc)
-            .expect("or")
+        assert!(must_some(explain_token_in(&toks[4], None, None, None, alloc))
             .summary
             .as_str()
             .contains("non-zero"));
-        assert!(explain_token_in(&toks[7], None, None, None, alloc)
-            .expect("semi")
+        assert!(must_some(explain_token_in(&toks[7], None, None, None, alloc))
             .summary
             .as_str()
             .contains("sequentially"));
-        assert!(explain_token_in(&toks[2], None, None, None, alloc)
-            .expect("gt")
+        assert!(must_some(explain_token_in(&toks[2], None, None, None, alloc))
             .summary
             .as_str()
             .contains("stdout"));
-        assert!(explain_token_in(&toks[6], None, None, None, alloc)
-            .expect("in")
+        assert!(must_some(explain_token_in(&toks[6], None, None, None, alloc))
             .summary
             .as_str()
             .contains("pipeline"));

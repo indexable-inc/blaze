@@ -1032,8 +1032,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 
 #[cfg(test)]
 #[test]
-fn impl_paths_distinguish_trait_qualification_from_nested_types() {
-    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+fn impl_paths_distinguish_trait_qualification_from_nested_types() -> Result<(), bstd::mem::MemError> {
+    let frame = Frame::new(bstd::mem::Tag::Query)?;
     let mut types = GuardedVec::new_in(frame.arena().alloc());
     for (sig, foreign) in [
         ("impl ::dep::Callback for &Local", true),
@@ -1049,12 +1049,13 @@ fn impl_paths_distinguish_trait_qualification_from_nested_types() {
         assert_eq!(parsed.explicit_foreign, foreign, "{sig}");
         assert!(!parsed.uncertain && types.contains(&"Local"), "{sig}");
     }
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
-    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+fn raw_keywords_survive_alias_lookup_and_impl_indexing() -> Result<(), bstd::mem::MemError> {
+    let frame = Frame::new(bstd::mem::Tag::Query)?;
     let mut aliases = GuardedVec::new_in(frame.arena().alloc());
     extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases, &frame, |_| {});
     aliases.sort_unstable();
@@ -1075,13 +1076,15 @@ fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
     let mut captures = GuardedVec::new_in(frame.arena().alloc());
     scan_format_captures("{type:match$.loop$}", &mut |name| captures.push(name));
     assert_eq!(captures.as_slice(), &["type", "match", "loop"]);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn self_aliases_follow_nested_use_prefixes() {
-    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+fn self_aliases_follow_nested_use_prefixes() -> Result<(), bstd::mem::MemError> {
+    let frame = Frame::new(bstd::mem::Tag::Query)?;
     let mut aliases = GuardedVec::new_in(frame.arena().alloc());
     extract_use_aliases("use foo::{Bar::{self as Baz, union as call}, self as parent};", &mut aliases, &frame, |_| {});
     assert_eq!(aliases.as_slice(), &[("Baz", "Bar"), ("call", "union"), ("parent", "foo")]);
+    Ok(())
 }

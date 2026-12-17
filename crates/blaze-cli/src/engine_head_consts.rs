@@ -129,12 +129,12 @@ impl<'n, S: NamesSource<'n>> ConstValues<'n> for HeadConsts<'_, 'n, S> {
 
 #[cfg(test)]
 #[test]
-fn repeated_body_seeds_reuse_the_stretch_preparations() {
+fn repeated_body_seeds_reuse_the_stretch_preparations() -> Result<(), std::string::String> {
     let names = crate::front_load::tests::solved();
-    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Infer).expect("stretch");
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Infer).map_err(|why| std::format!("stretch: {why:?}"))?;
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
-    let index = Index::from_source_in(&names, &[], bump.alloc()).expect("lang index");
+    let index = Index::from_source_in(&names, &[], bump.alloc()).map_err(|why| std::format!("lang index: {why:?}"))?;
     let before_table = frame.used();
     let prepared = PreparedStretch::new(StretchBump::from_stretch(bump));
     let before = frame.used();
@@ -144,6 +144,7 @@ fn repeated_body_seeds_reuse_the_stretch_preparations() {
         assert!(core::ptr::eq(seed.prepares(), prepared.as_prepares()));
     }
     assert_eq!(frame.used(), before);
+    Ok(())
 }
 
 /// The lang index a freeze's constant evaluator reads (front2 index.rs `Index`), over the view

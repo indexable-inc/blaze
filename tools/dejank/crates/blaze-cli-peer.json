@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H530 extracted the peer client and server. The CLI retains error mapping and end-to-end fetch tests.",
-    "H530 used static review only. No builds or tests ran."
+    "H530 used static review only. No builds or tests ran.",
+    "H544 shrunk FixedRing<16> (784->656 B) and S3FifoShard (2104->1848 B, saving 256 B per shard) and added guarded 64-bit size pins for FixedRing<16>, S3FifoShard and HaveSegzRef (32 B). Static review only."
   ]
 }

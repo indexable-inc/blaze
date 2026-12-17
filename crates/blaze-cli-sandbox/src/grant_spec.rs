@@ -953,29 +953,26 @@ impl<'a> GrantList<'a> {
 
 struct JsonParser<'src, 'a> {
     src: &'src str,
-    bytes: &'src [u8],
     pos: usize,
     alloc: Alloc<'a>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<JsonParser<'_, '_>>() == 32);
+
 impl<'src, 'a> JsonParser<'src, 'a> {
     fn new(src: &'src str, alloc: Alloc<'a>) -> Self {
-        JsonParser {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-            alloc,
-        }
+        Self { src, pos: 0, alloc }
     }
 
     #[inline]
     fn is_eof(&self) -> bool {
-        self.pos >= self.bytes.len()
+        self.pos >= self.src.len()
     }
 
     #[inline]
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.src.as_bytes().get(self.pos).copied()
     }
 
     #[inline]

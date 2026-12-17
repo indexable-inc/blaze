@@ -1808,6 +1808,9 @@ pub struct LazyFaultOutcome {
     pub woken_slots: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LazyFaultOutcome>() == 12);
+
 /// A transfer is identified by both its source and its chunk. Keep the three
 /// launch priorities separate so selecting a winner and cancelling its hedge
 /// never scan the remaining batch. Background retries use a single queue.

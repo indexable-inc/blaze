@@ -40,10 +40,9 @@ fn a_macro_side_copy_reads_its_units_script() {
 fn the_target_sides_map_misses_the_macro_side() {
     // What the world's `crate_of_unit` is for ORIGINS: units 0 and 4 are target-side crates.
     let crate_of_unit: [Option<u32>; 5] = [Some(1), None, None, None, Some(3)];
-    let old: std::vec::Vec<(usize, UnitId)> = crate_of_unit
-        .iter()
-        .enumerate()
-        .filter_map(|(unit, at)| Some((bstd::int::idx((*at)?), build_script(UnitId(u32::try_from(unit).expect("fixture unit")))?)))
+    let old: std::vec::Vec<(usize, UnitId)> = (0u32..)
+        .zip(crate_of_unit)
+        .filter_map(|(unit, at)| Some((bstd::int::idx(at?), build_script(UnitId(unit))?)))
         .collect();
     assert_eq!(old, [(1, UnitId(1))], "the target side's map has no row for the macro-side copy");
     let new: std::vec::Vec<(usize, UnitId)> = super::script_units(ORIGINS.into_iter(), build_script).collect();

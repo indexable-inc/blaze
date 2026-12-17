@@ -103,7 +103,9 @@ fn heads_in<'a>(outline: &Outline<'_>, unit: [u8; 8], mount: u32, name_of: NameO
             (ItemKind::Impl, _) => (Want::Impl(key_of(unit, at)), name, None),
             (ItemKind::Function | ItemKind::Const | ItemKind::Static, _) => (Want::Fn(key_of(unit, at)), name, None),
             (ItemKind::TypeAlias | ItemKind::TraitAlias, _) => (Want::Head(key_of(unit, at)), name, None),
-            _ => continue,
+            (ItemKind::Module | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate
+            | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2 | ItemKind::ExternBlock
+            | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled, _) => continue,
         };
         let Some(cover) = covering_entry(outline, at) else { continue };
         assert!(is_signature_entry(outline, outline.item(cover)), "a head's covering entry has a task: entry {}", at.0);

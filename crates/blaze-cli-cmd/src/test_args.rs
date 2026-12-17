@@ -60,6 +60,9 @@ pub struct TestTargetFilter<'w> {
     pub bins: &'w [&'w str],
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TestTargetFilter<'_>>() == 40);
+
 impl<'w> TestTargetFilter<'w> {
     pub const ALL: TestTargetFilter<'static> = TestTargetFilter { lib: false, doc: false, tests: &[], bins: &[] };
 

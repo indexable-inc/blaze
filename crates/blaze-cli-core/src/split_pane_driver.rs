@@ -145,11 +145,16 @@ impl SplitSink for VecByteSink<'_> {
 struct HudTelemetrySampler {
     child_pid: Option<i32>,
     prev_cores: [blaze_sys::CoreTicks; blaze_sys::MAX_CORES],
+    // Only nonempty samples establish a baseline. Zero also resets it on reattach.
     prev_core_count: usize,
-    has_prev_cores: bool,
     prev_proc: Option<blaze_sys::ProcTelemetry>,
     last_sample_ms: Option<u64>,
 }
+
+// 128 four-counter samples, 56 bytes for the optional process sample,
+// plus 8 for the PID, 8 for the core count and 16 for the optional timestamp.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HudTelemetrySampler>() == 4184);
 
 impl HudTelemetrySampler {
     fn new() -> HudTelemetrySampler {
@@ -157,7 +162,6 @@ impl HudTelemetrySampler {
             child_pid: None,
             prev_cores: [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES],
             prev_core_count: 0,
-            has_prev_cores: false,
             prev_proc: None,
             last_sample_ms: None,
         }
@@ -174,7 +178,7 @@ impl HudTelemetrySampler {
         }
         self.child_pid = Some(raw_pid);
         self.prev_proc = None;
-        self.has_prev_cores = false;
+        self.prev_core_count = 0;
         self.last_sample_ms = None;
     }
 
@@ -192,7 +196,7 @@ impl HudTelemetrySampler {
 
         let mut curr_cores = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
         if let Some(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores).ok().filter(|&n| n > 0) {
-            if self.has_prev_cores && self.prev_core_count == n {
+            if self.prev_core_count == n {
                 let mut pcts = [0u8; blaze_sys::MAX_CORES];
                 let got = blaze_sys::compute_per_core_pct(&self.prev_cores[..n], &curr_cores[..n], &mut pcts);
                 if got > 0 {
@@ -202,7 +206,6 @@ impl HudTelemetrySampler {
             }
             self.prev_cores[..n].copy_from_slice(&curr_cores[..n]);
             self.prev_core_count = n;
-            self.has_prev_cores = true;
         }
 
         if let Some(curr_proc) = self.child_pid.and_then(|pid| blaze_sys::sample_proc_telemetry(pid).ok()) {

@@ -92,7 +92,15 @@ fn inline(out: &[u8]) -> Result<Inline, std::string::String> {
                     Down::PatchSlot { binds, .. } => {
                         names.extend(binds.iter().map(|b| b.record));
                     }
-                    _ => {}
+                    Down::Declare { .. }
+                    | Down::Failed { .. }
+                    | Down::Personality { .. }
+                    | Down::Native { .. }
+                    | Down::ThreadLocals { .. }
+                    | Down::Hooks { .. }
+                    | Down::Bytes { .. }
+                    | Down::SlotSig { .. }
+                    | Down::UpdateBlob { .. } => {}
                 }
             }
         }

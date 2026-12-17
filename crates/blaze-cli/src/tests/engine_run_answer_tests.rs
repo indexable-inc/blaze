@@ -120,7 +120,7 @@ fn the_walk_over_the_engines_answer_finds_the_planned_bodies() {
             .iter()
             .filter_map(|edge| match edge {
                 crate::run_ids::Edge::Part { child, .. } if child.kind == Kind::BodyCheck => Some(*child),
-                _ => None,
+                crate::run_ids::Edge::Walked(_) | crate::run_ids::Edge::Part { .. } => None,
             })
             .collect();
         plain.sort_unstable();

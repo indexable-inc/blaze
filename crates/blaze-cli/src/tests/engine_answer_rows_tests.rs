@@ -103,7 +103,7 @@ pub(super) fn ask<L: LastAnswer>(form: &L, names: &[Name], cells: &[CellId], fil
         for cell in cells {
             let saw = match (task, form.cell(cell)) {
                 (Some(t), Some(c)) => form.saw(t, c).expect("a read found by search"),
-                _ => false,
+                (None, None | Some(_)) | (Some(_), None) => false,
             };
             asked.saw.push((*name, *cell, saw));
         }

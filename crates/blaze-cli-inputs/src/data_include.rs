@@ -57,6 +57,9 @@ pub struct DataInclude<'t> {
     pub place: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DataInclude<'_>>() == 24);
+
 /// Where a scan is in one call: after its name, after its `!`, after its opener, after its
 /// literal, after the comma that may follow the literal.
 #[derive(Clone, Copy)]

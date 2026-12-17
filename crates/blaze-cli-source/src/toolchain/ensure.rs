@@ -91,6 +91,9 @@ struct BstdShelfClock<'a> {
     clock: &'a Clock,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<BstdShelfClock<'_>>() == 16);
+
 impl ShelfClock for BstdShelfClock<'_> {
     fn now(&self) -> Duration {
         self.clock.now().since_start()
@@ -1180,6 +1183,7 @@ mod tests {
         RemoteFetchError, ShelfClock, ToolchainCutter, ensure_local_toolchain_shelf_with,
         find_blaze_repo_root,
     };
+    use crate::test_support::{must_err, must_ok};
     use crate::toolchain::cut;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1221,7 +1225,7 @@ mod tests {
                 "blaze-tc-ensure-{label}-{}-{seq}",
                 std::process::id()
             ));
-            std::fs::create_dir_all(&path).expect("create temp test dir");
+            must_ok(std::fs::create_dir_all(&path), "create temp test dir");
             TempDir { path }
         }
 
@@ -1237,7 +1241,7 @@ mod tests {
     }
 
     fn make_verified_shelf_output(seed: u8) -> CutShelfOutput {
-        let frame = blaze_mem::Frame::with_reserve(16 << 20, blaze_mem::Tag::Other).expect("test frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(16 << 20, blaze_mem::Tag::Other), "test frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
 
@@ -1246,23 +1250,25 @@ mod tests {
             path: String::from("src/lib.rs"),
             kind: Mode::File,
             blake3: Blake3::of(&source_bytes),
-            len: u64::try_from(source_bytes.len()).expect("len fits u64"),
+            len: must_ok(u64::try_from(source_bytes.len()), "len fits u64"),
         }];
-        let listing = tree::listing(&mut entries).expect("tree listing");
+        let listing = must_ok(tree::listing(&mut entries), "tree listing");
         let source = Blake3::of(&listing).0;
         let limits = PackLimits { most_files: 16, most_bytes: 1 << 20, most_path: 256 };
-        let mut builder = Builder::new(
-            Kind::Tree,
-            source,
-            limits,
-            u64::try_from(source_bytes.len()).expect("len fits u64"),
-            alloc,
-        )
-        .expect("pack builder");
-        builder.file("src/lib.rs", Mode::File, &source_bytes).expect("pack file");
-        let pack_buf = builder.finish().expect("pack finish");
+        let mut builder = must_ok(
+            Builder::new(
+                Kind::Tree,
+                source,
+                limits,
+                must_ok(u64::try_from(source_bytes.len()), "len fits u64"),
+                alloc,
+            ),
+            "pack builder",
+        );
+        must_ok(builder.file("src/lib.rs", Mode::File, &source_bytes), "pack file");
+        let pack_buf = must_ok(builder.finish(), "pack finish");
         let pack_bytes = pack_buf.as_slice().to_vec();
-        let pack_digest: [u8; 32] = pack_bytes[pack_bytes.len() - 32..].try_into().expect("32-byte footer");
+        let pack_digest: [u8; 32] = must_ok(pack_bytes[pack_bytes.len() - 32..].try_into(), "32-byte footer");
 
         let crates = [CrateIn {
             name: "demo_tc",
@@ -1273,10 +1279,10 @@ mod tests {
             dir: "",
             role: Role::Library,
             pack_kind: 3,
-            pack_len: u64::try_from(pack_bytes.len()).expect("pack len fits u64"),
+            pack_len: must_ok(u64::try_from(pack_bytes.len()), "pack len fits u64"),
             pack: pack_digest,
         }];
-        let manifest_buf = record::write(&crates, &[], alloc).expect("manifest record");
+        let manifest_buf = must_ok(record::write(&crates, &[], alloc), "manifest record");
         let manifest = manifest_buf.as_slice().to_vec();
         let id = ToolchainView::id_of_bytes(&manifest);
 
@@ -1286,14 +1292,14 @@ mod tests {
     }
 
     fn write_workspace_stub(root: &Path, pinned: ToolchainId) {
-        std::fs::create_dir_all(root.join("crates/blaze-toolchain")).expect("mkdir crates");
-        std::fs::create_dir_all(root.join("library")).expect("mkdir library");
-        std::fs::create_dir_all(root.join("pins/answers")).expect("mkdir pins/answers");
-        std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{pinned}\n")).expect("write PINNED");
-        std::fs::write(root.join("library/Cargo.lock"), "").expect("write library lock");
-        std::fs::write(root.join("Cargo.lock"), "").expect("write root lock");
-        std::fs::write(root.join(cut::ANSWERS_PATH), "{}").expect("write rustc.json");
-        std::fs::write(root.join(cut::OWN_TARGETS_PATH), "{}").expect("write own_targets.json");
+        must_ok(std::fs::create_dir_all(root.join("crates/blaze-toolchain")), "mkdir crates");
+        must_ok(std::fs::create_dir_all(root.join("library")), "mkdir library");
+        must_ok(std::fs::create_dir_all(root.join("pins/answers")), "mkdir pins/answers");
+        must_ok(std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{pinned}\n")), "write PINNED");
+        must_ok(std::fs::write(root.join("library/Cargo.lock"), ""), "write library lock");
+        must_ok(std::fs::write(root.join("Cargo.lock"), ""), "write root lock");
+        must_ok(std::fs::write(root.join(cut::ANSWERS_PATH), "{}"), "write rustc.json");
+        must_ok(std::fs::write(root.join(cut::OWN_TARGETS_PATH), "{}"), "write own_targets.json");
     }
 
     struct FakeCutter {
@@ -1350,13 +1356,12 @@ mod tests {
                 return Err(err.clone());
             }
             if let Some(out) = &self.remote_install {
-                std::fs::create_dir_all(shelf_dir).expect("mkdir shelf");
+                must_ok(std::fs::create_dir_all(shelf_dir), "mkdir shelf");
                 for (digest, bytes) in &out.packs {
                     let name = blaze_toolchain::Hex::of(digest);
-                    std::fs::write(shelf_dir.join(name.as_str()), bytes).expect("write remote pack");
+                    must_ok(std::fs::write(shelf_dir.join(name.as_str()), bytes), "write remote pack");
                 }
-                std::fs::write(shelf_dir.join(out.id.hex().as_str()), &out.manifest)
-                    .expect("write remote manifest");
+                must_ok(std::fs::write(shelf_dir.join(out.id.hex().as_str()), &out.manifest), "write remote manifest");
             }
             Ok(())
         }
@@ -1370,7 +1375,7 @@ mod tests {
         let expected_out = make_verified_shelf_output(0x41);
         write_workspace_stub(&ws, expected_out.id);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1385,15 +1390,17 @@ mod tests {
         };
         let mut cutter = FakeCutter::returning(expected_out.clone());
         let mut statuses = Vec::new();
-        let outcome = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |line| statuses.push(line.to_owned()),
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect("cut should succeed");
+        let outcome = must_ok(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |line| statuses.push(line.to_owned()),
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "cut should succeed",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 1, "must invoke cutter exactly once");
         bstd::test::assert_eq!(cutter.remote_calls, 0, "must not call remote fetch when workspace cut succeeds");
@@ -1412,15 +1419,17 @@ mod tests {
 
         // Second call hits the fast path with zero additional cutter calls.
         let mut statuses2 = Vec::new();
-        let second = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |line| statuses2.push(line.to_owned()),
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect("second call should find existing shelf");
+        let second = must_ok(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |line| statuses2.push(line.to_owned()),
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "second call should find existing shelf",
+        );
         assert!(matches!(second, EnsureOutcome::AlreadyPresent { .. }));
         bstd::test::assert_eq!(cutter.cut_calls, 1, "existing shelf must incur zero extra cutter calls");
         assert!(statuses2.is_empty(), "fast path must emit no status line");
@@ -1436,7 +1445,7 @@ mod tests {
         bstd::test::assert_ne!(expected_out.id, wrong_out.id);
         write_workspace_stub(&ws, expected_out.id);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1450,15 +1459,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::returning(wrong_out.clone());
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("digest mismatch must be refused loudly");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "digest mismatch must be refused loudly",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 1);
         bstd::test::assert_eq!(
@@ -1484,7 +1495,7 @@ mod tests {
         let expected_out = make_verified_shelf_output(0x33);
         write_workspace_stub(&ws, expected_out.id);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1498,15 +1509,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::returning(expected_out.clone());
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("BLAZE_NO_AUTO_TOOLCHAIN_CUT=1 must refuse cleanly");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "BLAZE_NO_AUTO_TOOLCHAIN_CUT=1 must refuse cleanly",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 0);
         bstd::test::assert_eq!(cutter.remote_calls, 0);
@@ -1523,7 +1536,7 @@ mod tests {
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0x44);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1537,15 +1550,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::empty();
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("offline outside repo must refuse cleanly");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "offline outside repo must refuse cleanly",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 0);
         bstd::test::assert_eq!(cutter.remote_calls, 0);
@@ -1560,15 +1575,14 @@ mod tests {
         let tmp = TempDir::new("already-present");
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0x55);
-        std::fs::create_dir_all(&shelf).expect("mkdir shelf");
+        must_ok(std::fs::create_dir_all(&shelf), "mkdir shelf");
         for (digest, bytes) in &expected_out.packs {
             let name = blaze_toolchain::Hex::of(digest);
-            std::fs::write(shelf.join(name.as_str()), bytes).expect("write pack");
+            must_ok(std::fs::write(shelf.join(name.as_str()), bytes), "write pack");
         }
-        std::fs::write(shelf.join(expected_out.id.hex().as_str()), &expected_out.manifest)
-            .expect("write manifest");
+        must_ok(std::fs::write(shelf.join(expected_out.id.hex().as_str()), &expected_out.manifest), "write manifest");
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1583,15 +1597,17 @@ mod tests {
         };
         let mut cutter = FakeCutter::empty();
         let mut statuses = Vec::new();
-        let outcome = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |line| statuses.push(line.to_owned()),
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect("existing shelf must succeed even offline with no_auto_cut");
+        let outcome = must_ok(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |line| statuses.push(line.to_owned()),
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "existing shelf must succeed even offline with no_auto_cut",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 0, "existing shelf must make zero cutter calls");
         bstd::test::assert_eq!(cutter.remote_calls, 0);
@@ -1605,7 +1621,7 @@ mod tests {
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0x66);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1625,15 +1641,17 @@ mod tests {
             remote_install: Some(expected_out.clone()),
             remote_error: None,
         };
-        let outcome = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect("remote fetch should succeed");
+        let outcome = must_ok(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "remote fetch should succeed",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 0);
         bstd::test::assert_eq!(cutter.remote_calls, 1);
@@ -1646,7 +1664,7 @@ mod tests {
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0x77);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1660,15 +1678,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::empty();
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("no-op remote fetch must fail post-fetch verification");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "no-op remote fetch must fail post-fetch verification",
+        );
 
         bstd::test::assert_eq!(cutter.remote_calls, 1);
         assert!(matches!(err, EnsureError::RemoteFetchFailed { .. }));
@@ -1684,7 +1704,7 @@ mod tests {
         bstd::test::assert_ne!(expected_out.id, other_out.id);
         write_workspace_stub(&ws, other_out.id);
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1698,15 +1718,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::returning(other_out.clone());
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("mismatched workspace PINNED offline must refuse without cutting");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "mismatched workspace PINNED offline must refuse without cutting",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 0);
         bstd::test::assert_eq!(cutter.remote_calls, 0);
@@ -1724,11 +1746,10 @@ mod tests {
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0x88);
         write_workspace_stub(&ws, expected_out.id);
-        std::fs::create_dir_all(&shelf).expect("mkdir shelf");
-        std::fs::write(shelf.join(expected_out.id.hex().as_str()), b"corrupt-bytes")
-            .expect("write corrupt manifest");
+        must_ok(std::fs::create_dir_all(&shelf), "mkdir shelf");
+        must_ok(std::fs::write(shelf.join(expected_out.id.hex().as_str()), b"corrupt-bytes"), "write corrupt manifest");
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1742,15 +1763,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::returning(expected_out);
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("corrupt existing manifest must fail loudly");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "corrupt existing manifest must fail loudly",
+        );
 
         bstd::test::assert_eq!(cutter.cut_calls, 0);
         assert!(matches!(err, EnsureError::CorruptExisting { .. }));
@@ -1763,7 +1786,7 @@ mod tests {
         let nested = ws.join("crates/blaze-cli/src");
         let expected_out = make_verified_shelf_output(0x99);
         write_workspace_stub(&ws, expected_out.id);
-        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        must_ok(std::fs::create_dir_all(&nested), "mkdir nested");
 
         bstd::test::assert_eq!(find_blaze_repo_root(&nested).as_deref(), Some(ws.as_path()));
         bstd::test::assert_eq!(find_blaze_repo_root(tmp.path()), None);
@@ -1776,19 +1799,21 @@ mod tests {
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0xaa);
         write_workspace_stub(&ws, expected_out.id);
-        std::fs::create_dir_all(&shelf).expect("mkdir shelf");
+        must_ok(std::fs::create_dir_all(&shelf), "mkdir shelf");
 
         // Hold the exact per-hash lockfile before starting the ensured call, then install the
         // shelf while holding the lock and release it so the waiter observes AlreadyPresent.
         let lock_path = shelf.join(format!(".{}.lock", expected_out.id.hex()));
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .expect("open lock");
-        lock_file.try_lock().expect("acquire initial lock");
+        let lock_file = must_ok(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path),
+            "open lock",
+        );
+        must_ok(lock_file.try_lock(), "acquire initial lock");
 
         let shelf_bg = shelf.clone();
         let out_bg = expected_out.clone();
@@ -1799,13 +1824,12 @@ mod tests {
             if sleep_until("test.hold_lock", until, &mono).is_err() {}
             for (digest, bytes) in &out_bg.packs {
                 let name = blaze_toolchain::Hex::of(digest);
-                std::fs::write(shelf_bg.join(name.as_str()), bytes).expect("write bg pack");
+                must_ok(std::fs::write(shelf_bg.join(name.as_str()), bytes), "write bg pack");
             }
-            std::fs::write(shelf_bg.join(out_bg.id.hex().as_str()), &out_bg.manifest)
-                .expect("write bg manifest");
+            must_ok(std::fs::write(shelf_bg.join(out_bg.id.hex().as_str()), &out_bg.manifest), "write bg manifest");
         });
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = TestShelfClock::new();
         let cfg = EnsureConfig {
@@ -1819,16 +1843,18 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(5),
         };
         let mut cutter = FakeCutter::returning(expected_out);
-        let outcome = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect("waiter should observe installed shelf after lock release");
-        handle.join().expect("bg thread join");
+        let outcome = must_ok(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "waiter should observe installed shelf after lock release",
+        );
+        must_ok(handle.join(), "bg thread join");
 
         bstd::test::assert_eq!(cutter.cut_calls, 0, "post-lock double-check must prevent duplicate cut");
         assert!(matches!(outcome, EnsureOutcome::AlreadyPresent { .. }));
@@ -1860,19 +1886,21 @@ mod tests {
         let shelf = tmp.path().join("home/.blaze/toolchain");
         let expected_out = make_verified_shelf_output(0xab);
         write_workspace_stub(&ws, expected_out.id);
-        std::fs::create_dir_all(&shelf).expect("mkdir shelf");
+        must_ok(std::fs::create_dir_all(&shelf), "mkdir shelf");
 
         let lock_path = shelf.join(format!(".{}.lock", expected_out.id.hex()));
-        let _held = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .expect("open lock");
-        _held.try_lock().expect("hold lock");
+        let _held = must_ok(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path),
+            "open lock",
+        );
+        must_ok(_held.try_lock(), "hold lock");
 
-        let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other).expect("frame");
+        let frame = must_ok(blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other), "frame");
         let erased = Erased::new(&frame);
         let clock = CancelledClock { sleep_calls: AtomicU64::new(0) };
         let cfg = EnsureConfig {
@@ -1886,15 +1914,17 @@ mod tests {
             lock_wait_deadline: Duration::from_secs(120),
         };
         let mut cutter = FakeCutter::returning(expected_out);
-        let err = ensure_local_toolchain_shelf_with(
-            &cfg,
-            &mut cutter,
-            &clock,
-            &mut |_| {},
-            Caps::LINES,
-            erased.handle(),
-        )
-        .expect_err("cancelled wait must abort immediately");
+        let err = must_err(
+            ensure_local_toolchain_shelf_with(
+                &cfg,
+                &mut cutter,
+                &clock,
+                &mut |_| {},
+                Caps::LINES,
+                erased.handle(),
+            ),
+            "cancelled wait must abort immediately",
+        );
 
         bstd::test::assert_eq!(clock.sleep_calls.load(Ordering::Relaxed), 1, "must abort on first interrupted sleep without spinning");
         bstd::test::assert_eq!(cutter.cut_calls, 0);

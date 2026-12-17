@@ -271,15 +271,17 @@ pub fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc: Alloc<
 
     // Assign stable pre-order node IDs so we can select kept nodes without raw pointers.
     struct FlatEntry {
-        parent: Option<usize>,
+        parent: usize,
         bytes: u64,
         child_count: usize,
-        path_order: usize,
     }
+    #[cfg(all(target_pointer_width = "64", not(mblaze)))]
+    const _: () = assert!(core::mem::size_of::<FlatEntry>() == 24);
+
     let mut flat = GuardedVec::new_in(alloc);
     fn collect_flat(
         node: &UsageNode<'_>,
-        parent: Option<usize>,
+        parent: usize,
         out: &mut GuardedVec<'_, FlatEntry>,
     ) {
         let id = out.len();
@@ -287,13 +289,13 @@ pub fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc: Alloc<
             parent,
             bytes: node.bytes,
             child_count: node.children.len(),
-            path_order: id,
         });
         for child in node.children.iter() {
-            collect_flat(child, Some(id), out);
+            collect_flat(child, id, out);
         }
     }
-    collect_flat(root, None, &mut flat);
+    // Root 0 is its own parent. Both candidate scans and the final sibling pass skip it.
+    collect_flat(root, 0, &mut flat);
 
     let n = flat.len();
     let mut kept = GuardedVec::new_in(alloc);
@@ -315,17 +317,14 @@ pub fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc: Alloc<
             if kept[id] {
                 continue;
             }
-            let Some(p) = flat[id].parent else { continue };
+            let p = flat[id].parent;
             if !kept[p] {
                 continue;
             }
             let better = match best_id {
                 None => true,
-                Some((prev, _)) => {
-                    flat[id].bytes > flat[prev].bytes
-                        || (flat[id].bytes == flat[prev].bytes
-                            && flat[id].path_order < flat[prev].path_order)
-                }
+                // Ascending IDs keep the first node in pre-order on ties.
+                Some((prev, _)) => flat[id].bytes > flat[prev].bytes,
             };
             if better {
                 best_id = Some((id, p));
@@ -359,7 +358,7 @@ pub fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc: Alloc<
                 if kept[id] {
                     continue;
                 }
-                let Some(p) = flat[id].parent else { continue };
+                let p = flat[id].parent;
                 if !kept[p] {
                     continue;
                 }
@@ -401,7 +400,7 @@ pub fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc: Alloc<
     // Never emit `(1 other)` when the sole remaining unkept sibling fits in that exact same row
     // at zero extra row cost (`delta == 0`).
     for id in 1..n {
-        let Some(p) = flat[id].parent else { continue };
+        let p = flat[id].parent;
         if !kept[id] && kept[p]
             && flat[p].child_count > 1
             && kept_children_of[p] + 1 == flat[p].child_count

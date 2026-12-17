@@ -285,6 +285,9 @@ struct DirEntry {
     len: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DirEntry>() == 12);
+
 /// The record written one member at a time, in the crate list's order; [`Writer::finish`] emits
 /// the header, member directory, sorted [`MemberOffset`] index, and contiguous member payloads.
 pub struct Writer<'w> {

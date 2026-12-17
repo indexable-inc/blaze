@@ -154,7 +154,8 @@ fn stored_facts(io: &Io) -> std::vec::Vec<(Name, std::vec::Vec<u8>)> {
             };
             let payload = match blaze_drive::record::open(held.bytes) {
                 Ok(blaze_drive::record::Stored::Whole(view)) => view.payload.to_vec(),
-                _ => panic!("{name:?}: its facts record is no whole drive record"),
+                Ok(blaze_drive::record::Stored::Shape(_)) => panic!("{name:?}: its facts record is no whole drive record"),
+                Err(e) => panic!("{name:?}: cannot open its facts record: {e:?}"),
             };
             found.push((*name, payload));
         }

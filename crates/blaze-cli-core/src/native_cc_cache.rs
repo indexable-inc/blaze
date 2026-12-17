@@ -34,6 +34,9 @@ pub enum CcArtifactKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CcObjectKey(pub [u8; 32]);
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CcObjectKey>() == 32);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CcBypassReason {
     UnknownProgram,
@@ -383,6 +386,9 @@ pub struct CcCacheStats {
     pub misses: u64,
     pub bypasses: u64,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CcCacheStats>() == 24);
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -796,8 +802,8 @@ mod tests {
         bytes[0] ^= 1;
         fs::write(&record, bytes)?;
         assert_eq!(
-            cache.materialize(key, &output).expect_err("corrupt record").kind(),
-            io::ErrorKind::InvalidData,
+            cache.materialize(key, &output).map_err(|err| err.kind()),
+            Err(io::ErrorKind::InvalidData),
         );
         assert_eq!(fs::read(&output)?.as_slice(), b"compiled bytes");
         fs::remove_dir_all(stage.0.join(CC_OBJECTS_ROOT))?;

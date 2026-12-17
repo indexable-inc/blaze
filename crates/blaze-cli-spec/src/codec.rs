@@ -131,15 +131,16 @@ fn push_sanitized(out: &mut String, s: &str) using alloc: Alloc<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{decode_cache_in, encode_cache_in};
     use crate::manual::manual_spec_in;
+    use crate::test_support::must_some;
 
     #[test]
     fn cache_round_trips_no_std() {
         let alloc = blaze_own::testing::heap().alloc();
-        let spec = manual_spec_in("claude", None, alloc).expect("claude spec");
+        let spec = must_some(manual_spec_in("claude", None, alloc));
         let encoded = encode_cache_in(&spec, 42, 999, alloc);
-        let decoded = decode_cache_in("claude", encoded.as_str(), 42, 999, alloc).expect("decode");
+        let decoded = must_some(decode_cache_in("claude", encoded.as_str(), 42, 999, alloc));
         assert_eq!(decoded.flags.len(), spec.flags.len());
         assert_eq!(decoded.subcommands.len(), spec.subcommands.len());
         assert!(decode_cache_in("claude", encoded.as_str(), 43, 999, alloc).is_none());
@@ -184,26 +185,26 @@ mod tests {
         }
         let old = "v2\t0\t0\nF\t-legacy\t-?\t\t\nE\n";
         assert!(decode_cache_in("tool", old, 0, 0, alloc).is_some());
-        let rg = manual_spec_in("rg", None, alloc).expect("rg spec");
+        let rg = must_some(manual_spec_in("rg", None, alloc));
         let encoded = encode_cache_in(&rg, 0, 0, alloc);
-        let decoded = decode_cache_in("rg", encoded.as_str(), 0, 0, alloc).expect("rg cache");
+        let decoded = must_some(decode_cache_in("rg", encoded.as_str(), 0, 0, alloc));
         assert!(decoded.flags.iter().any(|flag| flag.short.as_deref() == Some("-.")));
     }
 
     #[test]
     fn merge_keeps_first_match_after_learning_a_short_name() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut base = decode_cache_in(
+        let mut base = must_some(decode_cache_in(
             "tool",
             "v2\t0\t0\nF\t--first\t\t\t\nF\t--second\t-x\t\tsecond\nS\tshow\t\nE\n",
             0, 0, alloc,
-        ).expect("base");
+        ));
         {
-            let incoming = decode_cache_in(
+            let incoming = must_some(decode_cache_in(
                 "tool",
                 "v2\t0\t0\nF\t--first\t-x\t\t\nF\t\t-x\t<arg>\tfirst\nS\tshow\tShow it\nE\n",
                 0, 0, alloc,
-            ).expect("incoming");
+            ));
             base.merge_from(&incoming, alloc);
         }
         assert_eq!(base.flags.len(), 2);

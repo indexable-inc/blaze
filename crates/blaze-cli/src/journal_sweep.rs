@@ -1789,16 +1789,18 @@ mod tests;
 
 #[cfg(test)]
 #[test]
-fn outside_reads_and_lost_paths_survive_journal_filtering() {
-    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+fn outside_reads_and_lost_paths_survive_journal_filtering() -> Result<(), std::string::String> {
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)
+        .map_err(|error| std::format!("test frame: {error:?}"))?;
     let lost = [("z", Lost::Rescan), ("a/b", Lost::Rescan), ("a/x.bl", Lost::Rescan)];
     let index = Index::of(core::iter::empty(), lost.into_iter(), None, JournalPlant::None, &frame)
-        .expect("no whole-root loss");
+        .ok_or("unexpected whole-root loss")?;
     assert!(index.reaches(LeafKind::Slot, 0, "a/b/lib.rs", JournalPlant::None));
     assert!(!index.reaches(LeafKind::Slot, 0, "a/b-other/lib.rs", JournalPlant::None));
     assert!(index.reaches(LeafKind::Slot, MODULE, "a/x.rs", JournalPlant::None));
     assert!(!script_row_uses_asks(LeafKind::ScriptFile, 0, "../data.txt", false));
     assert!(script_row_uses_asks(LeafKind::ScriptFile, 0, "data.txt", false));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1823,8 +1825,8 @@ mod worktree_git_tests {
     }
 
     #[test]
-    fn path_normalization_keeps_inside_checkout_and_resolves_commondir() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("test frame");
+    fn path_normalization_keeps_inside_checkout_and_resolves_commondir() -> Result<(), bstd::mem::MemError> {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other)?;
         assert_eq!(normalize_rel_inside_checkout("", ".git/modules/a", &frame).as_ref().map(blaze_own::String::as_str), Some(".git/modules/a"));
         assert_eq!(normalize_rel_inside_checkout(".git/worktrees/wt", "../..", &frame).as_ref().map(blaze_own::String::as_str), Some(".git"));
         assert_eq!(normalize_rel_inside_checkout(".git/worktrees/wt", "../../../outside", &frame).as_ref().map(blaze_own::String::as_str), Some("outside"));
@@ -1839,5 +1841,6 @@ mod worktree_git_tests {
             resolve_abs_path("/a/b", "/x/y/../z", &frame).as_ref().map(blaze_own::String::as_str),
             Some("/x/z"),
         );
+        Ok(())
     }
 }

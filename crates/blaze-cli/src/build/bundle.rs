@@ -530,8 +530,8 @@ mod tests {
     }
 
     #[test]
-    fn native_archive_name_is_deterministic_and_host_path_free() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    fn native_archive_name_is_deterministic_and_host_path_free() -> Result<(), bstd::mem::MemError> {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)?;
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let mac = native_archive_name(hex, Platform::MacosArm64, &frame);
         let lin_a64 = native_archive_name(hex, Platform::LinuxArm64, &frame);
@@ -542,5 +542,6 @@ mod tests {
         assert!(blaze_launch::bundle_archive::validate_archive_name(mac.as_str()));
         assert!(blaze_launch::bundle_archive::validate_archive_name(lin_a64.as_str()));
         assert!(blaze_launch::bundle_archive::validate_archive_name(lin_x64.as_str()));
+        Ok(())
     }
 }

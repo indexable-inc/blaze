@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H519 moved the checkout journal watcher, session codec and producer roster from blaze-cli into this no_std library alongside their tests.",
-    "H519 used static review only. No builds or tests ran."
+    "H519 used static review only. No builds or tests ran.",
+    "H544 shrunk Waiting (40->32 B), verified 0 finite-enum wildcards, and added guarded 64-bit size pins for Waiting (32 B) and Kept (16 B). Static review only."
   ]
 }

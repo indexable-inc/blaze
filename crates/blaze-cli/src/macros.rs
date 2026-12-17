@@ -868,7 +868,7 @@ mod tracked_key_tests {
     ///     never `Did::FailedSaying`, so it is never persisted as a cached refusal record;
     ///     deterministic compile failures still map to `Did::FailedSaying`.
     #[test]
-    fn compiler_identity_moves_module_key_and_missing_host_tool_is_never_cached_refusal() {
+    fn compiler_identity_moves_module_key_and_missing_host_tool_is_never_cached_refusal() -> Result<(), bstd::mem::MemError> {
         use blaze_drive::{Kind, Name};
         use blaze_ids::producer::{Producers, Scripts};
         use blaze_proc_macro::module::{CrateId, Source, module_key};
@@ -903,7 +903,7 @@ mod tracked_key_tests {
         // (b) Missing host tool (`blaze-fact-shim` / probe open / MissingHostTool) must return
         // `Did::Hole` (never persisted as a cached refusal), while deterministic compile errors
         // still return `Did::FailedSaying`.
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)?;
         let task_name = Name::new(Kind::MacroModule, subject_of("variadics_please", "1.1.0"));
 
         let missing_shim = UnitScriptError::Native(NativeUnitError::Facts {
@@ -985,6 +985,7 @@ mod tracked_key_tests {
             ),
             "concurrency gate timeout must return Did::Hole (never cached as a refusal)",
         );
+        Ok(())
     }
 }
 
@@ -1003,7 +1004,7 @@ mod elision_tests {
             kind,
             for_host,
             feature_side: if for_host { HostFeatureSide::Host } else { HostFeatureSide::Target },
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust edition"),
+            edition: edition::PackageEdition { syntax: edition::Edition::Edition2024, blaze: None },
             crate_name: String::from_str_in(name, alloc),
             root: String::from_str_in("src/lib.rs", alloc),
             features: blaze_unit_graph::scratch(alloc),
@@ -1015,7 +1016,7 @@ mod elision_tests {
     }
 
     #[test]
-    fn scans_transitive_consumers_and_declines_mixed_package_origins() {
+    fn scans_transitive_consumers_and_declines_mixed_package_origins() -> Result<(), blaze_manifest::lock::LockRefused<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let lock = Lock::read(br#"
 version = 4
@@ -1033,7 +1034,7 @@ version = "1.0.219"
 [[package]]
 name = "consumer"
 version = "1.0.219"
-"#, alloc).expect("lock with a registry package and a local package of the same subject");
+"#, alloc)?;
         let mut graph = UnitGraph { units: blaze_unit_graph::scratch(alloc), resolver: Resolver::V2, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) };
         graph.units.push(unit(0, "serde_derive", UnitKind::ProcMacro, alloc));
         let mut bridge = unit(2, "bridge", UnitKind::Lib, alloc);
@@ -1061,6 +1062,7 @@ version = "1.0.219"
 
         graph.units.push(unit(1, "serde_derive", UnitKind::ProcMacro, alloc));
         assert!(scan(&graph, covered).is_empty());
+        Ok(())
     }
 
     #[test]

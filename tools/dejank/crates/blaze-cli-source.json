@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H526 moved source reads, launcher stubs, SDK discovery and toolchain management into blaze-cli-source.",
-    "H526 used static review only. No builds or tests ran."
+    "H526 used static review only. No builds or tests ran.",
+    "H544 burned all 184 unwrap/expect calls to 0 across sdk.rs, toolchain.rs and toolchain/ensure.rs, verified 0 finite-enum wildcards, and added 10 guarded 64-bit size pins. Static review only."
   ]
 }

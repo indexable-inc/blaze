@@ -174,6 +174,9 @@ pub struct FastRunProgramFacts {
     pub instructions: usize,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FastRunProgramFacts>() == 24);
+
 /// Explicit reason a program is ineligible for in-process Stage-B fast execution.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InprocIneligibleReason {

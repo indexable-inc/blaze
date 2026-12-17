@@ -665,9 +665,10 @@ fn moved_given(stored: &Stored<'_>, file: Name, answer: ContentId, moved: &mut S
 
 #[cfg(test)]
 #[test]
-fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts() {
+fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts() -> Result<(), CliError> {
     use crate::sweep::{Followed, LeafKind, Rows};
-    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Query).expect("frame");
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Query)
+        .map_err(|_| CliError::Text { what: "could not reserve the sparse feed test frame" })?;
     let alloc = blaze_own::testing::heap().shared();
     let mut now = Rows::new_in(&frame);
     let mut was = blaze_build_script::guarded::GuardedVec::new_in(frame.arena().alloc());
@@ -678,9 +679,9 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
         was.push((0, old));
     }
     let followed = Followed { now, was, layout_moved: false, looks: Default::default() };
-    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame).expect("one mark per leaf");
+    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame)?;
     assert!(moved);
-    let ids = ids.expect("journal");
+    let ids = ids.ok_or(CliError::Text { what: "expected journal row IDs for a marked feed" })?;
     assert_eq!(ids.as_slice(), &[0, 2, 3]);
     assert_eq!(changed_at(&followed, ids.iter().copied(), alloc), changed_leaves(&followed, alloc));
     // An index selecting only b must not observe either of the other differences.
@@ -689,6 +690,7 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
     assert_eq!(changed_questions(&followed, Some(&[])).count(), 0);
     assert_eq!(changed_questions(&followed, None).count(), 3);
     assert_eq!(changed_at(&followed, [2], alloc).len(), 1);
+    Ok(())
 }
 
 /// The edit's scope on `Ready`: exactly the names the forward wake entered ([`forward`]'s

@@ -12075,7 +12075,9 @@ where
                     let data = CellId { of: Name::file(path.as_bytes()), cell: WHOLE };
                     let key = blaze_typeck::ItemKey(u128::from_be_bytes(shared.reads.cell(&data).0[..16].try_into().unwrap_or_else(|e| panic!("a digest prefix: {e:?}"))));
                     let keys = blaze_ladder::front2::keys::Keys::new();
-                    let error = blaze_ladder::front2::tables::head::fact_cell(opened.records, &keys, key).expect_err("no head for the data digest");
+                    let Err(error) = blaze_ladder::front2::tables::head::fact_cell(opened.records, &keys, key) else {
+                        panic!("unexpected head for the data digest");
+                    };
                     let shown = blaze_ladder::front2::item_shown::FactDefinition::of(opened.records, key, None, body_alloc);
                     active = Recorder::with_shared_bindings(RecorderOpts { alloc: body_alloc }, &worker_reads.bindings);
                     for &key in &body.reads {
@@ -16202,8 +16204,9 @@ mod worker_frame_caps_tests {
         let mut rejected = crate::engine_lines::Lines::new_in(shared);
         assert!(matches!(stage.lines(body, &reconciled[..1], &mut rejected, &frame), Err(EngineCheckError::Unplaced { .. })));
         stage.ran[0].file = reconciled[0].name;
-        let error = stage.lines(body, &reconciled, &mut rejected, &frame).expect_err("data is no source edition");
-        let EngineCheckError::Unplaced { body: failed, what } = error else { panic!("expected an unplaced body") };
+        let Err(EngineCheckError::Unplaced { body: failed, what }) = stage.lines(body, &reconciled, &mut rejected, &frame) else {
+            panic!("expected an unplaced body for a data file");
+        };
         assert_eq!(failed, body);
         assert!(what.contains("0xD0") && what.contains("data.txt") && what.contains(std::format!("{:?}", reconciled[0].name).as_str()), "{what}");
         assert!(rejected.blocks().next().is_none());

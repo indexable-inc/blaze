@@ -60,6 +60,15 @@ pub struct HelpExample {
     pub desc: String,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HelpDoc<'static>>() == 152);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HelpSection>() == 72);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HelpItem>() == 80);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HelpExample>() == 48);
+
 impl Drop for HelpDoc<'_> {
     fn drop(&mut self) {
         replace_linear(&mut self.command, String::new()).drop_with(self.alloc);
@@ -750,7 +759,13 @@ pub fn primary_flag_token(spec: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_own::DropWith;
+
+    use super::{
+        curated_examples_for_in, is_help_invocation, parse_help_doc_in, primary_flag_token,
+        promote_single_quoted_commands_in,
+    };
+    use crate::test_support::must_some;
 
     #[test]
     fn recognizes_help_and_man_invocations() {
@@ -793,7 +808,7 @@ mod tests {
             "",
             "'git help -a' and 'git help -g' list available subcommands.",
         ];
-        let doc = parse_help_doc_in("git --help", &sample, alloc).expect("git --help parsed");
+        let doc = must_some(parse_help_doc_in("git --help", &sample, alloc));
         assert_eq!(doc.command.as_str(), "git");
         assert_eq!(
             doc.summary.as_deref(),
@@ -837,7 +852,7 @@ mod tests {
             "  search                  Run a search query",
             "  files                   List candidate files",
         ];
-        let doc = parse_help_doc_in("rg --help", &sample, alloc).expect("clap/GNU help parsed");
+        let doc = must_some(parse_help_doc_in("rg --help", &sample, alloc));
         assert_eq!(doc.command.as_str(), "rg");
         assert_eq!(
             doc.summary.as_deref(),
@@ -894,7 +909,7 @@ mod tests {
             "  > mytool --check",
             "  Check syntax only",
         ];
-        let doc = parse_help_doc_in("mytool --help", &sample, alloc).expect("parsed examples");
+        let doc = must_some(parse_help_doc_in("mytool --help", &sample, alloc));
         assert_eq!(doc.examples.len(), 3);
         assert_eq!(doc.examples[0].cmd.as_str(), "mytool -v input.txt");
         assert_eq!(doc.examples[0].desc.as_str(), "Run with verbose logging");

@@ -282,12 +282,12 @@ impl Drop for PhaseMem<'_> {
 }
 
 #[test]
-fn drive_record_buffers_return_to_the_query_root_before_phase_end() {
+fn drive_record_buffers_return_to_the_query_root_before_phase_end() -> Result<(), PhaseMemError> {
     use blaze_drive::{Locate, Name, Part, record};
     use blaze_ids::ContentId;
 
-    let request = RequestMem::new().expect("reserve request");
-    let phase = request.phase(Stage::Units).expect("reserve Units phase");
+    let request = RequestMem::new()?;
+    let phase = request.phase(Stage::Units)?;
     let alloc = phase.alloc();
     let name = Name::units();
     let member = Name::manifest(b"Cargo.toml");
@@ -310,6 +310,7 @@ fn drive_record_buffers_return_to_the_query_root_before_phase_end() {
     let used = phase.root().used();
     assert_eq!((used.live_blocks, used.live_bytes), (0, 0));
     assert_eq!(phase.end().live_at_end, 0);
+    Ok(())
 }
 
 /// Bytes as a signed count, saturated.

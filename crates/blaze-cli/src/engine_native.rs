@@ -1749,7 +1749,8 @@ mod tests {
             let (_, bytes) = self.held.iter().find(|(at, _)| *at == key).unwrap_or_else(|| panic!("no record at {key:?}"));
             match blaze_drive::record::open(bytes) {
                 Ok(Stored::Whole(view)) => view.payload,
-                _ => panic!("the record at {key:?} is no whole record"),
+                Ok(Stored::Shape(_)) => panic!("expected a whole record at {key:?}, got a shape"),
+                Err(error) => panic!("cannot open the record at {key:?}: {error:?}"),
             }
         }
 
@@ -1913,7 +1914,8 @@ mod tests {
         let bytes = table(&["z"]);
         match native_links::open_table(&bytes, erased.handle()) {
             Ok(Table::Links(links)) => assert_eq!(links.decls.iter().map(|d| d.name).collect::<std::vec::Vec<_>>(), ["z"]),
-            _ => panic!("the fixture's table does not open"),
+            Ok(Table::Refused(why)) => panic!("the fixture's links were refused: {why}"),
+            Err(error) => panic!("cannot open the fixture's table: {error:?}"),
         }
     }
 

@@ -26,6 +26,9 @@ pub struct Sections<'b> {
     pub list: &'b [u8],
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Sections<'_>>() == 32);
+
 /// Why a payload is not of this form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadError {

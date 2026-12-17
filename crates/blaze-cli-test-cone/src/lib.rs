@@ -381,23 +381,23 @@ impl fmt::Display for ConeCodecError {
 
 struct ByteCursor<'a> {
     bytes: &'a [u8],
-    at: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ByteCursor<'_>>() == 16);
 
 impl<'a> ByteCursor<'a> {
     const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
+        Self { bytes }
     }
 
     const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.at)
+        self.bytes.len()
     }
 
     fn take_u8(&mut self) -> Result<u8, ConeCodecError> {
-        let Some(&b) = self.bytes.get(self.at) else {
-            return Err(ConeCodecError::Truncated);
-        };
-        self.at += 1;
+        let (&b, rest) = self.bytes.split_first().ok_or(ConeCodecError::Truncated)?;
+        self.bytes = rest;
         Ok(b)
     }
 
@@ -406,9 +406,8 @@ impl<'a> ByteCursor<'a> {
     }
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], ConeCodecError> {
-        let end = self.at.checked_add(N).ok_or(ConeCodecError::Truncated)?;
-        let slice = self.bytes.get(self.at..end).ok_or(ConeCodecError::Truncated)?;
-        self.at = end;
+        let slice = self.bytes.get(..N).ok_or(ConeCodecError::Truncated)?;
+        self.bytes = self.bytes.get(N..).ok_or(ConeCodecError::Truncated)?;
         let mut arr = [0u8; N];
         arr.copy_from_slice(slice);
         Ok(arr)
