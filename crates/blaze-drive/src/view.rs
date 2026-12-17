@@ -152,12 +152,9 @@ impl ViewPlan for Full {
     const NAME: &'static str = "full";
 
     fn view_of(holders: &[ViewKey], at: usize) -> UnitView {
-        match at {
-            0 => UnitView::Base,
-            // `at < holders.len()` is the caller's promise (the trait's doc): an index past the
-            // holders is a planner bug, and the panic fails that job alone (rule 20).
-            _ => UnitView::At(holders[at]),
-        }
+        // Validate the holder even at rank zero. An empty plan has no base.
+        let holder = holders[at];
+        if at == 0 { UnitView::Base } else { UnitView::At(holder) }
     }
 }
 

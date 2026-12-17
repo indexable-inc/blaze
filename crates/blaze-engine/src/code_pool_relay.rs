@@ -98,6 +98,10 @@ pub enum RelayError {
     ChildAlreadyLive(Child),
     /// The child asked while its ask of `asked` is unanswered or its answer not taken.
     TwoAsks { child: Child, asked: CodeKey },
+    /// A synthetic job key must never be shared with a second ask.
+    PrivateKey(CodeKey),
+    /// The relay's cache bookkeeping disagrees with the pool.
+    InconsistentEntry(CodeKey),
     /// An answer of `key` for `child`, which is not asking it (or ended).
     NotAsking { child: Child, key: CodeKey },
     /// A result from `worker`, which was given no make.
@@ -121,6 +125,8 @@ impl core::fmt::Display for RelayError {
             Self::ExitedChild(child) => write!(f, "{rule}: child {} ended and was told again", child.0),
             Self::ChildAlreadyLive(child) => write!(f, "{rule}: child {} is already live and cannot be reopened before it ends", child.0),
             Self::TwoAsks { child, asked } => write!(f, "{rule}: child {} asked again while its ask of {asked} is open", child.0),
+            Self::PrivateKey(key) => write!(f, "{rule}: {key} conflicts with an unkeyed ask"),
+            Self::InconsistentEntry(key) => write!(f, "{rule}: inconsistent cache entry for {key}"),
             Self::NotAsking { child, key } => write!(f, "{rule}: an answer of {key} for child {}, which is not asking it (an answer to an ended child is refused)", child.0),
             Self::NotOwner { worker } => write!(f, "{rule}: a result from worker {}, which was given no make", worker.0),
             Self::NoOrder(key) => write!(f, "{rule}: {key} was to be made and no ask left its order"),
@@ -146,12 +152,6 @@ struct Asked {
     key: CodeKey,
     started: u64,
     due: u64,
-}
-
-/// A key's order until the pool gives it a worker, and whether the key is an unkeyed ask's own.
-struct Ordered<J> {
-    order: J,
-    unkeyed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -182,7 +182,8 @@ impl KeptEntry for SVec<'_, u8> {
     type View = [u8];
 
     fn held_bytes(&self) -> usize {
-        self.len()
+        // A truncated entry still owns the whole allocation.
+        self.capacity()
     }
 
     fn view(&self) -> &[u8] {
@@ -210,10 +211,10 @@ pub struct Relay<'a, J, E, M = SVec<'a, u8>> {
     /// Each ask's deadline, earliest first: (due, child).
     due: SSet<'a, (u64, usize)>,
     /// The order of each key the pool has not given a worker yet (the first asker's).
-    orders: SMap<'a, CodeKey, Ordered<J>>,
-    /// The key each worker makes, and whether it is an unkeyed ask's own.
-    building: SVec<'a, Option<(CodeKey, bool)>>,
-    jobs: VecDeque<(Worker, CodeKey, Ordered<J>), SharedAlloc<'a>>,
+    orders: SMap<'a, CodeKey, J>,
+    /// The key each worker makes after the driver takes its job.
+    building: SVec<'a, Option<CodeKey>>,
+    jobs: VecDeque<(Worker, CodeKey, J), SharedAlloc<'a>>,
     entries: SMap<'a, CodeKey, Entry<E, M>>,
     /// FIFO order of keyed made entries, for evicting idle entries under `most_bytes`.
     kept_order: VecDeque<CodeKey, SharedAlloc<'a>>,
@@ -288,22 +289,31 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         let key = if self.plant == Plant::MakeTwice { self.fresh() } else { key };
         // A rejected demand must leave no receipt, deadline or order in the relay.
         self.pool.check_demand_limit(child, key).map_err(RelayError::Pool)?;
+        let existing = self.pool.find(key);
+        if existing.is_some_and(|id| unkeyed || self.pool.rows[id].unkeyed) {
+            return Err(RelayError::PrivateKey(key));
+        }
         let due = now.0.saturating_add(self.opts.code_wait);
         self.askers[child.0].asked = Some(Asked { key, started: now.0, due });
         self.due.insert((due, child.0));
         // A key the pool has never seen is made by this ask's order; otherwise it is made or
         // being made already, and this ask only waits for it.
-        if self.pool.find(key).is_none() {
-            self.orders.insert(key, Ordered { order, unkeyed });
+        if existing.is_none() {
+            self.orders.insert(key, order);
         }
-        self.feed(now, Event::Demand { child, thread: Thread(0), key, affinity })
+        self.feed(now, Event::Demand { child, thread: Thread(0), key, affinity })?;
+        if unkeyed {
+            let id = self.pool.find(key).ok_or(RelayError::InconsistentEntry(key))?;
+            self.pool.rows[id].unkeyed = true;
+        }
+        Ok(())
     }
 
     /// The next make for a worker, in the pool's order: the driver hands it to that worker.
     pub fn job(&mut self) -> Option<(Worker, CodeKey, J)> {
         // A recycled worker cannot complete its successor until the driver takes the job.
-        let (worker, key, Ordered { order, unkeyed }) = self.jobs.pop_front()?;
-        self.building[worker.0] = Some((key, unkeyed));
+        let (worker, key, order) = self.jobs.pop_front()?;
+        self.building[worker.0] = Some(key);
         Some((worker, key, order))
     }
 
@@ -319,7 +329,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
                 return Err(RelayError::Full { key, bytes: len, most: self.opts.most_bytes });
             }
             while len > self.opts.most_bytes - self.held {
-                if !self.evict_one_kept() {
+                if !self.evict_one_kept()? {
                     return Err(RelayError::Full { key, bytes: len, most: self.opts.most_bytes });
                 }
             }
@@ -441,7 +451,9 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     fn owned(&self, worker: Worker) -> Result<(CodeKey, bool), RelayError> {
-        self.building.get(worker.0).copied().flatten().ok_or(RelayError::NotOwner { worker })
+        let key = self.building.get(worker.0).copied().flatten().ok_or(RelayError::NotOwner { worker })?;
+        let id = self.pool.find(key).ok_or(RelayError::InconsistentEntry(key))?;
+        Ok((key, self.pool.rows[id].unkeyed))
     }
 
     /// Whether a live child's ask of `key` is open (an unkeyed key has one asker at most).
@@ -461,28 +473,30 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     /// Evicts the oldest idle made entry so `self.held` stays within `self.opts.most_bytes`.
-    fn evict_one_kept(&mut self) -> bool {
+    fn evict_one_kept(&mut self) -> Result<bool, RelayError> {
         // Skipping a pinned entry must not move it behind newer entries once unpinned.
         for i in 0..self.kept_order.len() {
             let key = self.kept_order[i];
-            let id = self.pool.find(key).expect("relay eviction: kept key has no pool row");
+            let invalid = RelayError::InconsistentEntry(key);
+            let id = self.pool.find(key).ok_or(invalid)?;
             if self.pinned(id) || !self.pool.can_evict(id) {
                 continue;
             }
             let blaze_own::btree::Entry::Occupied(entry) = self.entries.entry(key) else {
-                panic!("relay eviction: kept key has no payload");
+                return Err(invalid);
             };
-            let remaining = self.held.checked_sub(entry.get().charge).expect("relay eviction: charge exceeds held bytes");
+            let remaining = self.held.checked_sub(entry.get().charge).ok_or(invalid)?;
             // Commit only after every lookup, and debit before the payload can unwind.
-            let queued = self.kept_order.remove_shift(i);
-            assert_eq!(queued, Some(key), "relay eviction: inspected queue slot changed");
-            self.pool.evict_ready(id);
+            if self.kept_order.remove_shift(i) != Some(key) {
+                return Err(invalid);
+            }
+            self.pool.evict_ready(id).ok_or(invalid)?;
             let removed = entry.remove();
             self.held = remaining;
             drop(removed);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     fn expire(&mut self, now: Time) -> Result<(), RelayError> {

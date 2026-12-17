@@ -706,6 +706,6 @@ fn control_serial_at_the_end_is_caught() {
     }
     match same_request_history(Bug::SerialAtEnd) {
         Err(Broke::Oracle(why)) => println!("plant SerialAtEnd caught: {why}"),
-        other => panic!("the row's serial from the request's end was not caught: {other:?}"),
+        other @ (Ok(_) | Err(_)) => panic!("the row's serial from the request's end was not caught: {other:?}"),
     }
 }

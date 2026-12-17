@@ -29,13 +29,8 @@
 //! [`a_ready_edit_reads_no_shard_and_pages_its_names_alone`] is the cost claim: one body edit in a
 //! 938-item crate, committed by the ready writer, and the next edit read over the absent index,
 //! touches only the pages of the names the request is about, and no shard.
-//!
-//! The engine's last answer must live for `'static` (sim.rs `request` folds into an
-//! `Answer<'static>`), so each request's snapshot of the store and its reader are leaked: a test's
-//! memory, a few kilobytes a request.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use ::alloc::boxed::Box;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
@@ -135,7 +130,7 @@ impl<'b> Reader<'b> {
 
     /// The answer the engine starts from: the pages, and the root's sparse columns (blaze-cli
     /// engine_answer.rs `Stored::answer`).
-    fn answer(&'b self) -> Answer<'b> {
+    fn answer(&self) -> Answer<'_> {
         let mut answer = Answer::from_pages(self, self.root.serial, alloc());
         answer.owed_tasks.extend(self.root.owed_tasks.iter().map(|(&name, &plan)| (name, plan)));
         answer.owed_cells.extend(self.root.owed_cells.iter().map(|(&id, &at)| (id, at)));
@@ -225,23 +220,18 @@ impl History {
         let plans = self.world.plans();
         let changed: BTreeMap<Name, StdVec<Planned>> =
             plans.iter().filter(|(name, plan)| self.last_plans.get(*name) != Some(*plan)).map(|(name, plan)| (*name, plan.clone())).collect();
-        // The snapshot the request reads, for `'static` (the module docs).
-        let reader: Option<&'static Reader<'static>> = match &self.store.pointer {
-            Some(pointer) => {
-                let records: &'static BTreeMap<Key, StdVec<u8>> = Box::leak(Box::new(self.store.records.clone()));
-                let leaked: &'static Reader<'static> = Box::leak(Box::new(Reader::open(records, pointer)?));
-                Some(leaked)
-            }
-            None => None,
-        };
+        let snapshot = self.store.pointer.as_ref().map(|pointer| Reader::open(&self.store.records, pointer)).transpose()?;
+        let reader = snapshot.as_ref();
         let last = match reader {
             Some(reader) => reader.answer(),
             None => Answer::new_in(alloc()),
         };
-        let ours = request(&self.world, last, &changed, self.scope(), Plant::None, Pools::One)
-            .map_err(|error| Broke::Oracle(format!("request {serial}: the engine over the stored answer failed: {error}")))?;
-        let entered: StdVec<Name> = ours.entered.iter().copied().collect();
-        let kept = Kept::after(crate::SMap::new_in(alloc()), ours.answer, &ours.causes, crate::SMap::new_in(alloc()));
+        let (kept, entered) = {
+            let ours = request(&self.world, last, &changed, self.scope(), Plant::None, Pools::One)
+                .map_err(|error| Broke::Oracle(format!("request {serial}: the engine over the stored answer failed: {error}")))?;
+            let entered = ours.entered.to_vec();
+            (Kept::after(crate::SMap::new_in(alloc()), ours.answer, &ours.causes, crate::SMap::new_in(alloc())), entered)
+        };
         let encoded = match reader {
             Some(reader) => encode_changes(&kept, &reader.root, alloc(), |k| self.store.records.get(&k).map(|b| Sealed::hashed(k, b)))
                 .map_err(|error| Broke::Oracle(format!("request {serial}: the pages' commit: {error}")))?,
@@ -260,31 +250,34 @@ impl History {
             alloc(),
         )
         .map_err(|error| Broke::Oracle(format!("request {serial}: the header index's commit: {error}")))?;
-        let step = |committed| Step {
-            committed,
+        let mut step = Step {
+            committed: None,
             shard_puts: shard_puts.len(),
             touched: reader.map(|reader| reader.touched()).unwrap_or_default(),
             shard_reads: reader.map_or(0, |reader| reader.shard_reads.load(Ordering::Relaxed)),
             read_headers: reader.map(|reader| reader.headers.clone()),
             pages: reader.map_or(0, |reader| reader.pages.len()),
             bits: reader.map_or(0, |reader| reader.root.bits),
-            entered: entered.clone(),
+            entered,
         };
+        drop(kept);
+        drop(snapshot);
         // The durable order: every page and the root, then every shard, then the flip.
         let mut at = 0usize;
         for (key, bytes) in encoded.puts.iter().chain(shard_puts.iter()) {
             if crash == Some(at) {
-                return Ok(step(None));
+                return Ok(step);
             }
             self.store.records.insert(*key, bytes.iter().copied().collect());
             at += 1;
         }
         if crash == Some(at) {
-            return Ok(step(None));
+            return Ok(step);
         }
         self.store.pointer = Some(Pointer { root: encoded.root, headers });
         self.last_plans = plans;
-        Ok(step(Some(writer)))
+        step.committed = Some(writer);
+        Ok(step)
     }
 
     /// Oracles 1 and 2 over the committed answer (the module docs). `before`: the names the last
@@ -355,16 +348,33 @@ fn histories(tape: &Tape, plant: HeadersPlant) -> Result<(), Broke> {
             // The index's states: a cold write is current; a ready commit over any index leaves
             // it absent since its first such request; a phase commit keeps an absent one absent.
             let expected_absent = match (&step.read_headers, step.committed) {
-                (None, _) => false,
-                (Some(Headers::Absent { .. }), _) => true,
+                (None, Some(Writer::Phases | Writer::Ready) | None) => false,
+                (Some(Headers::Absent { .. }), Some(Writer::Phases | Writer::Ready) | None) => true,
                 (Some(Headers::Current(_)), Some(Writer::Ready)) => plant == HeadersPlant::None,
-                (Some(Headers::Current(_)), _) => false,
+                (Some(Headers::Current(_)), Some(Writer::Phases) | None) => false,
             };
             oracle(matches!(after, Headers::Absent { .. }) == expected_absent, || format!("request {serial}: the index after the commit is {after:?}"))?;
             before = history.held(serial, &before)?;
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_plan_for_another_file_cannot_certify_the_original_file() {
+    let tools = crate::Tools([crate::sim::TOOL; blaze_drive::key::KINDS]);
+    let file = Name::new(Kind::FileItems, ContentId([1; 32]));
+    let plan = Planned {
+        name: Name::new(Kind::Signature, ContentId([2; 32])),
+        phase: Phase::new(crate::engine::Stage::Names, 0),
+        source: ContentId([3; 32]),
+        file,
+    };
+    let moved = Planned { file: Name::new(Kind::FileItems, ContentId([4; 32])), ..plan };
+    assert_ne!(
+        crate::pages::plan_digest(file, &[plan], &tools, alloc()),
+        crate::pages::plan_digest(file, &[moved], &tools, alloc()),
+    );
 }
 
 /// The refinement: across both phase and ready commits and crashes, the producer header index answers identically to reading the pages directly and never serves stale shards.

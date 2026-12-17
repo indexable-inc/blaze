@@ -67,6 +67,8 @@ pub fn source(inputs: &UnitGraphInputs<'_, '_>) -> ContentId {
 /// Why the task failed: each names the thing.
 #[derive(Debug)]
 pub enum UnitGraphTaskError<'a> {
+    InvalidLockId { id: LockId },
+    SessionClosed,
     /// The lock's plan (blaze-fetch's) refused it.
     Source(SourceError<'a>),
     Resolve(UnitError<'a>),
@@ -82,6 +84,8 @@ pub enum UnitGraphTaskError<'a> {
 impl fmt::Display for UnitGraphTaskError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnitGraphTaskError::InvalidLockId { id } => write!(f, "package {} is outside the supplied lock", id.0),
+            UnitGraphTaskError::SessionClosed => write!(f, "only a unit graph session waiting for sources can be resumed"),
             UnitGraphTaskError::Source(e) => write!(f, "{e}"),
             UnitGraphTaskError::Resolve(e) => write!(f, "{e}"),
             UnitGraphTaskError::Cfg(e) => write!(f, "{e}"),
@@ -164,7 +168,8 @@ pub struct UnitGraphSession<'l, 'b, 'a> {
     host: &'l TargetDesc<'a>,
     sources: StoreSources<'l, 'b, 'a, ExternalRecords>,
     res: Resolution<'l, 'a>,
-    /// Packages requested via `SessionEntry::Need` that have not yet been fed into the resolution.
+    /// Empty on the first step, then packages requested via `SessionEntry::Need`.
+    /// Taking the wave closes the session until a new wave is ready, including on unwind.
     /// Preserving them across cold fetch handoffs lets re-entry load newly fetched packages
     /// without burning an extra resolution pass.
     /// The guard releases IDs in the session allocator even if the caller abandons a wave.
@@ -183,6 +188,12 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         open: Open<'b>,
         alloc: Alloc<'a>,
     ) -> Result<UnitGraphSession<'l, 'b, 'a>, UnitGraphTaskError<'a>> {
+        let bindings = inputs.members.iter().chain(inputs.path_packages.iter());
+        for &id in inputs.ask.roots.iter().chain(bindings.map(|(id, _)| id)) {
+            if id.index() >= lock.packages.len() {
+                return Err(UnitGraphTaskError::InvalidLockId { id });
+            }
+        }
         let sources = StoreSources::new(lock, ExternalRecords, open, alloc).map_err(UnitGraphTaskError::Source)?;
         let mut res = Resolution::new(lock, inputs.target, inputs.host, inputs.ask, inputs.resolver, alloc);
         for (is_member, (id, package)) in inputs
@@ -207,7 +218,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             host: inputs.host,
             sources,
             res,
-            pending: None,
+            pending: Some(with alloc = alloc { Scratch::from_iter([]) }),
             findings: with alloc = alloc { Scratch::from_iter([]) },
             not_fetched: 0,
             passes: 0,
@@ -274,12 +285,12 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             };
             self.res.package(id, package).map_err(UnitGraphTaskError::Resolve)?;
         }
+        asks.as_mut_slice().sort_unstable();
+        asks.dedup();
         if !still_pending.is_empty() {
             // step_encoded takes the previous wave before feeding any needs.
             self.pending = Some(still_pending);
         }
-        asks.as_mut_slice().sort_unstable();
-        asks.dedup();
         Ok(asks)
     }
 
@@ -293,7 +304,8 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         record_alloc: Alloc<'r>,
     ) -> Result<SessionEntry<'a, 'r>, UnitGraphTaskError<'a>> {
         let alloc = self.alloc;
-        if let Some(pending) = self.pending.take() {
+        let pending = self.pending.take().ok_or(UnitGraphTaskError::SessionClosed)?;
+        if !pending.is_empty() {
             let asks = self.feed_needs(pending.as_slice(), records, unheld)?;
             if !asks.is_empty() {
                 return Ok(SessionEntry::Need(asks));
@@ -447,6 +459,11 @@ mod session_tests {
             }
         };
         let first = encode(&inputs);
+        let invalid = [(LockId(1), members[0].1.clone())];
+        assert!(matches!(
+            UnitGraphSession::new(&UnitGraphInputs { members: &invalid, ..inputs }, &lock, PackView::open_source_put, alloc),
+            Err(UnitGraphTaskError::InvalidLockId { id: LockId(1) })
+        ));
         let mut expanded = members.clone();
         for name in ["one", "two", "three", "four", "five"] {
             expanded[0].1.bins.push(blaze_unit_graph::Bin { name: text(name), root: text("src/main.rs"), required_features: with alloc = alloc { Scratch::from_iter([]) } });
@@ -583,6 +600,7 @@ mod session_tests {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected wave 3 Made"),
         };
+        assert!(matches!(session.step(&mut recs, unheld), Err(UnitGraphTaskError::SessionClosed)));
         // Each record was opened/parsed exactly once across all 3 waves.
         assert_eq!(recs.reads.len(), 2, "each pack read once across 3 waves: {:?}", recs.reads);
 

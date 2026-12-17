@@ -433,7 +433,8 @@ fn finish_and_readers_of_search_at_scale() {
 fn control_a_linear_saw_breaks_the_bound() {
     match run(Shape::TEMPO, Plant::LinearSaw, true) {
         Err(Broke::Oracle(why)) if why.contains("reads compared") => println!("plant LinearSaw caught: {why}"),
-        other => panic!("the linear walk was not caught by the reads-compared bound: {other:?}"),
+        Ok(()) => panic!("the linear walk passed the reads-compared bound"),
+        Err(error) => panic!("the linear walk failed for another reason: {error:?}"),
     }
 }
 
@@ -446,6 +447,7 @@ fn control_stale_kept_on_take_is_caught() {
     }
     match run(Shape::SMALL, Plant::StaleKeptOnTake, true) {
         Err(Broke::Oracle(why)) => println!("plant StaleKeptOnTake caught: {why}"),
-        other => panic!("a taken row's stale reads kept in the counts were not caught: {other:?}"),
+        Ok(()) => panic!("a taken row's stale reads kept in the counts were not caught"),
+        Err(Broke::Harness(why)) => panic!("stale count harness failed: {why}"),
     }
 }

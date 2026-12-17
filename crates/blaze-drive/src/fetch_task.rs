@@ -152,7 +152,8 @@ mod tests {
 
         let out = |made: Option<Made<'_>>| match made {
             Some(Made::Held { out, .. }) => out,
-            other => panic!("held, not {other:?}"),
+            Some(Made::Failed { message, .. }) => panic!("expected held, got {}", message.as_str()),
+            None => panic!("expected held, still pending"),
         };
         let fetched = Outcome::Fetched { down: 10, files: 2, bytes: 30, cache: None };
         assert_eq!(out(made(&units[0], &Outcome::Present, alloc)), out(made(&units[0], &fetched, alloc)));
@@ -164,7 +165,8 @@ mod tests {
                 assert!(message.as_str().contains("crate serde 1.0.1"), "{}", message.as_str());
                 lasting
             }
-            other => panic!("failed, not {other:?}"),
+            Some(Made::Held { out, .. }) => panic!("expected failure, held {out:?}"),
+            None => panic!("expected failure, still pending"),
         };
         assert!(!failed(Why::Mismatch { want: [1; 32], got: [3; 32] }));
         assert!(!failed(Why::TooBig { most: 16, got: 17 }));

@@ -269,11 +269,17 @@ pub trait LastAnswer {
     /// Whether `task`'s row read `cell` and saw what it holds today: [`LastAnswer::read_of`]
     /// against [`LastAnswer::content`], or by generation against [`LastAnswer::moved`].
     fn saw(&self, task: Self::Task, cell: Self::Cell) -> Result<bool, LastError> {
-        Ok(match self.read_of(task, cell)?.found {
+        let saw = match self.read_of(task, cell)?.found {
             Found::NotRead => false,
             Found::Saw(seen) => seen == self.content(cell),
             Found::ReadAt(serial) => self.moved(cell) <= serial,
-        })
+        };
+        // Infallible content and generation reads can record a deferred refusal.
+        // Their placeholders must never certify a read of ABSENT or generation 0.
+        match self.refusal() {
+            Some(error) => Err(error),
+            None => Ok(saw),
+        }
     }
     /// Fast generation-mode check for `Overlay::saw` when `cell` already moved in this request:
     /// returns `Ok(Some(exists))` if `task` lives in a generation-checked form (no seen digests),

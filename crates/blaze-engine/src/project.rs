@@ -89,12 +89,34 @@ fn stored_cell_moved_at(stored: &dyn StoredPages, id: &CellId) -> Result<Option<
 ///
 /// Touches only the content pages of the kept tasks (plus at most one lookup per distinct
 /// cross-boundary read cell whose definer was dropped) and **ZERO `READERS` pages**.
+/// The base must still be the unopened overlay from `Answer::from_pages(stored, ...)`.
+/// Only its root metadata and pending obligations can be supplied separately.
 pub fn project_kept_base<'a>(
     stored: &dyn StoredPages,
     base: &Answer<'_>,
     kept_files: &[Name],
     alloc: SharedAlloc<'a>,
 ) -> Result<ProjectedBase<'a>, PagesError> {
+    // Re-reading the immutable pages after a fold would resurrect retired rows
+    // and discard replacements. Always use the store attached to the answer.
+    let source = base.stored().ok_or(PagesError::Base { serial: base.serial })?;
+    if !core::ptr::addr_eq(source, stored)
+        || base.work().is_some()
+        || !base.rows.is_empty()
+        || !base.cells.is_empty()
+        || !base.by_file.is_empty()
+        || !base.readers.is_empty()
+        || !base.reader_blooms.is_empty()
+    {
+        return Err(PagesError::Base { serial: base.serial });
+    }
+    let stored = source;
+    if let Some(error) = stored.refusal() {
+        return Err(error);
+    }
+    if base.invalid_page.load(core::sync::atomic::Ordering::Acquire) {
+        return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "invalid projection base" });
+    }
     let mut answer = Answer::new_in(alloc);
     answer.serial = base.serial;
     let mut records: SMap<'a, Name, Key> = BTreeMap::new_in(alloc);
@@ -187,21 +209,16 @@ pub fn project_kept_base<'a>(
             } else {
                 None
             };
-            let Some(stored_row) = page.try_row(name, tasks)? else {
-                continue;
-            };
-            let is_gen = stored_row.is_gen_reads();
             // Filter-only edits update READERS without rewriting ROWS. Projection
             // skips READERS, so wake conservatively instead of using stale row hints.
-            let row = match tasks {
-                Some(table) => stored_row.to_owned_with_tasks(table, alloc),
-                None => stored_row.to_owned(alloc),
+            let Some(row) = page.try_owned_row(name, tasks, alloc)? else {
+                continue;
             };
-            let rec_key = match tasks {
-                Some(t) => page.record_with_tasks(name, t),
-                None => page.record(name),
-            };
-            if let Some(key) = rec_key {
+            let is_gen = page.is_gen_reads();
+            if row.serial > base.serial {
+                return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected row generation" });
+            }
+            if let Some(key) = page.try_record(name, tasks)? {
                 records.insert(name, key);
             }
             let cause = match tasks {
@@ -227,7 +244,11 @@ pub fn project_kept_base<'a>(
                         None => row.serial,
                     }
                 } else {
-                    page.cell(&cid).map_or(row.serial, |(_, at)| at)
+                    match page.cell(&cid) {
+                        Some((full, at)) if full == digest => at,
+                        Some(_) => return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" }),
+                        None => row.serial,
+                    }
                 };
                 answer.cells.insert(cid, (digest, moved_at));
             }
@@ -326,6 +347,9 @@ pub fn project_kept_base<'a>(
         for (cid, seen) in row.reads.iter_mut() {
             reader_pairs.push((*cid, reader_name));
             if is_gen {
+                // Like decode_compact_at, preserve pre-existing debt even if
+                // the stored generation alone would certify the placeholder.
+                force_owe_row |= base.owed_cells.contains_key(cid);
                 if let Some(&(dig, moved_at)) = answer.cells.get(cid) {
                     if moved_at <= row.serial {
                         *seen = dig;
@@ -344,7 +368,7 @@ pub fn project_kept_base<'a>(
                         cached
                     } else {
                         let stored_at = stored_cell_moved_at(stored, cid)?
-                            .or_else(|| base.owed_cells.get(cid).copied())
+                            .max(base.owed_cells.get(cid).copied())
                             .unwrap_or(Gen(0));
                         let _ = kept_absent_moved_cache.insert(*cid, stored_at);
                         stored_at
@@ -400,6 +424,9 @@ pub fn project_kept_base<'a>(
     }
 
     answer.readers = Readers::from_pairs(reader_pairs, alloc);
+    if let Some(error) = stored.refusal() {
+        return Err(error);
+    }
     Ok(ProjectedBase { answer, records, causes, stats })
 }
 
@@ -777,6 +804,15 @@ mod tests {
             proj_pages_on_open.saturating_mul(4) < full_pages_on_open,
             "projected pages ({proj_pages_on_open}) must be O(kept) << full-retire O(total_pages) ({full_pages_on_open})"
         );
+
+        // The generation-only row cannot prove what it saw for an owed cell.
+        base_b.owed_cells.insert(shared_inline_cell, store.root.serial);
+        let pending = project_kept_base(&store, &base_b, &kept_files, a).expect("project with debt");
+        assert!(pending.answer.owed_tasks.contains_key(&sig_name(1, 0)));
+
+        // A fresh projection must not hide an earlier failed worker lookup.
+        base_b.invalid_page.store(true, Ordering::Release);
+        assert!(matches!(project_kept_base(&store, &base_b, &kept_files, a), Err(PagesError::Total { .. })));
     }
 
     /// Removing the owner deletes one edge per inline row. Each orphan in turn drops

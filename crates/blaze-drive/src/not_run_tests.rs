@@ -52,8 +52,9 @@ fn a_waited_task_comes_under_the_failure_its_chain_ends_at() {
 fn a_ring_of_waits_is_refused() {
     let a = name(Kind::CrateScope, 1);
     let b = name(Kind::CrateScope, 2);
-    let failures = [waited(a, b), waited(b, a)];
+    let tail = name(Kind::CrateScope, 0);
+    let failures = [waited(tail, a), waited(a, b), waited(b, a)];
     let alloc = blaze_own::testing::heap().alloc();
     let refused = by_cause(&failures, alloc).map(|v| v.drop_with_alloc_elems(alloc)).expect_err("a ring");
-    assert!(matches!(refused, NotRunError::Cycle { .. }), "{refused}");
+    assert_eq!(refused, NotRunError::Cycle { at: a });
 }

@@ -25,7 +25,7 @@
 use core::alloc::Allocator;
 
 use blaze_drive::key::{Key, Name};
-use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word, fold_part};
+use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word};
 use blaze_id::ContentId;
 use blaze_own::{SharedAlloc, Vec};
 
@@ -109,7 +109,9 @@ pub(super) const RECORD_V7: usize = IDX + IDX;
 /// First 16 bytes of a 32-byte BLAKE3 `ContentId` digest.
 #[inline]
 pub fn digest_prefix16(digest: &ContentId) -> [u8; CELL_PREFIX_LEN] {
-    digest.0.first_chunk::<CELL_PREFIX_LEN>().copied().unwrap_or([0u8; CELL_PREFIX_LEN])
+    let mut prefix = [0; CELL_PREFIX_LEN];
+    prefix.copy_from_slice(&digest.0[..CELL_PREFIX_LEN]);
+    prefix
 }
 
 /// Encodes unsigned `v` as LEB128 into `out` (1 byte for `0..128`, 2 bytes for `128..16384`).
@@ -236,20 +238,6 @@ fn encode_delta_u32<A: Allocator>(ids: impl Iterator<Item = u32>, out: &mut Vec<
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct CellKey(CellId);
-
-impl DigestKey for CellKey {
-    #[inline(always)]
-    fn digest_word(&self) -> u64 {
-        let w0 = NameKey(self.0.of).digest_word();
-        let (chunks, _) = self.0.cell.0.as_chunks::<8>();
-        let c0 = chunks.first().copied().map_or(0, u64::from_le_bytes);
-        let c1 = chunks.get(1).copied().map_or(0, u64::from_le_bytes);
-        fold_part(fold_part(w0, c0), c1)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct IdKey(ContentId);
 
 impl DigestKey for IdKey {
@@ -271,7 +259,7 @@ pub(super) struct DictBuilder<'r, 't, A: Allocator + Copy> {
     names: Vec<Name, A>,
     name_map: Map<NameKey, u32, DigestState, A>,
     cells: Vec<CellId, A>,
-    cell_map: Map<CellKey, u32, DigestState, A>,
+    cell_map: Map<CellId, u32, DigestState, A>,
     ids: Vec<ContentId, A>,
     id_map: Map<IdKey, u32, DigestState, A>,
 }
@@ -312,9 +300,8 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
             return;
         }
         self.add_name(cell.of);
-        let key = CellKey(cell);
-        if self.cell_map.get(&key).is_none() {
-            self.cell_map.insert(key, 0);
+        if self.cell_map.get(&cell).is_none() {
+            self.cell_map.insert(cell, 0);
             self.cells.push(cell);
         }
     }
@@ -336,7 +323,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
             }
             self.cells.sort_unstable();
             for (i, &c) in self.cells.iter().enumerate() {
-                self.cell_map.insert(CellKey(c), opt_u32(i).ok_or("dictionary index")?);
+                self.cell_map.insert(c, opt_u32(i).ok_or("dictionary index")?);
             }
         }
         self.ids.sort_unstable();
@@ -370,7 +357,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     fn cell_idx(&self, cell: &CellId) -> Result<u32, &'static str> {
         match self.tasks {
             Some(tasks) => tasks.cell_no_of(cell).map(|cno| cno.0).ok_or("cell table"),
-            None => self.cell_map.get(&CellKey(*cell)).copied().ok_or("cell dictionary"),
+            None => self.cell_map.get(cell).copied().ok_or("cell dictionary"),
         }
     }
 
@@ -932,7 +919,12 @@ fn collect_entry_v8<A: Allocator + Copy>(
             dicts.add_name(row.file);
             dicts.add_id(row.source);
             dicts.add_id(row.out);
+            let mut previous = None;
             for &(cell, digest) in row.defines.iter() {
+                if previous.is_some_and(|last| last >= cell) {
+                    return Err("strictly increasing row definitions");
+                }
+                previous = Some(cell);
                 if !global_delta {
                     dicts.add_cell(CellId { of: name, cell });
                 }
@@ -951,7 +943,18 @@ fn collect_entry_v8<A: Allocator + Copy>(
                     pair_buf,
                 );
             }
-            for &(id, digest) in row.reads.iter() {
+            // A bad permutation can hide a dependency from binary search even
+            // when the encoded read count and total byte length are correct.
+            if row.by_cell.len() != row.reads.len() {
+                return Err("row index length");
+            }
+            let mut previous = None;
+            for &at in row.by_cell.iter() {
+                let &(id, digest) = row.reads.get(sat_usize(at)).ok_or("row index")?;
+                if previous.is_some_and(|last| last >= id) {
+                    return Err("strictly increasing row index");
+                }
+                previous = Some(id);
                 dicts.add_cell(id);
                 if !gen_reads {
                     dicts.add_id(digest);

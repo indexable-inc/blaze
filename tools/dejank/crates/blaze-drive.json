@@ -1,7 +1,7 @@
 {
   "crate": "blaze-drive",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 3943,
   "fixed": [
     {
@@ -23,16 +23,32 @@
       "files": [
         "crates/blaze-drive/src/fetch_task.rs"
       ]
+    },
+    {
+      "lane": "H204",
+      "severity": "P1",
+      "summary": "Gate verification bypass to test builds and harden unit-graph state transitions, cycle reporting, profile counters, view selection, and exhaustive matching",
+      "mechanism": "Restricted Plant::SkipContentCompare in verified.rs to #[cfg(test)] builds; validated lock IDs and restricted session re-entry to Need states in unit_graph_task.rs; reported the repeated cycle participant rather than incoming wait tail in not_run.rs; switched profile.rs histogram/aggregate counters to saturating arithmetic; validated non-empty holder before rank-0 base view selection in view.rs; replaced finite-enum wildcards in fetch_task.rs with explicit exhaustive arms and verified zero Stage-0 traps or #[allow(...)] attributes.",
+      "files": [
+        "crates/blaze-drive/src/fetch_task.rs",
+        "crates/blaze-drive/src/not_run.rs",
+        "crates/blaze-drive/src/not_run_tests.rs",
+        "crates/blaze-drive/src/profile.rs",
+        "crates/blaze-drive/src/unit_graph_task.rs",
+        "crates/blaze-drive/src/verified.rs",
+        "crates/blaze-drive/src/view.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H13 (#3879) and H45 (#3902) fixes landed; Wave-3 clean sign-off recorded (#3943)."
+    "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
     "Condition::and is order-independent (#3879).",
-    "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943)."
+    "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943).",
+    "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards."
   ]
 }
