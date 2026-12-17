@@ -1,5 +1,5 @@
 use blaze_hash::{FixedState, HashMap, HashSet, MapOpts, SetOpts};
-use blaze_own::{Alloc, BTreeSet, CollectIn, String, format_in};
+use blaze_own::{Alloc, BTreeSet, FixedVec, String, format_in};
 
 use super::*;
 
@@ -43,12 +43,14 @@ fn rustc_expand(
     map: &HashMap<&'static str, &'static [&'static str], Alloc<'static>>,
     enabled: &mut HashSet<&'static str, Alloc<'static>>,
 ) {
-    let mut queue = enabled.iter().copied().collect_in(a());
+    // Each name enters the set once, so no walk needs more than COUNT slots.
+    let mut queue: FixedVec<&'static str, COUNT> = FixedVec::new();
+    assert!(queue.try_extend(enabled.iter().copied()).is_ok());
     while let Some(feature) = queue.pop() {
         if let Some(implications) = map.get(&feature) {
             for &implication in implications.iter() {
                 if enabled.insert(implication) {
-                    queue.push(implication);
+                    assert!(queue.push(implication).is_ok());
                 }
             }
         }
@@ -109,15 +111,15 @@ fn multiversion_rejects_mismatched_dispatch_tables_before_resolving_levels() {
         ("powerpc64le-unknown-linux-gnu", TargetArch::X86, "avx2"),
         ("wasm32", TargetArch::X86, "avx2"),
     ] {
-        let result = Plan::new_in(triple, arch, &empty, &[level], a());
+        let result = Plan::new(triple, arch, &empty, &[level]);
         assert_eq!(result.unwrap_err(), Refusal::ArchMismatch { triple, arch });
     }
-    let wasm = Plan::new_in("wasm32-unknown-unknown", TargetArch::Wasm, &empty, &["mvp"], a());
-    assert!(wasm.unwrap().clones().is_empty());
-    let custom = Plan::new_in("custom-host", TargetArch::X86, &empty, &["avx2"], a());
-    assert_eq!(custom.unwrap().clones().len(), 1);
-    let x86 = Plan::new_in("i686-unknown-linux-gnu", TargetArch::X86, &empty, &["avx2"], a());
-    assert_eq!(x86.unwrap().clones().len(), 1);
+    let wasm = Plan::new("wasm32-unknown-unknown", TargetArch::Wasm, &empty, &["mvp"]);
+    assert!(wasm.is_ok_and(|plan| plan.clones().is_empty()));
+    let custom = Plan::new("custom-host", TargetArch::X86, &empty, &["avx2"]);
+    assert!(custom.is_ok_and(|plan| plan.clones().len() == 1));
+    let x86 = Plan::new("i686-unknown-linux-gnu", TargetArch::X86, &empty, &["avx2"]);
+    assert!(x86.is_ok_and(|plan| plan.clones().len() == 1));
 }
 
 #[test]
@@ -133,7 +135,7 @@ fn nvptx_closure_keeps_architecture_specific_extensions_separate() {
 
 #[test]
 fn names_are_every_table_name_once() {
-    assert!(NAMES.windows(2).all(|it| it[0].as_bytes() < it[1].as_bytes()), "sorted, once each");
+    assert!(NAMES.windows(2).all(|it| matches!(it, [a, b] if a < b)), "sorted, once each");
     let mut tables = BTreeSet::new_in(a());
     for table in TARGET_FEATURE_IMPLICATIONS_RAW {
         for &(name, _, implied) in table.iter() {
@@ -174,7 +176,9 @@ fn perfect_hash_finds_each_name_and_nothing_else() {
         check(format_in!(a(), "{name}x").as_str());
         check(format_in!(a(), "+{name}").as_str());
         check(format_in!(a(), " {name}").as_str());
-        check(&name[..name.len() - 1]);
+        let mut prefix = name.chars();
+        assert!(prefix.next_back().is_some());
+        check(prefix.as_str());
         let mut upper = String::from_str_in(name, a());
         upper.as_mut_str().make_ascii_uppercase();
         check(upper.as_str());
@@ -262,7 +266,8 @@ fn sets_iterate_in_name_order() {
         TargetFeatureSet::of(&[TargetFeature::FMA, TargetFeature::AVX512F, TargetFeature::F16C]);
     assert!(set.names().eq(["avx512f", "f16c", "fma"]));
     assert_eq!(format_in!(a(), "{set:?}").as_str(), r#"{"avx512f", "f16c", "fma"}"#);
-    let last = TargetFeature::named(NAMES[COUNT - 1]);
+    let Some(&name) = NAMES.last() else { panic!("empty feature table") };
+    let last = TargetFeature::named(name);
     let all: TargetFeatureSet = TargetFeature::all().collect();
     assert!(all.iter().map(TargetFeature::index).eq(0..COUNT));
     assert!(all.contains(last) && all.is_superset(&set) && !set.is_superset(&all));

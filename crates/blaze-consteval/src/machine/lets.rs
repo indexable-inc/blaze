@@ -150,7 +150,7 @@ mod tests {
     use crate::fixture::{World, int_of};
 
     fn eval_int(w: &mut World, name: &str) -> Result<u128, String> {
-        w.eval(name).map(int_of).map_err(|e| alloc::format!("{:?}", e.refusal))
+        w.eval(name).map_err(|e| e.refusal).and_then(int_of).map_err(|e| alloc::format!("{e:?}"))
     }
 
     /// The Reference, "If expressions", "if let": "If the value of the scrutinee matches the

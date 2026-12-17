@@ -31,6 +31,16 @@ use blaze_typeck::PTys;
 type Vec<T> = blaze_own::Vec<T, Alloc<'static>>;
 type String = blaze_own::String<Alloc<'static>>;
 
+#[cfg(test)]
+#[derive(Debug)]
+pub enum ReadBackFailure {
+    Eval(ConstError<'static>),
+    MissingUnit,
+    Ground(blaze_build::BuildError),
+    MissingRecord(RecordKey),
+    Read(blaze_build::read_back::ReadBackError),
+}
+
 /// The test heap every table of the fixture lives in.
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -1177,7 +1187,12 @@ impl World {
         let result = (|| {
             let mut values = scratch_vec(alloc);
             for &n in usizes {
-                with alloc = alloc { values.push(ground.usize_value(n).map_err(|_| malformed("fixture const argument"))?); }
+                let arg = ground.usize_value(n).map_err(|_| malformed("fixture const argument"))?;
+                with alloc = alloc {
+                    values.try_push(arg).map_err(|err| ConstError {
+                        constant: item, at: None, refusal: crate::machine::scratch_failure(err.why),
+                    })?;
+                }
             }
             let args = ground.intern_list(&values).map_err(|_| malformed("fixture const argument list"))?;
             let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args }, 64, alloc);
@@ -1192,7 +1207,11 @@ impl World {
                     Answer::Done(rec) => {
                         let key = rec.key;
                         if !self.tables.store.iter().any(|r| r.key == key) {
-                            with alloc = heap() { self.tables.store.push(rec); }
+                            with alloc = heap() {
+                                self.tables.store.try_push(rec).map_err(|err| ConstError {
+                                    constant: item, at: None, refusal: crate::machine::scratch_failure(err.why),
+                                })?;
+                            }
                         }
                         last = Some(key);
                         settle.done();
@@ -1211,18 +1230,19 @@ impl World {
     /// `read_back`): its record placed in memory, every scalar leaf of `ty` (a type of this
     /// world's table) loaded through the unit's `Layouts`, depth first.
     #[cfg(test)]
-    pub fn read_back(&mut self, name: &str, ty: PTy) -> Result<std::vec::Vec<u64>, blaze_build::read_back::ReadBackError> {
+    pub fn read_back<T>(&mut self, name: &str, ty: PTy, inspect: impl FnOnce(&[u64]) -> T) -> Result<T, ReadBackFailure> {
         let alloc = heap();
-        let key = self.eval(name).unwrap_or_else(|e| panic!("{name}: {e}")).key;
-        let (mut ground, mut layouts, codes) = self.unit.take().expect("an evaluation made the unit");
-        let g = blaze_build::ground(self.fx.t.view(), ty, &[], &mut ground, alloc, &*self).expect("a ground type");
-        let got = {
-            let rec = self.tables.store.iter().find(|r| r.key == key).expect("stored");
+        let key = self.eval(name).map_err(ReadBackFailure::Eval)?.key;
+        let (mut ground, mut layouts, codes) = self.unit.take().ok_or(ReadBackFailure::MissingUnit)?;
+        let got = (|| {
+            let g = blaze_build::ground(self.fx.t.view(), ty, &[], &mut ground, alloc, &*self)
+                .map_err(ReadBackFailure::Ground)?;
+            let rec = self.tables.store.iter().find(|r| r.key == key).ok_or(ReadBackFailure::MissingRecord(key))?;
             let mut cx = blaze_build::layout::LayoutCx { ground: &mut ground, facts: &*self, scratch: alloc };
-            blaze_build::read_back::read_back(g, &rec.data, &mut layouts, &mut cx)
-        };
+            blaze_build::read_back::read_back(g, &rec.data, &mut layouts, &mut cx).map_err(ReadBackFailure::Read)
+        })();
         self.unit = Some((ground, layouts, codes));
-        got.map(|v| v.into_iter().collect())
+        got.map(|v| inspect(&v))
     }
 
     /// Forgets every record made (the next evaluation makes them again).
@@ -1239,16 +1259,15 @@ impl World {
 }
 
 /// The root's bytes as a little-endian integer (at most 16 bytes).
-pub fn int_of(r: &ConstRecord<Alloc<'_>>) -> u128 {
-    integer_bytes(&r.data.allocs.first().expect("fixture record root").bytes)
+pub fn int_of<'a>(r: &ConstRecord<Alloc<'a>>) -> Result<u128, Refusal<'a>> {
+    let root = r.data.allocs.first().ok_or(Refusal::Malformed { what: "fixture record without a root" })?;
+    integer_bytes(&root.bytes).ok_or(Refusal::Malformed { what: "fixture integer wider than 128 bits" })
 }
 
-fn integer_bytes(bytes: &[u8]) -> u128 {
-    let mut v = 0u128;
-    for (k, &b) in bytes.iter().enumerate().take(16) {
-        v |= u128::from(b) << (8 * k);
-    }
-    v
+fn integer_bytes(bytes: &[u8]) -> Option<u128> {
+    let mut buf = [0; 16];
+    buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+    Some(u128::from_le_bytes(buf))
 }
 
 impl LayoutFacts for World {
@@ -1280,7 +1299,7 @@ impl LayoutFacts for World {
             return Err(missing);
         }
         let bits = 8 * bytes.len();
-        let v = integer_bytes(bytes);
+        let v = integer_bytes(bytes).ok_or(missing)?;
         let signed = !matches!(self.repr(key)?.int, Some(IntRepr::Unsigned(_)));
         Ok(Some(if signed && bits < 128 { i128::from_ne_bytes((v << (128 - bits)).to_ne_bytes()) >> (128 - bits) } else { i128::from_ne_bytes(v.to_ne_bytes()) }))
     }

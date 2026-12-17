@@ -322,7 +322,7 @@ impl ImplSet<'_> {
 #[cfg(test)]
 #[test]
 fn optional_columns_must_cover_every_padded_row() {
-    use crate::prefilter::{WIDTH, filter, filter_scalar, filter_width};
+    use crate::prefilter::{WIDTH, filter, filter_n, filter_scalar};
 
     let bytes = [2u8; WIDTH * 32];
     let valid = Columns { len: 2, stride: 32, bytes: &bytes };
@@ -341,7 +341,7 @@ fn optional_columns_must_cover_every_padded_row() {
         let goal = [1u8; WIDTH];
         filter(&goal, columns, &mut out);
         filter_scalar(&goal, columns, &mut out);
-        filter_width(&goal, columns, &mut out, 32);
+        assert_eq!(filter_n::<32, _>(&goal, columns, |i| out.try_push(i).map_err(|e| e.why)), Ok(()));
         assert_eq!(out.as_slice(), &[0, 1, 0, 1, 0, 1]);
     }
 }
@@ -573,8 +573,7 @@ pub trait Log {
 
 impl Log for blaze_own::Vec<Read, blaze_own::Alloc<'_>> {
     fn note(&mut self, r: Read) -> Result<(), crate::error::SolveError> {
-        self.push(r);
-        Ok(())
+        self.try_push(r).map_err(|e| crate::error::SolveError::Allocation(e.why))
     }
 }
 

@@ -161,6 +161,7 @@ pub enum Unsupported {
 /// The solver's own failure: a bound passed or malformed input. Never a user's error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolveError {
+    Allocation(blaze_own::AllocFailure),
     Limit(Limit),
     Malformed(Malformed),
     /// A goal needs a part of Rust's semantics the solver does not port (solve.md,
@@ -179,6 +180,7 @@ pub enum SolveError {
 impl core::fmt::Display for SolveError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            SolveError::Allocation(failure) => write!(f, "blaze-solve: allocation failed: {failure:?}"),
             SolveError::Limit(l) => write!(f, "blaze-solve: bound reached: {l:?} (rule 18)"),
             SolveError::Malformed(m) => write!(f, "blaze-solve: malformed input: {m:?}"),
             SolveError::Unsupported(Unsupported::ClosureCaptureWitness(d)) => write!(f, "the structural trait of closure {d:?} needs its captured-place types and borrow modes"),

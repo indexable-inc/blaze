@@ -133,8 +133,8 @@ fn prefilter_case(t: &Tape) -> Result<(), Broke> {
         out.iter().copied().collect()
     };
     let scalar = got(&|o| prefilter::filter_scalar(&g, c, o));
-    let v16 = got(&|o| prefilter::filter_width(&g, c, o, 16));
-    let v32 = got(&|o| prefilter::filter_width(&g, c, o, 32));
+    let v16 = got(&|o| assert_eq!(prefilter::filter_n::<16, _>(&g, c, |i| o.try_push(i).map_err(|e| e.why)), Ok(())));
+    let v32 = got(&|o| assert_eq!(prefilter::filter_n::<32, _>(&g, c, |i| o.try_push(i).map_err(|e| e.why)), Ok(())));
     let auto = got(&|o| prefilter::filter(&g, c, o));
     for (name, have) in [("scalar", &scalar), ("simd16", &v16), ("simd32", &v32), ("filter", &auto)] {
         if *have != want {

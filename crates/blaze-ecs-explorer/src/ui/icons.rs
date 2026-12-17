@@ -149,16 +149,22 @@ impl Icon {
 }
 
 /// Write an inline `<svg class="ico ...">` into `out`.
-/// The renderer checks the first write failure at the enclosing CapStringWriter::finish.
-pub fn write_icon<W: core::fmt::Write>(out: &mut W, icon: Icon, size: u8, extra_cls: &str) {
-    let _ = write!(
+pub fn write_icon<W: core::fmt::Write>(out: &mut W, icon: Icon, size: u8, extra_cls: &str) -> core::fmt::Result {
+    write!(
         out,
         r#"<svg class="ico{}" width="{}" height="{}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{}</svg>"#,
         extra_cls,
         size,
         size,
         icon.body()
-    );
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn icon_reports_a_refused_write() {
+    let mut out = blaze_own::FixedString::<1>::new();
+    assert!(write_icon(&mut out, Icon::Plus, 14, "").is_err());
 }
 
 /// Pick a crisp geometric icon from a component's schema shape (purely structural, domain-agnostic).

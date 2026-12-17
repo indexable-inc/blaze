@@ -464,7 +464,7 @@ static TABLES: Tables = {
             *slot = table_index(at);
             *reason = match &entry.1 {
                 InternalOnly { reason } => Some(*reason),
-                Stable | Unstable(_) => None,
+                Stable | Unstable => None,
             };
             *row = TargetFeatureSet::EMPTY.with(feature);
             let mut names = entry.2;
@@ -517,10 +517,10 @@ static TABLES: Tables = {
     Tables { entry_of, internal_only, implied }
 };
 
-// stubs for rustc_target
+// Dispatch needs internal restrictions, but never consumes nightly gate identities.
 enum Stability {
     Stable,
-    Unstable(()),
+    Unstable,
     InternalOnly { reason: &'static str },
 }
 use Stability::*;
@@ -529,66 +529,13 @@ type ImpliedFeatures = &'static [&'static str];
 
 // spellchecker:off
 
-// stubs for rustc_target
-#[allow(non_upper_case_globals)]
-mod sym {
-    // ARM
-    pub(super) const arm_target_feature: () = ();
-    // AArch64
-    pub(super) const aarch64_unstable_target_feature: () = ();
-    pub(super) const aarch64_ver_target_feature: () = ();
-    // x86
-    pub(super) const x86_amx_intrinsics: () = ();
-    pub(super) const apx_target_feature: () = ();
-    pub(super) const avx10_target_feature: () = ();
-    pub(super) const clflushopt_target_feature: () = ();
-    pub(super) const fma4_target_feature: () = ();
-    pub(super) const ermsb_target_feature: () = ();
-    pub(super) const lahfsahf_target_feature: () = ();
-    pub(super) const movrs_target_feature: () = ();
-    pub(super) const prfchw_target_feature: () = ();
-    pub(super) const rtm_target_feature: () = ();
-    pub(super) const x87_target_feature: () = ();
-    pub(super) const xop_target_feature: () = ();
-    pub(super) const movdir64b_target_feature: () = ();
-    pub(super) const movdiri_target_feature: () = ();
-    // Hexagon
-    pub(super) const hexagon_target_feature: () = ();
-    // PowerPC
-    pub(super) const powerpc_target_feature: () = ();
-    // MIPS
-    pub(super) const mips_target_feature: () = ();
-    // NVPTX
-    pub(super) const nvptx_target_feature: () = ();
-    // RISC-V
-    pub(super) const riscv_target_feature: () = ();
-    // WASM
-    pub(super) const wasm_target_feature: () = ();
-    // BPF
-    pub(super) const bpf_target_feature: () = ();
-    // CSKY
-    pub(super) const csky_target_feature: () = ();
-    // LoongArch
-    pub(super) const loongarch_target_feature: () = ();
-    // s390x
-    pub(super) const s390x_target_feature: () = ();
-    // SPARC
-    pub(super) const sparc_target_feature: () = ();
-    // m68k
-    pub(super) const m68k_target_feature: () = ();
-    // AVR
-    pub(super) const avr_target_feature: () = ();
-    // Xtensa
-    pub(super) const xtensa_target_feature: () = ();
-}
-
-// The following code is copied verbatim from compiler/rustc_target/src/target_features.rs.
+// Adapted from compiler/rustc_target/src/target_features.rs.
 
 const ARM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("aclass", Unstable(sym::arm_target_feature), &[]),
-    ("acquire-release", Unstable(sym::arm_target_feature), &[]),
-    ("aes", Unstable(sym::arm_target_feature), &["neon"]),
+    ("aclass", Unstable, &[]),
+    ("acquire-release", Unstable, &[]),
+    ("aes", Unstable, &["neon"]),
     (
         "atomics-32",
         // Not implied by any CPU model or other feature.
@@ -597,47 +544,47 @@ const ARM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         },
         &[],
     ),
-    ("crc", Unstable(sym::arm_target_feature), &[]),
-    ("d32", Unstable(sym::arm_target_feature), &[]),
-    ("dotprod", Unstable(sym::arm_target_feature), &["neon"]),
-    ("dsp", Unstable(sym::arm_target_feature), &[]),
-    ("fp-armv8", Unstable(sym::arm_target_feature), &["vfp4"]),
-    ("fp16", Unstable(sym::arm_target_feature), &["neon"]),
-    ("fp64", Unstable(sym::arm_target_feature), &[]),
-    ("fpregs", Unstable(sym::arm_target_feature), &[]),
-    ("i8mm", Unstable(sym::arm_target_feature), &["neon"]),
-    ("mclass", Unstable(sym::arm_target_feature), &[]),
-    ("mve", Unstable(sym::arm_target_feature), &["v8.1m.main", "dsp", "fpregs"]),
-    ("mve.fp", Unstable(sym::arm_target_feature), &["mve"]),
-    ("neon", Unstable(sym::arm_target_feature), &["vfp3"]),
-    ("rclass", Unstable(sym::arm_target_feature), &[]),
-    ("sha2", Unstable(sym::arm_target_feature), &["neon"]),
+    ("crc", Unstable, &[]),
+    ("d32", Unstable, &[]),
+    ("dotprod", Unstable, &["neon"]),
+    ("dsp", Unstable, &[]),
+    ("fp-armv8", Unstable, &["vfp4"]),
+    ("fp16", Unstable, &["neon"]),
+    ("fp64", Unstable, &[]),
+    ("fpregs", Unstable, &[]),
+    ("i8mm", Unstable, &["neon"]),
+    ("mclass", Unstable, &[]),
+    ("mve", Unstable, &["v8.1m.main", "dsp", "fpregs"]),
+    ("mve.fp", Unstable, &["mve"]),
+    ("neon", Unstable, &["vfp3"]),
+    ("rclass", Unstable, &[]),
+    ("sha2", Unstable, &["neon"]),
     // This can be *disabled* on non-`hf` targets to enable the use
     // of hardfloats while keeping the softfloat ABI.
     // FIXME before stabilization: Should we expose this as a `hard-float` target feature instead of
     // matching the odd negative feature LLVM uses?
-    ("soft-float", Unstable(sym::arm_target_feature), &[]),
+    ("soft-float", Unstable, &[]),
     // This is needed for inline assembly, but shouldn't be stabilized as-is
     // since it should be enabled per-function using #[instruction_set], not
     // #[target_feature].
-    ("thumb-mode", Unstable(sym::arm_target_feature), &[]),
-    ("thumb2", Unstable(sym::arm_target_feature), &[]),
-    ("trustzone", Unstable(sym::arm_target_feature), &[]),
-    ("v5te", Unstable(sym::arm_target_feature), &[]),
-    ("v6", Unstable(sym::arm_target_feature), &["v5te"]),
-    ("v6k", Unstable(sym::arm_target_feature), &["v6"]),
-    ("v6m", Unstable(sym::arm_target_feature), &["v6"]),
-    ("v6t2", Unstable(sym::arm_target_feature), &["v6k", "v8m", "thumb2"]),
-    ("v7", Unstable(sym::arm_target_feature), &["v6t2"]),
-    ("v8", Unstable(sym::arm_target_feature), &["v7", "acquire-release"]),
-    ("v8.1m.main", Unstable(sym::arm_target_feature), &["v8m.main"]),
-    ("v8m", Unstable(sym::arm_target_feature), &["v6m"]),
-    ("v8m.main", Unstable(sym::arm_target_feature), &["v7"]),
-    ("vfp2", Unstable(sym::arm_target_feature), &["vfp2sp", "fp64"]),
-    ("vfp2sp", Unstable(sym::arm_target_feature), &["fpregs"]),
-    ("vfp3", Unstable(sym::arm_target_feature), &["vfp2", "d32"]),
-    ("vfp4", Unstable(sym::arm_target_feature), &["vfp3"]),
-    ("virtualization", Unstable(sym::arm_target_feature), &[]),
+    ("thumb-mode", Unstable, &[]),
+    ("thumb2", Unstable, &[]),
+    ("trustzone", Unstable, &[]),
+    ("v5te", Unstable, &[]),
+    ("v6", Unstable, &["v5te"]),
+    ("v6k", Unstable, &["v6"]),
+    ("v6m", Unstable, &["v6"]),
+    ("v6t2", Unstable, &["v6k", "v8m", "thumb2"]),
+    ("v7", Unstable, &["v6t2"]),
+    ("v8", Unstable, &["v7", "acquire-release"]),
+    ("v8.1m.main", Unstable, &["v8m.main"]),
+    ("v8m", Unstable, &["v6m"]),
+    ("v8m.main", Unstable, &["v7"]),
+    ("vfp2", Unstable, &["vfp2sp", "fp64"]),
+    ("vfp2sp", Unstable, &["fpregs"]),
+    ("vfp3", Unstable, &["vfp2", "d32"]),
+    ("vfp4", Unstable, &["vfp3"]),
+    ("virtualization", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
@@ -652,7 +599,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_CRC
     ("crc", Stable, &[]),
     // FEAT_CSSC
-    ("cssc", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("cssc", Unstable, &[]),
     // FEAT_DIT
     ("dit", Stable, &[]),
     // FEAT_DotProd
@@ -662,13 +609,13 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_DPB2
     ("dpb2", Stable, &["dpb"]),
     // FEAT_ECV
-    ("ecv", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("ecv", Unstable, &[]),
     // FEAT_F32MM
     ("f32mm", Stable, &["sve"]),
     // FEAT_F64MM
     ("f64mm", Stable, &["sve"]),
     // FEAT_FAMINMAX
-    ("faminmax", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("faminmax", Unstable, &[]),
     // FEAT_FCMA
     ("fcma", Stable, &["neon"]),
     // FEAT_FHM
@@ -676,7 +623,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_FLAGM
     ("flagm", Stable, &[]),
     // FEAT_FLAGM2
-    ("flagm2", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("flagm2", Unstable, &[]),
     // We forbid directly toggling just `fp-armv8`; it must be toggled with `neon`.
     (
         "fp-armv8",
@@ -685,20 +632,20 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         &[],
     ),
     // FEAT_FP8
-    ("fp8", Unstable(sym::aarch64_unstable_target_feature), &["faminmax", "lut", "bf16"]),
+    ("fp8", Unstable, &["faminmax", "lut", "bf16"]),
     // FEAT_FP8DOT2
-    ("fp8dot2", Unstable(sym::aarch64_unstable_target_feature), &["fp8dot4"]),
+    ("fp8dot2", Unstable, &["fp8dot4"]),
     // FEAT_FP8DOT4
-    ("fp8dot4", Unstable(sym::aarch64_unstable_target_feature), &["fp8fma"]),
+    ("fp8dot4", Unstable, &["fp8fma"]),
     // FEAT_FP8FMA
-    ("fp8fma", Unstable(sym::aarch64_unstable_target_feature), &["fp8"]),
+    ("fp8fma", Unstable, &["fp8"]),
     // FEAT_FP16
     // Rust ties FP and Neon: https://github.com/rust-lang/rust/pull/91608
     ("fp16", Stable, &["neon"]),
     // FEAT_FRINTTS
     ("frintts", Stable, &[]),
     // FEAT_HBC
-    ("hbc", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("hbc", Unstable, &[]),
     // FEAT_I8MM
     ("i8mm", Stable, &[]),
     // FEAT_JSCVT
@@ -709,13 +656,13 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_LSE
     ("lse", Stable, &[]),
     // FEAT_LSE2
-    ("lse2", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("lse2", Unstable, &[]),
     // FEAT_LSE128
-    ("lse128", Unstable(sym::aarch64_unstable_target_feature), &["lse"]),
+    ("lse128", Unstable, &["lse"]),
     // FEAT_LUT
-    ("lut", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("lut", Unstable, &[]),
     // FEAT_MOPS
-    ("mops", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("mops", Unstable, &[]),
     // FEAT_MTE & FEAT_MTE2
     ("mte", Stable, &[]),
     // FEAT_AdvSimd & FEAT_FP
@@ -723,7 +670,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // Backend option to turn atomic operations into an intrinsic call when `lse` is not known to be
     // available, so the intrinsic can do runtime LSE feature detection rather than unconditionally
     // using slower non-LSE operations. Unstable since it doesn't need to user-togglable.
-    ("outline-atomics", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("outline-atomics", Unstable, &[]),
     // FEAT_PAUTH (address authentication)
     ("paca", Stable, &[]),
     // FEAT_PAUTH (generic authentication)
@@ -731,7 +678,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_PAN
     ("pan", Stable, &[]),
     // FEAT_PAuth_LR
-    ("pauth-lr", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("pauth-lr", Unstable, &[]),
     // FEAT_PMUv3
     ("pmuv3", Stable, &[]),
     // FEAT_RNG
@@ -743,7 +690,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_LRCPC2
     ("rcpc2", Stable, &["rcpc"]),
     // FEAT_LRCPC3
-    ("rcpc3", Unstable(sym::aarch64_unstable_target_feature), &["rcpc2"]),
+    ("rcpc3", Unstable, &["rcpc2"]),
     // FEAT_RDM
     ("rdm", Stable, &["neon"]),
     (
@@ -761,37 +708,37 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_SM3 & FEAT_SM4
     ("sm4", Stable, &["neon"]),
     // FEAT_SME
-    ("sme", Unstable(sym::aarch64_unstable_target_feature), &["bf16"]),
+    ("sme", Unstable, &["bf16"]),
     // FEAT_SME_B16B16
-    ("sme-b16b16", Unstable(sym::aarch64_unstable_target_feature), &["bf16", "sme2", "sve-b16b16"]),
+    ("sme-b16b16", Unstable, &["bf16", "sme2", "sve-b16b16"]),
     // FEAT_SME_F8F16
-    ("sme-f8f16", Unstable(sym::aarch64_unstable_target_feature), &["sme-f8f32"]),
+    ("sme-f8f16", Unstable, &["sme-f8f32"]),
     // FEAT_SME_F8F32
-    ("sme-f8f32", Unstable(sym::aarch64_unstable_target_feature), &["sme2", "fp8"]),
+    ("sme-f8f32", Unstable, &["sme2", "fp8"]),
     // FEAT_SME_F16F16
-    ("sme-f16f16", Unstable(sym::aarch64_unstable_target_feature), &["sme2"]),
+    ("sme-f16f16", Unstable, &["sme2"]),
     // FEAT_SME_F64F64
-    ("sme-f64f64", Unstable(sym::aarch64_unstable_target_feature), &["sme"]),
+    ("sme-f64f64", Unstable, &["sme"]),
     // FEAT_SME_FA64
-    ("sme-fa64", Unstable(sym::aarch64_unstable_target_feature), &["sme", "sve2"]),
+    ("sme-fa64", Unstable, &["sme", "sve2"]),
     // FEAT_SME_I16I64
-    ("sme-i16i64", Unstable(sym::aarch64_unstable_target_feature), &["sme"]),
+    ("sme-i16i64", Unstable, &["sme"]),
     // FEAT_SME_LUTv2
-    ("sme-lutv2", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("sme-lutv2", Unstable, &[]),
     // FEAT_SME2
-    ("sme2", Unstable(sym::aarch64_unstable_target_feature), &["sme"]),
+    ("sme2", Unstable, &["sme"]),
     // FEAT_SME2p1
-    ("sme2p1", Unstable(sym::aarch64_unstable_target_feature), &["sme2"]),
+    ("sme2p1", Unstable, &["sme2"]),
     // FEAT_SPE
     ("spe", Stable, &[]),
     // FEAT_SSBS & FEAT_SSBS2
     ("ssbs", Stable, &[]),
     // FEAT_SSVE_FP8FDOT2
-    ("ssve-fp8dot2", Unstable(sym::aarch64_unstable_target_feature), &["ssve-fp8dot4"]),
+    ("ssve-fp8dot2", Unstable, &["ssve-fp8dot4"]),
     // FEAT_SSVE_FP8FDOT4
-    ("ssve-fp8dot4", Unstable(sym::aarch64_unstable_target_feature), &["ssve-fp8fma"]),
+    ("ssve-fp8dot4", Unstable, &["ssve-fp8fma"]),
     // FEAT_SSVE_FP8FMA
-    ("ssve-fp8fma", Unstable(sym::aarch64_unstable_target_feature), &["sme2", "fp8"]),
+    ("ssve-fp8fma", Unstable, &["sme2", "fp8"]),
     // FEAT_SVE
     // It was decided that SVE requires Neon: https://github.com/rust-lang/rust/pull/91608
     //
@@ -801,7 +748,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // "For backwards compatibility, Neon and VFP are required in the latest architectures."
     ("sve", Stable, &["neon", "fp16"]),
     // FEAT_SVE_B16B16 (SVE or SME Z-targeting instructions)
-    ("sve-b16b16", Unstable(sym::aarch64_unstable_target_feature), &["bf16"]),
+    ("sve-b16b16", Unstable, &["bf16"]),
     // FEAT_SVE2
     ("sve2", Stable, &["sve"]),
     // FEAT_SVE_AES & FEAT_SVE_PMULL128
@@ -813,36 +760,36 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // FEAT_SVE2_SM4
     ("sve2-sm4", Stable, &["sve2", "sm4"]),
     // FEAT_SVE2p1
-    ("sve2p1", Unstable(sym::aarch64_unstable_target_feature), &["sve2"]),
+    ("sve2p1", Unstable, &["sve2"]),
     // FEAT_TME
     ("tme", Stable, &[]),
     (
         "v8.1a",
-        Unstable(sym::aarch64_ver_target_feature),
+        Unstable,
         &["crc", "lse", "rdm", "pan", "lor", "vh"],
     ),
-    ("v8.2a", Unstable(sym::aarch64_ver_target_feature), &["v8.1a", "ras", "dpb"]),
+    ("v8.2a", Unstable, &["v8.1a", "ras", "dpb"]),
     (
         "v8.3a",
-        Unstable(sym::aarch64_ver_target_feature),
+        Unstable,
         &["v8.2a", "rcpc", "paca", "pacg", "jsconv"],
     ),
-    ("v8.4a", Unstable(sym::aarch64_ver_target_feature), &["v8.3a", "dotprod", "dit", "flagm"]),
-    ("v8.5a", Unstable(sym::aarch64_ver_target_feature), &["v8.4a", "ssbs", "sb", "dpb2", "bti"]),
-    ("v8.6a", Unstable(sym::aarch64_ver_target_feature), &["v8.5a", "bf16", "i8mm"]),
-    ("v8.7a", Unstable(sym::aarch64_ver_target_feature), &["v8.6a", "wfxt"]),
-    ("v8.8a", Unstable(sym::aarch64_ver_target_feature), &["v8.7a", "hbc", "mops"]),
-    ("v8.9a", Unstable(sym::aarch64_ver_target_feature), &["v8.8a", "cssc"]),
-    ("v9.1a", Unstable(sym::aarch64_ver_target_feature), &["v9a", "v8.6a"]),
-    ("v9.2a", Unstable(sym::aarch64_ver_target_feature), &["v9.1a", "v8.7a"]),
-    ("v9.3a", Unstable(sym::aarch64_ver_target_feature), &["v9.2a", "v8.8a"]),
-    ("v9.4a", Unstable(sym::aarch64_ver_target_feature), &["v9.3a", "v8.9a"]),
-    ("v9.5a", Unstable(sym::aarch64_ver_target_feature), &["v9.4a"]),
-    ("v9a", Unstable(sym::aarch64_ver_target_feature), &["v8.5a"]),
+    ("v8.4a", Unstable, &["v8.3a", "dotprod", "dit", "flagm"]),
+    ("v8.5a", Unstable, &["v8.4a", "ssbs", "sb", "dpb2", "bti"]),
+    ("v8.6a", Unstable, &["v8.5a", "bf16", "i8mm"]),
+    ("v8.7a", Unstable, &["v8.6a", "wfxt"]),
+    ("v8.8a", Unstable, &["v8.7a", "hbc", "mops"]),
+    ("v8.9a", Unstable, &["v8.8a", "cssc"]),
+    ("v9.1a", Unstable, &["v9a", "v8.6a"]),
+    ("v9.2a", Unstable, &["v9.1a", "v8.7a"]),
+    ("v9.3a", Unstable, &["v9.2a", "v8.8a"]),
+    ("v9.4a", Unstable, &["v9.3a", "v8.9a"]),
+    ("v9.5a", Unstable, &["v9.4a"]),
+    ("v9a", Unstable, &["v8.5a"]),
     // FEAT_VHE
     ("vh", Stable, &[]),
     // FEAT_WFxT
-    ("wfxt", Unstable(sym::aarch64_unstable_target_feature), &[]),
+    ("wfxt", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
@@ -850,20 +797,20 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
     ("adx", Stable, &[]),
     ("aes", Stable, &["sse2"]),
-    ("amx-avx512", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-bf16", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-complex", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-fp8", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-fp16", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-int8", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-movrs", Unstable(sym::x86_amx_intrinsics), &["amx-tile"]),
-    ("amx-tile", Unstable(sym::x86_amx_intrinsics), &[]),
-    ("apxf", Unstable(sym::apx_target_feature), &[]),
+    ("amx-avx512", Unstable, &["amx-tile"]),
+    ("amx-bf16", Unstable, &["amx-tile"]),
+    ("amx-complex", Unstable, &["amx-tile"]),
+    ("amx-fp8", Unstable, &["amx-tile"]),
+    ("amx-fp16", Unstable, &["amx-tile"]),
+    ("amx-int8", Unstable, &["amx-tile"]),
+    ("amx-movrs", Unstable, &["amx-tile"]),
+    ("amx-tile", Unstable, &[]),
+    ("apxf", Unstable, &[]),
     ("avx", Stable, &["sse4.2"]),
     ("avx2", Stable, &["avx"]),
     (
         "avx10.1",
-        Unstable(sym::avx10_target_feature),
+        Unstable,
         &[
             "avx512bf16",
             "avx512bitalg",
@@ -882,7 +829,7 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ),
     (
         "avx10.2",
-        Unstable(sym::avx10_target_feature),
+        Unstable,
         &["avx10.1", "avxvnni", "avxvnniint8", "avxvnniint16"],
     ),
     ("avx512bf16", Stable, &["avx512bw"]),
@@ -906,24 +853,24 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("avxvnniint16", Stable, &["avx2"]),
     ("bmi1", Stable, &[]),
     ("bmi2", Stable, &[]),
-    ("clflushopt", Unstable(sym::clflushopt_target_feature), &[]),
+    ("clflushopt", Unstable, &[]),
     ("cmpxchg16b", Stable, &[]),
-    ("ermsb", Unstable(sym::ermsb_target_feature), &[]),
+    ("ermsb", Unstable, &[]),
     ("f16c", Stable, &["avx"]),
     ("fma", Stable, &["avx"]),
-    ("fma4", Unstable(sym::fma4_target_feature), &["avx", "sse4a"]),
+    ("fma4", Unstable, &["avx", "sse4a"]),
     ("fxsr", Stable, &[]),
     ("gfni", Stable, &["sse2"]),
     ("kl", Stable, &["sse2"]),
-    ("lahfsahf", Unstable(sym::lahfsahf_target_feature), &[]),
+    ("lahfsahf", Unstable, &[]),
     ("lzcnt", Stable, &[]),
     ("movbe", Stable, &[]),
-    ("movdir64b", Unstable(sym::movdir64b_target_feature), &[]),
-    ("movdiri", Unstable(sym::movdiri_target_feature), &[]),
-    ("movrs", Unstable(sym::movrs_target_feature), &[]),
+    ("movdir64b", Unstable, &[]),
+    ("movdiri", Unstable, &[]),
+    ("movrs", Unstable, &[]),
     ("pclmulqdq", Stable, &["sse2"]),
     ("popcnt", Stable, &[]),
-    ("prfchw", Unstable(sym::prfchw_target_feature), &[]),
+    ("prfchw", Unstable, &[]),
     ("rdrand", Stable, &[]),
     ("rdseed", Stable, &[]),
     (
@@ -950,7 +897,7 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         },
         &[],
     ),
-    ("rtm", Unstable(sym::rtm_target_feature), &[]),
+    ("rtm", Unstable, &[]),
     ("sha", Stable, &["sse2"]),
     ("sha512", Stable, &["avx2"]),
     ("sm3", Stable, &["avx"]),
@@ -972,8 +919,8 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("vaes", Stable, &["avx2", "aes"]),
     ("vpclmulqdq", Stable, &["avx", "pclmulqdq"]),
     ("widekl", Stable, &["kl"]),
-    ("x87", Unstable(sym::x87_target_feature), &[]),
-    ("xop", Unstable(sym::xop_target_feature), &["fma4", "avx", "sse4a"]),
+    ("x87", Unstable, &[]),
+    ("xop", Unstable, &["fma4", "avx", "sse4a"]),
     ("xsave", Stable, &[]),
     ("xsavec", Stable, &["xsave"]),
     ("xsaveopt", Stable, &["xsave"]),
@@ -983,35 +930,35 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
 
 const HEXAGON_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("audio", Unstable(sym::hexagon_target_feature), &[]),
-    ("hvx", Unstable(sym::hexagon_target_feature), &[]),
-    ("hvx-ieee-fp", Unstable(sym::hexagon_target_feature), &["hvx"]),
-    ("hvx-length64b", Unstable(sym::hexagon_target_feature), &["hvx"]),
-    ("hvx-length128b", Unstable(sym::hexagon_target_feature), &["hvx"]),
-    ("hvx-qfloat", Unstable(sym::hexagon_target_feature), &["hvx"]),
-    ("hvxv60", Unstable(sym::hexagon_target_feature), &["hvx"]),
-    ("hvxv62", Unstable(sym::hexagon_target_feature), &["hvxv60"]),
-    ("hvxv65", Unstable(sym::hexagon_target_feature), &["hvxv62"]),
-    ("hvxv66", Unstable(sym::hexagon_target_feature), &["hvxv65", "zreg"]),
-    ("hvxv67", Unstable(sym::hexagon_target_feature), &["hvxv66"]),
-    ("hvxv68", Unstable(sym::hexagon_target_feature), &["hvxv67"]),
-    ("hvxv69", Unstable(sym::hexagon_target_feature), &["hvxv68"]),
-    ("hvxv71", Unstable(sym::hexagon_target_feature), &["hvxv69"]),
-    ("hvxv73", Unstable(sym::hexagon_target_feature), &["hvxv71"]),
-    ("hvxv75", Unstable(sym::hexagon_target_feature), &["hvxv73"]),
-    ("hvxv79", Unstable(sym::hexagon_target_feature), &["hvxv75"]),
-    ("v60", Unstable(sym::hexagon_target_feature), &[]),
-    ("v62", Unstable(sym::hexagon_target_feature), &["v60"]),
-    ("v65", Unstable(sym::hexagon_target_feature), &["v62"]),
-    ("v66", Unstable(sym::hexagon_target_feature), &["v65"]),
-    ("v67", Unstable(sym::hexagon_target_feature), &["v66"]),
-    ("v68", Unstable(sym::hexagon_target_feature), &["v67"]),
-    ("v69", Unstable(sym::hexagon_target_feature), &["v68"]),
-    ("v71", Unstable(sym::hexagon_target_feature), &["v69"]),
-    ("v73", Unstable(sym::hexagon_target_feature), &["v71"]),
-    ("v75", Unstable(sym::hexagon_target_feature), &["v73"]),
-    ("v79", Unstable(sym::hexagon_target_feature), &["v75"]),
-    ("zreg", Unstable(sym::hexagon_target_feature), &[]),
+    ("audio", Unstable, &[]),
+    ("hvx", Unstable, &[]),
+    ("hvx-ieee-fp", Unstable, &["hvx"]),
+    ("hvx-length64b", Unstable, &["hvx"]),
+    ("hvx-length128b", Unstable, &["hvx"]),
+    ("hvx-qfloat", Unstable, &["hvx"]),
+    ("hvxv60", Unstable, &["hvx"]),
+    ("hvxv62", Unstable, &["hvxv60"]),
+    ("hvxv65", Unstable, &["hvxv62"]),
+    ("hvxv66", Unstable, &["hvxv65", "zreg"]),
+    ("hvxv67", Unstable, &["hvxv66"]),
+    ("hvxv68", Unstable, &["hvxv67"]),
+    ("hvxv69", Unstable, &["hvxv68"]),
+    ("hvxv71", Unstable, &["hvxv69"]),
+    ("hvxv73", Unstable, &["hvxv71"]),
+    ("hvxv75", Unstable, &["hvxv73"]),
+    ("hvxv79", Unstable, &["hvxv75"]),
+    ("v60", Unstable, &[]),
+    ("v62", Unstable, &["v60"]),
+    ("v65", Unstable, &["v62"]),
+    ("v66", Unstable, &["v65"]),
+    ("v67", Unstable, &["v66"]),
+    ("v68", Unstable, &["v67"]),
+    ("v69", Unstable, &["v68"]),
+    ("v71", Unstable, &["v69"]),
+    ("v73", Unstable, &["v71"]),
+    ("v75", Unstable, &["v73"]),
+    ("v79", Unstable, &["v75"]),
+    ("zreg", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
@@ -1019,80 +966,80 @@ const POWERPC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // If you are thinking of adding "efpu2" here, please double-check that it really does not
     // affect the ABI.
     // tidy-alphabetical-start
-    ("altivec", Unstable(sym::powerpc_target_feature), &[]),
+    ("altivec", Unstable, &[]),
     (
         "hard-float",
         // Pinned down by [`Target::abi_required_features`].
         InternalOnly { reason: "unsupported ABI-configuration feature" },
         &[],
     ),
-    ("msync", Unstable(sym::powerpc_target_feature), &[]),
-    ("partword-atomics", Unstable(sym::powerpc_target_feature), &[]),
-    ("power8-altivec", Unstable(sym::powerpc_target_feature), &["altivec"]),
-    ("power8-crypto", Unstable(sym::powerpc_target_feature), &["power8-altivec"]),
-    ("power8-vector", Unstable(sym::powerpc_target_feature), &["vsx", "power8-altivec"]),
-    ("power9-altivec", Unstable(sym::powerpc_target_feature), &["power8-altivec"]),
-    ("power9-vector", Unstable(sym::powerpc_target_feature), &["power8-vector", "power9-altivec"]),
-    ("power10-vector", Unstable(sym::powerpc_target_feature), &["power9-vector"]),
-    ("quadword-atomics", Unstable(sym::powerpc_target_feature), &[]),
+    ("msync", Unstable, &[]),
+    ("partword-atomics", Unstable, &[]),
+    ("power8-altivec", Unstable, &["altivec"]),
+    ("power8-crypto", Unstable, &["power8-altivec"]),
+    ("power8-vector", Unstable, &["vsx", "power8-altivec"]),
+    ("power9-altivec", Unstable, &["power8-altivec"]),
+    ("power9-vector", Unstable, &["power8-vector", "power9-altivec"]),
+    ("power10-vector", Unstable, &["power9-vector"]),
+    ("quadword-atomics", Unstable, &[]),
     (
         "spe",
         // Pinned down by [`Target::abi_required_features`].
         InternalOnly { reason: "unsupported ABI-configuration feature" },
         &[],
     ),
-    ("vsx", Unstable(sym::powerpc_target_feature), &["altivec"]),
+    ("vsx", Unstable, &["altivec"]),
     // tidy-alphabetical-end
 ];
 
 const MIPS_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("fp64", Unstable(sym::mips_target_feature), &[]),
+    ("fp64", Unstable, &[]),
     // FIXME(#150253): msa requires either fp64 or no hard float support at all: LLVM requires fp64
     // FIXME(#150253): msa requires revision 5 or greater (mips32r5/mips64r5 in LLVM)
-    ("msa", Unstable(sym::mips_target_feature), &[]),
-    ("virt", Unstable(sym::mips_target_feature), &[]),
+    ("msa", Unstable, &[]),
+    ("virt", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
 const NVPTX_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("sm_70", Unstable(sym::nvptx_target_feature), &[]),
-    ("sm_72", Unstable(sym::nvptx_target_feature), &["sm_70"]),
-    ("sm_75", Unstable(sym::nvptx_target_feature), &["sm_72"]),
-    ("sm_80", Unstable(sym::nvptx_target_feature), &["sm_75"]),
-    ("sm_86", Unstable(sym::nvptx_target_feature), &["sm_80"]),
-    ("sm_87", Unstable(sym::nvptx_target_feature), &["sm_86"]),
-    ("sm_89", Unstable(sym::nvptx_target_feature), &["sm_87"]),
-    ("sm_90", Unstable(sym::nvptx_target_feature), &["sm_89"]),
-    ("sm_90a", Unstable(sym::nvptx_target_feature), &["sm_90"]),
+    ("sm_70", Unstable, &[]),
+    ("sm_72", Unstable, &["sm_70"]),
+    ("sm_75", Unstable, &["sm_72"]),
+    ("sm_80", Unstable, &["sm_75"]),
+    ("sm_86", Unstable, &["sm_80"]),
+    ("sm_87", Unstable, &["sm_86"]),
+    ("sm_89", Unstable, &["sm_87"]),
+    ("sm_90", Unstable, &["sm_89"]),
+    ("sm_90a", Unstable, &["sm_90"]),
     // tidy-alphabetical-end
     // tidy-alphabetical-start
-    ("sm_100", Unstable(sym::nvptx_target_feature), &["sm_90"]),
-    ("sm_100a", Unstable(sym::nvptx_target_feature), &["sm_100"]),
-    ("sm_101", Unstable(sym::nvptx_target_feature), &["sm_100"]),
-    ("sm_101a", Unstable(sym::nvptx_target_feature), &["sm_101"]),
-    ("sm_120", Unstable(sym::nvptx_target_feature), &["sm_101"]),
-    ("sm_120a", Unstable(sym::nvptx_target_feature), &["sm_120"]),
+    ("sm_100", Unstable, &["sm_90"]),
+    ("sm_100a", Unstable, &["sm_100"]),
+    ("sm_101", Unstable, &["sm_100"]),
+    ("sm_101a", Unstable, &["sm_101"]),
+    ("sm_120", Unstable, &["sm_101"]),
+    ("sm_120a", Unstable, &["sm_120"]),
     // tidy-alphabetical-end
     // tidy-alphabetical-start
-    ("ptx70", Unstable(sym::nvptx_target_feature), &[]),
-    ("ptx71", Unstable(sym::nvptx_target_feature), &["ptx70"]),
-    ("ptx72", Unstable(sym::nvptx_target_feature), &["ptx71"]),
-    ("ptx73", Unstable(sym::nvptx_target_feature), &["ptx72"]),
-    ("ptx74", Unstable(sym::nvptx_target_feature), &["ptx73"]),
-    ("ptx75", Unstable(sym::nvptx_target_feature), &["ptx74"]),
-    ("ptx76", Unstable(sym::nvptx_target_feature), &["ptx75"]),
-    ("ptx77", Unstable(sym::nvptx_target_feature), &["ptx76"]),
-    ("ptx78", Unstable(sym::nvptx_target_feature), &["ptx77"]),
-    ("ptx80", Unstable(sym::nvptx_target_feature), &["ptx78"]),
-    ("ptx81", Unstable(sym::nvptx_target_feature), &["ptx80"]),
-    ("ptx82", Unstable(sym::nvptx_target_feature), &["ptx81"]),
-    ("ptx83", Unstable(sym::nvptx_target_feature), &["ptx82"]),
-    ("ptx84", Unstable(sym::nvptx_target_feature), &["ptx83"]),
-    ("ptx85", Unstable(sym::nvptx_target_feature), &["ptx84"]),
-    ("ptx86", Unstable(sym::nvptx_target_feature), &["ptx85"]),
-    ("ptx87", Unstable(sym::nvptx_target_feature), &["ptx86"]),
+    ("ptx70", Unstable, &[]),
+    ("ptx71", Unstable, &["ptx70"]),
+    ("ptx72", Unstable, &["ptx71"]),
+    ("ptx73", Unstable, &["ptx72"]),
+    ("ptx74", Unstable, &["ptx73"]),
+    ("ptx75", Unstable, &["ptx74"]),
+    ("ptx76", Unstable, &["ptx75"]),
+    ("ptx77", Unstable, &["ptx76"]),
+    ("ptx78", Unstable, &["ptx77"]),
+    ("ptx80", Unstable, &["ptx78"]),
+    ("ptx81", Unstable, &["ptx80"]),
+    ("ptx82", Unstable, &["ptx81"]),
+    ("ptx83", Unstable, &["ptx82"]),
+    ("ptx84", Unstable, &["ptx83"]),
+    ("ptx85", Unstable, &["ptx84"]),
+    ("ptx86", Unstable, &["ptx85"]),
+    ("ptx87", Unstable, &["ptx86"]),
     // tidy-alphabetical-end
 ];
 
@@ -1102,7 +1049,7 @@ const RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("b", Stable, &["zba", "zbb", "zbs"]),
     ("c", Stable, &["zca"]),
     ("d", Stable, &["f"]),
-    ("e", Unstable(sym::riscv_target_feature), &[]), // negative feature! needs special care.
+    ("e", Unstable, &[]), // negative feature! needs special care.
     ("f", Stable, &["zicsr"]),
     (
         "forced-atomics",
@@ -1120,10 +1067,10 @@ const RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     //
     // See discussion in the PR adding Zmmul: https://github.com/rust-lang/rust/pull/162552
     ("m", Stable, &["zmmul"]),
-    ("relax", Unstable(sym::riscv_target_feature), &[]),
+    ("relax", Unstable, &[]),
     (
         "rva23u64",
-        Unstable(sym::riscv_target_feature),
+        Unstable,
         &[
             "m",
             "a",
@@ -1163,10 +1110,10 @@ const RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
             "supm",
         ],
     ),
-    ("supm", Unstable(sym::riscv_target_feature), &[]),
-    ("unaligned-scalar-mem", Unstable(sym::riscv_target_feature), &[]),
-    ("unaligned-vector-mem", Unstable(sym::riscv_target_feature), &[]),
-    ("v", Unstable(sym::riscv_target_feature), &["zvl128b", "zve64d"]),
+    ("supm", Unstable, &[]),
+    ("unaligned-scalar-mem", Unstable, &[]),
+    ("unaligned-vector-mem", Unstable, &[]),
+    ("v", Unstable, &["zvl128b", "zve64d"]),
     ("za64rs", Stable, &["za128rs"]), // Za64rs ⊃ Za128rs
     ("za128rs", Stable, &[]),
     ("zaamo", Stable, &[]),
@@ -1185,14 +1132,14 @@ const RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("zca", Stable, &[]),
     ("zcb", Stable, &["zca"]),
     ("zcmop", Stable, &["zca"]),
-    ("zdinx", Unstable(sym::riscv_target_feature), &["zfinx"]),
-    ("zfa", Unstable(sym::riscv_target_feature), &["f"]),
-    ("zfbfmin", Unstable(sym::riscv_target_feature), &["f"]), // and a subset of Zfhmin
-    ("zfh", Unstable(sym::riscv_target_feature), &["zfhmin"]),
-    ("zfhmin", Unstable(sym::riscv_target_feature), &["f"]),
-    ("zfinx", Unstable(sym::riscv_target_feature), &["zicsr"]),
-    ("zhinx", Unstable(sym::riscv_target_feature), &["zhinxmin"]),
-    ("zhinxmin", Unstable(sym::riscv_target_feature), &["zfinx"]),
+    ("zdinx", Unstable, &["zfinx"]),
+    ("zfa", Unstable, &["f"]),
+    ("zfbfmin", Unstable, &["f"]), // and a subset of Zfhmin
+    ("zfh", Unstable, &["zfhmin"]),
+    ("zfhmin", Unstable, &["f"]),
+    ("zfinx", Unstable, &["zicsr"]),
+    ("zhinx", Unstable, &["zhinxmin"]),
+    ("zhinxmin", Unstable, &["zfinx"]),
     ("zic64b", Stable, &[]),
     ("zicbom", Stable, &[]),
     ("zicbop", Stable, &[]),
@@ -1213,62 +1160,62 @@ const RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("zkn", Stable, &["zbkb", "zbkc", "zbkx", "zkne", "zknd", "zknh"]),
     ("zknd", Stable, &["zkne_or_zknd"]),
     ("zkne", Stable, &["zkne_or_zknd"]),
-    ("zkne_or_zknd", Unstable(sym::riscv_target_feature), &[]), // Not an extension
+    ("zkne_or_zknd", Unstable, &[]), // Not an extension
     ("zknh", Stable, &[]),
     ("zkr", Stable, &[]),
     ("zks", Stable, &["zbkb", "zbkc", "zbkx", "zksed", "zksh"]),
     ("zksed", Stable, &[]),
     ("zksh", Stable, &[]),
     ("zkt", Stable, &[]),
-    ("zmmul", Unstable(sym::riscv_target_feature), &[]),
+    ("zmmul", Unstable, &[]),
     ("ztso", Stable, &[]),
-    ("zvbb", Unstable(sym::riscv_target_feature), &["zvkb"]), // Zvbb ⊃ Zvkb
-    ("zvbc", Unstable(sym::riscv_target_feature), &["zve64x"]),
-    ("zve32f", Unstable(sym::riscv_target_feature), &["zve32x", "f"]),
-    ("zve32x", Unstable(sym::riscv_target_feature), &["zvl32b", "zicsr"]),
-    ("zve64d", Unstable(sym::riscv_target_feature), &["zve64f", "d"]),
-    ("zve64f", Unstable(sym::riscv_target_feature), &["zve32f", "zve64x"]),
-    ("zve64x", Unstable(sym::riscv_target_feature), &["zve32x", "zvl64b"]),
-    ("zvfbfmin", Unstable(sym::riscv_target_feature), &["zve32f"]),
-    ("zvfbfwma", Unstable(sym::riscv_target_feature), &["zfbfmin", "zvfbfmin"]),
-    ("zvfh", Unstable(sym::riscv_target_feature), &["zvfhmin", "zve32f", "zfhmin"]), // Zvfh ⊃ Zvfhmin
-    ("zvfhmin", Unstable(sym::riscv_target_feature), &["zve32f"]),
-    ("zvkb", Unstable(sym::riscv_target_feature), &["zve32x"]),
-    ("zvkg", Unstable(sym::riscv_target_feature), &["zve32x"]),
-    ("zvkn", Unstable(sym::riscv_target_feature), &["zvkned", "zvknhb", "zvkb", "zvkt"]),
-    ("zvknc", Unstable(sym::riscv_target_feature), &["zvkn", "zvbc"]),
-    ("zvkned", Unstable(sym::riscv_target_feature), &["zve32x"]),
-    ("zvkng", Unstable(sym::riscv_target_feature), &["zvkn", "zvkg"]),
-    ("zvknha", Unstable(sym::riscv_target_feature), &["zve32x"]),
-    ("zvknhb", Unstable(sym::riscv_target_feature), &["zvknha", "zve64x"]), // Zvknhb ⊃ Zvknha
-    ("zvks", Unstable(sym::riscv_target_feature), &["zvksed", "zvksh", "zvkb", "zvkt"]),
-    ("zvksc", Unstable(sym::riscv_target_feature), &["zvks", "zvbc"]),
-    ("zvksed", Unstable(sym::riscv_target_feature), &["zve32x"]),
-    ("zvksg", Unstable(sym::riscv_target_feature), &["zvks", "zvkg"]),
-    ("zvksh", Unstable(sym::riscv_target_feature), &["zve32x"]),
-    ("zvkt", Unstable(sym::riscv_target_feature), &[]),
-    ("zvl32b", Unstable(sym::riscv_target_feature), &[]),
-    ("zvl64b", Unstable(sym::riscv_target_feature), &["zvl32b"]),
-    ("zvl128b", Unstable(sym::riscv_target_feature), &["zvl64b"]),
-    ("zvl256b", Unstable(sym::riscv_target_feature), &["zvl128b"]),
-    ("zvl512b", Unstable(sym::riscv_target_feature), &["zvl256b"]),
-    ("zvl1024b", Unstable(sym::riscv_target_feature), &["zvl512b"]),
-    ("zvl2048b", Unstable(sym::riscv_target_feature), &["zvl1024b"]),
-    ("zvl4096b", Unstable(sym::riscv_target_feature), &["zvl2048b"]),
-    ("zvl8192b", Unstable(sym::riscv_target_feature), &["zvl4096b"]),
-    ("zvl16384b", Unstable(sym::riscv_target_feature), &["zvl8192b"]),
-    ("zvl32768b", Unstable(sym::riscv_target_feature), &["zvl16384b"]),
-    ("zvl65536b", Unstable(sym::riscv_target_feature), &["zvl32768b"]),
+    ("zvbb", Unstable, &["zvkb"]), // Zvbb ⊃ Zvkb
+    ("zvbc", Unstable, &["zve64x"]),
+    ("zve32f", Unstable, &["zve32x", "f"]),
+    ("zve32x", Unstable, &["zvl32b", "zicsr"]),
+    ("zve64d", Unstable, &["zve64f", "d"]),
+    ("zve64f", Unstable, &["zve32f", "zve64x"]),
+    ("zve64x", Unstable, &["zve32x", "zvl64b"]),
+    ("zvfbfmin", Unstable, &["zve32f"]),
+    ("zvfbfwma", Unstable, &["zfbfmin", "zvfbfmin"]),
+    ("zvfh", Unstable, &["zvfhmin", "zve32f", "zfhmin"]), // Zvfh ⊃ Zvfhmin
+    ("zvfhmin", Unstable, &["zve32f"]),
+    ("zvkb", Unstable, &["zve32x"]),
+    ("zvkg", Unstable, &["zve32x"]),
+    ("zvkn", Unstable, &["zvkned", "zvknhb", "zvkb", "zvkt"]),
+    ("zvknc", Unstable, &["zvkn", "zvbc"]),
+    ("zvkned", Unstable, &["zve32x"]),
+    ("zvkng", Unstable, &["zvkn", "zvkg"]),
+    ("zvknha", Unstable, &["zve32x"]),
+    ("zvknhb", Unstable, &["zvknha", "zve64x"]), // Zvknhb ⊃ Zvknha
+    ("zvks", Unstable, &["zvksed", "zvksh", "zvkb", "zvkt"]),
+    ("zvksc", Unstable, &["zvks", "zvbc"]),
+    ("zvksed", Unstable, &["zve32x"]),
+    ("zvksg", Unstable, &["zvks", "zvkg"]),
+    ("zvksh", Unstable, &["zve32x"]),
+    ("zvkt", Unstable, &[]),
+    ("zvl32b", Unstable, &[]),
+    ("zvl64b", Unstable, &["zvl32b"]),
+    ("zvl128b", Unstable, &["zvl64b"]),
+    ("zvl256b", Unstable, &["zvl128b"]),
+    ("zvl512b", Unstable, &["zvl256b"]),
+    ("zvl1024b", Unstable, &["zvl512b"]),
+    ("zvl2048b", Unstable, &["zvl1024b"]),
+    ("zvl4096b", Unstable, &["zvl2048b"]),
+    ("zvl8192b", Unstable, &["zvl4096b"]),
+    ("zvl16384b", Unstable, &["zvl8192b"]),
+    ("zvl32768b", Unstable, &["zvl16384b"]),
+    ("zvl65536b", Unstable, &["zvl32768b"]),
     // tidy-alphabetical-end
 ];
 
 const WASM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("atomics", Unstable(sym::wasm_target_feature), &[]),
+    ("atomics", Unstable, &[]),
     ("bulk-memory", Stable, &[]),
-    ("exception-handling", Unstable(sym::wasm_target_feature), &[]),
+    ("exception-handling", Unstable, &[]),
     ("extended-const", Stable, &[]),
-    ("gc", Unstable(sym::wasm_target_feature), &["reference-types"]),
+    ("gc", Unstable, &["reference-types"]),
     ("multivalue", Stable, &[]),
     ("mutable-globals", Stable, &[]),
     ("nontrapping-fptoint", Stable, &[]),
@@ -1277,65 +1224,65 @@ const WASM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("sign-ext", Stable, &[]),
     ("simd128", Stable, &[]),
     ("tail-call", Stable, &[]),
-    ("wide-arithmetic", Unstable(sym::wasm_target_feature), &[]),
+    ("wide-arithmetic", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
 const BPF_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
-    ("alu32", Unstable(sym::bpf_target_feature), &[]),
-    ("allows-misaligned-mem-access", Unstable(sym::bpf_target_feature), &[]),
+    ("alu32", Unstable, &[]),
+    ("allows-misaligned-mem-access", Unstable, &[]),
 ];
 
 const CSKY_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("2e3", Unstable(sym::csky_target_feature), &["e2"]),
-    ("3e3r1", Unstable(sym::csky_target_feature), &[]),
-    ("3e3r2", Unstable(sym::csky_target_feature), &["3e3r1", "doloop"]),
-    ("3e3r3", Unstable(sym::csky_target_feature), &["doloop"]),
-    ("3e7", Unstable(sym::csky_target_feature), &["2e3"]),
-    ("7e10", Unstable(sym::csky_target_feature), &["3e7"]),
-    ("10e60", Unstable(sym::csky_target_feature), &["7e10"]),
-    ("cache", Unstable(sym::csky_target_feature), &[]),
-    ("doloop", Unstable(sym::csky_target_feature), &[]),
-    ("dsp1e2", Unstable(sym::csky_target_feature), &[]),
-    ("dspe60", Unstable(sym::csky_target_feature), &[]),
-    ("e1", Unstable(sym::csky_target_feature), &["elrw"]),
-    ("e2", Unstable(sym::csky_target_feature), &["e2"]),
-    ("edsp", Unstable(sym::csky_target_feature), &[]),
-    ("elrw", Unstable(sym::csky_target_feature), &[]),
-    ("float1e2", Unstable(sym::csky_target_feature), &[]),
-    ("float1e3", Unstable(sym::csky_target_feature), &[]),
-    ("float3e4", Unstable(sym::csky_target_feature), &[]),
-    ("float7e60", Unstable(sym::csky_target_feature), &[]),
-    ("floate1", Unstable(sym::csky_target_feature), &[]),
-    ("hard-tp", Unstable(sym::csky_target_feature), &[]),
-    ("high-registers", Unstable(sym::csky_target_feature), &[]),
-    ("hwdiv", Unstable(sym::csky_target_feature), &[]),
-    ("mp", Unstable(sym::csky_target_feature), &["2e3"]),
-    ("mp1e2", Unstable(sym::csky_target_feature), &["3e7"]),
-    ("nvic", Unstable(sym::csky_target_feature), &[]),
-    ("trust", Unstable(sym::csky_target_feature), &[]),
-    ("vdsp2e60f", Unstable(sym::csky_target_feature), &[]),
-    ("vdspv1", Unstable(sym::csky_target_feature), &[]),
-    ("vdspv2", Unstable(sym::csky_target_feature), &[]),
+    ("2e3", Unstable, &["e2"]),
+    ("3e3r1", Unstable, &[]),
+    ("3e3r2", Unstable, &["3e3r1", "doloop"]),
+    ("3e3r3", Unstable, &["doloop"]),
+    ("3e7", Unstable, &["2e3"]),
+    ("7e10", Unstable, &["3e7"]),
+    ("10e60", Unstable, &["7e10"]),
+    ("cache", Unstable, &[]),
+    ("doloop", Unstable, &[]),
+    ("dsp1e2", Unstable, &[]),
+    ("dspe60", Unstable, &[]),
+    ("e1", Unstable, &["elrw"]),
+    ("e2", Unstable, &["e2"]),
+    ("edsp", Unstable, &[]),
+    ("elrw", Unstable, &[]),
+    ("float1e2", Unstable, &[]),
+    ("float1e3", Unstable, &[]),
+    ("float3e4", Unstable, &[]),
+    ("float7e60", Unstable, &[]),
+    ("floate1", Unstable, &[]),
+    ("hard-tp", Unstable, &[]),
+    ("high-registers", Unstable, &[]),
+    ("hwdiv", Unstable, &[]),
+    ("mp", Unstable, &["2e3"]),
+    ("mp1e2", Unstable, &["3e7"]),
+    ("nvic", Unstable, &[]),
+    ("trust", Unstable, &[]),
+    ("vdsp2e60f", Unstable, &[]),
+    ("vdspv1", Unstable, &[]),
+    ("vdspv2", Unstable, &[]),
     // tidy-alphabetical-end
     //fpu
     // tidy-alphabetical-start
-    ("fdivdu", Unstable(sym::csky_target_feature), &[]),
-    ("fpuv2_df", Unstable(sym::csky_target_feature), &[]),
-    ("fpuv2_sf", Unstable(sym::csky_target_feature), &[]),
-    ("fpuv3_df", Unstable(sym::csky_target_feature), &[]),
-    ("fpuv3_hf", Unstable(sym::csky_target_feature), &[]),
-    ("fpuv3_hi", Unstable(sym::csky_target_feature), &[]),
-    ("fpuv3_sf", Unstable(sym::csky_target_feature), &[]),
-    ("hard-float", Unstable(sym::csky_target_feature), &[]),
-    ("hard-float-abi", Unstable(sym::csky_target_feature), &[]),
+    ("fdivdu", Unstable, &[]),
+    ("fpuv2_df", Unstable, &[]),
+    ("fpuv2_sf", Unstable, &[]),
+    ("fpuv3_df", Unstable, &[]),
+    ("fpuv3_hf", Unstable, &[]),
+    ("fpuv3_hi", Unstable, &[]),
+    ("fpuv3_sf", Unstable, &[]),
+    ("hard-float", Unstable, &[]),
+    ("hard-float-abi", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
 const LOONGARCH_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("32s", Unstable(sym::loongarch_target_feature), &[]),
+    ("32s", Unstable, &[]),
     ("d", Stable, &["f"]),
     ("div32", Stable, &[]),
     ("f", Stable, &[]),
@@ -1347,9 +1294,9 @@ const LOONGARCH_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("ld-seq-sa", Stable, &[]),
     ("lsx", Stable, &["d"]),
     ("lvz", Stable, &[]),
-    ("relax", Unstable(sym::loongarch_target_feature), &[]),
+    ("relax", Unstable, &[]),
     ("scq", Stable, &[]),
-    ("ual", Unstable(sym::loongarch_target_feature), &[]),
+    ("ual", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
@@ -1357,26 +1304,26 @@ const LOONGARCH_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
 const IBMZ_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
     // For "backchain", https://github.com/rust-lang/rust/issues/142412 is a stabilization blocker
-    ("backchain", Unstable(sym::s390x_target_feature), &[]),
-    ("concurrent-functions", Unstable(sym::s390x_target_feature), &[]),
-    ("deflate-conversion", Unstable(sym::s390x_target_feature), &[]),
-    ("enhanced-sort", Unstable(sym::s390x_target_feature), &[]),
-    ("guarded-storage", Unstable(sym::s390x_target_feature), &[]),
-    ("high-word", Unstable(sym::s390x_target_feature), &[]),
+    ("backchain", Unstable, &[]),
+    ("concurrent-functions", Unstable, &[]),
+    ("deflate-conversion", Unstable, &[]),
+    ("enhanced-sort", Unstable, &[]),
+    ("guarded-storage", Unstable, &[]),
+    ("high-word", Unstable, &[]),
     // LLVM does not define message-security-assist-extension versions 1, 2, 6, 10 and 11.
-    ("message-security-assist-extension3", Unstable(sym::s390x_target_feature), &[]),
-    ("message-security-assist-extension4", Unstable(sym::s390x_target_feature), &[]),
-    ("message-security-assist-extension5", Unstable(sym::s390x_target_feature), &[]),
-    ("message-security-assist-extension8", Unstable(sym::s390x_target_feature), &["message-security-assist-extension3"]),
-    ("message-security-assist-extension9", Unstable(sym::s390x_target_feature), &["message-security-assist-extension3", "message-security-assist-extension4"]),
-    ("message-security-assist-extension12", Unstable(sym::s390x_target_feature), &[]),
+    ("message-security-assist-extension3", Unstable, &[]),
+    ("message-security-assist-extension4", Unstable, &[]),
+    ("message-security-assist-extension5", Unstable, &[]),
+    ("message-security-assist-extension8", Unstable, &["message-security-assist-extension3"]),
+    ("message-security-assist-extension9", Unstable, &["message-security-assist-extension3", "message-security-assist-extension4"]),
+    ("message-security-assist-extension12", Unstable, &[]),
     ("miscellaneous-extensions-2", Stable, &[]),
     ("miscellaneous-extensions-3", Stable, &[]),
     ("miscellaneous-extensions-4", Stable, &[]),
     ("nnp-assist", Stable, &["vector"]),
     // Pinned down by [`Target::abi_required_features`].
     ("soft-float", InternalOnly { reason: "unsupported ABI-configuration feature" }, &[]),
-    ("transactional-execution", Unstable(sym::s390x_target_feature), &[]),
+    ("transactional-execution", Unstable, &[]),
     ("vector", Stable, &[]),
     ("vector-enhancements-1", Stable, &["vector"]),
     ("vector-enhancements-2", Stable, &["vector-enhancements-1"]),
@@ -1390,66 +1337,66 @@ const IBMZ_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
 
 const SPARC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("leoncasa", Unstable(sym::sparc_target_feature), &[]),
+    ("leoncasa", Unstable, &[]),
     (
         "soft-float",
         InternalOnly { reason: "unsupported ABI-configuration feature" },
         &[],
     ),
-    ("v8plus", Unstable(sym::sparc_target_feature), &[]),
+    ("v8plus", Unstable, &[]),
     // FIXME: It's unclear what this feature means when `v8plus` is disabled on 32-bit SPARC. See
     // the discussion around https://github.com/rust-lang/rust/pull/160949#discussion_r3806194355.
-    ("v9", Unstable(sym::sparc_target_feature), &[]),
+    ("v9", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
 const M68K_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("isa-68000", Unstable(sym::m68k_target_feature), &[]),
-    ("isa-68010", Unstable(sym::m68k_target_feature), &["isa-68000"]),
-    ("isa-68020", Unstable(sym::m68k_target_feature), &["isa-68010"]),
-    ("isa-68030", Unstable(sym::m68k_target_feature), &["isa-68020"]),
-    ("isa-68040", Unstable(sym::m68k_target_feature), &["isa-68030", "isa-68882"]),
-    ("isa-68060", Unstable(sym::m68k_target_feature), &["isa-68040"]),
+    ("isa-68000", Unstable, &[]),
+    ("isa-68010", Unstable, &["isa-68000"]),
+    ("isa-68020", Unstable, &["isa-68010"]),
+    ("isa-68030", Unstable, &["isa-68020"]),
+    ("isa-68040", Unstable, &["isa-68030", "isa-68882"]),
+    ("isa-68060", Unstable, &["isa-68040"]),
     // FPU
-    ("isa-68881", Unstable(sym::m68k_target_feature), &[]),
-    ("isa-68882", Unstable(sym::m68k_target_feature), &["isa-68881"]),
+    ("isa-68881", Unstable, &[]),
+    ("isa-68882", Unstable, &["isa-68881"]),
     // tidy-alphabetical-end
 ];
 
 const AVR_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
-    ("addsubiw", Unstable(sym::avr_target_feature), &[]),
-    ("break", Unstable(sym::avr_target_feature), &[]),
-    ("eijmpcall", Unstable(sym::avr_target_feature), &[]),
-    ("elpm", Unstable(sym::avr_target_feature), &[]),
-    ("elpmx", Unstable(sym::avr_target_feature), &[]),
-    ("ijmpcall", Unstable(sym::avr_target_feature), &[]),
-    ("jmpcall", Unstable(sym::avr_target_feature), &[]),
-    ("lowbytefirst", Unstable(sym::avr_target_feature), &[]),
-    ("lpm", Unstable(sym::avr_target_feature), &[]),
-    ("lpmx", Unstable(sym::avr_target_feature), &[]),
-    ("movw", Unstable(sym::avr_target_feature), &[]),
-    ("mul", Unstable(sym::avr_target_feature), &[]),
-    ("rmw", Unstable(sym::avr_target_feature), &[]),
-    ("spm", Unstable(sym::avr_target_feature), &[]),
-    ("spmx", Unstable(sym::avr_target_feature), &[]),
+    ("addsubiw", Unstable, &[]),
+    ("break", Unstable, &[]),
+    ("eijmpcall", Unstable, &[]),
+    ("elpm", Unstable, &[]),
+    ("elpmx", Unstable, &[]),
+    ("ijmpcall", Unstable, &[]),
+    ("jmpcall", Unstable, &[]),
+    ("lowbytefirst", Unstable, &[]),
+    ("lpm", Unstable, &[]),
+    ("lpmx", Unstable, &[]),
+    ("movw", Unstable, &[]),
+    ("mul", Unstable, &[]),
+    ("rmw", Unstable, &[]),
+    ("spm", Unstable, &[]),
+    ("spmx", Unstable, &[]),
     (
         "sram",
         // Pinned down by [`Target::abi_required_features`].
         InternalOnly { reason: "devices that have no SRAM are unsupported" },
         &[],
     ),
-    ("tinyencoding", Unstable(sym::avr_target_feature), &[]),
+    ("tinyencoding", Unstable, &[]),
     // tidy-alphabetical-end
 ];
 
 const XTENSA_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
-    ("bool", Unstable(sym::xtensa_target_feature), &[]),
-    ("fp", Unstable(sym::xtensa_target_feature), &["bool", "coprocessor"]),
-    ("coprocessor", Unstable(sym::xtensa_target_feature), &[]),
-    ("highpriinterrupts", Unstable(sym::xtensa_target_feature), &["interrupt"]),
-    ("interrupt", Unstable(sym::xtensa_target_feature), &["exception"]),
+    ("bool", Unstable, &[]),
+    ("fp", Unstable, &["bool", "coprocessor"]),
+    ("coprocessor", Unstable, &[]),
+    ("highpriinterrupts", Unstable, &["interrupt"]),
+    ("interrupt", Unstable, &["exception"]),
     (
         "windowed",
         // Pinned down by [`Target::abi_required_features`].
@@ -1458,22 +1405,22 @@ const XTENSA_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         },
         &["exception"],
     ),
-    ("loop", Unstable(sym::xtensa_target_feature), &[]),
-    ("sext", Unstable(sym::xtensa_target_feature), &[]),
-    ("nsa", Unstable(sym::xtensa_target_feature), &[]),
-    ("mul32", Unstable(sym::xtensa_target_feature), &[]),
-    ("mul32high", Unstable(sym::xtensa_target_feature), &["mul32"]),
-    ("div32", Unstable(sym::xtensa_target_feature), &[]),
-    ("mac16", Unstable(sym::xtensa_target_feature), &[]),
-    ("s32c1i", Unstable(sym::xtensa_target_feature), &[]),
-    ("threadptr", Unstable(sym::xtensa_target_feature), &[]),
-    ("extendedl32r", Unstable(sym::xtensa_target_feature), &[]),
-    ("debug", Unstable(sym::xtensa_target_feature), &["exception"]),
-    ("exception", Unstable(sym::xtensa_target_feature), &[]),
-    ("rvector", Unstable(sym::xtensa_target_feature), &["exception"]),
-    ("prid", Unstable(sym::xtensa_target_feature), &[]),
-    ("regprotect", Unstable(sym::xtensa_target_feature), &[]),
-    ("miscsr", Unstable(sym::xtensa_target_feature), &[]),
+    ("loop", Unstable, &[]),
+    ("sext", Unstable, &[]),
+    ("nsa", Unstable, &[]),
+    ("mul32", Unstable, &[]),
+    ("mul32high", Unstable, &["mul32"]),
+    ("div32", Unstable, &[]),
+    ("mac16", Unstable, &[]),
+    ("s32c1i", Unstable, &[]),
+    ("threadptr", Unstable, &[]),
+    ("extendedl32r", Unstable, &[]),
+    ("debug", Unstable, &["exception"]),
+    ("exception", Unstable, &[]),
+    ("rvector", Unstable, &["exception"]),
+    ("prid", Unstable, &[]),
+    ("regprotect", Unstable, &[]),
+    ("miscsr", Unstable, &[]),
 ];
 
 const TARGET_FEATURE_IMPLICATIONS_RAW: &[&[(&str, Stability, ImpliedFeatures)]] = &[

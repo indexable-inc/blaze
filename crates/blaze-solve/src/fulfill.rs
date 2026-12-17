@@ -56,7 +56,7 @@ pub const MAX_PASSES: u32 = 1 << 20;
 /// Obligations in columns.
 pub struct Fulfill<'a, S: Strategy> {
     alloc: Alloc<'a>,
-    pub goal: Vec<Goal, Alloc<'a>>,
+    goal: CapVec<Goal>,
     pub state: Vec<State, Alloc<'a>>,
     /// Bumped each time the obligation is evaluated: a wake entry of an older generation is
     /// stale.
@@ -84,6 +84,7 @@ pub struct Fulfill<'a, S: Strategy> {
 
 impl<S: Strategy> Drop for Fulfill<'_, S> {
     fn drop(&mut self) {
+        replace_linear(&mut self.goal, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.stamp, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.ready, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.queued, CapVec::new()).drop_with(self.alloc);
@@ -96,7 +97,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     pub fn new_in(alloc: Alloc<'a>) -> Fulfill<'a, S> {
         Fulfill {
             alloc,
-            goal: Vec::new_in(alloc),
+            goal: CapVec::new(),
             state: Vec::new_in(alloc),
             stamp: CapVec::new(),
             ready: CapVec::new(),
@@ -105,8 +106,8 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             wait_head: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             wait_entries: CapVec::new(),
             cursor: 0,
-            work: Vec::with_capacity_in(16, alloc),
-            vars: with alloc = alloc { CapVec::with_capacity(8) },
+            work: Vec::new_in(alloc),
+            vars: CapVec::new(),
             seen_terms: crate::fold::VisitPairs::new_in(alloc),
             evaluations: 0,
             resolved: Vec::new_in(alloc),
@@ -136,7 +137,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.resolved.clear();
     }
 
-    /// The public goal/state columns must still match the registered IDs.
+    /// The goal and state columns must still match the registered IDs.
     fn validate_columns(&self) -> Result<(), SolveError> {
         if self.goal.len() != self.stamp.len() || self.state.len() != self.stamp.len() || self.queued.len() != self.stamp.len() {
             return Err(SolveError::Malformed(crate::error::bad_pred()));
@@ -148,9 +149,13 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     pub fn register(&mut self, g: Goal) -> Result<u32, SolveError> {
         self.validate_columns()?;
         let id = crate::error::row(self.stamp.len())?;
-        self.goal.push(g);
-        self.state.push(State::Pending);
+        self.state.try_reserve(1).map_err(SolveError::Allocation)?;
         with alloc = self.alloc {
+            self.stamp.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.queued.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.ready.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.goal.try_push(g).map_err(|e| SolveError::Allocation(e.why))?;
+            self.state.push(State::Pending);
             self.stamp.push(0);
             self.queued.push(true);
             self.ready.push(id);
@@ -168,17 +173,15 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.seen_terms.clear();
         let (work, seen, vars) = (&mut self.work, &mut self.seen_terms, &mut self.vars);
         let mut each = |t: Ty| {
-            crate::fold::visit(tys, work, t, |term, kind| {
-                // Handles are hash-consed. Shared subterms (including variables)
-                // need one visit across all roots of this obligation.
-                if tys.flags(term).no_infer() || !seen.insert((term, term)) {
-                    return false;
+            crate::fold::visit_with_fuel(tys, work, t, &mut crate::fold::WalkFuel(crate::fold::MAX_WALK), |term, kind, _| {
+                if tys.flags(term).no_infer() || !seen.insert((term, term))? {
+                    return Ok(false);
                 }
                 if let TyKind::Infer(v) = kind {
-                    with alloc = self.alloc { vars.push(v.index); }
-                    return false;
+                    with alloc = self.alloc { vars.try_push(v.index).map_err(|e| SolveError::Allocation(e.why))?; }
+                    return Ok(false);
                 }
-                true
+                Ok(true)
             })
         };
         match g.pred {
@@ -214,7 +217,11 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
 
     fn wait(&mut self, ob: u32) -> Result<(), SolveError> {
         let stamp = *self.stamp.get(crate::index(ob)).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
-        with alloc = self.alloc { self.wait_entries.reserve(self.vars.len()); }
+        crate::error::row(self.wait_entries.len().saturating_add(self.vars.len()))?;
+        self.wait_head.try_reserve(self.vars.len()).map_err(SolveError::Allocation)?;
+        with alloc = self.alloc {
+            self.wait_entries.try_reserve(self.vars.len()).map_err(SolveError::Allocation)?;
+        }
         for &v in self.vars.iter() {
             let e = crate::error::row(self.wait_entries.len())?;
             let prev = self.wait_head.insert(v, e).unwrap_or(NONE);
@@ -232,7 +239,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             // changed.
             for (i, (&state, queued)) in self.state.iter().zip(self.queued.iter_mut()).enumerate() {
                 if state == State::Pending && !*queued {
-                    with alloc = self.alloc { self.ready.push(crate::error::row(i)?); }
+                    with alloc = self.alloc { self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?; }
                     *queued = true;
                 }
             }
@@ -241,7 +248,8 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         }
         for i in self.cursor..n {
             let v = tys.binding(i);
-            let Some(mut e) = self.wait_head.remove(&v) else { continue };
+            // A refused enqueue must leave the chain reachable for retry.
+            let Some(mut e) = self.wait_head.get(&v).copied() else { continue };
             while e != NONE {
                 let &(ob, stamp, next) = self.wait_entries.get(crate::index(e)).ok_or_else(bad)?;
                 let index = crate::index(ob);
@@ -250,18 +258,20 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                     && *self.state.get(index).ok_or_else(bad)? == State::Pending
                     && !*queued
                 {
+                    with alloc = self.alloc {
+                        self.ready.try_push(ob).map_err(|e| SolveError::Allocation(e.why))?;
+                    }
                     *queued = true;
-                    with alloc = self.alloc { self.ready.push(ob); }
                 }
                 e = next;
             }
+            self.wait_head.remove(&v).ok_or_else(bad)?;
         }
         self.cursor = n;
         Ok(())
     }
 
-    /// Evaluates obligations until no pass binds a variable (`select_where_possible`). Returns
-    /// how many hold now in total.
+    /// Evaluates obligations until no pass binds a variable (`select_where_possible`).
     pub fn select<T: Tys, F: Facts>(
         &mut self,
         solver: &mut Solver<'a>,
@@ -270,24 +280,10 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         mode: TypingMode,
         reads: &mut Vec<Read, Alloc<'a>>,
     ) -> Result<(), Stop> {
-        self.select_from(solver, tys, &mut crate::facts::Stopping(facts), mode, reads)
+        self.select_from_opt(solver, tys, &mut crate::facts::Stopping(facts), mode, Some(reads))
     }
 
-    /// [`Fulfill::select`] over a source that fills a missing fact where a goal meets it
-    /// (`Solver::evaluate_from`): no pass stops for a fact, so no obligation is registered
-    /// again for one.
-    pub fn select_from<T: Tys, Src: crate::facts::Source<T>>(
-        &mut self,
-        solver: &mut Solver<'a>,
-        tys: &mut T,
-        src: &mut Src,
-        mode: TypingMode,
-        reads: &mut Vec<Read, Alloc<'a>>,
-    ) -> Result<(), Stop> {
-        self.select_from_opt(solver, tys, src, mode, Some(reads))
-    }
-
-    /// Like [`Fulfill::select_from`], without exporting solver reads into a caller `Vec<Read>`
+    /// Like [`Fulfill::select`] over a source that fills missing facts, without exporting solver reads into a caller `Vec<Read>`
     /// (used by typeck where `src` records reads directly and the exported read log is discarded).
     pub fn select_from_quiet<T: Tys, Src: crate::facts::Source<T>>(
         &mut self,
@@ -316,7 +312,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 self.next_ready = 0;
                 for (i, &state) in self.state.iter().enumerate() {
                     if state == State::Pending {
-                        with alloc = self.alloc { self.ready.push(crate::error::row(i)?); }
+                        with alloc = self.alloc { self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?; }
                     }
                 }
             }
@@ -333,6 +329,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 *stamp = stamp
                     .checked_add(1)
                     .ok_or(SolveError::Limit(crate::error::Limit::Rounds))?;
+                self.resolved.try_reserve(1).map_err(SolveError::Allocation)?;
                 let a = match reads.as_deref_mut() {
                     Some(r) => solver.evaluate_from(tys, src, mode, g, r)?,
                     None => solver.evaluate_from_quiet(tys, src, mode, g)?,

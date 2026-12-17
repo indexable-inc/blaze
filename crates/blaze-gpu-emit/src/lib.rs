@@ -104,7 +104,7 @@ pub use diff::{
 };
 pub use egraph::{
     AbstractExpr, AbstractExprId, AbstractExprPool, DEFAULT_LAX_TRIALS, EClassId, EGraph,
-    FusionPattern, LAX_FIELD_P, LAX_FIELD_Q, LAX_OMEGA, LaxEvalError, LaxFieldEval, LaxVal,
+    ExprWalkError, FusionPattern, LAX_FIELD_P, LAX_FIELD_Q, LAX_OMEGA, LaxEvalError, LaxFieldEval, LaxVal,
     LaxVerifyResult, MAX_SATURATION_ROUNDS, PrefixPruner, PruneDecision, PruneReason, RewriteStats,
     discover_fusion_pattern, discover_graph_fusion_pattern, lax_mod_pow, optimize_graph,
 };

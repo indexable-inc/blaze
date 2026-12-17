@@ -294,7 +294,7 @@ fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Erro
     let error = |message: &str| super::Error::new(span, message);
     let mut name_str = SmallStr::<64>::new();
     name_str.append(format_args!("{name_id}")).map_err(error)?;
-    if parsed.generic_span.is_some() || !super::supported_repr(&parsed.attrs, false) {
+    if parsed.generic_span.is_some() || !super::supported_repr(&parsed.attrs, false)? {
         return Err(error("#[derive(gpu::ShaderStruct)] requires a non-generic #[repr(C)] struct"));
     }
     let super::StructFields::Named(fields) = parsed.fields else {

@@ -1562,11 +1562,11 @@ fn same_region_producer(
 ///   `Source -> Map -> Reduce` and automatically remaps `Signal.producer_node` to `FusedPipeline`).
 fn annotate_cypress_events(
     module: &mut AirGpuModule,
-) using alloc: Alloc<'_> {
+) -> Result<(), blaze_own::AllocFailure> using alloc: Alloc<'_> {
     let mut worklist =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<RegionId>| v.drop_with(alloc));
     for &func in module.funcs.as_slice() {
-        worklist.push(func.root_region);
+        worklist.try_push(func.root_region).map_err(|r| r.why)?;
     }
 
     let mut edges = LinearGuard::new(
@@ -1575,11 +1575,11 @@ fn annotate_cypress_events(
     );
 
     let mut visited = LinearGuard::new(
-        BitCol::from_elem(false, module.region_count()),
+        BitCol::try_from_elem(false, module.region_count())?,
         |v: BitCol| v.drop_with(alloc),
     );
     let mut before = LinearGuard::new(
-        BitCol::from_elem(false, module.node_count()),
+        BitCol::try_from_elem(false, module.node_count())?,
         |v: BitCol| v.drop_with(alloc),
     );
     while let Some(rid) = worklist.pop() {
@@ -1598,21 +1598,21 @@ fn annotate_cypress_events(
 
             match kind {
                 NodeKind::If { then_region, else_region, .. } => {
-                    worklist.push(then_region);
-                    worklist.push(else_region);
+                    worklist.try_push(then_region).map_err(|r| r.why)?;
+                    worklist.try_push(else_region).map_err(|r| r.why)?;
                 }
                 NodeKind::Switch { arms, default_region, .. } => {
-                    worklist.push(default_region);
+                    worklist.try_push(default_region).map_err(|r| r.why)?;
                     for &arm in module.switch_arm_slice(arms) {
-                        worklist.push(arm.region);
+                        worklist.try_push(arm.region).map_err(|r| r.why)?;
                     }
                 }
                 NodeKind::For { body_region, .. } | NodeKind::Tile { body_region, .. } => {
-                    worklist.push(body_region);
+                    worklist.try_push(body_region).map_err(|r| r.why)?;
                 }
                 NodeKind::While { cond_region, body_region, .. } => {
-                    worklist.push(cond_region);
-                    worklist.push(body_region);
+                    worklist.try_push(cond_region).map_err(|r| r.why)?;
+                    worklist.try_push(body_region).map_err(|r| r.why)?;
                 }
                 NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
                     let lhs_load = same_region_producer(module, &before, lhs)
@@ -1620,10 +1620,10 @@ fn annotate_cypress_events(
                     let rhs_load = same_region_producer(module, &before, rhs)
                         .filter(|&p| matches!(module.node_kind(p), Some(NodeKind::Load { .. })));
                     if let Some(lp) = lhs_load {
-                        edges.push((lp, cons_nid, ProcKind::TmaCopy, ProcKind::Mma));
+                        edges.try_push((lp, cons_nid, ProcKind::TmaCopy, ProcKind::Mma)).map_err(|r| r.why)?;
                     }
                     if let Some(rp) = rhs_load.filter(|&p| Some(p) != lhs_load) {
-                        edges.push((rp, cons_nid, ProcKind::TmaCopy, ProcKind::Mma));
+                        edges.try_push((rp, cons_nid, ProcKind::TmaCopy, ProcKind::Mma)).map_err(|r| r.why)?;
                     }
                 }
                 NodeKind::Binary { op: BinaryOp::Add, lhs, rhs } => {
@@ -1648,30 +1648,30 @@ fn annotate_cypress_events(
                     let rhs_mma =
                         same_region_producer(module, &before, rhs).filter(|&p| is_mma_mul(p));
                     if let Some(lp) = lhs_mma {
-                        edges.push((lp, cons_nid, ProcKind::Mma, ProcKind::Compute));
+                        edges.try_push((lp, cons_nid, ProcKind::Mma, ProcKind::Compute)).map_err(|r| r.why)?;
                     }
                     if let Some(rp) = rhs_mma.filter(|&p| Some(p) != lhs_mma) {
-                        edges.push((rp, cons_nid, ProcKind::Mma, ProcKind::Compute));
+                        edges.try_push((rp, cons_nid, ProcKind::Mma, ProcKind::Compute)).map_err(|r| r.why)?;
                     }
                 }
                 NodeKind::Store { val, state, .. } => {
                     let producer = same_region_producer(module, &before, val)
                         .and_then(|p| module.node_kind(p).map(|kind| (p, kind)));
                     if let Some((p, NodeKind::For { .. })) = producer {
-                        edges.push((p, cons_nid, ProcKind::Mma, ProcKind::CommPut));
+                        edges.try_push((p, cons_nid, ProcKind::Mma, ProcKind::CommPut)).map_err(|r| r.why)?;
                     } else if let Some((p, NodeKind::Reduce { .. }
                         | NodeKind::FusedPipeline { .. } | NodeKind::Scan { .. })) = producer
                     {
-                        edges.push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut));
+                        edges.try_push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut)).map_err(|r| r.why)?;
                     } else if let (
                         Some(RegionKind::TileBody),
                         Some((p, NodeKind::Binary { .. } | NodeKind::Unary { .. })),
                     ) = (region_kind, producer)
                     {
-                        edges.push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut));
+                        edges.try_push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut)).map_err(|r| r.why)?;
                     } else if let Some(sp) = same_region_producer(module, &before, state) {
                         if matches!(module.node_kind(sp), Some(NodeKind::For { .. })) {
-                            edges.push((sp, cons_nid, ProcKind::Mma, ProcKind::CommPut));
+                            edges.try_push((sp, cons_nid, ProcKind::Mma, ProcKind::CommPut)).map_err(|r| r.why)?;
                         }
                     }
                 }
@@ -1696,9 +1696,10 @@ fn annotate_cypress_events(
     }
 
     for &(prod, cons, prod_proc, cons_proc) in edges.as_slice() {
-        let ev = module.signal_event(prod, prod_proc);
-        module.wait_event(ev, cons, cons_proc);
+        let ev = module.signal_event(prod, prod_proc)?;
+        module.wait_event(ev, cons, cons_proc)?;
     }
+    Ok(())
 }
 
 fn lower_verified(
@@ -1711,7 +1712,7 @@ fn lower_verified(
         lower_compute_body(graph, name, is_gpu_kernel, tile)?,
         |m: AirGpuModule| m.drop_with(alloc),
     );
-    annotate_cypress_events(&mut module);
+    annotate_cypress_events(&mut module).map_err(air_allocation)?;
     let verified = verify_module(&module).map_err(ComputeAirLowerError::Verify)?;
     Ok((LinearGuard::dismiss(module), verified))
 }

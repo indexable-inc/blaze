@@ -100,7 +100,7 @@ using alloc: Alloc<'a> {
         }
         return match blaze_tab::write_pretty(&val, alloc) {
             Ok(text) => bytes_response(200, CT_TEXT, text.as_str().as_bytes()),
-            Err(_) => json_error(500, "failed to serialize TAB snapshot"),
+            Err(err) => formatted_error(500, err),
         };
     }
 
@@ -138,7 +138,7 @@ using alloc: Alloc<'a> {
     let reason = status_reason(response.0.status);
     {
         let mut w = CapStringWriter::new(&mut head.0, alloc);
-        let _ = write!(
+        let formatted = write!(
             w,
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
@@ -154,6 +154,9 @@ using alloc: Alloc<'a> {
             response.0.body.len(),
         );
         w.finish()?;
+        if formatted.is_err() {
+            return CapVec::try_from_slice(b"HTTP/1.1 500 Header Formatting Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
     }
 
     let total_len = head.0.len().saturating_add(response.0.body.len());
@@ -236,7 +239,7 @@ using alloc: Alloc<'a> {
             }
             let patch_val = match blaze_json::read_in(body, JsonLimits::SHIPPED, alloc) {
                 Ok(v) => v,
-                Err(_) => return json_error(400, "invalid JSON body"),
+                Err(err) => return formatted_error(400, err),
             };
             let result = if method == "PATCH" {
                 world.patch_component_by_name(entity, comp_name.0.as_str(), &patch_val)
@@ -361,7 +364,7 @@ using alloc: Alloc<'a> {
     } else {
         match blaze_json::read_in(trimmed, JsonLimits::SHIPPED, alloc) {
             Ok(v) => v,
-            Err(_) => return json_error(400, "invalid JSON body"),
+            Err(err) => return formatted_error(400, err),
         }
     };
 
@@ -569,9 +572,8 @@ using alloc: Alloc<'a> {
     let spec = guard(dismiss(spec).include_prefabs(include_prefabs), alloc);
 
     // Value::List owns the allocator at the blaze-data boundary.
-    let (count, entities) = if impossible {
-        (0, Value::List(blaze_own::Vec::new_in(alloc)))
-    } else {
+    let mut entities = blaze_own::Vec::new_in(alloc);
+    if !impossible {
         let mut ents = guard(
             match world.query_entities(&spec.0) {
                 Ok(v) => v,
@@ -580,11 +582,14 @@ using alloc: Alloc<'a> {
             alloc,
         );
         ents.0.as_mut_slice().sort_unstable_by_key(|e| e.slot());
-        match world.entities_to_values(ents.0.as_slice()) {
-            Ok(values) => (values.len(), Value::List(values)),
-            Err(err) => return reflect_error_response(err),
+        entities.try_reserve(ents.0.len())?;
+        if let Err(err) = world.for_each_entity_value(ents.0.as_slice(), |value| {
+            entities.try_push(value).map_err(|r| ReflectError::Alloc(r.why))
+        }) {
+            return reflect_error_response(err);
         }
-    };
+    }
+    let count = entities.len();
     let mut out_map = Map::new_in(alloc);
     let _ = out_map.insert(
         OwnString::try_from_str_in("count", alloc)?,
@@ -592,7 +597,7 @@ using alloc: Alloc<'a> {
     );
     let _ = out_map.insert(
         OwnString::try_from_str_in("entities", alloc)?,
-        entities,
+        Value::List(entities),
     );
     json_value_response(200, &Value::Map(out_map))
 }
@@ -729,7 +734,7 @@ fn json_value_response<'a>(
 using alloc: Alloc<'a> {
     match blaze_json::to_string_in(val, JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),
-        Err(_) => json_error(500, "failed to serialize JSON response"),
+        Err(err) => formatted_error(500, err),
     }
 }
 
@@ -742,7 +747,17 @@ using alloc: Alloc<'_> {
     );
     match blaze_json::to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),
-        Err(_) => Ok(ExplorerResponse { status, content_type: CT_JSON, body: CapVec::new() }),
+        // Do not recurse into the failed JSON encoder to report its own error.
+        Err(err) => {
+            let mut text = guard(CapString::new(), alloc);
+            let mut w = CapStringWriter::new(&mut text.0, alloc);
+            let formatted = write!(w, "{err}");
+            w.finish()?;
+            if formatted.is_err() {
+                return bytes_response(500, CT_TEXT, b"Failed to format JSON encoder error");
+            }
+            Ok(ExplorerResponse { status: 500, content_type: CT_TEXT, body: dismiss(text).into_bytes() })
+        }
     }
 }
 
@@ -759,13 +774,7 @@ using alloc: Alloc<'_> {
         | ReflectError::NotFinite
         | ReflectError::Ecs(_) => 400,
     };
-    let mut msg = guard(CapString::new(), alloc);
-    {
-        let mut w = CapStringWriter::new(&mut msg.0, alloc);
-        let _ = write!(w, "{err}");
-        w.finish()?;
-    }
-    json_error(status, msg.0.as_str())
+    formatted_error(status, err)
 }
 
 fn ecs_error_response(err: EcsError) -> Result<ExplorerResponse, AllocFailure>
@@ -796,11 +805,19 @@ using alloc: Alloc<'_> {
         | EcsError::ReservedEntity(_)
         | EcsError::InvalidSnapshot { .. } => 400,
     };
+    formatted_error(status, err)
+}
+
+fn formatted_error(status: u16, err: impl core::fmt::Display) -> Result<ExplorerResponse, AllocFailure>
+using alloc: Alloc<'_> {
     let mut msg = guard(CapString::new(), alloc);
     {
         let mut w = CapStringWriter::new(&mut msg.0, alloc);
-        let _ = write!(w, "{err}");
+        let formatted = write!(w, "{err}");
         w.finish()?;
+        if formatted.is_err() {
+            return bytes_response(500, CT_TEXT, b"Failed to format request error");
+        }
     }
     json_error(status, msg.0.as_str())
 }

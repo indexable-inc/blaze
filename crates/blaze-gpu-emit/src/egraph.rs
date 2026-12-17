@@ -2055,6 +2055,13 @@ pub enum FusionPattern {
     FlashAttention { q: AbstractExprId, k: AbstractExprId, v: AbstractExprId },
 }
 
+/// A reachability result requires a complete traversal of valid expression IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprWalkError {
+    InvalidId(u32),
+    Allocation(blaze_own::AllocFailure),
+}
+
 /// Zero-stored-allocator interning pool for canonicalized [`AbstractExpr`] DAGs.
 #[blaze::linear]
 pub struct AbstractExprPool {
@@ -2348,31 +2355,34 @@ impl AbstractExprPool {
         &self,
         roots: &[AbstractExprId],
         allowed: u32,
-        mut visit: impl FnMut(AbstractExprId),
-    ) -> (u64, u32, u32) using alloc: Alloc<'_> {
+        mut visit: impl FnMut(AbstractExprId) -> Result<(), blaze_own::AllocFailure>,
+    ) -> Result<(u64, u32, u32), ExprWalkError> using alloc: Alloc<'_> {
         let mut variables = 0u64;
         let mut operators = 0u32;
         let mut first_extra = 0u32;
-        let mut stack = Vec::new();
-        let mut visited = CompactVec::from_elem(false, self.len());
+        let mut stack = LinearGuard::new(Vec::new(), |v: Vec<AbstractExprId>| v.drop_with(alloc));
+        let mut visited = LinearGuard::new(
+            CompactVec::try_from_elem(false, self.len()).map_err(ExprWalkError::Allocation)?,
+            |v: CompactVec<bool>| v.drop_with(alloc),
+        );
         for &root in roots {
-            stack.push(root);
+            stack.try_push(root).map_err(|r| ExprWalkError::Allocation(r.why))?;
             while let Some(id) = stack.pop() {
-                let Some(seen) = visited.get_mut(id.index()) else {
-                    continue;
-                };
+                let seen = visited.get_mut(id.index()).ok_or(ExprWalkError::InvalidId(id.0))?;
                 if *seen {
                     continue;
                 }
                 *seen = true;
-                let Some(expr) = self.get(id) else { continue };
+                let expr = self.get(id).ok_or(ExprWalkError::InvalidId(id.0))?;
                 if let AbstractExpr::Var(slot) = expr {
                     if slot < 64 {
                         variables |= 1u64 << slot;
                     }
                 } else {
-                    visit(id);
+                    visit(id).map_err(ExprWalkError::Allocation)?;
                     operators |= expr.op_family_bit();
+                    // Every non-variable expression has one or two children.
+                    stack.try_reserve(2).map_err(ExprWalkError::Allocation)?;
                     expr.for_each_child(|child| stack.push(child));
                 }
             }
@@ -2380,29 +2390,32 @@ impl AbstractExprPool {
                 first_extra = operators & !allowed;
             }
         }
-        visited.free();
-        stack.free();
-        (variables, operators, first_extra)
+        Ok((variables, operators, first_extra))
     }
 
     /// Returns a 64-bit mask of all `Var(slot)` inputs (`slot < 64`) reachable from `root`.
-    pub fn collect_var_mask(&self, root: AbstractExprId) -> u64 using alloc: Alloc<'_> {
-        self.summarize(&[root], u32::MAX, |_| {}).0
+    pub fn collect_var_mask(&self, root: AbstractExprId) -> Result<u64, ExprWalkError>
+    using alloc: Alloc<'_> {
+        Ok(self.summarize(&[root], u32::MAX, |_| Ok(()))?.0)
     }
 
     /// Returns a bitmask of all non-`Var` operator families present in `root`.
-    pub fn collect_op_mask(&self, root: AbstractExprId) -> u32 using alloc: Alloc<'_> {
-        self.summarize(&[root], u32::MAX, |_| {}).1
+    pub fn collect_op_mask(&self, root: AbstractExprId) -> Result<u32, ExprWalkError>
+    using alloc: Alloc<'_> {
+        Ok(self.summarize(&[root], u32::MAX, |_| Ok(()))?.1)
     }
 
     /// Collects all distinct non-`Var` sub-expressions reachable from `root`.
     pub fn collect_non_var_subexprs(
         &self,
         root: AbstractExprId,
-    ) -> CompactVec<AbstractExprId> using alloc: Alloc<'_> {
-        let mut out = CompactVec::new();
-        self.summarize(&[root], u32::MAX, |id| out.push(id));
-        out
+    ) -> Result<CompactVec<AbstractExprId>, ExprWalkError> using alloc: Alloc<'_> {
+        let mut out = LinearGuard::new(
+            CompactVec::new(),
+            |v: CompactVec<AbstractExprId>| v.drop_with(alloc),
+        );
+        self.summarize(&[root], u32::MAX, |id| out.try_push(id).map_err(|r| r.why))?;
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -2500,7 +2513,7 @@ pub enum PruneReason {
     /// One or more input variables required by the target expression are absent from the prefix.
     MissingRequiredInputs { missing_mask: u64 },
     /// Remaining operator budget cannot synthesize the missing required sub-expressions.
-    InsufficientOpBudget { min_ops_needed: u8, remaining_ops: u8 },
+    InsufficientOpBudget { min_ops_needed: usize, remaining_ops: u8 },
     /// Prefix introduced an operator family unreachable from the target specification.
     UnreachableOpFamily { extra_op_mask: u32 },
 }
@@ -2509,7 +2522,7 @@ pub enum PruneReason {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PruneDecision {
     /// Prefix can still reach the target within `remaining_ops`.
-    Keep { matched_subexprs: u16, min_ops_needed: u8 },
+    Keep { matched_subexprs: usize, min_ops_needed: usize },
     /// Prefix is provably unable to reach the target and is pruned immediately.
     Prune(PruneReason),
 }
@@ -2555,10 +2568,14 @@ impl PrefixPruner {
     pub fn new(
         pool: &AbstractExprPool,
         target: AbstractExprId,
-    ) -> Self using alloc: Alloc<'_> {
-        let mut required_subexprs = CompactVec::new();
-        let (required_vars, mut allowed_op_mask, _) =
-            pool.summarize(&[target], u32::MAX, |id| required_subexprs.push(id));
+    ) -> Result<Self, ExprWalkError> using alloc: Alloc<'_> {
+        let mut required_subexprs = LinearGuard::new(
+            CompactVec::new(),
+            |v: CompactVec<AbstractExprId>| v.drop_with(alloc),
+        );
+        let (required_vars, mut allowed_op_mask, _) = pool.summarize(&[target], u32::MAX, |id| {
+            required_subexprs.try_push(id).map_err(|r| r.why)
+        })?;
         let pattern = discover_fusion_pattern(pool, target);
 
         // Allow algebraic rewrite operators known to be equivalent for discovered patterns:
@@ -2569,7 +2586,13 @@ impl PrefixPruner {
                     .op_family_bit();
         }
 
-        Self { target, required_vars, allowed_op_mask, required_subexprs, pattern }
+        Ok(Self {
+            target,
+            required_vars,
+            allowed_op_mask,
+            required_subexprs: LinearGuard::dismiss(required_subexprs),
+            pattern,
+        })
     }
 
     /// Discovered multi-op [`FusionPattern`] for the target, if any.
@@ -2585,38 +2608,37 @@ impl PrefixPruner {
         pool: &AbstractExprPool,
         prefix: &[AbstractExprId],
         remaining_ops: u8,
-    ) -> PruneDecision using alloc: Alloc<'_> {
+    ) -> Result<PruneDecision, ExprWalkError> using alloc: Alloc<'_> {
         // 1. Every input variable required by the target must be present in the prefix's inputs.
-        let (prefix_vars, _, extra) = pool.summarize(prefix, self.allowed_op_mask, |_| {});
+        let (prefix_vars, _, extra) = pool.summarize(prefix, self.allowed_op_mask, |_| Ok(()))?;
         let missing_vars = self.required_vars & !prefix_vars;
         if missing_vars != 0 {
-            return PruneDecision::Prune(PruneReason::MissingRequiredInputs {
+            return Ok(PruneDecision::Prune(PruneReason::MissingRequiredInputs {
                 missing_mask: missing_vars,
-            });
+            }));
         }
 
         // 2. Direct match or algebraically equivalent pattern completion (e.g. LoRA concat form).
-        let req_len_u16 =
-            if let Ok(v) = u16::try_from(self.required_subexprs.len()) { v } else { u16::MAX };
+        let required = self.required_subexprs.len();
         for &id in prefix {
             if id == self.target {
-                return PruneDecision::Keep { matched_subexprs: req_len_u16, min_ops_needed: 0 };
+                return Ok(PruneDecision::Keep { matched_subexprs: required, min_ops_needed: 0 });
             }
             if self.pattern.is_some() && discover_fusion_pattern(pool, id) == self.pattern
             {
-                return PruneDecision::Keep { matched_subexprs: req_len_u16, min_ops_needed: 0 };
+                return Ok(PruneDecision::Keep { matched_subexprs: required, min_ops_needed: 0 });
             }
         }
 
         // 3. Reject prefixes that introduce an operator family unreachable from the target spec.
         if extra != 0 {
-            return PruneDecision::Prune(PruneReason::UnreachableOpFamily {
+            return Ok(PruneDecision::Prune(PruneReason::UnreachableOpFamily {
                 extra_op_mask: extra,
-            });
+            }));
         }
 
         // 4. Lower-bound remaining operators needed from unmatched required sub-expressions.
-        let mut matched: u16 = 0;
+        let mut matched = 0usize;
         let mut has_lora_concat = false;
         if let Some(FusionPattern::Lora { w, b, x, .. }) = self.pattern {
             for &id in prefix {
@@ -2626,7 +2648,8 @@ impl PrefixPruner {
             }
         }
 
-        let mut present = CompactVec::from_elem(false, pool.len());
+        let mut present = CompactVec::try_from_elem(false, pool.len())
+            .map_err(ExprWalkError::Allocation)?;
         for &id in prefix {
             if let Some(slot) = present.get_mut(id.index()) {
                 *slot = true;
@@ -2634,29 +2657,77 @@ impl PrefixPruner {
         }
         for &req in self.required_subexprs.as_slice() {
             if present.get(req.index()) == Some(&true) {
-                matched = matched.saturating_add(1);
+                matched += 1;
             }
         }
         present.free();
 
-        let raw_missing = self.required_subexprs.len().saturating_sub(usize::from(matched));
+        let raw_missing = required - matched;
         // When synthesizing LoRA via `Concat([W, B]) @ Concat([X, A@X])`, `Add` + `MatMul(W,X)`
         // + `MatMul(B,AX)` collapse into `Concat(X,AX)` + `MatMul`, saving up to 1 op once
         // `Concat(W, B)` is present.
-        let min_needed_usize =
+        let min_ops_needed =
             if has_lora_concat { raw_missing.saturating_sub(1).max(1) } else { raw_missing };
-        let clamped = min_needed_usize.min(usize::from(u8::MAX));
-        let min_ops_needed = if let Ok(v) = u8::try_from(clamped) { v } else { u8::MAX };
 
-        if min_ops_needed > remaining_ops {
+        Ok(if min_ops_needed > usize::from(remaining_ops) {
             PruneDecision::Prune(PruneReason::InsufficientOpBudget {
                 min_ops_needed,
                 remaining_ops,
             })
         } else {
             PruneDecision::Keep { matched_subexprs: matched, min_ops_needed }
-        }
+        })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_budget_does_not_clip_the_required_operator_count() {
+    use blaze_own::{Erased, testing::TestHeap};
+
+    let erased = Erased::new(&TestHeap);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut pool = AbstractExprPool::new();
+        let input = pool.var(0).expect("intern input");
+        let mut target = input;
+        for _ in 0..256 {
+            target = pool.exp(target).expect("intern operator");
+        }
+        let pruner = PrefixPruner::new(&pool, target).expect("compile target");
+        assert!(matches!(
+            pruner.check_prefix(&pool, &[input], u8::MAX),
+            Ok(PruneDecision::Prune(PruneReason::InsufficientOpBudget {
+                min_ops_needed: 256,
+                remaining_ops: 255,
+            }))
+        ));
+        pruner.drop_with(handle);
+        pool.drop_with(handle);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn abstract_walk_rejects_missing_children_and_releases_scratch() {
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut pool = AbstractExprPool::new();
+        let input = pool.var(3).expect("intern input");
+        let sum = pool.add(input, input).expect("intern shared expression");
+        assert_eq!(pool.collect_var_mask(sum), Ok(8));
+        let invalid = pool.add(sum, AbstractExprId(42)).expect("intern dangling child");
+        assert_eq!(pool.collect_op_mask(invalid), Err(ExprWalkError::InvalidId(42)));
+        let pruner = PrefixPruner::new(&pool, invalid);
+        assert!(matches!(&pruner, Err(ExprWalkError::InvalidId(42))));
+        pruner.drop_with(handle);
+        pool.drop_with(handle);
+    }
+    counting.assert_empty();
 }
 
 #[cfg(test)]

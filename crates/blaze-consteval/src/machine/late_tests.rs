@@ -94,7 +94,7 @@ struct Retried {
 
 fn answer(out: Result<super::Outcome<'_>, ConstError<'_>>) -> Result<u128, String> {
     match out {
-        Ok(Answer::Done(r)) => Ok(int_of(&r)),
+        Ok(Answer::Done(r)) => int_of(&r).map_err(|e| format!("{e:?}")),
         Ok(Answer::Need(n)) => Err(format!("need {n:?}")),
         Err(ConstError { refusal, .. }) => Err(format!("{refusal:?}")),
     }
@@ -155,7 +155,7 @@ fn repeated_evaluations_rebuild_literal_provenance_and_reads() {
             assert_eq!(record.data.allocs[1].bytes.as_slice(), b"abcde");
         } else {
             assert_eq!(record.data.allocs.len(), 1);
-            assert_eq!(int_of(&record), 37);
+            assert_eq!(int_of(&record), Ok(37));
         }
     }
     assert_eq!(codes.compiles(text), 1);

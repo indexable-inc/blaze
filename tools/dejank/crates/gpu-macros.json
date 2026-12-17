@@ -58,6 +58,16 @@
         "crates/gpu-macros/src/ir.rs",
         "crates/gpu-macros/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Report parser vector reservation failures through the existing macro diagnostics.",
+      "mechanism": "Check growth of the token frame stack, token lists, attributes, visibility, parameters, return types and fields. Propagate representation parsing failures to Pod and ShaderStruct. Stream comma-separated parts and reject a fourth workgroup dimension.",
+      "files": [
+        "crates/gpu-macros/src/lib.rs",
+        "crates/gpu-macros/src/ir.rs"
+      ]
     }
   ],
   "open": [],
@@ -74,6 +84,7 @@
     "H265 after #4098. Zero listed Stage-0 sites. Both source files use proc_macro and core or standard library interfaces. No drift found in generated entry traits, Pod bounds, stages, slot types, shader IR constructors, texture or ray calls against gpu. No source changes. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. Macro output follows token and parameter order. No hash-backed iteration, generated GPU API mismatch or listed Stage-0 trap found. No compilation or tests ran.",
     "H321 source audit of lib.rs and ir.rs found no violations of the six rules. Parser and expansion errors produce compile_error! tokens. Generated layout diagnostics are const-only, slot indices come from the same parameter list as PARAMS, and array lengths are range-checked before conversion. Both wildcard arms match strings. Token order is deterministic. No source changes, compilation or tests.",
-    "H375 static review. Replaced two generated array length casts with checked byte conversion, handled 25 error mappings and three ignored bindings, and preserved shader index widening as an IR identity. Proc-macro entry points are unchanged. No compilation or tests."
+    "H375 static review. Replaced two generated array length casts with checked byte conversion, handled 25 error mappings and three ignored bindings, and preserved shader index widening as an IR identity. Proc-macro entry points are unchanged. No compilation or tests.",
+    "H419 source review. All seven public proc macros keep TokenStream signatures. Private parser vectors use host std in a dependency-free proc-macro crate. No blaze-own stored allocator, allow attribute, ignored Result or macro_rules! found. Host TokenStream construction and diagnostic formatting still use standard infallible allocation. No compilation or tests."
   ]
 }

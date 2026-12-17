@@ -4626,9 +4626,11 @@ impl<'a> World<'a> {
         &mut self,
         kind: EventKind,
         filter: Id,
-        callback: ObserverCallback<'a>,
+        callback: impl FnMut(Event) + 'a,
     ) -> Result<ObserverId, EcsError>
     using alloc: Alloc<'a> {
+        let boxed = OwnBox::try_new_in(callback, alloc).map_err(|r| EcsError::Alloc(r.why))?;
+        let callback: ObserverCallback<'a> = boxed;
         self.observe_inner(kind, filter, DEFAULT_OBSERVER_CAP, Some(callback))
     }
 
@@ -4684,10 +4686,13 @@ impl<'a> World<'a> {
     pub fn monitor_with_callback(
         &mut self,
         #[blaze::consumes] spec: QuerySpec,
-        callback: ObserverCallback<'a>,
+        callback: impl FnMut(Event) + 'a,
     ) -> Result<MonitorId, EcsError>
     using alloc: Alloc<'a> {
-        self.monitor_inner(spec, DEFAULT_OBSERVER_CAP, Some(callback))
+        let spec = guard(spec, alloc);
+        let boxed = OwnBox::try_new_in(callback, alloc).map_err(|r| EcsError::Alloc(r.why))?;
+        let callback: ObserverCallback<'a> = boxed;
+        self.monitor_inner(dismiss(spec), DEFAULT_OBSERVER_CAP, Some(callback))
     }
 
     fn monitor_inner(
@@ -5387,12 +5392,13 @@ impl<'a> World<'a> {
 
     /// Inspect a batch in input order, including disabled components just like
     /// [`Self::entity_to_value`]. Query filters determine membership before inspection.
-    pub fn entities_to_values<'b>(
+    /// Stop on the first failed inspection or visit. Earlier visits remain visible.
+    pub fn for_each_entity_value<'b>(
         &self,
         entities: &[Entity],
-    ) -> Result<OwnVec<Value<Alloc<'b>>, Alloc<'b>>, ReflectError>
+        mut visit: impl FnMut(Value<Alloc<'b>>) -> Result<(), ReflectError>,
+    ) -> Result<(), ReflectError>
     using alloc: Alloc<'b> {
-        let mut values = OwnVec::try_with_capacity_in(entities.len(), alloc)?;
         // Sparse columns and tags are indexed by type. For large snapshots,
         // group their memberships once instead of probing every type for every row.
         let mut memberships = guard(CapVec::<(Entity, Id)>::new(), alloc);
@@ -5402,9 +5408,9 @@ impl<'a> World<'a> {
             .fold(0usize, usize::saturating_add);
         if rows >= entities.len().saturating_mul(columns) {
             for &entity in entities {
-                values.try_push(self.entity_to_value(entity)?).map_err(|r| r.why)?;
+                visit(self.entity_to_value(entity)?)?;
             }
-            return Ok(values);
+            return Ok(());
         }
         memberships.0.try_reserve(rows)?;
         for (&cid, col) in self.sparse_component_entries() {
@@ -5423,10 +5429,9 @@ impl<'a> World<'a> {
             let start = entries.partition_point(|&(owner, _)| owner < entity);
             let ids = entries.iter().skip(start).take_while(|entry| entry.0 == entity)
                 .map(|&(_, id)| id);
-            let value = self.entity_value_with_sparse_ids(entity, ids)?;
-            values.try_push(value).map_err(|r| r.why)?;
+            visit(self.entity_value_with_sparse_ids(entity, ids)?)?;
         }
-        Ok(values)
+        Ok(())
     }
 
     fn entity_value_with_sparse_ids<'b>(
@@ -5592,14 +5597,15 @@ impl<'a> World<'a> {
             let ent = Entity::from_parts(raw_slot, slot.generation);
             live.0.try_push(ent).map_err(|r| r.why)?;
         }
-        let entities = self.entities_to_values(live.0.as_slice())?;
-        for ent_val in entities.as_slice() {
+        let mut entities = OwnVec::try_with_capacity_in(live.0.len(), alloc)?;
+        self.for_each_entity_value(live.0.as_slice(), |ent_val| {
             if ent_val.get("is_prefab").and_then(|v| v.as_bool()) == Some(true) {
                 prefabs
                     .try_push(ent_val.copy_in(alloc))
                     .map_err(|r| ReflectError::Alloc(r.why))?;
             }
-        }
+            entities.try_push(ent_val).map_err(|r| ReflectError::Alloc(r.why))
+        })?;
 
         let mut stats = Map::new_in(alloc);
         let _ = stats.insert(
@@ -5663,6 +5669,7 @@ impl<'a> World<'a> {
         }
 
         let mut archetypes = OwnVec::try_with_capacity_in(self.tables.len(), alloc)?;
+        let mut label = guard(CapString::new(), alloc);
         for table in self.tables.as_slice() {
             let mut aobj = Map::new_in(alloc);
             let _ = aobj.insert(
@@ -5671,10 +5678,13 @@ impl<'a> World<'a> {
             );
             let mut id_labels = OwnVec::try_with_capacity_in(table.archetype().len(), alloc)?;
             for &id in table.archetype() {
-                let mut label = OwnString::new_in(alloc);
-                self.write_id_label_fmt(&mut label, id);
+                label.0.clear();
+                let mut writer = CapStringWriter::new(&mut label.0, alloc);
+                let formatted = self.write_id_label_fmt(&mut writer, id);
+                writer.finish()?;
+                formatted.map_err(|_| EcsError::InvalidSnapshot { reason: "component label formatting failed" })?;
                 id_labels
-                    .try_push(Value::Text(label))
+                    .try_push(Value::Text(OwnString::try_from_str_in(label.0.as_str(), alloc)?))
                     .map_err(|r| ReflectError::Alloc(r.why))?;
             }
             let _ = aobj.insert(
@@ -5718,14 +5728,16 @@ impl<'a> World<'a> {
         &self,
         entity: Entity,
         alloc: Alloc<'b>,
-    ) -> Result<OwnString<Alloc<'b>>, AllocFailure> {
+    ) -> Result<OwnString<Alloc<'b>>, EcsError> {
         if let Some(name) = self.entity_name(entity) {
-            OwnString::try_from_str_in(name, alloc)
+            OwnString::try_from_str_in(name, alloc).map_err(EcsError::Alloc)
         } else {
-            let mut out = OwnString::new_in(alloc);
-            // OwnString::write_str returns Ok and Entity only writes integers.
-            let _ = write!(out, "{entity}");
-            Ok(out)
+            let mut out = guard(CapString::new(), alloc);
+            let mut writer = CapStringWriter::new(&mut out.0, alloc);
+            let formatted = write!(writer, "{entity}");
+            writer.finish()?;
+            formatted.map_err(|_| EcsError::InvalidSnapshot { reason: "entity label formatting failed" })?;
+            OwnString::try_from_str_in(out.0.as_str(), alloc).map_err(EcsError::Alloc)
         }
     }
 
@@ -5753,94 +5765,99 @@ impl<'a> World<'a> {
         {
             // The writer retains the first allocation failure for finish() below.
             let mut w = CapStringWriter::new(&mut out.0, alloc);
-            let _ = writeln!(
-                w,
-                "# blaze-ecs snapshot\nentities_live\t{}\ntables\t{}\ncomponents\t{}\nobservers\t{}\ntags_attached\t{}\npairs_attached\t{}",
-                self.live_count,
-                self.tables.len(),
-                self.components.len(),
-                self.observers.len(),
-                total_tags,
-                total_pairs,
-            );
-            let _ = writeln!(w, "\n## components\nid\tname\tschema_id\tcopyable");
-            for meta in self.components.as_slice() {
-                match meta.schema_id {
-                    Some(sid) => {
-                        let _ = writeln!(
-                            w,
-                            "{}\t{}\t0x{:016x}\t{}",
-                            meta.id.0,
-                            meta.name(),
-                            sid,
-                            meta.can_copy
-                        );
-                    }
-                    None => {
-                        let _ = writeln!(w, "{}\t{}\t-\t{}", meta.id.0, meta.name(), meta.can_copy);
-                    }
-                }
-            }
-            let _ = writeln!(
-                w,
-                "\n## archetypes\ntable\tentities\tcolumns\tadd_edges\tremove_edges\tarchetype"
-            );
-            for table in self.tables.as_slice() {
-                let _ = write!(
+            let formatted = (|| -> core::fmt::Result {
+                writeln!(
                     w,
-                    "{}\t{}\t{}\t{}\t{}\t[",
-                    table.id().0,
-                    table.len(),
-                    table.column_count(),
-                    table.add_edge_count(),
-                    table.remove_edge_count(),
-                );
-                for (idx, &id) in table.archetype().iter().enumerate() {
-                    if idx > 0 {
-                        let _ = write!(w, ", ");
+                    "# blaze-ecs snapshot\nentities_live\t{}\ntables\t{}\ncomponents\t{}\nobservers\t{}\ntags_attached\t{}\npairs_attached\t{}",
+                    self.live_count,
+                    self.tables.len(),
+                    self.components.len(),
+                    self.observers.len(),
+                    total_tags,
+                    total_pairs,
+                )?;
+                writeln!(w, "\n## components\nid\tname\tschema_id\tcopyable")?;
+                for meta in self.components.as_slice() {
+                    match meta.schema_id {
+                        Some(sid) => {
+                            writeln!(
+                                w,
+                                "{}\t{}\t0x{:016x}\t{}",
+                                meta.id.0,
+                                meta.name(),
+                                sid,
+                                meta.can_copy
+                            )?;
+                        }
+                        None => {
+                            writeln!(w, "{}\t{}\t-\t{}", meta.id.0, meta.name(), meta.can_copy)?;
+                        }
                     }
-                    self.write_id_label_fmt(&mut w, id);
                 }
-                let _ = writeln!(w, "]");
-            }
+                writeln!(
+                    w,
+                    "\n## archetypes\ntable\tentities\tcolumns\tadd_edges\tremove_edges\tarchetype"
+                )?;
+                for table in self.tables.as_slice() {
+                    write!(
+                        w,
+                        "{}\t{}\t{}\t{}\t{}\t[",
+                        table.id().0,
+                        table.len(),
+                        table.column_count(),
+                        table.add_edge_count(),
+                        table.remove_edge_count(),
+                    )?;
+                    for (idx, &id) in table.archetype().iter().enumerate() {
+                        if idx > 0 {
+                            write!(w, ", ")?;
+                        }
+                        self.write_id_label_fmt(&mut w, id)?;
+                    }
+                    writeln!(w, "]")?;
+                }
+                Ok(())
+            })();
             w.finish()?;
+            formatted.map_err(|_| EcsError::InvalidSnapshot { reason: "tabular snapshot formatting failed" })?;
         }
         Ok(dismiss(out))
     }
 
-    // OwnString never returns fmt::Error. CapStringWriter reports the cause at finish().
-    fn write_id_label_fmt<W: core::fmt::Write>(&self, out: &mut W, id: Id) {
+    // Both callers check the writer's retained allocation failure before publishing.
+    fn write_id_label_fmt(&self, out: &mut CapStringWriter<'_, '_>, id: Id) -> core::fmt::Result {
         match id {
             Id::Component(cid) => {
                 if let Some(meta) = self.component_meta(cid) {
-                    let _ = write!(out, "{}", meta.name());
+                    write!(out, "{}", meta.name())?;
                 } else {
-                    let _ = write!(out, "Comp#{}", cid.0);
+                    write!(out, "Comp#{}", cid.0)?;
                 }
             }
             Id::Tag(e) => {
                 if let Some(name) = self.entity_name(e) {
-                    let _ = write!(out, "#{name}");
+                    write!(out, "#{name}")?;
                 } else {
-                    let _ = write!(out, "#{e}");
+                    write!(out, "#{e}")?;
                 }
             }
             Id::Pair(rel, target) => {
-                let _ = write!(out, "(");
+                write!(out, "(")?;
                 if let Some(name) = self.entity_name(rel) {
-                    let _ = write!(out, "{name}");
+                    write!(out, "{name}")?;
                 } else {
-                    let _ = write!(out, "{rel}");
+                    write!(out, "{rel}")?;
                 }
-                let _ = write!(out, ", ");
+                write!(out, ", ")?;
                 if let Some(name) = self.entity_name(target) {
-                    let _ = write!(out, "{name}");
+                    write!(out, "{name}")?;
                 } else {
-                    let _ = write!(out, "{target}");
+                    write!(out, "{target}")?;
                 }
-                let _ = write!(out, ")");
+                write!(out, ")")?;
             }
         }
+        Ok(())
     }
 
     /// Check internal bijection and column-alignment invariants across all slots and tables.

@@ -25,8 +25,8 @@
 use core::simd::cmp::SimdPartialEq;
 use core::simd::Simd;
 
-use blaze_hash::{FixedState, Fnv1a64, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_hash::{Fnv1a64, cap::Set};
+use blaze_own::{Alloc, Vec, cap};
 
 use crate::error::{Limit, Malformed, SolveError};
 use crate::facts::Portable;
@@ -69,17 +69,8 @@ impl Columns<'_> {
 
     // Standalone filters have no error return. Without usable columns no
     // candidate can be rejected. The solver rejects malformed facts at Ask.
-    fn needs_filter(self, g: &Fingerprint, out: &mut Vec<u32, Alloc<'_>>) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        if !self.valid_layout() || g.iter().all(|&b| b == 0) {
-            for i in 0..self.len {
-                out.push(i);
-            }
-            return false;
-        }
-        true
+    fn needs_filter(self, g: &Fingerprint) -> bool {
+        self.len != 0 && self.valid_layout() && g.iter().any(|&b| b != 0)
     }
 }
 
@@ -404,8 +395,8 @@ pub fn header_may_match<T: Tys>(
     goal: List,
     p: Portable<'_>,
     header: List,
-    work: &mut Vec<(Ty, Ty), Alloc<'_>>,
-) -> Result<bool, crate::error::SolveError> {
+    work: &mut cap::Vec<(Ty, Ty)>,
+) -> Result<bool, SolveError> using alloc: Alloc<'_> {
     if goal.len != header.len {
         return Ok(false);
     }
@@ -423,18 +414,17 @@ pub fn header_may_match<T: Tys>(
         return Err(SolveError::Limit(Limit::Walk));
     }
     for i in 0..goal.len {
-        work.push((tys.list_get(goal, i), pget(header, i)?));
+        work.try_push((tys.list_get(goal, i), pget(header, i)?)).map_err(|e| SolveError::Allocation(e.why))?;
     }
     // A shared tuple DAG can have exponentially many paths. The result of
     // comparing a resolved pair is independent of the path to that pair.
     // Keep the usual tiny header allocation-free.
-    let mut seen: Set<(Ty, Ty), FixedState, Alloc<'_>> =
-        Set::new(SetOpts { hasher: FixedState, alloc: *work.allocator(), capacity: None });
+    let mut seen = crate::guarded::guard(Set::<(Ty, Ty)>::new(), alloc);
     let mut visited = 0usize;
     while let Some((g, h)) = work.pop() {
         visited += 1;
         let g = tys.shallow_resolve(g);
-        if visited > 16 && !seen.insert((g, h)) {
+        if visited > 16 && !seen.0.try_insert((g, h)).map_err(|e| SolveError::Allocation(e.why))? {
             continue;
         }
         let hk = *p.nodes.get(crate::index(h.0)).ok_or(SolveError::Malformed(Malformed::PortableIndex {
@@ -455,15 +445,15 @@ pub fn header_may_match<T: Tys>(
                 if remaining == 0 {
                     return Err(SolveError::Limit(Limit::Walk));
                 }
-                work.push((a, b));
+                work.try_push((a, b)).map_err(|e| SolveError::Allocation(e.why))?;
             }
             Children::Two(b, y) => {
                 let Children::Two(a, x) = children(gk) else { return Ok(false) };
                 if remaining < 2 {
                     return Err(SolveError::Limit(Limit::Walk));
                 }
-                work.push((a, b));
-                work.push((x, y));
+                work.try_push((a, b)).map_err(|e| SolveError::Allocation(e.why))?;
+                work.try_push((x, y)).map_err(|e| SolveError::Allocation(e.why))?;
             }
             Children::List(b) => {
                 let Children::List(a) = children(gk) else { return Ok(false) };
@@ -472,7 +462,7 @@ pub fn header_may_match<T: Tys>(
                     return Err(SolveError::Limit(Limit::Walk));
                 }
                 for i in 0..len {
-                    work.push((tys.list_get(a, i), pget(b, i)?));
+                    work.try_push((tys.list_get(a, i), pget(b, i)?)).map_err(|e| SolveError::Allocation(e.why))?;
                 }
             }
             Children::ListThen(b, y) => {
@@ -482,9 +472,9 @@ pub fn header_may_match<T: Tys>(
                     return Err(SolveError::Limit(Limit::Walk));
                 }
                 for i in 0..len {
-                    work.push((tys.list_get(a, i), pget(b, i)?));
+                    work.try_push((tys.list_get(a, i), pget(b, i)?)).map_err(|e| SolveError::Allocation(e.why))?;
                 }
-                work.push((x, y));
+                work.try_push((x, y)).map_err(|e| SolveError::Allocation(e.why))?;
             }
         }
     }
@@ -505,7 +495,10 @@ fn drops_wildcard() -> bool {
 /// The survivors of `cols` for the goal fingerprint `g`, appended to `out` in order: the scalar
 /// twin of [`filter`], kept as the reference the vector form is tested against.
 pub fn filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
-    if !cols.needs_filter(g, out) {
+    if !cols.needs_filter(g) {
+        for i in 0..cols.len {
+            out.push(i);
+        }
         return;
     }
     let drop_wild = drops_wildcard();
@@ -524,9 +517,19 @@ pub fn filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Allo
     }
 }
 
-fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
-    if !cols.needs_filter(g, out) {
-        return;
+pub(crate) const LANES: usize = if cfg!(target_feature = "avx2") { 32 } else { 16 };
+
+/// Stream matches to the candidate builder without staging their ordinals.
+pub(crate) fn filter_n<const N: usize, E>(
+    g: &Fingerprint,
+    cols: Columns<'_>,
+    mut emit: impl FnMut(u32) -> Result<(), E>,
+) -> Result<(), E> {
+    if !cols.needs_filter(g) {
+        for i in 0..cols.len {
+            emit(i)?;
+        }
+        return Ok(());
     }
     let drop_wild = drops_wildcard();
     let stride = crate::index(cols.stride);
@@ -555,10 +558,11 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
         }
         while mask != 0 {
             let bit = mask.trailing_zeros();
-            out.push(base + bit);
+            emit(base + bit)?;
             mask &= mask - 1;
         }
     }
+    Ok(())
 }
 
 /// The survivors of `cols` for the goal fingerprint `g`, appended to `out` in order: 32 impls
@@ -566,17 +570,12 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
 /// picks the instructions from `core::simd`; the width is fixed at compile time from the
 /// target's features (std.md, "SIMD", rule 3: a run-time choice would take a `Cpu` value).
 pub fn filter(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
-    #[cfg(target_feature = "avx2")]
-    filter_n::<32>(g, cols, out);
-    #[cfg(not(target_feature = "avx2"))]
-    filter_n::<16>(g, cols, out);
-}
-
-/// The vector form at a given width, for the equality tests and the cost example.
-pub fn filter_width(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>, width: u32) {
-    match width {
-        16 => filter_n::<16>(g, cols, out),
-        _ => filter_n::<32>(g, cols, out),
+    match filter_n::<LANES, core::convert::Infallible>(g, cols, |i| {
+        out.push(i);
+        Ok(())
+    }) {
+        Ok(()) => (),
+        Err(never) => match never {},
     }
 }
 
@@ -623,16 +622,22 @@ mod head_byte_tests {
         let p = Portable { nodes: &nodes, lists: &lists };
         let goal = arena.mk_list(&[g]).unwrap();
         let args = List { start: 64, len: 1 };
-        let mut work = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-        assert_eq!(super::header_may_match(&arena, goal, p, args, &mut work), Ok(true));
+        let owner = blaze_own::Erased::new(blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0));
+        let alloc = owner.handle();
+        let mut work = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut check = |goal, args| with alloc = alloc {
+            super::header_may_match(&arena, goal, p, args, &mut work.0)
+        };
+        assert!(matches!(check(goal, args), Err(SolveError::Allocation(_))));
+        assert_eq!(check(goal, args), Ok(true));
         let bad = List { start: u32::MAX, len: 1 };
         assert!(matches!(
-            super::header_may_match(&arena, goal, p, bad, &mut work),
+            check(goal, bad),
             Err(SolveError::Malformed(Malformed::PortableIndex { .. }))
         ));
         let huge = List { start: 0, len: u32::MAX };
         assert_eq!(
-            super::header_may_match(&arena, huge, p, huge, &mut work),
+            check(huge, huge),
             Err(SolveError::Limit(Limit::Walk))
         );
     }

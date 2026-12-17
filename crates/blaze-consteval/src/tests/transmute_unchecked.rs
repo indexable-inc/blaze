@@ -487,7 +487,7 @@ fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() {
         assert_eq!(root.relocs[0].target, DataTarget::Static(target));
         assert_eq!(root.bytes.as_slice(), &0u64.to_le_bytes());
     }
-    let mut eval = |item| record(item).map(|r| crate::fixture::int_of(&r));
+    let mut eval = |item| record(item).and_then(|r| crate::fixture::int_of(&r));
     assert_eq!(eval(load_shifted), Err(Refusal::Malformed { what: "a function pointer with a nonzero offset" }));
     assert_eq!(eval(arbitrary), Ok(2));
     assert_eq!(eval(union_ref), Ok(7), "a MaybeUninit-like union need not hold a bool");

@@ -182,7 +182,7 @@ pub(crate) fn require_lang<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, l: Lang)
 
 /// `args` with `self_ty` in place of `args[0]`, as a `Tuple` term to keep in a scratch field.
 pub(crate) fn pack_args<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, self_ty: Ty) -> Result<Ty, Stop> {
-    let mut v = cx.list_small(args);
+    let mut v = cx.list_small(args)?;
     let Some(first) = v.first_mut() else { return Err(malformed()) };
     *first = self_ty;
     let l = cx.mk_list(&v)?;
@@ -203,7 +203,7 @@ pub(crate) fn add_constituent_goals<T: Tys, F: Facts>(
 ) -> Result<(), Stop> {
     for &t in tys {
         let p = trait_pred(cx, trait_, &[t])?;
-        cx.add(GoalSource::ImplWhereBound, p);
+        cx.add(GoalSource::ImplWhereBound, p)?;
     }
     Ok(())
 }
@@ -386,7 +386,7 @@ pub fn assemble<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     def: TraitDef<'_>,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     let self_ty = cx.resolve(g.self_ty);
     let k = cx.tys.kind(self_ty);
@@ -407,14 +407,14 @@ pub fn assemble<T: Tys, F: Facts>(
     let positive = g.polarity == Polarity::Positive;
     if matches!(k, TyKind::Error) {
         // `consider_error_guaranteed_candidate`.
-        out.push(certain(Certainty::Yes));
+        cx.push_candidate(out, certain(Certainty::Yes))?;
     } else if def.flags.has(TraitFlags::AUTO) {
         crate::structural::assemble_auto(cx, g, def, out)?;
     } else if def.flags.has(TraitFlags::ALIAS) {
         // `consider_trait_alias_candidate`.
         if positive {
             let packed = pack_args(cx, g.args, self_ty)?;
-            out.push(seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::TraitAlias)), self_ty, packed, g.trait_));
+            cx.push_candidate(out, seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::TraitAlias)), self_ty, packed, g.trait_))?;
         }
     } else {
         match def.lang {
@@ -427,25 +427,25 @@ pub fn assemble<T: Tys, F: Facts>(
             // core writes `impl<T: PointeeSized> Clone for &T`.
             Some(Lang::PointeeSized) => {
                 if positive {
-                    out.push(certain(Certainty::Yes));
+                    cx.push_candidate(out, certain(Certainty::Yes))?;
                 }
             }
             Some(Lang::Copy | Lang::Clone) => {
                 // `consider_builtin_copy_clone_candidate`.
                 if positive {
                     let packed = pack_args(cx, g.args, self_ty)?;
-                    out.push(seeded(
+                    cx.push_candidate(out, seeded(
                         cand(BuiltinSource::Misc, CandRule::Builtin(Rule::CopyClone)),
                         self_ty,
                         packed,
                         g.trait_,
-                    ));
+                    ))?;
                 }
             }
             Some(Lang::Fn) => assemble_fn_trait(cx, g, self_ty, ClosureKind::Fn, out)?,
             Some(Lang::FnMut) => assemble_fn_trait(cx, g, self_ty, ClosureKind::FnMut, out)?,
             Some(Lang::FnOnce) => assemble_fn_trait(cx, g, self_ty, ClosureKind::FnOnce, out)?,
-            Some(Lang::FnPtrTrait) => assemble_fn_ptr_trait(g, k, out),
+            Some(Lang::FnPtrTrait) => assemble_fn_ptr_trait(cx, g, k, out)?,
             Some(l @ (Lang::AsyncFn | Lang::AsyncFnMut | Lang::AsyncFnOnce)) => {
                 if let Some(kind) = crate::async_fn::goal_kind(l) {
                     crate::async_fn::assemble_async_fn_trait(cx, g, self_ty, kind, out)?;
@@ -455,20 +455,20 @@ pub fn assemble<T: Tys, F: Facts>(
             // (its `Output` by `normalize_future_output`).
             Some(Lang::Future) => {
                 if positive && matches!(k, TyKind::Coroutine(..)) {
-                    out.push(certain(Certainty::Yes));
+                    cx.push_candidate(out, certain(Certainty::Yes))?;
                 }
             }
             Some(Lang::Tuple) => {
                 // `consider_builtin_tuple_candidate`.
                 if positive && matches!(k, TyKind::Tuple(_)) {
-                    out.push(certain(Certainty::Yes));
+                    cx.push_candidate(out, certain(Certainty::Yes))?;
                 }
             }
             Some(lang @ (Lang::Enum | Lang::UnitEnum)) => {
                 if let (true, TyKind::Adt(ad, _)) = (positive, k) {
                     let flag = if lang == Lang::Enum { AdtFlags::ENUM } else { AdtFlags::UNIT_ENUM };
                     if cx.adt(ad)?.flags.has(flag) {
-                        out.push(certain(Certainty::Yes));
+                        cx.push_candidate(out, certain(Certainty::Yes))?;
                     }
                 }
             }
@@ -476,7 +476,7 @@ pub fn assemble<T: Tys, F: Facts>(
             // `consider_builtin_destruct_candidate` (every type, in a non-const environment).
             Some(Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct) => {
                 if positive {
-                    out.push(certain(Certainty::Yes));
+                    cx.push_candidate(out, certain(Certainty::Yes))?;
                 }
             }
             Some(Lang::From) => assemble_from(cx, g, self_ty, out)?,
@@ -484,12 +484,12 @@ pub fn assemble<T: Tys, F: Facts>(
             Some(Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug) => {
                 if positive && matches!(k, TyKind::Adt(..)) {
                     let packed = pack_args(cx, g.args, self_ty)?;
-                    out.push(seeded(
+                    cx.push_candidate(out, seeded(
                         cand(BuiltinSource::Misc, CandRule::Builtin(Rule::AutoPubStructural)),
                         self_ty,
                         packed,
                         g.trait_,
-                    ));
+                    ))?;
                 }
             }
             None | Some(Lang::Send | Lang::Sync | Lang::Unpin | Lang::FnOnceOutput
@@ -512,7 +512,7 @@ fn assemble_try_as_dyn<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     self_ty: Ty,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
@@ -553,7 +553,7 @@ fn assemble_try_as_dyn<T: Tys, F: Facts>(
             return Ok(());
         }
     }
-    out.push(certain(certainty));
+    cx.push_candidate(out, certain(certainty))?;
     Ok(())
 }
 
@@ -564,27 +564,30 @@ fn assemble_sizedness<T: Tys, F: Facts>(
     g: TraitGoal,
     self_ty: Ty,
     meta: bool,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
     }
     let packed = pack_args(cx, g.args, self_ty)?;
-    out.push(seeded(cand(BuiltinSource::Trivial, CandRule::Builtin(Rule::Sizedness { meta })), self_ty, packed, g.trait_));
+    cx.push_candidate(out, seeded(cand(BuiltinSource::Trivial, CandRule::Builtin(Rule::Sizedness { meta })), self_ty, packed, g.trait_))?;
     Ok(())
 }
 
 /// `consider_builtin_fn_ptr_trait_candidate` (trait_goals.rs): `impl FnPtr for fn(..)`, and
 /// `impl !FnPtr for T` where `T` is rigid and not a fn pointer (`is_known_rigid`).
-fn assemble_fn_ptr_trait(g: TraitGoal, k: TyKind, out: &mut Vec<Cand, Alloc<'_>>) {
+fn assemble_fn_ptr_trait<T: Tys, F: Facts>(
+    cx: &Cx<'_, '_, T, F>, g: TraitGoal, k: TyKind, out: &mut CapVec<Cand>,
+) -> Result<(), Stop> {
     let is_fn_ptr = matches!(k, TyKind::FnPtr(..));
     let holds = match g.polarity {
         Polarity::Positive => is_fn_ptr,
         Polarity::Negative => !is_fn_ptr && is_known_rigid(k),
     };
     if holds {
-        out.push(certain(Certainty::Yes));
+        cx.push_candidate(out, certain(Certainty::Yes))?;
     }
+    Ok(())
 }
 
 /// `TyKind::is_known_rigid` (rustc_type_ir).
@@ -764,7 +767,7 @@ pub(crate) fn open_assumption<T: Tys, F: Facts>(
 /// A signature's inputs (tupled) and output.
 fn split_sig<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, io: List) -> Result<Callable, Stop> {
     let output = io.len.checked_sub(1).ok_or_else(malformed)?;
-    let inputs = cx.mk_list(&cx.list_range_small(io, 0, output))?;
+    let inputs = cx.mk_list(&cx.list_range_small(io, 0, output)?)?;
     let tupled = cx.mk(TyKind::Tuple(inputs))?;
     Ok(Callable::Sig(tupled, cx.arg(io, output)))
 }
@@ -777,20 +780,20 @@ fn assemble_fn_trait<T: Tys, F: Facts>(
     g: TraitGoal,
     self_ty: Ty,
     goal_kind: ClosureKind,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
     }
     match callable(cx, self_ty, goal_kind)? {
         Callable::No => {}
-        Callable::Ambiguous => out.push(certain(Certainty::Ambiguous)),
+        Callable::Ambiguous => cx.push_candidate(out, certain(Certainty::Ambiguous))?,
         Callable::Sig(inputs, output) => {
             let packed = pack_args(cx, g.args, self_ty)?;
             let io = cx.mk_list(&[inputs, output])?;
             let c = cx.mk(TyKind::Tuple(io))?;
             let row = seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::FnTrait(goal_kind))), self_ty, packed, g.trait_);
-            out.push(Cand { c, ..row });
+            cx.push_candidate(out, Cand { c, ..row })?;
         }
     }
     Ok(())
@@ -802,7 +805,7 @@ fn assemble_unsize<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     self_ty: Ty,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
@@ -815,7 +818,7 @@ fn assemble_unsize<T: Tys, F: Facts>(
     let packed = pack_args(cx, g.args, self_ty)?;
     let row = |rule: Rule, source: BuiltinSource| Cand { c: b_ty, ..seeded(cand(source, CandRule::Builtin(rule)), self_ty, packed, g.trait_) };
     if is_ty_var(ka) || is_ty_var(kb) || matches!(kb, TyKind::Alias(Rigid::No, ..)) {
-        out.push(certain(Certainty::Ambiguous));
+        cx.push_candidate(out, certain(Certainty::Ambiguous))?;
     } else if let (TyKind::Dynamic(a_preds, _), TyKind::Dynamic(b_preds, _)) = (ka, kb) {
         // `consider_builtin_dyn_upcast_candidates`.
         let a_principal = principal(cx, a_preds);
@@ -862,7 +865,7 @@ fn assemble_unsize<T: Tys, F: Facts>(
                 None => (Def(0), 0, List::EMPTY),
             };
             let b = cx.mk(TyKind::Tuple(rest))?;
-            out.push(Cand { b, d, n, ..row(Rule::UnsizeUpcast, BuiltinSource::Misc) });
+            cx.push_candidate(out, Cand { b, d, n, ..row(Rule::UnsizeUpcast, BuiltinSource::Misc) })?;
         } else if let Some((target, _)) = b_principal {
             for &(d, l) in supers.0.iter().skip(1) {
                 if d != target {
@@ -872,9 +875,9 @@ fn assemble_unsize<T: Tys, F: Facts>(
                     return Ok(());
                 }
                 // `ExistentialTraitRef::erase_self_ty`.
-                let rest = cx.mk_list(&cx.list_range_small(l, 1, l.len))?;
+                let rest = cx.mk_list(&cx.list_range_small(l, 1, l.len)?)?;
                 let b = cx.mk(TyKind::Tuple(rest))?;
-                out.push(Cand { b, d, n: 1, ..row(Rule::UnsizeUpcast, BuiltinSource::TraitUpcasting) });
+                cx.push_candidate(out, Cand { b, d, n: 1, ..row(Rule::UnsizeUpcast, BuiltinSource::TraitUpcasting) })?;
             }
         }
     } else if let TyKind::Dynamic(b_preds, _) = kb {
@@ -883,12 +886,12 @@ fn assemble_unsize<T: Tys, F: Facts>(
                 return Ok(());
             }
         }
-        out.push(row(Rule::UnsizeToDyn, BuiltinSource::Misc));
+        cx.push_candidate(out, row(Rule::UnsizeToDyn, BuiltinSource::Misc))?;
     } else if matches!((ka, kb), (TyKind::Array(..), TyKind::Slice(_))) {
-        out.push(row(Rule::UnsizeArray, BuiltinSource::Misc));
+        cx.push_candidate(out, row(Rule::UnsizeArray, BuiltinSource::Misc))?;
     } else if let (TyKind::Adt(ad, _), TyKind::Adt(bd, _)) = (ka, kb) {
         if ad == bd && cx.adt(ad)?.flags.has(AdtFlags::STRUCT) {
-            out.push(row(Rule::UnsizeStruct, BuiltinSource::Misc));
+            cx.push_candidate(out, row(Rule::UnsizeStruct, BuiltinSource::Misc))?;
         }
     }
     Ok(())
@@ -903,7 +906,7 @@ pub fn assemble_object<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     def: TraitDef<'_>,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     if matches!(def.lang, Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized)) {
         return Ok(());
@@ -929,7 +932,7 @@ pub fn assemble_object<T: Tys, F: Facts>(
             let l = cx.mk_list(&[self_ty])?;
             let c = cx.mk(TyKind::Tuple(l))?;
             let row = seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::Object)), self_ty, packed, g.trait_);
-            out.push(Cand { c, d, ..row });
+            cx.push_candidate(out, Cand { c, d, ..row })?;
         }
     }
     if let Some((pd, pl)) = p {
@@ -943,7 +946,7 @@ pub fn assemble_object<T: Tys, F: Facts>(
             }
             let c = cx.mk(TyKind::Tuple(l))?;
             let row = seeded(cand(BuiltinSource::Object, CandRule::Builtin(Rule::Object)), self_ty, packed, g.trait_);
-            out.push(Cand { c, d, ..row });
+            cx.push_candidate(out, Cand { c, d, ..row })?;
         }
     }
     Ok(())
@@ -979,7 +982,7 @@ fn assemble_from<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     self_ty: Ty,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive || g.args.len != 2 {
         return Ok(());
@@ -990,17 +993,17 @@ fn assemble_from<T: Tys, F: Facts>(
     let src_ty = cx.resolve(cx.arg(g.args, 1));
     let k = cx.tys.kind(src_ty);
     if is_ty_var(k) || matches!(k, TyKind::Alias(Rigid::No, ..)) {
-        out.push(certain(Certainty::Ambiguous));
+        cx.push_candidate(out, certain(Certainty::Ambiguous))?;
         return Ok(());
     }
     if dst_l.len == 0 || matches!(k, TyKind::Union(l) if l.len == 0 || l.len >= dst_l.len) {
         return Ok(());
     }
     let packed = pack_args(cx, g.args, self_ty)?;
-    out.push(Cand {
+    cx.push_candidate(out, Cand {
         c: src_ty,
         ..seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::FromUnion)), self_ty, packed, g.trait_)
-    });
+    })?;
     Ok(())
 }
 
@@ -1061,13 +1064,13 @@ fn step_from_union<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
         return Ok(Step::No);
     };
     let src_ty = cx.resolve(cand.c);
-    let dst = cx.list_small(dst_l);
+    let dst = cx.list_small(dst_l)?;
     let members;
     let src = if let TyKind::Union(l) = cx.kind(src_ty) {
         if l.len == 0 || l.len >= dst_l.len {
             return Ok(Step::No);
         }
-        members = cx.list_small(l);
+        members = cx.list_small(l)?;
         members.as_slice()
     } else {
         core::slice::from_ref(&src_ty)
@@ -1148,7 +1151,7 @@ fn step_sizedness<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, meta
         }
         // impl {Meta,}Sized for Record / Union where every field/member: {Meta,}Sized.
         TyKind::Record(_, _, l) | TyKind::Union(l) => {
-            let elems = cx.list_small(l);
+            let elems = cx.list_small(l)?;
             add_constituent_goals(cx, cand.d, &elems)?;
             return Ok(Step::Done(Certainty::Yes));
         }
@@ -1231,14 +1234,14 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
                     return Ok(Step::No);
                 };
                 let p = trait_pred(cx, clone, &[cand.a])?;
-                cx.add(GoalSource::ImplWhereBound, p);
+                cx.add(GoalSource::ImplWhereBound, p)?;
             }
             with alloc = cx.alloc { adt_fields(cx, def, args, &mut tys.0) }?;
         }
         // An async coroutine is immovable: never `Copy` or `Clone`.
         TyKind::Coroutine(..) => return Ok(Step::No),
         TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) => {
-            with alloc = cx.alloc { tys.0.extend_from_slice(&cx.list_small(l)) }
+            with alloc = cx.alloc { tys.0.extend_from_slice(&cx.list_small(l)?) }
         }
         // A pattern type is `Copy`/`Clone` as its base (core's `niche_types` derives both over
         // one; no impl in core).
@@ -1314,21 +1317,21 @@ fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &
     // (unsized structs with a DST tail such as `[u8]` / `str` do not get structural auto-impls).
     let sized = require_lang(cx, Lang::Sized)?;
     let p = trait_pred(cx, sized, &[cand.a])?;
-    cx.add(GoalSource::ImplWhereBound, p);
+    cx.add(GoalSource::ImplWhereBound, p)?;
     // `Eq: PartialEq<Self>`: enforce the supertrait so `#[blaze::no_auto(PartialEq)]` or
     // `impl !PartialEq for S` also prevents automatic `Eq`, while an explicit `impl PartialEq`
     // still satisfies the supertrait.
     if lang == Lang::Eq {
         let peq = require_lang(cx, Lang::PartialEq)?;
         let p = trait_pred(cx, peq, &[cand.a, cand.a])?;
-        cx.add(GoalSource::ImplWhereBound, p);
+        cx.add(GoalSource::ImplWhereBound, p)?;
     }
     let mut tys = guard(CapVec::new(), cx.alloc);
     with alloc = cx.alloc { adt_fields(cx, def, args, &mut tys.0) }?;
     if lang == Lang::PartialEq {
         for &ft in tys.0.iter() {
             let p = trait_pred(cx, cand.d, &[ft, ft])?;
-            cx.add(GoalSource::ImplWhereBound, p);
+            cx.add(GoalSource::ImplWhereBound, p)?;
         }
     } else {
         add_constituent_goals(cx, cand.d, &tys.0)?;
@@ -1484,7 +1487,7 @@ fn step_fn_trait<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Re
     }
     let sized = require_lang(cx, Lang::Sized)?;
     let p = trait_pred(cx, sized, &[output])?;
-    cx.add(GoalSource::ImplWhereBound, p);
+    cx.add(GoalSource::ImplWhereBound, p)?;
     Ok(Step::Done(Certainty::Yes))
 }
 
@@ -1654,7 +1657,7 @@ pub(crate) fn normalize_fn_once_output<T: Tys, F: Facts>(
     }
     let sized = require_lang(cx, Lang::Sized)?;
     let p = trait_pred(cx, sized, &[output])?;
-    cx.add(GoalSource::ImplWhereBound, p);
+    cx.add(GoalSource::ImplWhereBound, p)?;
     Ok(Step::Done(Certainty::Yes))
 }
 
@@ -1665,7 +1668,7 @@ fn step_trait_alias<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) ->
     let td = cx.trait_def(cand.d)?;
     for &p in td.supertraits.iter().chain(td.where_clauses.iter()) {
         let q = cx.import_pred(td.portable, p, args)?;
-        cx.add(GoalSource::Misc, q);
+        cx.add(GoalSource::Misc, q)?;
     }
     Ok(Step::Done(Certainty::Yes))
 }
@@ -1756,7 +1759,7 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
         }
     }
     for &p in reqs.0.iter() {
-        cx.add(GoalSource::ImplWhereBound, p);
+        cx.add(GoalSource::ImplWhereBound, p)?;
     }
     Ok(Step::Done(Certainty::Yes))
 }
@@ -1812,7 +1815,7 @@ pub(crate) fn replace_projections<T: Tys, F: Facts>(
             // Probe and replay in the occurrence's scope. Shift before taking
             // the snapshot so an overflow cannot leave a probe open.
             let pl = if depth != 0 && (start..pl.len).any(|i| tys.flags(tys.list_get(pl, i)).has(Flags::HAS_BOUND)) {
-                let mut args = crate::assembly::SmallTys::from_list(tys, pl, alloc);
+                let mut args = crate::assembly::SmallTys::from_list(tys, pl, alloc)?;
                 for arg in args.iter_mut().skip(crate::index(start)) {
                     *arg = fold::land(tys, scratch, *arg, depth)?;
                 }
@@ -1888,12 +1891,12 @@ fn step_unsize_to_dyn<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
             | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
             | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => return Err(malformed()),
         };
-        cx.add_bound(GoalSource::ImplWhereBound, p, bound);
+        cx.add_bound(GoalSource::ImplWhereBound, p, bound)?;
     }
     let sized = require_lang(cx, Lang::Sized)?;
     let p = trait_pred(cx, sized, &[a])?;
-    cx.add(GoalSource::ImplWhereBound, p);
-    cx.add(GoalSource::Misc, Pred::TypeOutlives { ty: a, region });
+    cx.add(GoalSource::ImplWhereBound, p)?;
+    cx.add(GoalSource::Misc, Pred::TypeOutlives { ty: a, region })?;
     Ok(Step::Done(Certainty::Yes))
 }
 
@@ -1956,7 +1959,7 @@ fn step_upcast<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
             | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => return Err(malformed()),
         }
     }
-    cx.add(GoalSource::ImplWhereBound, Pred::RegionOutlives { a: a_region, b: b_region });
+    cx.add(GoalSource::ImplWhereBound, Pred::RegionOutlives { a: a_region, b: b_region })?;
     Ok(Step::Done(Certainty::Yes))
 }
 
@@ -2010,7 +2013,7 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     }
     let a_tail = cx.import(adt.portable, tail, a_args)?;
     let b_tail = cx.import(adt.portable, tail, b_args)?;
-    let mut new_a = cx.list(a_args);
+    let mut new_a = cx.list_small(a_args)?;
     for (slot, &change) in (regions..a_args.len).zip(in_tail.0.iter()) {
         if change {
             *new_a.get_mut(crate::index(slot)).ok_or_else(malformed)? = cx.arg(b_args, slot);
@@ -2022,7 +2025,7 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
         return Ok(Step::No);
     }
     let p = trait_pred(cx, cand.d, &[a_tail, b_tail])?;
-    cx.add(GoalSource::ImplWhereBound, p);
+    cx.add(GoalSource::ImplWhereBound, p)?;
     Ok(Step::Done(Certainty::Yes))
 }
 

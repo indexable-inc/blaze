@@ -5,7 +5,7 @@
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, Vec, replace_linear};
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 use crate::canon::RespId;
 use crate::error::SolveError;
@@ -149,22 +149,22 @@ pub const MAX_NESTED: usize = 4096;
 
 /// The canonical inputs, interned, with their caches.
 pub struct Inputs<'a> {
-    pub words: Vec<u32, Alloc<'a>>,
+    words: CapVec<u32>,
     rows: CapVec<(u32, u32)>,
     /// Hash of the words to the first row with it; `next` chains rows of equal hash.
     map: Map<u64, u32, FixedState, Alloc<'a>>,
     next: CapVec<u32>,
     /// Per input: its global cache entry.
-    pub success: Vec<Option<Entry>, Alloc<'a>>,
+    success: CapVec<Option<Entry>>,
     answer_epoch: CapVec<u64>,
     epoch: u64,
-    pub overflow: Vec<OverflowEntry, Alloc<'a>>,
+    overflow: CapVec<OverflowEntry>,
     overflow_index: Map<(u32, u32), u32, FixedState, Alloc<'a>>,
     /// Per input: its stack index, or `u32::MAX`.
-    pub on_stack: Vec<u32, Alloc<'a>>,
-    pub nested_pool: Vec<u32, Alloc<'a>>,
+    pub(crate) on_stack: CapVec<u32>,
+    nested_pool: CapVec<u32>,
     /// The entries' read lists, as the solver's read ids (`readlog::ReadLog`).
-    pub reads_pool: Vec<u32, Alloc<'a>>,
+    reads_pool: CapVec<u32>,
     // Appended together with prov_depth/prov_next. Only the solver reads rows
     // directly, and push_at_depth validates the input before linking it.
     pub(crate) prov: CapVec<Prov>,
@@ -209,6 +209,12 @@ pub(crate) fn finish_mix(mut h: u64) -> u64 {
 impl Drop for Inputs<'_> {
     fn drop(&mut self) {
         let alloc = *self.map.allocator();
+        replace_linear(&mut self.words, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.success, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.overflow, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.on_stack, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.nested_pool, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.reads_pool, CapVec::new()).drop_with(alloc);
         replace_linear(&mut self.rows, CapVec::new()).drop_with(alloc);
         replace_linear(&mut self.next, CapVec::new()).drop_with(alloc);
         replace_linear(&mut self.answer_epoch, CapVec::new()).drop_with(alloc);
@@ -225,18 +231,18 @@ impl Drop for Inputs<'_> {
 impl<'a> Inputs<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Inputs<'a> {
         Inputs {
-            words: Vec::new_in(alloc),
+            words: CapVec::new(),
             rows: CapVec::new(),
             map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             next: CapVec::new(),
-            success: Vec::new_in(alloc),
+            success: CapVec::new(),
             answer_epoch: CapVec::new(),
             epoch: 1,
-            overflow: Vec::new_in(alloc),
+            overflow: CapVec::new(),
             overflow_index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            on_stack: Vec::new_in(alloc),
-            nested_pool: Vec::new_in(alloc),
-            reads_pool: Vec::new_in(alloc),
+            on_stack: CapVec::new(),
+            nested_pool: CapVec::new(),
+            reads_pool: CapVec::new(),
             prov: CapVec::new(),
             prov_depth: CapVec::new(),
             prov_ends: CapVec::new(),
@@ -276,8 +282,18 @@ impl<'a> Inputs<'a> {
         let id = crate::error::row(self.rows.len())?;
         let start = crate::error::row(self.words.len())?;
         let end = crate::error::row(self.words.len().saturating_add(w.len()))?;
-        self.words.extend_from_slice(w);
+        // No column may acquire a new row until all of them can grow.
+        self.map.try_reserve(1).map_err(SolveError::Allocation)?;
         with alloc = *self.map.allocator() {
+            self.rows.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.next.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.success.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.answer_epoch.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.on_stack.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.prov_ends.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.seed_val.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.seed_scope.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.words.try_extend_from_slice(w).map_err(SolveError::Allocation)?;
             self.rows.push((start, end - start));
             let head = self.map.insert(h, id).unwrap_or(NONE);
             self.next.push(head);
@@ -338,16 +354,29 @@ impl<'a> Inputs<'a> {
         else {
             return Err(SolveError::Malformed(crate::error::Malformed::Canonical { at: input }));
         }
-        // The overflow rows are public. Validate the indexed slot before growing either pool.
-        let mut replacement = None;
-        if overflow {
+        // Validate the indexed slot before growing either pool.
+        enum Target<'r> {
+            Success,
+            Replace(&'r mut OverflowEntry),
+            Append(u32),
+        }
+        let target = if overflow {
             if let Some(&at) = self.overflow_index.get(&(input, depth)) {
                 let slot = self.overflow.get_mut(crate::index(at))
                     .filter(|row| (row.input, row.depth) == (input, depth))
                     .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
-                replacement = Some(slot);
+                Target::Replace(slot)
+            } else {
+                let at = crate::error::row(self.overflow.len())?;
+                self.overflow_index.try_reserve(1).map_err(SolveError::Allocation)?;
+                with alloc = *self.map.allocator() {
+                    self.overflow.try_reserve(1).map_err(SolveError::Allocation)?;
+                }
+                Target::Append(at)
             }
-        }
+        } else {
+            Target::Success
+        };
         // Both ranges are addressed by u32 offsets. Validate their ends before
         // extending either pool, including when replacing an overflow entry.
         let rs = crate::error::row(self.reads_pool.len())?;
@@ -357,23 +386,26 @@ impl<'a> Inputs<'a> {
         } else {
             let s = crate::error::row(self.nested_pool.len())?;
             let end = crate::error::row(self.nested_pool.len().saturating_add(nested.len()))?;
-            self.nested_pool.extend_from_slice(nested);
             (s, end - s)
         };
-        self.reads_pool.extend_from_slice(reads);
+        with alloc = *self.map.allocator() {
+            self.reads_pool.try_reserve(reads.len()).map_err(SolveError::Allocation)?;
+            if nested_range.1 != u32::MAX {
+                self.nested_pool.try_extend_from_slice(nested).map_err(SolveError::Allocation)?;
+            }
+            self.reads_pool.extend_from_slice(reads);
+        }
         let entry = Entry { ans, required_depth, nested: nested_range, reads: (rs, reads_end - rs), overflow };
-        if overflow {
-            let row = OverflowEntry { input, depth, entry };
-            if let Some(slot) = replacement {
-                *slot = row;
-            } else {
-                let at = crate::error::row(self.overflow.len())?;
-                self.overflow.push(row);
+        match target {
+            Target::Success => {
+                *success = Some(entry);
+                *epoch = self.epoch;
+            }
+            Target::Replace(slot) => slot.entry = entry,
+            Target::Append(at) => {
+                with alloc = *self.map.allocator() { self.overflow.push(OverflowEntry { input, depth, entry }); }
                 self.overflow_index.insert((input, depth), at);
             }
-        } else {
-            *success = Some(entry);
-            *epoch = self.epoch;
         }
         Ok(entry)
     }

@@ -149,6 +149,17 @@ macro_rules! vector {
             $(pub $f: $s),+
         }
 
+        impl crate::Value for $v {
+            const TY: crate::ValueTy = crate::ValueTy::$v;
+        }
+
+        impl crate::Varying for $v {
+            const KIND: crate::FieldKind = crate::FieldKind::Value {
+                ty: <Self as crate::Value>::TY,
+                interp: crate::Interp::Perspective,
+            };
+        }
+
         /// The vector of these components (GPU `float4(..)` and the rest).
         #[inline]
         pub const fn $ctor($($f: $s),+) -> $v {

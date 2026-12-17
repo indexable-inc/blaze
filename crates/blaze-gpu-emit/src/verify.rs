@@ -2252,10 +2252,10 @@ fn verify_events(
     module: &AirGpuModule,
     node_region: &[u32],
 ) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
-    // Even the first append can fail, leaving no operations to inspect.
+    // Reject the reserved count even for a table supplied with no operations.
     if module.events.event_count() == u32::MAX {
         return Err(GpuAirVerifyError::InvalidTypeOrTable {
-            what: "GPU AIR event table allocation or ID space exhausted",
+            what: "GPU AIR event count is reserved",
         });
     }
     let ops = module.events.as_slice();

@@ -247,34 +247,34 @@ impl<A: Allocator + Clone> Memory<A> {
         Ok(mask)
     }
 
-    /// Zeroes the bytes of `out` (a copy of allocation `id`'s) that were never written.
-    pub fn zero_unwritten(&self, id: AllocId, out: &mut [u8]) {
-        let Some(a) = self.allocs.get(host_index(id.0)) else { return };
-        let len = a.len.min(host_count(out.len()));
-        if self.all_init(a.start, a.start + len) {
-            return;
+    /// Zeroes unwritten bytes in a copy of a live allocation or its prefix.
+    pub fn zero_unwritten(&self, id: AllocId, out: &mut [u8]) -> Result<(), Refusal<'static>> {
+        let len = host_count(out.len());
+        let a = self.checked(Pointer { alloc: id, offset: 0 }, len)?;
+        let end = a.start.checked_add(len).ok_or(BAD_HEAP)?;
+        if self.all_init(a.start, end) {
+            return Ok(());
         }
         // A word of written-bits at a time; only a word with a gap is looked at bit by bit.
         let mut k = 0u64;
         while k < len {
             let i = a.start + k;
-            let Ok(w) = heap_index(i / 64) else { out.fill(0); return };
+            let w = heap_index(i / 64)?;
             let bit = i % 64;
             let n = (64 - bit).min(len - k);
             let m = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-            let word = self.init.get(w).copied().unwrap_or(0) >> bit;
+            let word = self.init.get(w).copied().ok_or(BAD_MASK)? >> bit;
             if word & m != m {
                 for j in 0..n {
                     if word >> j & 1 == 0 {
-                        let Ok(index) = heap_index(k + j) else { out.fill(0); return };
-                        if let Some(byte) = out.get_mut(index) {
-                            *byte = 0;
-                        }
+                        let index = heap_index(k + j)?;
+                        *out.get_mut(index).ok_or(BAD_HEAP)? = 0;
                     }
                 }
             }
             k += n;
         }
+        Ok(())
     }
 
     /// Marks heap bytes `from..to` written (`on`) or not.
@@ -834,8 +834,11 @@ mod tests {
         let id = mem.allocate(17, 0, true, Origin::Data).unwrap();
         let p = Pointer { alloc: id, offset: 0 };
         let mut prefix = [1; 3];
-        mem.zero_unwritten(id, &mut prefix);
+        assert_eq!(mem.zero_unwritten(id, &mut prefix), Ok(()));
         assert_eq!(prefix, [0; 3]);
+        let mut oversized = [1; 18];
+        assert!(matches!(mem.zero_unwritten(id, &mut oversized), Err(Refusal::OutOfBounds { .. })));
+        assert_eq!(oversized, [1; 18]);
         mem.fill(id, &[1; 17], &[(0, id)]).unwrap();
         assert!(matches!(mem.read(p.at(u64::MAX).at(1), 1), Err(Refusal::OutOfBounds { .. })));
         assert_eq!(mem.read(p.at(1), 0), Ok(Scalar::Int(0)));
@@ -845,7 +848,10 @@ mod tests {
         assert_eq!(mem.bytes(id).unwrap(), &[1; 17]);
         mem.fill(id, &[1; 17], &[]).unwrap();
         assert!(matches!(mem.read(p, 17), Err(Refusal::Malformed { .. })));
+        mem.kill(id);
+        assert_eq!(mem.zero_unwritten(id, &mut prefix), Err(Refusal::Dangling));
         mem.reset(17);
+        assert!(matches!(mem.zero_unwritten(id, &mut prefix), Err(Refusal::Malformed { .. })));
         assert!(matches!(mem.relocs(id), Err(Refusal::Malformed { .. })));
     }
 
@@ -864,7 +870,7 @@ mod tests {
         assert_eq!(mask.as_slice(), &[1 | (15u64 << 60), 15]);
         let mut bytes = [0; 69];
         bytes.copy_from_slice(mem.bytes(src).unwrap());
-        mem.zero_unwritten(src, &mut bytes);
+        assert_eq!(mem.zero_unwritten(src, &mut bytes), Ok(()));
         let dst = mem.allocate(69, 0, false, Origin::Data).unwrap();
         let out = Pointer { alloc: dst, offset: 0 };
         mem.fill_masked(dst, &bytes, &[(60, target)], &mask).unwrap();

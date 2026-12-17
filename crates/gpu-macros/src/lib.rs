@@ -99,7 +99,8 @@ pub fn helper(_attr: TokenStream, item: TokenStream) -> TokenStream {
 // limits alone allow many individually small groups to expand without bound.
 fn check_input(input: &TokenStream) -> Result<(), Error> {
     let mut remaining = 65_536usize;
-    let mut stack = vec![input.clone().into_iter()];
+    let mut stack = Vec::new();
+    push_parsed(&mut stack, input.clone().into_iter(), Span::call_site())?;
     while let Some(iter) = stack.last_mut() {
         let Some(token) = iter.next() else {
             stack.pop().ok_or_else(|| Error::new(Span::call_site(), "missing GPU token frame"))?;
@@ -111,7 +112,7 @@ fn check_input(input: &TokenStream) -> Result<(), Error> {
             if stack.len() > 64 {
                 return Err(Error::new(group.span(), "GPU macro input exceeds 64 nested groups"));
             }
-            stack.push(group.stream().into_iter());
+            push_parsed(&mut stack, group.stream().into_iter(), group.span())?;
         }
     }
     Ok(())
@@ -141,6 +142,23 @@ impl Error {
         push_punct(&mut out, ';', Spacing::Alone, self.span);
         out
     }
+}
+
+fn push_parsed<T>(items: &mut Vec<T>, item: T, span: Span) -> Result<(), Error> {
+    if let Err(error) = items.try_reserve(1) {
+        return Err(Error::new(span, format!("cannot allocate GPU macro parser storage: {error}")));
+    }
+    items.push(item);
+    Ok(())
+}
+
+fn collect_tokens(tokens: impl IntoIterator<Item = TokenTree>) -> Result<Vec<TokenTree>, Error> {
+    let mut items = Vec::new();
+    for token in tokens {
+        let span = token.span();
+        push_parsed(&mut items, token, span)?;
+    }
+    Ok(items)
 }
 
 fn push_ident(out: &mut TokenStream, name: &str, span: Span) {
@@ -219,55 +237,58 @@ fn is_ellipsis(tokens: &[TokenTree]) -> bool {
 }
 
 /// Consume outer attributes (`#[...]`), returning their bodies.
-fn skip_outer_attrs(tokens: &mut &[TokenTree]) -> Vec<Group> {
+fn skip_outer_attrs(tokens: &mut &[TokenTree]) -> Result<Vec<Group>, Error> {
     let mut attrs = Vec::new();
     while let [hash, TokenTree::Group(g), rest @ ..] = *tokens {
         if !is_punct(hash, '#') || g.delimiter() != Delimiter::Bracket { break; }
-        attrs.push(g.clone());
+        push_parsed(&mut attrs, g.clone(), g.span())?;
         *tokens = rest;
     }
-    attrs
+    Ok(attrs)
 }
 
 /// Consume optional visibility (`pub` or `pub(...)`).
-fn parse_visibility(tokens: &mut &[TokenTree]) -> Vec<TokenTree> {
+fn parse_visibility(tokens: &mut &[TokenTree]) -> Result<Vec<TokenTree>, Error> {
     let mut vis = Vec::new();
-    let [keyword, rest @ ..] = *tokens else { return vis };
+    let [keyword, rest @ ..] = *tokens else { return Ok(vis) };
     if is_ident(keyword, "pub") {
-        vis.push(keyword.clone());
+        push_parsed(&mut vis, keyword.clone(), keyword.span())?;
         *tokens = rest;
         // In a tuple struct, `pub (u32)` and `pub (crate::Word)` put the
         // field type immediately after `pub`. Only consume a visibility.
-        let [TokenTree::Group(g), tail @ ..] = rest else { return vis };
+        let [TokenTree::Group(g), tail @ ..] = rest else { return Ok(vis) };
         if g.delimiter() != Delimiter::Parenthesis {
-            return vis;
+            return Ok(vis);
         }
         let mut inner = g.stream().into_iter();
-        let Some(first) = inner.next() else { return vis };
+        let Some(first) = inner.next() else { return Ok(vis) };
         if is_ident(&first, "in")
             || (inner.next().is_none()
                 && (is_ident(&first, "crate") || is_ident(&first, "self") || is_ident(&first, "super")))
         {
-            vis.push(TokenTree::Group(g.clone()));
+            push_parsed(&mut vis, TokenTree::Group(g.clone()), g.span())?;
             *tokens = tail;
         }
     }
-    vis
+    Ok(vis)
 }
 
 /// Split `tokens` on top-level `,` separators, respecting `<...>` generic brackets (and ignoring
 /// `->`). Trailing commas produce no trailing empty slice.
-fn split_top_level_commas(tokens: &[TokenTree]) -> Vec<&[TokenTree]> {
-    let mut parts = Vec::new();
-    let mut rest = tokens;
-    while let Some((part, _, tail)) = split_separator(rest, ',') {
-        parts.push(part);
-        rest = tail;
-    }
-    if !rest.is_empty() {
-        parts.push(rest);
-    }
-    parts
+fn split_top_level_commas(mut tokens: &[TokenTree]) -> impl Iterator<Item = &[TokenTree]> {
+    core::iter::from_fn(move || {
+        if tokens.is_empty() {
+            return None;
+        }
+        if let Some((part, _, tail)) = split_separator(tokens, ',') {
+            tokens = tail;
+            Some(part)
+        } else {
+            let last = tokens;
+            tokens = &[];
+            Some(last)
+        }
+    })
 }
 
 /// A top-level separator outside generics, skipping joint `->` and `::`.
@@ -366,7 +387,7 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
         format!("{what}: write `#[gpu::kernel(threads = 64)]`, `(8, 8)`, `(4, 4, 4)` (with optional `, ir`)")
     };
     check_input(&attr)?;
-    let tokens: Vec<TokenTree> = attr.into_iter().collect();
+    let tokens = collect_tokens(attr)?;
     let parts = split_top_level_commas(&tokens);
     let mut found = None;
     let mut emit_ir = false;
@@ -414,12 +435,13 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
             size = [parse_axis(value)?, 1, 1];
         }
         TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {
-            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-            let elems = split_top_level_commas(&inner);
-            if elems.is_empty() || elems.len() > 3 {
+            let inner = collect_tokens(g.stream())?;
+            if inner.is_empty() {
                 return Err(Error::new(g.span(), usage()));
             }
-            for (axis, elem) in size.iter_mut().zip(elems) {
+            let mut axes = size.iter_mut();
+            for elem in split_top_level_commas(&inner) {
+                let axis = axes.next().ok_or_else(|| Error::new(g.span(), usage()))?;
                 let [literal] = elem else {
                     let sp = elem.first().map_or_else(|| g.span(), TokenTree::span);
                     return Err(Error::new(sp, usage()));
@@ -434,13 +456,13 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
 
 fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
     check_input(&item)?;
-    let tokens: Vec<TokenTree> = item.into_iter().collect();
+    let tokens = collect_tokens(item)?;
     if tokens.is_empty() {
         return Err(Error::new(Span::call_site(), format!("#[gpu::{attr}] expects a function")));
     }
     let mut rest = tokens.as_slice();
-    let _attrs = skip_outer_attrs(&mut rest);
-    let vis = parse_visibility(&mut rest);
+    let _attrs = skip_outer_attrs(&mut rest)?;
+    let vis = parse_visibility(&mut rest)?;
 
     // Function qualifiers before `fn`: `default`, `const`, `async`, `unsafe`, `extern ["ABI"]`.
     let mut async_span: Option<Span> = None;
@@ -496,10 +518,10 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
     }
     rest = after_params;
 
-    let param_tokens: Vec<TokenTree> = param_group.stream().into_iter().collect();
+    let param_tokens = collect_tokens(param_group.stream())?;
     let mut params = Vec::new();
     for mut arg in split_top_level_commas(&param_tokens) {
-        let _param_attrs = skip_outer_attrs(&mut arg);
+        let _param_attrs = skip_outer_attrs(&mut arg)?;
         let Some(first) = arg.first() else {
             return Err(Error::new(param_group.span(), format!("{what}: expected parameter")));
         };
@@ -531,7 +553,8 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
         if attr != "helper" && matches!(plain, "PARAMS" | "NAMES" | "KINDS" | "ENTRY" | "__gpu_value" | "__gpu_error") {
             return Err(Error::new(ident.span(), format!("{what}: `{plain}` is reserved for binding metadata")));
         }
-        params.push(ParsedParam { name: param_name, ident, ty: ty.to_vec() });
+        let ty = collect_tokens(ty.iter().cloned())?;
+        push_parsed(&mut params, ParsedParam { name: param_name, ident, ty }, colon.span())?;
     }
 
     // Parse optional return type `-> RetTy` and check for `where`.
@@ -545,7 +568,7 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
             if matches!(tt, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace) {
                 break;
             }
-            ret_ty.push(tt.clone());
+            push_parsed(&mut ret_ty, tt.clone(), tt.span())?;
             rest = tail;
         }
         if ret_ty.is_empty() {
@@ -558,7 +581,7 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
         if matches!(attr, "kernel" | "helper") {
             let mut g = Group::new(Delimiter::Parenthesis, TokenStream::new());
             g.set_span(name.span());
-            ret_ty.push(TokenTree::Group(g));
+            push_parsed(&mut ret_ty, TokenTree::Group(g), name.span())?;
         } else {
             return Err(Error::new(
                 name.span(),
@@ -913,13 +936,13 @@ struct ParsedStruct {
 
 fn parse_derive_input(input: TokenStream, derive_name: &str) -> Result<ParsedStruct, Error> {
     check_input(&input)?;
-    let tokens: Vec<TokenTree> = input.into_iter().collect();
+    let tokens = collect_tokens(input)?;
     if tokens.is_empty() {
         return Err(Error::new(Span::call_site(), format!("#[derive(gpu::{derive_name})] expects a type definition")));
     }
     let mut rest = tokens.as_slice();
-    let attrs = skip_outer_attrs(&mut rest);
-    let _vis = parse_visibility(&mut rest);
+    let attrs = skip_outer_attrs(&mut rest)?;
+    let _vis = parse_visibility(&mut rest)?;
     let Some((kind, after_kind)) = rest.split_first() else {
         return Err(Error::new(Span::call_site(), format!("#[derive(gpu::{derive_name})] expects a struct")));
     };
@@ -946,11 +969,11 @@ fn parse_derive_input(input: TokenStream, derive_name: &str) -> Result<ParsedStr
 
     let fields = match rest.first() {
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            let inner = collect_tokens(g.stream())?;
             let mut parsed = Vec::new();
             for mut raw in split_top_level_commas(&inner) {
-                let _fattrs = skip_outer_attrs(&mut raw);
-                let _fvis = parse_visibility(&mut raw);
+                let _fattrs = skip_outer_attrs(&mut raw)?;
+                let _fvis = parse_visibility(&mut raw)?;
                 let [TokenTree::Ident(fid), after_id @ ..] = raw else {
                     let sp = raw.first().map_or_else(|| g.span(), TokenTree::span);
                     return Err(Error::new(sp, format!("#[derive(gpu::{derive_name})] {name}: expected field name")));
@@ -962,20 +985,22 @@ fn parse_derive_input(input: TokenStream, derive_name: &str) -> Result<ParsedStr
                 if ty.is_empty() {
                     return Err(Error::new(fid.span(), format!("#[derive(gpu::{derive_name})] {name}: expected type for field `{fid}`")));
                 }
-                parsed.push(ParsedField { ident: Some(fid.clone()), ty: ty.to_vec() });
+                let ty = collect_tokens(ty.iter().cloned())?;
+                push_parsed(&mut parsed, ParsedField { ident: Some(fid.clone()), ty }, fid.span())?;
             }
             StructFields::Named(parsed)
         }
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
-            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            let inner = collect_tokens(g.stream())?;
             let mut parsed = Vec::new();
             for mut raw in split_top_level_commas(&inner) {
-                let _fattrs = skip_outer_attrs(&mut raw);
-                let _fvis = parse_visibility(&mut raw);
+                let _fattrs = skip_outer_attrs(&mut raw)?;
+                let _fvis = parse_visibility(&mut raw)?;
                 if raw.is_empty() {
                     return Err(Error::new(g.span(), format!("#[derive(gpu::{derive_name})] {name}: expected field type")));
                 }
-                parsed.push(ParsedField { ident: None, ty: raw.to_vec() });
+                let ty = collect_tokens(raw.iter().cloned())?;
+                push_parsed(&mut parsed, ParsedField { ident: None, ty }, g.span())?;
             }
             // Check for `where` after tuple fields.
             if let Some(tt) = rest.get(1).filter(|tt| is_ident(tt, "where")) {
@@ -1116,17 +1141,17 @@ fn push_varyings_fields_expr(out: &mut TokenStream, name: &Ident, span: Span) {
 
 // Accept only an explicit stable layout. Alignment can increase tail padding,
 // so Pod still checks the complete size after applying the representation.
-fn supported_repr(attrs: &[Group], allow_transparent: bool) -> bool {
+fn supported_repr(attrs: &[Group], allow_transparent: bool) -> Result<bool, Error> {
     let mut c = false;
     let mut transparent = false;
     let mut aligned = false;
     for attr in attrs {
-        let tokens: Vec<TokenTree> = attr.stream().into_iter().collect();
+        let tokens = collect_tokens(attr.stream())?;
         let [key, TokenTree::Group(args)] = tokens.as_slice() else { continue };
         if !is_ident(key, "repr") || args.delimiter() != Delimiter::Parenthesis {
             continue;
         }
-        let inner: Vec<TokenTree> = args.stream().into_iter().collect();
+        let inner = collect_tokens(args.stream())?;
         for part in split_top_level_commas(&inner) {
             match part {
                 [kind] if is_ident(kind, "C") => c = true,
@@ -1136,11 +1161,11 @@ fn supported_repr(attrs: &[Group], allow_transparent: bool) -> bool {
                 {
                     aligned = true;
                 }
-                [..] => return false,
+                [..] => return Ok(false),
             }
         }
     }
-    (c && !transparent) || (allow_transparent && transparent && !c && !aligned)
+    Ok((c && !transparent) || (allow_transparent && transparent && !c && !aligned))
 }
 
 fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
@@ -1150,7 +1175,7 @@ fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
     if let Some(gspan) = s.generic_span {
         return Err(Error::new(gspan, format!("#[derive(gpu::Pod)] {name}: not generic")));
     }
-    if !supported_repr(&s.attrs, true) {
+    if !supported_repr(&s.attrs, true)? {
         return Err(Error::new(
             span,
             format!("#[derive(gpu::Pod)] {name}: expected #[repr(C)] (optionally aligned) or #[repr(transparent)]"),

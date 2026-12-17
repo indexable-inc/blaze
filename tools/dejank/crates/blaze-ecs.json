@@ -5,6 +5,21 @@
   "last_pr": 4098,
   "fixed": [
     {
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Drain linear buffers with guarded pops, stream reflected batches and allocate observer callbacks fallibly.",
+      "mechanism": "Release::drain consumes each item before invoking teardown and delegates the empty vector to its context. World::for_each_entity_value replaces entities_to_values and stops on visitor errors. World::world_to_value, Explorer handle_query and the sparse batch test consume the stream. World::observe_with_callback and monitor_with_callback accept impl FnMut(Event) + 'a. The callback test passes its closure directly. The monitor guards its QuerySpec before allocating. World label and snapshot_tab formatting check formatter results and CapStringWriter::finish. The bump and arena drain regression covers LIFO order with usize and u32 indices.",
+      "files": [
+        "crates/blaze-ecs/src/guarded.rs",
+        "crates/blaze-ecs/src/lib.rs",
+        "crates/blaze-ecs/src/observer.rs",
+        "crates/blaze-ecs/src/world.rs",
+        "crates/blaze-ecs/src/tests.rs",
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P0",
@@ -100,6 +115,17 @@
   ],
   "open": [
     {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Finish fallible reflection and erased storage in their defining crates.",
+      "files": [
+        "crates/blaze-ecs/src/reflect.rs",
+        "crates/blaze-ecs/src/reflect_extended.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ],
+      "blocked_by": "crates/blaze-data/src/value.rs defines Value<A>::List(Vec<Value<A>, A>), Text(String<A>) and copy_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B>. crates/blaze-data/src/map.rs exposes insert(&mut self, key: String<A>, value: Value<A>) -> Option<Value<A>> but try_insert is crate-private. Reflection still depends on infallible map growth and deep copies. crates/blaze-own/src/cap.rs Box<T> requires Sized. Only crates/blaze-own/src/boxed.rs Box<T, A> supports the unsized dynamic dispatch required by private callback, column, deferred, reactive and template storage."
+    },
+    {
       "severity": "P2",
       "summary": "Separate the query DSL parser from the executor",
       "files": [
@@ -141,6 +167,7 @@
     "H265 after #4098. Replaced one query DSL lint expectation. No listed method calls. No mismatch found in reflection, data and JSON types, integer conversions, allocation and teardown, or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. Snapshot and reflection maps preserve insertion order. Query, observer, pipeline, prefab and reactive traversal showed no hash-order leak. No ECS dependency mismatch or listed Stage-0 trap found. No compilation or tests ran.",
     "H321 after H298 (#4152). Fetch arity assertions run at compile time. Wildcard arms match integers or bytes. Fallible capacity requests use existing data lengths. No remaining listed panic constructs at runtime, narrowing casts, unordered hash iteration, partial comparison unwraps or listed Stage-0 traps found in production Rust. Static review only. No compilation or tests ran.",
-    "H375 static review. Migrated test buffers to cap::Vec, propagated query and reflection failures and made snapshot errors explicit. Retained owned vectors for Value::List and public outputs. No compilation or tests ran."
+    "H375 static review. Migrated test buffers to cap::Vec, propagated query and reflection failures and made snapshot errors explicit. Retained owned vectors for Value::List and public outputs. No compilation or tests ran.",
+    "H419 static review. No external callers of entities_to_values, ObserverCallback, observe_with_callback or monitor_with_callback outside the two ECS crates. The two legacy bump teardown calls are gone. Query DSL and snapshot outputs already use capability containers. No builds or tests ran."
   ]
 }

@@ -27,7 +27,7 @@
 //! self type is the alias itself or a projection whose self chain reaches it; an own
 //! clause's is not ([`is_item_bound`]).
 
-use blaze_own::{Alloc, DropWith, Vec, cap};
+use blaze_own::{Alloc, DropWith, cap};
 use crate::guarded::guard;
 
 use crate::assembly::{BuiltinSource, Cand, Cx, Rule as CandRule, Step};
@@ -81,7 +81,7 @@ pub fn assemble_auto<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     def: TraitDef<'_>,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut cap::Vec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
@@ -102,13 +102,13 @@ pub fn assemble_auto<T: Tys, F: Facts>(
     match k {
         // "Stall int and float vars until they are resolved to a concrete numerical type."
         TyKind::Infer(Var { kind: VarKind::Int | VarKind::Float, .. }) => {
-            out.push(certain(Certainty::Ambiguous));
+            cx.push_candidate(out, certain(Certainty::Ambiguous))?;
             return Ok(());
         }
         // The reference never reaches here with a type variable (its assembly answers a
         // variable self type with `forced_ambiguity` first); the same answer here.
         TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Const, .. }) => {
-            out.push(certain(Certainty::Ambiguous));
+            cx.push_candidate(out, certain(Certainty::Ambiguous))?;
             return Ok(());
         }
         // "These types cannot be structurally decomposed into constituent types, and therefore
@@ -123,7 +123,7 @@ pub fn assemble_auto<T: Tys, F: Facts>(
                     return Ok(());
                 }
             }
-            out.push(row());
+            cx.push_candidate(out, row())?;
             return Ok(());
         }
         // A rigid projection, inherent or free alias: nothing to look into.
@@ -166,16 +166,16 @@ pub fn assemble_auto<T: Tys, F: Facts>(
     }
     match pointer_rule(k, def.lang) {
         Some(PointerRule::Excluded) => {}
-        Some(PointerRule::Unconditional) => out.push(certain(Certainty::Yes)),
+        Some(PointerRule::Unconditional) => cx.push_candidate(out, certain(Certainty::Yes))?,
         Some(PointerRule::PointeeSync) => {
             // Moving a shared borrow across threads exposes the pointee concurrently.
             let Some(sync) = cx.lang(Lang::Sync)? else {
-                out.push(certain(Certainty::Ambiguous));
+                cx.push_candidate(out, certain(Certainty::Ambiguous))?;
                 return Ok(());
             };
-            out.push(Cand { d: sync, ..row() });
+            cx.push_candidate(out, Cand { d: sync, ..row() })?;
         }
-        None => out.push(row()),
+        None => cx.push_candidate(out, row())?,
     }
     Ok(())
 }
@@ -232,9 +232,9 @@ pub(crate) fn possible_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, trait_:
 
 /// `compute_well_formed_goal` (eval_ctxt/mod.rs): one candidate whose step adds the term's
 /// well-formedness obligations as `Misc` goals.
-pub fn assemble_wf<T: Tys, F: Facts>(_cx: &mut Cx<'_, '_, T, F>, t: Ty, out: &mut Vec<Cand, Alloc<'_>>) -> Result<(), Stop> {
+pub fn assemble_wf<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty, out: &mut cap::Vec<Cand>) -> Result<(), Stop> {
     let c = cand(BuiltinSource::Misc, CandRule::Structural(Rule::WellFormed));
-    out.push(Cand { a: t, ..c });
+    cx.push_candidate(out, Cand { a: t, ..c })?;
     Ok(())
 }
 
@@ -415,7 +415,7 @@ fn step_auto_in<T: Tys, F: Facts>(
     // `add_constituent_goals`, each goal with what it is of the self type.
     for (&t, &r) in tys.iter().zip(reach.iter()) {
         let p = trait_pred(cx, cand.d, &[t])?;
-        cx.add_from(GoalSource::ImplWhereBound, p, r);
+        cx.add_from(GoalSource::ImplWhereBound, p, r)?;
     }
     Ok(Step::Done(Certainty::Yes))
 }
@@ -493,7 +493,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         TyKind::Pat(base, ranges) => {
             // LenRefinedIdx uses symbolic u32 endpoints even when the base is usize.
             kids.push(base);
-            kids.extend_from_slice(&cx.list_small(ranges));
+            kids.extend_from_slice(&cx.list_small(ranges)?);
         }
         // wf.rs: "ty::Slice(subty) => self.require_sized(subty, SliceOrArrayElem)".
         TyKind::Slice(e) => {
@@ -546,15 +546,15 @@ fn step_wf_in<T: Tys, F: Facts>(
             for &p in adt.where_clauses {
                 preds.push(cx.import_pred(adt.portable, p, args)?);
             }
-            kids.extend_from_slice(&cx.list_small(args));
+            kids.extend_from_slice(&cx.list_small(args)?);
         }
         // wf.rs: "ty::FnDef(did, args) => { .. nominal_obligations(did, args) .. }": the fn's
         // where-clauses are not in `FnSigDef` (module doc); its arguments are checked.
-        TyKind::FnDef(_, args) => kids.extend_from_slice(&cx.list_small(args)),
+        TyKind::FnDef(_, args) => kids.extend_from_slice(&cx.list_small(args)?),
         // wf.rs: "ty::FnPtr(..) => {}", then its inputs and output are visited.
         TyKind::FnPtr(l, _) => {
             signature_width = crate::builtin::signature_width(cx, t, l)?;
-            kids.extend_from_slice(&cx.list_small(l));
+            kids.extend_from_slice(&cx.list_small(l)?);
         }
         // wf.rs: "ty::Closure(did, args) => { .. Only check the upvar types for WF, not the
         // rest of the types (#93611) .. }".
@@ -579,9 +579,9 @@ fn step_wf_in<T: Tys, F: Facts>(
                 let existential = cx.tys.kind(cx.arg(l, i));
                 if let TyKind::ExTrait(d, a) = existential {
                     preds.push(Pred::DynCompatible(d));
-                    kids.extend_from_slice(&cx.list_small(a));
+                    kids.extend_from_slice(&cx.list_small(a)?);
                 } else if let TyKind::ExProj(_, a, term) = existential {
-                    kids.extend_from_slice(&cx.list_small(a));
+                    kids.extend_from_slice(&cx.list_small(a)?);
                     kids.push(term);
                 } else if !matches!(existential, TyKind::ExAuto(_)) {
                     return Err(malformed());
@@ -595,7 +595,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         // projection's whole list substituted (the trait's arguments, then the item's own).
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
             let (tr, parent, assoc) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
-            let all = cx.list_small(args);
+            let all = cx.list_small(args)?;
             let trait_args = cx.mk_list(all.get(..crate::index(parent)).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
@@ -614,16 +614,16 @@ fn step_wf_in<T: Tys, F: Facts>(
         // wf.rs: an unevaluated const is `ConstEvaluatable`, then its arguments.
         TyKind::Alias(_, AliasKind::Const, _, args) => {
             preds.push(Pred::ConstEvaluatable(t));
-            kids.extend_from_slice(&cx.list_small(args));
+            kids.extend_from_slice(&cx.list_small(args)?);
         }
         // Inherent, free and opaque aliases: their arguments (module doc).
         TyKind::Alias(_, AliasKind::Inherent | AliasKind::Free | AliasKind::Opaque, _, args) => {
-            kids.extend_from_slice(&cx.list_small(args));
+            kids.extend_from_slice(&cx.list_small(args)?);
         }
         TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Err(malformed()),
     }
     for &p in preds.iter() {
-        cx.add(GoalSource::Misc, p);
+        cx.add(GoalSource::Misc, p)?;
     }
     for &c in kids.iter() {
         let ck = cx.kind(c);
@@ -637,7 +637,7 @@ fn step_wf_in<T: Tys, F: Facts>(
             } else {
                 signature_width
             };
-            cx.add_bound(GoalSource::Misc, Pred::WellFormed(c), bound);
+            cx.add_bound(GoalSource::Misc, Pred::WellFormed(c), bound)?;
         }
     }
     Ok(Step::Done(Certainty::Yes))
@@ -656,7 +656,7 @@ fn wf_opens_signature_and_existential_binders() -> Result<(), Stop> {
     let mut solver = Solver::new_in(alloc);
     let mut tys = TestTys::new();
     let world = World::build(&[]).expect("empty world");
-    let mut reads = Vec::new_in(alloc);
+    let mut reads = blaze_own::Vec::new_in(alloc);
     let env = solver.env(&mut tys, &world, &[], &mut reads)?;
     let slot = tys.mk(TyKind::Bound(0, 0))?;
     let io = tys.mk_list(&[slot])?;

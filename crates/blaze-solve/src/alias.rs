@@ -39,7 +39,7 @@
 
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::guard;
 
@@ -225,7 +225,7 @@ fn args_with_self<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, self_
     if cx.arg(args, 0) == self_ty {
         return Ok(args);
     }
-    let mut v = cx.list_small(args);
+    let mut v = cx.list_small(args)?;
     *v.first_mut().ok_or_else(malformed)? = self_ty;
     cx.mk_list(&v)
 }
@@ -238,7 +238,7 @@ fn prefix<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, l: List, n: u32) -> Resul
     if n == l.len {
         return Ok(l);
     }
-    let v = cx.list_range_small(l, 0, n);
+    let v = cx.list_range_small(l, 0, n)?;
     cx.mk_list(&v)
 }
 
@@ -298,7 +298,7 @@ pub(crate) fn normalize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty) -> R
         Ok(Some(v))
     })?;
     for &(alias, term) in goals.0.iter() {
-        cx.add(GoalSource::Misc, Pred::Projection { alias, term });
+        cx.add(GoalSource::Misc, Pred::Projection { alias, term })?;
     }
     Ok(r)
 }
@@ -315,12 +315,12 @@ pub fn needs_normalizing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty) -> 
 pub fn assemble<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     stage: u8,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<AStep, Stop> {
     match cx.goal.pred {
         // project_goals/mod.rs `compute_projection_goal`: one way to compute it.
         Pred::Projection { .. } => {
-            out.push(Cand::new(Source::Builtin(BuiltinSource::Misc), CandRule::Alias(Rule::Project)));
+            cx.push_candidate(out, Cand::new(Source::Builtin(BuiltinSource::Misc), CandRule::Alias(Rule::Project)))?;
             Ok(AStep::Done)
         }
         Pred::NormalizesTo { alias, .. } => assemble_normalizes_to(cx, alias, stage, out),
@@ -352,18 +352,18 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     alias: Ty,
     stage: u8,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<AStep, Stop> {
     let Some((_, kind, item, args)) = alias_parts(cx, alias) else { return Err(malformed()) };
     let (trait_, tgen, _) = checked_projection(cx, item, kind, args)?;
     if stage == 0 {
         let targs = prefix(cx, args, tgen)?;
-        cx.add_via(Pred::Trait { trait_, args: targs, polarity: Polarity::Positive });
+        cx.add_via(Pred::Trait { trait_, args: targs, polarity: Polarity::Positive })?;
         let self_ty = cx.resolve(cx.arg(args, 0));
         if needs_normalizing(cx, self_ty)? {
             let v = cx.fresh_ty()?;
-            cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: self_ty, term: v });
-            out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::Stash, v));
+            cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: self_ty, term: v })?;
+            cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::Stash, v))?;
         }
         return Ok(AStep::Then(1));
     }
@@ -381,13 +381,13 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
     }
     // `proven_via` is `None`: `forced_ambiguity(MaybeInfo::AMBIGUOUS)`.
     if via == Via::None {
-        out.push(forced_ambiguity(Source::Builtin(BuiltinSource::Misc)));
+        cx.push_candidate(out, forced_ambiguity(Source::Builtin(BuiltinSource::Misc)))?;
         return Ok(AStep::Done);
     }
     // `normalized_self_ty.is_ty_var()`: `try_assemble_bounds_via_registered_opaques`, which with
     // no opaque storage is `forced_ambiguity`.
     if matches!(cx.kind(self_ty), TyKind::Infer(Var { kind: VarKind::Ty, .. })) {
-        out.push(forced_ambiguity(Source::Builtin(BuiltinSource::Misc)));
+        cx.push_candidate(out, forced_ambiguity(Source::Builtin(BuiltinSource::Misc)))?;
         return Ok(AStep::Done);
     }
 
@@ -410,54 +410,54 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
                     | Flags::HAS_FREE_REGION
                     | Flags::HAS_BOUND,
             );
-        out.push(cand(Source::ParamEnv { global }, Rule::Env(crate::error::row(i)?), self_ty));
+        cx.push_candidate(out, cand(Source::ParamEnv { global }, Rule::Env(crate::error::row(i)?), self_ty))?;
     }
 
     match via {
         Via::ParamEnv | Via::AliasBound => {
             // An assumption for another Self or GAT argument can fail probing.
             // Only successful env candidates take precedence at merge time.
-            push_object_bounds(cx, self_ty, trait_, item, out);
-            out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::Rigid, self_ty));
+            push_object_bounds(cx, self_ty, trait_, item, out)?;
+            cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::Rigid, self_ty))?;
             if gat_args_unconstrained(cx, args, tgen) {
-                out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::GatAmbiguous, self_ty));
+                cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::GatAmbiguous, self_ty))?;
             }
         }
         Via::Misc | Via::None | Via::Failed => {
             if cx.tys.flags(alias).has(Flags::HAS_ERROR) {
-                out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::ErrorTerm, self_ty));
+                cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::ErrorTerm, self_ty))?;
             }
             // The builtin `NormalizesTo` candidates (`assemble_builtin_impl_candidates`): of
             // them `FnOnce::Output` and `Future::Output` are ported (the module doc).
             if cx.is_lang(item, Lang::FnOnceOutput)? {
-                out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::FnOnceOutput, self_ty));
+                cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::FnOnceOutput, self_ty))?;
             }
             if cx.is_lang(item, Lang::FutureOutput)? {
-                out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::FutureOutput, self_ty));
+                cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::FutureOutput, self_ty))?;
             }
             for which in crate::async_fn::Assoc::ALL {
                 if cx.is_lang(item, which.lang())? {
-                    out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::AsyncFn(which), self_ty));
+                    cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::AsyncFn(which), self_ty))?;
                 }
             }
             if cx.is_lang(item, Lang::Discriminant)? {
-                out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::Discriminant, self_ty));
+                cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::Discriminant, self_ty))?;
             }
             if cx.is_lang(item, Lang::Metadata)? {
-                out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::Metadata, self_ty));
+                cx.push_candidate(out, cand(Source::Builtin(BuiltinSource::Misc), Rule::Metadata, self_ty))?;
             }
             match crate::object_shape::shape_of_ty(&*cx.tys, self_ty) {
-                None => out.push(forced_ambiguity(Source::Builtin(BuiltinSource::Misc))),
+                None => cx.push_candidate(out, forced_ambiguity(Source::Builtin(BuiltinSource::Misc)))?,
                 Some(shape) => {
                     let set = cx.impls(trait_, shape)?;
                     for &i in set.impls {
                         let mut c = cand(Source::Impl(i), Rule::Impl, self_ty);
                         c.d = i;
-                        out.push(c);
+                        cx.push_candidate(out, c)?;
                     }
                 }
             }
-            push_object_bounds(cx, self_ty, trait_, item, out);
+            push_object_bounds(cx, self_ty, trait_, item, out)?;
         }
     }
     Ok(AStep::Done)
@@ -474,14 +474,15 @@ fn gat_args_unconstrained<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, args: List, t
 /// `assemble_object_bound_candidates`, the bounds written on the object type; supertrait
 /// elaboration is not done here).
 fn push_object_bounds<T: Tys, F: Facts>(
-    cx: &Cx<'_, '_, T, F>, self_ty: Ty, trait_: Def, item: Def, out: &mut Vec<Cand, Alloc<'_>>,
-) {
-    let TyKind::Dynamic(l, _) = cx.kind(self_ty) else { return };
+    cx: &Cx<'_, '_, T, F>, self_ty: Ty, trait_: Def, item: Def, out: &mut CapVec<Cand>,
+) -> Result<(), Stop> {
+    let TyKind::Dynamic(l, _) = cx.kind(self_ty) else { return Ok(()) };
     for i in 0..l.len {
         if matches!(cx.kind(cx.arg(l, i)), TyKind::ExProj(d, ..) if d == item) {
-            out.push(Cand { d: trait_, ..cand(Source::Builtin(BuiltinSource::Object), Rule::Object(i), self_ty) });
+            cx.push_candidate(out, Cand { d: trait_, ..cand(Source::Builtin(BuiltinSource::Object), Rule::Object(i), self_ty) })?;
         }
     }
+    Ok(())
 }
 
 /// Which bounds an alias-bound assembly wants.
@@ -527,7 +528,7 @@ fn push_alias_bounds<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     self_ty: Ty,
     want: Want,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     let mut level = self_ty;
     let mut self_bounds = true;
@@ -559,7 +560,7 @@ fn push_alias_bounds<T: Tys, F: Facts>(
                     c.c = t;
                     c.d = d;
                     c.n = i;
-                    out.push(c);
+                    cx.push_candidate(out, c)?;
                 }
                 if k != AliasKind::Projection || largs.len == 0 {
                     return Ok(());
@@ -569,7 +570,7 @@ fn push_alias_bounds<T: Tys, F: Facts>(
             }
             TyKind::Infer(v) => {
                 if v.kind == VarKind::Ty && !self_bounds {
-                    out.push(forced_ambiguity(Source::AliasBound { self_bounds: false }));
+                    cx.push_candidate(out, forced_ambiguity(Source::AliasBound { self_bounds: false }))?;
                 }
                 return Ok(());
             }
@@ -620,7 +621,7 @@ pub(crate) fn alias_has_item_bound_trait<T: Tys, F: Facts>(
 pub fn assemble_alias_bounds<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     push_alias_bounds(cx, g.self_ty, Want::Trait(g.trait_, g.polarity), out)
 }
@@ -692,7 +693,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
                     };
                     let v = cx.fresh_ty()?;
                     cand.b = v;
-                    cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: tail, term: v });
+                    cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: tail, term: v })?;
                     return Ok(Step::Then(next));
                 }
             };
@@ -738,7 +739,7 @@ fn normalize_associated_term<T: Tys, F: Facts>(
     if stage == 0 {
         let v = cx.fresh(term_var_kind(kind))?;
         cand.b = v;
-        cx.add(GoalSource::NormalizeGoal, Pred::NormalizesTo { alias, term: v });
+        cx.add(GoalSource::NormalizeGoal, Pred::NormalizesTo { alias, term: v })?;
         return Ok(Step::Then(1));
     }
     if cx.eq(term, cand.b)? { Ok(Step::Done(Certainty::Yes)) } else { Ok(Step::No) }
@@ -778,7 +779,7 @@ fn normalize_opaque_type<T: Tys, F: Facts>(
                         Ok(Some(fold::land(tys, scratch, term, depth)?))
                     })?)
                 })?;
-                cx.add(GoalSource::Misc, p);
+                cx.add(GoalSource::Misc, p)?;
             }
             Ok(Step::Done(Certainty::Ambiguous))
         }
@@ -1197,7 +1198,7 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage
         for (i, &wc) in h.where_clauses.iter().enumerate() {
             let p = cx.import_pred(h.portable, wc, iargs)?;
             let bound = h.where_clause_bounds.get(i).copied().unwrap_or(0);
-            cx.add_bound(GoalSource::ImplWhereBound, p, bound);
+            cx.add_bound(GoalSource::ImplWhereBound, p, bound)?;
         }
         // The impl's arguments, kept for stage 1 as one term.
         cand.b = cx.mk(TyKind::Tuple(iargs))?;
@@ -1213,9 +1214,11 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage
             let all = if tgen >= args.len {
                 iargs
             } else {
-                let mut all = cx.list(iargs);
-                for i in tgen..args.len {
-                    all.push(cx.arg(args, i));
+                let len = iargs.len.checked_add(args.len - tgen).ok_or(SolveError::Limit(Limit::Walk))?;
+                let mut all = crate::assembly::SmallTys::new_with_len(crate::index(len), cx.alloc)?;
+                let values = (0..iargs.len).map(|i| cx.arg(iargs, i)).chain((tgen..args.len).map(|i| cx.arg(args, i)));
+                for (slot, value) in all.iter_mut().zip(values) {
+                    *slot = value;
                 }
                 cx.mk_list(&all)?
             };
@@ -1298,7 +1301,7 @@ pub fn merge(
     m: &mut Merger<'_, '_>,
     mode: TypingMode,
     goal: Pred,
-    cands: &mut Vec<Done, Alloc<'_>>,
+    cands: &mut CapVec<Done>,
     specializes: &mut dyn FnMut(Def, Def) -> Result<bool, Stop>,
 ) -> Result<Option<RespId>, Stop> {
     if matches!(goal, Pred::NormalizesTo { .. }) {
@@ -1481,7 +1484,7 @@ goal <u32 as Example>::A == u8 => no
         let mut added = guard(CapVec::new(), alloc);
         let mut cx = Cx {
             tys: &mut tys, ask: Ask::new(&world), reads: &mut ReadLog::new_in(alloc),
-            added: &mut added.0, deferred: &mut Vec::new_in(alloc),
+            added: &mut added.0, deferred: &mut blaze_own::Vec::new_in(alloc),
             scratch: &mut fold::Scratch::new_in(alloc), langs: &mut Langs::new(),
             universe: &mut 0, via: Via::None, env: &[], mode: TypingMode::PostAnalysis, alloc,
             goal: Goal { env: EnvId(0), pred: Pred::Projection { alias, term }, bound: 0 },

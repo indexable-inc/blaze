@@ -17,9 +17,13 @@ fn check_scoped(traits: &str, coherent: Result<bool, Stop>, orphan: Result<Orpha
     let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
     let world = World::build(&decls).expect("scoped impl world");
     let ask = Ask::new(&world);
-    let mut reads = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut reads = crate::readlog::ReadLog::new_in(alloc);
     assert_eq!(is_coherent_or_intrinsic(&ask, &mut reads, def_of("trait", "Sub")), coherent);
-    assert_eq!(orphan_check(&mut TestTys::new(), &ask, &mut reads, world.names.impls["scoped"]), orphan);
+    let result = with alloc = alloc {
+        orphan_check(&mut TestTys::new(), &ask, &mut reads, world.names.impls["scoped"])
+    };
+    assert_eq!(result, orphan);
 }
 
 #[test]

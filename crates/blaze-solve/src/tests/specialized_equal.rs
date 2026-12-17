@@ -22,7 +22,7 @@
 //!   (`specializes` false, two impls neither more specific: E0119 at the impls): both stay, as
 //!   before the fix.
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec;
 
 use crate::assembly::{Cand, Done, InferenceConstraints, Merger, Rule, Source, Via, filter_specialized_impls};
 use crate::canon::{RespId, Responses};
@@ -48,13 +48,13 @@ fn left(a_to: u32, b_to: u32, spec: bool) -> std::vec::Vec<Def> {
     let ra = binding(&mut resps, a_to);
     let rb = binding(&mut resps, b_to);
     let m = Merger { resps: &mut resps, vars: 1, bail: None };
-    let mut cands: Vec<Done, _> = Vec::new_in(alloc);
-    cands.push(Done { cand: Cand::new(Source::Impl(TRUSTED_LEN_IMPL), Rule::Certain(Certainty::Yes)), resp: ra });
-    cands.push(Done { cand: Cand::new(Source::Impl(ITERATOR_IMPL), Rule::Certain(Certainty::Yes)), resp: rb });
+    let mut cands = crate::guarded::guard(Vec::new(), alloc);
+    with alloc = alloc { cands.0.push(Done { cand: Cand::new(Source::Impl(TRUSTED_LEN_IMPL), Rule::Certain(Certainty::Yes)), resp: ra }); }
+    with alloc = alloc { cands.0.push(Done { cand: Cand::new(Source::Impl(ITERATOR_IMPL), Rule::Certain(Certainty::Yes)), resp: rb }); }
     let mut specializes = |a: Def, b: Def| -> Result<bool, Stop> { Ok(spec && a == TRUSTED_LEN_IMPL && b == ITERATOR_IMPL) };
-    filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut cands, &mut specializes)
+    filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut cands.0, &mut specializes)
         .unwrap_or_else(|e| panic!("the filter stopped: {e:?}"));
-    cands
+    cands.0
         .iter()
         .map(|d| match d.cand.source {
             Source::Impl(i) => i,

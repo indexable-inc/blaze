@@ -10,8 +10,8 @@
 //!   projection in Rust/WASM, writing packed `f32` instance buffers directly for zero-copy
 //!   WebGPU upload.
 
-// CapStringWriter stores the first formatting failure. Each writer is checked once
-// with finish() before publishing its buffer, including writes from HTML helpers.
+// Rendering stops at the first failed write. Keep the underlying allocation
+// error available even where the WASM host requires an empty string on failure.
 pub mod graph;
 pub mod icons;
 
@@ -81,6 +81,26 @@ struct FindMatch {
     field_end: usize,
 }
 
+/// Failure of an Explorer text or HTML render.
+#[derive(Clone, Copy, Debug)]
+pub enum RenderError {
+    Alloc(AllocFailure),
+    Format(core::fmt::Error),
+    Json(blaze_json::Unwritable),
+}
+
+impl From<AllocFailure> for RenderError {
+    fn from(err: AllocFailure) -> Self {
+        Self::Alloc(err)
+    }
+}
+
+impl From<core::fmt::Error> for RenderError {
+    fn from(err: core::fmt::Error) -> Self {
+        Self::Format(err)
+    }
+}
+
 /// Complete client-side Relational ECS Explorer application state (zero stored allocator bytes).
 #[blaze::linear]
 pub struct ExplorerApp<'a> {
@@ -109,6 +129,10 @@ pub struct ExplorerApp<'a> {
     query_result: Option<Value<Alloc<'a>>>,
     /// Packed WebGPU buffers updated by [`Self::step_graph`].
     pub gpu: GraphBuffers,
+    /// Error from the latest graph step, cleared on success.
+    pub graph_error: Option<EcsError>,
+    /// Error from the latest HTML or JSON render, cleared on success.
+    pub render_error: Option<RenderError>,
     out_buf: CapString,
 }
 
@@ -142,6 +166,8 @@ impl<'a> ExplorerApp<'a> {
             query_without: CapString::new(),
             query_result: None,
             gpu: GraphBuffers::new(),
+            graph_error: None,
+            render_error: None,
             out_buf: CapString::new(),
         })
     }
@@ -562,8 +588,11 @@ impl<'a> ExplorerApp<'a> {
                 let name_start = new_entry_names.0.len();
                 if name_str.is_empty() {
                     let mut nw = CapStringWriter::new(&mut new_entry_names.0, alloc);
-                    let _ = write!(nw, "entity_{}", slot);
+                    let formatted = write!(nw, "entity_{}", slot);
                     nw.finish()?;
+                    if formatted.is_err() {
+                        return Err(EcsError::InvalidSnapshot { reason: "failed to format entity slot" });
+                    }
                 } else {
                     new_entry_names.0.try_push_str(name_str)?;
                 }
@@ -619,13 +648,16 @@ impl<'a> ExplorerApp<'a> {
         if self.find_open {
             for m in self.find_matches.as_slice() {
                 // Keep the last complete frame if the hit list cannot be built.
-                if hit_slots.0.try_push(m.slot).is_err() { return; }
+                if let Err(refused) = hit_slots.0.try_push(m.slot) {
+                    self.graph_error = Some(EcsError::Alloc(refused.why));
+                    return;
+                }
             }
             cur_slot =
                 self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| m.slot);
         }
         hit_slots.0.as_mut_slice().sort_unstable();
-        graph::step_and_pack(
+        self.graph_error = graph::step_and_pack(
             &mut self.world,
             self.entries.as_slice(),
             self.entry_names.as_str(),
@@ -637,7 +669,7 @@ impl<'a> ExplorerApp<'a> {
             cur_slot,
             self.light_theme,
             &mut self.gpu,
-        );
+        ).err();
     }
 
     /// Legacy signed hit test. Misses and slots above i32::MAX return `-1`.
@@ -695,8 +727,12 @@ impl<'a> ExplorerApp<'a> {
             graph::fit_bounds(&self.world, self.entries.as_slice(), self.graph_mode);
         self.out_buf.clear();
         let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
-        let _ = write!(ow, "[{:.2},{:.2},{:.2},{:.2}]", cx, cy, w, h);
-        if ow.finish().is_err() { self.out_buf.clear(); }
+        let formatted = write!(ow, "[{:.2},{:.2},{:.2},{:.2}]", cx, cy, w, h);
+        self.render_error = ow.finish().map_err(RenderError::Alloc)
+            .and_then(|()| formatted.map_err(RenderError::Format)).err();
+        if self.render_error.is_some() {
+            self.out_buf.clear();
+        }
         self.out_buf.as_str()
     }
 
@@ -713,7 +749,7 @@ impl<'a> ExplorerApp<'a> {
         let q_empty = self.find_query.as_str().trim().is_empty();
         self.out_buf.clear();
         let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
-        let _ = write!(
+        let formatted = write!(
             ow,
             r#"{{"view":"{}","graphMode":"{}","selected":{},"entities":{},"archetypes":{},"components":{},"hasBuiltins":{},"showBuiltins":{},"findOpen":{},"findTotal":{},"findCur":{},"findNone":{}}}"#,
             self.active_view.as_str(),
@@ -729,102 +765,111 @@ impl<'a> ExplorerApp<'a> {
             cur_idx,
             !q_empty && n == 0,
         );
-        if ow.finish().is_err() { self.out_buf.clear(); }
+        self.render_error = ow.finish().map_err(RenderError::Alloc)
+            .and_then(|()| formatted.map_err(RenderError::Format)).err();
+        if self.render_error.is_some() {
+            self.out_buf.clear();
+        }
         self.out_buf.as_str()
     }
 
     /// Render the complete compact left sidebar HTML (Hierarchy + Prefabs + icon-labeled footer).
     pub fn render_sidebar(&mut self) -> &str using alloc: Alloc<'_> {
         let mut out_buf = guard(CapString::new(), alloc);
-        {
-            let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
-
-            let _ = out.write_str(r##"<div class="sidetop"><a class="brand" href="#" data-act="home" title="Blaze ECS Explorer">"##);
-            let _ = out.write_str(BLAZE_LOGO_SVG);
-            let _ = out.write_str(r#"<span>blaze</span><span class="sub">ecs</span></a><button class="iconbtn" id="btnSpawn" type="button" title="Spawn entity">"#);
-            write_icon(&mut out, Icon::Plus, 14, "");
-            let _ = out.write_str(r#"</button></div>"#);
-
-            let _ = out.write_str(r#"<button class="searchbtn" id="btnOpenFind" type="button">"#);
-            write_icon(&mut out, Icon::Search, 13, "");
-            let _ = out.write_str(r#"<span>Find…</span><kbd>⌘F</kbd></button>"#);
-
-            let _ = out.write_str(r#"<div class="scrollbox"><div class="navlist" id="navList"><div class="glide-hov" id="glideHov"></div>"#);
-
-            let vis_count = self.entries.len();
-            let _ = out.write_str(r#"<details class="sec" open><summary class="sechead">"#);
-            write_icon(&mut out, Icon::Caret, 11, " chev");
-            write_icon(&mut out, Icon::Tree, 12, " sec-ico");
-            let _ = write!(out, r#"<span>Hierarchy</span><span class="cnt">{}</span></summary><div id="tree">"#, vis_count);
-
-            if self.write_hierarchy_tree(&mut out).is_err() { return ""; }
-
-            let _ = out.write_str(r#"</div></details>"#);
-
-            let prefabs = self.snapshot_list("prefabs");
-            let prefab_count = prefabs.map_or(0, |p| p.len());
-            let _ = out.write_str(r#"<details class="sec" open><summary class="sechead">"#);
-            write_icon(&mut out, Icon::Caret, 11, " chev");
-            write_icon(&mut out, Icon::Diamond, 12, " sec-ico");
-            let _ = write!(out, r#"<span>Prefabs</span><span class="cnt">{}</span></summary><div id="prefabs">"#, prefab_count);
-
-            if let Some(prefabs) = prefabs {
-                if prefabs.is_empty() {
-                    let _ = out.write_str(r#"<div class="empty-sm">None</div>"#);
-                } else {
-                    for pv in prefabs {
-                        let Some(pm) = pv.as_map() else { continue };
-                        let Some(slot) = map_u32(pm, "slot") else { continue };
-                        let is_sel = self.selected_slot == Some(slot);
-                        let _ = write!(
-                            out,
-                            r#"<div class="row" data-slot="{}"{}>"#,
-                            slot,
-                            if is_sel { r#" aria-current="page""# } else { "" }
-                        );
-                        write_icon(&mut out, Icon::Diamond, 12, " row-ico fire");
-                        let _ = out.write_str(r#"<span class="label">"#);
-                        write_entity_label_escaped(&mut out, pm, slot);
-                        let _ = write!(
-                            out,
-                            r#"</span><button class="inst" data-inst="{}" type="button" title="Instantiate from prefab">"#,
-                            slot
-                        );
-                        write_icon(&mut out, Icon::Plus, 11, "");
-                        let _ = out.write_str(r#"</button></div>"#);
-                    }
-                }
-            }
-            let _ = out.write_str(r#"</div></details></div></div>"#);
-
-            let ent_cnt = self.snapshot_stat("entities");
-            let arch_cnt = self.snapshot_stat("archetypes");
-            let _ = write!(
-                out,
-                r#"<div class="foot"><div class="foot-stats" title="{} entities · {} archetype tables"><span class="fstat">"#,
-                ent_cnt, arch_cnt
-            );
-            write_icon(&mut out, Icon::Cube, 12, "");
-            let _ = write!(out, r#"{}</span><span class="fstat">"#, ent_cnt);
-            write_icon(&mut out, Icon::Table, 12, "");
-            let _ = write!(out, r#"{}</span></div><div class="foot-acts">"#, arch_cnt);
-            let _ = out.write_str(r#"<button class="iconbtn sm" id="btnJson" type="button" title="Export world JSON">"#);
-            write_icon(&mut out, Icon::Braces, 13, "");
-            let _ = out.write_str(r#"</button><button class="iconbtn sm" id="btnTab" type="button" title="Export world TAB">"#);
-            write_icon(&mut out, Icon::Rows, 13, "");
-            let _ = out.write_str(r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#);
-            write_icon(&mut out, Icon::Contrast, 13, "");
-            let _ = out.write_str(r#"</button></div></div>"#);
-            if out.finish().is_err() { out_buf.0.clear(); }
+        let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
+        let result = self.write_sidebar(&mut out);
+        self.render_error = out.finish().map_err(RenderError::Alloc).and(result).err();
+        if self.render_error.is_some() {
+            return "";
         }
         swap_linear(&mut self.out_buf, &mut out_buf.0);
         self.out_buf.as_str()
     }
 
+    fn write_sidebar(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> using alloc: Alloc<'_> {
+        out.write_str(r##"<div class="sidetop"><a class="brand" href="#" data-act="home" title="Blaze ECS Explorer">"##)?;
+        out.write_str(BLAZE_LOGO_SVG)?;
+        out.write_str(r#"<span>blaze</span><span class="sub">ecs</span></a><button class="iconbtn" id="btnSpawn" type="button" title="Spawn entity">"#)?;
+        write_icon(out, Icon::Plus, 14, "")?;
+        out.write_str(r#"</button></div>"#)?;
+
+        out.write_str(r#"<button class="searchbtn" id="btnOpenFind" type="button">"#)?;
+        write_icon(out, Icon::Search, 13, "")?;
+        out.write_str(r#"<span>Find…</span><kbd>⌘F</kbd></button>"#)?;
+
+        out.write_str(r#"<div class="scrollbox"><div class="navlist" id="navList"><div class="glide-hov" id="glideHov"></div>"#)?;
+
+        let vis_count = self.entries.len();
+        out.write_str(r#"<details class="sec" open><summary class="sechead">"#)?;
+        write_icon(out, Icon::Caret, 11, " chev")?;
+        write_icon(out, Icon::Tree, 12, " sec-ico")?;
+        write!(out, r#"<span>Hierarchy</span><span class="cnt">{}</span></summary><div id="tree">"#, vis_count)?;
+
+        self.write_hierarchy_tree(out)?;
+
+        out.write_str(r#"</div></details>"#)?;
+
+        let prefabs = self.snapshot_list("prefabs");
+        let prefab_count = prefabs.map_or(0, |p| p.len());
+        out.write_str(r#"<details class="sec" open><summary class="sechead">"#)?;
+        write_icon(out, Icon::Caret, 11, " chev")?;
+        write_icon(out, Icon::Diamond, 12, " sec-ico")?;
+        write!(out, r#"<span>Prefabs</span><span class="cnt">{}</span></summary><div id="prefabs">"#, prefab_count)?;
+
+        if let Some(prefabs) = prefabs {
+            if prefabs.is_empty() {
+                out.write_str(r#"<div class="empty-sm">None</div>"#)?;
+            } else {
+                for pv in prefabs {
+                    let Some(pm) = pv.as_map() else { continue };
+                    let Some(slot) = map_u32(pm, "slot") else { continue };
+                    let is_sel = self.selected_slot == Some(slot);
+                    write!(
+                        out,
+                        r#"<div class="row" data-slot="{}"{}>"#,
+                        slot,
+                        if is_sel { r#" aria-current="page""# } else { "" }
+                    )?;
+                    write_icon(out, Icon::Diamond, 12, " row-ico fire")?;
+                    out.write_str(r#"<span class="label">"#)?;
+                    write_entity_label_escaped(out, pm, slot)?;
+                    write!(
+                        out,
+                        r#"</span><button class="inst" data-inst="{}" type="button" title="Instantiate from prefab">"#,
+                        slot
+                    )?;
+                    write_icon(out, Icon::Plus, 11, "")?;
+                    out.write_str(r#"</button></div>"#)?;
+                }
+            }
+        }
+        out.write_str(r#"</div></details></div></div>"#)?;
+
+        let ent_cnt = self.snapshot_stat("entities");
+        let arch_cnt = self.snapshot_stat("archetypes");
+        write!(
+            out,
+            r#"<div class="foot"><div class="foot-stats" title="{} entities · {} archetype tables"><span class="fstat">"#,
+            ent_cnt, arch_cnt
+        )?;
+        write_icon(out, Icon::Cube, 12, "")?;
+        write!(out, r#"{}</span><span class="fstat">"#, ent_cnt)?;
+        write_icon(out, Icon::Table, 12, "")?;
+        write!(out, r#"{}</span></div><div class="foot-acts">"#, arch_cnt)?;
+        out.write_str(r#"<button class="iconbtn sm" id="btnJson" type="button" title="Export world JSON">"#)?;
+        write_icon(out, Icon::Braces, 13, "")?;
+        out.write_str(r#"</button><button class="iconbtn sm" id="btnTab" type="button" title="Export world TAB">"#)?;
+        write_icon(out, Icon::Rows, 13, "")?;
+        out.write_str(r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#)?;
+        write_icon(out, Icon::Contrast, 13, "")?;
+        out.write_str(r#"</button></div></div>"#)?;
+        Ok(())
+    }
+
     /// Iterative (zero-recursion) hierarchy tree renderer using an explicit stack.
-    fn write_hierarchy_tree(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn write_hierarchy_tree(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> using alloc: Alloc<'_> {
         let Some(ents) = self.snapshot_list("entities") else {
-            let _ = out.write_str(r#"<div class="empty-sm">Loading…</div>"#);
+            out.write_str(r#"<div class="empty-sm">Loading…</div>"#)?;
             return Ok(());
         };
         let mut vis_slots = guard(CapVec::<u32>::new(), alloc);
@@ -832,7 +877,7 @@ impl<'a> ExplorerApp<'a> {
             vis_slots.0.try_push(e.slot).map_err(|r| r.why)?;
         }
         if vis_slots.0.is_empty() {
-            let _ = out.write_str(r#"<div class="empty-sm">No entities</div>"#);
+            out.write_str(r#"<div class="empty-sm">No entities</div>"#)?;
             return Ok(());
         }
 
@@ -890,7 +935,7 @@ impl<'a> ExplorerApp<'a> {
 
         while let Some((slot, is_close)) = stack.0.pop() {
             if is_close {
-                let _ = out.write_str("</div>");
+                out.write_str("</div>")?;
                 continue;
             }
             let Ok(i) = vis_slots.0.as_slice().binary_search(&slot) else { continue };
@@ -918,21 +963,21 @@ impl<'a> ExplorerApp<'a> {
             }
             let has_kids = !kids.0.is_empty();
 
-            let _ = out.write_str(r#"<div class="row"#);
+            out.write_str(r#"<div class="row"#)?;
             if is_hit {
-                let _ = out.write_str(" find-hit");
+                out.write_str(" find-hit")?;
             }
             if is_cur {
-                let _ = out.write_str(" find-cur");
+                out.write_str(" find-cur")?;
             }
-            let _ = write!(
+            write!(
                 out,
                 r#"" data-slot="{}"{}>"#,
                 slot,
                 if is_sel { r#" aria-current="page""# } else { "" }
-            );
+            )?;
 
-            let _ = write!(
+            write!(
                 out,
                 r#"<span class="twisty{}" data-toggle="{}">"#,
                 if !has_kids {
@@ -943,32 +988,32 @@ impl<'a> ExplorerApp<'a> {
                     ""
                 },
                 slot
-            );
-            write_icon(out, Icon::Caret, 10, "");
-            let _ = out.write_str("</span>");
+            )?;
+            write_icon(out, Icon::Caret, 10, "")?;
+            out.write_str("</span>")?;
 
             if is_prefab {
-                write_icon(out, Icon::Diamond, 12, " row-ico fire");
+                write_icon(out, Icon::Diamond, 12, " row-ico fire")?;
             } else if has_kids {
-                write_icon(out, Icon::Layers, 12, " row-ico");
+                write_icon(out, Icon::Layers, 12, " row-ico")?;
             } else {
-                write_icon(out, Icon::Cube, 12, " row-ico");
+                write_icon(out, Icon::Cube, 12, " row-ico")?;
             }
 
-            let _ = out.write_str(r#"<span class="label">"#);
+            out.write_str(r#"<span class="label">"#)?;
             let name = map_str(em, "name").unwrap_or("");
             if name.is_empty() {
                 let mut fb = blaze_own::FixedString::<32>::new();
                 // The prefix and decimal u32 fit in 17 bytes.
-                let _ = write!(fb, "entity_{}", slot);
-                self.write_highlighted(out, fb.as_str(), is_cur);
+                write!(fb, "entity_{}", slot)?;
+                self.write_highlighted(out, fb.as_str(), is_cur)?;
             } else {
-                self.write_highlighted(out, name, is_cur);
+                self.write_highlighted(out, name, is_cur)?;
             }
-            let _ = write!(out, r#"</span><span class="num">{}</span></div>"#, slot);
+            write!(out, r#"</span><span class="num">{}</span></div>"#, slot)?;
 
             if has_kids && !is_shut {
-                let _ = out.write_str(r#"<div class="kids">"#);
+                out.write_str(r#"<div class="kids">"#)?;
                 stack.0.try_push((slot, true)).map_err(|r| r.why)?;
                 for &kslot in kids.0.as_slice().iter().rev() {
                     stack.0.try_push((kslot, false)).map_err(|r| r.why)?;
@@ -981,30 +1026,29 @@ impl<'a> ExplorerApp<'a> {
     /// Render the active main view HTML (`Inspector` / `Graph` / `Archetypes` / `Query` / `Schemas`).
     pub fn render_main(&mut self) -> &str using alloc: Alloc<'_> {
         let mut out_buf = guard(CapString::new(), alloc);
-        {
-            let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
-            match self.active_view {
-                ViewKind::Inspector => {
-                    if self.write_inspector(&mut out).is_err() { return ""; }
-                }
-                ViewKind::Graph => self.write_graph_view(&mut out),
-                ViewKind::Archetypes => self.write_archetypes(&mut out),
-                ViewKind::Query => self.write_query(&mut out),
-                ViewKind::Schemas => self.write_schemas(&mut out),
-            }
-            if out.finish().is_err() { out_buf.0.clear(); }
+        let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
+        let result = match self.active_view {
+            ViewKind::Inspector => self.write_inspector(&mut out),
+            ViewKind::Graph => self.write_graph_view(&mut out),
+            ViewKind::Archetypes => self.write_archetypes(&mut out),
+            ViewKind::Query => self.write_query(&mut out),
+            ViewKind::Schemas => self.write_schemas(&mut out),
+        };
+        self.render_error = out.finish().map_err(RenderError::Alloc).and(result).err();
+        if self.render_error.is_some() {
+            return "";
         }
         swap_linear(&mut self.out_buf, &mut out_buf.0);
         self.out_buf.as_str()
     }
 
-    fn write_inspector(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn write_inspector(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> using alloc: Alloc<'_> {
         let Some(slot) = self.selected_slot else {
-            let _ = out.write_str(r#"<div class="empty">Select an entity from the hierarchy to inspect and live-edit its components.</div>"#);
+            out.write_str(r#"<div class="empty">Select an entity from the hierarchy to inspect and live-edit its components.</div>"#)?;
             return Ok(());
         };
         let Some(em) = self.entity_map_by_slot(slot) else {
-            let _ = out.write_str(r#"<div class="empty">Select an entity from the hierarchy.</div>"#);
+            out.write_str(r#"<div class="empty">Select an entity from the hierarchy.</div>"#)?;
             return Ok(());
         };
 
@@ -1035,82 +1079,82 @@ impl<'a> ExplorerApp<'a> {
                 .and_then(val_u32);
         }
 
-        let _ = out.write_str(r#"<div class="ehead">"#);
+        out.write_str(r#"<div class="ehead">"#)?;
         if chain.0.len() > 1 {
-            let _ = out.write_str(r#"<div class="crumb">"#);
+            out.write_str(r#"<div class="crumb">"#)?;
             let mut first_crumb = true;
             for &ps in chain.0.as_slice().iter().skip(1).rev() {
                 if !first_crumb {
-                    let _ = out.write_str(r#"<span class="sep">/</span>"#);
+                    out.write_str(r#"<span class="sep">/</span>"#)?;
                 }
                 first_crumb = false;
-                let _ = write!(out, r#"<a data-jump="{}">"#, ps);
+                write!(out, r#"<a data-jump="{}">"#, ps)?;
                 if let Some(pm) = self.entity_map_by_slot(ps) {
-                    write_entity_label_escaped(out, pm, ps);
+                    write_entity_label_escaped(out, pm, ps)?;
                 } else {
-                    let _ = write!(out, "{}", ps);
+                    write!(out, "{}", ps)?;
                 }
-                let _ = out.write_str("</a>");
+                out.write_str("</a>")?;
             }
-            let _ = out.write_str(r#"<span class="sep">/</span></div>"#);
+            out.write_str(r#"<span class="sep">/</span></div>"#)?;
         }
 
-        let _ = out.write_str(r#"<div class="ehead-main"><div class="ehead-left">"#);
+        out.write_str(r#"<div class="ehead-main"><div class="ehead-left">"#)?;
         if is_prefab {
-            write_icon(out, Icon::Diamond, 17, " title-ico fire");
+            write_icon(out, Icon::Diamond, 17, " title-ico fire")?;
         } else {
-            write_icon(out, Icon::Cube, 17, " title-ico");
+            write_icon(out, Icon::Cube, 17, " title-ico")?;
         }
-        let _ = out.write_str("<h1>");
+        out.write_str("<h1>")?;
         let name = map_str(em, "name").unwrap_or("");
         if name.is_empty() {
             let mut fb = blaze_own::FixedString::<32>::new();
             // The prefix and decimal u32 fit in 17 bytes.
-            let _ = write!(fb, "entity_{}", slot);
-            self.write_highlighted(out, fb.as_str(), is_ent_cur);
+            write!(fb, "entity_{}", slot)?;
+            self.write_highlighted(out, fb.as_str(), is_ent_cur)?;
         } else {
-            self.write_highlighted(out, name, is_ent_cur);
+            self.write_highlighted(out, name, is_ent_cur)?;
         }
-        let _ = out.write_str("</h1>");
+        out.write_str("</h1>")?;
 
-        let _ = write!(out, r#"<div class="stat-pills"><span class="spill" title="Entity slot {}">"#, slot);
-        write_icon(out, Icon::Slot, 12, "");
-        let _ = write!(out, r#"{}</span><span class="spill" title="Generation {}">"#, slot, generation);
-        write_icon(out, Icon::Gen, 12, "");
-        let _ = write!(out, r#"{}</span><span class="spill" title="Archetype table {}">"#, generation, table_id);
-        write_icon(out, Icon::Table, 12, "");
-        let _ = write!(out, r#"{}</span>"#, table_id);
+        write!(out, r#"<div class="stat-pills"><span class="spill" title="Entity slot {}">"#, slot)?;
+        write_icon(out, Icon::Slot, 12, "")?;
+        write!(out, r#"{}</span><span class="spill" title="Generation {}">"#, slot, generation)?;
+        write_icon(out, Icon::Gen, 12, "")?;
+        write!(out, r#"{}</span><span class="spill" title="Archetype table {}">"#, generation, table_id)?;
+        write_icon(out, Icon::Table, 12, "")?;
+        write!(out, r#"{}</span>"#, table_id)?;
 
         if is_prefab {
-            let _ = out.write_str(r#"<span class="isa-chip" title="Prefab archetype">"#);
-            write_icon(out, Icon::Diamond, 11, "");
-            let _ = out.write_str("Prefab</span>");
+            out.write_str(r#"<span class="isa-chip" title="Prefab archetype">"#)?;
+            write_icon(out, Icon::Diamond, 11, "")?;
+            out.write_str("Prefab</span>")?;
         }
         if let Some(prefabs) = em.get("prefabs").and_then(Value::as_list) {
             for pv in prefabs {
                 if let Some(ps) = val_u32(pv) {
-                    let _ = write!(out, r#"<a class="isa-chip" data-jump="{}" title="Inherits prefab (IsA)">"#, ps);
-                    write_icon(out, Icon::Link, 11, "");
+                    write!(out, r#"<a class="isa-chip" data-jump="{}" title="Inherits prefab (IsA)">"#, ps)?;
+                    write_icon(out, Icon::Link, 11, "")?;
                     if let Some(pm) = self.entity_map_by_slot(ps) {
-                        write_entity_label_escaped(out, pm, ps);
+                        write_entity_label_escaped(out, pm, ps)?;
                     } else {
-                        let _ = write!(out, "{}", ps);
+                        write!(out, "{}", ps)?;
                     }
-                    let _ = out.write_str("</a>");
+                    out.write_str("</a>")?;
                 }
             }
         }
-        let _ = out.write_str("</div></div>");
+        out.write_str("</div></div>")?;
 
-        let _ = out.write_str(r#"<div class="ehead-acts"><button class="iconbtn" data-open-graph="1" type="button" title="Focus in WebGPU Graph">"#);
-        write_icon(out, Icon::Graph, 14, "");
-        let _ = out.write_str("</button>");
+        out.write_str(r#"<div class="ehead-acts"><button class="iconbtn" data-open-graph="1" type="button" title="Focus in WebGPU Graph">"#)?;
+        write_icon(out, Icon::Graph, 14, "")?;
+        out.write_str("</button>")?;
         if !map_bool(em, "is_reserved").unwrap_or_else(|| is_builtin(em)) {
-            let _ = out.write_str(r#"<button class="iconbtn danger" id="btnDeleteEnt" type="button" title="Delete entity">"#);
-            write_icon(out, Icon::Trash, 14, "");
-            let _ = out.write_str("</button>");
+            out.write_str(r#"<button class="iconbtn danger" id="btnDeleteEnt" type="button" title="Delete entity">"#)?;
+            write_icon(out, Icon::Trash, 14, "")?;
+            out.write_str("</button>")?;
         }
-        let _ = out.write_str("</div></div>");
+        out.write_str("</div></div>")?;
 
         let cur_parent = em
             .get("parents")
@@ -1118,9 +1162,9 @@ impl<'a> ExplorerApp<'a> {
             .and_then(|l| l.first())
             .and_then(val_u32);
 
-        let _ = out.write_str(r#"<div class="props-bar"><div class="prop-group" title="Parent entity (ChildOf)">"#);
-        write_icon(out, Icon::Parent, 13, " prop-ico");
-        let _ = out.write_str(r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#);
+        out.write_str(r#"<div class="props-bar"><div class="prop-group" title="Parent entity (ChildOf)">"#)?;
+        write_icon(out, Icon::Parent, 13, " prop-ico")?;
+        out.write_str(r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#)?;
         if let Some(ents) = self.snapshot_list("entities") {
             for ev in ents {
                 let Some(om) = ev.as_map() else { continue };
@@ -1131,33 +1175,33 @@ impl<'a> ExplorerApp<'a> {
                 if self.hide_builtins && is_builtin(om) {
                     continue;
                 }
-                let _ = write!(
+                write!(
                     out,
                     r#"<option value="{}"{}>"#,
                     os,
                     if cur_parent == Some(os) { " selected" } else { "" }
-                );
-                write_entity_label_escaped(out, om, os);
-                let _ = out.write_str("</option>");
+                )?;
+                write_entity_label_escaped(out, om, os)?;
+                out.write_str("</option>")?;
             }
         }
-        let _ = out.write_str(r#"</select></div><span class="prop-sep"></span><div class="prop-group" title="Entity tags">"#);
-        write_icon(out, Icon::Tag, 13, " prop-ico");
+        out.write_str(r#"</select></div><span class="prop-sep"></span><div class="prop-group" title="Entity tags">"#)?;
+        write_icon(out, Icon::Tag, 13, " prop-ico")?;
 
         if let Some(tags) = em.get("tags").and_then(Value::as_list) {
             for tv in tags {
                 if let Some(t) = tv.as_str() {
-                    let _ = out.write_str(r#"<span class="tag">"#);
-                    self.write_highlighted(out, t, false);
-                    let _ = out.write_str(r#"<button data-rm-tag=""#);
-                    write_html_escaped(out, t);
-                    let _ = out.write_str(r#"" type="button" title="Remove tag">"#);
-                    write_icon(out, Icon::Close, 10, "");
-                    let _ = out.write_str("</button></span>");
+                    out.write_str(r#"<span class="tag">"#)?;
+                    self.write_highlighted(out, t, false)?;
+                    out.write_str(r#"<button data-rm-tag=""#)?;
+                    write_html_escaped(out, t)?;
+                    out.write_str(r#"" type="button" title="Remove tag">"#)?;
+                    write_icon(out, Icon::Close, 10, "")?;
+                    out.write_str("</button></span>")?;
                 }
             }
         }
-        let _ = out.write_str(r#"<input class="tag-add" id="inTag" placeholder="+ tag" aria-label="Add tag"></div></div></div>"#);
+        out.write_str(r#"<input class="tag-add" id="inTag" placeholder="+ tag" aria-label="Add tag"></div></div></div>"#)?;
 
         let comps_map = em.get("components").and_then(Value::as_map);
         let comp_cnt = comps_map.map_or(0, Map::len);
@@ -1167,61 +1211,57 @@ impl<'a> ExplorerApp<'a> {
                     .all(|(k, _)| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == k))
             });
 
-        let _ = out.write_str(r#"<div class="comp-bar"><div class="comp-bar-l"><span class="comp-bar-title">"#);
-        write_icon(out, Icon::Layers, 13, "");
-        let _ = write!(out, r#"<span>Components</span><span class="mono cnt-pill">{}</span></span>"#, comp_cnt);
+        out.write_str(r#"<div class="comp-bar"><div class="comp-bar-l"><span class="comp-bar-title">"#)?;
+        write_icon(out, Icon::Layers, 13, "")?;
+        write!(out, r#"<span>Components</span><span class="mono cnt-pill">{}</span></span>"#, comp_cnt)?;
         if comp_cnt > 0 {
-            let _ = write!(
+            write!(
                 out,
                 r#"<button class="iconbtn sm" id="btnToggleAllComps" type="button" title="{}">"#,
                 if all_shut { "Expand all components" } else { "Collapse all components" }
-            );
-            write_icon(out, if all_shut { Icon::Unfold } else { Icon::Fold }, 13, "");
-            let _ = out.write_str("</button>");
+            )?;
+            write_icon(out, if all_shut { Icon::Unfold } else { Icon::Fold }, 13, "")?;
+            out.write_str("</button>")?;
         }
-        let _ = out.write_str(r#"</div><div class="comp-bar-r">"#);
+        out.write_str(r#"</div><div class="comp-bar-r">"#)?;
 
-        let mut attachable_any = false;
         if let Some(all_comps) = self.snapshot_list("components") {
-            let mut opts_buf = guard(CapString::new(), alloc);
-            {
-                let mut opts = CapStringWriter::new(&mut opts_buf.0, alloc);
-                for cv in all_comps {
-                    let Some(cm) = cv.as_map() else { continue };
-                    if !map_bool(cm, "reflected").unwrap_or(false)
-                        || map_bool(cm, "is_sparse") == Some(true)
-                        || map_bool(cm, "ambiguous") == Some(true)
-                    {
-                        continue;
-                    }
-                    let Some(cname) = map_str(cm, "name") else { continue };
-                    if comps_map.is_some_and(|m| m.get(cname).is_some()) {
-                        continue;
-                    }
-                    attachable_any = true;
-                    let _ = opts.write_str(r#"<option value=""#);
-                    write_html_escaped(&mut opts, cname);
-                    let _ = opts.write_str(r#"">"#);
-                    write_html_escaped(&mut opts, cname);
-                    let _ = opts.write_str("</option>");
+            let mut attachable_any = false;
+            for cv in all_comps {
+                let Some(cm) = cv.as_map() else { continue };
+                if !map_bool(cm, "reflected").unwrap_or(false)
+                    || map_bool(cm, "is_sparse") == Some(true)
+                    || map_bool(cm, "ambiguous") == Some(true)
+                {
+                    continue;
                 }
-                opts.finish()?;
+                let Some(cname) = map_str(cm, "name") else { continue };
+                if comps_map.is_some_and(|m| m.get(cname).is_some()) {
+                    continue;
+                }
+                if !attachable_any {
+                    out.write_str(r#"<select class="flat-select framed" id="attachSel" aria-label="Attach component">"#)?;
+                    attachable_any = true;
+                }
+                out.write_str(r#"<option value=""#)?;
+                write_html_escaped(out, cname)?;
+                out.write_str(r#"">"#)?;
+                write_html_escaped(out, cname)?;
+                out.write_str("</option>")?;
             }
             if attachable_any {
-                let _ = out.write_str(r#"<select class="flat-select framed" id="attachSel" aria-label="Attach component">"#);
-                let _ = out.write_str(opts_buf.0.as_str());
-                let _ = out.write_str(r#"</select><button class="btn-subtle" id="btnAttach" type="button" title="Attach component">"#);
-                write_icon(out, Icon::Plus, 12, "");
-                let _ = out.write_str("<span>Attach</span></button>");
+                out.write_str(r#"</select><button class="btn-subtle" id="btnAttach" type="button" title="Attach component">"#)?;
+                write_icon(out, Icon::Plus, 12, "")?;
+                out.write_str("<span>Attach</span></button>")?;
             }
         }
-        let _ = out.write_str("</div></div>");
+        out.write_str("</div></div>")?;
 
         if comp_cnt == 0 {
-            let _ = out.write_str(r#"<div class="empty">No components attached.</div>"#);
+            out.write_str(r#"<div class="empty">No components attached.</div>"#)?;
             return Ok(());
         }
-        let _ = out.write_str(r#"<div class="comp-grid">"#);
+        out.write_str(r#"<div class="comp-grid">"#)?;
         if let Some(cm) = comps_map {
             for (cname, cval) in cm.iter() {
                 let is_open = !self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == cname);
@@ -1232,59 +1272,58 @@ impl<'a> ExplorerApp<'a> {
                 let schema = component.and_then(|m| m.get("schema")).and_then(Value::as_map);
                 let c_ico = Self::component_shape_icon(schema, cval);
 
-                let _ = out.write_str(r#"<details class="comp-card" data-cname=""#);
-                write_html_escaped(out, cname);
-                let _ = write!(out, r#""{}><summary>"#, if is_open { " open" } else { "" });
-                write_icon(out, Icon::Caret, 11, " chev");
-                write_icon(out, c_ico, 13, " comp-ico");
-                let _ = out.write_str(r#"<span class="comp-name">"#);
+                out.write_str(r#"<details class="comp-card" data-cname=""#)?;
+                write_html_escaped(out, cname)?;
+                write!(out, r#""{}><summary>"#, if is_open { " open" } else { "" })?;
+                write_icon(out, Icon::Caret, 11, " chev")?;
+                write_icon(out, c_ico, 13, " comp-ico")?;
+                out.write_str(r#"<span class="comp-name">"#)?;
                 self.write_highlighted(
                     out,
                     cname,
                     is_comp_cur && cur_match.is_some_and(|m| m.kind == MatchKind::Comp),
-                );
-                let _ = out.write_str("</span>");
+                )?;
+                out.write_str("</span>")?;
                 if let Some(sz) = size_bytes {
-                    let _ = write!(out, r#"<span class="comp-size" title="{} bytes">{}B</span>"#, sz, sz);
+                    write!(out, r#"<span class="comp-size" title="{} bytes">{}B</span>"#, sz, sz)?;
                 }
-                let _ = out.write_str(r#"<span class="comp-status" id="st_"#);
-                write_html_escaped(out, cname);
-                let _ = out.write_str(r#""></span><button class="comp-copy" data-copy-comp=""#);
-                write_html_escaped(out, cname);
-                let _ = out.write_str(r#"" type="button" title="Copy JSON">"#);
-                write_icon(out, Icon::Copy, 12, "");
-                let _ = out.write_str(r#"</button></summary><div class="comp-body">"#);
+                out.write_str(r#"<span class="comp-status" id="st_"#)?;
+                write_html_escaped(out, cname)?;
+                out.write_str(r#""></span><button class="comp-copy" data-copy-comp=""#)?;
+                write_html_escaped(out, cname)?;
+                out.write_str(r#"" type="button" title="Copy JSON">"#)?;
+                write_icon(out, Icon::Copy, 12, "")?;
+                out.write_str(r#"</button></summary><div class="comp-body">"#)?;
 
                 let sparse = component.and_then(|m| map_bool(m, "is_sparse")) == Some(true);
                 if component.and_then(|m| map_bool(m, "ambiguous")) == Some(true) {
-                    let _ = out.write_str("Ambiguous component name · read only");
+                    out.write_str("Ambiguous component name · read only")?;
                     if let Some(records) = cval.as_list() {
                         for record in records {
                             let Some(id) = record.get("id").and_then(val_u32) else { continue };
                             let Some(value) = record.get("value") else { continue };
-                            let _ = write!(out, "<div>Component {} · ", id);
-                            match blaze_json::to_string_in(value, blaze_json::WriteOptions::COMPACT, alloc) {
-                                Ok(text) => write_html_escaped(out, text.as_str()),
-                                Err(_) => { let _ = out.write_str("value unavailable"); }
-                            }
-                            let _ = out.write_str("</div>");
+                            write!(out, "<div>Component {} · ", id)?;
+                            let text = blaze_json::to_string_in(value, blaze_json::WriteOptions::COMPACT, alloc)
+                                .map_err(|err| RenderError::Json(err.what))?;
+                            write_html_escaped(out, text.as_str())?;
+                            out.write_str("</div>")?;
                         }
                     }
-                    let _ = out.write_str("</div></details>");
+                    out.write_str("</div></details>")?;
                     continue;
                 }
                 if sparse {
-                    let _ = out.write_str("<fieldset disabled><legend>Sparse · read only</legend>");
+                    out.write_str("<fieldset disabled><legend>Sparse · read only</legend>")?;
                 }
                 self.write_component_fields(out, cname, cval, schema, cur_match, is_comp_cur)?;
                 if sparse {
-                    let _ = out.write_str("</fieldset>");
+                    out.write_str("</fieldset>")?;
                 }
 
-                let _ = out.write_str("</div></details>");
+                out.write_str("</div></details>")?;
             }
         }
-        let _ = out.write_str("</div>");
+        out.write_str("</div>")?;
         Ok(())
     }
 
@@ -1296,9 +1335,9 @@ impl<'a> ExplorerApp<'a> {
         schema: Option<&Map<Alloc<'a>>>,
         cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    ) -> Result<(), RenderError> using alloc: Alloc<'_> {
         if cval.as_str() == Some("<opaque>") {
-            let _ = out.write_str(r#"<div class="well"><span class="well-k">value</span><span class="mono" style="margin-left:auto;font-size:11px;color:var(--ink-4)">opaque</span></div>"#);
+            out.write_str(r#"<div class="well"><span class="well-k">value</span><span class="mono" style="margin-left:auto;font-size:11px;color:var(--ink-4)">opaque</span></div>"#)?;
             return Ok(());
         }
 
@@ -1336,30 +1375,30 @@ impl<'a> ExplorerApp<'a> {
                     .unwrap_or("f64");
                 let is_num = is_numeric_type(ftype);
                 if let Value::Bool(value) = cval {
-                    let _ = out.write_str(r#"<label class="well well-bool">value<input type="checkbox" data-comp=""#);
-                    write_html_escaped(out, cname);
-                    let _ = write!(out, r#"" data-direct="1" data-type="bool"{}></label>"#,
-                        if *value { " checked" } else { "" });
+                    out.write_str(r#"<label class="well well-bool">value<input type="checkbox" data-comp=""#)?;
+                    write_html_escaped(out, cname)?;
+                    write!(out, r#"" data-direct="1" data-type="bool"{}></label>"#,
+                        if *value { " checked" } else { "" })?;
                     return Ok(());
                 }
-                let _ = out.write_str(r#"<div class="well" title=""#);
-                write_html_escaped(out, ftype);
-                let _ = out.write_str(r#"">"#);
-                let _ = out.write_str(r#"<span class="well-k"#);
+                out.write_str(r#"<div class="well" title=""#)?;
+                write_html_escaped(out, ftype)?;
+                out.write_str(r#"">"#)?;
+                out.write_str(r#"<span class="well-k"#)?;
                 if is_num {
-                    let _ = out.write_str(r#" scrub" data-scrub="1""#);
+                    out.write_str(r#" scrub" data-scrub="1""#)?;
                 } else {
-                    let _ = out.write_str(r#"""#);
+                    out.write_str(r#"""#)?;
                 }
-                let _ = out.write_str(r#">value</span><input type=""#);
-                let _ = out.write_str(if is_num { "number" } else { "text" });
-                let _ = out.write_str(r#"" step="any" data-comp=""#);
-                write_html_escaped(out, cname);
-                let _ = out.write_str(r#"" data-direct="1" data-type=""#);
-                write_html_escaped(out, ftype);
-                let _ = out.write_str(r#"" value=""#);
-                write_value_inline(out, cval);
-                let _ = out.write_str(r#""></div>"#);
+                out.write_str(r#">value</span><input type=""#)?;
+                out.write_str(if is_num { "number" } else { "text" })?;
+                out.write_str(r#"" step="any" data-comp=""#)?;
+                write_html_escaped(out, cname)?;
+                out.write_str(r#"" data-direct="1" data-type=""#)?;
+                write_html_escaped(out, ftype)?;
+                out.write_str(r#"" value=""#)?;
+                write_value_inline(out, cval)?;
+                out.write_str(r#""></div>"#)?;
                 return Ok(());
             }
         }
@@ -1383,19 +1422,19 @@ impl<'a> ExplorerApp<'a> {
                 if scalar_len > 0 {
                     if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len)
                     {
-                        self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur);
+                        self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur)?;
                     }
                     scalar_len = 0;
                 }
-                let _ = write!(out, r#"<div class="vec-row n{}">"#, run);
+                write!(out, r#"<div class="vec-row n{}">"#, run)?;
                 if let Some(vsl) = fields.0.as_slice().get(i..i + run) {
                     for f in vsl {
                         let is_fcur =
                             is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
-                        self.write_field_well(out, cname, f.0, f.1, f.2, is_fcur);
+                        self.write_field_well(out, cname, f.0, f.1, f.2, is_fcur)?;
                     }
                 }
-                let _ = out.write_str("</div>");
+                out.write_str("</div>")?;
                 i += run;
                 scalar_start = i;
             } else {
@@ -1408,7 +1447,7 @@ impl<'a> ExplorerApp<'a> {
         }
         if scalar_len > 0 {
             if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len) {
-                self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur);
+                self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur)?;
             }
         }
         Ok(())
@@ -1421,13 +1460,14 @@ impl<'a> ExplorerApp<'a> {
         slice: &[(&str, &str, Option<&Value<Alloc<'a>>>)],
         cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
-    ) {
-        let _ = write!(out, r#"<div class="kv-grid{}">"#, if slice.len() == 1 { " n1" } else { "" });
+    ) -> Result<(), RenderError> {
+        write!(out, r#"<div class="kv-grid{}">"#, if slice.len() == 1 { " n1" } else { "" })?;
         for &(fname, ftype, fval) in slice {
             let is_fcur = is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == fname);
-            self.write_field_well(out, cname, fname, ftype, fval, is_fcur);
+            self.write_field_well(out, cname, fname, ftype, fval, is_fcur)?;
         }
-        let _ = out.write_str("</div>");
+        out.write_str("</div>")?;
+        Ok(())
     }
 
     fn write_field_well(
@@ -1438,142 +1478,144 @@ impl<'a> ExplorerApp<'a> {
         ftype: &str,
         fval: Option<&Value<Alloc<'a>>>,
         is_cur: bool,
-    ) {
+    ) -> Result<(), RenderError> {
         let is_bool = ftype == "bool" || matches!(fval, Some(Value::Bool(_)));
         let is_num = !is_bool && is_numeric_type(ftype);
 
         if is_bool {
             let checked = matches!(fval, Some(Value::Bool(true)));
-            let _ = out.write_str(r#"<label class="well well-bool" title=""#);
-            write_html_escaped(out, fname);
-            let _ = out.write_str(r#": bool"><span class="well-k">"#);
-            self.write_highlighted(out, fname, is_cur);
-            let _ = out.write_str(r#"</span><span class="sw-wrap"><input type="checkbox" data-comp=""#);
-            write_html_escaped(out, cname);
-            let _ = out.write_str(r#"" data-field=""#);
-            write_html_escaped(out, fname);
-            let _ = write!(
+            out.write_str(r#"<label class="well well-bool" title=""#)?;
+            write_html_escaped(out, fname)?;
+            out.write_str(r#": bool"><span class="well-k">"#)?;
+            self.write_highlighted(out, fname, is_cur)?;
+            out.write_str(r#"</span><span class="sw-wrap"><input type="checkbox" data-comp=""#)?;
+            write_html_escaped(out, cname)?;
+            out.write_str(r#"" data-field=""#)?;
+            write_html_escaped(out, fname)?;
+            write!(
                 out,
                 r#"" data-type="bool"{}><span class="sw-track"></span><span class="sw-val">{}</span></span></label>"#,
                 if checked { " checked" } else { "" },
                 if checked { "true" } else { "false" }
-            );
-            return;
+            )?;
+            return Ok(());
         }
 
         let wide = if fname.len() > 11 { " well-wide" } else { "" };
-        let _ = write!(out, r#"<div class="well{}" title=""#, wide);
-        write_html_escaped(out, fname);
-        let _ = out.write_str(": ");
-        write_html_escaped(out, ftype);
-        let _ = write!(
+        write!(out, r#"<div class="well{}" title=""#, wide)?;
+        write_html_escaped(out, fname)?;
+        out.write_str(": ")?;
+        write_html_escaped(out, ftype)?;
+        write!(
             out,
             r#"{}"><span class="well-k{}"{}>"#,
             if is_num { " — drag label to scrub" } else { "" },
             if is_num { " scrub" } else { "" },
             if is_num { r#" data-scrub="1""# } else { "" }
-        );
-        self.write_highlighted(out, fname, is_cur);
-        let _ = out.write_str(r#"</span><input type=""#);
-        let _ = out.write_str(if is_num { "number" } else { "text" });
-        let _ = out.write_str(r#"" step="any" data-comp=""#);
-        write_html_escaped(out, cname);
-        let _ = out.write_str(r#"" data-field=""#);
-        write_html_escaped(out, fname);
-        let _ = out.write_str(r#"" data-type=""#);
-        write_html_escaped(out, ftype);
-        let _ = out.write_str(r#"" value=""#);
+        )?;
+        self.write_highlighted(out, fname, is_cur)?;
+        out.write_str(r#"</span><input type=""#)?;
+        out.write_str(if is_num { "number" } else { "text" })?;
+        out.write_str(r#"" step="any" data-comp=""#)?;
+        write_html_escaped(out, cname)?;
+        out.write_str(r#"" data-field=""#)?;
+        write_html_escaped(out, fname)?;
+        out.write_str(r#"" data-type=""#)?;
+        write_html_escaped(out, ftype)?;
+        out.write_str(r#"" value=""#)?;
         if let Some(v) = fval {
-            write_value_inline(out, v);
+            write_value_inline(out, v)?;
         }
-        let _ = out.write_str(r#""></div>"#);
+        out.write_str(r#""></div>"#)?;
+        Ok(())
     }
 
-    fn write_graph_view(&self, out: &mut CapStringWriter<'_, '_>) {
+    fn write_graph_view(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> {
         let is_spatial = self.graph_mode == GraphMode::Spatial;
-        let _ = out.write_str(r#"<div class="gpu-stage" id="gpuStage">"#);
-        let _ = out.write_str(r#"<canvas class="gpu-canvas" id="gpuCanvas"></canvas>"#);
-        let _ = out.write_str(r#"<canvas class="gpu-labels" id="gpuLabels"></canvas>"#);
+        out.write_str(r#"<div class="gpu-stage" id="gpuStage">"#)?;
+        out.write_str(r#"<canvas class="gpu-canvas" id="gpuCanvas"></canvas>"#)?;
+        out.write_str(r#"<canvas class="gpu-labels" id="gpuLabels"></canvas>"#)?;
 
-        let _ = out.write_str(r#"<div class="gpu-hud-tl"><div class="seg">"#);
-        let _ = write!(
+        out.write_str(r#"<div class="gpu-hud-tl"><div class="seg">"#)?;
+        write!(
             out,
             r#"<button class="seg-btn{}" data-gmode="relational" type="button" title="Force-directed relational ECS graph (ChildOf &amp; IsA)">"#,
             if !is_spatial { " active" } else { "" }
-        );
-        write_icon(out, Icon::Graph, 12, "");
-        let _ = out.write_str("<span>Relational</span></button>");
-        let _ = write!(
+        )?;
+        write_icon(out, Icon::Graph, 12, "")?;
+        out.write_str("<span>Relational</span></button>")?;
+        write!(
             out,
             r#"<button class="seg-btn{}" data-gmode="spatial" type="button" title="Live Transform (x,y,z) &amp; Velocity vectors">"#,
             if is_spatial { " active" } else { "" }
-        );
-        write_icon(out, Icon::Compass, 12, "");
-        let _ = out.write_str("<span>Spatial</span></button></div>");
-        let _ = out.write_str(r#"<button class="gpu-pill" id="btnGpuFit" type="button" title="Fit view (F)">"#);
-        write_icon(out, Icon::Fit, 12, "");
-        let _ = out.write_str(r#"</button><span class="gpu-badge" id="gpuBackendBadge">WebGPU · WASM ECS</span></div>"#);
+        )?;
+        write_icon(out, Icon::Compass, 12, "")?;
+        out.write_str("<span>Spatial</span></button></div>")?;
+        out.write_str(r#"<button class="gpu-pill" id="btnGpuFit" type="button" title="Fit view (F)">"#)?;
+        write_icon(out, Icon::Fit, 12, "")?;
+        out.write_str(r#"</button><span class="gpu-badge" id="gpuBackendBadge">WebGPU · WASM ECS</span></div>"#)?;
 
         if let Some(slot) = self.selected_slot {
             if let Some(em) = self.entity_map_by_slot(slot) {
                 let comp_cnt = em.get("components").and_then(Value::as_map).map_or(0, Map::len);
-                let _ = out.write_str(r#"<div class="gpu-hud-bl"><div class="gpu-sel-row">"#);
+                out.write_str(r#"<div class="gpu-hud-bl"><div class="gpu-sel-row">"#)?;
                 write_icon(
                     out,
                     if map_bool(em, "is_prefab").unwrap_or(false) { Icon::Diamond } else { Icon::Cube },
                     13,
                     " fire",
-                );
-                let _ = out.write_str(r#"<span class="gpu-sel-name">"#);
-                write_entity_label_escaped(out, em, slot);
-                let _ = write!(out, r#"</span><span class="spill">"#);
-                write_icon(out, Icon::Slot, 11, "");
-                let _ = write!(out, r#"{}</span><span class="spill">"#, slot);
-                write_icon(out, Icon::Layers, 11, "");
-                let _ = write!(out, r#"{}</span>"#, comp_cnt);
-                let _ = out.write_str(r#"<button class="btn-subtle" data-open-insp="1" type="button" title="Open in Inspector">"#);
-                write_icon(out, Icon::Sliders, 11, "");
-                let _ = out.write_str("<span>Inspect</span></button></div>");
+                )?;
+                out.write_str(r#"<span class="gpu-sel-name">"#)?;
+                write_entity_label_escaped(out, em, slot)?;
+                write!(out, r#"</span><span class="spill">"#)?;
+                write_icon(out, Icon::Slot, 11, "")?;
+                write!(out, r#"{}</span><span class="spill">"#, slot)?;
+                write_icon(out, Icon::Layers, 11, "")?;
+                write!(out, r#"{}</span>"#, comp_cnt)?;
+                out.write_str(r#"<button class="btn-subtle" data-open-insp="1" type="button" title="Open in Inspector">"#)?;
+                write_icon(out, Icon::Sliders, 11, "")?;
+                out.write_str("<span>Inspect</span></button></div>")?;
                 if let Some(entry) = self.entries.as_slice().iter().find(|e| e.slot == slot) {
                     if let Ok(Some(sb)) = self.world.get::<SpatialBody>(entry.entity) {
                         if sb.has_transform {
-                            let _ = write!(
+                            write!(
                                 out,
                                 r#"<div class="gpu-sel-coords mono">x {:.1} · y {:.1} · z {:.1}{}</div>"#,
                                 sb.x,
                                 sb.y,
                                 sb.z,
                                 if sb.has_velocity { " · vel" } else { "" }
-                            );
+                            )?;
                         }
                     }
                 }
-                let _ = out.write_str("</div>");
+                out.write_str("</div>")?;
             }
         }
 
-        let _ = out.write_str(r#"<div class="gpu-hud-br"><span>drag node · scroll zoom · F fit</span></div>"#);
-        let _ = out.write_str(r#"<div class="gpu-err" id="gpuErr" hidden></div></div>"#);
+        out.write_str(r#"<div class="gpu-hud-br"><span>drag node · scroll zoom · F fit</span></div>"#)?;
+        out.write_str(r#"<div class="gpu-err" id="gpuErr" hidden></div></div>"#)?;
+        Ok(())
     }
 
-    fn write_archetypes(&self, out: &mut CapStringWriter<'_, '_>) {
+    fn write_archetypes(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> {
         let archs = self.snapshot_list("archetypes");
         let cnt = archs.map_or(0, |a| a.len());
         let ent_cnt = self.snapshot_stat("entities");
-        let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
-        write_icon(out, Icon::Table, 16, " title-ico");
-        let _ = out.write_str("<h1>Archetypes</h1></div><div class=\"stat-pills\">");
-        let _ = write!(out, r#"<span class="spill" title="{} tables">"#, cnt);
-        write_icon(out, Icon::Table, 12, "");
-        let _ = write!(out, r#"{}</span><span class="spill" title="{} entities">"#, cnt, ent_cnt);
-        write_icon(out, Icon::Cube, 12, "");
-        let _ = write!(out, r#"{}</span></div></div>"#, ent_cnt);
+        out.write_str(r#"<div class="view-head"><div class="vh-l">"#)?;
+        write_icon(out, Icon::Table, 16, " title-ico")?;
+        out.write_str("<h1>Archetypes</h1></div><div class=\"stat-pills\">")?;
+        write!(out, r#"<span class="spill" title="{} tables">"#, cnt)?;
+        write_icon(out, Icon::Table, 12, "")?;
+        write!(out, r#"{}</span><span class="spill" title="{} entities">"#, cnt, ent_cnt)?;
+        write_icon(out, Icon::Cube, 12, "")?;
+        write!(out, r#"{}</span></div></div>"#, ent_cnt)?;
 
-        let _ = out.write_str(r#"<table class="etable"><thead><tr><th style="width:58px">"#);
-        write_icon(out, Icon::Table, 11, " th-ico");
-        let _ = out.write_str(r#"</th><th style="width:68px">"#);
-        write_icon(out, Icon::Cube, 11, " th-ico");
-        let _ = out.write_str(r#"</th><th style="width:76px">Edges</th><th>Signature</th></tr></thead><tbody>"#);
+        out.write_str(r#"<table class="etable"><thead><tr><th style="width:58px">"#)?;
+        write_icon(out, Icon::Table, 11, " th-ico")?;
+        out.write_str(r#"</th><th style="width:68px">"#)?;
+        write_icon(out, Icon::Cube, 11, " th-ico")?;
+        out.write_str(r#"</th><th style="width:76px">Edges</th><th>Signature</th></tr></thead><tbody>"#)?;
         if let Some(list) = archs {
             for av in list {
                 let Some(am) = av.as_map() else { continue };
@@ -1581,137 +1623,140 @@ impl<'a> ExplorerApp<'a> {
                 let ec = map_u32(am, "entity_count").unwrap_or(0);
                 let add_e = map_u32(am, "add_edges").unwrap_or(0);
                 let rm_e = map_u32(am, "remove_edges").unwrap_or(0);
-                let _ = write!(
+                write!(
                     out,
                     r#"<tr><td class="mono muted">{}</td><td class="mono strong">{}</td><td class="mono faint">+{}/-{}</td><td><div class="sig-list">"#,
                     id, ec, add_e, rm_e
-                );
+                )?;
                 if let Some(comps) = am.get("components").and_then(Value::as_list) {
                     if comps.is_empty() {
-                        let _ = out.write_str(r#"<span class="mono faint">[]</span>"#);
+                        out.write_str(r#"<span class="mono faint">[]</span>"#)?;
                     } else {
                         for cv in comps {
                             if let Some(cs) = cv.as_str() {
                                 let is_rel = cs.starts_with('(');
                                 let clean = cs.strip_prefix('#').unwrap_or(cs);
-                                let _ = write!(out, r#"<span class="sig-chip{}">"#, if is_rel { " rel" } else { "" });
-                                write_html_escaped(out, clean);
-                                let _ = out.write_str("</span>");
+                                write!(out, r#"<span class="sig-chip{}">"#, if is_rel { " rel" } else { "" })?;
+                                write_html_escaped(out, clean)?;
+                                out.write_str("</span>")?;
                             }
                         }
                     }
                 }
-                let _ = out.write_str("</div></td></tr>");
+                out.write_str("</div></td></tr>")?;
             }
         }
-        let _ = out.write_str("</tbody></table>");
+        out.write_str("</tbody></table>")?;
+        Ok(())
     }
 
-    fn write_query(&self, out: &mut CapStringWriter<'_, '_>) {
-        let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
-        write_icon(out, Icon::Funnel, 16, " title-ico");
-        let _ = out.write_str(r#"<h1>Query</h1></div></div><div class="qbar"><input class="qinput" id="qWith" placeholder="With: Transform, Health" value=""#);
-        write_html_escaped(out, self.query_with.as_str());
-        let _ = out.write_str(r#""><input class="qinput" id="qWithout" placeholder="Without: Docked" value=""#);
-        write_html_escaped(out, self.query_without.as_str());
-        let _ = out.write_str(r#""><button class="btn-primary" id="btnRunQ" type="button">Run</button></div>"#);
+    fn write_query(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> {
+        out.write_str(r#"<div class="view-head"><div class="vh-l">"#)?;
+        write_icon(out, Icon::Funnel, 16, " title-ico")?;
+        out.write_str(r#"<h1>Query</h1></div></div><div class="qbar"><input class="qinput" id="qWith" placeholder="With: Transform, Health" value=""#)?;
+        write_html_escaped(out, self.query_with.as_str())?;
+        out.write_str(r#""><input class="qinput" id="qWithout" placeholder="Without: Docked" value=""#)?;
+        write_html_escaped(out, self.query_without.as_str())?;
+        out.write_str(r#""><button class="btn-primary" id="btnRunQ" type="button">Run</button></div>"#)?;
 
         if let Some(rm) = self.query_result.as_ref().and_then(Value::as_map) {
             let cnt = map_u32(rm, "count").unwrap_or(0);
-            let _ = write!(out, r#"<div class="stat-pills" style="margin-bottom:8px"><span class="spill">"#);
-            write_icon(out, Icon::Cube, 12, "");
-            let _ = write!(out, r#"{} matching</span></div>"#, cnt);
-            let _ = out.write_str(r#"<table class="etable"><thead><tr><th>Entity</th><th>Tags</th><th>Components</th></tr></thead><tbody>"#);
+            write!(out, r#"<div class="stat-pills" style="margin-bottom:8px"><span class="spill">"#)?;
+            write_icon(out, Icon::Cube, 12, "")?;
+            write!(out, r#"{} matching</span></div>"#, cnt)?;
+            out.write_str(r#"<table class="etable"><thead><tr><th>Entity</th><th>Tags</th><th>Components</th></tr></thead><tbody>"#)?;
             if let Some(ents) = rm.get("entities").and_then(Value::as_list) {
                 for ev in ents {
                     let Some(em) = ev.as_map() else { continue };
                     let Some(slot) = map_u32(em, "slot") else { continue };
-                    let _ = write!(out, r#"<tr style="cursor:pointer" data-qslot="{}""#, slot);
+                    write!(out, r#"<tr style="cursor:pointer" data-qslot="{}""#, slot)?;
                     if let Some(generation) = map_u32(em, "gen") {
-                        let _ = write!(out, r#" data-qgen="{}""#, generation);
+                        write!(out, r#" data-qgen="{}""#, generation)?;
                     }
-                    let _ = out.write_str(r#"><td class="strong">"#);
-                    write_entity_label_escaped(out, em, slot);
-                    let _ = write!(out, r#" <span class="mono faint">{}</span></td><td><div class="sig-list">"#, slot);
+                    out.write_str(r#"><td class="strong">"#)?;
+                    write_entity_label_escaped(out, em, slot)?;
+                    write!(out, r#" <span class="mono faint">{}</span></td><td><div class="sig-list">"#, slot)?;
                     if let Some(tags) = em.get("tags").and_then(Value::as_list) {
                         for tv in tags {
                             if let Some(t) = tv.as_str() {
-                                let _ = out.write_str(r#"<span class="sig-chip">"#);
-                                write_html_escaped(out, t);
-                                let _ = out.write_str("</span>");
+                                out.write_str(r#"<span class="sig-chip">"#)?;
+                                write_html_escaped(out, t)?;
+                                out.write_str("</span>")?;
                             }
                         }
                     }
-                    let _ = out.write_str(r#"</div></td><td class="mono muted" style="font-size:11.5px">"#);
+                    out.write_str(r#"</div></td><td class="mono muted" style="font-size:11.5px">"#)?;
                     if let Some(cm) = em.get("components").and_then(Value::as_map) {
                         let mut first = true;
                         for (cn, _) in cm.iter() {
                             if !first {
-                                let _ = out.write_str(", ");
+                                out.write_str(", ")?;
                             }
                             first = false;
-                            write_html_escaped(out, cn);
+                            write_html_escaped(out, cn)?;
                         }
                     }
-                    let _ = out.write_str("</td></tr>");
+                    out.write_str("</td></tr>")?;
                 }
             }
-            let _ = out.write_str("</tbody></table>");
+            out.write_str("</tbody></table>")?;
         } else {
-            let _ = out.write_str(r#"<div class="empty">Filter entities by component or tag names (comma-separated).</div>"#);
+            out.write_str(r#"<div class="empty">Filter entities by component or tag names (comma-separated).</div>"#)?;
         }
+        Ok(())
     }
 
-    fn write_schemas(&self, out: &mut CapStringWriter<'_, '_>) {
+    fn write_schemas(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> {
         let comps = self.snapshot_list("components");
         let cnt = comps.map_or(0, |c| c.len());
-        let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
-        write_icon(out, Icon::Code, 16, " title-ico");
-        let _ = write!(
+        out.write_str(r#"<div class="view-head"><div class="vh-l">"#)?;
+        write_icon(out, Icon::Code, 16, " title-ico")?;
+        write!(
             out,
             r#"<h1>Schemas</h1></div><span class="emeta">{} components · for&lt;F in fields(T)&gt;</span></div><div class="schema-grid">"#,
             cnt
-        );
+        )?;
         if let Some(list) = comps {
             for cv in list {
                 let Some(cm) = cv.as_map() else { continue };
                 let cname = map_str(cm, "name").unwrap_or("Unknown");
                 let cid = map_u32(cm, "id").unwrap_or(0);
                 let sz = map_u32(cm, "size").unwrap_or(0);
-                let _ = write!(
+                write!(
                     out,
                     r#"<pre class="schema-block"><span class="cm">// id {} · {}B{}</span>"#,
                     cid, sz, if map_bool(cm, "can_copy") == Some(true) { " · Copy" } else { "" }
-                );
-                let _ = out.write_char('\n');
+                )?;
+                out.write_char('\n')?;
                 let sm = cm.get("schema").and_then(Value::as_map);
-                let _ = out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#);
-                write_html_escaped(out, cname);
+                out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#)?;
+                write_html_escaped(out, cname)?;
                 if sm.and_then(|m| map_str(m, "kind")) == Some("struct") {
-                    let _ = out.write_str("</span> {\n");
+                    out.write_str("</span> {\n")?;
                     if let Some(fl) = sm.and_then(|m| m.get("fields")).and_then(Value::as_list) {
                         for fv in fl {
                             if let Some(fm) = fv.as_map() {
                                 let fn_s = map_str(fm, "name").unwrap_or("");
                                 let ft_s = map_str(fm, "type").unwrap_or("");
-                                let _ = out.write_str(r#"    <span class="kw">pub</span> "#);
-                                write_html_escaped(out, fn_s);
-                                let _ = out.write_str(r#": <span class="ty">"#);
-                                write_html_escaped(out, ft_s);
-                                let _ = out.write_str("</span>,\n");
+                                out.write_str(r#"    <span class="kw">pub</span> "#)?;
+                                write_html_escaped(out, fn_s)?;
+                                out.write_str(r#": <span class="ty">"#)?;
+                                write_html_escaped(out, ft_s)?;
+                                out.write_str("</span>,\n")?;
                             }
                         }
                     }
-                    let _ = out.write_str("}</pre>");
+                    out.write_str("}</pre>")?;
                 } else {
                     let kind = sm.and_then(|m| map_str(m, "type")).unwrap_or("opaque");
-                    let _ = out.write_str(r#"</span>(<span class="ty">"#);
-                    write_html_escaped(out, kind);
-                    let _ = out.write_str("</span>);</pre>");
+                    out.write_str(r#"</span>(<span class="ty">"#)?;
+                    write_html_escaped(out, kind)?;
+                    out.write_str("</span>);</pre>")?;
                 }
             }
         }
-        let _ = out.write_str("</div>");
+        out.write_str("</div>")?;
+        Ok(())
     }
 
     // Once the world update commits, close search on failure to avoid showing stale hits.
@@ -1724,7 +1769,7 @@ impl<'a> ExplorerApp<'a> {
         }
     }
 
-    fn recompute_find(&mut self, keep_current: bool) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn recompute_find(&mut self, keep_current: bool) -> Result<(), RenderError> using alloc: Alloc<'_> {
         let prev = if keep_current {
             self.find_cur
                 .and_then(|i| self.find_matches.as_slice().get(i))
@@ -1790,8 +1835,9 @@ impl<'a> ExplorerApp<'a> {
                                     let mut val_str = guard(CapString::new(), alloc);
                                     {
                                         let mut vw = CapStringWriter::new(&mut val_str.0, alloc);
-                                        write_value_inline(&mut vw, fv);
+                                        let formatted = write_value_inline(&mut vw, fv);
                                         vw.finish()?;
+                                        formatted?;
                                     }
                                     if contains_icase(fk, q)
                                         || contains_icase(val_str.0.as_str(), q)
@@ -1968,40 +2014,41 @@ impl<'a> ExplorerApp<'a> {
         }
     }
 
-    fn write_highlighted(&self, out: &mut CapStringWriter<'_, '_>, text: &str, is_cur: bool) {
+    fn write_highlighted(&self, out: &mut CapStringWriter<'_, '_>, text: &str, is_cur: bool) -> Result<(), RenderError> {
         let q = if self.find_open { self.find_query.as_str().trim() } else { "" };
         if q.is_empty() {
-            write_html_escaped(out, text);
-            return;
+            write_html_escaped(out, text)?;
+            return Ok(());
         }
         let tb = text.as_bytes();
         let qb = q.as_bytes();
         if qb.len() > tb.len() {
-            write_html_escaped(out, text);
-            return;
+            write_html_escaped(out, text)?;
+            return Ok(());
         }
         let mut pos = 0usize;
         while pos + qb.len() <= tb.len() {
             if matches_at_icase(tb, pos, qb) {
                 if let Some(hit) = text.get(pos..pos + qb.len()) {
-                    let _ = write!(out, r#"<mark class="fm{}">"#, if is_cur { " cur" } else { "" });
-                    write_html_escaped(out, hit);
-                    let _ = out.write_str("</mark>");
+                    write!(out, r#"<mark class="fm{}">"#, if is_cur { " cur" } else { "" })?;
+                    write_html_escaped(out, hit)?;
+                    out.write_str("</mark>")?;
                     pos += qb.len();
                     continue;
                 }
             }
             let ch_len = text.get(pos..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8);
             if let Some(ch_s) = text.get(pos..pos + ch_len) {
-                write_html_escaped(out, ch_s);
+                write_html_escaped(out, ch_s)?;
             }
             pos += ch_len;
         }
         if let Some(tail) = text.get(pos..) {
             if !tail.is_empty() {
-                write_html_escaped(out, tail);
+                write_html_escaped(out, tail)?;
             }
         }
+        Ok(())
     }
 
     fn snapshot_list(&self, key: &str) -> Option<&[Value<Alloc<'a>>]> {
@@ -2204,52 +2251,55 @@ fn write_entity_label_escaped<'a, W: core::fmt::Write>(
     out: &mut W,
     em: &Map<Alloc<'a>>,
     slot: u32,
-) {
+) -> Result<(), RenderError> {
     let name = map_str(em, "name").unwrap_or("");
     if name.is_empty() {
-        let _ = write!(out, "entity_{}", slot);
+        write!(out, "entity_{}", slot)?;
     } else {
-        write_html_escaped(out, name);
+        write_html_escaped(out, name)?;
     }
+    Ok(())
 }
 
-fn write_value_inline<'a, W: core::fmt::Write>(out: &mut W, v: &Value<Alloc<'a>>) {
+fn write_value_inline<'a, W: core::fmt::Write>(out: &mut W, v: &Value<Alloc<'a>>) -> Result<(), RenderError> {
     match v {
         Value::Null => {}
         Value::Bool(b) => {
-            let _ = out.write_str(if *b { "true" } else { "false" });
+            out.write_str(if *b { "true" } else { "false" })?;
         }
         Value::Int(n) => {
-            let _ = write!(out, "{}", n);
+            write!(out, "{}", n)?;
         }
         Value::Float(f) => {
-            let _ = write!(out, "{}", f);
+            write!(out, "{}", f)?;
         }
-        Value::Text(s) => write_html_escaped(out, s.as_str()),
+        Value::Text(s) => write_html_escaped(out, s.as_str())?,
         Value::Bytes(_) | Value::List(_) | Value::Map(_) => {}
     }
+    Ok(())
 }
 
-fn write_html_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
+fn write_html_escaped<W: core::fmt::Write>(out: &mut W, s: &str) -> Result<(), RenderError> {
     for ch in s.chars() {
         match ch {
             '&' => {
-                let _ = out.write_str("&amp;");
+                out.write_str("&amp;")?;
             }
             '<' => {
-                let _ = out.write_str("&lt;");
+                out.write_str("&lt;")?;
             }
             '>' => {
-                let _ = out.write_str("&gt;");
+                out.write_str("&gt;")?;
             }
             '"' => {
-                let _ = out.write_str("&quot;");
+                out.write_str("&quot;")?;
             }
             c => {
-                let _ = out.write_char(c);
+                out.write_char(c)?;
             }
         }
     }
+    Ok(())
 }
 
 fn matches_at_icase(hay: &[u8], pos: usize, needle: &[u8]) -> bool {
