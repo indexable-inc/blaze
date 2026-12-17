@@ -34,14 +34,14 @@ pub(super) fn publish(
         crate::engine_body_facts::read(facts).map_err(|_| CliError::Text {
             what: "a head shard contains malformed constructor facts (engine_check/groups.rs)",
         })?;
-        let trailer = payload.get(runs.len()..).ok_or(CliError::Text { what: "invalid head shard run length" })?;
+        let trailer = payload.get(runs.len()..).ok_or_else(|| CliError::Text { what: "invalid head shard run length" })?;
         entries.push((trailer, name, part));
     }
     entries.sort_unstable_by_key(|&(trailer, name, _)| (trailer, name));
     let mut parts = GuardedVec::new_in(alloc);
     let mut count = 0u32;
     for group in crate::adjacent_runs(entries.as_slice(), |a, b| a.0 == b.0) {
-        let trailer = group.first().ok_or(CliError::Text { what: "empty head shard group" })?.0;
+        let trailer = group.first().ok_or_else(|| CliError::Text { what: "empty head shard group" })?.0;
         parts.clear();
         parts.extend(group.iter().filter_map(|entry| entry.2));
         let listed = Listed { parts: &parts, paths: &[], findings: &[] };

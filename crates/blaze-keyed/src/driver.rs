@@ -3996,9 +3996,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             return self.fail(Failure::Misused("a demanded maker failed with no demand of it"));
         };
         self.failed_at((u, s), why.clone());
-        for waiter in self.demands[k].waiters.drain(..) {
+        let waiters = &mut self.demands[k].waiters;
+        for &waiter in waiters.iter() {
             self.failed_waiters.push((waiter, why.clone()));
         }
+        waiters.clear();
     }
 
     fn fail_waiter(&mut self, waiter: Waiter, why: Failure) {

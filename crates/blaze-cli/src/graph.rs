@@ -1067,6 +1067,7 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
     let entry = session.step_encoded(&mut records, unheld, env.heap.alloc());
     if let Some(error) = unmapped {
         let words = bstd::mem::format_in!(held, "a fetched source record could not be mapped: {error}");
+        bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
         return Ok(Did::Hole(
             TaskFailure { name, why: Why::Refused { what: "the dependency graph: a source record could not be mapped (the store's fault); the next command asks again", rule: "graph.rs" } },
             held_str(words.as_str(), held),

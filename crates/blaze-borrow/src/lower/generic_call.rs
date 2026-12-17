@@ -403,7 +403,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut closed = self.closed_call_type(base, e)? && self.closed_call_type(output, e)?;
         let imp = if let Some(idx) = index {
             closed &= self.closed_call_type(idx.ty, e)?;
-            let Some(imp) = self.index_impl(e, base.ty, idx.ty)? else { return self.refuse(Form::CalleeUnknown, e) };
+            let Some(imp) = self.index_impl(e, base.ty, idx.ty.ty)? else { return self.refuse(Form::CalleeUnknown, e) };
             Some(imp)
         } else if let PNode::Adt(adt, _) = self.node(base.ty, e)? {
             self.facts.deref_impl(adt)

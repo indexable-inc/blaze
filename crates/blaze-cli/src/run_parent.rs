@@ -174,6 +174,7 @@ enum Ignore {
     /// refusal): the report then shows the item's key, and the same failure stops the run where
     /// the maker opens them (`maker`'s `self.names()?`).
     NamingForReport,
+    FaultRecordReported,
     /// A speculative pre-warm of `start_list` symbols failed; the child will request any needed
     /// symbol on demand and surface the real error if called.
     SpeculativePrewarm,
@@ -183,6 +184,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::NamingForReport => "naming-for-report: the names records failed while only naming an item in a report, which shows its key instead; the maker's own open stops the run with the same failure",
+            Ignore::FaultRecordReported => "fault-record-reported: the crash report includes the read failure while preserving the child's fault",
             Ignore::SpeculativePrewarm => "speculative-prewarm: speculative start-list pre-warm failed; the child still resolves any called symbol on demand and surfaces its real refusal there",
         }
     }
@@ -399,6 +401,13 @@ impl CodeRefusal {
 }
 
 impl ParentError {
+    /// Keep the diagnostic even when the code record needed to decode the trap is unreadable.
+    pub(crate) fn into_fault_detail(self, frame: &bstd::mem::Frame) -> blaze_own::String<&bstd::mem::Frame> {
+        let detail = blaze_own::text::format(frame, format_args!("{self}"));
+        bstd::error::ignored(self, Ignore::FaultRecordReported);
+        detail
+    }
+
     /// Whose this fault is while one test's instance is made (blaze-ladder scope.rs's rule):
     /// a step of the walk, a crossed refusal and a special record are the scope of what they
     /// hold; a fn that may not run and a record that lands with no personality routine are
@@ -6082,7 +6091,7 @@ impl<'a> Needs<'a> {
                     if visited.insert(batch_idx) {
                         with alloc = pull_batches.get().1 { pull_batches.push(batch_idx) };
                         let batch = self.spec_batches.as_slice().get(batch_idx)
-                            .ok_or(ParentError::NotReady { symbol: sym.0 })?;
+                            .ok_or_else(|| ParentError::NotReady { symbol: sym.0 })?;
                         for &dep in batch.named.iter() {
                             with alloc = work.get().1 { work.push(dep) };
                         }
@@ -6121,7 +6130,7 @@ impl<'a> Needs<'a> {
         with alloc = combined_named.get().1 { combined_named.extend_from_slice(direct_named) };
         for &batch_idx in pull_batches.iter() {
             let batch = self.spec_batches.as_slice().get(batch_idx)
-                .ok_or(ParentError::NotReady { symbol: row.symbol.0 })?;
+                .ok_or_else(|| ParentError::NotReady { symbol: row.symbol.0 })?;
             for &datum in batch.data.iter() {
                 if !self.first_sent.contains(&datum.symbol.0) && seen_in_batch.insert(datum.symbol.0) {
                     with alloc = combined_data.get().1 { combined_data.push(datum) };

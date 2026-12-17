@@ -1721,7 +1721,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
         }
         if !toolchain_keys.is_empty() {
-            let tc = toolchain_id.ok_or(DriveError::CacheStore {
+            let tc = toolchain_id.ok_or_else(|| DriveError::CacheStore {
                 what: "pinning binary stub toolchain code root",
                 why: crate::test_cache::CacheError::Corrupt("toolchain code keys have no toolchain identity"),
             })?;

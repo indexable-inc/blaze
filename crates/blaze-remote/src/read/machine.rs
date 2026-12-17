@@ -242,6 +242,20 @@ struct Slot {
     buf: cap::Vec<u8>,
 }
 
+impl Slot {
+    #[blaze::consumes]
+    fn into_buf(self) -> cap::Vec<u8> {
+        self.buf
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Slot {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.into_buf().drop_with(alloc);
+    }
+}
+
 #[blaze::linear]
 struct Page {
     row: u32,
@@ -249,13 +263,31 @@ struct Page {
     bytes: cap::Vec<u8>,
 }
 
-impl Page {
-    /// Release the byte allocation before retain_mut drops an evicted page in place.
-    fn retain_if(&mut self, keep: bool, alloc: Alloc<'_>) -> bool {
-        if !keep {
-            with alloc = alloc { self.bytes.clear_and_free(); }
+impl<'a> DropWith<Alloc<'a>> for Page {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.bytes.drop_with(alloc);
+    }
+}
+
+/// Preserve the order of survivors and consume every evicted owner exactly once.
+fn retain_with<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] items: &mut cap::Vec<T>,
+    alloc: Alloc<'a>,
+    keep: impl Fn(&T) -> bool,
+) {
+    let mut kept = 0;
+    for read in 0..items.len() {
+        if items.as_slice().get(read).is_some_and(&keep) {
+            if read != kept {
+                items.as_mut_slice().swap(kept, read);
+            }
+            kept += 1;
         }
-        keep
+    }
+    while items.len() > kept {
+        let Some(item) = items.pop() else { break };
+        item.drop_with(alloc);
     }
 }
 
@@ -282,6 +314,13 @@ struct Range {
     first: usize,
     end: usize,
     bytes: cap::Vec<u8>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Range {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.bytes.drop_with(alloc);
+    }
 }
 
 /// The read path for one command against one origin: what it holds of the origin (head,
@@ -317,9 +356,9 @@ pub struct Reader<'a> {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         let alloc = self.alloc;
-        replace_linear(&mut self.slots, cap::Vec::new()).drop_with_fn(alloc, |slot| slot.buf.drop_with(alloc));
-        replace_linear(&mut self.pages, cap::Vec::new()).drop_with_fn(alloc, |page| page.bytes.drop_with(alloc));
-        replace_linear(&mut self.ranges, cap::Vec::new()).drop_with_fn(alloc, |range| range.bytes.drop_with(alloc));
+        replace_linear(&mut self.slots, cap::Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.pages, cap::Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.ranges, cap::Vec::new()).drop_with_alloc_elems(alloc);
         replace_linear(&mut self.rows, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.summaries, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.keys, cap::Vec::new()).drop_with(alloc);
@@ -414,7 +453,7 @@ impl<'a> Reader<'a> {
         self.probes.clear();
         self.parts.clear();
         while let Some(range) = self.ranges.pop() {
-            range.bytes.drop_with(self.alloc);
+            range.drop_with(self.alloc);
         }
         self.queue.clear();
         self.queued = 0;
@@ -453,7 +492,8 @@ impl<'a> Reader<'a> {
     /// The buffer an ask's reply is written into, `len` bytes: `None` when the ask is no longer
     /// in flight (answered, or past its deadline).
     pub fn buffer(&mut self, id: u32) -> Option<&mut [u8]> {
-        self.slots.iter_mut().find(|slot| slot.ask.id == id).map(|slot| slot.buf.as_mut_slice())
+        let index = self.slots.iter().position(|slot| slot.ask.id == id)?;
+        Some(self.slots.get_mut_at(index)?.buf.as_mut_slice())
     }
 
     /// Borrows the disjoint reply buffers of every active slot whose id appears in `ids`
@@ -477,7 +517,9 @@ impl<'a> Reader<'a> {
         }
         let mut ranked = LinearGuard::new(cap::Vec::<(usize, &mut Slot)>::new(), |v| v.drop_with(alloc));
         with alloc = alloc { ranked.try_reserve(ids.len().min(self.slots.len()))?; }
-        for slot in self.slots.iter_mut() {
+        let mut remaining = self.slots.as_mut_slice();
+        while let [slot, rest @ ..] = remaining {
+            remaining = rest;
             if let Some(&Some(rank)) = ranks.get(&slot.ask.id) {
                 with alloc = alloc { ranked.push((rank, slot)); }
             }
@@ -599,7 +641,7 @@ impl<'a> Reader<'a> {
                 }
             }
         };
-        if let Err(why) = self.take(slot.want, slot.buf, outcome) {
+        if let Err(why) = self.take(slot.want, slot.into_buf(), outcome) {
             self.fail_all(why);
         }
     }
@@ -609,8 +651,8 @@ impl<'a> Reader<'a> {
         while let Some(slot) = self.slots.as_slice().get(i) {
             if slot.ask.deadline_ns <= now {
                 let slot = self.slots.remove_swap(i);
-                let object = slot.ask.object;
-                if let Err(why) = self.take(slot.want, slot.buf, Err(Unfetched::Late { object, waited_ns: now.saturating_sub(slot.asked_ns) })) {
+                let late = Unfetched::Late { object: slot.ask.object, waited_ns: now.saturating_sub(slot.asked_ns) };
+                if let Err(why) = self.take(slot.want, slot.into_buf(), Err(late)) {
                     self.fail_all(why);
                     return;
                 }
@@ -701,7 +743,7 @@ impl<'a> Reader<'a> {
             Want::Payload(range) => {
                 let index = crate::index(range);
                 let previous = index.checked_sub(1).and_then(|i| self.ranges.as_slice().get(i)).map(|r| r.row);
-                let current = self.ranges.as_mut_slice().get_mut(index).ok_or_else(|| Self::invalid("missing payload range", u64::from(range)))?;
+                let current = self.ranges.get_mut_at(index).ok_or_else(|| Self::invalid("missing payload range", u64::from(range)))?;
                 let (row, at) = (current.row, current.at);
                 let parts = self.parts.as_slice().get(current.first..current.end).ok_or_else(|| Self::invalid("missing payload parts", at))?;
                 let description = self.rows.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing payload row", u64::from(row)))?;
@@ -748,8 +790,7 @@ impl<'a> Reader<'a> {
     /// A segment that failed is not read again this command.
     fn fail_row(&mut self, row: u32, why: Unfetched) -> Result<(), Unfetched> {
         *self.summaries.as_mut_slice().get_mut(crate::index(row)).ok_or_else(|| Self::invalid("missing failed summary", u64::from(row)))? = Held::Failed(why);
-        let alloc = self.alloc;
-        self.pages.retain_mut(|page| page.retain_if(page.row != row, alloc));
+        retain_with(&mut self.pages, self.alloc, |page| page.row != row);
         Ok(())
     }
 
@@ -777,12 +818,12 @@ impl<'a> Reader<'a> {
     pub(super) fn fail_all(&mut self, why: Unfetched) {
         // Discard ongoing requests so a reply cannot update this or a later batch.
         while let Some(slot) = self.slots.pop() {
-            slot.buf.drop_with(self.alloc);
+            slot.drop_with(self.alloc);
         }
         self.queue.clear();
         self.queued = 0;
         // A deadline may interrupt the page wave before lookup sorts the replies.
-        self.pages.sort_unstable_by_key(|page| (page.row, page.page));
+        self.sort_pages();
         for answer in self.answers.iter_mut() {
             if *answer == Answer::Pending {
                 *answer = Answer::Unfetched(why);
@@ -932,9 +973,8 @@ impl<'a> Reader<'a> {
         if wanted.len() > room.saturating_sub(self.pages.len()) {
             self.probes.sort_unstable_by_key(|probe| (probe.row, probe.page, probe.key));
             let probes = &self.probes;
-            self.pages.retain_mut(|page| {
-                let keep = probes.binary_search_by_key(&(page.row, page.page), |probe| (probe.row, probe.page)).is_ok();
-                page.retain_if(keep, alloc)
+            retain_with(&mut self.pages, alloc, |page| {
+                probes.binary_search_by_key(&(page.row, page.page), |probe| (probe.row, probe.page)).is_ok()
             });
         }
         for (i, &(row, page)) in wanted.iter().enumerate() {
@@ -953,9 +993,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    fn sort_pages(&mut self) {
+        with alloc = self.alloc {
+            self.pages.sort_unstable_by_key(|page| (page.row, page.page));
+        }
+    }
+
     /// Wave 5: each key's entry from its pages, then the payload ranges.
     fn lookup(&mut self) -> Result<(), Unfetched> {
-        self.pages.sort_unstable_by_key(|page| (page.row, page.page));
+        self.sort_pages();
         self.parts.clear();
         let alloc = self.alloc;
         let mut seen = LinearGuard::new(with alloc = alloc { cap::Vec::try_from_elem(false, self.keys.len())? }, |v| v.drop_with(alloc));

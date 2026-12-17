@@ -720,7 +720,7 @@ impl<'h> Failures<'h> {
     /// `bytes` appended to the text, as their range there.
     fn text_of(&mut self, bytes: &[u8]) -> Result<(u32, u32), CliError> {
         let at = self.text.len();
-        let end = at.checked_add(bytes.len()).ok_or(CliError::Text { what: "the failed tasks' words exceed the address space" })?;
+        let end = at.checked_add(bytes.len()).ok_or_else(|| CliError::Text { what: "the failed tasks' words exceed the address space" })?;
         let (Ok(from), Ok(to)) = (u32::try_from(at), u32::try_from(end)) else {
             return Err(CliError::Text { what: "the failed tasks' paths and words passed 4 GiB (work.rs `Failures`)" });
         };

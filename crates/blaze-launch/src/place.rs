@@ -225,11 +225,12 @@ pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<
     if record.size != crate::wide(record.bytes.len()) {
         return Err(PlaceError { at: None, what: "code size differs from its bytes", value: record.size });
     }
+    let len = padded_code_len(record)?;
     let mut pool = Pool {
         alloc: Erased::new(alloc),
         entries: CapVec::new(),
         indices: CapVec::new(),
-        len: padded_code_len(record)?,
+        len,
     };
     let handle = pool.alloc.handle();
     with alloc = handle {

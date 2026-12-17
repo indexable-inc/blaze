@@ -2810,7 +2810,7 @@ pub(crate) mod tests {
         Deadline, ExpansionEntry, ExpansionReadError, ExpansionRecord, ExpansionRecordsError,
         FileEdition, HeadsSnaps, InFlightGuard, Input, ItemKey, ItemsRecordError, Key, Load,
         LoadError, MOST_CACHED_EXPANSIONS, MOST_CACHED_EXPANSION_BYTES, Monotonic, Name,
-        OpenedExpansion, OwnedPackRecord, PackFile, PackOutlineKey, PackagePath, SLOT_CONTENDED,
+        OpenByNeed, OpenedExpansion, OwnedPackRecord, PackFile, PackOutlineKey, PackagePath, SLOT_CONTENDED,
         SLOT_EMPTY, SLOT_IN_FLIGHT, SLOT_READY, ScopeRecords, SharedExpansionCache,
         SharedPackOutlines, SingleflightSlot, SlotBuild, SlotGot, SourceTexts, Store, StoreLoad,
         StoreSnapshot, Unopened, Unserved, Waited, crate_records, is_lang_crate_name,
@@ -4326,7 +4326,7 @@ pub(crate) mod tests {
                         }
                     }
                 }
-                handles.as_mut_slice().reverse();
+                // Every worker makes the same request, so join in drain order.
                 handles.drop_with_fn(alloc, |handle| results.push(handle.join(pool_cx)));
                 scope.join(pool_cx).expect("singleflight test scope must join");
                 spawned.expect("8 workers must overlap in test pool");

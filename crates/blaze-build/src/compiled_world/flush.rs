@@ -21,7 +21,7 @@ pub struct ShardFlushQueue<A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Drop for ShardFlushQueue<A> {
     fn drop(&mut self) {
-        core::mem::replace(&mut self.pending, VecDeque::new()).drop_with(self.alloc.handle());
+        blaze_own::replace_linear(&mut self.pending, VecDeque::new()).drop_with(self.alloc.handle());
     }
 }
 
@@ -75,7 +75,7 @@ impl<'a, A: Allocator + Copy> InRamShardWorld<'a, A> {
     }
 
     pub fn mount(&mut self, id: DenseShardId, expected: ContentId, bytes: &'a [u8]) -> WorldResult<()> {
-        self.dense.mount(id, expected, bytes)
+        with alloc = self.queue.alloc.handle() { self.dense.mount(id, expected, bytes) }
     }
 
     /// A full queue blocks only the final phase slot of a shard. On `Full` the slot

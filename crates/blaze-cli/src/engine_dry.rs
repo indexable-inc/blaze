@@ -338,7 +338,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         let task = Task { planned: Planned { name: file, phase: Phase::new(Stage::Outlines, 0), source: outline_source, file }, key: Key::default() };
         let mut buffer = Buffer::new_in(alloc);
         tasks.work(cx, View::from_overlay(&overlay), &task, &mut buffer, alloc);
-        let done = buffer.done.pop().ok_or(CliError::Text { what: "the dry run outline task produced no result" })?;
+        let done = buffer.done.pop().ok_or_else(|| CliError::Text { what: "the dry run outline task produced no result" })?;
         let outline_step = Step::across(before, stored.pages_read_line(), phases.since(t));
         phases.mark_in("engine-dry: 1. the file outlined", frame);
 
@@ -349,7 +349,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         edit::moved_cells(file, row.defines(), &done.defines, &mut moved);
         let defined = done.defines.len();
         let Some(record_key) = stored.record_on(row_page, file).map_err(crate::engine_answer::page_error)? else { return Ok(Err(DryRefused::NoRecord { slot })) };
-        let held = store.get(cx, record_key)?.ok_or(crate::engine_check::EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
+        let held = store.get(cx, record_key)?.ok_or_else(|| crate::engine_check::EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old_record = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(crate::engine_check::EngineCheckError::OutlineBack)?;
         let mut woken: SVec<'a, (Name, Woken)> = Vec::new_in(alloc);
         let new_parts: &[blaze_drive::Part] = match &outlined[0].made {
@@ -481,7 +481,7 @@ impl<'d, 'a> Dry<'d, 'a> {
             };
             if let Some(part) = parts.iter().find(|part| part.name == name) {
                 let at = usize::try_from(part.place).map_err(|_| CliError::Text { what: "outline location exceeds usize" })?;
-                let rest = source.get(at..).ok_or(CliError::Text { what: "outline location is past the edited file" })?;
+                let rest = source.get(at..).ok_or_else(|| CliError::Text { what: "outline location is past the edited file" })?;
                 let line_no = source[..at].iter().filter(|&&b| b == b'\n').count() + 1;
                 let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()).min(80);
                 let first = core::str::from_utf8(&rest[..end]).unwrap_or("(not UTF-8)");

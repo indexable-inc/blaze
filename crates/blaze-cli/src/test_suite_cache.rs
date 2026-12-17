@@ -411,12 +411,14 @@ enum Ignore {
     /// A static entry in an already-validated `ImageView` cannot fail decoding.
     BootImageStaticEntry,
     CleanupDiagnostic,
+    SpeculativeRefusal,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::CleanupDiagnostic => "a dropped waiter cannot return a stderr failure while reporting failed cleanup",
+            Ignore::SpeculativeRefusal => "speculative-refusal: the first actual call retries the lookup and reports refusals",
             Ignore::BootImageStaticEntry => "boot-image-static-entry: ImageView::read already verified every static entry row",
         }
     }
@@ -1003,7 +1005,10 @@ impl<'h> SuiteCache<'h> {
                 SpeculativeStep::CachedReady
             }
             Ok(StartedRow::Ask(need)) => SpeculativeStep::Ask(need),
-            Err(_) => SpeculativeStep::Skipped,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::SpeculativeRefusal);
+                SpeculativeStep::Skipped
+            }
         }
     }
 
@@ -1861,7 +1866,7 @@ impl<'h> SuiteCache<'h> {
                     code_bytes: proof.bytes(),
                     proof: Some(proof),
                     values: entry.values.as_slice(),
-                    datums: flat_datums.get(from..to).ok_or(crate::boot_image::BootImageError::BadSection { what: "warm group datums" })?,
+                    datums: flat_datums.get(from..to).ok_or_else(|| crate::boot_image::BootImageError::BadSection { what: "warm group datums" })?,
                     names_tls_desc,
                     slot_flags: 0,
                 });
@@ -1869,7 +1874,7 @@ impl<'h> SuiteCache<'h> {
         }
         let start = out_image.len();
         build_image(head, inputs.as_slice(), geom, false, scratch, out_image)?;
-        let image = out_image.get(start..).ok_or(crate::boot_image::BootImageError::BadSection { what: "warm image" })?;
+        let image = out_image.get(start..).ok_or_else(|| crate::boot_image::BootImageError::BadSection { what: "warm image" })?;
         let view = ImageView::read(image)?;
         with alloc = scratch { encode_boot_frontier(&self.walk, &view, out_frontier); }
         Ok(inputs.len())
@@ -2394,7 +2399,7 @@ mod purity_module_tests {
     }
 
     #[test]
-    fn anonymous_parent_cycle_cannot_grant_purity() {
+    fn anonymous_parent_cycle_cannot_grant_purity() -> Result<(), ParentError> {
         let root = ModuleKey(ContentId([1; 32]));
         let block = ModuleKey(ContentId([2; 32]));
         let other = ModuleKey(ContentId([3; 32]));
@@ -2404,7 +2409,14 @@ mod purity_module_tests {
                 origin: ModuleOrigin::AnonBlock, path: None, listed: true, made: true, sans_io: false,
             }))
         });
-        assert!(matches!(result, Err(ParentError::Names { .. })));
+        match result {
+            Err(ParentError::Names { shown }) => {
+                assert!(shown.contains("cycle in purity grant module ancestry"));
+                Ok(())
+            }
+            Err(error) => Err(error),
+            Ok(_) => panic!("accepted a cycle in the module ancestry"),
+        }
     }
 }
 

@@ -1932,7 +1932,8 @@ fn refused_workspace_out_cannot_reuse_a_previous_digest() {
     let result = RunIds::new(
         &cx, tc, &crates, &tools, &[], &[], &mut answer, Some(&previous), Most::USUAL, blaze_own::testing::bump(),
     );
-    assert!(matches!(result, Err(RunIdsError::EngineAnswer { name, why }) if name == scope && why == refusal));
+    assert!(matches!(&result, Err(RunIdsError::EngineAnswer { name, why }) if *name == scope && *why == refusal));
+    bstd::test::assert_err(result);
 }
 
 /// CRITICAL INVARIANT (Rule 60): a single large workspace crate (512 bodies in ONE crate `APP`)

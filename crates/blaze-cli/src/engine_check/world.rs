@@ -105,7 +105,7 @@ impl<'f> Builder<'f> {
                 let encoded = blaze_drive::record::write_plain(name, task.planned.source, one.out, &one.reads, &one.payload, self.heap.alloc());
                 let bytes = encoded.try_as_slice().map_err(CliError::RecordEncode)?;
                 let capacity = bytes.len().checked_add(15).filter(|&n| isize::try_from(n).is_ok())
-                    .ok_or(CliError::Text { what: "aligned implementation bucket exceeds the address space" })?;
+                    .ok_or_else(|| CliError::Text { what: "aligned implementation bucket exceeds the address space" })?;
                 let mut buffer = Vec::<u8, _>::with_capacity_in(capacity, frame);
                 let pad = buffer.as_ptr().align_offset(16);
                 if pad > 15 {
@@ -143,7 +143,7 @@ impl<'f> Builder<'f> {
         // Phase merges have already sampled the store. Measure each deferred
         // batch separately so sidecars and global shards stay out of these totals.
         let copies = |stage: Stage, before: crate::store::StoreKept, after: crate::store::StoreKept, ledger: &mut Ledger| {
-            let line = ledger.lines.get_mut(stage.index()).ok_or(CliError::Text { what: "invalid ledger stage" })?;
+            let line = ledger.lines.get_mut(stage.index()).ok_or_else(|| CliError::Text { what: "invalid ledger stage" })?;
             line.copies = line.copies.saturating_add(after.copies.saturating_sub(before.copies));
             line.copy_bytes = line.copy_bytes.saturating_add(after.copy_bytes.saturating_sub(before.copy_bytes));
             Ok::<(), CliError>(())

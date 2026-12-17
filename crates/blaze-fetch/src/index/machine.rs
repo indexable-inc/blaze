@@ -496,7 +496,8 @@ impl<'a> Index<'a> {
             self.files.get_mut(file.widen_to::<usize>())?.phase = Phase::Reading;
             return Some(IndexEffect::Read { file });
         }
-        if let Some((file, record)) = self.writes.pop_front() {
+        let write = with alloc = self.alloc { self.writes.pop_front() };
+        if let Some((file, record)) = write {
             let alloc = self.alloc;
             let record = LinearGuard::new(record, move |bytes| bytes.drop_with(alloc));
             self.files.get_mut(file.widen_to::<usize>())?.phase = Phase::Writing;

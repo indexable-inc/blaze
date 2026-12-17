@@ -72,7 +72,7 @@ pub(crate) fn run_self_command(
     let action = match path {
         ["blaze", "self"] => {
             let command = BLAZE_APP.subcommands.iter().find(|sub| sub.name == "self")
-                .ok_or(CliError::Usage("missing blaze self command specification"))?;
+                .ok_or_else(|| CliError::Usage("missing blaze self command specification"))?;
             return help(command.spec, path);
         }
         ["blaze", "self", action] => *action,

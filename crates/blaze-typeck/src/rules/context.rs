@@ -349,7 +349,7 @@ pub struct ContextEnv<'a> {
 }
 
 impl DropWith<Alloc<'_>> for ContextEnv<'_> {
-    fn drop_with(self, alloc: Alloc<'_>) {
+    fn drop_with(#[blaze::consumes] self, alloc: Alloc<'_>) {
         self.origins.drop_with(alloc);
     }
 }

@@ -2542,7 +2542,7 @@ fn load_or_build_workspace<'f>(
     let guards = stamps.as_ref().map(|_| &mut recorded);
     let snapshot = with_layout_inner(cx, root, start, guards, frame, |units, root_text| {
         let raw_members = units.members.as_slice();
-        usize_to_u32(raw_members.len()).ok_or(CliError::Text { what: "too many workspace members for the package index" })?;
+        usize_to_u32(raw_members.len()).ok_or_else(|| CliError::Text { what: "too many workspace members for the package index" })?;
         let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(raw_members.len(), frame);
         for member in raw_members.iter() {
             let manifest = u32_to_usize(member.manifest.0)

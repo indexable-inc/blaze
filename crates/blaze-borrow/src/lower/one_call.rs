@@ -2012,18 +2012,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let collected = self.collect_sig_alias_outlives(head_tys, own.regions().col, own.params().outlives(), e)?;
             self.sig_alias_outlives = Some(collected);
         }
-        let mut all_bounds: ScratchVec<ClauseView<'_>, A> = ScratchVec::new_in(self.alloc);
-        let override_bounds = self.sig_alias_outlives.as_ref().filter(|extra| !self.in_nested && !extra.is_empty());
-        let has_sig_alias_override = override_bounds.is_some();
-        let effective_bounds: &[ClauseView<'_>] = if let Some(extra) = override_bounds {
-            all_bounds.extend_from_slice(bounds);
-            for (rc, rhs) in extra.iter() {
-                all_bounds.push(ClauseView { nth: u32::MAX, binders: 0, col: ColView::of(rc), outlives: Some(*rhs) });
-            }
-            &all_bounds[..]
-        } else {
-            bounds
-        };
         let mut extra_assoc_cols: ScratchVec<RegionCol<A>, A> = ScratchVec::new_in(self.alloc);
         let mut extra_assoc_meta: ScratchVec<(ItemKey, u32, &[ClauseView<'_>], usize), A> = ScratchVec::new_in(self.alloc);
         self.collect_assoc_supertrait_static(g, head_tys, &mut extra_assoc_cols, &mut extra_assoc_meta, e)?;
@@ -2055,6 +2043,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             from_trait: self.from_trait,
         };
         let res = {
+            let mut all_bounds: ScratchVec<ClauseView<'_>, A> = ScratchVec::new_in(self.alloc);
+            let override_bounds = self.sig_alias_outlives.as_ref().filter(|extra| !self.in_nested && !extra.is_empty());
+            let has_sig_alias_override = override_bounds.is_some();
+            let effective_bounds: &[ClauseView<'_>] = if let Some(extra) = override_bounds {
+                all_bounds.extend_from_slice(bounds);
+                for (rc, rhs) in extra.iter() {
+                    all_bounds.push(ClauseView { nth: u32::MAX, binders: 0, col: ColView::of(rc), outlives: Some(*rhs) });
+                }
+                &all_bounds[..]
+            } else {
+                bounds
+            };
             let who = CallOwner {
                 item: owner,
                 uni: &self.uni_index,

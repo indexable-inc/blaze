@@ -66,7 +66,7 @@ impl<'m> Standing<'_, 'm> {
         let record = match self.groups.get(&key) {
             Some(record) => *record,
             None => {
-                let held = store.get(cx, key)?.ok_or(super::EngineCheckError::MissingRecord { name })?;
+                let held = store.get(cx, key)?.ok_or_else(|| super::EngineCheckError::MissingRecord { name })?;
                 let Ok(Stored::Whole(record)) = blaze_drive::record::open(held.bytes) else {
                     return Err(CliError::Text { what: "invalid standing Signature record at shard commit" });
                 };
@@ -93,7 +93,7 @@ impl<'m> Standing<'_, 'm> {
         let frame = match self.frames.get(&shard) {
             Some(frame) => *frame,
             None => {
-                let held = store.get(cx, shard)?.ok_or(super::EngineCheckError::MissingAnswerPayload {
+                let held = store.get(cx, shard)?.ok_or_else(|| super::EngineCheckError::MissingAnswerPayload {
                     name, record: key, key: shard,
                 })?;
                 let frame = ItemShardView::from_bytes(held.bytes)
@@ -105,7 +105,7 @@ impl<'m> Standing<'_, 'm> {
                 frame
             }
         };
-        let item = frame.lookup_item(item_key(name)).ok_or(super::EngineCheckError::MissingRecord { name })?;
+        let item = frame.lookup_item(item_key(name)).ok_or_else(|| super::EngineCheckError::MissingRecord { name })?;
         // Different groups in a shard share its key. Check that this row's
         // trailer and semantic dependency really belong to the selected group.
         let head = Head::new(name, item.payload, part);
@@ -204,7 +204,7 @@ pub(super) fn publish<'a>(
         }
         updated.push((item, hash, payload));
         let id = shard_index_for_key(item, count);
-        let partition = partitions.get_mut(idx(id.0)).ok_or(CliError::Text { what: "invalid Names/Heads shard index" })?;
+        let partition = partitions.get_mut(idx(id.0)).ok_or_else(|| CliError::Text { what: "invalid Names/Heads shard index" })?;
         partition.push((*name, payload, part, previous));
     }
     let local = Alloc::from(alloc);

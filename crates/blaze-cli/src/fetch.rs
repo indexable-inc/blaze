@@ -452,7 +452,7 @@ pub(crate) fn run<'b>(
         return Ok(Did::Failed(TaskFailure { name, why: Why::Refused { what: "a `Fetch` name no unit of the lock has", rule: "fetch_task::unit_of" } }));
     };
     let index = usize::try_from(at).map_err(|_| CliError::Text { what: "fetch index exceeds address space" })?;
-    let unit = lockfile.units.get(index).ok_or(CliError::Text { what: "fetch index outside lockfile units" })?;
+    let unit = lockfile.units.get(index).ok_or_else(|| CliError::Text { what: "fetch index outside lockfile units" })?;
     // The sources store, where every place's record is looked for and written.
     let root: &Dir<ReadWrite> = match &mut lockfile.sources {
         Some(sources) => &*sources,
@@ -1004,7 +1004,7 @@ fn adopt_local_crate<'c>(
     let cache = Path::new(CARGO_CACHE_IN_REGISTRY)?;
     for (shown, at) in folders.iter() {
         let place = shown.as_str();
-        let folder = place.get(*at..).ok_or(CliError::Text { what: "invalid registry cache folder offset" })?;
+        let folder = place.get(*at..).ok_or_else(|| CliError::Text { what: "invalid registry cache folder offset" })?;
         let path = cache.join(&Path::new(folder)?).join(&archive);
         let len = match registry.stat(cx, &path) {
             Ok(Some(meta)) if !meta.dir => meta.len,

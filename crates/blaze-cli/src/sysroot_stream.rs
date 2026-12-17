@@ -765,7 +765,7 @@ impl StdPaths {
         // A concurrent rename cannot change either slice of this mapping.
         let (image, expires) = if signed {
             let image_len = mapping.bytes().len().checked_sub(72)
-                .ok_or(SysrootError::GlobalShard("truncated signed std shard"))?;
+                .ok_or_else(|| SysrootError::GlobalShard("truncated signed std shard"))?;
             let (image, trailer) = mapping.bytes().split_at(image_len);
             let keys = self.pins.as_deref()
                 .ok_or_else(|| SysrootError::GlobalShard("signed std requires BLAZE_SHARD_PUBLIC_KEYS"))?;
@@ -1149,7 +1149,7 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
                     continue;
                 }
                 let pack_bytes = read_shelf_file(dir, pack_id, MOST_PACK)?
-                    .ok_or(SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
+                    .ok_or_else(|| SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
                 verify_shelf_pack(pack_id, &pack_bytes)?;
                 packed.insert(pack_id, u64::try_from(pack_bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
                 let mut pack_env = std::vec::Vec::with_capacity(6 + 32 + pack_bytes.len());
@@ -2773,7 +2773,7 @@ pub(crate) fn run(
                 .subcommands
                 .iter()
                 .find(|sub| sub.name == "sysroot")
-                .ok_or(CliError::Usage("sysroot command is missing from BLAZE_APP"))?;
+                .ok_or_else(|| CliError::Usage("sysroot command is missing from BLAZE_APP"))?;
             return help(cmd.spec, path);
         }
         ["blaze", "sysroot", action] => *action,
@@ -3453,7 +3453,7 @@ mod tests {
     }
 
     #[test]
-    fn sysroot_pack_and_fetch_file_round_trips_records_pointers_shelf_and_rejects_tamper() {
+    fn sysroot_pack_and_fetch_file_round_trips_records_pointers_shelf_and_rejects_tamper() -> Result<(), SysrootError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let io = Io::simulated(SimWorld::new(2040, Limits::USUAL));
@@ -3602,12 +3602,22 @@ mod tests {
         let reuse = || {
             commit_verified_sysroot(&dst_lent, tc, Some(&dst_shelf), None, &cached_summary, ShardPolicy::Bundled)
         };
-        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        let check_invalid_pack = |result: Result<super::FetchReport, SysrootError>| {
+            match result {
+                Err(SysrootError::ShelfInvalid { digest, .. }) => {
+                    assert_eq!(digest, pack_id);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+                Ok(_) => panic!("accepted an invalid shelf pack"),
+            }
+        };
+        check_invalid_pack(reuse())?;
         std::fs::write(&cached_pack, b"corrupt").expect("corrupt cached pack");
-        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        check_invalid_pack(reuse())?;
         std::fs::File::create(&cached_pack).expect("create oversized pack")
             .set_len(super::MOST_PACK + 1).expect("extend sparse pack");
-        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        check_invalid_pack(reuse())?;
         std::fs::write(&cached_pack, pack.as_slice()).expect("restore cached pack");
         let cached = reuse().expect("reuse cached directory");
         assert_eq!(cached.imported_shards, fetched.imported_shards);
@@ -3690,9 +3700,7 @@ mod tests {
         let stage = stage_sysroot_file(
             tc, target, "release", Some(packed.summary.digest), Some(bundle_sha256), &bundle_path, 2, heap,
         ).expect("stage valid bundle");
-        let failure = commit_verified_sysroot(&bad_lent, tc, Some(&bad_shelf), None, &stage, ShardPolicy::Bundled)
-            .expect_err("corrupt pack must block publication");
-        assert!(matches!(failure, SysrootError::ShelfInvalid { digest, .. } if digest == pack_id));
+        check_invalid_pack(commit_verified_sysroot(&bad_lent, tc, Some(&bad_shelf), None, &stage, ShardPolicy::Bundled))?;
         assert!(!bad_shelf.join(tc.hex().as_str()).try_exists().expect("inspect manifest"));
 
         // Valid BLPS and BZEX01 digests cannot rescue a missing generation
@@ -3730,7 +3738,7 @@ mod tests {
                 tc, target, "release", Some(summary.digest), None, &bad_path, 2, heap,
             ).and_then(|stage| commit_verified_sysroot(&rejected, tc, None, None, &stage, ShardPolicy::Bundled)) {
                 Err(SysrootError::GlobalShard(_)) => {}
-                Err(error) => panic!("unexpected shard graph failure: {error}"),
+                Err(error) => return Err(error),
                 Ok(_) => panic!("accepted invalid shard graph"),
             }
             assert!(rejected.roots().is_empty());
@@ -3738,6 +3746,7 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&tmp_base).expect("remove test directory");
+        Ok(())
     }
 
     #[track_caller]

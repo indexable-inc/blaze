@@ -774,7 +774,9 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
         sparse_limits, &mut partial, &clock, None,
         Some(fetch_lock(&io, &partial_home, 207, SingleflightConfig::USUAL)),
     );
-    assert!(matches!(no_context, Err(TakeError::SingleflightMissingContext)));
+    let error = bstd::test::expect_err(no_context);
+    assert!(matches!(&error, TakeError::SingleflightMissingContext), "expected SingleflightMissingContext, got {error:?}");
+    bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     let mixed = take_packs_from(
         Some(&cx), &mut FolderOrigin { cx: &cx, folder: &dir }, &[pack1], Some(&both),
         sparse_limits, &mut partial, &clock, None,

@@ -2245,7 +2245,7 @@ impl SuiteSlot<'_, '_> {
     /// No cache read or write may be issued for an omitted suite.
     fn active(slots: &mut [Option<Self>], suite: SuiteId) -> Result<&mut Self, DriveError> {
         usize::try_from(suite.0).ok().and_then(|idx| slots.get_mut(idx))
-            .and_then(Option::as_mut).ok_or(DriveError::NoSuite { suite })
+            .and_then(Option::as_mut).ok_or_else(|| DriveError::NoSuite { suite })
     }
 }
 

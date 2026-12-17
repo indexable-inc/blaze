@@ -1388,7 +1388,8 @@ pub mod test_reads {
         }
 
         fn record_op(&mut self, op: Op<'_>) -> Allowed {
-            match with alloc = PROCESS_ALLOC.handle() { self.try_record_op(op) } {
+            let recorded = with alloc = PROCESS_ALLOC.handle() { self.try_record_op(op) };
+            match recorded {
                 Ok(allowed) => allowed,
                 Err(error) => {
                     self.record_failure(error);

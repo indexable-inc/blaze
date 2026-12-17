@@ -72,6 +72,7 @@ use crate::{CliError, seal};
 /// Why engine_answer.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    UnderCompactEncode,
     /// Optional base probes can skip obsolete pointers without a checkout diagnostic.
     ObsoleteReach,
     /// A carried page's reach index the store does not hold (`RootNamesUnheld` for a key this
@@ -89,6 +90,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::UnderCompactEncode => "under-compact-encode: the compact encoder failure takes precedence over its callback errors",
             Ignore::ObsoleteReach => "obsolete-reach: rejected pre-BELB engine answer before reading pages whose indirect records may have been collected",
             Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
             Ignore::SaidAsPageRecord => "said-as-page-record: the snapshot refused a page's key; the read fails as PagesError::PageRecord naming the page and the key (blaze-engine's Copy PagesError carries no store error)",
@@ -3096,6 +3098,21 @@ pub(crate) fn insert_changed_reader_bloom(
     Ok(true)
 }
 
+/// Encoder callbacks signal failure with missing input or empty job results.
+/// Rank callback failures in stage order.
+fn check_encode_errors(mut snapshot: Option<CliError>, partition: Option<CliError>, pages: Option<CliError>) -> Result<(), CliError> {
+    if let Some(error) = partition {
+        keep_first(&mut snapshot, error);
+    }
+    if let Some(error) = pages {
+        keep_first(&mut snapshot, error);
+    }
+    match snapshot {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
 fn save<'m, D: Driver, S: Sharing>(
@@ -3179,12 +3196,7 @@ fn save<'m, D: Driver, S: Sharing>(
                     }
                 },
             );
-            if let Some(error) = snap_err {
-                return Err(error);
-            }
-            if let Some(error) = pool_err {
-                return Err(error);
-            }
+            check_encode_errors(snap_err, None, pool_err)?;
             (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
         (true, Some(stored)) => {
@@ -3209,12 +3221,7 @@ fn save<'m, D: Driver, S: Sharing>(
                     }
                 },
             );
-            if let Some(error) = snap_err {
-                return Err(error);
-            }
-            if let Some(error) = pool_err {
-                return Err(error);
-            }
+            check_encode_errors(snap_err, None, pool_err)?;
             (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
         (true, None) => {
@@ -3267,17 +3274,18 @@ fn save<'m, D: Driver, S: Sharing>(
                         }
                     }
                 },
-            )
-            .map_err(page_error)?;
-            if let Some(error) = snap_err {
-                return Err(error);
-            }
-            if let Some(error) = part_err {
-                return Err(error);
-            }
-            if let Some(error) = pool_err {
-                return Err(error);
-            }
+            );
+            let callbacks = check_encode_errors(snap_err, part_err, pool_err);
+            let out = match out {
+                Ok(out) => out,
+                Err(why) => {
+                    if let Err(error) = callbacks {
+                        bstd::error::ignored(error, Ignore::UnderCompactEncode);
+                    }
+                    return Err(page_error(why));
+                }
+            };
+            callbacks?;
             (out.encoded, out.page_crcs)
         }
     };
@@ -3412,7 +3420,7 @@ fn save<'m, D: Driver, S: Sharing>(
             }
         });
     let headers_writer = if small_phases_edit { Writer::Ready } else { writer };
-    let (headers, writes) = Headers::after_with(last.map(|base| base.headers), kept, headers_writer, kept.answer.serial, HeadersPlant::None, |index| match last {
+    let header_result = Headers::after_with(last.map(|base| base.headers), kept, headers_writer, kept.answer.serial, HeadersPlant::None, |index| match last {
         Some(base) => base.headers_at(index),
         None => Ok(None),
     }, alloc, |jobs| match run_jobs_par(&headers_cx, workers, HEADER_PAR_MIN, "answer headers", jobs, alloc, |job| job.run_with_crc(alloc, Some(drive_crc))) {
@@ -3421,10 +3429,11 @@ fn save<'m, D: Driver, S: Sharing>(
             keep_first(&mut header_pool_err, error);
             blaze_own::Vec::new_in(alloc)
         }
-    }).map_err(page_error)?;
+    });
     if let Some(error) = header_pool_err {
         return Err(error);
     }
+    let (headers, writes) = header_result.map_err(page_error)?;
     saved.new_headers = writes.len() as u32;
     if !writes.is_empty() {
         let mut header_batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
@@ -4712,12 +4721,7 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
             }
         },
     );
-    if let Some(error) = tc_part_err {
-        return Err(error);
-    }
-    if let Some(error) = tc_page_err {
-        return Err(error);
-    }
+    check_encode_errors(None, tc_part_err, tc_page_err)?;
     let encoded = tc_out.encoded;
     let verified_generation = lent.generation();
     match verify_encoded_records(lent, &encoded, verified) {
@@ -4754,7 +4758,7 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
     }
     drop(tc_page_crcs);
     let mut tc_hdr_err: Option<CliError> = None;
-    let (headers, writes) = Headers::after_with(None, &tc_kept, Writer::Phases, tc_kept.answer.serial, HeadersPlant::None, |_| Ok(None), alloc, |jobs| {
+    let header_result = Headers::after_with(None, &tc_kept, Writer::Phases, tc_kept.answer.serial, HeadersPlant::None, |_| Ok(None), alloc, |jobs| {
         match run_jobs_par(cx, workers, HEADER_PAR_MIN, "toolchain base headers", jobs, alloc, |job| job.run_with_crc(alloc, Some(drive_crc))) {
             Ok(built) => built,
             Err(error) => {
@@ -4762,10 +4766,11 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
                 blaze_own::Vec::new_in(alloc)
             }
         }
-    }).map_err(page_error)?;
+    });
     if let Some(error) = tc_hdr_err {
         return Err(error);
     }
+    let (headers, writes) = header_result.map_err(page_error)?;
     if !writes.is_empty() {
         let mut hdr_batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
             blaze_own::Vec::with_capacity_in(writes.len(), alloc);

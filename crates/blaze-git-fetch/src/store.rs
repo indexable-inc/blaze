@@ -526,7 +526,7 @@ impl PackTable<'_> {
                     return Err((pair[1].0, StoreWhy::IdxOffset { entry: pair[1].1 }));
                 }
             }
-            self.sorted_offsets = Some(LinearGuard::dismiss(offsets));
+            replace_linear(&mut self.sorted_offsets, Some(LinearGuard::dismiss(offsets))).drop_with(storage);
         }
         let offsets = self.sorted_offsets.as_ref().ok_or((offset, StoreWhy::IdxShort))?.as_slice();
         let Ok(pos) = offsets.binary_search_by_key(&offset, |row| row.0) else {
@@ -801,7 +801,7 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
     ) -> Result<(EntryHead, Oid), (u64, StoreWhy)> {
         let storage = Erased::new(self.alloc);
         let (end, want) = {
-            let table = self.packs.as_mut_slice().get_mut(pack_idx).ok_or((at, StoreWhy::IdxShort))?;
+            let table = self.packs.get_mut_at(pack_idx).ok_or((at, StoreWhy::IdxShort))?;
             table.locate(at, storage.handle())?
         };
         let len = end.saturating_sub(at);

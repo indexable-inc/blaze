@@ -3395,7 +3395,8 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             if let Err(refusal) = pull_res {
                 let item = refusal.need.item();
                 let path = self.program.item_named(item);
-                return Err(RunError::ConstAt { function: owner_row.named(), refusal, path });
+                let function = self.program.function(ci).ok_or_else(|| missing_row(ci))?.named();
+                return Err(RunError::ConstAt { function, refusal, path });
             }
         }
         Ok(None)

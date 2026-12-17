@@ -639,7 +639,7 @@ impl<'h, 'd> Driver<'h, 'd> {
             return Ok(step);
         }
         let journal = JournalAt::of(&self.held.cursor().to_bytes())
-            .ok_or(CliError::Text { what: "journal cursor exceeds the helper wire limit" })?;
+            .ok_or_else(|| CliError::Text { what: "journal cursor exceeds the helper wire limit" })?;
         let placed = core.flushed(journal).map_err(HelperError::Core)?;
         Ok(Step { flush: step.flush || placed.flush, exit: placed.exit })
     }

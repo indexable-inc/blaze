@@ -108,6 +108,7 @@ impl<Q> Needed<Q> {
     }
 
     /// The need in another world's words: still a need.
+    #[blaze::consumes]
     #[inline]
     pub fn map<R>(self, f: impl FnOnce(Q) -> R) -> Needed<R> {
         Needed { need: f(self.need) }

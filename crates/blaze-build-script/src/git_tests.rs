@@ -1039,7 +1039,6 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
 // ---- (f) the status after a change (E2, E3) ----
 
 mod after {
-    use crate::tests::Required;
     //! E2: one status reads each ignore file once. E3: the status after a change
     //! (`status_after`) is byte-equal to the whole computation after every step of a model
     //! repository, computes whole only for a typed reason the model also sees, and asks no fact
@@ -1057,6 +1056,7 @@ mod after {
     use super::{Mem, TREE, write_index};
     use crate::git::{FileStat, GitFiles};
     use crate::git_objects::{CoveredSince, Gen, Made, StatusAnswer, StatusPlant, WholeWhy, status, status_after, whole};
+    use crate::tests::Required;
 
     /// A fact asked of the reader.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]

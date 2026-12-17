@@ -208,10 +208,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     fn module_tables<'s, 'o>(&'s self, m: ModId, anon: &[ItemId]) -> Result<Tables<'s, 'o>, BuildError> using alloc: Alloc<'o> {
         let md = &self.modules[idx(m)];
-        let mut outline = LinksBuilder::new(md.key, Table::Outline);
-        let mut made = if md.calls.is_empty() { None } else { Some(LinksBuilder::new(md.key, Table::Made)) };
+        // Keep teardown bound even when a path fails to encode.
+        let links = |table| guard(LinksBuilder::new(md.key, table), alloc);
+        let mut outline = links(Table::Outline);
+        let mut made = if md.calls.is_empty() { None } else { Some(links(Table::Made)) };
         let mut imports = ImportsBuilder::new_in(md.key, alloc);
-        let mut exported = if m == self.root { Some(LinksBuilder::new(md.key, Table::Exported)) } else { None };
+        let mut exported = if m == self.root { Some(links(Table::Exported)) } else { None };
         // The cells given a row, in either table: one binding a cell.
         let mut taken: ABTreeSet<'o, [u8; 16]> = ABTreeSet::new_in(alloc);
         for (&(ns, ref name), &(def, vis, origin, frag)) in md.explicit.iter() {
@@ -223,12 +225,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             // depth and from any module (one table a crate, D116 point 6).
             if origin == Origin::MacroExport {
                 if let Some(table) = exported.as_mut() {
-                    table.def(cell, ns, name, def, vis, origin, depth);
+                    table.0.def(cell, ns, name, def, vis, origin, depth);
                     continue;
                 }
             }
-            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-            table.def(cell, ns, name, def, vis, origin, depth);
+            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| links(Table::Made)) };
+            table.0.def(cell, ns, name, def, vis, origin, depth);
             if ns == Namespace::Types && def.kind == DefKind::Trait {
                 imports.trait_in_scope(def.key);
             }
@@ -246,8 +248,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
                 let it = &self.items[idx(j)];
                 let depth = self.depth_u16(it.at);
-                let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-                table.path(cell, ns, name, self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
+                let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| links(Table::Made)) };
+                table.0.path(cell, ns, name, self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
             }
             for &j in ids.iter() {
                 let it = &self.items[idx(j)];
@@ -274,8 +276,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for &j in md.glob_items.iter() {
             let it = &self.items[idx(j)];
             let depth = self.depth_u16(it.at);
-            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-            table.glob_path(self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
+            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| links(Table::Made)) };
+            table.0.glob_path(self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
             match (md.edges.get(&it.index), it.outcome) {
                 (Some(&(source, _)), _) => imports.glob_source(self.modules[idx(source)].key),
                 (None, Some(Outcome::Failed(why))) => imports.finding(it.index, it.seg, why),
@@ -297,11 +299,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         Ok(Tables {
             module: md.key,
-            outline: guard(outline, alloc),
-            made: made.map(|builder| guard(builder, alloc)),
+            outline,
+            made,
             imports,
             textual: None,
-            exported: exported.map(|builder| guard(builder, alloc)),
+            exported,
         })
     }
 }

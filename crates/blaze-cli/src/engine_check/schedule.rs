@@ -142,7 +142,7 @@ impl Tasks {
                 for entry in view.items() {
                     let item = entry.item;
                     let body = u64::from(item.body.unwrap_or(item.range).len()).max(1);
-                    total = total.checked_add(body).ok_or(CliError::Text { what: "outline body size overflow" })?;
+                    total = total.checked_add(body).ok_or_else(|| CliError::Text { what: "outline body size overflow" })?;
                     spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
                 }
                 mean = (total / view.len().widen_to::<u64>().max(1)).max(1);
@@ -153,8 +153,8 @@ impl Tasks {
                 // view hashing. Build one collision index only if an extra view is needed.
                 if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
                     let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, self.views.1));
-                    for &(_, _, c) in self.producers.0.get(producers.clone()).ok_or(CliError::Text { what: "invalid view producers" })? {
-                        let slot = self.views.0.get_mut(c).ok_or(CliError::Text { what: "invalid check schedule view" })?;
+                    for &(_, _, c) in self.producers.0.get(producers.clone()).ok_or_else(|| CliError::Text { what: "invalid view producers" })? {
+                        let slot = self.views.0.get_mut(c).ok_or_else(|| CliError::Text { what: "invalid check schedule view" })?;
                         let view = *slot.get_or_insert_with(|| index.view(c));
                         for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
                             parts.insert(at_view(part.name, UnitView::At(view)), part.place);
@@ -165,7 +165,7 @@ impl Tasks {
         }
         for kind in [Kind::Signature, Kind::BodyCheck] {
             deps.clear();
-            let sources = self.producers.0.get(producers.clone()).ok_or(CliError::Text { what: "invalid task producers" })?;
+            let sources = self.producers.0.get(producers.clone()).ok_or_else(|| CliError::Text { what: "invalid task producers" })?;
             deps.extend(sources.iter().map(|&(scope, table, _)| {
                 if kind == Kind::Signature { scope } else { table }
             }));
@@ -189,7 +189,7 @@ impl Tasks {
                     let id = add(bytes, deps, root)?;
                     if kind == Kind::BodyCheck {
                         for dep in deps.iter() {
-                            let row = self.rows.0.get_mut(idx(dep.0)).ok_or(CliError::Text { what: "invalid schedule dependency" })?;
+                            let row = self.rows.0.get_mut(idx(dep.0)).ok_or_else(|| CliError::Text { what: "invalid schedule dependency" })?;
                             row.longest_body = row.longest_body.max(bytes);
                         }
                     }
@@ -238,8 +238,8 @@ impl Schedule {
                 if let Ok(record) = &outlined[at].made {
                     let size = record.payload_bytes()?.len().widen_to::<u64>();
                     for &owner in index.file_members_at(fi) {
-                        let total = bytes.get_mut(idx(owner)).ok_or(CliError::Text { what: "invalid outline owner" })?;
-                        *total = total.checked_add(size).ok_or(CliError::Text { what: "outline payload size overflow" })?;
+                        let total = bytes.get_mut(idx(owner)).ok_or_else(|| CliError::Text { what: "invalid outline owner" })?;
+                        *total = total.checked_add(size).ok_or_else(|| CliError::Text { what: "outline payload size overflow" })?;
                     }
                 }
             }
@@ -250,7 +250,7 @@ impl Schedule {
         for task in planned.iter().filter(|p| p.phase.stage == Stage::Names) {
             if let Ok(at) = index.scope_by_name.binary_search_by_key(&task.name, |&(name, _)| name) {
                 *active.get_mut(idx(index.scope_by_name[at].1))
-                    .ok_or(CliError::Text { what: "invalid active scope index" })? = true;
+                    .ok_or_else(|| CliError::Text { what: "invalid active scope index" })? = true;
             }
         }
         let mut units = Vec::with_capacity_in(count, frame);
@@ -258,7 +258,7 @@ impl Schedule {
             let scope = builder.add_node(cost);
             tasks.record(scope, name, Stage::Names, cost)?;
             let table = builder.add_node(cost);
-            let &table_name = index.impl_names.get(c).ok_or(CliError::Text { what: "missing check schedule impl table" })?;
+            let &table_name = index.impl_names.get(c).ok_or_else(|| CliError::Text { what: "missing check schedule impl table" })?;
             tasks.record(table, table_name, Stage::Heads, cost)?;
             units.push((scope, table));
         }
@@ -271,7 +271,7 @@ impl Schedule {
                 direct.sort_unstable();
                 direct.dedup();
                 for &dep in &direct {
-                    let producer = units.get(dep).ok_or(CliError::Text { what: "invalid direct dependency in check schedule" })?;
+                    let producer = units.get(dep).ok_or_else(|| CliError::Text { what: "invalid direct dependency in check schedule" })?;
                     builder.add_edge(producer.0, scope).map_err(EngineCheckError::Schedule)?;
                 }
             }
@@ -282,7 +282,7 @@ impl Schedule {
             if list.toolchain(c) || !is_active || closure.iter().any(|&dep| active.get(idx(dep)) != Some(&true)) {
                 for &dep in closure {
                     if idx(dep) != c {
-                        let unit = units.get(idx(dep)).ok_or(CliError::Text { what: "invalid check schedule closure" })?;
+                        let unit = units.get(idx(dep)).ok_or_else(|| CliError::Text { what: "invalid check schedule closure" })?;
                         builder.add_edge(unit.0, table).map_err(EngineCheckError::Schedule)?;
                     }
                 }
@@ -291,7 +291,7 @@ impl Schedule {
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
             let start = tasks.producers.0.len();
             for &c in index.file_members_at(fi) {
-                let &(scope, table) = units.get(idx(c)).ok_or(CliError::Text { what: "invalid schedule file member" })?;
+                let &(scope, table) = units.get(idx(c)).ok_or_else(|| CliError::Text { what: "invalid schedule file member" })?;
                 with alloc = tasks.producers.1 { tasks.producers.0.push((scope, table, idx(c))); }
             }
             tasks.owners.insert(file, start..tasks.producers.0.len());
@@ -373,8 +373,8 @@ impl Schedule {
 
     fn poll(&mut self) -> Result<(), CliError> {
         while let Some(id) = self.scheduler.poll_ready() {
-            self.tasks.rows.0.get_mut(idx(id.0)).ok_or(CliError::Text { what: "invalid ready schedule node" })?.order = Some(self.next);
-            self.next = self.next.checked_add(1).ok_or(CliError::Text { what: "schedule order exceeds u32" })?;
+            self.tasks.rows.0.get_mut(idx(id.0)).ok_or_else(|| CliError::Text { what: "invalid ready schedule node" })?.order = Some(self.next);
+            self.next = self.next.checked_add(1).ok_or_else(|| CliError::Text { what: "schedule order exceeds u32" })?;
             with alloc = self.claimed.1 { self.claimed.0.push(id); }
         }
         Ok(())
@@ -390,7 +390,7 @@ impl Schedule {
             while read < self.claimed.0.len() {
                 let id = self.claimed.0[read];
                 read += 1;
-                let row = self.tasks.rows.0.get(idx(id.0)).ok_or(CliError::Text { what: "invalid claimed schedule node" })?;
+                let row = self.tasks.rows.0.get(idx(id.0)).ok_or_else(|| CliError::Text { what: "invalid claimed schedule node" })?;
                 if unsettled(row.name) {
                     self.claimed.0[kept] = id;
                     kept += 1;
@@ -593,30 +593,32 @@ impl<T> BodyEmitScheduler<T> {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::{BodyReadyStream, Kind, Name};
+    use super::{BodyReadyStream, CliError, EngineCheckError, Kind, Name};
     use blaze_drive::Key;
     use blaze_ids::ContentId;
     use blaze_typeck::ItemKey;
     use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COLS, HEADER_LEN};
 
-    fn columns() -> Result<[u8; HEADER_LEN], std::string::String> {
+    fn columns() -> Result<[u8; HEADER_LEN], CliError> {
         let mut raw = [0; HEADER_LEN];
         let start = CHECKED_RECORD_MAGIC.len();
         raw[..start].copy_from_slice(&CHECKED_RECORD_MAGIC);
-        let count = u32::try_from(COLS.len()).map_err(|err| std::format!("column count: {err}"))?;
+        let count = u32::try_from(COLS.len())
+            .map_err(|_| CliError::Text { what: "column count exceeds u32" })?;
         raw[start..start + 4].copy_from_slice(&count.to_le_bytes());
         Ok(raw)
     }
 
     #[test]
-    fn cancellation_discards_prior_and_late_checked_columns() -> Result<(), std::string::String> {
+    fn cancellation_discards_prior_and_late_checked_columns() -> Result<(), CliError> {
         let columns = columns()?;
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let key = Key(ContentId([1; 32]));
         let check = Name::new(Kind::BodyCheck, key.0);
-        let pending = stream.stage(ItemKey(1), check, &columns).ok_or("missing first producer")?;
+        let pending = stream.stage(ItemKey(1), check, &columns)
+            .ok_or_else(|| CliError::Text { what: "missing first producer" })?;
         let bytes = stream.front.get_typed_bytes(ItemKey(1))
-            .ok_or("columns missing before facts and join")?;
+            .ok_or_else(|| CliError::Text { what: "columns missing before facts and join" })?;
         assert_eq!(bytes.as_slice(), columns.as_slice());
         assert_eq!(stream.front.typed_len(), 1);
         stream.cancel();
@@ -624,18 +626,19 @@ mod stream_tests {
         assert!(stream.witnesses.lock().is_empty());
         assert!(stream.stage(ItemKey(2), check, &columns).is_none());
         assert_eq!(stream.front.typed_len(), 1);
-        let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"));
-        assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+        let front = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"))?;
+        assert!(front.is_none());
         Ok(())
     }
 
     #[test]
-    fn duplicate_producers_discard_the_front_in_both_orders() -> Result<(), std::string::String> {
+    fn duplicate_producers_discard_the_front_in_both_orders() -> Result<(), CliError> {
         let columns = columns()?;
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         for confirm_first in [false, true] {
             let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
-            let pending = stream.stage(ItemKey(1), check, &columns).ok_or("missing first producer")?;
+            let pending = stream.stage(ItemKey(1), check, &columns)
+                .ok_or_else(|| CliError::Text { what: "missing first producer" })?;
             let facts = Key(ContentId([1; 32]));
             if confirm_first {
                 pending.confirm(facts);
@@ -644,25 +647,25 @@ mod stream_tests {
                 assert!(stream.stage(ItemKey(1), check, &columns).is_none());
                 pending.confirm(facts);
             }
-            let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"));
-            assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+            let front = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"))?;
+            assert!(front.is_none());
         }
         Ok(())
     }
 
     #[test]
-    fn insertion_without_a_witness_cannot_escape() -> Result<(), std::string::String> {
+    fn insertion_without_a_witness_cannot_escape() -> Result<(), CliError> {
         let columns = columns()?;
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         assert!(stream.stage(ItemKey(1), check, &columns).is_some());
-        let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"));
-        assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+        let front = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"))?;
+        assert!(front.is_none());
         Ok(())
     }
 
     #[test]
-    fn checked_columns_require_the_winning_facts_in_item_order() -> Result<(), std::string::String> {
+    fn checked_columns_require_the_winning_facts_in_item_order() -> Result<(), CliError> {
         let columns = columns()?;
         let heap = blaze_own::testing::heap();
         for order in [[1u8, 2], [2, 1]] {
@@ -671,7 +674,7 @@ mod stream_tests {
                 for id in order {
                     let key = Key(ContentId([id; 32]));
                     stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), &columns)
-                        .ok_or("expected a unique producer")?.confirm(key);
+                        .ok_or_else(|| CliError::Text { what: "expected a unique producer" })?.confirm(key);
                 }
                 let mut next = 0u8;
                 let front = blaze_own::Box::into_inner(stream).finish(|item, name, facts| {
@@ -679,14 +682,18 @@ mod stream_tests {
                     assert_eq!(item, ItemKey(u128::from(next)));
                     assert_eq!(name.subject, facts.0);
                     Ok(facts == Key(ContentId([next; 32])) && !(superseded && next == 2))
-                }).map_err(|err| std::format!("validate: {err:?}"))?;
+                })?;
                 assert_eq!(next, 2);
                 assert_eq!(front.is_none(), superseded);
                 if let Some(front) = front {
                     for id in order {
-                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id))).ok_or("missing staged columns")?;
+                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id)))
+                            .ok_or_else(|| CliError::Text { what: "missing staged columns" })?;
                         blaze_typeck::checked_record::decode(bytes.as_slice(), heap.alloc())
-                            .map_err(|err| std::format!("walk input: {err:?}"))?;
+                            .map_err(|why| EngineCheckError::BodyColumns {
+                                body: Name::new(Kind::BodyCheck, ContentId([id; 32])),
+                                why: blaze_own::Box::new_in(why, heap.shared()),
+                            })?;
                     }
                 }
             }

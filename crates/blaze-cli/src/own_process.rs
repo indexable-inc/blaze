@@ -2737,7 +2737,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut struck_in = bstd::mem::Bytes::new_in(frame, "the code record a crash struck in");
     let crash = needs.fault().map(|fault| {
         let record = match fault.at {
-            Some(spot) if spot.placed == blaze_launch::wire::fault::Placed::Code => Some(lazy.read_record(&spot.record, &mut struck_in).map(|()| struck_in.as_slice())),
+            Some(spot) if spot.placed == blaze_launch::wire::fault::Placed::Code => Some(
+                lazy.read_record(&spot.record, &mut struck_in)
+                    .map(|()| struck_in.as_slice())
+                    .map_err(|why| why.into_fault_detail(frame)),
+            ),
             Some(_) | None => None,
         };
         crate::run_fault::report(fault, &mut lazy, record)
@@ -4078,9 +4082,10 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
                     overlay.insert(symbol);
                 }
             }
-            Err(why) => {
-                self.opt_save_error.get_or_insert(why);
-            }
+            Err(why) => match self.opt_save_error {
+                None => self.opt_save_error = Some(why),
+                Some(_) => bstd::error::ignored(why, Ignore::AfterFirstTierFailure),
+            },
         }
     }
 
@@ -9771,7 +9776,7 @@ mod tests {
             assert_eq!(table.active_tier(&sym1), Some(TierName::Fast));
             assert_eq!(table.active_tier(&sym12), Some(TierName::Optimizer));
             assert_eq!(table.active_tier(&sym0), Some(TierName::Optimizer));
-            assert_eq!(table.weight(&sym12), 120);
+            assert_eq!(table.pgo_weight(&sym12), 120);
             assert!(table.should_skip_tier_up(&sym0));
             assert!(!table.should_skip_tier_up(&sym1));
             let stored = table.promoted_of(&sym12).must("stored promotion");

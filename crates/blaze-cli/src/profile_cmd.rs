@@ -262,16 +262,16 @@ pub(crate) fn bundle_records(
     raw: &[u8],
 ) -> Result<impl Iterator<Item = Result<(ContentId, Tag, &[u8]), ProfileCliError>>, ProfileCliError> {
     let count = usize::try_from(entry.record_count).map_err(|_| ProfileCliError::Input("bundle record count overflow"))?;
-    let index_len = count.checked_mul(ENTRY).ok_or(ProfileCliError::Input("bundle index size overflow"))?;
-    let end = raw.len().checked_sub(FOOTER).ok_or(ProfileCliError::Input("bundle segment missing footer"))?;
-    let start = end.checked_sub(index_len).ok_or(ProfileCliError::Input("bundle segment missing index"))?;
-    let index = raw.get(start..end).ok_or(ProfileCliError::Input("invalid bundle index range"))?;
+    let index_len = count.checked_mul(ENTRY).ok_or_else(|| ProfileCliError::Input("bundle index size overflow"))?;
+    let end = raw.len().checked_sub(FOOTER).ok_or_else(|| ProfileCliError::Input("bundle segment missing footer"))?;
+    let start = end.checked_sub(index_len).ok_or_else(|| ProfileCliError::Input("bundle segment missing index"))?;
+    let index = raw.get(start..end).ok_or_else(|| ProfileCliError::Input("invalid bundle index range"))?;
     Ok(index.chunks_exact(ENTRY).map(move |row| {
         let record = Entry::decode(row).map_err(ProfileCliError::Input)?;
         let at = usize::try_from(record.at).map_err(|_| ProfileCliError::Input("bundle record offset overflow"))?;
         let len = usize::try_from(record.len).map_err(|_| ProfileCliError::Input("bundle record length overflow"))?;
-        let limit = at.checked_add(len).ok_or(ProfileCliError::Input("bundle record end overflow"))?;
-        let payload = raw.get(at..limit).filter(|_| limit <= start).ok_or(ProfileCliError::Input("bundle record outside payload"))?;
+        let limit = at.checked_add(len).ok_or_else(|| ProfileCliError::Input("bundle record end overflow"))?;
+        let payload = raw.get(at..limit).filter(|_| limit <= start).ok_or_else(|| ProfileCliError::Input("bundle record outside payload"))?;
         Ok((record.key, record.tag, payload))
     }))
 }

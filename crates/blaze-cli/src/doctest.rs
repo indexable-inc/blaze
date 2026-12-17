@@ -915,7 +915,7 @@ fn scan_external_mods<'s, 'f, 'a>(
                         parse_quoted_string_literal(literal, 0, 1)
                     };
                     let (path, _, _) = parsed.filter(|(_, end, _)| *end == literal.len())
-                        .ok_or(CliError::Text { what: "invalid doctest module path literal" })?;
+                        .ok_or_else(|| CliError::Text { what: "invalid doctest module path literal" })?;
                     Some(join_rel(path_base, path.as_str(), "", frame)?)
                 } else {
                     None
@@ -2201,8 +2201,11 @@ pub fn wrap_cases() {}
         ] {
             root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(bytes), Durable::No).expect("write");
         }
-        let files = collect_crate_sources(&cx, &root, "lib.rs", cx.frame(), heap());
-        assert!(matches!(files, Err(CliError::Text { what }) if what.contains("UTF-8")));
+        let Err(error) = collect_crate_sources(&cx, &root, "lib.rs", cx.frame(), heap()) else {
+            panic!("discovery accepted non-UTF-8 source");
+        };
+        assert!(matches!(&error, CliError::Text { what } if what.contains("UTF-8")), "{error}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     }
 
     #[test]
@@ -2233,7 +2236,11 @@ pub fn wrap_cases() {}
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].0, "ab.rs");
         assert_eq!(files[2].0, "raw.rs");
-        assert!(collect_crate_sources(&cx, &root, "required.rs", cx.frame(), heap()).is_err());
+        let Err(error) = collect_crate_sources(&cx, &root, "required.rs", cx.frame(), heap()) else {
+            panic!("discovery accepted a missing required module");
+        };
+        assert!(matches!(&error, CliError::Fs(err) if err.kind == bstd::fs::FsKind::NotFound), "{error}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     }
 
     #[test]
@@ -2274,6 +2281,10 @@ mod unit_tests; #[path = "a;b.rs"] pub(crate) mod last;
         assert_eq!(mods[5].dir, "pkg/src/file/gamma");
         assert_eq!(mods[6].explicit, Some("pkg/src/a;b.rs"));
         assert_eq!(join_rel("pkg/src", "../../shared.rs", "", &frame).expect("sibling"), "shared.rs");
-        assert!(join_rel("pkg/src", "../../../escape.rs", "", &frame).is_err());
+        let Err(error) = join_rel("pkg/src", "../../../escape.rs", "", &frame) else {
+            panic!("module path escaped the checkout");
+        };
+        assert!(matches!(&error, CliError::Text { what } if what.contains("escapes checkout")), "{error}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     }
 }

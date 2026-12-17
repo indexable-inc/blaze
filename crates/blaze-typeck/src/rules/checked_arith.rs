@@ -427,7 +427,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     pub(super) fn check_checked_integer_arithmetic(&mut self, descent: &mut Vec<StrictDecrease>) -> Result<(), Stop> {
         let table = CheckedArithTable::new_for_target(self.target_ptr_bits);
-        core::mem::replace(&mut self.arith_report.value_mut().table, table).drop_with(self.alloc);
+        blaze_own::replace_linear(&mut self.arith_report.value_mut().table, table).drop_with(self.alloc);
         if self.expr_buckets.has(ExprArchetype::Binary) || self.expr_buckets.has(ExprArchetype::AssignOp)
             || self.expr_buckets.has(ExprArchetype::Unary)
         {

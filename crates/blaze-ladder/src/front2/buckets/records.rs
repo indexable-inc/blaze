@@ -40,7 +40,6 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
-use core::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use blaze_drive as drive;
@@ -58,7 +57,7 @@ use super::{
     NamesSource, OnceCell, OwnedVec, PathSelf, PrimShape, Shape, ShapeHead, Unread, Vec,
     arbitrary_widths, asked, checker_of, classify_shape_head, file_rows, fits,
 };
-use crate::guarded::{dedup_sorted, dedup_sorted_by};
+use crate::guarded::{SharedVec, dedup_sorted, dedup_sorted_by};
 use crate::front2::source::Records;
 use crate::front2::tables::recorder::{PlacedCell, ReadsFull, Recorder, RecorderOpts, TableRead};
 use crate::front2::tables::task::{ReadKeyer, TaskError};
@@ -332,27 +331,13 @@ pub fn rows_key(crate_key: CrateItemKey, rows: &[ImplRow<'_>]) -> ContentId {
 /// One contiguous chunk of a crate's impl rows filed independently ([`file_impl_rows_chunk`]),
 /// combined with every other chunk by [`finish_impl_tables`] so large crates can file impls in
 /// parallel across workers while keeping identical output bytes.
-pub struct ImplChunk<A: core::alloc::Allocator> {
-    // Keep one allocator for all three buffers. A chunk crosses worker boundaries,
-    // so its allocator must retain A's Send guarantees through teardown.
-    alloc: A,
-    key_digests: ManuallyDrop<CapVec<(LibKey, ContentId)>>,
-    out: ManuallyDrop<CapVec<surface::ImplRow>>,
-    named: ManuallyDrop<CapVec<CrateItemKey>>,
+pub struct ImplChunk<A: core::alloc::Allocator + Copy> {
+    // Chunks cross worker boundaries. Retain A's Send guarantees through teardown.
+    key_digests: SharedVec<(LibKey, ContentId), A>,
+    out: SharedVec<surface::ImplRow, A>,
+    named: SharedVec<CrateItemKey, A>,
     pub counts: FileCounts,
     pub no_checker_type: u32,
-}
-
-impl<A: core::alloc::Allocator> Drop for ImplChunk<A> {
-    fn drop(&mut self) {
-        fn release<T, A: core::alloc::Allocator>(buffer: &mut ManuallyDrop<CapVec<T>>, alloc: &A) {
-            let owned = core::mem::replace(buffer, ManuallyDrop::new(CapVec::new()));
-            ManuallyDrop::into_inner(owned).drop_with_fn(alloc, drop);
-        }
-        release(&mut self.key_digests, &self.alloc);
-        release(&mut self.out, &self.alloc);
-        release(&mut self.named, &self.alloc);
-    }
 }
 
 /// Files one contiguous slice `rows` of crate `krate`'s impl rows against `names`, returning its
@@ -364,17 +349,13 @@ pub fn file_impl_rows_chunk<'n, A: core::alloc::Allocator + Copy, S: NamesSource
     by_key.extend_in(rows.iter().map(|row| (row.key, row_digest(row), row.flags.intersect(surface::ImplFlags::HEADER))));
     by_key.sort_unstable_by_key(|it| it.0);
     let mut chunk = ImplChunk {
-        alloc,
-        key_digests: ManuallyDrop::new(CapVec::new()),
-        out: ManuallyDrop::new(CapVec::new()),
-        named: ManuallyDrop::new(CapVec::new()),
+        key_digests: SharedVec::with_capacity_in(rows.len(), alloc),
+        out: SharedVec::with_capacity_in(rows.len(), alloc),
+        named: SharedVec::new_in(alloc),
         counts: FileCounts::default(),
         no_checker_type: 0,
     };
-    with alloc = owner {
-        chunk.key_digests.extend_from_iter(by_key.iter().map(|it| (it.0, it.1)));
-        chunk.out.reserve(rows.len());
-    }
+    chunk.key_digests.extend_in(by_key.iter().map(|it| (it.0, it.1)));
     let (counts, no_checker_type) = file_indexed_rows(
         names, krate, rows, owner,
         |key| {
@@ -382,8 +363,8 @@ pub fn file_impl_rows_chunk<'n, A: core::alloc::Allocator + Copy, S: NamesSource
             let &(_, header, flags) = by_key.as_slice().get(at)?;
             Some((header, flags, ()))
         },
-        |c| with alloc = owner { chunk.named.push(c); },
-        |row, ()| with alloc = owner { chunk.out.push(row); },
+        |c| chunk.named.push_in(c),
+        |row, ()| chunk.out.push_in(row),
     )?;
     chunk.counts = counts;
     chunk.no_checker_type = no_checker_type;
@@ -429,7 +410,7 @@ fn file_indexed_rows<'n, S: NamesSource<'n>, M>(
 
 /// Combines filed chunks ([`file_impl_rows_chunk`]) of crate `crate_key` into deterministic
 /// [`ImplTables`] (order-independent across chunk splits).
-pub fn finish_impl_tables<'a, A: core::alloc::Allocator>(crate_key: CrateItemKey, chunks: &[ImplChunk<A>], alloc: Alloc<'a>) -> Result<ImplTables<'a>, TablesError> {
+pub fn finish_impl_tables<'a, A: core::alloc::Allocator + Copy>(crate_key: CrateItemKey, chunks: &[ImplChunk<A>], alloc: Alloc<'a>) -> Result<ImplTables<'a>, TablesError> {
     let total_digests: usize = chunks.iter().map(|c| c.key_digests.len()).sum();
     let mut all_digests = with alloc = alloc { Covariant::new(CapVec::with_capacity(total_digests), alloc) };
     for c in chunks.iter() {
@@ -2577,7 +2558,7 @@ impl<'a> TableSet<'a> {
             Ok(at) => {
                 // The old index and its defines share the writer's allocator,
                 // which need not be the allocator of the table set.
-                if let (Some(slot), Some(index)) = (held.as_mut_slice().get_mut(at), held_ids.as_mut_slice().get_mut(at)) {
+                if let (Some(slot), Some(index)) = (held.get_mut_at(at), held_ids.get_mut_at(at)) {
                     let owner = slot.defines.get().1;
                     with alloc = owner { *slot = tables; }
                     *index = (ids, OnceCell::new());

@@ -766,16 +766,16 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
             }
         };
         let done = expand_res.and_then(|()| check_body(r, &body, &body.scope(&spell)));
-        let done = done.and_then(|mut c| {
-            if !tc::project_owned(&mut body.typeck, tc::PTys::EMPTY, &mut c, alloc)
-                .map_err(|error| CheckFail::Check { owner: body.owner, error })?
-            {
-                return Ok(None);
-            }
-            super::coroutine_recipes::recipes_of(r, &body, &c, &mut census.recipes, alloc)
-                .map_err(|error| CheckFail::Check { owner: body.owner, error })?;
-            Ok(Some(c))
-        });
+        let done = match done {
+            Err(error) => Err(error),
+            Ok(mut c) => match tc::project_owned(&mut body.typeck, tc::PTys::EMPTY, &mut c, alloc) {
+                Err(error) => Err(CheckFail::Check { owner: body.owner, error }),
+                Ok(false) => Ok(None),
+                Ok(true) => super::coroutine_recipes::recipes_of(r, &body, &c, &mut census.recipes, alloc)
+                    .map(|()| Some(c))
+                    .map_err(|error| CheckFail::Check { owner: body.owner, error }),
+            },
+        };
         let scope = body.scope(&spell);
         let checked = match done {
             Ok(None) => None,

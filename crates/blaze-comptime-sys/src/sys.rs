@@ -772,7 +772,10 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// Derive the C environment pointers from writable storage before publication.
     #[cfg(feature = "child")]
     pub(crate) fn environ_words_mut(&mut self) -> Option<&mut [u8]> {
-        self.buffers.0.env_all.as_deref_mut()
+        match &mut self.buffers.0.env_all {
+            Some(words) => Some(words.as_mut_slice()),
+            None => None,
+        }
     }
 
     /// The arguments after [`Sys::args`], `argv[0]` first, NUL-ended words.
@@ -783,7 +786,10 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// C main may modify its argument strings in place.
     #[cfg(feature = "child")]
     pub(crate) fn args_words_mut(&mut self) -> Option<&mut [u8]> {
-        self.buffers.0.args.as_deref_mut()
+        match &mut self.buffers.0.args {
+            Some(words) => Some(words.as_mut_slice()),
+            None => None,
+        }
     }
 
     /// The arguments (`_NSGetArgv`, the launcher's `argv`): one `Args` call, the first time.

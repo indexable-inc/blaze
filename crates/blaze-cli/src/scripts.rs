@@ -2436,7 +2436,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     };
     // Copied out of `scripts`, which the sources' lookup below borrows mutably.
     let (graph, members, lock) = (scripts.graph, scripts.members, scripts.lock);
-    let unit = graph.units.get(script.index()).ok_or(CliError::Text { what: "build script outside the unit graph" })?;
+    let unit = graph.units.get(script.index()).ok_or_else(|| CliError::Text { what: "build script outside the unit graph" })?;
     // The links closure: each producing script's record (direct and upstream), asked for until
     // handed, and where its package's files are (a path in its metadata may name them).
     let closure = links_closure(graph, script);
@@ -2463,7 +2463,7 @@ pub(crate) fn job<'f: 'j, 'j>(
             None => wants.push(Want { name: dep, home: Name::unit_graph() }),
             Some(handed) => {
                 let bytes = held_bytes(crate::work::payload(&cx, store, handed, jobs)?.payload(), jobs);
-                let producer = graph.units.get(input.index()).ok_or(CliError::Text { what: "links producer outside the unit graph" })?;
+                let producer = graph.units.get(input.index()).ok_or_else(|| CliError::Text { what: "links producer outside the unit graph" })?;
                 let files = match files_of(&mut scripts.sources, &mut scripts.files, members, lock, producer, frame, jobs) {
                     Ok(files) => files,
                     Err(refused) => return Ok(refused),

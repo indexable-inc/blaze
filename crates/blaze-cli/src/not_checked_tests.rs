@@ -36,6 +36,7 @@ fn grouping_refusal_is_distinct_from_a_wait_cycle() {
     let cycle = diagnose(1 << 16);
     assert!(matches!(&cycle, CliError::NotRun(NotRunError::Cycle { at }) if *at == task));
     assert!(format!("{cycle}").contains(&format!("ring through {task}")));
+    bstd::error::ignored(cycle, crate::Ignore::AssertedFailure);
 
     // The first fallible edge insertion exceeds the bound before the walk can see the cycle.
     let refused = diagnose(0);
@@ -43,6 +44,7 @@ fn grouping_refusal_is_distinct_from_a_wait_cycle() {
     let message = format!("{refused}");
     assert!(message.contains("grouping waited tasks: the allocator refused"));
     assert!(!message.contains("ring through"));
+    bstd::error::ignored(refused, crate::Ignore::AssertedFailure);
 }
 
 /// The summary line counts every item not checked: those behind failures beside those for the

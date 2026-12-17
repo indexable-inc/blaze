@@ -420,7 +420,13 @@ fn shift(kind: IntKind, lhs: IntInterval, rhs: IntInterval, left: bool) -> Resul
     // Right shift is monotone in count for each endpoint. Left shift may
     // attain an extremum at an interior count, so visit at most 128 images.
     if left {
-        Ok((start..=end).skip(1).fold(at(start), |range, n| range.hull(at(n))))
+        let mut range = at(start);
+        let mut count = start;
+        while count < end {
+            count += 1;
+            range = range.hull(at(count));
+        }
+        Ok(range)
     } else {
         Ok(at(start).hull(at(end)))
     }

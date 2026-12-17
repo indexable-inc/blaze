@@ -157,7 +157,7 @@ pub(crate) fn plan<'h>(names: &NamesStage<'_>, scoped: Option<&crate::engine_che
     let mut planned = SVec::new_in(alloc);
     let Some(world) = names.names.as_ref() else { return Ok(planned) };
     for (name, source) in crate::names::parts(world).iter() {
-        let at = world.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: *name, table: crate::engine_check::Table::WorldCrates, key: *name })?;
+        let at = world.crate_at(name.subject).ok_or_else(|| EngineCheckError::MissingEntry { task: *name, table: crate::engine_check::Table::WorldCrates, key: *name })?;
         if scoped.map_or(false, |s| !s.allows(at)) {
             continue;
         }
@@ -2437,11 +2437,11 @@ fn plan_head_shards<'a, 'p>(
             }
         }
         let mut append = |range: core::ops::Range<usize>| -> Result<(), CliError> {
-            let file = tasks.get(range.start).ok_or(CliError::Text { what: "head shard starts outside its tasks" })?.planned.file;
+            let file = tasks.get(range.start).ok_or_else(|| CliError::Text { what: "head shard starts outside its tasks" })?.planned.file;
             if range.start.checked_sub(1).and_then(|i| tasks.get(i)).is_some_and(|task| task.planned.file == file) {
                 split_files.insert((job, file));
             }
-            let weight = weights.get(range.clone()).ok_or(CliError::Text { what: "head shard exceeds its weights" })?
+            let weight = weights.get(range.clone()).ok_or_else(|| CliError::Text { what: "head shard exceeds its weights" })?
                 .iter().copied().fold(0usize, usize::saturating_add);
             shards.push(HeadShard {
                 merge_index: ordinal(shards.len())?,
@@ -5457,7 +5457,7 @@ impl HeadsStage {
                     what: "missing result for a planned head shard (engine_heads.rs)",
                 })?;
                 let tasks = job.tasks.get(bstd::int::idx(split.from)..bstd::int::idx(split.to))
-                    .ok_or(CliError::Text { what: "head shard exceeds its crate's tasks" })?;
+                    .ok_or_else(|| CliError::Text { what: "head shard exceeds its crate's tasks" })?;
                 let each = u64::try_from(tasks.len()).unwrap_or(1).max(1);
                 let made = match ran {
                     Ok(Ok(made)) => made,

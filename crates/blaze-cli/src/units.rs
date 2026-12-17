@@ -304,7 +304,7 @@ impl<'a> WorkspaceUnits<'a> {
         for (i, (name, made)) in order.iter().copied().enumerate() {
             findings.clear();
             for &(rule, start, end, at, to) in made.findings.iter() {
-                let message = made.messages.get(at..to).ok_or(CliError::Text { what: "invalid member finding span" })?;
+                let message = made.messages.get(at..to).ok_or_else(|| CliError::Text { what: "invalid member finding span" })?;
                 findings.push(blaze_drive::Finding { rule, start, end, message });
             }
             let listed = blaze_drive::record::Listed { parts: &made.parts, paths: &[], findings: &findings };
@@ -666,7 +666,7 @@ pub fn lay_with_manifest<'f, 'l>(
             match manifest.filter(|id| *id != 0 && present.get(bstd::int::idx(*id)).copied() == Some(true)) {
                 None => emit(&mut root_made),
                 Some(id) => {
-                    let path = paths.get(bstd::int::idx(id)).ok_or(CliError::Text { what: "invalid manifest index in a layout refusal" })?;
+                    let path = paths.get(bstd::int::idx(id)).ok_or_else(|| CliError::Text { what: "invalid manifest index in a layout refusal" })?;
                     let name = Name::manifest(path.as_bytes());
                     let mut made = Made::new_in(name, frame);
                     emit(&mut made);
@@ -1461,7 +1461,7 @@ fn closure_digests<'a, 'f>(
                 if let Some(pkg) = lock.packages.get(root_id.index()) {
                     for &dep in pkg.deps.iter() {
                         let Some(dep_pkg) = lock.packages.get(dep.index()) else { continue };
-                        let slot = seen_gen.get_mut(dep.index()).ok_or(CliError::Text { what: "invalid build dependency index" })?;
+                        let slot = seen_gen.get_mut(dep.index()).ok_or_else(|| CliError::Text { what: "invalid build dependency index" })?;
                         if *slot != epoch && filter.contains(dep_pkg.name.as_str()) {
                             *slot = epoch;
                             with alloc = alloc { lock_stack.push(dep); }
@@ -1473,7 +1473,7 @@ fn closure_digests<'a, 'f>(
             }
             while let Some(id) = lock_stack.pop() {
                 let kept = own == OwnDir::In || id != root_id;
-                let dir = dir_of_lock.get(id.index()).copied().ok_or(CliError::Text { what: "invalid lock package index" })?;
+                let dir = dir_of_lock.get(id.index()).copied().ok_or_else(|| CliError::Text { what: "invalid lock package index" })?;
                 if let Some(entry) = dir.filter(|_| kept) {
                     let dir = entry.dir.as_str();
                     with alloc = alloc { closure_dirs.push(dir); }
@@ -1555,11 +1555,11 @@ fn member_source(made: &Made<'_>) -> Result<ContentId, CliError> {
     let mut h = blaze_ids::Hasher::new(MEMBER_SOURCE_DOMAIN);
     h.update(&made.out.0);
     for (rule, start, end, at, to) in made.findings.iter() {
-        let message = made.messages.get(*at..*to).ok_or(CliError::Text { what: "invalid member finding span" })?;
+        let message = made.messages.get(*at..*to).ok_or_else(|| CliError::Text { what: "invalid member finding span" })?;
         h.update(&rule.to_le_bytes()).update(&start.to_le_bytes()).update(&end.to_le_bytes()).part(message);
     }
     for (name, at, to, module) in made.paths.iter() {
-        let path = made.path_bytes.get(bstd::int::idx(*at)..bstd::int::idx(*to)).ok_or(CliError::Text { what: "invalid member path span" })?;
+        let path = made.path_bytes.get(bstd::int::idx(*at)..bstd::int::idx(*to)).ok_or_else(|| CliError::Text { what: "invalid member path span" })?;
         h.update(&name.subject.0).part(path).update(&[u8::from(*module)]);
     }
     Ok(h.finish())
@@ -1850,7 +1850,7 @@ fn below_bstd<'f>(members: &[layout::Member<'_>], alloc: Alloc<'f>) -> Result<Sc
     with alloc = alloc { stack.extend_from_iter(members.iter().enumerate().filter(|(_, member)| member.name.as_str() == BSTD_PACKAGE).map(|(at, _)| at)); }
     // Bounded: a member is pushed only when it is marked, and marked once.
     while let Some(at) = stack.pop() {
-        let member = members.get(at).ok_or(CliError::Text { what: "invalid member index below bstd" })?;
+        let member = members.get(at).ok_or_else(|| CliError::Text { what: "invalid member index below bstd" })?;
         for (to, _) in member_deps(member) {
             if let Some(slot) = below.get_mut(to).filter(|slot| !**slot) {
                 *slot = true;

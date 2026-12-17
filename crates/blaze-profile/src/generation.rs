@@ -1025,7 +1025,7 @@ impl<'id> GenerationLog<'id> {
 
         match pos {
             Ok(idx) => {
-                self.dir_pins.as_mut_slice().get_mut(idx)
+                self.dir_pins.get_mut_at(idx)
                     .ok_or(ProfileError::WireUnsortedDirectoryPins)?.app_hash = app_hash;
                 Ok(())
             }

@@ -626,9 +626,7 @@ struct Parked<'a> {
 
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
-        if let Some(p) = self.parked.take() {
-            p.drop_with(self.alloc);
-        }
+        blaze_own::replace_linear(&mut self.parked, None).drop_with(self.alloc);
         blaze_own::replace_linear(&mut self.ancestors, cap::Vec::new()).drop_with(self.alloc);
     }
 }
@@ -664,7 +662,7 @@ impl<'a> Settle<'a> {
         let Codes { table, work } = codes;
         // Discard an incompatible prefix, and release the resumed one on
         // completion or refusal. Only another retry transfers it back.
-        let mut parked = self.parked.take()
+        let mut parked = blaze_own::replace_linear(&mut self.parked, None)
             .map(|p| LinearGuard::new(p, move |p| p.drop_with(alloc)))
             .filter(|p| p.limits == limits);
         let target = evaluation_target(layout, item)?;

@@ -312,10 +312,12 @@ pub fn bytes_of(words: &[u32; 8]) -> [u8; OUT_LEN] {
 #[inline(always)]
 pub fn words_of(bytes: &[u8; OUT_LEN]) -> [u32; 8] {
     let mut words = [0u32; 8];
-    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
-        if let &[a, b, c, d] = chunk {
-            *word = u32::from_le_bytes([a, b, c, d]);
-        }
+    let mut input = bytes.as_slice();
+    let mut output = words.as_mut_slice();
+    while let ([a, b, c, d, rest @ ..], [word, tail @ ..]) = (input, output) {
+        *word = u32::from_le_bytes([*a, *b, *c, *d]);
+        input = rest;
+        output = tail;
     }
     words
 }

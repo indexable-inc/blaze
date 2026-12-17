@@ -328,6 +328,7 @@ pub(crate) struct CapturePlaces<'a> {
 }
 
 impl DropWith<Alloc<'_>> for CapturePlaces<'_> {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         self.copy_cache.drop_with(alloc);
         self.destructors.drop_with(alloc);

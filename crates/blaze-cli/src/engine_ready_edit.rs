@@ -681,7 +681,7 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
     let followed = Followed { now, was, layout_moved: false, looks: Default::default() };
     let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame)?;
     assert!(moved);
-    let ids = ids.ok_or(CliError::Text { what: "expected journal row IDs for a marked feed" })?;
+    let ids = ids.ok_or_else(|| CliError::Text { what: "expected journal row IDs for a marked feed" })?;
     assert_eq!(ids.as_slice(), &[0, 2, 3]);
     assert_eq!(changed_at(&followed, ids.iter().copied(), alloc), changed_leaves(&followed, alloc));
     // An index selecting only b must not observe either of the other differences.

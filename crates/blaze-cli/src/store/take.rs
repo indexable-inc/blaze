@@ -90,8 +90,8 @@ use super::singleflight::{SingleflightConfig, SingleflightError, SingleflightOut
 /// Why store/take.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
-    /// A later `put_record` error inside a pack-fetch callback after the first one was already recorded.
-    AfterFirstPutError,
+    /// A later store error after the callback already recorded the first failure.
+    AfterFirstStoreError,
     /// A secondary task or scope error observed while tearing down the overlapped verify pipeline
     /// after an earlier `TakeError` was already recorded and will be returned.
     PipelineTeardown,
@@ -100,17 +100,17 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::AfterFirstPutError => "after-first-put-error: put_err already holds the first store refusal from this pack-fetch callback, which is returned; this later one was met on the way out",
+            Ignore::AfterFirstStoreError => "after-first-store-error: the first store refusal from this callback is returned",
             Ignore::PipelineTeardown => "pipeline-teardown: secondary task/scope failure while draining overlapped verify pipeline after an earlier TakeError was recorded",
         }
     }
 }
 
-fn keep_first_put_err(slot: &mut Option<TakeError>, err: TakeError) {
+fn keep_first_store_error(slot: &mut Option<TakeError>, err: TakeError) {
     if slot.is_none() {
         *slot = Some(err);
     } else {
-        bstd::error::ignored(err, Ignore::AfterFirstPutError);
+        bstd::error::ignored(err, Ignore::AfterFirstStoreError);
     }
 }
 use super::{CommandLent, FolderOrigin, Home, HttpOrigin, NamedOrigin, Opened, OriginAt};
@@ -772,20 +772,20 @@ impl TakeTarget<'_> {
         match self {
             Self::Toolchain(_) | Self::WorkspaceBase { expected_root: None, .. } => Ok(()),
             Self::WorkspaceBase { expected_root: Some(root), shared } => {
-                let keys = pinned_keys(lent, pinned)?.ok_or(TakeError::WorkspaceBaseInvalid {
+                let keys = pinned_keys(lent, pinned)?.ok_or_else(|| TakeError::WorkspaceBaseInvalid {
                     what: "missing or malformed pinned workspace index",
                     key: pinned.0,
                 })?;
                 verify_workspace_base_root(lent, root, shared, |key| keys.binary_search(&key.0.0).is_ok())
             }
             Self::TestReceipt { head_ptr, expected_suite_cert, .. } => {
-                let keys = pinned_keys(lent, pinned)?.ok_or(TakeError::ReceiptInvalid {
+                let keys = pinned_keys(lent, pinned)?.ok_or_else(|| TakeError::ReceiptInvalid {
                     what: "missing or malformed pinned suite index",
                     key: pinned.0,
                 })?;
                 let state = lent.pointed(TestIndex::TAG, &head_ptr)
                     .map_err(|why| TakeError::RootStore { what: "reading cached suite head pointer", why })?
-                    .ok_or(TakeError::ReceiptInvalid { what: "missing cached suite head pointer", key: head_ptr.0 })?;
+                    .ok_or_else(|| TakeError::ReceiptInvalid { what: "missing cached suite head pointer", key: head_ptr.0 })?;
                 for key in [head_ptr, state] {
                     if keys.binary_search(&key.0.0).is_err() {
                         return Err(TakeError::ReceiptInvalid { what: "suite pointer or state outside pinned index", key: key.0 });
@@ -793,7 +793,7 @@ impl TakeTarget<'_> {
                 }
                 let record = lent.get(&state)
                     .map_err(|why| TakeError::RootStore { what: "reading cached suite state", why })?
-                    .ok_or(TakeError::ReceiptInvalid { what: "missing cached suite state", key: state.0 })?;
+                    .ok_or_else(|| TakeError::ReceiptInvalid { what: "missing cached suite state", key: state.0 })?;
                 if record.tag != TestIndex::TAG || published::parse_bzts_v4_header(record.bytes, &expected_suite_cert).is_none() {
                     return Err(TakeError::ReceiptInvalid {
                         what: "malformed cached suite state or mismatched suite_cert",
@@ -862,7 +862,7 @@ fn verify_workspace_base_root<D: Driver>(
         |sub_key| {
             let key = CasKey(sub_key.0);
             if !contains(key) {
-                sub_error = Some(TakeError::WorkspaceBaseInvalid {
+                keep_first_store_error(&mut sub_error, TakeError::WorkspaceBaseInvalid {
                     what: "workspace directory sub-record outside published set",
                     key: sub_key.0,
                 });
@@ -872,7 +872,7 @@ fn verify_workspace_base_root<D: Driver>(
                 Ok(Some(rec)) => Some(engine_pages::Sealed::hashed(sub_key, rec.bytes)),
                 Ok(None) => None,
                 Err(why) => {
-                    sub_error = Some(TakeError::RootStore { what: "reading workspace directory sub-record", why });
+                    keep_first_store_error(&mut sub_error, TakeError::RootStore { what: "reading workspace directory sub-record", why });
                     None
                 }
             }
@@ -1386,8 +1386,11 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                             match open {
                                 Ok(open) => {
                                     peer_buf.clear();
-                                    let (open, res) = open.fetch_verified(cx, clock, segment, raw_len, remaining > 0, &mut peer_buf, kept_alloc);
-                                    let ok = res.is_ok();
+                                    // Release the verified segment's borrow before handing its wire bytes to the pack machine.
+                                    let (open, ok) = {
+                                        let (open, res) = open.fetch_verified(cx, clock, segment, raw_len, remaining > 0, &mut peer_buf, kept_alloc);
+                                        (open, res.is_ok())
+                                    };
                                     (Some((cx, open)), if ok { Ok(peer_buf.as_slice()) } else { Err(OriginError::Unreadable) })
                                 }
                                 Err(_) => (None, Err(OriginError::Unreadable)),
@@ -1407,12 +1410,12 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                                 records_written = records_written.saturating_add(1);
                                 bytes_written = bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
                             }
-                            Ok(Put::Other) => keep_first_put_err(&mut put_err, TakeError::TwoValues { key }),
-                            Err(e) => keep_first_put_err(&mut put_err, TakeError::Place(e)),
+                            Ok(Put::Other) => keep_first_store_error(&mut put_err, TakeError::TwoValues { key }),
+                            Err(e) => keep_first_store_error(&mut put_err, TakeError::Place(e)),
                         }
                     }) {
                         if let Some(later) = put_err {
-                            bstd::error::ignored(later, Ignore::AfterFirstPutError);
+                            bstd::error::ignored(later, Ignore::AfterFirstStoreError);
                         }
                         wire_err = Some(TakeError::Pack(pack_err));
                         break;
@@ -1499,12 +1502,12 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                                 records_written = records_written.saturating_add(1);
                                 bytes_written = bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
                             }
-                            Ok(Put::Other) => keep_first_put_err(&mut put_err, TakeError::TwoValues { key }),
-                            Err(e) => keep_first_put_err(&mut put_err, TakeError::Place(e)),
+                            Ok(Put::Other) => keep_first_store_error(&mut put_err, TakeError::TwoValues { key }),
+                            Err(e) => keep_first_store_error(&mut put_err, TakeError::Place(e)),
                         }
                     }) {
                         if let Some(later) = put_err {
-                            bstd::error::ignored(later, Ignore::AfterFirstPutError);
+                            bstd::error::ignored(later, Ignore::AfterFirstStoreError);
                         }
                         return Err(TakeError::Pack(pack_err));
                     }
@@ -1551,12 +1554,12 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                                 records_written = records_written.saturating_add(1);
                                 bytes_written = bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
                             }
-                            Ok(Put::Other) => keep_first_put_err(&mut put_err, TakeError::TwoValues { key }),
-                            Err(e) => keep_first_put_err(&mut put_err, TakeError::Place(e)),
+                            Ok(Put::Other) => keep_first_store_error(&mut put_err, TakeError::TwoValues { key }),
+                            Err(e) => keep_first_store_error(&mut put_err, TakeError::Place(e)),
                         }
                     }) {
                         if let Some(later) = put_err {
-                            bstd::error::ignored(later, Ignore::AfterFirstPutError);
+                            bstd::error::ignored(later, Ignore::AfterFirstStoreError);
                         }
                         return Err(TakeError::Pack(pack_err));
                     }
@@ -1585,7 +1588,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
     let Some(lock) = lock else {
         return run_once(lent);
     };
-    let cx = cx.ok_or(TakeError::SingleflightMissingContext)?;
+    let cx = cx.ok_or_else(|| TakeError::SingleflightMissingContext)?;
 
     let mut scope_h = blaze_ids::Hasher::new("blaze-cli pack singleflight scope 1");
     for d in pack_digests {
@@ -2924,14 +2927,15 @@ fn fetch_wave_from_lan_peer<'w>(
         });
         with alloc = alloc { tasks.push(task); }
     }
-    // drop_with_fn drains in reverse. Join in spawn order to preserve the first failure.
-    tasks.as_mut_slice().reverse();
-    tasks.drop_with_fn(alloc, |task| {
+    // At most four handles. Move them out in spawn order to preserve the first failure.
+    while !tasks.is_empty() {
+        let task = tasks.remove_shift(0);
         match task.join(cx) {
             Ok(chunk) => took(chunk, &mut wave),
             Err(_) => wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed)),
         }
-    });
+    }
+    with alloc = alloc { tasks.free(); }
     if scope.join(cx).is_err() {
         wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed));
     }
@@ -3496,7 +3500,9 @@ mod pipeline_tests {
             None,
             TakePlant::NONE,
         );
-        assert!(matches!(cached_wrong_root, Err(TakeError::WorkspaceBaseInvalid { .. })));
+        let error = bstd::test::expect_err(cached_wrong_root);
+        assert!(matches!(&error, TakeError::WorkspaceBaseInvalid { .. }), "expected WorkspaceBaseInvalid, got {error:?}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
 
         // A valid root already in the local store cannot stand in for a fetched root.
         let (_bad_home, bad_lent) = developer_home(&io, &cx, "/dev-ws-bad", 23);
@@ -3659,7 +3665,9 @@ mod pipeline_tests {
             None,
             TakePlant::NONE,
         );
-        assert!(matches!(cached([0xee; 32]), Err(TakeError::ReceiptInvalid { .. })));
+        let error = bstd::test::expect_err(cached([0xee; 32]));
+        assert!(matches!(&error, TakeError::ReceiptInvalid { .. }), "expected ReceiptInvalid, got {error:?}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         assert!(matches!(bstd::test::expect_ok(cached(suite_cert)).how, How::Fresh { .. }));
 
         // 3. CONTROL A: mismatched expected_suite_cert refused with ZERO pointer/root set.

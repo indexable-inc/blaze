@@ -21,7 +21,7 @@ use crate::front2::heads::Want;
 use crate::front2::keys::Origin;
 use crate::front2::lower_made::{LowerTarget, lower_made};
 use crate::run::make_one::LoweringCounts;
-use crate::seam::TypeRecordSource;
+use crate::seam::{FrontEnd, TypeRecordSource};
 use crate::front2::inline_for::SpecRow;
 
 type Filled<'n, R> = Result<Option<(R, Checked<'static>, Vec<ItemKey, Alloc<'n>>)>, LazyRefusal>;

@@ -695,7 +695,7 @@ pub(crate) fn command(
                 }
                 let _ = cleanup?;
             }
-            let short = sha.get(..7).ok_or(CliError::Text { what: "invalid abbreviated Git object id" })?;
+            let short = sha.get(..7).ok_or_else(|| CliError::Text { what: "invalid abbreviated Git object id" })?;
             let label = blaze_own::text::format(cx.frame(), core::format_args!("Building {repo} ({short}) from source"));
             status_out.remote_phase(label.as_str(), !cached_source);
         }

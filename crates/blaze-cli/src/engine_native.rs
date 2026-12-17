@@ -894,9 +894,9 @@ struct PreparedCrates<'r, 's> {
 /// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
 /// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
 /// [`export_native_for`] (`export`).
-fn prepare_crates<'r, 'm: 's, 's>(
+fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
     cx: &Cx,
-    standing: &mut Standing<'r, 'm>,
+    standing: &'task mut Standing<'r, 'm>,
     closure: &[CrateAt],
     watch: &dyn blaze_screen::Watch,
     scratch: &'s Frame,
@@ -915,33 +915,18 @@ fn prepare_crates<'r, 'm: 's, 's>(
             .place
             .darwin_sysroot_env
             .map_or(false, |v| !v.trim_end_matches('/').is_empty());
-    let (sdk, target_sdk) = match platform {
-        Platform::MacosArm64 => match standing.resolve_sdk(cx) {
-            Ok(sdk) => {
-                let c_sdk = if use_pinned_darwin {
-                    crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree)
-                } else {
-                    crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree)
-                };
-                (Some(sdk), c_sdk)
-            }
-            Err(why) => {
-                let ask = &standing.native;
-                return Err(NativeError::Sdk { words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), ask) });
-            }
-        },
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
-            if target.is_host() {
-                (None, crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()))
-            } else {
-                (
-                    None,
-                    crate::native_runner_c::TargetSdk::PinnedCross {
-                        env_override: standing.place.target_sysroot_env,
-                    },
-                )
-            }
-        }
+    // The returned SDK lives for the command. Only the C tasks borrow the digest cache.
+    let sdk: Option<blaze_apple_sdk::Sdk<'r>> = match platform {
+        Platform::MacosArm64 => Some(standing.resolve_sdk(cx).map_err(|why| NativeError::Sdk {
+            words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), &standing.native),
+        })?),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
+    };
+    let target_sdk: crate::native_runner_c::TargetSdk<'task> = match sdk {
+        Some(sdk) if use_pinned_darwin => crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree),
+        Some(sdk) => crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree),
+        None if target.is_host() => crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()),
+        None => crate::native_runner_c::TargetSdk::PinnedCross { env_override: standing.place.target_sysroot_env },
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
@@ -1515,7 +1500,7 @@ fn image_in_with_payload<'s, 'w>(
             }
             Lookup::Miss(key)
         }
-        None => Lookup::Pending(sdk.ok_or(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" })?),
+        None => Lookup::Pending(sdk.ok_or_else(|| NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" })?),
     };
     let sdk = match &lookup {
         Lookup::Miss(_) => None,
@@ -2120,11 +2105,15 @@ mod tests {
 
         let gets = store.gets;
         put(&f.io, SDK_STUBS[1].0, "malformed");
-        assert!(matches!(try_image(&f, &mut store, &crates), Err(NativeError::Stub { why: StubWhy::Form(_), .. })));
+        let Err(error) = try_image(&f, &mut store, &crates) else { panic!("accepted malformed stub") };
+        assert!(matches!(&error, NativeError::Stub { why: StubWhy::Form(_), .. }), "{error}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let path = bstd::path::Path::new(SDK_STUBS[1].0).expect("libz path");
         f.io.need_fs().expect("files").root().remove(&cx, &path, bstd::fs::Durable::No).expect("remove libz stub");
-        assert!(matches!(try_image(&f, &mut store, &crates), Err(NativeError::Stub { why: StubWhy::Missing, .. })));
+        let Err(error) = try_image(&f, &mut store, &crates) else { panic!("accepted missing stub") };
+        assert!(matches!(&error, NativeError::Stub { why: StubWhy::Missing, .. }), "{error}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         assert_eq!(store.gets, gets, "a bad stub must fail before lookup");
     }
 

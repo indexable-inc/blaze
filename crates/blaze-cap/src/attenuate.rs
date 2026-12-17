@@ -550,6 +550,12 @@ struct CratePolicyEntry<'id> {
     policy: CapabilityPolicy<'id>,
 }
 
+impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CratePolicyEntry<'id> {
+    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
+        self.policy.free(alloc);
+    }
+}
+
 /// Per-crate capability isolation table mapping [`CrateId`] -> [`CapabilityPolicy`].
 ///
 /// Every transitive dependency defaults to [`CapabilityPolicy::pure_dependency`] (no host
@@ -686,7 +692,7 @@ impl<'id> CrateCapabilityTable<'id> {
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let _root = Scoped::new(self.root_policy, alloc);
         let _default_dep = Scoped::new(self.default_dep_policy, alloc);
-        self.entries.drop_with_fn(alloc.alloc(), |entry| entry.policy.free(alloc));
+        self.entries.drop_with_each(alloc.alloc(), alloc);
     }
 }
 

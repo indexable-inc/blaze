@@ -81,8 +81,8 @@ blaze_sim::plants! {
 
 const SLOTS: usize = 10;
 
-fn harness<E: fmt::Display>(what: &'static str) -> impl Fn(E) -> Broken<LooksBroken> {
-    move |error| Broken::Harness(format!("{what}: {error}"))
+fn harness<E: fmt::Display>(what: &str, #[blaze::consumes] error: E) -> Broken<LooksBroken> {
+    Broken::Harness(format!("{what}: {error}"))
 }
 
 fn slot(n: usize) -> StdString {
@@ -98,18 +98,18 @@ fn rows_of(followed: &Followed<'_>) -> StdVec<Row> {
 
 fn follow(tape: &Tape, plant: FollowPlant) -> Result<(), Broken<LooksBroken>> {
     let io = Io::simulated(SimWorld::new(tape.next_u64("sim seed"), Limits::USUAL));
-    let cx = io.cx(BUDGET, TASK_FRAME).map_err(harness("a root context"))?;
-    let fs = io.need_fs().map_err(harness("the file system"))?;
-    let clock = io.need_clock().map_err(harness("a clock"))?;
-    let root = fs.open_dir(&cx, &Path::new("ws").map_err(harness("a path"))?).map_err(harness("open"))?;
+    let cx = io.cx(BUDGET, TASK_FRAME).map_err(|error| harness("a root context", error))?;
+    let fs = io.need_fs().map_err(|error| harness("the file system", error))?;
+    let clock = io.need_clock().map_err(|error| harness("a clock", error))?;
+    let root = fs.open_dir(&cx, &Path::new("ws").map_err(|error| harness("a path", error))?).map_err(|error| harness("open", error))?;
     let write = |path: &str, bytes: &[u8]| -> Result<(), Broken<LooksBroken>> {
-        root.publish(&cx, &Path::new(path).map_err(harness("a path"))?, Content::bytes(bytes), Durable::No).map(|_| ()).map_err(harness("a write"))
+        root.publish(&cx, &Path::new(path).map_err(|error| harness("a path", error))?, Content::bytes(bytes), Durable::No).map(|_| ()).map_err(|error| harness("a write", error))
     };
     let remove = |path: &str| -> Result<(), Broken<LooksBroken>> {
-        match root.remove(&cx, &Path::new(path).map_err(harness("a path"))?, Durable::No) {
+        match root.remove(&cx, &Path::new(path).map_err(|error| harness("a path", error))?, Durable::No) {
             Ok(_) => Ok(()),
             Err(error) if error.kind == FsKind::NotFound => Ok(()),
-            Err(error) => Err(harness("a remove")(error)),
+            Err(error) => Err(harness("a remove", error)),
         }
     };
     write("Cargo.toml", b"[package]\nname = \"w\"\n")?;
@@ -123,16 +123,16 @@ fn follow(tape: &Tape, plant: FollowPlant) -> Result<(), Broken<LooksBroken>> {
     let stamps = FromMeta::now(&clock);
     let mut first = Rows::new_in(frame);
     let mut text = Bytes::new_in(frame, "a manifest");
-    read_manifest(&cx, &root, &stamps, "Cargo.toml", &mut first, &mut text).map_err(harness("a manifest"))?;
-    read_manifest(&cx, &root, &stamps, "m/Cargo.toml", &mut first, &mut text).map_err(harness("a manifest"))?;
-    read_listing(&cx, &root, &stamps, "src", &mut first, frame).map_err(harness("a listing"))?;
+    read_manifest(&cx, &root, &stamps, "Cargo.toml", &mut first, &mut text).map_err(|error| harness("a manifest", error))?;
+    read_manifest(&cx, &root, &stamps, "m/Cargo.toml", &mut first, &mut text).map_err(|error| harness("a manifest", error))?;
+    read_listing(&cx, &root, &stamps, "src", &mut first, frame).map_err(|error| harness("a listing", error))?;
     let mut probes: StdVec<(StdString, bool)> = StdVec::from([("src/lib.rs".to_string(), false), ("src/a.rs".to_string(), true)]);
     probes.extend((0..SLOTS).map(|n| (slot(n), false)));
     for (path, module) in probes.iter() {
-        let probed = probe_slot(&cx, &root, &stamps, path, *module, frame).map_err(CliError::from).map_err(harness("an open"))?;
+        let probed = probe_slot(&cx, &root, &stamps, path, *module, frame).map_err(CliError::from).map_err(|error| harness("an open", error))?;
         opened(path, probed, &mut first);
     }
-    let mut table: StdVec<u8> = Leaves::bytes_in(&first, frame).map_err(harness("the table"))?.to_vec();
+    let mut table: StdVec<u8> = Leaves::bytes_in(&first, frame).map_err(|error| harness("the table", error))?.to_vec();
     let rounds = 1 + tape.index(6, "rounds");
     // The last two rounds are quiet, each after a tick. The first of them settles the table: a
     // row is kept with a stamp only when the stamp was settled at its follow (`look_at`), so
@@ -168,16 +168,16 @@ fn follow(tape: &Tape, plant: FollowPlant) -> Result<(), Broken<LooksBroken>> {
             }
         }
         if quiet || tape.bool("the clock passes a tick") {
-            clock.sleep(&cx, Duration::from_millis(50)).map_err(harness("the clock"))?;
+            clock.sleep(&cx, Duration::from_millis(50)).map_err(|error| harness("the clock", error))?;
         }
-        let (last, _) = Leaves::of(&table).map_err(harness("the leaf table"))?;
+        let (last, _) = Leaves::of(&table).map_err(|error| harness("the leaf table", error))?;
         let follow = Follow { stamps: FromMeta::now(&clock), plant: Plant::None };
-        let (serial, serial_statted) = follow.follow_marked_by::<Serial>(&cx, &root, None, &last, None, frame).map_err(harness("the serial follow"))?;
+        let (serial, serial_statted) = follow.follow_marked_by::<Serial>(&cx, &root, None, &last, None, frame).map_err(|error| harness("the serial follow", error))?;
         let (batched, batched_statted) = match plant {
             FollowPlant::None => follow.follow_marked_by::<Batched>(&cx, &root, None, &last, None, frame),
             FollowPlant::TimesIgnored => follow.follow_marked_by::<TimesIgnored>(&cx, &root, None, &last, None, frame),
         }
-        .map_err(harness("the batched follow"))?;
+        .map_err(|error| harness("the batched follow", error))?;
         let (got, want) = (rows_of(&batched), rows_of(&serial));
         if got != want || batched.was.as_slice() != serial.was.as_slice() || batched.layout_moved != serial.layout_moved || batched_statted != serial_statted {
             let first = got.iter().zip(want.iter()).find(|(a, b)| a != b);
@@ -189,7 +189,7 @@ fn follow(tape: &Tape, plant: FollowPlant) -> Result<(), Broken<LooksBroken>> {
         if round == last_round && (batched.looks.batches == 0 || batched.looks.proved == 0 || batched.looks.asked == 0) {
             return Err(Broken::Oracle(LooksBroken::NoneProved { counts: format!("{:?}", batched.looks) }));
         }
-        table = Leaves::bytes_in(&serial.now, frame).map_err(harness("the table's write"))?.to_vec();
+        table = Leaves::bytes_in(&serial.now, frame).map_err(|error| harness("the table's write", error))?.to_vec();
     }
     Ok(())
 }
@@ -201,7 +201,7 @@ const PARTS: [&str; 7] = ["none", "len", "mtime", "ctime", "ino", "dev", "kind"]
 /// none): the look proves the row exactly when nothing differs.
 fn one_part(tape: &Tape, plant: ProofPlant) -> Result<(), Broken<LooksBroken>> {
     let io = Io::simulated(SimWorld::new(tape.next_u64("sim seed"), Limits::USUAL));
-    let cx = io.cx(BUDGET, TASK_FRAME).map_err(harness("a root context"))?;
+    let cx = io.cx(BUDGET, TASK_FRAME).map_err(|error| harness("a root context", error))?;
     let frame = cx.frame();
     let stamps = FromMeta { swept_at_ns: 60_000_000_000 };
     let stamp = Stamp { len: 1 + tape.below(1 << 20, "a length"), mtime_ns: 1_000_000_000, ctime_ns: 2_000_000_000, ino: 7, dev: 0x5155 };

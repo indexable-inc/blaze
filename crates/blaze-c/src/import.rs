@@ -151,20 +151,15 @@ impl<F> Drop for Import<'_, F> {
 
 impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     pub fn new(opts: ImportOpts<'a, F>) -> Result<Import<'a, F>, ImportError<'a>> {
-        if !opts.target.abi.is_valid() {
-            return Err(ImportError::Model(ModelError::TargetMismatch { ty: None }));
-        }
         let request_key = RequestKey::of(KeyInputs {
             request: opts.request,
             target: opts.target,
             dialect: opts.dialect,
             toolchain: opts.toolchain,
         });
-        let mut front = opts.front;
-        let begun = front.step(opts.now, FrontInput::Begin { request: opts.request, target: opts.target, dialect: opts.dialect });
         let mut import = Import {
             state: ImportState::Waiting,
-            front: Some(front),
+            front: Some(opts.front),
             request_key,
             abi: opts.target.abi,
             reads: Some(ReadsBuilder::new(opts.alloc)),
@@ -176,10 +171,13 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
             done: None,
             alloc: opts.alloc,
         };
-        if let Err(e) = begun {
-            return Err(import.front_error(e));
+        if !import.abi.is_valid() {
+            return Err(ImportError::Model(ModelError::TargetMismatch { ty: None }));
         }
-        import.after_front()?;
+        let begun = import.front_mut()?.step(opts.now, FrontInput::Begin {
+            request: opts.request, target: opts.target, dialect: opts.dialect,
+        });
+        import.stepped(begun)?;
         Ok(import)
     }
 
