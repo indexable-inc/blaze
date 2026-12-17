@@ -240,7 +240,7 @@ fn candidates_keep_an_unloaned_placeholder_bridge_and_drop_an_unobservable_loan(
 fn huge_multi_placeholder_hot_local_body_stays_far_below_tier_two_budget() {
     const N_BLOCKS: usize = 200;
     const BORROWS_PER_BLOCK: usize = 10;
-    const N_BORROWS: u32 = (N_BLOCKS * BORROWS_PER_BLOCK) as u32;
+    const N_BORROWS: u32 = crate::Cast::<usize, u32>::truncate(N_BLOCKS * BORROWS_PER_BLOCK);
     const N_LOCALS: u32 = 4 + N_BORROWS + 28;
 
     let mut b = FlowBuilder::new_in(N_LOCALS, 2, crate::test_alloc());
@@ -384,7 +384,7 @@ fn nested_chain_body(n: u32, origins_per_leaf: u32, force_tier_two: bool) -> Flo
         b.subset(ph_a, o_ref);
 
         // `leaf_k = F_k::iter_access(ref_k)`
-        let mut leaf_origs = std::vec::Vec::with_capacity(origins_per_leaf as usize);
+        let mut leaf_origs = std::vec::Vec::with_capacity(crate::wide(origins_per_leaf));
         for _ in 0..origins_per_leaf {
             let o = b.origin(false);
             b.mentions(leaf_l, o);
@@ -398,7 +398,7 @@ fn nested_chain_body(n: u32, origins_per_leaf: u32, force_tier_two: bool) -> Flo
 
         // `acc_k = acc_{k-1}.chain(leaf_k)`
         let acc_count = (k + 1) * origins_per_leaf;
-        let mut acc_origs = std::vec::Vec::with_capacity(acc_count as usize);
+        let mut acc_origs = std::vec::Vec::with_capacity(crate::wide(acc_count));
         for _ in 0..acc_count {
             let o = b.origin(false);
             b.mentions(acc_l, o);
@@ -594,9 +594,9 @@ fn polonius_alpha_nll_problem_case_3_conditional_mut_return() {
     assert!(stats.loans_traversed >= 1, "at least one candidate loan must be lazily traversed");
     assert!(stats.visited_states > 0);
 
-    let cartesian = (2 * flow.stmts.len()) * (flow.origins as usize);
+    let cartesian = (2 * flow.stmts.len()) * crate::wide(flow.origins);
     assert!(
-        (stats.visited_states as usize) < cartesian,
+        crate::Cast::<u64, usize>::truncate(stats.visited_states) < cartesian,
         "lazy traversal visited={} must stay strictly below full cartesian product={cartesian}",
         stats.visited_states
     );
@@ -694,7 +694,7 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
     b.mentions(2, o_active);
 
     let alloc = crate::test_alloc();
-    let mut dead_origins = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(DEAD_ORIGINS as usize)) };
+    let mut dead_origins = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(crate::wide(DEAD_ORIGINS))) };
     for i in 0..DEAD_ORIGINS {
         let od = b.origin(false);
         b.mentions(4 + i, od);
@@ -721,9 +721,9 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
     // 64 blocks full of unrelated subset chains across 64 origins that `active_loan` never reaches.
     for bi in 0..DEAD_BLOCKS {
         b.start(dead_blks[bi]);
-        let oi = bi % (DEAD_ORIGINS as usize - 1);
-        let local_a = 4 + oi as u32;
-        let local_b = 4 + (oi as u32) + 1;
+        let oi = bi % (crate::wide(DEAD_ORIGINS) - 1);
+        let local_a = 4 + crate::low32(oi);
+        let local_b = 4 + crate::low32(oi) + 1;
         b.assign(Place(local_a), Operand::Const, SPAN);
         b.subset(dead_origins[oi], dead_origins[oi + 1]);
         b.assign(Place(local_b), Operand::Copy(Place(local_a)), SPAN);
@@ -754,7 +754,7 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
         }]
     );
 
-    let cartesian = (2 * flow.stmts.len()) * (flow.origins as usize);
+    let cartesian = (2 * flow.stmts.len()) * crate::wide(flow.origins);
     assert!(cartesian > 25_000, "test must exercise a large Cartesian (origin, point) space: {cartesian}");
     assert_eq!(stats.loans_traversed, 1, "only the single active loan should be traversed");
     assert!(

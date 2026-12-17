@@ -223,19 +223,19 @@ fn an_edit_that_makes_a_block_a_record_is_the_whole_parse() {
     // `,` inserted after `a`: the block `{ a }` is the record `{ a, }`.
     let before = "fn f(a: u8) { let x = { a }; }\n";
     let after = "fn f(a: u8) { let x = { a, }; }\n";
-    let at = TextSize::from(before.find(" };").unwrap() as u32);
+    let at = TextSize::try_from(before.find(" };").unwrap()).unwrap();
     let edited = on(before).reparse_onto(TextRange::empty(at), after, Edition::CURRENT);
     assert_eq!(edited.extensions(), Extensions::RECORDS);
     assert_eq!(tree(&edited), tree(&on(after)));
     assert_eq!(pathless(&edited, SyntaxKind::RECORD_EXPR), 1);
     // And back: the `,` deleted.
-    let comma = TextSize::from(after.find(", }").unwrap() as u32);
+    let comma = TextSize::try_from(after.find(", }").unwrap()).unwrap();
     let back = on(after).reparse_onto(TextRange::checked_at(comma, TextSize::of(',').unwrap()).unwrap(), before, Edition::CURRENT);
     assert_eq!(tree(&back), tree(&on(before)));
     assert_eq!(pathless(&back, SyntaxKind::RECORD_EXPR), 0);
     // An edit past the tokens that decide leaves a record value a record value.
     let longer = "fn f(a: u8) { let x = { a, b: 1 }; }\n";
-    let end = TextSize::from(after.find(" };").unwrap() as u32);
+    let end = TextSize::try_from(after.find(" };").unwrap()).unwrap();
     let grown = on(after).reparse_onto(TextRange::empty(end), longer, Edition::CURRENT);
     assert_eq!(tree(&grown), tree(&on(longer)));
 }

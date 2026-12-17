@@ -7,8 +7,8 @@ use crate::ast::token_ext::marked_comment_contents;
 use crate::{
     NodeOrToken, SyntaxKind, T, TextSize, WalkEvent,
     ast::node_ext::{
-        block_head, meta_path, node_variants, range_pat_op, range_pattern,
-        second_or_first, segment_kind, split_slice_pats, token_tree_next,
+        block_head, meta_path, range_pat_op,
+        second_or_first, split_slice_pats, token_tree_next,
     },
     view::{
         self as ast, AstChildren, AstNode, AstToken, ChildrenWithTokens, Element, HasAttrs,
@@ -115,7 +115,7 @@ impl<'t> From<ast::MacroDef<'t>> for Macro<'t> {
 }
 
 impl<'t> AstNode<'t> for Macro<'t> {
-    node_variants!(Node<'t>, Node<'t>;
+    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
         MACRO_RULES => MacroRules(MacroRules),
         MACRO_DEF => MacroDef(MacroDef)
     );
@@ -323,7 +323,26 @@ impl<'t> ast::PathSegment<'t> {
     }
 
     pub fn kind(self) -> Option<PathSegmentKind<'t>> {
-        segment_kind!(self)
+        if let Some(name) = self.name_ref() {
+            let kind = name.token_kind();
+            return Some(if kind == T![Self] {
+                PathSegmentKind::SelfTypeKw
+            } else if kind == T![self] {
+                PathSegmentKind::SelfKw
+            } else if kind == T![super] {
+                PathSegmentKind::SuperKw
+            } else if kind == T![crate] {
+                PathSegmentKind::CrateKw
+            } else {
+                PathSegmentKind::Name(name)
+            });
+        }
+        // In <T as Trait> only the second type must be a path.
+        let anchor = self.type_anchor()?;
+        let mut types = anchor.syntax().children().filter(|n| ast::Type::can_cast(n.kind()));
+        let type_ref = types.next().and_then(ast::Type::cast);
+        let trait_ref = types.next().and_then(ast::PathType::cast);
+        Some(PathSegmentKind::Type { type_ref, trait_ref })
     }
 
     // [#15778](https://github.com/rust-lang/rust-analyzer/issues/15778)
@@ -570,7 +589,7 @@ impl<'t> NameLike<'t> {
 }
 
 impl<'t> AstNode<'t> for NameLike<'t> {
-    node_variants!(Node<'t>, Node<'t>;
+    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
         NAME => Name(Name),
         NAME_REF => NameRef(NameRef),
         LIFETIME => Lifetime(Lifetime)
@@ -611,7 +630,7 @@ impl core::fmt::Display for NameOrNameRef<'_> {
 }
 
 impl<'t> AstNode<'t> for NameOrNameRef<'t> {
-    node_variants!(Node<'t>, Node<'t>;
+    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
         NAME => Name(Name),
         NAME_REF => NameRef(NameRef)
     );
@@ -818,7 +837,7 @@ impl<'t> TypeOrConstParam<'t> {
 }
 
 impl<'t> AstNode<'t> for TypeOrConstParam<'t> {
-    node_variants!(Node<'t>, Node<'t>;
+    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
         TYPE_PARAM => Type(TypeParam),
         CONST_PARAM => Const(ConstParam)
     );
@@ -874,7 +893,28 @@ impl<'t> ast::Module<'t> {
 }
 
 impl<'t> RangeItem<'t> for ast::RangePat<'t> {
-    range_pattern!(ast::Pat<'t>, Token<'t>);
+    type Bound = ast::Pat<'t>;
+
+    fn start(&self) -> Option<Self::Bound> {
+        self.syntax().children_with_tokens()
+            .take_while(|it| range_pat_op(it.kind()).is_none())
+            .find_map(|it| ast::Pat::cast(it.into_node()?))
+    }
+
+    fn end(&self) -> Option<Self::Bound> {
+        self.syntax().children_with_tokens()
+            .skip_while(|it| range_pat_op(it.kind()).is_none())
+            .find_map(|it| ast::Pat::cast(it.into_node()?))
+    }
+
+    fn op_token(&self) -> Option<Token<'t>> {
+        self.syntax().children_with_tokens()
+            .find_map(|it| it.into_token().filter(|token| range_pat_op(token.kind()).is_some()))
+    }
+
+    fn op_kind(&self) -> Option<RangeOp> {
+        range_pat_op(self.op_token()?.kind())
+    }
 }
 
 impl<'t> ast::TokenTree<'t> {

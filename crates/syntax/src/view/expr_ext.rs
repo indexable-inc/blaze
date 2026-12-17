@@ -6,11 +6,10 @@ use crate::{
     SyntaxKind::{self, *},
     T,
     ast::expr_ext::{
-        binary_details, block_modifier, first_two, is_block_like, leading_token, literal_kind,
+        binary_details, first_two, is_block_like, leading_token,
         pipe_has_placeholder, range_details, standalone_block, unary_op,
     },
     ast::node_ext::{block_head, second_or_first},
-    match_ast,
     view::{
         self as ast, AstChildren, AstNode, BinaryOp, HasArgList, HasAttrs, Node,
         RangeItem, RangeOp, Token, UnaryOp, support,
@@ -55,24 +54,10 @@ impl<'t> From<ast::IfExpr<'t>> for ElseBranch<'t> {
 }
 
 impl<'t> AstNode<'t> for ElseBranch<'t> {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        ast::BlockExpr::can_cast(kind) || ast::IfExpr::can_cast(kind)
-    }
-
-    fn cast(syntax: Node<'t>) -> Option<Self> {
-        match_ast!(match syntax {
-            ast::BlockExpr(it) => Some(Self::Block(it)),
-            ast::IfExpr(it) => Some(Self::IfExpr(it)),
-            _ => None,
-        })
-    }
-
-    fn syntax(&self) -> Node<'t> {
-        match self {
-            ElseBranch::Block(block_expr) => block_expr.syntax,
-            ElseBranch::IfExpr(if_expr) => if_expr.syntax,
-        }
-    }
+    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
+        BLOCK_EXPR => Block(BlockExpr),
+        IF_EXPR => IfExpr(IfExpr)
+    );
 }
 
 impl<'t> ast::MatchExpr<'t> {
@@ -219,19 +204,7 @@ impl<'t> ast::ArrayExpr<'t> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LiteralKind<'t> {
-    String(ast::String<'t>),
-    FString(Token<'t>),
-    RegexString(Token<'t>),
-    ByteString(ast::ByteString<'t>),
-    CString(ast::CString<'t>),
-    IntNumber(ast::IntNumber<'t>),
-    FloatNumber(ast::FloatNumber<'t>),
-    Char(ast::Char<'t>),
-    Byte(ast::Byte<'t>),
-    Bool(bool),
-}
+crate::node_schema::syntax_tokens!(@literal Token<'t>, Copy);
 
 impl<'t> ast::Literal<'t> {
     /// # Panics
@@ -249,7 +222,7 @@ impl<'t> ast::Literal<'t> {
     pub(crate) fn literal_details(self) -> Result<(Token<'t>, LiteralKind<'t>), SyntaxError> {
         let token = leading_token(self.syntax.children_with_tokens(), |e| e.kind())
             .ok_or_else(|| SyntaxError::new("Missing literal token", self.syntax.text_range()))?;
-        Ok((token, literal_kind!(token)))
+        Ok((token, LiteralKind::from_token(token)?))
     }
 }
 
@@ -282,7 +255,26 @@ impl<'t> ast::BlockExpr<'t> {
     }
 
     pub fn modifier(self) -> Option<BlockModifier<'t>> {
-        block_modifier!(self)
+        let async_token = self.async_token();
+        if let Some(token) = self.gen_token() {
+            return Some(if async_token.is_some() {
+                BlockModifier::AsyncGen(token)
+            } else {
+                BlockModifier::Gen(token)
+            });
+        }
+        async_token.map(BlockModifier::Async)
+            .or_else(|| self.unsafe_token().map(BlockModifier::Unsafe))
+            .or_else(|| {
+                let modifier = self.try_block_modifier()?;
+                Some(BlockModifier::Try {
+                    try_token: modifier.try_token()?,
+                    bikeshed_token: modifier.bikeshed_token(),
+                    result_type: modifier.ty(),
+                })
+            })
+            .or_else(|| self.const_token().map(BlockModifier::Const))
+            .or_else(|| self.label().map(BlockModifier::Label))
     }
 
     /// false if the block is an intrinsic part of the syntax and can't be
@@ -319,24 +311,10 @@ impl<'t> HasAttrs<'t> for CallableExpr<'t> {}
 impl<'t> HasArgList<'t> for CallableExpr<'t> {}
 
 impl<'t> AstNode<'t> for CallableExpr<'t> {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        ast::CallExpr::can_cast(kind) || ast::MethodCallExpr::can_cast(kind)
-    }
-
-    fn cast(syntax: Node<'t>) -> Option<Self> {
-        if let Some(it) = ast::CallExpr::cast(syntax) {
-            Some(Self::Call(it))
-        } else {
-            ast::MethodCallExpr::cast(syntax).map(Self::MethodCall)
-        }
-    }
-
-    fn syntax(&self) -> Node<'t> {
-        match self {
-            Self::Call(it) => it.syntax,
-            Self::MethodCall(it) => it.syntax,
-        }
-    }
+    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
+        CALL_EXPR => Call(CallExpr),
+        METHOD_CALL_EXPR => MethodCall(MethodCallExpr)
+    );
 }
 
 impl<'t> ast::MacroDef<'t> {

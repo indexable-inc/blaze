@@ -286,7 +286,7 @@ impl Decls {
             // declaration names the arguments after `Self` and their slots; `Self` is put in here.
             let trait_col = i.trait_ref.as_ref().map(|(t, args, slots)| {
                 let own = match self.trait_lifetimes(*t) {
-                    Count::Known(n) => n as usize,
+                    Count::Known(n) => crate::index32(n),
                     Count::NotKnown => panic!("{:?}'s trait {t:?} is not declared (`Decls::trait_`)", i.item),
                 };
                 let mut all: vec::Vec<PTy> = vec::Vec::new();

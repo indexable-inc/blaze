@@ -43,15 +43,15 @@ mod tests {
     /// Every value up to `__LAST` is the kind of that discriminant, the safe reference.
     #[test]
     fn every_value_is_the_kind_of_its_discriminant() {
-        for d in 0..=SyntaxKind::__LAST as u16 {
-            assert_eq!(SyntaxKind::from(d) as u16, d);
+        for d in 0..=SyntaxKind::__LAST.raw() {
+            assert_eq!(SyntaxKind::from(d).raw(), d);
         }
-        assert_eq!(SyntaxKind::from(SyntaxKind::IDENT as u16), SyntaxKind::IDENT);
+        assert_eq!(SyntaxKind::from(SyntaxKind::IDENT.raw()), SyntaxKind::IDENT);
     }
 
     #[test]
     #[should_panic]
     fn a_value_past_the_last_kind_is_refused() {
-        let _ = SyntaxKind::from(SyntaxKind::__LAST as u16 + 1);
+        let _ = SyntaxKind::from(SyntaxKind::__LAST.raw() + 1);
     }
 }

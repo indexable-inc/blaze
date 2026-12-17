@@ -1077,7 +1077,7 @@ mod reuse_tests {
         assert!(DirectoryView::read(&bytes[..bytes.len() - 1]).is_err());
         // A sorted prefix still fits, but leaves an unreferenced entry before the root.
         let root = blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA).unwrap();
-        let len = at_of_record(&root.entries.len, &bytes) as usize;
+        let len = usize::try_from(at_of_record(&root.entries.len, &bytes)).unwrap();
         bytes[len..len + 4].copy_from_slice(&1u32.to_le_bytes());
         assert!(blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA).is_ok());
         assert!(DirectoryView::read(&bytes).is_err());
@@ -1098,7 +1098,7 @@ mod reuse_tests {
             [a, a],
             [b, a],
             [a, DirEntry { rows: 0, ..b }],
-            [a, DirEntry { rows: MAX_ROWS as u32, ..b }],
+            [a, DirEntry { rows: u32::try_from(MAX_ROWS).unwrap(), ..b }],
             [a, DirEntry { rows: u32::MAX, ..b }],
             [a, DirEntry { kind: u32::MAX, ..b }],
             [a, DirEntry { kind: KIND_BLIND, ..b }],
@@ -1119,7 +1119,7 @@ mod reuse_tests {
         assert!(BucketView::read(&bytes[..bytes.len() - 1]).is_err());
         let root = blaze_format::open_as::<BucketRoot>(&bytes, BUCKET_SCHEMA).unwrap();
         let at = blaze_format::Verified::at(root);
-        let len = at_of_record(&root.rows.len, &bytes) as usize;
+        let len = usize::try_from(at_of_record(&root.rows.len, &bytes)).unwrap();
         bytes[len..len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(BucketView::read(&bytes).is_err());
         bytes[len..len + 4].copy_from_slice(&2u32.to_le_bytes());
@@ -1182,7 +1182,7 @@ mod reuse_tests {
         let mut bytes = write_no_impls(krate, &[1, 2], &[3, 4], none, alloc);
         assert!(NoImplsOfView::read(&bytes).is_ok());
         assert!(NoImplsOfView::read(&bytes[..bytes.len() - 1]).is_err());
-        let root = blaze_format::header(&bytes).unwrap().root as usize;
+        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
         let buckets = root + offset_of!(NoImplsRoot, buckets);
         let offset = i32::from_le_bytes(bytes[buckets..buckets + 4].try_into().unwrap());
         // Both columns still increase when the second aliases the last trait.
@@ -1201,7 +1201,7 @@ mod reuse_tests {
         let missing = BucketKey::Blind.hash().mark() ^ 1;
         for unread in [
             Unread { trait_: u32::MAX, blind: 1 },
-            Unread { trait_: MAX_ROWS as u32, blind: 0 },
+            Unread { trait_: u32::try_from(MAX_ROWS).unwrap(), blind: 0 },
             Unread { trait_: 0, blind: 1 },
         ] {
             assert!(NoImplsOfView::read(&write_no_impls(krate, &[1], &[missing], unread, alloc)).is_err());
@@ -1210,18 +1210,18 @@ mod reuse_tests {
 
     fn draw_row(tape: &Tape, krate: CrateItemKey, slot: u8) -> ImplRow {
         let impl_ = item_in(krate, slot);
-        let header = ContentId([tape.range(0..256, "hdr") as u8; 32]);
+        let header = ContentId([u8::try_from(tape.range(0..256, "hdr")).unwrap(); 32]);
         match tape.index(5, "kind") {
             0 => ImplRow {
                 impl_,
-                trait_: Some(trait_key(tape.index(4, "tr") as u8)),
-                shape: def_shape(krate, 100 + tape.index(4, "sh") as u8),
+                trait_: Some(trait_key(u8::try_from(tape.index(4, "tr")).unwrap())),
+                shape: def_shape(krate, 100 + u8::try_from(tape.index(4, "sh")).unwrap()),
                 flags: ImplFlags::NONE,
                 header,
             },
             1 => ImplRow {
                 impl_,
-                trait_: Some(trait_key(tape.index(4, "tr") as u8)),
+                trait_: Some(trait_key(u8::try_from(tape.index(4, "tr")).unwrap())),
                 shape: SelfShape::BLANKET,
                 flags: ImplFlags::NONE,
                 header,
@@ -1229,14 +1229,14 @@ mod reuse_tests {
             2 => ImplRow {
                 impl_,
                 trait_: None,
-                shape: def_shape(krate, 100 + tape.index(4, "sh") as u8),
+                shape: def_shape(krate, 100 + u8::try_from(tape.index(4, "sh")).unwrap()),
                 flags: ImplFlags::NONE,
                 header,
             },
             3 => ImplRow {
                 impl_,
                 trait_: None,
-                shape: def_shape(krate, 100 + tape.index(4, "sh") as u8),
+                shape: def_shape(krate, 100 + u8::try_from(tape.index(4, "sh")).unwrap()),
                 flags: ImplFlags::TRAIT_UNREAD,
                 header,
             },
@@ -1262,7 +1262,7 @@ mod reuse_tests {
         let n = 2 + tape.index(12, "rows");
         let mut before = ScratchVec::with_capacity_in(n, alloc);
         for i in 0..n {
-            before.push(draw_row(tape, krate, (i + 1) as u8));
+            before.push(draw_row(tape, krate, u8::try_from(i + 1).unwrap()));
         }
         let base = build_impl_index(krate, &before, alloc).map_err(|e| Broke::Oracle(std::format!("base: {e}")))?;
         let base = LinearGuard::new(base, |index: CrateImpls<'_>| index.drop_with(alloc));
@@ -1275,7 +1275,7 @@ mod reuse_tests {
         dirty.push(BucketKey::of(&after[victim]).hash());
         if tape.bool("mutate") && after.len() > 1 {
             // Mutate header or move bucket.
-            let mut mutated = draw_row(tape, krate, (victim + 1) as u8);
+            let mut mutated = draw_row(tape, krate, u8::try_from(victim + 1).unwrap());
             mutated.header.0[0] ^= 0xFF;
             dirty.push(BucketKey::of(&mutated).hash());
             after[victim] = mutated;
@@ -1283,7 +1283,7 @@ mod reuse_tests {
             // Delete the victim row and optionally add a fresh row.
             after.remove_shift(victim);
             if tape.bool("add") {
-                let fresh = draw_row(tape, krate, (n + 20) as u8);
+                let fresh = draw_row(tape, krate, u8::try_from(n + 20).unwrap());
                 dirty.push(BucketKey::of(&fresh).hash());
                 after.push(fresh);
             }

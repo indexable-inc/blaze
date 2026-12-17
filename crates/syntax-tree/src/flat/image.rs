@@ -829,8 +829,9 @@ mod tests {
             let (read, used) = blaze_alloc_count::measure(|| read(&tree, &bytes, at));
             let read = read.expect("a tree");
             // The stored bytes' owner; the block (for the kept hashes) is `Kept`.
-            assert_eq!(used.allocations as usize, 1, "seed {seed}: {} bytes", used.bytes);
-            assert!((used.bytes as usize) < 64 + read.kept.elements.len() * 16, "seed {seed}");
+            assert_eq!(used.allocations, 1, "seed {seed}: {} bytes", used.bytes);
+            let budget = 64 + read.kept.elements.len() * 16;
+            assert!(usize::try_from(used.bytes).unwrap() < budget, "seed {seed}");
         }
     }
 
@@ -856,7 +857,7 @@ mod tests {
         more[8..12].copy_from_slice(&(tree.len() + 64).to_le_bytes());
         assert!(refused(more, 0).contains("lengths"));
         let mut past = out.clone();
-        let words = 4 * (super::FIXED + 2 * super::Column::Words as usize + 1);
+        let words = 4 * (super::FIXED + 2 * super::Column::Words.index() + 1);
         past[words..words + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(refused(past, 0), "a column outside its record");
         let mut skewed = vec![0u8; 4];
@@ -879,8 +880,8 @@ mod tests {
             (super::Column::Words, 4, "invalid tree column padding"),
             (super::Column::Kinds, 6, "invalid extended kind padding"),
         ] {
-            let entry = start + 4 * (super::FIXED + 2 * column as usize);
-            let offset = super::u32_at(&bytes, entry).unwrap() as usize;
+            let entry = start + 4 * (super::FIXED + 2 * column.index());
+            let offset = super::wide(super::u32_at(&bytes, entry).unwrap());
             let mut damaged = bytes.to_vec();
             damaged[start + offset + padding] = 1;
             let damaged = Bytes::from(Arc::<[u8]>::from(damaged));
@@ -901,7 +902,7 @@ mod tests {
         let tree = builder.finish();
         let (bytes, start) = stored(&tree, 0);
         let column = |col: super::Column| {
-            super::u32_at(&bytes, 4 * (super::FIXED + 2 * col as usize)).unwrap() as usize
+            super::wide(super::u32_at(&bytes, 4 * (super::FIXED + 2 * col.index())).unwrap())
         };
         let refused = |at: usize, value: u32| {
             let mut out = bytes.to_vec();
@@ -934,8 +935,8 @@ mod tests {
             let _ = tree.part(at);
             let (bytes, start) = stored(&tree, 0);
             let mut out = bytes.to_vec();
-            let word = |out: &[u8], at: usize| super::u32_at(out, at).unwrap() as usize;
-            let rows = word(&out, 4 * (super::FIXED + 2 * super::Column::Parts as usize));
+            let word = |out: &[u8], at: usize| super::wide(super::u32_at(out, at).unwrap());
+            let rows = word(&out, 4 * (super::FIXED + 2 * super::Column::Parts.index()));
             let tree_at = word(&out, rows + 4);
             let mut nested = out.clone();
             nested[tree_at + 12..tree_at + 16].copy_from_slice(&1u32.to_le_bytes());
@@ -945,9 +946,9 @@ mod tests {
                 "a parsed part cannot have lazy nodes"
             );
             // The part's root's first mark: its start, moved one byte on.
-            let marks = tree_at + 4 * (super::FIXED + 2 * super::Column::Marks as usize);
+            let marks = tree_at + 4 * (super::FIXED + 2 * super::Column::Marks.index());
             let marks = tree_at + word(&out, marks);
-            let mark = word(&out, marks) as u32;
+            let mark = super::u32_at(&out, marks).unwrap();
             out[marks..marks + 4].copy_from_slice(&(mark + 1).to_le_bytes());
             let bytes = Bytes::from(Arc::<[u8]>::from(out));
             let what = read(&tree, &bytes, start).expect_err("refused").what;

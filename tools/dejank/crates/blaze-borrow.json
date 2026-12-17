@@ -1,5 +1,6 @@
 {
   "crate": "blaze-borrow",
+  "edition_2026_11_ready": false,
   "status": "dirty",
   "wave": 4,
   "last_pr": 4170,
@@ -134,6 +135,7 @@
     "H351 P2 files under crates/blaze-borrow/src include call.rs, inst.rs, lib.rs, lower/await_call.rs, lower/closure.rs, lower/coroutine.rs, lower/generic_call.rs, lower/grain.rs, lower/mod.rs, lower/one_call.rs, lower/param_outlives.rs, lower/pattern_forms.rs, lower/state_recipe.rs, lower/super_let.rs, lower/variance.rs, relate.rs, types.rs.",
     "H391 VerifiedSelfRefPlan now uses a guarded cap::Vec for drop order with fallible allocation and cleanup on cycles. SmallBuf resize uses the existing spill-aware push. Opaque clause lifetime lookup and binding failures restore the environment and report the cause. Kept absent! for test-only Selected implementations because the trait requires explicit answers for four distinct signatures across dozens of fixtures. Public lowering outputs retain downstream vector contracts. Static review excluded lower/linear.rs. No compilation or tests.",
     "H391 P2 files under crates/blaze-borrow/src include inst.rs, relate.rs, self_ref.rs, tests.rs.",
-    "H423 Guarded pattern aliases preserve traversal order for ties. Inst, function input buffers and SVec fixture columns use cap-backed ScratchVec. witness_differs reports the first mismatch without allocating strings. Retained absent! and public lowering outputs. Excluded lower/linear.rs. Static review only, no compilation or tests."
+    "H423 Guarded pattern aliases preserve traversal order for ties. Inst, function input buffers and SVec fixture columns use cap-backed ScratchVec. witness_differs reports the first mismatch without allocating strings. Retained absent! and public lowering outputs. Excluded lower/linear.rs. Static review only, no compilation or tests.",
+    "H449 Replaced absent! with explicit Selected methods sharing a typed absent answer. Removed 17 fixture casts. Production indexing remains in inst.rs, relate.rs, self_ref.rs, types.rs and lower/{await_call,closure,coroutine,grain,mod,one_call,param_outlives,pattern_forms,state_recipe,super_let}.rs. Tests import std under cfg(test). Static review only, excluding lower/linear.rs."
   ]
 }

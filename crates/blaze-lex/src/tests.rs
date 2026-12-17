@@ -5,12 +5,8 @@
 //! 16-, 32- and 64-byte boundaries, and random text and token soups from `blaze_sim`; with a
 //! planted-bug control per oracle that must catch the plant (rule 53).
 
-use std::borrow::ToOwned;
 use std::path::{Path, PathBuf};
-use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::vec::Vec;
-use std::{format, vec};
 
 use blaze_int::Int;
 use blaze_sim::{Broke, Config, Tape};
@@ -23,6 +19,7 @@ use crate::{
 };
 
 /// The widest path this machine runs, detected once here (the crate itself detects nothing).
+#[expect(blaze::forbid_unsafe_by_default, reason = "Runtime AVX2 detection guards the CPU constructor")]
 fn widest() -> Cpu {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1002,10 +999,7 @@ fn hex_and_raw_strings_match_scalar_and_rustc_lexer() {
     // Hexadecimal literals spanning 0..=80 characters with underscores, mixed case, suffixes, and EOF.
     let hex_chars = "0123456789abcdefABCDEF_";
     for len in 0..=80 {
-        let mut digits = String::with_capacity(len);
-        for i in 0..len {
-            digits.push(hex_chars.as_bytes()[i % hex_chars.len()] as char);
-        }
+        let digits: String = hex_chars.chars().cycle().take(len).collect();
         cases.push(format!("0x{digits}"));
         cases.push(format!("0x{digits}u64;"));
         cases.push(format!("0x{digits}z"));

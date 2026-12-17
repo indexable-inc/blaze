@@ -1327,7 +1327,7 @@ mod tests {
     fn failing_to_expect_is_stuck() {
         let input = input(&[T![;]]);
         let mut p = Parser::new(&input);
-        p.steps = PARSER_STEP_LIMIT as u32 - 1;
+        p.steps = u32::try_from(PARSER_STEP_LIMIT).unwrap() - 1;
         assert!(!p.expect(T![,]));
         p.expect(T![,]);
     }
@@ -1337,7 +1337,7 @@ mod tests {
     fn recovering_at_the_recovery_set_is_stuck() {
         let input = input(&[T![;]]);
         let mut p = Parser::new(&input);
-        p.steps = PARSER_STEP_LIMIT as u32 - 1;
+        p.steps = u32::try_from(PARSER_STEP_LIMIT).unwrap() - 1;
         assert!(p.err_recover("x", TokenSet::new(&[T![;]])));
         p.err_recover("x", TokenSet::new(&[T![;]]));
     }

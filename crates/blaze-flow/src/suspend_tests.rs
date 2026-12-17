@@ -24,7 +24,7 @@ fn finish(b: FlowBuilder<blaze_own::Alloc<'static>>) -> Flow<blaze_own::Alloc<'s
 /// The first `Suspend` statement of the flow.
 fn first_suspend(flow: &Flow<blaze_own::Alloc<'static>>) -> Stmt {
     match flow.stmts.iter().position(|r| matches!(r.kind, StmtKind::Suspend { .. })) {
-        Some(s) => Stmt(s as u32),
+        Some(s) => Stmt(crate::low32(s)),
         None => panic!("the flow has no suspend"),
     }
 }

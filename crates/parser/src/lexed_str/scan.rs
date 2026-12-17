@@ -896,7 +896,7 @@ mod tests {
                     .next()
                     .expect("a token where text is left");
                 let mut conv = Converter::new(Edition::CURRENT, rest);
-                conv.extend_token(&reference.kind, &rest[..reference.len as usize]);
+                conv.extend_token(&reference.kind, &rest[..crate::wide(reference.len)]);
                 assert!(
                     (kind, len) == (conv.res.raw_kind(0), conv.offset)
                         && conv.res.tokens.len() == 1

@@ -169,7 +169,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
                 (Some(b1), b2)
                     if plant == Plant::Clean
                         && (b1.is_ascii_alphabetic() || b1 == b'_')
-                        && (q == pos || bytes[q - 1] != b'b')
+                        && (q == pos || bytes.get(q - 1) != Some(&b'b'))
                         && b2 != Some(b'\'') =>
                 {
                     let start = q + 2;
@@ -269,10 +269,10 @@ fn is_delimiter(byte: u8) -> bool {
 /// or the boundary.
 fn token_start(bytes: &[u8], boundary: usize, q: usize) -> Option<usize> {
     let mut start = q;
-    while start > boundary && is_ident_byte(bytes[start - 1]) {
+    while start > boundary && is_ident_byte(*bytes.get(start - 1)?) {
         start -= 1;
     }
-    if start == boundary || is_delimiter(bytes[start - 1]) { Some(start) } else { None }
+    if start == boundary || is_delimiter(*bytes.get(start - 1)?) { Some(start) } else { None }
 }
 
 /// The last place before `q` lexing may restart: just after the last ASCII whitespace byte
@@ -280,7 +280,7 @@ fn token_start(bytes: &[u8], boundary: usize, q: usize) -> Option<usize> {
 pub(crate) fn resync(bytes: &[u8], boundary: usize, q: usize) -> usize {
     let mut at = q;
     while at > boundary {
-        if matches!(bytes[at - 1], b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ') {
+        if matches!(bytes.get(at - 1), Some(b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ')) {
             return at;
         }
         at -= 1;

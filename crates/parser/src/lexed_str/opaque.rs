@@ -33,14 +33,14 @@ fn regex_literal(bytes: &[u8]) -> Option<Literal> {
     if bytes.get(quote) != Some(&b'"') {
         return None;
     }
-    let hashes = &bytes[2..quote];
+    let hashes = bytes.get(2..quote)?;
     let error = (hashes.len() > 255).then_some(Error::TooManyHashes);
     let mut at = quote + 1;
     // A failed comparison examines only hashes up to the next non-hash,
     // so even a long delimiter with many partial matches costs linear time.
-    while let Some(offset) = bytes[at..].iter().position(|&b| b == b'"') {
+    while let Some(offset) = bytes.get(at..)?.iter().position(|&b| b == b'"') {
         at += offset + 1;
-        if bytes[at..].starts_with(hashes) {
+        if bytes.get(at..)?.starts_with(hashes) {
             return Some(Literal { kind: Kind::Regex, len: at + hashes.len(), error });
         }
     }
@@ -74,13 +74,15 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
     let mut top = 0;
     let mut at = 2;
     let mut error = None;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        match frames[top] {
+    while let Some(&byte) = bytes.get(at) {
+        let Some(frame) = frames.get_mut(top) else {
+            return incomplete(Error::DepthLimit);
+        };
+        match *frame {
             Frame::Text => match byte {
-                b'\\' if bytes[at + 1..].starts_with(b"u{") => {
+                b'\\' if bytes.get(at + 1..at + 3) == Some(b"u{") => {
                     at += 3;
-                    while at < bytes.len() && !matches!(bytes[at], b'}' | b'"') {
+                    while bytes.get(at).is_some_and(|&b| !matches!(b, b'}' | b'"')) {
                         at += 1;
                     }
                     if bytes.get(at) == Some(&b'}') {
@@ -97,18 +99,18 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
                 }
                 b'{' | b'}' if bytes.get(at + 1) == Some(&byte) => at += 2,
                 b'{' => {
-                    frames[top] = Frame::Expression(1);
+                    *frame = Frame::Expression(1);
                     at += 1;
                 }
                 _ => at += 1,
             },
             Frame::Expression(depth) => match byte {
                 b'{' => {
-                    frames[top] = Frame::Expression(depth + 1);
+                    *frame = Frame::Expression(depth + 1);
                     at += 1;
                 }
                 b'}' => {
-                    frames[top] = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
+                    *frame = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
                     at += 1;
                 }
                 // Match outer token recovery. The parser splits k#ident even
@@ -117,22 +119,24 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
                 b'k' if bytes.get(at + 1) == Some(&b'#') => at += 1,
                 b'#' if !regex => at += 1,
                 b'f' if bytes.get(at + 1) == Some(&b'"') => {
-                    if top + 1 == MAX_STRINGS {
-                        return incomplete(Error::DepthLimit);
-                    }
                     top += 1;
-                    frames[top] = Frame::Text;
+                    let Some(next) = frames.get_mut(top) else {
+                        return incomplete(Error::DepthLimit);
+                    };
+                    *next = Frame::Text;
                     at += 2;
                 }
                 _ => {
+                    let Some(rest) = text.get(at..) else {
+                        return incomplete(Error::NoProgress);
+                    };
                     if regex && byte == b'r' {
-                        if let Some(literal) = regex_literal(&bytes[at..]) {
+                        if let Some(literal) = regex_literal(rest.as_bytes()) {
                             error = error.or(literal.error);
                             at += literal.len;
                             continue;
                         }
                     }
-                    let rest = &text[at..];
                     let len = token_len(rest);
                     if len == 0 || !rest.is_char_boundary(len) {
                         return incomplete(Error::NoProgress);

@@ -455,7 +455,7 @@ mod termination {
 
     impl Alphabet {
         fn new() -> Alphabet {
-            let kinds: Vec<SyntaxKind> = (SyntaxKind::EOF as u16 + 1..=SyntaxKind::SHEBANG as u16)
+            let kinds: Vec<SyntaxKind> = (SyntaxKind::EOF.raw() + 1..=SyntaxKind::SHEBANG.raw())
                 .map(SyntaxKind::from)
                 .filter(|&kind| !kind.is_trivia())
                 .collect();

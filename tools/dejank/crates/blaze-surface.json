@@ -1,5 +1,6 @@
 {
   "crate": "blaze-surface",
+  "edition_2026_11_ready": false,
   "status": "dirty",
   "wave": 3,
   "last_pr": 4170,
@@ -139,6 +140,7 @@
     "H351 P2 files under crates/blaze-surface/src include column.rs, crate_graph.rs, crate_root.rs, crate_root/in_place.rs, file_items.rs, impl_index.rs, impl_row.rs, key_index.rs, lang_items.rs, lib.rs, macro_def.rs, module_decls.rs, module_scope.rs, names.rs, scratch.rs, shape.rs, through_scratch.rs.",
     "H391 Replaced record_offset! and its unsafe raw field projections with const lookups through the same blaze_format::declared::Reflected metadata as record! and field!. Unknown fields fail at compile time. Removed an unused default Sources::open argument binding. Kept byte_enum! for enum declarations, byte conversions and record implementations. RecordBytes still crosses the writer and downstream crate boundary. Static review only, no compilation or tests.",
     "H391 P2 files under crates/blaze-surface/src include lib.rs, crate_graph.rs, crate_root.rs, file_items.rs, impl_index.rs, key_index.rs, lang_items.rs, macro_def.rs, module_decls.rs, module_scope.rs, names.rs, through.rs.",
-    "H423 Corrected RecordBytes documentation to reflect Writer's standard vector and its downstream users. The only macro, byte_enum!, generates enum declarations, conversions and record implementations. Static review only, no compilation or tests."
+    "H423 Corrected RecordBytes documentation to reflect Writer's standard vector and its downstream users. The only macro, byte_enum!, generates enum declarations, conversions and record implementations. Static review only, no compilation or tests.",
+    "H449 Removed all 43 numeric casts from tests. Retained byte_enum! because 28 enums share its wire tags, schema hashes, validation and unsafe Portable and Record implementations. Other blockers include blaze_format record! and field! calls, production std::vec::Vec in column.rs (RecordBytes), expect in column.rs and feature-gated testing.rs, and unchecked indexing in crate_graph.rs and impl_row.rs. Static review only."
   ]
 }

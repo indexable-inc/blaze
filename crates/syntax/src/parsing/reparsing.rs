@@ -1355,8 +1355,8 @@ enum Foo {
     /// Random edits of real files, each reparse the parse of the edited text: in full and as an
     /// outline.
     #[test]
-    fn reparse_random_edits() {
-        let root = test_utils::project_root().into_std_path_buf();
+    fn reparse_random_edits() -> std::io::Result<()> {
+        let root = test_utils::repo_root()?;
         let mut files = Vec::new();
         for dir in ["crates/syntax/src", "crates/parser/src"] {
             collect_rs(&root.join(dir), &mut files);
@@ -1368,7 +1368,7 @@ enum Foo {
         assert!(files.len() > 100, "the sources and test data of syntax and parser");
         let mut rng = SplitMix64::new(0x2545_f491_4f6c_dd1d);
         for file in &files {
-            let text = std::fs::read_to_string(file).unwrap();
+            let text = std::fs::read_to_string(file)?;
             let edits = if text.len() > 20_000 { 2 } else { 6 };
             let full = SourceFile::parse(&text, Edition::CURRENT);
             let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
@@ -1396,20 +1396,21 @@ enum Foo {
                 }
             }
         }
+        Ok(())
     }
 
     /// Several random edits of real files at once, made into one parse by `reparse_to` from the
     /// parse before them: the parse of the text after them, in full and as an outline, sharing
     /// that text.
     #[test]
-    fn reparse_to_random_edits() {
-        let root = test_utils::project_root().into_std_path_buf();
+    fn reparse_to_random_edits() -> std::io::Result<()> {
+        let root = test_utils::repo_root()?;
         let mut files = Vec::new();
         collect_rs(&root.join("crates/syntax/src"), &mut files);
         files.sort();
         let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
         for file in &files {
-            let text = std::fs::read_to_string(file).unwrap();
+            let text = std::fs::read_to_string(file)?;
             let full = SourceFile::parse(&text, Edition::CURRENT);
             let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
             hash_large(&full);
@@ -1440,19 +1441,20 @@ enum Foo {
                 }
             }
         }
+        Ok(())
     }
 
     /// Random disjoint edits of real files made at once by `reparse_all`: the parse of the text
     /// after them, and the one `reparse` makes of them edit by edit, in full and as an outline.
     #[test]
-    fn reparse_all_random_edits() {
-        let root = test_utils::project_root().into_std_path_buf();
+    fn reparse_all_random_edits() -> std::io::Result<()> {
+        let root = test_utils::repo_root()?;
         let mut files = Vec::new();
         collect_rs(&root.join("crates/syntax/src"), &mut files);
         files.sort();
         let mut rng = SplitMix64::new(0x6a09_e667_f3bc_c908);
         for file in &files {
-            let text = std::fs::read_to_string(file).unwrap();
+            let text = std::fs::read_to_string(file)?;
             let full = SourceFile::parse(&text, Edition::CURRENT);
             let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
             hash_large(&full);
@@ -1499,6 +1501,7 @@ enum Foo {
                 }
             }
         }
+        Ok(())
     }
 
     /// The edit between two texts is the one that makes the first the second, at character

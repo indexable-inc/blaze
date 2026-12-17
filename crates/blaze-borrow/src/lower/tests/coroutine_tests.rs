@@ -201,7 +201,7 @@ fn checked(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> Checked<'static> {
 /// The type of the record whose node is `Adt(adt, ..)` (each fixture has one instance).
 fn adt_ty(c: &Checked<'_>, adt: ItemKey) -> Option<PTy> {
     let view = c.types.view();
-    view.nodes().position(|n| matches!(*n, PNode::Adt(k, _) if k == adt)).map(|i| PTy(i as u32))
+    view.nodes().position(|n| matches!(*n, PNode::Adt(k, _) if k == adt)).map(|i| PTy(u32::try_from(i).unwrap()))
 }
 
 /// `fn owner() { spawn(async { inner }); }`: the fixture, its record, the block, the facts.
@@ -321,7 +321,7 @@ fn cancellation_shares_one_block_per_binding_delta() {
             loop {
                 remaining = remaining.checked_sub(1).expect("acyclic cancellation path");
                 let ops = l.flow.blocks[block.index()];
-                for stmt in &l.flow.stmts[ops.start as usize..ops.end as usize] {
+                for stmt in &l.flow.stmts[crate::index32(ops.start)..crate::index32(ops.end)] {
                     if let StmtKind::StorageDead(local) = stmt.kind {
                         if matches!(l.identity[local.index()], Identity::Binding(_)) {
                             path.push((block, local));

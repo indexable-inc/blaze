@@ -459,8 +459,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "parser event count exceeds u32")]
     fn event_end_cannot_wrap_to_zero() {
-        assert_eq!(next_event_end(u32::MAX as usize - 1), u32::MAX);
-        next_event_end(u32::MAX as usize);
+        assert_eq!(next_event_end(crate::wide(u32::MAX) - 1), u32::MAX);
+        next_event_end(crate::wide(u32::MAX));
     }
 
     #[test]
@@ -504,7 +504,7 @@ mod tests {
             unreachable!("a block's parse leaves no lazy {kind:?}")
         }
         fn last_token(&self, end: u32, input: Tokens<'_>) -> Option<SyntaxKind> {
-            end.checked_sub(1).map(|at| input.kind(at as usize))
+            end.checked_sub(1).map(|at| input.kind(crate::wide(at)))
         }
     }
 

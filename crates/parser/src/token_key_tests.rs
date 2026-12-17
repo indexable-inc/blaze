@@ -339,7 +339,7 @@ fn places_refuse_partial_characters_in_both_directions() {
     let text = "fn café";
     for (lo, hi) in [(0, 4), (4, 4), (4, 5)] {
         let place = TokenPlace { first: 1, last: 1, inside: Some((lo, hi)) };
-        let range = 3 + lo as usize..3 + hi as usize;
+        let range = 3 + crate::wide(lo)..3 + crate::wide(hi);
         let error = PlaceError::NotCharBoundary { token: 1, at: 4 };
         assert_eq!(TokenPlace::from_bytes(text, EDITION, range), Err(error));
         assert_eq!(place.to_bytes(text, EDITION), Err(error));

@@ -372,13 +372,18 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[inline(always)]
+    fn remaining(&self) -> &'a [u8] {
+        self.bytes.get(self.pos..).unwrap_or_default()
+    }
+
     fn eat_until(&mut self, byte: u8) {
-        let found = find_byte(self.cpu, &self.bytes[self.pos..], byte);
+        let found = find_byte(self.cpu, self.remaining(), byte);
         self.pos = found.map_or(self.bytes.len(), |index| self.pos + index);
     }
 
     fn starts_with(&self, prefix: &[u8]) -> bool {
-        self.bytes[self.pos..].starts_with(prefix)
+        self.remaining().starts_with(prefix)
     }
 
     /// `eat_while(is_id_continue)`: ASCII by mask, then a character at a time past each
@@ -386,7 +391,7 @@ impl<'a> Cursor<'a> {
     #[inline(always)]
     fn eat_id_continue(&mut self) {
         loop {
-            self.pos += scan_ascii_ident_continue(self.cpu, &self.bytes[self.pos..]);
+            self.pos += scan_ascii_ident_continue(self.cpu, self.remaining());
             match self.bytes.get(self.pos) {
                 Some(&byte) if byte >= 0x80 => {
                     let c = self.first();
@@ -442,7 +447,7 @@ impl<'a> Cursor<'a> {
         self.eat_while(|ch| ch != '\n' && is_horizontal_whitespace(ch));
         let invalid_infostring = self.first() != '\n';
 
-        let rest = &self.bytes[self.pos..];
+        let rest = self.remaining();
         if let Some(closing) = find_fence(rest, length_opening) {
             self.pos += closing + 1 + length_opening;
             self.eat_until(b'\n');
@@ -492,7 +497,7 @@ impl<'a> Cursor<'a> {
 
     fn whitespace(&mut self) -> TokenKind {
         loop {
-            let rest = self.bytes.get(self.pos..).unwrap_or_default();
+            let rest = self.remaining();
             self.pos += if self.cpu.path == Path::Scalar {
                 scalar_oracle::skip_ascii_whitespace(rest)
             } else {
@@ -797,7 +802,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_decimal_digits(&mut self) {
-        let rest = &self.bytes[self.pos..];
+        let rest = self.remaining();
         self.pos += if self.cpu.path == Path::Scalar {
             scalar_oracle::scan_ascii_digits_or_underscore(rest)
         } else {
@@ -810,7 +815,7 @@ impl<'a> Cursor<'a> {
     fn eat_required_digits(&mut self) -> bool {
         if self.bytes.get(self.pos) == Some(&b'_') {
             self.pos += 1;
-            let rest = &self.bytes[self.pos..];
+            let rest = self.remaining();
             self.pos += if self.cpu.path == Path::Scalar {
                 scalar_oracle::count_leading_byte(rest, b'_', rest.len())
             } else {
@@ -858,7 +863,7 @@ impl<'a> Cursor<'a> {
     fn eat_hexadecimal_digits_scalar(&mut self, has_digits: bool) -> bool {
         let mut flags = 0u8;
         while let Some(&byte) = self.bytes.get(self.pos) {
-            let class = HEX_BYTE[usize::from(byte)];
+            let Some(&class) = HEX_BYTE.get(usize::from(byte)) else { break };
             if class == 0 {
                 break;
             }
@@ -889,11 +894,12 @@ impl<'a> Cursor<'a> {
 /// Class of a byte inside a hexadecimal literal: `0` = stop, `1` = `_`, `2` = hex digit.
 const HEX_BYTE: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < table.len() {
-        let byte = i.to_le_bytes()[0];
-        table[i] = if byte == b'_' { 1 } else if byte.is_ascii_hexdigit() { 2 } else { 0 };
-        i += 1;
+    let mut rest = table.as_mut_slice();
+    let mut byte = 0u8;
+    while let Some((slot, tail)) = rest.split_first_mut() {
+        *slot = if byte == b'_' { 1 } else if byte.is_ascii_hexdigit() { 2 } else { 0 };
+        rest = tail;
+        byte = byte.wrapping_add(1);
     }
     table
 };
@@ -908,10 +914,10 @@ enum Prefix {
 /// start only at a newline.
 fn find_fence(rest: &[u8], length: usize) -> Option<usize> {
     let mut from = 0;
-    while let Some(found) = memchr(b'\n', &rest[from..]) {
+    while let Some(found) = memchr(b'\n', rest.get(from..)?) {
         let newline = from + found;
-        let dashes = &rest[newline + 1..];
-        if dashes.len() >= length && dashes[..length].iter().all(|&b| b == b'-') {
+        let dashes = rest.get(newline + 1..)?;
+        if dashes.get(..length).is_some_and(|run| run.iter().all(|&b| b == b'-')) {
             return Some(newline);
         }
         from = newline + 1;
@@ -925,11 +931,11 @@ fn dashes_alone(rest: &[u8]) -> Option<usize> {
     let mut base = 0;
     let mut left = rest;
     while let Some(closing) = memmem::find(left, b"---") {
-        let line_start = memrchr(b'\n', &left[..closing]).map_or(0, |i| i + 1);
-        if left[line_start..closing].iter().all(|&b| b == b' ' || b == b'\t') {
+        let line_start = memrchr(b'\n', left.get(..closing)?).map_or(0, |i| i + 1);
+        if left.get(line_start..closing)?.iter().all(|&b| b == b' ' || b == b'\t') {
             return Some(closing + base);
         }
-        left = &left[closing + 3..];
+        left = left.get(closing + 3..)?;
         base += closing + 3;
     }
     None

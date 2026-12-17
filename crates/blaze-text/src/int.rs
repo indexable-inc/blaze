@@ -11,6 +11,7 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_hex::{LOWER, UPPER};
 
 use crate::ascii::Ascii;
+use crate::parse::{self, IntSyntax, Parse, ParseError, ParseInt};
 use crate::plant::TextPlant;
 
 /// Room for any integer in any form here: 128 binary digits.
@@ -144,10 +145,22 @@ pub(crate) fn table(upper: bool) -> &'static [u8; 16] {
     }
 }
 
-// All output forms share one list of integer widths. Each signed integer uses
+// Input and output share one list of integer widths. Each signed integer uses
 // its unsigned partner's widening for the decimal path up to 64 bits.
-macro_rules! integer_writers {
+macro_rules! integers {
     (@forms $($int:ident),+) => {$(
+        impl<'a> Parse<'a> for $int {
+            #[inline]
+            fn parse(text: &'a str) -> Result<(Self, &'a str), ParseError> {
+                Self::parse_with(text, IntSyntax::DECIMAL)
+            }
+
+            #[inline]
+            fn parse_whole(text: &'a str) -> Result<Self, ParseError> {
+                parse::whole_integer(text)
+            }
+        }
+
         impl crate::Show for $int {
             #[inline]
             fn show<P: crate::Put + ?Sized>(&self, out: &mut P) {
@@ -161,8 +174,34 @@ macro_rules! integer_writers {
             }
         }
     )+};
+    (@pair $u:ident, $t:ident) => {
+        integers!(@forms $u, $t);
+
+        impl ParseInt for $u {
+            #[inline]
+            fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
+                let over = ParseError { at: 0, expected: concat!("an integer that fits in ", stringify!($u)) };
+                let (n, _, rest) = parse::magnitude(text, syntax, false, over, $u::checked_mul, $u::checked_add)?;
+                Ok((n, rest))
+            }
+        }
+
+        impl ParseInt for $t {
+            #[inline]
+            fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
+                let over = ParseError { at: 0, expected: concat!("an integer that fits in ", stringify!($t)) };
+                let (n, negative, rest) = parse::magnitude(text, syntax, true, over, $u::checked_mul, $u::checked_add)?;
+                let zero: $t = 0;
+                let value = match negative {
+                    true => zero.checked_sub_unsigned(n),
+                    false => zero.checked_add_unsigned(n),
+                };
+                Ok((value.ok_or(over)?, rest))
+            }
+        }
+    };
     ($($u:ident, $t:ident, $widen:path;)*) => {$(
-        integer_writers!(@forms $u, $t);
+        integers!(@pair $u, $t);
 
         impl sealed::Sealed for $u {}
         impl Integer for $u {
@@ -208,7 +247,7 @@ macro_rules! integer_writers {
     )*};
 }
 
-integer_writers! {
+integers! {
     u8, i8, u64::from;
     u16, i16, u64::from;
     u32, i32, u64::from;
@@ -216,7 +255,7 @@ integer_writers! {
     usize, isize, blaze_int::Cast::<usize, u64>::widen;
 }
 
-integer_writers!(@forms u128, i128);
+integers!(@pair u128, i128);
 
 impl sealed::Sealed for u128 {}
 impl Integer for u128 {

@@ -249,7 +249,8 @@ mod tests {
         for start in 0..=6 {
             for end in 0..=6 {
                 let slice = inner.try_slice(TextSize::new(start)..TextSize::new(end));
-                let expected = "🦀z".get(start as usize..end as usize);
+                let range = usize::try_from(start).unwrap()..usize::try_from(end).unwrap();
+                let expected = "🦀z".get(range);
                 assert_eq!(slice.as_ref().map(SyntaxText::as_str), expected);
                 if let Some(slice) = slice {
                     let mut chunks = String::new();

@@ -30,7 +30,7 @@ pub(super) fn item(n: u32) -> ItemKey {
 /// The number [`item`] put in `key`.
 fn number(key: ItemKey) -> usize {
     let b = key.0.0;
-    u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize
+    crate::column::wide(u32::from_le_bytes([b[8], b[9], b[10], b[11]]))
 }
 
 pub(super) fn heap() -> Alloc<'static> {
@@ -196,7 +196,7 @@ fn vis(tape: &Tape) -> Visibility {
         0 => Visibility::Public,
         1 => Visibility::Crate(K1),
         2 => Visibility::Crate(K2),
-        _ => Visibility::Restricted(item(MODULES[tape.below(4, "restricted to") as usize])),
+        _ => Visibility::Restricted(item(MODULES[tape.index(4, "restricted to")])),
     }
 }
 
@@ -210,14 +210,14 @@ pub(super) fn draw(tape: &Tape) -> ScratchVec<'static, Spec> {
 }
 
 fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'static> {
-    let n = 1 + tape.below(300, "sources") as u32;
+    let n = 1 + u32::try_from(tape.below(300, "sources")).unwrap();
     let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
     for i in 0..n {
         let kind = if i == 0 { 9 } else { tape.below(10, "kind") };
         let spec = match kind {
             0 => Spec::Value(None),
             1 | 2 => {
-                let def = Def::module(item(200_000 + tape.below(3, "def") as u32));
+                let def = Def::module(item(200_000 + u32::try_from(tape.below(3, "def")).unwrap()));
                 let state = if tape.coin("ambiguous") {
                     BindingState::Ambiguous(AmbiguityKind::GlobVsGlob)
                 } else {
@@ -229,7 +229,7 @@ fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'stat
             _ => {
                 let mut edges = ScratchVec::new_in(alloc);
                 for _ in 0..tape.below(6, "edges") {
-                    let to = tape.below(u64::from(n), "edge to") as u32;
+                    let to = u32::try_from(tape.below(u64::from(n), "edge to")).unwrap();
                     edges.push(GlobEdge { source: Def::module(item(to)), vis: vis(tape), expansion: 0 });
                 }
                 let mut chain = ScratchVec::new_in(alloc);

@@ -7,6 +7,7 @@
 
 use blaze_format_core::{Part, Record, SchemaHash, Slice};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+pub(crate) use blaze_own::blaze_int::idx as at;
 use blaze_surface::{DefSite, Edition, Transparency};
 use parser::SyntaxKind;
 
@@ -126,10 +127,10 @@ impl Ctx {
     }
 
     /// The edition used by blaze-expand's emit_words, including transparent marks.
-    pub(crate) fn edition(self, nodes: &[NodeRow]) -> Edition {
+    pub(crate) fn edition(self, nodes: &[NodeRow]) -> Option<Edition> {
         match self.node() {
-            Some(index) => nodes[at(index)].edition,
-            None => self.root_edition().expect("a root context is an edition"),
+            Some(index) => Some(nodes.get(at(index))?.edition),
+            None => self.root_edition(),
         }
     }
 }
@@ -353,8 +354,9 @@ pub(crate) fn check_word(word: u32, edition: Edition) -> Result<SyntaxKind, &'st
         Ok(known) if known != fields => return Err("a word with bits set that no field uses"),
         Ok(_) => {}
     }
-    let extensions = u8::try_from((word & EXTENSION_BITS) >> EXTENSIONS_SHIFT)
-        .map_err(|_| "the parser extension field exceeds a byte")?;
+    let Ok(extensions) = u8::try_from((word & EXTENSION_BITS) >> EXTENSIONS_SHIFT) else {
+        return Err("the parser extension field exceeds a byte");
+    };
     if parser::Extensions::from_bits(extensions).is_none() {
         return Err("a word marked with syntax extensions that are none");
     }
@@ -400,22 +402,17 @@ pub(crate) fn needs_lexeme(kind: SyntaxKind) -> bool {
 }
 
 /// The bytes of lexeme `k` of a table cut by `ends`.
-pub(crate) fn lexeme_span(ends: &[u32], k: usize) -> core::ops::Range<usize> {
+pub(crate) fn lexeme_span(ends: &[u32], k: usize) -> Option<core::ops::Range<usize>> {
     let start = match k {
         0 => 0,
-        k => at(ends[k - 1]),
+        k => at(*ends.get(k - 1)?),
     };
-    start..at(ends[k])
-}
-
-/// `value` as an index.
-pub(crate) fn at(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on")
+    Some(start..at(*ends.get(k)?))
 }
 
 /// `value` as a record's count.
-pub(crate) fn wide(value: usize) -> u64 {
-    u64::try_from(value).expect("a usize fits a u64 on every target blaze runs on")
+pub(crate) const fn wide(value: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(value)
 }
 
 /// Full records must balance. Views may start or end inside a pair. Keep the walk
@@ -436,7 +433,8 @@ pub(crate) fn fits_mark_depth(mut parent: Ctx, earlier: &[NodeRow]) -> bool {
             return false;
         }
         remaining -= 1;
-        parent = Ctx::from_raw(earlier[i].parent);
+        let Some(node) = earlier.get(i) else { return false };
+        parent = Ctx::from_raw(node.parent);
     }
     true
 }
@@ -447,7 +445,7 @@ pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(
     let mut next = 0;
     for (i, &word) in words.iter().enumerate() {
         let kind = parser::word_kind(word);
-        let token = u32::try_from(i).map_err(|_| (u32::MAX, "too many tokens"))?;
+        let Ok(token) = u32::try_from(i) else { return Err((u32::MAX, "too many tokens")) };
         // words_range marks the next emitted word after any invisible opener.
         // Even an empty group marks it, unless the group is at EOF.
         let first = next;
@@ -458,17 +456,16 @@ pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(
             return Err((token, "the parser fragment bit disagrees with the invisible groups"));
         }
         if kind.is_l_delimiter() {
-            if depth == NESTING {
-                return Err((token, "delimiter nesting exceeds 1024"));
-            }
-            stack[depth] = token;
+            *stack.get_mut(depth).ok_or((token, "delimiter nesting exceeds 1024"))? = token;
             depth += 1;
         } else if kind.is_r_delimiter() {
             if depth == 0 {
                 return Err((token, "a closing delimiter without an opener"));
             }
             depth -= 1;
-            let open = parser::word_kind(words[at(stack[depth])]);
+            let open = stack.get(depth).and_then(|&i| words.get(at(i)))
+                .ok_or((token, "missing delimiter opener"))?;
+            let open = parser::word_kind(*open);
             if !matches!((open, kind),
                 (SyntaxKind::L_CURLY, SyntaxKind::R_CURLY)
                 | (SyntaxKind::L_BRACK, SyntaxKind::R_BRACK)
@@ -478,8 +475,8 @@ pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(
             }
         }
     }
-    if depth != 0 {
-        return Err((stack[depth - 1], "an unclosed delimiter"));
+    if let Some(&open) = stack.get(..depth).and_then(|active| active.last()) {
+        return Err((open, "an unclosed delimiter"));
     }
     Ok(())
 }
@@ -491,13 +488,13 @@ pub(crate) fn check_groups(words: &[u32], groups: &[TokenRange]) -> Result<(), (
         return Ok(());
     }
     let mut stack = [(0u32, 0u32); NESTING];
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut visible = 0u32;
     let mut next = 0;
     for pos in 0..=words.len() {
-        while depth != 0 {
-            let (row, entry) = stack[depth - 1];
-            if at(groups[at(row)].end) != pos {
+        while let Some(&(row, entry)) = stack.get(..depth).and_then(|active| active.last()) {
+            let group = groups.get(at(row)).ok_or((row, "missing invisible group"))?;
+            if at(group.end) != pos {
                 break;
             }
             if visible != entry {
@@ -509,15 +506,16 @@ pub(crate) fn check_groups(words: &[u32], groups: &[TokenRange]) -> Result<(), (
             if at(group.start) != pos {
                 break;
             }
-            let row = u32::try_from(next).map_err(|_| (u32::MAX, "too many groups"))?;
-            if depth != 0 && group.end > groups[at(stack[depth - 1].0)].end {
-                return Err((row, "an invisible group crosses its parent"));
+            let Ok(row) = u32::try_from(next) else { return Err((u32::MAX, "too many groups")) };
+            if let Some(&(parent, _)) = stack.get(..depth).and_then(|active| active.last()) {
+                let outer = groups.get(at(parent)).ok_or((parent, "missing invisible group"))?;
+                if group.end > outer.end {
+                    return Err((row, "an invisible group crosses its parent"));
+                }
             }
-            if depth == NESTING {
-                return Err((row, "invisible group nesting exceeds 1024"));
-            }
+            let slot = stack.get_mut(depth).ok_or((row, "invisible group nesting exceeds 1024"))?;
             if !group.is_empty() {
-                stack[depth] = (row, visible);
+                *slot = (row, visible);
                 depth += 1;
             }
             next += 1;
@@ -531,8 +529,10 @@ pub(crate) fn check_groups(words: &[u32], groups: &[TokenRange]) -> Result<(), (
             visible += 1;
         } else if kind.is_r_delimiter() {
             visible -= 1;
-            if depth != 0 && visible < stack[depth - 1].1 {
-                return Err((stack[depth - 1].0, "an invisible group closes an outer delimiter"));
+            if let Some(&(row, entry)) = stack.get(..depth).and_then(|active| active.last()) {
+                if visible < entry {
+                    return Err((row, "an invisible group closes an outer delimiter"));
+                }
             }
         }
     }

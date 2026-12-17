@@ -1856,7 +1856,7 @@ fn cyclic_facts_match_worklist_at_every_point() {
     assert!(live_steps > 0 && active_steps > 0, "liveness={live_steps}, activation={active_steps}");
     assert_eq!(reference.squaring_steps(), (0, 0));
     for s in 0..flow.stmts.len() {
-        let stmt = Stmt(s as u32);
+        let stmt = Stmt(crate::low32(s));
         assert_eq!(clean.is_active(&flow, stmt, loan), reference.is_active(&flow, stmt, loan));
         for point in [Point::start(stmt), Point::mid(stmt)] {
             for origin in [issued, alias, bridge] {
@@ -2262,7 +2262,7 @@ fn close_csr<A: Allocator + Copy>(
     let (mut head, mut tail, mut len) = (0usize, 0usize, 0usize);
     for x in 0..origins {
         if !outgoing.row(x).is_empty() && rows.row(x).iter().any(|&w| w != 0) {
-            queue[tail] = Origin(x as u32);
+            queue[tail] = Origin(crate::low32(x));
             tail += 1;
             if tail == origins {
                 tail = 0;
@@ -2271,7 +2271,7 @@ fn close_csr<A: Allocator + Copy>(
             queued[x] = true;
         }
     }
-    let limit = (origins + origins * cols) as u64;
+    let limit = crate::count64(origins + origins * cols);
     let mut pops = 0u64;
     while len > 0 {
         if pops >= limit {
@@ -2360,7 +2360,7 @@ fn subset_is_cyclic<A: Allocator>(out: &Csr<Origin, A>, origins: usize) -> bool 
 /// does not hold is `UnprovenOutlives`. The two planted controls bend exactly this table.
 #[cfg(test)]
 fn known_closure<A: Allocator + Copy>(flow: &Flow<A>, plant: Plant, alloc: A) -> Result<Bits<A>, Bound> {
-    let o = flow.origins as usize;
+    let o = crate::wide(flow.origins);
     let mut known = Bits::new_in(o, o, alloc);
     for x in 0..o {
         known.set(x, x);
@@ -2805,7 +2805,7 @@ pub(crate) fn tier_two_validated<A: Allocator + Copy>(
     #[cfg(test)]
     if let Ok(found) = &result {
         let points = 2usize.saturating_mul(flow.stmts.len());
-        let o = flow.origins as usize;
+        let o = crate::wide(flow.origins);
         let nl = flow.loans.len();
         // Cross-check against the dense `O(P * O * (O + L))` pointwise oracle whenever its dense
         // tables fit comfortably in memory (covers all unit and `blaze-sim` property tests).
@@ -2843,11 +2843,11 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
     alloc: A,
     cells: &mut u64,
 ) -> Result<Vec<BorrowFinding, A>, Bound> {
-    let (n, o, nl) = (flow.stmts.len(), flow.origins as usize, flow.loans.len());
+    let (n, o, nl) = (flow.stmts.len(), crate::wide(flow.origins), flow.loans.len());
     let points = 2 * n;
     let mut subset = Bits::new_in(points, o * o, alloc);
     let mut contains = Bits::new_in(points, o * nl, alloc);
-    let live = |p: usize, x: usize| facts.is_live(flow, Point(p as u32), Origin(x as u32));
+    let live = |p: usize, x: usize| facts.is_live(flow, Point(crate::low32(p)), Origin(crate::low32(x)));
     // subset(O1, O2, P) :- subset_base(O1, O2, P).
     for &(s, from, into) in flow.subsets.iter() {
         subset.set(Point::mid(s).index(), from.index() * o + into.index());
@@ -2856,7 +2856,7 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
     for (l, row) in flow.loans.iter().enumerate() {
         contains.set(Point::mid(row.at).index(), row.origin.index() * nl + l);
     }
-    let limit = (points * (o * o + o * nl) + 1) as u64;
+    let limit = crate::count64(points * (o * o + o * nl) + 1);
     let mut passes = 0u64;
     loop {
         passes += 1;
@@ -2870,10 +2870,10 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
             loop {
                 let mut grew = false;
                 for a in 0..o {
-                    *cells += o as u64;
+                    *cells += crate::count64(o);
                     for b in 0..o {
                         if subset.get(p, a * o + b) {
-                            *cells += o as u64;
+                            *cells += crate::count64(o);
                             for c in 0..o {
                                 if subset.get(p, b * o + c) {
                                     grew |= subset.set(p, a * o + c);
@@ -2890,11 +2890,11 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
             // origin_contains_loan_on_entry(O2, L, P) :- ..(O1, L, P), subset(O1, O2, P).
             // subset is closed at P, so one round suffices.
             for a in 0..o {
-                *cells += o as u64;
+                *cells += crate::count64(o);
                 for b in 0..o {
                     if subset.get(p, a * o + b) {
                         let (from, into) = if plant == Plant::TierTwoReversed { (b, a) } else { (a, b) };
-                        *cells += nl as u64;
+                        *cells += crate::count64(nl);
                         for l in 0..nl {
                             if contains.get(p, from * nl + l) {
                                 changed |= contains.set(p, into * nl + l);
@@ -2904,12 +2904,12 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
                 }
             }
             // The cfg_edge rules: Start(s) -> Mid(s); Mid(s) -> Start of each successor.
-            let s = Stmt((p / 2) as u32);
+            let s = Stmt(crate::low32(p / 2));
             let is_start = p % 2 == 0;
             let mut edge = |q: usize| {
                 // subset(O1, O2, Q) :- subset(O1, O2, P), cfg_edge(P, Q), live(O1, Q), live(O2, Q).
                 for a in 0..o {
-                    *cells += o as u64;
+                    *cells += crate::count64(o);
                     for b in 0..o {
                         if subset.get(p, a * o + b) && live(q, a) && live(q, b) {
                             changed |= subset.set(q, a * o + b);
@@ -2918,10 +2918,10 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
                 }
                 // ..(O, L, Q) :- ..(O, L, P), !loan_killed_at(L, P), cfg_edge(P, Q), live(O, Q).
                 for a in 0..o {
-                    *cells += nl as u64;
+                    *cells += crate::count64(nl);
                     for l in 0..nl {
                         if contains.get(p, a * nl + l)
-                            && !(is_start && kills(flow, s, Loan(l as u32)))
+                            && !(is_start && kills(flow, s, Loan(crate::low32(l))))
                             && live(q, a)
                         {
                             changed |= contains.set(q, a * nl + l);
@@ -2941,7 +2941,7 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
     }
     let mut out = Vec::new_in(alloc);
     for s in 0..n {
-        let stmt = Stmt(s as u32);
+        let stmt = Stmt(crate::low32(s));
         let p = Point::start(stmt);
         for l in 0..nl {
             // loan_live_at(L, P) :- origin_contains_loan_on_entry(O, L, P), live(O, P).
@@ -2949,7 +2949,7 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
             let live_at = (0..o).any(|x| {
                 contains.get(p.index(), x * nl + l) && live(p.index(), x)
             });
-            if live_at && invalidated(flow, facts, stmt, Loan(l as u32)) {
+            if live_at && invalidated(flow, facts, stmt, Loan(crate::low32(l))) {
                 // The loan reaches the return place: at some point an origin of local 0 holds
                 // it (the value returned borrows it, wherever the loan's end falls; a block's
                 // value is often moved into local 0 after its locals' storage ended).
@@ -2958,7 +2958,7 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
                 });
                 out.push(BorrowFinding::Invalidated {
                     at: p,
-                    loan: Loan(l as u32),
+                    loan: Loan(crate::low32(l)),
                     span: flow.stmts[s].span,
                     returned,
                 });
@@ -2980,9 +2980,9 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
                     && reported.set(a, b)
                 {
                     out.push(BorrowFinding::UnprovenOutlives {
-                        at: Point(p as u32),
-                        from: Origin(a as u32),
-                        into: Origin(b as u32),
+                        at: Point(crate::low32(p)),
+                        from: Origin(crate::low32(a)),
+                        into: Origin(crate::low32(b)),
                         span: flow.stmts[p / 2].span,
                     });
                 }

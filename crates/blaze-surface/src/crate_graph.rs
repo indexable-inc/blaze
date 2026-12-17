@@ -846,7 +846,7 @@ mod tests {
         let bytes = build_crate_graph(&[], blaze_own::testing::heap().alloc()).unwrap();
         let bytes = Aligned::copy_from(&bytes);
         assert!(CrateGraphView::read(&bytes).unwrap().is_empty());
-        let root = blaze_format::header(&bytes).unwrap().root as usize;
+        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
         reject(&bytes, root + offset_of!(GraphRoot, edges), &i32::MAX.to_le_bytes());
     }
 
@@ -859,25 +859,25 @@ mod tests {
         }
         let mut longer = bytes.to_vec();
         longer.extend_from_slice(&[0; blaze_format::ALIGN]);
-        let len = longer.len() as u64;
+        let len = u64::try_from(longer.len()).unwrap();
         let len_at = offset_of!(blaze_format::Header, len);
         longer[len_at..len_at + 8].copy_from_slice(&len.to_le_bytes());
         assert!(CrateGraphView::read(&Aligned::copy_from(&longer)).is_err());
-        let root = blaze_format::header(&bytes).unwrap().root as usize;
+        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
         reject(&bytes, root + offset_of!(GraphRoot, words), &u32::MAX.to_le_bytes());
         reject(&bytes, root + offset_of!(GraphRoot, names) + 4, &u32::MAX.to_le_bytes());
         reject(&bytes, root + offset_of!(GraphRoot, names) + 4, &4u32.to_le_bytes());
         let field = root + offset_of!(GraphRoot, dependents);
-        let closure = at_of_record(&view.closure[0], &bytes) as i32;
-        reject(&bytes, field, &(closure - field as i32).to_le_bytes());
-        let last = at_of_record(&view.crates[3], &bytes) as usize;
+        let closure = i32::try_from(at_of_record(&view.closure[0], &bytes)).unwrap();
+        reject(&bytes, field, &(closure - i32::try_from(field).unwrap()).to_le_bytes());
+        let last = usize::try_from(at_of_record(&view.crates[3], &bytes)).unwrap();
         for start in [0u32, 1, 3, u32::MAX] {
             reject(&bytes, last + offset_of!(CrateRow, edges_at), &start.to_le_bytes());
         }
         for len in [0u32, u32::MAX] {
             reject(&bytes, last + offset_of!(CrateRow, edges_len), &len.to_le_bytes());
         }
-        let second = at_of_record(&view.edges[1], &bytes) as usize;
+        let second = usize::try_from(at_of_record(&view.edges[1], &bytes)).unwrap();
         for start in [0u32, 2, u32::MAX] {
             reject(&bytes, second + offset_of!(EdgeRow, name_at), &start.to_le_bytes());
         }
@@ -885,7 +885,7 @@ mod tests {
             reject(&bytes, second + offset_of!(EdgeRow, name_len), &len.to_le_bytes());
         }
         for names in [b"aa", b"ba", b"a\xff"] {
-            reject(&bytes, at_of(view.names, &bytes) as usize, names);
+            reject(&bytes, usize::try_from(at_of(view.names, &bytes)).unwrap(), names);
         }
     }
 
@@ -919,17 +919,17 @@ mod tests {
     fn graph_rejects_bad_tags_indices_order_and_matrices() {
         let bytes = graph();
         let view = CrateGraphView::read(&bytes).unwrap();
-        let first = at_of_record(&view.crates[0], &bytes) as usize;
+        let first = usize::try_from(at_of_record(&view.crates[0], &bytes)).unwrap();
         reject(&bytes, first + offset_of!(CrateRow, edition), &0u16.to_le_bytes());
         reject(&bytes, first + offset_of!(CrateRow, flags), &16u16.to_le_bytes());
-        let edge = at_of_record(&view.edges[0], &bytes) as usize;
+        let edge = usize::try_from(at_of_record(&view.edges[0], &bytes)).unwrap();
         for flags in [8u32, 65536] {
             reject(&bytes, edge + offset_of!(EdgeRow, flags), &flags.to_le_bytes());
         }
         for dep in [2u32, 3, u32::MAX] {
             reject(&bytes, edge + offset_of!(EdgeRow, dep), &dep.to_le_bytes());
         }
-        let prefix = at_of_record(&view.prefixes[0], &bytes) as usize;
+        let prefix = usize::try_from(at_of_record(&view.prefixes[0], &bytes)).unwrap();
         reject(&bytes, prefix, &[2; 8]);
         for index in [1u32, u32::MAX] {
             reject(&bytes, prefix + offset_of!(PrefixRow, index), &index.to_le_bytes());
@@ -939,17 +939,17 @@ mod tests {
         reject(&reserved, first, &[0; 8]);
         // Even a consistent prefix index must not permit skipping a smaller ready crate.
         let mut reversed = bytes.to_vec();
-        let second = at_of_record(&view.crates[1], &bytes) as usize;
+        let second = usize::try_from(at_of_record(&view.crates[1], &bytes)).unwrap();
         reversed[first..first + 8].fill(2);
         reversed[second..second + 8].fill(1);
         let index = prefix + offset_of!(PrefixRow, index);
         reversed[index..index + 4].copy_from_slice(&1u32.to_le_bytes());
         reject(&reversed, index + core::mem::size_of::<PrefixRow>(), &0u32.to_le_bytes());
         for bits in [1u64, 4, 7, 5 | (1 << 63)] {
-            reject(&bytes, at_of_record(&view.closure[2], &bytes) as usize, &bits.to_le_bytes());
+            reject(&bytes, usize::try_from(at_of_record(&view.closure[2], &bytes)).unwrap(), &bits.to_le_bytes());
         }
         for bits in [9u64, 15, 13 | (1 << 63)] {
-            reject(&bytes, at_of_record(&view.dependents[0], &bytes) as usize, &bits.to_le_bytes());
+            reject(&bytes, usize::try_from(at_of_record(&view.dependents[0], &bytes)).unwrap(), &bits.to_le_bytes());
         }
     }
 }

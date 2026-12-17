@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn interpolation_progress_and_source_length_use_byte_offsets() {
-        let max = u32::MAX as usize;
+        let max = crate::wide(u32::MAX);
         assert!(source_len_fits(max));
         if let Some(oversized) = max.checked_add(1) {
             assert!(!source_len_fits(oversized));
@@ -1015,8 +1015,8 @@ mod tests {
     /// across checkpoints and for tokens longer than a packed length holds.
     #[test]
     fn packed_tokens_answer_as_a_walk() {
-        let long_string = format!("\"{}\"", "x".repeat(LONG as usize + 7));
-        let long_comment = format!("/*{}*/", "y".repeat(LONG as usize * 2));
+        let long_string = format!("\"{}\"", "x".repeat(crate::wide(LONG) + 7));
+        let long_comment = format!("/*{}*/", "y".repeat(crate::wide(LONG) * 2));
         let mut text = String::new();
         for i in 0..200 {
             text.push_str(&format!("fn f{i}(a: u32) -> u32 {{ a + {i} }} // {i}\n"));

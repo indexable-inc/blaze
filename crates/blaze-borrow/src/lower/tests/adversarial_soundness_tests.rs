@@ -189,7 +189,7 @@ impl Facts for AdvFacts {
             return Some(1);
         }
         if self.solve_result == Some(k) {
-            return [2, 1].get(v as usize).copied();
+            return [2, 1].get(crate::index32(v)).copied();
         }
         if self.pair_adt == Some(k) || self.s_adt == Some(k) {
             Some(2)
@@ -1174,7 +1174,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 UsingParam { name: Name::of("alloc"), param_index: 2, mutbl: Mutbl::Not },
             ]);
         } else if using_alloc && !matches!(action, LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling | RefContext) {
-            fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: (n - 1) as u32, mutbl: Mutbl::Not }]);
+            fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: u32::try_from(n - 1).unwrap(), mutbl: Mutbl::Not }]);
         }
         if action == RefContext {
             decls.func(owner, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs, output: unit, slots: &[P0] });
@@ -1643,7 +1643,7 @@ fn linear_enum_temporary_requires_full_by_value_destructuring() {
         }
         fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
             if k == self.result {
-                return [2, 1].get(v as usize).copied();
+                return [2, 1].get(crate::index32(v)).copied();
             }
             (k == self.order && v == 0).then_some(0)
         }

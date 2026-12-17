@@ -86,7 +86,7 @@ mod tool_attrs {
     #[test]
     fn known_names_classify_as_known() {
         for (i, k) in KNOWN.iter().enumerate() {
-            assert_eq!(classify(k.name), BlazeAttr::Known(i as u16), "{}", k.name);
+            assert_eq!(classify(k.name), BlazeAttr::Known(u16::try_from(i).unwrap()), "{}", k.name);
         }
     }
 

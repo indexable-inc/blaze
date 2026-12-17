@@ -1,5 +1,6 @@
 {
   "crate": "blaze-tokens",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4185,
@@ -102,6 +103,7 @@
     "H391 Tokens::slice and words return the rejected TokenRange on failure. Digest uses one validated subview. Forward parser::WordRefused from copy_words_into, borrow Input words in tests and reuse the original lexeme index on intern hits. Added inverted, past-end and empty subview cases. External digest, context and origin callers still require valid positions.",
     "H391 No local macro_rules definitions. Keep cap::CompactVec and the two private FrameMap tables. Growth can use a different live arena and must never deallocate the previous slab, whereas blaze_hash::cap::Map deallocates on growth. bstd is a test dependency. Static review only, no compilation or tests.",
     "H391 P2 files under crates/blaze-tokens/src include build.rs, tests.rs, view.rs.",
-    "H423 All macro_rules mentions describe input fragments. Token columns already use cap::CompactVec. Static review only, no compilation or tests."
+    "H423 All macro_rules mentions describe input fragments. Token columns already use cap::CompactVec. Static review only, no compilation or tests.",
+    "H449 Static audit only. Eliminated all 11 production .expect() calls and all 41 production unchecked indexing expressions across form.rs, build.rs, and view.rs while keeping blaze_format_core::record! declarations intact (matching blaze-c on edition = \"blaze-2026.11\") and preserving external caller signatures in blaze-expand and blaze-zir. Checked column growth and access, retained u32 view bounds and verified root bytes 0 through 3 against Edition. Ready for edition = \"blaze-2026.11\" (zero prod expect/unwrap, zero prod unchecked indexing, zero numeric casts, zero macro_rules! definitions, zero std or Deref). No compilation or tests."
   ]
 }

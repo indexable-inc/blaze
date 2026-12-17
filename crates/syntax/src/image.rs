@@ -372,7 +372,7 @@ mod tests {
     };
 
     use blaze_bytes::Bytes;
-    use test_utils::project_root;
+    use test_utils::repo_root;
 
     use super::{TREE_VERSION, read, write};
     use crate::{AstNode, Edition, Extensions, Parse, SourceFile, SyntaxNode, Text, tests::par_map};
@@ -391,7 +391,7 @@ mod tests {
 
     /// The parser's test data, as paths under it and texts.
     fn corpus() -> Vec<(String, String)> {
-        let root = project_root().into_std_path_buf().join("crates/parser/test_data");
+        let root = repo_root().expect("locate workspace root").join("crates/parser/test_data");
         let mut paths = Vec::new();
         rust_files(&root, &mut paths);
         paths.sort();
@@ -656,8 +656,8 @@ mod tests {
     /// line is recorded again, as is every line after a bump (or a new file); the first run
     /// records them.
     #[test]
-    fn the_tree_version_names_the_trees_parsed() {
-        let path = project_root().into_std_path_buf().join("crates/syntax/test_data/tree_version");
+    fn the_tree_version_names_the_trees_parsed() -> std::io::Result<()> {
+        let path = repo_root()?.join("crates/syntax/test_data/tree_version");
         let digests: BTreeMap<String, (String, String)> =
             par_map(&corpus(), |(name, text)| (name.clone(), (text_digest(text), digest(text))))
                 .into_iter()
@@ -688,7 +688,8 @@ mod tests {
             now.push_str(&format!("{name} {text} {trees}\n"));
         }
         if now != stored {
-            fs::write(&path, now).unwrap();
+            fs::write(&path, now)?;
         }
+        Ok(())
     }
 }
