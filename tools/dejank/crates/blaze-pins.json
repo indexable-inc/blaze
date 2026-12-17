@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-pins",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3950,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P1",
+      "summary": "Enforce sorted duplicate-free archive index, strict version/date/commit/component agreement, and duplicate-key JSON rejection",
+      "mechanism": "Replaced unsorted archive lookup with a sorted index rejecting duplicate keys, validated strict version/date/commit/component agreement, and enforced duplicate JSON key and exact verbose-field matching in lib.rs.",
+      "files": [
+        "crates/blaze-pins/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical compiler and archive pin validation crate; distinct from toolchain manifest identity with zero seam conflicts verified in H114 (#4014)."
+  },
+  "conclusions": [
+    "Sorted duplicate-free archive indexing, strict metadata agreement, and duplicate JSON key rejection landed in H36 (#3950).",
+    "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants or open P0/P1 findings."
+  ]
+}
