@@ -283,7 +283,8 @@ impl<'a, T> OutSlice<'a, T> {
         while !self.guard.is_full() {
             let idx = self.guard.initialized();
             let val = make(idx);
-            let _ = self.guard.push(val);
+            let written = self.guard.push(val).is_ok();
+            debug_assert!(written, "the loop reserved an uninitialized slot");
         }
         // A captured destructor can unwind. Keep the initialized prefix guarded until then.
         drop(make);
@@ -302,7 +303,8 @@ impl<'a, T> OutSlice<'a, T> {
         while !self.guard.is_full() {
             let idx = self.guard.initialized();
             let val = make(idx)?;
-            let _ = self.guard.push(val);
+            let written = self.guard.push(val).is_ok();
+            debug_assert!(written, "the loop reserved an uninitialized slot");
         }
         // As in fill_with, release captures before transferring ownership.
         drop(make);

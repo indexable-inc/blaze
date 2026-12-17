@@ -415,6 +415,17 @@ pub enum Wrong {
     TableFull = 4,
 }
 
+impl From<Wrong> for u8 {
+    fn from(wrong: Wrong) -> Self {
+        match wrong {
+            Wrong::NotLive => 1,
+            Wrong::OtherLayout => 2,
+            Wrong::ZeroSize => 3,
+            Wrong::TableFull => 4,
+        }
+    }
+}
+
 impl Wrong {
     fn from_code(code: u8) -> Option<Wrong> {
         match code {
@@ -577,7 +588,7 @@ impl<A: Allocator> Counting<A> {
     fn record(&self, wrong: Wrong) {
         // Publish the cause before the count. Even a losing writer acquires the
         // winner's cause before releasing its count to an acquiring check().
-        let _ = self.first_wrong.compare_exchange(0, wrong as u8, AcqRel, Acquire);
+        let _ = self.first_wrong.compare_exchange(0, u8::from(wrong), AcqRel, Acquire);
         // Zero means no errors. Never wrap back to it and hide the first cause.
         let mut count = self.wrong.load(Acquire);
         while count < usize::MAX {
@@ -937,7 +948,7 @@ mod counting_tests {
 
         // Pause the first writer after it claimed the cause, before it publishes
         // a count. The live block makes check() return the diagnostic either way.
-        counting.first_wrong.store(Wrong::ZeroSize as u8, super::Release);
+        counting.first_wrong.store(u8::from(Wrong::ZeroSize), super::Release);
         let pending = counting.check().unwrap_err();
         assert_eq!((pending.wrong, pending.first_wrong), (0, None));
 

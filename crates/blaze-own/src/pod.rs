@@ -826,7 +826,7 @@ impl_nonzero_checked!(
 );
 
 // -------------------------------------------------------------------------------------------------
-// Compile-Time-Checked Declarative Macros for Structs
+// Compile-time field and layout checks for impl_pod!
 // -------------------------------------------------------------------------------------------------
 
 /// Infer the field type without an expected type at the call site. The separate
@@ -834,52 +834,6 @@ impl_nonzero_checked!(
 #[doc(hidden)]
 pub const fn field_witness<T>(_: &T) -> core::marker::PhantomData<fn(T) -> T> {
     core::marker::PhantomData
-}
-
-/// Implements [`Zeroable`] for a struct while verifying at compile time that every field is
-/// listed exhaustively, matches its declared type, and implements [`Zeroable`].
-///
-/// A shared reference to the field could dereference to `&u8`, but the witness
-/// records the field's actual type `&'static u8`, which cannot be zeroed.
-///
-/// ```compile_fail
-/// struct Ref { byte: &'static u8 }
-/// blaze_own::impl_zeroable!(Ref { byte: u8 });
-/// ```
-#[macro_export]
-macro_rules! impl_zeroable {
-    ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
-        const _: () = {
-            const fn assert_zeroable<T: $crate::pod::Zeroable>() {}
-            fn assert_fields(v: $ty) {
-                let $ty { $($field),* } = v;
-                $(
-                    let witness = $crate::pod::field_witness(&$field);
-                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
-                )*
-            }
-            let _ = assert_fields;
-            $(assert_zeroable::<$fty>();)*
-        };
-        // SAFETY: every field of `$ty` is exhaustively verified `Zeroable` at compile time above.
-        unsafe impl $crate::pod::Zeroable for $ty {}
-    };
-    ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
-        const _: () = {
-            const fn assert_zeroable<T: $crate::pod::Zeroable>() {}
-            fn assert_fields(v: $ty) {
-                let $ty($($bind),*) = v;
-                $(
-                    let witness = $crate::pod::field_witness(&$bind);
-                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
-                )*
-            }
-            let _ = assert_fields;
-            $(assert_zeroable::<$fty>();)*
-        };
-        // SAFETY: every field of `$ty` is exhaustively verified `Zeroable` at compile time above.
-        unsafe impl $crate::pod::Zeroable for $ty {}
-    };
 }
 
 /// Implements [`Zeroable`], [`NoUninit`], [`AnyBitPattern`], and [`Pod`] for a `#[repr(C)]` struct
@@ -969,50 +923,6 @@ macro_rules! impl_pod {
     };
 }
 
-/// Implements [`TransparentWrapper`] for a `#[repr(transparent)]` single-field tuple newtype,
-/// verifying identical size, alignment, and exact inner field type at compile time.
-///
-/// ```compile_fail
-/// #[repr(transparent)]
-/// struct Unique(&'static mut u8);
-/// blaze_own::impl_transparent!(Unique(&'static u8));
-/// ```
-///
-/// ```compile_fail
-/// #[repr(transparent)]
-/// struct MutPtr(*mut u8);
-/// blaze_own::impl_transparent!(MutPtr(*const u8));
-/// ```
-///
-/// ```compile_fail
-/// #[repr(transparent)]
-/// struct StaticRef(&'static u8);
-/// fn check<'a>() {
-///     blaze_own::impl_transparent!(StaticRef(&'a u8));
-/// }
-/// ```
-#[macro_export]
-macro_rules! impl_transparent {
-    ($outer:ident ( $inner:ty )) => {
-        const _: () = {
-            fn assert_inner(v: $outer) {
-                let $outer(inner) = v;
-                let witness = $crate::pod::field_witness(&inner);
-                let _: ::core::marker::PhantomData<fn($inner) -> $inner> = witness;
-            }
-            let _ = assert_inner;
-            ::core::assert!(
-                ::core::mem::size_of::<$outer>() == ::core::mem::size_of::<$inner>()
-                    && ::core::mem::align_of::<$outer>() == ::core::mem::align_of::<$inner>(),
-                "impl_transparent! refused: wrapper layout differs from inner type"
-            );
-        };
-        // SAFETY: the caller supplies a repr(transparent) wrapper with no additional invariants.
-        // The checks above confirm the single field's type, size and alignment.
-        unsafe impl $crate::pod::TransparentWrapper<$inner> for $outer {}
-    };
-}
-
 // -------------------------------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------------------------------
@@ -1032,11 +942,6 @@ mod tests {
     }
     impl_pod!(Header { magic: u32, version: u16, flags: u16 });
 
-    #[repr(transparent)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Word(u64);
-    impl_transparent!(Word(u64));
-
     #[repr(C, align(16))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct AlignedBlock([u8; 16]);
@@ -1044,31 +949,17 @@ mod tests {
 
     #[test]
     fn exact_field_types() {
-        struct Named {
-            witness: bool,
-            value: u32,
-        }
-        impl_zeroable!(Named { witness: bool, value: u32 });
-        struct Pair(bool, u32);
-        impl_zeroable!(Pair(flag: bool, value: u32));
-
         const BYTE: &'static u8 = &1;
         const _: core::marker::PhantomData<fn(&'static u8) -> &'static u8> = {
             let witness = field_witness(&BYTE);
             witness
         };
-        let named = zeroed::<Named>();
-        let Pair(flag, value) = zeroed::<Pair>();
-        assert_eq!((named.witness, named.value), (false, 0));
-        assert_eq!((flag, value), (false, 0));
         assert_eq!(zeroed::<Header>().magic, 0);
         assert_eq!(zeroed::<AlignedBlock>().0, [0; 16]);
-        assert_eq!(Word::wrap(7).peel(), 7);
     }
 
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[allow(dead_code)]
     enum Color {
         Red = 0,
         Green = 1,
@@ -1154,24 +1045,23 @@ mod tests {
         assert_eq!(try_checked_cast::<u8, bool>(1), Ok(true));
         assert_eq!(try_checked_cast::<u8, bool>(2), Err(CastError::InvalidBitPattern));
 
-        assert_eq!(try_checked_cast::<u32, char>('🦀' as u32), Ok('🦀'));
+        assert_eq!(try_checked_cast::<u32, char>(u32::from('🦀')), Ok('🦀'));
         assert_eq!(try_checked_cast::<u32, char>(0xD800), Err(CastError::InvalidBitPattern));
 
         assert_eq!(try_checked_cast::<u32, NonZeroU32>(0), Err(CastError::InvalidBitPattern));
         assert_eq!(try_checked_cast::<u32, NonZeroU32>(42), Ok(NonZeroU32::new(42).unwrap()));
 
+        assert_eq!(try_checked_from_bytes::<Color>(&[0]), Ok(&Color::Red));
         assert_eq!(try_checked_from_bytes::<Color>(&[1]), Ok(&Color::Green));
         assert_eq!(try_checked_from_bytes::<Color>(&[3]), Err(CastError::InvalidBitPattern));
         assert_eq!(try_checked_read_unaligned::<Color>(&[2]), Ok(Color::Blue));
 
-        let w = Word::wrap(99);
-        assert_eq!(w.peel(), 99);
-        let nums = [10u64, 20, 30];
-        let wrapped = Word::wrap_slice(&nums);
-        assert_eq!(wrapped[1], Word(20));
-        assert_eq!(Word::peel_slice(wrapped), &nums);
         let wrapping = Wrapping::wrap(7u32);
-        assert_eq!(wrapping.0, 7u32);
+        assert_eq!(wrapping.peel(), 7);
+        let nums = [10u64, 20, 30];
+        let wrapped = Wrapping::wrap_slice(&nums);
+        assert_eq!(wrapped[1], Wrapping(20));
+        assert_eq!(Wrapping::peel_slice(wrapped), &nums);
     }
 
     #[test]
@@ -1197,11 +1087,11 @@ mod tests {
         assert_eq!(try_cast_slice::<(), u8>(&[()]), Err(CastError::SizeMismatch));
 
         let mut raw_word: u64 = 0x1122_3344_5566_7788;
-        assert_eq!(Word::wrap_ref(&raw_word).peel_ref(), &raw_word);
-        *Word::wrap_mut(&mut raw_word).peel_mut() = 0x99AA_BBCC_DDEE_FF00;
+        assert_eq!(Wrapping::wrap_ref(&raw_word).peel_ref(), &raw_word);
+        *Wrapping::wrap_mut(&mut raw_word).peel_mut() = 0x99AA_BBCC_DDEE_FF00;
         assert_eq!(raw_word, 0x99AA_BBCC_DDEE_FF00);
         let mut pair = [1u64, 2u64];
-        Word::peel_slice_mut(Word::wrap_slice_mut(&mut pair))[1] = 42;
+        Wrapping::peel_slice_mut(Wrapping::wrap_slice_mut(&mut pair))[1] = 42;
         assert_eq!(pair, [1, 42]);
 
         let mut val: u32 = 0x0102_0304;

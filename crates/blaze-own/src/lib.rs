@@ -25,7 +25,7 @@
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
 //! | [`cap::BitCol`], [`cap::SmallTagCol`], [`UnmanagedBitCol`] | packed booleans and small integer tags |
-//! | [`ArchetypeHandle`], [`archetypal!`] | enum storage with a separate vector for each variant |
+//! | [`ArchetypeHandle`] | packed variant tag and row index |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
@@ -131,7 +131,6 @@ mod macros;
 
 pub mod alloc_ref;
 pub mod arc;
-#[macro_use]
 pub mod archetypal;
 #[macro_use]
 pub mod indexed_soa;
@@ -206,9 +205,8 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AThinArc, AThinArcSlice, AThinStr,
-    Alloc, BBox, Bump, BumpAlloc, Erased, ExtendTop, Extension, Headed, Header, Provide,
-    SharedAlloc, with_alloc,
+    ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AThinArcSlice, Alloc, BBox, Bump, BumpAlloc, Erased,
+    ExtendTop, Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
 pub use alloc_ref::Heap;
@@ -270,7 +268,7 @@ pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, Spin
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
-pub use unmanaged_lists::{UnmanagedLists, UnmanagedOpenRow};
+pub use unmanaged_lists::UnmanagedLists;
 pub use raw_soa::FrameSoa;
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};

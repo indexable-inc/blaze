@@ -3243,7 +3243,9 @@ fn check_tree<'a, K: Ord + fmt::Debug, V>(root: NodeRef<'a, K, V>) -> Result<usi
     let mut stack: FixedVec<Frame<'a, K, V>, MOST_NODES> = FixedVec::new();
     let mut count = validate_node(root, None, None, true)?;
     if root.height > 0 {
-        let _ = stack.push(Frame { node: root, low: None, high: None, next_edge: 0 });
+        stack
+            .push(Frame { node: root, low: None, high: None, next_edge: 0 })
+            .map_err(|_| std::format!("root at height {} exceeds traversal capacity {MOST_NODES}", root.height))?;
     }
     while let Some(frame) = stack.last_mut() {
         let parent_node = frame.node;
@@ -3251,7 +3253,7 @@ fn check_tree<'a, K: Ord + fmt::Debug, V>(root: NodeRef<'a, K, V>) -> Result<usi
         let n = parent_int.leaf.len();
         let i = frame.next_edge;
         if i > n {
-            let _ = stack.pop();
+            stack.pop().ok_or_else(|| std::string::String::from("missing parent frame during traversal"))?;
             continue;
         }
         frame.next_edge = i + 1;
@@ -3264,7 +3266,9 @@ fn check_tree<'a, K: Ord + fmt::Debug, V>(root: NodeRef<'a, K, V>) -> Result<usi
         let high = if i == n { frame.high } else { Some(&keys[i]) };
         count += validate_node(child, low, high, false)?;
         if child.height > 0 {
-            let _ = stack.push(Frame { node: child, low, high, next_edge: 0 });
+            stack.push(Frame { node: child, low, high, next_edge: 0 }).map_err(|_| {
+                std::format!("edge {i} at height {} exceeds traversal capacity {MOST_NODES}", parent_node.height)
+            })?;
         }
     }
     Ok(count)
