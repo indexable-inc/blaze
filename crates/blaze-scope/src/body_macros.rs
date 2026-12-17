@@ -176,11 +176,11 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
         .and_then(|item| item.for_call(module, written.segments.len(), shape))
         .map_err(|error| NoMacro::Names(macro_lookup_error(MacroDefError::Path(error))))?;
         let rules_item = match (self.prepared, found.macro_src) {
-            (Some(prepared), Some(MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. })) => {
+            (Some(prepared), Some(src @ MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. })) => {
                 if let Some(kept) = prepared.get(found.def.key) {
                     return Ok(resolved(kept));
                 }
-                Some((prepared, found.def.key))
+                Some((prepared, found.def.key, src))
             }
             (None, _) | (Some(_), None) => None,
             (Some(_), Some(MacroSrc {
@@ -190,7 +190,11 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
         };
         let names: &Names<'p> = self.names;
         let built = match rules_item {
-            Some((prepared, item)) => names.definition_at(found, shape, prepared.alloc()).map(|def| resolved(prepared.keep(item, def))),
+            Some((prepared, item, src)) => {
+                let owner = names.krate(found.krate);
+                prepared.keep_source(item, src, owner.key, owner.proc_key, owner.edition, shape)
+                    .map(resolved).map_err(MacroDefError::Refused)
+            }
             None => {
                 let names: &Names<'a> = names;
                 names.definition_at(found, shape, alloc).map(Resolved::Def)

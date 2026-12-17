@@ -162,7 +162,7 @@ impl ValueTable {
             }
             return Ok(None);
         }
-        if previous_end.checked_next_multiple_of(super::ALIGN) != Some(base)
+        if crate::names_record::padded_end(previous_end) != Some(base)
             || bytes.get(previous_end..base).is_none_or(|padding| padding.iter().any(|&byte| byte != 0))
         {
             return Err(short());

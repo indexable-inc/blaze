@@ -7,7 +7,9 @@ use blaze_own::{Alloc, Arena};
 use crate::guarded::GuardedVec;
 use blaze_zir::{Extensions, file_items::{Bodies, Outline, outline_with_defaults}};
 
-/// Runs `f` for each index below `n`, the results in index order: serially, or across threads.
+/// Runs `f` for each index below `n` and appends results in index order.
+/// Neither the captures nor the results have thread bounds. Drivers must
+/// keep both on the calling thread. Typed hooks can distribute independent work.
 pub trait Par {
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>);
 

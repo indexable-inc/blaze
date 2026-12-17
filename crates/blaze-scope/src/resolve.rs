@@ -1877,13 +1877,6 @@ fn stretches_borrow_the_same_record_paths_only_for_the_original_slice() {
     assert_eq!(record_paths(other, bump).expect("record paths").get("/pkg/a.rs"), Some(&0));
 }
 
-/// A record's bytes copied to blocks aligned as blaze-format reads them in place.
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct Block([u8; 16]);
-
-const _: () = assert!(core::mem::align_of::<Block>() == blaze_format::ALIGN);
-
 /// Owned 16-aligned copy of a record's bytes: drops its buffer instead of freezing in a bump arena.
 pub(crate) struct AlignedBuf<'a> {
     bytes: Guarded<'a, Vec<u8>>,
@@ -1924,15 +1917,15 @@ pub fn aligned_ref<'a>(bytes: &'a [u8], alloc: Bump<'a>) -> &'a [u8] {
 }
 
 pub fn aligned<'a>(bytes: &[u8], alloc: Bump<'a>) -> &'a [u8] {
-    let blocks: &'a [Block] = Arena::of(alloc).put_iter(bytes.chunks(16).map(|chunk| {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        Block(block)
-    }));
-    // SAFETY: repr(C, align(16)) Block holds exactly 16 initialized bytes.
-    // One arena slice contains ceil(bytes.len()/16) blocks, so the original
-    // length excludes only final padding. The slice stays immutable for 'a.
-    unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), bytes.len()) }
+    const ALIGN: usize = blaze_format::ALIGN;
+    let capacity = bytes.len().checked_add(ALIGN - 1).expect("record plus alignment padding");
+    let mut buf = blaze_own::Vec::<u8, _>::with_capacity_in(capacity, alloc);
+    let pad = buf.as_ptr().align_offset(ALIGN);
+    // A byte pointer needs at most ALIGN - 1 bytes of padding, so neither
+    // operation can grow the buffer and invalidate the measured offset.
+    buf.resize(pad, 0);
+    buf.extend_from_slice(bytes);
+    &buf.into_bump_slice()[pad..]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2041,7 +2034,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             Err(error) => notes.push(NamesNote::DeclsRecord { module, error }),
         }
     };
-    if let Some(shared) = opts.parallel_bump.filter(|_| opts.par_workers > 1 && at.len() >= 8) {
+    let batch_decls = opts.par_workers > 1 && at.len() >= 8;
+    if let Some(shared) = opts.parallel_bump.filter(|_| batch_decls) {
         let builders = low.decls.as_slice();
         let mut checked: GuardedVec<'a, Result<ModuleInfo<&'a str>, RecordError>> = GuardedVec::with_capacity_in(at.len(), alloc);
         par.map(at.len(), |j| validate(at[j], &builders[j].0, shared), &mut checked);
@@ -4961,9 +4955,9 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> FillCx<'_, 'a, '_, 'p, S> {
 }
 
 #[derive(Clone, Copy)]
-enum WaveDefinition<'a> {
+enum WaveDefinition<'r, 'a> {
     Skipped,
-    Declarative(Kept<'a>),
+    Declarative(Kept<'r>),
     Failed(&'a ExpandNote<'a>),
     Written,
 }
@@ -4972,7 +4966,7 @@ enum WaveDefinition<'a> {
 struct ParCallInput<'r, 'a> {
     call: ItemKey,
     def_key: ItemKey,
-    definition: WaveDefinition<'a>,
+    definition: WaveDefinition<'r, 'a>,
     src: CallSrc<'a>,
     mac: MacroSrc<'a>,
     from_dep: bool,
@@ -5245,8 +5239,8 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     } else if let Some(&why) = lex_failures.get(&def_key) {
                         WaveDefinition::Failed(why)
                     } else {
-                        match definition_of_in(mac, def_krate, runner, def_edition, src.kind, cache.alloc()) {
-                            Ok(def) => WaveDefinition::Declarative(cache.keep(def_key, def)),
+                        match cache.keep_source(def_key, mac, def_krate, runner, def_edition, src.kind) {
+                            Ok(kept) => WaveDefinition::Declarative(kept),
                             Err(why) => {
                                 let why: &'a ExpandNote<'a> = self.base.bump.alloc_val(why);
                                 lex_failures.insert(def_key, why);
@@ -7408,8 +7402,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         Some(kept) => kept,
         // Declarative definitions live in `run.prepares.alloc()` (which may be shared across all
         // crates in a stage, lifetime `'p: 'a`); non-declarative definitions stay in `home`.
-        None if declarative => match definition_of_in(mac, def_krate, runner, def_edition, src.kind, run.prepares.alloc()) {
-            Ok(def) => run.prepares.keep(def_key, def),
+        None if declarative => match run.prepares.keep_source(def_key, mac, def_krate, runner, def_edition, src.kind) {
+            Ok(kept) => kept,
             Err(why) => {
                 note(why);
                 return None;
@@ -8633,7 +8627,7 @@ pub fn definition_of<'a>(
     definition_of_in(mac, krate, runner, edition, shape, alloc)
 }
 
-fn definition_of_in<'m, 'd>(
+pub(crate) fn definition_of_in<'m, 'd>(
     mac: MacroSrc<'m>,
     krate: CrateItemKey,
     runner: Option<CrateItemKey>,
@@ -8974,7 +8968,7 @@ impl<'a> FrozenCrateNames<'a> {
     /// and supply worker-local scratch to encoders. Even cloning a GuardedVec
     /// may allocate through the original, single-threaded frame.
     #[inline]
-    pub fn get(self) -> &'a CrateNames<'a> {
+    pub fn get(&self) -> &CrateNames<'a> {
         self.0
     }
 }
@@ -8987,17 +8981,15 @@ impl Clone for FrozenCrateNames<'_> {
     }
 }
 
-// SAFETY: blaze-cli/src/names.rs lends this reference to scoped encoding jobs
-// after resolution. Their join precedes reset of the frame holding the tables.
-// Moving the borrow does not move an owner or transfer its drop obligation.
+// SAFETY obligation (open): the CLI jobs use local
+// scratch and join before the source frame resets. The raw get() interface
+// still needs a coordinated migration in blaze-cli/src/names.rs: a caller
+// outside these jobs could clone a collection using its source allocator.
+#[cfg(all(feature = "parallel", feature = "records"))]
 unsafe impl Send for FrozenCrateNames<'_> {}
-// SAFETY: the section jobs use separate destination frames and share only
-// immutable table data. This relies on the get() restriction above: the public
-// CrateNames view itself cannot enforce that workers avoid the source allocator.
-unsafe impl Sync for FrozenCrateNames<'_> {}
 
 impl<'a> CrateNames<'a> {
-    /// Returns a `Send + Sync` read-only view for concurrent section encoding after resolution.
+    /// Borrow the tables for the CLI's section encoders.
     #[inline]
     pub fn frozen(&self) -> FrozenCrateNames<'_> {
         FrozenCrateNames(self)
@@ -9006,32 +8998,20 @@ impl<'a> CrateNames<'a> {
 
 #[cfg(feature = "parallel")]
 struct SharedPreparesInner<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> {
-    /// Created by `Prepares::new_unique_in` and dropped before the backing arena.
-    prepares: *mut Prepares<'static>,
-    /// Owns the storage until after Drop::drop finishes.
+    // Fields drop in declaration order. No raw cache pointer or manual drop.
+    prepares: Prepares<'static>,
     _bump: blaze_own::Box<B, blaze_own::SharedAlloc<'static>>,
 }
 
-// SAFETY: moving the owner keeps both heap allocations fixed and transfers the
-// sole drop obligation. The backing allocator and its final drop are thread-safe.
+// SAFETY: the Box keeps B at a stable address. All owned cache columns
+// are allocated by that Send + Sync B, including copies of foreign inputs.
+// Moving the owner transfers both fields together and their one drop.
 #[cfg(feature = "parallel")]
 unsafe impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Send for SharedPreparesInner<B> {}
-// SAFETY: shared access uses only the sharded locks and the Sync backing bump.
-// No worker may retain a handle into the arena past the stage's final Arc.
+// SAFETY: all map mutations use shard locks. Published definitions are
+// immutable and use only B. Accessors borrow the cache, hence a live Arc.
 #[cfg(feature = "parallel")]
 unsafe impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Sync for SharedPreparesInner<B> {}
-
-#[cfg(feature = "parallel")]
-impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Drop for SharedPreparesInner<B> {
-    fn drop(&mut self) {
-        // SAFETY: new_unique_in supplied write provenance to the initialized value.
-        // The last Arc drops it exactly once after all stage workers have joined,
-        // before the backing bump releases the storage.
-        unsafe {
-            core::ptr::drop_in_place(self.prepares);
-        }
-    }
-}
 
 /// Stage-scoped compiled declarative macro cache (`Prepares`), shared across all crates in one
 /// `Names` stage so `core`/`std`/`serde`/`cfg_if!` macros are lexed and compiled once per build
@@ -9045,11 +9025,11 @@ pub struct SharedPrepares<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + S
 impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> SharedPrepares<B> {
     pub fn new(bump: B, kept: blaze_own::SharedAlloc<'static>) -> Self {
         let bump = blaze_own::Box::new_in(bump, kept);
-        // SAFETY: `bump` is heap-allocated in `Box` and stored in `SharedPreparesInner` right
-        // alongside `prepares`; its address never moves, and `Drop::drop` drops `prepares`
-        // before `bump`.
-        let bump_ref: &'static B = unsafe { &*core::ptr::from_ref(&*bump) };
-        let prepares = core::ptr::from_mut(Prepares::new_unique_in(Bump::of(bump_ref)));
+        // SAFETY: this private Box is never mutably borrowed or moved out.
+        // Its pointee stays fixed until after the cache drops, including on
+        // unwind. All accessors shorten erased handles to the Arc borrow.
+        let bump_ref: &'static B = unsafe { &*blaze_own::Box::as_ptr(&bump) };
+        let prepares = Prepares::empty(Bump::of(bump_ref));
         Self(blaze_own::Arc::new_in(SharedPreparesInner { prepares, _bump: bump }, kept))
     }
 
@@ -9058,21 +9038,21 @@ impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Shared
     }
 
     /// Stage-local cache. The erased arena lifetime is internal to the stage.
-    /// Retain an owner until all derived handles and compiled definitions are gone.
+    /// Allocators and compiled definitions borrow this reference, never the erased lifetime.
     pub fn prepares(&self) -> &Prepares<'static> {
-        // SAFETY: `self.0.prepares` is live inside `self.0._bump` for the lifetime of `&self`.
-        unsafe { &*self.0.prepares }
+        &self.0.prepares
     }
 }
 
-/// Work-stealing cursor for `Par::map` over the audited phases enabled by
-/// [`ResolveOpts::parallel_bump`]. Workers publish each result into its input's slot.
+/// Completion of a map using the driver's borrowed slot ABI. Par::map
+/// admits thread-local captures and results. Evaluate those on the caller
+/// before dispatch, and let any helper publish the completed prefix. No
+/// worker ever receives a closure, a slot pointer or a result.
 #[cfg(feature = "parallel")]
 pub struct ParMapWork<'a, F, T> {
-    f: &'a F,
-    slots: &'a [core::cell::UnsafeCell<Option<T>>],
     next: &'a core::sync::atomic::AtomicUsize,
-    stride: usize,
+    completed: usize,
+    signature: core::marker::PhantomData<fn(&F) -> T>,
 }
 
 #[cfg(feature = "parallel")]
@@ -9085,52 +9065,30 @@ impl<F, T> Clone for ParMapWork<'_, F, T> {
     }
 }
 
-// SAFETY: `ParMapWork` is created only for a scoped join barrier (`'a`) inside `Par::map` on
-// `blaze-scope`'s audited parallel sites whose closures read immutable/`Sync` data and allocate
-// outputs into `parallel_bump`. Each index `0..len` is claimed atomically by at most one worker.
-#[cfg(feature = "parallel")]
-unsafe impl<F, T> Send for ParMapWork<'_, F, T> {}
-// SAFETY: copies of a map share the same monotone cursor. Its successful CAS
-// reserves disjoint slots, and the coordinator reads only after the scoped join.
-#[cfg(feature = "parallel")]
-unsafe impl<F, T> Sync for ParMapWork<'_, F, T> {}
-
 #[cfg(feature = "parallel")]
 impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
-    /// Use one private cursor for the entire slot array. Never reset it or reuse
-    /// the slots before joining. Concurrent calls to the closure and transfer of
-    /// results to the coordinator must be safe for the selected arena.
     pub fn new(
-        f: &'a F,
-        slots: &'a [core::cell::UnsafeCell<Option<T>>],
+        f: &F,
+        slots: &[core::cell::UnsafeCell<Option<T>>],
         next: &'a core::sync::atomic::AtomicUsize,
         stride: usize,
     ) -> Self {
-        Self { f, slots, next, stride: stride.max(1) }
+        // Never use a caller-writable cursor as an ownership proof. A fresh
+        // iterator owns the visit order even across nested maps or resets.
+        for (idx, slot) in slots.chunks(stride.max(1)).flatten().enumerate() {
+            let value = f(idx);
+            // SAFETY: UnsafeCell is !Sync. We never send this borrow or
+            // expose a reference into the cell. The slot holds a valid Option
+            // throughout safe callbacks. Replace has no user code, and ends
+            // before dropping the old value (which can re-enter or panic).
+            let old = unsafe { slot.get().replace(Some(value)) };
+            drop(old);
+        }
+        Self { next, completed: slots.len(), signature: core::marker::PhantomData }
     }
 
     pub fn drain(self) {
-        use core::sync::atomic::Ordering::Relaxed;
-        // Saturate the cursor itself, even if a caller supplies usize::MAX
-        // as the stride. A wrapping fetch_add could claim the same slot twice.
-        loop {
-            let start = self.next.load(Relaxed);
-            if start >= self.slots.len() {
-                break;
-            }
-            let end = start.saturating_add(self.stride).min(self.slots.len());
-            if self.next.compare_exchange_weak(start, end, Relaxed, Relaxed).is_err() {
-                continue;
-            }
-            for idx in start..end {
-                let value = (self.f)(idx);
-                // SAFETY: the successful CAS exclusively owns [start, end) until
-                // the join. The live UnsafeCell supplies write provenance.
-                unsafe {
-                    *self.slots[idx].get() = Some(value);
-                }
-            }
-        }
+        self.next.fetch_max(self.completed, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -9174,12 +9132,10 @@ pub(crate) mod parallel_determinism_tests {
     use crate::crate_scope::resolve_crate_verified_with;
     use crate::surface::BlockScopes;
     use crate::task::{NamesPart, Serial, Stage};
-    use blaze_mem::{Frame, LiveAtDrop, Root, RootOpts, Tag};
-    use blaze_own::{BumpAlloc, Erased, Headed, Header};
+    use blaze_mem::{Frame, Root, RootOpts, SharedBump, Tag};
+    use blaze_own::Erased;
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
-    use core::alloc::{AllocError, Allocator, Layout};
     use core::cell::UnsafeCell;
-    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -9193,54 +9149,42 @@ pub(crate) mod parallel_determinism_tests {
         assert_eq!(slots.map(UnsafeCell::into_inner), [Some(0), Some(1)]);
     }
 
-    #[repr(C)]
-    struct TestSharedBump {
-        header: Header,
-        root: Root,
+    #[test]
+    fn map_keeps_local_values_on_the_caller_and_ignores_cursor_resets() {
+        let local = std::rc::Rc::new(core::cell::Cell::new(0));
+        let slots = [UnsafeCell::new(None), UnsafeCell::new(None)];
+        let next = AtomicUsize::new(usize::MAX);
+        let work = ParMapWork::new(&|_| {
+            local.set(local.get() + 1);
+            next.store(0, Ordering::Relaxed);
+            local.clone()
+        }, &slots, &next, 0);
+        std::thread::scope(|scope| {
+            scope.spawn(move || work.drain());
+            work.drain();
+        });
+        assert_eq!(local.get(), 2);
+        assert_eq!(next.load(Ordering::Acquire), 2);
+        drop(slots);
+        assert_eq!(std::rc::Rc::strong_count(&local), 1);
     }
 
-    impl TestSharedBump {
-        fn new(reserve: usize) -> Self {
-            let root = Root::new(RootOpts {
-                reserve,
-                tag: Tag::Nameres,
-                live_at_drop: LiveAtDrop::Freed,
-            })
-            .expect("test shared bump root");
-            Self { header: Header::of::<Self>(), root }
-        }
+    #[test]
+    fn map_panic_leaves_initialized_slots_for_the_owner() {
+        let local = std::rc::Rc::new(());
+        let slots = [UnsafeCell::new(Some(local.clone())), UnsafeCell::new(None)];
+        let next = AtomicUsize::new(0);
+        let failed = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            ParMapWork::new(&|i| {
+                assert_eq!(i, 0);
+                local.clone()
+            }, &slots, &next, 1)
+        }));
+        assert!(failed.is_err());
+        assert_eq!(next.load(Ordering::Relaxed), 0);
+        drop(slots);
+        assert_eq!(std::rc::Rc::strong_count(&local), 1);
     }
-
-    // SAFETY: delegates directly to `blaze_mem::Root`.
-    unsafe impl Allocator for TestSharedBump {
-        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            self.root.allocate(layout)
-        }
-        fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            self.root.allocate_zeroed(layout)
-        }
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
-            unsafe { self.root.deallocate(ptr, layout) }
-        }
-        unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
-            unsafe { self.root.grow(ptr, old, new) }
-        }
-        unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
-            unsafe { self.root.grow_zeroed(ptr, old, new) }
-        }
-        unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            // SAFETY: forward the caller's live Root allocation and unchanged layouts.
-            unsafe { self.root.shrink(ptr, old, new) }
-        }
-    }
-
-    // SAFETY: `#[repr(C)]` with `Header::of::<Self>()` first, pinned in `Box` before `Bump::of`.
-    unsafe impl Headed for TestSharedBump {}
-    // SAFETY: `Root` configured with `LiveAtDrop::Freed`.
-    unsafe impl BumpAlloc for TestSharedBump {}
 
     pub(crate) struct ThreadPar {
         workers: usize,
@@ -9315,17 +9259,14 @@ pub(crate) mod parallel_determinism_tests {
             let slot_root = Root::new(RootOpts::TEST_ARENA).expect("slot root");
             let mut slots = GuardedVec::from_iter_in((0..n).map(|_| UnsafeCell::new(None::<T>)), slot_root.alloc());
             let next = AtomicUsize::new(0);
-            let work = ParMapWork::new(&f, &slots, &next, 1);
             self.in_map.fetch_add(1, Ordering::AcqRel);
-            std::thread::scope(|s| {
-                for _ in 0..self.workers {
-                    s.spawn(move || work.drain());
-                }
-            });
+            let work = ParMapWork::new(&f, &slots, &next, 1);
+            work.drain();
+            assert_eq!(next.load(Ordering::Acquire), n);
             self.in_map.fetch_sub(1, Ordering::Release);
             out.reserve(n);
             for slot in slots.iter_mut() {
-                out.push(slot.get_mut().take().expect("worker did not publish its result"));
+                out.push(slot.get_mut().take().expect("map left an empty slot"));
             }
         }
 
@@ -9407,7 +9348,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                 let erased = Erased::new(&frame);
                 let bump = erased.bump();
                 let alloc = bump.alloc();
-                let shared = TestSharedBump::new(128 << 20);
+                let shared = SharedBump::new(128 << 20, Tag::Nameres).expect("shared arena");
                 let parallel_bump = Bump::of(&shared);
                 let prepares = Prepares::new_in(if workers > 1 { parallel_bump } else { bump });
                 let kept = crate::expansions::KeptExpansions::open(producer, earlier.map(|bytes| aligned(bytes, bump)), alloc).expect("kept set");
@@ -9421,9 +9362,9 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                     bump,
                 ).expect("resolve");
                 if workers > 1 {
-                    assert!(par.par_waves.load(Ordering::Relaxed) > 0, "an expansion wave must run through the threaded map");
+                    assert!(par.par_waves.load(Ordering::Relaxed) > 0, "an expansion wave must run through the batched map");
                     if fixture == TWO {
-                        assert!(par.two_call_waves.load(Ordering::Relaxed) > 0, "the two derives must run in a threaded wave");
+                        assert!(par.two_call_waves.load(Ordering::Relaxed) > 0, "the two derives must run in a single batch");
                     }
                 }
                 let names_bytes = crate::names_record::encode(Arena::of(bump), &names).expect("names record");
@@ -9586,7 +9527,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             for write_inner in [true, false] {
                 for reverse in [true, false] {
                     // Cold caches and a separate coordinator frame for every schedule.
-                    let shared = with alloc = h_alloc { guard(blaze_own::cap::Box::new(TestSharedBump::new(512 << 20)), h_alloc) };
+                    let shared = with alloc = h_alloc { guard(blaze_own::cap::Box::new(SharedBump::new(512 << 20, Tag::Nameres).expect("shared arena")), h_alloc) };
                     let parallel_bump = Bump::of(&*shared.0);
                     let frame = Frame::new(Tag::Nameres).expect("parallel frame");
                     let erased = Erased::new(&frame);
@@ -9685,8 +9626,8 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
         // One parallel solve of the crate with an arena of `reserve` bytes: the solve's items
         // record, or (it panicked: the arena refused) the arena root's own refusal.
         let solve = |reserve: usize| -> Result<GuardedVec<'_, u8>, Option<blaze_mem::MemError>> {
-            let prepares_box = with alloc = h_alloc { guard(blaze_own::cap::Box::new(TestSharedBump::new(512 << 20)), h_alloc) };
-            let arena_box = with alloc = h_alloc { guard(blaze_own::cap::Box::new(TestSharedBump::new(reserve)), h_alloc) };
+            let prepares_box = with alloc = h_alloc { guard(blaze_own::cap::Box::new(SharedBump::new(512 << 20, Tag::Nameres).expect("shared arena")), h_alloc) };
+            let arena_box = with alloc = h_alloc { guard(blaze_own::cap::Box::new(SharedBump::new(reserve, Tag::Nameres).expect("shared arena")), h_alloc) };
             let par_frame = Frame::new(Tag::Nameres).expect("par frame");
             let par_erased = Erased::new(&par_frame);
             let par_local = par_erased.bump();
@@ -9708,7 +9649,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                 GuardedVec::from_slice_in(&*items, h_alloc)
             }));
             assert!(par.map_calls.load(Ordering::Relaxed) >= 1, "the wave ran through `par.map`");
-            ran.map_err(|_| arena_box.0.root.refused_why())
+            ran.map_err(|_| arena_box.0.refused_why())
         };
 
         match solve(1 << 20) {

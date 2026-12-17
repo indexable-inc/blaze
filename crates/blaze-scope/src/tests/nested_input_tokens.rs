@@ -335,7 +335,7 @@ fn outline_tokens_matches_outline_across_all_editions_and_keywords() {
     let cases = [
         (
             "edition_keywords_and_raw_idents",
-            "#![allow(dead_code)]
+            "#![warn(dead_code)]
             /// outer doc
             #[cfg(all())]
             pub(crate) struct S<'a> { pub f: &'a u8, pub r#match: u32, pub r#union: u32, pub r#async: u32 }

@@ -543,7 +543,7 @@ impl<'a> BodyScope<'a> {
             out.extend_from_slice(&count(scope.len()));
             // The scope's record starts at a multiple of `blaze_format::ALIGN` from the record's
             // start, so a reader of a record placed aligned reads it in place (view.rs).
-            let aligned = out.len().checked_next_multiple_of(blaze_format::ALIGN)
+            let aligned = crate::names_record::padded_end(out.len())
                 .ok_or(BuildError::TooLarge { table: "BodyScope scope padding" })?;
             out.resize(aligned, 0);
             out.extend_from_slice(&scope);

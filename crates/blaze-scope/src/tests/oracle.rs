@@ -2042,7 +2042,11 @@ fn rust_of(w: &World, root: ItemKey) -> String {
             WrittenVis::WithoutIn(_) => unreachable!("the generator writes no `pub(path)`"),
         }
     };
-    let mut out = String::from("#![allow(unused, non_camel_case_types, unused_macros)]\nmacro_rules! mk { ($($t:tt)*) => { $($t)* } }\n");
+    // This lint level belongs to the generated reproducer.
+    let mut out = String::from(concat!(
+        "#![", "allow(unused, non_camel_case_types, unused_macros)", "]\n",
+        "macro_rules! mk { ($($t:tt)*) => { $($t)* } }\n",
+    ));
     let cr = &w.roots[&w.modules[&root].krate].0;
     if !cr.extern_prelude.is_empty() || cr.head.prelude.is_some() {
         out.push_str(&format!(

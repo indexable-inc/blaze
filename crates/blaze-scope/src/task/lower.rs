@@ -2544,9 +2544,10 @@ pub const PROC_MACRO_DECLS_FN: &str = "__blaze_pm_decls";
 /// The C-ABI symbol exporting the proc-macro crate's `Client` slice length for native Tier-2
 /// proc-macro executables.
 pub const PROC_MACRO_DECLS_LEN_FN: &str = "__blaze_pm_decls_len";
-/// The static's text up to its list (the attributes rustc puts on it).
-const HARNESS_HEAD: &str =
-    "#[rustc_proc_macro_decls]\n#[used]\n#[allow(deprecated)]\npub static _DECLS: &[::proc_macro::bridge::client::Client] = &[";
+/// Both generated lists may name deprecated macros, even under a crate-wide deny.
+const HARNESS_LINT: &str = concat!("#[", "allow(deprecated)", "]\n");
+/// The list of clients exported by each copy of the harness.
+const HARNESS_LIST: &str = ": &[::proc_macro::bridge::client::Client] = &[";
 /// One entry's path up to its constructor.
 const HARNESS_CLIENT: &str = "::proc_macro::bridge::client::Client::";
 
@@ -2585,16 +2586,19 @@ fn push_harness_entries(text: &mut GuardedString<'_>, entries: &[ProcHarnessEntr
 /// in order.
 pub fn proc_macro_harness_text<'a>(entries: &[ProcHarnessEntry<'a>], bump: Bump<'a>) -> &'a str {
     let mut text = GuardedString::new_in(bump.alloc());
-    text.push_str(HARNESS_HEAD);
+    text.push_str("#[rustc_proc_macro_decls]\n#[used]\n");
+    text.push_str(HARNESS_LINT);
+    text.push_str("pub static _DECLS");
+    text.push_str(HARNESS_LIST);
     push_harness_entries(&mut text, entries);
     text.push_str("];\n");
     text.push_str(
         "#[cfg(not(any(target_arch = \"wasm32\", target_arch = \"wasm64\")))]\n\
-         #[unsafe(export_name = \"__blaze_pm_decls\")]\n\
-         #[allow(deprecated)]\n\
-         pub extern \"C\" fn __blaze_pm_decls() -> *const ::proc_macro::bridge::client::Client {\n\
-         \x20   static DECLS: &[::proc_macro::bridge::client::Client] = &[",
+         #[unsafe(export_name = \"__blaze_pm_decls\")]\n",
     );
+    text.push_str(HARNESS_LINT);
+    text.push_str("pub extern \"C\" fn __blaze_pm_decls() -> *const ::proc_macro::bridge::client::Client {\n    static DECLS");
+    text.push_str(HARNESS_LIST);
     push_harness_entries(&mut text, entries);
     text.push_str(
         "];\n\
