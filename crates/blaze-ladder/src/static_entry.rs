@@ -122,6 +122,12 @@ enum DeclaredName<'a, 'd> {
     Target(Covariant<'a, CapVec<u8>>),
 }
 
+impl PartialEq for DeclaredName<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 impl DeclaredName<'_, '_> {
     fn as_slice(&self) -> &[u8] {
         match self {
@@ -226,13 +232,17 @@ where
     let mut starts = with alloc = alloc { guard(CapVec::with_capacity(value.allocs.len()), alloc) };
     let mut end = 0u64;
     let mut align = first.align;
+    let too_large = |what| StaticRecordError::TooLarge { what };
     for a in value.allocs.iter() {
-        let at = end.next_multiple_of(1u64 << a.align);
+        let at = 1u64.checked_shl(u32::from(a.align))
+            .and_then(|boundary| blaze_mem::align::checked_align_up_u64(end, boundary))
+            .ok_or_else(|| too_large("value"))?;
         with alloc = alloc { starts.0.push(at) };
-        end = at + a.bytes.len() as u64;
+        end = at.checked_add(a.bytes.len() as u64).ok_or_else(|| too_large("value"))?;
         align = align.max(a.align);
     }
-    let len = usize::try_from(end).ok().filter(|&n| u32::try_from(n).is_ok()).ok_or(StaticRecordError::TooLarge { what: "value" })?;
+    let len = u32::try_from(end).map_err(|_| too_large("value"))?;
+    let len = usize::try_from(len).map_err(|_| too_large("value"))?;
     let mut d = Datum::new_in(place, align, alloc);
     with alloc = alloc { d.bytes.resize(len, 0); }
     for (n, a) in value.allocs.iter().enumerate() {
@@ -305,7 +315,6 @@ where
         }
     }
     let sealed = d.seal().map_err(StaticRecordError::Datum)?;
-    let too_large = |what| StaticRecordError::TooLarge { what };
     let mut out = EncodedRecord::new_in(alloc);
     out.extend_from_slice(&STATIC_ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
@@ -316,10 +325,9 @@ where
     let datum_len = u32::try_from(out.len() - datum_start).map_err(|_| too_large("datum"))?;
     out[datum_len_at..datum_start].copy_from_slice(&datum_len.to_le_bytes());
     declared.0.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
-    let groups = declared.0.chunk_by(|a, b| a.0 == b.0 && a.1.as_slice() == b.1.as_slice());
-    out.extend_from_slice(&u32::try_from(groups.clone().count()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
-    for group in groups {
-        let (tabled, name) = &group[0];
+    declared.0.dedup_with(drop);
+    out.extend_from_slice(&u32::try_from(declared.0.len()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
+    for (tabled, name) in declared.0.iter() {
         out.extend_from_slice(&tabled.0.to_le_bytes());
         let name = name.as_slice();
         out.extend_from_slice(&u32::try_from(name.len()).map_err(|_| too_large("declared instance's name"))?.to_le_bytes());

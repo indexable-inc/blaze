@@ -5078,7 +5078,8 @@ fn main() {}
             SourceFile { path: "src/prelude.rs", text: PRELUDE },
             SourceFile { path: "src/future.rs", text: FUTURE },
         ];
-        let files = sources.each_ref().map(|source| (blaze_own::format_in!(alloc, "/reuse/{}", source.path).as_str().into(), source.text.into()));
+        let [main, prelude, future] = &sources;
+        let files = [main, prelude, future].map(|source| (blaze_own::format_in!(alloc, "/reuse/{}", source.path).as_str().into(), source.text.into()));
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "reuse", dir: "/reuse/", root: "/reuse/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
@@ -5186,7 +5187,8 @@ fn main() {}
             SourceFile { path: "src/main.rs", text: SRC },
             SourceFile { path: "src/prelude.rs", text: PRELUDE },
         ];
-        let files = sources.each_ref().map(|source| (blaze_own::format_in!(alloc, "/reuse_fndef/{}", source.path).as_str().into(), source.text.into()));
+        let [main, prelude] = &sources;
+        let files = [main, prelude].map(|source| (blaze_own::format_in!(alloc, "/reuse_fndef/{}", source.path).as_str().into(), source.text.into()));
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "reuse_fndef", dir: "/reuse_fndef/", root: "/reuse_fndef/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");

@@ -2356,11 +2356,11 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             (read.kind == ReadKind::ProcMacro && expand.reads().subject(read).starts_with("file:"))
                 || (matches!(read.kind, ReadKind::IncludeBytes | ReadKind::IncludeStr) && matches!(read.answer, ReadAnswer::Digest(_)))
         });
-        let file = core::cell::LazyCell::new(|| {
+        let file = core::cell::OnceCell::new();
+        let calling = || file.get_or_init(|| {
             let package = sources.folder(krate)?;
             super::body_host::body_file(names, krate, item)?.package.in_package(package, alloc)
-        });
-        let calling = || file.as_deref();
+        }).as_deref();
         let place = if file_read {
             super::body_left::body_place(names, krate, item, text.len(), calling)
         } else {

@@ -183,11 +183,13 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
     }
     rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.1));
     let mut ranks = 0;
-    for group in rows.chunk_by_mut(|a, b| a.1 == b.1) {
-        ranks += 1;
-        for row in group {
-            row.1 = ranks;
+    let mut previous_end = None;
+    for row in rows.iter_mut() {
+        if previous_end != Some(row.1) {
+            previous_end = Some(row.1);
+            ranks += 1;
         }
+        row.1 = ranks;
     }
 
     // Earlier starts (longest first for ties) can contain a row iff their end rank
@@ -196,8 +198,12 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let mut counts = guard(Vec::new(), alloc);
     counts.0.resize(ranks as usize, 0u32);
-    for group in rows.chunk_by_mut(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let rank = group[0].1 as usize;
+    let mut remaining = &mut rows[..];
+    while let Some(&(start, end_rank, _, _)) = remaining.first() {
+        let len = remaining.iter().take_while(|row| (row.0, row.1) == (start, end_rank)).count();
+        let (group, rest) = remaining.split_at_mut(len);
+        remaining = rest;
+        let rank = end_rank as usize;
         let mut depth = 0;
         let mut i = rank;
         while i != 0 {

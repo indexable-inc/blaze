@@ -459,8 +459,11 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
             return Err(FreezeError::failed(FreezeFailure::Record { want, at: HeadAt::Opaque(key), error: HeadRecordError::MissingOpaqueRow { key, origin: Box::new(origin) } }));
         }
     }
-    for group in origins.chunk_by(|a, b| a.0 == b.0) {
-        let (key, origin, _) = group[0];
+    let mut remaining = &origins[..];
+    while let Some(&(key, origin, _)) = remaining.first() {
+        let len = remaining.iter().take_while(|entry| entry.0 == key).count();
+        let (group, rest) = remaining.split_at(len);
+        remaining = rest;
         let rec = |error| FreezeError::failed(FreezeFailure::Record { want, at: HeadAt::Opaque(key), error });
         let mut rows = 0;
         for &(_, other, is_row) in group {
@@ -484,11 +487,12 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
             register_owner(names, keys, key, origin)?;
         }
     }
-    for group in origins.chunk_by(|a, b| a.0 == b.0) {
-        let (key, origin, _) = group[0];
-        if !store.opaques.contains_key(&key) {
+    let mut previous = None;
+    for &(key, origin, _) in origins.iter() {
+        if previous != Some(key) && !store.opaques.contains_key(&key) {
             store.opaques.insert(key, (origin.owner, origin.index));
         }
+        previous = Some(key);
     }
     Ok(())
 }
