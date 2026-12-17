@@ -266,9 +266,8 @@ pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError>
 /// # Safety
 ///
 /// `module` must be a live handle returned by [`load_library_w`] with no remaining live references
-/// or code pointers into the module once its reference count reaches zero.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// or code pointers into the module once its reference count reaches zero. At that point,
+/// DLL detach routines, including `DllMain`, can run arbitrary code before the call returns.
 pub unsafe fn free_library(module: HMODULE) -> Result<(), WinError> {
     // SAFETY: caller transfers a live loader reference and excludes use after final unload.
     if unsafe { FreeLibrary(module) }.is_true() {
@@ -305,8 +304,9 @@ pub fn query_performance_frequency() -> Result<i64, WinError> {
 pub fn monotonic_nanos() -> Result<u64, WinError> {
     let ticks = query_performance_counter()?;
     let freq = query_performance_frequency()?;
-    if ticks < 0 || freq <= 0 {
-        return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
+    let invalid = WinError(super::foundation::ERROR_INVALID_FUNCTION);
+    if ticks < 0 || freq < 0 {
+        return Err(invalid);
     }
     let nanos = u128::from(u64::from_ne_bytes(ticks.to_ne_bytes()))
         .saturating_mul(1_000_000_000u128)

@@ -858,6 +858,26 @@ mod imp {
         u32::from_le_bytes([b0, b1, b2, b3])
     }
 
+    /// # Safety
+    ///
+    /// `dir` must support overlapped reads. Keep the DWORD-aligned `len`-byte buffer and
+    /// the initialized `overlapped` with its private event stationary and live until completion.
+    #[blaze::noalloc(trusted = "Win32 uses caller storage and an event without a completion callback")]
+    #[blaze::nopanic(trusted = "Win32 reports failure by BOOL and runs no completion callback")]
+    unsafe fn read_changes_with_event(
+        dir: Handle,
+        buffer: *mut core::ffi::c_void,
+        len: u32,
+        overlapped: *mut OVERLAPPED,
+    ) -> Bool {
+        // SAFETY: the caller keeps the buffer and OVERLAPPED valid through completion.
+        unsafe {
+            ReadDirectoryChangesW(
+                dir, buffer, len, Bool::FALSE, NOTIFY_FILTER, core::ptr::null_mut(), overlapped, None,
+            )
+        }
+    }
+
     impl FsWatcher {
         /// Creates an empty table of `ReadDirectoryChangesW` directory watches.
         #[blaze::noalloc]
@@ -968,10 +988,7 @@ mod imp {
                     // SAFETY: the DWORD-aligned buffer and OVERLAPPED are private to this
                     // slot, remain stationary, and are drained on every path below.
                     let ok = unsafe {
-                        ReadDirectoryChangesW(
-                            entry.dir.handle(), buf.get().cast(), BUF_LENGTH, Bool::FALSE, NOTIFY_FILTER,
-                            core::ptr::null_mut(), ops.wrapping_add(slot), None,
-                        )
+                        read_changes_with_event(entry.dir.handle(), buf.get().cast(), BUF_LENGTH, ops.wrapping_add(slot))
                     };
                     if !ok.is_true() {
                         let err = WinError::last();
