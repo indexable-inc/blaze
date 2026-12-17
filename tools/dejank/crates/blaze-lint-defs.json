@@ -2,7 +2,7 @@
   "crate": "blaze-lint-defs",
   "status": "clean",
   "wave": 2,
-  "last_pr": 4054,
+  "last_pr": 4110,
   "fixed": [
     {
       "pr": 3910,
@@ -52,6 +52,20 @@
         "crates/blaze-lint-defs/src/names.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4110,
+      "lane": "H222",
+      "severity": "P0",
+      "summary": "Make LintId::from_bit panic-free (Option) and register deny-by-default blaze::unchecked_nan_partial_cmp_sort in blaze::general",
+      "mechanism": "Replaced panicking BitIndex::from_bit with checked LintId::from_bit(usize) -> Option<LintId> over BitArray<WORDS> and registered blaze::unchecked_nan_partial_cmp_sort at Deny in blaze::general (350 Blaze definitions, 126 blaze::general members, 1,463 total definitions within 23 bitset words / 1,472 cap and 4,096 PHF slots at seed 0, 366 buckets, max pilot 16).",
+      "files": [
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -65,6 +79,7 @@
     "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
     "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985).",
-    "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general (125 members, 349 Blaze definitions, 1462 total lints in 23 bitset words and 4096 PHF slots) (#4054)."
+    "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general (125 members, 349 Blaze definitions, 1462 total lints in 23 bitset words and 4096 PHF slots) (#4054).",
+    "H222 makes LintId::from_bit panic-free (Option) and registers unchecked_nan_partial_cmp_sort at Deny in blaze::general (126 members, 350 Blaze definitions, 1,463 total lints in 23 bitset words and 4,096 PHF slots) (#4110)."
   ]
 }
