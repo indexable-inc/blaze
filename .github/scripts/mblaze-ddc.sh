@@ -7,7 +7,7 @@ work="$RUNNER_TEMP/ddc"
 mkdir "$work"
 filcc=/opt/filc/build/bin/filcc
 flags='-std=c99 -O0 -Wall -Wextra -Werror -Wpedantic -Wconversion'
-asan='-fsanitize=address,undefined -fno-sanitize-recover=all'
+asan='-fsanitize=address,undefined -fno-sanitize-recover=all -no-pie'
 ubsan='-fsanitize=undefined -fno-sanitize-recover=all'
 
 # Use Make's SRCS for every compiler. Both tests share the same sanitized prerequisite.

@@ -3,7 +3,11 @@
 
 CC ?= cc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion
-SANFLAGS ?= -fsanitize=address,undefined
+# -no-pie: ASan PIE binaries intermittently segfault at startup in containers
+# (shadow-memory interleave with the randomized load base; measured ~15-30% of
+# execs in the Debian bookworm CI container, compounding to near-certain
+# failure across a test harness's many child invocations).
+SANFLAGS ?= -fsanitize=address,undefined -no-pie
 MATH_LIB := $(if $(filter Windows_NT,$(OS)),,-lm)
 
 SRCS := \
