@@ -450,7 +450,8 @@ impl<C: Columns> Compact<'_, C> {
     fn finish(c: Compact<'_, C>) {
         let unseen = c.total - c.read;
         if unseen > 0 && c.read != c.write {
-            // SAFETY: rows `read..total` hold values; `write..` below them are empty.
+            // SAFETY: write..read is empty and read..total is live. The destination
+            // ends at write + unseen <= total and shift permits overlap.
             unsafe { shift::<C>(c.cols, c.read, c.write, unseen) };
         }
         *c.len = c.write + unseen;
@@ -525,7 +526,8 @@ macro_rules! tuple_columns {
                         let src: *const $t = &self.$i;
                         let mut offset = 0;
                         while offset < count {
-                            // SAFETY: as above.
+                            // SAFETY: src points into the Copy tuple. Each offset
+                            // selects a fresh, disjoint slot before the end of the column.
                             unsafe { ptr::copy_nonoverlapping(src, start.add(offset), 1) };
                             offset += 1;
                         }
@@ -559,7 +561,8 @@ macro_rules! tuple_columns {
             where
                 Self: 'a,
             {
-                // SAFETY: as `get`, with no other access for `'a`; the columns are disjoint.
+                // SAFETY: the caller grants exclusive access to this initialized
+                // row for 'a. Only zero-byte fields can coincide with another field.
                 ($( unsafe { &mut *cols.at::<$t>($i, row) }, )+)
             }
 
@@ -605,7 +608,8 @@ macro_rules! tuple_columns {
                         // SAFETY: rows `from..to` of column `$i` hold `$t`s (the caller's
                         // promise), each dropped once.
                         let run = unsafe { cols.at::<$t>($i, from) };
-                        // SAFETY: as above.
+                        // SAFETY: this guard owns the entire initialized run. Slice
+                        // drop glue visits its remaining elements even on unwind.
                         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(run, to - from)) };
                     });
                 )+
@@ -851,7 +855,8 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
                 return Err(Refused { value: row, why });
             }
         }
-        // SAFETY: as `push`.
+        // SAFETY: successful reservation or existing spare capacity gives
+        // len < cap, with an empty slot at len in each column.
         unsafe { row.write(self.cols(), self.len) };
         self.len += 1;
         Ok(())
@@ -881,7 +886,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         if row >= self.len {
             return None;
         }
-        // SAFETY: as `get`, `&mut self` the only access.
+        // SAFETY: row < len selects initialized fields, exclusively held by &mut self.
         Some(unsafe { C::get_mut(self.cols(), row) })
     }
 
@@ -1063,7 +1068,8 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
     where
         C: ColumnAt<I>,
     {
-        // SAFETY: as `column`, `&mut self` the only access.
+        // SAFETY: column I starts aligned for its tuple field, holds len initialized
+        // elements and is exclusively accessible through &mut self.
         unsafe { slice::from_raw_parts_mut(self.col_start(I).cast::<<C as ColumnAt<I>>::T>(), self.len) }
     }
 
@@ -1204,7 +1210,8 @@ pub struct Iter<'a, C: Columns> {
 
 // SAFETY: as `slice::Iter<'a, C>`'s: it gives `&` to rows.
 unsafe impl<C: Columns + Sync> Send for Iter<'_, C> {}
-// SAFETY: as `Send`.
+// SAFETY: shared iterator access cannot modify the rows, and C: Sync permits
+// shared access to each tuple field from any thread.
 unsafe impl<C: Columns + Sync> Sync for Iter<'_, C> {}
 
 impl<'a, C: Columns + 'a> Iterator for Iter<'a, C> {
@@ -1232,7 +1239,8 @@ impl<'a, C: Columns + 'a> DoubleEndedIterator for Iter<'a, C> {
             return None;
         }
         self.end -= 1;
-        // SAFETY: as `next`.
+        // SAFETY: at < old end <= len, so the decremented end is a live row
+        // in the table shared for 'a.
         Some(unsafe { C::get(self.cols, self.end) })
     }
 }
@@ -2016,371 +2024,6 @@ macro_rules! soa {
         }
     };
     (
-        frame
-        $(#[$meta:meta])*
-        $vis:vis struct $Row:ident, $Vec:ident, $Ref:ident {
-            $(
-                $(#[$fmeta:meta])*
-                $fvis:vis $field:ident : $ty:ty => $cols:ident / $cols_mut:ident
-            ),+ $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis struct $Row {
-            $( $(#[$fmeta])* $fvis $field: $ty, )+
-        }
-
-        #[doc = concat!("One row of a `", stringify!($Vec), "`, by reference.")]
-        #[derive(Clone, Copy)]
-        $vis struct $Ref<'a> {
-            $( $fvis $field: &'a $ty, )+
-        }
-
-        #[doc = concat!("Zero-stored-allocator arena `", stringify!($Row), "`s, one packed column per field (16 B).")]
-        $vis struct $Vec<'a> {
-            raw: $crate::FrameSoa<'a, ($($ty,)+)>,
-        }
-
-        impl $Row {
-            #[doc(hidden)]
-            const __SOA_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
-
-            #[doc(hidden)]
-            #[inline]
-            fn __from_columns(($($field,)+): ($($ty,)+)) -> $Row {
-                $Row { $($field),+ }
-            }
-
-            #[doc(hidden)]
-            #[inline]
-            fn __into_columns(self) -> ($($ty,)+) {
-                let $Row { $($field),+ } = self;
-                ($($field,)+)
-            }
-        }
-
-        impl<'a> $Ref<'a> {
-            #[doc(hidden)]
-            #[inline]
-            fn __from_columns(($($field,)+): ($(&'a $ty,)+)) -> $Ref<'a> {
-                $Ref { $($field),+ }
-            }
-        }
-
-        impl<'a> $Vec<'a> {
-            #[inline]
-            pub const fn new() -> $Vec<'a> {
-                $Vec { raw: $crate::FrameSoa::new() }
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn with_capacity_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                capacity: usize,
-            ) -> $Vec<'a> {
-                $Vec { raw: $crate::FrameSoa::with_capacity_in(arena, capacity) }
-            }
-
-            #[inline]
-            pub fn try_with_capacity_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                capacity: usize,
-            ) -> ::core::result::Result<$Vec<'a>, $crate::AllocFailure> {
-                ::core::result::Result::Ok($Vec {
-                    raw: $crate::FrameSoa::try_with_capacity_in(arena, capacity)?,
-                })
-            }
-
-            #[inline]
-            pub fn len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline]
-            pub fn is_empty(&self) -> bool {
-                self.raw.is_empty()
-            }
-
-            #[inline]
-            pub fn capacity(&self) -> usize {
-                self.raw.capacity()
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn reserve<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                additional: usize,
-            ) {
-                self.raw.reserve(arena, additional);
-            }
-
-            #[inline]
-            pub fn try_reserve<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                additional: usize,
-            ) -> ::core::result::Result<(), $crate::AllocFailure> {
-                self.raw.try_reserve(arena, additional)
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn push<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-            ) {
-                self.raw.push(arena, row.__into_columns());
-            }
-
-            #[inline]
-            pub fn try_push<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-            ) -> ::core::result::Result<(), $crate::Refused<$Row>> {
-                self.raw.try_push(arena, row.__into_columns()).map_err(|refused| $crate::Refused {
-                    value: $Row::__from_columns(refused.value),
-                    why: refused.why,
-                })
-            }
-
-            #[inline]
-            pub fn pop(&mut self) -> ::core::option::Option<$Row> {
-                self.raw.pop().map($Row::__from_columns)
-            }
-
-            #[inline]
-            pub fn get(&self, row: usize) -> ::core::option::Option<$Ref<'_>> {
-                self.raw.get(row).map($Ref::__from_columns)
-            }
-
-            #[track_caller]
-            pub fn replace(&mut self, row: usize, new: $Row) -> $Row {
-                $Row::__from_columns(self.raw.replace(row, new.__into_columns()))
-            }
-
-            #[track_caller]
-            pub fn set(&mut self, row: usize, new: $Row) {
-                self.raw.set(row, new.__into_columns());
-            }
-
-            #[track_caller]
-            pub fn remove_swap(&mut self, row: usize) -> $Row {
-                $Row::__from_columns(self.raw.remove_swap(row))
-            }
-
-            #[track_caller]
-            pub fn insert_shift<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                row: usize,
-                new: $Row,
-            ) {
-                self.raw.insert_shift(arena, row, new.__into_columns());
-            }
-
-            #[track_caller]
-            pub fn remove_shift(&mut self, row: usize) -> $Row {
-                $Row::__from_columns(self.raw.remove_shift(row))
-            }
-
-            pub fn truncate(&mut self, len: usize) {
-                self.raw.truncate(len);
-            }
-
-            pub fn clear(&mut self) {
-                self.raw.clear();
-            }
-
-            pub fn drop_elements(&mut self) {
-                self.raw.drop_elements();
-            }
-
-            pub fn retain<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                mut keep: impl FnMut($Ref<'_>) -> bool,
-            ) {
-                self.raw.retain(arena, |rows, row| {
-                    rows.get(row).is_some_and(|columns| keep($Ref::__from_columns(columns)))
-                });
-            }
-
-            pub fn sort_by_key<K: Ord, A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                mut key: impl FnMut($Ref<'_>) -> K,
-            ) {
-                self.raw.sort_by_key(arena, |rows, row| {
-                    rows.get(row).map(|columns| key($Ref::__from_columns(columns)))
-                });
-            }
-
-            pub fn iter(
-                &self,
-            ) -> impl ::core::iter::DoubleEndedIterator<Item = $Ref<'_>> + ::core::iter::ExactSizeIterator {
-                self.raw.iter().map($Ref::__from_columns)
-            }
-
-            #[inline]
-            pub fn columns(&self) -> ($(&[$ty],)+) {
-                self.raw.columns()
-            }
-
-            #[inline]
-            pub fn columns_mut(&mut self) -> ($(&mut [$ty],)+) {
-                self.raw.columns_mut()
-            }
-
-            #[inline]
-            pub fn as_soa(&self) -> &$crate::FrameSoa<'a, ($($ty,)+)> {
-                &self.raw
-            }
-
-            #[inline]
-            pub fn as_soa_mut(&mut self) -> &mut $crate::FrameSoa<'a, ($($ty,)+)> {
-                &mut self.raw
-            }
-
-            #[track_caller]
-            pub fn from_elem_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-                len: usize,
-            ) -> $Vec<'a>
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                $Vec {
-                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::from_elem_in(
-                        arena,
-                        row.__into_columns(),
-                        len,
-                    ),
-                }
-            }
-
-            pub fn try_from_elem_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-                len: usize,
-            ) -> ::core::result::Result<$Vec<'a>, $crate::AllocFailure>
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                ::core::result::Result::Ok($Vec {
-                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_from_elem_in(
-                        arena,
-                        row.__into_columns(),
-                        len,
-                    )?,
-                })
-            }
-
-            #[track_caller]
-            pub fn resize<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                new_len: usize,
-                row: $Row,
-            )
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::resize(
-                    &mut self.raw,
-                    arena,
-                    new_len,
-                    row.__into_columns(),
-                );
-            }
-
-            pub fn try_resize<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                new_len: usize,
-                row: $Row,
-            ) -> ::core::result::Result<(), $crate::AllocFailure>
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_resize(
-                    &mut self.raw,
-                    arena,
-                    new_len,
-                    row.__into_columns(),
-                )
-            }
-
-            $(
-                #[doc = concat!("Every row's `", stringify!($field), "`, as one slice.")]
-                #[inline]
-                pub fn $cols(&self) -> &[$ty] {
-                    self.raw.column::<{ $crate::soa::index_of($Row::__SOA_FIELDS, stringify!($field)) }>()
-                }
-
-                #[inline]
-                pub fn $cols_mut(&mut self) -> &mut [$ty] {
-                    self.raw.column_mut::<{ $crate::soa::index_of($Row::__SOA_FIELDS, stringify!($field)) }>()
-                }
-            )+
-        }
-
-        impl Default for $Vec<'_> {
-            #[inline]
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl<'a> core::fmt::Debug for $Vec<'a>
-        where
-            $crate::FrameSoa<'a, ($($ty,)+)>: core::fmt::Debug,
-        {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                core::fmt::Debug::fmt(&self.raw, f)
-            }
-        }
-
-        impl<'__soa, '__arena, '__id> $crate::indexed_soa::BindCol<'__id> for &'__soa $Vec<'__arena> {
-            type Output = $crate::indexed_soa::BrandedSoa<'__soa, '__id, ($($ty,)+)>;
-
-            #[inline(always)]
-            fn col_len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline(always)]
-            fn bind_to(
-                self,
-                len: $crate::indexed_soa::BrandedLen<'__id>,
-            ) -> ::core::result::Result<Self::Output, $crate::indexed_soa::LenMismatch> {
-                len.bind_soa(&self.raw)
-            }
-        }
-
-        impl<'__soa, '__arena, '__id> $crate::indexed_soa::BindCol<'__id> for &'__soa mut $Vec<'__arena> {
-            type Output = $crate::indexed_soa::BrandedSoaMut<'__soa, '__id, ($($ty,)+)>;
-
-            #[inline(always)]
-            fn col_len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline(always)]
-            fn bind_to(
-                self,
-                len: $crate::indexed_soa::BrandedLen<'__id>,
-            ) -> ::core::result::Result<Self::Output, $crate::indexed_soa::LenMismatch> {
-                len.bind_soa_mut(&mut self.raw)
-            }
-        }
-    };
-    (
         $(#[$meta:meta])*
         $vis:vis struct $Row:ident < $lt:lifetime > , $Vec:ident < $lt_vec:lifetime > , $Ref:ident < $lt_ref:lifetime > {
             $(
@@ -2850,9 +2493,9 @@ mod tests {
 
         let mut owned: Soa<(u8, Marker, u64), _> = Soa::new_in(crate::testing::heap().alloc());
         crate::testing::with_arena(|arena| {
-            let mut frame: crate::FrameSoa<'_, (u8, Marker, u64)> = crate::FrameSoa::new();
+            let mut rows = crate::cap::Soa::<(u8, Marker, u64)>::new();
             for len in 0..=9 {
-                for (bytes, markers, words) in [owned.columns_mut(), frame.columns_mut()] {
+                for (bytes, markers, words) in [owned.columns_mut(), rows.columns_mut()] {
                     assert_eq!((markers.as_ptr() as usize) % align_of::<Marker>(), 0);
                     assert_eq!(markers.len(), len);
                     if len > 0 {
@@ -2863,8 +2506,9 @@ mod tests {
                     }
                 }
                 owned.push((3, Marker, 5));
-                frame.push(&arena, (3, Marker, 5));
+                with alloc = arena.alloc() { rows.push((3, Marker, 5)); }
             }
+            crate::DropWith::drop_with(rows, arena);
         });
     }
 
@@ -3126,12 +2770,5 @@ mod tests {
             // `value` drops before `soa`; `#[may_dangle]` permits `Soa::drop` since `&u32` has no drop glue.
         }
         counting.assert_empty();
-
-        crate::testing::with_arena(|arena| {
-            let mut frame: crate::FrameSoa<'_, (&u32, u8)> = crate::FrameSoa::new();
-            let value = 99u32;
-            frame.push(&arena, (&value, 3));
-            assert_eq!(frame.column::<0>()[0], &99);
-        });
     }
 }

@@ -77,10 +77,11 @@ mod shapes;
 mod heap4;
 // Arena placement, branded growth and drop accounting against std models.
 mod arena;
-// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `FrameSoa`,
-// `cap::Buckets`, `UnmanagedBitCol`, `cap::SmallTagCol`, branded indexing,
+// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `cap::Buckets`,
+// `cap::BitCol`, `cap::SmallTagCol`, branded indexing,
 // and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
 mod unmanaged_dod;
+mod cap_soundness;
 
 // ---------------------------------------------------------------------------------------------
 // The counting allocator.

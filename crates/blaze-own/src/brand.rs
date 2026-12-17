@@ -234,11 +234,15 @@ impl<T, F: FnOnce(T)> LinearGuard<T, F> {
     }
 
     /// Consumes the guard without running its teardown closure, returning the guarded value.
+    ///
+    /// Dismissal drops the closure's captures. If one panics, the extracted value receives
+    /// ordinary drop glue only. Keep captures' destructors nonpanicking when the value needs
+    /// contextual teardown.
     #[inline]
     pub fn dismiss(#[blaze::consumes] guard: Self) -> T {
         let mut guard = ManuallyDrop::new(guard);
-        // SAFETY: `guard` is wrapped in `ManuallyDrop` so `Drop::drop` will not run; `value` is
-        // taken out once and `f` is dropped once.
+        // SAFETY: consuming the live guard gives exclusive access to its initialized value.
+        // ManuallyDrop suppresses the guard's Drop even if dropping the callback unwinds.
         let value = unsafe { ManuallyDrop::take(&mut guard.value) };
         // SAFETY: `f` has not been dropped or taken and `guard` will not drop again.
         unsafe { ManuallyDrop::drop(&mut guard.f) };
@@ -295,14 +299,29 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
     slot.take()
 }
 
-/// A bump arena borrowed for `'a`, as a value: one word, `Copy`. What a function takes to build
-/// arena-lived collections (`fn lower<'a>(arena: Arena<'a>, ..) -> FrameSortedSet<'a, u32>`),
-/// and what their growing methods take first after `self` (`set.insert(&arena, 1)`).
+impl<'a> Bump<'a> {
+    /// Moves `value` into the arena for the duration of the borrow. The arena reclaims
+    /// the storage in bulk without running the destructor. Use [`Arena::put`] to reject
+    /// values that need drop at compile time.
+    #[inline]
+    #[track_caller]
+    pub fn alloc_val<T>(self, value: T) -> &'a mut T {
+        let arena = Arena::of(self);
+        match arena.try_place(value) {
+            Ok(placed) => placed,
+            Err(refused) => arena.fail(refused.why),
+        }
+    }
+}
+
+/// A one-word, `Copy` handle to a bump arena borrowed for `'a`. [`Arena::put`] returns a
+/// reference tied to that borrow. [`crate::FrameBytes::with_in`] uses the handle to grow
+/// a byte buffer during a write.
 ///
 /// # Why the brand is the borrow's lifetime
 ///
-/// A [`FrameSortedSet`](crate::FrameSortedSet) may grow through any `Arena<'a>`, even when a
-/// different arena supplied its buffer. That is sound because:
+/// An arena buffer may grow through any `Arena<'a>`, even when a different arena supplied
+/// its storage. That is sound because:
 ///
 /// 1. **An arena container never frees, shrinks, or calls `grow` through the arena.** Its
 ///    `Drop` runs element destructors only, and no block is ever handed back to an allocator,
@@ -342,20 +361,18 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
 /// what [`crate::cap::BrandedVecIdx`] and [`crate::ArenaBase`] use, where the identity of one
 /// allocator matters.
 ///
-/// A container cannot outlive the arena it grew in:
+/// A reference returned by [`Arena::put`] cannot outlive the arena borrow:
 ///
 /// ```compile_fail
-/// use blaze_own::{Arena, Erased, FrameSortedSet, Inline};
+/// use blaze_own::{Arena, Erased, Inline};
 ///
-/// let set = {
+/// let value = {
 ///     let inline = Inline::<256>::new();
 ///     let erased = Erased::new(&inline);
 ///     let arena = Arena::of_frame(&erased);
-///     let mut set = FrameSortedSet::new();
-///     assert!(set.insert(&arena, 1));
-///     set
-/// }; // error: `erased` and `inline` do not live long enough
-/// assert!(set.contains(&1));
+///     arena.put(1u32)
+/// }; // error: `erased` does not live long enough
+/// assert_eq!(*value, 1);
 /// ```
 ///
 /// Nor can a string copied into the arena outlive it:
@@ -420,8 +437,7 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     }
 
     /// `value` moved into the arena, for `'a`. Its destructor would never run (the arena frees
-    /// in bulk), so a `T` that needs drop is refused at compile time: such a value goes in a
-    /// [`FrameBox`](crate::FrameBox), whose drop runs it.
+    /// in bulk), so a `T` that needs drop is refused at compile time.
     #[inline]
     #[track_caller]
     pub fn put<T>(self, value: T) -> &'a mut T {
@@ -434,18 +450,17 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     /// [`Arena::put`], the value given back with why when the arena refuses.
     #[inline]
     pub fn try_put<T>(self, value: T) -> Result<&'a mut T, Refused<T>> {
-        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put: a value that needs drop goes in a FrameBox") };
+        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put: T must not need drop") };
         self.try_place(value)
     }
 
-    /// `value` moved into the arena, for `'a`, any `T`: the one placing path of [`Arena::put`]
-    /// and [`FrameBox`](crate::FrameBox), whichever owns the drop.
+    /// Shared placement for [`Arena::try_put`] and [`Bump::alloc_val`].
     #[inline]
-    pub(crate) fn try_place<T>(self, value: T) -> Result<&'a mut T, Refused<T>> {
+    fn try_place<T>(self, value: T) -> Result<&'a mut T, Refused<T>> {
         let layout = Layout::new::<T>();
         if layout.size() == 0 {
-            // SAFETY: a zero-sized `T` is read and written at any aligned non-null address,
-            // and `value` is moved there, so it is not dropped here.
+            // SAFETY: dangling::<T> is non-null and aligned even for over-aligned T.
+            // Moving value initializes the slot and the empty byte range aliases no storage.
             return Ok(unsafe { place(NonNull::dangling(), value) });
         }
         match self.alloc.allocate(layout) {
@@ -479,8 +494,7 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     }
 
     /// Clones of `items` in the arena, for `'a`. A `T` that needs drop is refused at compile
-    /// time (as [`Arena::put`]'s; `FrameBox::from_slice_clone_in` is its owning form); a clone
-    /// that panics drops the clones made before it.
+    /// time, as in [`Arena::put`].
     #[inline]
     #[track_caller]
     pub fn put_slice_clone<T: Clone>(self, items: &[T]) -> &'a mut [T] {
@@ -492,19 +506,12 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
 
     /// [`Arena::put_slice_clone`], with a refusal returned (no clone made).
     pub fn try_put_slice_clone<T: Clone>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
-        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put_slice_clone: values that need drop go in a FrameBox") };
-        self.try_place_slice_clone(items)
-    }
-
-    /// Clones of `items` in the arena, any `T`: the one path of [`Arena::put_slice_clone`] and
-    /// `FrameBox::from_slice_clone_in`.
-    pub(crate) fn try_place_slice_clone<T: Clone>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
+        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put_slice_clone: T must not need drop") };
         self.try_place_iter(items.iter().cloned())
     }
 
     /// The items of a known-length iterator in the arena, for `'a`, in order. A `T` that needs
-    /// drop is refused at compile time (as [`Arena::put`]'s; `FrameBox::from_iter_in` is its
-    /// owning form); an iterator that panics drops the items placed before.
+    /// drop is refused at compile time, as in [`Arena::put`].
     ///
     /// # Panics
     ///
@@ -532,18 +539,13 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     where
         It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     {
-        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put_iter: values that need drop go in a FrameBox") };
+        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put_iter: T must not need drop") };
         self.try_place_iter(items)
     }
 
-    /// The items of a known-length iterator in the arena, any `T`: the one path of
-    /// [`Arena::put_iter`] and `FrameBox::from_iter_in`.
-    ///
-    /// # Panics
-    ///
-    /// When the iterator gives fewer or more items than its `len()` said.
+    /// Places the exact number of items promised by the iterator.
     #[track_caller]
-    pub(crate) fn try_place_iter<T, It>(self, items: It) -> Result<&'a mut [T], AllocFailure>
+    fn try_place_iter<T, It>(self, items: It) -> Result<&'a mut [T], AllocFailure>
     where
         It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     {
@@ -627,7 +629,8 @@ unsafe fn fill<'a, T>(dst: NonNull<T>, len: usize, mut make: impl FnMut(usize) -
     });
     while *written < len {
         let value = make(*written);
-        // SAFETY: `*written < len`: an empty slot of the block.
+        // SAFETY: the caller supplies len exclusive, aligned slots. The guard counts
+        // only initialized slots, so this index is in bounds and still vacant.
         unsafe { dst.as_ptr().add(*written).write(value) };
         *written += 1;
     }

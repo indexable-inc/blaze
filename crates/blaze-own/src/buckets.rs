@@ -250,8 +250,9 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
                 why: AllocFailure::CapacityOverflow { what: "BucketBuilder bucket index", len: 0, additional: bucket },
             });
         };
-        // SAFETY: the brand keeps every scratch block live for 'a. Growth can
-        // switch arenas, and Drop leaves each block to the arena that owns it.
+        // SAFETY: only BrandedBump borrows for 'a supply the private tagged buffer.
+        // The invariant marker ties the builder to those borrows even across arena
+        // switches. Drop destroys the elements and leaves the blocks to their arenas.
         if let Err(refused) = unsafe { self.tagged.try_push_in_bump(arena, (tag, item)) } {
             return Err(Refused { value: refused.value.1, why: refused.why });
         }

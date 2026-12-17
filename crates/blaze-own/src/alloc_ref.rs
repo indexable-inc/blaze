@@ -44,7 +44,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{BTreeMap, BTreeSet, Box, Rc, ThinArcSlice, brand::Arena};
+use crate::{BTreeMap, BTreeSet, Box, Rc, brand::Arena};
 #[cfg(test)]
 use crate::plant::{self, Plant};
 
@@ -845,22 +845,6 @@ impl<'a> Bump<'a> {
         self.alloc
     }
 
-    /// Moves `value` into this bump arena, returning a `&'a mut T` reclaimed when the arena drops:
-    /// [`Arena::put`], the one home, under the old name for its callers.
-    #[inline]
-    #[track_caller]
-    pub fn alloc_val<T>(self, value: T) -> &'a mut T {
-        // Any `T`, as before the arena family: a value that needs drop is placed and its
-        // destructor never runs. So this is the placing path itself, not `Arena::put`, which
-        // refuses such a `T` at compile time (its callers move to `put` or a `FrameBox` one
-        // by one: the switches row for `alloc_val`).
-        let arena = Arena::of(self);
-        match arena.try_place(value) {
-            Ok(placed) => placed,
-            Err(refused) => arena.fail(refused.why),
-        }
-    }
-
     /// Copies `values` into this bump arena, returning a slice reclaimed when the arena drops:
     /// [`Arena::put_slice`].
     #[inline]
@@ -1161,9 +1145,6 @@ impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
     }
 }
 
-/// A [`Box`] over a [`Bump`] arena handle.
-pub type BBox<'a, T> = Box<T, Bump<'a>>;
-
 /// A [`Box`] over the handle (`ABox<'a, str>`, `ABox<'a, [T]>` too).
 pub type ABox<'a, T> = Box<T, Alloc<'a>>;
 /// An [`Rc`] over the handle.
@@ -1172,5 +1153,3 @@ pub type ARc<'a, T> = Rc<T, Alloc<'a>>;
 pub type ABTreeMap<'a, K, V> = BTreeMap<K, V, Alloc<'a>>;
 /// A [`BTreeSet`] over the handle.
 pub type ABTreeSet<'a, T> = BTreeSet<T, Alloc<'a>>;
-/// A [`ThinArcSlice`] over the handle (one pointer, 8 bytes).
-pub type AThinArcSlice<'a, T> = ThinArcSlice<T, Alloc<'a>>;

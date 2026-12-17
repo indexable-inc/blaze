@@ -56,7 +56,7 @@ use core::{
 };
 
 use crate::{
-    FrameSoa, LenIdx, Soa, UnmanagedBitCol, Vec, cap,
+    LenIdx, Soa, Vec, cap,
     bit_col::{bit_count_ones_in, bit_eq, tail_mask},
     blaze_int::Cast,
     soa::{ColumnAt, Columns, col_start_in, starts_in},
@@ -443,7 +443,7 @@ impl<'id> BrandedLen<'id> {
     /// Verifies `soa.len() == self.len()` **once** and returns an allocator-free [`BrandedSoa`]
     /// whose columns all project to [`BrandedCol`] with **zero** further length checks.
     ///
-    /// Works identically with [`cap::Soa`], [`FrameSoa`], and [`Soa`].
+    /// Works identically with [`cap::Soa`] and [`Soa`].
     #[inline]
     pub fn bind_soa<'a, S: SoaView>(
         &self,
@@ -461,7 +461,7 @@ impl<'id> BrandedLen<'id> {
     /// whose columns all project to [`BrandedCol`] / [`BrandedColMut`] with **zero** further
     /// length checks.
     ///
-    /// Works identically with [`cap::Soa`], [`FrameSoa`], and [`Soa`].
+    /// Works identically with [`cap::Soa`] and [`Soa`].
     #[inline]
     pub fn bind_soa_mut<'a, S: SoaViewMut>(
         &self,
@@ -477,8 +477,6 @@ impl<'id> BrandedLen<'id> {
 
     /// Verifies `col.len() == self.len()` **once** and returns a bounds-check-free
     /// [`BrandedBitCol<'a, 'id>`].
-    ///
-    /// Works identically with [`UnmanagedBitCol`] and [`cap::BitCol`].
     #[inline]
     pub fn bind_bit_col<'a, B: BitColView>(
         &self,
@@ -497,8 +495,6 @@ impl<'id> BrandedLen<'id> {
 
     /// Verifies `col.len() == self.len()` **once** and returns an allocator-free bounds-check-free
     /// mutable [`BrandedBitColMut<'a, 'id>`].
-    ///
-    /// Works identically with [`UnmanagedBitCol`] and [`cap::BitCol`].
     #[inline]
     pub fn bind_bit_col_mut<'a, B: BitColViewMut>(
         &self,
@@ -815,7 +811,7 @@ branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T
 branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10);
 branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10, 11 T11);
 
-/// Sealed view over any single-slab SoA container ([`cap::Soa`], [`FrameSoa`], [`Soa`]) so
+/// Sealed view over any single-slab SoA container ([`cap::Soa`] or [`Soa`]) so
 /// [`BrandedSoa`], [`BrandedSoaMut`], [`with_soa_branded`], and [`with_soa_branded_mut`] are
 /// completely allocator-free and work identically across every SoA tier.
 pub trait SoaView: sealed_branded::Sealed {
@@ -825,7 +821,7 @@ pub trait SoaView: sealed_branded::Sealed {
     fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize);
 }
 
-/// Mutable sealed view over any single-slab SoA container ([`cap::Soa`], [`FrameSoa`], [`Soa`]).
+/// Mutable sealed view over any single-slab SoA container ([`cap::Soa`] or [`Soa`]).
 pub trait SoaViewMut: SoaView {
     #[doc(hidden)]
     fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize);
@@ -853,9 +849,8 @@ macro_rules! impl_soa_view {
 
 impl_soa_view!([C: Columns, A: Allocator] Soa<C, A>);
 impl_soa_view!([C: Columns] cap::Soa<C>);
-impl_soa_view!([C: Columns] FrameSoa<'_, C>);
 
-/// Sealed view over any bit-packed column ([`UnmanagedBitCol`], [`cap::BitCol`]).
+/// Sealed view over [`cap::BitCol`].
 pub trait BitColView: sealed_branded::Sealed {
     #[doc(hidden)]
     fn bit_col_len(&self) -> usize;
@@ -863,7 +858,7 @@ pub trait BitColView: sealed_branded::Sealed {
     fn bit_col_words(&self) -> &[u64];
 }
 
-/// Mutable sealed view over any bit-packed column ([`UnmanagedBitCol`], [`cap::BitCol`]).
+/// Mutable sealed view over [`cap::BitCol`].
 pub trait BitColViewMut: BitColView {
     #[doc(hidden)]
     fn bit_col_words_mut(&mut self) -> &mut [u64];
@@ -892,11 +887,10 @@ macro_rules! impl_bit_col_view {
 }
 
 impl_bit_col_view!(cap::BitCol);
-impl_bit_col_view!(UnmanagedBitCol<'_>);
 
 /// Allocator-free borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
-/// Works identically over [`cap::Soa`], [`FrameSoa`], and [`Soa`]. Every column shares
+/// Works identically over [`cap::Soa`] and [`Soa`]. Every column shares
 /// `len('id)` by construction, so [`BrandedSoa::col`] and [`BrandedSoa::columns`] project columns
 /// to [`BrandedCol<'a, 'id, T>`] with **zero** runtime length checks.
 pub struct BrandedSoa<'a, 'id, C: Columns> {
@@ -959,7 +953,7 @@ impl<'a, 'id, C: Columns> BrandedSoa<'a, 'id, C> {
 
 /// Allocator-free mutably borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
-/// Works identically over [`cap::Soa`], [`FrameSoa`], and [`Soa`]. Every column shares
+/// Works identically over [`cap::Soa`] and [`Soa`]. Every column shares
 /// `len('id)` by construction, and length cannot change while borrowed through `BrandedSoaMut`,
 /// so [`BrandedSoaMut::col`], [`BrandedSoaMut::col_mut`], [`BrandedSoaMut::columns`], and
 /// [`BrandedSoaMut::columns_mut`] project to bounds-check-free [`BrandedCol`] / [`BrandedColMut`]
@@ -1215,7 +1209,6 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
 /// Allocator-free mutable bit-packed boolean column whose length is statically proven equal to
 /// `len('id)`.
 ///
-/// Works identically over [`UnmanagedBitCol`] and [`cap::BitCol`].
 /// [`BrandedBitColMut::get`] and [`BrandedBitColMut::set`] perform **zero** runtime bounds checks.
 pub struct BrandedBitColMut<'a, 'id> {
     words: &'a mut [u64],
@@ -1345,7 +1338,7 @@ pub fn with_shared_len<R>(len: usize, f: impl for<'id> FnOnce(BrandedLen<'id>) -
     }
 }
 
-/// Enters a length-branded scope directly over any SoA table ([`cap::Soa`], [`FrameSoa`], or
+/// Enters a length-branded scope directly over any SoA table ([`cap::Soa`] or
 /// [`Soa`]), giving both [`BrandedLen<'id>`] and [`BrandedSoa<'_, 'id, S::Columns>`] with zero
 /// length-mismatch checks on any column projection.
 #[inline]
@@ -1361,8 +1354,8 @@ pub fn with_soa_branded<S: SoaView, R>(
     })
 }
 
-/// Enters a length-branded scope directly over any mutable SoA table ([`cap::Soa`],
-/// [`FrameSoa`], or [`Soa`]), giving both [`BrandedLen<'id>`] and
+/// Enters a length-branded scope directly over any mutable SoA table ([`cap::Soa`] or
+/// [`Soa`]), giving both [`BrandedLen<'id>`] and
 /// [`BrandedSoaMut<'_, 'id, S::Columns>`] with zero length-mismatch checks on any column
 /// projection or simultaneous [`BrandedSoaMut::columns_mut`] borrow.
 #[inline]
@@ -1381,7 +1374,7 @@ pub fn with_soa_branded_mut<S: SoaViewMut, R>(
 
 /// Uniform binding adapter used by [`with_soa_cols!`] to bind immutable slices, mutable slices,
 /// [`Vec`], [`cap::VecIdx`], arrays, [`cap::Soa`], [`Soa`], [`cap::BitCol`],
-/// [`UnmanagedBitCol`], and [`soa!`]-generated tables without recursive macro dispatch.
+/// and [`crate::soa!`]-generated tables without recursive macro dispatch.
 pub trait BindCol<'id>: Sized {
     /// The resulting branded column handle (`BrandedCol`, `BrandedColMut`, `BrandedSoa`,
     /// `BrandedSoaMut`, `BrandedBitCol`, or `BrandedBitColMut`).
@@ -1461,15 +1454,7 @@ impl_bind_col!(['a, 'id, C: Columns] cap::Soa<C> =>
     BrandedSoa<'a, 'id, C>, bind_soa;
     BrandedSoaMut<'a, 'id, C>, bind_soa_mut
 );
-impl_bind_col!(['a, 'frame, 'id, C: Columns] FrameSoa<'frame, C> =>
-    BrandedSoa<'a, 'id, C>, bind_soa;
-    BrandedSoaMut<'a, 'id, C>, bind_soa_mut
-);
 impl_bind_col!(['a, 'id] cap::BitCol =>
-    BrandedBitCol<'a, 'id>, bind_bit_col;
-    BrandedBitColMut<'a, 'id>, bind_bit_col_mut
-);
-impl_bind_col!(['a, 'alloc, 'id] UnmanagedBitCol<'alloc> =>
     BrandedBitCol<'a, 'id>, bind_bit_col;
     BrandedBitColMut<'a, 'id>, bind_bit_col_mut
 );

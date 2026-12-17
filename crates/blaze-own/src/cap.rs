@@ -27,7 +27,9 @@
 //! Growth and teardown must use the same allocator that allocated each backing block.
 //! Keep the block live until deallocation, including while element teardown runs. This
 //! applies to `DropWith<Alloc<'_>>` and explicit `drop_with_*` calls as well as `free`.
-//! A mismatched allocator can cause undefined behavior.
+//! A mismatched allocator can cause undefined behavior. This obligation also applies
+//! across thread transfers and while an unwind guard holds the container. Moving a
+//! handle does not make a thread-local allocator usable from another thread.
 //!
 //! Prefer `using alloc` / lexical `region` scopes (and avoid rebinding `alloc` across containers).
 //! Rebinding `alloc` does not transfer ownership. These containers store no allocator
@@ -836,7 +838,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         self.raw.capacity()
     }
 
-    /// Raw pointer to the backing buffer (dangling aligned pointer when empty or ZST).
+    /// Raw pointer to the backing buffer (aligned dangling when unallocated or ZST).
     #[inline(always)]
     pub fn as_ptr(&self) -> *const T {
         self.raw.as_ptr()
@@ -1045,8 +1047,9 @@ impl<T, I: LenIdx> VecIdx<T, I> {
             }
         }
         let base = self.raw.as_mut_ptr();
-        // SAFETY: `index <= len < capacity`, so `base.add(index + 1)` has space for `len - index`
-        // shifted elements and `base.add(index)` is valid for writing `value`.
+        // SAFETY: index <= len < capacity <= I::MAX_USIZE. The overlapping move
+        // opens one slot and no user code runs before the new length is published.
+        // ZST moves touch zero bytes and the base retains T's alignment.
         unsafe {
             let at = base.add(index);
             if index < len {
@@ -1166,7 +1169,8 @@ impl<T, I: LenIdx> VecIdx<T, I> {
             // SAFETY: the current element is initialized and exclusively borrowed.
             if keep(unsafe { &mut *current }) {
                 if read != write {
-                    // SAFETY: `write < read` and the destination is uninitialized.
+                    // SAFETY: write < read, so the vacated destination and source
+                    // have disjoint byte ranges, both empty for a ZST.
                     unsafe { ptr::copy_nonoverlapping(current, base.add(write), 1) };
                 }
                 walk.0 += 1;
@@ -1823,8 +1827,10 @@ impl<T> RawBuf<T> {
     /// Reconstructs a `RawBuf` from raw parts previously returned by [`Self::into_raw_parts`].
     ///
     /// # Safety
-    /// `ptr` and `cap` must come from [`Self::into_raw_parts`] (or `cap == 0` with aligned
-    /// dangling `ptr`) under the matching allocator.
+    /// Transfer exclusive ownership of a still-live pair from [`Self::into_raw_parts`]
+    /// for the same T and allocator, exactly once. No outstanding borrow may be
+    /// invalidated by growing or freeing the block. For zero capacity an aligned
+    /// dangling pointer suffices. ZSTs never carry an allocation.
     #[inline]
     pub const unsafe fn from_raw_parts(ptr: NonNull<T>, cap: usize) -> Self {
         Self {
@@ -2063,7 +2069,8 @@ impl<C: Columns> Soa<C> {
         let mut soa = Self::try_with_capacity(len)?;
         if len != 0 {
             let cols = soa.raw.cols();
-            // SAFETY: `try_with_capacity(len)` ensured `cap >= len`; `C: Copy` cannot panic.
+            // SAFETY: each column has len vacant aligned slots. The sealed tuple
+            // fill copies fields directly without invoking user Clone code.
             unsafe { C::fill(row, cols, 0, len) };
             soa.raw.len = count;
         }
@@ -2483,7 +2490,8 @@ impl<T> VecDeque<T> {
     #[inline(always)]
     fn slot(&self, i: u32) -> *mut T {
         let at = self.head.wrapping_add(i) & self.cap.wrapping_sub(1);
-        // SAFETY: `at < cap`, inside the ring's backing buffer (or dangling for ZST).
+        // SAFETY: callers have a live slot or reserved space, so cap is a nonzero
+        // power of two. The mask bounds the offset, zero bytes for aligned ZSTs.
         unsafe { self.ptr.as_ptr().add(Cast::<u32, usize>::widen(at)) }
     }
 
@@ -2772,7 +2780,8 @@ impl<T> VecDeque<T> {
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
         let Self { ptr, head, len, cap, _owns } = self;
-        // SAFETY: `ptr` was allocated in `alloc` with `cap` slots and `len` live entries.
+        // SAFETY: the consumed ring owns the len slots starting at head. Its
+        // cap-slot block belongs to alloc, or is aligned dangling for zero bytes.
         unsafe { free_ring_parts(ptr, head, len, cap, &alloc) };
     }
 
@@ -3692,7 +3701,6 @@ pub struct ThinArc<H, T> {
 }
 
 /// Zero-stored-allocator single-word atomically reference-counted `[T]` slice.
-/// Replaces `ThinArcSlice<T, A>` and `AThinArcSlice<T>`.
 pub type ThinArcSlice<T> = ThinArc<(), T>;
 
 /// Zero-stored-allocator single-word atomically reference-counted UTF-8 string (**8 B** on 64-bit,
@@ -3816,7 +3824,8 @@ impl<H, T> ThinArc<H, T> {
 
     #[inline(always)]
     pub fn header(&self) -> &H {
-        // SAFETY: every non-sentinel `ThinArc` initializes `CapThinHeader<H>` at offset 0.
+        // SAFETY: construction initializes the header at offset zero. The only
+        // sentinel has H = (), aligned and valid at the end of its prefix.
         unsafe { &(*self.ptr.as_ptr().cast::<CapThinHeader<H>>()).header }
     }
 
@@ -3826,7 +3835,8 @@ impl<H, T> ThinArc<H, T> {
         if len == 0 {
             return &[];
         }
-        // SAFETY: `len` initialized `T`s live at `thin_data_offset::<H, T>()` inside the block.
+        // SAFETY: block_layout reserved the aligned tail at this offset, and
+        // construction wrote all len elements. For ZSTs it can be one-past.
         unsafe {
             let data = self.ptr.as_ptr().add(thin_data_offset::<H, T>()).cast::<T>();
             slice::from_raw_parts(data, len)
@@ -3884,8 +3894,8 @@ impl<H, T> ThinArc<H, T> {
 }
 
 /// # Safety
-/// `ptr` must point to a live `ThinArc<H, T>` block with an initialized header and
-/// the number of initialized tail elements recorded in its prefix. For a mortal block,
+/// `ptr` must point to the immortal empty string prefix or a live `ThinArc<H, T>`
+/// block with an initialized header and the recorded tail. For a mortal block,
 /// the caller must surrender one strong count and any supplied allocator must own
 /// the block with the layout computed by `block_layout::<CapThinHeader<H>, T>` for that length.
 #[inline]
@@ -4313,7 +4323,7 @@ impl<T: Ord> Heap4<T> {
             if hole.element() >= unsafe { hole.get(parent) } {
                 break;
             }
-            // SAFETY: as above.
+            // SAFETY: parent is strictly before the hole and still initialized.
             unsafe { hole.move_to(parent) };
         }
     }
@@ -4329,6 +4339,8 @@ impl<T: Ord> Heap4<T> {
             if hole.at >= groups_for(len - 1, HEAP4_ARITY) {
                 break;
             }
+            // The group bound gives at * arity < len - 1. Both first and
+            // first + 1 fit even for a ZST heap with len == usize::MAX.
             let first = hole.at * HEAP4_ARITY + 1;
             let end = first.saturating_add(checked).min(len);
             let mut best = first;
@@ -4342,7 +4354,7 @@ impl<T: Ord> Heap4<T> {
             if hole.element() <= unsafe { hole.get(best) } {
                 break;
             }
-            // SAFETY: as above.
+            // SAFETY: best is an initialized child strictly after the hole.
             unsafe { hole.move_to(best) };
         }
     }
@@ -4530,7 +4542,9 @@ impl<T, const K: usize> BucketWriter<T, K> {
             return Err(self);
         }
         let Self { slots, ends, .. } = self;
-        // SAFETY: Every bucket reached its promised end, initializing every slot.
+        // SAFETY: Checked prefix sums partition 0..slots.len(). Each cursor advances
+        // only after writing its next T, so equality with all ends proves full
+        // initialization, including the logical count of zero-sized values.
         let items = unsafe { slots.assume_init() };
         Ok(Buckets { items, ends })
     }
@@ -4552,17 +4566,22 @@ impl<T, const K: usize> BucketWriter<T, K> {
         self.drop_with(alloc);
     }
 
+    /// # Safety
+    /// `slots` must point to the consumed writer's exclusive storage. Its matching
+    /// cursors and ends must identify disjoint, initialized prefixes still owed drop.
     #[inline]
-    fn drop_written(slots: &mut [MaybeUninit<T>], write_at: &[u32; K], ends: &[u32; K]) {
+    unsafe fn drop_written(slots: *mut MaybeUninit<T>, write_at: &[u32; K], ends: &[u32; K]) {
         if !mem::needs_drop::<T>() {
             return;
         }
-        let ptr = slots.as_mut_ptr().cast::<T>();
+        let ptr = slots.cast::<T>();
         let drop_bucket = |(start, written): (u32, u32)| {
             let start = Cast::<u32, usize>::widen(start);
             let len = Cast::<u32, usize>::widen(written) - start;
-            // SAFETY: The writer initialized exactly this prefix of bucket k. Each bucket
-            // is visited once, and the slice drop also tears down the tail on unwind.
+            // SAFETY: start..written is the initialized prefix of one disjoint bucket.
+            // MaybeUninit<T> has T's size and alignment, including for ZSTs. The
+            // iterator advances before drop, so slice glue owns this whole prefix
+            // on unwind and the guard visits only subsequent buckets.
             unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.add(start), len)) };
         };
         let starts = core::iter::once(0).chain(ends.iter().copied());
@@ -4584,7 +4603,9 @@ impl<'a, T, const K: usize> DropWith<Alloc<'a>> for BucketWriter<T, K> {
             layout: raw.current_layout(),
             alloc: cx,
         };
-        Self::drop_written(raw.as_mut_slice(), &write_at, &ends);
+        // SAFETY: Consuming the writer yields its exclusive slots and matching cursors.
+        // Keep the buffer raw until the guard frees it, including on unwind.
+        unsafe { Self::drop_written(raw.as_mut_ptr(), &write_at, &ends) };
     }
 }
 
@@ -4593,7 +4614,8 @@ impl<'a, T, const K: usize> DropWith<Bump<'a>> for BucketWriter<T, K> {
     #[blaze::consumes]
     fn drop_with(self, _cx: Bump<'a>) {
         let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
-        Self::drop_written(raw.as_mut_slice(), &write_at, &ends);
+        // SAFETY: Consuming the writer yields its exclusive slots and matching cursors.
+        unsafe { Self::drop_written(raw.as_mut_ptr(), &write_at, &ends) };
     }
 }
 
@@ -4602,7 +4624,8 @@ impl<'a, T, const K: usize> DropWith<Arena<'a>> for BucketWriter<T, K> {
     #[blaze::consumes]
     fn drop_with(self, _cx: Arena<'a>) {
         let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
-        Self::drop_written(raw.as_mut_slice(), &write_at, &ends);
+        // SAFETY: Consuming the writer yields its exclusive slots and matching cursors.
+        unsafe { Self::drop_written(raw.as_mut_ptr(), &write_at, &ends) };
     }
 }
 
@@ -5178,7 +5201,8 @@ pub struct SharedSegs<T> {
     _owns: PhantomData<T>,
 }
 
-// SAFETY: values move in via `Appender` and are read as `&T` on any thread; dropped on consumption.
+// SAFETY: moving the owner transfers all its values. Shared access across
+// threads additionally requires the Sync impl below.
 unsafe impl<T: Send> Send for SharedSegs<T> {}
 // SAFETY: readers observe `&T` (`T: Sync`), appender inserts from its thread (`T: Send`), and
 // every slot below `len` is written before the `Release` publish of `len`.
@@ -5222,7 +5246,8 @@ impl<T> SharedSegs<T> {
         let (s, at) = segs::locate(i);
         let seg = self.segs.get(s)?.load(Relaxed);
         assert!(!seg.is_null(), "cap::SharedSegs: published index has null segment");
-        // SAFETY: `i < published len`, slot initialized before Release store and never mutated again.
+        // SAFETY: acquiring len observes both the segment pointer and the
+        // initialized slot. Clearing or freeing requires exclusive ownership.
         Some(unsafe { &*seg.add(at) })
     }
 
@@ -5243,8 +5268,9 @@ impl<T> SharedSegs<T> {
                 *slot.get_mut() = ptr::null_mut();
             }
         }
-        // SAFETY: `&mut self` guarantees exclusive access; `self.len` is already 0 and segments
-        // `1..` are nulled, while `detached` owns the `len` initialized slots and freed blocks.
+        // SAFETY: exclusive access unpublished all len values. Sequential appends
+        // populated a dense prefix of alloc's segments (aligned dangling for
+        // ZSTs). Only segment zero remains attached and keep_first retains it.
         unsafe { segs::clear_detached(&detached, len, true, &alloc) };
     }
 
@@ -5254,7 +5280,8 @@ impl<T> SharedSegs<T> {
     pub fn free(self) using alloc: Alloc<'_> {
         let Self { segs: arr, len, .. } = self;
         let n = len.load(Relaxed);
-        // SAFETY: `self` is consumed exclusively; first `n` slots hold initialized `T`s.
+        // SAFETY: we consume the dense prefix of segments from alloc (aligned
+        // dangling for ZSTs), with exactly the first n slots initialized.
         unsafe { segs::drop_and_free(arr.iter().map(|p| p.load(Relaxed)), n, &alloc) };
     }
 
@@ -5298,7 +5325,8 @@ impl<T> Appender<'_, T> {
             };
             slot.store(seg, Relaxed);
         }
-        // SAFETY: slot `at` in segment `s` is past the published length and exclusively ours.
+        // SAFETY: locate_append bounds at within the segment (aligned dangling
+        // for ZSTs). Only this appender may write the next unpublished slot.
         unsafe { seg.add(at).write(value) };
         self.len = i + 1;
         self.segs.len.store(self.len, Release);
@@ -5674,7 +5702,7 @@ impl<'a> ByteCursor<'a> {
         if self.vec.len() >= self.vec.capacity() {
             return false;
         }
-        // SAFETY: `len < capacity` checked above.
+        // SAFETY: The exclusive cursor has one spare slot at len, checked above.
         unsafe { self.vec.raw.push_unchecked(byte) };
         true
     }
@@ -5697,7 +5725,7 @@ impl<'a> ByteCursor<'a> {
         if N > self.spare() {
             return false;
         }
-        // SAFETY: `N <= spare()` guarantees room for all `N` bytes.
+        // SAFETY: N fits in the spare tail and the local array is disjoint from it.
         unsafe { self.vec.raw.extend_from_slice_unchecked(&bytes) };
         true
     }
@@ -5741,7 +5769,9 @@ impl<'a> ByteCursor<'a> {
             let src_start = cur_len - offset;
             let step = remaining.min(offset);
             let base = self.vec.as_mut_ptr();
-            // SAFETY: `src_start + step <= cur_len` and `cur_len + step <= cap`, disjoint regions.
+            // SAFETY: Each step reads only initialized bytes (step <= offset <=
+            // cur_len) and writes to disjoint spare slots (step <= remaining).
+            // Publish those bytes before using them as a source in the next step.
             unsafe {
                 ptr::copy_nonoverlapping(base.add(src_start), base.add(cur_len), step);
                 self.vec.raw.len = cur_len + step;

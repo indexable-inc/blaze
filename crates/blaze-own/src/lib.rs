@@ -24,7 +24,7 @@
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
-//! | [`cap::BitCol`], [`cap::SmallTagCol`], [`UnmanagedBitCol`] | packed booleans and small integer tags |
+//! | [`cap::BitCol`], [`cap::SmallTagCol`] | packed booleans and small integer tags |
 //! | [`ArchetypeHandle`] | packed variant tag and row index |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
@@ -32,7 +32,7 @@
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
-//! | [`Arena`], [`FrameBytes`], [`FrameBox`] | borrowed arena storage and byte output |
+//! | [`Arena`], [`FrameBytes`] | borrowed arena storage and byte output |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -135,7 +135,7 @@ pub mod archetypal;
 #[macro_use]
 pub mod indexed_soa;
 pub mod arena_ptr;
-pub mod bit_col;
+mod bit_col;
 pub mod boxed;
 pub mod brand;
 pub mod btree;
@@ -150,9 +150,7 @@ mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
-pub mod frame_box;
 pub mod frame_bytes;
-pub mod frame_sorted;
 pub mod indexed_vec;
 pub mod ghost;
 pub mod heap4;
@@ -201,7 +199,7 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    ABTreeMap, ABTreeSet, ABox, ARc, AThinArcSlice, Alloc, BBox, Bump, BumpAlloc, Erased,
+    ABTreeMap, ABTreeSet, ABox, ARc, Alloc, Bump, BumpAlloc, Erased,
     ExtendTop, Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
@@ -212,15 +210,12 @@ pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
-pub use bit_col::{OnesIter, UnmanagedBitCol};
 pub use buckets::{BucketBuilder, BucketCounts, BucketsIter};
 pub use boxed::{Box, CallOnce};
 pub use brand::{
     Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
     take_option, with_brand,
 };
-pub use frame_box::FrameBox;
-pub use frame_sorted::{FrameSortedMap, FrameSortedSet};
 pub use frame_bytes::FrameBytes;
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
@@ -262,7 +257,6 @@ pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, Spin
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
-pub use raw_soa::FrameSoa;
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};
 

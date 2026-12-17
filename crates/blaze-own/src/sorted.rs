@@ -1,5 +1,5 @@
-//! Shared sorted-slice helpers and iterators for [`crate::FrameSortedMap`] and
-//! [`crate::FrameSortedSet`].
+//! Sorted-slice helpers and iterators for [`crate::cap::FlatMap`].
+//! [`crate::cap::FlatSet`] also reports [`NotSorted`] for invalid input.
 
 use core::{
     borrow::Borrow,

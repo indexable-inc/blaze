@@ -1,12 +1,12 @@
 //! Zero-stored-allocator data-oriented primitives tests:
-//! - `cap::Soa` & `FrameSoa` (16 B single-slab layout, ZST, non-Copy `Drop`, panic-unwind drop
+//! - `cap::Soa` (16 B single-slab layout, ZST, non-Copy `Drop`, panic-unwind drop
 //!   accounting, nested linear rows, `every_failure`, `blaze-sim` property test)
-//! - `soa! { unmanaged ... }` & `soa! { frame ... }` + allocator-free `indexed_soa` (`with_soa_branded`,
+//! - `soa! { unmanaged ... }` + allocator-free `indexed_soa` (`with_soa_branded`,
 //!   `with_soa_branded_mut`, `with_soa_cols!`, distinct `'alloc` vs `'len` brands)
 //! - `cap::Buckets` (exact 1-allocation proof, `BucketCounts` two-pass scatter,
 //!   `BucketBuilder` arena-scratch 1-alloc scatter, underflow/abort drop accounting, `every_failure`,
 //!   `blaze-sim` property test)
-//! - `UnmanagedBitCol`, `cap::BitCol`, `cap::SmallTagCol` (`Counting::assert_empty()`,
+//! - `cap::BitCol`, `cap::SmallTagCol` (`Counting::assert_empty()`,
 //!   word boundaries, `and_with`, `blaze-sim` property tests)
 //! - Ordered removal and panic-safe teardown of nested capability vectors.
 
@@ -24,8 +24,8 @@ use blaze_sim::{Broke, Tape};
 
 use super::{cases, same};
 use crate::{
-    AllocFailure, Arena, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, FrameSoa,
-    Inline, UnmanagedBitCol, cap, soa,
+    AllocFailure, Arena, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, Inline,
+    cap, soa,
     testing::{Counting, CountingBump, TestHeap, every_failure},
     with_soa_branded, with_soa_branded_mut, with_soa_cols,
 };
@@ -37,15 +37,6 @@ soa! {
         id: u64 => ids / ids_mut,
         kind: u8 => kinds / kinds_mut,
         flags: u16 => flags / flags_mut,
-    }
-}
-
-soa! {
-    frame
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct TempRow, TempRows, TempRowRef {
-        offset: u32 => offsets / offsets_mut,
-        tag: u8 => tags / tags_mut,
     }
 }
 
@@ -72,10 +63,7 @@ fn in_counting_arena(case: impl for<'a> FnOnce(Arena<'a>) -> Result<(), Broke>) 
 fn unmanaged_dod_sizes_and_niches() {
     assert_eq!(size_of::<cap::Soa<(u32, u64, u8)>>(), 16);
     assert_eq!(size_of::<Option<cap::Soa<(u32, u64, u8)>>>(), 16);
-    assert_eq!(size_of::<FrameSoa<'_, (u32, u64, u8)>>(), 16);
-    assert_eq!(size_of::<Option<FrameSoa<'_, (u32, u64, u8)>>>(), 16);
     assert_eq!(size_of::<NodeRows<'_>>(), 16);
-    assert_eq!(size_of::<TempRows<'_>>(), 16);
 
     assert_eq!(size_of::<cap::Lists<u64>>(), 32);
 
@@ -83,15 +71,13 @@ fn unmanaged_dod_sizes_and_niches() {
     assert_eq!(size_of::<Option<cap::Buckets<u64, 4>>>(), 32);
     assert_eq!(size_of::<cap::Buckets<u64, 7>>(), 48);
 
-    assert_eq!(size_of::<UnmanagedBitCol<'_>>(), 24);
-    assert_eq!(size_of::<Option<UnmanagedBitCol<'_>>>(), 24);
     assert_eq!(size_of::<cap::BitCol>(), 24);
     assert_eq!(size_of::<cap::SmallTagCol<2>>(), 24);
     assert_eq!(size_of::<cap::SmallTagCol<4>>(), 24);
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. cap::Soa & FrameSoa (zero-leak, Drop/panic safety, nested linear rows, every_failure,
+// 2. cap::Soa (zero-leak, Drop/panic safety, nested linear rows, every_failure,
 //    and blaze-sim property tests).
 
 #[test]
@@ -208,36 +194,7 @@ fn cap_soa_zst_and_every_failure_zero_leaks() {
 }
 
 #[test]
-fn frame_soa_drops_elements_and_never_deallocates() -> Result<(), Broke> {
-    struct Tracked<'a>(&'a AtomicUsize, u32);
-    impl Drop for Tracked<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Relaxed);
-        }
-    }
-
-    let drops = AtomicUsize::new(0);
-    in_counting_arena(|arena| {
-        let mut soa: FrameSoa<'_, (u8, Tracked<'_>, u64)> = FrameSoa::new();
-        for i in 0..10u32 {
-            soa.push(&arena, (u8::try_from(i).unwrap(), Tracked(&drops, i), u64::from(i) * 3));
-        }
-        assert_eq!(soa.len(), 10);
-        soa.drop_elements();
-        assert_eq!(drops.load(Relaxed), 10);
-        assert!(soa.is_empty());
-
-        for i in 10..15u32 {
-            soa.push(&arena, (u8::try_from(i).unwrap(), Tracked(&drops, i), u64::from(i)));
-        }
-        drop(soa);
-        assert_eq!(drops.load(Relaxed), 15);
-        Ok(())
-    })
-}
-
-#[test]
-fn cap_and_frame_soa_match_model_under_blaze_sim() {
+fn cap_soa_matches_model_under_blaze_sim() {
     blaze_sim::check(cases(200), |t: &Tape| -> Result<(), Broke> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -305,49 +262,13 @@ fn cap_and_frame_soa_match_model_under_blaze_sim() {
         counting.assert_empty();
         res
     });
-
-    blaze_sim::check(cases(150), |t: &Tape| -> Result<(), Broke> {
-        in_counting_arena(|arena| {
-            let mut soa: FrameSoa<'_, (u32, u8)> = FrameSoa::new();
-            let mut model: StdVec<(u32, u8)> = StdVec::new();
-            let steps = t.index(32, "steps");
-            for _ in 0..steps {
-                match t.index(5, "op") {
-                    0..=1 => {
-                        let row = (t.int::<u32>("a"), t.int::<u8>("b"));
-                        soa.push(&arena, row);
-                        model.push(row);
-                    }
-                    2 => {
-                        if soa.pop() != model.pop() {
-                            return Err(Broke::Oracle("FrameSoa pop mismatch".into()));
-                        }
-                    }
-                    3 if !model.is_empty() => {
-                        let idx = t.index(model.len(), "idx");
-                        if soa.remove_shift(idx) != model.remove(idx) {
-                            return Err(Broke::Oracle("FrameSoa remove_shift mismatch".into()));
-                        }
-                    }
-                    _ => {
-                        let new_len = t.index(model.len() + 1, "new_len");
-                        soa.truncate(new_len);
-                        model.truncate(new_len);
-                    }
-                }
-                let got: StdVec<_> = soa.iter().map(|(a, b)| (*a, *b)).collect();
-                same("FrameSoa rows", got.into_iter(), model.iter().copied())?;
-            }
-            Ok(())
-        })
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
-// 3. First-class `indexed_soa` + `soa! { unmanaged / frame }` with distinct `'alloc` vs `'len`.
+// 3. First-class `indexed_soa` + `soa! { unmanaged ... }` with distinct `'alloc` vs `'len`.
 
 #[test]
-fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
+fn branded_indexing_works_with_unmanaged_soa_and_bit_col() {
     let counting = Counting::new(TestHeap);
     BrandedAlloc::scope(&counting, |alloc| {
         let mut nodes = NodeRows::from_elem_in(
@@ -355,9 +276,10 @@ fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
             NodeRow { id: 10, kind: 1, flags: 0 },
             6,
         );
-        let mut active = UnmanagedBitCol::from_elem_in(alloc, false, 6);
+        let erased = Erased::new(&counting);
+        let mut active = with alloc = erased.handle() { cap::BitCol::from_elem(false, 6) };
 
-        // `with_soa_cols!` binds `soa! { unmanaged ... }` and `UnmanagedBitCol` under one `'len`
+        // `with_soa_cols!` binds `soa! { unmanaged ... }` and `cap::BitCol` under one `'len`
         // brand completely separate from `'alloc`!
         let sum = with_soa_cols!(
             |len|
@@ -376,6 +298,7 @@ fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
                         acc += ids[i];
                     }
                 }
+                assert_eq!(act.count_ones(), 3);
                 acc
             }
         );
@@ -384,7 +307,6 @@ fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
         assert_eq!(nodes.flags(), &[0, 1, 0, 1, 0, 1]);
 
         // `with_soa_branded` & `with_soa_branded_mut` directly on `cap::Soa`.
-        let erased = Erased::new(&counting);
         let mut raw_soa = with alloc = erased.handle() {
             cap::Soa::<(u32, u64)>::from_elem((2, 100), 4)
         };
@@ -407,40 +329,10 @@ fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
         assert_eq!(total, 428);
 
         raw_soa.drop_with(erased.handle());
-        active.drop_with(alloc);
+        active.drop_with(erased.handle());
         nodes.drop_with(alloc);
     });
     counting.assert_empty();
-
-    // Same for `soa! { frame ... }` + `FrameSoa` + `cap::BitCol`.
-    in_counting_arena(|arena| {
-        let mut temps = TempRows::from_elem_in(&arena, TempRow { offset: 5, tag: 0 }, 5);
-        let mut mask = with alloc = arena.alloc() { cap::BitCol::from_elem(true, 5) };
-        let res = with_soa_cols!(
-            |len|
-            mut ts = &mut temps,
-            mut m = &mut mask
-            => {
-                let (mut offsets, mut tags) = ts.columns_mut();
-                for i in len.iter() {
-                    if i.raw() % 2 == 0 {
-                        m.set(i, false);
-                    }
-                    if m.get(i) {
-                        offsets[i] *= 2;
-                        tags[i] = 7;
-                    }
-                }
-                m.count_ones()
-            }
-        );
-        assert_eq!(res, Ok(2));
-        assert_eq!(temps.offsets(), &[5, 10, 5, 10, 5]);
-        assert_eq!(temps.tags(), &[0, 7, 0, 7, 0]);
-        mask.drop_with(arena);
-        Ok(())
-    })
-    .unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -625,32 +517,33 @@ fn cap_buckets_every_failure_and_blaze_sim() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 5. UnmanagedBitCol and cap::SmallTagCol.
+// 5. cap::BitCol and cap::SmallTagCol.
 
 #[test]
-fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
+fn cap_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
     let counting = Counting::new(TestHeap);
-    BrandedAlloc::scope(&counting, |alloc| {
-        let mut a = UnmanagedBitCol::from_elem_in(alloc, true, 65);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut a = cap::BitCol::from_elem(true, 65);
         assert_eq!(a.words(), &[!0u64, 1u64]);
         assert_eq!(a.count_ones(), 65);
-        let mut b = UnmanagedBitCol::from_elem_in(alloc, false, 65);
+        let mut b = cap::BitCol::from_elem(false, 65);
         b.set(0, true);
         b.set(64, true);
         a.and_with(&b);
         assert_eq!(a.count_ones(), 2);
         let ones: StdVec<usize> = a.iter_ones().collect();
         assert_eq!(ones, std::vec![0, 64]);
-        a.drop_with(alloc);
-        b.drop_with(alloc);
-    });
+        a.free();
+        b.free();
+    }
     counting.assert_empty();
 
     blaze_sim::check(cases(150), |t: &Tape| -> Result<(), Broke> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
-        let res = BrandedAlloc::scope(&counting, |branded| -> Result<(), Broke> {
-            let mut bits = UnmanagedBitCol::new();
+        let res = with alloc = erased.handle() {
+            let mut bits = cap::BitCol::new();
             let mut tags = cap::SmallTagCol::<4>::new();
             let mut model_bits: StdVec<bool> = StdVec::new();
             let mut model_tags: StdVec<u8> = StdVec::new();
@@ -661,8 +554,8 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
                         0..=2 => {
                             let b = t.bool("bit");
                             let tag = t.int::<u8>("tag") & 0x0F;
-                            bits.push(branded, b);
-                            with alloc = erased.handle() { tags.push(tag) };
+                            bits.push(b);
+                            tags.push(tag);
                             model_bits.push(b);
                             model_tags.push(tag);
                         }
@@ -690,11 +583,11 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
                     }
                     let exp_ones = model_bits.iter().filter(|&&x| x).count();
                     if bits.count_ones() != exp_ones {
-                        return Err(Broke::Oracle("UnmanagedBitCol count_ones mismatch".into()));
+                        return Err(Broke::Oracle("cap::BitCol count_ones mismatch".into()));
                     }
                     for i in 0..model_bits.len() {
                         if bits.get(i) != Some(model_bits[i]) {
-                            return Err(Broke::Oracle("UnmanagedBitCol get mismatch".into()));
+                            return Err(Broke::Oracle("cap::BitCol get mismatch".into()));
                         }
                         if tags.get(i) != Some(model_tags[i]) {
                             return Err(Broke::Oracle("cap::SmallTagCol get mismatch".into()));
@@ -703,10 +596,10 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
                 }
                 Ok(())
             })();
-            bits.free(branded);
-            tags.drop_with(erased.handle());
+            bits.free();
+            tags.free();
             run
-        });
+        };
         counting.assert_empty();
         res
     });
