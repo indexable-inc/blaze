@@ -112,7 +112,8 @@ pub fn format_rustc_subject(args: &[&str]) -> std::string::String {
 /// Creates a `0600` POSIX FIFO at `path`.
 #[cfg(unix)]
 pub fn make_fifo_path(path: &str) -> io::Result<()> {
-    let cstr = std::ffi::CString::new(path.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let cstr = std::ffi::CString::new(path.as_bytes())
+        .map_err(|cause| io::Error::new(io::ErrorKind::InvalidInput, cause))?;
     make_fifo(blaze_sys::Path::new(&cstr), 0o600)
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     if let Err(cause) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
@@ -347,13 +348,17 @@ pub fn rpc_ask_rustc_probe<'a>(
         }
     }
 
-    let cleanup_on_failure = |p: &Path| {
-        if let Err(e) = std::fs::remove_file(p) {
-            // The parent also removes requests after reading them.
-            if e.kind() != io::ErrorKind::NotFound {
-                let _ = writeln!(io::stderr(), "{SHIM_NAME}: removing {}: {e}", p.display());
+    let fail_and_remove = |why: &str, paths: &[&Path]| {
+        let mut reply = fail(why);
+        for path in paths {
+            if let Err(e) = std::fs::remove_file(path) {
+                // The parent also removes requests after reading them.
+                if e.kind() != io::ErrorKind::NotFound {
+                    blaze_own::format_into!(&mut reply.stderr, "{SHIM_NAME}: removing {}: {e}\n", path.display());
+                }
             }
         }
+        reply
     };
 
     // Reserve a unique request id via O_CREAT|O_EXCL so concurrent shims never collide.
@@ -368,8 +373,7 @@ pub fn rpc_ask_rustc_probe<'a>(
         match options.write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(req_bytes.as_slice()) {
-                    cleanup_on_failure(&path);
-                    return fail(&format!("writing {}: {e}", path.display()));
+                    return fail_and_remove(&format!("writing {}: {e}", path.display()), &[&path]);
                 }
                 req_path = path;
                 chosen_id = Some(candidate);
@@ -386,48 +390,31 @@ pub fn rpc_ask_rustc_probe<'a>(
     let reply_fifo_path = rpc_dir.join(format!("r-{id}.fifo"));
     let reply_fifo_str = match reply_fifo_path.to_str() {
         Some(s) => s,
-        None => {
-            cleanup_on_failure(&req_path);
-            return fail("reply FIFO path is not UTF-8");
-        }
+        None => return fail_and_remove("reply FIFO path is not UTF-8", &[&req_path]),
     };
     if let Err(e) = make_fifo_path(reply_fifo_str) {
-        cleanup_on_failure(&req_path);
-        return fail(&format!("creating reply FIFO {reply_fifo_str}: {e}"));
+        return fail_and_remove(&format!("creating reply FIFO {reply_fifo_str}: {e}"), &[&req_path]);
     }
-    let cleanup = || {
-        cleanup_on_failure(&reply_fifo_path);
-        cleanup_on_failure(&req_path);
-    };
+    let fail_pending = |why: &str| fail_and_remove(why, &[&reply_fifo_path, &req_path]);
     // Open reply FIFO O_RDWR|O_NONBLOCK BEFORE ringing the parent doorbell so:
     // (1) parent's O_WRONLY|O_NONBLOCK open never races with ENXIO, and
     // (2) macOS/BSD poll(POLLIN) never returns spurious POLLHUP while waiting for the parent.
     let mut reply_fifo = match open_fifo_rw_nonblock(reply_fifo_str) {
         Ok(f) => f,
-        Err(e) => {
-            cleanup();
-            return fail(&format!("opening reply FIFO {reply_fifo_str}: {e}"));
-        }
+        Err(e) => return fail_pending(&format!("opening reply FIFO {reply_fifo_str}: {e}")),
     };
 
     let mut doorbell = GuardedVec::new_in(alloc);
     if let Err(e) = fact_shim::encode_rpc_doorbell(&ready.token, &id, &mut doorbell) {
-        cleanup();
-        return fail(&format!("encoding doorbell: {e}"));
+        return fail_pending(&format!("encoding doorbell: {e}"));
     }
     let req_fifo_path = rpc_dir.join(RPC_REQ_FIFO);
     let ring = open_fifo(&req_fifo_path, std::fs::OpenOptions::new().write(true))
         .and_then(|mut f| write_record(&mut f, doorbell.as_slice()));
     match ring {
         Ok(n) if n == doorbell.len() => {}
-        Ok(_) => {
-            cleanup();
-            return fail("short write to probe RPC doorbell FIFO");
-        }
-        Err(e) => {
-            cleanup();
-            return fail(&format!("ringing {}: {e}", req_fifo_path.display()));
-        }
+        Ok(_) => return fail_pending("short write to probe RPC doorbell FIFO"),
+        Err(e) => return fail_pending(&format!("ringing {}: {e}", req_fifo_path.display())),
     }
 
     let timeout = Duration::from_millis(ready.timeout_ms).min(RPC_DEFAULT_TIMEOUT);
@@ -440,42 +427,31 @@ pub fn rpc_ask_rustc_probe<'a>(
             Ok(1) if wake_byte == [b'!'] => break,
             Ok(0) => {}
             Ok(_) => {
-                cleanup();
-                cleanup_on_failure(&res_path);
-                return fail("invalid probe RPC reply wake byte");
+                return fail_and_remove("invalid probe RPC reply wake byte", &[&reply_fifo_path, &req_path, &res_path]);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                cleanup();
-                return fail(&format!("reading reply FIFO: {e}"));
-            }
+            Err(e) => return fail_pending(&format!("reading reply FIFO: {e}")),
         }
         let mut fds = [PollFd::new(Fd::new(reply_fifo.as_raw_fd()), PollEvents::IN)];
         match readable("blaze-fact-shim waiting for parent probe RPC reply", &mut fds, Some(deadline), &clock) {
             Ok(Waited::Ready(_)) => continue,
             Ok(Waited::Deadline) => {
-                cleanup();
-                return fail(&format!("timed out after {} ms waiting for parent ProbeChecker", timeout.as_millis()));
+                return fail_pending(&format!("timed out after {} ms waiting for parent ProbeChecker", timeout.as_millis()));
             }
-            Err(e) => {
-                cleanup();
-                return fail(&format!("waiting on reply FIFO: {e}"));
-            }
+            Err(e) => return fail_pending(&format!("waiting on reply FIFO: {e}")),
         }
     }
     drop(reply_fifo);
     if let Err(e) = std::fs::remove_file(&reply_fifo_path) {
-        cleanup_on_failure(&res_path);
-        return fail(&format!("removing reply FIFO {reply_fifo_str}: {e}"));
+        return fail_and_remove(&format!("removing reply FIFO {reply_fifo_str}: {e}"), &[&res_path]);
     }
     let mut res_bytes = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
     let read = open_regular(&res_path).and_then(|file| {
         with alloc = alloc { read_probe(file, MAX_RPC_RES_BYTES, &mut res_bytes) }
     });
     if let Err(e) = read {
-        cleanup_on_failure(&res_path);
-        return fail(&format!("reading {}: {e}", res_path.display()));
+        return fail_and_remove(&format!("reading {}: {e}", res_path.display()), &[&res_path]);
     }
     if let Err(e) = std::fs::remove_file(&res_path) {
         return fail(&format!("removing {}: {e}", res_path.display()));

@@ -92,10 +92,9 @@ fn say(parts: &[&[u8]]) {
     for part in parts {
         let mut rest: &[u8] = part;
         while !rest.is_empty() {
-            match write(STDERR, rest) {
+            match retry_intr(|| write(STDERR, rest)) {
                 Ok(0) => return,
                 Ok(wrote) => rest = rest.get(wrote..).unwrap_or(&[]),
-                Err(Errno::Intr) => {}
                 Err(_) => return,
             }
         }
@@ -120,8 +119,8 @@ fn stop_now(status: i32, why: &str) -> ! {
 
 fn finish_now(status: i32) -> ! {
     // SAFETY: flushes every C stdio stream; it takes no memory of ours.
-    unsafe {
-        blaze_sys::posix::io::fflush(core::ptr::null_mut());
+    if unsafe { blaze_sys::posix::io::fflush(core::ptr::null_mut()) } != 0 {
+        say(&[b"blaze: failed to flush C stdio before exit\n"]);
     }
     exit_now(status)
 }
@@ -218,7 +217,10 @@ fn has_patched_stub_slot() -> bool {
 fn parse_owner_field(label: &str, raw: &str) -> Result<(u32, u32), String> {
     let invalid = || format!("invalid test owner in `{label}`. Run `blaze test` again.");
     let (suite, row) = raw.split_once(':').ok_or_else(invalid)?;
-    Ok((suite.parse().map_err(|_| invalid())?, row.parse().map_err(|_| invalid())?))
+    let parse = |field: &str, value: &str| {
+        value.parse::<u32>().map_err(|why| format!("invalid test owner {field} in `{label}`: {why}. Run `blaze test` again."))
+    };
+    Ok((parse("suite", suite)?, parse("row", row)?))
 }
 
 /// Linux std routes current_exe through the guest's read_link policy. Only resolve
@@ -255,7 +257,7 @@ fn open_launch_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd as _;
 
     let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
     let fd = retry_intr(|| open(blaze_sys::Path::new(&path), flags, 0))
         .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
@@ -366,8 +368,8 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
     let socket = PathBuf::from(field("socket")?);
     if line("mode") == Some("run") {
         let bin_raw = field("bin")?;
-        let bin = bin_raw.parse::<u32>().map_err(|_| {
-            format!("invalid test program number in {label}")
+        let bin = bin_raw.parse::<u32>().map_err(|why| {
+            format!("invalid test program number in {label}: {why}")
         })?;
         let mut owner = match line("owner") {
             None => (u32::MAX, u32::MAX),
@@ -408,8 +410,8 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
             None => None,
         };
         let mut image_gen = match line("image_gen") {
-            Some(raw) => raw.parse::<u32>().map_err(|_| {
-                format!("invalid cached program version in {label}")
+            Some(raw) => raw.parse::<u32>().map_err(|why| {
+                format!("invalid cached program version in {label}: {why}")
             })?,
             None => 0,
         };
@@ -434,8 +436,8 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
                 }
             }
             if let Some(raw) = row_line("image_gen") {
-                image_gen = raw.parse::<u32>().map_err(|_| {
-                    format!("invalid cached program version in {row_label}")
+                image_gen = raw.parse::<u32>().map_err(|why| {
+                    format!("invalid cached program version in {row_label}: {why}")
                 })?;
             }
         }
@@ -588,7 +590,7 @@ impl MarkerSink {
         use std::os::fd::FromRawFd as _;
 
         let name = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
         let path = blaze_sys::Path::new(&name);
         let flags = OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW
             | OpenFlags::NONBLOCK | OpenFlags::NO_CONTROLLING_TTY;
@@ -856,11 +858,17 @@ fn run_mode(
     // Claim the inherited socket before telemetry can open a replacement descriptor or
     // spawn a viewer. The control thread needs it throughout the run, descendants do not.
     let control = Fd::new(3);
-    if fd.as_encoded_bytes() != b"3"
-        || retry_intr(|| getsockopt_int(control, SOL_SOCKET, SO_TYPE)) != Ok(SOCK_STREAM)
-        || retry_intr(|| set_close_on_exec(control, true)).is_err()
-    {
-        stop(CANNOT_RUN, "invalid connection to Blaze. Start the program with `blaze run`.");
+    let invalid = "invalid connection to Blaze. Start the program with `blaze run`.";
+    if fd.as_encoded_bytes() != b"3" {
+        stop(CANNOT_RUN, invalid);
+    }
+    match retry_intr(|| getsockopt_int(control, SOL_SOCKET, SO_TYPE)) {
+        Ok(SOCK_STREAM) => {}
+        Ok(_) => stop(CANNOT_RUN, invalid),
+        Err(why) => stop(CANNOT_RUN, &format!("{invalid} Could not read fd 3 socket type: {why}")),
+    }
+    if let Err(why) = retry_intr(|| set_close_on_exec(control, true)) {
+        stop(CANNOT_RUN, &format!("{invalid} Could not mark fd 3 close-on-exec: {why}"));
     }
     // SAFETY: descriptor 3 is open, inherited exclusively by the launcher at startup.
     let stream = unsafe { UnixStream::from_raw_fd(3) };
@@ -945,8 +953,10 @@ fn run_mode(
                 };
                 // `fd` must be open, and is marked close-on-exec at once, so no subprocess
                 // spawned by the test inherits the launcher-owned unwind channel.
-                if retry_intr(|| close_on_exec(Fd::new(fd))).is_err() {
-                    stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd is not open");
+                match retry_intr(|| close_on_exec(Fd::new(fd))) {
+                    Ok(_) => {}
+                    Err(Errno::BadF) => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd is not open"),
+                    Err(why) => stop(CANNOT_RUN, &format!("could not read BLAZE_LAUNCH_UNWOUND_FILE fd {fd} flags: {why}")),
                 }
                 if let Err(why) = retry_intr(|| set_close_on_exec(Fd::new(fd), true)) {
                     stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_UNWOUND_FILE fd {fd} could not be marked close-on-exec: {why}"));
@@ -1477,14 +1487,8 @@ static BUNDLE_CAPABILITY: [u8; 32] = blaze_export::bundle::BUNDLE_LAUNCHER_MARKE
 const BUNDLE_CAPABILITY_MARKER_INDEX: usize = 31;
 const _: () = assert!(BUNDLE_CAPABILITY_MARKER_INDEX < BUNDLE_CAPABILITY.len());
 
-pub(crate) fn retry_intr<T>(mut operation: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
-    loop {
-        match operation() {
-            Err(Errno::Intr) => {}
-            Ok(value) => return Ok(value),
-            Err(why) => return Err(why),
-        }
-    }
+pub(crate) fn retry_intr<T>(operation: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    bstd::safety::eintr_retry(1024, operation, |why| *why == Errno::Intr)
 }
 
 enum BundleReadError {
@@ -1492,14 +1496,16 @@ enum BundleReadError {
     Path(Errno),
     Open(Errno),
     Stat(Errno),
-    ExecutableSize,
+    ExecutableSize(i64, core::num::TryFromIntError),
     Read(Errno),
     NotRegular,
     ReadRange,
+    OffsetOverflow,
     Map(Errno),
-    PageSize,
+    PageSize(blaze_launch_rt::sys::SysError),
     Format(blaze_export::bundle::BundleError),
-    PayloadSize,
+    PayloadOverflow(u64, core::num::TryFromIntError),
+    PayloadSize(u64),
 }
 
 fn write_errno<P: Put + ?Sized>(out: &mut P, operation: &str, errno: Errno) {
@@ -1524,21 +1530,30 @@ impl Show for BundleReadError {
             Self::NotRegular => {
                 out.str("bundle executable path does not name a regular file");
             }
-            Self::ExecutableSize => {
-                out.str("bundle executable size is invalid");
+            Self::ExecutableSize(size, why) => {
+                out.str("invalid bundle executable size ").int(size).str(": ").put_display(&why);
             }
             Self::ReadRange => {
                 out.str("unexpected end of bundle executable");
             }
+            Self::OffsetOverflow => {
+                out.str("bundle executable read offset overflow");
+            }
             Self::Map(errno) => write_errno(out, "mmap bundle executable", errno),
-            Self::PageSize => {
-                out.str("cannot query host page size for bundle mapping");
+            Self::PageSize(why) => {
+                out.str("cannot query host page size for bundle mapping: ");
+                out.put_display(&why);
             }
             Self::Format(ref why) => {
                 why.show(out);
             }
-            Self::PayloadSize => {
-                out.str("bundle payload exceeds the bundle archive size limit");
+            Self::PayloadOverflow(size, why) => {
+                out.str("invalid bundle payload size ").int(size).str(": ").put_display(&why);
+            }
+            Self::PayloadSize(size) => {
+                out.str("bundle payload exceeds the bundle archive size limit: ");
+                out.int(size);
+                out.str(" bytes");
             }
         }
     }
@@ -1546,13 +1561,13 @@ impl Show for BundleReadError {
 
 fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleReadError> {
     while !out.is_empty() {
-        match blaze_sys::posix::io::pread(fd, out, at) {
+        match retry_intr(|| blaze_sys::posix::io::pread(fd, out, at)) {
             Ok(0) => return Err(BundleReadError::ReadRange),
             Ok(n) => {
-                at = at.checked_add(blaze_own::blaze_int::Cast::<usize, u64>::widen(n)).ok_or(BundleReadError::ExecutableSize)?;
+                at = at.checked_add(blaze_own::blaze_int::Cast::<usize, u64>::widen(n))
+                    .ok_or(BundleReadError::OffsetOverflow)?;
                 out = out.get_mut(n..).ok_or(BundleReadError::ReadRange)?;
             }
-            Err(Errno::Intr) => continue,
             Err(why) => return Err(BundleReadError::Read(why)),
         }
     }
@@ -1618,7 +1633,7 @@ fn read_bundle(
         return Err(BundleReadError::NotRegular);
     }
     let file_len = u64::try_from(status.st_size)
-        .map_err(|_| BundleReadError::ExecutableSize)?;
+        .map_err(|why| BundleReadError::ExecutableSize(status.st_size, why))?;
     let Some(trailer) = blaze_export::bundle::locate(file_len, true, |at, out| {
         read_bundle_at(file.fd(), at, out)
     })
@@ -1630,11 +1645,11 @@ fn read_bundle(
         return Err(BundleReadError::Format(blaze_export::bundle::BundleError::MissingTrailer));
     };
     let payload_len = usize::try_from(trailer.payload_len)
-        .map_err(|_| BundleReadError::PayloadSize)?;
+        .map_err(|why| BundleReadError::PayloadOverflow(trailer.payload_len, why))?;
     if payload_len > blaze_launch::bundle_archive::MOST_ARCHIVE_BYTES {
-        return Err(BundleReadError::PayloadSize);
+        return Err(BundleReadError::PayloadSize(trailer.payload_len));
     }
-    let page = blaze_launch_rt::sys::page().map_err(|_| BundleReadError::PageSize)?;
+    let page = blaze_launch_rt::sys::page().map_err(BundleReadError::PageSize)?;
     // Zero-copy read-only private `mmap` directly from the executable's page cache (Rule 51).
     let slice = MmapBundleSlice::map_fd(file.fd(), trailer.payload_offset, payload_len, page)
         .map_err(BundleReadError::Map)?;

@@ -46,6 +46,13 @@
       "summary": "Audit production vectors and casts.",
       "mechanism": "No source change required. No legacy vector or production cast found. This crate has no blaze-own dependency.",
       "files": []
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit replay error propagation.",
+      "mechanism": "The engine and adapters use ? on goto_applied, goto_seq and record before let _ discards the successful value. Decode failures retain the public ReplayError variants.",
+      "files": []
     }
   ],
   "open": [],

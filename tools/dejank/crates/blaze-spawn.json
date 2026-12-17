@@ -98,6 +98,13 @@
         "crates/blaze-spawn/src/guarded.rs",
         "crates/blaze-spawn/src/linux_sentry.rs"
       ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit sentry return values and public errors.",
+      "mechanism": "Production let _ bindings discard clock trap replies, wake counts, collection removals or a mutable reference. None discards a Result. The sentry and guest loader retain their public error types.",
+      "files": []
     }
   ],
   "open": [],

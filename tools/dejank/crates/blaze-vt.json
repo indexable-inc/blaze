@@ -167,6 +167,15 @@
         "crates/blaze-vt/src/terminal/ops.rs",
         "crates/blaze-vt/src/terminal/osc.rs"
       ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P2",
+      "summary": "Replace the function key modifier macro with a const function.",
+      "mechanism": "Use const fn mods to combine a slice of modifiers with Mods::union at all 54 call sites in the Backspace, Tab, Enter and Escape tables. Preserve entry order and output bytes.",
+      "files": [
+        "crates/blaze-vt/src/input/function_keys.rs"
+      ]
     }
   ],
   "open": [],

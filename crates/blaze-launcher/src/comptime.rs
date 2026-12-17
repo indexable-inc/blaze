@@ -27,6 +27,8 @@ use blaze_sys::posix::io::{ClockId, PollEvents, PollFd, clock_gettime, close_on_
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
 
+use super::unix::retry_intr;
+
 /// The compile-time host's descriptor: the parent opens it beside the run's socket (3).
 pub const FD: Fd = Fd::new(4);
 
@@ -142,11 +144,9 @@ impl Transport for Pipe {
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
         let mut left = frame;
         while !left.is_empty() {
-            match write(self.fd, left) {
+            match retry_intr(|| write(self.fd, left)) {
                 Ok(0) => return Err(TransportError::Closed),
                 Ok(wrote) => left = left.get(wrote..).ok_or(TransportError::Closed)?,
-                // A signal before any byte moved: the call is not done, not failed (not a retry).
-                Err(Errno::Intr) => {}
                 Err(errno) => return Err(io(errno)),
             }
         }
@@ -160,27 +160,23 @@ impl Transport for Pipe {
             if self.take_frame(into)? {
                 return Ok(());
             }
-            // The wait "compile-time child: the host's next frame", to the deadline.
-            let now = mono().map_err(io)?;
-            let Some(left) = deadline.checked_sub(now).filter(|&left| left > 0) else {
-                return Err(io(Errno::TimedOut));
-            };
-            let left = Timespec {
-                sec: i64::try_from(left / 1_000_000_000).map_err(|_| io(Errno::Inval))?,
-                nsec: i64::try_from(left % 1_000_000_000).map_err(|_| io(Errno::Inval))?,
-            };
-            let mut fds = [PollFd::new(self.fd, PollEvents::IN)];
-            match poll(&mut fds, Some(left)) {
-                // The time ran out or a signal came: the loop checks the deadline again.
-                Ok(0) | Err(Errno::Intr) => continue,
-                Ok(_) => {}
-                Err(errno) => return Err(io(errno)),
-            }
-            match read(self.fd, &mut self.chunk) {
-                Ok(0) => return Err(TransportError::Closed),
-                Ok(got) => self.pending = 0..got,
-                Err(Errno::Intr) => {}
-                Err(errno) => return Err(io(errno)),
+            // Recheck the frame deadline and readiness after either syscall is interrupted.
+            let received = retry_intr(|| {
+                let left = deadline.checked_sub(mono()?).filter(|&left| left > 0).ok_or(Errno::TimedOut)?;
+                let timeout = Timespec {
+                    sec: i64::try_from(left / 1_000_000_000).map_err(|_| Errno::Inval)?,
+                    nsec: i64::try_from(left % 1_000_000_000).map_err(|_| Errno::Inval)?,
+                };
+                let mut fds = [PollFd::new(self.fd, PollEvents::IN)];
+                if poll(&mut fds, Some(timeout))? == 0 {
+                    return Ok(None);
+                }
+                read(self.fd, &mut self.chunk).map(Some)
+            }).map_err(io)?;
+            match received {
+                None => continue,
+                Some(0) => return Err(TransportError::Closed),
+                Some(got) => self.pending = 0..got,
             }
         }
     }
@@ -243,7 +239,7 @@ fn page() -> Result<u64, ComptimeError> {
 pub fn install(alloc: Alloc<'static>) -> Result<(), ComptimeError> {
     // Inherited across the launcher's exec only. A later exec must not keep
     // the host waiting for EOF on this child's transport.
-    match super::unix::retry_intr(|| {
+    match retry_intr(|| {
         if close_on_exec(FD)? { Ok(()) } else { blaze_sys::posix::io::set_close_on_exec(FD, true) }
     }) {
         Ok(()) => {}

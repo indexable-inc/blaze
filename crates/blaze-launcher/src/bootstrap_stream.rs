@@ -233,24 +233,7 @@ impl ExpectedDigest {
 }
 
 fn decode_hex_32(hex: &str) -> Result<[u8; 32], BootstrapError> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return Err(BootstrapError::InvalidExpectedDigest {
-            why: "expected exactly 64 hexadecimal characters",
-        });
-    }
-    let mut out = [0u8; 32];
-    let decoded = blaze_hex::decode_into(bytes, &mut out).map_err(|_| {
-        BootstrapError::InvalidExpectedDigest {
-            why: "digest contains non-hexadecimal character",
-        }
-    })?;
-    if decoded != 32 {
-        return Err(BootstrapError::InvalidExpectedDigest {
-            why: "decoded digest length was not 32 bytes",
-        });
-    }
-    Ok(out)
+    blaze_hex::decode_array(hex.as_bytes()).map_err(BootstrapError::DigestHex)
 }
 
 /// Validates a canonical relative path inside `$BLAZE_HOME`.
@@ -566,7 +549,8 @@ where
                 let val = iter.next().ok_or(BootstrapError::BadCliArg {
                     why: "--max-segments requires an integer count",
                 })?;
-                let parsed = val.parse::<u32>().map_err(|_| BootstrapError::BadCliArg {
+                let parsed = val.parse::<u32>().map_err(|cause| BootstrapError::InvalidLimit {
+                    cause,
                     why: "--max-segments must be a valid u32",
                 })?;
                 if parsed == 0 || parsed > StoreBundleLimits::DEFAULT.max_segments {
@@ -580,7 +564,8 @@ where
                 let val = iter.next().ok_or(BootstrapError::BadCliArg {
                     why: "--max-raw-bytes requires an integer byte cap",
                 })?;
-                let parsed = val.parse::<u64>().map_err(|_| BootstrapError::BadCliArg {
+                let parsed = val.parse::<u64>().map_err(|cause| BootstrapError::InvalidLimit {
+                    cause,
                     why: "--max-raw-bytes must be a valid u64",
                 })?;
                 if parsed == 0 || parsed > StoreBundleLimits::DEFAULT.max_total_raw_bytes {
@@ -621,6 +606,9 @@ where
 #[derive(Debug)]
 pub enum BootstrapError {
     BadCliArg { why: &'static str },
+    InvalidLimit { why: &'static str, cause: core::num::ParseIntError },
+    OutOfRange { what: &'static str, cause: core::num::TryFromIntError },
+    DigestHex(blaze_hex::DecodeError),
     InvalidExpectedDigest { why: &'static str },
     PathEscape { why: &'static str },
     EmptyBundle,
@@ -637,6 +625,9 @@ impl fmt::Display for BootstrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadCliArg { why } => write!(f, "bootstrap arguments invalid: {why}"),
+            Self::InvalidLimit { why, cause } => write!(f, "bootstrap arguments invalid: {why}: {cause}"),
+            Self::OutOfRange { what, cause } => write!(f, "{what}: {cause}"),
+            Self::DigestHex(cause) => write!(f, "bootstrap expected digest invalid: {cause}"),
             Self::InvalidExpectedDigest { why } => write!(f, "bootstrap expected digest invalid: {why}"),
             Self::PathEscape { why } => write!(f, "bootstrap path refused: {why}"),
             Self::EmptyBundle => {
@@ -854,9 +845,9 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
 
         // Phase 1: feed up to the exact BZEX01 header boundary before allocating directory.
         if self.header_digest.is_none() {
-            let hdr_len_u64 = u64::try_from(BUNDLE_HEADER_LEN).map_err(|_| StoreBundleError::Malformed {
+            let hdr_len_u64 = u64::try_from(BUNDLE_HEADER_LEN).map_err(|cause| BootstrapError::OutOfRange {
                 what: "BZEX01 header length exceeds wire range",
-                at: 0,
+                cause,
             })?;
             let need_u64 = hdr_len_u64.saturating_sub(self.decoder.bytes_fed());
             let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
@@ -939,8 +930,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             let mut callback_err: Option<BootstrapError> = None;
 
             let feed_res = self.decoder.feed_raw_segments(slice, |meta, raw_wire| {
-                let idx = usize::try_from(meta.index)
-                    .map_err(|_| "bootstrap segment index exceeds address space")?;
+                let idx = usize::try_from(meta.index).map_err(|cause| {
+                    let what = "bootstrap segment index exceeds address space";
+                    callback_err = Some(BootstrapError::OutOfRange { what, cause });
+                    what
+                })?;
                 let &is_cached = cached_flags.get(idx)
                     .ok_or("bootstrap segment index outside directory plan")?;
                 if is_cached {

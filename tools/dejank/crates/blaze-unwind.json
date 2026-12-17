@@ -50,6 +50,13 @@
       "files": [
         "crates/blaze-unwind/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit unwind decoding and encoding errors.",
+      "mechanism": "LEB128 and offset failures map to the public UnwindInfoError variants with the affected address. The encoder propagates reservation failures through BadFde.",
+      "files": []
     }
   ],
   "open": [],

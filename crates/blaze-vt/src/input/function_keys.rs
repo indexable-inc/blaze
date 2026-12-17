@@ -92,9 +92,13 @@ const A: Mods = Mods::ALT;
 const C: Mods = Mods::CTRL;
 const U: Mods = Mods::SUPER;
 
-/// A modifier set from its letters: `m!(S A)` is shift+alt.
-macro_rules! m {
-    ($($x:ident)+) => { Mods::NONE $(.union($x))+ };
+const fn mods(mut keys: &[Mods]) -> Mods {
+    let mut combined = Mods::NONE;
+    while let [key, rest @ ..] = keys {
+        combined = combined.union(*key);
+        keys = rest;
+    }
+    combined
 }
 
 /// Any modifiers.
@@ -200,32 +204,32 @@ const BACKSPACE: [Entry; 29] = [
     // modifyOtherKeys not 2
     set(S, b"\x7f"),
     set(A, b"\x1b\x7f"),
-    set(m!(A S), b"\x1b\x7f"),
-    set(m!(C S), b"\x08"),
-    set(m!(A C), b"\x1b\x08"),
+    set(mods(&[A, S]), b"\x1b\x7f"),
+    set(mods(&[C, S]), b"\x08"),
+    set(mods(&[A, C]), b"\x1b\x08"),
     set(U, b"\x7f"),
-    set(m!(U S), b"\x7f"),
-    set(m!(A U), b"\x1b\x7f"),
-    set(m!(A U S), b"\x1b\x7f"),
-    set(m!(U C), b"\x08"),
-    set(m!(U C S), b"\x08"),
-    set(m!(A U C), b"\x1b\x08"),
-    set(m!(A U C S), b"\x1b\x08"),
+    set(mods(&[U, S]), b"\x7f"),
+    set(mods(&[A, U]), b"\x1b\x7f"),
+    set(mods(&[A, U, S]), b"\x1b\x7f"),
+    set(mods(&[U, C]), b"\x08"),
+    set(mods(&[U, C, S]), b"\x08"),
+    set(mods(&[A, U, C]), b"\x1b\x08"),
+    set(mods(&[A, U, C, S]), b"\x1b\x08"),
     // modifyOtherKeys 2
     set_other(S, b"\x1b[27;2;127~"),
     set_other(A, b"\x1b[27;3;127~"),
-    set_other(m!(A S), b"\x1b[27;4;127~"),
-    set_other(m!(C S), b"\x1b[27;6;127~"),
-    set_other(m!(A C), b"\x1b[27;7;127~"),
-    set_other(m!(A S C), b"\x1b[27;8;127~"),
+    set_other(mods(&[A, S]), b"\x1b[27;4;127~"),
+    set_other(mods(&[C, S]), b"\x1b[27;6;127~"),
+    set_other(mods(&[A, C]), b"\x1b[27;7;127~"),
+    set_other(mods(&[A, S, C]), b"\x1b[27;8;127~"),
     set_other(U, b"\x1b[27;9;127~"),
-    set_other(m!(U S), b"\x1b[27;10;127~"),
-    set_other(m!(A U), b"\x1b[27;11;127~"),
-    set_other(m!(A U S), b"\x1b[27;12;127~"),
-    set_other(m!(U C), b"\x1b[27;13;127~"),
-    set_other(m!(U C S), b"\x1b[27;14;127~"),
-    set_other(m!(A U C), b"\x1b[27;15;127~"),
-    set_other(m!(A U C S), b"\x1b[27;16;127~"),
+    set_other(mods(&[U, S]), b"\x1b[27;10;127~"),
+    set_other(mods(&[A, U]), b"\x1b[27;11;127~"),
+    set_other(mods(&[A, U, S]), b"\x1b[27;12;127~"),
+    set_other(mods(&[U, C]), b"\x1b[27;13;127~"),
+    set_other(mods(&[U, C, S]), b"\x1b[27;14;127~"),
+    set_other(mods(&[A, U, C]), b"\x1b[27;15;127~"),
+    set_other(mods(&[A, U, C, S]), b"\x1b[27;16;127~"),
     Entry { decbkm: Some(b"\x7f"), ..exact(C, b"\x08") },
     Entry { decbkm: Some(b"\x08"), ..any(b"\x7f") },
 ];
@@ -238,19 +242,19 @@ const TAB: [Entry; 18] = [
     set_other(S, b"\x1b[27;2;9~"),
     set_other(A, b"\x1b[27;3;9~"),
     // Everything else
-    exact(m!(A S), b"\x1b[27;4;9~"),
+    exact(mods(&[A, S]), b"\x1b[27;4;9~"),
     exact(C, b"\x1b[27;5;9~"),
-    exact(m!(C S), b"\x1b[27;6;9~"),
-    exact(m!(A C), b"\x1b[27;7;9~"),
-    exact(m!(A C S), b"\x1b[27;8;9~"),
+    exact(mods(&[C, S]), b"\x1b[27;6;9~"),
+    exact(mods(&[A, C]), b"\x1b[27;7;9~"),
+    exact(mods(&[A, C, S]), b"\x1b[27;8;9~"),
     exact(U, b"\x1b[27;9;9~"),
-    exact(m!(U S), b"\x1b[27;10;9~"),
-    exact(m!(A U), b"\x1b[27;11;9~"),
-    exact(m!(A U S), b"\x1b[27;12;9~"),
-    exact(m!(U C), b"\x1b[27;13;9~"),
-    exact(m!(U C S), b"\x1b[27;14;9~"),
-    exact(m!(A U C), b"\x1b[27;15;9~"),
-    exact(m!(A U C S), b"\x1b[27;16;9~"),
+    exact(mods(&[U, S]), b"\x1b[27;10;9~"),
+    exact(mods(&[A, U]), b"\x1b[27;11;9~"),
+    exact(mods(&[A, U, S]), b"\x1b[27;12;9~"),
+    exact(mods(&[U, C]), b"\x1b[27;13;9~"),
+    exact(mods(&[U, C, S]), b"\x1b[27;14;9~"),
+    exact(mods(&[A, U, C]), b"\x1b[27;15;9~"),
+    exact(mods(&[A, U, C, S]), b"\x1b[27;16;9~"),
     any(b"\t"),
 ];
 
@@ -261,38 +265,38 @@ const ENTER: [Entry; 17] = [
     // modifyOtherKeys 2
     set_other(A, b"\x1b[27;3;13~"),
     // Everything else
-    exact(m!(A S), b"\x1b[27;4;13~"),
+    exact(mods(&[A, S]), b"\x1b[27;4;13~"),
     exact(C, b"\x1b[27;5;13~"),
-    exact(m!(C S), b"\x1b[27;6;13~"),
-    exact(m!(A C), b"\x1b[27;7;13~"),
-    exact(m!(A C S), b"\x1b[27;8;13~"),
+    exact(mods(&[C, S]), b"\x1b[27;6;13~"),
+    exact(mods(&[A, C]), b"\x1b[27;7;13~"),
+    exact(mods(&[A, C, S]), b"\x1b[27;8;13~"),
     exact(U, b"\x1b[27;9;13~"),
-    exact(m!(U S), b"\x1b[27;10;13~"),
-    exact(m!(A U), b"\x1b[27;11;13~"),
-    exact(m!(A U S), b"\x1b[27;12;13~"),
-    exact(m!(U C), b"\x1b[27;13;13~"),
-    exact(m!(U C S), b"\x1b[27;14;13~"),
-    exact(m!(A U C), b"\x1b[27;15;13~"),
-    exact(m!(A U C S), b"\x1b[27;16;13~"),
+    exact(mods(&[U, S]), b"\x1b[27;10;13~"),
+    exact(mods(&[A, U]), b"\x1b[27;11;13~"),
+    exact(mods(&[A, U, S]), b"\x1b[27;12;13~"),
+    exact(mods(&[U, C]), b"\x1b[27;13;13~"),
+    exact(mods(&[U, C, S]), b"\x1b[27;14;13~"),
+    exact(mods(&[A, U, C]), b"\x1b[27;15;13~"),
+    exact(mods(&[A, U, C, S]), b"\x1b[27;16;13~"),
     any(b"\r"),
 ];
 
 const ESCAPE: [Entry; 16] = [
     exact(S, b"\x1b[27;2;27~"),
     exact(A, b"\x1b\x1b"),
-    exact(m!(A S), b"\x1b[27;4;27~"),
+    exact(mods(&[A, S]), b"\x1b[27;4;27~"),
     exact(C, b"\x1b[27;5;27~"),
-    exact(m!(C S), b"\x1b[27;6;27~"),
-    exact(m!(A C), b"\x1b[27;7;27~"),
-    exact(m!(A C S), b"\x1b[27;8;27~"),
+    exact(mods(&[C, S]), b"\x1b[27;6;27~"),
+    exact(mods(&[A, C]), b"\x1b[27;7;27~"),
+    exact(mods(&[A, C, S]), b"\x1b[27;8;27~"),
     exact(U, b"\x1b[27;9;27~"),
-    exact(m!(U S), b"\x1b[27;10;27~"),
-    exact(m!(A U), b"\x1b[27;11;27~"),
-    exact(m!(A U S), b"\x1b[27;12;27~"),
-    exact(m!(U C), b"\x1b[27;13;27~"),
-    exact(m!(U C S), b"\x1b[27;14;27~"),
-    exact(m!(A U C), b"\x1b[27;15;27~"),
-    exact(m!(A U C S), b"\x1b[27;16;27~"),
+    exact(mods(&[U, S]), b"\x1b[27;10;27~"),
+    exact(mods(&[A, U]), b"\x1b[27;11;27~"),
+    exact(mods(&[A, U, S]), b"\x1b[27;12;27~"),
+    exact(mods(&[U, C]), b"\x1b[27;13;27~"),
+    exact(mods(&[U, C, S]), b"\x1b[27;14;27~"),
+    exact(mods(&[A, U, C]), b"\x1b[27;15;27~"),
+    exact(mods(&[A, U, C, S]), b"\x1b[27;16;27~"),
     any(b"\x1b"),
 ];
 

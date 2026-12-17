@@ -62,6 +62,16 @@
         "crates/blaze-fact-shim/src/lib.rs",
         "crates/blaze-fact-shim/src/print_cfg.rs"
       ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Preserve FIFO, environment encoding and RPC cleanup failure details.",
+      "mechanism": "Carry the NUL error inside InvalidInput, report UTF-8 offsets without environment values and append cleanup failures to the original RPC refusal.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs",
+        "crates/blaze-fact-shim/src/print_cfg.rs"
+      ]
     }
   ],
   "open": [],
