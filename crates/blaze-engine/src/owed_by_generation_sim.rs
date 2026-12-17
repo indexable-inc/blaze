@@ -20,7 +20,6 @@
 
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Kind, Name, Tool};
@@ -143,8 +142,6 @@ fn history(plant: Plant) -> Result<[usize; 4], Broke> {
         by_gen = finished.answer;
         let k32 = u32::try_from(k + 1).unwrap_or(u32::MAX);
         counts[k] = judge(k32, &mem, &by_gen, *reader)?;
-        let entered: StdVec<Name> = finished.entered.iter().copied().collect();
-        println!("request {k32}: text {text}, reader run {reader}: owed only by generation {}, entered {entered:?}", counts[k]);
     }
     Ok(counts)
 }
@@ -163,7 +160,7 @@ fn a_moved_back_cell_is_owed_by_generation_for_one_request() {
 #[test]
 fn control_a_cell_that_never_settles_is_caught() {
     match history(Plant::StaleKeptOnTake) {
-        Err(Broke::Oracle(why)) if why.contains("never settle") => println!("plant StaleKeptOnTake caught: {why}"),
+        Err(Broke::Oracle(why)) if why.contains("never settle") => {}
         other @ (Ok(_) | Err(_)) => panic!("a cell kept owed after its reader ran again was not caught: {other:?}"),
     }
 }

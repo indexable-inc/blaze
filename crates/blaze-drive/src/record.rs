@@ -165,6 +165,7 @@ impl<'a> Encoded<'a> {
     /// # Panics
     /// A refused record has no publishable byte representation. Returning a
     /// sentinel would let infallible callers cache it under a valid task key.
+    #[expect(blaze::unwrap_expect_in_prod, reason = "CLI Deref callers require a complete slice and must never publish a refused record")]
     pub fn as_slice(&self) -> &[u8] {
         self.try_as_slice().expect("cannot publish a refused BDR4 record")
     }

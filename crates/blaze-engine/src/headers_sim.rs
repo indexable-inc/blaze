@@ -30,13 +30,11 @@
 //! 938-item crate, committed by the ready writer, and the next edit read over the absent index,
 //! touches only the pages of the names the request is about, and no shard.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
-use std::sync::Mutex;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
@@ -76,8 +74,8 @@ struct Reader<'b> {
     pages: StdVec<Option<VerifiedPage<'b>>>,
     /// Each slot's shard; empty when the index is absent.
     shards: StdVec<Option<IndexedHeaders<'b>>>,
-    /// The pages a lookup reached, by index.
-    touched: Mutex<BTreeSet<u32>>,
+    /// One flag per page keeps this `StoredPages` reader Sync.
+    touched: StdVec<AtomicBool>,
     /// Every ask of a shard, answered or refused.
     shard_reads: AtomicU64,
 }
@@ -109,11 +107,13 @@ impl<'b> Reader<'b> {
                 });
             }
         }
-        Ok(Reader { root, headers: pointer.headers.clone(), pages, shards, touched: Mutex::new(BTreeSet::new()), shard_reads: AtomicU64::new(0) })
+        let touched = (0..pages.len()).map(|_| AtomicBool::new(false)).collect();
+        Ok(Reader { root, headers: pointer.headers.clone(), pages, shards, touched, shard_reads: AtomicU64::new(0) })
     }
 
     fn page_at(&self, index: usize) -> Result<Option<&VerifiedPage<'b>>, PagesError> {
-        self.touched.lock().expect("no reader panics holding it").insert(sat_u32(index));
+        let flag = self.touched.get(index).ok_or(PagesError::Count { page: ROOT_PAGE, count: sat_u32(index) })?;
+        flag.store(true, Ordering::Relaxed);
         Ok(self.pages.get(index).and_then(|page| page.as_ref()))
     }
 
@@ -140,7 +140,9 @@ impl<'b> Reader<'b> {
     }
 
     fn touched(&self) -> BTreeSet<u32> {
-        self.touched.lock().expect("no reader panics holding it").clone()
+        self.touched.iter().enumerate()
+            .filter_map(|(index, flag)| flag.load(Ordering::Relaxed).then_some(sat_u32(index)))
+            .collect()
     }
 }
 
@@ -400,7 +402,6 @@ fn the_oracle_catches_a_ready_commit_that_keeps_the_shards() {
 /// none, and reaches only the pages of the names the request is about: the changed file's
 /// planned tasks and the file itself, the tasks entered, the definers of those names' reads, and
 /// the readers of what the entered tasks define, in the last answer and today's.
-/// Expected: "pages touched T of P, all within the B pages of the request's names; 0 shard asks".
 #[test]
 fn a_ready_edit_reads_no_shard_and_pages_its_names_alone() {
     let mut next = 0u32;
@@ -467,14 +468,6 @@ fn a_ready_edit_reads_no_shard_and_pages_its_names_alone() {
     let mut pages: BTreeSet<u32> = bound.iter().map(|name| content_page_of(*name, step.bits)).collect();
     pages.extend(reader_cells.iter().map(|id| readers_page_of(id, step.bits)));
     let beyond: StdVec<u32> = step.touched.difference(&pages).copied().collect();
-    println!(
-        "pages touched {} of {}, all within the {} pages of the request's names ({} names); {} shard asks",
-        step.touched.len(),
-        step.pages,
-        pages.len(),
-        bound.len(),
-        step.shard_reads
-    );
     assert!(step.pages >= 4, "the fixture pages by several pages: {}", step.pages);
     assert!(beyond.is_empty(), "pages {beyond:?} touched beyond the pages of the request's names {pages:?}");
 }

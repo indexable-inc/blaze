@@ -504,9 +504,6 @@ fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name
     let (outcome, written) = store.read(Plant::None).expect("the oracle holds");
     assert!(whole(&outcome), "the answer reads back whole");
     assert!(written.pages > 1 && written.hashed == 0, "{}", written.line());
-    let before = Counts { hashed: written.bytes, ..written };
-    println!("before (every page hashed at its open): {}", before.line());
-    println!("after, in the boot that wrote it:       {}", written.line());
     // A reboot with the segment unsealed and whole: checked once, then never again this boot.
     store.boot += 1;
     let (outcome, first) = store.read(Plant::None).expect("the oracle holds");
@@ -516,8 +513,6 @@ fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name
     let (outcome, again) = store.read(Plant::None).expect("the oracle holds");
     assert!(whole(&outcome));
     assert_eq!(again.hashed, 0, "a second read of the boot hashes nothing: {}", again.line());
-    println!("after a reboot, its first read:         {}", first.line());
-    println!("after a reboot, every read after it:    {}", again.line());
     // Sealed by the exit tail: a reboot checks nothing.
     store.seal_all();
     store.boot += 1;

@@ -173,7 +173,10 @@ pub enum SchedError {
 }
 
 fn sched_count(count: usize, what: &'static str) -> Result<u32, SchedError> {
-    u32::try_from(count).map_err(|_| SchedError::CountOverflow { what, count })
+    let Ok(value) = u32::try_from(count) else {
+        return Err(SchedError::CountOverflow { what, count });
+    };
+    Ok(value)
 }
 
 /// Planted concurrency faults for Rule-43 (`dst-not-review`) negative controls.
@@ -695,7 +698,9 @@ impl ActionGraphBuilder {
                 if id != producer.id {
                     break;
                 }
-                let idx = usize::try_from(consumer.0).map_err(|_| SchedError::InvalidIndex(consumer))?;
+                let Ok(idx) = usize::try_from(consumer.0) else {
+                    return Err(SchedError::InvalidIndex(consumer));
+                };
                 let degree = degrees.get_mut_at(idx).ok_or(SchedError::InvalidEndpoint {
                     producer: id, consumer, node_count: node_count_u32,
                 })?;
@@ -776,7 +781,9 @@ using alloc: Alloc<'_> {
         visited += 1;
         let row = dependent_row(offsets, edges, u).ok_or(SchedError::TooManyEdges)?;
         for &dep in row {
-            let idx = usize::try_from(dep.0).map_err(|_| SchedError::InvalidIndex(dep))?;
+            let Ok(idx) = usize::try_from(dep.0) else {
+                return Err(SchedError::InvalidIndex(dep));
+            };
             let d = deg.get_mut_at(idx).ok_or(SchedError::TooManyNodes)?;
             *d = d.checked_sub(1).ok_or(SchedError::TooManyEdges)?;
             if *d == 0 {
@@ -1600,7 +1607,9 @@ impl ActionScheduler {
 
         let exec_ctx = ExecCtx { graph, executor, clock, state, plant };
         let mut consecutive_misses: u64 = 0;
-        let workers = u64::try_from(p).map_err(|_| SchedError::CountOverflow { what: "workers", count: p })?;
+        let Ok(workers) = u64::try_from(p) else {
+            return Err(SchedError::CountOverflow { what: "workers", count: p });
+        };
         let stall_limit = cfg.max_idle_rounds.max(workers.saturating_mul(4));
 
         while !state.aborted.load(Ordering::Acquire)
@@ -2020,7 +2029,12 @@ where
         return Err(SchedError::TooManyNodes);
     };
 
-    let payload_size = |bytes: usize| u32::try_from(bytes).map_err(|_| SchedError::PayloadOverflow { action, bytes });
+    let payload_size = |bytes: usize| {
+        let Ok(size) = u32::try_from(bytes) else {
+            return Err(SchedError::PayloadOverflow { action, bytes });
+        };
+        Ok(size)
+    };
     let payload_offset = payload_size(slot.slab.payload_bytes.len())?;
 
     let t0 = ctx.clock.now_ns();

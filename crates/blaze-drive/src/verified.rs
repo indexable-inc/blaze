@@ -57,8 +57,8 @@ mod tests {
     //! at its one home: bytes edited after the sweep are refused `Why::Changed`, naming the file;
     //! the swept bytes pass. Expected: "test verified::tests::<name> ... ok".
 
-    use std::format;
-    use std::vec::Vec;
+    use alloc::format;
+    use alloc::vec::Vec;
 
     use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 

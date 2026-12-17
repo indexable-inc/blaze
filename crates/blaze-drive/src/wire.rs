@@ -197,10 +197,11 @@ impl<'a> Reader<'a> {
     pub(crate) fn count(&mut self, least: usize) -> Result<usize, WireError> {
         let n = self.u32()?;
         let left = self.bytes.len().checked_sub(self.at).ok_or(self.error(WireWhy::Short))?;
-        match usize::try_from(n) {
-            Ok(count) if count <= left / least.max(1) => Ok(count),
-            Ok(_) | Err(_) => Err(self.error(WireWhy::Count(n))),
+        let Ok(count) = usize::try_from(n) else { return Err(self.error(WireWhy::Count(n))) };
+        if count > left / least.max(1) {
+            return Err(self.error(WireWhy::Count(n)));
         }
+        Ok(count)
     }
 
     pub(crate) fn id(&mut self) -> Result<ContentId, WireError> {
@@ -237,12 +238,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn split(&mut self) -> Result<Option<Var>, WireError> {
-        match self.u32()? {
-            u32::MAX => Ok(None),
-            var => match Var::try_from(var) {
-                Ok(split) => Ok(Some(split)),
-                Err(_) => Err(self.error(WireWhy::Split(var))),
-            },
+        match self.array::<4>()? {
+            [0xff, 0xff, 0xff, 0xff] => Ok(None),
+            [lo, hi, 0, 0] => Ok(Some(Var::from_le_bytes([lo, hi]))),
+            bytes => Err(self.error(WireWhy::Split(u32::from_le_bytes(bytes)))),
         }
     }
 
@@ -256,3 +255,15 @@ impl<'a> Reader<'a> {
 
 /// Bytes of a name on the wire.
 pub(crate) const NAME_BYTES: usize = 33;
+
+#[cfg(test)]
+#[test]
+fn split_distinguishes_variables_absence_and_invalid_words() {
+    let read = |word: u32| Reader::raw(&word.to_le_bytes(), "split").split();
+    assert_eq!(read(0), Ok(Some(0)));
+    assert_eq!(read(u32::from(Var::MAX)), Ok(Some(Var::MAX)));
+    assert_eq!(read(u32::MAX), Ok(None));
+    for word in [u32::from(Var::MAX) + 1, u32::MAX - 1] {
+        assert_eq!(read(word), Err(WireError { what: "split", at: 4, why: WireWhy::Split(word) }));
+    }
+}

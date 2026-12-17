@@ -1902,15 +1902,12 @@ pub(crate) struct TaskEdit<'edit, 'a> {
     table: &'edit mut TaskTable<'a>,
 }
 
-impl<'a> core::ops::Deref for TaskEdit<'_, 'a> {
-    type Target = TaskTable<'a>;
-
-    fn deref(&self) -> &Self::Target {
+impl<'a> TaskEdit<'_, 'a> {
+    /// Read the staged table without bypassing the mutation journal.
+    pub(crate) fn table(&self) -> &TaskTable<'a> {
         self.table
     }
-}
 
-impl TaskEdit<'_, '_> {
     pub(crate) fn intern_sorted_names(&mut self, names: &[Name]) -> Result<(), PagesError> {
         self.table.intern_sorted_names(names)
     }
@@ -2025,8 +2022,8 @@ mod tests {
             let mut edit = table.edit();
             edit.intern_sorted_names(&[name]).expect("cold names");
             edit.intern_cold_sorted_cell_ids(&[&cid]).expect("cold cells");
-            assert_eq!(edit.sorted_task_prefix_len(), 1);
-            assert_eq!(edit.sorted_cell_prefix_len(), 1);
+            assert_eq!(edit.table().sorted_task_prefix_len(), 1);
+            assert_eq!(edit.table().sorted_cell_prefix_len(), 1);
         }
         assert_eq!(table.chunk_count(), 0);
         assert_eq!(table.sorted_task_prefix_len(), 0);
@@ -2036,7 +2033,7 @@ mod tests {
         {
             let mut edit = table.edit();
             edit.intern_sorted_cells(&[(id, cid.cell)]).expect("first cell");
-            assert_eq!(edit.cell_no_of(&cid), Some(CellNo(0)));
+            assert_eq!(edit.table().cell_no_of(&cid), Some(CellNo(0)));
         }
         assert_eq!(table.cell_parts_of(CellNo(0)), None);
         assert_eq!(table.chunks[0].current_key(), Some(keys[0]));
@@ -2066,8 +2063,8 @@ mod tests {
             let _new = edit.intern_cell_parts(id, extra).expect("new cell");
             assert_eq!(edit.tombstone(name(0)), Some(owner));
             assert_eq!(edit.tombstone(name(end)), Some(delta));
-            assert_eq!(edit.id_of(name(end)), None);
-            assert_eq!(edit.live_count(), TASK_CHUNK_SIZE);
+            assert_eq!(edit.table().id_of(name(end)), None);
+            assert_eq!(edit.table().live_count(), TASK_CHUNK_SIZE);
             assert!(edit.intern_cell_parts(TaskId(u32::MAX), cell).is_err());
             assert!(matches!(edit.commit(&[]), Err(PagesError::Total { field: "task chunk key count", .. })));
         }
@@ -2086,7 +2083,7 @@ mod tests {
         let no = edit.intern_cell_parts(id, extra).expect("retry cell");
         assert_eq!(no, CellNo(1));
         assert_eq!(edit.tombstone(name(end)), Some(delta));
-        let keys = edit.stage_dirty(alloc).expect("encode task chunks").0;
+        let keys = edit.table().stage_dirty(alloc).expect("encode task chunks").0;
         edit.commit(&keys).expect("commit complete task edit");
         assert_eq!(table.id_of(name(end)), None);
         assert_eq!(table.id_of(added), Some(id));
@@ -2106,7 +2103,7 @@ mod tests {
         table.set_plant(TaskTablePlant::StaleTaskIdReuse);
         let replacement = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         let mut reached = false;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let mut edit = table.edit();
             assert_eq!(edit.intern(replacement).expect("reuse"), id);
             for i in 0..=CELL_CHUNK_SIZE {

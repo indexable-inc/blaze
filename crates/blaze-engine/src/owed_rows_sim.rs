@@ -47,7 +47,6 @@ use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
@@ -455,7 +454,8 @@ fn histories(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 /// (sim-kept.tapes) replayed first.
 #[test]
 fn owed_rows_hold_over_histories() {
-    blaze_sim::check_kept(SimConfig::cases(300), blaze_sim::sim_kept!(), |tape| histories(tape, Plant::None));
+    let kept = blaze_sim::kept::File::new(include_str!("../sim-kept.tapes"), env!("CARGO_PKG_NAME"));
+    blaze_sim::check_kept(SimConfig::cases(300), kept, |tape| histories(tape, Plant::None));
 }
 
 /// Expected: ok, and on standard error "plant OwedBeforeUnowe: caught at case k of 300".
@@ -491,107 +491,79 @@ fn said(finished: &Finished<'static>) -> String {
 /// the two scripts entered again for `Owed`, identical, and nothing else; not certified. Request
 /// 3, git moved: the scripts and their readers. Request 4, the scripts no longer ask: entered
 /// for their keys, no owed row. Request 5: the certificate.
-///
-/// Expected: five lines "request N: entered [...]"; request 2's names 104 and 105 alone, "owed
-/// identical true"; request 5 "entered [], owed rows 0, certified true".
 #[test]
 fn two_scripts_asking_git_are_entered_again_and_nothing_else() {
     fixture(|| {
         let mut world = World { units: 0, scripts: [1, 3], git: 0, fetch: 0, fault: false, readers: [0, 0, 0] };
         let run = |last, world| one(last, world, ALL, Pools::Many(2), Plant::None).map_err(|error| Broke::Oracle(format!("{error}")));
         let first = run(Answer::new_in(alloc()), world)?;
-        println!("request 1: {}", said(&first));
         oracle(first.report.owed_rows == 2 && !first.report.certified, || said(&first))?;
         let again = run(first.answer, world)?;
-        println!("request 2: {}", said(&again));
         let only: StdVec<(Name, Cause, bool)> = again.causes.iter().map(|one| (one.name, one.cause, one.identical)).collect();
         oracle(only == StdVec::from([(S0, Cause::Owed, true), (S1, Cause::Owed, true)]), || format!("request 2: {}", said(&again)))?;
         oracle(again.report.owed_rows == 2 && !again.report.certified, || said(&again))?;
         world.git = 1;
         let moved = run(again.answer, world)?;
-        println!("request 3: {}", said(&moved));
         let names: StdVec<Name> = moved.causes.iter().map(|one| one.name).collect();
         oracle(names == StdVec::from([S0, S1, R0, R1, R2]), || format!("request 3: {}", said(&moved)))?;
         oracle(moved.causes.iter().filter(|one| one.name.kind == Kind::BodyCheck).all(|one| matches!(one.cause, Cause::ReadMoved { read, .. } if read.of == S0 || read.of == S1)), || said(&moved))?;
         world.scripts = [2, 4];
         let kept = run(moved.answer, world)?;
-        println!("request 4: {}", said(&kept));
         oracle(kept.report.owed_rows == 0 && kept.causes.iter().filter(|one| one.name.kind == Kind::Script).all(|one| one.cause == Cause::KeyMoved), || said(&kept))?;
         let quiet = run(kept.answer, world)?;
-        println!("request 5: {}", said(&quiet));
         oracle(quiet.entered.is_empty() && quiet.report.certified, || said(&quiet))
     });
 }
 
 /// Invariant 7: a failure its key covers (a parse refusal, no read list, pushed `ByKey`) stands
 /// and is certified, whatever else moves, until its key moves: blaze-cli's MacroModule class.
-///
-/// Expected: "refused: entered [... \"106 new ...\" ...], owed rows 0, certified false", then
-/// "quiet: entered [], owed rows 0, certified true", "units: ..." without 106, "parsed: ..."
-/// with "106 key moved".
 #[test]
 fn a_failure_by_its_key_stands_until_the_key_moves() {
     fixture(|| {
         let mut world = World { units: 0, scripts: [0, 2], git: 0, fetch: 3, fault: false, readers: [0, 0, 0] };
         let run = |last, world| one(last, world, ALL, Pools::One, Plant::None).map_err(|error| Broke::Oracle(format!("{error}")));
         let refused = run(Answer::new_in(alloc()), world)?;
-        println!("refused: {}", said(&refused));
         oracle(refused.answer.rows.get(&F).is_some_and(|row| row.failed && row.reads.is_empty()) && !refused.answer.owed_tasks.contains_key(&F), || said(&refused))?;
         let quiet = run(refused.answer, world)?;
-        println!("quiet: {}", said(&quiet));
         oracle(quiet.entered.is_empty() && quiet.report.certified, || format!("a failure by its key did not stand: {}", said(&quiet)))?;
         world.units = 1;
         let units = run(quiet.answer, world)?;
-        println!("units: {}", said(&units));
         oracle(!units.entered.contains(&F), || format!("a failure by its key entered for a read it never made: {}", said(&units)))?;
         world.fetch = 0;
         let parsed = run(units.answer, world)?;
-        println!("parsed: {}", said(&parsed));
         oracle(parsed.causes.iter().any(|one| one.name == F && one.cause == Cause::KeyMoved), || said(&parsed))
     });
 }
 
 /// Invariant 7: a fault (no read list, pushed owed) is entered again next request and stands
 /// once answered; a failure on its read stands until the read moves.
-///
-/// Expected: "fault: ..." then "after: entered [\"106 owed identical false\"] ..." and so on; the
-/// test passes.
 #[test]
 fn a_fault_is_owed_and_a_failure_on_reads_stands() {
     fixture(|| {
         let mut world = World { units: 0, scripts: [0, 2], git: 0, fetch: 0, fault: true, readers: [0, 0, 0] };
         let run = |last, world| one(last, world, ALL, Pools::One, Plant::None).map_err(|error| Broke::Oracle(format!("{error}")));
         let fault = run(Answer::new_in(alloc()), world)?;
-        println!("fault: {}", said(&fault));
         oracle(fault.report.owed_rows == 1 && fault.answer.owed_tasks.contains_key(&F) && !fault.report.certified, || said(&fault))?;
         world.fault = false;
         let after = run(fault.answer, world)?;
-        println!("after: {}", said(&after));
         let only: StdVec<(Name, Cause)> = after.causes.iter().map(|one| (one.name, one.cause)).collect();
         oracle(only == StdVec::from([(F, Cause::Owed)]) && after.report.owed_rows == 0, || format!("after the fault: {}", said(&after)))?;
         let quiet = run(after.answer, world)?;
-        println!("quiet: {}", said(&quiet));
         oracle(quiet.report.certified, || said(&quiet))?;
         // A failure on its read: `U` odd.
         world.units = 1;
         let failing = run(quiet.answer, world)?;
-        println!("failing: {}", said(&failing));
         oracle(failing.answer.rows.get(&F).is_some_and(|row| row.failed && !row.reads.is_empty()) && failing.report.owed_rows == 0, || said(&failing))?;
         let stood = run(failing.answer, world)?;
-        println!("stood: {}", said(&stood));
         oracle(stood.report.certified, || format!("a failure on its read did not stand: {}", said(&stood)))?;
         world.units = 3;
         let reread = run(stood.answer, world)?;
-        println!("reread: {}", said(&reread));
         oracle(reread.causes.iter().any(|one| one.name == F && matches!(one.cause, Cause::ReadMoved { read, .. } if read.of == U)), || said(&reread))
     });
 }
 
 /// A narrow request that does not reach an owed row leaves it owed and is not certified; the
 /// request that reaches it enters it for `Owed` (c).
-///
-/// Expected: "narrow: entered [], owed rows 1, certified false", then "reached: entered
-/// [\"104 owed identical true\"] ...".
 #[test]
 fn a_narrow_request_leaves_an_owed_row_owed() {
     fixture(|| {
@@ -599,10 +571,8 @@ fn a_narrow_request_leaves_an_owed_row_owed() {
         let first = one(Answer::new_in(alloc()), world, ALL, Pools::One, Plant::None).map_err(|error| Broke::Oracle(format!("{error}")))?;
         let narrow = Runs { scripts: false, fetch: true, readers: true };
         let held = one(first.answer, world, narrow, Pools::One, Plant::None).map_err(|error| Broke::Oracle(format!("{error}")))?;
-        println!("narrow: {}", said(&held));
         oracle(held.entered.is_empty() && held.report.owed_rows == 1 && !held.report.certified && held.answer.owed_tasks.contains_key(&S0), || said(&held))?;
         let reached = one(held.answer, world, ALL, Pools::One, Plant::None).map_err(|error| Broke::Oracle(format!("{error}")))?;
-        println!("reached: {}", said(&reached));
         let only: StdVec<(Name, Cause)> = reached.causes.iter().map(|one| (one.name, one.cause)).collect();
         oracle(only == StdVec::from([(S0, Cause::Owed)]), || said(&reached))
     });

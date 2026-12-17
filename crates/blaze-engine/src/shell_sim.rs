@@ -39,13 +39,14 @@
 //! machine's clock, held to the same core (`the_shell_on_threads_answers_as_the_core`). The
 //! adapter's worked example is the `Outlines` kind at the end.
 
+use core::cell::{Cell as Counter, RefCell};
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::panic::AssertUnwindSafe;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
 use ::alloc::vec::Vec as StdVec;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::catch_unwind;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -462,7 +463,7 @@ fn deadline_twin(
     tally: Option<&Tally>,
     noted: &mut bool,
 ) -> Result<(), Broken<ShellBroken>> {
-    let count = |pick: fn(&Tally) -> &AtomicU64| {
+    let count = |pick: fn(&Tally) -> &Counter<u64>| {
         if let Some(tally) = tally {
             Tally::add(pick(tally), 1);
         }
@@ -680,63 +681,44 @@ fn histories(tape: &Tape, plant: ShellPlant, pools: Pools, tally: Option<&Tally>
 /// The shell's cases, every point required.
 const SHELL_CONFIG: SimConfig = SimConfig::cases(200).must_reach_points(<ShellPoint as Point>::IDS);
 
-/// The deadline chain's counters for one test (only clean runs are counted): printed after the
-/// test, and put into its failure message, so an unreached `DeadlineWhileParked` says which link
+/// The deadline chain's counters for one test (only clean runs are counted), included
+/// in its failure message so an unreached `DeadlineWhileParked` says which link
 /// of the chain (slowed producer, stretch, twin, deadline stop, parked, seen) is missing. Counts
 /// include the search's replays and shrinks, so read them as rates over "cases begun".
+#[derive(Default)]
 struct Tally {
-    cases: AtomicU64,
-    failed: AtomicU64,
-    slowed: AtomicU64,
-    stretched: AtomicU64,
-    stretches: AtomicU64,
-    at_twin: AtomicU64,
-    no_twin: AtomicU64,
-    twins: AtomicU64,
-    in_stretch: AtomicU64,
-    uniform: AtomicU64,
-    deadline: AtomicU64,
-    parked: AtomicU64,
-    seen: AtomicU64,
-    noted_then_failed: AtomicU64,
-    other: Mutex<BTreeMap<&'static str, u64>>,
+    cases: Counter<u64>,
+    failed: Counter<u64>,
+    slowed: Counter<u64>,
+    stretched: Counter<u64>,
+    stretches: Counter<u64>,
+    at_twin: Counter<u64>,
+    no_twin: Counter<u64>,
+    twins: Counter<u64>,
+    in_stretch: Counter<u64>,
+    uniform: Counter<u64>,
+    deadline: Counter<u64>,
+    parked: Counter<u64>,
+    seen: Counter<u64>,
+    noted_then_failed: Counter<u64>,
+    other: RefCell<BTreeMap<&'static str, u64>>,
 }
 
 impl Tally {
-    const fn new() -> Tally {
-        Tally {
-            cases: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            slowed: AtomicU64::new(0),
-            stretched: AtomicU64::new(0),
-            stretches: AtomicU64::new(0),
-            at_twin: AtomicU64::new(0),
-            no_twin: AtomicU64::new(0),
-            twins: AtomicU64::new(0),
-            in_stretch: AtomicU64::new(0),
-            uniform: AtomicU64::new(0),
-            deadline: AtomicU64::new(0),
-            parked: AtomicU64::new(0),
-            seen: AtomicU64::new(0),
-            noted_then_failed: AtomicU64::new(0),
-            other: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    fn add(counter: &AtomicU64, by: u64) {
-        counter.fetch_add(by, Ordering::Relaxed);
+    fn add(counter: &Counter<u64>, by: u64) {
+        counter.set(counter.get().wrapping_add(by));
     }
 
     fn other(&self, variant: &'static str) {
-        let mut other = self.other.lock().expect("shell simulation tally poisoned");
+        let mut other = self.other.borrow_mut();
         *other.entry(variant).or_default() += 1;
     }
 
     fn report(&self) -> String {
-        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let get = Counter::<u64>::get;
         let (cases, stretched, stretches) = (get(&self.cases), get(&self.stretched), get(&self.stretches));
         let mean = if cases == 0 { 0.0 } else { u64_to_f64(stretches) / u64_to_f64(cases) };
-        let other = format!("{:?}", *self.other.lock().expect("shell simulation tally poisoned"));
+        let other = format!("{:?}", *self.other.borrow());
         format!(
             "the deadline chain (clean runs, replays and shrinks included):\n  \
              cases begun {cases}, failed {}\n  \
@@ -788,13 +770,11 @@ fn variant(error: &Error<'_>) -> &'static str {
     }
 }
 
-/// Runs a test's search, then prints `tally`, and on a failure panics again with the search's
-/// message and the tally together.
-fn tallied(tally: &Tally, search: impl FnOnce()) {
-    let ran = catch_unwind(AssertUnwindSafe(search));
-    let report = tally.report();
-    std::eprintln!("{report}");
-    if let Err(payload) = ran {
+/// Keep the tally local to the search and attach its report to any failure.
+fn tallied(search: impl FnOnce(&Tally)) {
+    let tally = Tally::default();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| search(&tally))) {
+        let report = tally.report();
         let message = match (payload.downcast_ref::<String>(), payload.downcast_ref::<&str>()) {
             (Some(message), Some(_) | None) => message.clone(),
             (None, Some(message)) => String::from(*message),
@@ -804,19 +784,16 @@ fn tallied(tally: &Tally, search: impl FnOnce()) {
     }
 }
 
-static CLEAN_TALLY: Tally = Tally::new();
-static CONTROLS: Tally = Tally::new();
-
 /// Expected: "test shell_sim::the_shell_answers_as_the_core ... ok".
 #[test]
 fn the_shell_answers_as_the_core() {
-    tallied(&CLEAN_TALLY, || check(SHELL_CONFIG, |tape| shell_histories(tape, ShellPlant::None, Pools::Sim, Some(&CLEAN_TALLY))));
+    tallied(|tally| check(SHELL_CONFIG, |tape| shell_histories(tape, ShellPlant::None, Pools::Sim, Some(tally))));
 }
 
 /// Every plant of `ShellPlant` caught by the invariant it names.
 #[test]
 fn every_shell_plant_is_caught_by_its_invariant() {
-    tallied(&CONTROLS, || controls(SHELL_CONFIG, |tape, plant: ShellPlant| shell_histories(tape, plant, Pools::Sim, Some(&CONTROLS))));
+    tallied(|tally| controls(SHELL_CONFIG, |tape, plant: ShellPlant| shell_histories(tape, plant, Pools::Sim, Some(tally))));
 }
 
 /// The same histories on real threads and the machine's clock.

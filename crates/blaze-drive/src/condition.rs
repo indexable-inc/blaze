@@ -263,10 +263,10 @@ mod model {
     //! unfixed read and storing each record under what it read, the findings must equal the
     //! union of checking every full configuration separately.
 
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::format;
-    use std::string::String;
-    use std::vec::Vec;
+    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
     use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
@@ -452,24 +452,16 @@ mod model {
     }
 
     fn configs(world: &World) -> Vec<Vec<Value>> {
-        let space = space(world);
         let mut all: Vec<Vec<Value>> = Vec::from([Vec::new()]);
         for count in &world.values {
             all = all.into_iter().flat_map(|c| (0..*count).map(move |v| [c.as_slice(), &[v]].concat())).collect();
         }
-        all.into_iter()
-            .filter(|c| {
-                let mut cond = Condition::ANY;
-                for (var, value) in c.iter().enumerate() {
-                    cond = cond.with(Var::try_from(var).expect("variable"), *value).ok().flatten().unwrap_or(cond);
-                }
-                space.allows(&cond)
-            })
-            .collect()
+        all
     }
 
     fn whole_equals_each(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let world = draw(tape);
+        let space = space(&world);
         let records = whole(&world, plant)?;
         let mut each = BTreeSet::new();
         let mut once = BTreeSet::new();
@@ -477,7 +469,12 @@ mod model {
             let mut full = Condition::ANY;
             for (var, value) in config.iter().enumerate() {
                 let var = Var::try_from(var).expect("variable");
-                full = full.with(var, *value).ok().flatten().ok_or(Broke::Harness(String::from("config")))?;
+                full = full.with(var, *value)
+                    .map_err(|cause| Broke::Harness(format!("config {at}: {cause}")))?
+                    .ok_or_else(|| Broke::Harness(format!("config {at} disagrees on variable {var}")))?;
+            }
+            if !space.allows(&full) {
+                continue;
             }
             for item in 0..world.items.len() {
                 if let Some(f) = finding(eval(&world, item, config)) {

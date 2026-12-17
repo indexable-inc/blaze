@@ -375,8 +375,7 @@ pub fn project_kept_base<'a>(
                         let stored_at = stored_cell_moved_at(stored, cid)?
                             .max(base.owed_cells.get(cid).copied())
                             .unwrap_or(Gen(0));
-                        let _ = kept_absent_moved_cache.insert(*cid, stored_at);
-                        stored_at
+                        *kept_absent_moved_cache.try_get_or_insert_with(cid, |&key| (key, stored_at)).map_err(allocation)?
                     };
                     if moved_at > row.serial {
                         answer.owed_cells.entry(*cid).or_insert(moved_at);
@@ -389,8 +388,7 @@ pub fn project_kept_base<'a>(
                         cached
                     } else {
                         let fetched = stored_cell(stored, cid)?;
-                        let _ = dropped_cell_cache.insert(*cid, fetched);
-                        fetched
+                        *dropped_cell_cache.try_get_or_insert_with(cid, |&key| (key, fetched)).map_err(allocation)?
                     };
                     // A later move invalidated this read before projection. The producer's
                     // current digest cannot stand in for what the older reader observed.
@@ -440,9 +438,9 @@ pub fn project_kept_base<'a>(
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::collections::BTreeMap as StdBTreeMap;
-    use std::vec::Vec as StdVec;
+    use ::alloc::collections::BTreeMap as StdBTreeMap;
+    use ::alloc::vec::Vec as StdVec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use blaze_drive::cells::Cell;
     use blaze_drive::key::{ABSENT, Key, Kind, Name, Tool, content_key};
@@ -503,10 +501,9 @@ mod tests {
     struct CountingStore<'b> {
         root: Root<'b>,
         tasks: TaskTable<'b>,
-        pages: StdBTreeMap<u32, VerifiedPage<'b>>,
-        content_reads: AtomicUsize,
+        // StoredPages requires Sync. Mark each opened page directly on a hit.
+        pages: StdBTreeMap<u32, (VerifiedPage<'b>, AtomicBool)>,
         readers_reads: AtomicUsize,
-        seen_pages: std::sync::Mutex<std::collections::BTreeSet<u32>>,
     }
 
     impl<'b> CountingStore<'b> {
@@ -541,20 +538,18 @@ mod tests {
                 let sp = get(key).expect("page").expect("page hash");
                 let idx = u32::try_from(idx).expect("page index");
                 let vp = VerifiedPage::open(sp, idx, root.bits).expect("open page");
-                opened.insert(idx, vp);
+                opened.insert(idx, (vp, AtomicBool::new(false)));
             }
             Self {
                 root,
                 tasks,
                 pages: opened,
-                content_reads: AtomicUsize::new(0),
                 readers_reads: AtomicUsize::new(0),
-                seen_pages: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             }
         }
 
         fn distinct_pages_read(&self) -> usize {
-            self.seen_pages.lock().expect("lock").len()
+            self.pages.values().filter(|(_, seen)| seen.load(Ordering::Relaxed)).count()
         }
 
         fn readers_pages_read(&self) -> usize {
@@ -562,9 +557,10 @@ mod tests {
         }
 
         fn reset_counts(&self) {
-            self.content_reads.store(0, Ordering::Relaxed);
             self.readers_reads.store(0, Ordering::Relaxed);
-            self.seen_pages.lock().expect("lock").clear();
+            for (_, seen) in self.pages.values() {
+                seen.store(false, Ordering::Relaxed);
+            }
         }
     }
 
@@ -577,11 +573,9 @@ mod tests {
             let idx = pages::page_for_ask(name, ask, self.root.bits);
             if ask == Ask::Readers {
                 self.readers_reads.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.content_reads.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(page) = self.pages.get(&idx) {
-                self.seen_pages.lock().expect("lock").insert(idx);
+            if let Some((page, seen)) = self.pages.get(&idx) {
+                seen.store(true, Ordering::Relaxed);
                 Ok(Some(page))
             } else {
                 Ok(None)

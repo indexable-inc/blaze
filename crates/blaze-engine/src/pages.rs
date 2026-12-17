@@ -518,11 +518,17 @@ impl PagesError {
     }
 
     fn wire_index(page: u32, count: u32) -> Result<usize, Self> {
-        usize::try_from(count).map_err(|_| Self::Count { page, count })
+        let Ok(index) = usize::try_from(count) else {
+            return Err(Self::Count { page, count });
+        };
+        Ok(index)
     }
 
     fn wire_value<T: TryFrom<usize>>(page: u32, field: &'static str, value: usize) -> Result<T, Self> {
-        T::try_from(value).map_err(|_| Self::Overflow { page, field, value })
+        let Ok(wire) = T::try_from(value) else {
+            return Err(Self::Overflow { page, field, value });
+        };
+        Ok(wire)
     }
 
     pub(crate) fn wire_u32(page: u32, field: &'static str, value: usize) -> Result<u32, Self> {
@@ -2077,8 +2083,8 @@ fn intern_from_collected<'k, 'a>(
     let base_cells = &cells.cells;
     let extra_names = &mut extras.extra_names;
     let extra_cells = &mut extras.extra_cells;
-    let old_had_tasks = tasks.total_slots() > 0;
-    let old_had_cells = tasks.cell_count() > 0;
+    let old_had_tasks = tasks.table().total_slots() > 0;
+    let old_had_cells = tasks.table().cell_count() > 0;
     let monotonic = !old_had_tasks && !old_had_cells;
     if !extra_names.is_empty() {
         extra_names.sort_unstable();
@@ -2091,7 +2097,7 @@ fn intern_from_collected<'k, 'a>(
         cell_owners.iter().copied(),
         extra_names.iter(),
         |&n| {
-            if !old_had_tasks || tasks.id_of(n).is_none() {
+            if !old_had_tasks || tasks.table().id_of(n).is_none() {
                 with alloc = alloc.local() { names_to_intern.push(n) };
             }
         },
@@ -2125,12 +2131,12 @@ fn intern_from_collected<'k, 'a>(
             let of = match last_of {
                 Some((pn, ptid)) if pn == cid.of => ptid,
                 Some(_) | None => {
-                    let Some(tid) = tasks.id_of(cid.of) else { return };
+                    let Some(tid) = tasks.table().id_of(cid.of) else { return };
                     last_of = Some((cid.of, tid));
                     tid
                 }
             };
-            if old_had_cells && tasks.cell_no_of_parts(of, cid.cell).is_some() {
+            if old_had_cells && tasks.table().cell_no_of_parts(of, cid.cell).is_some() {
                 return;
             }
             with alloc = alloc.local() { cells_to_intern.push((of, cid.cell)) };
@@ -2475,7 +2481,7 @@ where
         last,
         bits,
         PAGE_FLAG_COMPACT,
-        Some(&staged),
+        Some(staged.table()),
         tasks_monotonic,
         sections,
         plant,
@@ -2483,7 +2489,7 @@ where
         alloc,
         |jobs| {
             let built = run_pages(jobs);
-            verify_page_jobs(jobs, &built, count, Some(staged.chunk_count()), alloc)?;
+            verify_page_jobs(jobs, &built, count, Some(staged.table().chunk_count()), alloc)?;
             Ok(built)
         },
     )?;
@@ -2555,6 +2561,7 @@ where
 
 // The infallible entry points require a complete answer. No empty or partial
 // encoding is safe to publish as a substitute when that precondition fails.
+#[expect(blaze::unwrap_expect_in_prod, reason = "CLI whole-answer callers require an encoding, and publishing a partial result would corrupt the answer")]
 fn require_whole_answer<'a>(result: Result<EncodedPar<'a>, PagesError>) -> EncodedPar<'a> {
     result.expect("whole-answer encoding failed. Use try_encode_par for details or encode_changes_compact or encode_changes_radix for deltas")
 }
@@ -4453,7 +4460,7 @@ mod codex_regression_tests {
         );
 
         // 3. Deterministic 4-worker striped & interleaved execution order (simulating N=4 workers
-        // completing shards/pages/chunks out of order without ambient `std::thread`).
+        // completing shards/pages/chunks out of order without spawning threads).
         let mut mt_tasks = TaskTable::new_in(alloc);
         let par_mt_out = encode_compact_par(
             &kept,

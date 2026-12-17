@@ -24,7 +24,6 @@
 
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
@@ -411,21 +410,10 @@ fn judge(last: &ScaleLast, finished: &Finished<'static, Work<'static>>, bounded:
 fn run(shape: Shape, plant: Plant, bounded: bool) -> Result<(), Broke> {
     let last = ScaleLast::new(shape);
     let finished = scale_request(&last, plant).map_err(|error| Broke::Harness(format!("the request failed: {error}")))?;
-    let settle = finished.report.settle;
-    println!(
-        "{shape:?} {plant:?}: owed cells {}, settled {}, saw calls {}, reads compared {} ({} a call, rounded down), entered {}",
-        settle.owed,
-        settle.settled,
-        settle.saw_calls,
-        settle.compared,
-        settle.compared / settle.saw_calls.max(1),
-        finished.report.entered
-    );
     judge(&last, &finished, bounded)
 }
 
-/// Expected: "... saw calls 4400000, reads compared C (... a call)" with C at most 9 a call,
-/// and the cells of class 0 (200) settled.
+/// Expect 4,400,000 saw calls, at most 9 comparisons per call and all 200 class 0 cells settled.
 #[test]
 fn finish_and_readers_of_search_at_scale() {
     if let Err(broke) = run(Shape::TEMPO, Plant::None, true) {
@@ -437,7 +425,7 @@ fn finish_and_readers_of_search_at_scale() {
 #[test]
 fn control_a_linear_saw_breaks_the_bound() {
     match run(Shape::TEMPO, Plant::LinearSaw, true) {
-        Err(Broke::Oracle(why)) if why.contains("reads compared") => println!("plant LinearSaw caught: {why}"),
+        Err(Broke::Oracle(why)) if why.contains("reads compared") => {}
         Ok(()) => panic!("the linear walk passed the reads-compared bound"),
         Err(error) => panic!("the linear walk failed for another reason: {error:?}"),
     }
@@ -451,7 +439,7 @@ fn control_stale_kept_on_take_is_caught() {
         panic!("the clean small run broke: {broke:?}");
     }
     match run(Shape::SMALL, Plant::StaleKeptOnTake, true) {
-        Err(Broke::Oracle(why)) => println!("plant StaleKeptOnTake caught: {why}"),
+        Err(Broke::Oracle(_)) => {}
         Ok(()) => panic!("a taken row's stale reads kept in the counts were not caught"),
         Err(Broke::Harness(why)) => panic!("stale count harness failed: {why}"),
     }

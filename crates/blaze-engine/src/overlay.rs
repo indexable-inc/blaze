@@ -1841,7 +1841,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 with alloc = cap { names.push(name) };
                 if let Some(key) = key {
                     standing.try_reserve(1)?;
-                    let _ = standing.insert(NameKey(name), key);
+                    standing.insert(NameKey(name), key);
                 }
             }
             canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name))?;

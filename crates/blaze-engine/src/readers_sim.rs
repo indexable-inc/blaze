@@ -9,13 +9,12 @@
 //! - `control_a_dropped_last_reader_is_caught`: the same with `Plant::LastReaderDropped` in the
 //!   columns alone (a question's answer loses the cell's last reader): the test must fail.
 //! - `scale_twenty_thousand_tasks_of_five_hundred_reads` (ignored: about 2 GB; run it in release):
-//!   both strategies fed a Heads-like stage's writes and questions, their cost printed.
+//!   both strategies fed a Heads-like stage's writes and questions, with costs reported on a count mismatch.
 
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
 use ::alloc::vec::Vec as StdVec;
-use std::{eprintln, println};
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Kind, Name, Tool};
@@ -502,18 +501,13 @@ fn say(strategy: &str, cost: &IndexCost) -> String {
     )
 }
 
-/// Expected (run with `--release -- --ignored`): two lines, "columns: 10000000 edges, ...
-/// ratio ~1.0x, ... at most N in a phase" with N at most `4 + log2(edges)` and "maps: ...
-/// (at least) ...", and the answers' lengths equal.
+/// The columns and maps answer alike, within the column storage and allocation budgets.
 #[test]
 #[ignore = "about 2 GB and a minute: run in release with --ignored"]
 fn scale_twenty_thousand_tasks_of_five_hundred_reads() -> Result<(), ReaderIndexOverflow> {
     let (columns, columns_answered) = scale::<Paired<'static>>()?;
-    println!("{}", say("columns", &columns));
     let (maps, maps_answered) = scale::<Mapped<'static>>()?;
-    println!("{}", say("maps", &maps));
-    eprintln!("answers: {columns_answered} readers on the columns, {maps_answered} on the maps");
-    assert_eq!(columns_answered, maps_answered, "the strategies answer the questions alike");
+    assert_eq!(columns_answered, maps_answered, "reader counts differ\n{}\n{}", say("columns", &columns), say("maps", &maps));
     assert_eq!(columns.edges, u64::from(TASKS) * u64::from(READS), "the columns hold one entry an edge (each pair written once)");
     // Each seal allocates a page and directory. A merge cascade rewrites a
     // geometric series of pages, including at most one partial page per run.
