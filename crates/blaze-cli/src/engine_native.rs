@@ -920,8 +920,9 @@ fn prepare_crates<'r, 'm: 's, 's>(
             .place
             .darwin_sysroot_env
             .map_or(false, |v| !v.trim_end_matches('/').is_empty());
-    let (sdk, target_sdk) = match platform {
-        Platform::MacosArm64 => match standing.resolve_sdk(cx) {
+    let (sdk, target_sdk) = match plan {
+        NativePlan::Arm64Pe => (None, None),
+        NativePlan::Image(Platform::MacosArm64) => match standing.resolve_sdk(cx) {
             Ok(sdk) => {
                 let c_sdk = if use_pinned_darwin {
                     crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree)
