@@ -2,7 +2,7 @@
 //!
 //! Every `Layout` type records a [`Golden`] (its version, size, alignment, fields) in an inventory; `layouts.lock` is the
 //! committed copy and the derive checks it at compile time. When a layout changes, the component's version is bumped and a
-//! [`Migration`] for that step is registered (`harness_native_flecs::migration!`). Converting a value is then:
+//! [`Migration`] for that step is registered with `inventory::submit!`. Converting a value is then:
 //!
 //! 1. [`convert`]: field by field from the old recipe to the new one. A field present in both (or renamed with
 //!    `#[den(renamed_from = "old")]`) is moved (same type) or widened (number to a wider or float number); a field only the new
@@ -16,9 +16,10 @@
 //! A core over the recipes: every function that keeps text takes `alloc` and returns it in that allocator; nothing is read
 //! but its arguments and the inventory. The inventory (`inventory::collect!`, a link-time registry) is the one registration
 //! there is no blaze home for yet: blaze's Tier-0 comptime reflection would list every `Layout` type at compile time instead.
+use crate::string::TextOutput;
 use blaze_data::Value;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
-use blaze_text::{Put, Show, Shown, Writes, frame_text_in};
+use blaze_text::{Put, Show, Shown, Writes};
 use core::{any::Any, fmt};
 use hyperion_layout::layout::{Field, Prim, Recipe};
 
@@ -93,6 +94,19 @@ impl Show for StepError {
 }
 
 /// A hand-written conversion for one version step of a component, run after the automatic field mapping.
+///
+/// ```ignore
+/// use harness_native_flecs::migrate::{Migration, StepError};
+/// inventory::submit! {
+///     Migration {
+///         component: "Flex", krate: env!("CARGO_PKG_NAME"), from: 1, to: 2,
+///         step: |old, new| {
+///             let spacing = old.get::<f32>("spacing").ok_or(StepError::Missing { field: "spacing" })?;
+///             new.set("gap", spacing * 2.0)
+///         },
+///     }
+/// }
+/// ```
 pub struct Migration {
     /// The component's type name.
     pub component: &'static str,
@@ -114,28 +128,6 @@ pub fn steps_of(component: &str) -> Result<cap::Vec<&'static Migration>, AllocFa
         steps.try_insert_shift(end, m).map_err(|refused| refused.why)?;
     }
     Ok(LinearGuard::dismiss(steps))
-}
-
-/// Register a migration step of component `$ty` from version `$from` to `$to`. `$f` is
-/// `|old, new| -> Result<(), StepError>`; `old.get::<f32>("gap")` reads an old field by name, `new.set("spacing", v)` writes
-/// a new one.
-///
-/// ```ignore
-/// harness_native_flecs::migration!(Flex, 1 => 2, |old, new| {
-///     let spacing = old.get::<f32>("spacing").ok_or(StepError::Missing { field: "spacing" })?;
-///     new.set("gap", spacing * 2.0)
-/// });
-/// ```
-#[macro_export]
-macro_rules! migration {
-    ($ty:ident, $from:literal => $to:literal, $f:expr) => {
-        $crate::__private::inventory::submit! {
-            $crate::migrate::Migration {
-                component: stringify!($ty), krate: env!("CARGO_PKG_NAME"), from: $from, to: $to,
-                step: $f,
-            }
-        }
-    };
 }
 
 /// What made a value not convertible.
@@ -296,10 +288,7 @@ impl<'a> Report<'a> {
 impl Drop for Report<'_> {
     fn drop(&mut self) {
         let alloc = self.alloc;
-        replace_linear(&mut self.renamed, cap::Vec::new()).drop_with_fn(alloc, |(a, b)| {
-            a.drop_with(alloc);
-            b.drop_with(alloc);
-        });
+        replace_linear(&mut self.renamed, cap::Vec::new()).drop_with_alloc_elems(alloc);
         replace_linear(&mut self.defaulted, cap::Vec::new()).drop_with_alloc_elems(alloc);
         replace_linear(&mut self.dropped, cap::Vec::new()).drop_with_alloc_elems(alloc);
         replace_linear(&mut self.widened, cap::Vec::new()).drop_with_alloc_elems(alloc);
@@ -336,14 +325,46 @@ impl Show for Report<'_> {
 }
 
 /// `path.name`, or `name` at the root, in `alloc`.
-fn join(path: &str, name: &str, alloc: Alloc<'_>) -> cap::String {
-    with alloc = alloc {
-        frame_text_in(|o| if path.is_empty() { o.str(name) } else { o.str(path).str(".").str(name) })
+fn join<'a>(path: &str, name: &str, alloc: Alloc<'a>) -> Result<cap::String, Problem<'a>> {
+    let mut out = TextOutput::new(alloc);
+    if !path.is_empty() {
+        out.str(path).str(".");
     }
+    out.str(name);
+    out.finish().map_err(|cause| allocation(cause, alloc))
+}
+
+fn allocation<'a>(cause: AllocFailure, alloc: Alloc<'a>) -> Problem<'a> {
+    Problem { at: cap::String::new(), alloc, why: Why::Allocation(cause) }
 }
 
 fn problem<'a>(at: &str, why: Why, alloc: Alloc<'a>) -> Problem<'a> {
-    Problem { at: with alloc = alloc { cap::String::from_str(at) }, alloc, why }
+    match with alloc = alloc { cap::String::try_from_str(at) } {
+        Ok(at) => Problem { at, alloc, why },
+        Err(cause) => allocation(cause, alloc),
+    }
+}
+
+fn record<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] rows: &mut cap::Vec<T>,
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> Result<(), Problem<'a>> {
+    let pushed = with alloc = alloc { rows.try_push(value) };
+    if let Err(refused) = pushed {
+        refused.value.drop_with(alloc);
+        return Err(allocation(refused.why, alloc));
+    }
+    Ok(())
+}
+
+impl<'a> Report<'a> {
+    fn rename(&mut self, path: &str, old: &str, new: &str) -> Result<(), Problem<'a>> {
+        let alloc = self.alloc;
+        let before = LinearGuard::new(join(path, old, alloc)?, |s| s.drop_with(alloc));
+        let after = join(path, new, alloc)?;
+        record(&mut self.renamed, (LinearGuard::dismiss(before), after), alloc)
+    }
 }
 
 // Each 32-bit half is exact. Only the addition rounds to binary64.
@@ -495,14 +516,13 @@ fn convert_value<'a>(
         if !write_num(b, v, wide_integer(a, ob), nb) {
             return Err(problem(path, Why::DoesNotFit { value: v, into: new }, alloc));
         }
-        with alloc = alloc {
-            report.widened.push(frame_text_in(|o| o.str(path).str(": ").show(&Named(old)).str(" -> ").show(&Named(new))));
-        }
-        return Ok(());
+        let mut line = TextOutput::new(alloc);
+        line.str(path).str(": ").show(&Named(old)).str(" -> ").show(&Named(new));
+        return record(&mut report.widened, line.finish().map_err(|cause| allocation(cause, alloc))?, alloc);
     }
     if let (Some(of), Some(nf)) = (struct_fields(old), struct_fields(new)) {
         for n in nf {
-            let here = LinearGuard::new(join(path, n.name, alloc), |s| s.drop_with(alloc));
+            let here = LinearGuard::new(join(path, n.name, alloc)?, |s| s.drop_with(alloc));
             let renamed = renames.iter().find(|(new_name, _)| *new_name == n.name).map(|(_, o)| *o);
             let found = of
                 .iter()
@@ -512,7 +532,7 @@ fn convert_value<'a>(
             match found {
                 Some((o, was_renamed)) => {
                     if was_renamed {
-                        with alloc = alloc { report.renamed.push((join(path, o.name, alloc), join(path, n.name, alloc))) }
+                        report.rename(path, o.name, n.name)?;
                     }
                     let ob = ob.get(o.offset..).and_then(|b| b.get(..o.ty.size()))
                         .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
@@ -520,14 +540,14 @@ fn convert_value<'a>(
                         .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
                     convert_value(here.as_str(), (o.ty, n.ty), ob, nb, &[], report, alloc)?;
                 }
-                None => with alloc = alloc { report.defaulted.push(LinearGuard::dismiss(here)) },
+                None => record(&mut report.defaulted, LinearGuard::dismiss(here), alloc)?,
             }
         }
         for o in of {
             let kept = nf.iter().any(|n| n.name == o.name)
                 || renames.iter().any(|(new_name, old_name)| *old_name == o.name && nf.iter().any(|n| n.name == *new_name));
             if !kept {
-                with alloc = alloc { report.dropped.push(join(path, o.name, alloc)) }
+                record(&mut report.dropped, join(path, o.name, alloc)?, alloc)?;
             }
         }
         return Ok(());
@@ -681,7 +701,7 @@ pub fn convert<'a>(
         return Err(problem("", Why::Short { bytes: default.len(), layout: new.size() }, alloc));
     };
     let bytes_out = with alloc = alloc { cap::Vec::try_from_slice(initial) }
-        .map_err(|cause| problem("", Why::Allocation(cause), alloc))?;
+        .map_err(|cause| allocation(cause, alloc))?;
     let mut out = LinearGuard::new(bytes_out, |v| v.drop_with(alloc));
     let mut report = Report::new_in(alloc);
     convert_value("", (old, new), source, &mut out, renames, &mut report, alloc)?;
@@ -693,6 +713,7 @@ pub fn convert<'a>(
 }
 
 /// One converted instance of [`convert_all`]: its entity and its new bytes.
+#[blaze::linear]
 pub struct Converted<E> {
     pub entity: E,
     pub bytes: cap::Vec<u8>,
@@ -727,11 +748,8 @@ pub fn convert_all<'a, E: Copy>(
         if i == 0 {
             report = r;
         }
-        let pushed = with alloc = alloc { out.try_push(Converted { entity: *e, bytes: b }) };
-        if let Err(refused) = pushed {
-            refused.value.drop_with(alloc);
-            return Err(InstanceProblem { instance: i, problem: problem("", Why::Allocation(refused.why), alloc) });
-        }
+        record(&mut out, Converted { entity: *e, bytes: b }, alloc)
+            .map_err(|problem| InstanceProblem { instance: i, problem })?;
     }
     Ok((LinearGuard::dismiss(out), report))
 }
@@ -757,28 +775,30 @@ fn check_obj<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(), Problem<'a>> {
     for (new_name, old_name) in renames {
-        if obj.get(new_name).is_none() {
+        if !obj.contains_key(new_name) && obj.contains_key(old_name) {
+            let key = blaze_own::String::try_from_str_in(new_name, alloc).map_err(|cause| allocation(cause, alloc))?;
+            report.rename(path, old_name, new_name)?;
             if let Some(v) = obj.remove(old_name) {
-                obj.insert(blaze_own::String::from_str_in(new_name, alloc), v);
-                with alloc = alloc { report.renamed.push((join(path, old_name, alloc), join(path, new_name, alloc))) }
+                // Removing the old key freed a slot in both columns.
+                obj.insert(key, v);
             }
         }
     }
     let mut unknown = LinearGuard::new(cap::Vec::<cap::String>::new(), |keys| keys.drop_with_alloc_elems(alloc));
     for (k, _) in obj.iter() {
         if !fields.iter().any(|f| f.name == k) {
-            with alloc = alloc { unknown.push(cap::String::from_str(k)) }
+            record(&mut unknown, join("", k, alloc)?, alloc)?;
         }
     }
     for k in unknown.as_slice() {
+        record(&mut report.dropped, join(path, k.as_str(), alloc)?, alloc)?;
         obj.remove(k.as_str());
-        with alloc = alloc { report.dropped.push(join(path, k.as_str(), alloc)) }
     }
     drop(unknown);
     for f in fields {
-        let here = LinearGuard::new(join(path, f.name, alloc), |s| s.drop_with(alloc));
+        let here = LinearGuard::new(join(path, f.name, alloc)?, |s| s.drop_with(alloc));
         match obj.get_mut(f.name) {
-            None => with alloc = alloc { report.defaulted.push(LinearGuard::dismiss(here)) },
+            None => record(&mut report.defaulted, LinearGuard::dismiss(here), alloc)?,
             Some(v) => {
                 if !json_kind(v, f.ty) {
                     return Err(Problem { at: LinearGuard::dismiss(here), alloc, why: Why::Expected { wanted: f.ty, found: json_word(v) } });
@@ -821,15 +841,19 @@ pub fn convert_json<'a>(recipe: &'static Recipe, renames: &[(&str, &str)], value
     Ok(report)
 }
 
-/// Two layout types of one crate with the same name (the lock keys by `crate::Name`).
+/// Why the layout lock could not be produced.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct LockError {
-    pub key: &'static str,
+pub enum LockError {
+    Duplicate { key: &'static str },
+    Allocation(AllocFailure),
 }
 
 impl Show for LockError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("two layout types named ").str(self.key).str(": the lock keys by crate and type name, rename one");
+        match self {
+            Self::Duplicate { key } => out.str("two layout types named ").str(key).str(": the lock keys by crate and type name, rename one"),
+            Self::Allocation(cause) => out.str("could not allocate ").str(cause.what()),
+        };
     }
 }
 
@@ -837,40 +861,41 @@ impl Show for LockError {
 /// registered step, in `alloc`. `tools/layouts.py` writes the lock from `den-native --dump-layouts`, which prints this.
 ///
 /// # Errors
-/// Two types of one crate with the same name (the lock keys by `crate::Name`).
+/// A duplicate layout key or a refused allocation.
 pub fn lock_lines() -> Result<cap::Vec<cap::String>, LockError> using alloc: Alloc<'_> {
     let mut layouts = LinearGuard::new(cap::Vec::new(), |items| items.drop_with(alloc));
     for g in goldens() {
-        layouts.push(g);
+        layouts.try_push(g).map_err(|r| LockError::Allocation(r.why))?;
     }
     layouts.as_mut_slice().sort_unstable_by_key(|g| g.key);
-    let mut out = LinearGuard::new(cap::Vec::<cap::String>::with_capacity(layouts.len()), |v| v.drop_with_alloc_elems(alloc));
+    let lines = cap::Vec::<cap::String>::try_with_capacity(layouts.len()).map_err(LockError::Allocation)?;
+    let mut out = LinearGuard::new(lines, |v| v.drop_with_alloc_elems(alloc));
     let mut previous = None;
     for &g in layouts.as_slice() {
         if previous == Some(g.key) {
-            return Err(LockError { key: g.key });
+            return Err(LockError::Duplicate { key: g.key });
         }
         previous = Some(g.key);
-        let line = frame_text_in(|o| {
-            o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
-            for (i, f) in g.fields.iter().enumerate() {
-                if i > 0 {
-                    o.str("|");
-                }
-                o.str(f.name).str("@").int(f.at);
-                if !f.ty.is_empty() {
-                    o.str(":").str(f.ty);
-                }
+        let mut o = TextOutput::new(alloc);
+        o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
+        for (i, f) in g.fields.iter().enumerate() {
+            if i > 0 {
+                o.str("|");
             }
-            o
-        });
-        out.push(line);
+            o.str(f.name).str("@").int(f.at);
+            if !f.ty.is_empty() {
+                o.str(":").str(f.ty);
+            }
+        }
+        out.push(o.finish().map_err(LockError::Allocation)?);
     }
     drop(layouts);
     let start = out.len();
     for m in inventory::iter::<Migration> {
-        out.reserve(1);
-        out.push(frame_text_in(|o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));
+        out.try_reserve(1).map_err(LockError::Allocation)?;
+        let mut o = TextOutput::new(alloc);
+        o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to);
+        out.push(o.finish().map_err(LockError::Allocation)?);
     }
     let (_, steps) = out.as_mut_slice().split_at_mut(start);
     steps.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));

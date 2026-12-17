@@ -27,7 +27,7 @@
 //!    launch keeps out on purpose (profiles.rs).
 //! 3. project: `.agents/skills` and `.claude/skills` at the git root of the session's directory (blaze's own skills),
 //!    the same file through both counted once.
-use crate::err::{self, Context, bail, err};
+use crate::err::{self, Context, Error};
 use crate::paths;
 use crate::proto::{H, Value};
 use blaze_data::{ToValue, value};
@@ -104,12 +104,12 @@ impl Skills {
                 match by_name.get(&skill.name) {
                     // The same file through two folders (blaze's .claude/skills links to .agents/skills).
                     Some(had) if same_file(&had.path, &skill.path) => {}
-                    Some(had) if had.source == skill.source => bail!(
+                    Some(had) if had.source == skill.source => return Err(Error::msg(format!(
                         "two {source:?} skills named {:?}: {} and {}; a name means one skill, so rename or remove one",
                         skill.name,
                         had.path.display(),
                         skill.path.display()
-                    ),
+                    ))),
                     Some(_) | None => {
                         by_name.insert(skill.name.clone(), skill);
                     }
@@ -167,7 +167,7 @@ fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && source != Source::Harness => return Ok(Vec::new()),
-        Err(e) => return Err(err!("skills: reading the {source:?} skills folder {}: {e}", dir.display())),
+        Err(e) => return Err(Error::msg(format!("skills: reading the {source:?} skills folder {}: {e}", dir.display()))),
     };
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
@@ -188,19 +188,19 @@ fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
     let mut out = Vec::with_capacity(found.len().min(256));
     for (name, path) in found {
         if path.to_str().is_none() {
-            bail!("skill {path:?}: path must be UTF-8 for HARNESS_SKILLS");
+            return Err(Error::msg(format!("skill {path:?}: path must be UTF-8 for HARNESS_SKILLS")));
         }
         let text = std::fs::read_to_string(&path).with_context(|| format!("skill {}: reading it", path.display()))?;
-        let fm = front_matter(&text, a).map_err(|why| err!("skill {}: {why}", path.display()))?;
+        let fm = front_matter(&text, a).map_err(|why| Error::msg(format!("skill {}: {why}", path.display())))?;
         if fm.name != name {
-            bail!(
+            return Err(Error::msg(format!(
                 "skill {}: its front matter names it {:?}, but a skill's name is its file's or folder's name, {name:?}",
                 path.display(),
                 fm.name
-            );
+            )));
         }
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-            bail!("skill {}: its name {name:?} must be lower-case letters, digits and '-'", path.display());
+            return Err(Error::msg(format!("skill {}: its name {name:?} must be lower-case letters, digits and '-'", path.display())));
         }
         out.push(Skill { name, description: fm.description, source, path });
     }

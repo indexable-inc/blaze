@@ -26,7 +26,7 @@ pub mod group;
 use core::alloc::{Allocator, AllocatorClone};
 
 use blaze_data::Value;
-use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, VecDeque};
+use blaze_own::{AllocFailure, Arc, BTreeMap, CloneIn, DefaultIn, String, VecDeque};
 use harness_proto::OwnedVec;
 use blaze_text::{Put, Show, Writes};
 #[cfg(test)]

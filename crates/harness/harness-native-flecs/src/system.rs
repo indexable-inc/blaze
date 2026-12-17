@@ -1,10 +1,9 @@
 //! Phased systems and synchronous observers over `blaze-ecs`.
 use crate::engine::{FilterTerm, ObserverEntry, ObserverRunner, PendingObserver, ResolvedId, SystemEntry, WorldCore};
-use crate::query::{Filters, QueryTuple, filter_methods, with_row};
+use crate::query::{Builder, QueryTuple, with_row};
 use crate::{EntityView, IntoId, WorldRef};
 use blaze_ecs::Entity as EcsEntity;
 use core::cell::RefCell;
-use core::marker::PhantomData;
 use std::rc::Rc;
 
 /// Row iterator passed to a system or observer `each_iter` closure.
@@ -87,40 +86,34 @@ pub enum Phase {
     Draw,
 }
 
-pub struct SystemBuilder<'a, Q> {
-    core: &'a RefCell<WorldCore>,
+pub struct SystemOptions {
     name: String,
     manual: bool,
     phase: Phase,
-    filters: Filters,
-    _q: crate::Marker<'a, Q>,
 }
+
+pub type SystemBuilder<'a, Q> = Builder<'a, Q, SystemOptions>;
 
 impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
     pub(crate) fn new(core: &'a RefCell<WorldCore>, name: &str) -> Self {
-        Self {
-            core,
+        Self::with_mode(core, SystemOptions {
             name: name.to_owned(),
             manual: false,
             phase: Phase::Update,
-            filters: Filters::default(),
-            _q: PhantomData,
-        }
+        })
     }
-
-    filter_methods!();
 
     /// Run in `phase` instead of [`Phase::Update`].
     #[must_use]
     pub fn phase(mut self, phase: Phase) -> Self {
-        self.phase = phase;
+        self.mode.phase = phase;
         self
     }
 
     /// Exclude from `progress_time`; run explicitly via [`WorldRef::run_system`].
     #[must_use]
     pub fn manual(mut self) -> Self {
-        self.manual = true;
+        self.mode.manual = true;
         self
     }
 
@@ -146,15 +139,19 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
     /// registration records a checked error and returns the null entity ID.
     pub fn each_iter(self, mut f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
         let mut core_mut = self.core.borrow_mut();
-        let fetched = match Q::terms(&mut core_mut) {
-            Some(t) if !self.filters.missing => t,
-            Some(_) | None => {
-                crate::checked::record_error(-1, &format!("system {}: unregistered query component", self.name));
+        let fetched = match crate::checked(|| Q::terms(&mut core_mut)) {
+            Ok(Some(t)) if !self.filters.missing => t,
+            Err(error) => {
+                crate::checked::record_error(error.code, &format!("system {}: {error}", self.mode.name));
+                return EcsEntity::NULL.raw();
+            }
+            Ok(_) => {
+                crate::checked::record_error(-1, &format!("system {}: unregistered query component", self.mode.name));
                 return EcsEntity::NULL.raw();
             }
         };
         let filters = self.filters.terms;
-        let sys_ent = core_mut.ensure_named_path(&self.name);
+        let sys_ent = core_mut.ensure_named_path(&self.mode.name);
         if sys_ent.is_null() {
             return sys_ent.raw();
         }
@@ -181,8 +178,8 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
             .map(|i| core_mut.systems.remove(i));
         core_mut.systems.push(SystemEntry {
             entity: sys_ent,
-            phase: self.phase,
-            manual: self.manual,
+            phase: self.mode.phase,
+            manual: self.mode.manual,
             runner: Rc::new(RefCell::new(runner)),
         });
         drop(core_mut);
@@ -191,28 +188,22 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
     }
 }
 
-pub struct ObserverBuilder<'a, Q> {
-    core: &'a RefCell<WorldCore>,
+pub struct ObserverOptions {
     name: String,
     events: Vec<Event>,
     yield_existing: bool,
-    filters: Filters,
-    _q: crate::Marker<'a, Q>,
 }
+
+pub type ObserverBuilder<'a, Q> = Builder<'a, Q, ObserverOptions>;
 
 impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
     pub(crate) fn new(core: &'a RefCell<WorldCore>, name: &str) -> Self {
-        Self {
-            core,
+        Self::with_mode(core, ObserverOptions {
             name: name.to_owned(),
             events: Vec::new(),
             yield_existing: false,
-            filters: Filters::default(),
-            _q: PhantomData,
-        }
+        })
     }
-
-    filter_methods!();
 
     /// Match `id` without firing when `id` changes.
     #[must_use]
@@ -228,7 +219,7 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
 
     #[must_use]
     pub fn on(mut self, event: Event) -> Self {
-        self.events.push(event);
+        self.mode.events.push(event);
         self
     }
 
@@ -249,7 +240,7 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
 
     #[must_use]
     pub fn yield_existing(mut self) -> Self {
-        self.yield_existing = true;
+        self.mode.yield_existing = true;
         self
     }
 
@@ -262,16 +253,20 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
     /// As [`Self::each_entity`], with table and row information.
     pub fn each_iter(self, f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
         let mut core_mut = self.core.borrow_mut();
-        let fetched = match Q::terms(&mut core_mut) {
-            Some(t) if !self.filters.missing => t,
-            Some(_) | None => {
-                crate::checked::record_error(-1, &format!("observer {}: unregistered query component", self.name));
+        let fetched = match crate::checked(|| Q::terms(&mut core_mut)) {
+            Ok(Some(t)) if !self.filters.missing => t,
+            Err(error) => {
+                crate::checked::record_error(error.code, &format!("observer {}: {error}", self.mode.name));
+                return EcsEntity::NULL.raw();
+            }
+            Ok(_) => {
+                crate::checked::record_error(-1, &format!("observer {}: unregistered query component", self.mode.name));
                 return EcsEntity::NULL.raw();
             }
         };
         let filters = self.filters.terms;
         if fetched.is_empty() && filters.is_empty() {
-            crate::checked::record_error(-1, &format!("observer {}: no terms", self.name));
+            crate::checked::record_error(-1, &format!("observer {}: no terms", self.mode.name));
             return EcsEntity::NULL.raw();
         }
         let mut trigger_ids: Vec<ResolvedId> = fetched.clone();
@@ -280,16 +275,16 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
                 trigger_ids.push(id);
             }
         }
-        let obs_ent = core_mut.ensure_named_path(&self.name);
+        let obs_ent = core_mut.ensure_named_path(&self.mode.name);
         if obs_ent.is_null() {
             return obs_ent.raw();
         }
-        let events = if self.events.is_empty() {
+        let events = if self.mode.events.is_empty() {
             vec![Event::OnSet]
         } else {
-            self.events
+            self.mode.events
         };
-        let yield_existing = self.yield_existing;
+        let yield_existing = self.mode.yield_existing;
         let existing = yield_existing.then(|| core_mut.query_entities(&fetched, &filters));
         let first_event = events.first().copied().unwrap_or(Event::OnSet);
 

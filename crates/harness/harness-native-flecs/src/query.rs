@@ -1,6 +1,6 @@
 //! Typed queries over `blaze-ecs` archetypes: `&T`, `&mut T`, tuples up to 4, or `()`, plus filter terms.
 use crate::engine::{FilterTerm, ResolvedId, WorldCore};
-use crate::{Access, EntityView};
+use crate::{Access, EntityView, IntoId};
 use blaze_ecs::Entity as EcsEntity;
 use core::cell::RefCell;
 use core::marker::PhantomData;
@@ -72,52 +72,132 @@ impl QueryTuple for () {
     }
 }
 
-macro_rules! tuple {
-    ($($a:ident),+) => {
-        impl<$($a: Access),+> sealed::Tuple for ($($a,)+) {}
-        impl<$($a: Access),+> QueryTuple for ($($a,)+) {
-            type Out<'x> = ($($a::Out<'x>,)+);
-            const BORROWS_STORAGE: bool = $(needs_reservation::<$a::C>())||+;
-            fn conflicts(core: &WorldCore) -> bool {
-                $(<$a as QueryTuple>::conflicts(core))||+
-            }
-            fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
-                let mut v = Vec::new();
-                let mut seen: Vec<(core::any::TypeId, bool)> = Vec::new();
-                $(
-                    let tid = core::any::TypeId::of::<$a::C>();
-                    if seen.iter().any(|&(other, other_mut)| other == tid && ($a::MUT || other_mut)) {
-                        crate::checked::record_error(-1, &format!(
-                            "query tuple has conflicting borrows of {}", core::any::type_name::<$a::C>()
-                        ));
-                        return None;
-                    }
-                    seen.push((tid, $a::MUT));
-                    let id = $a::resolved(core);
-                    if id == ResolvedId::Null {
-                        return None;
-                    }
-                    v.push(id);
-                )+
-                Some(v)
-            }
-            // SAFETY: each lookup sees earlier reservations, which belong to
-            // the caller's defer scope even if a later term is absent.
-            unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
-                Some(($({
-                    let p = borrow_component::<$a>(core, entity)?;
-                    // SAFETY: terms rejects conflicting repeats. Lookup supplies
-                    // a valid ZST or reserves a typed slot deferred through 'x.
-                    unsafe { $a::out(p) }
-                },)+))
-            }
-        }
-    };
+struct FetchTerm {
+    component: core::any::TypeId,
+    name: &'static str,
+    mutable: bool,
+    resolve: fn(&mut WorldCore) -> ResolvedId,
 }
 
-tuple!(A, B);
-tuple!(A, B, C);
-tuple!(A, B, C, D);
+impl FetchTerm {
+    fn of<A: Access>() -> Self {
+        Self {
+            component: core::any::TypeId::of::<A::C>(),
+            name: core::any::type_name::<A::C>(),
+            mutable: A::MUT,
+            resolve: A::resolved,
+        }
+    }
+}
+
+// Check aliases before resolving any term, since resolution can register components.
+fn tuple_terms(core: &mut WorldCore, terms: &[FetchTerm]) -> Option<Vec<ResolvedId>> {
+    let mut remaining = terms;
+    while let Some((term, rest)) = remaining.split_first() {
+        if rest.iter().any(|other| other.component == term.component && (other.mutable || term.mutable)) {
+            crate::checked::record_error(-1, &format!("query tuple has conflicting borrows of {}", term.name));
+            return None;
+        }
+        remaining = rest;
+    }
+    terms.iter().map(|term| {
+        let id = (term.resolve)(core);
+        (id != ResolvedId::Null).then_some(id)
+    }).collect()
+}
+
+impl<A: Access, B: Access> sealed::Tuple for (A, B) {}
+impl<A: Access, B: Access> QueryTuple for (A, B) {
+    type Out<'x> = (A::Out<'x>, B::Out<'x>);
+    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE
+        || B::BORROWS_STORAGE;
+    fn conflicts(core: &WorldCore) -> bool {
+        A::conflicts(core)
+            || B::conflicts(core)
+    }
+    fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
+        tuple_terms(core, &[
+            FetchTerm::of::<A>(),
+            FetchTerm::of::<B>(),
+        ])
+    }
+    unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
+        // SAFETY: tuple_terms rejected aliases. The caller retains each reservation
+        // through 'x, including earlier reservations if a later lookup fails.
+        unsafe {
+            Some((
+                A::fetch(core, entity)?,
+                B::fetch(core, entity)?,
+            ))
+        }
+    }
+}
+
+impl<A: Access, B: Access, C: Access> sealed::Tuple for (A, B, C) {}
+impl<A: Access, B: Access, C: Access> QueryTuple for (A, B, C) {
+    type Out<'x> = (A::Out<'x>, B::Out<'x>, C::Out<'x>);
+    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE
+        || B::BORROWS_STORAGE
+        || C::BORROWS_STORAGE;
+    fn conflicts(core: &WorldCore) -> bool {
+        A::conflicts(core)
+            || B::conflicts(core)
+            || C::conflicts(core)
+    }
+    fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
+        tuple_terms(core, &[
+            FetchTerm::of::<A>(),
+            FetchTerm::of::<B>(),
+            FetchTerm::of::<C>(),
+        ])
+    }
+    unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
+        // SAFETY: tuple_terms rejected aliases. The caller retains each reservation
+        // through 'x, including earlier reservations if a later lookup fails.
+        unsafe {
+            Some((
+                A::fetch(core, entity)?,
+                B::fetch(core, entity)?,
+                C::fetch(core, entity)?,
+            ))
+        }
+    }
+}
+
+impl<A: Access, B: Access, C: Access, D: Access> sealed::Tuple for (A, B, C, D) {}
+impl<A: Access, B: Access, C: Access, D: Access> QueryTuple for (A, B, C, D) {
+    type Out<'x> = (A::Out<'x>, B::Out<'x>, C::Out<'x>, D::Out<'x>);
+    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE
+        || B::BORROWS_STORAGE
+        || C::BORROWS_STORAGE
+        || D::BORROWS_STORAGE;
+    fn conflicts(core: &WorldCore) -> bool {
+        A::conflicts(core)
+            || B::conflicts(core)
+            || C::conflicts(core)
+            || D::conflicts(core)
+    }
+    fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
+        tuple_terms(core, &[
+            FetchTerm::of::<A>(),
+            FetchTerm::of::<B>(),
+            FetchTerm::of::<C>(),
+            FetchTerm::of::<D>(),
+        ])
+    }
+    unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
+        // SAFETY: tuple_terms rejected aliases. The caller retains each reservation
+        // through 'x, including earlier reservations if a later lookup fails.
+        unsafe {
+            Some((
+                A::fetch(core, entity)?,
+                B::fetch(core, entity)?,
+                C::fetch(core, entity)?,
+                D::fetch(core, entity)?,
+            ))
+        }
+    }
+}
 
 /// Filter terms collected on a query, system, or observer builder.
 #[derive(Default, Clone)]
@@ -156,63 +236,65 @@ impl Filters {
     }
 }
 
-macro_rules! filter_methods {
-    () => {
-        /// Match only entities that have `id` (tag, component, or pair).
-        #[must_use]
-        pub fn with(mut self, id: impl $crate::IntoId) -> Self {
-            let resolved = id.into_id(&mut self.core.borrow_mut());
-            self.filters.must(resolved);
-            self
-        }
-
-        /// Match only entities that do not have `id`.
-        #[must_use]
-        pub fn without(mut self, id: impl $crate::IntoId) -> Self {
-            let resolved = id.into_id(&mut self.core.borrow_mut());
-            self.filters.must_not(resolved);
-            self
-        }
-
-        /// Match only entities whose `rel` ancestor chain has `id`.
-        #[must_use]
-        pub fn with_up(mut self, id: impl $crate::IntoId, rel: impl $crate::IntoId) -> Self {
-            let core_mut = &mut *self.core.borrow_mut();
-            let (id, rel) = (id.into_id(core_mut), rel.into_id(core_mut));
-            self.filters.must_up(id, rel);
-            self
-        }
-
-        /// Match only entities whose `rel` ancestor chain does not have `id`.
-        #[must_use]
-        pub fn without_up(mut self, id: impl $crate::IntoId, rel: impl $crate::IntoId) -> Self {
-            let core_mut = &mut *self.core.borrow_mut();
-            let (id, rel) = (id.into_id(core_mut), rel.into_id(core_mut));
-            self.filters.must_not_up(id, rel);
-            self
-        }
-    };
-}
-pub(crate) use filter_methods;
-
-pub struct QueryBuilder<'a, Q> {
-    core: &'a RefCell<WorldCore>,
-    name: Option<String>,
-    filters: Filters,
+/// Shared filter state for queries, systems and observers.
+pub struct Builder<'a, Q, M> {
+    pub(crate) core: &'a RefCell<WorldCore>,
+    pub(crate) filters: Filters,
+    pub(crate) mode: M,
     _q: crate::Marker<'a, Q>,
 }
 
-impl<'a, Q: QueryTuple> QueryBuilder<'a, Q> {
-    pub(crate) fn new(core: &'a RefCell<WorldCore>) -> Self {
-        Self { core, name: None, filters: Filters::default(), _q: PhantomData }
+impl<'a, Q, M> Builder<'a, Q, M> {
+    pub(crate) fn with_mode(core: &'a RefCell<WorldCore>, mode: M) -> Self {
+        Self { core, filters: Filters::default(), mode, _q: PhantomData }
     }
 
-    filter_methods!();
+    /// Match only entities that have `id` (tag, component, or pair).
+    #[must_use]
+    pub fn with(mut self, id: impl IntoId) -> Self {
+        let resolved = id.into_id(&mut self.core.borrow_mut());
+        self.filters.must(resolved);
+        self
+    }
+
+    /// Match only entities that do not have `id`.
+    #[must_use]
+    pub fn without(mut self, id: impl IntoId) -> Self {
+        let resolved = id.into_id(&mut self.core.borrow_mut());
+        self.filters.must_not(resolved);
+        self
+    }
+
+    /// Match only entities whose `rel` ancestor chain has `id`.
+    #[must_use]
+    pub fn with_up(mut self, id: impl IntoId, rel: impl IntoId) -> Self {
+        let core_mut = &mut *self.core.borrow_mut();
+        let (id, rel) = (id.into_id(core_mut), rel.into_id(core_mut));
+        self.filters.must_up(id, rel);
+        self
+    }
+
+    /// Match only entities whose `rel` ancestor chain does not have `id`.
+    #[must_use]
+    pub fn without_up(mut self, id: impl IntoId, rel: impl IntoId) -> Self {
+        let core_mut = &mut *self.core.borrow_mut();
+        let (id, rel) = (id.into_id(core_mut), rel.into_id(core_mut));
+        self.filters.must_not_up(id, rel);
+        self
+    }
+}
+
+pub type QueryBuilder<'a, Q> = Builder<'a, Q, Option<String>>;
+
+impl<'a, Q: QueryTuple> QueryBuilder<'a, Q> {
+    pub(crate) fn new(core: &'a RefCell<WorldCore>) -> Self {
+        Self::with_mode(core, None)
+    }
 
     /// Name this query (retained for diagnostics).
     #[must_use]
     pub fn named(mut self, name: &str) -> Self {
-        self.name = Some(name.to_owned());
+        self.mode = Some(name.to_owned());
         self
     }
 
@@ -285,14 +367,20 @@ impl<'a> DeferScope<'a> {
         let mut core_end = self.core.borrow_mut();
         core_end.active_borrows.truncate(self.saved_borrows);
         let alloc = core_end.alloc;
-        if core_end.ecs().defer_depth() == 1 {
-            for (remove, entity, target) in core::mem::take(&mut core_end.pending_pair_removals) {
-                remove(core_end.ecs_mut(), entity, target, alloc);
-            }
-        }
         with alloc = alloc {
             if let Err(error) = core_end.ecs_mut().defer_end() {
                 crate::checked::record_error(-1, &format!("defer_end failed: {error}"));
+            }
+        }
+        // set_pair queues its write, but remove_pair_data runs immediately.
+        // Drain after queued writes, skipping pairs restored by a later set.
+        if !core_end.ecs().is_deferred() {
+            for (idx, remove, entity, target) in core::mem::take(&mut core_end.pending_pair_removals) {
+                if core_end.is_alive(entity)
+                    && !core_end.data_pairs.get(&entity).is_some_and(|pairs| pairs.contains(&(idx, target)))
+                {
+                    remove(core_end.ecs_mut(), entity, target, alloc);
+                }
             }
         }
         // Even on error, earlier operations in the batch may have committed.

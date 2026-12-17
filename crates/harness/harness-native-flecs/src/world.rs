@@ -1,7 +1,7 @@
 //! [`World`] (owning host world backed by `blaze-ecs`) and [`WorldRef`] (lightweight `Copy` handle).
 use crate::checked::record_error;
 use crate::engine::{ResolvedId, WorldCore, fatal_error};
-use crate::flecs::{self, FlecsTrait, TraitKind};
+use crate::flecs::{self, TraitKind};
 use crate::query::{QueryBuilder, QueryTuple};
 use crate::script::{PropDef, TemplateApplyFn};
 use crate::system::{ObserverBuilder, SystemBuilder};
@@ -293,14 +293,14 @@ pub struct ComponentView<'a> {
 }
 
 impl ComponentView<'_> {
-    /// Declare trait `F` on this component/relationship.
-    pub fn add_trait<F: FlecsTrait>(self) -> Self {
+    /// Declare a trait on this component/relationship.
+    pub fn add_trait(self, kind: TraitKind) -> Self {
         let mut core_mut = self.core.borrow_mut();
         let Some(idx) = self.comp_idx else { return self };
         let Some(component) = core_mut.comps.get(idx) else { return self };
         let b = core_mut.ecs().builtins();
         let alloc = core_mut.alloc;
-        let tag = match F::TRAIT {
+        let tag = match kind {
             TraitKind::Exclusive => b.exclusive,
             TraitKind::Symmetric => b.symmetric,
             TraitKind::Transitive => b.transitive,
@@ -324,9 +324,9 @@ impl ComponentView<'_> {
                 b.can_toggle
             }
             TraitKind::Inherit | TraitKind::DontInherit | TraitKind::Copy => {
-                let policy = if matches!(F::TRAIT, TraitKind::Inherit) {
+                let policy = if matches!(kind, TraitKind::Inherit) {
                     OnInstantiate::Inherit
-                } else if matches!(F::TRAIT, TraitKind::DontInherit) {
+                } else if matches!(kind, TraitKind::DontInherit) {
                     OnInstantiate::DontInherit
                 } else {
                     OnInstantiate::Copy
@@ -506,47 +506,108 @@ impl World {
     pub fn world_ref(&self) -> WorldRef<'_> {
         WorldRef::from_cell(&self.core)
     }
-}
 
-macro_rules! forward {
-    ($($(#[$m:meta])* fn $name:ident $(<$($g:ident $(: $b:path)?),*>)? ($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
-        impl World {
-            $(
-                $(#[$m])*
-                pub fn $name $(<$($g $(: $b)?),*>)? (&self, $($a: $t),*) $(-> $r)? {
-                    self.world_ref().$name $(::<$($g),*>)? ($($a),*)
-                }
-            )*
-        }
-    };
-}
+    #[must_use]
+    pub fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.world_ref().as_ptr()
+    }
 
-forward! {
-    #[must_use] fn as_ptr() -> *mut core::ffi::c_void;
-    #[must_use] fn entity() -> EntityView<'_>;
-    #[must_use] fn entity_named(path: &str) -> EntityView<'_>;
-    #[must_use] fn prefab(path: &str) -> EntityView<'_>;
-    #[must_use] fn module(path: &str) -> EntityView<'_>;
-    fn define_template(path: &str, props: &'static [PropDef], apply: TemplateApplyFn) -> EntityView<'_>;
-    fn define_const<T: VarValue>(name: &str, value: T);
-    fn define_mut_var<T: VarValue>(name: &str, value: T);
-    #[must_use] fn var<T: VarValue>(name: &str) -> T;
-    #[must_use] fn try_var<T: VarValue>(name: &str) -> Option<T>;
-    fn set_var<T: VarValue>(name: &str, value: T) -> bool;
-    #[must_use] fn entity_from_id<I: Into<Entity>>(id: I) -> EntityView<'_>;
-    #[must_use] fn try_lookup(path: &str) -> Option<EntityView<'_>>;
-    #[must_use] fn lookup(path: &str) -> EntityView<'_>;
-    fn component<T: ComponentId>() -> ComponentView<'_>;
-    fn component_named<T: ComponentId>(name: &str) -> ComponentView<'_>;
-    #[must_use] fn component_id<T: ComponentId>() -> Entity;
-    fn set<T: ComponentId>(v: T);
-    #[must_use] fn new_query<Q: QueryTuple>() -> Query<'_, Q>;
-    #[must_use] fn query<Q: QueryTuple>() -> QueryBuilder<'_, Q>;
-    fn progress_time(dt: f32) -> bool;
-    fn run_system(system: Entity, dt: f32);
-}
+    #[must_use]
+    pub fn entity(&self) -> EntityView<'_> {
+        self.world_ref().entity()
+    }
 
-impl World {
+    #[must_use]
+    pub fn entity_named(&self, path: &str) -> EntityView<'_> {
+        self.world_ref().entity_named(path)
+    }
+
+    #[must_use]
+    pub fn prefab(&self, path: &str) -> EntityView<'_> {
+        self.world_ref().prefab(path)
+    }
+
+    #[must_use]
+    pub fn module(&self, path: &str) -> EntityView<'_> {
+        self.world_ref().module(path)
+    }
+
+    pub fn define_template(&self, path: &str, props: &'static [PropDef], apply: TemplateApplyFn) -> EntityView<'_> {
+        self.world_ref().define_template(path, props, apply)
+    }
+
+    pub fn define_const<T: VarValue>(&self, name: &str, value: T) {
+        self.world_ref().define_const::<T>(name, value)
+    }
+
+    pub fn define_mut_var<T: VarValue>(&self, name: &str, value: T) {
+        self.world_ref().define_mut_var::<T>(name, value)
+    }
+
+    #[must_use]
+    pub fn var<T: VarValue>(&self, name: &str) -> T {
+        self.world_ref().var::<T>(name)
+    }
+
+    #[must_use]
+    pub fn try_var<T: VarValue>(&self, name: &str) -> Option<T> {
+        self.world_ref().try_var::<T>(name)
+    }
+
+    pub fn set_var<T: VarValue>(&self, name: &str, value: T) -> bool {
+        self.world_ref().set_var::<T>(name, value)
+    }
+
+    #[must_use]
+    pub fn entity_from_id<I: Into<Entity>>(&self, id: I) -> EntityView<'_> {
+        self.world_ref().entity_from_id::<I>(id)
+    }
+
+    #[must_use]
+    pub fn try_lookup(&self, path: &str) -> Option<EntityView<'_>> {
+        self.world_ref().try_lookup(path)
+    }
+
+    #[must_use]
+    pub fn lookup(&self, path: &str) -> EntityView<'_> {
+        self.world_ref().lookup(path)
+    }
+
+    pub fn component<T: ComponentId>(&self) -> ComponentView<'_> {
+        self.world_ref().component::<T>()
+    }
+
+    pub fn component_named<T: ComponentId>(&self, name: &str) -> ComponentView<'_> {
+        self.world_ref().component_named::<T>(name)
+    }
+
+    #[must_use]
+    pub fn component_id<T: ComponentId>(&self) -> Entity {
+        self.world_ref().component_id::<T>()
+    }
+
+    pub fn set<T: ComponentId>(&self, v: T) {
+        self.world_ref().set::<T>(v)
+    }
+
+    #[must_use]
+    pub fn new_query<Q: QueryTuple>(&self) -> Query<'_, Q> {
+        self.world_ref().new_query::<Q>()
+    }
+
+    #[must_use]
+    pub fn query<Q: QueryTuple>(&self) -> QueryBuilder<'_, Q> {
+        self.world_ref().query::<Q>()
+    }
+
+    pub fn progress_time(&self, dt: f32) -> bool {
+        self.world_ref().progress_time(dt)
+    }
+
+    pub fn run_system(&self, system: Entity, dt: f32) {
+        self.world_ref().run_system(system, dt)
+    }
+
     pub fn on_var_changed(&self, name: &str, f: impl FnMut(WorldRef<'_>) + 'static) {
         self.world_ref().on_var_changed(name, f);
     }

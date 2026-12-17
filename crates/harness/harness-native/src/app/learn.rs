@@ -98,8 +98,8 @@ impl blaze_data::FromValue<H> for Saved {
             if let Some(courses) = f.cursor_opt("courses")?.filter(|field| !field.is_null()) {
                 courses.strict().each(|item| {
                     let course = item.get()?;
-                    with alloc = a.local() { saved.courses.push(course) }
-                    Ok::<(), blaze_data::ShapeError<H>>(())
+                    let pushed = with alloc = a.local() { saved.courses.try_push(course) };
+                    pushed.map_err(|r| item.invalid("saved course", &r.why))
                 })?;
             }
             if let Some(progress) = f.opt("progress")? {
@@ -408,7 +408,12 @@ impl App {
                                 continue;
                             };
                             let (cid, first) = (owned(&course.id), owned(&lesson.id));
-                            with alloc = a.local() { l.saved.courses.insert_shift(0, course) }
+                            let inserted = with alloc = a.local() { l.saved.courses.try_insert_shift(0, course) };
+                            if let Err(r) = inserted {
+                                l.note = format!("Saving the new course: {}", r.why);
+                                l.screen = Screen::Home;
+                                continue;
+                            }
                             l.draft = Draft::default();
                             l.save();
                             self.learn_open(&mut l, &cid, &first);
@@ -1361,7 +1366,8 @@ impl App {
         }
         let mut saved = Saved { a, courses: cap::Vec::new(), progress: p, tutor: None };
         if screen != "new" {
-            with alloc = a.local() { saved.courses.push(course) }
+            let pushed = with alloc = a.local() { saved.courses.try_push(course) };
+            pushed.map_err(|r| format!("Preparing the Learn fixture: {}", r.why))?;
         }
         l.saved = saved;
         if matches!(screen, "read" | "choice" | "picked" | "right" | "wrong" | "fill" | "order" | "done") {

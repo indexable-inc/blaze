@@ -355,6 +355,9 @@ fn watch_live(
 /// Why the system appearance could not be read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AppearanceError {
+    /// Only macOS provides the system preference this driver reads.
+    #[cfg(not(target_os = "macos"))]
+    Unsupported,
     /// The global preferences domain could not be synchronized.
     Synchronize,
     /// CoreFoundation would not make the `AppleInterfaceStyle` key string.
@@ -364,6 +367,10 @@ pub enum AppearanceError {
 impl Show for AppearanceError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            #[cfg(not(target_os = "macos"))]
+            AppearanceError::Unsupported => {
+                out.str("system appearance requires macOS. Set HARNESS_NATIVE_APPEARANCE to light or dark");
+            }
             AppearanceError::Synchronize => {
                 out.str("the system appearance: CoreFoundation could not synchronize global preferences");
             }
@@ -380,7 +387,7 @@ impl Show for AppearanceError {
 pub struct Appearance {
     forced: Forced,
     cadence: Cadence,
-    last: bool,
+    last: Result<bool, AppearanceError>,
 }
 
 impl Appearance {
@@ -399,7 +406,7 @@ impl Appearance {
 
     #[must_use]
     pub fn new(forced: Forced) -> Appearance {
-        Appearance { forced, cadence: Cadence::APPEARANCE, last: true }
+        Appearance { forced, cadence: Cadence::APPEARANCE, last: Ok(true) }
     }
 
     /// Whether the appearance is dark at `now_ns` (the caller's clock).
@@ -410,13 +417,21 @@ impl Appearance {
             Forced::System => {}
         }
         if self.cadence.due(now_ns) {
-            self.last = mac::interface_style_dark()?;
+            #[cfg(target_os = "macos")]
+            {
+                self.last = mac::interface_style_dark();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.last = Err(AppearanceError::Unsupported);
+            }
         }
-        Ok(self.last)
+        self.last
     }
 }
 
 /// Driver over CoreFoundation's preferences.
+#[cfg(target_os = "macos")]
 mod mac {
     use core::ffi::{c_char, c_void};
 

@@ -133,6 +133,8 @@ pub unsafe fn take_panic(buf: *mut u8, cap: usize) -> usize {
 
 /// Export a module: `harness_native_api::module!("hover", install);` with `fn install(w: WorldRef)` creating its systems.
 /// Each module name must be unique among images linked into the same symbol namespace.
+/// The three `export_name` attributes require literals at the caller's item definitions.
+/// A function or const generic cannot emit these per-image linker symbols.
 #[macro_export]
 macro_rules! module {
     ($name:literal, $install:path) => {

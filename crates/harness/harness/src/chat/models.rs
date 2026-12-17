@@ -7,7 +7,7 @@
 //! The file is one deterministic-CBOR map, kind to models. It is written beside (`models.cbor.tmp`), synced, renamed
 //! over, and the directory synced, so a crash leaves the old list or the new one. A file that does not decode is
 //! renamed aside (`models.cbor.corrupt-<ms>`) and named on stderr, never read as empty in place.
-use crate::err::{Context, Result, bail, ensure, err};
+use crate::err::{Context, Error, Result};
 use crate::proto::{self, H, List, ModelChoice, Str};
 use crate::sync::Mutex;
 use blaze_data::ToValue;
@@ -99,13 +99,13 @@ fn encode(m: &ByKind, a: H) -> proto::Bytes {
 /// # Errors
 /// Bytes that are not deterministic CBOR, not a map, or a kind whose list is not a list of models (naming the kind).
 fn decode(bytes: &[u8], a: H) -> Result<ByKind> {
-    let v = harness_proto::cbor::read(bytes, a).map_err(|e| err!("not deterministic CBOR: {e}"))?;
-    let Some(m) = v.as_map() else { bail!("not a map of agent kind to its models") };
+    let v = harness_proto::cbor::read(bytes, a).map_err(|e| Error::msg(format!("not deterministic CBOR: {e}")))?;
+    let Some(m) = v.as_map() else { return Err(Error::msg("not a map of agent kind to its models")) };
     let mut out = ByKind::new_in(a);
     for (kind, list) in m.iter() {
         let models = blaze_data::Cursor::root(list, a)
             .get::<List<ModelChoice>>()
-            .map_err(|e| err!("{kind}'s models: {e}"))?;
+            .map_err(|e| Error::msg(format!("{kind}'s models: {e}")))?;
         out.insert(proto::text(kind, a), models);
     }
     Ok(out)
@@ -154,17 +154,21 @@ pub fn restore(a: H) {
 pub fn check(kind: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
     let all = snapshot();
     let Some(list) = all.get(kind) else {
-        ensure!(effort.is_none(), "{kind} has listed no models, so effort {effort:?} is not known to be one it takes");
+        if effort.is_some() {
+            return Err(Error::msg(format!("{kind} has listed no models, so effort {effort:?} is not known to be one it takes")));
+        }
         return Ok(());
     };
     let ids = || list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ");
     let entry = match model {
-        Some(m) => Some(list.iter().find(|c| c.is(m)).ok_or_else(|| err!("{kind} does not offer model {m:?} (it lists {})", ids()))?),
+        Some(m) => Some(list.iter().find(|c| c.is(m)).ok_or_else(|| Error::msg(format!("{kind} does not offer model {m:?} (it lists {})", ids())))?),
         None => None,
     };
     if let Some(e) = effort {
-        let Some(c) = entry else { bail!("effort {e:?} for {kind} names no model, so it is not known to take it") };
-        ensure!(c.efforts.iter().any(|x| x == e), "{kind}'s {} takes efforts {:?}, not {e:?}", c.id, c.efforts);
+        let Some(c) = entry else { return Err(Error::msg(format!("effort {e:?} for {kind} names no model, so it is not known to take it"))) };
+        if !c.efforts.iter().any(|x| x == e) {
+            return Err(Error::msg(format!("{kind}'s {} takes efforts {:?}, not {e:?}", c.id, c.efforts)));
+        }
     }
     Ok(())
 }

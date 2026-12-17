@@ -189,6 +189,7 @@ enum VideoError<'a> {
     Cleanup { out: &'a str, failed: Option<Text>, why: WalkError<core::convert::Infallible> },
     Pixels { path: Text, why: AllocFailure },
     PaintedNodes(AllocFailure),
+    Wav(AllocFailure),
     Png { path: Text, why: ImageError },
     NoMetal,
     /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
@@ -250,6 +251,7 @@ impl Show for VideoError<'_> {
             VideoError::BadTime { arg } => _ = out.debug(*arg).str(": expected finite seconds, AT >= 0 or EVERY > 0"),
             VideoError::App { why } => _ = out.str(why),
             VideoError::PaintedNodes(why) => _ = out.str("collecting painted nodes: ").put_display(why),
+            VideoError::Wav(why) => _ = out.str("encoding WAV audio: ").put_display(why),
             VideoError::NoVideo { scene } => {
                 out.str(scene).str(": no entity has a Video (the root node of the frame carries one)");
             }
@@ -798,9 +800,8 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
         Want::Audio(path) => {
             let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
             let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
-            let written = write_file(cx, fs, path, wav.as_slice(), alloc);
-            blaze_own::DropWith::drop_with(wav, alloc);
-            written?;
+            let wav = LinearGuard::new(wav.map_err(VideoError::Wav)?, |v| v.drop_with(alloc));
+            write_file(cx, fs, path, wav.as_slice(), alloc)?;
             say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
             return Ok(());
         }

@@ -60,29 +60,35 @@ pub enum ParseWhy<A: Allocator> {
 
 impl<A: Allocator> Show for ParseError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("chat source ").str(&self.path);
-        match &self.why {
-            ParseWhy::Events(error) => _ = out.show(&self.at).str(": growing event list: ").put_display(error),
+        self.why.show_at(&self.path, self.at, out);
+    }
+}
+
+impl<A: Allocator> ParseWhy<A> {
+    pub(super) fn show_at<P: Put + ?Sized>(&self, path: &str, at: Place, out: &mut P) {
+        out.str("chat source ").str(path);
+        match self {
+            ParseWhy::Events(error) => _ = out.show(&at).str(": growing event list: ").put_display(error),
             ParseWhy::SnapshotTooLarge { most, .. } => {
                 _ = out.str(" exceeds the ").int(*most).str("-byte in-memory snapshot limit; use its streaming source reader");
             }
             ParseWhy::RecordTooLarge { len, most } => {
-                _ = out.show(&self.at).str(" exceeds the ").int(*most).str("-byte record limit (").int(*len).str(" bytes)");
+                _ = out.show(&at).str(" exceeds the ").int(*most).str("-byte record limit (").int(*len).str(" bytes)");
             }
-            ParseWhy::Json(e) => _ = out.show(&self.at).str(": ").put_display(e),
-            ParseWhy::NotObject => _ = out.show(&self.at).str(": record is not an object"),
-            ParseWhy::Timestamp(e) => _ = out.show(&self.at).str(": timestamp: ").put_display(e),
+            ParseWhy::Json(e) => _ = out.show(&at).str(": ").put_display(e),
+            ParseWhy::NotObject => _ = out.show(&at).str(": record is not an object"),
+            ParseWhy::Timestamp(e) => _ = out.show(&at).str(": timestamp: ").put_display(e),
             ParseWhy::TimestampNotTime => {
-                _ = out.show(&self.at).str(": timestamp is neither milliseconds since 1970 nor an RFC 3339 time after it");
+                _ = out.show(&at).str(": timestamp is neither milliseconds since 1970 nor an RFC 3339 time after it");
             }
             ParseWhy::TimestampRange { millis, error } => {
-                _ = out.show(&self.at).str(": timestamp in milliseconds ").int(*millis).str(": ").put_display(error);
+                _ = out.show(&at).str(": timestamp in milliseconds ").int(*millis).str(": ").put_display(error);
             }
             ParseWhy::NoHeader => _ = out.str(" has no harness-chat/1 header"),
-            ParseWhy::Frame(e) => _ = out.show(&self.at).str(": ").show(e),
-            ParseWhy::NotEvent { ty } => _ = out.show(&self.at).str(": expected an event frame, got type ").int(*ty),
-            ParseWhy::Cbor(e) => _ = out.show(&self.at).str(": ").show(e),
-            ParseWhy::Unwritable(e) => _ = out.show(&self.at).str(": a tool call's input as JSON: ").put_display(e),
+            ParseWhy::Frame(e) => _ = out.show(&at).str(": ").show(e),
+            ParseWhy::NotEvent { ty } => _ = out.show(&at).str(": expected an event frame, got type ").int(*ty),
+            ParseWhy::Cbor(e) => _ = out.show(&at).str(": ").show(e),
+            ParseWhy::Unwritable(e) => _ = out.show(&at).str(": a tool call's input as JSON: ").put_display(e),
             ParseWhy::NoConversationId => _ = out.str(" contains no conversation id"),
         }
     }
@@ -102,7 +108,14 @@ impl<A: Allocator> core::fmt::Debug for ParseError<A> {
     }
 }
 
-impl<A: Allocator> core::error::Error for ParseError<A> {}
+impl<A: Allocator> core::error::Error for ParseError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let ParseWhy::Events(error) = &self.why {
+            return Some(error);
+        }
+        None
+    }
+}
 
 /// Parse a snapshot. A torn final record is expected while another process appends; malformed complete records fail.
 ///

@@ -19,6 +19,7 @@
 #![register_tool(blaze)]
 
 pub mod config;
+#[cfg(unix)]
 pub mod driver;
 pub mod load;
 
@@ -28,6 +29,7 @@ pub use config::{
     BUILTIN_ANSI, BUILTIN_BG, BUILTIN_FG, Cadence, Colors, Config, Forced, Places, Rgb, Sources, Theme, Themes, builtin,
     parse_rgb, xterm_256,
 };
+#[cfg(unix)]
 pub use driver::{
     Appearance, AppearanceError, EnvError, Live, LiveError, Var, WatchError, Watched, places_from, standard_sources,
     standard_sources_from, watch, watch_from,
@@ -214,6 +216,7 @@ mod tests {
     /// The places come from the `Env` grant handed in: an empty `$XDG_CONFIG_HOME` is unset, a
     /// missing `$HOME` is [`EnvError::NoHome`], and a grant narrowed away from a variable is
     /// [`EnvError::NotAllowed`] naming it, never read as unset.
+    #[cfg(unix)]
     #[test]
     fn places_follow_the_env_grant() {
         use bstd::env::{Env, Vars};
@@ -239,5 +242,16 @@ mod tests {
         assert!(c.due(0));
         assert!(!c.due(499_999_999));
         assert!(c.due(500_000_000));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn unsupported_appearance_stays_an_error_between_polls() {
+        let mut appearance = Appearance::new(Forced::System);
+        for now in [0, 1, Cadence::APPEARANCE.every_ns] {
+            assert!(matches!(appearance.dark(now), Err(AppearanceError::Unsupported)));
+        }
+        assert!(matches!(Appearance::new(Forced::Light).dark(0), Ok(false)));
+        assert!(matches!(Appearance::new(Forced::Dark).dark(0), Ok(true)));
     }
 }

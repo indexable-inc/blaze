@@ -83,20 +83,21 @@ fn keep_child_order(parent: EntityView<'_>, preferred: &[&str]) {
 }
 
 fn apply_hang(e: EntityView<'_>, obj: u64, depth: i32, props: &PropValues) {
-    let hang = e.child("hang");
-    if let Some(tmpl) = e.world().try_lookup("hn::Hang") {
-        if let Err(error) = hang.set_props(
-            tmpl.id(),
-            &[
-                ("obj", Prop::Uint(obj)),
-                ("depth", Prop::Int(i64::from(depth))),
-                ("kids", Prop::Bool(props.bool("kids"))),
-                ("open", Prop::Bool(props.bool("open"))),
-                ("mark", Prop::Str(props.str("mark"))),
-            ],
-        ) {
-            eprintln!("harness-native: setting tree marker for {obj}: {error}");
-        }
+    let Some(tmpl) = e.world().try_lookup("hn::Hang").filter(|t| t.is_template()) else {
+        eprintln!("harness-native: cannot create tree marker for {obj}: hn::Hang template is unavailable");
+        return;
+    };
+    if let Err(error) = e.child("hang").set_props(
+        tmpl.id(),
+        &[
+            ("obj", Prop::Uint(obj)),
+            ("depth", Prop::Int(i64::from(depth))),
+            ("kids", Prop::Bool(props.bool("kids"))),
+            ("open", Prop::Bool(props.bool("open"))),
+            ("mark", Prop::Str(props.str("mark"))),
+        ],
+    ) {
+        eprintln!("harness-native: setting tree marker for {obj}: {error}");
     }
 }
 

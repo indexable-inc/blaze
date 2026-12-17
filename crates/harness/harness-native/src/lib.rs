@@ -5,6 +5,8 @@
 //!
 //! Apple only (AppKit or UIKit, Metal): off Apple targets the crate is empty, and the binary says so.
 #![cfg(target_vendor = "apple")]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
 mod app;
 mod audio;
 pub mod config;

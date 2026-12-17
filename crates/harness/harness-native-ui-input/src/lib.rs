@@ -4,7 +4,7 @@
 //! `(Hovered, node)` on the app entity; a press on a Pressable sets
 //! `(Pressed, node)`, on a Focusable `(Focused, node)`; letting go over the same Pressable tags it `Activated` so feature
 //! systems can observe the `Action`. With no hoverable node in the world the pass does nothing (the chrome that is not yet
-//! nodes keeps its own `Hovered`). The host ends the frame with [`end_frame`].
+//! nodes keeps its own `Hovered`). The host ends the frame with [`end_frame_in`].
 //!
 //! The same step resolves the pointer's shape: the topmost hit's `Cursor`, or its nearest ancestor's (the arrow when none
 //! says one), held from a press until its release, into the `PointerShape` singleton when it changes. The host puts its own
@@ -23,7 +23,7 @@ use core::cell::Cell;
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use blaze_own::{Alloc, DropWith, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 
 use harness_native_flecs::prelude::*;
 use harness_native_api::APP;
@@ -332,7 +332,7 @@ fn release(app: EntityView<'_>, now: Option<u64>, pressed: Option<u64>) {
 /// ids are gathered in `alloc` (a frame's scratch) before any is removed, since removing one moves it out of the table
 /// the query walks.
 pub fn end_frame_in(world: WorldRef<'_>, alloc: Alloc<'_>) {
-    let mut done = cap::Vec::new();
+    let mut done = LinearGuard::new(cap::Vec::new(), |ids: cap::Vec<u64>| ids.drop_with(alloc));
     world.new_query::<&Activated>().each_entity(|e, _| {
         with alloc = alloc { done.push(*e.id()) }
     });
@@ -342,26 +342,7 @@ pub fn end_frame_in(world: WorldRef<'_>, alloc: Alloc<'_>) {
             e.remove(Activated::id());
         }
     }
-    done.drop_with(alloc);
-    spend_pointer(world);
-}
-
-/// [`end_frame_in`] on std's heap: kept for harness-native's frame (`harness-native/src/app.rs`), which has no allocator
-/// to hand yet; delete it when that caller passes one.
-pub fn end_frame(world: WorldRef<'_>) {
-    let mut done = Vec::new();
-    world.new_query::<&Activated>().each_entity(|e, _| done.push(*e.id()));
-    for id in done {
-        let e = world.entity_from_id(id);
-        if e.is_alive() {
-            e.remove(Activated::id());
-        }
-    }
-    spend_pointer(world);
-}
-
-/// The pointer's went-down and went-up, spent at the end of a frame.
-fn spend_pointer(world: WorldRef<'_>) {
+    drop(done);
     if let Some(p) = world.try_get::<&PointerState>(|p| *p).filter(|p| p.went_down || p.went_up) {
         world.set(PointerState { went_down: false, went_up: false, ..p });
     }

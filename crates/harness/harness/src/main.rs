@@ -51,7 +51,7 @@ mod sync;
 mod ui_feed;
 
 #[cfg(target_os = "macos")]
-use err::{Error, Result, bail, err};
+use err::{Error, Result};
 #[cfg(target_os = "macos")]
 use json::J;
 #[cfg(target_os = "macos")]
@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
                     effort: None,
                 })
                 .await?;
-            let Reply::Spawned { id } = r else { bail!("harnessd answered spawn with {}", proto::describe(&r, a)) };
+            let Reply::Spawned { id } = r else { return Err(Error::msg(format!("harnessd answered spawn with {}", proto::describe(&r, a)))) };
             open_app(Some(id))
         }
         Some("tui") => match args.get(1).map(String::as_str) {
@@ -142,30 +142,30 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("set-model") => {
-            let id: u64 = arg(1).parse().map_err(|e| err!("harness set-model: {:?} is not a session id: {e}", arg(1)))?;
+            let id: u64 = arg(1).parse().map_err(|e| Error::msg(format!("harness set-model: {:?} is not a session id: {e}", arg(1))))?;
             let (mut model, mut effort): (Option<&str>, Option<&str>) = (None, None);
             let mut rest = args.iter().skip(2);
             while let Some(flag) = rest.next() {
                 let slot = match flag.as_str() {
                     "--model" => &mut model,
                     "--effort" => &mut effort,
-                    other => bail!("harness set-model: unknown argument {other:?} (expected --model <m> or --effort <e>)"),
+                    other => return Err(Error::msg(format!("harness set-model: unknown argument {other:?} (expected --model <m> or --effort <e>)"))),
                 };
-                *slot = Some(rest.next().ok_or_else(|| err!("harness set-model: {flag} needs a value"))?.as_str());
+                *slot = Some(rest.next().ok_or_else(|| Error::msg(format!("harness set-model: {flag} needs a value")))?.as_str());
             }
             let (model, effort) = (proto::opt_text(model, a), proto::opt_text(effort, a));
             client::Ctl::connect(a).await?.req(Request::SetModel { id, model, effort }).await?;
             Ok(())
         }
         Some("rename") => {
-            let id: u64 = arg(1).parse().map_err(|e| err!("harness rename: {:?} is not a session id: {e}", arg(1)))?;
+            let id: u64 = arg(1).parse().map_err(|e| Error::msg(format!("harness rename: {:?} is not a session id: {e}", arg(1))))?;
             let title = proto::text(&tail(2).join(" "), a);
             client::Ctl::connect(a).await?.req(Request::Rename { id, title }).await?;
             Ok(())
         }
         Some("screen") => {
             let r = client::Ctl::connect(a).await?.req(Request::Screen { id: arg(1).parse::<u64>()? }).await?;
-            let Reply::Screen { text, .. } = r else { bail!("harnessd answered screen with {}", proto::describe(&r, a)) };
+            let Reply::Screen { text, .. } = r else { return Err(Error::msg(format!("harnessd answered screen with {}", proto::describe(&r, a)))) };
             print!("{text}");
             Ok(())
         }
@@ -181,7 +181,7 @@ async fn main() -> Result<()> {
         Some("tee") => runs::tee(&arg(1)),
         Some("run") => {
             if args.len() < 2 {
-                bail!("usage: harness run '<cmd>'");
+                return Err(Error::msg("usage: harness run '<cmd>'"));
             }
             std::process::exit(run_cmd(tail(1).join(" "), a).await?)
         }
@@ -229,7 +229,7 @@ async fn main() -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        Some(other) => bail!("unknown command {other:?}\n\n{USAGE}"),
+        Some(other) => return Err(Error::msg(format!("unknown command {other:?}\n\n{USAGE}"))),
     }
 }
 
@@ -242,7 +242,7 @@ fn open_app(session: Option<u64>) -> Result<()> {
     }
     let app = std::env::current_exe()?.with_file_name("harness-native");
     if !app.exists() {
-        bail!("{} is not built: cargo build --release -p harness-native", app.display());
+        return Err(Error::msg(format!("{} is not built: cargo build --release -p harness-native", app.display())));
     }
     let mut cmd = std::process::Command::new(&app);
     if let Some(id) = session {
@@ -318,7 +318,7 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
     let m = client::Ctl::connect(a).await?.record(Request::Runs(RunReq::RunStatus { id: proto::text(&id, a) })).await?;
     let jm = J::of(&m);
     let code = match (jm.k("exit_code").i64(), jm.k("signal").str()) {
-        (Some(c), Some(_) | None) => i32::try_from(c).map_err(|e| err!("{id}: invalid exit code {c}: {e}"))?,
+        (Some(c), Some(_) | None) => i32::try_from(c).map_err(|e| Error::msg(format!("{id}: invalid exit code {c}: {e}")))?,
         (None, Some(_)) => 128 + 15,
         (None, None) => 1,
     };
@@ -335,23 +335,23 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
 fn print_log(what: &str, a: H) -> Result<()> {
     use std::io::Write;
     if what.is_empty() {
-        bail!("usage: harness log <id>  (a chat session's number, s<n>, or a log's path)");
+        return Err(Error::msg("usage: harness log <id>  (a chat session's number, s<n>, or a log's path)"));
     }
     let path = if what.contains('/') {
         std::path::PathBuf::from(what)
     } else {
         let n = what.strip_prefix('s').unwrap_or(what);
-        n.parse::<u64>().map_err(|e| err!("{what:?} is not a session number (s7 or 7) or a path: {e}"))?;
+        n.parse::<u64>().map_err(|e| Error::msg(format!("{what:?} is not a session number (s7 or 7) or a path: {e}")))?;
         db::object_dir(&format!("s{n}")).join("chat")
     };
-    let bytes = std::fs::read(&path).map_err(|e| err!("{}: {e}", path.display()))?;
-    let log = harness_proto::log::read(&bytes, a).map_err(|e| err!("{}: {e}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
+    let log = harness_proto::log::read(&bytes, a).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
     let mut out = std::io::stdout().lock();
     for r in log.records.iter() {
         match &r.event {
             Ok(ev) => {
                 let line = blaze_json::to_string_of_in(ev, blaze_json::WriteOptions::COMPACT, a)
-                    .map_err(|e| err!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n))?;
+                    .map_err(|e| Error::msg(format!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n)))?;
                 writeln!(out, "{line}")?;
             }
             Err(e) => eprintln!("{}: record {} ({} bytes) is not an event: {e}", path.display(), r.n, r.frame.len()),

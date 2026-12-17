@@ -235,35 +235,12 @@ pub(crate) fn rest<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, consumed: &[&str
     Ok(out)
 }
 
-/// A unit enum written as its snake-case name: [`ToValue`] and [`FromValue`] from the one table of names.
-macro_rules! names {
-    ($ty:ident { $($variant:ident => $name:literal),* $(,)? }) => {
-        impl $ty {
-            /// Its name on the wire.
-            #[must_use]
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)*
-                }
-            }
-
-            /// Every name, in declaration order.
-            pub const NAMES: &'static [&'static str] = &[$($name),*];
-            const ALL: &'static [$ty] = &[$(Self::$variant),*];
-        }
-
-        impl<A: ::core::alloc::Allocator + ::core::clone::Clone> ::blaze_data::ToValue<A> for $ty {
-            fn to_value(&self, alloc: A) -> ::blaze_data::Value<A> {
-                ::blaze_data::Value::Text(::blaze_own::String::from_str_in(self.name(), alloc))
-            }
-        }
-
-        impl<A: ::core::alloc::Allocator + ::core::clone::Clone> ::blaze_data::FromValue<A> for $ty {
-            fn from_value(c: &::blaze_data::Cursor<'_, '_, A>) -> ::core::result::Result<Self, ::blaze_data::ShapeError<A>> {
-                let i = c.one_of(Self::NAMES)?;
-                Self::ALL.get(i).copied().ok_or_else(|| c.error(::blaze_data::Shape::UnknownVariant))
-            }
-        }
-    };
+/// Derive the accepted spellings from the writer, retaining one_of's typo suggestions.
+pub(crate) fn named<A: Allocator + Clone, T: Copy, const N: usize>(
+    c: &Cursor<'_, '_, A>,
+    variants: [T; N],
+    name: fn(T) -> &'static str,
+) -> Result<T, ShapeError<A>> {
+    let index = c.one_of(&variants.map(name))?;
+    variants.get(index).copied().ok_or_else(|| c.error(Shape::UnknownVariant))
 }
-pub(crate) use names;

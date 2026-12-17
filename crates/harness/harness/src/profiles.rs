@@ -1,7 +1,7 @@
 //! How each agent kind is launched: binary, locked-down default flags and environment.
 //! Defaults strip built-in tools, plugins, skills, other MCP servers and auto-update, so the
 //! only tool an agent has is the harness `ts` REPL. User args are appended after the defaults.
-use crate::err::{Result, bail, err};
+use crate::err::{Error, Result};
 use crate::json::{self, J};
 use crate::paths;
 use crate::proto::{self, H, Map, Value};
@@ -130,7 +130,7 @@ pub fn launch(kind: &str, ctx: &Ctx) -> Result<Launch> {
             env: common_env(ctx),
             effort: None,
         },
-        other => bail!("unknown agent kind {other:?} (expected one of {KINDS:?})"),
+        other => return Err(Error::msg(format!("unknown agent kind {other:?} (expected one of {KINDS:?})"))),
     };
     // A codex chat already took the user's args into its app-server config (codex()).
     if !(ctx.chat && kind == "codex") {
@@ -229,7 +229,7 @@ fn read_config(path: &std::path::Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => bail!("read {}: {e}", path.display()),
+        Err(e) => return Err(Error::msg(format!("read {}: {e}", path.display()))),
     }
 }
 
@@ -274,7 +274,7 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
         while let Some(a) = user.next() {
             match a.as_str() {
                 "-m" | "--model" => {
-                    let m = user.next().ok_or_else(|| err!("codex {a} needs a model name after it"))?;
+                    let m = user.next().ok_or_else(|| Error::msg(format!("codex {a} needs a model name after it")))?;
                     args.extend(["-c".to_owned(), format!("model={}", toml_str(m))]);
                 }
                 _ => args.push(a.clone()),
@@ -308,7 +308,7 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
 fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let path = home.join("models_cache.json");
     let Some(raw) = read_config(&path)? else { return Ok(None) };
-    let mut doc = json::read(&raw, a).map_err(|e| err!("codex's model catalog {}: {e}", path.display()))?;
+    let mut doc = json::read(&raw, a).map_err(|e| Error::msg(format!("codex's model catalog {}: {e}", path.display())))?;
     let Some(models) = doc.get_mut("models") else { return Ok(None) };
     let Value::List(entries) = models else { return Ok(None) };
     for m in entries.iter_mut().filter_map(Value::as_map_mut) {
@@ -372,7 +372,7 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // The first launch inherits the user's model choice from their real config.
     let cfg_path = dot.join("cli-config.json");
     let mut cfg = if let Some(raw) = read_config(&cfg_path)? {
-        json::read(&raw, a).map_err(|e| err!("read {}: {e}", cfg_path.display()))?
+        json::read(&raw, a).map_err(|e| Error::msg(format!("read {}: {e}", cfg_path.display())))?
     } else {
         let user = std::fs::read(real_home.join(".cursor/cli-config.json")).ok().and_then(|b| json::read_bytes(&b, a).ok());
         let mut c = Map::new_in(a);
@@ -385,7 +385,7 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
         Value::Map(c)
     };
     let Some(m) = cfg.as_map_mut() else {
-        bail!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())
+        return Err(Error::msg(format!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())))
     };
     m.insert(
         proto::text("permissions", a),
@@ -461,7 +461,7 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
     let path = dir.join("mcp-disabled.json");
     let mut have = match read_config(&path)? {
         Some(raw) => blaze_json::from_slice_in::<Vec<String>, H>(raw.as_bytes(), json::LIMITS, a)
-            .map_err(|e| err!("read {}: {e}", path.display()))?,
+            .map_err(|e| Error::msg(format!("read {}: {e}", path.display())))?,
         None => Vec::new(),
     };
     for n in names {
@@ -496,13 +496,13 @@ fn login_shell() -> Result<String> {
         } else if status == libc::ERANGE && buf.len() < 1024 * 1024 {
             buf.resize(buf.len() * 2, 0);
         } else if status != 0 {
-            bail!("look up login shell: {}", std::io::Error::from_raw_os_error(status));
+            return Err(Error::msg(format!("look up login shell: {}", std::io::Error::from_raw_os_error(status))));
         } else {
             if result.is_null() {
                 break;
             }
             if result != record.as_mut_ptr() {
-                bail!("login shell lookup returned an unexpected passwd record");
+                return Err(Error::msg("login shell lookup returned an unexpected passwd record"));
             }
             // SAFETY: getpwuid_r returned success and identified this exact
             // record as initialized. Copy only pw_shell. Never dereference it,
@@ -513,7 +513,7 @@ fn login_shell() -> Result<String> {
             }
             let bytes = buf.iter().position(|byte| std::ptr::eq(byte, shell.cast::<u8>()))
                 .and_then(|offset| buf.get(offset..))
-                .ok_or_else(|| err!("login shell outside passwd buffer"))?;
+                .ok_or_else(|| Error::msg("login shell outside passwd buffer"))?;
             let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;
             if name.to_bytes().is_empty() {
                 break;

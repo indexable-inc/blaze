@@ -474,6 +474,24 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_tutor_prompt_releases_the_ranked_checks_and_partial_text() {
+        let c = course();
+        let mut progress = Progress::default_in(H);
+        progress.record("k/l/c", false, 0);
+        let points = blaze_own::testing::every_failure(&H, |failing| {
+            let storage = Erased::new(failing);
+            let heap = storage.handle();
+            let checks = with alloc = heap { progress.shaky(&c) }?;
+            let checks = LinearGuard::new(checks, |v| v.drop_with(heap));
+            assert!(checks.as_slice() == [("l", "c")]);
+            let prompt = with alloc = heap { crate::tutor::steps(&c, &c.lessons[0], &checks) }?;
+            prompt.drop_with(heap);
+            Ok::<(), blaze_own::AllocFailure>(())
+        });
+        assert!(points.unwrap() > 0);
+    }
+
+    #[test]
     fn a_review_asks_only_what_is_due() {
         let c = course();
         let mut p = Progress::default_in(H);

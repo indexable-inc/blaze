@@ -6,7 +6,7 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
-use crate::err::{Context, Result, bail};
+use crate::err::{Context, Error, Result};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;
@@ -51,7 +51,7 @@ fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result
                 let vals: Vec<i64> = rows.ts_ms.iter().flatten().copied().collect();
                 let defs: Vec<i16> = rows.ts_ms.iter().map(|t| i16::from(t.is_some())).collect();
                 if defs.len() != n {
-                    bail!("archive: expected {n} timestamps, got {}", defs.len());
+                    return Err(Error::msg(format!("archive: expected {n} timestamps, got {}", defs.len())));
                 }
                 col.typed::<Int64Type>().write_batch(&vals, Some(&defs), None)?;
             }
@@ -89,7 +89,7 @@ pub fn compact(root: &str) -> Result<()> {
             let limit = harness_proto::frame::MAX_FRAME;
             let got = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
             if got > limit {
-                bail!("{} at byte {at}: stream line exceeds {limit} bytes", path.display());
+                return Err(Error::msg(format!("{} at byte {at}: stream line exceeds {limit} bytes", path.display())));
             }
             if got == 0 {
                 break;

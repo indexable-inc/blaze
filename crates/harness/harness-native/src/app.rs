@@ -811,12 +811,12 @@ impl App {
 
     // ---- model helpers ----
 
-    fn objects(&self) -> Vec<u64> {
+    fn objects(&self) -> Option<model::Scratch<'static, (u64, usize)>> {
         match model::tree_in(self.world.world_ref(), self.alloc) {
-            Ok(rows) => rows.iter().map(|&(e, _)| e).collect(),
+            Ok(rows) => Some(rows),
             Err(cause) => {
                 eprintln!("harness-native: object inventory: {cause}");
-                Vec::new()
+                None
             }
         }
     }
@@ -886,20 +886,26 @@ impl App {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         rel(&mut f, now);
-        // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
-        self.restore = None;
-        let mail = self.link.mailbox();
-        let list = |k: &str| match f.get(k).filter(|v| v.as_list().is_some()) {
-            Some(v) => v.clone(),
-            None => Value::List(blaze_own::Vec::new_in(a)),
+        // Stage both snapshots and every chat before publishing any part of the fixture.
+        let fixture = f.as_map_mut().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: expected an object"))?;
+        let mut snapshot = |answer, key: &str| {
+            let rows = match fixture.remove(key) {
+                Some(value) => model::Msg::rows(answer, value),
+                None => model::Msg::from_records(answer, core::iter::empty(), a),
+            };
+            rows.map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))
         };
-        for (answer, k) in [(model::Answer::List, "list"), (model::Answer::Runs, "runs")] {
-            mail.send(model::Msg::rows(answer, list(k)).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))?);
-        }
-        for (id, evs) in f.get("chats").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
+        let sessions = snapshot(model::Answer::List, "list")?;
+        let runs = snapshot(model::Answer::Runs, "runs")?;
+        let mut feeds = HashMap::new();
+        let chats = fixture.get("chats").map(|value| {
+            value.as_map().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chats must be an object"))
+        }).transpose()?;
+        for (id, evs) in chats.into_iter().flat_map(|m| m.iter()) {
             let id: u64 = id.parse().map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number: {e}"))?;
             let mut bytes = Vec::new();
-            for v in evs.as_list().unwrap_or(&[]) {
+            let events = evs.as_list().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id} must be an event list"))?;
+            for v in events {
                 let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
                     .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
                 bytes.extend_from_slice(&ev.frame(a).map_err(|e| format!("framing fixture event: {e}"))?);
@@ -910,8 +916,16 @@ impl App {
             if !fed.is_clean() {
                 return Err(format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id}: {}", blaze_text::Shown(&fed)));
             }
-            self.shot_feed.insert(id, bytes);
+            if feeds.insert(id, bytes).is_some() {
+                return Err(format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: duplicate numeric chat id {id}"));
+            }
         }
+        // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
+        self.restore = None;
+        self.shot_feed.extend(feeds);
+        let mail = self.link.mailbox();
+        mail.send(sessions);
+        mail.send(runs);
         Ok(())
     }
 
@@ -1648,7 +1662,8 @@ impl App {
                 (format!("new-{}", p.kind), PalGlyph::Kind(p.mark), p.menu, p.hint, Do::Act(p.act))
             })
             .collect();
-        for (i, e) in self.objects().into_iter().enumerate() {
+        let Some(objects) = self.objects() else { return out };
+        for (i, &(e, _)) in objects.iter().enumerate() {
             let o = w.entity_from_id(e);
             let name =
                 o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
@@ -2931,12 +2946,12 @@ impl App {
         }
         let Some(sid) = self.session_of(e) else { return };
         // The next object takes its place.
-        let objs = self.objects();
+        let Some(objs) = self.objects() else { return };
         let next = objs
             .iter()
-            .position(|&o| o == e)
+            .position(|&(o, _)| o == e)
             .and_then(|i| objs.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| objs.get(j))))
-            .copied();
+            .map(|&(id, _)| id);
         self.link.kill(sid);
         self.archive_object(e);
         self.select(next);
@@ -3360,16 +3375,17 @@ mod tests {
     }
 
     /// The tree as the daemon's `list` and `runs` tell it, at change `n` (the title and the newest run move each time).
-    fn tree(n: usize, a: crate::proto::H) -> (crate::proto::Value, crate::proto::Value) {
-        let mut sessions = blaze_own::Vec::with_capacity_in(3, a);
-        for id in 1..=3usize {
-            sessions.push(blaze_data::value!(in a; {"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0}));
-        }
-        let mut runs = blaze_own::Vec::with_capacity_in(100, a);
-        for r in 0..100usize {
-            runs.push(blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []}));
-        }
-        (crate::proto::Value::List(sessions), crate::proto::Value::List(runs))
+    fn tree(n: usize, a: crate::proto::H) -> (model::Msg, model::Msg) {
+        let sessions = (1..=3usize).map(|id| {
+            blaze_data::value!(in a; {"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0})
+        });
+        let runs = (0..100usize).map(|r| {
+            blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []})
+        });
+        (
+            bstd::test::expect_ok(model::Msg::from_records(model::Answer::List, sessions, a)),
+            bstd::test::expect_ok(model::Msg::from_records(model::Answer::Runs, runs, a)),
+        )
     }
 
     /// Property: a device fold hides every descendant, including a selected agent, without changing runtime,
@@ -3478,8 +3494,8 @@ mod tests {
         let changes = 20 * 600;
         for n in 0..changes {
             let (sessions, runs) = tree(n, a);
-            mail.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::List, sessions)));
-            mail.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::Runs, runs)));
+            mail.send(sessions);
+            mail.send(runs);
             mail.send(model::Msg::Data { id: 1, bytes: b"x".to_vec() });
             assert!(mail.len() <= 3 + n + 1, "change {n}: {} messages wait", mail.len());
         }
@@ -3500,8 +3516,8 @@ mod tests {
         mail2.send(model::Msg::Link(model::LinkState::Up));
         for n in 0..changes {
             let (sessions, runs) = tree(n, a);
-            mail2.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::List, sessions)));
-            mail2.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::Runs, runs)));
+            mail2.send(sessions);
+            mail2.send(runs);
             world2.progress_time(1.0 / 60.0);
         }
         assert_eq!(world2.world_ref().alive_count(), stalled, "a stalled inbox ends with the same world");

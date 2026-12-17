@@ -181,7 +181,7 @@ fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_append
     let mut bad = rows;
     bad.extend_from_slice(b"{broken}\n");
     let error = read_jsonl(&source, &mut Cursor::new(&bad[..]), H).err().unwrap();
-    assert!(matches!(error.why, SourceWhy::Parse(ParseError { at: Place::Line(6), why: ParseWhy::Json(_), .. })));
+    assert!(matches!(error.why, SourceWhy::Parse { at: Place::Line(6), why: ParseWhy::Json(_) }));
 
     let mut source = source;
     source.provider = Provider::Harness;

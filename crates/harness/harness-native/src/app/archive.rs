@@ -254,8 +254,8 @@ impl App {
         let chip = self.archive_chip();
         let q = self.archive_query().to_lowercase();
         let q = q.trim();
-        let items: Vec<u64> = match model::archived_in(w, self.alloc) {
-            Ok(items) => items.iter().rev().copied().collect(),
+        let items = match model::archived_in(w, self.alloc) {
+            Ok(items) => items,
             Err(cause) => {
                 eprintln!("harness-native: archive rows: {cause}");
                 return (Vec::new(), Some("Could not load the archive"));
@@ -293,7 +293,7 @@ impl App {
         };
         let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
         if nested {
-            for &e in &items {
+            for &e in items.iter().rev() {
                 if let Some(p) = parent_in(e) {
                     kids.entry(p).or_default().push(e);
                 }
@@ -302,7 +302,7 @@ impl App {
         let today = midnight(model::now_ms());
         let mut out: Vec<(String, &'static str, ARow)> = Vec::new();
         let mut last: Option<&'static str> = None;
-        for &e in &items {
+        for &e in items.iter().rev() {
             if !chip_ok(e) || !q_ok(e) || (nested && parent_in(e).is_some()) {
                 continue;
             }

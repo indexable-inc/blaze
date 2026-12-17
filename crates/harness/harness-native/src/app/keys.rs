@@ -88,7 +88,8 @@ const HANDLERS: &[(&str, Handler)] = &[
     ("NextObject", |a, _, _| a.step_object(1)),
     ("SelectIndex", |a, act, _| {
         let n = a.world.entity_from_id(act).try_cloned::<&keys::SelectN>().map_or(0, |s| s.n);
-        if let Some(e) = usize::try_from(n - 1).ok().and_then(|i| a.objects().get(i).copied()) {
+        let Some(i) = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)) else { return };
+        if let Some(e) = a.objects().and_then(|rows| rows.get(i).map(|&(id, _)| id)) {
             a.select(Some(e));
         }
     }),

@@ -601,7 +601,6 @@ impl Drop for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::LinearGuard;
 
     /// Every private or undocumented symbol this crate calls still resolves (rule macos-private-apis).
     #[test]
