@@ -13,7 +13,7 @@
 use blaze_math::{exp, pow};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
-use crate::bloom::frame_len;
+use crate::bloom::frame_size;
 use crate::tonemap::radiance;
 
 /// Per-pixel G-buffer guidance data accompanying a linear HDR radiance buffer.
@@ -80,8 +80,8 @@ impl DenoiseOpts {
 const B3_KERNEL: [f64; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
 
 #[inline]
-fn luma(c: [f64; 3]) -> f64 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+fn luma([r, g, b]: [f64; 3]) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// Run a deterministic multi-pass Edge-Preserving À-Trous Wavelet Denoiser over linear HDR
@@ -97,9 +97,7 @@ pub fn denoise_atrous(
     opts: DenoiseOpts,
     scratch: Alloc<'_>,
 ) -> Result<(), AllocFailure> {
-    let w = width as usize;
-    let h = height as usize;
-    let n = frame_len(w, h, hdr.len())?;
+    let (w, h, n) = frame_size(width, height, hdr.len())?;
     if hdr.len() != n || gbuf.len() != n {
         return Err(AllocFailure::CapacityOverflow {
             what: "denoise HDR and G-buffer lengths must both equal width × height",
@@ -123,15 +121,22 @@ pub fn denoise_atrous(
         tmp.try_push(*pixel).map_err(|r| r.why)?;
     }
 
+    let short = || AllocFailure::CapacityOverflow {
+        what: "incomplete denoise row",
+        len: n,
+        additional: w,
+    };
+
     // Pass 0: Optional conservative 3×3 neighborhood firefly suppressor (only clamps isolated
     // non-emissive specular spikes > 4x the local 3×3 average!).
     if opts.firefly_clamp {
         for y in 1..(h - 1) {
-            let row_above = &hdr[(y - 1) * w..y * w];
-            let row_mid = &hdr[y * w..(y + 1) * w];
-            let row_below = &hdr[(y + 1) * w..(y + 2) * w];
-            let gbuf_inner = &gbuf[y * w + 1..(y + 1) * w - 1];
-            let tmp_inner = &mut tmp[y * w + 1..(y + 1) * w - 1];
+            let row_above = hdr.get((y - 1) * w..y * w).ok_or_else(short)?;
+            let row_mid = hdr.get(y * w..(y + 1) * w).ok_or_else(short)?;
+            let row_below = hdr.get((y + 1) * w..(y + 2) * w).ok_or_else(short)?;
+            let inner = y * w + 1..(y + 1) * w - 1;
+            let gbuf_inner = gbuf.get(inner.clone()).ok_or_else(short)?;
+            let tmp_inner = tmp.get_mut(inner).ok_or_else(short)?;
             for (((out_px, &gp), above), (mid, below)) in core::iter::zip(
                 core::iter::zip(core::iter::zip(tmp_inner.iter_mut(), gbuf_inner.iter()), row_above.windows(3)),
                 core::iter::zip(row_mid.windows(3), row_below.windows(3)),
@@ -168,16 +173,15 @@ pub fn denoise_atrous(
     let normal_power = opts.normal_power.max(0.0).min(max_sigma);
     let inv_2sig_a = 1.0 / (2.0 * sigma_a * sigma_a);
     let inv_sig_d = 1.0 / sigma_d;
-    let max_y = (h - 1) as isize;
-    let max_x = (w - 1) as isize;
-    let center_w = B3_KERNEL[2] * B3_KERNEL[2];
+    let [_, _, center, _, _] = B3_KERNEL;
+    let center_w = center * center;
 
     // Multi-scale À-Trous passes: two `step = 1` passes suppress 1-pixel Nyquist Monte Carlo
     // grain cleanly before dyadic widening (`2, 4, 8`) smooths wide soft shadow & GI penumbras.
     const STRIDES: [isize; 5] = [1, 1, 2, 4, 8];
-    for (pass, &step) in STRIDES.iter().take(usize::from(opts.passes)).enumerate() {
+    for (pass, step) in (0..opts.passes).zip(STRIDES) {
         // Slightly tighten luminance sensitivity on wider passes so contact shadows stay crisp.
-        let sig_l = sigma_l * (1.0 - 0.12 * (pass as f64)).max(0.20);
+        let sig_l = sigma_l * (1.0 - 0.12 * f64::from(pass)).max(0.20);
         let inv_sig_l = 1.0 / sig_l;
         let hdr_ro: &[[f64; 3]] = &*hdr;
 
@@ -187,12 +191,12 @@ pub fn denoise_atrous(
         )
         .enumerate()
         {
-            let q_rows: [(&[GBufferPixel], &[[f64; 3]], f64, isize); 5] = core::array::from_fn(|iy| {
-                let ky = iy as isize - 2;
-                let qy = (y as isize + ky * step).clamp(0, max_y) as usize;
-                let row_start = qy * w;
-                (&gbuf[row_start..row_start + w], &hdr_ro[row_start..row_start + w], B3_KERNEL[iy], ky)
-            });
+            let mut q_rows = [(g_row, hdr_row, 0.0, 0isize); 5];
+            for (slot, (wy, ky)) in core::iter::zip(&mut q_rows, core::iter::zip(B3_KERNEL, -2isize..=2)) {
+                let qy = y.saturating_add_signed(ky * step).min(h - 1);
+                let row = qy * w..(qy + 1) * w;
+                *slot = (gbuf.get(row.clone()).ok_or_else(short)?, hdr_ro.get(row).ok_or_else(short)?, wy, ky);
+            }
 
             for (x, ((out_px, &gp), &cp)) in
                 core::iter::zip(core::iter::zip(out_row.iter_mut(), g_row.iter()), hdr_row.iter()).enumerate()
@@ -206,8 +210,8 @@ pub fn denoise_atrous(
                 let lp = luma(cp);
                 let luma_scale = lp.max(0.25);
                 let dp = gp.depth.max(1e-3);
-                let np = gp.normal;
-                let ap = gp.albedo;
+                let [nx, ny, nz] = gp.normal;
+                let [ar, ag, ab] = gp.albedo;
                 let preserve_scale = (1.0 - f64::from(gp.preserve)).clamp(0.0, 1.0);
 
                 let (acc, w_sum) = q_rows.iter().fold(
@@ -217,8 +221,11 @@ pub fn denoise_atrous(
                             if kx == 0 && ky == 0 {
                                 return (acc, w_sum);
                             }
-                            let qx = (x as isize + kx * step).clamp(0, max_x) as usize;
-                            let gq = gq_row[qx];
+                            let qx = x.saturating_add_signed(kx * step).min(w - 1);
+                            let (gq, cq) = match gq_row.get(qx).zip(cq_row.get(qx)) {
+                                Some((&guide, &colour)) => (guide, colour),
+                                None => return (acc, w_sum),
+                            };
                             if !gq.guides_filter() {
                                 return (acc, w_sum);
                             }
@@ -231,31 +238,30 @@ pub fn denoise_atrous(
                             let wd = exp(-rel_d * inv_sig_d);
 
                             // 2. Normal edge stopping (preserves bevels, 90° corners, and normal maps).
-                            let ndot = f64::from(np[0] * gq.normal[0] + np[1] * gq.normal[1] + np[2] * gq.normal[2])
-                                .clamp(0.0, 1.0);
+                            let [qx, qy, qz] = gq.normal;
+                            let ndot = f64::from(nx * qx + ny * qy + nz * qz).clamp(0.0, 1.0);
                             if ndot < 0.72 {
                                 return (acc, w_sum);
                             }
                             let wn = pow(ndot, normal_power);
 
                             // 3. Albedo edge stopping (preserves sharp wood grain, mortar, panel seams & rivets!).
-                            let da0 = f64::from(ap[0]) - f64::from(gq.albedo[0]);
-                            let da1 = f64::from(ap[1]) - f64::from(gq.albedo[1]);
-                            let da2 = f64::from(ap[2]) - f64::from(gq.albedo[2]);
+                            let [qr, qg, qb] = gq.albedo;
+                            let da0 = f64::from(ar) - f64::from(qr);
+                            let da1 = f64::from(ag) - f64::from(qg);
+                            let da2 = f64::from(ab) - f64::from(qb);
                             let da2_sum = da0 * da0 + da1 * da1 + da2 * da2;
                             let wa = exp(-da2_sum * inv_2sig_a);
 
                             // 4. Relative luminance stopping (preserves sharp direct sun shadow edges!).
-                            let cq = cq_row[qx];
                             let dl = (lp - luma(cq)).abs() / luma_scale;
                             let wl = exp(-dl * inv_sig_l);
 
                             let k_w = wy * wx;
                             let w_tot = k_w * wd * wn * wa * wl * preserve_scale;
-                            (
-                                [acc[0] + cq[0] * w_tot, acc[1] + cq[1] * w_tot, acc[2] + cq[2] * w_tot],
-                                w_sum + w_tot,
-                            )
+                            let [r, g, b] = acc;
+                            let [cr, cg, cb] = cq;
+                            ([r + cr * w_tot, g + cg * w_tot, b + cb * w_tot], w_sum + w_tot)
                         })
                     },
                 );

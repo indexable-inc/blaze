@@ -228,13 +228,13 @@ fn build_model_xml<'s>(
     // Color group id="1" when any color is present.
     let first_object_id: u32 = if has_colors {
         out.str("    <m:colorgroup id=\"1\">\n");
-        for &rgba in palette.iter() {
+        for &[r, g, b, a] in palette.iter() {
             out.str("      <m:color color=\"#");
-            put_hex_byte(&mut out, rgba[0]);
-            put_hex_byte(&mut out, rgba[1]);
-            put_hex_byte(&mut out, rgba[2]);
-            if rgba[3] != 255 {
-                put_hex_byte(&mut out, rgba[3]);
+            put_hex_byte(&mut out, r);
+            put_hex_byte(&mut out, g);
+            put_hex_byte(&mut out, b);
+            if a != 255 {
+                put_hex_byte(&mut out, a);
             }
             out.str("\"/>\n");
         }
@@ -273,10 +273,8 @@ fn build_model_xml<'s>(
         // at a UV or normal seam must share one 3MF vertex index.
         let spots = part.mesh.spots(scratch)?;
         for &vertex in spots.first.iter() {
-            let p = wide(view.positions()[idx(vertex)]);
-            let sx = canon(p[0] * scale);
-            let sy = canon(p[1] * scale);
-            let sz = canon(p[2] * scale);
+            let pos = mesh_entry(view.positions(), vertex)?;
+            let [sx, sy, sz] = wide(pos).map(|x| canon(x * scale));
             if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
                 return Err(ThreeMfError::NonFinite { part: pi });
             }
@@ -291,13 +289,13 @@ fn build_model_xml<'s>(
         out.str("        </vertices>\n        <triangles>\n");
 
         for (&vertices, role) in view.triangles().iter().zip(view.roles()) {
-            let tri = vertices.map(|v| spots.of_vertex[idx(v)]);
+            let [a, b, c] = vertices.map(|v| mesh_entry(&spots.of_vertex, v));
             out.str("          <triangle v1=\"")
-                .int(tri[0])
+                .int(a?)
                 .str("\" v2=\"")
-                .int(tri[1])
+                .int(b?)
                 .str("\" v3=\"")
-                .int(tri[2])
+                .int(c?)
                 .byte(b'"');
             let role_idx = idx(role.0);
             if let Some(&rgba) = part.role_colors.get(role_idx) {
@@ -315,15 +313,8 @@ fn build_model_xml<'s>(
         let obj_id = object_id(pi)?;
         out.str("    <item objectid=\"").int(obj_id).byte(b'"');
         if let Some(m) = part.transform {
-            for r in 0..3 {
-                for c in 0..3 {
-                    if !m.linear[r][c].is_finite() {
-                        return Err(ThreeMfError::NonFinite { part: pi });
-                    }
-                }
-                if !m.translation[r].is_finite() {
-                    return Err(ThreeMfError::NonFinite { part: pi });
-                }
+            if !m.linear.iter().flatten().chain(m.translation.iter()).all(|x| x.is_finite()) {
+                return Err(ThreeMfError::NonFinite { part: pi });
             }
             let det = m.det();
             if !det.is_finite() {
@@ -332,27 +323,13 @@ fn build_model_xml<'s>(
             if det == 0.0 {
                 return Err(ThreeMfError::SingularTransform { part: pi });
             }
-            let tx = canon(m.translation[0] * scale);
-            let ty = canon(m.translation[1] * scale);
-            let tz = canon(m.translation[2] * scale);
+            let [tx, ty, tz] = m.translation.map(|x| canon(x * scale));
             if !(tx.is_finite() && ty.is_finite() && tz.is_finite()) {
                 return Err(ThreeMfError::NonFinite { part: pi });
             }
             // 3MF uses row-vector 4x3 matrix: m00 m10 m20 m01 m11 m21 m02 m12 m22 tx ty tz.
-            let vals = [
-                canon(m.linear[0][0]),
-                canon(m.linear[1][0]),
-                canon(m.linear[2][0]),
-                canon(m.linear[0][1]),
-                canon(m.linear[1][1]),
-                canon(m.linear[2][1]),
-                canon(m.linear[0][2]),
-                canon(m.linear[1][2]),
-                canon(m.linear[2][2]),
-                tx,
-                ty,
-                tz,
-            ];
+            let [[a, b, c], [d, e, f], [g, h, i]] = m.linear;
+            let vals = [a, d, g, b, e, h, c, f, i, tx, ty, tz].map(canon);
             out.str(" transform=\"");
             for (k, &v) in vals.iter().enumerate() {
                 if k > 0 {
@@ -369,7 +346,17 @@ fn build_model_xml<'s>(
     out.finish().map_err(ThreeMfError::Alloc)
 }
 
+fn mesh_entry<T: Copy>(column: &[T], vertex: u32) -> Result<T, AllocFailure> {
+    let index = idx(vertex);
+    column.get(index).copied().ok_or_else(|| AllocFailure::CapacityOverflow {
+        what: "3MF mesh column",
+        len: column.len(),
+        additional: index.saturating_sub(column.len()).saturating_add(1),
+    })
+}
+
 struct ZipEntryMeta<'a> {
+    name_len: u16,
     name: &'a [u8],
     method: u16,
     crc: u32,
@@ -379,7 +366,7 @@ struct ZipEntryMeta<'a> {
 }
 
 fn write_deterministic_zip<'a>(
-    entries: &[(&[u8], &[u8])],
+    entries: &[(&[u8], &[u8]); 3],
     compression: ThreeMfCompression,
     max_bytes: u32,
     alloc: Alloc<'a>,
@@ -425,7 +412,7 @@ fn write_deterministic_zip<'a>(
 
         check_cap(out.len(), max_bytes)?;
         metas
-            .try_push(ZipEntryMeta { name, method, crc, comp_len, uncomp_len, local_offset })
+            .try_push(ZipEntryMeta { name, name_len, method, crc, comp_len, uncomp_len, local_offset })
             .map_err(|r| r.why)?;
     }
 
@@ -433,7 +420,7 @@ fn write_deterministic_zip<'a>(
 
     // Central Directory Headers (46 bytes + name each).
     for meta in metas.iter() {
-        let name_len = u16::try_from(meta.name.len()).unwrap_or(0);
+        let name_len = meta.name_len;
         out.try_extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes())?;
         out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version made by
         out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version needed
@@ -497,7 +484,7 @@ fn check_cap(len: usize, max_bytes: u32) -> Result<(), ThreeMfError> {
 }
 
 fn put_hex_byte(out: &mut Bytes<'_>, b: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.byte(HEX[idx(u32::from(b >> 4))]);
-    out.byte(HEX[idx(u32::from(b & 0x0F))]);
+    for digit in [b >> 4, b & 0x0F] {
+        out.byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
+    }
 }

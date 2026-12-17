@@ -14,6 +14,7 @@ use core::cmp::Ordering;
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::{item, slot};
 use crate::ids::{VertexPair, VertexId};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
 use crate::vecs::{V, at, counting, filled, len32, push};
@@ -33,8 +34,11 @@ pub enum CanonError {
     Built(ShapeError),
 }
 
-fn floats(a: &[f32], b: &[f32]) -> Ordering {
-    for (x, y) in a.iter().zip(b) {
+fn floats<const N: usize>(column: &[[f32; N]], a: usize, b: usize) -> Ordering {
+    let (Some(left), Some(right)) = (column.get(a), column.get(b)) else {
+        return a.cmp(&b);
+    };
+    for (x, y) in left.iter().zip(right) {
         let o = x.total_cmp(y);
         if o.is_ne() {
             return o;
@@ -46,15 +50,15 @@ fn floats(a: &[f32], b: &[f32]) -> Ordering {
 /// The order of two vertices by all their attributes; `Equal` only for bit-equal vertices.
 pub(crate) fn vertex_order(view: &MeshView<'_>, a: u32, b: u32) -> Ordering {
     let (a, b) = (at(a), at(b));
-    let mut o = floats(&view.positions()[a], &view.positions()[b]).then_with(|| floats(&view.normals()[a], &view.normals()[b]));
+    let mut o = floats(view.positions(), a, b).then_with(|| floats(view.normals(), a, b));
     if let Some(t) = view.tangents() {
-        o = o.then_with(|| floats(&t[a], &t[b]));
+        o = o.then_with(|| floats(t, a, b));
     }
     if let Some(uv) = view.uvs() {
-        o = o.then_with(|| floats(&uv[a], &uv[b]));
+        o = o.then_with(|| floats(uv, a, b));
     }
     if let Some(c) = view.colours() {
-        o = o.then_with(|| c[a].cmp(&c[b]));
+        o = o.then_with(|| c.get(a).cmp(&c.get(b)));
     }
     o
 }
@@ -72,13 +76,13 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
             last = Some(v);
             out.copy_vertex(view, VertexId(v))?;
         }
-        new_index[at(v)] = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(v))? = len32(out.positions.len()) - 1;
     }
     let mut tris: V<'_, ([u32; 3], u32, u32)> = Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
-        let v = [new_index[at(tri[0])], new_index[at(tri[1])], new_index[at(tri[2])]];
+        let v = crate::vecs::rows3(&new_index, *tri)?;
         let turned = least_first(v);
-        push(&mut tris, (turned, view.parts()[t].0, view.roles()[t].0))?;
+        push(&mut tris, (turned, item(view.parts(), t)?.0, item(view.roles(), t)?.0))?;
     }
     tris.sort_unstable();
     for &(tri, part, role) in tris.iter() {
@@ -87,7 +91,7 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
         push(&mut out.roles, crate::ids::MaterialRole(role))?;
     }
     for edge in view.creases() {
-        let (a, b) = (new_index[edge.lo().index()], new_index[edge.hi().index()]);
+        let (a, b) = (item(&new_index, edge.lo().index())?, item(&new_index, edge.hi().index())?);
         if a != b {
             push(&mut out.creases, VertexPair::new(VertexId(a), VertexId(b)))?;
         }

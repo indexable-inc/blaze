@@ -241,15 +241,15 @@ pub fn exact_bounds(
     let per_face = most_boxes.min(tape.limits().most_boxes) / 6;
     let mut lo = [0.0f64; 3];
     let mut hi = [0.0f64; 3];
-    for axis in 0..3 {
+    for (axis, (low, high)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
         let Some(min_v) = exact_axis_extent(tape, &root, axis, false, tol_m, per_face, sc)? else {
             return Ok(Aabb3::EMPTY);
         };
         let Some(max_v) = exact_axis_extent(tape, &root, axis, true, tol_m, per_face, sc)? else {
             return Ok(Aabb3::EMPTY);
         };
-        lo[axis] = min_v;
-        hi[axis] = max_v;
+        *low = min_v;
+        *high = max_v;
     }
     Ok(Aabb3::new(Vec3::from_array(lo), Vec3::from_array(hi)))
 }
@@ -396,9 +396,10 @@ pub struct ContactPair {
 
 impl Show for ContactPair {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.put_str(self.names[0].as_str());
+        let [first, second] = &self.names;
+        out.put_str(first.as_str());
         out.put_str(" <-> ");
-        out.put_str(self.names[1].as_str());
+        out.put_str(second.as_str());
         out.put_str(": ");
         out.put_str(self.kind.word());
         out.put_str(" (");
@@ -779,33 +780,43 @@ fn edge_id(edge: u8, at: usize, stride: usize, plane: usize) -> usize {
     }
 }
 
-pub(crate) fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-    while x != parent[x] {
-        let next = parent[parent[x]];
-        parent[x] = next;
+const INVALID_COMPONENT: ModelError = ModelError::Argument {
+    function: "connectivity",
+    arg: "component",
+    accepted: "an in-range node in a rooted forest",
+};
+
+pub(crate) fn uf_find(parent: &mut [usize], mut x: usize) -> Result<usize, ModelError> {
+    for _ in 0..parent.len() {
+        let p = *parent.get(x).ok_or(INVALID_COMPONENT)?;
+        if p == x {
+            return Ok(x);
+        }
+        let next = *parent.get(p).ok_or(INVALID_COMPONENT)?;
+        *parent.get_mut(x).ok_or(INVALID_COMPONENT)? = next;
         x = next;
     }
-    x
+    Err(INVALID_COMPONENT)
 }
 
-fn uf_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
+fn uf_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) -> Result<(), ModelError> {
+    let ra = uf_find(parent, a)?;
+    let rb = uf_find(parent, b)?;
     if ra == rb {
-        return;
+        return Ok(());
     }
     // Zero marks an unused edge. Each rank increment doubles the minimum
     // component size, so even a full u32 edge table fits in 33 ranks.
-    rank[ra] = rank[ra].max(1);
-    rank[rb] = rank[rb].max(1);
-    if rank[ra] < rank[rb] {
-        parent[ra] = rb;
+    let a_rank = (*rank.get(ra).ok_or(INVALID_COMPONENT)?).max(1);
+    let b_rank = (*rank.get(rb).ok_or(INVALID_COMPONENT)?).max(1);
+    if a_rank < b_rank {
+        *parent.get_mut(ra).ok_or(INVALID_COMPONENT)? = rb;
     } else {
-        parent[rb] = ra;
-        if rank[ra] == rank[rb] {
-            rank[ra] += 1;
-        }
+        *parent.get_mut(rb).ok_or(INVALID_COMPONENT)? = ra;
     }
+    *rank.get_mut(ra).ok_or(INVALID_COMPONENT)? = a_rank.checked_add(u8::from(a_rank == b_rank)).ok_or(INVALID_COMPONENT)?;
+    *rank.get_mut(rb).ok_or(INVALID_COMPONENT)? = b_rank;
+    Ok(())
 }
 
 /// Evaluates the 2D horizontal cross-section of `solid` at world height `z`, returning closed
@@ -955,10 +966,11 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         let row1 = row0 + nx_us;
         let y0 = origin_y + f64::from(iy) * step_m;
         for (ix_us, ix) in (0..nx - 1).enumerate() {
-            let v00 = values[row0 + ix_us];
-            let v10 = values[row0 + ix_us + 1];
-            let v11 = values[row1 + ix_us + 1];
-            let v01 = values[row1 + ix_us];
+            let invalid = ModelError::Argument { function: "section_metrics", arg: "grid", accepted: "four samples per cell" };
+            let v00 = *values.get(row0 + ix_us).ok_or(invalid)?;
+            let v10 = *values.get(row0 + ix_us + 1).ok_or(invalid)?;
+            let v11 = *values.get(row1 + ix_us + 1).ok_or(invalid)?;
+            let v01 = *values.get(row1 + ix_us).ok_or(invalid)?;
 
             let m0: u8 = if v00 <= 0.0 { 1 } else { 0 };
             let m1: u8 = if v10 <= 0.0 { 2 } else { 0 };
@@ -1018,7 +1030,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
 
                 let id_a = edge_id(ea, row0 + ix_us, nx_us, total_samples);
                 let id_b = edge_id(eb, row0 + ix_us, nx_us, total_samples);
-                uf_union(&mut parent, &mut rank, id_a, id_b);
+                uf_union(&mut parent, &mut rank, id_a, id_b)?;
             }
         }
     }
@@ -1028,8 +1040,8 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     }
 
     let mut loop_count = 0u32;
-    for k in 0..edge_table_len {
-        if rank[k] != 0 && parent[k] == k {
+    for (k, (&active, &root)) in rank.iter().zip(parent.iter()).enumerate() {
+        if active != 0 && root == k {
             loop_count += 1;
         }
     }

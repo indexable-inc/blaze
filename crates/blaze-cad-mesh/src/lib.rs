@@ -51,9 +51,7 @@
 //! its input or by a field of [`MeshLimits`]; nothing recurses.
 
 #![no_std]
-// `core_float_math`: `core::f64::math::sqrt` and `round_ties_even` (correctly rounded IEEE
-// operations, the same on every target) in a `no_std` crate.
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -64,6 +62,28 @@
 
 #[cfg(test)]
 extern crate std;
+
+use blaze_own::AllocFailure;
+
+#[inline]
+fn column_overflow(len: usize, index: usize) -> AllocFailure {
+    AllocFailure::CapacityOverflow {
+        what: "mesh column index",
+        len,
+        additional: index.saturating_sub(len).saturating_add(1),
+    }
+}
+
+#[inline]
+fn item<T: Copy>(column: &[T], index: usize) -> Result<T, AllocFailure> {
+    column.get(index).copied().ok_or_else(|| column_overflow(column.len(), index))
+}
+
+#[inline]
+fn slot<T>(column: &mut [T], index: usize) -> Result<&mut T, AllocFailure> {
+    let len = column.len();
+    column.get_mut(index).ok_or_else(|| column_overflow(len, index))
+}
 
 pub mod bake;
 pub mod cache;

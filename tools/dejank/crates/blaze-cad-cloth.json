@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-cloth",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -122,6 +122,7 @@
     "H230 (#4083) audited bit-for-bit export/simulation determinism, cross-crate signature parity, and Stage-0 compatibility; hardened welded-edge determinism, embedded GLB buffer checks, and SVG scaling/sanitization (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace three first_chunk and two div_ceil calls. Read little-endian words and GLB headers with checked slice prefixes. Round grain word and panel row counts with usize quotients and remainder flags. Reviewed gltf_io.rs, grain.rs, pattern.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 Reviewed field, mesh, output, picture, math and allocator APIs. References to midpoint occur only in comments and diagnostics. No source changes. Static review only. No builds or tests ran."
+    "H279 Reviewed field, mesh, output, picture, math and allocator APIs. References to midpoint occur only in comments and diagnostics. No source changes. Static review only. No builds or tests ran.",
+    "H326 reviewed all six safe-by-default rules. Checked garment, simulation, skin and GLB accesses and numeric conversions, bounded generated storage and validated accessor alignment and finite output. Static review only, no builds or tests."
   ]
 }

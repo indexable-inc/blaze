@@ -104,7 +104,7 @@ pub struct ProfileWithHoles<'s> {
 fn gear_radius(teeth: u32, module: Length, quarter_adjustment: i8) -> Length {
     let quarters = (2 * i128::from(teeth) + i128::from(quarter_adjustment)) * i128::from(module.as_nm());
     let nm = if quarters < 0 { quarters - 2 } else { quarters + 2 } / 4;
-    Length::nm(nm.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+    Length::nm(i64::try_from(nm).unwrap_or(if nm < 0 { i64::MIN } else { i64::MAX }))
 }
 
 /// Pitch radius `m * z / 2` of an ISO spur gear.

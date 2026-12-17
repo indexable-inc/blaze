@@ -51,13 +51,13 @@ impl Shape {
         match *self {
             Shape::HalfSpace => (1, [0; 4]),
             Shape::Sphere { r } => (2, [r, 0, 0, 0]),
-            Shape::Box { half, round } => (3, [half[0], half[1], half[2], round]),
+            Shape::Box { half: [x, y, z], round } => (3, [x, y, z, round]),
             Shape::Cylinder { r, half_h } => (4, [r, half_h, 0, 0]),
             Shape::Capsule { r, half_h } => (5, [r, half_h, 0, 0]),
             Shape::Cone { r0, r1, half_h } => (6, [r0, r1, half_h, 0]),
             Shape::Torus { big, small } => (7, [big, small, 0, 0]),
-            Shape::Ellipsoid { radii } => (8, [radii[0], radii[1], radii[2], 0]),
-            Shape::Superellipsoid { radii, e_ppm } => (9, [radii[0], radii[1], radii[2], e_ppm]),
+            Shape::Ellipsoid { radii: [x, y, z] } => (8, [x, y, z, 0]),
+            Shape::Superellipsoid { radii: [x, y, z], e_ppm } => (9, [x, y, z, e_ppm]),
             Shape::Gyroid { period, thickness } => (10, [period, thickness, 0, 0]),
         }
     }

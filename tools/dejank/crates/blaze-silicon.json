@@ -1,7 +1,7 @@
 {
   "crate": "blaze-silicon",
   "status": "clean",
-  "wave": 6,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -98,6 +98,24 @@
         "crates/blaze-silicon/src/rt.rs",
         "crates/blaze-silicon/src/window.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H326",
+      "severity": "P1",
+      "summary": "Check GPU descriptor alignment, readback slots and numeric conversions.",
+      "mechanism": "Validate GPU bases, store the last ring slot separately, destructure FP16 pairs, and use bounded conversions for counters, dimensions, ratios and input events. Preserve ABI checks with compile-time array lengths.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/ane.rs",
+        "crates/blaze-silicon/src/fp16.rs",
+        "crates/blaze-silicon/src/gpu_backend.rs",
+        "crates/blaze-silicon/src/graph.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/probe_live.rs",
+        "crates/blaze-silicon/src/rt.rs",
+        "crates/blaze-silicon/src/window.rs"
+      ]
     }
   ],
   "open": [],
@@ -114,6 +132,7 @@
     "H230 (#4083) audited Metal command/pipeline/resource lifetime safety, determinism, workspace signature parity, and Stage-0 compatibility; hardened device-ownership/aliasing/hazard/VRAM/ZST-root checks and removed Stage-0 slice/alignment traps (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Migrate the Metal zero-copy test to scoped GPU access and remove Stage-0 incompatibilities. Check exact length errors for shared and mutable byte callbacks and reacquire the same mapping for writing after nested reads end. Replace five array chunk calls with exact chunk iterators, four divisibility checks with remainders, two ceiling divisions with overflow-safe quotient and remainder arithmetic, and one Option check with map_or. Reviewed abi_driver.rs, ane.rs, gpu_backend.rs, metal.rs, probe_live.rs, tests.rs.",
     "H255 source audit — 0 release_unified_slice callers remain in blaze-silicon and 0 borrow_unified_bytes callers remain, including mutable variants. Verification was static only. No compilation or tests ran.",
-    "H279 (P2) Kept native C string literals. Replaced is_aligned with address remainders against the alignment of Self in abi.rs and T at both metal.rs sites. In objc.rs, test_archive_dir finds the first NUL and validates UTF-8. Two pre-existing CStr::from_bytes_with_nul calls remain in the macOS ane.rs test to supply checked paths to staging_dir. In rt.rs, a four-byte suffix pattern replaces last_chunk. In gpu_backend.rs, MetalGpuBackend::perform marks Out linear and deliver consuming to match Handler. Static review only. No builds or tests ran."
+    "H279 (P2) Kept native C string literals. Replaced is_aligned with address remainders against the alignment of Self in abi.rs and T at both metal.rs sites. In objc.rs, test_archive_dir finds the first NUL and validates UTF-8. Two pre-existing CStr::from_bytes_with_nul calls remain in the macOS ane.rs test to supply checked paths to staging_dir. In rt.rs, a four-byte suffix pattern replaces last_chunk. In gpu_backend.rs, MetalGpuBackend::perform marks Out linear and deliver consuming to match Handler. Static review only. No builds or tests ran.",
+    "H326 Check GPU descriptor alignment, readback slots and numeric conversions. Static review of all six production safety rules only. No compilation or tests ran."
   ]
 }

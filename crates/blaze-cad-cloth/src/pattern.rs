@@ -12,6 +12,7 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, round, sin};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
@@ -43,23 +44,27 @@ pub enum Curve2D {
 }
 
 impl Curve2D {
+    const fn point([x, y]: [f64; 2]) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
     #[inline]
     pub const fn line(p0: [f64; 2], p1: [f64; 2]) -> Self {
-        Self::Line { p0: Vec2::new(p0[0], p0[1]), p1: Vec2::new(p1[0], p1[1]) }
+        Self::Line { p0: Self::point(p0), p1: Self::point(p1) }
     }
 
     #[inline]
     pub const fn quad(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> Self {
-        Self::Quad { p0: Vec2::new(p0[0], p0[1]), p1: Vec2::new(p1[0], p1[1]), p2: Vec2::new(p2[0], p2[1]) }
+        Self::Quad { p0: Self::point(p0), p1: Self::point(p1), p2: Self::point(p2) }
     }
 
     #[inline]
     pub const fn cubic(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Self {
         Self::Cubic {
-            p0: Vec2::new(p0[0], p0[1]),
-            p1: Vec2::new(p1[0], p1[1]),
-            p2: Vec2::new(p2[0], p2[1]),
-            p3: Vec2::new(p3[0], p3[1]),
+            p0: Self::point(p0),
+            p1: Self::point(p1),
+            p2: Self::point(p2),
+            p3: Self::point(p3),
         }
     }
 
@@ -104,11 +109,11 @@ impl Curve2D {
         match *self {
             Self::Line { p0, p1 } => (p1 - p0).length(),
             Self::Quad { .. } | Self::Cubic { .. } => {
-                const STEPS: usize = 32;
+                const STEPS: u32 = 32;
                 let mut total = 0.0;
                 let mut prev = self.start();
                 for i in 1..=STEPS {
-                    let t = (i as f64) / (STEPS as f64);
+                    let t = f64::from(i) / f64::from(STEPS);
                     let cur = self.eval(t);
                     total += (cur - prev).length();
                     prev = cur;
@@ -138,16 +143,18 @@ impl Curve2D {
                 }, scale)
             }
         };
-        const LUT: usize = 32;
-        let mut cum = [0.0f64; LUT + 1];
+        const LUT: u32 = 32;
+        let mut cum = [0.0f64; idx(LUT)];
+        let steps = f64::from(LUT);
         let mut prev = scaled.start();
-        for i in 1..=LUT {
-            let t = (i as f64) / (LUT as f64);
+        let mut total = 0.0;
+        for (i, end) in (1u32..).zip(cum.iter_mut()) {
+            let t = f64::from(i) / steps;
             let cur = scaled.eval(t);
-            cum[i] = cum[i - 1] + (cur - prev).length();
+            total += (cur - prev).length();
+            *end = total;
             prev = cur;
         }
-        let total = cum[LUT];
         if !total.is_finite() {
             return self.eval(frac);
         }
@@ -156,14 +163,16 @@ impl Curve2D {
             return self.start();
         }
         let target = frac * total;
-        let mut lo = 0usize;
-        while lo + 1 < LUT && cum[lo + 1] < target {
-            lo += 1;
+        let mut start = 0.0;
+        for (lo, end) in (0u32..).zip(cum) {
+            if end >= target {
+                let seg = end - start;
+                let alpha = if seg > tolerance { (target - start) / seg } else { 0.0 };
+                return self.eval((f64::from(lo) + alpha) / steps);
+            }
+            start = end;
         }
-        let seg = cum[lo + 1] - cum[lo];
-        let alpha = if seg > tolerance { (target - cum[lo]) / seg } else { 0.0 };
-        let t = ((lo as f64) + alpha) / (LUT as f64);
-        self.eval(t)
+        self.end()
     }
 }
 
@@ -436,13 +445,13 @@ impl<'a> PanelSpec<'a> {
         // Count the endpoint in the same u32 domain as grid vertices. A saturated
         // segment total cannot represent a full side, even on a 64-bit host.
         let count = self.side_segments(side);
-        let vertices = count.checked_add(1).filter(|&n| n as usize <= MAX_ELEMENTS)
-            .ok_or(AllocFailure::CapacityOverflow { what: "panel side", len: count as usize, additional: 1 })?;
-        points.try_reserve_exact(vertices as usize)?;
+        let vertices = count.checked_add(1).filter(|&n| idx(n) <= MAX_ELEMENTS)
+            .ok_or(AllocFailure::CapacityOverflow { what: "panel side", len: idx(count), additional: 1 })?;
+        points.try_reserve_exact(idx(vertices))?;
         for edge in self.side_edges(side) {
             let first = if points.is_empty() { 0 } else { 1 };
             for k in first..=edge.segments {
-                let fraction = k as f64 / edge.segments.max(1) as f64;
+                let fraction = f64::from(k) / f64::from(edge.segments.max(1));
                 crate::push(&mut points, edge.curve.eval_arc_fraction(fraction))?;
             }
         }
@@ -457,7 +466,7 @@ impl<'a> PanelSpec<'a> {
             let end = offset.saturating_add(e.segments);
             if k <= end || idx + 1 == edges.len() {
                 let local = k.saturating_sub(offset);
-                let frac = if e.segments == 0 { 0.0 } else { (local as f64) / (e.segments as f64) };
+                let frac = if e.segments == 0 { 0.0 } else { f64::from(local) / f64::from(e.segments) };
                 return e.curve.eval_arc_fraction(frac.clamp(0.0, 1.0));
             }
             offset = end;
@@ -616,15 +625,16 @@ impl<'a> PatternIndex<'a> {
         }
         index.panels.sort_unstable_by_key(|p| p.0);
         index.edges.sort_unstable_by_key(|e| e.0);
-        for pair in index.panels.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(SeamEaseFinding::DuplicatePanel { panel: pair[0].0 });
+        for (a, b) in index.panels.iter().zip(index.panels.iter().skip(1)) {
+            if a.0 == b.0 {
+                return Err(SeamEaseFinding::DuplicatePanel { panel: a.0 });
             }
         }
-        for pair in index.edges.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                let (i, edge) = pair[0].0;
-                return Err(SeamEaseFinding::InvalidEdge { panel: patterns.panels[i].name, edge });
+        for (a, b) in index.edges.iter().zip(index.edges.iter().skip(1)) {
+            if a.0 == b.0 {
+                let (i, edge) = a.0;
+                let panel = patterns.panels.get(i).map_or("<invalid panel index>", |p| p.name);
+                return Err(SeamEaseFinding::InvalidEdge { panel, edge });
             }
         }
         Ok(index)
@@ -632,14 +642,14 @@ impl<'a> PatternIndex<'a> {
 
     pub(crate) fn panel(&self, name: &str) -> Option<usize> {
         match self.panels.binary_search_by(|p| p.0.cmp(name)) {
-            Ok(i) => Some(self.panels[i].1),
+            Ok(i) => self.panels.get(i).map(|p| p.1),
             Err(_) => None,
         }
     }
 
     pub(crate) fn edge(&self, panel: usize, name: &str) -> Option<(Side, u32, &'a SubEdge)> {
         let Ok(i) = self.edges.binary_search_by(|e| e.0.cmp(&(panel, name))) else { return None };
-        let (_, side, offset, edge) = self.edges[i];
+        let &(_, side, offset, edge) = self.edges.get(i)?;
         Some((side, offset, edge))
     }
 }
@@ -704,14 +714,16 @@ impl BytePut<'_> {
 /// grainlines, outlines, and panel names so patterns can be visually audited in 2D before draping.
 pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
     let mut out = BytePut::new(alloc);
-    let cols = 4usize;
+    let cols = 4u32;
     let cell_w = 620.0f64; // mm
     let cell_h = 1120.0f64; // mm
     let margin = 45.0f64; // mm
-    let count = patterns.panels.len();
-    let rows = count / cols + usize::from(count % cols != 0);
-    let width = (cols as f64) * cell_w + 2.0 * margin;
-    let height = (rows.max(1) as f64) * cell_h + 2.0 * margin;
+    let count = u32::try_from(patterns.panels.len()).map_err(|_| AllocFailure::CapacityOverflow {
+        what: "SVG panels", len: 0, additional: patterns.panels.len(),
+    })?;
+    let rows = count / cols + u32::from(count % cols != 0);
+    let width = f64::from(cols) * cell_w + 2.0 * margin;
+    let height = f64::from(rows.max(1)) * cell_h + 2.0 * margin;
 
     out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
     out.push_f64(width);
@@ -726,21 +738,21 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     // Panel names may share a single backing string but are escaped on every use.
     let mut name_bytes = MAX_ELEMENTS;
     let mut remaining = MAX_ELEMENTS;
-    for (idx, panel) in patterns.panels.iter().enumerate() {
+    for (index, panel) in (0..count).zip(patterns.panels.iter()) {
         name_bytes = name_bytes.checked_sub(panel.name.len()).ok_or(AllocFailure::CapacityOverflow {
             what: "SVG panel names", len: MAX_ELEMENTS - name_bytes, additional: panel.name.len(),
         })?;
         for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
-            let count = panel.side_segments(side) as usize;
+            let count = idx(panel.side_segments(side));
             remaining = remaining.checked_sub(count).and_then(|n| n.checked_sub(1))
                 .ok_or(AllocFailure::CapacityOverflow {
                     what: "SVG pattern samples", len: MAX_ELEMENTS - remaining, additional: count.saturating_add(1),
                 })?;
         }
-        let col = idx % cols;
-        let row = idx / cols;
-        let ox = margin + (col as f64) * cell_w + cell_w * 0.5;
-        let oy = margin + (row as f64) * cell_h + cell_h * 0.5;
+        let col = index % cols;
+        let row = index / cols;
+        let ox = margin + f64::from(col) * cell_w + cell_w * 0.5;
+        let oy = margin + f64::from(row) * cell_h + cell_h * 0.5;
 
         // Compute 2D bounding box in metres.
         let mut min_u = f64::INFINITY;
@@ -773,7 +785,7 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         let cv = 0.5 * min_v + 0.5 * max_v;
 
         let colour = patterns.fabrics.get(panel.fabric_idx).map(|f| f.base_colour).unwrap_or([0.5, 0.5, 0.5]);
-        let [r, g, b] = colour.map(|v| if v.is_finite() { (v.clamp(0.0, 1.0) * 255.0) as u32 } else { 0 });
+        let [r, g, b] = colour.map(|v| if v.is_finite() { crate::trunc_i64(v.clamp(0.0, 1.0) * 255.0) } else { 0 });
 
         out.push_str("<path d=\"");
         let mut first = true;
@@ -793,11 +805,11 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
             emit_pt(p, &mut first, &mut out);
         }
         out.push_str("Z\" fill=\"rgb(");
-        let _ = out.int(r as u64);
+        let _ = out.int(r);
         out.push_str(",");
-        let _ = out.int(g as u64);
+        let _ = out.int(g);
         out.push_str(",");
-        let _ = out.int(b as u64);
+        let _ = out.int(b);
         out.push_str(")\" fill-opacity=\"0.22\" stroke=\"#1f242d\" stroke-width=\"1.8\"/>\n");
 
         // Grainline vertical arrow at panel centre.

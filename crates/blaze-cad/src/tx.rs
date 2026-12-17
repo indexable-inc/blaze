@@ -8,6 +8,7 @@
 #![blaze::sans_io]
 
 use blaze_own::{Alloc, DropWith, cap::CompactVec};
+use core::ops::Range;
 
 use crate::{Model, ModelError, Part, PartFeature};
 
@@ -22,6 +23,16 @@ struct CheckpointSpan {
     parts_end: u32,
     features_start: u32,
     features_end: u32,
+}
+
+impl CheckpointSpan {
+    fn parts(self) -> Result<Range<usize>, core::num::TryFromIntError> {
+        Ok(usize::try_from(self.parts_start)?..usize::try_from(self.parts_end)?)
+    }
+
+    fn features(self) -> Result<Range<usize>, core::num::TryFromIntError> {
+        Ok(usize::try_from(self.features_start)?..usize::try_from(self.features_end)?)
+    }
 }
 
 /// Zero-stored-allocator copy-on-write scene transaction stack over immutable [`Part`] slices.
@@ -56,7 +67,7 @@ impl ModelTx {
     /// Number of active checkpoints on the stack.
     pub fn depth(&self) -> u32 {
         // CompactVec stores its length in a u32.
-        self.checkpoints.len() as u32
+        u32::try_from(self.checkpoints.len()).unwrap_or(u32::MAX)
     }
 
     /// Whether no checkpoints are currently saved.
@@ -120,7 +131,8 @@ impl ModelTx {
             Err(_) => return None,
         };
         let span = stack.get(idx)?;
-        self.parts_pool.as_slice().get(span.parts_start as usize..span.parts_end as usize)
+        let Ok(parts) = span.parts() else { return None };
+        self.parts_pool.as_slice().get(parts)
     }
 
     fn restore(
@@ -129,29 +141,34 @@ impl ModelTx {
         span: CheckpointSpan,
         function: &'static str,
         arg: &'static str,
-    ) -> Result<(), ModelError> {
+    ) -> Result<(Range<usize>, Range<usize>), ModelError> {
         let invalid = || ModelError::Argument { function, arg, accepted: "a valid checkpoint slice" };
-        let parts = self.parts_pool.as_slice().get(span.parts_start as usize..span.parts_end as usize).ok_or_else(invalid)?;
-        let features = self.features_pool.as_slice().get(span.features_start as usize..span.features_end as usize).ok_or_else(invalid)?;
-        model.restore_snapshot(parts, features)
+        let parts = span.parts().map_err(|_| invalid())?;
+        let features = span.features().map_err(|_| invalid())?;
+        model.restore_snapshot(
+            self.parts_pool.as_slice().get(parts.clone()).ok_or_else(invalid)?,
+            self.features_pool.as_slice().get(features.clone()).ok_or_else(invalid)?,
+        )?;
+        Ok((parts, features))
     }
 
     /// Restores `model` to checkpoint `id` and discards any checkpoints created after `id`
     /// (keeping `id` on top of the stack so it can be rolled back to again).
     pub fn rollback(&mut self, model: &mut Model<'_>, id: CheckpointId) -> Result<(), ModelError> {
         let stack = self.checkpoints.as_slice();
-        let idx = stack.binary_search_by_key(&id, |span| span.id).map_err(|_| ModelError::Argument {
+        let invalid = ModelError::Argument {
             function: "ModelTx::rollback",
             arg: "id",
             accepted: "a live CheckpointId",
-        })?;
-        let span = stack[idx];
-        self.restore(model, span, "ModelTx::rollback", "id")?;
+        };
+        let idx = stack.binary_search_by_key(&id, |span| span.id).map_err(|_| invalid)?;
+        let span = *stack.get(idx).ok_or(invalid)?;
+        let (parts, features) = self.restore(model, span, "ModelTx::rollback", "id")?;
 
         // Truncate strictly newer checkpoints while keeping `id` intact.
         self.checkpoints.truncate(idx + 1);
-        self.parts_pool.truncate(span.parts_end as usize);
-        self.features_pool.truncate(span.features_end as usize);
+        self.parts_pool.truncate(parts.end);
+        self.features_pool.truncate(features.end);
         Ok(())
     }
 
@@ -162,11 +179,11 @@ impl ModelTx {
         let Some(&span) = self.checkpoints.as_slice().last() else {
             return Ok(false);
         };
-        self.restore(model, span, "ModelTx::undo", "top")?;
+        let (parts, features) = self.restore(model, span, "ModelTx::undo", "top")?;
 
         self.checkpoints.truncate(self.checkpoints.len() - 1);
-        self.parts_pool.truncate(span.parts_start as usize);
-        self.features_pool.truncate(span.features_start as usize);
+        self.parts_pool.truncate(parts.start);
+        self.features_pool.truncate(features.start);
         Ok(true)
     }
 

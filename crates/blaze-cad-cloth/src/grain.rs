@@ -12,6 +12,7 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin, sqrt};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Vec};
@@ -19,7 +20,7 @@ use blaze_units::Length;
 
 use crate::collider::MeshCollider;
 use crate::detail::{GarmentMesh, PanelKind, finite_point, finite_uv};
-use crate::{ClothError, push};
+use crate::{ClothError, at, at_mut, push};
 
 /// Physical fabric grainline orientation and completely independent texture UV transform.
 ///
@@ -76,10 +77,9 @@ impl FabricGrain {
             let s = sin(self.uv_rotation_rad);
             (bx * c - by * s, bx * s + by * c)
         };
-        Vec2::new(
-            rx * self.uv_scale[0] + self.uv_offset[0],
-            ry * self.uv_scale[1] + self.uv_offset[1],
-        )
+        let [sx, sy] = self.uv_scale;
+        let [ox, oy] = self.uv_offset;
+        Vec2::new(rx * sx + ox, ry * sy + oy)
     }
 }
 
@@ -173,10 +173,12 @@ pub fn set_garment_texture_uv_transform(
     }
     let c = cos(rotation_rad);
     let s = sin(rotation_rad);
+    let [sx, sy] = scale;
+    let [ox, oy] = offset;
     let xform = |uv: Vec2| -> Vec2 {
         let rx = uv.x * c - uv.y * s;
         let ry = uv.x * s + uv.y * c;
-        Vec2::new(rx * scale[0] + offset[0], ry * scale[1] + offset[1])
+        Vec2::new(rx * sx + ox, ry * sy + oy)
     };
 
     // Mark all selected vertices in one triangle pass. Validate the transformed values
@@ -198,26 +200,28 @@ pub fn set_garment_texture_uv_transform(
             push(&mut bits, 0u64)?;
         }
         for (tri, &id) in garment.triangles.iter().zip(garment.tri_panel.iter()) {
-            let panel = &garment.panels[id as usize];
+            let panel = at(&garment.panels, usize::from(id))?;
             if panel.name == target {
                 for &index in tri {
-                    let v = index as usize;
+                    let v = idx(index);
                     if v >= n {
                         return Err(ClothError::Invalid("UV vertex index"));
                     }
-                    bits[v >> 6] |= 1u64 << (v & 63);
+                    *at_mut(&mut bits, v >> 6)? |= 1u64 << (v & 63);
                 }
             }
         }
     }
-    let selected = |i: usize| panel_name.is_none() || bits[i >> 6] & (1u64 << (i & 63)) != 0;
+    let selected = |i: usize| -> Result<bool, ClothError> {
+        Ok(panel_name.is_none() || at(&bits, i >> 6)? & (1u64 << (i & 63)) != 0)
+    };
     for (i, &uv) in garment.uvs.iter().enumerate() {
-        if selected(i) && !finite_uv(xform(uv)) {
+        if selected(i)? && !finite_uv(xform(uv)) {
             return Err(ClothError::Invalid("UV transform overflow"));
         }
     }
     for (i, uv) in garment.uvs.iter_mut().enumerate() {
-        if selected(i) {
+        if selected(i)? {
             *uv = xform(*uv);
         }
     }
@@ -394,19 +398,19 @@ pub fn measure_cloth_strain_planted<'a>(
     let mut compressed_count = 0u32;
 
     for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-        let a = ia as usize;
-        let b = ib as usize;
-        let c = ic as usize;
-        let panel_id = garment.tri_panel[ti];
+        let a = idx(ia);
+        let b = idx(ib);
+        let c = idx(ic);
+        let panel_id = at(&garment.tri_panel, ti)?;
         let (st, valid) = eval_tri_strain(
-            ti as u32,
+            u32::try_from(ti).map_err(|_| ClothError::Invalid("strain triangle index"))?,
             panel_id,
-            positions[a],
-            positions[b],
-            positions[c],
-            rest_coords[a],
-            rest_coords[b],
-            rest_coords[c],
+            at(positions, a)?,
+            at(positions, b)?,
+            at(positions, c)?,
+            at(rest_coords, a)?,
+            at(rest_coords, b)?,
+            at(rest_coords, c)?,
         )?;
         push(&mut triangles, st)?;
 
@@ -414,7 +418,7 @@ pub fn measure_cloth_strain_planted<'a>(
             continue;
         }
 
-        if garment.panels[panel_id as usize].kind == PanelKind::Hardware {
+        if at(&garment.panels, usize::from(panel_id))?.kind == PanelKind::Hardware {
             continue;
         }
 
@@ -434,30 +438,29 @@ pub fn measure_cloth_strain_planted<'a>(
             compressed_count += 1;
         }
 
-        if let Some(ps) = panels.get_mut(panel_id as usize) {
-            ps.triangles += 1;
-            if is_taut {
-                ps.taut_triangles += 1;
-            }
-            if is_compressed {
-                ps.compressed_triangles += 1;
-            }
-            if st.warp_stretch > ps.max_warp_stretch {
-                ps.max_warp_stretch = st.warp_stretch;
-            }
-            if st.warp_stretch < ps.min_warp_stretch {
-                ps.min_warp_stretch = st.warp_stretch;
-            }
-            if st.principal_min < ps.min_principal_stretch {
-                ps.min_principal_stretch = st.principal_min;
-            }
-            ps.mean_area_ratio += st.area_ratio;
+        let ps = at_mut(&mut panels, usize::from(panel_id))?;
+        ps.triangles += 1;
+        if is_taut {
+            ps.taut_triangles += 1;
         }
+        if is_compressed {
+            ps.compressed_triangles += 1;
+        }
+        if st.warp_stretch > ps.max_warp_stretch {
+            ps.max_warp_stretch = st.warp_stretch;
+        }
+        if st.warp_stretch < ps.min_warp_stretch {
+            ps.min_warp_stretch = st.warp_stretch;
+        }
+        if st.principal_min < ps.min_principal_stretch {
+            ps.min_principal_stretch = st.principal_min;
+        }
+        ps.mean_area_ratio += st.area_ratio;
     }
 
     for ps in panels.iter_mut() {
         if ps.triangles > 0 {
-            ps.mean_area_ratio /= ps.triangles as f64;
+            ps.mean_area_ratio /= f64::from(ps.triangles);
         } else {
             ps.min_warp_stretch = 1.0;
             ps.min_principal_stretch = 1.0;
@@ -489,7 +492,7 @@ pub fn relax_compression_zones<'a>(
     opts: KneeGatherOpts<'a, '_>,
 ) -> Result<Vec<Vec3, Alloc<'a>>, ClothError> {
     let n_verts = posed_positions.len();
-    if opts.iterations as usize > crate::MAX_ITERATIONS {
+    if idx(opts.iterations) > crate::MAX_ITERATIONS {
         return Err(ClothError::Invalid("compression iteration limit"));
     }
     if !garment.valid_topology() || n_verts != garment.positions.len()
@@ -523,21 +526,21 @@ pub fn relax_compression_zones<'a>(
     }
 
     for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-        if garment.tri_layer[ti] > 2 {
+        if at(&garment.tri_layer, ti)? > 2 {
             continue;
         }
         let ra = garment.weld_of(ia);
         let rb = garment.weld_of(ib);
         let rc = garment.weld_of(ic);
         for root in [ra, rb, rc] {
-            if garment.rigid_anchor[root as usize].is_none() {
-                is_soft_root[root as usize] = true;
+            if at(&garment.rigid_anchor, idx(root))?.is_none() {
+                *at_mut(&mut is_soft_root, idx(root))? = true;
             }
         }
         for (u, v, ru, rv) in [(ia, ib, ra, rb), (ib, ic, rb, rc), (ic, ia, rc, ra)] {
             if ru != rv {
                 let (lo, hi) = if ru < rv { (ru, rv) } else { (rv, ru) };
-                let rl = (garment.rest_pos_m[v as usize] - garment.rest_pos_m[u as usize]).length();
+                let rl = (at(&garment.rest_pos_m, idx(v))? - at(&garment.rest_pos_m, idx(u))?).length();
                 if !rl.is_finite() {
                     return Err(ClothError::Invalid("non-finite rest length"));
                 }
@@ -551,36 +554,44 @@ pub fn relax_compression_zones<'a>(
     raw_edges.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then_with(|| x.2.total_cmp(&y.2)));
 
     let mut edges = Vec::new_in(opts.scratch);
-    let mut idx = 0usize;
-    while idx < raw_edges.len() {
-        let (lo, hi, _) = raw_edges[idx];
-        let mut end = idx + 1;
-        let mut rl_sum = raw_edges[idx].2;
-        while end < raw_edges.len() && raw_edges[end].0 == lo && raw_edges[end].1 == hi {
-            rl_sum += raw_edges[end].2;
-            end += 1;
+    let mut sorted = raw_edges.iter().copied().peekable();
+    while let Some((lo, hi, mut rl_sum)) = sorted.next() {
+        // At most three edges per triangle and MAX_ELEMENTS triangles.
+        let mut count = 1u32;
+        while let Some((_, _, length)) = sorted.next_if(|&(a, b, _)| (a, b) == (lo, hi)) {
+            rl_sum += length;
+            count += 1;
         }
-        let rl_avg = rl_sum / ((end - idx) as f64);
+        let rl_avg = rl_sum / f64::from(count);
+        if !rl_avg.is_finite() {
+            return Err(ClothError::Invalid("compression rest length overflow"));
+        }
         push(&mut edges, RestEdge { a: lo, b: hi, rest_len: rl_avg })?;
-        idx = end;
     }
 
     // Reuse the per-root accumulation buffers across relaxation passes.
-    let mut vert_normals = Vec::new_in(opts.scratch);
-    let mut vert_comp = Vec::new_in(opts.scratch);
-    let mut vert_taut = Vec::new_in(opts.scratch);
-    let mut vert_tri_cnt = Vec::new_in(opts.scratch);
-    let mut vert_cdir = Vec::new_in(opts.scratch);
-    let mut nbr_sum = Vec::new_in(opts.scratch);
-    let mut nbr_cnt = Vec::new_in(opts.scratch);
+    #[derive(Clone, Copy)]
+    struct Gather {
+        normal: Vec3,
+        comp: f64,
+        taut: f64,
+        triangles: u32,
+        direction: Vec3,
+        neighbor_sum: Vec3,
+        neighbors: u32,
+    }
+    let empty = Gather {
+        normal: Vec3::ZERO,
+        comp: 0.0,
+        taut: 0.0,
+        triangles: 0,
+        direction: Vec3::ZERO,
+        neighbor_sum: Vec3::ZERO,
+        neighbors: 0,
+    };
+    let mut gathered = Vec::new_in(opts.scratch);
     for _ in 0..n_verts {
-        push(&mut vert_normals, Vec3::ZERO)?;
-        push(&mut vert_comp, 0.0f64)?;
-        push(&mut vert_taut, 0.0f64)?;
-        push(&mut vert_tri_cnt, 0u64)?;
-        push(&mut vert_cdir, Vec3::ZERO)?;
-        push(&mut nbr_sum, Vec3::ZERO)?;
-        push(&mut nbr_cnt, 0u32)?;
+        push(&mut gathered, empty)?;
     }
 
     let taut_k = opts.taut_stiffness.clamp(0.05, 1.0);
@@ -589,67 +600,62 @@ pub fn relax_compression_zones<'a>(
     let min_body_clear_m = 0.002;
 
     for _iter in 0..opts.iterations {
-        for i in 0..n_verts {
-            vert_normals[i] = Vec3::ZERO;
-            vert_comp[i] = 0.0;
-            vert_taut[i] = 0.0;
-            vert_tri_cnt[i] = 0;
-            vert_cdir[i] = Vec3::ZERO;
-            nbr_sum[i] = Vec3::ZERO;
-            nbr_cnt[i] = 0;
-        }
+        gathered.fill(empty);
 
         // 1. Evaluate per-triangle physical strain from `rest_pos_m` and smooth normals.
         for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-            if garment.tri_layer[ti] > 2 {
+            if at(&garment.tri_layer, ti)? > 2 {
                 continue;
             }
-            let ra = garment.weld_of(ia) as usize;
-            let rb = garment.weld_of(ib) as usize;
-            let rc = garment.weld_of(ic) as usize;
-            let pa = pos[ra];
-            let pb = pos[rb];
-            let pc = pos[rc];
+            let ra = idx(garment.weld_of(ia));
+            let rb = idx(garment.weld_of(ib));
+            let rc = idx(garment.weld_of(ic));
+            let pa = at(&pos, ra)?;
+            let pb = at(&pos, rb)?;
+            let pc = at(&pos, rc)?;
             let fnrm = (pb - pa).cross(pc - pa);
-            vert_normals[ra] = vert_normals[ra] + fnrm;
-            vert_normals[rb] = vert_normals[rb] + fnrm;
-            vert_normals[rc] = vert_normals[rc] + fnrm;
+            for r in [ra, rb, rc] {
+                let g = at_mut(&mut gathered, r)?;
+                g.normal = g.normal + fnrm;
+            }
 
             let (st, valid) = eval_tri_strain(
-                ti as u32,
-                garment.tri_panel[ti],
+                u32::try_from(ti).map_err(|_| ClothError::Invalid("strain triangle index"))?,
+                at(&garment.tri_panel, ti)?,
                 pa,
                 pb,
                 pc,
-                garment.rest_pos_m[ia as usize],
-                garment.rest_pos_m[ib as usize],
-                garment.rest_pos_m[ic as usize],
+                at(&garment.rest_pos_m, idx(ia))?,
+                at(&garment.rest_pos_m, idx(ib))?,
+                at(&garment.rest_pos_m, idx(ic))?,
             )?;
             if valid {
                 let comp = (0.96 - st.principal_min).max(0.0);
                 let taut = (st.warp_stretch - 1.0).max(0.0);
                 for r in [ra, rb, rc] {
-                    vert_comp[r] += comp;
-                    vert_taut[r] += taut;
-                    vert_cdir[r] = vert_cdir[r] + st.compression_dir_world * comp;
-                    vert_tri_cnt[r] += 1;
+                    let g = at_mut(&mut gathered, r)?;
+                    g.comp += comp;
+                    g.taut += taut;
+                    g.direction = g.direction + st.compression_dir_world * comp;
+                    // Each of at most MAX_ELEMENTS triangles contributes at most three times.
+                    g.triangles += 1;
                 }
             }
         }
-        for i in 0..n_verts {
-            let l = vert_normals[i].length();
+        for g in gathered.iter_mut() {
+            let l = g.normal.length();
             if !l.is_finite() {
                 return Err(ClothError::Invalid("compression normal overflow"));
             }
-            vert_normals[i] = if l > 1e-12 {
-                vert_normals[i] * (1.0 / l)
+            g.normal = if l > 1e-12 {
+                g.normal * (1.0 / l)
             } else {
                 Vec3::new(0.0, 0.0, -1.0)
             };
-            if vert_tri_cnt[i] > 0 {
-                let inv = 1.0 / (vert_tri_cnt[i] as f64);
-                vert_comp[i] *= inv;
-                vert_taut[i] *= inv;
+            if g.triangles > 0 {
+                let inv = 1.0 / f64::from(g.triangles);
+                g.comp *= inv;
+                g.taut *= inv;
             }
         }
 
@@ -658,12 +664,14 @@ pub fn relax_compression_zones<'a>(
         //    - Compressed edges (`d < rest_len`) yield softly `(1 - gather_damping)` so excess
         //      fabric gathers into compact folds instead of ballooning outward!
         for e in edges.iter() {
-            let ia = e.a as usize;
-            let ib = e.b as usize;
-            if !is_soft_root[ia] || !is_soft_root[ib] {
+            let ia = idx(e.a);
+            let ib = idx(e.b);
+            if !at(&is_soft_root, ia)? || !at(&is_soft_root, ib)? {
                 continue;
             }
-            let diff = pos[ib] - pos[ia];
+            let pa = at(&pos, ia)?;
+            let pb = at(&pos, ib)?;
+            let diff = pb - pa;
             let d2 = diff.dot(diff);
             if !d2.is_finite() {
                 return Err(ClothError::Invalid("compression edge overflow"));
@@ -679,51 +687,52 @@ pub fn relax_compression_zones<'a>(
                 0.10 * (1.0 - gather_damp)
             };
             let corr = diff * (err * k / (2.0 * d));
-            pos[ia] = pos[ia] + corr;
-            pos[ib] = pos[ib] - corr;
+            *at_mut(&mut pos, ia)? = pa + corr;
+            *at_mut(&mut pos, ib)? = pb - corr;
         }
 
         // 3. Accumulate 1-ring welded neighborhood centers for controlled compression gathering.
         for e in edges.iter() {
-            let ia = e.a as usize;
-            let ib = e.b as usize;
-            nbr_sum[ia] = nbr_sum[ia] + pos[ib];
-            nbr_cnt[ia] += 1;
-            nbr_sum[ib] = nbr_sum[ib] + pos[ia];
-            nbr_cnt[ib] += 1;
+            let ia = idx(e.a);
+            let ib = idx(e.b);
+            for (root, neighbor) in [(ia, ib), (ib, ia)] {
+                let g = at_mut(&mut gathered, root)?;
+                g.neighbor_sum = g.neighbor_sum + at(&pos, neighbor)?;
+                g.neighbors += 1;
+            }
         }
 
-        for i in 0..n_verts {
-            if !is_soft_root[i] || nbr_cnt[i] == 0 {
+        for (i, (p, g)) in pos.iter_mut().zip(gathered.iter()).enumerate() {
+            if !at(&is_soft_root, i)? || g.neighbors == 0 {
                 continue;
             }
-            let avg = nbr_sum[i] * (1.0 / (nbr_cnt[i] as f64));
-            let lap = avg - pos[i];
-            let nrm = vert_normals[i];
-            let comp = vert_comp[i];
-            let taut = vert_taut[i];
+            let avg = g.neighbor_sum * (1.0 / f64::from(g.neighbors));
+            let lap = avg - *p;
+            let nrm = g.normal;
+            let comp = g.comp;
+            let taut = g.taut;
 
             if comp > 1e-4 {
                 // Compressed zone (e.g. behind a bent knee): damp outward radial bulk smoothly
                 // toward the local crease while forming subtle compact pleats along `rest_pos_m.y`
                 // bounded by `fold_amplitude`!
                 let alpha = (gather_damp * (comp / 0.12).clamp(0.25, 1.0)).clamp(0.0, 0.75);
-                let cdir = vert_cdir[i].normalized().unwrap_or(Vec3::ZERO);
+                let cdir = g.direction.normalized().unwrap_or(Vec3::ZERO);
                 let comp_slide = cdir * (lap.dot(cdir) * 0.25 * alpha);
                 let gather_shift = lap * (0.35 * alpha) + comp_slide;
                 // Keep pleats strictly inward/compact (non-ballooning, mean <= 0 along nrm).
-                let phase = garment.rest_pos_m[i].y * 120.0;
+                let phase = at(&garment.rest_pos_m, i)?.y * 120.0;
                 if !phase.is_finite() {
                     return Err(ClothError::Invalid("compression fold phase overflow"));
                 }
                 let wave = 0.5 * (sin(phase) - 1.0);
                 let pleat = nrm * (wave * fold_amp_m * (comp / 0.20).clamp(0.0, 1.0) * 0.15);
-                pos[i] = pos[i] + gather_shift + pleat;
+                *p = *p + gather_shift + pleat;
             } else if taut > 1e-4 {
                 // Taut zone (e.g. front of bent knee): tangential-only smoothing preserves crisp
                 // stretched profile over the patella without sagging inward.
                 let lap_tang = lap - nrm * lap.dot(nrm);
-                pos[i] = pos[i] + lap_tang * (0.18 * taut_k);
+                *p = *p + lap_tang * (0.18 * taut_k);
             }
         }
 
@@ -732,14 +741,14 @@ pub fn relax_compression_zones<'a>(
         }
         // 4. Hard body-clearance projection so relaxed folds NEVER penetrate the mannequin.
         if let Some(col) = body_collider {
-            for i in 0..n_verts {
-                if !is_soft_root[i] {
+            for (p, &soft) in pos.iter_mut().zip(is_soft_root.iter()) {
+                if !soft {
                     continue;
                 }
-                let q = col.query(pos[i]);
+                let q = col.query(*p);
                 if q.signed_dist < min_body_clear_m {
-                    pos[i] = q.closest + q.normal * min_body_clear_m;
-                    if !finite_point(pos[i]) {
+                    *p = q.closest + q.normal * min_body_clear_m;
+                    if !finite_point(*p) {
                         return Err(ClothError::Invalid("compression body projection overflow"));
                     }
                 }
@@ -748,9 +757,9 @@ pub fn relax_compression_zones<'a>(
 
         // 5. Keep UV-split welded seam twins bit-for-bit coincident.
         for i in 0..n_verts {
-            let r = garment.weld_of(i as u32) as usize;
-            if r != i && r < n_verts {
-                pos[i] = pos[r];
+            let r = idx(garment.weld_of(u32::try_from(i).map_err(|_| ClothError::Invalid("compression vertex index"))?));
+            if r != i {
+                *at_mut(&mut pos, i)? = at(&pos, r)?;
             }
         }
     }

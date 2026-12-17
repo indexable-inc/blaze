@@ -4,7 +4,10 @@
 //! `MTLInstanceAccelerationStructureDescriptor`, and `MTLAccelerationStructureCommandEncoder`
 //! with zero silent CPU fallback.
 
+use bstd::int::Int;
+
 use crate::error::{ErrorMsg, SiliconError};
+use crate::fp16::counter_f32;
 use crate::metal::{MetalBuffer, MetalDevice};
 #[cfg(target_os = "macos")]
 use crate::metal::SyncLeases;
@@ -72,13 +75,13 @@ pub struct MtlInstanceDescriptor {
 
 const _: () = {
     use core::mem::offset_of;
-    assert!(core::mem::size_of::<MtlInstanceDescriptor>() == 64);
-    assert!(core::mem::align_of::<MtlInstanceDescriptor>() == 4);
-    assert!(offset_of!(MtlInstanceDescriptor, transformation_matrix) == 0);
-    assert!(offset_of!(MtlInstanceDescriptor, options) == 48);
-    assert!(offset_of!(MtlInstanceDescriptor, mask) == 52);
-    assert!(offset_of!(MtlInstanceDescriptor, intersection_function_table_offset) == 56);
-    assert!(offset_of!(MtlInstanceDescriptor, acceleration_structure_index) == 60);
+    let _: [(); 64] = [(); core::mem::size_of::<MtlInstanceDescriptor>()];
+    let _: [(); 4] = [(); core::mem::align_of::<MtlInstanceDescriptor>()];
+    let _: [(); 0] = [(); offset_of!(MtlInstanceDescriptor, transformation_matrix)];
+    let _: [(); 48] = [(); offset_of!(MtlInstanceDescriptor, options)];
+    let _: [(); 52] = [(); offset_of!(MtlInstanceDescriptor, mask)];
+    let _: [(); 56] = [(); offset_of!(MtlInstanceDescriptor, intersection_function_table_offset)];
+    let _: [(); 60] = [(); offset_of!(MtlInstanceDescriptor, acceleration_structure_index)];
 };
 
 // SAFETY: Twelve f32s and four u32s occupy every byte and accept all bit patterns.
@@ -182,7 +185,9 @@ impl MetalAccelStruct {
         if uncompacted == 0 {
             1.0
         } else {
-            (self.size_bytes as f32) / (uncompacted as f32)
+            // Both byte counts fit the finite binary32 range. Round each
+            // independently to preserve the original single-precision division.
+            counter_f32(self.size_bytes.widen_to::<u64>()) / counter_f32(uncompacted.widen_to::<u64>())
         }
     }
 

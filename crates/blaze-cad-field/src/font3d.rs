@@ -436,11 +436,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             let Some(strokes) = glyph_strokes(ch) else {
                 return Err(bad("text", Value::Count(u64::from(u32::from(ch))), "a supported glyph"));
             };
-            for &(a, b) in strokes {
-                let x0 = cursor_x + f64::from(a[0]) * unit;
-                let y0 = y_offset + f64::from(a[1]) * unit;
-                let x1 = cursor_x + f64::from(b[0]) * unit;
-                let y1 = y_offset + f64::from(b[1]) * unit;
+            for &([ax, ay], [bx, by]) in strokes {
+                let x0 = cursor_x + f64::from(ax) * unit;
+                let y0 = y_offset + f64::from(ay) * unit;
+                let x1 = cursor_x + f64::from(bx) * unit;
+                let y1 = y_offset + f64::from(by) * unit;
                 let dx = x1 - x0;
                 let dy = y1 - y0;
                 let seg_len = blaze_math::hypot(dx, dy);

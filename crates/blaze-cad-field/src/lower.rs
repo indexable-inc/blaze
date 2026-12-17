@@ -20,7 +20,7 @@ use blaze_own::planted::Planted;
 use blaze_own::Alloc;
 use blaze_units::{Angle, Plain};
 
-use crate::Limits;
+use crate::{Limits, i64_f64};
 use crate::error::CompileError;
 use crate::graph::{CanonProfile, CanonSelect, Graph, SplineSpan, delta_m, m, margin_of};
 use crate::node::{Boolean, Detail, Edge, LoftContinuity, Node, NodeId, ProfileId, Shape};
@@ -141,20 +141,22 @@ impl Emit<'_> {
         self.push(Instr { op: Op::Select, args: [a, b, c, d], extra: 0 })
     }
     fn row(&mut self, at: [u32; 3], k: [f64; 4]) -> R {
+        let [x, y, z] = at;
         if k == [1.0, 0.0, 0.0, 0.0] {
-            return Ok(at[0]);
+            return Ok(x);
         }
         if k == [0.0, 1.0, 0.0, 0.0] {
-            return Ok(at[1]);
+            return Ok(y);
         }
         if k == [0.0, 0.0, 1.0, 0.0] {
-            return Ok(at[2]);
+            return Ok(z);
         }
-        self.pooled(Op::Row, [at[0], at[1], at[2], 0], &k)
+        self.pooled(Op::Row, [x, y, z, 0], &k)
     }
     fn bbox(&mut self, at: [u32; 3], b: &Aabb3) -> R {
+        let [x, y, z] = at;
         let (c, h) = (b.center(), b.half());
-        self.pooled(Op::BoxBound, [at[0], at[1], at[2], 0], &[c.x, c.y, c.z, h.x, h.y, h.z])
+        self.pooled(Op::BoxBound, [x, y, z, 0], &[c.x, c.y, c.z, h.x, h.y, h.z])
     }
     constant_ops!(addk => Add, subk => Sub, mulk => Mul, divk => Div, maxk => Max, mink => Min);
     fn clampk(&mut self, a: u32, lo: f64, hi: f64) -> R {
@@ -229,7 +231,7 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
             e.subk(c, m(round))
         }
         Some(Closed::Superellipse { w, h, e_ppm }) => {
-            let ex = e_ppm as f64 / 1e6;
+            let ex = i64_f64(e_ppm) / 1e6;
             let (hw, hh) = (m(w) * 0.5, m(h) * 0.5);
             let (su, sv) = (e.divk(u, hw)?, e.divk(v, hh)?);
             let n = e.e_norm(&[su, sv], ex)?;
@@ -239,6 +241,9 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
         }
         Some(Closed::Path { .. }) | None => {
             let rows = g.seg_rows(&rec);
+            if rows.is_empty() {
+                return Err(CompileError::StorageOverflow);
+            }
             let t = e.table(TableKind::Path2, u64::from(pid.0), [0.0; 8], rows)?;
             e.push(Instr { op: Op::Path2, args: [u, v, 0, 0], extra: t })
         }
@@ -247,7 +252,8 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
 
 /// The local coordinates under the rows `k` (a rigid or affine inverse).
 fn rows3(e: &mut Emit<'_>, at: [u32; 3], k: [[f64; 4]; 3]) -> Result<[u32; 3], CompileError> {
-    Ok([e.row(at, k[0])?, e.row(at, k[1])?, e.row(at, k[2])?])
+    let [a, b, c] = k;
+    Ok([e.row(at, a)?, e.row(at, b)?, e.row(at, c)?])
 }
 
 /// The shape's field at local coordinates `l`.
@@ -265,10 +271,11 @@ fn shape(e: &mut Emit<'_>, s: &Shape, l: [u32; 3]) -> R {
                 let a = e.un(Op::Abs, li)?;
                 *qi = e.subk(a, m(hi - round))?;
             }
-            let (ox, oy, oz) = (e.maxk(q[0], 0.0)?, e.maxk(q[1], 0.0)?, e.maxk(q[2], 0.0)?);
+            let [qx, qy, qz] = q;
+            let (ox, oy, oz) = (e.maxk(qx, 0.0)?, e.maxk(qy, 0.0)?, e.maxk(qz, 0.0)?);
             let out = e.len3(ox, oy, oz)?;
-            let inn = e.bin(Op::Max, q[1], q[2])?;
-            let inn = e.bin(Op::Max, q[0], inn)?;
+            let inn = e.bin(Op::Max, qy, qz)?;
+            let inn = e.bin(Op::Max, qx, inn)?;
             let inn = e.mink(inn, 0.0)?;
             let v = e.bin(Op::Add, out, inn)?;
             e.subk(v, m(round))
@@ -323,18 +330,21 @@ fn shape(e: &mut Emit<'_>, s: &Shape, l: [u32; 3]) -> R {
             e.subk(d, m(small))
         }
         Shape::Ellipsoid { radii } => {
-            let s = [e.divk(x, m(radii[0]))?, e.divk(y, m(radii[1]))?, e.divk(z, m(radii[2]))?];
-            let n = e.len3(s[0], s[1], s[2])?;
+            let [rx, ry, rz] = radii;
+            let s = [e.divk(x, m(rx))?, e.divk(y, m(ry))?, e.divk(z, m(rz))?];
+            let [sx, sy, sz] = s;
+            let n = e.len3(sx, sy, sz)?;
             let n1 = e.subk(n, 1.0)?;
-            e.mulk(n1, m(radii[0].min(radii[1]).min(radii[2])))
+            e.mulk(n1, m(rx.min(ry).min(rz)))
         }
         Shape::Superellipsoid { radii, e_ppm } => {
-            let ex = e_ppm as f64 / 1e6;
-            let s = [e.divk(x, m(radii[0]))?, e.divk(y, m(radii[1]))?, e.divk(z, m(radii[2]))?];
+            let ex = i64_f64(e_ppm) / 1e6;
+            let [rx, ry, rz] = radii;
+            let s = [e.divk(x, m(rx))?, e.divk(y, m(ry))?, e.divk(z, m(rz))?];
             let n = e.e_norm(&s, ex)?;
             let n1 = e.subk(n, 1.0)?;
             let lip = blaze_math::pow(3.0, 1.0 / ex - 0.5).max(1.0);
-            e.mulk(n1, m(radii[0].min(radii[1]).min(radii[2])) / lip)
+            e.mulk(n1, m(rx.min(ry).min(rz)) / lip)
         }
         Shape::Gyroid { period, thickness } => {
             // g(x,y,z) = sin(kx)cos(ky) + sin(ky)cos(kz) + sin(kz)cos(kx), k = 2*pi / period.
@@ -364,7 +374,8 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
     let at = f.at;
     let [x, y, z] = at;
     let one = |f: &mut Frame, inner: NodeId, c: [u32; 3]| {
-        f.kids[0] = (inner, c);
+        let [first, _] = &mut f.kids;
+        *first = (inner, c);
         f.n = 1;
     };
     match *g.get_node(f.id).ok_or(CompileError::Foreign { id: f.id.0 })? {
@@ -382,7 +393,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
             one(f, inner, c);
         }
         Node::Scale { inner, factor_pp12 } => {
-            let s = factor_pp12 as f64 / 1e12;
+            let s = i64_f64(factor_pp12) / 1e12;
             let c = [e.divk(x, s)?, e.divk(y, s)?, e.divk(z, s)?];
             one(f, inner, c);
         }
@@ -390,19 +401,23 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
             let a = affine_of(&key)?;
             let inv = a.inverse_linear();
             let t = (inv.apply(a.shift())).to_array();
-            let k: [[f64; 4]; 3] = core::array::from_fn(|i| [inv.rows[i][0], inv.rows[i][1], inv.rows[i][2], -t[i]]);
+            let [a, b, c] = inv.rows;
+            let [tx, ty, tz] = t;
+            let row = |[r, s, u]: [f64; 3], shift: f64| [r, s, u, -shift];
+            let k = [row(a, tx), row(b, ty), row(c, tz)];
             let c = rows3(e, at, k)?;
             one(f, inner, c);
         }
         Node::MirrorFold { inner, axis } => {
             let mut c = at;
-            c[axis.index()] = e.un(Op::Abs, at[axis.index()])?;
+            let coord = c.get_mut(axis.index()).ok_or(CompileError::StorageOverflow)?;
+            *coord = e.un(Op::Abs, *coord)?;
             one(f, inner, c);
         }
         Node::Repeat { inner, axis, step, count, extent } => {
             let i = axis.index();
-            let (s, last) = (m(step), f64::from(count - 1));
-            let u = at[i];
+            let (s, last) = (m(step), f64::from(count.checked_sub(1).ok_or(CompileError::StorageOverflow)?));
+            let u = *at.get(i).ok_or(CompileError::StorageOverflow)?;
             let q = e.divk(u, s)?;
             let r = e.un(Op::Round, q)?;
             let kc = e.clampk(r, 0.0, last)?;
@@ -418,8 +433,8 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
             let al = e.un(Op::Abs, l)?;
             let far = e.addk(al, s - m(extent))?;
             let (mut c1, mut c2) = (at, at);
-            c1[i] = l;
-            c2[i] = l2;
+            *c1.get_mut(i).ok_or(CompileError::StorageOverflow)? = l;
+            *c2.get_mut(i).ok_or(CompileError::StorageOverflow)? = l2;
             f.kids = [(inner, c1), (inner, c2)];
             f.n = 2;
             f.aux = far;
@@ -454,7 +469,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
         }
         Node::Taper { inner, top_ppm, z0, z1, .. } => {
             let span = delta_m(z1, z0);
-            let k = if span > 0.0 { (top_ppm as f64 / 1e6 - 1.0) / span } else { 0.0 };
+            let k = if span > 0.0 { (i64_f64(top_ppm) / 1e6 - 1.0) / span } else { 0.0 };
             let t = e.subk(z, m(z0))?;
             let t = e.clampk(t, 0.0, span.max(0.0))?;
             let t = e.mulk(t, k)?;
@@ -468,10 +483,9 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
 
 /// The affine map a node's key holds.
 fn affine_of(key: &[i64; 12]) -> Result<Affine3, CompileError> {
-    let rows: [[f64; 3]; 3] = core::array::from_fn(|i| {
-        core::array::from_fn(|j| key[i * 3 + j] as f64 * LINEAR_GRID)
-    });
-    let t = Vec3::new(m(key[9]), m(key[10]), m(key[11]));
+    let [a, b, c, d, e, f, g, h, i, x, y, z] = *key;
+    let rows = [[a, b, c], [d, e, f], [g, h, i]].map(|row| row.map(|v| i64_f64(v) * LINEAR_GRID));
+    let t = Vec3::new(m(x), m(y), m(z));
     Affine3::general(Mat3::new(rows), t).map_err(|_| CompileError::NonFinite)
 }
 
@@ -479,6 +493,7 @@ fn affine_of(key: &[i64; 12]) -> Result<Affine3, CompileError> {
 fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: [u32; 2], plant: P, detail: Detail) -> R {
     let at = f.at;
     let [x, y, z] = at;
+    let [lhs, rhs] = v;
     let node = *g.get_node(f.id).ok_or(CompileError::Foreign { id: f.id.0 })?;
     match node {
         Node::Empty => e.pooled(Op::Const, [0; 4], &[f64::INFINITY]),
@@ -488,8 +503,8 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
             } else {
                 let mut k = frame.local_rows();
                 if plant.has(CadPlant::PlacementShiftDropped) {
-                    for r in k.iter_mut() {
-                        r[3] = 0.0;
+                    for [_, _, _, shift] in k.iter_mut() {
+                        *shift = 0.0;
                     }
                 }
                 rows3(e, at, k)?
@@ -509,7 +524,8 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         }
         Node::Loft { start, len, lipschitz_ppm } => {
             let (z0, p0) = g.station(start);
-            let (zn, _) = g.station(start + len - 1);
+            let last = len.checked_sub(1).and_then(|i| start.checked_add(i)).ok_or(CompileError::StorageOverflow)?;
+            let (zn, _) = g.station(last);
             let zc = e.clampk(z, m(z0), m(zn))?;
             let mut prev_z = z0;
             let mut prev_field = profile2d(g, e, p0, x, y)?;
@@ -533,7 +549,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
                 prev_field = next_field;
             }
             let v = acc.ok_or(CompileError::StorageOverflow)?;
-            let v = e.divk(v, lipschitz_ppm as f64 / 1e6)?;
+            let v = e.divk(v, i64_f64(lipschitz_ppm) / 1e6)?;
             let below = e.k(m(z0))?;
             let below = e.bin(Op::Sub, below, z)?;
             let above = e.subk(z, m(zn))?;
@@ -541,17 +557,17 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
             e.bin(Op::Max, v, slab)
         }
         Node::GuidedLoft { idx } => lower_guided_loft(g, e, f.id, at, idx),
-        Node::Placed { .. } | Node::MirrorFold { .. } => Ok(v[0]),
-        Node::Scale { factor_pp12, .. } => e.mulk(v[0], factor_pp12 as f64 / 1e12),
-        Node::Affine { lipschitz_ppm, .. } => e.divk(v[0], lipschitz_ppm as f64 / 1e6),
+        Node::Placed { .. } | Node::MirrorFold { .. } => Ok(lhs),
+        Node::Scale { factor_pp12, .. } => e.mulk(lhs, i64_f64(factor_pp12) / 1e12),
+        Node::Affine { lipschitz_ppm, .. } => e.divk(lhs, i64_f64(lipschitz_ppm) / 1e6),
         Node::Repeat { .. } => {
-            let t = e.bin(Op::Min, v[0], v[1])?;
+            let t = e.bin(Op::Min, lhs, rhs)?;
             e.bin(Op::Min, t, f.aux)
         }
         Node::Boolean { op, edge, .. } => {
             let (a, b) = match op {
-                Boolean::Difference => (v[0], e.un(Op::Neg, v[1])?),
-                Boolean::Union | Boolean::Intersect => (v[0], v[1]),
+                Boolean::Difference => (lhs, e.un(Op::Neg, rhs)?),
+                Boolean::Union | Boolean::Intersect => (lhs, rhs),
             };
             let union = op == Boolean::Union;
             let sharp = e.bin(if union { Op::Min } else { Op::Max }, a, b)?;
@@ -583,8 +599,8 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         }
         Node::VariableBoolean { op, chamfer, field, .. } => {
             let (a, b) = match op {
-                Boolean::Difference => (v[0], e.un(Op::Neg, v[1])?),
-                Boolean::Union | Boolean::Intersect => (v[0], v[1]),
+                Boolean::Difference => (lhs, e.un(Op::Neg, rhs)?),
+                Boolean::Union | Boolean::Intersect => (lhs, rhs),
             };
             let union = op == Boolean::Union;
             let sharp = e.bin(if union { Op::Min } else { Op::Max }, a, b)?;
@@ -610,24 +626,24 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
                 e.divk(raw, 1.0 + 0.25 * l_r)
             }
         }
-        Node::Grow { r, .. } => e.subk(v[0], m(r)),
-        Node::Erode { r, .. } => e.addk(v[0], m(r)),
+        Node::Grow { r, .. } => e.subk(lhs, m(r)),
+        Node::Erode { r, .. } => e.addk(lhs, m(r)),
         Node::VariableOffset { erode, field, .. } => {
             let (r_eff, l_r) = lower_var_radius(g, e, at, field)?;
-            let raw = if erode { e.bin(Op::Add, v[0], r_eff)? } else { e.bin(Op::Sub, v[0], r_eff)? };
+            let raw = if erode { e.bin(Op::Add, lhs, r_eff)? } else { e.bin(Op::Sub, lhs, r_eff)? };
             e.divk(raw, 1.0 + l_r)
         }
         Node::Shell { t, .. } => {
-            let n = e.un(Op::Neg, v[0])?;
+            let n = e.un(Op::Neg, lhs)?;
             let n = e.subk(n, m(t))?;
-            e.bin(Op::Max, v[0], n)
+            e.bin(Op::Max, lhs, n)
         }
         Node::Twist { lipschitz_ppm, .. } | Node::Bend { lipschitz_ppm, .. } | Node::Taper { lipschitz_ppm, .. } => {
             // Inside the grown container the field divided by the map's Lipschitz factor; outside
             // it, the distance bound of the container itself (see `graph::deform`).
             let c = g.aabb(f.id);
             let cg = c.grow(margin_of(&c));
-            let scaled = e.divk(v[0], lipschitz_ppm as f64 / 1e6)?;
+            let scaled = e.divk(lhs, i64_f64(lipschitz_ppm) / 1e6)?;
             let near = e.bbox(at, &cg)?;
             let far = e.bbox(at, &c)?;
             let zero = e.k(0.0)?;
@@ -635,7 +651,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         }
         Node::Detail { amp, period, .. } => {
             if detail == Detail::Shape {
-                return Ok(v[0]);
+                return Ok(lhs);
             }
             let (a, kk) = (m(amp), 2.0 * core::f64::consts::PI / m(period));
             let sx = e.mulk(x, kk)?;
@@ -647,23 +663,16 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
             let p = e.bin(Op::Mul, sx, sy)?;
             let p = e.bin(Op::Mul, p, sz)?;
             let p = e.mulk(p, a)?;
-            let s = e.bin(Op::Add, v[0], p)?;
+            let s = e.bin(Op::Add, lhs, p)?;
             e.divk(s, 1.0 + a * kk * blaze_math::sqrt(3.0))
         }
         Node::Redistance { .. } => {
             let Some((grid, values)) = g.grid(f.id) else {
                 return Err(CompileError::Unsolved { name: g.name(f.id).copied() });
             };
-            let head = [
-                grid.origin[0],
-                grid.origin[1],
-                grid.origin[2],
-                grid.step,
-                grid.band,
-                f64::from(grid.dims[0]),
-                f64::from(grid.dims[1]),
-                f64::from(grid.dims[2]),
-            ];
+            let [ox, oy, oz] = grid.origin;
+            let [nx, ny, nz] = grid.dims.map(f64::from);
+            let head = [ox, oy, oz, grid.step, grid.band, nx, ny, nz];
             let t = e.table(TableKind::Grid3, u64::from(f.id.0), head, values)?;
             e.push(Instr { op: Op::Grid3, args: [x, y, z, 0], extra: t })
         }
@@ -676,8 +685,10 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
     let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
         return e.k(default_val);
     };
-    if spans.len() == 1 && first.c_pp12[1] == 0 && first.c_pp12[2] == 0 && first.c_pp12[3] == 0 {
-        return e.k(first.c_pp12[0] as f64 / 1e12);
+    if let [c, 0, 0, 0] = first.c_pp12 {
+        if spans.len() == 1 {
+            return e.k(i64_f64(c) / 1e12);
+        }
     }
     let rz0 = m(first.z0_nm);
     let rzn = m(last.z1_nm);
@@ -697,14 +708,11 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
         let u = e.subk(zs, za)?;
         let u = e.divk(u, h)?;
         let u = e.clampk(u, 0.0, 1.0)?;
-        let c0 = sp.c_pp12[0] as f64 / 1e12;
-        let c1 = sp.c_pp12[1] as f64 / 1e12;
-        let c2 = sp.c_pp12[2] as f64 / 1e12;
-        let c3 = sp.c_pp12[3] as f64 / 1e12;
-        let v = if sp.c_pp12[3] == 0 && sp.c_pp12[2] == 0 {
+        let [c0, c1, c2, c3] = sp.c_pp12.map(|c| i64_f64(c) / 1e12);
+        let v = if c3 == 0.0 && c2 == 0.0 {
             let t1 = e.mulk(u, c1)?;
             e.addk(t1, c0)?
-        } else if sp.c_pp12[3] == 0 {
+        } else if c3 == 0.0 {
             let t2 = e.mulk(u, c2)?;
             let t2 = e.addk(t2, c1)?;
             let t2 = e.bin(Op::Mul, t2, u)?;
@@ -733,29 +741,33 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
     let gl = *g.guided_loft_rec(idx);
     let [x, y, z] = at;
     let (z0_nm, p0) = g.station(gl.stations_start);
-    let (zn_nm, _) = g.station(gl.stations_start + gl.stations_len - 1);
+    let last = gl.stations_len.checked_sub(1).and_then(|i| gl.stations_start.checked_add(i))
+        .ok_or(CompileError::StorageOverflow)?;
+    let (zn_nm, _) = g.station(last);
     let (z0, zn) = (m(z0_nm), m(zn_nm));
     let zc = e.clampk(z, z0, zn)?;
 
+    let [scale_x, scale_y, offset_x, offset_y, twist] = gl.splines;
+    let [min_x, min_y] = gl.s_min_pp12;
     // Center offset `(cx(zc), cy(zc))`.
-    let dx = if gl.splines[2].1 == 0 {
+    let dx = if offset_x.1 == 0 {
         x
     } else {
-        let cx = lower_spline(e, g.spline_slice(gl.splines[2]), zc, z0, zn, 0.0)?;
+        let cx = lower_spline(e, g.spline_slice(offset_x), zc, z0, zn, 0.0)?;
         e.bin(Op::Sub, x, cx)?
     };
-    let dy = if gl.splines[3].1 == 0 {
+    let dy = if offset_y.1 == 0 {
         y
     } else {
-        let cy = lower_spline(e, g.spline_slice(gl.splines[3]), zc, z0, zn, 0.0)?;
+        let cy = lower_spline(e, g.spline_slice(offset_y), zc, z0, zn, 0.0)?;
         e.bin(Op::Sub, y, cy)?
     };
 
     // Un-twist by `-theta(zc)`.
-    let (rx, ry) = if gl.splines[4].1 == 0 {
+    let (rx, ry) = if twist.1 == 0 {
         (dx, dy)
     } else {
-        let th = lower_spline(e, g.spline_slice(gl.splines[4]), zc, z0, zn, 0.0)?;
+        let th = lower_spline(e, g.spline_slice(twist), zc, z0, zn, 0.0)?;
         let (cs, sn) = (e.un(Op::Cos, th)?, e.un(Op::Sin, th)?);
         let (xc, ys, yc, xs) = (
             e.bin(Op::Mul, dx, cs)?,
@@ -768,20 +780,20 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
 
     // Scale `(sx(zc), sy(zc))` with safe lower clamp `0.5 * s_min` (no-op for all points,
     // keeps denominator intervals strictly positive).
-    let sx = if gl.splines[0].1 == 0 {
+    let sx = if scale_x.1 == 0 {
         e.k(1.0)?
     } else {
-        let raw = lower_spline(e, g.spline_slice(gl.splines[0]), zc, z0, zn, 1.0)?;
-        e.maxk(raw, 0.5 * (gl.s_min_pp12[0] as f64 / 1e12))?
+        let raw = lower_spline(e, g.spline_slice(scale_x), zc, z0, zn, 1.0)?;
+        e.maxk(raw, 0.5 * (i64_f64(min_x) / 1e12))?
     };
-    let sy = if gl.splines[1].1 == 0 {
+    let sy = if scale_y.1 == 0 {
         e.k(1.0)?
     } else {
-        let raw = lower_spline(e, g.spline_slice(gl.splines[1]), zc, z0, zn, 1.0)?;
-        e.maxk(raw, 0.5 * (gl.s_min_pp12[1] as f64 / 1e12))?
+        let raw = lower_spline(e, g.spline_slice(scale_y), zc, z0, zn, 1.0)?;
+        e.maxk(raw, 0.5 * (i64_f64(min_y) / 1e12))?
     };
-    let u = if gl.splines[0].1 == 0 { rx } else { e.bin(Op::Div, rx, sx)? };
-    let v = if gl.splines[1].1 == 0 { ry } else { e.bin(Op::Div, ry, sy)? };
+    let u = if scale_x.1 == 0 { rx } else { e.bin(Op::Div, rx, sx)? };
+    let v = if scale_y.1 == 0 { ry } else { e.bin(Op::Div, ry, sy)? };
 
     // Blend station profile fields across each span with requested continuity.
     let mut prev_z = z0_nm;
@@ -829,7 +841,7 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
     // Geometric distance preservation by `min(sx, sy)` and division by sound Lipschitz bound.
     let ms = e.bin(Op::Min, sx, sy)?;
     let scaled = e.bin(Op::Mul, d, ms)?;
-    let body = e.divk(scaled, gl.lipschitz_ppm as f64 / 1e6)?;
+    let body = e.divk(scaled, i64_f64(gl.lipschitz_ppm) / 1e6)?;
 
     // Cap at `[z0, zn]`, optionally smooth round-intersected with `cap_round`.
     let below = e.k(z0)?;
@@ -866,12 +878,15 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
 
 /// Lowers `r_eff(p) = profile(p) * mask(p)` and returns `(r_eff_reg, L_r)`.
 fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at: [u32; 3], field: u32) -> Result<(u32, f64), CompileError> {
+    let [x, y, z] = at;
     let vf = *g.var_field_rec(field);
     let prof_r = match vf.profile {
         CanonProfile::Constant { r_nm } => e.k(m(r_nm))?,
         CanonProfile::Linear { from_nm, to_nm, r0_nm, r1_nm } => {
-            let (fx, fy, fz) = (m(from_nm[0]), m(from_nm[1]), m(from_nm[2]));
-            let (dx, dy, dz) = (delta_m(to_nm[0], from_nm[0]), delta_m(to_nm[1], from_nm[1]), delta_m(to_nm[2], from_nm[2]));
+            let [fx, fy, fz] = from_nm.map(m);
+            let [x0, y0, z0] = from_nm;
+            let [x1, y1, z1] = to_nm;
+            let (dx, dy, dz) = (delta_m(x1, x0), delta_m(y1, y0), delta_m(z1, z0));
             let len2 = dx * dx + dy * dy + dz * dz;
             if !len2.is_normal() {
                 return Err(CompileError::NonFinite);
@@ -883,12 +898,8 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
             e.addk(dr, m(r0_nm))?
         }
         CanonProfile::Curve { origin_nm, axis_pp12, start, len } => {
-            let (ox, oy, oz) = (m(origin_nm[0]), m(origin_nm[1]), m(origin_nm[2]));
-            let (ax, ay, az) = (
-                axis_pp12[0] as f64 / 1e12,
-                axis_pp12[1] as f64 / 1e12,
-                axis_pp12[2] as f64 / 1e12,
-            );
+            let [ox, oy, oz] = origin_nm.map(m);
+            let [ax, ay, az] = axis_pp12.map(|a| i64_f64(a) / 1e12);
             let alen = blaze_math::sqrt(ax * ax + ay * ay + az * az);
             if !alen.is_normal() {
                 return Err(CompileError::NonFinite);
@@ -939,33 +950,37 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
                 let a = e.un(Op::Abs, d)?;
                 *qi = e.subk(a, h)?;
             }
-            let (ox, oy, oz) = (e.maxk(q[0], 0.0)?, e.maxk(q[1], 0.0)?, e.maxk(q[2], 0.0)?);
+            let [qx, qy, qz] = q;
+            let (ox, oy, oz) = (e.maxk(qx, 0.0)?, e.maxk(qy, 0.0)?, e.maxk(qz, 0.0)?);
             let out = e.len3(ox, oy, oz)?;
-            let inn = e.bin(Op::Max, q[1], q[2])?;
-            let inn = e.bin(Op::Max, q[0], inn)?;
+            let inn = e.bin(Op::Max, qy, qz)?;
+            let inn = e.bin(Op::Max, qx, inn)?;
             let inn = e.mink(inn, 0.0)?;
             let sd = e.bin(Op::Add, out, inn)?;
             apply_fade_mask(e, prof_r, sd, m(fade_nm))?
         }
         CanonSelect::Ball { center_nm, radius_nm, fade_nm } => {
-            let dx = e.subk(at[0], m(center_nm[0]))?;
-            let dy = e.subk(at[1], m(center_nm[1]))?;
-            let dz = e.subk(at[2], m(center_nm[2]))?;
+            let [cx, cy, cz] = center_nm.map(m);
+            let dx = e.subk(x, cx)?;
+            let dy = e.subk(y, cy)?;
+            let dz = e.subk(z, cz)?;
             let dist = e.len3(dx, dy, dz)?;
             let sd = e.subk(dist, m(radius_nm))?;
             apply_fade_mask(e, prof_r, sd, m(fade_nm))?
         }
         CanonSelect::Capsule { a_nm, b_nm, radius_nm, fade_nm } => {
-            let (ax, ay, az) = (m(a_nm[0]), m(a_nm[1]), m(a_nm[2]));
-            let (abx, aby, abz) = (delta_m(b_nm[0], a_nm[0]), delta_m(b_nm[1], a_nm[1]), delta_m(b_nm[2], a_nm[2]));
+            let [ax, ay, az] = a_nm.map(m);
+            let [x0, y0, z0] = a_nm;
+            let [x1, y1, z1] = b_nm;
+            let (abx, aby, abz) = (delta_m(x1, x0), delta_m(y1, y0), delta_m(z1, z0));
             let ab2 = abx * abx + aby * aby + abz * abz;
             let dist = if ab2 > 0.0 {
                 let inv = 1.0 / ab2;
                 let t = e.row(at, [abx * inv, aby * inv, abz * inv, -(abx * ax + aby * ay + abz * az) * inv])?;
                 let t = e.clampk(t, 0.0, 1.0)?;
-                let pax = e.subk(at[0], ax)?;
-                let pay = e.subk(at[1], ay)?;
-                let paz = e.subk(at[2], az)?;
+                let pax = e.subk(x, ax)?;
+                let pay = e.subk(y, ay)?;
+                let paz = e.subk(z, az)?;
                 let tx = e.mulk(t, abx)?;
                 let ty = e.mulk(t, aby)?;
                 let tz = e.mulk(t, abz)?;
@@ -974,16 +989,16 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
                 let pz = e.bin(Op::Sub, paz, tz)?;
                 e.len3(px, py, pz)?
             } else {
-                let dx = e.subk(at[0], ax)?;
-                let dy = e.subk(at[1], ay)?;
-                let dz = e.subk(at[2], az)?;
+                let dx = e.subk(x, ax)?;
+                let dy = e.subk(y, ay)?;
+                let dz = e.subk(z, az)?;
                 e.len3(dx, dy, dz)?
             };
             let sd = e.subk(dist, m(radius_nm))?;
             apply_fade_mask(e, prof_r, sd, m(fade_nm))?
         }
     };
-    Ok((r_eff, vf.l_r_ppm as f64 / 1e6))
+    Ok((r_eff, i64_f64(vf.l_r_ppm) / 1e6))
 }
 
 fn apply_fade_mask(e: &mut Emit<'_>, prof_r: u32, sd: u32, fade: f64) -> R {

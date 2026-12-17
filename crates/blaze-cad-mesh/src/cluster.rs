@@ -26,6 +26,7 @@
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::{item, slot};
 use crate::geom::{D3, P3, add, distance, dot, narrow, scale, sub, tri_normal, unit, up_f32, wide};
 use crate::ids::TriId;
 use crate::mesh::MeshView;
@@ -88,6 +89,10 @@ pub enum ClusterError {
 
 const NONE: u32 = u32::MAX;
 
+fn tail<T>(column: &[T], start: usize) -> Result<&[T], AllocFailure> {
+    column.get(start..).ok_or_else(|| crate::column_overflow(column.len(), start.saturating_sub(1)))
+}
+
 pub fn clusters<'a>(view: &MeshView<'_>, opts: ClusterOpts<'a, '_>) -> Result<Clusters<'a>, ClusterError> {
     clusters_planted(view, opts, NoPlant)
 }
@@ -107,10 +112,10 @@ pub fn clusters_planted<'a>(
     let tris = view.triangles();
     let n = view.vertex_count();
     let mut adj = adjacency(tris, n, s)?;
-    let mut ends = crate::vecs::copied(&adj.start[1..], s)?;
+    let mut ends = crate::vecs::copied(tail(&adj.start, 1)?, s)?;
     let mut centroid: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
-    for c in view.iter_corners() {
-        push(&mut centroid, scale(add(add(wide(c[0]), wide(c[1])), wide(c[2])), 1.0 / 3.0))?;
+    for [a, b, c] in view.iter_corners() {
+        push(&mut centroid, scale(add(add(wide(a), wide(b)), wide(c)), 1.0 / 3.0))?;
     }
     let mut placed = filled(tris.len(), false, s)?;
     // `local[v]` is `v`'s local index in the open cluster, or NONE.
@@ -122,7 +127,7 @@ pub fn clusters_planted<'a>(
         sources: Vec::new_in(opts.alloc),
     };
     for cursor in 0..tris.len() {
-        if placed[cursor] {
+        if item(&placed, cursor)? {
             continue;
         }
         let vertex_offset = len32(out.vertices.len());
@@ -130,20 +135,21 @@ pub fn clusters_planted<'a>(
         let mut sum = [0.0f64; 3];
         let mut next = Some(len32(cursor));
         while let Some(t) = next {
-            placed[at(t)] = true;
+            *slot(&mut placed, at(t))? = true;
             let mut l = [0u8; 3];
-            for (k, &v) in tris[at(t)].iter().enumerate() {
-                if local[at(v)] == NONE {
-                    local[at(v)] = len32(out.vertices.len()) - vertex_offset;
+            for (corner, v) in l.iter_mut().zip(item(tris, at(t))?) {
+                let index = slot(&mut local, at(v))?;
+                if *index == NONE {
+                    *index = len32(out.vertices.len()) - vertex_offset;
                     push(&mut out.vertices, v)?;
                 }
                 // At most 255 vertices a cluster (the caps), so a local index fits a byte; the
                 // planted cap is at most 256, whose last index is 255.
-                l[k] = blaze_int::Int::truncate_to::<u8>(local[at(v)]);
+                *corner = u8::try_from(*index).map_err(|_| ClusterError::BadCaps { caps })?;
             }
             push(&mut out.triangles, l)?;
             push(&mut out.sources, TriId(t))?;
-            sum = add(sum, centroid[at(t)]);
+            sum = add(sum, item(&centroid, at(t))?);
             let count = len32(out.triangles.len()) - triangle_offset;
             let used = len32(out.vertices.len()) - vertex_offset;
             if count >= caps.most_triangles {
@@ -151,28 +157,30 @@ pub fn clusters_planted<'a>(
             }
             let mean = scale(sum, 1.0 / f64::from(count));
             let mut best: Option<(u32, f64, u32)> = None;
-            for &v in &out.vertices[at(vertex_offset)..] {
-                let mut i = adj.start[at(v)];
-                let end = &mut ends[at(v)];
-                while i < *end && i - adj.start[at(v)] < 64 {
-                    let cand = adj.tris[at(i)];
-                    if placed[at(cand)] {
+            for &v in tail(&out.vertices, at(vertex_offset))? {
+                let start = item(&adj.start, at(v))?;
+                let mut i = start;
+                let end = slot(&mut ends, at(v))?;
+                while i < *end && i - start < 64 {
+                    let cand = item(&adj.tris, at(i))?;
+                    if item(&placed, at(cand))? {
                         *end -= 1;
-                        adj.tris[at(i)] = adj.tris[at(*end)];
+                        let last = item(&adj.tris, at(*end))?;
+                        *slot(&mut adj.tris, at(i))? = last;
                         continue;
                     }
                     i += 1;
-                    let corners = tris[at(cand)];
+                    let corners = item(tris, at(cand))?;
                     let mut new = 0u32;
                     for (k, &w) in corners.iter().enumerate() {
-                        if local[at(w)] == NONE && !corners[..k].contains(&w) {
+                        if item(&local, at(w))? == NONE && !corners.iter().take(k).any(|&prior| prior == w) {
                             new += 1;
                         }
                     }
                     if used + new > most_vertices {
                         continue;
                     }
-                    let d = sub(centroid[at(cand)], mean);
+                    let d = sub(item(&centroid, at(cand))?, mean);
                     let near = dot(d, d);
                     let better = match best {
                         None => true,
@@ -187,15 +195,15 @@ pub fn clusters_planted<'a>(
             }
             next = best.map(|b| b.2);
         }
-        let vertices = &out.vertices[at(vertex_offset)..];
+        let vertices = tail(&out.vertices, at(vertex_offset))?;
         for &v in vertices {
-            local[at(v)] = NONE;
+            *slot(&mut local, at(v))? = NONE;
         }
-        let (centre, radius) = sphere(view, vertices);
+        let (centre, radius) = sphere(view, vertices)?;
         if !radius.is_finite() {
             return Err(ClusterError::RadiusOverflow { triangle_offset });
         }
-        let (cone_axis, cone_cos) = cone(view, &out.sources[at(triangle_offset)..]);
+        let (cone_axis, cone_cos) = cone(view, tail(&out.sources, at(triangle_offset))?);
         let cluster = Cluster {
             vertex_offset,
             vertex_count: len32(vertices.len()),
@@ -212,46 +220,48 @@ pub fn clusters_planted<'a>(
 }
 
 /// Ritter's sphere, its centre rounded to `f32` and its radius made exact (module documentation).
-fn sphere(view: &MeshView<'_>, vertices: &[u32]) -> (P3, f32) {
-    let p = |v: u32| wide(view.positions()[at(v)]);
-    let first = p(vertices[0]);
-    let far = |from: D3| -> D3 {
+fn sphere(view: &MeshView<'_>, vertices: &[u32]) -> Result<(P3, f32), AllocFailure> {
+    let p = |v: u32| item(view.positions(), at(v)).map(wide);
+    let first = p(item(vertices, 0)?)?;
+    let far = |from: D3| -> Result<D3, AllocFailure> {
         let mut best = from;
         let mut best_d = -1.0;
         for &v in vertices {
-            let d = distance(p(v), from);
+            let point = p(v)?;
+            let d = distance(point, from);
             if d > best_d {
                 best_d = d;
-                best = p(v);
+                best = point;
             }
         }
-        best
+        Ok(best)
     };
-    let a = far(first);
-    let b = far(a);
+    let a = far(first)?;
+    let b = far(a)?;
     let mut c = scale(add(a, b), 0.5);
     let mut r = distance(a, b) * 0.5;
     for &v in vertices {
-        let d = distance(p(v), c);
+        let point = p(v)?;
+        let d = distance(point, c);
         if d > r {
             let grown = (r + d) * 0.5;
-            c = add(c, scale(sub(p(v), c), (grown - r) / d));
+            c = add(c, scale(sub(point, c), (grown - r) / d));
             r = grown;
         }
     }
     let centre = narrow(c);
     let mut exact = 0.0f64;
     for &v in vertices {
-        exact = exact.max(distance(p(v), wide(centre)));
+        exact = exact.max(distance(p(v)?, wide(centre)));
     }
-    (centre, up_f32(exact))
+    Ok((centre, up_f32(exact)))
 }
 
 /// The normal cone (module documentation).
 fn cone(view: &MeshView<'_>, sources: &[TriId]) -> (P3, f32) {
     let normal = |t: TriId| {
-        let c = view.get_corners(t)?;
-        unit(tri_normal(wide(c[0]), wide(c[1]), wide(c[2])))
+        let [a, b, c] = view.get_corners(t)?;
+        unit(tri_normal(wide(a), wide(b), wide(c)))
     };
     let mut sum = [0.0f64; 3];
     for &t in sources {

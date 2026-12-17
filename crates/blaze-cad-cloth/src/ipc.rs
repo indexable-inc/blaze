@@ -19,11 +19,12 @@
 #![blaze::sans_io]
 
 use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};
+use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, floor, ln};
 use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
 
-use crate::mesh2d::{ClothMesh, Mesh2DError};
+use crate::mesh2d::{ClothMesh, Mesh2DError, at, at_mut};
 use crate::push;
 
 /// Tuning options for Codimensional IPC barrier projection and CCD clamping.
@@ -107,24 +108,25 @@ pub(crate) fn triangle_hit(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestTriangl
     }
     let mut best = ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: TriangleRegion::VertA };
     let mut best_d2 = (p - a).dot(p - a);
-    let points = [a, b, c];
-    let vertices = [TriangleRegion::VertA, TriangleRegion::VertB, TriangleRegion::VertC];
-    for (i, j, region) in [
-        (0usize, 1usize, TriangleRegion::EdgeAB),
-        (1, 2, TriangleRegion::EdgeBC),
-        (2, 0, TriangleRegion::EdgeCA),
+    use TriangleRegion::{EdgeAB, EdgeBC, EdgeCA, VertA, VertB, VertC};
+    for (start, end, from, to, region, corner) in [
+        (a, b, VertA, VertB, EdgeAB, 0),
+        (b, c, VertB, VertC, EdgeBC, 1),
+        (c, a, VertC, VertA, EdgeCA, 2),
     ] {
-        let ab = points[j] - points[i];
+        let ab = end - start;
         let length2 = ab.dot(ab);
         if length2.is_finite() && length2 > 0.0 {
-            let t = (p - points[i]).dot(ab).clamp(0.0, length2) / length2;
-            let point = points[i] + ab * t;
+            let t = (p - start).dot(ab).clamp(0.0, length2) / length2;
+            let point = start + ab * t;
             let d2 = (p - point).dot(p - point);
             if d2 < best_d2 {
-                let mut bary = [0.0; 3];
-                bary[i] = 1.0 - t;
-                bary[j] = t;
-                let region = if t == 0.0 { vertices[i] } else if t == 1.0 { vertices[j] } else { region };
+                let bary = match corner {
+                    0 => [1.0 - t, t, 0.0],
+                    1 => [0.0, 1.0 - t, t],
+                    _ => [t, 0.0, 1.0 - t],
+                };
+                let region = if t == 0.0 { from } else if t == 1.0 { to } else { region };
                 best = ClosestTrianglePoint { point, bary, region };
                 best_d2 = d2;
             }
@@ -210,7 +212,7 @@ pub(crate) fn cell_coord(x: f64, inv_cell: f64) -> Result<i64, Mesh2DError> {
     if !coord.is_finite() || coord.abs() >= 9_007_199_254_740_992.0 {
         return Err(Mesh2DError::InvalidInput { what: "collision grid coordinate" });
     }
-    Ok(floor(coord) as i64)
+    Ok(crate::trunc_i64(floor(coord)))
 }
 
 #[inline]
@@ -221,8 +223,8 @@ fn swept_aabb(p_prev: Vec3, p_curr: Vec3, pad: f64) -> (Vec3, Vec3) {
 }
 
 #[inline]
-fn prev_at(mesh: &ClothMesh<'_>, prev_pos: &[Vec3], idx: usize) -> Vec3 {
-    if idx < prev_pos.len() { prev_pos[idx] } else { mesh.pos[idx] }
+fn prev_at(mesh: &ClothMesh<'_>, prev_pos: &[Vec3], index: usize) -> Result<Vec3, Mesh2DError> {
+    at(if prev_pos.is_empty() { &mesh.pos } else { prev_pos }, index)
 }
 
 /// Squared distance from point `p` to 2D segment `(a, b)` in rest-pattern UV space.
@@ -276,43 +278,30 @@ fn seg_seg_dist2_2d(a0: Vec2, b0: Vec2, a1: Vec2, b1: Vec2) -> f64 {
         .min(point_seg_dist2_2d(b1, a0, b0))
 }
 
-fn dedup_sorted<T: Copy + PartialEq>(v: &mut Vec<T, Alloc<'_>>) {
-    if v.len() <= 1 {
-        return;
-    }
-    let mut write = 1usize;
-    for read in 1..v.len() {
-        if v[read] != v[write - 1] {
-            v[write] = v[read];
-            write += 1;
-        }
-    }
-    v.truncate(write);
-}
-
 // Cover every swept box without discarding fast motion or long edges.
-fn grid_inverse(mesh: &ClothMesh<'_>, prev: &[Vec3], pad: f64) -> f64 {
+fn grid_inverse(mesh: &ClothMesh<'_>, prev: &[Vec3], pad: f64) -> Result<f64, Mesh2DError> {
     let mut width = (pad * 2.5).max(0.012);
     for (i, &p) in mesh.pos.iter().enumerate() {
         // The solver advances only representatives. A slave's previous position
         // can still be from sewing and must not inflate the broadphase cells.
-        if mesh.weld_rep[i] as usize != i {
+        if idx(at(&mesh.weld_rep, i)?) != i {
             continue;
         }
-        let d = p - prev_at(mesh, prev, i);
+        let d = p - prev_at(mesh, prev, i)?;
         width = width.max(d.x.abs().max(d.y.abs()).max(d.z.abs()) / 6.0);
     }
     for tri in mesh.triangles.iter() {
-        let origin = mesh.pos[mesh.weld_rep[tri[0] as usize] as usize];
+        let &[first, _, _] = tri;
+        let origin = at(&mesh.pos, idx(at(&mesh.weld_rep, idx(first))?))?;
         for &id in tri {
-            let v = mesh.weld_rep[id as usize] as usize;
-            for p in [mesh.pos[v], prev_at(mesh, prev, v)] {
+            let v = idx(at(&mesh.weld_rep, idx(id))?);
+            for p in [at(&mesh.pos, v)?, prev_at(mesh, prev, v)?] {
                 let d = p - origin;
                 width = width.max((d.x.abs().max(d.y.abs()).max(d.z.abs()) + pad) / 3.0);
             }
         }
     }
-    1.0 / width
+    Ok(1.0 / width)
 }
 
 fn cell_span(lo: f64, hi: f64, inv: f64) -> Result<(i64, i64), Mesh2DError> {
@@ -349,9 +338,9 @@ pub fn project_ipc_barriers(
     if mesh.weld_rep.len() != n_verts || mesh.inv_mass.len() != n_verts
         || mesh.vert_panel.len() != n_verts || mesh.rest_uv_m.len() != n_verts
         || mesh.tri_panel.len() != n_tris || (!prev_pos.is_empty() && prev_pos.len() != n_verts)
-        || mesh.triangles.iter().any(|tri| tri.iter().any(|&i| i as usize >= n_verts))
-        || mesh.internal_stitches.iter().any(|s| s.host_vert as usize >= n_verts || s.sub_vert as usize >= n_verts)
-        || mesh.weld_rep.iter().any(|&r| r as usize >= n_verts || mesh.weld_rep[r as usize] != r)
+        || mesh.triangles.iter().any(|tri| tri.iter().any(|&i| idx(i) >= n_verts))
+        || mesh.internal_stitches.iter().any(|s| idx(s.host_vert) >= n_verts || idx(s.sub_vert) >= n_verts)
+        || mesh.weld_rep.iter().any(|&r| mesh.weld_rep.get(idx(r)) != Some(&r))
     {
         return Err(Mesh2DError::InvalidInput { what: "IPC mesh topology" });
     }
@@ -368,7 +357,7 @@ pub fn project_ipc_barriers(
     let rest_excl = 2.5 * d_hat;
     let rest_excl2 = rest_excl * rest_excl;
     // Spatial cell width balances cell occupancy vs per-primitive cell span.
-    let inv_cell = grid_inverse(mesh, prev_pos, d_hat);
+    let inv_cell = grid_inverse(mesh, prev_pos, d_hat)?;
     // Bound broadphase work linearly. Report exhaustion instead of losing dense contacts.
     let mut pair_budget = n_verts.saturating_add(n_tris).saturating_mul(1024);
 
@@ -380,9 +369,9 @@ pub fn project_ipc_barriers(
     // so adjacent rings across welded seams or internal bar-tacks are NEVER falsely repelled!
     let mut adj_pairs: Vec<(u32, u32), Alloc<'_>> = Vec::new_in(scratch);
     for &[ia, ib, ic] in mesh.triangles.iter() {
-        let ra = mesh.weld_rep[ia as usize];
-        let rb = mesh.weld_rep[ib as usize];
-        let rc = mesh.weld_rep[ic as usize];
+        let ra = at(&mesh.weld_rep, idx(ia))?;
+        let rb = at(&mesh.weld_rep, idx(ib))?;
+        let rc = at(&mesh.weld_rep, idx(ic))?;
         for (u, v) in [(ra, rb), (rb, rc), (rc, ra)] {
             if u != v {
                 push(&mut adj_pairs, if u < v { (u, v) } else { (v, u) })?;
@@ -390,14 +379,14 @@ pub fn project_ipc_barriers(
         }
     }
     for st in mesh.internal_stitches.iter() {
-        let u = mesh.weld_rep[st.host_vert as usize];
-        let v = mesh.weld_rep[st.sub_vert as usize];
+        let u = at(&mesh.weld_rep, idx(st.host_vert))?;
+        let v = at(&mesh.weld_rep, idx(st.sub_vert))?;
         if u != v {
             push(&mut adj_pairs, if u < v { (u, v) } else { (v, u) })?;
         }
     }
     adj_pairs.sort_unstable();
-    dedup_sorted(&mut adj_pairs);
+    adj_pairs.dedup();
     let is_adj = |u: u32, v: u32| -> bool {
         let key = if u < v { (u, v) } else { (v, u) };
         adj_pairs.binary_search(&key).is_ok()
@@ -408,11 +397,12 @@ pub fn project_ipc_barriers(
     // --------------------------------------------------------------------------------------------
     let mut vert_cells: Vec<(i64, u32), Alloc<'_>> = Vec::new_in(scratch);
     for v in 0..n_verts {
-        if mesh.weld_rep[v] as usize != v {
+        if idx(at(&mesh.weld_rep, v)?) != v {
             continue;
         }
-        let p0 = prev_at(mesh, prev_pos, v);
-        let p1 = mesh.pos[v];
+        let p0 = prev_at(mesh, prev_pos, v)?;
+        let p1 = at(&mesh.pos, v)?;
+        let vertex = u32::try_from(v).map_err(|_| Mesh2DError::SizeOverflow)?;
         let (lo, hi) = swept_aabb(p0, p1, 0.0);
         let (x0, x1) = cell_span(lo.x, hi.x, inv_cell)?;
         let (y0, y1) = cell_span(lo.y, hi.y, inv_cell)?;
@@ -423,29 +413,30 @@ pub fn project_ipc_barriers(
                     if vert_cells.len() >= crate::MAX_ELEMENTS {
                         return Err(Mesh2DError::SizeOverflow);
                     }
-                    push(&mut vert_cells, (pack_cell(cx, cy, cz), v as u32))?;
+                    push(&mut vert_cells, (pack_cell(cx, cy, cz), vertex))?;
                 }
             }
         }
     }
     vert_cells.sort_unstable();
-    dedup_sorted(&mut vert_cells);
+    vert_cells.dedup();
 
     let mut vt_candidates: Vec<(u32, u32), Alloc<'_>> = Vec::new_in(scratch);
     for ti in 0..n_tris {
-        let [ia, ib, ic] = mesh.triangles[ti];
-        let ra = mesh.weld_rep[ia as usize];
-        let rb = mesh.weld_rep[ib as usize];
-        let rc = mesh.weld_rep[ic as usize];
+        let [ia, ib, ic] = at(&mesh.triangles, ti)?;
+        let ra = at(&mesh.weld_rep, idx(ia))?;
+        let rb = at(&mesh.weld_rep, idx(ib))?;
+        let rc = at(&mesh.weld_rep, idx(ic))?;
         if ra == rb || rb == rc || rc == ra {
             continue;
         }
-        let pa0 = prev_at(mesh, prev_pos, ra as usize);
-        let pb0 = prev_at(mesh, prev_pos, rb as usize);
-        let pc0 = prev_at(mesh, prev_pos, rc as usize);
-        let pa1 = mesh.pos[ra as usize];
-        let pb1 = mesh.pos[rb as usize];
-        let pc1 = mesh.pos[rc as usize];
+        let triangle = u32::try_from(ti).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let pa0 = prev_at(mesh, prev_pos, idx(ra))?;
+        let pb0 = prev_at(mesh, prev_pos, idx(rb))?;
+        let pc0 = prev_at(mesh, prev_pos, idx(rc))?;
+        let pa1 = at(&mesh.pos, idx(ra))?;
+        let pb1 = at(&mesh.pos, idx(rb))?;
+        let pc1 = at(&mesh.pos, idx(rc))?;
 
         let lo = Vec3::new(
             pa0.x.min(pb0.x).min(pc0.x).min(pa1.x).min(pb1.x).min(pc1.x) - d_hat,
@@ -466,66 +457,67 @@ pub fn project_ipc_barriers(
                 for cz in z0..=z1 {
                     let key = pack_cell(cx, cy, cz);
                     let start = vert_cells.partition_point(|&(k, _)| k < key);
-                    let mut idx = start;
-                    while idx < vert_cells.len() && vert_cells[idx].0 == key {
+                    let cells = vert_cells.get(start..).ok_or(Mesh2DError::InvalidTopology)?;
+                    for &(cell, v) in cells {
+                        if cell != key {
+                            break;
+                        }
                         pair_budget = pair_budget.checked_sub(1)
                             .ok_or(Mesh2DError::InvalidInput { what: "IPC vertex pair budget" })?;
-                        let v = vert_cells[idx].1;
                         if v != ra && v != rb && v != rc
                             && !is_adj(v, ra) && !is_adj(v, rb) && !is_adj(v, rc)
                         {
                             if vt_candidates.len() >= crate::MAX_ELEMENTS {
                                 return Err(Mesh2DError::SizeOverflow);
                             }
-                            push(&mut vt_candidates, (ti as u32, v))?;
+                            push(&mut vt_candidates, (triangle, v))?;
                         }
-                        idx += 1;
                     }
                 }
             }
         }
     }
     vt_candidates.sort_unstable();
-    dedup_sorted(&mut vt_candidates);
+    vt_candidates.dedup();
 
     for &(ti, v_u32) in vt_candidates.iter() {
-        let v = v_u32 as usize;
-        let [ia, ib, ic] = mesh.triangles[ti as usize];
-        let ra = mesh.weld_rep[ia as usize] as usize;
-        let rb = mesh.weld_rep[ib as usize] as usize;
-        let rc = mesh.weld_rep[ic as usize] as usize;
-        let wv = mesh.inv_mass[v];
-        let wa = mesh.inv_mass[ra];
-        let wb = mesh.inv_mass[rb];
-        let wc = mesh.inv_mass[rc];
+        let v = idx(v_u32);
+        let [ia, ib, ic] = at(&mesh.triangles, idx(ti))?;
+        let ra = idx(at(&mesh.weld_rep, idx(ia))?);
+        let rb = idx(at(&mesh.weld_rep, idx(ib))?);
+        let rc = idx(at(&mesh.weld_rep, idx(ic))?);
+        let wv = at(&mesh.inv_mass, v)?;
+        let wa = at(&mesh.inv_mass, ra)?;
+        let wb = at(&mesh.inv_mass, rb)?;
+        let wc = at(&mesh.inv_mass, rc)?;
         if wv + wa + wb + wc <= 1e-12 {
             continue;
         }
 
         // Skip topologically close pairs in 2D flat pattern space on the same panel.
-        let tri_panel = mesh.tri_panel[ti as usize];
-        if mesh.vert_panel[v] == tri_panel {
-            let uv_v = mesh.rest_uv_m[v];
-            let uv_a = mesh.rest_uv_m[ia as usize];
-            let uv_b = mesh.rest_uv_m[ib as usize];
-            let uv_c = mesh.rest_uv_m[ic as usize];
+        let tri_panel = at(&mesh.tri_panel, idx(ti))?;
+        if at(&mesh.vert_panel, v)? == tri_panel {
+            let uv_v = at(&mesh.rest_uv_m, v)?;
+            let uv_a = at(&mesh.rest_uv_m, idx(ia))?;
+            let uv_b = at(&mesh.rest_uv_m, idx(ib))?;
+            let uv_c = at(&mesh.rest_uv_m, idx(ic))?;
             if point_tri_dist2_2d(uv_v, uv_a, uv_b, uv_c) < rest_excl2 {
                 continue;
             }
         }
 
-        let mut pv = mesh.pos[v];
-        let mut pa = mesh.pos[ra];
-        let mut pb = mesh.pos[rb];
-        let mut pc = mesh.pos[rc];
+        let mut pv = at(&mesh.pos, v)?;
+        let mut pa = at(&mesh.pos, ra)?;
+        let mut pb = at(&mesh.pos, rb)?;
+        let mut pc = at(&mesh.pos, rc)?;
 
-        let pv0 = prev_at(mesh, prev_pos, v);
-        let pa0 = prev_at(mesh, prev_pos, ra);
-        let pb0 = prev_at(mesh, prev_pos, rb);
-        let pc0 = prev_at(mesh, prev_pos, rc);
+        let pv0 = prev_at(mesh, prev_pos, v)?;
+        let pa0 = prev_at(mesh, prev_pos, ra)?;
+        let pb0 = prev_at(mesh, prev_pos, rb)?;
+        let pc0 = prev_at(mesh, prev_pos, rc)?;
 
         let (q_curr, _) = closest_point_on_triangle(pv, pa, pb, pc);
-        let (q_prev_near, bary_prev) = closest_point_on_triangle(pv0, pa0, pb0, pc0);
+        let (q_prev_near, [prev_a, prev_b, prev_c]) = closest_point_on_triangle(pv0, pa0, pb0, pc0);
         let diff_prev = pv0 - q_prev_near;
         let d_prev = diff_prev.length();
         let diff_curr = pv - q_curr;
@@ -543,7 +535,7 @@ pub fn project_ipc_barriers(
 
         if d_prev > 1e-9 && (d_curr < d_hat || d_prev < d_hat * 2.0) {
             let n_prev = diff_prev * (1.0 / d_prev);
-            let q_curr_at_prev_bary = pa * bary_prev[0] + pb * bary_prev[1] + pc * bary_prev[2];
+            let q_curr_at_prev_bary = pa * prev_a + pb * prev_b + pc * prev_c;
             let signed_curr = (pv - q_curr_at_prev_bary).dot(n_prev);
             let min_allowed = (1.0 - max_frac) * d_prev;
             // CCD clamping: prevent relative motion from consuming more than `max_step_fraction`
@@ -551,15 +543,15 @@ pub fn project_ipc_barriers(
             if signed_curr < min_allowed {
                 let delta = (min_allowed - signed_curr).min(d_hat * 0.45);
                 let w_denom = wv
-                    + wa * bary_prev[0] * bary_prev[0]
-                    + wb * bary_prev[1] * bary_prev[1]
-                    + wc * bary_prev[2] * bary_prev[2];
+                    + wa * prev_a * prev_a
+                    + wb * prev_b * prev_b
+                    + wc * prev_c * prev_c;
                 if w_denom > 1e-12 {
                     let s = delta / w_denom;
                     pv = pv + n_prev * (s * wv);
-                    pa = pa - n_prev * (s * wa * bary_prev[0]);
-                    pb = pb - n_prev * (s * wb * bary_prev[1]);
-                    pc = pc - n_prev * (s * wc * bary_prev[2]);
+                    pa = pa - n_prev * (s * wa * prev_a);
+                    pb = pb - n_prev * (s * wb * prev_b);
+                    pc = pc - n_prev * (s * wc * prev_c);
                     sep_dir = n_prev;
                     active = true;
                 }
@@ -567,7 +559,7 @@ pub fn project_ipc_barriers(
         }
 
         // Re-evaluate closest point after any CCD clamp and apply smooth C^2 IPC barrier.
-        let (q_after, bary_after) = closest_point_on_triangle(pv, pa, pb, pc);
+        let (q_after, [after_a, after_b, after_c]) = closest_point_on_triangle(pv, pa, pb, pc);
         let diff_after = pv - q_after;
         let d_after = diff_after.length();
         if d_after < d_hat {
@@ -580,15 +572,15 @@ pub fn project_ipc_barriers(
             let push_dist = (newton_step * stiffness).min((d_hat - d_after) * 0.40).max(0.0);
             if push_dist > 1e-12 {
                 let w_denom = wv
-                    + wa * bary_after[0] * bary_after[0]
-                    + wb * bary_after[1] * bary_after[1]
-                    + wc * bary_after[2] * bary_after[2];
+                    + wa * after_a * after_a
+                    + wb * after_b * after_b
+                    + wc * after_c * after_c;
                 if w_denom > 1e-12 {
                     let s = push_dist / w_denom;
                     pv = pv + sep_dir * (s * wv);
-                    pa = pa - sep_dir * (s * wa * bary_after[0]);
-                    pb = pb - sep_dir * (s * wb * bary_after[1]);
-                    pc = pc - sep_dir * (s * wc * bary_after[2]);
+                    pa = pa - sep_dir * (s * wa * after_a);
+                    pb = pb - sep_dir * (s * wb * after_b);
+                    pc = pc - sep_dir * (s * wc * after_c);
                     active = true;
                 }
             }
@@ -598,10 +590,10 @@ pub fn project_ipc_barriers(
             if ![pv, pa, pb, pc].iter().copied().all(contact_point_valid) {
                 return Err(Mesh2DError::InvalidInput { what: "IPC projection overflow" });
             }
-            mesh.pos[v] = pv;
-            mesh.pos[ra] = pa;
-            mesh.pos[rb] = pb;
-            mesh.pos[rc] = pc;
+            *at_mut(&mut mesh.pos, v)? = pv;
+            *at_mut(&mut mesh.pos, ra)? = pa;
+            *at_mut(&mut mesh.pos, rb)? = pb;
+            *at_mut(&mut mesh.pos, rc)? = pc;
             vt_contacts = vt_contacts.checked_add(1).ok_or(Mesh2DError::InvalidInput { what: "IPC contact count" })?;
             let (q_final, _) = closest_point_on_triangle(pv, pa, pb, pc);
             let d_final = (pv - q_final).length();
@@ -627,13 +619,13 @@ pub fn project_ipc_barriers(
 
     let mut raw_edges: Vec<WeldedEdge, Alloc<'_>> = Vec::new_in(scratch);
     for (ti, &[ia, ib, ic]) in mesh.triangles.iter().enumerate() {
-        let ra = mesh.weld_rep[ia as usize];
-        let rb = mesh.weld_rep[ib as usize];
-        let rc = mesh.weld_rep[ic as usize];
+        let ra = at(&mesh.weld_rep, idx(ia))?;
+        let rb = at(&mesh.weld_rep, idx(ib))?;
+        let rc = at(&mesh.weld_rep, idx(ic))?;
         if ra == rb || rb == rc || rc == ra {
             continue;
         }
-        let panel = mesh.tri_panel[ti];
+        let panel = at(&mesh.tri_panel, ti)?;
         for ((r0, raw0), (r1, raw1)) in [
             ((ra, ia), (rb, ib)),
             ((rb, ib), (rc, ic)),
@@ -653,16 +645,17 @@ pub fn project_ipc_barriers(
         }
     }
 
-    let inv_cell = grid_inverse(mesh, prev_pos, d_hat);
+    let inv_cell = grid_inverse(mesh, prev_pos, d_hat)?;
     let half_pad = 0.5 * d_hat;
     let mut edge_cells: Vec<(i64, u32), Alloc<'_>> = Vec::new_in(scratch);
     for (ei, e) in edges.iter().enumerate() {
-        let a = e.a as usize;
-        let b = e.b as usize;
-        let pa0 = prev_at(mesh, prev_pos, a);
-        let pb0 = prev_at(mesh, prev_pos, b);
-        let pa1 = mesh.pos[a];
-        let pb1 = mesh.pos[b];
+        let edge = u32::try_from(ei).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let a = idx(e.a);
+        let b = idx(e.b);
+        let pa0 = prev_at(mesh, prev_pos, a)?;
+        let pb0 = prev_at(mesh, prev_pos, b)?;
+        let pa1 = at(&mesh.pos, a)?;
+        let pb1 = at(&mesh.pos, b)?;
         let lo = Vec3::new(
             pa0.x.min(pb0.x).min(pa1.x).min(pb1.x) - half_pad,
             pa0.y.min(pb0.y).min(pa1.y).min(pb1.y) - half_pad,
@@ -682,33 +675,29 @@ pub fn project_ipc_barriers(
                     if edge_cells.len() >= crate::MAX_ELEMENTS {
                         return Err(Mesh2DError::SizeOverflow);
                     }
-                    push(&mut edge_cells, (pack_cell(cx, cy, cz), ei as u32))?;
+                    push(&mut edge_cells, (pack_cell(cx, cy, cz), edge))?;
                 }
             }
         }
     }
     edge_cells.sort_unstable();
-    dedup_sorted(&mut edge_cells);
+    edge_cells.dedup();
 
     let mut ee_candidates: Vec<(u32, u32), Alloc<'_>> = Vec::new_in(scratch);
-    let mut start = 0usize;
-    while start < edge_cells.len() {
-        let key = edge_cells[start].0;
-        let mut end = start + 1;
-        while end < edge_cells.len() && edge_cells[end].0 == key {
-            end += 1;
-        }
-        let cap = end - start;
-        let pairs = cap.checked_mul(cap - 1).map(|n| n / 2)
+    let mut remaining = edge_cells.as_slice();
+    while let Some(&(key, _)) = remaining.first() {
+        let cap = remaining.partition_point(|&(cell, _)| cell == key);
+        let group = remaining.get(..cap).ok_or(Mesh2DError::InvalidTopology)?;
+        remaining = remaining.get(cap..).ok_or(Mesh2DError::InvalidTopology)?;
+        let pairs = cap.checked_mul(cap.checked_sub(1).ok_or(Mesh2DError::InvalidTopology)?).map(|n| n / 2)
             .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair count" })?;
         pair_budget = pair_budget.checked_sub(pairs)
             .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair budget" })?;
-        for i in 0..cap {
-            let e0 = edge_cells[start + i].1;
-            let ed0 = edges[e0 as usize];
-            for j in (i + 1)..cap {
-                let e1 = edge_cells[start + j].1;
-                let ed1 = edges[e1 as usize];
+        let mut cells = group.iter();
+        while let Some(&(_, e0)) = cells.next() {
+            let ed0 = at(&edges, idx(e0))?;
+            for &(_, e1) in cells.clone() {
+                let ed1 = at(&edges, idx(e1))?;
                 if ed0.a == ed1.a || ed0.a == ed1.b || ed0.b == ed1.a || ed0.b == ed1.b
                     || is_adj(ed0.a, ed1.a) || is_adj(ed0.a, ed1.b)
                     || is_adj(ed0.b, ed1.a) || is_adj(ed0.b, ed1.b)
@@ -722,46 +711,45 @@ pub fn project_ipc_barriers(
                 push(&mut ee_candidates, pair)?;
             }
         }
-        start = end;
     }
     ee_candidates.sort_unstable();
-    dedup_sorted(&mut ee_candidates);
+    ee_candidates.dedup();
 
     for &(ei0, ei1) in ee_candidates.iter() {
-        let ed0 = edges[ei0 as usize];
-        let ed1 = edges[ei1 as usize];
-        let a0 = ed0.a as usize;
-        let b0 = ed0.b as usize;
-        let a1 = ed1.a as usize;
-        let b1 = ed1.b as usize;
-        let wa0 = mesh.inv_mass[a0];
-        let wb0 = mesh.inv_mass[b0];
-        let wa1 = mesh.inv_mass[a1];
-        let wb1 = mesh.inv_mass[b1];
+        let ed0 = at(&edges, idx(ei0))?;
+        let ed1 = at(&edges, idx(ei1))?;
+        let a0 = idx(ed0.a);
+        let b0 = idx(ed0.b);
+        let a1 = idx(ed1.a);
+        let b1 = idx(ed1.b);
+        let wa0 = at(&mesh.inv_mass, a0)?;
+        let wb0 = at(&mesh.inv_mass, b0)?;
+        let wa1 = at(&mesh.inv_mass, a1)?;
+        let wb1 = at(&mesh.inv_mass, b1)?;
         if wa0 + wb0 + wa1 + wb1 <= 1e-12 {
             continue;
         }
 
         // Exclude topologically adjacent edges within `2.5 * d_hat` in 2D `rest_uv_m` on the same panel.
         if ed0.panel == ed1.panel {
-            let u0 = mesh.rest_uv_m[ed0.raw_a as usize];
-            let v0 = mesh.rest_uv_m[ed0.raw_b as usize];
-            let u1 = mesh.rest_uv_m[ed1.raw_a as usize];
-            let v1 = mesh.rest_uv_m[ed1.raw_b as usize];
+            let u0 = at(&mesh.rest_uv_m, idx(ed0.raw_a))?;
+            let v0 = at(&mesh.rest_uv_m, idx(ed0.raw_b))?;
+            let u1 = at(&mesh.rest_uv_m, idx(ed1.raw_a))?;
+            let v1 = at(&mesh.rest_uv_m, idx(ed1.raw_b))?;
             if seg_seg_dist2_2d(u0, v0, u1, v1) < rest_excl2 {
                 continue;
             }
         }
 
-        let mut pa0 = mesh.pos[a0];
-        let mut pb0 = mesh.pos[b0];
-        let mut pa1 = mesh.pos[a1];
-        let mut pb1 = mesh.pos[b1];
+        let mut pa0 = at(&mesh.pos, a0)?;
+        let mut pb0 = at(&mesh.pos, b0)?;
+        let mut pa1 = at(&mesh.pos, a1)?;
+        let mut pb1 = at(&mesh.pos, b1)?;
 
-        let pa0_prev = prev_at(mesh, prev_pos, a0);
-        let pb0_prev = prev_at(mesh, prev_pos, b0);
-        let pa1_prev = prev_at(mesh, prev_pos, a1);
-        let pb1_prev = prev_at(mesh, prev_pos, b1);
+        let pa0_prev = prev_at(mesh, prev_pos, a0)?;
+        let pb0_prev = prev_at(mesh, prev_pos, b0)?;
+        let pa1_prev = prev_at(mesh, prev_pos, a1)?;
+        let pb1_prev = prev_at(mesh, prev_pos, b1)?;
 
         let (s_prev, t_prev, c1_prev, c2_prev) = closest_points_segment_segment(pa0_prev, pb0_prev, pa1_prev, pb1_prev);
         let (_, _, c1_curr, c2_curr) = closest_points_segment_segment(pa0, pb0, pa1, pb1);
@@ -838,10 +826,10 @@ pub fn project_ipc_barriers(
             if ![pa0, pb0, pa1, pb1].iter().copied().all(contact_point_valid) {
                 return Err(Mesh2DError::InvalidInput { what: "IPC projection overflow" });
             }
-            mesh.pos[a0] = pa0;
-            mesh.pos[b0] = pb0;
-            mesh.pos[a1] = pa1;
-            mesh.pos[b1] = pb1;
+            *at_mut(&mut mesh.pos, a0)? = pa0;
+            *at_mut(&mut mesh.pos, b0)? = pb0;
+            *at_mut(&mut mesh.pos, a1)? = pa1;
+            *at_mut(&mut mesh.pos, b1)? = pb1;
             ee_contacts = ee_contacts.checked_add(1).ok_or(Mesh2DError::InvalidInput { what: "IPC contact count" })?;
             let (_, _, c1_f, c2_f) = closest_points_segment_segment(pa0, pb0, pa1, pb1);
             let d_f = (c1_f - c2_f).length();
@@ -855,8 +843,9 @@ pub fn project_ipc_barriers(
 
     // Keep welded slave vertices strictly synchronized with their canonical representatives.
     for i in 0..n_verts {
-        let r = mesh.weld_rep[i] as usize;
-        mesh.pos[i] = mesh.pos[r];
+        let r = idx(at(&mesh.weld_rep, i)?);
+        let position = at(&mesh.pos, r)?;
+        *at_mut(&mut mesh.pos, i)? = position;
     }
 
     Ok(IpcStats {

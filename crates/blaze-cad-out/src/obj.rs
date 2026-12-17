@@ -163,10 +163,7 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
 
         let positions = view.positions();
         for (vi, &pos) in positions.iter().enumerate() {
-            let p = wide(pos);
-            let sx = canon(p[0] * scale);
-            let sy = canon(p[1] * scale);
-            let sz = canon(p[2] * scale);
+            let [sx, sy, sz] = wide(pos).map(|x| canon(x * scale));
             if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
                 return Err(ObjError::NonFinite { part: pi, vertex: vi });
             }
@@ -176,8 +173,7 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
         let uvs = view.uvs().unwrap_or(&[]);
         let has_uvs = !uvs.is_empty();
         for (vi, &uv) in uvs.iter().enumerate() {
-            let u = canon(f64::from(uv[0]));
-            let v = canon(f64::from(uv[1]));
+            let [u, v] = uv.map(|x| canon(f64::from(x)));
             if !(u.is_finite() && v.is_finite()) {
                 return Err(ObjError::NonFinite { part: pi, vertex: vi });
             }
@@ -186,9 +182,7 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
 
         let normals = view.normals();
         for (vi, &n) in normals.iter().enumerate() {
-            let nx = canon(f64::from(n[0]));
-            let ny = canon(f64::from(n[1]));
-            let nz = canon(f64::from(n[2]));
+            let [nx, ny, nz] = n.map(|x| canon(f64::from(x)));
             if !(nx.is_finite() && ny.is_finite() && nz.is_finite()) {
                 return Err(ObjError::NonFinite { part: pi, vertex: vi });
             }
@@ -423,11 +417,11 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                     Some(tok) => parse_finite_f64(tok, line_no)?,
                     None => 0.0,
                 };
-                let uv3 = narrow([u, v, 0.0]);
-                if !(uv3[0].is_finite() && uv3[1].is_finite()) {
+                let [u, v, _] = narrow([u, v, 0.0]);
+                if !(u.is_finite() && v.is_finite()) {
                     return Err(ObjReadError::NonFinite { line: line_no });
                 }
-                uvs.try_push([plus_zero(uv3[0]), plus_zero(uv3[1])]).map_err(|r| r.why)?;
+                uvs.try_push([plus_zero(u), plus_zero(v)]).map_err(|r| r.why)?;
             }
             "o" | "g" => {
                 let name = tokens.next().unwrap_or("default");
@@ -445,8 +439,8 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                 if mat_names.is_empty() {
                     current_role = MaterialRole(intern_name(&mut mat_names, "", opts.limits.most_parts, line_no)?);
                 }
-                // Stream the fan. Even an oversized face only needs two retained indices.
-                let parse = |tok: &str| parse_face_corner(tok, line_no, positions.len(), uvs.len(), normals.len());
+                // Stream the fan. Even an oversized face only needs two retained corners.
+                let parse = |tok: &str| parse_face_corner(tok, line_no, &positions, &uvs, &normals);
                 let short = |corners| ObjReadError::DegenerateFace { line: line_no, corners };
                 let c0 = parse(tokens.next().ok_or_else(|| short(0))?)?;
                 let mut c1 = parse(tokens.next().ok_or_else(|| short(1))?)?;
@@ -461,11 +455,9 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                         });
                     }
                     let c2 = parse(tok)?;
-                    corners
-                        .try_push([positions[c0.v], positions[c1.v], positions[c2.v]])
-                        .map_err(|r| r.why)?;
-                    let tri_n = c0.vn.zip(c1.vn).zip(c2.vn).map(|((a, b), c)| [normals[a], normals[b], normals[c]]);
-                    let tri_uv = c0.vt.zip(c1.vt).zip(c2.vt).map(|((a, b), c)| [uvs[a], uvs[b], uvs[c]]);
+                    corners.try_push([c0.v, c1.v, c2.v]).map_err(|r| r.why)?;
+                    let tri_n = c0.vn.zip(c1.vn).zip(c2.vn).map(|((a, b), c)| [a, b, c]);
+                    let tri_uv = c0.vt.zip(c1.vt).zip(c2.vt).map(|((a, b), c)| [a, b, c]);
                     corner_normals.try_push(tri_n).map_err(|r| r.why)?;
                     corner_uvs.try_push(tri_uv).map_err(|r| r.why)?;
                     parts.try_push(current_part).map_err(|r| r.why)?;
@@ -535,30 +527,30 @@ pub fn read_obj_welded<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<We
 
 #[derive(Clone, Copy)]
 struct FaceCorner {
-    v: usize,
-    vt: Option<usize>,
-    vn: Option<usize>,
+    v: P3,
+    vt: Option<[f32; 2]>,
+    vn: Option<P3>,
 }
 
 fn parse_face_corner(
     tok: &str,
     line: u32,
-    v_len: usize,
-    vt_len: usize,
-    vn_len: usize,
+    positions: &[P3],
+    uvs: &[[f32; 2]],
+    normals: &[P3],
 ) -> Result<FaceCorner, ObjReadError> {
     let mut parts = tok.split('/');
     let Some(v_str) = parts.next() else {
         return Err(ObjReadError::Syntax { line, expected: "vertex index" });
     };
-    let v = resolve_obj_index(v_str, v_len, line)?;
+    let v = resolve_obj_index(v_str, positions, line)?;
     let vt = match parts.next() {
         None | Some("") => None,
-        Some(s) => Some(resolve_obj_index(s, vt_len, line)?),
+        Some(s) => Some(resolve_obj_index(s, uvs, line)?),
     };
     let vn = match parts.next() {
         None | Some("") => None,
-        Some(s) => Some(resolve_obj_index(s, vn_len, line)?),
+        Some(s) => Some(resolve_obj_index(s, normals, line)?),
     };
     if parts.next().is_some() {
         return Err(ObjReadError::Syntax { line, expected: "at most v/vt/vn" });
@@ -566,7 +558,8 @@ fn parse_face_corner(
     Ok(FaceCorner { v, vt, vn })
 }
 
-fn resolve_obj_index(tok: &str, len: usize, line: u32) -> Result<usize, ObjReadError> {
+fn resolve_obj_index<T: Copy>(tok: &str, values: &[T], line: u32) -> Result<T, ObjReadError> {
+    let len = values.len();
     let raw = tok.parse::<i64>().map_err(|_| ObjReadError::Syntax { line, expected: "integer index" })?;
     if raw == 0 {
         return Err(ObjReadError::ZeroIndex { line });
@@ -580,10 +573,7 @@ fn resolve_obj_index(tok: &str, len: usize, line: u32) -> Result<usize, ObjReadE
     let Ok(u) = usize::try_from(resolved) else {
         return Err(ObjReadError::IndexOutOfRange { line, index: raw, len });
     };
-    if u >= len {
-        return Err(ObjReadError::IndexOutOfRange { line, index: raw, len });
-    }
-    Ok(u)
+    values.get(u).copied().ok_or(ObjReadError::IndexOutOfRange { line, index: raw, len })
 }
 
 fn intern_name<'t>(

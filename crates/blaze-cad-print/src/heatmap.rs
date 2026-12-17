@@ -144,7 +144,7 @@ pub fn classify_faces_oriented<'a>(
             let (_, is_unsupported_ceiling) =
                 detect_bridges_and_ceilings_faces(&geom, &adj, opts.material, plate_tol_m, scratch)?;
 
-            let bv = opts.printer.build_volume.map(|d| d.as_m());
+            let [width, depth, height] = opts.printer.build_volume.map(|d| d.as_m());
             let plate_z = plate_tol_m;
             let max_deg = opts.material.max_overhang.as_degrees();
             let min_wall_m = opts.material.min_wall.as_m();
@@ -152,15 +152,21 @@ pub fn classify_faces_oriented<'a>(
             let mut out: Vec<FaceAudit, Alloc<'a>> = Vec::new_in(alloc);
             out.try_reserve_exact(geom.len())?;
 
-            for t in 0..geom.len() {
-                let [tmin, tmax] = geom.bounds(t);
+            for got in [is_island.len(), is_unsupported_ceiling.len(), geom.normals.len()] {
+                if got != geom.len() {
+                    return Err(PrintError::FaceAuditLength { want: geom.len(), got });
+                }
+            }
+            let flags = is_island.iter().zip(is_unsupported_ceiling.iter());
+            for (t, (normal, (&island, &ceiling))) in geom.normals.iter().zip(flags).enumerate() {
+                let [tmin, tmax] = geom.bounds(t)?;
 
                 let out_of_vol = tmin.x < -1e-7
                     || tmin.y < -1e-7
                     || tmin.z < -1e-7
-                    || tmax.x > bv[0] + 1e-7
-                    || tmax.y > bv[1] + 1e-7
-                    || tmax.z > bv[2] + 1e-7;
+                    || tmax.x > width + 1e-7
+                    || tmax.y > depth + 1e-7
+                    || tmax.z > height + 1e-7;
                 if out_of_vol {
                     push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::OutOfVolume))?;
                     continue;
@@ -174,19 +180,19 @@ pub fn classify_faces_oriented<'a>(
                     continue;
                 }
 
-                if !opts.material.self_supporting_powder && is_island[t] {
+                if !opts.material.self_supporting_powder && island {
                     push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::FloatingIsland))?;
                     continue;
                 }
 
-                if !opts.material.self_supporting_powder && is_unsupported_ceiling[t] {
+                if !opts.material.self_supporting_powder && ceiling {
                     push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::UnsupportedCeiling))?;
                     continue;
                 }
 
                 let mut audit = FaceAudit::new(DfmSeverity::Pass, FaceIssue::Pass);
-                if !opts.material.self_supporting_powder && geom.tri_max_z[t] > plate_z && geom.normals[t].z < 0.0 {
-                    let deg = overhang_degrees(geom.normals[t].z);
+                if !opts.material.self_supporting_powder && tmax.z > plate_z && normal.z < 0.0 {
+                    let deg = overhang_degrees(normal.z);
                     if deg > max_deg + 10.0 {
                         push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang))?;
                         continue;
@@ -197,7 +203,7 @@ pub fn classify_faces_oriented<'a>(
                 }
 
                 if check_walls {
-                    if let Some(wall_m) = measure_face_wall_m(&geom, t) {
+                    if let Some(wall_m) = measure_face_wall_m(&geom, t)? {
                         let severity = wall_severity(wall_m, min_wall_m);
                         if severity > audit.severity {
                             audit = FaceAudit::new(severity, FaceIssue::ThinWall);
@@ -256,7 +262,7 @@ pub fn render_heatmap_rgba<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Vec<u8, Alloc<'a>>, PrintError> {
-    let tcount = idx(view.triangle_count());
+    let tcount = view.triangles().len();
     if tcount == 0 {
         return Err(PrintError::EmptyMesh { function: "render_heatmap_rgba" });
     }
@@ -264,9 +270,10 @@ pub fn render_heatmap_rgba<'a>(
         return Err(PrintError::FaceAuditLength { want: tcount, got: audits.len() });
     }
     check_face_count(tcount)?;
-    if view.vertex_count() > MAX_VERTICES {
+    let vcount = view.positions().len();
+    if vcount > idx(MAX_VERTICES) {
         return Err(PrintError::LimitExceeded {
-            what: "heatmap vertices", got: u64::from(view.vertex_count()), most: u64::from(MAX_VERTICES),
+            what: "heatmap vertices", got: vcount.widen_to::<u64>(), most: u64::from(MAX_VERTICES),
         });
     }
     if opts.width == 0 || opts.height == 0 || opts.width > 0x7fff_ffff || opts.height > 0x7fff_ffff {
@@ -307,7 +314,6 @@ pub fn render_heatmap_rgba<'a>(
     let up = fwd.cross(right);
 
     // Transform positions once and measure orthographic projection bounds.
-    let vcount = view.positions().len();
     let mut cam_pts: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
     cam_pts.try_reserve_exact(vcount)?;
     for &p in view.positions() {
@@ -319,8 +325,13 @@ pub fn render_heatmap_rgba<'a>(
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
+    let camera_point = |i| cam_pts.get(idx(i)).copied().ok_or(PrintError::Argument {
+        function: "render_heatmap_rgba",
+        arg: "triangles",
+        accepted: "indices into mesh positions",
+    });
     for &i in view.triangles().iter().flatten() {
-        let p = cam_pts[idx(i)];
+        let p = camera_point(i)?;
         min_x = min_x.min(p.x);
         max_x = max_x.max(p.x);
         min_y = min_y.min(p.y);
@@ -338,10 +349,9 @@ pub fn render_heatmap_rgba<'a>(
     let mut rgba: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     rgba.try_reserve_exact(npix * 4)?;
     for _ in 0..npix {
-        push(&mut rgba, opts.background[0])?;
-        push(&mut rgba, opts.background[1])?;
-        push(&mut rgba, opts.background[2])?;
-        push(&mut rgba, opts.background[3])?;
+        for channel in opts.background {
+            push(&mut rgba, channel)?;
+        }
     }
 
     let mut zbuf: Vec<f64, Alloc<'_>> = filled(npix, f64::NEG_INFINITY, scratch)?;
@@ -351,10 +361,15 @@ pub fn render_heatmap_rgba<'a>(
     let h_i32 = opts.height.saturate::<i32>();
     let w_usize = idx(opts.width);
 
-    for (ti, tri) in view.triangles().iter().enumerate() {
-        let a = cam_pts[idx(tri[0])];
-        let b = cam_pts[idx(tri[1])];
-        let c = cam_pts[idx(tri[2])];
+    let bad_pixel = PrintError::Argument {
+        function: "render_heatmap_rgba",
+        arg: "pixel",
+        accepted: "raster coordinates inside the image",
+    };
+    for (&[ia, ib, ic], audit) in view.triangles().iter().zip(audits) {
+        let a = camera_point(ia)?;
+        let b = camera_point(ib)?;
+        let c = camera_point(ic)?;
 
         // Screen coordinates: +X right, +Y down.
         let sx0 = (a.x - mid_x) * scale + 0.5 * wf;
@@ -374,12 +389,12 @@ pub fn render_heatmap_rgba<'a>(
         let cam_n = (b - a).cross(c - a).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
         let ndotl = cam_n.dot(light_dir).abs();
         let shade = 0.52 + 0.48 * ndotl;
-        let base = audits[ti].rgba;
+        let [red, green, blue, alpha] = audit.rgba;
         let shaded = [
-            f64_to_u8_clamped(f64::from(base[0]) * shade),
-            f64_to_u8_clamped(f64::from(base[1]) * shade),
-            f64_to_u8_clamped(f64::from(base[2]) * shade),
-            base[3],
+            f64_to_u8_clamped(f64::from(red) * shade),
+            f64_to_u8_clamped(f64::from(green) * shade),
+            f64_to_u8_clamped(f64::from(blue) * shade),
+            alpha,
         ];
 
         let min_px = f64_floor_to_i32(sx0.min(sx1).min(sx2), 0, w_i32 - 1);
@@ -400,13 +415,11 @@ pub fn render_heatmap_rgba<'a>(
                     let abs_inv = inv_area * sign;
                     let z = (w0 * a.z + w1 * b.z + w2 * c.z) * abs_inv;
                     let p_idx = row_off + idx(px.saturate::<u32>());
-                    if z > zbuf[p_idx] {
-                        zbuf[p_idx] = z;
-                        let dst = p_idx * 4;
-                        rgba[dst] = shaded[0];
-                        rgba[dst + 1] = shaded[1];
-                        rgba[dst + 2] = shaded[2];
-                        rgba[dst + 3] = shaded[3];
+                    let depth = zbuf.get_mut(p_idx).ok_or(bad_pixel)?;
+                    if z > *depth {
+                        *depth = z;
+                        let dst = rgba.get_mut(p_idx * 4..).ok_or(bad_pixel)?;
+                        dst.get_mut(..4).ok_or(bad_pixel)?.copy_from_slice(&shaded);
                     }
                 }
             }

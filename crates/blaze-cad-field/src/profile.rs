@@ -91,12 +91,12 @@ impl Seg {
     }
 
     fn line(a: [i64; 2], b: [i64; 2]) -> Seg {
-        let (x0, y0, x1, y1) = (nm(a[0]), nm(a[1]), nm(b[0]), nm(b[1]));
+        let ([x0, y0], [x1, y1]) = (a.map(nm), b.map(nm));
         Seg { x0, y0, x1, y1, cx: 0.0, cy: 0.0, r: 0.0, b: 0.0 }
     }
 
     fn arc(a: [i64; 2], b: [i64; 2], sweep: Angle) -> Option<Seg> {
-        let (x0, y0, x1, y1) = (nm(a[0]), nm(a[1]), nm(b[0]), nm(b[1]));
+        let ([x0, y0], [x1, y1]) = (a.map(nm), b.map(nm));
         let bulge = blaze_math::tan(sweep.as_radians() / 4.0);
         if !bulge.is_finite() || bulge.abs() < f64::MIN_POSITIVE {
             return None;
@@ -204,7 +204,7 @@ pub(crate) fn reduce(
             if !exponent.is_finite() || !(1.0..=1000.0).contains(&exponent) {
                 return Err(bad("exponent", Value::Ratio(exponent), "from 1 (a diamond) to 1000"));
             }
-            let e_ppm = core::f64::math::round(exponent * 1e6) as i64;
+            let e_ppm = crate::trunc_i64(core::f64::math::round(exponent * 1e6));
             Ok((
                 Reduced { tag: ProfileTag::Superellipse, key: [w, h, e_ppm, 0], level: Level::Bound, bounds },
                 Some(Closed::Superellipse { w, h, e_ppm }),
@@ -212,43 +212,47 @@ pub(crate) fn reduce(
         }
         Profile::Polygon { points } => {
             if points.len() < 3 {
-                return Err(bad("points", Value::Count(points.len() as u64), "at least 3"));
+                return Err(bad("points", Value::Count(crate::wide(points.len())), "at least 3"));
             }
-            if points.len() as u64 > u64::from(most_points) {
-                return Err(too_many(points.len() as u64));
+            let count = u32::try_from(points.len()).map_err(|_| too_many(crate::wide(points.len())))?;
+            if count > most_points {
+                return Err(too_many(u64::from(count)));
             }
             let mut bounds = EMPTY2;
-            for (i, a) in points.iter().enumerate() {
-                let b = points[(i + 1) % points.len()];
-                let (pa, pb) = ([a[0].as_nm(), a[1].as_nm()], [b[0].as_nm(), b[1].as_nm()]);
-                push_key(pa[0]);
-                push_key(pa[1]);
+            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                let (pa, pb) = (a.map(Length::as_nm), b.map(Length::as_nm));
+                let [x, y] = pa;
+                push_key(x);
+                push_key(y);
                 grow2(&mut bounds, pa);
                 append(Seg::line(pa, pb))?;
             }
-            let n = points.len() as i64;
+            let n = i64::from(count);
             Ok((Reduced { tag: ProfileTag::Polygon, key: [n, 0, 0, 0], level: Level::Exact, bounds }, None))
         }
         Profile::Path { start, segments } => {
             if segments.is_empty() {
                 return Err(bad("segments", Value::Count(0), "at least 1"));
             }
-            if segments.len() as u64 > u64::from(most_points) {
-                return Err(too_many(segments.len() as u64));
+            let count = u32::try_from(segments.len()).map_err(|_| too_many(crate::wide(segments.len())))?;
+            if count > most_points {
+                return Err(too_many(u64::from(count)));
             }
-            let mut at = [start[0].as_nm(), start[1].as_nm()];
+            let mut at = start.map(Length::as_nm);
             let first = at;
             let mut bounds = EMPTY2;
-            push_key(at[0]);
-            push_key(at[1]);
+            let [x, y] = at;
+            push_key(x);
+            push_key(y);
             for (i, s) in segments.iter().enumerate() {
                 let last = i + 1 == segments.len();
                 match *s {
                     Segment::Line { to } => {
-                        let to = [to[0].as_nm(), to[1].as_nm()];
+                        let to = to.map(Length::as_nm);
                         push_key(0);
-                        push_key(to[0]);
-                        push_key(to[1]);
+                        let [x, y] = to;
+                        push_key(x);
+                        push_key(y);
                         grow2(&mut bounds, at);
                         append(Seg::line(at, to))?;
                         at = to;
@@ -259,14 +263,15 @@ pub(crate) fn reduce(
                         if s == 0 || s <= -turn || s >= turn {
                             return Err(bad("sweep", Value::Angle(sweep), "strictly between minus and plus a turn, not zero"));
                         }
-                        let to = [to[0].as_nm(), to[1].as_nm()];
+                        let to = to.map(Length::as_nm);
                         if to == at {
                             return Err(bad("arc end", Value::Length(Length::nm(0)), "an arc whose ends differ"));
                         }
                         push_key(1);
                         push_key(s);
-                        push_key(to[0]);
-                        push_key(to[1]);
+                        let [x, y] = to;
+                        push_key(x);
+                        push_key(y);
                         let seg = Seg::arc(at, to, sweep).ok_or_else(|| {
                             bad("sweep", Value::Angle(sweep), "finite arc with distinct representable ends")
                         })?;
@@ -283,7 +288,7 @@ pub(crate) fn reduce(
                     append(Seg::line(at, first))?;
                 }
             }
-            let n = segments.len() as i64;
+            let n = i64::from(count);
             Ok((Reduced { tag: ProfileTag::Path, key: [n, 0, 0, 0], level: Level::Exact, bounds }, None))
         }
         Profile::Naca4 { digits, chord, points_per_side } => {
@@ -291,15 +296,16 @@ pub(crate) fn reduce(
             if digits.iter().any(|d| *d > 9) {
                 return Err(bad("digits", Value::Count(u64::from(digits.iter().copied().max().unwrap_or(0))), "four decimal digits"));
             }
-            let t = f64::from(digits[2] * 10 + digits[3]) / 100.0;
+            let [d0, d1, d2, d3] = digits;
+            let t = f64::from(d2 * 10 + d3) / 100.0;
             if t == 0.0 {
                 return Err(bad("thickness digits", Value::Count(0), "a thickness of 1 to 99 percent"));
             }
             if points_per_side < 4 || 2 * u64::from(points_per_side) > u64::from(most_points) {
                 return Err(bad("points_per_side", Value::Count(u64::from(points_per_side)), "4 or more, twice it within Limits::most_profile_points"));
             }
-            let m = f64::from(digits[0]) / 100.0;
-            let pp = f64::from(digits[1]) / 10.0;
+            let m = f64::from(d0) / 100.0;
+            let pp = f64::from(d1) / 10.0;
             let cf = nm(c);
             let n = points_per_side;
             // Upper side from the trailing edge to the leading edge, then the lower side back:
@@ -325,36 +331,37 @@ pub(crate) fn reduce(
             if let (Some(a), Some(f)) = (prev, first) {
                 append(Seg::line(a, f))?;
             }
-            let d = i64::from(digits[0]) * 1000 + i64::from(digits[1]) * 100 + i64::from(digits[2]) * 10 + i64::from(digits[3]);
+            let d = i64::from(d0) * 1000 + i64::from(d1) * 100 + i64::from(d2) * 10 + i64::from(d3);
             Ok((Reduced { tag: ProfileTag::Naca4, key: [d, c, i64::from(n), 0], level: Level::Exact, bounds }, None))
         }
         Profile::Bezier { start, segments, steps } => {
             if segments.is_empty() {
                 return Err(bad("segments", Value::Count(0), "at least 1"));
             }
-            let count = u32::try_from(segments.len()).map_err(|_| too_many(segments.len() as u64))?;
+            let count = u32::try_from(segments.len()).map_err(|_| too_many(crate::wide(segments.len())))?;
             if steps == 0 || count > most_points / steps {
                 return Err(bad("steps", Value::Count(u64::from(steps)), "1 or more, segments times steps within Limits::most_profile_points"));
             }
-            let mut at = [start[0].as_nm(), start[1].as_nm()];
+            let mut at = start.map(Length::as_nm);
             let first = at;
             let mut bounds = EMPTY2;
-            push_key(at[0]);
-            push_key(at[1]);
+            let [x, y] = at;
+            push_key(x);
+            push_key(y);
+            let metres = |[x, y]: Point2| Vec2::new(x.as_m(), y.as_m());
             for s in segments {
-                let p0 = Vec2::new(nm(at[0]), nm(at[1]));
-                let c1 = Vec2::new(s.c1[0].as_m(), s.c1[1].as_m());
-                let c2 = Vec2::new(s.c2[0].as_m(), s.c2[1].as_m());
-                let p3 = Vec2::new(s.to[0].as_m(), s.to[1].as_m());
-                for v in [s.c1, s.c2, s.to] {
-                    push_key(v[0].as_nm());
-                    push_key(v[1].as_nm());
+                let [x, y] = at;
+                let p0 = Vec2::new(nm(x), nm(y));
+                let [c1, c2, p3] = [s.c1, s.c2, s.to].map(metres);
+                for [x, y] in [s.c1, s.c2, s.to] {
+                    push_key(x.as_nm());
+                    push_key(y.as_nm());
                 }
                 for k in 1..=steps {
                     let t = f64::from(k) / f64::from(steps);
                     let u = 1.0 - t;
                     let p = p0 * (u * u * u) + c1 * (3.0 * u * u * t) + c2 * (3.0 * u * t * t) + p3 * (t * t * t);
-                    let q = if k == steps { [s.to[0].as_nm(), s.to[1].as_nm()] } else { [snap_nm(p.x), snap_nm(p.y)] };
+                    let q = if k == steps { s.to.map(Length::as_nm) } else { [snap_nm(p.x), snap_nm(p.y)] };
                     grow2(&mut bounds, at);
                     if q != at {
                         append(Seg::line(at, q))?;
@@ -366,7 +373,7 @@ pub(crate) fn reduce(
             if at != first {
                 append(Seg::line(at, first))?;
             }
-            let n = segments.len() as i64;
+            let n = i64::from(count);
             Ok((Reduced { tag: ProfileTag::Bezier, key: [n, i64::from(steps), 0, 0], level: Level::Exact, bounds }, None))
         }
     };
@@ -380,14 +387,13 @@ pub(crate) fn reduce(
 const EMPTY2: [f64; 4] = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
 fn grow2(b: &mut [f64; 4], p: [i64; 2]) {
-    grow2f(b, [nm(p[0]), nm(p[1])]);
+    grow2f(b, p.map(nm));
 }
 
 fn grow2f(b: &mut [f64; 4], p: [f64; 2]) {
-    b[0] = b[0].min(p[0]);
-    b[1] = b[1].min(p[1]);
-    b[2] = b[2].max(p[0]);
-    b[3] = b[3].max(p[1]);
+    let [x, y] = p;
+    let [x0, y0, x1, y1] = *b;
+    *b = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
 }
 
 /// A point of the unit-chord NACA 4-digit section at `x` (closed trailing edge, -0.1036).
@@ -434,7 +440,9 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
         }
     };
     for r in rows.chunks_exact(SEG_WIDTH) {
-        let (x0, y0, x1, y1, cx, cy, rad, b) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        let &[x0, y0, x1, y1, cx, cy, rad, b] = r else {
+            return (f64::NAN, 0.0, 0.0);
+        };
         if (y0 > y) != (y1 > y) {
             let xi = x0 + ((y - y0) / (y1 - y0)) * (x1 - x0);
             if x < xi {

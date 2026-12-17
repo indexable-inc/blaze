@@ -156,7 +156,8 @@ pub fn synthesize_cc0_pack<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<SynthesizedPack<'a>, AllocFailure> {
-    let res = resolution.max(16) as usize;
+    let resolution = resolution.max(16);
+    let res = usize::try_from(resolution).unwrap_or(usize::MAX);
     let overflow = AllocFailure::CapacityOverflow {
         what: "CC0 texture resolution",
         len: 0,
@@ -204,18 +205,19 @@ pub fn synthesize_cc0_pack<'a>(
     let mut orm_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
     let mut normal_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
 
-    let inv_res = 1.0 / (res as f64);
+    let scale = f64::from(resolution);
+    let inv_res = 1.0 / scale;
 
-    for py in 0..res {
-        let v = (py as f64 + 0.5) * inv_res;
-        for px in 0..res {
-            let u = (px as f64 + 0.5) * inv_res;
+    for py in 0..resolution {
+        let v = (f64::from(py) + 0.5) * inv_res;
+        for px in 0..resolution {
+            let u = (f64::from(px) + 0.5) * inv_res;
             let s = eval_procedural_sample(kind, u, v);
             height.try_push(s.height).map_err(|r| r.why)?;
 
-            albedo_px.try_push(quantize_u8(linear_to_srgb(s.albedo[0]))).map_err(|r| r.why)?;
-            albedo_px.try_push(quantize_u8(linear_to_srgb(s.albedo[1]))).map_err(|r| r.why)?;
-            albedo_px.try_push(quantize_u8(linear_to_srgb(s.albedo[2]))).map_err(|r| r.why)?;
+            for channel in s.albedo {
+                albedo_px.try_push(quantize_u8(linear_to_srgb(channel))).map_err(|r| r.why)?;
+            }
             albedo_px.try_push(255).map_err(|r| r.why)?;
 
             orm_px.try_push(quantize_u8(s.ao)).map_err(|r| r.why)?;
@@ -240,14 +242,15 @@ pub fn synthesize_cc0_pack<'a>(
         ProceduralKind::PineFoliage { .. } => 1.35,
         ProceduralKind::WeatheredRock { .. } => 1.85,
     };
+    let height_at = |x: usize, y: usize| height.as_slice().get(y * res + x).copied().ok_or(overflow);
     for py in 0..res {
         let ym = (py + res - 1) % res;
         let yp = (py + 1) % res;
         for px in 0..res {
             let xm = (px + res - 1) % res;
             let xp = (px + 1) % res;
-            let dh_dx = (height[py * res + xp] - height[py * res + xm]) * 0.5 * (res as f64) * 0.06 * bump_gain;
-            let dh_dy = (height[yp * res + px] - height[ym * res + px]) * 0.5 * (res as f64) * 0.06 * bump_gain;
+            let dh_dx = (height_at(xp, py)? - height_at(xm, py)?) * 0.5 * scale * 0.06 * bump_gain;
+            let dh_dy = (height_at(px, yp)? - height_at(px, ym)?) * 0.5 * scale * 0.06 * bump_gain;
             // Both UV coordinates increase with pixel indices. The tangent-space
             // normal opposes the height gradient along both +U and +V.
             let nx = -dh_dx;
@@ -262,9 +265,9 @@ pub fn synthesize_cc0_pack<'a>(
     }
 
     Ok(SynthesizedPack {
-        albedo: OwnedTexture { width: res as u32, height: res as u32, pixels: albedo_px },
-        normal: OwnedTexture { width: res as u32, height: res as u32, pixels: normal_px },
-        orm: OwnedTexture { width: res as u32, height: res as u32, pixels: orm_px },
+        albedo: OwnedTexture { width: resolution, height: resolution, pixels: albedo_px },
+        normal: OwnedTexture { width: resolution, height: resolution, pixels: normal_px },
+        orm: OwnedTexture { width: resolution, height: resolution, pixels: orm_px },
     })
 }
 
@@ -291,19 +294,19 @@ fn tile_fbm(u: f64, v: f64, freq_u: f64, freq_v: f64, octaves: u8) -> f64 {
 
 fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
     // Unit UVs scaled by u32 repeat counts give nonnegative cell coordinates.
-    let cell_index = |x: f64| {
-        if x.is_finite() { x.clamp(0.0, f64::from(u32::MAX)) as i64 } else { 0 }
+    let cell = |x: f64| {
+        let bounded = if x.is_finite() { x.clamp(0.0, f64::from(u32::MAX)) } else { 0.0 };
+        let index = core::f64::math::floor(bounded);
+        (crate::trunc_i64(index), bounded - index)
     };
     match kind {
-        ProceduralKind::TimberPlanks { base_rgb, planks } => {
-            let np = planks.max(2) as f64;
+        ProceduralKind::TimberPlanks { base_rgb: [red, green, blue], planks } => {
+            let np = f64::from(planks.max(2));
             let row_f = v * np;
-            let row = cell_index(row_f);
-            let rv = row_f - (row as f64);
+            let (row, rv) = cell(row_f);
             let stagger = hash2(row, 11, 0x1234);
             let col_f = core::f64::math::rem_euclid(u + stagger, 1.0);
-            let col = cell_index(col_f);
-            let cu = col_f - (col as f64);
+            let (col, cu) = cell(col_f);
 
             // Real architectural Western Red Cedar shiplap/clapboard: crisp horizontal shadow-line
             // lap groove + ultra-subtle tight end-grain hairline butt joint (1 per board span).
@@ -327,16 +330,16 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let plank_tone = 0.76 + 0.44 * h_tone;
             let tone = plank_tone * (0.78 + 0.38 * grain) * (0.30 + 0.70 * seam);
             let albedo = [
-                (base_rgb[0] * tone * (0.93 + 0.16 * h_warm)).clamp(0.01, 0.95),
-                (base_rgb[1] * tone * (0.90 + 0.14 * h_warm)).clamp(0.01, 0.95),
-                (base_rgb[2] * tone * (0.85 + 0.14 * (1.0 - h_warm))).clamp(0.01, 0.95),
+                (red * tone * (0.93 + 0.16 * h_warm)).clamp(0.01, 0.95),
+                (green * tone * (0.90 + 0.14 * h_warm)).clamp(0.01, 0.95),
+                (blue * tone * (0.85 + 0.14 * (1.0 - h_warm))).clamp(0.01, 0.95),
             ];
             let roughness = (0.48 + 0.26 * (1.0 - grain) + 0.12 * (1.0 - h_tone) + 0.18 * (1.0 - seam)).clamp(0.26, 0.96);
             let ao = (0.24 + 0.76 * seam) * (0.88 + 0.12 * grain);
             let height = 0.14 * seam_v + 0.06 * lap_slope + 0.03 * bevel + 0.020 * grain;
             Sample { albedo, roughness, metallic: 0.0, ao, height }
         }
-        ProceduralKind::MilledWood { base_rgb, roughness } => {
+        ProceduralKind::MilledWood { base_rgb: [red, green, blue], roughness } => {
             // Continuous flowing solid hardwood grain (ideal for structural posts, beams, mullions & doors).
             let warp = tile_fbm(u, v, 1.2, 4.5, 3);
             let rings = sin((v * 14.0 + warp * 3.0) * core::f64::consts::PI) * 0.5 + 0.5;
@@ -345,27 +348,25 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let grain = 0.50 * rings + 0.35 * fibers + 0.15 * pores;
             let tone = 0.76 + 0.44 * grain;
             let albedo = [
-                (base_rgb[0] * tone).clamp(0.01, 0.95),
-                (base_rgb[1] * tone * 0.97).clamp(0.01, 0.95),
-                (base_rgb[2] * tone * 0.92).clamp(0.01, 0.95),
+                (red * tone).clamp(0.01, 0.95),
+                (green * tone * 0.97).clamp(0.01, 0.95),
+                (blue * tone * 0.92).clamp(0.01, 0.95),
             ];
             let r_out = (roughness + (1.0 - grain) * 0.22).clamp(0.22, 0.92);
             let ao = 0.86 + 0.14 * grain;
             let height = 0.028 * grain;
             Sample { albedo, roughness: r_out, metallic: 0.0, ao, height }
         }
-        ProceduralKind::SlateShingles { base_rgb, rows, cols } => {
-            let nr = rows.max(2) as f64;
-            let nc = cols.max(2) as f64;
+        ProceduralKind::SlateShingles { base_rgb: [red, green, blue], rows, cols } => {
+            let nr = f64::from(rows.max(2));
+            let nc = f64::from(cols.max(2));
             // Subtle organic hand-riven drip-edge wave so courses read like authentic split Welsh slate!
             let edge_wave = (tile_fbm(u, v, 10.0, 5.0, 3) - 0.5) * 0.065;
             let rf = core::f64::math::rem_euclid(v * nr + edge_wave, nr);
-            let row = cell_index(rf);
-            let rv = rf - (row as f64);
+            let (row, rv) = cell(rf);
             let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
             let cf = core::f64::math::rem_euclid(u * nc + offset, nc);
-            let col = cell_index(cf);
-            let cu = cf - (col as f64);
+            let (col, cu) = cell(cf);
 
             let edge_u = (cu.min(1.0 - cu) / 0.036).clamp(0.0, 1.0);
             let edge_v = (rv.min(1.0 - rv) / 0.062).clamp(0.0, 1.0);
@@ -376,31 +377,31 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let chip = hash2(row, col, 0x3141);
             let tint = hash2(row + 13, col + 5, 0x7711);
             let tone = (0.64 + 0.62 * chip) * (0.76 + 0.36 * cleft) * (0.26 + 0.74 * lap) * (0.62 + 0.38 * drip_shadow);
-            let mut albedo = [
-                (base_rgb[0] * tone * (0.88 + 0.22 * tint)).clamp(0.01, 0.9),
-                (base_rgb[1] * tone * (0.92 + 0.14 * chip)).clamp(0.01, 0.9),
-                (base_rgb[2] * tone * (0.98 + 0.18 * (1.0 - tint))).clamp(0.01, 0.9),
+            let [r, g, b] = [
+                (red * tone * (0.88 + 0.22 * tint)).clamp(0.01, 0.9),
+                (green * tone * (0.92 + 0.14 * chip)).clamp(0.01, 0.9),
+                (blue * tone * (0.98 + 0.18 * (1.0 - tint))).clamp(0.01, 0.9),
             ];
             // Very subtle alpine moss/lichen whisper along shaded shingle laps.
             let moss_w = lichen * 0.20;
-            albedo[0] = albedo[0] * (1.0 - moss_w) + 0.10 * moss_w;
-            albedo[1] = albedo[1] * (1.0 - moss_w) + 0.13 * moss_w;
-            albedo[2] = albedo[2] * (1.0 - moss_w) + 0.07 * moss_w;
+            let albedo = [
+                r * (1.0 - moss_w) + 0.10 * moss_w,
+                g * (1.0 - moss_w) + 0.13 * moss_w,
+                b * (1.0 - moss_w) + 0.07 * moss_w,
+            ];
             let roughness = (0.36 + 0.30 * (1.0 - cleft) + 0.16 * (1.0 - chip) + 0.22 * (1.0 - lap) + 0.12 * moss_w).clamp(0.20, 0.96);
             let ao = (0.22 + 0.78 * lap) * (0.70 + 0.30 * drip_shadow) * (0.84 + 0.16 * cleft);
             let height = 0.36 * (1.0 - rv) * edge_u + 0.055 * cleft + 0.12 * lap;
             Sample { albedo, roughness, metallic: 0.04, ao, height }
         }
-        ProceduralKind::AshlarStone { base_rgb, rows, cols } => {
-            let nr = rows.max(2) as f64;
-            let nc = cols.max(2) as f64;
+        ProceduralKind::AshlarStone { base_rgb: [red, green, blue], rows, cols } => {
+            let nr = f64::from(rows.max(2));
+            let nc = f64::from(cols.max(2));
             let rf = v * nr;
-            let row = cell_index(rf);
-            let rv = rf - (row as f64);
+            let (row, rv) = cell(rf);
             let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.47 };
             let cf = core::f64::math::rem_euclid(u * nc + offset, nc);
-            let col = cell_index(cf);
-            let cu = cf - (col as f64);
+            let (col, cu) = cell(cf);
 
             let jitter = (tile_fbm(u, v, 8.0, 8.0, 3) - 0.5) * 0.025;
             let m_u = ((cu.min(1.0 - cu) + jitter) / 0.048).clamp(0.0, 1.0);
@@ -411,26 +412,24 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let speckle = tile_fbm(u, v, 28.0, 28.0, 2);
             let block_tone = 0.78 + 0.40 * hash2(row, col, 0x2718);
             let block_warm = hash2(row + 9, col + 2, 0x6161);
-            let mortar_rgb = [0.24, 0.23, 0.21];
+            let [mix_r, mix_g, mix_b] = [0.24, 0.23, 0.21];
             let stone_tone = block_tone * (0.80 + 0.28 * rock) * (0.92 + 0.16 * speckle);
             let albedo = [
-                (mortar_rgb[0] + (base_rgb[0] * stone_tone * (0.94 + 0.14 * block_warm) - mortar_rgb[0]) * block).clamp(0.01, 0.92),
-                (mortar_rgb[1] + (base_rgb[1] * stone_tone * (0.95 + 0.10 * block_warm) - mortar_rgb[1]) * block).clamp(0.01, 0.92),
-                (mortar_rgb[2] + (base_rgb[2] * stone_tone * (0.92 + 0.14 * (1.0 - block_warm)) - mortar_rgb[2]) * block).clamp(0.01, 0.92),
+                (mix_r + (red * stone_tone * (0.94 + 0.14 * block_warm) - mix_r) * block).clamp(0.01, 0.92),
+                (mix_g + (green * stone_tone * (0.95 + 0.10 * block_warm) - mix_g) * block).clamp(0.01, 0.92),
+                (mix_b + (blue * stone_tone * (0.92 + 0.14 * (1.0 - block_warm)) - mix_b) * block).clamp(0.01, 0.92),
             ];
             let roughness = (0.92 - 0.18 * rock * block - 0.08 * speckle * block).clamp(0.52, 0.98);
             let ao = (0.34 + 0.66 * block) * (0.86 + 0.14 * rock);
             let height = 0.26 * block + 0.075 * rock * block + 0.018 * speckle * block;
             Sample { albedo, roughness, metallic: 0.0, ao, height }
         }
-        ProceduralKind::HullPlating { base_rgb, metallic, roughness, panels } => {
-            let np = panels.max(1) as f64;
+        ProceduralKind::HullPlating { base_rgb: [red, green, blue], metallic, roughness, panels } => {
+            let np = f64::from(panels.max(1));
             let pf_u = u * np;
             let pf_v = v * np;
-            let pi_u = cell_index(pf_u);
-            let pi_v = cell_index(pf_v);
-            let lu = pf_u - (pi_u as f64);
-            let lv = pf_v - (pi_v as f64);
+            let (pi_u, lu) = cell(pf_u);
+            let (pi_v, lv) = cell(pf_v);
 
             // Crisp CNC recessed panel seam.
             let du = lu.min(1.0 - lu);
@@ -448,9 +447,9 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let panel_var = 0.90 + 0.20 * hash2(pi_u, pi_v, 0xbeef);
             let tone = panel_var * (0.92 + 0.16 * peel) * (0.45 + 0.55 * seam);
             let albedo = [
-                (base_rgb[0] * tone).clamp(0.01, 0.95),
-                (base_rgb[1] * tone).clamp(0.01, 0.95),
-                (base_rgb[2] * tone).clamp(0.01, 0.95),
+                (red * tone).clamp(0.01, 0.95),
+                (green * tone).clamp(0.01, 0.95),
+                (blue * tone).clamp(0.01, 0.95),
             ];
             let r_out = (roughness + (peel - 0.5) * 0.14 + 0.25 * (1.0 - seam)).clamp(0.08, 0.95);
             let ao = (0.45 + 0.55 * seam) * (1.0 - 0.28 * rivet);
@@ -458,26 +457,24 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let height = 0.22 * seam - 0.10 * rivet + 0.004 * peel;
             Sample { albedo, roughness: r_out, metallic, ao, height }
         }
-        ProceduralKind::BrushedMetal { base_rgb, roughness } => {
+        ProceduralKind::BrushedMetal { base_rgb: [red, green, blue], roughness } => {
             let streaks = tile_fbm(u, v, 1.5, 28.0, 3);
             let micro = tile_fbm(u, v, 12.0, 12.0, 2);
             let tone = 0.92 + 0.16 * streaks;
             let albedo = [
-                (base_rgb[0] * tone).clamp(0.02, 0.98),
-                (base_rgb[1] * tone).clamp(0.02, 0.98),
-                (base_rgb[2] * tone).clamp(0.02, 0.98),
+                (red * tone).clamp(0.02, 0.98),
+                (green * tone).clamp(0.02, 0.98),
+                (blue * tone).clamp(0.02, 0.98),
             ];
             let r_out = (roughness + (streaks - 0.5) * 0.14 + (micro - 0.5) * 0.04).clamp(0.06, 0.85);
             Sample { albedo, roughness: r_out, metallic: 0.95, ao: 0.94 + 0.06 * streaks, height: 0.025 * streaks }
         }
-        ProceduralKind::CarbonWeave { base_rgb, roughness } => {
+        ProceduralKind::CarbonWeave { base_rgb: [red, green, blue], roughness } => {
             let freq = 24.0;
             let fu = u * freq;
             let fv = v * freq;
-            let iu = cell_index(fu);
-            let iv = cell_index(fv);
-            let lu = fu - (iu as f64);
-            let lv = fv - (iv as f64);
+            let (iu, lu) = cell(fu);
+            let (iv, lv) = cell(fv);
             // 2×2 diagonal twill weave: alternating warp/weft ribbons.
             let diag = (iu + iv).rem_euclid(4);
             let warp = diag < 2;
@@ -489,42 +486,42 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let sheen_var = if warp { 1.18 } else { 0.82 };
             let tone = (0.55 + 0.65 * profile) * sheen_var;
             let albedo = [
-                (base_rgb[0] * tone).clamp(0.015, 0.85),
-                (base_rgb[1] * tone).clamp(0.015, 0.85),
-                (base_rgb[2] * tone).clamp(0.015, 0.85),
+                (red * tone).clamp(0.015, 0.85),
+                (green * tone).clamp(0.015, 0.85),
+                (blue * tone).clamp(0.015, 0.85),
             ];
             let r_out = (roughness + (1.0 - profile) * 0.22).clamp(0.14, 0.78);
             let ao = 0.65 + 0.35 * profile;
             Sample { albedo, roughness: r_out, metallic: 0.22, ao, height: 0.075 * profile }
         }
-        ProceduralKind::WroughtIron { base_rgb, roughness } => {
+        ProceduralKind::WroughtIron { base_rgb: [red, green, blue], roughness } => {
             let hammer = tile_fbm(u, v, 8.0, 8.0, 4);
             let scale = tile_fbm(u, v, 24.0, 24.0, 3);
             let tone = 0.72 + 0.45 * hammer * (0.85 + 0.3 * scale);
             let albedo = [
-                (base_rgb[0] * tone).clamp(0.015, 0.8),
-                (base_rgb[1] * tone).clamp(0.015, 0.8),
-                (base_rgb[2] * tone * 1.04).clamp(0.015, 0.8),
+                (red * tone).clamp(0.015, 0.8),
+                (green * tone).clamp(0.015, 0.8),
+                (blue * tone * 1.04).clamp(0.015, 0.8),
             ];
             let r_out = (roughness + (0.5 - hammer) * 0.22 + (0.5 - scale) * 0.12).clamp(0.24, 0.90);
             Sample { albedo, roughness: r_out, metallic: 0.88, ao: 0.78 + 0.22 * hammer, height: 0.09 * hammer + 0.03 * scale }
         }
-        ProceduralKind::AgedCopper { base_rgb, patina } => {
+        ProceduralKind::AgedCopper { base_rgb: [red, green, blue], patina } => {
             let blotch = tile_fbm(u, v, 5.0, 5.0, 4);
             let fine = tile_fbm(u, v, 18.0, 18.0, 3);
             let ox = ((blotch * 0.75 + fine * 0.25 - 0.42) * 2.4).clamp(0.0, 1.0) * patina.clamp(0.0, 1.0);
-            let pat_col = [0.14, 0.36, 0.28];
+            let [mix_r, mix_g, mix_b] = [0.14, 0.36, 0.28];
             let metal_tone = 0.84 + 0.28 * fine;
             let albedo = [
-                (base_rgb[0] * metal_tone * (1.0 - ox) + pat_col[0] * ox).clamp(0.02, 0.95),
-                (base_rgb[1] * metal_tone * (1.0 - ox) + pat_col[1] * ox).clamp(0.02, 0.95),
-                (base_rgb[2] * metal_tone * (1.0 - ox) + pat_col[2] * ox).clamp(0.02, 0.95),
+                (red * metal_tone * (1.0 - ox) + mix_r * ox).clamp(0.02, 0.95),
+                (green * metal_tone * (1.0 - ox) + mix_g * ox).clamp(0.02, 0.95),
+                (blue * metal_tone * (1.0 - ox) + mix_b * ox).clamp(0.02, 0.95),
             ];
             let metallic = (0.94 * (1.0 - ox * 0.85)).clamp(0.05, 0.98);
             let roughness = (0.28 + 0.56 * ox + (0.5 - fine) * 0.12).clamp(0.16, 0.92);
             Sample { albedo, roughness, metallic, ao: 0.86 + 0.14 * (1.0 - ox), height: 0.04 * fine + 0.03 * ox }
         }
-        ProceduralKind::TreeBark { base_rgb } => {
+        ProceduralKind::TreeBark { base_rgb: [red, green, blue] } => {
             // Deep vertical conifer bark ridges and warm reddish inner fissures.
             let warp = tile_fbm(u, v, 3.0, 2.0, 3);
             let furrows = sin((u * 14.0 + warp * 2.6) * core::f64::consts::TAU) * 0.5 + 0.5;
@@ -533,25 +530,25 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let fissure = (ridge / 0.45).clamp(0.0, 1.0);
             let tone = 0.35 + 0.85 * ridge;
             let albedo = [
-                (base_rgb[0] * tone * (1.08 - 0.12 * fissure)).clamp(0.01, 0.85),
-                (base_rgb[1] * tone).clamp(0.01, 0.85),
-                (base_rgb[2] * tone * 0.90).clamp(0.01, 0.85),
+                (red * tone * (1.08 - 0.12 * fissure)).clamp(0.01, 0.85),
+                (green * tone).clamp(0.01, 0.85),
+                (blue * tone * 0.90).clamp(0.01, 0.85),
             ];
             Sample { albedo, roughness: (0.94 - 0.12 * ridge).clamp(0.70, 0.98), metallic: 0.0, ao: 0.25 + 0.75 * fissure, height: 0.26 * ridge }
         }
-        ProceduralKind::PineFoliage { base_rgb } => {
+        ProceduralKind::PineFoliage { base_rgb: [red, green, blue] } => {
             let clusters = tile_fbm(u, v, 9.0, 9.0, 4);
             let needles = tile_fbm(u, v, 32.0, 16.0, 3);
             let tip = ((clusters * 0.6 + needles * 0.4 - 0.35) * 1.6).clamp(0.0, 1.0);
             let tone = 0.42 + 0.85 * tip;
             let albedo = [
-                (base_rgb[0] * tone * (0.90 + 0.22 * needles)).clamp(0.01, 0.75),
-                (base_rgb[1] * tone * (0.95 + 0.18 * tip)).clamp(0.01, 0.80),
-                (base_rgb[2] * tone * 0.88).clamp(0.01, 0.70),
+                (red * tone * (0.90 + 0.22 * needles)).clamp(0.01, 0.75),
+                (green * tone * (0.95 + 0.18 * tip)).clamp(0.01, 0.80),
+                (blue * tone * 0.88).clamp(0.01, 0.70),
             ];
             Sample { albedo, roughness: (0.76 - 0.18 * tip).clamp(0.42, 0.92), metallic: 0.0, ao: 0.32 + 0.68 * tip, height: 0.18 * clusters + 0.08 * needles }
         }
-        ProceduralKind::WeatheredRock { base_rgb, moss } => {
+        ProceduralKind::WeatheredRock { base_rgb: [red, green, blue], moss } => {
             // Multi-scale ridged fracture granite with fine mica speckle & organic alpine moss.
             let strata = tile_fbm(u, v, 4.0, 6.5, 4);
             let ridge = 1.0 - (tile_fbm(u, v, 7.5, 7.5, 4) * 2.0 - 1.0).abs();
@@ -559,11 +556,11 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let grain = tile_fbm(u, v, 24.0, 24.0, 3);
             let moss_n = ((tile_fbm(u, v, 5.5, 5.5, 3) - 0.48) * 2.6).clamp(0.0, 1.0) * moss.clamp(0.0, 1.0);
             let tone = (0.48 + 0.68 * strata) * (0.55 + 0.45 * crack) * (0.86 + 0.28 * grain);
-            let moss_rgb = [0.075, 0.125, 0.052];
+            let [mix_r, mix_g, mix_b] = [0.075, 0.125, 0.052];
             let albedo = [
-                (base_rgb[0] * tone * (1.0 - moss_n) + moss_rgb[0] * moss_n).clamp(0.015, 0.88),
-                (base_rgb[1] * tone * (1.0 - moss_n) + moss_rgb[1] * moss_n).clamp(0.015, 0.88),
-                (base_rgb[2] * tone * (1.0 - moss_n) + moss_rgb[2] * moss_n).clamp(0.015, 0.88),
+                (red * tone * (1.0 - moss_n) + mix_r * moss_n).clamp(0.015, 0.88),
+                (green * tone * (1.0 - moss_n) + mix_g * moss_n).clamp(0.015, 0.88),
+                (blue * tone * (1.0 - moss_n) + mix_b * moss_n).clamp(0.015, 0.88),
             ];
             let roughness = (0.90 - 0.18 * grain + 0.08 * moss_n).clamp(0.58, 0.98);
             let ao = (0.28 + 0.72 * crack) * (0.80 + 0.20 * strata);

@@ -18,7 +18,7 @@ use blaze_own::{Alloc, AllocFailure};
 use crate::PolyError;
 use crate::mesh::{FaceMeta, FaceTag, OpId, PolyMesh, dsu_find};
 use crate::vec3::{
-    add, cross, dist_sq, dot, is_finite_p3, len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3, u32_len,
+    add, cross, dist_sq, dot, is_finite_p3, item, len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3, u32_len,
     triangulate_face_3d, unit,
 };
 
@@ -77,11 +77,7 @@ impl Bvh {
     }
 
     fn root_aabb(&self) -> Option<([f64; 3], [f64; 3])> {
-        if self.nodes.is_empty() {
-            None
-        } else {
-            Some((self.nodes[0].min, self.nodes[0].max))
-        }
+        self.nodes.as_slice().first().map(|node| (node.min, node.max))
     }
 
     /// Appends candidate item indices from leaves intersecting the query box.
@@ -91,7 +87,7 @@ impl Bvh {
         qmax: [f64; 3],
         out: &mut CompactVec<u32>,
         alloc: Alloc<'_>,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), PolyError> {
         if self.nodes.is_empty() {
             return Ok(());
         }
@@ -106,23 +102,29 @@ impl Bvh {
                     break;
                 }
                 depth -= 1;
-                let node = self.nodes[idx(stack[depth])];
+                let id = *stack.get(depth).ok_or(PolyError::InvalidParameter)?;
+                let node = self.nodes.as_slice().get(idx(id)).ok_or(PolyError::InvalidParameter)?;
                 if !aabb_overlaps(node.min, node.max, qmin, qmax) {
                     continue;
                 }
                 if node.is_leaf {
                     let start = idx(node.left_or_start);
-                    let end = start + idx(node.count_or_right);
-                    let mut k = start;
-                    while k < end {
-                        push_cap(out, self.indices[k])?;
-                        k += 1;
+                    let end = start.checked_add(idx(node.count_or_right)).ok_or(PolyError::InvalidParameter)?;
+                    let leaf = self.indices.as_slice().get(start..end).ok_or(PolyError::InvalidParameter)?;
+                    for &item in leaf {
+                        push_cap(out, item)?;
                     }
                 } else {
-                    stack[depth] = node.left_or_start;
-                    stack[depth + 1] = node.count_or_right;
+                    let Some([left, right, ..]) = stack.get_mut(depth..) else {
+                        return Err(PolyError::InvalidParameter);
+                    };
+                    *left = node.left_or_start;
+                    *right = node.count_or_right;
                     depth += 2;
                 }
+            }
+            if depth != 0 {
+                return Err(PolyError::InvalidParameter);
             }
         }
         Ok(())
@@ -131,161 +133,64 @@ impl Bvh {
 
 #[inline]
 fn aabb_overlaps(amin: [f64; 3], amax: [f64; 3], bmin: [f64; 3], bmax: [f64; 3]) -> bool {
-    amin[0] <= bmax[0]
-        && amax[0] >= bmin[0]
-        && amin[1] <= bmax[1]
-        && amax[1] >= bmin[1]
-        && amin[2] <= bmax[2]
-        && amax[2] >= bmin[2]
+    amin.iter().zip(bmax).all(|(&lo, hi)| lo <= hi) && bmin.iter().zip(amax).all(|(&lo, hi)| lo <= hi)
 }
 
 #[inline]
 fn tri_aabb(p: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
-    let mut lo = p[0];
-    let mut hi = p[0];
-    let mut k = 1usize;
-    while k < 3 {
-        let mut a = 0usize;
-        while a < 3 {
-            if p[k][a] < lo[a] {
-                lo[a] = p[k][a];
+    let [first, second, third] = p;
+    let mut lo = first;
+    let mut hi = first;
+    for point in [second, third] {
+        for ((min, max), x) in lo.iter_mut().zip(&mut hi).zip(point) {
+            if x < *min {
+                *min = x;
             }
-            if p[k][a] > hi[a] {
-                hi[a] = p[k][a];
+            if x > *max {
+                *max = x;
             }
-            a += 1;
         }
-        k += 1;
     }
     (lo, hi)
 }
 
 #[inline]
 fn expand_aabb(lo: [f64; 3], hi: [f64; 3], eps: f64) -> ([f64; 3], [f64; 3]) {
-    ([lo[0] - eps, lo[1] - eps, lo[2] - eps], [hi[0] + eps, hi[1] + eps, hi[2] + eps])
+    (lo.map(|x| x - eps), hi.map(|x| x + eps))
 }
 
 /// Builds a flat deterministic binary AABB-BVH over precomputed bounds or points.
 fn build_bvh<T>(
     items: &[T],
-    bounds: impl Fn(&T) -> ([f64; 3], [f64; 3]),
+    bounds: impl Fn(&T) -> Option<([f64; 3], [f64; 3])>,
     alloc: Alloc<'_>,
-) -> Result<Bvh, AllocFailure> {
+) -> Result<Bvh, PolyError> {
     let n = items.len();
+    // The largest build is over one point per retained triangle corner.
+    if n > 3 * MAX_CSG_TRIS {
+        return Err(PolyError::InvalidParameter);
+    }
     with alloc = alloc {
         let mut indices: CompactVec<u32> = CompactVec::try_with_capacity(n)?;
-        let mut i = 0usize;
-        while i < n {
-            if let Err(e) = push_cap(&mut indices, u32_len(i)) {
-                indices.free();
-                return Err(e);
-            }
-            i += 1;
-        }
         // A split has at least five items, so each child gets at least two.
         // With L leaves we have 2L - 1 <= n nodes, including the singleton case.
         let mut nodes: CompactVec<BvhNode> = match CompactVec::try_with_capacity(n) {
             Ok(v) => v,
             Err(e) => {
                 indices.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
         };
-        if n == 0 {
-            return Ok(Bvh { nodes, indices });
-        }
-
-        // Push root placeholder node 0.
-        if let Err(e) = push_cap(
-            &mut nodes,
-            BvhNode {
-                min: [0.0; 3],
-                max: [0.0; 3],
-                left_or_start: 0,
-                count_or_right: u32_len(n),
-                is_leaf: true,
-            },
-        ) {
-            nodes.free();
-            indices.free();
-            return Err(e);
-        }
-
-        // Explicit iterative worklist: `(node_idx, range_start, range_end)`.
-        let mut work: CompactVec<(u32, usize, usize)> = match CompactVec::try_with_capacity(64) {
-            Ok(v) => v,
-            Err(e) => {
-                nodes.free();
-                indices.free();
-                return Err(e);
+        let mut work: CompactVec<(u32, usize, usize)> = CompactVec::new();
+        let built = (|| -> Result<(), PolyError> {
+            if n == 0 {
+                return Ok(());
             }
-        };
-        if let Err(e) = push_cap(&mut work, (0u32, 0usize, n)) {
-            work.free();
-            nodes.free();
-            indices.free();
-            return Err(e);
-        }
-
-        for _ in 0..n {
-            let Some((node_idx, start, end)) = work.pop() else {
-                break;
-            };
-            let count = end - start;
-            let mut bmin = [f64::INFINITY; 3];
-            let mut bmax = [f64::NEG_INFINITY; 3];
-            let mut k = start;
-            while k < end {
-                let (lo, hi) = bounds(&items[idx(indices[k])]);
-                let mut a = 0usize;
-                while a < 3 {
-                    if lo[a] < bmin[a] {
-                        bmin[a] = lo[a];
-                    }
-                    if hi[a] > bmax[a] {
-                        bmax[a] = hi[a];
-                    }
-                    a += 1;
-                }
-                k += 1;
+            // At most one pending sibling per median split, plus the current node.
+            work.try_reserve_exact(33)?;
+            for i in 0..n {
+                push_cap(&mut indices, u32_len(i))?;
             }
-
-            if count <= BVH_LEAF_SIZE {
-                // Visit leaf items in index order regardless of the split axis.
-                indices.as_mut_slice()[start..end].sort_unstable();
-                nodes.as_mut_slice()[idx(node_idx)] = BvhNode {
-                    min: bmin,
-                    max: bmax,
-                    left_or_start: u32_len(start),
-                    count_or_right: u32_len(count),
-                    is_leaf: true,
-                };
-                continue;
-            }
-
-            // Pick longest axis for deterministic median split.
-            let ex = bmax[0] - bmin[0];
-            let ey = bmax[1] - bmin[1];
-            let ez = bmax[2] - bmin[2];
-            let axis = if ex >= ey && ex >= ez {
-                0usize
-            } else if ey >= ez {
-                1usize
-            } else {
-                2usize
-            };
-
-            indices.as_mut_slice()[start..end].sort_unstable_by(|&a, &b| {
-                let (alo, ahi) = bounds(&items[idx(a)]);
-                let (blo, bhi) = bounds(&items[idx(b)]);
-                let ca = (alo[axis] + ahi[axis]) * 0.5;
-                let cb = (blo[axis] + bhi[axis]) * 0.5;
-                ca.total_cmp(&cb).then_with(|| a.cmp(&b))
-            });
-
-            let mid = start + count / 2;
-            let left_idx = u32_len(nodes.len());
-            let right_idx = left_idx + 1;
             let placeholder = BvhNode {
                 min: [0.0; 3],
                 max: [0.0; 3],
@@ -293,29 +198,92 @@ fn build_bvh<T>(
                 count_or_right: 0,
                 is_leaf: true,
             };
-            if let Err(e) = push_cap(&mut nodes, placeholder).and_then(|()| push_cap(&mut nodes, placeholder)) {
-                work.free();
-                nodes.free();
-                indices.free();
-                return Err(e);
+            push_cap(&mut nodes, placeholder)?;
+            push_cap(&mut work, (0, 0, n))?;
+            let item_bounds = |id| items.get(idx(id)).and_then(&bounds);
+            for _ in 0..n {
+                let Some((node_idx, start, end)) = work.pop() else {
+                    return Ok(());
+                };
+                let range = indices.as_mut_slice().get_mut(start..end).ok_or(PolyError::InvalidParameter)?;
+                let count = range.len();
+                let mut bmin = [f64::INFINITY; 3];
+                let mut bmax = [f64::NEG_INFINITY; 3];
+                for &id in range.iter() {
+                    let (lo, hi) = item_bounds(id).ok_or(PolyError::InvalidVertexIndex)?;
+                    for (min, x) in bmin.iter_mut().zip(lo) {
+                        if x < *min {
+                            *min = x;
+                        }
+                    }
+                    for (max, x) in bmax.iter_mut().zip(hi) {
+                        if x > *max {
+                            *max = x;
+                        }
+                    }
+                }
+
+                if count <= BVH_LEAF_SIZE {
+                    // Visit leaf items in index order regardless of the split axis.
+                    range.sort_unstable();
+                    *nodes.as_mut_slice().get_mut(idx(node_idx)).ok_or(PolyError::InvalidParameter)? = BvhNode {
+                        min: bmin,
+                        max: bmax,
+                        left_or_start: u32_len(start),
+                        count_or_right: u32_len(count),
+                        is_leaf: true,
+                    };
+                    continue;
+                }
+
+                // Pick longest axis for deterministic median split.
+                let [ex, ey, ez] = sub(bmax, bmin);
+                let axis = if ex >= ey && ex >= ez {
+                    0usize
+                } else if ey >= ez {
+                    1usize
+                } else {
+                    2usize
+                };
+
+                let center = |id| {
+                    let (lo, hi) = item_bounds(id)?;
+                    Some((*lo.get(axis)? + *hi.get(axis)?) * 0.5)
+                };
+                range.sort_unstable_by(|&a, &b| {
+                    // Every item was checked in the bounds pass above.
+                    let (Some(ca), Some(cb)) = (center(a), center(b)) else {
+                        return a.cmp(&b);
+                    };
+                    ca.total_cmp(&cb).then_with(|| a.cmp(&b))
+                });
+
+                let mid = start + count / 2;
+                let left_idx = u32_len(nodes.len());
+                let right_idx = left_idx + 1;
+                push_cap(&mut nodes, placeholder)?;
+                push_cap(&mut nodes, placeholder)?;
+                *nodes.as_mut_slice().get_mut(idx(node_idx)).ok_or(PolyError::InvalidParameter)? = BvhNode {
+                    min: bmin,
+                    max: bmax,
+                    left_or_start: left_idx,
+                    count_or_right: right_idx,
+                    is_leaf: false,
+                };
+                push_cap(&mut work, (right_idx, mid, end))?;
+                push_cap(&mut work, (left_idx, start, mid))?;
             }
-            nodes.as_mut_slice()[idx(node_idx)] = BvhNode {
-                min: bmin,
-                max: bmax,
-                left_or_start: left_idx,
-                count_or_right: right_idx,
-                is_leaf: false,
-            };
-            if let Err(e) =
-                push_cap(&mut work, (right_idx, mid, end)).and_then(|()| push_cap(&mut work, (left_idx, start, mid)))
-            {
-                work.free();
-                nodes.free();
-                indices.free();
-                return Err(e);
+            if !work.is_empty() {
+                return Err(PolyError::InvalidParameter);
             }
-        }
+            Ok(())
+        })();
         work.free();
+        if let Err(e) = built {
+            nodes.free();
+            indices.free();
+            return Err(e);
+        }
         Ok(Bvh { nodes, indices })
     }
 }
@@ -341,7 +309,7 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
         if !is_finite_p3(p) {
             return Err(PolyError::NonFiniteCoordinate);
         }
-        if abs(p[0]) > 1e70 || abs(p[1]) > 1e70 || abs(p[2]) > 1e70 {
+        if p.iter().any(|&x| abs(x) > 1e70) {
             return Err(PolyError::InvalidParameter);
         }
     }
@@ -374,7 +342,8 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
                         return Err(err);
                     }
                 };
-                let nvec = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                let [a, b, c] = p;
+                let nvec = cross(sub(b, a), sub(c, a));
                 let nrm = match unit(nvec) {
                     Some(n) if len_sq(nvec) > AREA_EPS_SQ => n,
                     Some(_) | None => {
@@ -423,15 +392,13 @@ fn split_convex_polygon_by_plane(
 
     let mut any_neg = false;
     let mut any_pos = false;
-    let mut i = 0usize;
-    while i < n {
-        let d = dot(sub(poly[i], plane_p), plane_n);
+    for &point in poly {
+        let d = dot(sub(point, plane_p), plane_n);
         if d < -PLANE_EPS {
             any_neg = true;
         } else if d > PLANE_EPS {
             any_pos = true;
         }
-        i += 1;
     }
 
     with alloc = alloc {
@@ -456,10 +423,7 @@ fn split_convex_polygon_by_plane(
             return Ok((true, false));
         }
 
-        let mut i = 0usize;
-        while i < n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
+        for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
             let da = dot(sub(a, plane_p), plane_n);
             let db = dot(sub(b, plane_p), plane_n);
 
@@ -475,21 +439,21 @@ fn split_convex_polygon_by_plane(
                 push_unique_p3(neg_out, hit, alloc)?;
                 push_unique_p3(pos_out, hit, alloc)?;
             }
-            i += 1;
         }
     }
 
-    if neg_out.len() >= 2 && dist_sq(neg_out[0], neg_out[neg_out.len() - 1]) <= 1e-18 {
-        let _ = neg_out.pop();
-    }
-    if pos_out.len() >= 2 && dist_sq(pos_out[0], pos_out[pos_out.len() - 1]) <= 1e-18 {
-        let _ = pos_out.pop();
+    for side in [&mut *neg_out, &mut *pos_out] {
+        if let [first, .., last] = side.as_slice() {
+            if dist_sq(*first, *last) <= 1e-18 {
+                let _ = side.pop();
+            }
+        }
     }
     Ok((neg_out.len() >= 3, pos_out.len() >= 3))
 }
 
 fn push_unique_p3(v: &mut CompactVec<[f64; 3]>, p: [f64; 3], alloc: Alloc<'_>) -> Result<(), AllocFailure> {
-    if !v.is_empty() && dist_sq(v[v.len() - 1], p) <= 1e-18 {
+    if v.as_slice().last().is_some_and(|&last| dist_sq(last, p) <= 1e-18) {
         return Ok(());
     }
     with alloc = alloc {
@@ -498,7 +462,7 @@ fn push_unique_p3(v: &mut CompactVec<[f64; 3]>, p: [f64; 3], alloc: Alloc<'_>) -
 }
 
 /// Splits triangle `tri` by the supporting planes (and edge planes for coplanar overlaps) of all
-/// candidate cutter triangles `other_tris[c]` for `c` in `candidates`, appending the resulting
+/// candidate cutter triangles referenced by `candidates`, appending the resulting
 /// non-degenerate sub-triangles into `out_subtris`.
 fn split_tri_against_cutters(
     tri: WorkTri,
@@ -522,9 +486,10 @@ fn split_tri_against_cutters(
                 return Err(PolyError::Alloc(e));
             }
         };
-        if let Err(e) = push_cap(&mut cur_pts, tri.p[0])
-            .and_then(|()| push_cap(&mut cur_pts, tri.p[1]))
-            .and_then(|()| push_cap(&mut cur_pts, tri.p[2]))
+        let [a, b, c] = tri.p;
+        if let Err(e) = push_cap(&mut cur_pts, a)
+            .and_then(|()| push_cap(&mut cur_pts, b))
+            .and_then(|()| push_cap(&mut cur_pts, c))
             .and_then(|()| push_cap(&mut cur_ends, 3u32))
         {
             cur_ends.free();
@@ -542,7 +507,11 @@ fn split_tri_against_cutters(
         let mut err_opt: Option<PolyError> = None;
 
         for &ci in candidates {
-            let u = other_tris[idx(ci)];
+            let Some(&u) = other_tris.get(idx(ci)) else {
+                err_opt = Some(PolyError::InvalidVertexIndex);
+                break;
+            };
+            let [u0, u1, u2] = u.p;
             // The BVH returns entire leaves. Irrelevant *infinite* supporting
             // planes can otherwise split the source even for disjoint boxes.
             let (lo, hi) = expand_aabb(u.aabb_min, u.aabb_max, PLANE_EPS);
@@ -553,27 +522,21 @@ fn split_tri_against_cutters(
 
             if cos_n >= COPLANAR_COS && on_plane(tri.p, u) && on_plane(u.p, tri) {
                 // Coplanar overlap: add `u`'s 3 inward edge planes so coplanar faces are split cleanly.
-                let mut k = 0usize;
-                while k < 3 {
-                    let a = u.p[k];
-                    let b = u.p[(k + 1) % 3];
+                for (a, b) in [(u0, u1), (u1, u2), (u2, u0)] {
                     if let Some(en) = unit(cross(u.normal, sub(b, a))) {
                         if let Err(e) = push_unique_plane(&mut planes, tri.p, a, en, alloc) {
                             err_opt = Some(e);
                             break;
                         }
                     }
-                    k += 1;
                 }
             } else {
                 // Non-coplanar: only cut if `u` actually touches or straddles `tri`'s plane.
-                let d0 = dot(sub(u.p[0], tri.p[0]), tri.normal);
-                let d1 = dot(sub(u.p[1], tri.p[0]), tri.normal);
-                let d2 = dot(sub(u.p[2], tri.p[0]), tri.normal);
+                let [d0, d1, d2] = u.p.map(|point| dot(sub(point, a), tri.normal));
                 let all_pos = d0 > PLANE_EPS && d1 > PLANE_EPS && d2 > PLANE_EPS;
                 let all_neg = d0 < -PLANE_EPS && d1 < -PLANE_EPS && d2 < -PLANE_EPS;
                 if !all_pos && !all_neg {
-                    if let Err(e) = push_unique_plane(&mut planes, tri.p, u.p[0], u.normal, alloc) {
+                    if let Err(e) = push_unique_plane(&mut planes, tri.p, u0, u.normal, alloc) {
                         err_opt = Some(e);
                     }
                 }
@@ -588,12 +551,13 @@ fn split_tri_against_cutters(
             for &(pl_p, pl_n) in planes.as_slice() {
                 next_pts.clear();
                 next_ends.clear();
-                let npolys = cur_ends.len();
-                let mut pi = 0usize;
-                while pi < npolys {
-                    let s = if pi == 0 { 0 } else { idx(cur_ends[pi - 1]) };
-                    let e = idx(cur_ends[pi]);
-                    let poly = &cur_pts.as_slice()[s..e];
+                let mut start = 0;
+                for &end in cur_ends.as_slice() {
+                    let Some(poly) = cur_pts.as_slice().get(start..idx(end)) else {
+                        err_opt = Some(PolyError::InvalidParameter);
+                        break;
+                    };
+                    start = idx(end);
                     let (has_neg, has_pos) =
                         match split_convex_polygon_by_plane(poly, pl_p, pl_n, &mut neg_buf, &mut pos_buf, alloc) {
                             Ok(r) => r,
@@ -636,7 +600,6 @@ fn split_tri_against_cutters(
                     if err_opt.is_some() {
                         break;
                     }
-                    pi += 1;
                 }
                 if err_opt.is_some() {
                     break;
@@ -648,32 +611,25 @@ fn split_tri_against_cutters(
 
         // Fan-triangulate every resulting convex sub-polygon.
         if err_opt.is_none() {
-            let npolys = cur_ends.len();
-            let mut pi = 0usize;
-            while pi < npolys {
-                let s = if pi == 0 { 0 } else { idx(cur_ends[pi - 1]) };
-                let e = idx(cur_ends[pi]);
-                let poly = &cur_pts.as_slice()[s..e];
-                if poly.len() >= 3 {
-                    let p0 = poly[0];
-                    let mut k = 1usize;
-                    while k + 1 < poly.len() {
-                        let p1 = poly[k];
-                        let p2 = poly[k + 1];
-                        let nv = cross(sub(p1, p0), sub(p2, p0));
-                        if len_sq(nv) > AREA_EPS_SQ {
-                            if let Err(err) = push_cap(out_subtris, ([p0, p1, p2], tri.meta)) {
-                                err_opt = Some(PolyError::Alloc(err));
-                                break;
-                            }
+            let mut start = 0;
+            for &end in cur_ends.as_slice() {
+                let Some((&p0, rest)) = cur_pts.as_slice().get(start..idx(end)).and_then(|poly| poly.split_first()) else {
+                    err_opt = Some(PolyError::InvalidParameter);
+                    break;
+                };
+                start = idx(end);
+                for (&p1, &p2) in rest.iter().zip(rest.iter().skip(1)) {
+                    let nv = cross(sub(p1, p0), sub(p2, p0));
+                    if len_sq(nv) > AREA_EPS_SQ {
+                        if let Err(err) = push_cap(out_subtris, ([p0, p1, p2], tri.meta)) {
+                            err_opt = Some(PolyError::Alloc(err));
+                            break;
                         }
-                        k += 1;
                     }
                 }
                 if err_opt.is_some() {
                     break;
                 }
-                pi += 1;
             }
         }
 
@@ -711,7 +667,7 @@ fn push_unique_plane(
         let cos = dot(on, normal);
         let sign = if cos < 0.0 { -1.0 } else { 1.0 };
         if abs(cos) >= COPLANAR_COS
-            && (0..3).all(|i| abs(dot(sub(source[i], op), on) - sign * distances[i]) <= PLANE_EPS)
+            && source.iter().zip(distances).all(|(&p, d)| abs(dot(sub(p, op), on) - sign * d) <= PLANE_EPS)
         {
             return Ok(());
         }
@@ -734,14 +690,16 @@ enum TriClass {
 }
 
 fn on_plane(points: [[f64; 3]; 3], u: WorkTri) -> bool {
-    points.iter().all(|&p| abs(dot(sub(p, u.p[0]), u.normal)) <= PLANE_EPS)
+    let [origin, ..] = u.p;
+    points.iter().all(|&p| abs(dot(sub(p, origin), u.normal)) <= PLANE_EPS)
 }
 
 /// Signed edge distances avoid cancellation in the Gram determinant for thin faces.
 fn point_on_triangle(p: [f64; 3], u: WorkTri) -> bool {
-    for i in 0..3 {
-        let edge = sub(u.p[(i + 1) % 3], u.p[i]);
-        if dot(cross(edge, sub(p, u.p[i])), u.normal) < -PLANE_EPS * len(edge) {
+    let [a, b, c] = u.p;
+    for (from, to) in [(a, b), (b, c), (c, a)] {
+        let edge = sub(to, from);
+        if dot(cross(edge, sub(p, from)), u.normal) < -PLANE_EPS * len(edge) {
             return false;
         }
     }
@@ -752,20 +710,20 @@ fn point_on_triangle(p: [f64; 3], u: WorkTri) -> bool {
 /// projection CCW and include just one direction of each shared edge (top-left
 /// rule). Reversing an edge negates the same two products, including at a seam.
 fn crossing(p: [f64; 3], tri: WorkTri) -> i64 {
-    if tri.normal[0] == 0.0 {
+    let [nx, ..] = tri.normal;
+    if nx == 0.0 {
         return 0;
     }
     let [a, b, c] = tri.p;
-    let (verts, sign) = if tri.normal[0] > 0.0 { ([a, b, c], 1) } else { ([a, c, b], -1) };
+    let ([a, b, c], sign) = if nx > 0.0 { ([a, b, c], 1) } else { ([a, c, b], -1) };
+    let [px, py, pz] = p;
     let mut weighted_x = 0.0;
-    for i in 0..3 {
-        let u = verts[i];
-        let v = verts[(i + 1) % 3];
-        let weight = (u[1] - p[1]) * (v[2] - p[2]) - (u[2] - p[2]) * (v[1] - p[1]);
-        if weight < 0.0 || (weight == 0.0 && (u[2] > v[2] || (u[2] == v[2] && u[1] >= v[1]))) {
+    for ([_, uy, uz], [_, vy, vz], [wx, ..]) in [(a, b, c), (b, c, a), (c, a, b)] {
+        let weight = (uy - py) * (vz - pz) - (uz - pz) * (vy - py);
+        if weight < 0.0 || (weight == 0.0 && (uz > vz || (uz == vz && uy >= vy))) {
             return 0;
         }
-        weighted_x += weight * (verts[(i + 2) % 3][0] - p[0]);
+        weighted_x += weight * (wx - px);
     }
     if weighted_x > 0.0 { sign } else { 0 }
 }
@@ -778,19 +736,14 @@ fn classify_triangle(
     other_bvh: &Bvh,
     query_buf: &mut CompactVec<u32>,
     alloc: Alloc<'_>,
-) -> Result<TriClass, AllocFailure> {
-    let c = scale(add(add(tri_p[0], tri_p[1]), tri_p[2]), 1.0 / 3.0);
+) -> Result<TriClass, PolyError> {
+    let [p0, p1, p2] = tri_p;
+    let c = scale(add(add(p0, p1), p2), 1.0 / 3.0);
 
     // Fast AABB outside rejection (`A_far` / `B_far` fast path!).
     if let Some((rmin, rmax)) = other_bvh.root_aabb() {
         let (emin, emax) = expand_aabb(rmin, rmax, 1e-6);
-        if c[0] < emin[0]
-            || c[0] > emax[0]
-            || c[1] < emin[1]
-            || c[1] > emax[1]
-            || c[2] < emin[2]
-            || c[2] > emax[2]
-        {
+        if !aabb_overlaps(c, c, emin, emax) {
             return Ok(TriClass::Outside);
         }
     } else {
@@ -802,7 +755,7 @@ fn classify_triangle(
     let (qmin, qmax) = expand_aabb(c, c, 1e-6);
     other_bvh.query_aabb(qmin, qmax, query_buf, alloc)?;
     for &oi in query_buf.as_slice() {
-        let u = other_tris[idx(oi)];
+        let u = item(other_tris, idx(oi))?;
         if abs(dot(tri_n, u.normal)) >= COPLANAR_COS && on_plane(tri_p, u) && point_on_triangle(c, u) {
             return if dot(tri_n, u.normal) > 0.0 {
                 Ok(TriClass::CoplanarSame)
@@ -815,10 +768,11 @@ fn classify_triangle(
     // For a closed oriented surface each exit adds one and each entry
     // subtracts one. Only triangles intersecting this half-line contribute.
     query_buf.clear();
-    other_bvh.query_aabb(c, [f64::MAX, c[1], c[2]], query_buf, alloc)?;
+    let [_, y, z] = c;
+    other_bvh.query_aabb(c, [f64::MAX, y, z], query_buf, alloc)?;
     let mut winding = 0i64;
     for &oi in query_buf.as_slice() {
-        winding += crossing(c, other_tris[idx(oi)]);
+        winding += crossing(c, item(other_tris, idx(oi))?);
     }
     if winding > 0 {
         Ok(TriClass::Inside)
@@ -830,13 +784,18 @@ fn classify_triangle(
 /// Rotate triangle vertex indices to start at the minimum vertex index, preserving orientation.
 #[inline]
 fn canonical_tri(t: [u32; 3]) -> [u32; 3] {
-    if t[0] <= t[1] && t[0] <= t[2] {
+    let [a, b, c] = t;
+    if a <= b && a <= c {
         t
-    } else if t[1] <= t[0] && t[1] <= t[2] {
-        [t[1], t[2], t[0]]
+    } else if b <= a && b <= c {
+        [b, c, a]
     } else {
-        [t[2], t[0], t[1]]
+        [c, a, b]
     }
+}
+
+fn triangle_items<T: Copy>(slice: &[T], [a, b, c]: [u32; 3]) -> Result<[T; 3], PolyError> {
+    Ok([item(slice, idx(a))?, item(slice, idx(b))?, item(slice, idx(c))?])
 }
 
 /// Welds vertices within `WELD_EPS` via deterministic spatial queries, removes
@@ -858,299 +817,167 @@ fn assemble_watertight_mesh(
     }
 
     with alloc = scratch {
-        // 1. Collect all `3 * n_raw` corner positions and weld within `WELD_EPS`.
-        // CompactVec checks the u32 corner domain before the first ID is assigned.
-        let n_corners = n_raw.checked_mul(3).ok_or(PolyError::InvalidParameter)?;
-        let mut corner_pts: CompactVec<[f64; 3]> = CompactVec::try_with_capacity(n_corners)?;
-        let mut order: CompactVec<u32> = match CompactVec::try_with_capacity(n_corners) {
-            Ok(v) => v,
-            Err(e) => {
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut parent: CompactVec<u32> = match CompactVec::try_with_capacity(n_corners) {
-            Ok(v) => v,
-            Err(e) => {
-                order.free();
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-        };
-
-        let mut ci = 0u32;
-        for &(tri, _) in raw_tris {
-            let mut k = 0usize;
-            while k < 3 {
-                if let Err(e) = push_cap(&mut corner_pts, plus_zero_p3(tri[k]))
-                    .and_then(|()| push_cap(&mut order, ci))
-                    .and_then(|()| push_cap(&mut parent, ci))
-                {
-                    parent.free();
-                    order.free();
-                    corner_pts.free();
-                    return Err(PolyError::Alloc(e));
-                }
-                ci += 1;
-                k += 1;
-            }
+        if n_raw > MAX_CSG_TRIS {
+            return Err(PolyError::InvalidParameter);
         }
+        let mut corner_pts = CompactVec::new();
+        let mut order = CompactVec::new();
+        let mut parent = CompactVec::new();
+        let mut root_to_vid = CompactVec::new();
+        let mut welded_pts = CompactVec::new();
+        let mut tris: CompactVec<([u32; 3], FaceMeta)> = CompactVec::new();
+        let welded = (|| -> Result<(), PolyError> {
+            let n_corners = n_raw.checked_mul(3).ok_or(PolyError::InvalidParameter)?;
+            corner_pts.try_reserve_exact(n_corners)?;
+            order.try_reserve_exact(n_corners)?;
+            parent.try_reserve_exact(n_corners)?;
+            for &(tri, _) in raw_tris {
+                for point in tri {
+                    let ci = u32_len(corner_pts.len());
+                    push_cap(&mut corner_pts, plus_zero_p3(point))?;
+                    push_cap(&mut order, ci)?;
+                    push_cap(&mut parent, ci)?;
+                }
+            }
 
-        // Deterministic total order by `(x, y, z, corner_id)`.
-        order.sort_unstable_by(|&a, &b| total_cmp_p3(corner_pts[idx(a)], corner_pts[idx(b)]).then_with(|| a.cmp(&b)));
+            // Deterministic total order by (x, y, z, corner_id).
+            let point = |id| item(corner_pts.as_slice(), idx(id));
+            order.sort_unstable_by(|&a, &b| {
+                let (Ok(pa), Ok(pb)) = (point(a), point(b)) else {
+                    return a.cmp(&b);
+                };
+                total_cmp_p3(pa, pb).then_with(|| a.cmp(&b))
+            });
 
-        // Collapse identical corners before querying. A single-axis sweep
-        // compares every pair in a planar grid perpendicular to that axis.
-        let mut unique = 0usize;
-        for i in 0..n_corners {
-            let a = order[i];
-            if unique != 0 && corner_pts[idx(a)] == corner_pts[idx(order[unique - 1])] {
-                parent.as_mut_slice()[idx(a)] = order[unique - 1];
-            } else {
-                order.as_mut_slice()[unique] = a;
+            // Collapse identical corners before querying.
+            let mut unique = 0usize;
+            let mut previous = None;
+            for i in 0..n_corners {
+                let a = item(order.as_slice(), i)?;
+                let pa = point(a)?;
+                if let Some((b, pb)) = previous {
+                    if pa == pb {
+                        *parent.as_mut_slice().get_mut(idx(a)).ok_or(PolyError::InvalidVertexIndex)? = b;
+                        continue;
+                    }
+                }
+                *order.as_mut_slice().get_mut(unique).ok_or(PolyError::InvalidVertexIndex)? = a;
+                previous = Some((a, pa));
                 unique += 1;
             }
-        }
-        order.truncate(unique);
-        let bvh = match build_bvh(
-            order.as_slice(),
-            |&a| {
-                let p = corner_pts[idx(a)];
-                (p, p)
-            },
-            scratch,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                parent.free();
-                order.free();
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut neighbors = CompactVec::new();
-        let eps_sq = WELD_EPS * WELD_EPS;
-        for i in 0..unique {
-            let a = order[i];
-            let pa = corner_pts[idx(a)];
-            neighbors.clear();
-            let (lo, hi) = expand_aabb(pa, pa, WELD_EPS);
-            if let Err(e) = bvh.query_aabb(lo, hi, &mut neighbors, scratch) {
-                neighbors.free();
-                bvh.free(scratch);
-                parent.free();
-                order.free();
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-            for &j in neighbors.as_slice() {
-                let b = order[idx(j)];
-                if idx(j) > i && dist_sq(pa, corner_pts[idx(b)]) <= eps_sq {
-                    let ra = dsu_find(parent.as_mut_slice(), a);
-                    let rb = dsu_find(parent.as_mut_slice(), b);
-                    if ra != rb {
-                        // Canonical root is the lexicographically least position.
-                        let cmp = total_cmp_p3(corner_pts[idx(ra)], corner_pts[idx(rb)]).then_with(|| ra.cmp(&rb));
-                        if cmp == core::cmp::Ordering::Less {
-                            parent.as_mut_slice()[idx(rb)] = ra;
-                        } else {
-                            parent.as_mut_slice()[idx(ra)] = rb;
+            order.truncate(unique);
+            let bvh = build_bvh(
+                order.as_slice(),
+                |&a| corner_pts.as_slice().get(idx(a)).map(|&p| (p, p)),
+                scratch,
+            )?;
+            let mut neighbors = CompactVec::new();
+            let joined = (|| -> Result<(), PolyError> {
+                for (i, &a) in order.as_slice().iter().enumerate() {
+                    let pa = point(a)?;
+                    neighbors.clear();
+                    let (lo, hi) = expand_aabb(pa, pa, WELD_EPS);
+                    bvh.query_aabb(lo, hi, &mut neighbors, scratch)?;
+                    for &j in neighbors.as_slice() {
+                        let b = item(order.as_slice(), idx(j))?;
+                        if idx(j) > i && dist_sq(pa, point(b)?) <= WELD_EPS * WELD_EPS {
+                            let ra = dsu_find(parent.as_mut_slice(), a)?;
+                            let rb = dsu_find(parent.as_mut_slice(), b)?;
+                            if ra != rb {
+                                // Canonical root is the lexicographically least position.
+                                let cmp = total_cmp_p3(point(ra)?, point(rb)?).then_with(|| ra.cmp(&rb));
+                                let (root, child) = if cmp.is_lt() { (ra, rb) } else { (rb, ra) };
+                                *parent.as_mut_slice().get_mut(idx(child)).ok_or(PolyError::InvalidVertexIndex)? = root;
+                            }
                         }
                     }
                 }
-            }
-        }
-        neighbors.free();
-        bvh.free(scratch);
+                Ok(())
+            })();
+            neighbors.free();
+            bvh.free(scratch);
+            joined?;
 
-        // Assign compact welded vertex IDs in deterministic position order.
-        let mut root_to_vid: CompactVec<u32> = match CompactVec::try_with_capacity(n_corners) {
-            Ok(v) => v,
-            Err(e) => {
-                parent.free();
-                order.free();
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
+            // Assign compact welded vertex IDs in deterministic position order.
+            root_to_vid.try_reserve_exact(n_corners)?;
+            for _ in 0..n_corners {
+                push_cap(&mut root_to_vid, u32::MAX)?;
             }
-        };
-        let mut k = 0usize;
-        while k < n_corners {
-            if let Err(e) = push_cap(&mut root_to_vid, u32::MAX) {
-                root_to_vid.free();
-                parent.free();
-                order.free();
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-            k += 1;
-        }
-
-        let mut welded_pts: CompactVec<[f64; 3]> = CompactVec::new();
-        for &c in order.as_slice() {
-            let r = dsu_find(parent.as_mut_slice(), c);
-            if root_to_vid[idx(r)] == u32::MAX {
-                let vid = u32_len(welded_pts.len());
-                if let Err(e) = push_cap(&mut welded_pts, corner_pts[idx(r)]) {
-                    welded_pts.free();
-                    root_to_vid.free();
-                    parent.free();
-                    order.free();
-                    corner_pts.free();
-                    return Err(PolyError::Alloc(e));
+            for &c in order.as_slice() {
+                let r = dsu_find(parent.as_mut_slice(), c)?;
+                let id = root_to_vid.as_mut_slice().get_mut(idx(r)).ok_or(PolyError::InvalidVertexIndex)?;
+                if *id == u32::MAX {
+                    *id = u32_len(welded_pts.len());
+                    push_cap(&mut welded_pts, point(r)?)?;
                 }
-                root_to_vid.as_mut_slice()[idx(r)] = vid;
             }
-        }
 
-        // Build welded triangle list.
-        let mut tris: CompactVec<([u32; 3], FaceMeta)> = match CompactVec::try_with_capacity(n_raw) {
-            Ok(v) => v,
-            Err(e) => {
-                welded_pts.free();
-                root_to_vid.free();
-                parent.free();
-                order.free();
-                corner_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-        };
-
-        let mut ti = 0usize;
-        while ti < n_raw {
-            let r0 = dsu_find(parent.as_mut_slice(), u32_len(ti * 3));
-            let r1 = dsu_find(parent.as_mut_slice(), u32_len(ti * 3 + 1));
-            let r2 = dsu_find(parent.as_mut_slice(), u32_len(ti * 3 + 2));
-            let v0 = root_to_vid[idx(r0)];
-            let v1 = root_to_vid[idx(r1)];
-            let v2 = root_to_vid[idx(r2)];
-            if v0 != v1 && v1 != v2 && v0 != v2 {
-                let p0 = welded_pts[idx(v0)];
-                let p1 = welded_pts[idx(v1)];
-                let p2 = welded_pts[idx(v2)];
-                if len_sq(cross(sub(p1, p0), sub(p2, p0))) > AREA_EPS_SQ {
-                    let mut meta = raw_tris[ti].1;
-                    meta.op = op;
-                    if let Err(e) = push_cap(&mut tris, (canonical_tri([v0, v1, v2]), meta)) {
-                        tris.free();
-                        welded_pts.free();
-                        root_to_vid.free();
-                        parent.free();
-                        order.free();
-                        corner_pts.free();
-                        return Err(PolyError::Alloc(e));
+            tris.try_reserve_exact(n_raw)?;
+            for (ti, &(_, mut meta)) in raw_tris.iter().enumerate() {
+                let mut vertex = |i: usize| {
+                    let r = dsu_find(parent.as_mut_slice(), u32_len(ti * 3 + i))?;
+                    item(root_to_vid.as_slice(), idx(r))
+                };
+                let t = [vertex(0)?, vertex(1)?, vertex(2)?];
+                let [a, b, c] = t;
+                if a != b && b != c && a != c {
+                    let [p0, p1, p2] = triangle_items(welded_pts.as_slice(), t)?;
+                    if len_sq(cross(sub(p1, p0), sub(p2, p0))) > AREA_EPS_SQ {
+                        meta.op = op;
+                        push_cap(&mut tris, (canonical_tri(t), meta))?;
                     }
                 }
             }
-            ti += 1;
-        }
-
+            Ok(())
+        })();
         root_to_vid.free();
         parent.free();
         order.free();
         corner_pts.free();
 
-        // 2. Remove exact duplicates and opposite-twin pairs.
-        if let Err(e) = dedup_and_drop_twins(&mut tris, scratch) {
-            tris.free();
-            welded_pts.free();
-            return Err(PolyError::Alloc(e));
-        }
-
-        // 3. BVH-accelerated iterative T-junction resolution loop!
-        let mut pass = 0usize;
-        while pass < MAX_TJUNC_PASSES {
-            let splits = match resolve_tjunctions_pass(welded_pts.as_slice(), &mut tris, scratch) {
-                Ok(n) => n,
-                Err(e) => {
-                    tris.free();
-                    welded_pts.free();
-                    return Err(PolyError::Alloc(e));
-                }
-            };
-            if splits == 0 {
-                break;
-            }
-            // One pass can at most double the previous triangle count.
-            if tris.len() > MAX_CSG_TRIS {
-                tris.free();
-                welded_pts.free();
-                return Err(PolyError::InvalidParameter);
-            }
-            if let Err(e) = dedup_and_drop_twins(&mut tris, scratch) {
-                tris.free();
-                welded_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-            pass += 1;
-        }
-        if pass == MAX_TJUNC_PASSES {
-            tris.free();
-            welded_pts.free();
-            return Err(PolyError::NonManifoldEdge);
-        }
-
-        // 4. Compact unused vertices and build final `PolyMesh` in `alloc`.
-        let nw = welded_pts.len();
-        let mut v_remap: CompactVec<u32> = match CompactVec::try_with_capacity(nw) {
-            Ok(v) => v,
-            Err(e) => {
-                tris.free();
-                welded_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut k = 0usize;
-        while k < nw {
-            if let Err(e) = push_cap(&mut v_remap, u32::MAX) {
-                v_remap.free();
-                tris.free();
-                welded_pts.free();
-                return Err(PolyError::Alloc(e));
-            }
-            k += 1;
-        }
-        for &(t, _) in tris.as_slice() {
-            v_remap.as_mut_slice()[idx(t[0])] = 0;
-            v_remap.as_mut_slice()[idx(t[1])] = 0;
-            v_remap.as_mut_slice()[idx(t[2])] = 0;
-        }
-
         let mut out = PolyMesh::new();
         out.set_counters(next_lineage, next_op);
-
-        let mut vi = 0usize;
-        while vi < nw {
-            if v_remap[vi] == 0 {
-                let new_v = match out.add_vertex(welded_pts[vi], alloc) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        v_remap.free();
-                        tris.free();
-                        welded_pts.free();
-                        out.free(alloc);
-                        return Err(e);
-                    }
-                };
-                v_remap.as_mut_slice()[vi] = new_v;
+        let mut remap = CompactVec::new();
+        let assembled = (|| -> Result<(), PolyError> {
+            welded?;
+            dedup_and_drop_twins(&mut tris, scratch)?;
+            let mut pass = 0;
+            while pass < MAX_TJUNC_PASSES {
+                if resolve_tjunctions_pass(welded_pts.as_slice(), &mut tris, scratch)? == 0 {
+                    break;
+                }
+                dedup_and_drop_twins(&mut tris, scratch)?;
+                pass += 1;
             }
-            vi += 1;
-        }
-
-        for &(t, meta) in tris.as_slice() {
-            let mapped = [v_remap[idx(t[0])], v_remap[idx(t[1])], v_remap[idx(t[2])]];
-            if let Err(e) = out.add_face(&mapped, meta, alloc) {
-                v_remap.free();
-                tris.free();
-                welded_pts.free();
-                out.free(alloc);
-                return Err(e);
+            if pass == MAX_TJUNC_PASSES {
+                return Err(PolyError::NonManifoldEdge);
             }
-        }
 
-        v_remap.free();
+            // Compact unused vertices and build the final mesh.
+            remap.try_reserve_exact(welded_pts.len())?;
+            for _ in 0..welded_pts.len() {
+                push_cap(&mut remap, u32::MAX)?;
+            }
+            for &(tri, _) in tris.as_slice() {
+                for id in tri {
+                    *remap.as_mut_slice().get_mut(idx(id)).ok_or(PolyError::InvalidVertexIndex)? = 0;
+                }
+            }
+            for (id, &p) in remap.as_mut_slice().iter_mut().zip(welded_pts.as_slice()) {
+                if *id == 0 {
+                    *id = out.add_vertex(p, alloc)?;
+                }
+            }
+            for &(tri, meta) in tris.as_slice() {
+                let mapped = triangle_items(remap.as_slice(), tri)?;
+                out.add_face(&mapped, meta, alloc)?;
+            }
+            Ok(())
+        })();
+        remap.free();
         tris.free();
         welded_pts.free();
-        if let Err(e) = check_solid(&out, scratch) {
+        if let Err(e) = assembled.and_then(|()| check_solid(&out, scratch)) {
             out.free(alloc);
             return Err(e);
         }
@@ -1159,7 +986,7 @@ fn assemble_watertight_mesh(
 }
 
 /// Removes duplicate oriented triangles and opposite-twin pairs from `tris`.
-fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, scratch: Alloc<'_>) -> Result<(), AllocFailure> {
+fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, scratch: Alloc<'_>) -> Result<(), PolyError> {
     if tris.is_empty() {
         return Ok(());
     }
@@ -1167,75 +994,37 @@ fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, scratch: Al
     // metadata so the retained face never depends on the unstable sort order.
     tris.sort_unstable_by_key(|(vertices, meta)| (*vertices, meta.lineage, meta.tag, meta.op, meta.mat));
     // Dedup exact same `(v0, v1, v2)` in place.
-    let mut write = 1usize;
-    let mut read = 1usize;
-    while read < tris.len() {
-        if tris[read].0 != tris[write - 1].0 {
-            tris.as_mut_slice()[write] = tris[read];
-            write += 1;
-        }
-        read += 1;
-    }
-    tris.truncate(write);
+    let mut previous = None;
+    tris.retain_mut(|(vertices, _)| previous.replace(*vertices) != Some(*vertices));
 
-    // Detect opposite twins by sorting sorted-vertex-set keys `([s0, s1, s2], tri_idx)`.
+    // After deduplication there can be at most two orientations per vertex set.
     let n = tris.len();
     with alloc = scratch {
-        let mut keys: CompactVec<([u32; 3], u32)> = CompactVec::try_with_capacity(n)?;
-        let mut i = 0usize;
-        while i < n {
-            let mut s = tris[i].0;
-            s.sort_unstable();
-            if let Err(e) = push_cap(&mut keys, (s, u32_len(i))) {
-                keys.free();
-                return Err(e);
+        let mut keys = CompactVec::new();
+        let mut keep = CompactVec::new();
+        let result = (|| -> Result<(), PolyError> {
+            keys.try_reserve_exact(n)?;
+            keep.try_reserve_exact(n)?;
+            for (i, &(mut vertices, _)) in tris.as_slice().iter().enumerate() {
+                vertices.sort_unstable();
+                push_cap(&mut keys, (vertices, u32_len(i)))?;
+                push_cap(&mut keep, true)?;
             }
-            i += 1;
-        }
-        keys.sort_unstable();
-
-        let mut keep: CompactVec<u8> = match CompactVec::try_with_capacity(n) {
-            Ok(v) => v,
-            Err(e) => {
-                keys.free();
-                return Err(e);
+            keys.sort_unstable();
+            for (&(a, i), &(b, j)) in keys.as_slice().iter().zip(keys.as_slice().iter().skip(1)) {
+                if a == b {
+                    *keep.as_mut_slice().get_mut(idx(i)).ok_or(PolyError::InvalidVertexIndex)? = false;
+                    *keep.as_mut_slice().get_mut(idx(j)).ok_or(PolyError::InvalidVertexIndex)? = false;
+                }
             }
-        };
-        let mut i = 0usize;
-        while i < n {
-            if let Err(e) = push_cap(&mut keep, 1u8) {
-                keep.free();
-                keys.free();
-                return Err(e);
-            }
-            i += 1;
-        }
-
-        let mut k = 0usize;
-        while k + 1 < n {
-            if keys[k].0 == keys[k + 1].0 {
-                keep.as_mut_slice()[idx(keys[k].1)] = 0;
-                keep.as_mut_slice()[idx(keys[k + 1].1)] = 0;
-                k += 2;
-            } else {
-                k += 1;
-            }
-        }
-        keys.free();
-
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < n {
-            if keep[r] != 0 {
-                tris.as_mut_slice()[w] = tris[r];
-                w += 1;
-            }
-            r += 1;
-        }
-        tris.truncate(w);
+            let mut flags = keep.as_slice().iter();
+            tris.retain_mut(|_| flags.next() == Some(&true));
+            Ok(())
+        })();
         keep.free();
+        keys.free();
+        result
     }
-    Ok(())
 }
 
 /// One BVH-accelerated pass detecting any vertex lying strictly on an open triangle edge and
@@ -1244,225 +1033,114 @@ fn resolve_tjunctions_pass(
     verts: &[[f64; 3]],
     tris: &mut CompactVec<([u32; 3], FaceMeta)>,
     scratch: Alloc<'_>,
-) -> Result<usize, AllocFailure> {
+) -> Result<usize, PolyError> {
     let nt = tris.len();
     if nt == 0 {
         return Ok(0);
     }
 
     with alloc = scratch {
-        // Build BVH over triangle AABBs.
-        let mut boxes: CompactVec<([f64; 3], [f64; 3])> = CompactVec::try_with_capacity(nt)?;
-        let mut i = 0usize;
-        while i < nt {
-            let t = tris[i].0;
-            let (lo, hi) = tri_aabb([verts[idx(t[0])], verts[idx(t[1])], verts[idx(t[2])]]);
-            if let Err(e) = push_cap(&mut boxes, expand_aabb(lo, hi, TJUNC_EPS)) {
-                boxes.free();
-                return Err(e);
+        let mut boxes = CompactVec::try_with_capacity(nt)?;
+        let built = (|| -> Result<Bvh, PolyError> {
+            for &(t, _) in tris.as_slice() {
+                let (lo, hi) = tri_aabb(triangle_items(verts, t)?);
+                push_cap(&mut boxes, expand_aabb(lo, hi, TJUNC_EPS))?;
             }
-            i += 1;
-        }
-        let bvh = match build_bvh(boxes.as_slice(), |&bounds| bounds, scratch) {
-            Ok(b) => b,
-            Err(e) => {
-                boxes.free();
-                return Err(e);
-            }
-        };
+            build_bvh(boxes.as_slice(), |&bounds| Some(bounds), scratch)
+        })();
         boxes.free();
+        let bvh = built?;
 
-        // For each triangle, record at most one best split `(edge_slot: u8, split_vid: u32, dist_from_mid: f64)`.
-        let mut split_slot: CompactVec<u8> = match CompactVec::try_with_capacity(nt) {
-            Ok(v) => v,
-            Err(e) => {
-                bvh.free(scratch);
-                return Err(e);
+        // Keep the best split per triangle as (distance from midpoint, vertex, edge).
+        let mut best: CompactVec<(f64, u32, u8)> = CompactVec::new();
+        let mut active = CompactVec::new();
+        let mut candidates = CompactVec::new();
+        let detected = (|| -> Result<(), PolyError> {
+            best.try_reserve_exact(nt)?;
+            for _ in 0..nt {
+                push_cap(&mut best, (2.0, u32::MAX, u8::MAX))?;
             }
-        };
-        let mut split_vid: CompactVec<u32> = match CompactVec::try_with_capacity(nt) {
-            Ok(v) => v,
-            Err(e) => {
-                split_slot.free();
-                bvh.free(scratch);
-                return Err(e);
+            active.try_reserve_exact(verts.len())?;
+            for _ in 0..verts.len() {
+                push_cap(&mut active, false)?;
             }
-        };
-        let mut split_score: CompactVec<f64> = match CompactVec::try_with_capacity(nt) {
-            Ok(v) => v,
-            Err(e) => {
-                split_vid.free();
-                split_slot.free();
-                bvh.free(scratch);
-                return Err(e);
+            for &(tri, _) in tris.as_slice() {
+                for id in tri {
+                    *active.as_mut_slice().get_mut(idx(id)).ok_or(PolyError::InvalidVertexIndex)? = true;
+                }
             }
-        };
-        let mut i = 0usize;
-        while i < nt {
-            if let Err(e) = push_cap(&mut split_slot, 255u8)
-                .and_then(|()| push_cap(&mut split_vid, u32::MAX))
-                .and_then(|()| push_cap(&mut split_score, 2.0))
-            {
-                split_score.free();
-                split_vid.free();
-                split_slot.free();
-                bvh.free(scratch);
-                return Err(e);
-            }
-            i += 1;
-        }
 
-        // Collect active vertices used by current triangles.
-        let nv = verts.len();
-        let mut v_active: CompactVec<u8> = match CompactVec::try_with_capacity(nv) {
-            Ok(v) => v,
-            Err(e) => {
-                split_score.free();
-                split_vid.free();
-                split_slot.free();
-                bvh.free(scratch);
-                return Err(e);
-            }
-        };
-        let mut vi = 0usize;
-        while vi < nv {
-            if let Err(e) = push_cap(&mut v_active, 0u8) {
-                v_active.free();
-                split_score.free();
-                split_vid.free();
-                split_slot.free();
-                bvh.free(scratch);
-                return Err(e);
-            }
-            vi += 1;
-        }
-        for &(t, _) in tris.as_slice() {
-            v_active.as_mut_slice()[idx(t[0])] = 1;
-            v_active.as_mut_slice()[idx(t[1])] = 1;
-            v_active.as_mut_slice()[idx(t[2])] = 1;
-        }
-
-        let mut cand_tris: CompactVec<u32> = CompactVec::new();
-        let eps_sq = TJUNC_EPS * TJUNC_EPS;
-        let mut err_opt: Option<AllocFailure> = None;
-
-        let mut vi = 0usize;
-        while vi < nv {
-            if v_active[vi] == 0 {
-                vi += 1;
-                continue;
-            }
-            let vid = u32_len(vi);
-            let p = verts[vi];
-            cand_tris.clear();
-            let (qmin, qmax) = expand_aabb(p, p, TJUNC_EPS);
-            if let Err(e) = bvh.query_aabb(qmin, qmax, &mut cand_tris, scratch) {
-                err_opt = Some(e);
-                break;
-            }
-            for &ti_u32 in cand_tris.as_slice() {
-                let ti = idx(ti_u32);
-                let t = tris[ti].0;
-                if vid == t[0] || vid == t[1] || vid == t[2] {
+            for (vi, (&p, &used)) in verts.iter().zip(active.as_slice()).enumerate() {
+                if !used {
                     continue;
                 }
-                let mut slot = 0u8;
-                while slot < 3 {
-                    let s_idx = usize::from(slot);
-                    let u = verts[idx(t[s_idx])];
-                    let w = verts[idx(t[(s_idx + 1) % 3])];
-                    let d = sub(w, u);
-                    let l2 = len_sq(d);
-                    if l2 > 1e-20 {
-                        let param = dot(sub(p, u), d) / l2;
-                        if param > 1e-6 && param < 1.0 - 1e-6 {
-                            let proj = add(u, scale(d, param));
-                            if dist_sq(p, proj) <= eps_sq {
+                let vid = u32_len(vi);
+                candidates.clear();
+                let (qmin, qmax) = expand_aabb(p, p, TJUNC_EPS);
+                bvh.query_aabb(qmin, qmax, &mut candidates, scratch)?;
+                for &id in candidates.as_slice() {
+                    let ti = idx(id);
+                    let tri = item(tris.as_slice(), ti)?.0;
+                    if tri.contains(&vid) {
+                        continue;
+                    }
+                    let [a, b, c] = triangle_items(verts, tri)?;
+                    let split = best.as_mut_slice().get_mut(ti).ok_or(PolyError::InvalidVertexIndex)?;
+                    for (slot, u, w) in [(0, a, b), (1, b, c), (2, c, a)] {
+                        let d = sub(w, u);
+                        let l2 = len_sq(d);
+                        if l2 > 1e-20 {
+                            let param = dot(sub(p, u), d) / l2;
+                            if param > 1e-6 && param < 1.0 - 1e-6 {
+                                let proj = add(u, scale(d, param));
                                 let score = abs(param - 0.5);
-                                if score < split_score[ti] {
-                                    split_score.as_mut_slice()[ti] = score;
-                                    split_slot.as_mut_slice()[ti] = slot;
-                                    split_vid.as_mut_slice()[ti] = vid;
+                                if score < split.0 && dist_sq(p, proj) <= TJUNC_EPS * TJUNC_EPS {
+                                    *split = (score, vid, slot);
                                 }
                             }
                         }
                     }
-                    slot += 1;
                 }
             }
-            vi += 1;
-        }
-
-        cand_tris.free();
-        v_active.free();
+            Ok(())
+        })();
+        candidates.free();
+        active.free();
         bvh.free(scratch);
 
-        if let Some(e) = err_opt {
-            split_score.free();
-            split_vid.free();
-            split_slot.free();
-            return Err(e);
-        }
-
-        let mut splits = 0usize;
-        let mut next_tris: CompactVec<([u32; 3], FaceMeta)> = match CompactVec::try_with_capacity(nt) {
-            Ok(v) => v,
-            Err(e) => {
-                split_score.free();
-                split_vid.free();
-                split_slot.free();
-                return Err(e);
+        let mut next_tris = CompactVec::new();
+        let result = (|| -> Result<usize, PolyError> {
+            detected?;
+            let splits = best.as_slice().iter().filter(|split| split.2 < 3).count();
+            if splits == 0 {
+                return Ok(0);
             }
-        };
-
-        let mut ti = 0usize;
-        while ti < nt {
-            let (t, meta) = tris[ti];
-            let slot = split_slot[ti];
-            if slot < 3 {
-                let sv = split_vid[ti];
-                let s0 = usize::from(slot);
-                let s1 = (s0 + 1) % 3;
-                let s2 = (s0 + 2) % 3;
-                let a = t[s0];
-                let b = t[s1];
-                let c = t[s2];
-                // Split `(a, b, c)` along edge `a -> b` at `sv` into `(a, sv, c)` and `(sv, b, c)`.
-                let t1 = canonical_tri([a, sv, c]);
-                let t2 = canonical_tri([sv, b, c]);
-                if let Err(e) = push_cap(&mut next_tris, (t1, meta)).and_then(|()| push_cap(&mut next_tris, (t2, meta))) {
-                    next_tris.free();
-                    split_score.free();
-                    split_vid.free();
-                    split_slot.free();
-                    return Err(e);
-                }
-                splits += 1;
-            } else if let Err(e) = push_cap(&mut next_tris, (t, meta)) {
-                next_tris.free();
-                split_score.free();
-                split_vid.free();
-                split_slot.free();
-                return Err(e);
+            let count = nt.checked_add(splits).ok_or(PolyError::InvalidParameter)?;
+            if count > MAX_CSG_TRIS {
+                return Err(PolyError::InvalidParameter);
             }
-            ti += 1;
-        }
-
-        split_score.free();
-        split_vid.free();
-        split_slot.free();
-
-        if splits > 0 {
-            tris.clear();
-            for &item in next_tris.as_slice() {
-                if let Err(e) = push_cap(tris, item) {
-                    next_tris.free();
-                    return Err(e);
-                }
+            next_tris.try_reserve_exact(count)?;
+            for (&(t, meta), &(_, sv, slot)) in tris.as_slice().iter().zip(best.as_slice()) {
+                let [a, b, c] = t;
+                let [a, b, c] = match slot {
+                    0 => t,
+                    1 => [b, c, a],
+                    2 => [c, a, b],
+                    u8::MAX => {
+                        push_cap(&mut next_tris, (t, meta))?;
+                        continue;
+                    }
+                    _ => return Err(PolyError::InvalidParameter),
+                };
+                push_cap(&mut next_tris, (canonical_tri([a, sv, c]), meta))?;
+                push_cap(&mut next_tris, (canonical_tri([sv, b, c]), meta))?;
             }
-        }
+            core::mem::swap(tris, &mut next_tris);
+            Ok(splits)
+        })();
         next_tris.free();
-        Ok(splits)
+        best.free();
+        result
     }
 }
 
@@ -1508,7 +1186,7 @@ pub fn boolean_op(
     };
 
     // Build flat deterministic AABB-BVHs for A and B.
-    let bounds = |t: &WorkTri| expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS);
+    let bounds = |t: &WorkTri| Some(expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS));
     let bvh_a = match build_bvh(tris_a.as_slice(), bounds, scratch) {
         Ok(v) => v,
         Err(e) => {
@@ -1516,7 +1194,7 @@ pub fn boolean_op(
                 tris_b.free();
                 tris_a.free();
             }
-            return Err(PolyError::Alloc(e));
+            return Err(e);
         }
     };
     let bvh_b = match build_bvh(tris_b.as_slice(), bounds, scratch) {
@@ -1527,7 +1205,7 @@ pub fn boolean_op(
                 tris_b.free();
                 tris_a.free();
             }
-            return Err(PolyError::Alloc(e));
+            return Err(e);
         }
     };
 
@@ -1562,7 +1240,8 @@ pub fn boolean_op(
                             return Err(PolyError::InvalidParameter);
                         }
                         let oriented = if !from_a && op_kind == BoolOp::Difference {
-                            [points[0], points[2], points[1]]
+                            let [a, b, c] = points;
+                            [a, c, b]
                         } else {
                             points
                         };

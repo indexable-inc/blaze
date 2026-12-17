@@ -141,20 +141,19 @@ impl Name {
                 end -= 1;
             }
         }
-        bytes[..end].copy_from_slice(&text.as_bytes()[..end]);
-        let mut len = end;
-        if cut {
-            bytes[len..len + 3].copy_from_slice(b"...");
-            len += 3;
+        let suffix = if cut { "..." } else { "" };
+        let mut len = 0u8;
+        for (dst, byte) in bytes.iter_mut().zip(text.bytes().take(end).chain(suffix.bytes())) {
+            *dst = byte;
+            len += 1; // At most CAP = 48 bytes.
         }
-        // `len <= CAP = 48`, which fits a byte.
-        Name { bytes, len: len as u8 }
+        Name { bytes, len }
     }
 
     /// The text.
     pub fn as_str(&self) -> &str {
         // Built from a `str` cut at a character boundary and ASCII dots: always UTF-8.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..usize::from(self.len)).unwrap_or_default()).unwrap_or("")
     }
 }
 

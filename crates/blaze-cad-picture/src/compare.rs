@@ -54,7 +54,8 @@ pub fn diff_pictures<'a>(
     }
     let (w, h) = (previous.width, previous.height);
     let n = crate::frame_pixels(w, h, MAX_FRAME_PIXELS)?;
-    let total_pixels = n as u64;
+    let total_pixels = u64::from(w) * u64::from(h);
+    let count = f64::from(w) * f64::from(h);
     let needed_bytes = n * 4;
     if previous.pixels.len() < needed_bytes || current.pixels.len() < needed_bytes {
         return Err(PictureError::DimensionMismatch { left: (w, h), right: (w, h) });
@@ -66,17 +67,16 @@ pub fn diff_pictures<'a>(
     let amp = if amplify.is_finite() && amplify > 0.0 { amplify } else { 1.0 };
     let mut sq_sum = 0.0f64;
     let mut max_channel_delta = 0u8;
-    let mut changed_pixels = 0u64;
+    let mut changed_pixels = 0u32;
 
-    for i in 0..n {
-        let off = i * 4;
-        let a = &previous.pixels[off..off + 4];
-        let b = &current.pixels[off..off + 4];
-
-        let dr = a[0].abs_diff(b[0]);
-        let dg = a[1].abs_diff(b[1]);
-        let db = a[2].abs_diff(b[2]);
-        let da = a[3].abs_diff(b[3]);
+    for (i, (a, b)) in previous.pixels.chunks_exact(4).zip(current.pixels.chunks_exact(4)).take(n).enumerate() {
+        let (&[ar, ag, ab, aa], &[br, bg, bb, ba]) = (a, b) else {
+            return Err(PictureError::Unbounded);
+        };
+        let dr = ar.abs_diff(br);
+        let dg = ag.abs_diff(bg);
+        let db = ab.abs_diff(bb);
+        let da = aa.abs_diff(ba);
         let max_d = dr.max(dg).max(db).max(da);
         if max_d > max_channel_delta {
             max_channel_delta = max_d;
@@ -100,7 +100,7 @@ pub fn diff_pictures<'a>(
             [quantize(hr), quantize(hg), quantize(hb), 255]
         } else {
             // Muted dark slate carrying subtle luminance context from `current`.
-            let luma = (0.2126 * f64::from(b[0]) + 0.7152 * f64::from(b[1]) + 0.0722 * f64::from(b[2])) / 255.0;
+            let luma = (0.2126 * f64::from(br) + 0.7152 * f64::from(bg) + 0.0722 * f64::from(bb)) / 255.0;
             [quantize(0.08 + 0.10 * luma), quantize(0.10 + 0.12 * luma), quantize(0.14 + 0.15 * luma), 255]
         };
 
@@ -109,11 +109,11 @@ pub fn diff_pictures<'a>(
         depth.try_push(d).map_err(|r| r.why)?;
     }
 
-    let rms_error = blaze_math::sqrt((sq_sum / (total_pixels as f64)).max(0.0));
-    let changed_fraction = (changed_pixels as f64) / (total_pixels as f64);
+    let rms_error = blaze_math::sqrt((sq_sum / count).max(0.0));
+    let changed_fraction = f64::from(changed_pixels) / count;
     let heatmap = Picture { width: w, height: h, pixels, depth, stats: PictureStats::default() };
 
-    Ok(PictureDiff { rms_error, max_channel_delta, changed_pixels, total_pixels, changed_fraction, heatmap })
+    Ok(PictureDiff { rms_error, max_channel_delta, changed_pixels: u64::from(changed_pixels), total_pixels, changed_fraction, heatmap })
 }
 
 /// Place `panels` horizontally left-to-right with `gap_px` dividers and crisp 1 px border frames
@@ -130,7 +130,7 @@ pub fn compose_side_by_side<'a>(
         return Err(PictureError::Empty { width: 0, height: 0 });
     }
     let cols = u32::try_from(panels.len()).map_err(|_| PictureError::TooManyPixels {
-        pixels: panels.len() as u64,
+        pixels: u64::try_from(panels.len()).unwrap_or(u64::MAX),
         most: MAX_FRAME_PIXELS,
     })?;
     compose_grid(panels, cols, gap_px, background, alloc)
@@ -154,7 +154,7 @@ pub fn compose_grid<'a>(
         return Err(PictureError::Empty { width: 0, height: 0 });
     }
     let count_u32 = u32::try_from(panels.len()).map_err(|_| PictureError::TooManyPixels {
-        pixels: panels.len() as u64,
+        pixels: u64::try_from(panels.len()).unwrap_or(u64::MAX),
         most: MAX_FRAME_PIXELS,
     })?;
     // Every panel occupies at least one pixel plus a border on each side.
@@ -176,7 +176,7 @@ pub fn compose_grid<'a>(
     let col_width = |c: u32| -> u32 {
         let mut max_w = 0u32;
         for r in 0..rows {
-            let idx = (r as usize) * (cols_eff as usize) + (c as usize);
+            let idx = crate::idx(r * cols_eff + c);
             if let Some(p) = panels.get(idx) {
                 max_w = max_w.max(p.width);
             }
@@ -186,7 +186,7 @@ pub fn compose_grid<'a>(
     let row_height = |r: u32| -> u32 {
         let mut max_h = 0u32;
         for c in 0..cols_eff {
-            let idx = (r as usize) * (cols_eff as usize) + (c as usize);
+            let idx = crate::idx(r * cols_eff + c);
             if let Some(p) = panels.get(idx) {
                 max_h = max_h.max(p.height);
             }
@@ -219,7 +219,7 @@ pub fn compose_grid<'a>(
     let n_bytes = n * 4;
 
     // Recomputing each column width per cell costs rows² scans for a single column.
-    let mut widths = Vec::try_with_capacity_in(cols_eff as usize, alloc)?;
+    let mut widths = Vec::try_with_capacity_in(crate::idx(cols_eff), alloc)?;
     for c in 0..cols_eff {
         widths.try_push(col_width(c)).map_err(|r| r.why)?;
     }
@@ -232,25 +232,23 @@ pub fn compose_grid<'a>(
     }
 
     // Crisp contrasting 1 px border colour derived deterministically from background luminance.
-    let bg_luma = 0.2126 * f64::from(background[0]) + 0.7152 * f64::from(background[1]) + 0.0722 * f64::from(background[2]);
+    let [red, green, blue, _] = background;
+    let bg_luma = 0.2126 * f64::from(red) + 0.7152 * f64::from(green) + 0.0722 * f64::from(blue);
     let border_rgba: [u8; 4] = if bg_luma >= 128.0 { [68, 74, 84, 255] } else { [126, 134, 148, 255] };
 
-    let out_w_us = out_w as usize;
-    let set_px = |buf: &mut [u8], x: u32, y: u32, rgba: [u8; 4]| {
-        let off = ((y as usize) * out_w_us + (x as usize)) * 4;
-        buf[off] = rgba[0];
-        buf[off + 1] = rgba[1];
-        buf[off + 2] = rgba[2];
-        buf[off + 3] = rgba[3];
+    let out_w_us = crate::idx(out_w);
+    let set_px = |buf: &mut [u8], x: u32, y: u32| -> Result<(), PictureError> {
+        let off = (crate::idx(y) * out_w_us + crate::idx(x)) * 4;
+        buf.get_mut(off..off + 4).ok_or(PictureError::Unbounded)?.copy_from_slice(&border_rgba);
+        Ok(())
     };
 
     let mut cell_y = 0u32;
     for r in 0..rows {
         let rh = row_height(r);
         let mut cell_x = 0u32;
-        for c in 0..cols_eff {
-            let cw = widths[c as usize];
-            let idx = (r as usize) * (cols_eff as usize) + (c as usize);
+        for (c, &cw) in (0..cols_eff).zip(widths.iter()) {
+            let idx = crate::idx(r * cols_eff + c);
             if let Some(panel) = panels.get(idx) {
                 let pad_x = (cw - panel.width) / 2;
                 let pad_y = (rh - panel.height) / 2;
@@ -263,23 +261,23 @@ pub fn compose_grid<'a>(
                 let y_top = iy - PANEL_BORDER_PX;
                 let y_bot = iy + panel.height;
                 for x in x_left..=x_right {
-                    set_px(&mut pixels, x, y_top, border_rgba);
-                    set_px(&mut pixels, x, y_bot, border_rgba);
+                    set_px(&mut pixels, x, y_top)?;
+                    set_px(&mut pixels, x, y_bot)?;
                 }
                 for y in iy..y_bot {
-                    set_px(&mut pixels, x_left, y, border_rgba);
-                    set_px(&mut pixels, x_right, y, border_rgba);
+                    set_px(&mut pixels, x_left, y)?;
+                    set_px(&mut pixels, x_right, y)?;
                 }
 
                 // Copy panel pixels and depths verbatim.
-                let pw = panel.width as usize;
+                let pw = crate::idx(panel.width);
                 for py in 0..panel.height {
-                    let src_row = (py as usize) * pw;
-                    let dst_row = ((iy + py) as usize) * out_w_us + (ix as usize);
-                    let src_bytes = &panel.pixels[src_row * 4..(src_row + pw) * 4];
-                    pixels[dst_row * 4..(dst_row + pw) * 4].copy_from_slice(src_bytes);
-                    if panel.depth.len() >= src_row + pw {
-                        depth[dst_row..dst_row + pw].copy_from_slice(&panel.depth[src_row..src_row + pw]);
+                    let src_row = crate::idx(py) * pw;
+                    let dst_row = crate::idx(iy + py) * out_w_us + crate::idx(ix);
+                    let src_bytes = panel.pixels.get(src_row * 4..(src_row + pw) * 4).ok_or(PictureError::Unbounded)?;
+                    pixels.get_mut(dst_row * 4..(dst_row + pw) * 4).ok_or(PictureError::Unbounded)?.copy_from_slice(src_bytes);
+                    if let Some(src_depth) = panel.depth.get(src_row..src_row + pw) {
+                        depth.get_mut(dst_row..dst_row + pw).ok_or(PictureError::Unbounded)?.copy_from_slice(src_depth);
                     }
                 }
             }

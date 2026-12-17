@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tiling",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -33,6 +33,16 @@
       "files": [
         "crates/blaze-tiling/src/lib.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H326",
+      "severity": "P1",
+      "summary": "Check active-tab access, cycling and split-coordinate conversions.",
+      "mechanism": "Use checked tab lookup, unsigned modular steps for signed offsets and bounded binary32 rounding for split geometry.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -58,6 +68,7 @@
     "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; removed allocator pointer addresses from Debug output (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace is_none_or in tiling score selection. Use map_or(true, ...) to accept the first candidate and preserve strict score comparison for subsequent candidates. Reviewed lib.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 Reviewed blaze-own vector, allocator and linear ownership APIs. No source changes. Static review only. No builds or tests ran."
+    "H279 Reviewed blaze-own vector, allocator and linear ownership APIs. No source changes. Static review only. No builds or tests ran.",
+    "H326 Check active-tab access, cycling and split-coordinate conversions. Static review of all six production safety rules only. No compilation or tests ran."
   ]
 }

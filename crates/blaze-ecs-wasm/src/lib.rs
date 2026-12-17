@@ -85,6 +85,9 @@ fn size_to_class(total: usize) -> Option<(usize, usize)> {
 }
 
 fn align_up(addr: usize, align: usize) -> Option<usize> {
+    if !align.is_power_of_two() {
+        return None;
+    }
     let mask = align.checked_sub(1)?;
     addr.checked_add(mask).map(|v| v & !mask)
 }
@@ -347,6 +350,11 @@ impl Drop for Access {
 
 type Input = OwnVec<u8, WasmAlloc>;
 
+// Reserve room for the supported 256 MiB world snapshot. Limit the
+// registration table separately because even empty inputs own a block.
+const MAX_INPUT_BYTES: usize = 256 << 20;
+const MAX_LIVE_INPUTS: usize = 1 << 16;
+
 /// Opaque WASM Explorer handle owning the client-side ECS world.
 pub struct Handle {
     alloc: WasmAlloc,
@@ -406,6 +414,8 @@ pub extern "C" fn explorer_new() -> *mut Handle {
 }
 
 /// Allocate `len` bytes inside `h`'s WASM arena for host-to-guest inputs.
+/// Returns null above 256 MiB per input, at 65,536 live inputs per handle,
+/// or if the arena cannot service the request.
 ///
 /// # Safety
 /// Use a live token from `explorer_new`. Write only the returned `len` bytes
@@ -414,9 +424,14 @@ pub extern "C" fn explorer_new() -> *mut Handle {
 pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
     let Some(mut access) = Access::acquire(false) else { return ptr::null_mut() };
     let Some(handle) = access.handle(h) else { return ptr::null_mut() };
+    if len > MAX_INPUT_BYTES || handle.inputs.len() >= MAX_LIVE_INPUTS {
+        return ptr::null_mut();
+    }
     let Ok(mut input) = Input::try_with_capacity_in(len.max(1), handle.alloc) else {
         return ptr::null_mut();
     };
+    // The fallible reservation above covers every byte, including the
+    // distinct one-byte allocation used to identify an empty input.
     input.resize(len, 0);
     let ptr = input.as_mut_ptr();
     if handle.inputs.try_push(input).is_err() {

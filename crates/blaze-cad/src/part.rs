@@ -432,51 +432,55 @@ pub struct MassProperties {
 /// its triangles (blaze-cad-mesh's `mass_properties`): exact for the mesh, and within the
 /// mesher's stated bound of the solid's.
 ///
-/// Panics if the quantities exceed their representation. For arbitrary input use
-/// [`checked_mass_properties`].
+/// Out-of-range components saturate to their nearest finite endpoint and NaNs map
+/// to zero. Use [`checked_mass_properties`] to reject an unrepresentable result.
 pub fn mass_properties(mesh: &Verified<'_>, density: Density) -> MassProperties {
-    checked_mass_properties(mesh, density).expect("mass properties exceed their representation")
+    mass_properties_planted(mesh, density, NoPlant)
 }
 
 /// [`mass_properties`] with a planted bug, for the tests' controls.
-/// Panics on the same representation errors as [`mass_properties`].
 pub fn mass_properties_planted(mesh: &Verified<'_>, density: Density, plant: impl Planted<MassPlant>) -> MassProperties {
-    checked_mass_properties_planted(mesh, density, plant).expect("mass properties exceed their representation")
+    bounded_mass_properties(mesh, density, plant).0
 }
 
 /// Fallible mass properties for imported geometry and caller-supplied densities.
 pub fn checked_mass_properties(mesh: &Verified<'_>, density: Density) -> Result<MassProperties, ModelError> {
-    checked_mass_properties_planted(mesh, density, NoPlant)
+    let (properties, error) = bounded_mass_properties(mesh, density, NoPlant);
+    match error {
+        None => Ok(properties),
+        Some(cause) => Err(cause),
+    }
 }
 
-fn checked_mass_properties_planted(
+fn bounded_mass_properties(
     mesh: &Verified<'_>,
     density: Density,
     plant: impl Planted<MassPlant>,
-) -> Result<MassProperties, ModelError> {
+) -> (MassProperties, Option<ModelError>) {
     let m = blaze_cad_mesh::mass_properties(mesh);
+    let mut error = None;
+    let bounded = |x: f64| if x.is_nan() { 0.0 } else { x.clamp(f64::MIN, f64::MAX) };
     let mass = density.as_kg_per_m3() * m.volume.as_m3();
     if !mass.is_finite() {
-        return Err(ModelError::Argument { function: "mass_properties", arg: "density", accepted: "finite scaled mass" });
+        error = Some(ModelError::Argument { function: "mass_properties", arg: "density", accepted: "finite scaled mass" });
     }
-    // Match the strict precondition of blaze_units::Length::m before converting.
-    if !m.centroid.iter().all(|x| (x * 1e9).abs() < 9.223_372_036_854_775e18) {
-        return Err(ModelError::Argument { function: "mass_properties", arg: "mesh", accepted: "a representable centroid" });
-    }
+    let centre = m.centroid.map(|x| match crate::region::checked_m(x) {
+        Ok(length) => length,
+        Err(_) => {
+            error.get_or_insert(ModelError::Argument { function: "mass_properties", arg: "mesh", accepted: "a representable centroid" });
+            Length::nm(crate::trunc_i64(blaze_math::round(x * 1e9)))
+        }
+    });
     let rho = if plant.has(MassPlant::InertiaUnscaled) { 1.0 } else { density.as_kg_per_m3() };
     let mut inertia = [[0.0f64; 3]; 3];
     for (row, unit) in inertia.iter_mut().zip(m.inertia.iter()) {
         for (x, u) in row.iter_mut().zip(unit.iter()) {
             *x = u * rho;
             if !x.is_finite() {
-                return Err(ModelError::Argument { function: "mass_properties", arg: "density", accepted: "finite scaled inertia" });
+                error.get_or_insert(ModelError::Argument { function: "mass_properties", arg: "density", accepted: "finite scaled inertia" });
+                *x = bounded(*x);
             }
         }
     }
-    Ok(MassProperties {
-        volume: m.volume,
-        mass: Mass::kg(mass),
-        centre: [Length::m(m.centroid[0]), Length::m(m.centroid[1]), Length::m(m.centroid[2])],
-        inertia,
-    })
+    (MassProperties { volume: m.volume, mass: Mass::kg(bounded(mass)), centre, inertia }, error)
 }

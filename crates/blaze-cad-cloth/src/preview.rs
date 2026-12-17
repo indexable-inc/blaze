@@ -79,7 +79,7 @@ pub fn render_studio_preview_png<'a>(
     {
         return Err(PreviewError::Invalid("garment normal or fabric column length"));
     }
-    if garment.tri_fabric.iter().any(|&fi| fi as usize >= fabrics.len()) {
+    if garment.tri_fabric.iter().any(|&fi| usize::from(fi) >= fabrics.len()) {
         return Err(PreviewError::Invalid("garment fabric index"));
     }
     // Build combined material table: garment fabrics [0..F], mannequin skin [F], boots [F+1].
@@ -130,9 +130,7 @@ pub fn render_studio_preview_png<'a>(
     // Convert garment mesh with per-triangle fabric roles.
     let mut g_p = Vec::new_in(scratch);
     let mut g_n = Vec::new_in(scratch);
-    for i in 0..garment.positions.len() {
-        let p = garment.positions[i];
-        let n = garment.normals[i];
+    for (&p, &n) in garment.positions.iter().zip(garment.normals.iter()) {
         push(&mut g_p, preview_point(p)?)?;
         let unit = n.normalized().ok_or(PreviewError::Invalid("garment normal"))?;
         push(&mut g_n, preview_point(unit)?)?;
@@ -141,7 +139,7 @@ pub fn render_studio_preview_png<'a>(
     let mut g_roles = Vec::new_in(scratch);
     for &fi in garment.tri_fabric.iter() {
         push(&mut g_parts, PartId(2))?;
-        push(&mut g_roles, MaterialRole(fi as u32))?;
+        push(&mut g_roles, MaterialRole(u32::from(fi)))?;
     }
 
     let mut scene_parts = Vec::new_in(scratch);
@@ -178,8 +176,8 @@ pub fn render_studio_preview_png<'a>(
         StudioAngle::LowerFront => ([0.22, 0.56, -1.55], [0.0, 0.50, 0.0], 36.0),
     };
     let view = View {
-        eye: [Length::m(eye[0]), Length::m(eye[1]), Length::m(eye[2])],
-        target: [Length::m(target[0]), Length::m(target[1]), Length::m(target[2])],
+        eye: eye.map(Length::m),
+        target: target.map(Length::m),
         up: [0.0, 1.0, 0.0],
         projection: Projection::Perspective { fov: Angle::degrees(fov_deg) },
         width,
@@ -229,7 +227,7 @@ pub fn render_studio_preview_png<'a>(
 }
 
 fn preview_point(p: Vec3) -> Result<P3, PreviewError> {
-    let point = [p.x as f32, p.y as f32, p.z as f32];
+    let point = [p.x, p.y, p.z].map(crate::narrow_f32);
     if !point.iter().all(|x| x.is_finite()) {
         return Err(PreviewError::Invalid("non-finite preview coordinate"));
     }
@@ -262,16 +260,16 @@ fn to_mesh_columns<'a>(
     let mut parts = Vec::new_in(alloc);
     let mut roles = Vec::new_in(alloc);
     for &[a, b, c] in tris {
-        if a.max(b).max(c) as usize >= pos.len() {
-            return Err(PreviewError::Invalid("body or boot triangle vertex"));
-        }
-        let pa = pos[a as usize];
-        let pb = pos[b as usize];
-        let pc = pos[c as usize];
+        let [ia, ib, ic] = [a, b, c].map(blaze_int::idx);
+        let bad_vertex = PreviewError::Invalid("body or boot triangle vertex");
+        let pa = *pos.get(ia).ok_or(bad_vertex)?;
+        let pb = *pos.get(ib).ok_or(bad_vertex)?;
+        let pc = *pos.get(ic).ok_or(bad_vertex)?;
         let fnrm = (pb - pa).cross(pc - pa);
-        n_acc[a as usize] = n_acc[a as usize] + fnrm;
-        n_acc[b as usize] = n_acc[b as usize] + fnrm;
-        n_acc[c as usize] = n_acc[c as usize] + fnrm;
+        for i in [ia, ib, ic] {
+            let normal = n_acc.get_mut(i).ok_or(bad_vertex)?;
+            *normal = *normal + fnrm;
+        }
         push(&mut t_out, [a, b, c])?;
         push(&mut parts, part)?;
         push(&mut roles, role)?;
@@ -283,7 +281,7 @@ fn to_mesh_columns<'a>(
             return Err(PreviewError::Invalid("non-finite body or boot normal"));
         }
         let u = if l > 1e-12 { *n * (1.0 / l) } else { Vec3::new(0.0, 1.0, 0.0) };
-        push(&mut n_out, [u.x as f32, u.y as f32, u.z as f32])?;
+        push(&mut n_out, preview_point(u)?)?;
     }
     Ok((p_out, n_out, t_out, parts, roles))
 }

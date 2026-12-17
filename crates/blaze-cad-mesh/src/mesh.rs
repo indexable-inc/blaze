@@ -11,6 +11,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use crate::check::{CheckOpts, Defect, Proof, check};
 use crate::geom::P3;
 use crate::ids::{VertexPair, MaterialRole, PartId, TriId, VertexId};
+use crate::item;
 use crate::vecs::{copied, push};
 
 /// A column, as an error names it.
@@ -193,15 +194,15 @@ impl<'a> MeshView<'a> {
     /// Resolve an external triangle id against this mesh.
     #[inline]
     pub fn get_tri(&self, t: TriId) -> Option<[VertexId; 3]> {
-        let tri = self.columns.triangles.get(t.index())?;
-        Some([VertexId(tri[0]), VertexId(tri[1]), VertexId(tri[2])])
+        let &tri = self.columns.triangles.get(t.index())?;
+        Some(tri.map(VertexId))
     }
 
-    /// Triangle `t`'s corners. Panics for an out-of-range id. Use [`Self::get_tri`]
+    /// Triangle `t`'s corners, or three zero ids if out of range. Use [`Self::get_tri`]
     /// for ids not known to come from this mesh.
     #[inline]
     pub fn tri(&self, t: TriId) -> [VertexId; 3] {
-        self.get_tri(t).expect("triangle id outside mesh")
+        self.get_tri(t).unwrap_or([VertexId(0); 3])
     }
 
     /// Resolve an external triangle id to positions. The view already checked all
@@ -215,15 +216,15 @@ impl<'a> MeshView<'a> {
     /// Visit only stored triangles, whose indices were checked against these positions by `new`.
     #[inline]
     pub(crate) fn iter_corners(&self) -> impl Iterator<Item = [P3; 3]> + 'a {
-        let positions = self.columns.positions;
-        self.columns.triangles.iter().map(move |&tri| tri.map(|v| positions[blaze_int::idx(v)]))
+        let view = *self;
+        self.columns.triangles.iter().map(move |&tri| tri.map(|v| view.position(VertexId(v))))
     }
 
-    /// Triangle `t`'s corner positions. Panics for an out-of-range id. Use
+    /// Triangle `t`'s corner positions, or three origins if out of range. Use
     /// [`Self::get_corners`] for untrusted ids.
     #[inline]
     pub fn corners(&self, t: TriId) -> [P3; 3] {
-        self.get_corners(t).expect("triangle id outside mesh")
+        self.get_corners(t).unwrap_or([[0.0; 3]; 3])
     }
 
     /// Resolve an external vertex id against this mesh.
@@ -232,10 +233,10 @@ impl<'a> MeshView<'a> {
         self.columns.positions.get(v.index()).copied()
     }
 
-    /// Panics for an out-of-range id. Use [`Self::get_position`] for untrusted ids.
+    /// Returns the origin for an out-of-range id. Use [`Self::get_position`] for untrusted ids.
     #[inline]
     pub fn position(&self, v: VertexId) -> P3 {
-        self.get_position(v).expect("vertex id outside mesh")
+        self.get_position(v).unwrap_or([0.0; 3])
     }
 }
 
@@ -281,16 +282,16 @@ impl MeshVecs<'_> {
     /// Append one complete vertex when reordering or coalescing vertices.
     pub(crate) fn copy_vertex(&mut self, view: &MeshView<'_>, vertex: VertexId) -> Result<(), AllocFailure> {
         let i = vertex.index();
-        push(&mut self.positions, view.positions()[i])?;
-        push(&mut self.normals, view.normals()[i])?;
+        push(&mut self.positions, item(view.positions(), i)?)?;
+        push(&mut self.normals, item(view.normals(), i)?)?;
         if let Some(t) = view.tangents() {
-            push(&mut self.tangents, t[i])?;
+            push(&mut self.tangents, item(t, i)?)?;
         }
         if let Some(uv) = view.uvs() {
-            push(&mut self.uvs, uv[i])?;
+            push(&mut self.uvs, item(uv, i)?)?;
         }
         if let Some(c) = view.colours() {
-            push(&mut self.colours, c[i])?;
+            push(&mut self.colours, item(c, i)?)?;
         }
         Ok(())
     }
@@ -312,9 +313,10 @@ impl<'m> Mesh<'m> {
         Ok(Mesh { vecs, proof: None })
     }
 
-    pub(crate) fn check_and_bind(&mut self, opts: CheckOpts<'_>) -> Result<(), Defect> {
-        self.proof = Some(check(self.view(), opts)?.proof());
-        Ok(())
+    pub(crate) fn check_and_bind(&mut self, opts: CheckOpts<'_>) -> Result<Proof, Defect> {
+        let proof = check(self.view(), opts)?.proof();
+        self.proof = Some(proof);
+        Ok(proof)
     }
 
     pub(crate) fn bound_proof(&self) -> Option<Proof> {

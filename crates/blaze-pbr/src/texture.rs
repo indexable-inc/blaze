@@ -55,29 +55,23 @@ pub fn sample_bilinear_normal(tex: &TextureView<'_>, uv: [f64; 2], strength: f64
 }
 
 fn bilinear<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
-    let w = tex.width as usize;
-    let h = tex.height as usize;
     let pixel_count = tex.pixels.len() / 4;
     let missing = if NORMAL { FLAT_NORMAL } else { UNTEXTURED };
+    let (Ok(w), Ok(h)) = (usize::try_from(tex.width), usize::try_from(tex.height)) else { return missing };
+    let [u, v] = uv;
     // Count whole rows without multiplying attacker-controlled dimensions.
-    if w == 0 || h == 0 || h > pixel_count / w || !uv[0].is_finite() || !uv[1].is_finite() {
+    if w == 0 || h == 0 || h > pixel_count / w || !u.is_finite() || !v.is_finite() {
         return missing;
     }
-    let u = core::f64::math::rem_euclid(uv[0], 1.0);
-    let v = core::f64::math::rem_euclid(uv[1], 1.0);
-
-    let fx = u * (w as f64) - 0.5;
-    let fy = v * (h as f64) - 0.5;
     // A negative neighbour at the seam wraps to the last texel.
-    let x0 = core::f64::math::floor(fx).clamp(-1.0, (w - 1) as f64) as isize;
-    let y0 = core::f64::math::floor(fy).clamp(-1.0, (h - 1) as f64) as isize;
-    let tx = fx - (x0 as f64);
-    let ty = fy - (y0 as f64);
-
-    let ix0 = x0.rem_euclid(w as isize) as usize;
-    let iy0 = y0.rem_euclid(h as isize) as usize;
-    let ix1 = (ix0 + 1) % w;
-    let iy1 = (iy0 + 1) % h;
+    let axis = |coord: f64, size: u32, len: usize| {
+        let at = core::f64::math::rem_euclid(coord, 1.0) * f64::from(size) - 0.5;
+        let base = core::f64::math::floor(at);
+        let first = usize::try_from(crate::trunc_i64(base)).unwrap_or(len - 1);
+        (first, (first + 1) % len, at - base)
+    };
+    let (ix0, ix1, tx) = axis(u, tex.width, w);
+    let (iy0, iy1, ty) = axis(v, tex.height, h);
 
     // Both wrapped rows fit in the complete image above, including all four bytes per texel.
     let load = |x: usize, y: usize| {
@@ -91,11 +85,13 @@ fn bilinear<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
     let p01 = load(ix0, iy1);
     let p11 = load(ix1, iy1);
 
-    core::array::from_fn(|c| {
-        let top = p00[c] + (p10[c] - p00[c]) * tx;
-        let bot = p01[c] + (p11[c] - p01[c]) * tx;
-        top + (bot - top) * ty
-    })
+    let mut result = p00;
+    for ((top, right), (bottom, corner)) in result.iter_mut().zip(p10).zip(p01.into_iter().zip(p11)) {
+        *top += (right - *top) * tx;
+        let bot = bottom + (corner - bottom) * tx;
+        *top += (bot - *top) * ty;
+    }
+    result
 }
 
 /// Stochastic hex-tile sampling (Deliot & Heitz 2018): eliminates visible periodic tiling on
@@ -118,10 +114,10 @@ pub fn sample_hex_tile_normal(tex: &TextureView<'_>, uv: [f64; 2], scale: f64, s
 fn hex_tile<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64; 4] {
     // Transform UV into equilateral triangular grid coordinates.
     let s = scale.max(1e-4);
-    let p = [uv[0] * s * 3.464101615, uv[1] * s * 3.464101615];
+    let [px, py] = uv.map(|v| v * s * 3.464101615);
     // Skew matrix: [1, -1/sqrt(3); 0, 2/sqrt(3)]
-    let gx = p[0] - p[1] * 0.577350269;
-    let gy = p[1] * 1.154700538;
+    let gx = px - py * 0.577350269;
+    let gy = py * 1.154700538;
     if !scale.is_finite() || !in_grid(gx) || !in_grid(gy) {
         return if NORMAL { FLAT_NORMAL } else { UNTEXTURED };
     }
@@ -150,11 +146,18 @@ fn hex_tile<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
     let c3 = hex_cell::<SRGB, NORMAL>(tex, uv, v3);
 
     // Interpolate differences so constant samples (especially flat normals) stay exact.
-    core::array::from_fn(|c| c1[c] + (c2[c] - c1[c]) * bw2 + (c3[c] - c1[c]) * bw3)
+    blend_channels(c1, c2, c3, |a, b, c| a + (b - a) * bw2 + (c - a) * bw3)
+}
+
+fn blend_channels(mut a: [f64; 4], b: [f64; 4], c: [f64; 4], blend: impl Fn(f64, f64, f64) -> f64) -> [f64; 4] {
+    for ((out, y), z) in a.iter_mut().zip(b).zip(c) {
+        *out = blend(*out, y, z);
+    }
+    a
 }
 
 fn hex_cell<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2], cell: [f64; 2]) -> [f64; 4] {
-    let [x, y] = cell.map(|v| v as i64);
+    let [x, y] = cell.map(crate::trunc_i64);
     let h1 = hash2(x, y, 0x9e37_79b9);
     let h2 = hash2(x, y, 0x85eb_ca6b);
     let h3 = hash2(x, y, 0xc2b2_ae35);
@@ -163,13 +166,14 @@ fn hex_cell<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
     let ang = (h3 - 0.5) * 0.35;
     let c = cos(ang);
     let s = sin(ang);
-    let mut rgba = bilinear::<SRGB, NORMAL>(tex, [uv[0] * c - uv[1] * s + h1, uv[0] * s + uv[1] * c + h2]);
+    let [u, v] = uv;
+    let rgba = bilinear::<SRGB, NORMAL>(tex, [u * c - v * s + h1, u * s + v * c + h2]);
     if NORMAL {
         // Pull the tangent components back by the transpose of the UV rotation.
-        let x = rgba[0] - 0.5;
-        let y = rgba[1] - 0.5;
-        rgba[0] = 0.5 + c * x + s * y;
-        rgba[1] = 0.5 - s * x + c * y;
+        let [r, g, b, a] = rgba;
+        let x = r - 0.5;
+        let y = g - 0.5;
+        return [0.5 + c * x + s * y, 0.5 - s * x + c * y, b, a];
     }
     rgba
 }
@@ -219,7 +223,7 @@ fn triplanar<const SRGB: bool>(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, t
     let sy = sample(uv_y);
     let sz = sample(uv_z);
 
-    core::array::from_fn(|c| sx[c] * wx + sy[c] * wy + sz[c] * wz)
+    blend_channels(sx, sy, sz, |x, y, z| x * wx + y * wy + z * wz)
 }
 
 /// Return a world-space normal using the same projections as [`sample_triplanar`].
@@ -231,32 +235,34 @@ pub fn sample_triplanar_normal(
     let Some((uvs, [wx, wy, wz])) = projections(pos, normal, tile_size_m) else {
         return n;
     };
-    let [x, y, z] = uvs.map(|uv| {
+    let [[xu, xv, xh], [yu, yv, yh], [zu, zv, zh]] = uvs.map(|uv| {
         if use_hex { sample_hex_tile_normal(tex, uv, 0.5, strength) }
         else { sample_bilinear_normal(tex, uv, strength) }
     });
     // Each plane has its own +U and +V (YZ, XZ, XY). Project the combined
     // detail onto the actual tangent plane so flat maps preserve curved surfaces.
-    let detail = Vec3::new(y[0] * wy + z[0] * wz, x[0] * wx + z[1] * wz, x[1] * wx + y[1] * wy);
-    let height = x[2] * wx + y[2] * wy + z[2] * wz;
+    let detail = Vec3::new(yu * wy + zu * wz, xu * wx + zv * wz, xv * wx + yv * wy);
+    let height = xh * wx + yh * wy + zh * wz;
     (detail + n * (height - detail.dot(n))).normalized().unwrap_or(n)
 }
 
 /// Decode an RGBA tangent-space normal sample (`[0, 1]` channels) with normal scale `strength`.
 #[inline]
 pub fn decode_tangent_normal(rgba: [f64; 4], strength: f64) -> [f64; 3] {
-    if !strength.is_finite() || !rgba[..3].iter().all(|v| v.is_finite()) {
+    let [r, g, b, _] = rgba;
+    if !strength.is_finite() || !r.is_finite() || !g.is_finite() || !b.is_finite() {
         return [0.0, 0.0, 1.0];
     }
-    let x = (unit(rgba[0]) * 2.0 - 1.0) * strength;
-    let y = (unit(rgba[1]) * 2.0 - 1.0) * strength;
-    let z = (unit(rgba[2]) * 2.0 - 1.0).max(1e-4);
+    let x = (unit(r) * 2.0 - 1.0) * strength;
+    let y = (unit(g) * 2.0 - 1.0) * strength;
+    let z = (unit(b) * 2.0 - 1.0).max(1e-4);
     tangent_direction([x, y, z])
 }
 
 // Scale before squaring. Undefined directions leave the geometric normal unchanged.
 fn tangent_direction(v: [f64; 3]) -> [f64; 3] {
-    let peak = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    let [x, y, z] = v;
+    let peak = x.abs().max(y.abs()).max(z.abs());
     if peak == 0.0 || !v.iter().all(|c| c.is_finite()) {
         return [0.0, 0.0, 1.0];
     }
@@ -270,25 +276,28 @@ fn tangent_direction(v: [f64; 3]) -> [f64; 3] {
 /// without flattening either!
 #[inline]
 pub fn rnm_blend(base: [f64; 3], detail: [f64; 3]) -> [f64; 3] {
-    let t = [base[0], base[1], base[2] + 1.0];
-    let u = [-detail[0], -detail[1], detail[2]];
-    let d = t[0] * u[0] + t[1] * u[1] + t[2] * u[2];
-    let inv_tz = 1.0 / t[2].max(1e-6);
-    let r = [t[0] * d * inv_tz - u[0], t[1] * d * inv_tz - u[1], t[2] * d * inv_tz - u[2]];
+    let [tx, ty, z] = base;
+    let tz = z + 1.0;
+    let [x, y, uz] = detail;
+    let d = tx * -x + ty * -y + tz * uz;
+    let inv_tz = 1.0 / tz.max(1e-6);
+    let r = [tx * d * inv_tz + x, ty * d * inv_tz + y, tz * d * inv_tz - uz];
     tangent_direction(r)
 }
 
 /// Perturb world normal `n` by tangent-space normal `tn` using orthonormal `(t, b, n)`.
 #[inline]
 pub fn perturb_normal(n: Vec3, t: Vec3, b: Vec3, tn: [f64; 3]) -> Vec3 {
-    (t * tn[0] + b * tn[1] + n * tn[2]).normalized()
+    let [x, y, z] = tn;
+    (t * x + b * y + n * z).normalized()
         .or_else(|| n.normalized())
         .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
 }
 
 // The upper bound rounds to 2^63. Its predecessor leaves room for the +1 neighbour.
 fn in_grid(x: f64) -> bool {
-    x.is_finite() && x >= i64::MIN as f64 && x < i64::MAX as f64
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    (-LIMIT..LIMIT).contains(&x)
 }
 
 /// Deterministic 3D smooth value noise in `[0, 1]` (zero RNG, identical on all targets).
@@ -298,12 +307,12 @@ pub fn noise3(p: Vec3) -> f64 {
     if !in_grid(p.x) || !in_grid(p.y) || !in_grid(p.z) {
         return 0.5;
     }
-    let ix = core::f64::math::floor(p.x) as i64;
-    let iy = core::f64::math::floor(p.y) as i64;
-    let iz = core::f64::math::floor(p.z) as i64;
-    let fx = p.x - (ix as f64);
-    let fy = p.y - (iy as f64);
-    let fz = p.z - (iz as f64);
+    let cell = [p.x, p.y, p.z].map(core::f64::math::floor);
+    let [ix, iy, iz] = cell.map(crate::trunc_i64);
+    let [x, y, z] = cell;
+    let fx = p.x - x;
+    let fy = p.y - y;
+    let fz = p.z - z;
     let ux = fx * fx * (3.0 - 2.0 * fx);
     let uy = fy * fy * (3.0 - 2.0 * fy);
     let uz = fz * fz * (3.0 - 2.0 * fz);
@@ -337,25 +346,28 @@ pub fn fbm3(p: Vec3, octaves: u8) -> f64 {
 /// Deterministic 2D hash in `[0, 1)`.
 #[inline]
 pub fn hash2(x: i64, y: i64, seed: u64) -> f64 {
-    let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (y as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let h = u64::from_le_bytes(x.to_le_bytes()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ u64::from_le_bytes(y.to_le_bytes()).wrapping_mul(0xbf58_476d_1ce4_e5b9)
         ^ seed;
-    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^= h >> 31;
-    ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    hash_unit(h)
 }
 
 /// Deterministic 3D hash in `[0, 1)`.
 #[inline]
 pub fn hash3(x: i64, y: i64, z: i64) -> f64 {
-    let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (y as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-        ^ (z as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash2(x, y, u64::from_le_bytes(z.to_le_bytes()).wrapping_mul(0x94d0_49bb_1331_11eb))
+}
+
+#[inline]
+fn hash_unit(mut h: u64) -> f64 {
     h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 31;
-    ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    // Split the top 53 bits into two exactly representable integers.
+    let [a, b, c, d, e, f, g, i] = (h >> 11).to_le_bytes();
+    let hi = f64::from(u32::from_le_bytes([e, f, g, i]));
+    let lo = f64::from(u32::from_le_bytes([a, b, c, d]));
+    (hi * 4_294_967_296.0 + lo) / 9_007_199_254_740_992.0
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! The verifier (rule 74): [`check()`] reads a mesh once and either names the first defect,
-//! with the triangle, edge or vertex and its coordinates, or returns a [`Verified`], which nothing
-//! else in or out of this crate can make. Later stages take a `&Verified` and check nothing again.
+//! with the triangle, edge or vertex and its coordinates, or returns a [`Verified`].
+//! Later stages take a `&Verified` and check nothing again.
 //!
 //! What a verified mesh is, each in the order checked:
 //!
@@ -22,13 +22,13 @@
 
 use blaze_own::{Alloc, AllocFailure};
 
-use crate::MeshLimits;
+use crate::{MeshLimits, item, slot};
 use crate::digest::MeshDigest;
 use crate::geom::{P3, cross, dot, sub, tri_normal, wide};
 use crate::ids::{TriId, VertexId};
 use crate::measure::{components_from, signed_volume, surface_bounds};
 use crate::mesh::{Mesh, MeshView};
-use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, spots};
+use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, rows3, spots};
 
 /// The verifier's options.
 #[blaze::args]
@@ -91,7 +91,7 @@ impl Proof {
 }
 
 /// A mesh with its proof: closed, manifold, consistently and outward oriented, no degenerate or
-/// duplicate triangle, every coordinate finite. Only [`check()`] makes one.
+/// duplicate triangle, every coordinate finite. Only [`check()`] certifies caller-provided geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct Verified<'a> {
     view: MeshView<'a>,
@@ -113,6 +113,28 @@ impl<'a> Verified<'a> {
     #[inline]
     pub fn proof(&self) -> Proof {
         self.proof
+    }
+}
+
+/// Keep the checked columns alive independently of the replaceable public mesh.
+#[derive(Debug)]
+pub(crate) struct CheckedMesh<'a> {
+    mesh: Mesh<'a>,
+    proof: Proof,
+}
+
+impl<'a> CheckedMesh<'a> {
+    pub(crate) fn new(mut mesh: Mesh<'a>, opts: CheckOpts<'_>) -> Result<Self, Defect> {
+        let proof = mesh.check_and_bind(opts)?;
+        Ok(Self { mesh, proof })
+    }
+
+    pub(crate) fn copy_in(&self, alloc: Alloc<'a>) -> Result<Mesh<'a>, AllocFailure> {
+        self.mesh.try_clone_in(alloc)
+    }
+
+    pub(crate) fn verified(&self) -> Verified<'_> {
+        Verified { view: self.mesh.view(), proof: self.proof }
     }
 }
 
@@ -141,38 +163,39 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
     let tris = view.triangles();
     for (t, tri) in tris.iter().enumerate() {
         let tri_id = TriId(len32(t));
-        let c = view.get_corners(tri_id).ok_or(Defect::Empty)?;
-        let s = [spot[at(tri[0])], spot[at(tri[1])], spot[at(tri[2])]];
-        if s[0] == s[1] || s[1] == s[2] || s[0] == s[2] {
-            return Err(Defect::RepeatedCorner { tri: tri_id, at: c });
+        let corners = view.get_corners(tri_id).ok_or(Defect::Empty)?;
+        let [a, b, c] = rows3(spot, *tri)?;
+        if a == b || b == c || a == c {
+            return Err(Defect::RepeatedCorner { tri: tri_id, at: corners });
         }
-        let n = tri_normal(wide(c[0]), wide(c[1]), wide(c[2]));
+        let [p, q, r] = corners.map(wide);
+        let n = tri_normal(p, q, r);
         if n == [0.0; 3] {
-            return Err(Defect::ZeroArea { tri: tri_id, at: c });
+            return Err(Defect::ZeroArea { tri: tri_id, at: corners });
         }
     }
     duplicates(&view, spot, scratch)?;
     let halves = halves(tris, spot, scratch)?;
-    let segment = |lo: u32, hi: u32| -> [P3; 2] {
-        [view.positions()[at(spots.first[at(lo)])], view.positions()[at(spots.first[at(hi)])]]
-    };
+    let position = |i| view.get_position(VertexId(item(&spots.first, at(i))?)).ok_or(Defect::Empty);
     for (start, end) in edge_runs(&halves) {
-        let h = halves[start];
+        let h = item(&halves, start)?;
+        let segment = || -> Result<[P3; 2], Defect> { Ok([position(h.lo)?, position(h.hi)?]) };
         let count = len32(end - start);
         if count == 1 {
-            return Err(Defect::OpenEdge { tri: TriId(h.tri), at: segment(h.lo, h.hi) });
+            return Err(Defect::OpenEdge { tri: TriId(h.tri), at: segment()? });
         }
+        let other = item(&halves, start + 1)?;
         if count > 2 {
             return Err(Defect::NonManifoldEdge {
-                tris: [TriId(h.tri), TriId(halves[start + 1].tri)],
+                tris: [TriId(h.tri), TriId(other.tri)],
                 count,
-                at: segment(h.lo, h.hi),
+                at: segment()?,
             });
         }
-        if h.forward == halves[start + 1].forward {
+        if h.forward == other.forward {
             return Err(Defect::Inconsistent {
-                tris: [TriId(h.tri), TriId(halves[start + 1].tri)],
-                at: segment(h.lo, h.hi),
+                tris: [TriId(h.tri), TriId(other.tri)],
+                at: segment()?,
             });
         }
     }
@@ -182,14 +205,13 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
     // must not erase this shell's dimensions when we subtract the origin.
     let mut volumes = filled(at(components.count), (u32::MAX, 0.0f64), scratch)?;
     for (t, &component) in components.of_triangle.iter().enumerate() {
-        let (first, volume) = &mut volumes[at(component)];
+        let (first, volume) = slot(&mut volumes, at(component))?;
         if *first == u32::MAX {
             *first = len32(t);
         }
         let [origin, _, _] = view.get_tri(TriId(*first)).ok_or(Defect::Empty)?;
         let o = wide(view.get_position(origin).ok_or(Defect::Empty)?);
-        let c = view.get_corners(TriId(len32(t))).ok_or(Defect::Empty)?;
-        let (a, b, cc) = (sub(wide(c[0]), o), sub(wide(c[1]), o), sub(wide(c[2]), o));
+        let [a, b, cc] = view.get_corners(TriId(len32(t))).ok_or(Defect::Empty)?.map(|p| sub(wide(p), o));
         *volume += dot(a, cross(b, cc)) / 6.0;
     }
     for (component, &(first, v)) in volumes.iter().enumerate() {
@@ -209,14 +231,15 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
 fn duplicates(view: &MeshView<'_>, spot: &[u32], scratch: Alloc<'_>) -> Result<(), Defect> {
     let mut keyed: V<'_, ([u32; 3], u32)> = blaze_own::Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
-        let mut s = [spot[at(tri[0])], spot[at(tri[1])], spot[at(tri[2])]];
+        let mut s = rows3(spot, *tri)?;
         s.sort_unstable();
         push(&mut keyed, (s, len32(t)))?;
     }
     keyed.sort_unstable();
     for pair in keyed.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            let (a, b) = (TriId(pair[0].1), TriId(pair[1].1));
+        let [left, right] = pair else { return Err(Defect::Empty) };
+        if left.0 == right.0 {
+            let (a, b) = (TriId(left.1), TriId(right.1));
             let at = view.get_corners(a).ok_or(Defect::Empty)?;
             return Err(Defect::Duplicate { tris: [a, b], at });
         }
@@ -240,8 +263,8 @@ fn fans(view: &MeshView<'_>, spot: &[u32], first: &[u32], halves: &[crate::vecs:
     for (start, end) in edge_runs(halves) {
         // Every edge has exactly two halves here: the edge checks ran first.
         if end - start == 2 {
-            let (a_lo, a_hi) = corner_pair(halves[start]);
-            let (b_lo, b_hi) = corner_pair(halves[start + 1]);
+            let (a_lo, a_hi) = corner_pair(item(halves, start)?);
+            let (b_lo, b_hi) = corner_pair(item(halves, start + 1)?);
             dsu.union(a_lo, b_lo);
             dsu.union(a_hi, b_hi);
         }
@@ -250,16 +273,18 @@ fn fans(view: &MeshView<'_>, spot: &[u32], first: &[u32], halves: &[crate::vecs:
     for (t, tri) in view.triangles().iter().enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             let corner = len32(t * 3 + k);
-            push(&mut pairs, (spot[at(v)], dsu.find(corner)))?;
+            push(&mut pairs, (item(spot, at(v))?, dsu.find(corner)))?;
         }
     }
     pairs.sort_unstable();
     pairs.dedup();
-    for run in pairs.chunk_by(|a, b| a.0 == b.0) {
-        if run.len() > 1 {
-            let vertex = VertexId(first[at(run[0].0)]);
+    let mut roots = pairs.iter().peekable();
+    while let Some(&(id, _)) = roots.next() {
+        if roots.peek().is_some_and(|next| next.0 == id) {
+            let fans = len32(1 + roots.take_while(|next| next.0 == id).count());
+            let vertex = VertexId(item(first, at(id))?);
             let at = view.get_position(vertex).ok_or(Defect::Empty)?;
-            return Err(Defect::NonManifoldVertex { vertex, fans: len32(run.len()), at });
+            return Err(Defect::NonManifoldVertex { vertex, fans, at });
         }
     }
     Ok(())

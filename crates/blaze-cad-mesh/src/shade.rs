@@ -17,6 +17,7 @@
 use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::check::corner_pair;
+use crate::{item, slot};
 use crate::geom::{D3, P3, add, dot, narrow, tri_normal, unit, wide};
 use crate::ids::{VertexPair, TriId, VertexId};
 use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
@@ -56,14 +57,15 @@ pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P
     for (t, tri) in view.triangles().iter().enumerate() {
         let n = area_vector(view, TriId(len32(t)))?;
         for &v in tri {
-            sum[at(v)] = add(sum[at(v)], n);
-            used[at(v)] = true;
+            let total = slot(&mut sum, at(v))?;
+            *total = add(*total, n);
+            *slot(&mut used, at(v))? = true;
         }
     }
     let mut out = Vec::try_with_capacity_in(positions, alloc)?;
-    for v in 0..positions {
-        let n = if used[v] {
-            match unit(sum[v]) {
+    for (v, (&active, &total)) in used.iter().zip(sum.iter()).enumerate() {
+        let n = if active {
+            match unit(total) {
                 Some(n) => narrow(n),
                 None => return Err(ShadeError::NoNormal { vertex: VertexId(len32(v)) }),
             }
@@ -111,7 +113,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     }
     let mut marked: V<'_, (u32, u32)> = Vec::try_with_capacity_in(view.creases().len(), scratch)?;
     for edge in view.creases() {
-        let (a, b) = (spot[edge.lo().index()], spot[edge.hi().index()]);
+        let (a, b) = (item(spot, edge.lo().index())?, item(spot, edge.hi().index())?);
         push(&mut marked, if a <= b { (a, b) } else { (b, a) })?;
     }
     marked.sort_unstable();
@@ -123,12 +125,12 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
         if end - start != 2 {
             continue;
         }
-        let (h1, h2) = (halves[start], halves[start + 1]);
+        let (h1, h2) = (item(&halves, start)?, item(&halves, start + 1)?);
         let (t1, t2) = (at(h1.tri), at(h2.tri));
         let smooth = marked.binary_search(&(h1.lo, h1.hi)).is_err()
-            && view.roles()[t1] == view.roles()[t2]
-            && view.parts()[t1] == view.parts()[t2]
-            && dot(unit_face[t1], unit_face[t2]).clamp(-1.0, 1.0) >= cos;
+            && item(view.roles(), t1)? == item(view.roles(), t2)?
+            && item(view.parts(), t1)? == item(view.parts(), t2)?
+            && dot(item(&unit_face, t1)?, item(&unit_face, t2)?).clamp(-1.0, 1.0) >= cos;
         if smooth {
             let (a_lo, a_hi) = corner_pair(h1);
             let (b_lo, b_hi) = corner_pair(h2);
@@ -143,7 +145,8 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
         for (k, &v) in tri.iter().enumerate() {
             let corner = len32(t * 3 + k);
             let root = dsu.find(corner);
-            sum[at(root)] = add(sum[at(root)], face[t]);
+            let total = slot(&mut sum, at(root))?;
+            *total = add(*total, item(&face, t)?);
             push(&mut keys, (v, root, corner))?;
         }
     }
@@ -154,26 +157,26 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     for &(v, root, corner) in keys.iter() {
         if last != Some((v, root)) {
             last = Some((v, root));
-            let Some(n) = unit(sum[at(root)]) else {
+            let Some(n) = unit(item(&sum, at(root))?) else {
                 return Err(ShadeError::NoNormal { vertex: VertexId(v) });
             };
-            push(&mut out.positions, view.positions()[at(v)])?;
+            push(&mut out.positions, item(view.positions(), at(v))?)?;
             push(&mut out.normals, narrow(n))?;
             if let Some(t) = view.tangents() {
-                push(&mut out.tangents, t[at(v)])?;
+                push(&mut out.tangents, item(t, at(v))?)?;
             }
             if let Some(uv) = view.uvs() {
-                push(&mut out.uvs, uv[at(v)])?;
+                push(&mut out.uvs, item(uv, at(v))?)?;
             }
             if let Some(colour) = view.colours() {
-                push(&mut out.colours, colour[at(v)])?;
+                push(&mut out.colours, item(colour, at(v))?)?;
             }
         }
-        new_index[at(corner)] = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(corner))? = len32(out.positions.len()) - 1;
     }
     for t in 0..tris.len() {
         let c = t * 3;
-        push(&mut out.triangles, [new_index[c], new_index[c + 1], new_index[c + 2]])?;
+        push(&mut out.triangles, [item(&new_index, c)?, item(&new_index, c + 1)?, item(&new_index, c + 2)?])?;
     }
     crate::vecs::extend(&mut out.parts, view.parts())?;
     crate::vecs::extend(&mut out.roles, view.roles())?;
@@ -181,7 +184,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     for h in halves.iter() {
         if marked.binary_search(&(h.lo, h.hi)).is_ok() {
             let (lo, hi) = corner_pair(*h);
-            push(&mut out.creases, VertexPair::new(VertexId(new_index[at(lo)]), VertexId(new_index[at(hi)])))?;
+            push(&mut out.creases, VertexPair::new(VertexId(item(&new_index, at(lo))?), VertexId(item(&new_index, at(hi))?)))?;
         }
     }
     out.creases.sort_unstable();

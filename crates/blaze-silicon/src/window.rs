@@ -10,6 +10,8 @@
 use core::ffi::{c_char, c_void};
 
 use crate::error::{ErrorMsg, SiliconError};
+#[cfg(target_os = "macos")]
+use crate::fp16::{finite_f32, trunc_u32};
 use crate::metal::{MetalBuffer, MetalDevice, MetalKernel, MetalTexture2d};
 #[cfg(target_os = "macos")]
 use crate::metal::{
@@ -534,13 +536,12 @@ pub struct LiveMetalWindow {
 #[cfg(target_os = "macos")]
 fn drawable_extent(points: u32, scale: f64) -> Result<u32, SiliconError> {
     let pixels = f64::from(points) * scale;
-    if !(1.0..=f64::from(u32::MAX)).contains(&pixels) {
+    let Some(extent) = trunc_u32(pixels).filter(|&n| n > 0) else {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "scaled window dimension outside the positive u32 pixel range",
         )));
-    }
-    // Round fractional backing pixels down after checking the full scaled extent.
-    Ok((pixels as u32).max(64))
+    };
+    Ok(extent.max(64))
 }
 
 #[cfg(target_os = "macos")]
@@ -548,8 +549,8 @@ fn accumulate_delta(total: &mut f32, delta: f64) {
     let sum = f64::from(*total) + delta;
     // WindowInputState stores single-precision deltas. Reject non-finite events
     // and sums that would overflow to infinity when rounded to that precision.
-    if (f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(&sum) {
-        *total = sum as f32;
+    if let Some(rounded) = finite_f32(sum) {
+        *total = rounded;
     }
 }
 
@@ -915,7 +916,7 @@ impl LiveMetalWindow {
         let val: f64 =
             unsafe { msg0(screen, sel(c"maximumExtendedDynamicRangeColorComponentValue")) };
         // Round to the public f32 precision only within finite HDR range.
-        if (1.0..=f64::from(f32::MAX)).contains(&val) { val as f32 } else { 1.0 }
+        finite_f32(val).unwrap_or(1.0).max(1.0)
     }
 
     /// Returns `1.0` (SDR) on non-macOS hosts.

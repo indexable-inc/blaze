@@ -20,12 +20,13 @@ use blaze_units::{Angle, Length};
 pub const LINEAR_GRID: f64 = 1.0 / 1_099_511_627_776.0;
 const PER_UNIT: f64 = 1_099_511_627_776.0;
 
-/// blaze-units' angle grid as blaze-math's turn unit: a multiple of 4 below 2^52, checked when
-/// this crate compiles.
-pub(crate) const ANGLE_UNIT: TurnUnit = match TurnUnit::new(Angle::<blaze_units::Plain>::PER_TURN) {
-    Ok(u) => u,
-    Err(_) => panic!("blaze-units' angle grid does not divide a turn by four"),
-};
+/// Use exact quarter turns on the microarcsecond grid. For other grids use radians.
+pub(crate) fn sin_cos_angle(n: i64) -> (f64, f64) {
+    match TurnUnit::new(Angle::<blaze_units::Plain>::PER_TURN) {
+        Ok(unit) => sin_cos_turns(n, unit),
+        Err(_) => blaze_math::sin_cos(Angle::<blaze_units::Plain>::microarcsec(n).as_radians()),
+    }
+}
 
 /// An axis of a frame.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -55,18 +56,9 @@ pub struct Placement {
     shift: [i64; 3],
 }
 
-// Infallible grid operations saturate on overflow. The positive endpoint
-// rounds up to 2^63 as f64 and must never reach the integer cast.
+// Infallible grid operations round ties away from zero and saturate on overflow.
 fn snap(units: f64) -> i64 {
-    if units >= i64::MAX as f64 {
-        i64::MAX
-    } else if units <= i64::MIN as f64 {
-        i64::MIN
-    } else if units.is_finite() {
-        core::f64::math::round(units) as i64
-    } else {
-        0 // NaN has no direction on the grid.
-    }
+    crate::trunc_i64(core::f64::math::round(units))
 }
 
 /// Same strict bound as blaze_units::exact::to_grid, after conversion to grid units.
@@ -92,7 +84,7 @@ impl Placement {
 
     /// A rotation about `axis` through the origin by `angle` (right-handed).
     pub fn rotation(axis: Axis, angle: Angle) -> Placement {
-        let (s, c) = sin_cos_turns(angle.as_microarcsec(), ANGLE_UNIT);
+        let (s, c) = sin_cos_angle(angle.as_microarcsec());
         let m = match axis {
             Axis::X => Mat3::rotation_x(s, c),
             Axis::Y => Mat3::rotation_y(s, c),
@@ -144,42 +136,38 @@ impl Placement {
 
     /// The mirror across the plane through the origin normal to `axis`.
     pub const fn mirror(axis: Axis) -> Placement {
-        let mut linear = Placement::IDENTITY.linear;
-        let i = axis.index();
-        linear[i][i] = -(1 << 40);
+        let unit = 1 << 40;
+        let [x, y, z] = match axis {
+            Axis::X => [-unit, unit, unit],
+            Axis::Y => [unit, -unit, unit],
+            Axis::Z => [unit, unit, -unit],
+        };
+        let linear = [[x, 0, 0], [0, y, 0], [0, 0, z]];
         Placement { linear, shift: [0; 3] }
     }
 
     fn from_linear(m: &Mat3, shift: [i64; 3]) -> Placement {
-        let mut linear = [[0; 3]; 3];
-        for (i, row) in linear.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = snap(m.rows[i][j] * PER_UNIT);
-            }
-        }
+        let linear = m.rows.map(|row| row.map(|v| snap(v * PER_UNIT)));
         Placement { linear, shift }
     }
 
     /// The linear part as f64 (exact grid values).
     pub fn linear(&self) -> Mat3 {
-        let mut rows = [[0.0; 3]; 3];
-        for (i, row) in rows.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = self.linear[i][j] as f64 * LINEAR_GRID;
-            }
-        }
+        let rows = self.linear.map(|row| row.map(|v| crate::i64_f64(v) * LINEAR_GRID));
         Mat3::new(rows)
     }
 
     /// The shift in metres.
     pub fn shift_m(&self) -> Vec3 {
-        Vec3::new(self.shift[0] as f64 / 1e9, self.shift[1] as f64 / 1e9, self.shift[2] as f64 / 1e9)
+        let [x, y, z] = self.shift.map(crate::graph::m);
+        Vec3::new(x, y, z)
     }
 
     /// The grid values, for a key: nine linear entries then three shifts.
     pub fn key(&self) -> [i64; 12] {
-        let l = &self.linear;
-        [l[0][0], l[0][1], l[0][2], l[1][0], l[1][1], l[1][2], l[2][0], l[2][1], l[2][2], self.shift[0], self.shift[1], self.shift[2]]
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.linear;
+        let [x, y, z] = self.shift;
+        [a, b, c, d, e, f, g, h, i, x, y, z]
     }
 
     /// Whether this is the identity.
@@ -198,11 +186,8 @@ impl Placement {
         let a = self.linear();
         let m = a.mul(&inner.linear());
         let t = a.apply(inner.shift_m());
-        let shift = [
-            snap_nm(t.x).saturating_add(self.shift[0]),
-            snap_nm(t.y).saturating_add(self.shift[1]),
-            snap_nm(t.z).saturating_add(self.shift[2]),
-        ];
+        let [x, y, z] = self.shift;
+        let shift = [snap_nm(t.x).saturating_add(x), snap_nm(t.y).saturating_add(y), snap_nm(t.z).saturating_add(z)];
         Placement::from_linear(&m, shift)
     }
 
@@ -210,12 +195,8 @@ impl Placement {
     pub fn inverse(&self) -> Placement {
         let lt = self.linear().transpose();
         let t = lt.apply(self.shift_m());
-        let mut linear = [[0; 3]; 3];
-        for (i, row) in linear.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = self.linear[j][i];
-            }
-        }
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.linear;
+        let linear = [[a, d, g], [b, e, h], [c, f, i]];
         Placement { linear, shift: [snap_nm(-t.x), snap_nm(-t.y), snap_nm(-t.z)] }
     }
 
@@ -236,11 +217,8 @@ impl Placement {
         // moves the evaluated field relative to the placed mesh and its bounds.
         let inv = self.to_affine().inverse();
         let m = inv.linear();
-        let t = inv.shift().to_array();
-        let mut rows = [[0.0; 4]; 3];
-        for (i, row) in rows.iter_mut().enumerate() {
-            *row = [m.rows[i][0], m.rows[i][1], m.rows[i][2], t[i]];
-        }
-        rows
+        let [x, y, z] = inv.shift().to_array();
+        let [[a, b, c], [d, e, f], [g, h, i]] = m.rows;
+        [[a, b, c, x], [d, e, f, y], [g, h, i, z]]
     }
 }

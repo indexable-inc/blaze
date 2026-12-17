@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-print",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -77,6 +77,7 @@
     "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; fixed minimum filament-swap calculation in dfm.rs (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace cast_signed in coordinate decoding. Reinterpret the u64 bits with native-endian bytes before subtracting the signed offset. Reviewed lib.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 Removed the redundant trailing .. from the thin-wall test's PartOpts in tests.rs. In dfm.rs, Anchor::build and build_nodes use sort_unstable_by with the original comparators. Anchor recursion excludes the median and triangle recursion splits at it, preserving face lookup errors. Static review only. No builds or tests ran."
+    "H279 Removed the redundant trailing .. from the thin-wall test's PartOpts in tests.rs. In dfm.rs, Anchor::build and build_nodes use sort_unstable_by with the original comparators. Anchor recursion excludes the median and triangle recursion splits at it, preserving face lookup errors. Static review only. No builds or tests ran.",
+    "H326 Replaced indexing in profile tables, orientation, DFM topology and heatmaps. Checked geometry and pixel access and bounded measurements before unit conversion. Six-rule static audit only. No builds or tests ran."
   ]
 }

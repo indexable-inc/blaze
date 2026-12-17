@@ -11,6 +11,7 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec2, Vec3};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Length;
@@ -66,7 +67,6 @@ pub fn inspect_garment_ray<'a>(
     dir: Vec3,
     alloc: Alloc<'a>,
 ) -> Result<PanelClickReport<'a>, AllocFailure> {
-    let mut hits = Vec::new_in(alloc);
     let positions = posed_positions.unwrap_or(&garment.positions);
     let n = garment.triangles.len();
     // A partial table or pose must never alias another panel or fabric.
@@ -74,18 +74,18 @@ pub fn inspect_garment_ray<'a>(
         && positions.len() == garment.positions.len()
         && (garment.rest_pos_m.is_empty() || garment.rest_pos_m.len() == positions.len())
         && garment.tri_layer.len() == n && garment.tri_fabric.len() == n
-        && (fabrics.is_empty() || garment.tri_fabric.iter().all(|&f| (f as usize) < fabrics.len()));
-    let Some(d_hat) = dir.normalized().filter(|_| valid) else {
-        return Ok(PanelClickReport {
-            hits,
-            visible: None,
-            underneath: None,
-            separation: None,
-            layer_inversion: false,
-            source_pattern_piece: None,
-        });
+        && (fabrics.is_empty() || garment.tri_fabric.iter().all(|&f| usize::from(f) < fabrics.len()));
+    let empty = || PanelClickReport {
+        hits: Vec::new_in(alloc),
+        visible: None,
+        underneath: None,
+        separation: None,
+        layer_inversion: false,
+        source_pattern_piece: None,
     };
+    let Some(d_hat) = dir.normalized().filter(|_| valid) else { return Ok(empty()) };
 
+    let mut hits = Vec::new_in(alloc);
     let has_rest = garment.rest_pos_m.len() == positions.len();
 
     // Exact double-sided Möller-Trumbore ray-triangle intersection across all garment triangles.
@@ -94,12 +94,10 @@ pub fn inspect_garment_ray<'a>(
     const EPS_T: f64 = 1e-9;
 
     for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-        let a = ia as usize;
-        let b = ib as usize;
-        let c = ic as usize;
-        let v0 = positions[a];
-        let v1 = positions[b];
-        let v2 = positions[c];
+        let [a, b, c] = [ia, ib, ic].map(idx);
+        let (Some(&v0), Some(&v1), Some(&v2)) = (positions.get(a), positions.get(b), positions.get(c)) else {
+            return Ok(empty());
+        };
         let e1 = v1 - v0;
         let e2 = v2 - v0;
         let pvec = d_hat.cross(e2);
@@ -132,9 +130,12 @@ pub fn inspect_garment_ray<'a>(
         let position = origin + d_hat * t;
         let Some(normal) = e1.cross(e2).normalized() else { continue };
         let rest_pos_m = if has_rest {
-            garment.rest_pos_m[a] * bary[0]
-                + garment.rest_pos_m[b] * bary[1]
-                + garment.rest_pos_m[c] * bary[2]
+            let rest = &garment.rest_pos_m;
+            let (Some(&r0), Some(&r1), Some(&r2)) = (rest.get(a), rest.get(b), rest.get(c)) else {
+                return Ok(empty());
+            };
+            let [ba, bb, bc] = bary;
+            r0 * ba + r1 * bb + r2 * bc
         } else {
             Vec2::new(0.0, 0.0)
         };
@@ -144,17 +145,20 @@ pub fn inspect_garment_ray<'a>(
         {
             continue;
         }
-        let panel_id = garment.tri_panel[ti];
-        let panel = &garment.panels[panel_id as usize];
+        let (Some(&panel_id), Some(&fabric_idx), Some(&layer)) =
+            (garment.tri_panel.get(ti), garment.tri_fabric.get(ti), garment.tri_layer.get(ti))
+        else {
+            return Ok(empty());
+        };
+        let Some(panel) = garment.panels.get(usize::from(panel_id)) else { return Ok(empty()) };
         let (panel_name, kind, host_panel) = (panel.name, panel.kind, panel.host_panel);
-        let fabric_idx = garment.tri_fabric[ti];
-        let fabric_name = if fabrics.is_empty() { "unknown" } else { fabrics[fabric_idx as usize].name };
-        let layer = garment.tri_layer[ti];
+        let fabric_name = fabrics.get(usize::from(fabric_idx)).map_or("unknown", |f| f.name);
+        let Ok(tri) = u32::try_from(ti) else { return Ok(empty()) };
 
         push(
             &mut hits,
             PanelHit {
-                tri: ti as u32,
+                tri,
                 panel_id,
                 panel_name,
                 kind,

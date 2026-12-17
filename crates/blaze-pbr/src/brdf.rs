@@ -7,6 +7,7 @@
 use blaze_math::{Vec3, cos, pow, sin, sqrt};
 
 use crate::tonemap::radiance;
+use crate::zip_rgb;
 
 /// Saturate normalized inputs, treating NaN as zero coverage.
 #[inline]
@@ -99,11 +100,7 @@ impl SurfacePbr {
     pub fn f0(&self) -> [f64; 3] {
         let d0 = dielectric_f0(self.ior);
         let m = unit(self.metallic);
-        [
-            d0 + (unit(self.base_colour[0]) - d0) * m,
-            d0 + (unit(self.base_colour[1]) - d0) * m,
-            d0 + (unit(self.base_colour[2]) - d0) * m,
-        ]
+        self.base_colour.map(|c| d0 + (unit(c) - d0) * m)
     }
 }
 
@@ -122,11 +119,7 @@ pub fn fresnel_schlick(cos_theta: f64, f0: [f64; 3]) -> [f64; 3] {
     let x = 1.0 - unit(cos_theta);
     let x2 = x * x;
     let x5 = x2 * x2 * x;
-    [
-        f0[0] + (1.0 - f0[0]) * x5,
-        f0[1] + (1.0 - f0[1]) * x5,
-        f0[2] + (1.0 - f0[2]) * x5,
-    ]
+    f0.map(|c| c + (1.0 - c) * x5)
 }
 
 /// Roughness-attenuated Schlick Fresnel for IBL environment reflections (Sebastien Lagarde).
@@ -137,11 +130,7 @@ pub fn fresnel_schlick_roughness(cos_theta: f64, f0: [f64; 3], roughness: f64) -
     let x2 = x * x;
     let x5 = x2 * x2 * x;
     let max_r = 1.0 - unit(roughness);
-    [
-        f0[0] + (max_r.max(f0[0]) - f0[0]) * x5,
-        f0[1] + (max_r.max(f0[1]) - f0[1]) * x5,
-        f0[2] + (max_r.max(f0[2]) - f0[2]) * x5,
-    ]
+    f0.map(|c| c + (max_r.max(c) - c) * x5)
 }
 
 /// Isotropic Trowbridge-Reitz GGX normal distribution function `D(h)`.
@@ -209,11 +198,7 @@ pub fn multi_scatter_boost(f0: [f64; 3], roughness: f64, ndotv: f64) -> [f64; 3]
     let r = unit(roughness).max(0.04);
     let e = 1.0 - r * (0.28 + 0.36 * (1.0 - unit(ndotv)));
     let inv_e_minus_1 = (1.0 / e.max(0.2) - 1.0).max(0.0);
-    [
-        1.0 + f0[0] * inv_e_minus_1,
-        1.0 + f0[1] * inv_e_minus_1,
-        1.0 + f0[2] * inv_e_minus_1,
-    ]
+    f0.map(|c| 1.0 + c * inv_e_minus_1)
 }
 
 /// Evaluate direct lighting `f(v, l) * (n · l)` for a single light direction `l` (unit vector
@@ -253,11 +238,7 @@ pub fn eval_direct_brdf(surface: &SurfacePbr, n: Vec3, t: Vec3, b: Vec3, v: Vec3
         ggx_d(ndoth, alpha)
     };
     let vis = smith_v_ggx(ndotv, ndotl, alpha);
-    let spec = [
-        d * vis * f[0] * ms[0],
-        d * vis * f[1] * ms[1],
-        d * vis * f[2] * ms[2],
-    ];
+    let spec = zip_rgb(f, ms, |fresnel, boost| d * vis * fresnel * boost);
 
     // Energy-conserving Burley-inspired diffuse lobe (attenuated by metallic & transmission).
     let kd_scale = (1.0 - surface.metallic) * (1.0 - surface.transmission);
@@ -265,28 +246,26 @@ pub fn eval_direct_brdf(surface: &SurfacePbr, n: Vec3, t: Vec3, b: Vec3, v: Vec3
     let fl = 1.0 + (fd90 - 1.0) * pow(1.0 - ndotl, 5.0);
     let fv = 1.0 + (fd90 - 1.0) * pow(1.0 - ndotv, 5.0);
     let burley = fl * fv * INV_PI;
-    let diff = [
-        surface.base_colour[0] * (1.0 - f[0]) * kd_scale * burley,
-        surface.base_colour[1] * (1.0 - f[1]) * kd_scale * burley,
-        surface.base_colour[2] * (1.0 - f[2]) * kd_scale * burley,
-    ];
+    let diff = zip_rgb(surface.base_colour, f, |base, fresnel| base * (1.0 - fresnel) * kd_scale * burley);
 
     // Optional sheen lobe (cloth, velvet, dusty matte surfaces).
-    let mut sheen = [0.0; 3];
-    let sheen_max = surface.sheen_colour[0].max(surface.sheen_colour[1]).max(surface.sheen_colour[2]);
-    if sheen_max > 1e-4 {
+    let [sr, sg, sb] = surface.sheen_colour;
+    let sheen = if sr.max(sg).max(sb) > 1e-4 {
         let sd = charlie_d(ndoth, surface.sheen_roughness);
         let sv = 1.0 / (4.0 * (ndotl + ndotv - ndotl * ndotv)).max(1e-4);
-        let s_term = sd * sv;
-        sheen = [surface.sheen_colour[0] * s_term, surface.sheen_colour[1] * s_term, surface.sheen_colour[2] * s_term];
-    }
+        let scale = sd * sv;
+        surface.sheen_colour.map(|c| c * scale)
+    } else {
+        [0.0; 3]
+    };
 
     // Optional clearcoat GGX topcoat (attenuates base layer by `1 - Fc * clearcoat`).
     let cc = surface.clearcoat;
     let (base_atten, cc_spec) = if cc > 1e-4 {
         let cc_r = surface.clearcoat_roughness;
         let cc_a = cc_r * cc_r;
-        let fc = fresnel_schlick(vdoth, [0.04; 3])[0] * cc;
+        let [reflectance, ..] = fresnel_schlick(vdoth, [0.04; 3]);
+        let fc = reflectance * cc;
         let cc_d = ggx_d(ndoth, cc_a);
         let cc_v = smith_v_ggx(ndotv, ndotl, cc_a);
         (1.0 - fc, cc_d * cc_v * fc)
@@ -294,11 +273,8 @@ pub fn eval_direct_brdf(surface: &SurfacePbr, n: Vec3, t: Vec3, b: Vec3, v: Vec3
         (1.0, 0.0)
     };
 
-    [
-        ((diff[0] + spec[0] + sheen[0]) * base_atten + cc_spec) * ndotl,
-        ((diff[1] + spec[1] + sheen[1]) * base_atten + cc_spec) * ndotl,
-        ((diff[2] + spec[2] + sheen[2]) * base_atten + cc_spec) * ndotl,
-    ]
+    let base = zip_rgb(diff, spec, |a, b| a + b);
+    zip_rgb(base, sheen, |value, s| ((value + s) * base_atten + cc_spec) * ndotl)
 }
 
 /// Sample a GGX microfacet reflection direction using Eric Heitz's (2018) *Sampling the GGX

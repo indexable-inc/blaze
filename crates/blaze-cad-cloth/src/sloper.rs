@@ -11,6 +11,7 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin};
 use blaze_own::{Alloc, Vec};
 
@@ -20,7 +21,7 @@ use crate::{ClothError, push};
 // moving the first vertex, including pin targets and mates on other panels.
 fn can_conform(mesh: &crate::mesh2d::ClothMesh<'_>, patterns: &crate::pattern::PatternSet<'_>) -> bool {
     mesh.validate_topology(patterns).is_ok()
-        && mesh.pins.iter().all(|pin| (pin.vertex as usize) < mesh.init_pos.len())
+        && mesh.pins.iter().all(|pin| idx(pin.vertex) < mesh.init_pos.len())
         && mesh.pos.iter().chain(mesh.init_pos.iter()).all(|&p| p.dot(p).is_finite())
         && mesh.rest_uv_m.iter().all(|&p| p.dot(p).is_finite())
 }
@@ -73,13 +74,13 @@ impl<'a> BodySloper<'a> {
             return Err(ClothError::Invalid("body sloper positions or arm endpoints"));
         }
         let mut torso_slices = Vec::new_in(alloc);
-        const SLICES: usize = 36;
+        const SLICES: u32 = 36;
         let y_min = 0.80;
         let y_max = 1.52;
         let band = 0.018;
 
         for s in 0..SLICES {
-            let y = y_min + (y_max - y_min) * (s as f64) / ((SLICES - 1) as f64);
+            let y = y_min + (y_max - y_min) * f64::from(s) / f64::from(SLICES - 1);
             // Exclude arms past `|x| = 0.225` (narrower above Y = 1.43 where neck narrows).
             let x_cap = if y > 1.475 { 0.105 } else if y > 1.435 { 0.195 } else { 0.225 };
             let mut min_x = f64::INFINITY;
@@ -118,11 +119,11 @@ impl<'a> BodySloper<'a> {
 
         // Smooth slices gently (2 passes of [0.25, 0.5, 0.25]) so transitions across armpit/neck are silk smooth.
         for _ in 0..2 {
-            for i in 1..(SLICES - 1) {
-                let a = torso_slices[i - 1];
-                let b = torso_slices[i];
-                let c = torso_slices[i + 1];
-                torso_slices[i] = BodySlice {
+            for start in 0..idx(SLICES - 2) {
+                let Some([a, b, c]) = torso_slices.get_mut(start..start + 3) else {
+                    return Err(ClothError::Invalid("incomplete torso slices"));
+                };
+                *b = BodySlice {
                     y: b.y,
                     cx: 0.25 * a.cx + 0.50 * b.cx + 0.25 * c.cx,
                     cz: 0.25 * a.cz + 0.50 * b.cz + 0.25 * c.cz,
@@ -134,8 +135,8 @@ impl<'a> BodySloper<'a> {
 
         // Measure shoulder top contour y(|x|) across |x| = 0.06 .. 0.22 (step 0.02 m).
         let mut shoulder_top_y = [1.475f64; 9];
-        for k in 0..9 {
-            let x_target = 0.06 + (k as f64) * 0.02;
+        for (k, height) in (0u32..).zip(shoulder_top_y.iter_mut()) {
+            let x_target = 0.06 + f64::from(k) * 0.02;
             let mut max_y = 1.43f64;
             for &p in body_positions {
                 if p.y > 1.38 && p.y < 1.54 && (p.x.abs() - x_target).abs() < 0.014 && p.z.abs() < 0.09 {
@@ -144,7 +145,7 @@ impl<'a> BodySloper<'a> {
                     }
                 }
             }
-            shoulder_top_y[k] = max_y;
+            *height = max_y;
         }
 
         let left_arm_dir = (left_arm_end - left_arm_start).normalized().unwrap_or(Vec3::new(-1.0, 0.0, 0.0));
@@ -174,7 +175,7 @@ impl<'a> BodySloper<'a> {
         if hi == 0 || hi == slices.len() {
             return BodySlice { y, ..a };
         }
-        let b = slices[hi];
+        let Some(&b) = slices.get(hi) else { return nominal };
         if !b.usable() || b.y <= a.y {
             return nominal;
         }
@@ -251,12 +252,14 @@ impl<'a> BodySloper<'a> {
         {
             return;
         }
-        let end = (pslice.vert_start + pslice.vert_count) as usize;
-        if mesh.rest_uv_m[pslice.vert_start as usize..end].iter().any(|&p| !p.dot(p).is_finite()) {
+        let range = idx(pslice.vert_start)..idx(pslice.vert_start + pslice.vert_count);
+        let Some(uvs) = mesh.rest_uv_m.get(range.clone()) else { return };
+        let Some(positions) = mesh.pos.get_mut(range.clone()) else { return };
+        let Some(initial) = mesh.init_pos.get_mut(range.clone()) else { return };
+        if uvs.iter().any(|&p| !p.dot(p).is_finite()) {
             return;
         }
-        for vi in (pslice.vert_start as usize)..end {
-            let uv = mesh.rest_uv_m[vi];
+        for ((pos, init), &uv) in positions.iter_mut().zip(initial.iter_mut()).zip(uvs) {
             let y = y_origin + uv.y;
             let sl = self.sample_torso(y.min(1.47));
             let frac = (uv.x / half_span_u.max(1e-4)).clamp(-1.20, 1.20);
@@ -295,8 +298,8 @@ impl<'a> BodySloper<'a> {
             if !shoulder.is_finite() {
                 return;
             }
-            let sh_idx = shoulder.clamp(0.0, 8.0) as usize;
-            let body_sh_y = self.shoulder_top_y[sh_idx];
+            let Ok(sh_idx) = usize::try_from(crate::trunc_i64(shoulder.clamp(0.0, 8.0))) else { return };
+            let Some(&body_sh_y) = self.shoulder_top_y.get(sh_idx) else { return };
             // Keep shoulder & neckline strictly ABOVE the real trapezius/collarbone surface (+24 mm)!
             let y_final = if dome_t > 0.01 {
                 let target_y = body_sh_y + 0.026;
@@ -306,13 +309,14 @@ impl<'a> BodySloper<'a> {
             };
 
             let p = Vec3::new(sl.cx + x, y_final, sl.cz - rz * cos(theta));
-            mesh.pos[vi] = p;
-            mesh.init_pos[vi] = p;
+            *pos = p;
+            *init = p;
         }
         for pin in mesh.pins.iter_mut() {
-            let v = pin.vertex;
-            if v >= pslice.vert_start && (v as usize) < end {
-                pin.target = mesh.init_pos[v as usize];
+            let v = idx(pin.vertex);
+            if range.contains(&v) {
+                let Some(&target) = mesh.init_pos.get(v) else { return };
+                pin.target = target;
             }
         }
     }
@@ -361,7 +365,7 @@ impl<'a> BodySloper<'a> {
         // Compute one arc point per column, with no fixed-width scratch array.
         let half_arc = 2.94;
         for i in 0..=cslice.nu {
-            let s = (i as f64) / (cslice.nu as f64);
+            let s = f64::from(i) / f64::from(cslice.nu);
             let theta = core::f64::consts::PI + (s * 2.0 - 1.0) * half_arc;
             let cth = cos(theta); // > 0 in front (-Z), < 0 in back (+Z)
             let rz = if cth > 0.0 { rz_front_base } else { rz_back_base };
@@ -369,11 +373,12 @@ impl<'a> BodySloper<'a> {
             let y = 1.494 - 0.022 * front_dip * front_dip;
             let base = Vec3::new(cx_base + rx_base * sin(theta), y, cz_base - rz * cth);
             let rz_t = if cth > 0.0 { rz_front_top } else { rz_back_top };
-            let bottom = mesh.rest_uv_m[cslice.grid_vertex(i, 0) as usize].y;
+            let Some(bottom) = mesh.rest_uv_m.get(idx(cslice.grid_vertex(i, 0))) else { return };
             for j in 0..=cslice.nv {
-                let fj = (j as f64) / (cslice.nv as f64);
-                let cv = cslice.grid_vertex(i, j) as usize;
-                let v_height = mesh.rest_uv_m[cv].y - bottom;
+                let fj = f64::from(j) / f64::from(cslice.nv);
+                let cv = idx(cslice.grid_vertex(i, j));
+                let Some(uv) = mesh.rest_uv_m.get(cv) else { return };
+                let v_height = uv.y - bottom.y;
                 let top_target = Vec3::new(
                     cx_top + rx_top * sin(theta),
                     base.y + v_height,
@@ -384,28 +389,34 @@ impl<'a> BodySloper<'a> {
                     base.y + v_height,
                     base.z * (1.0 - fj) + top_target.z * fj,
                 );
-                mesh.pos[cv] = p;
-                mesh.init_pos[cv] = p;
+                let Some(pos) = mesh.pos.get_mut(cv) else { return };
+                let Some(init) = mesh.init_pos.get_mut(cv) else { return };
+                *pos = p;
+                *init = p;
             }
         }
 
         // Pull every mated torso neckline vertex (`neck_r`, `neck_b`, `neck_l`) onto its exact collar
         // base point so ALL collar seams start at **0.0 mm gap**!
         for pair in mesh.seam_pairs.iter() {
-            let seam = &patterns.seams[pair.seam_idx as usize];
-            if seam.panel_a == collar_panel {
-                let p = mesh.pos[pair.a as usize];
-                mesh.pos[pair.b as usize] = p;
-                mesh.init_pos[pair.b as usize] = p;
+            let Some(seam) = patterns.seams.get(idx(pair.seam_idx)) else { return };
+            let (source, target) = if seam.panel_a == collar_panel {
+                (pair.a, pair.b)
             } else if seam.panel_b == collar_panel {
-                let p = mesh.pos[pair.b as usize];
-                mesh.pos[pair.a as usize] = p;
-                mesh.init_pos[pair.a as usize] = p;
-            }
+                (pair.b, pair.a)
+            } else {
+                continue;
+            };
+            let Some(&p) = mesh.pos.get(idx(source)) else { return };
+            let Some(pos) = mesh.pos.get_mut(idx(target)) else { return };
+            let Some(init) = mesh.init_pos.get_mut(idx(target)) else { return };
+            *pos = p;
+            *init = p;
         }
 
         for pin in mesh.pins.iter_mut() {
-            pin.target = mesh.init_pos[pin.vertex as usize];
+            let Some(&target) = mesh.init_pos.get(idx(pin.vertex)) else { return };
+            pin.target = target;
         }
     }
 
@@ -427,49 +438,55 @@ impl<'a> BodySloper<'a> {
         }
         // Stage only mated cap vertices. Unsewn columns may have distinct initial
         // and draped positions, which must both survive conformation.
-        let cap_start = sslice.vert_start as usize;
-        let cap_end = sslice.grid_vertex(sslice.nu, 0) as usize + 1;
+        let cap_start = sslice.vert_start;
+        let cap_last = sslice.grid_vertex(sslice.nu, 0);
         let mates = mesh.seam_pairs.iter().filter_map(|pair| {
-            let seam = &patterns.seams[pair.seam_idx as usize];
+            let seam = patterns.seams.get(idx(pair.seam_idx))?;
             let (sv, tv) = if seam.panel_a == sleeve_panel && seam.edge_a == "cap" {
-                (pair.a as usize, pair.b as usize)
+                (pair.a, pair.b)
             } else if seam.panel_b == sleeve_panel && seam.edge_b == "cap" {
-                (pair.b as usize, pair.a as usize)
+                (pair.b, pair.a)
             } else {
                 return None;
             };
-            (sv >= cap_start && sv < cap_end).then_some((sv, tv))
+            (sv >= cap_start && sv <= cap_last).then_some((sv, tv))
         });
         for (sv, tv) in mates.clone() {
-            mesh.init_pos[sv] = mesh.pos[tv];
+            let Some(init) = mesh.init_pos.get_mut(idx(sv)) else { return };
+            let Some(&target) = mesh.pos.get(idx(tv)) else { return };
+            *init = target;
         }
 
         // Smoothly propagate the cap offset down the sleeve with rapid cubic decay over the upper
         // third of the sleeve so the elbow & wrist cuff stay completely aligned to the A-pose arm!
         for (cap, _) in mates {
-            let delta = mesh.init_pos[cap] - mesh.pos[cap];
+            let Some(&target) = mesh.init_pos.get(idx(cap)) else { return };
+            let Some(pos) = mesh.pos.get_mut(idx(cap)) else { return };
+            let delta = target - *pos;
             if delta == Vec3::ZERO {
                 continue;
             }
-            mesh.pos[cap] = mesh.init_pos[cap];
-            let i = (cap - cap_start) as u32;
+            *pos = target;
+            let i = cap - cap_start;
             for j in 1..=sslice.nv {
-                let fj = (j as f64) / (sslice.nv as f64);
+                let fj = f64::from(j) / f64::from(sslice.nv);
                 let w = (1.0 - fj * 2.2).clamp(0.0, 1.0);
                 let decay = w * w * (3.0 - 2.0 * w);
                 if decay <= 1e-6 {
                     break;
                 }
-                let vi = sslice.grid_vertex(i, j) as usize;
-                let p = mesh.pos[vi] + delta * decay;
-                mesh.pos[vi] = p;
-                mesh.init_pos[vi] = p;
+                let vi = idx(sslice.grid_vertex(i, j));
+                let Some(pos) = mesh.pos.get_mut(vi) else { return };
+                let Some(init) = mesh.init_pos.get_mut(vi) else { return };
+                *pos = *pos + delta * decay;
+                *init = *pos;
             }
         }
         for pin in mesh.pins.iter_mut() {
             let v = pin.vertex;
             if v >= sslice.vert_start && v < sslice.vert_start + sslice.vert_count {
-                pin.target = mesh.init_pos[v as usize];
+                let Some(&target) = mesh.init_pos.get(idx(v)) else { return };
+                pin.target = target;
             }
         }
     }

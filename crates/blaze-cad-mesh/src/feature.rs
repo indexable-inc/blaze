@@ -511,25 +511,32 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestT
     if !(sum > 0.0 && sum.is_finite() && va >= 0.0 && vb >= 0.0 && vc >= 0.0) {
         // The face collapsed (or its signed subareas cancelled). Its boundary is three
         // closed segments. Compare their projections instead of inventing a face hit.
-        let points = [a, b, c];
-        let vertices = [TriangleRegion::VertA, TriangleRegion::VertB, TriangleRegion::VertC];
-        let mut best = ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: vertices[0] };
+        use TriangleRegion::{EdgeAB, EdgeBC, EdgeCA, VertA, VertB, VertC};
+        let mut best = ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: VertA };
         let mut distance_sq = ap.dot(ap);
-        for (i, j, edge) in [(0, 1, TriangleRegion::EdgeAB), (1, 2, TriangleRegion::EdgeBC), (2, 0, TriangleRegion::EdgeCA)] {
-            let d = points[j] - points[i];
+        for (start, end, from, to, edge) in [
+            (a, b, VertA, VertB, EdgeAB),
+            (b, c, VertB, VertC, EdgeBC),
+            (c, a, VertC, VertA, EdgeCA),
+        ] {
+            let d = end - start;
             let len_sq = d.dot(d);
-            let num = (p - points[i]).dot(d);
+            let num = (p - start).dot(d);
             if len_sq > 0.0 && len_sq.is_finite() && num.is_finite() {
                 let t = num.clamp(0.0, len_sq) / len_sq;
-                let point = points[i] + d * t;
+                let point = start + d * t;
                 let delta = p - point;
                 let sq = delta.dot(delta);
                 if sq < distance_sq {
                     distance_sq = sq;
-                    let mut bary = [0.0; 3];
-                    bary[i] = 1.0 - t;
-                    bary[j] = t;
-                    let region = if t == 0.0 { vertices[i] } else if t == 1.0 { vertices[j] } else { edge };
+                    let bary = if edge == EdgeAB {
+                        [1.0 - t, t, 0.0]
+                    } else if edge == EdgeBC {
+                        [0.0, 1.0 - t, t]
+                    } else {
+                        [t, 0.0, 1.0 - t]
+                    };
+                    let region = if t == 0.0 { from } else if t == 1.0 { to } else { edge };
                     best = ClosestTrianglePoint { point, bary, region };
                 }
             }

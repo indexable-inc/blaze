@@ -122,56 +122,58 @@ fn evaluate<'a, S: Copy>(
 ) -> Result<bool, PolyError> {
     let mut ops = [Op::ApplyNot; MAX_SELECTOR_DEPTH];
     let mut vals = [false; MAX_SELECTOR_DEPTH];
-    ops[0] = Op::Eval(root);
-    let mut op_len = 1;
-    let mut val_len = 0;
+    let limit = PolyError::SelectorDepthExceeded;
+    *ops.first_mut().ok_or(limit)? = Op::Eval(root);
+    let mut op_len = 1usize;
+    let mut val_len = 0usize;
     // A shared subtree can expand exponentially despite a shallow stack.
     while op_len > 0 {
-        if *remaining == 0 {
-            return Err(PolyError::SelectorDepthExceeded);
-        }
-        *remaining -= 1;
+        *remaining = remaining.checked_sub(1).ok_or(limit)?;
         op_len -= 1;
-        match ops[op_len] {
+        match *ops.get(op_len).ok_or(limit)? {
             Op::Eval(sel) => match expand(sel, remaining)? {
                 Expr::Value(value) => {
-                    if val_len == MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = value;
+                    *vals.get_mut(val_len).ok_or(limit)? = value;
                     val_len += 1;
                 }
                 Expr::Not(inner) => {
-                    if op_len + 2 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = Op::ApplyNot;
-                    ops[op_len + 1] = Op::Eval(inner);
+                    let [apply, arg, ..] = ops.get_mut(op_len..).ok_or(limit)? else {
+                        return Err(limit);
+                    };
+                    *apply = Op::ApplyNot;
+                    *arg = Op::Eval(inner);
                     op_len += 2;
                 }
                 Expr::Binary(op, a, b) => {
-                    if op_len + 3 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = Op::Apply(op);
-                    ops[op_len + 1] = Op::Eval(b);
-                    ops[op_len + 2] = Op::Eval(a);
+                    let [apply, right, left, ..] = ops.get_mut(op_len..).ok_or(limit)? else {
+                        return Err(limit);
+                    };
+                    *apply = Op::Apply(op);
+                    *right = Op::Eval(b);
+                    *left = Op::Eval(a);
                     op_len += 3;
                 }
             },
-            Op::ApplyNot => vals[val_len - 1] = !vals[val_len - 1],
+            Op::ApplyNot => {
+                let top = vals.get_mut(..val_len).and_then(|v| v.last_mut()).ok_or(limit)?;
+                *top = !*top;
+            }
             Op::Apply(op) => {
-                val_len -= 1;
-                let lhs = vals[val_len - 1];
-                let rhs = vals[val_len];
-                vals[val_len - 1] = match op {
-                    Binary::And => lhs && rhs,
-                    Binary::Or => lhs || rhs,
+                let [.., lhs, rhs] = vals.get_mut(..val_len).ok_or(limit)? else {
+                    return Err(limit);
                 };
+                *lhs = match op {
+                    Binary::And => *lhs && *rhs,
+                    Binary::Or => *lhs || *rhs,
+                };
+                val_len -= 1;
             }
         }
     }
-    Ok(vals[0])
+    let &[value] = vals.get(..val_len).ok_or(limit)? else {
+        return Err(limit);
+    };
+    Ok(value)
 }
 
 /// Precomputed per-mesh Z bounds of face centroids for `MaxZ`/`MinZ` predicates.
@@ -190,7 +192,7 @@ fn compute_face_z_bounds(mesh: &PolyMesh) -> FaceZBounds {
     let mut max_z = f64::NEG_INFINITY;
     let mut f = 0u32;
     while f < fc {
-        let cz = mesh.face_centroid(f)[2];
+        let [_, _, cz] = mesh.face_centroid(f);
         if cz < min_z {
             min_z = cz;
         }
@@ -221,9 +223,9 @@ fn eval_face_single(
 ) -> Result<bool, PolyError> {
     evaluate(selector, remaining, |sel, _| {
         let value = match *sel {
-            FaceSelector::Top => mesh.face_normal(f).is_some_and(|n| n[2] >= COS_45),
-            FaceSelector::Bottom => mesh.face_normal(f).is_some_and(|n| n[2] <= -COS_45),
-            FaceSelector::Sides => mesh.face_normal(f).is_some_and(|n| abs(n[2]) < COS_45),
+            FaceSelector::Top => mesh.face_normal(f).is_some_and(|[_, _, z]| z >= COS_45),
+            FaceSelector::Bottom => mesh.face_normal(f).is_some_and(|[_, _, z]| z <= -COS_45),
+            FaceSelector::Sides => mesh.face_normal(f).is_some_and(|[_, _, z]| abs(z) < COS_45),
             FaceSelector::Normal { dir, tol_cos } => {
                 if !(-1.0..=1.0).contains(&tol_cos) {
                     return Err(PolyError::InvalidParameter);
@@ -235,13 +237,19 @@ fn eval_face_single(
             FaceSelector::Lineage(lin) => {
                 mesh.face_metas().get(idx(f)).ok_or(PolyError::InvalidParameter)?.lineage == lin
             }
-            FaceSelector::MaxZ => bounds.at_max(mesh.face_centroid(f)[2]),
-            FaceSelector::MinZ => bounds.at_min(mesh.face_centroid(f)[2]),
+            FaceSelector::MaxZ => {
+                let [_, _, z] = mesh.face_centroid(f);
+                bounds.at_max(z)
+            }
+            FaceSelector::MinZ => {
+                let [_, _, z] = mesh.face_centroid(f);
+                bounds.at_min(z)
+            }
             FaceSelector::CoordGt { axis, val } => {
                 if !val.is_finite() {
                     return Err(PolyError::InvalidParameter);
                 }
-                mesh.face_centroid(f)[axis.index()] > val
+                *mesh.face_centroid(f).get(axis.index()).ok_or(PolyError::InvalidParameter)? > val
             }
             FaceSelector::And(a, b) => return Ok(Expr::Binary(Binary::And, a, b)),
             FaceSelector::Or(a, b) => return Ok(Expr::Binary(Binary::Or, a, b)),
@@ -266,19 +274,19 @@ fn eval_edge_single(
     let mut remaining = MAX_SELECTOR_STEPS;
     evaluate(selector, &mut remaining, |sel, remaining| {
         let value = match *sel {
-            EdgeSelector::Vertical => edge_dir.is_some_and(|d| abs(d[2]) >= COS_45),
-            EdgeSelector::Horizontal => edge_dir.is_some_and(|d| abs(d[2]) < 0.25),
+            EdgeSelector::Vertical => edge_dir.is_some_and(|[_, _, z]| abs(z) >= COS_45),
+            EdgeSelector::Horizontal => edge_dir.is_some_and(|[_, _, z]| abs(z) < 0.25),
             EdgeSelector::TopRim | EdgeSelector::BottomRim => {
                 let top = matches!(sel, EdgeSelector::TopRim);
                 let mut has_cap = false;
                 let mut has_other = false;
                 for h in halves {
-                    let z = mesh.face_centroid(h.face)[2];
+                    let [_, _, z] = mesh.face_centroid(h.face);
                     let normal = mesh.face_normal(h.face);
                     let cap = if top {
-                        bounds.at_max(z) && normal.is_some_and(|n| n[2] >= COS_45)
+                        bounds.at_max(z) && normal.is_some_and(|[_, _, z]| z >= COS_45)
                     } else {
-                        bounds.at_min(z) && normal.is_some_and(|n| n[2] <= -COS_45)
+                        bounds.at_min(z) && normal.is_some_and(|[_, _, z]| z <= -COS_45)
                     };
                     has_cap |= cap;
                     has_other |= !cap;
@@ -304,9 +312,8 @@ fn eval_edge_single(
                 matched
             }
             EdgeSelector::Between(fa, fb) => {
-                if halves.len() == 2 {
-                    let f0 = halves[0].face;
-                    let f1 = halves[1].face;
+                if let [first, second] = halves {
+                    let (f0, f1) = (first.face, second.face);
                     let a0 = eval_face_single(mesh, f0, bounds, &fa, remaining)?;
                     let b1 = eval_face_single(mesh, f1, bounds, &fb, remaining)?;
                     let a1 = eval_face_single(mesh, f1, bounds, &fa, remaining)?;
@@ -330,6 +337,9 @@ fn collect_selection<T>(
     matches: impl Fn(u32) -> Result<bool, PolyError>,
     emit: impl Fn(u32, bool) -> Option<T>,
 ) -> Result<CompactVec<T>, PolyError> {
+    if idx(count) > crate::mesh::MAX_MESH_ITEMS {
+        return Err(PolyError::InvalidParameter);
+    }
     with alloc = alloc {
         let mut out = CompactVec::try_with_capacity(idx(count))?;
         for i in 0..count {

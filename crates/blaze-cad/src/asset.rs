@@ -9,7 +9,7 @@
 use blaze_cad_field::{CadPlant, Detail, Graph, Name, Placement, Tape};
 use blaze_cad_mesh::{
     BakeSurfaceOpts, COS_32_DEGREES, DecimateOpts, Decimated, FeatureProtect, FeatureRegion, FeatureZone,
-    FieldTransform, GridSizing, MaterialRole, Mesh, MeshLimits, MeshOpts, Meshed, PieceCache,
+    FieldTransform, GridSizing, MaterialRole, Mesh, MeshError, MeshLimits, MeshOpts, Meshed, PieceCache,
     ProjectUvOpts, Source, Stop, SurfaceAlphaMode, TangentOpts, Target, UvGrainAxis, UvMode, UvOpts, attach_tangents,
     bake_sdf_surface, decimate, mesh, mesh_cached, project_uvs, topology,
     unwrap_uvs,
@@ -788,7 +788,7 @@ impl Show for AssetReport<'_> {
             out.put_byte(b'\t');
             match p.fidelity.and_then(|fc| fc.metrics.bevel_retention) {
                 Some(r) if r.is_finite() => {
-                    let pct = (r.clamp(0.0, 2.0) * 100.0 + 0.5) as u64;
+                    let pct = crate::trunc_u64(r.clamp(0.0, 2.0) * 100.0 + 0.5);
                     out.int(pct);
                     out.put_byte(b'%');
                 }
@@ -950,8 +950,10 @@ impl GameAsset<'_> {
                 .try_push(MeshScenePart {
                     mesh: p.mesh.view(),
                     parent: p.parent.map(|id| id.0),
-                    transform: node_transform(p.placement, p.parent, &self.parts[..i], |part| part.placement)?,
-                    tint_override: if colors { Some(PART_PALETTE[i % PART_PALETTE.len()]) } else { None },
+                    transform: node_transform(
+                        p.placement, p.parent, self.parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
+                    )?,
+                    tint_override: if colors { PART_PALETTE.get(i % PART_PALETTE.len()).copied() } else { None },
                 })
                 .map_err(|_| ModelError::Alloc { what })?;
         }
@@ -977,7 +979,7 @@ impl GameAsset<'_> {
                 });
             }
             if let (Some(_), Some(role)) = (&p.baked, p.baked_role) {
-                let idx = role.0 as usize;
+                let idx = usize::try_from(role.0).map_err(|_| MeshError::OutOfRange)?;
                 // Each indexed material occupies at least one byte of the GLB JSON.
                 if idx >= self.glb.len() || next.is_some_and(|expected| idx != expected) {
                     return Err(ModelError::Argument {
@@ -989,7 +991,7 @@ impl GameAsset<'_> {
                     palette.try_push(baked_material(p.name.as_str()))
                         .map_err(|_| ModelError::Alloc { what: "asset baked materials" })?;
                 }
-                palette[idx] = baked_material(p.name.as_str());
+                *palette.get_mut(idx).ok_or(MeshError::OutOfRange)? = baked_material(p.name.as_str());
             }
         }
         Ok(Some(palette))
@@ -1009,8 +1011,9 @@ impl GameAsset<'_> {
             }
             for p in self.parts.iter() {
                 if let (Some(baked), Some(role)) = (&p.baked, p.baked_role) {
-                    if role.0 as usize >= overrides.len() {
-                        maps[role.0 as usize] = baked.as_material_maps(1.0);
+                    let idx = usize::try_from(role.0).map_err(|_| MeshError::OutOfRange)?;
+                    if idx >= overrides.len() {
+                        *maps.get_mut(idx).ok_or(MeshError::OutOfRange)? = baked.as_material_maps(1.0);
                     }
                 }
             }
@@ -1126,7 +1129,7 @@ impl GameAsset<'_> {
         for ep in self.parts.iter() {
             let start = all_sockets.len();
             for &(_, j) in for_part(&by_part, ep.name) {
-                let ps = &sockets[j];
+                let ps = sockets.get(j).ok_or(MeshError::OutOfRange)?;
                 all_sockets
                     .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
                     .map_err(|_| ModelError::Alloc { what: "flecs sockets" })?;
@@ -1137,18 +1140,20 @@ impl GameAsset<'_> {
         let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
         nodes.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs nodes" })?;
         for (i, ep) in self.parts.iter().enumerate() {
-            let (ss, se) = sock_ranges[i];
+            let (ss, se) = *sock_ranges.get(i).ok_or(MeshError::OutOfRange)?;
             nodes
                 .try_push(blaze_cad_out::Part {
                     name: ep.name.as_str(),
                     parent: ep.parent.map(|p| p.0),
-                    transform: node_transform(ep.placement, ep.parent, &self.parts[..i], |part| part.placement)?,
+                    transform: node_transform(
+                        ep.placement, ep.parent, self.parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
+                    )?,
                     mesh: Some(ep.mesh.view()),
                     lods: &[],
                     mass: None,
                     joint: None,
                     collider: None,
-                    sockets: &all_sockets[ss..se],
+                    sockets: all_sockets.get(ss..se).ok_or(MeshError::OutOfRange)?,
                 })
                 .map_err(|_| ModelError::Alloc { what: "flecs nodes" })?;
         }
@@ -1161,7 +1166,9 @@ impl GameAsset<'_> {
         }
         // Preview can shade absent roles with fallback colours. A prefab has to bind
         // actual named slots, so never emit synthetic copies of the first atlas.
-        if self.parts.iter().find_map(|p| p.baked_role).is_some_and(|role| role.0 as usize > materials.len()) {
+        if self.parts.iter().find_map(|p| p.baked_role)
+            .is_some_and(|role| usize::try_from(role.0).map_or(true, |idx| idx > materials.len()))
+        {
             return Err(ModelError::Argument {
                 function: "export_flecs_prefab", arg: "materials", accepted: "the original palette preceding the baked roles",
             });
@@ -1169,8 +1176,9 @@ impl GameAsset<'_> {
         let palette = self.baked_palette(materials, s)?;
         let scene = blaze_cad_out::Scene { parts: &nodes, materials: palette.as_deref().unwrap_or(materials), .. };
         blaze_cad_out::flecs::flecs_prefab_with_aux_meshes(&scene, opts, |i| {
-            let report = &self.report.parts[i];
-            (report.lod_count, report.collider_hulls)
+            // The paired lengths were checked above. Any invalid callback index must
+            // overflow the writer's checked mesh count, never emit a partial prefab.
+            self.report.parts.get(i).map_or((u32::MAX, 1), |report| (report.lod_count, report.collider_hulls))
         }).map_err(ModelError::Flecs)
     }
 
@@ -1215,7 +1223,7 @@ pub fn allocate_budgets<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<u32, Alloc<'a>>, ModelError> {
     let n = inputs.len();
-    if n > u32::MAX as usize {
+    if u32::try_from(n).is_err() {
         return Err(ModelError::TooManyParts { most: u32::MAX });
     }
     if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
@@ -1241,7 +1249,7 @@ pub fn allocate_budgets<'a>(
         return Ok(out);
     }
 
-    let remaining = u64::from(total_budget).saturating_sub(fixed_sum);
+    let remaining = total_budget.saturating_sub(u32::try_from(fixed_sum).unwrap_or(u32::MAX));
     // Reserve floors for Auto parts (scaled down proportionally if even the floors exceed remaining).
     let mut floor_sum = 0u64;
     for inp in inputs {
@@ -1249,18 +1257,19 @@ pub fn allocate_budgets<'a>(
             floor_sum += u64::from(inp.natural_triangles.min(min_part_triangles));
         }
     }
-    let mut assigned = 0u64;
-    for (i, inp) in inputs.iter().enumerate() {
+    // The sum of the individually rounded-down floors cannot exceed remaining.
+    let mut assigned = 0u32;
+    for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
         if inp.explicit_cap.is_none() {
             let floor = inp.natural_triangles.min(min_part_triangles);
             // Both factors fit in u32, and scaling down cannot exceed the floor.
-            let f = if floor_sum > remaining {
-                (u64::from(floor) * remaining / floor_sum) as u32
+            let f = if floor_sum > u64::from(remaining) {
+                u32::try_from(u64::from(floor) * u64::from(remaining) / floor_sum).map_err(|_| MeshError::OutOfRange)?
             } else {
                 floor
             };
-            out[i] = f;
-            assigned += u64::from(f);
+            *count = f;
+            assigned += f;
         }
     }
 
@@ -1271,8 +1280,8 @@ pub fn allocate_budgets<'a>(
     while assigned < remaining {
         let mut surplus = remaining - assigned;
         let mut weight_sum = 0.0f64;
-        for (i, inp) in inputs.iter().enumerate() {
-            if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {
+        for (inp, count) in inputs.iter().zip(out.iter()) {
+            if inp.explicit_cap.is_none() && *count < inp.natural_triangles {
                 let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
                 weight_sum += score;
@@ -1285,20 +1294,21 @@ pub fn allocate_budgets<'a>(
             break;
         }
         let mut added_any = false;
-        let pool = surplus as f64;
-        for (i, inp) in inputs.iter().enumerate() {
-            if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {
+        let pool = f64::from(surplus);
+        for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+            if inp.explicit_cap.is_none() && *count < inp.natural_triangles {
                 let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
                 let share = pool * (score / weight_sum);
                 if !share.is_finite() {
                     return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite triangle share" });
                 }
-                let share = share.clamp(0.0, surplus as f64) as u64;
-                let room = u64::from(inp.natural_triangles - out[i]);
+                let share = u32::try_from(crate::trunc_u64(share.clamp(0.0, f64::from(surplus))))
+                    .map_err(|_| MeshError::OutOfRange)?;
+                let room = inp.natural_triangles - *count;
                 let give = share.min(room);
                 if give > 0 {
-                    out[i] += give as u32;
+                    *count += give;
                     assigned += give;
                     surplus -= give;
                     added_any = true;
@@ -1307,12 +1317,12 @@ pub fn allocate_budgets<'a>(
         }
         if !added_any {
             // Distribute remaining fractional triangles deterministically (+1 each in part order).
-            for (i, inp) in inputs.iter().enumerate() {
+            for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
                 if surplus == 0 {
                     break;
                 }
-                if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {
-                    out[i] += 1;
+                if inp.explicit_cap.is_none() && *count < inp.natural_triangles {
+                    *count += 1;
                     surplus -= 1;
                 }
             }
@@ -1344,9 +1354,10 @@ fn unique_part_index<'a, T>(
 ) -> Result<Vec<(NameKey, usize), Alloc<'a>>, ModelError> {
     let names = part_index(parts, name, alloc)?;
     for pair in names.windows(2) {
-        let (key, _) = pair[0];
-        if key == pair[1].0 {
-            return Err(ModelError::DuplicateName { name: key.0 });
+        if let [(key, _), (next, _)] = pair {
+            if key == next {
+                return Err(ModelError::DuplicateName { name: key.0 });
+            }
         }
     }
     Ok(names)
@@ -1355,7 +1366,7 @@ fn unique_part_index<'a, T>(
 fn for_part(index: &[(NameKey, usize)], name: Name) -> &[(NameKey, usize)] {
     let start = index.partition_point(|entry| entry.0 < NameKey(name));
     let end = index.partition_point(|entry| entry.0 <= NameKey(name));
-    &index[start..end]
+    index.get(start..end).unwrap_or_default()
 }
 
 /// Build an entire game asset end to end:
@@ -1415,7 +1426,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         });
     }
     let s = o.scratch;
-    if parts.len() > o.limits.most_parts as usize {
+    if u32::try_from(parts.len()).map_or(true, |n| n > o.limits.most_parts) {
         return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts { parts: parts.len(), most: o.limits.most_parts }));
     }
     let requested_features = u32::try_from(o.features.len()).map_err(|_| ModelError::Argument {
@@ -1485,7 +1496,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let grid = crate::part::checked_grid(&bounds, tol, min_feat)?;
         let f_start = part_feats.len();
         for &(_, j) in for_part(&features, part.name) {
-            let pf = &o.features[j];
+            let pf = o.features.get(j).ok_or(MeshError::OutOfRange)?;
             let zone = pf.target.to_zone(tol, default_norm_limit);
             part_feats.try_push(pf.target).map_err(|_| ModelError::Alloc { what: "asset part features" })?;
             part_zones.try_push(zone).map_err(|_| ModelError::Alloc { what: "asset feature zones" })?;
@@ -1499,7 +1510,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             tolerance: tol,
             piece: grid.piece,
             feature: grid.feature,
-            zones: &part_zones[f_start..f_end],
+            zones: part_zones.get(f_start..f_end).ok_or(MeshError::OutOfRange)?,
             ..
         };
         let meshed = match cache.as_deref_mut() {
@@ -1525,16 +1536,19 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
     let mut reg_buf: Vec<MaterialRegion, Alloc<'_>> = Vec::new_in(s);
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
-        let tol = part_tols[i];
+        let tol = *part_tols.get(i).ok_or(MeshError::OutOfRange)?;
         let cap = part.budget.explicit_cap();
-        let (fs, fe) = feat_ranges[i];
+        let (fs, fe) = *feat_ranges.get(i).ok_or(MeshError::OutOfRange)?;
+        let zones = part_zones.get(fs..fe).ok_or(MeshError::OutOfRange)?;
         let target = match cap {
-            Some(max_t) => Target::Budget { error: tol, max_triangles: max_t, max_error: part_max_errs[i] },
+            Some(max_t) => Target::Budget {
+                error: tol, max_triangles: max_t, max_error: *part_max_errs.get(i).ok_or(MeshError::OutOfRange)?,
+            },
             None => Target::Error(tol),
         };
         reg_buf.clear();
         for &(_, j) in for_part(&regions, part.name) {
-            let pm = &o.material_regions[j];
+            let pm = o.material_regions.get(j).ok_or(MeshError::OutOfRange)?;
             reg_buf.try_push(pm.region).map_err(|_| ModelError::Alloc { what: "asset part material regions" })?;
         }
         let has_regs = !reg_buf.is_empty();
@@ -1549,12 +1563,12 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             let src = Source::Verified(checked_assigned);
             decimate(
                 src,
-                DecimateOpts { target, cos_crease, zones: &part_zones[fs..fe], limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
+                DecimateOpts { target, cos_crease, zones, limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
             )?
         } else {
             decimate(
                 Source::Verified(crate::export::verified_meshed(m)?),
-                DecimateOpts { target, cos_crease, zones: &part_zones[fs..fe], limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
+                DecimateOpts { target, cos_crease, zones, limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
             )?
         };
         let nat = d.mesh.view().triangle_count();
@@ -1565,7 +1579,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     }
 
     // Stage 3: Total-budget allocation and incremental Phase-2 decimation continuing directly from
-    // Phase-1 `decimated[i]` (50–100× faster than restarting from raw meshed triangles while
+    // the Phase-1 result (50–100× faster than restarting from raw meshed triangles while
     // keeping a sound triangle-inequality Hausdorff bound and hard-pinning `Pinned` features).
     let allocated: Option<Vec<u32, Alloc<'_>>> = match o.total_budget {
         Some(TriangleBudget(total)) => Some(allocate_budgets(&budget_inputs, total, o.min_part_triangles, s)?),
@@ -1573,15 +1587,16 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     };
     if let Some(ref alloc_caps) = allocated {
         let mut stage3_zones: Vec<FeatureZone, Alloc<'_>> = Vec::new_in(s);
-        for i in 0..parts.len() {
-            let cur = decimated[i].mesh.view().triangle_count();
-            let target_cap = alloc_caps[i];
+        for (i, current) in decimated.as_mut_slice().iter_mut().enumerate() {
+            let cur = current.mesh.view().triangle_count();
+            let target_cap = *alloc_caps.get(i).ok_or(MeshError::OutOfRange)?;
             if cur > target_cap {
-                let base_err = decimated[i].error_bound;
-                let rem_max_err = part_max_errs[i].map(|ce| Length::nm((ce.as_nm() - base_err.as_nm()).max(0)));
-                let (fs, fe) = feat_ranges[i];
+                let base_err = current.error_bound;
+                let rem_max_err = part_max_errs.get(i).ok_or(MeshError::OutOfRange)?
+                    .map(|ce| Length::nm(ce.as_nm().saturating_sub(base_err.as_nm()).max(0)));
+                let (fs, fe) = *feat_ranges.get(i).ok_or(MeshError::OutOfRange)?;
                 stage3_zones.clear();
-                for &z in &part_zones[fs..fe] {
+                for &z in part_zones.get(fs..fe).ok_or(MeshError::OutOfRange)? {
                     let mut z3 = z;
                     if z3.protect == FeatureProtect::Pinned {
                         // Phase 1 already reached `z.max_error`; allow zero extra shape error in
@@ -1590,7 +1605,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                     }
                     stage3_zones.try_push(z3).map_err(|_| ModelError::Alloc { what: "asset stage-3 feature zones" })?;
                 }
-                let src = Source::Verified(crate::export::verified_output(&decimated[i])?);
+                let src = Source::Verified(crate::export::verified_output(current)?);
                 let mut d2 = decimate(
                     src,
                     DecimateOpts {
@@ -1604,7 +1619,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 )?;
                 d2.error_bound = Length::nm(base_err.as_nm().checked_add(d2.error_bound.as_nm())
                     .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
-                decimated[i] = d2;
+                *current = d2;
             }
         }
     }
@@ -1638,33 +1653,38 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let too_many_materials = ModelError::Argument {
         function: "build_game_asset", arg: "materials", accepted: "material and texture counts representable by u32",
     };
-    let mut next_baked_role = u32::try_from(o.materials.len()).map_err(|_| too_many_materials)?;
+    let input_role_count = u32::try_from(o.materials.len()).map_err(|_| too_many_materials)?;
+    let mut next_baked_role = input_role_count;
     let mut part_decals_buf: Vec<Decal<'_>, Alloc<'_>> = Vec::new_in(s);
 
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
-        let d = &decimated[i];
+        let part_index = u32::try_from(i).map_err(|_| MeshError::OutOfRange)?;
+        let d = decimated.get(i).ok_or(MeshError::OutOfRange)?;
+        let tol = *part_tols.get(i).ok_or(MeshError::OutOfRange)?;
+        let feature_grid = part_grids.get(i).ok_or(MeshError::OutOfRange)?.feature;
+        let has_regions = *part_has_regions.get(i).ok_or(MeshError::OutOfRange)?;
         let base_view = d.mesh.view();
         let verified_base = crate::export::verified_output(d)?;
         let written_tris = base_view.triangle_count();
 
-        let stamp_role = if part_has_regions[i] { None } else { Some(part.material) };
+        let stamp_role = if has_regions { None } else { Some(part.material) };
         // Validate against the input palette before generated atlas roles can mask an invalid ID.
-        let invalid = |role: MaterialRole| role.0 as usize >= o.materials.len();
+        let invalid = |role: MaterialRole| role.0 >= input_role_count;
         let bad_role = match stamp_role {
             Some(role) => Some(role).filter(|r| invalid(*r)),
             None => base_view.roles().iter().copied().find(|r| invalid(*r)),
         };
         if let Some(role) = bad_role {
             return Err(ModelError::Glb(blaze_cad_out::GlbError::UnknownRole {
-                part: i as u32, mesh: blaze_cad_out::MeshSlot::Main, role,
+                part: part_index, mesh: blaze_cad_out::MeshSlot::Main, role,
             }));
         }
         part_decals_buf.clear();
         for &(_, j) in for_part(&decals, part.name) {
-            let pd = &o.decals[j];
+            let pd = o.decals.get(j).ok_or(MeshError::OutOfRange)?;
             part_decals_buf.try_push(pd.decal).map_err(|_| ModelError::Alloc { what: "asset part decals" })?;
         }
-        let has_matching_finish = if part_has_regions[i] {
+        let has_matching_finish = if has_regions {
             base_view.roles().iter().any(|r| finishes.contains(&r.0))
         } else {
             finishes.contains(&part.material.0)
@@ -1728,7 +1748,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                         let dim = bounds.hi - bounds.lo;
                         (dim.x.max(dim.y).max(dim.z) * 1000.0).max(20.0)
                     };
-                    let tol_mm = part_tols[i].as_mm().max(0.5);
+                    let tol_mm = tol.as_mm().max(0.5);
                     let ao_radius = pm.ao_radius.unwrap_or_else(|| Length::mm((ext_mm * 0.06).clamp(25.0, 250.0)));
                     let curvature_radius = pm.curvature_radius.unwrap_or_else(|| Length::mm((tol_mm * 2.0).clamp(3.0, 18.0)));
                     let cavity_radius = pm.cavity_radius.unwrap_or_else(|| Length::mm((tol_mm * 3.5).clamp(5.0, 32.0)));
@@ -1787,12 +1807,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let hull_end = ready_hulls.len();
         hull_ranges.try_push((hull_start, hull_end)).map_err(|_| ModelError::Alloc { what: "asset hull ranges" })?;
 
-        let effective_budget = part.budget.explicit_cap().or(allocated.as_ref().map(|a| a[i]));
+        let allocated_cap = allocated.as_ref().map(|caps| caps.get(i).copied().ok_or(MeshError::OutOfRange)).transpose()?;
+        let effective_budget = part.budget.explicit_cap().or(allocated_cap);
         let budget_status = match effective_budget {
             None => BudgetStatus::Unbounded,
             Some(cap) => {
                 if written_tris <= cap {
-                    if d.error_bound.as_nm() <= part_tols[i].as_nm().saturating_add(1) {
+                    if d.error_bound.as_nm() <= tol.as_nm().saturating_add(1) {
                         BudgetStatus::WithinBudget
                     } else {
                         BudgetStatus::AtBudget
@@ -1809,9 +1830,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             all_budgets_ok = false;
         }
 
-        let (fs, fe) = feat_ranges[i];
+        let (fs, fe) = *feat_ranges.get(i).ok_or(MeshError::OutOfRange)?;
         let (fidelity, holes) = if let Some(fp) = o.fidelity {
-            let tol = part_tols[i];
             let err_budget = Length::nm(d.error_bound.as_nm().checked_add(m.vertex_bound.as_nm())
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
             let padded = Length::nm(err_budget.as_nm().checked_add(Length::mm(1.0).as_nm())
@@ -1832,7 +1852,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 Some(feature) => feature,
                 None => {
                     let scaled = tol.as_nm().checked_mul(6).ok_or(blaze_cad_mesh::MeshError::OutOfRange)?;
-                    (part_grids[i].feature * 0.5).max(Length::nm(scaled)).max(Length::mm(4.0))
+                    (feature_grid * 0.5).max(Length::nm(scaled)).max(Length::mm(4.0))
                 }
             };
             let tol_m = tol.as_m();
@@ -1850,7 +1870,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                     min_hole_feature,
                     min_bevel_area_m2,
                     max_bevel_loss: fp.max_bevel_loss,
-                    features: &part_feats[fs..fe],
+                    features: part_feats.get(fs..fe).ok_or(MeshError::OutOfRange)?,
                     most_subdivisions: fp.most_subdivisions,
                     scratch: s,
                     ..
@@ -1870,7 +1890,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                     Verdict::Unknown(_) => HighlightStyle::Outline { colour: [245, 166, 35] },
                     Verdict::Found(_) => HighlightStyle::Missed { colour: MISSED_HIGHLIGHT_RGB },
                 };
-                let hl = MeshHighlight { part_index: i as u32, region: fr.region, style };
+                let hl = MeshHighlight { part_index, region: fr.region, style };
                 if fr.missed() {
                     missed_highlights.try_push(hl).map_err(|_| ModelError::Alloc { what: "asset missed highlights" })?;
                 }
@@ -1895,12 +1915,12 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 written_vertices: written_verts,
                 budget: effective_budget,
                 budget_status,
-                tolerance_used: part_tols[i],
-                feature_grid: part_grids[i].feature,
+                tolerance_used: tol,
+                feature_grid,
                 simplified_within: d.error_bound,
                 vertex_bound: m.vertex_bound,
-                lod_count: (lod_end - lod_start) as u32,
-                collider_hulls: (hull_end - hull_start) as u32,
+                lod_count: u32::try_from(lod_end - lod_start).map_err(|_| MeshError::OutOfRange)?,
+                collider_hulls: u32::try_from(hull_end - hull_start).map_err(|_| MeshError::OutOfRange)?,
                 holes,
                 fidelity,
             })
@@ -1932,7 +1952,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     for ep in exported_parts.iter() {
         let start = all_sockets.len();
         for &(_, j) in for_part(&sockets, ep.name) {
-            let ps = &o.sockets[j];
+            let ps = o.sockets.get(j).ok_or(MeshError::OutOfRange)?;
             all_sockets
                 .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
                 .map_err(|_| ModelError::Alloc { what: "asset sockets" })?;
@@ -1943,31 +1963,34 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
     nodes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset glb nodes" })?;
     for (i, (ep, m)) in exported_parts.iter().zip(meshes.iter()).enumerate() {
-        let (ls, le) = lod_ranges[i];
-        let (hs, he) = hull_ranges[i];
-        let (ss, se) = sock_ranges[i];
+        let (ls, le) = *lod_ranges.get(i).ok_or(MeshError::OutOfRange)?;
+        let (hs, he) = *hull_ranges.get(i).ok_or(MeshError::OutOfRange)?;
+        let (ss, se) = *sock_ranges.get(i).ok_or(MeshError::OutOfRange)?;
         let mass = if let Some(d) = o.density {
             let mp = crate::part::checked_mass_properties(&crate::export::verified_meshed(m)?, d)?;
             Some(MassFacts {
                 mass: mp.mass.as_kg(),
-                centre: [mp.centre[0].as_m(), mp.centre[1].as_m(), mp.centre[2].as_m()],
+                centre: mp.centre.map(Length::as_m),
                 inertia: mp.inertia,
             })
         } else {
             None
         };
-        let collider = if hs < he { Some(Collider::Hulls(&hull_views[hs..he])) } else { None };
+        let hulls = hull_views.get(hs..he).ok_or(MeshError::OutOfRange)?;
+        let collider = (!hulls.is_empty()).then_some(Collider::Hulls(hulls));
         nodes
             .try_push(blaze_cad_out::Part {
                 name: ep.name.as_str(),
                 parent: ep.parent.map(|p| p.0),
-                transform: node_transform(ep.placement, ep.parent, &exported_parts[..i], |part| part.placement)?,
+                transform: node_transform(
+                    ep.placement, ep.parent, exported_parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
+                )?,
                 mesh: Some(ep.mesh.view()),
-                lods: &lod_views[ls..le],
+                lods: lod_views.get(ls..le).ok_or(MeshError::OutOfRange)?,
                 mass,
                 joint: None,
                 collider,
-                sockets: &all_sockets[ss..se],
+                sockets: all_sockets.get(ss..se).ok_or(MeshError::OutOfRange)?,
             })
             .map_err(|_| ModelError::Alloc { what: "asset glb nodes" })?;
     }
@@ -1989,7 +2012,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 png_images.try_push(&baked.base_colour.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
                 png_images.try_push(&baked.metallic_roughness.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
                 png_images.try_push(&baked.normal.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
-                let translucent = baked.base_colour.rgba.chunks_exact(4).any(|p| p[3] < 255);
+                let translucent = baked.base_colour.rgba.iter().skip(3).step_by(4).any(|&alpha| alpha < 255);
                 png_alpha.try_extend_from_slice(&[translucent, false, false])
                     .map_err(|_| ModelError::Alloc { what: "asset texture alpha" })?;
                 all_mats
@@ -2043,7 +2066,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         total_written,
         total_vertices,
         total_budget: total_budget_u32,
-        glb_bytes: glb_bytes.len() as u64,
+        glb_bytes: u64::try_from(glb_bytes.len()).map_err(|_| MeshError::OutOfRange)?,
         budget_passed: all_budgets_ok,
         fidelity_passed: all_fidelity_ok,
     };

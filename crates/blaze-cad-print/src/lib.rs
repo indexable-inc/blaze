@@ -15,7 +15,7 @@
 //! | [`heatmap`] | Per-face severity classification ([`classify_faces`]) and deterministic RGBA8 / PNG heatmap renderer ([`render_heatmap_rgba`], [`render_heatmap_png`]) |
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -199,13 +199,13 @@ pub(crate) fn f64_to_u8_clamped(x: f64) -> u8 {
 /// Floor a finite `f64` clamped to `[0, max_val]` (with `max_val <= u32::MAX`) to `u32`, without `as`.
 #[inline]
 pub(crate) fn f64_floor_to_u32(x: f64, max_val: u32) -> u32 {
-    rounded_u32(x, 0..=max_val, core::f64::math::floor)
+    rounded_u32(x, 0..=max_val, blaze_math::floor::<f64>)
 }
 
 /// Ceil a finite positive `f64` clamped to `[1, max_val]` to `u32`, without `as`.
 #[inline]
 pub(crate) fn f64_ceil_to_u32(x: f64, max_val: u32) -> u32 {
-    rounded_u32(x, 1..=max_val, core::f64::math::ceil)
+    rounded_u32(x, 1..=max_val, blaze_math::ceil::<f64>)
 }
 
 #[inline]
@@ -228,7 +228,7 @@ pub(crate) fn f64_floor_to_i32(x: f64, min_val: i32, max_val: i32) -> i32 {
     if !x.is_finite() {
         return min_val;
     }
-    let f = core::f64::math::floor(x);
+    let f = blaze_math::floor(x);
     let min_f = f64::from(min_val);
     let max_f = f64::from(max_val);
     if f <= min_f {

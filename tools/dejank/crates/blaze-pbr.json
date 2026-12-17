@@ -1,7 +1,7 @@
 {
   "crate": "blaze-pbr",
   "status": "clean",
-  "wave": 6,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -49,6 +49,24 @@
         "crates/blaze-pbr/src/texture.rs",
         "crates/blaze-pbr/src/tonemap.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H326",
+      "severity": "P1",
+      "summary": "Remove unchecked pixel and channel indexing and narrowing casts.",
+      "mechanism": "Validate frame dimensions against supplied slices, access rows and taps through checked ranges and iterators, and bound texture coordinates, noise indices and colour quantization.",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs",
+        "crates/blaze-pbr/src/brdf.rs",
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/denoise.rs",
+        "crates/blaze-pbr/src/env.rs",
+        "crates/blaze-pbr/src/lib.rs",
+        "crates/blaze-pbr/src/smart.rs",
+        "crates/blaze-pbr/src/texture.rs",
+        "crates/blaze-pbr/src/tonemap.rs"
+      ]
     }
   ],
   "open": [
@@ -75,6 +93,7 @@
     "H230 (#4083) re-verified bit-for-bit shader/render determinism, cross-crate signature parity against origin/main, and Stage-0 compatibility with zero edits required (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace as_chunks in RGBA sampling. Count complete four-byte pixels and fetch each texel with a checked byte range, ignoring trailing partial pixels. Reviewed texture.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 In the GGX sampling test in lib.rs, replaced fract with x - x.floor(). Stage-0 supports floor and the nonnegative sample inputs make it equivalent to truncation. Static review only. No builds or tests ran."
+    "H279 In the GGX sampling test in lib.rs, replaced fract with x - x.floor(). Stage-0 supports floor and the nonnegative sample inputs make it equivalent to truncation. Static review only. No builds or tests ran.",
+    "H326 Remove unchecked pixel and channel indexing and narrowing casts. Static review of all six production safety rules only. No compilation or tests ran."
   ]
 }
