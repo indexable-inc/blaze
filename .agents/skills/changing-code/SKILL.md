@@ -380,6 +380,26 @@ Apply these steps in order and port all callers together (`whole-ports`).
 4. **Use prose last.** Put residual guidance in the narrowest applicable skill before considering
    an always-on rule.
 
+**Preserve six safety guarantees by construction.** `crates/edition` defines the canonical
+policy queries on `PackageEdition`, `BlazeEdition` and `Edition`. Use `PackageEdition` for
+manifests because `Edition` records only Rust syntax. All six queries (including
+`is_blaze_safe_by_default`) return `false` for Rust 2015–2024 to preserve crates.io parity
+and `true` for `blaze-2026.11` and later Blaze editions. The compiler, lints and `bstd`
+enforce the returned policy.
+
+- Deny production `unwrap`, `expect`, `todo!`, `unimplemented!`, `unreachable!`, `panic!`,
+  unchecked indexing and narrowing `as` casts (`denies_prod_panics`).
+- Default to `#![forbid(unsafe_code)]` (`forbids_unsafe_by_default`). Use semantic
+  `Published*` atomics and `#[blaze::linear]` FDs.
+- Bound wire allocations with `WireSlice::checked_reserve_count` and recursion with
+  `Depth<MAX>` (`enforces_bounded_wire_alloc`).
+- Use `OrderMap` for output and hashes. Never depend on unordered `HashMap::iter`
+  (`requires_deterministic_collections`). Keep spans item-relative with `RelSpan`.
+- Exclude NaN and infinity with `FiniteF32`/`FiniteF64`. Require `Align` for power-of-two alignment.
+- Name every finite-enum variant (`denies_finite_enum_wildcards`). Independently, the Blaze
+  workspace bans wildcard arms on finite enums for every edition. Mark bootstrap crates
+  `#[blaze::stage0]`.
+
 ## correct-by-construction (rule 76)
 
 Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
