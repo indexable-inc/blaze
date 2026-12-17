@@ -29,6 +29,8 @@ pub enum WireWhy {
     Kind(u8),
     /// A tag byte this form does not have.
     Tag(u8),
+    /// Neither a split variable nor the absent-variable sentinel.
+    Split(u32),
     /// A count larger than the bytes left could hold.
     Count(u32),
     /// Bytes after the record's end.
@@ -173,7 +175,9 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
-        self.take(N)?.try_into().map_err(|_| self.error(WireWhy::Short))
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, WireError> {
@@ -193,10 +197,9 @@ impl<'a> Reader<'a> {
     pub(crate) fn count(&mut self, least: usize) -> Result<usize, WireError> {
         let n = self.u32()?;
         let left = self.bytes.len().checked_sub(self.at).ok_or(self.error(WireWhy::Short))?;
-        let count = usize::try_from(n).map_err(|_| self.error(WireWhy::Count(n)))?;
-        match count <= left / least.max(1) {
-            true => Ok(count),
-            false => Err(self.error(WireWhy::Count(n))),
+        match usize::try_from(n) {
+            Ok(count) if count <= left / least.max(1) => Ok(count),
+            Ok(_) | Err(_) => Err(self.error(WireWhy::Count(n))),
         }
     }
 
@@ -236,7 +239,10 @@ impl<'a> Reader<'a> {
     pub(crate) fn split(&mut self) -> Result<Option<Var>, WireError> {
         match self.u32()? {
             u32::MAX => Ok(None),
-            var => Var::try_from(var).map(Some).map_err(|_| self.error(WireWhy::Tag(0xff))),
+            var => match Var::try_from(var) {
+                Ok(split) => Ok(Some(split)),
+                Err(_) => Err(self.error(WireWhy::Split(var))),
+            },
         }
     }
 

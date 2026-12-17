@@ -9,7 +9,7 @@
 //! The caller names each cause by its item and maps each waited task to its crate (blaze-cli,
 //! main.rs's failure printing); this file only groups, sans IO.
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 use crate::key::Name;
 use crate::task::{TaskFailure, Why};
@@ -38,17 +38,17 @@ impl<'a> DropWith<Alloc<'a>> for NotRun {
     }
 }
 
-/// The failures cannot be grouped: a chain of `Waited` that comes back to itself. A drive
-/// never makes one (a task waits only on a need that settled before it); it is refused by
-/// name, never broken at a guess (rule 3).
+/// Grouping requires storage and an acyclic chain of waits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotRunError {
     Cycle { at: Name },
+    Alloc(AllocFailure),
 }
 
 impl core::fmt::Display for NotRunError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            NotRunError::Alloc(error) => write!(f, "grouping waited tasks: {error}"),
             NotRunError::Cycle { at } => {
                 write!(f, "the failed tasks wait on each other in a ring through {at}: no cause can be named (not_run.rs, rule 3)")
             }
@@ -66,16 +66,21 @@ pub fn by_cause(failures: &[TaskFailure], alloc: Alloc<'_>) -> Result<Vec<NotRun
     let mut result = LinearGuard::new(Vec::new(), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
     let mut remaining = pairs.iter().copied().peekable();
     while let Some((cause, name)) = remaining.next() {
-        let mut waited = Vec::new();
-        with alloc = alloc { waited.push(name); }
+        let mut waited = LinearGuard::new(Vec::new(), |v: Vec<Name>| v.drop_with(alloc));
+        with alloc = alloc { waited.try_push(name) }.map_err(|error| NotRunError::Alloc(error.why))?;
         while matches!(remaining.peek(), Some(pair) if pair.0 == cause) {
             if let Some((_, next)) = remaining.next() {
                 if waited.last() != Some(&next) {
-                    with alloc = alloc { waited.push(next); }
+                    with alloc = alloc { waited.try_push(next) }.map_err(|error| NotRunError::Alloc(error.why))?;
                 }
             }
         }
-        with alloc = alloc { result.push(NotRun { cause, waited }); }
+        let group = NotRun { cause, waited: LinearGuard::dismiss(waited) };
+        let pushed = with alloc = alloc { result.try_push(group) };
+        if let Err(refused) = pushed {
+            refused.value.drop_with(alloc);
+            return Err(NotRunError::Alloc(refused.why));
+        }
     }
     Ok(LinearGuard::dismiss(result))
 }
@@ -97,7 +102,7 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
             Why::Waited { on } => Some(on),
             Why::NotBuilt | Why::Panicked { .. } | Why::Refused { .. } | Why::Changed => None,
         };
-        on.push((failure.name, waited, core::cell::Cell::new(State::Unvisited)));
+        on.try_push((failure.name, waited, core::cell::Cell::new(State::Unvisited))).map_err(|error| NotRunError::Alloc(error.why))?;
     }
     // Prefer a failure of its own, then the least waited-on name.
     on.sort_unstable_by_key(|edge| (edge.0, edge.1));
@@ -113,7 +118,7 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
             State::Visiting => return Err(NotRunError::Cycle { at: *name }),
             State::Unvisited => {
                 path.clear();
-                path.push(state);
+                path.try_push(state).map_err(|error| NotRunError::Alloc(error.why))?;
                 state.set(State::Visiting);
                 let resolved = loop {
                     let j = on.partition_point(|edge| edge.0 < next);
@@ -131,7 +136,7 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
                             }
                             Some(following) => {
                                 target.set(State::Visiting);
-                                path.push(target);
+                                path.try_push(target).map_err(|error| NotRunError::Alloc(error.why))?;
                                 next = following;
                             }
                         },
@@ -143,7 +148,7 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
                 resolved
             }
         };
-        pairs.push((cause, *name));
+        pairs.try_push((cause, *name)).map_err(|error| NotRunError::Alloc(error.why))?;
     }
     pairs.sort_unstable();
     Ok(LinearGuard::dismiss(pairs))

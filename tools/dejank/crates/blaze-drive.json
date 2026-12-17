@@ -1,6 +1,6 @@
 {
   "crate": "blaze-drive",
-  "status": "clean",
+  "status": "dirty",
   "wave": 4,
   "last_pr": 4077,
   "fixed": [
@@ -100,14 +100,38 @@
         "crates/blaze-drive/src/verified.rs",
         "crates/blaze-drive/src/view_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H390",
+      "severity": "P2",
+      "summary": "Make table insertion and fetch failure recording fallible and guard dense entries",
+      "mechanism": "Drain dense cap::Vec entries through a borrowed iterator. Replace existing entries without growing at the load threshold. Return insertion and cannot_fetch errors to callers. Preserve allocation failures in fetch indexing and task grouping. Report the actual invalid split variable and copy fixed arrays from checked wire slices.",
+      "files": [
+        "crates/blaze-drive/src/fetch_task.rs",
+        "crates/blaze-drive/src/not_run.rs",
+        "crates/blaze-drive/src/table.rs",
+        "crates/blaze-drive/src/view_tests.rs",
+        "crates/blaze-drive/src/wire.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
       "summary": "Handle Encoded::try_as_slice before publication and retire the infallible byte accessor",
-      "files": ["crates/blaze-drive/src/record.rs"],
+      "files": [
+        "crates/blaze-drive/src/record.rs"
+      ],
       "blocked_by": "CLI callers in units.rs and engine_store.rs consume record bytes directly."
+    },
+    {
+      "severity": "P2",
+      "summary": "Distinguish task grouping allocation failure from a wait cycle in CLI diagnostics.",
+      "files": [
+        "crates/blaze-drive/src/not_run.rs"
+      ],
+      "blocked_by": "crates/blaze-cli/src/not_checked.rs reports every by_cause error as a cycle, including NotRunError::Alloc."
     }
   ],
   "placement": {
@@ -116,6 +140,7 @@
     "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
+    "H390 changes 4 public callable signatures and 2 existing error enums (NotRunError and WireWhy). TableError is new. Removed 4 map_err(|_| ...) sites, 0 macros and 0 allow attributes. No ignored Result was found. External callers need no signature restoration. Static review only.",
     "H347 found no production numeric or pointer casts. The source scan includes test modules. Public task fields, fetch index and Table::take_all retain their allocator-bearing types. Static review only. No compilation or tests ran.",
     "H301 reserves Base for a present holder at rank zero. A missing rank, including zero in an empty plan, hashes the rank and holder list in a separate domain so lookups miss planned rows. Callers need try_index to distinguish refusal from an empty plan. Static review only. No builds, compiler checks or tests ran.",
     "H273 static audit found no unordered hash or worker collection feeding dependency records, key digests or persisted output. Ordered slice inputs retain caller order. No listed Stage-0 methods were present. No compilation or tests ran.",
@@ -123,5 +148,11 @@
     "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943).",
     "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards.",
     "H246 static review found no dependency signature mismatches or listed Stage-0 traps. Table and session updates require exclusive access. No atomic publication or worker parking occurs in this crate. No builds or tests ran."
+  ],
+  "fixes": [
+    {
+      "lane": "H390",
+      "summary": "Make table insertion and fetch failure recording fallible and guard dense entries"
+    }
   ]
 }

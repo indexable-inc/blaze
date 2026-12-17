@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::format;
-use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey};
@@ -21,7 +20,8 @@ use crate::key::{Kind, Name};
 
 fn subject(tape: &Tape, label: &'static str) -> Result<ContentId, Broke> {
     let bytes = tape.bytes(32..=32, label);
-    <[u8; 32]>::try_from(bytes.as_slice()).map(ContentId).map_err(|_| Broke::Harness(String::from("32 bytes drawn")))
+    <[u8; 32]>::try_from(bytes.as_slice()).map(ContentId)
+        .map_err(|cause| Broke::Harness(format!("{label}: expected 32 bytes, drew {}: {cause}", bytes.len())))
 }
 
 /// Unit `unit` of the model: its own root, the package's name, not a test build.

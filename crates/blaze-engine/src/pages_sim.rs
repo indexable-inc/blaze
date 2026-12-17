@@ -377,7 +377,7 @@ fn writes(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
         let kept = answer(&rows, seed, serial);
         let encoded = encode_planted(&kept, last_root.as_ref(), plant.pages(), alloc());
-        let pins: StdVec<Key> = encoded.pins(alloc()).iter().copied().collect();
+        let pins: StdVec<Key> = encoded.pins().collect();
         // The write: each put (an early commit may follow any), the pin, the one commit.
         let steps = encoded.puts.len() + 2;
         let crash_at = match tape.one_in(2, "a crash") {
@@ -432,7 +432,8 @@ fn writes(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         match (outcome, committed) {
             (Outcome::Nothing, None) => {}
             (Outcome::Whole(read), Some(root)) => {
-                let again = crate::pages::encode(&read, None, alloc());
+                let again = crate::pages::encode(&read, None, alloc())
+                    .map_err(|why| Broke::Oracle(format!("re-encode restored answer: {why}")))?;
                 if again.root != root {
                     return Err(Broke::Oracle(format!("request {serial}: the stored answer reads back as another one than the last committed")));
                 }
@@ -491,14 +492,14 @@ fn the_oracle_catches_the_boot_ignored() {
 fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name() {
     let rows: BTreeMap<u64, u64> = (0..900).map(|i| (i, i)).collect();
     let kept = answer(&rows, 5, 1);
-    let encoded = crate::pages::encode(&kept, None, alloc());
+    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
     let mut store = Store::default();
     for (key, bytes) in encoded.puts.iter() {
         store.pending.insert(*key, bytes.iter().copied().collect());
     }
-    store.pending_roots.insert(ROOT_NAME, encoded.pins(alloc()).iter().copied().collect());
+    store.pending_roots.insert(ROOT_NAME, encoded.pins().collect());
     store.commit();
-    let whole = |outcome: &Outcome| matches!(outcome, Outcome::Whole(read) if crate::pages::encode(read, None, alloc()).root == encoded.root);
+    let whole = |outcome: &Outcome| matches!(outcome, Outcome::Whole(read) if crate::pages::encode(read, None, alloc()).expect("encode whole answer").root == encoded.root);
     // The boot that wrote it: proved by its manifest row.
     let (outcome, written) = store.read(Plant::None).expect("the oracle holds");
     assert!(whole(&outcome), "the answer reads back whole");
@@ -557,18 +558,18 @@ fn file_places_are_in_the_root_and_read_back_equal() {
     let rows: BTreeMap<u64, u64> = (0..300).map(|i| (i, i)).collect();
     let kept = answer(&rows, 5, 1);
     assert_eq!(kept.places.len(), 7, "the fixture places each of its seven files");
-    let encoded = crate::pages::encode(&kept, None, alloc());
+    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
     let records: BTreeMap<Key, StdVec<u8>> = encoded.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())).collect();
     let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the answer reads back");
     assert!(back.places.iter().eq(kept.places.iter()), "every place reads back as written");
-    assert_eq!(crate::pages::encode(&back, None, alloc()).root, encoded.root, "a restore equals the write in bytes (rule 26)");
+    assert_eq!(crate::pages::encode(&back, None, alloc()).expect("encode whole answer").root, encoded.root, "a restore equals the write in bytes (rule 26)");
     let mut moved = answer(&rows, 5, 1);
     let first = *moved.places.keys().next().expect("a place");
     moved.places.insert(first, crate::pages::FilePlace { edition: 9, ..*kept.places.get(&first).expect("its place") });
-    assert_ne!(crate::pages::encode(&moved, None, alloc()).root, encoded.root, "CONTROL: a moved place moves the root, or the round trip sees no place");
+    assert_ne!(crate::pages::encode(&moved, None, alloc()).expect("encode whole answer").root, encoded.root, "CONTROL: a moved place moves the root, or the round trip sees no place");
     let mut stray = answer(&rows, 5, 1);
     stray.places.insert(name(Kind::FileItems, 5, 999), crate::pages::FilePlace { unit: name(Kind::FileItems, 5, 0), edition: 0, flags: 0 });
-    assert_eq!(crate::pages::encode(&stray, None, alloc()).root, encoded.root, "a place of no planned file is not written");
+    assert_eq!(crate::pages::encode(&stray, None, alloc()).expect("encode whole answer").root, encoded.root, "a place of no planned file is not written");
 }
 
 /// A flipped bit or a cut page is a typed refusal naming the page, never an answer.
@@ -576,11 +577,11 @@ fn file_places_are_in_the_root_and_read_back_equal() {
 fn a_flipped_or_cut_page_is_refused_by_name() {
     let rows: BTreeMap<u64, u64> = (0..900).map(|i| (i, i)).collect();
     let kept = answer(&rows, 3, 1);
-    let encoded = crate::pages::encode(&kept, None, alloc());
+    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
     assert!(encoded.bits > 0, "the fixture pages by more than one page");
     let records: BTreeMap<Key, StdVec<u8>> = encoded.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())).collect();
     let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the answer reads back");
-    assert_eq!(crate::pages::encode(&back, None, alloc()).root, encoded.root, "a restore equals the write in bytes (rule 26)");
+    assert_eq!(crate::pages::encode(&back, None, alloc()).expect("encode whole answer").root, encoded.root, "a restore equals the write in bytes (rule 26)");
     let page = *encoded.pages.iter().find(|key| **key != Key::default()).expect("a page");
     let index = sat_u32(encoded.pages.iter().position(|key| *key == page).expect("its index"));
     // A flipped bit.
@@ -648,7 +649,7 @@ fn previous_page_magic_bep5_is_rejected() {
 #[test]
 fn bep7_compact_soa_page_density_and_task_table() {
     let kept = answer(&(0..600).map(|i| (i, i)).collect(), 11, 1);
-    let encoded = crate::pages::encode(&kept, None, alloc());
+    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
     let task_puts = sat_usize(encoded.task_puts);
     assert!(task_puts > 0);
     for (key, bytes) in encoded.puts.iter().take(task_puts) {
@@ -665,7 +666,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
         store.insert(*k, copy);
     }
     let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode BEP7");
-    assert_eq!(crate::pages::encode(&back, None, a).root, encoded.root);
+    assert_eq!(crate::pages::encode(&back, None, a).expect("encode whole answer").root, encoded.root);
 
     // Realistic workspace fixture: 400 body tasks in 4 files sharing 16 common cells and `Cause::New`.
     let mut ws = Kept::new_in(a);
@@ -712,7 +713,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
     for members in ws.answer.by_file.values_mut() {
         members.sort_unstable();
     }
-    let ws_enc = crate::pages::encode(&ws, None, a);
+    let ws_enc = crate::pages::encode(&ws, None, a).expect("encode whole answer");
     let bep5_lower_bound = 932_400u64;
     assert!(
         ws_enc.bytes * 11 <= bep5_lower_bound * 4,
@@ -788,7 +789,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
         ws_store.insert(*k, copy);
     }
     let ws_back = decode(ws_enc.root, |k| ws_store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode ws BEP7");
-    assert_eq!(crate::pages::encode(&ws_back, None, a).root, ws_enc.root);
+    assert_eq!(crate::pages::encode(&ws_back, None, a).expect("encode whole answer").root, ws_enc.root);
 }
 
 struct MapStored<'a> {
@@ -857,7 +858,7 @@ fn retiring_two_paged_producers_opens_their_shared_reader_once() {
         let encoded = if compact {
             crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).expect("compact answer")
         } else {
-            crate::pages::encode(&kept, None, alloc())
+            crate::pages::encode(&kept, None, alloc()).expect("encode whole answer")
         };
         let mut pages = BTreeMap::new();
         for (index, &key) in (0u32..).zip(encoded.pages.iter()) {
@@ -1320,8 +1321,8 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
         for (k, bytes) in encoded.puts.iter() {
             store.insert(*k, bytes.iter().copied().collect());
         }
-        // Compaction: keep ONLY keys pinned by `encoded.pins(a)`.
-        let pinned: BTreeSet<Key> = encoded.pins(a).iter().copied().collect();
+        // Compaction: keep ONLY keys pinned by `encoded.pins()`.
+        let pinned: BTreeSet<Key> = encoded.pins().collect();
         store.retain(|k, _| pinned.contains(k));
         last_root_key = Some(encoded.root);
 
@@ -1406,8 +1407,11 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
         }
         let delta = crate::CellDelta::masked(mod_cell, crate::ModBloom::bit_for_hash(sym_hashes[mutated_sym]).0)
             .with_plant(engine_plant);
-        let mut woken = Vec::new_in(a);
-        rpage.wake_with_mask(delta, Some(&decoded_tasks), &mut woken);
+        let mut woken = crate::last::guard_column(blaze_own::cap::Vec::new(), a.local());
+        with alloc = a.local() {
+            rpage.wake_with_mask(delta, Some(&decoded_tasks), &mut woken)
+                .map_err(|why| Broke::Harness(format!("collect matching readers: {why}")))?;
+        }
         let woken_set: BTreeSet<Name> = woken.iter().copied().collect();
         for (&rnum, &(_, _, ref syms)) in live_readers.iter() {
             let rname = name(Kind::BodyCheck, seed, rnum);

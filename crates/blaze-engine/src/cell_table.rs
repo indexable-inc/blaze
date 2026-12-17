@@ -1,7 +1,7 @@
 //! The cell index shared by a phase's workers. A view borrows it immutably. Insertion,
 //! replacement, removal and growth all require an exclusive borrow on the engine thread.
 
-use blaze_own::{LinearGuard, SharedAlloc, brand::replace_linear, cap::Vec};
+use blaze_own::{AllocFailure, LinearGuard, SharedAlloc, brand::replace_linear, cap::Vec};
 
 use crate::engine::CellId;
 use crate::last::{guard_column, guarded_column};
@@ -314,15 +314,15 @@ impl<'a, V> CellTable<'a, Option<V>> {
     /// - **Tombstone path** (`O(n)`, 1 slot allocation, 0 `grow()`): pre-sizes the power-of-two
     ///   slot array once to `(present * 2).next_power_of_two()` and populates in one pass,
     ///   projecting `order` linearly when already established.
-    pub fn into_present(mut self) -> CellTable<'a, V> {
+    pub fn into_present(mut self) -> Result<CellTable<'a, V>, AllocFailure> {
         let mut dense = CellTable::new_in(self.alloc);
         let old_len = self.rows.len();
         let present = self.rows.iter().filter(|(_, value)| value.is_some()).count();
         if present == 0 {
-            return dense;
+            return Ok(dense);
         }
         let cap = self.alloc.local();
-        with alloc = cap { dense.rows.reserve_exact(present) };
+        with alloc = cap { dense.rows.try_reserve_exact(present)?; }
         if present == old_len {
             for (id, value) in self.rows.iter_mut() {
                 if let Some(value) = value.take() {
@@ -331,7 +331,7 @@ impl<'a, V> CellTable<'a, Option<V>> {
             }
             blaze_own::brand::swap_linear(&mut dense.slots, &mut self.slots);
             blaze_own::brand::swap_linear(&mut dense.order, &mut self.order);
-            return dense;
+            return Ok(dense);
         }
         let keep_order = self.order.len() == old_len;
         // Shrink from the existing power of two, keeping at least half the slots empty.
@@ -339,10 +339,13 @@ impl<'a, V> CellTable<'a, Option<V>> {
         while present <= size / 4 {
             size /= 2;
         }
-        with alloc = cap { dense.slots.resize(size, Slot::EMPTY) };
-        let mut remap = guarded_column(0, cap);
-        if keep_order {
-            with alloc = cap { remap.resize(old_len, usize::MAX) };
+        let mut remap = guard_column(Vec::new(), cap);
+        with alloc = cap {
+            dense.slots.try_resize(size, Slot::EMPTY)?;
+            if keep_order {
+                remap.try_resize(old_len, usize::MAX)?;
+                dense.order.try_reserve_exact(present)?;
+            }
         }
         for (old_row, (id, value)) in self.rows.iter_mut().enumerate() {
             let Some(value) = value.take() else { continue };
@@ -354,14 +357,13 @@ impl<'a, V> CellTable<'a, Option<V>> {
             }
         }
         if keep_order {
-            with alloc = cap { dense.order.reserve_exact(present) };
             for &old_row in self.order.iter() {
                 if let Some(&new_row) = remap.get(old_row).filter(|&&row| row != usize::MAX) {
                     with alloc = cap { dense.order.push(new_row) };
                 }
             }
         }
-        dense
+        Ok(dense)
     }
 }
 
@@ -467,7 +469,7 @@ mod into_present_tests {
                 let orig_order_ptr = src.order.as_ptr();
                 let orig_order_len = src.order.len();
 
-                let dense = src.into_present();
+                let dense = src.into_present().expect("compact all present cells");
                 if size > 0 {
                     oracle_msg(
                         dense.slots.as_ptr() == orig_slots_ptr && dense.slots.len() == orig_slots_len,
@@ -518,7 +520,7 @@ mod into_present_tests {
                 src.finish_order();
             }
             let had_order = src.order.len() == src.len();
-            let mut dense = src.into_present();
+            let mut dense = src.into_present().expect("compact cells with tombstones");
             if had_order {
                 oracle_msg(
                     dense.order.len() == dense.len(),

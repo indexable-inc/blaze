@@ -16,7 +16,7 @@ use core::cell::Cell;
 
 use blaze_own::brand::{replace_linear, swap_linear};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard};
 
 use crate::key::{Key, Name};
 
@@ -74,6 +74,13 @@ fn h2(hash: u64) -> u8 {
     top >> 1
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableError {
+    Alloc(AllocFailure),
+    Capacity,
+    Inconsistent,
+}
+
 /// Width follows the dense entry count, independent of the number of buckets.
 enum TableIndices {
     U32(CapVec<u32>),
@@ -100,27 +107,28 @@ impl TableIndices {
         }
     }
 
-    fn set(&mut self, bucket: usize, entry: usize) -> Option<()> using alloc: Alloc<'_> {
+    fn set(&mut self, bucket: usize, entry: usize) -> Result<(), TableError> using alloc: Alloc<'_> {
         match self {
             Self::U32(indices) => {
                 if let Ok(compact) = u32::try_from(entry) {
                     if compact != u32::MAX {
-                        *indices.get_mut(bucket)? = compact;
-                        return Some(());
+                        *indices.get_mut(bucket).ok_or(TableError::Inconsistent)? = compact;
+                        return Ok(());
                     }
                 }
                 // Widen before publishing the new control byte.
-                let mut wide = LinearGuard::new(CapVec::with_capacity(indices.len()), |v: CapVec<usize>| v.drop_with(alloc));
+                let wide = CapVec::try_with_capacity(indices.len()).map_err(TableError::Alloc)?;
+                let mut wide = LinearGuard::new(wide, |v: CapVec<usize>| v.drop_with(alloc));
                 for &index in indices.iter() {
-                    let Ok(index) = usize::try_from(index) else { return None };
-                    wide.push(index);
+                    let Ok(index) = usize::try_from(index) else { return Err(TableError::Capacity) };
+                    wide.try_push(index).map_err(|error| TableError::Alloc(error.why))?;
                 }
-                *wide.get_mut(bucket)? = entry;
+                *wide.get_mut(bucket).ok_or(TableError::Inconsistent)? = entry;
                 replace_linear(self, Self::Usize(LinearGuard::dismiss(wide))).drop_with(alloc);
             }
-            Self::Usize(indices) => *indices.get_mut(bucket)? = entry,
+            Self::Usize(indices) => *indices.get_mut(bucket).ok_or(TableError::Inconsistent)? = entry,
         }
-        Some(())
+        Ok(())
     }
 
     fn copy_bucket(&mut self, from: usize, to: usize) -> Option<()> {
@@ -160,15 +168,21 @@ impl<A: Allocator> Drop for Buckets<A> {
 
 pub struct Table<K, V, A: Allocator + Clone> {
     buckets: Buckets<A>,
-    /// These entries become the public `take_all` iterator without copying.
-    entries: Vec<(K, V), A>,
+    entries: CapVec<(K, V)>,
     ops: Cell<u64>,
+}
+
+impl<K, V, A: Allocator + Clone> Drop for Table<K, V, A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.buckets.alloc);
+        replace_linear(&mut self.entries, CapVec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     pub fn new_in(alloc: A) -> Table<K, V, A> {
         Table {
-            entries: Vec::new_in(alloc.clone()),
+            entries: CapVec::new(),
             buckets: Buckets {
                 ctrl: CapVec::new(),
                 indices: TableIndices::U32(CapVec::new()),
@@ -240,39 +254,50 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         self.get(key).is_some()
     }
 
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: K, value: V) -> Result<Option<V>, TableError> {
         // 75% load factor (`(len + 1) / cap > 3 / 4`).
         if self.entries.len() >= self.buckets.ctrl.len() / 4 * 3 {
+            // Replacing a value needs no additional slot and cannot fail for lack of space.
+            if let Some(old) = self.get_mut(&key) {
+                return Ok(Some(core::mem::replace(old, value)));
+            }
             self.grow()?;
         }
-        match self.find(&key)? {
-            Probe::Found { entry, .. } => Some(core::mem::replace(&mut self.entries.get_mut(entry)?.1, value)),
+        match self.find(&key).ok_or(TableError::Inconsistent)? {
+            Probe::Found { entry, .. } => {
+                let pair = self.entries.get_mut(entry).ok_or(TableError::Inconsistent)?;
+                Ok(Some(core::mem::replace(&mut pair.1, value)))
+            }
             Probe::Empty { bucket, tag } => {
                 let erased = Erased::new(&self.buckets.alloc);
                 let alloc = erased.handle();
-                let slot = self.buckets.ctrl.get_mut(bucket)?;
+                let slot = self.buckets.ctrl.get_mut(bucket).ok_or(TableError::Inconsistent)?;
                 with alloc = alloc { self.buckets.indices.set(bucket, self.entries.len()) }?;
-                self.entries.push((key, value));
+                with alloc = alloc { self.entries.try_push((key, value)) }.map_err(|error| TableError::Alloc(error.why))?;
                 *slot = tag;
-                None
+                Ok(None)
             }
         }
     }
 
-    fn grow(&mut self) -> Option<()> {
-        let size = self.buckets.ctrl.len().checked_mul(2)?.max(16);
+    fn grow(&mut self) -> Result<(), TableError> {
+        let size = self.buckets.ctrl.len().checked_mul(2).ok_or(TableError::Capacity)?.max(16);
         let target_entries = size / 4 * 3;
-        if self.entries.capacity() < target_entries {
-            self.entries.reserve(target_entries.checked_sub(self.entries.len())?);
-        }
         let erased = Erased::new(&self.buckets.alloc);
         let alloc = erased.handle();
-        let ctrl = with alloc = alloc { CapVec::from_elem(EMPTY, size) };
+        let additional = target_entries.checked_sub(self.entries.len()).ok_or(TableError::Capacity)?;
+        // At most one shift per remaining entry. Removal cannot allocate midway through eviction.
+        self.buckets.shifts.clear();
+        with alloc = alloc {
+            self.entries.try_reserve(additional).map_err(TableError::Alloc)?;
+            self.buckets.shifts.try_reserve(target_entries).map_err(TableError::Alloc)?;
+        }
+        let ctrl = with alloc = alloc { CapVec::try_from_elem(EMPTY, size) }.map_err(TableError::Alloc)?;
         let mut ctrl = LinearGuard::new(ctrl, |v: CapVec<u8>| v.drop_with(alloc));
         let indices = with alloc = alloc {
             match &self.buckets.indices {
-                TableIndices::U32(_) => TableIndices::U32(CapVec::from_elem(0, size)),
-                TableIndices::Usize(_) => TableIndices::Usize(CapVec::from_elem(0, size)),
+                TableIndices::U32(_) => TableIndices::U32(CapVec::try_from_elem(0, size).map_err(TableError::Alloc)?),
+                TableIndices::Usize(_) => TableIndices::Usize(CapVec::try_from_elem(0, size).map_err(TableError::Alloc)?),
             }
         };
         let mut indices = LinearGuard::new(indices, |v: TableIndices| v.drop_with(alloc));
@@ -286,14 +311,14 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
                 let bucket = at;
                 at = at.wrapping_add(1) & mask;
                 (ctrl.get(bucket) == Some(&EMPTY)).then_some(bucket)
-            })?;
-            *ctrl.get_mut(bucket)? = h2(h);
+            }).ok_or(TableError::Inconsistent)?;
+            *ctrl.get_mut(bucket).ok_or(TableError::Inconsistent)? = h2(h);
             with alloc = alloc { indices.set(bucket, idx) }?;
         }
         // The guards now own the old arrays. Both swaps precede teardown.
         swap_linear(&mut self.buckets.ctrl, &mut *ctrl);
         swap_linear(&mut self.buckets.indices, &mut *indices);
-        Some(())
+        Ok(())
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
@@ -361,18 +386,19 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         self.iter().map(|(_, value)| value)
     }
 
-    /// Every entry, the table left empty.
-    pub fn take_all(&mut self) -> <Vec<(K, V), A> as IntoIterator>::IntoIter {
-        // Finish the potentially panicking clone before detaching any array.
-        let entries = Vec::new_in(self.buckets.alloc.clone());
+    /// Every entry in dense order. Dropping a partial drain releases the rest.
+    pub fn take_all(&mut self) -> impl Iterator<Item = (K, V)> + '_ {
         let erased = Erased::new(&self.buckets.alloc);
         let alloc = erased.handle();
-        let ctrl = replace_linear(&mut self.buckets.ctrl, CapVec::new());
-        let indices = replace_linear(&mut self.buckets.indices, TableIndices::U32(CapVec::new()));
-        let old = core::mem::replace(&mut self.entries, entries);
-        ctrl.drop_with(alloc);
-        indices.drop_with(alloc);
-        old.into_iter()
+        replace_linear(&mut self.buckets.ctrl, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.buckets.indices, TableIndices::U32(CapVec::new())).drop_with(alloc);
+        let owner = &self.buckets.alloc;
+        let mut entries = LinearGuard::new(replace_linear(&mut self.entries, CapVec::new()), move |v: CapVec<(K, V)>| {
+            let erased = Erased::new(owner);
+            v.drop_with(erased.handle());
+        });
+        entries.reverse();
+        core::iter::from_fn(move || entries.pop())
     }
 }
 
@@ -385,8 +411,8 @@ impl<K: Hashed, A: Allocator + Clone> Set<K, A> {
     }
 
     /// Whether `key` was not in the set.
-    pub fn insert(&mut self, key: K) -> bool {
-        self.0.insert(key, ()).is_none()
+    pub fn insert(&mut self, key: K) -> Result<bool, TableError> {
+        Ok(self.0.insert(key, ())?.is_none())
     }
 
     pub fn contains(&self, key: &K) -> bool {
@@ -438,11 +464,11 @@ mod tests {
                 TableIndices::U32(blaze_own::cap::Vec::from_elem(0, 3)),
                 |v: TableIndices| v.drop_with(alloc),
             );
-            assert_eq!(indices.set(0, limit - 1), Some(()));
+            assert_eq!(indices.set(0, limit - 1), Ok(()));
             assert!(matches!(&*indices, TableIndices::U32(_)));
-            assert_eq!(indices.set(1, limit), Some(()));
+            assert_eq!(indices.set(1, limit), Ok(()));
             assert!(matches!(&*indices, TableIndices::Usize(_)));
-            assert_eq!(indices.set(2, limit + 1), Some(()));
+            assert_eq!(indices.set(2, limit + 1), Ok(()));
             assert_eq!(indices.at(0), Some(limit - 1));
             assert_eq!(indices.at(1), Some(limit));
             assert_eq!(indices.at(2), Some(limit + 1));
@@ -468,7 +494,7 @@ mod tests {
                         }
                     }
                     false => {
-                        if table.insert(key, step) != model.insert(key, step) {
+                        if table.insert(key, step) != Ok(model.insert(key, step)) {
                             return Err(Broke::Oracle(format!("insert {key} differs")));
                         }
                     }
@@ -491,19 +517,23 @@ mod tests {
         let mut table: Table<u64, u64, Alloc<'static>> = Table::new_in(blaze_own::testing::heap().alloc());
         // 12 entries fit in a 16-bucket table at 75% load factor without growing to 32.
         for i in 0..12u64 {
-            assert_eq!(table.insert(i, i * 10), None);
+            assert_eq!(table.insert(i, i * 10), Ok(None));
         }
         assert_eq!(table.buckets.ctrl.len(), 16, "12 entries fit at 75% load factor");
         assert_eq!(table.len(), 12);
+        assert_eq!(table.insert(3, 31), Ok(Some(30)));
+        assert_eq!(table.insert(3, 30), Ok(Some(31)));
+        assert_eq!(table.buckets.ctrl.len(), 16, "a replacement needs no growth");
         // 13th entry grows to 32.
-        assert_eq!(table.insert(12, 120), None);
+        assert_eq!(table.insert(12, 120), Ok(None));
         assert_eq!(table.buckets.ctrl.len(), 32);
         for i in 0..13u64 {
             assert_eq!(table.get(&i), Some(&(i * 10)));
         }
-        let mut drained: std::vec::Vec<(u64, u64)> = table.take_all().collect();
-        drained.sort_unstable();
-        assert_eq!(drained.len(), 13);
+        assert!(table.take_all().eq((0..13).map(|i| (i, i * 10))));
+        assert_eq!(table.insert(1, 10), Ok(None));
+        assert_eq!(table.insert(2, 20), Ok(None));
+        assert_eq!(table.take_all().next(), Some((1, 10)));
         assert!(table.is_empty());
         assert_eq!(table.get(&0), None);
     }

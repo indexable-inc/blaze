@@ -69,7 +69,7 @@ pub fn try_index<'a>(units: &[Unit<'_, '_>], alloc: Alloc<'a>) -> Result<Index<'
     }
     let mut index = Vec::try_with_capacity_in(units.len(), alloc).map_err(IndexError::Alloc)?;
     for (at, unit) in (0..=u32::MAX).zip(units.iter()) {
-        index.push((unit.key(), at));
+        index.try_push((unit.key(), at)).map_err(|refused| IndexError::Alloc(refused.why))?;
     }
     index.sort_unstable();
     Ok(index)
@@ -123,10 +123,14 @@ fn lasting(unit: &Unit<'_, '_>, why: &Why) -> bool {
 
 /// The finding of a build that cannot fetch (blaze-cli without its `fetch` feature) for `unit`,
 /// whose record the store lacks. Not lasting: a build with the feature fetches it.
-pub fn cannot_fetch<'a>(unit: &Unit<'_, '_>, alloc: Alloc<'a>) -> Made<'a> {
-    let mut message = String::new_in(alloc);
-    message.show(unit).str(": its sources are not in the store, and this build cannot fetch (built without `fetch`)");
-    Made::Failed { message, lasting: false }
+pub fn cannot_fetch<'a>(unit: &Unit<'_, '_>, alloc: Alloc<'a>) -> Result<Made<'a>, blaze_own::AllocFailure> {
+    let suffix = ": its sources are not in the store, and this build cannot fetch (built without `fetch`)";
+    let mut count = blaze_text::Count::new();
+    count.show(unit).str(suffix);
+    let mut message = String::try_with_capacity_in(count.bytes, alloc)?;
+    message.show(unit);
+    message.try_push_str(suffix)?;
+    Ok(Made::Failed { message, lasting: false })
 }
 
 #[cfg(test)]
@@ -159,6 +163,7 @@ mod tests {
             Unit::Git { repo: "https://example.test/a.git", commit: Oid([2; 20]), packages: 3 },
         ];
         let index = index(&units, alloc);
+        assert!(matches!(super::cannot_fetch(&units[0], alloc), Ok(Made::Failed { lasting: false, .. })));
         assert_eq!(unit_of(&[], name(&units[0])), None);
         for (at, unit) in units.iter().enumerate() {
             assert_eq!(unit_of(&index, name(unit)), Some(u32::try_from(at).expect("unit index")), "unit {at}");

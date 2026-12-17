@@ -58,6 +58,13 @@ pub(crate) fn guarded_column<T: Copy>(
     guard_column(with alloc = alloc { Vec::with_capacity(capacity) }, alloc)
 }
 
+pub(crate) fn try_guarded_column<T: Copy>(
+    capacity: usize,
+    alloc: Alloc<'_>,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>)>, blaze_own::AllocFailure> {
+    Ok(guard_column(with alloc = alloc { Vec::try_with_capacity(capacity) }?, alloc))
+}
+
 /// A row's fixed fields, as the last answer has them (its lists are asked apart).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LastRow {
@@ -137,6 +144,7 @@ pub struct Touched {
 /// (rule 19); the caller reports it and answers in full (a stated path, rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LastError {
+    Allocation(blaze_own::AllocFailure),
     /// The query could not build its canonical index column.
     ReaderIndex(crate::readers::ReaderIndexOverflow),
     /// A page named by the authenticated root could not be read or verified.
@@ -151,8 +159,22 @@ pub enum LastError {
     NoName { what: &'static str, id: u32 },
     /// A changed row reached publication without a payload decision or with a reserved key.
     RowPayload { task: Name },
+    /// A stored row has too many entries for the wire count.
+    RowCount { task: Name, column: &'static str, count: usize },
     /// A changed row contradicts a count carried in the previous certificate.
     CertificateCount { task: Name, column: &'static str, previous: u32 },
+}
+
+impl LastError {
+    pub(crate) fn row_count(task: Name, column: &'static str, count: usize) -> Result<u32, Self> {
+        crate::pages::bep7::opt_u32(count).ok_or(Self::RowCount { task, column, count })
+    }
+}
+
+impl From<blaze_own::AllocFailure> for LastError {
+    fn from(error: blaze_own::AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
 }
 
 impl From<crate::readers::ReaderIndexOverflow> for LastError {
@@ -170,6 +192,7 @@ impl From<AnswerError> for LastError {
 impl fmt::Display for LastError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LastError::Allocation(error) => write!(f, "allocating last answer: {error}"),
             LastError::ReaderIndex(error) => write!(f, "{error}"),
             LastError::Pages(error) => write!(f, "{error}"),
             LastError::FindingRow { task } => write!(f, "answer's findings index names {task} without a row count"),
@@ -177,6 +200,7 @@ impl fmt::Display for LastError {
             LastError::Stage { found } => write!(f, "the stored answer: a row's stage is {found}, which names no stage (last.rs)"),
             LastError::NoName { what, id } => write!(f, "the stored answer: {what} {id} is not in its dictionary (last.rs)"),
             LastError::RowPayload { task } => write!(f, "cannot publish {task}: its changed row needs a nonzero record key or an explicit recordless result"),
+            LastError::RowCount { task, column, count } => write!(f, "stored row {task} has {count} {column}, exceeding u32"),
             LastError::CertificateCount { task, column, previous } => write!(f, "cannot publish {task}: applying its change to the certificate's {column} count {previous} is out of range"),
         }
     }

@@ -171,7 +171,7 @@ fn a_retired_cell_shadows_the_last_answer_across_growth() {
         assert_eq!(View::from_overlay(&overlay).cell(&zero), ABSENT);
         assert!(overlay.has_cell(&zero));
         let (mut last, work) = overlay.into_parts();
-        work.apply_to(&mut last);
+        work.apply_to(&mut last).expect("apply cell changes");
         assert_eq!(last.cells.get(&removed), None);
         assert_eq!(last.cells.get(&standing), Some(&(old, Gen(1))));
         assert_eq!(last.cells.get(&replaced), Some(&(new, Gen(2))));

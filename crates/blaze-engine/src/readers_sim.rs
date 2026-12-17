@@ -22,7 +22,10 @@ use blaze_drive::key::{self, Kind, Name, Tool};
 use blaze_id::ContentId;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
+use blaze_own::cap::Vec as CapVec;
+
 use crate::action_sched::u64_to_f64;
+use crate::last::guard_column;
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Phase, Plant, Planned, Pool, Report, SVec, Stage, Task, Tools, drive};
 use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
 use crate::pages::Kept;
@@ -82,10 +85,11 @@ fn decided(report: &Report) -> Report {
 }
 
 /// The stored answer's root: its bytes, as pages.rs encodes them.
-fn stored(answer: Answer<'static>, finished: &[crate::engine::Entered]) -> (Answer<'static>, blaze_drive::key::Key) {
+fn stored(answer: Answer<'static>, finished: &[crate::engine::Entered]) -> Result<(Answer<'static>, blaze_drive::key::Key), Broke> {
     let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), answer, finished, blaze_own::BTreeMap::new_in(alloc()));
-    let root = crate::pages::encode(&kept, None, alloc()).root;
-    (kept.answer, root)
+    let encoded = crate::pages::encode(&kept, None, alloc())
+        .map_err(|error| Broke::Harness(format!("encoding the reader index: {error}")))?;
+    Ok((kept.answer, encoded.root))
 }
 
 /// One history on both strategies, held equal request by request. `plant` goes to the columns'
@@ -149,8 +153,8 @@ fn differential(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         ] {
             oracle(equal, || format!("request {serial}: {DIFFER} in the answer's {table}"))?;
         }
-        let (was_answer, was_root) = stored(was.answer, &was.causes);
-        let (now_answer, now_root) = stored(now.answer, &now.causes);
+        let (was_answer, was_root) = stored(was.answer, &was.causes)?;
+        let (now_answer, now_root) = stored(now.answer, &now.causes)?;
         oracle(was_root == now_root, || format!("request {serial}: {DIFFER} in the stored answer's bytes: root {was_root:?} on the maps, {now_root:?} on the columns"))?;
         // The columns' own counts are exact and the maps' lower bounds (readers.rs `IndexCost`).
         oracle(now.report.index.exact && !was.report.index.exact, || format!("request {serial}: the index costs say exact wrongly: {:?}", now.report.index))?;
@@ -406,10 +410,12 @@ fn audit_history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             // Seed a fresh process from the current page format (which requires reads
             // in cell order). Compare the decoded proof with the forward oracle too.
             let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), answer, &[], blaze_own::BTreeMap::new_in(alloc()));
-            let bytes = crate::pages::encode(&kept, None, alloc());
+            let bytes = crate::pages::encode(&kept, None, alloc())
+                .map_err(|error| Broke::Harness(format!("encoding the audit fixture: {error}")))?;
             let restored = crate::pages::decode(bytes.root, |key| bytes.puts.iter().find(|p| p.0 == key).map(|p| crate::pages::Sealed::hashed(key, p.1.as_slice())), alloc())
                 .map_err(|error| Broke::Harness(format!("restoring the audit fixture: {error}")))?;
-            let encoded_again = crate::pages::encode(&restored, None, alloc());
+            let encoded_again = crate::pages::encode(&restored, None, alloc())
+                .map_err(|error| Broke::Harness(format!("re-encoding the audit fixture: {error}")))?;
             oracle(bytes.root == encoded_again.root, || String::from("audit fixture changed bytes on restore"))?;
             answer = restored.answer;
             if revision == 0 {
@@ -451,13 +457,14 @@ const QUESTIONS: u32 = TASKS / PHASES;
 /// (equal for both, or the strategies differ).
 fn scale<R: ReaderIndex<'static>>() -> Result<(IndexCost, u64), ReaderIndexOverflow> {
     let mut index = R::new_in(alloc(), Plant::None);
-    let mut out: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());
+    let cap = alloc().local();
+    let mut out = guard_column(CapVec::new(), cap);
     let mut answered = 0u64;
     let mut phase_max = 0u64;
     let per = TASKS / PHASES;
     for phase in 0..PHASES {
         let before = index.cost().allocations;
-        index.reserve(sat_usize(per * READS));
+        index.reserve(sat_usize(per * READS))?;
         for t in phase * per..(phase + 1) * per {
             let reader = scale_name(t);
             for r in 0..READS {
@@ -467,7 +474,7 @@ fn scale<R: ReaderIndex<'static>>() -> Result<(IndexCost, u64), ReaderIndexOverf
             }
         }
         for q in 0..QUESTIONS {
-            index.edits_of(scale_cell((phase * QUESTIONS + q).wrapping_mul(31) % CELLS), &mut out)?;
+            with alloc = cap { index.edits_of(scale_cell((phase * QUESTIONS + q).wrapping_mul(31) % CELLS), &mut out)? };
             answered += sat_u64(out.len());
         }
         phase_max = phase_max.max(index.cost().allocations - before);
@@ -528,14 +535,15 @@ fn scale_twenty_thousand_tasks_of_five_hundred_reads() -> Result<(), ReaderIndex
 fn interned_soa_reader_index_round_trip_and_memory_density() -> Result<(), ReaderIndexOverflow> {
     let mut paired = Paired::new_in(alloc(), Plant::None);
     let mut mapped = Mapped::new_in(alloc(), Plant::None);
-    let mut out_p: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());
-    let mut out_m: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());
+    let cap = alloc().local();
+    let mut out_p = guard_column(CapVec::new(), cap);
+    let mut out_m = guard_column(CapVec::new(), cap);
 
     // 4 phases of 500 tasks x 100 reads = 200,000 writes over 4,000 unique cells, plus overwrites
     // and deletions in later phases so sealing, merging, and tail shrinking are all exercised.
     let cells = 4_000u32;
     for phase in 0..4u32 {
-        paired.reserve(50_000);
+        paired.reserve(50_000)?;
         for t in phase * 500..(phase + 1) * 500 {
             let reader = scale_name(t);
             for r in 0..100u32 {
@@ -557,13 +565,17 @@ fn interned_soa_reader_index_round_trip_and_memory_density() -> Result<(), Reade
             }
         }
         // Trigger seal via a guaranteed-written cell plus 20 spread cells and verify identical answers.
-        paired.edits_of(scale_cell(0), &mut out_p)?;
-        mapped.edits_of(scale_cell(0), &mut out_m)?;
+        with alloc = cap {
+            paired.edits_of(scale_cell(0), &mut out_p)?;
+            mapped.edits_of(scale_cell(0), &mut out_m)?;
+        }
         assert_eq!(out_p.as_slice(), out_m.as_slice(), "edits_of(cell 0) must match Mapped at phase {phase}");
         for q in 0..20u32 {
             let cell = scale_cell((phase * 97 + q * 31) % cells);
-            paired.edits_of(cell, &mut out_p)?;
-            mapped.edits_of(cell, &mut out_m)?;
+            with alloc = cap {
+                paired.edits_of(cell, &mut out_p)?;
+                mapped.edits_of(cell, &mut out_m)?;
+            }
             assert_eq!(out_p.as_slice(), out_m.as_slice(), "edits_of must match Mapped exactly at phase {phase} query {q}");
         }
     }
@@ -643,14 +655,13 @@ fn bloom_wake_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         .map_err(|e| Broke::Harness(format!("Overlay::new_in failed: {e}")))?;
     let mut total_candidates = 0u64;
     let mut total_woken = 0u64;
-    let mut woken: SVec<'static, Name> = blaze_own::Vec::new_in(a);
+    let mut woken = guard_column(CapVec::new(), a.local());
     let rounds = 6 + tape.index(6, "mutation rounds");
     for _ in 0..rounds {
         let mutated_sym = tape.index(SYMBOLS, "mutated symbol");
         let delta = crate::CellDelta::masked(mod_cell, crate::ModBloom::bit_for_hash(symbol_hashes[mutated_sym]).0);
         woken.clear();
-        overlay
-            .wake_with_mask(delta, &mut woken)
+        with alloc = a.local() { overlay.wake_with_mask(delta, &mut woken) }
             .map_err(|e| Broke::Harness(format!("wake_with_mask failed: {e}")))?;
         let woken_set: BTreeSet<Name> = woken.iter().copied().collect();
         total_candidates += sat_u64(READERS_N);

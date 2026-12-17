@@ -93,7 +93,7 @@ fn file_record<'a>(
 ) -> Result<LinearGuard<CapVec<u8>, impl FnOnce(CapVec<u8>)>, PagesError> {
     let overflow = || PagesError::Total { page: content_page_of(file, bits), field: "file members" };
     let count = replacement.unwrap_or(old_members.len() / bep7::FILE_MEMBER_V7);
-    let wire_count = u32::try_from(count).map_err(|_| overflow())?.to_le_bytes();
+    let wire_count = PagesError::wire_u32(content_page_of(file, bits), "file members", count)?.to_le_bytes();
     let capacity = file_capacity(count, wire_count.len()).ok_or_else(overflow)?;
     let initial = if replacement.is_some() { capacity } else { wire_reserve::<u8>(capacity) };
     let mut record = guarded_column(initial, alloc.local());
@@ -185,7 +185,7 @@ fn directory_capacity(head: usize, sections: &[(usize, usize)]) -> Result<usize,
     for &(count, width) in sections {
         bytes = count.checked_mul(width).and_then(|n| bytes.checked_add(n)).ok_or(overflow)?;
     }
-    isize::try_from(bytes).map_err(|_| overflow)?;
+    PagesError::wire_value::<isize>(ROOT_PAGE, "directory capacity", bytes)?;
     Ok(bytes)
 }
 
@@ -260,7 +260,7 @@ fn encode_file_shard<'a>(shard: usize, files: &SMap<'_, Name, Option<ContentId>>
     }
     let mut bytes = SVec::with_capacity_in(directory_capacity(9, &[(count, NAME + 1 + ID)])?, alloc);
     bytes.extend_from_slice(FILE_SHARD_MAGIC);
-    bytes.push(u8::try_from(shard).map_err(|_| PagesError::Magic { page: ROOT_PAGE })?);
+    bytes.push(PagesError::wire_value::<u8>(ROOT_PAGE, "file shard", shard)?);
     put_count(&mut bytes, count)?;
     for (&name, digest) in files.iter() {
         if file_shard_of(name) != shard {
@@ -613,7 +613,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         }
         let mut bytes = SVec::with_capacity_in(directory_capacity(9, &[(count, NAME + 1 + ID)])?, alloc);
         bytes.extend_from_slice(FILE_SHARD_MAGIC);
-        bytes.push(u8::try_from(shard).map_err(|_| PagesError::Magic { page: ROOT_PAGE })?);
+        bytes.push(PagesError::wire_value::<u8>(ROOT_PAGE, "file shard", shard)?);
         put_count(&mut bytes, count)?;
         self.for_each_file(
             |f| file_shard_of(f) == shard,
@@ -3368,7 +3368,7 @@ where
             }
         }
     }
-    let (chunk_keys, chunk_puts) = staged.stage_dirty(alloc);
+    let (chunk_keys, chunk_puts) = staged.stage_dirty(alloc)?;
     let mut encoded = encode_changes_inner(kept, last, Some((&staged, chunk_keys)), alloc, &mut get_record, run_pages)?;
     // Drop callback captures before publishing in case a destructor unwinds.
     core::mem::drop(get_record);

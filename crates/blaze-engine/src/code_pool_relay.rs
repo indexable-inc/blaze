@@ -252,11 +252,13 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             plant: Plant::None,
         };
         with alloc = a.local() {
-            relay.askers.try_reserve_exact(opts.children).map_err(|_| RelayError::Pool(PoolError::Capacity("askers")))?;
+            relay.askers.try_reserve_exact(opts.children)
+                .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "askers", cause }))?;
             for _ in 0..opts.children {
                 relay.askers.push(Asker { end: End::Live, asked: None, got: None });
             }
-            relay.building.try_reserve_exact(opts.workers).map_err(|_| RelayError::Pool(PoolError::Capacity("building")))?;
+            relay.building.try_reserve_exact(opts.workers)
+                .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "building", cause }))?;
             relay.building.resize(opts.workers, None);
         };
         for worker in 0..opts.workers {
@@ -467,7 +469,8 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     fn fresh(&self) -> Result<CodeKey, RelayError> {
-        let ordinal = u64::try_from(self.pool.demands).map_err(|_| RelayError::Pool(PoolError::Capacity("ask ordinal")))?;
+        let count = self.pool.demands;
+        let ordinal = u64::try_from(count).map_err(|cause| RelayError::Pool(PoolError::AskOrdinal { count, cause }))?;
         Ok(CodeKey(ContentId::of(UNKEYED, &ordinal.to_le_bytes())))
     }
 
@@ -570,11 +573,9 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     fn append_actions(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
-        let alloc = self.opts.alloc.local();
-        let actions = &mut self.actions;
-        self.pool.step_into(now, event, &mut |action| {
-            with alloc = alloc { actions.push(action) };
-        }).map_err(RelayError::Pool)
+        with alloc = self.opts.alloc.local() {
+            self.pool.step(now, event, &mut self.actions).map_err(RelayError::Pool)
+        }
     }
 
     fn set(&mut self, child: Child, got: Got) -> Result<(), RelayError> {

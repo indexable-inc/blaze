@@ -101,7 +101,7 @@ use crate::engine::{Answer, CellId, Engine, Planned, SVec, Scope, Task};
 use crate::kinds::{Ask, Kinds, Out, Outcome, Ran, Refusal};
 #[cfg(doc)]
 use crate::kinds::{Failure, Recorded, TaskKind};
-use crate::last::LastAnswer;
+use crate::last::{LastAnswer, guard_column};
 use crate::readers::{Paired, ReaderIndex};
 use crate::ready::{Action, Error, Event, Facts, Host, Learned, Quiet, Ready, ReadyPlant, Returned, Stepped};
 use blaze_own::planted::Planted;
@@ -194,7 +194,7 @@ impl<'a> Job<'a> {
         let (ran, out, learned) = match self.end {
             End::Ran { ran, out, learned } => (ran, out, learned),
             End::Panicked => {
-                panicked.push(name);
+                panicked.try_push(name).map_err(|refused| refused.why)?;
                 let (ran, out) = fault(alloc);
                 (ran, out, Learned::nothing(alloc))
             }
@@ -244,11 +244,11 @@ where
     P: Pool<'a>,
     Engine<'a, S, L, R>: Sync,
 {
-    let mut actions: SVec<'a, Action> = Vec::new_in(alloc);
+    let mut actions = guard_column(CapVec::new(), alloc.local());
     let mut jobs = LinearGuard::new(CapVec::new(), |v: CapVec<Job<'a>>| v.drop_with(alloc.local()));
     let mut panicked: SVec<'a, Name> = Vec::new_in(alloc);
     let mut clock = pool.now();
-    let mut stepped = ready.step(clock, Event::Start, &mut actions)?;
+    let mut stepped = with alloc = alloc.local() { ready.step(clock, Event::Start, &mut actions)? };
     loop {
         let ready = match stepped {
             Stepped::Going(ready) => ready,
@@ -258,19 +258,22 @@ where
             }
         };
         let mut grow = None;
-        for action in actions.drain(..) {
+        for &action in actions.iter() {
             match action {
-                Action::Run { worker, task } => with alloc = alloc.local() { jobs.push(Job::new(worker, task)) },
+                Action::Run { worker, task } => with alloc = alloc.local() {
+                    jobs.try_push(Job::new(worker, task)).map_err(|refused| refused.why)?
+                },
                 Action::Grow { by } => grow = Some(by),
             }
         }
+        actions.clear();
         // R4: a growth is asked with nothing running (the core gives a Grow alone).
         if let Some(by) = grow {
             let Some(kind) = kinds.get(by.kind) else { return Err(Error::NoKind { name: by }) };
             let mut planned: SVec<'a, Planned> = Vec::new_in(alloc);
             kind.plan(Ask::Grown { by }, &mut planned).map_err(|refusal| Error::Refused { name: by, refusal })?;
             clock = later(clock, pool.now());
-            stepped = ready.step(clock, Event::Grown { by, planned: &planned }, &mut actions)?;
+            stepped = with alloc = alloc.local() { ready.step(clock, Event::Grown { by, planned: &planned }, &mut actions)? };
             continue;
         }
         if jobs.is_empty() {
@@ -295,12 +298,13 @@ where
             let Stepped::Going(ready) = going else { return Err(Error::Idle) };
             clock = later(clock, job.ended);
             let returned = job.returned(alloc, &mut panicked)?;
-            going = ready.step(clock, Event::Ran(returned), &mut actions)?;
+            going = with alloc = alloc.local() { ready.step(clock, Event::Ran(returned), &mut actions)? };
         }
         if let Some(name) = unrun {
             let Stepped::Going(ready) = going else { return Err(Error::Unrun { name }) };
             clock = later(clock, pool.now());
-            return match ready.step(clock, Event::Tick, &mut actions) {
+            let tick = with alloc = alloc.local() { ready.step(clock, Event::Tick, &mut actions) };
+            return match tick {
                 Err(error) => Err(error),
                 Ok(_) => Err(Error::Unrun { name }),
             };
@@ -329,8 +333,7 @@ where
         Some(kind) => {
             let src = host.recorded(name);
             let ran = kind.run(cx, &src, &job.task, &mut out);
-            drop(src);
-            ran
+            src.finish_run(ran)
         }
         None => Ran::Failed(Refusal::Unknown { name }),
     };

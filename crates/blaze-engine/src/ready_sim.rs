@@ -44,12 +44,13 @@ use ::alloc::vec::Vec as StdVec;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name};
 use blaze_id::ContentId;
-use blaze_own::Vec;
+use blaze_own::{Vec, cap::Vec as CapVec};
 use blaze_sim::{Broke, Broken, Config as SimConfig, Tape, check, controls};
 
 use crate::code_pool::{Time, Worker};
 use crate::engine::{Answer, Buffer, CellDigests, CellId, Edit, Engine, EngineError, Finished, Plant as EnginePlant, Planned, Row, SVec, Stage, Stands, Task, Tools};
 use crate::LastError;
+use crate::last::guard_column;
 use crate::kinds::{Ask, Defines, Failure, KindFacts, KindTable, Kinds, Out, Outcome, Ran, Recorded, Refusal, Source, TaskKind};
 use crate::overlay::RowFacts;
 use crate::pages::bep7::sat_u32;
@@ -135,16 +136,18 @@ impl TaskKind<'static> for Model<'_> {
         // The body's own read list, placed as a body check's is (blaze-cli engine_bodies.rs
         // `row_of`, D187): computed over today's digests, then held to the host at once
         // ([`Recorded::placed`]: a read not final is a need, one with another digest is K1).
-        let mut placed: SVec<'static, (CellId, ContentId)> = Vec::new_in(alloc());
+        let mut placed = guard_column(CapVec::new(), alloc().local());
         for (read, digest) in done.reads.iter() {
             if let Some((_, made)) = made_cells.iter().find(|(id, _)| id == read) {
                 if made != digest {
                     return Ran::Failed(Refusal::ReadTwoDigests { name, read: *read });
                 }
-                src.read_made(*read, *digest);
+                if let Err(refusal) = src.read_made(*read, *digest) {
+                    return Ran::Failed(refusal);
+                }
                 continue;
             }
-            placed.push((*read, *digest));
+            with alloc = alloc().local() { placed.push((*read, *digest)) };
         }
         if let Err(refusal) = src.placed(&placed) {
             return Ran::Failed(refusal);
@@ -174,7 +177,9 @@ impl TaskKind<'static> for Model<'_> {
                     Err(refusal) => return Ran::Failed(refusal),
                 },
             };
-            out.make(made.planned, made.done.key, outcome, made.done.findings);
+            if let Err(refusal) = out.make(made.planned, made.done.key, outcome, made.done.findings) {
+                return Ran::Failed(refusal);
+            }
         }
         let reads = match src.reads() {
             Ok(reads) => reads,
@@ -255,23 +260,24 @@ pub(crate) fn ready_request(
         .map_err(|error| Stop::Ready(Error::Engine(error)))?;
     let options = Options { alloc: alloc(), workers: 1 + tape.index(4, "workers"), kinds: table, limits };
     let ready = Ready::new(engine, options, planted.plant).map_err(Stop::Ready)?;
-    let mut actions: SVec<'static, Action> = Vec::new_in(alloc());
+    let mut actions = guard_column(CapVec::new(), alloc().local());
     let mut running: StdVec<(Worker, Task)> = StdVec::new();
     let mut growing: Option<Name> = None;
     let mut time = 0u64;
-    let mut stepped = ready.step(Time(time), Event::Start, &mut actions);
+    let mut stepped = with alloc = alloc().local() { ready.step(Time(time), Event::Start, &mut actions) };
     loop {
         let ready = match stepped {
             Ok(Stepped::Going(ready)) => ready,
             Ok(Stepped::Quiet(quiet)) => return quiet.finish().map_err(|error| Stop::Ready(Error::Engine(error))),
             Err(error) => return Err(Stop::Ready(error)),
         };
-        for action in actions.drain(..) {
+        for &action in actions.iter() {
             match action {
                 Action::Run { worker, task } => running.push((worker, task)),
                 Action::Grow { by } => growing = Some(by),
             }
         }
+        actions.clear();
         time += 1;
         if let Some(by) = growing.take() {
             let Some(model) = models.iter().find(|model| model.facts.kind == by.kind) else {
@@ -279,7 +285,7 @@ pub(crate) fn ready_request(
             };
             let mut planned: SVec<'static, Planned> = Vec::new_in(alloc());
             <Model<'_> as TaskKind<'static>>::plan(model, Ask::Grown { by }, &mut planned).map_err(|refusal| Stop::Harness(format!("{refusal}")))?;
-            stepped = ready.step(Time(time), Event::Grown { by, planned: &planned }, &mut actions);
+            stepped = with alloc = alloc().local() { ready.step(Time(time), Event::Grown { by, planned: &planned }, &mut actions) };
             continue;
         }
         if running.is_empty() {
@@ -302,8 +308,7 @@ pub(crate) fn ready_request(
                 Some(kind) => {
                     let src = host.recorded(name);
                     let ran = kind.run(&(), &src, &task, &mut out);
-                    drop(src);
-                    ran
+                    src.finish_run(ran)
                 }
                 None => Ran::Failed(Refusal::Unknown { name }),
             };
@@ -313,7 +318,7 @@ pub(crate) fn ready_request(
             *counts.parks.entry(name).or_default() += 1;
         }
         let returned = Returned { worker, name, ran, out, took: Time(1), learned };
-        stepped = ready.step(Time(time), Event::Ran(returned), &mut actions);
+        stepped = with alloc = alloc().local() { ready.step(Time(time), Event::Ran(returned), &mut actions) };
     }
 }
 
@@ -675,11 +680,13 @@ fn timer_expires_at_saturated_deadline() {
     let kinds = KindTable::new(&[KindFacts { kind: name.kind, stage: phase.stage, grows_into: None }]).expect("kind");
     let options = Options { alloc: alloc(), workers: 1, kinds, limits: Limits::SHIPPED };
     let ready = Ready::new(engine, options, ReadyPlant::None).expect("ready");
-    let mut actions = Vec::new_in(alloc());
-    let Stepped::Going(ready) = ready.step(Time(u64::MAX - 1), Event::Start, &mut actions).expect("start") else {
+    let mut actions = guard_column(CapVec::new(), alloc().local());
+    let started = with alloc = alloc().local() { ready.step(Time(u64::MAX - 1), Event::Start, &mut actions) };
+    let Stepped::Going(ready) = started.expect("start") else {
         panic!("the outline must be running");
     };
-    assert!(matches!(ready.step(Time(u64::MAX), Event::Tick, &mut actions), Err(Error::Deadline { .. })));
+    let tick = with alloc = alloc().local() { ready.step(Time(u64::MAX), Event::Tick, &mut actions) };
+    assert!(matches!(tick, Err(Error::Deadline { .. })));
 }
 
 /// Expected: "test ready_sim::ready_answers_as_the_phase_driver ... ok".

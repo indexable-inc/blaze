@@ -17,7 +17,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, LinearGuard, SharedAlloc};
 
 use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, try_guarded_column};
 use crate::overlay::{RowFacts, Work};
 use crate::pages::bep7::sat_u32;
 use crate::pages::{Header, PagesError, StoredDefines, StoredGenReads, StoredReads, StoredRow, VerifiedPage};
@@ -47,8 +47,7 @@ pub trait StoredPages: Sync {
     fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError>;
     /// [`StoredPages::page`] asked for `ask`'s purpose: a driver that counts its asks tells them
     /// by it (blaze-cli engine_answer.rs `AskedByKind`), so a growth names its reader.
-    fn page_for(&self, name: Name, ask: Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-        let _ = ask;
+    fn page_for(&self, name: Name, _ask: Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
         self.page(name)
     }
     /// Global `BEXT` [`TaskTable`](crate::TaskTable) for compact `BER7`/`BEP7` roots; `Ok(None)`
@@ -201,9 +200,9 @@ impl<'a> Answer<'a> {
 
     fn row_header(&self, name: Name) -> Result<Option<(RowFacts, u32, u32)>, LastError> {
         let owned = |row: &Row<'_>| {
-            let count = |len: usize, column| u32::try_from(len)
-                .map_err(|_| LastError::CertificateCount { task: name, column, previous: u32::MAX });
-            Ok((RowFacts::of(row), count(row.reads.len(), "reads")?, count(row.defines.len(), "defines")?))
+            let reads = LastError::row_count(name, "reads", row.reads.len())?;
+            let defines = LastError::row_count(name, "defines", row.defines.len())?;
+            Ok((RowFacts::of(row), reads, defines))
         };
         if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
             return slot.as_ref().map(owned).transpose();
@@ -428,8 +427,7 @@ impl<'a> LastAnswer for Answer<'a> {
         Self: 'r;
 
     fn refusal(&self) -> Option<LastError> {
-        // Direct Work::apply_to cannot return an audit failure. Keep it sticky
-        // for the next request as well as for explicit read_audit callers.
+        // A failed fold remains visible to the next request and to read_audit callers.
         if let Some(Err(error)) = &self.read_audit {
             return Some(*error);
         }
@@ -532,10 +530,10 @@ impl<'a> LastAnswer for Answer<'a> {
             facts.file = planned.file;
             facts.source = planned.source;
         }
-        let mut reads = guarded_column(stored.reads_len(), alloc);
-        reads.extend_from_iter(MemReads::stored(&stored, tasks));
+        let mut reads = try_guarded_column(stored.reads_len(), alloc)?;
+        reads.try_extend_from_iter(MemReads::stored(&stored, tasks))?;
         let defs = stored.defines();
-        let mut defines = guarded_column(defs.len(), alloc);
+        let mut defines = try_guarded_column(defs.len(), alloc)?;
         for (cell, digest) in defs {
             defines.push((cell, CellDigest::of(&digest)));
         }
@@ -716,11 +714,11 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn readers(&self, cell: CellId) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
+        let mut out = try_guarded_column(0, alloc)?;
         // A page-backed answer can also carry an eager in-memory index from an earlier fold.
         // Both describe the same base, so combine them before applying the request's delta.
         if let Some(readers) = self.readers.get(&cell) {
-            out.extend_from_iter(readers.iter().copied());
+            out.try_extend_from_iter(readers.iter().copied())?;
         }
         if let Some(stored) = self.stored {
             // On its cell's own page (pages.rs `readers_slot`), not its task's.
@@ -731,20 +729,20 @@ impl<'a> LastAnswer for Answer<'a> {
                         let id = crate::TaskId(raw_id);
                         // Untouched pages may still list retired readers, whose raw names remain.
                         if let Some(name) = tasks.name_of(id) {
-                            out.push(name);
+                            out.try_push(name).map_err(|r| r.why)?;
                         } else if tasks.raw_name_of(id).is_none() {
                             return Err(LastError::NoName { what: "a reader", id: raw_id });
                         }
                     }
                 } else {
-                    out.extend_from_iter(page.readers(&cell));
+                    out.try_extend_from_iter(page.readers(&cell))?;
                 }
             }
         }
         crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
         out.dedup();
         if let Some(delta) = self.work.as_ref().and_then(|work| work.readers.edits_of(cell)) {
-            crate::readers::merge_readers(&mut *out, delta.iter(), |v, len, value| v.resize(len, value));
+            crate::readers::merge_readers(&mut out, delta.iter())?;
         }
         Ok(LinearGuard::dismiss(out))
     }
@@ -826,19 +824,19 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn file_tasks(&self, file: Name) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
+        let mut out = try_guarded_column(0, alloc)?;
         if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
             if let Some(names) = slot {
-                out.extend_from_iter(names.iter().copied());
+                out.try_extend_from_iter(names.iter().copied())?;
             }
         } else if let Some(names) = self.by_file.get(&file) {
-            out.extend_from_iter(names.iter().copied());
+            out.try_extend_from_iter(names.iter().copied())?;
         } else if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
-                out.extend_from_iter(page.file_tasks_with_tasks(file, self.task_table()?));
+                out.try_extend_from_iter(page.file_tasks_with_tasks(file, self.task_table()?))?;
                 crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
             } else {
-                out.extend_from_iter(page.file_tasks(file));
+                out.try_extend_from_iter(page.file_tasks(file))?;
             }
         }
         Ok(LinearGuard::dismiss(out))
@@ -855,9 +853,9 @@ impl<'a> LastAnswer for Answer<'a> {
             None
         };
         if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
-            let mut out = guarded_column(0, alloc);
+            let mut out = try_guarded_column(0, alloc)?;
             if let Some(names) = slot {
-                out.reserve(names.len());
+                out.try_reserve(names.len())?;
                 for &name in names.iter() {
                     out.push((name, row_key(name).flatten()));
                 }
@@ -865,17 +863,17 @@ impl<'a> LastAnswer for Answer<'a> {
             return Ok(Some(LinearGuard::dismiss(out)));
         }
         if let Some(names) = self.by_file.get(&file) {
-            let mut out = guarded_column(names.len(), alloc);
+            let mut out = try_guarded_column(names.len(), alloc)?;
             for &name in names.iter() {
                 out.push((name, row_key(name).flatten()));
             }
             return Ok(Some(LinearGuard::dismiss(out)));
         }
-        let mut out = guarded_column(0, alloc);
+        let mut out = try_guarded_column(0, alloc)?;
         if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
                 let (cap, members) = page.file_member_keys_with_tasks_counted(file, self.task_table()?);
-                out.reserve(cap);
+                out.try_reserve(cap)?;
                 for (name, page_key) in members {
                     let key = match row_key(name) {
                         Some(overridden) => overridden,
@@ -886,7 +884,7 @@ impl<'a> LastAnswer for Answer<'a> {
                 crate::readers::canonicalize(&mut out, alloc, |&(name, _)| crate::readers::name_order(name))?;
             } else {
                 let members = page.file_member_keys(file);
-                out.reserve(members.len());
+                out.try_reserve(members.len())?;
                 for (name, page_key) in members {
                     let key = match row_key(name) {
                         Some(overridden) => overridden,
@@ -916,19 +914,19 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn owed(&self) -> Result<Vec<Planned>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        out.extend_from_iter(self.current_owed_tasks().values().copied());
+        let mut out = try_guarded_column(0, alloc)?;
+        out.try_extend_from_iter(self.current_owed_tasks().values().copied())?;
         Ok(LinearGuard::dismiss(out))
     }
 
     fn owed_cells(&self) -> Result<Vec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        out.extend_from_iter(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))));
+        let mut out = try_guarded_column(0, alloc)?;
+        out.try_extend_from_iter(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))))?;
         Ok(LinearGuard::dismiss(out))
     }
 
     fn with_findings(&self) -> Result<Vec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
-        let mut rows = guarded_column(self.with_findings.len(), alloc);
+        let mut rows = try_guarded_column(self.with_findings.len(), alloc)?;
         for &name in self.with_findings.iter() {
             let count = match self.work.as_ref().and_then(|work| work.rows.get(&name)) {
                 Some(slot) => slot.as_ref().map(|row| row.findings),

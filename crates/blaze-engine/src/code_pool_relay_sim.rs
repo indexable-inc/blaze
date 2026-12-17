@@ -540,7 +540,6 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     let mut makes: BTreeMap<usize, usize> = BTreeMap::new();
     let mut now: u64 = 1;
     let mut spawns_left = total_spawns;
-    let mut total_answered = 0usize;
 
     let drain_jobs = |relay: &mut Relay<'static, Order, Refusal>,
                       inflight: &mut Vec<(Worker, CodeKey, Order)>,
@@ -714,7 +713,6 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                         if seen != expected {
                             return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
                         }
-                        total_answered += 1;
                     }
                 }
             }
@@ -775,7 +773,6 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                         if seen != expected {
                             return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
                         }
-                        total_answered += 1;
                     }
                 }
             }
@@ -785,7 +782,6 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
             relayed(relay.exited(Time(now), Child(s)))?;
         }
     }
-    let _ = total_answered;
     // Zero leaked child slots or dangling waits once all incarnations exit and workers drain.
     match relay.next_wait() {
         None => Ok(()),
