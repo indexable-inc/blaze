@@ -1,8 +1,8 @@
 {
   "crate": "blaze-launch-rt",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 3956,
+  "wave": 5,
+  "last_pr": 4015,
   "fixed": [
     {
       "pr": 3867,
@@ -109,6 +109,70 @@
         "crates/blaze-launch-rt/src/tier0_dispatch.rs",
         "crates/blaze-launch-rt/src/zygote.rs"
       ]
+    },
+    {
+      "pr": 4015,
+      "lane": "H124",
+      "severity": "P0",
+      "summary": "Complete Miri-grade line-by-line unsafe audit across all 55 unsafe-bearing files (1,089 unsafe lines) in blaze-launch-rt",
+      "mechanism": "Audited every unsafe block, fn, and trait impl across all 55 files with unsafe in crates/blaze-launch-rt/src: fixed jit_atexit C ABI mismatch via zero-arg trampoline and aligned bind_tests.rs; bound native descriptor reads/relocation writes and added synchronized lazy native initializer wait/reentry state in table.rs; added GotPageRwGuard::finish() error propagation in overlay.rs; snapshotted ordinary bundle files into private immutable anonymous mappings and shared verified mappings without redundant double-copies; added bounded DWARF CIE/FDE CFI instruction validation in records.rs; replaced getenv borrowed pointers with owned snapshots; hardened handle_osr_poll_fault as unsafe fn with Darwin sigaltstack bounds, unified poll validation/CAS retry/race-free lazy poll-page binding; replaced x86-64 observe count stub push/pop rax with caller-saved r10d; projected atomic fields directly on SHM/telemetry cells; restored 4096-byte patch coalescing excluding retired ranges and deferred retirement recording in sys.rs; added transactional SIGCHLD install/restore and per-fork macOS framework revalidation in zygote.rs; tracked pending gate flags for commit_gate, restricted Memory::write to registered TLS regions, preserved rewritten argv provenance in bin_remap.rs, separated self-interruption from cross-thread channel contention in fault_report.rs, and added RAII pthread key cleanup in thread_locals.rs.",
+      "files": [
+        "crates/blaze-launch-rt/src/arch.rs",
+        "crates/blaze-launch-rt/src/bundle_mmap.rs",
+        "crates/blaze-launch-rt/src/bundle_native.rs",
+        "crates/blaze-launch-rt/src/bzex.rs",
+        "crates/blaze-launch-rt/src/code_unwind.rs",
+        "crates/blaze-launch-rt/src/drive.rs",
+        "crates/blaze-launch-rt/src/embed.rs",
+        "crates/blaze-launch-rt/src/exec.rs",
+        "crates/blaze-launch-rt/src/fault.rs",
+        "crates/blaze-launch-rt/src/hot_blob.rs",
+        "crates/blaze-launch-rt/src/jit_debug.rs",
+        "crates/blaze-launch-rt/src/jit_telemetry.rs",
+        "crates/blaze-launch-rt/src/libc_interpose.rs",
+        "crates/blaze-launch-rt/src/native_lib.rs",
+        "crates/blaze-launch-rt/src/observe.rs",
+        "crates/blaze-launch-rt/src/overlay.rs",
+        "crates/blaze-launch-rt/src/perf_map.rs",
+        "crates/blaze-launch-rt/src/poll.rs",
+        "crates/blaze-launch-rt/src/poll_tests.rs",
+        "crates/blaze-launch-rt/src/records.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/bin_remap.rs",
+        "crates/blaze-launch-rt/src/run_mode/bind.rs",
+        "crates/blaze-launch-rt/src/run_mode/bind_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/entry_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/fault_report.rs",
+        "crates/blaze-launch-rt/src/run_mode/hot_patch_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process.rs",
+        "crates/blaze-launch-rt/src/run_mode/thread_locals.rs",
+        "crates/blaze-launch-rt/src/sample.rs",
+        "crates/blaze-launch-rt/src/sample/linux.rs",
+        "crates/blaze-launch-rt/src/sample/macos.rs",
+        "crates/blaze-launch-rt/src/sample/register.rs",
+        "crates/blaze-launch-rt/src/sample/tests.rs",
+        "crates/blaze-launch-rt/src/shm_jit_ring.rs",
+        "crates/blaze-launch-rt/src/signals.rs",
+        "crates/blaze-launch-rt/src/signals_tests.rs",
+        "crates/blaze-launch-rt/src/stub_wait.rs",
+        "crates/blaze-launch-rt/src/symbolize.rs",
+        "crates/blaze-launch-rt/src/symbols.rs",
+        "crates/blaze-launch-rt/src/sys.rs",
+        "crates/blaze-launch-rt/src/sys/tests.rs",
+        "crates/blaze-launch-rt/src/table.rs",
+        "crates/blaze-launch-rt/src/telemetry.rs",
+        "crates/blaze-launch-rt/src/tests.rs",
+        "crates/blaze-launch-rt/src/threads.rs",
+        "crates/blaze-launch-rt/src/tls.rs",
+        "crates/blaze-launch-rt/src/unwind.rs",
+        "crates/blaze-launch-rt/src/unwind_pairs_tests.rs",
+        "crates/blaze-launch-rt/src/unwind_reg.rs",
+        "crates/blaze-launch-rt/src/unwind_reg_tests.rs",
+        "crates/blaze-launch-rt/src/viewer.rs",
+        "crates/blaze-launch-rt/src/waits.rs",
+        "crates/blaze-launch-rt/src/waits/tests.rs",
+        "crates/blaze-launch-rt/src/zygote.rs"
+      ]
     }
   ],
   "open": [
@@ -130,6 +194,7 @@
     "Exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks are fixed (#3867).",
     "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880).",
     "Full 86/86 file audit complete with icache/unwind publication order, AArch64 LDAR, telemetry ring lifetime/CAS safety, OSR/signal/sampling hardening, and O(N^2) removal (#3921).",
-    "Cross-crate JIT seam audit with blaze-run and blaze-tier complete: SHM ring layout/masking/Acquire-Release pairing verified and rollover/retry-claim races fixed; FirstCall wake draining, stale promotion rejection, executing-ISA/overlay/record-pool/OSR-home/outside-symbol/BZEX-unwind validation, and observe/zygote callback safety enforced (#3956)."
+    "Cross-crate JIT seam audit with blaze-run and blaze-tier complete: SHM ring layout/masking/Acquire-Release pairing verified and rollover/retry-claim races fixed; FirstCall wake draining, stale promotion rejection, executing-ISA/overlay/record-pool/OSR-home/outside-symbol/BZEX-unwind validation, and observe/zygote callback safety enforced (#3956).",
+    "Miri-grade line-by-line unsafe audit complete across all 55 unsafe-bearing files (1,089 unsafe lines): fixed atexit ABI, lazy native-init synchronization, GOT mprotect restoration, anonymous immutable bundle snapshots, bounded DWARF CFI validation, Darwin sigaltstack OSR bounds, x86-64 observe stub stack invariance, atomic SHM/telemetry cell projections, pending gate tracking, TLS write scoping, bin_remap provenance, fault_report self-interruption vs contention, and SAFETY documentation across all modules (#4015)."
   ]
 }

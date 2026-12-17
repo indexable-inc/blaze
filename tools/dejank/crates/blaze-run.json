@@ -1,8 +1,8 @@
 {
   "crate": "blaze-run",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 3956,
+  "wave": 5,
+  "last_pr": 4015,
   "fixed": [
     {
       "pr": 3867,
@@ -89,6 +89,7 @@
   "conclusions": [
     "JIT scheduler OSR queue leak and shutdown teardown (TierUpStatus::Closing) are hardened (#3867, #3880).",
     "Full 50/50 file audit complete: Plan::done() is O(1) (#3891), quadratic cliffs eliminated, and framing/state-machine invariants enforced across all modules (#3921).",
-    "All 27 BrandedAlloc::new call sites across 8 files migrated to generative BrandedAlloc::scope (0 remaining) and cross-crate wire/protocol/FirstCall/oscall seams with blaze-launch-rt and blaze-tier verified (#3956)."
+    "All 27 BrandedAlloc::new call sites across 8 files migrated to generative BrandedAlloc::scope (0 remaining) and cross-crate wire/protocol/FirstCall/oscall seams with blaze-launch-rt and blaze-tier verified (#3956).",
+    "Miri-grade unsafe audit verified #![forbid(unsafe_code)] across crates/blaze-run/src/**: 0 unsafe blocks/fns/impls (all 3 unsafe keyword matches in jit_sched.rs, pgo_warmup.rs, and zygote.rs are doc comments) (#4015)."
   ]
 }
