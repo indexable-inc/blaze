@@ -1309,7 +1309,7 @@ mod chunk_tests {
     };
 
     #[test]
-    fn lint_findings_follow_the_source_across_reconciliation() {
+    fn lint_findings_follow_the_source_across_reconciliation() -> Result<(), crate::CliError> {
         let alloc = blaze_own::testing::heap().shared();
         let frame = Frame::with_reserve(1 << 20, Tag::Query).expect("test frame");
         let outline = |slot: u8, path: &[u8], edition: u8| {
@@ -1332,14 +1332,15 @@ mod chunk_tests {
             relinted: std::vec::Vec::new(), units: 1, cost: (0, Cost::NONE),
         }));
         let files = [outline(1, b"data.txt", blaze_drive::record::DATA_FILE), src];
-        let mut lines = Lines::new_in(alloc);
+        let mut lines = Lines::builder_in(alloc);
         assert!(matches!(stage.lines(name, &files[..1], &mut lines, &frame), Err(EngineCheckError::Unplaced { .. })));
-        assert!(lines.blocks().next().is_none());
+        assert!(lines.validated()?.blocks().next().is_none());
         stage.lines(name, &files, &mut lines, &frame).expect("place lint");
+        let lines = lines.validated()?;
         let (_, block) = lines.blocks().next().expect("lint block");
         assert!(block.windows(b"src/lib.rs".len()).any(|bytes| bytes == b"src/lib.rs"));
 
-        let mut rejected = Lines::new_in(alloc);
+        let mut rejected = Lines::builder_in(alloc);
         stage.made[0].record.findings[0].4 = 5;
         assert!(matches!(stage.lines(name, &files, &mut rejected, &frame), Err(EngineCheckError::Unplaced { .. })));
         stage.made[0].record.findings[0].4 = 4;
@@ -1347,7 +1348,8 @@ mod chunk_tests {
         assert!(matches!(stage.lines(name, &files, &mut rejected, &frame), Err(EngineCheckError::Unplaced { .. })));
         stage.made[0].record.findings.clear();
         stage.lines(name, &files[..1], &mut rejected, &frame).expect("empty ranges need no source");
-        assert!(rejected.blocks().next().is_none());
+        assert!(rejected.validated()?.blocks().next().is_none());
+        Ok(())
     }
 
     #[test]

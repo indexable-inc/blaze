@@ -63,14 +63,14 @@ fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> Result<(std
     for (path, text) in now {
         root.publish(&cx, &Path::new(path).unwrap(), Content::bytes(text.as_bytes()), Durable::No).unwrap();
     }
-    let mut lines = Lines::new_in(alloc);
+    let mut lines = Lines::builder_in(alloc);
     for (n, (path, made_in, needle)) in findings.iter().enumerate() {
         let (at, chain) = place_of(made_in, needle, frame);
         let name = Name::new(Kind::BodyCheck, ContentId([u8::try_from(n).expect("fixture id fits u8") + 1; 32]));
         lines.placed_tokens(name, crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
     }
     let mut shown = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
-    let tally = print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out)?;
+    let tally = print_all(&cx, &root, lines.validated()?.blocks(), &mut shown, alloc, frame, &out)?;
     Ok((io.script(|host| host.out.clone()).expect("simulated stdout"), tally))
 }
 
@@ -203,7 +203,7 @@ fn printed_rows(units: &[ViewUnit<'_>], rows: &[(u32, bool)], viewed: bool, fold
     let alloc = blaze_own::testing::heap().shared();
     root.publish(&cx, &Path::new("b.rs").unwrap(), Content::bytes(B_RS.as_bytes()), Durable::No).unwrap();
     let base = Name::new(Kind::BodyCheck, ContentId([1; 32]));
-    let mut lines = Lines::new_in(alloc);
+    let mut lines = Lines::builder_in(alloc);
     for (at, holds) in rows.iter().copied() {
         let name = if at == 0 { base } else { Name::new(Kind::BodyCheck, ContentId([u8::try_from(at).expect("fixture id fits u8") + 1; 32])) };
         if !holds {
@@ -216,6 +216,7 @@ fn printed_rows(units: &[ViewUnit<'_>], rows: &[(u32, bool)], viewed: bool, fold
         lines.placed_tokens(name, crate::work::SYNTAX, place, b"b.rs", chain, EDITION, b"expected an expression");
     }
     let mut shown = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
+    let Ok(lines) = lines.validated() else { panic!("invalid diagnostic fixture") };
     let tally = match fold {
         true => print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out).unwrap(),
         false => print_all_each_row(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out).unwrap(),
@@ -276,14 +277,14 @@ fn a_body_one_unit_reaches_prints_as_before() {
 /// The record round trip: a block opened by a VIEW entry is read back whole, and its forms
 /// before D191 are refused by name (rule 26).
 #[test]
-fn a_view_entry_round_trips_and_older_forms_are_refused() {
+fn a_view_entry_round_trips_and_older_forms_are_refused() -> Result<(), crate::CliError> {
     let alloc = blaze_own::testing::heap().shared();
     let base = Name::new(Kind::BodyCheck, ContentId([1; 32]));
     let row = Name::new(Kind::BodyCheck, ContentId([2; 32]));
-    let mut lines = Lines::new_in(alloc);
+    let mut lines = Lines::builder_in(alloc);
     lines.view(row, base, 1, &LIB_AND_TESTS);
     lines.note(row, Class::Head, b"a head");
-    let (_, bytes) = lines.record();
+    let (_, bytes) = lines.validated()?.record();
     let last = decode(&bytes, alloc).expect("the record reads back");
     let block = last.block(row).expect("the row's block");
     let mut heads: std::vec::Vec<std::string::String> = std::vec::Vec::new();
@@ -292,4 +293,5 @@ fn a_view_entry_round_trips_and_older_forms_are_refused() {
     let mut older = bytes.to_vec();
     older[..4].copy_from_slice(b"BEF7");
     assert!(decode(&older, alloc).is_err(), "BEF7 is refused");
+    Ok(())
 }

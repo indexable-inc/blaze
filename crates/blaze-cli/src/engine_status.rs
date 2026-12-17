@@ -1,6 +1,6 @@
 //! A stopped or asked `blaze engine-check` says where it stands (rules 15, 16, 18): SIGTERM or
 //! SIGINT stops it, its status written to the profile and to stderr and the process ended with
-//! a typed status within [`STOP_BOUND`]; SIGINFO (macOS's Ctrl-T) or SIGUSR1 writes the status
+//! a typed status within [`blaze_driver::status::STOP_BOUND`]; SIGINFO (macOS's Ctrl-T) or SIGUSR1 writes the status
 //! and the check goes on; `--status-every <seconds>` writes one compact line each interval.
 //!
 //! The parts:
@@ -14,7 +14,7 @@
 //! - [`Watch`]: the watcher's sans-IO core (rule 14), a function of the time and the requests.
 //! - [`watched`]: its thin shell, a scoped thread that wakes every [`TICK`] (rule 18), runs
 //!   only when a signal can ask or a line is due. When the workers reach no scheduling point
-//!   in [`STOP_BOUND`], it writes the stop from the counters, names each task that did not
+//!   in [`blaze_driver::status::STOP_BOUND`], it writes the stop from the counters, names each task that did not
 //!   stop, and ends the process with `Exit::StopStalled`.
 //!
 //! The signals' handlers only store into [`Requests`] (blaze-core run_signals.rs `Asked`),
@@ -36,6 +36,12 @@ use bstd::procs::{By, Requests};
 use bstd::sync::CachePadded;
 use bstd::Cx;
 
+use blaze_driver::phase_memory::Gb;
+use blaze_driver::status::ns;
+#[cfg(test)]
+pub(crate) use blaze_driver::status::STOP_BOUND;
+pub(crate) use blaze_driver::status::{Act, CoordinatorOp, Label, Watch};
+
 use crate::engine_memory::AtEnd;
 
 /// Why engine_status.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
@@ -56,65 +62,18 @@ impl bstd::error::Why for Ignore {
 
 /// Running tasks the board names at once: past it a task is counted, never named.
 pub(crate) const SLOTS: usize = 256;
-/// The bytes of a task's label kept (cut at a character).
-const LABEL: usize = 96;
 /// How many running tasks the status names, the longest first.
 pub(crate) const LONGEST: usize = 10;
 /// Maximum completed slow items kept on [`Board`] for the dashboard's bottom strip.
 pub(crate) const TOP_SLOWEST: usize = blaze_screen::MAX_SLOWEST;
 /// Minimum completed task duration (200 ms, in ns) before updating the cold-path slowest ring.
 pub(crate) const SLOW_ITEM_MIN_NS: u64 = 200_000_000;
-/// From a stop asked to the process ended, at most (the brief's 2 s).
-pub(crate) const STOP_BOUND: Duration = Duration::from_secs(2);
 /// The watcher's wake: responsive enough for live TUI updates and prompt signal observation.
 const TICK: Duration = Duration::from_millis(25);
 /// The status text's most bytes, on the watcher's stack.
 const TEXT: usize = 32 << 10;
 /// The watcher's context's scratch.
 const WATCH_SCRATCH: usize = 1 << 20;
-
-/// A task's label as the status prints it: inline, so a slot allocates nothing.
-#[derive(Clone, Copy)]
-pub(crate) struct Label {
-    bytes: [u8; LABEL],
-    len: u8,
-}
-
-impl Label {
-    pub(crate) const EMPTY: Label = Label { bytes: [0; LABEL], len: 0 };
-
-    /// `text`, cut at the last character that fits.
-    pub(crate) fn of(text: &str) -> Label {
-        let mut label = Label::EMPTY;
-        let _ = label.write_str(text);
-        label
-    }
-
-    /// `value` as `{:?}` prints it, cut as [`Label::of`].
-    pub(crate) fn debug(value: &impl fmt::Debug) -> Label {
-        let mut label = Label::EMPTY;
-        let _ = write!(label, "{value:?}");
-        label
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        // Whole characters alone are written (`write_str`): the bytes are UTF-8.
-        self.bytes.get(..usize::from(self.len)).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
-    }
-}
-
-impl fmt::Write for Label {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let at = usize::from(self.len);
-        let room = LABEL.checked_sub(at).ok_or(fmt::Error)?;
-        let prefix = bstd::safety::truncate_utf8(text, room);
-        let end = at + prefix.len();
-        let len = u8::try_from(end).map_err(|_| fmt::Error)?;
-        self.bytes.get_mut(at..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
-        self.len = len;
-        if prefix.len() < text.len() { Err(fmt::Error) } else { Ok(()) }
-    }
-}
 
 /// A test's plant (rule 23): a request made by the board itself when `stage` has done `done`
 /// tasks, deterministic on one worker.
@@ -257,99 +216,6 @@ impl SlowestRing {
 pub(crate) enum Claim {
     Driver = 1,
     Watcher = 2,
-}
-
-/// Work on the coordinator thread, including gaps between worker phases and post-drive commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum CoordinatorOp {
-    Idle = 0,
-    Planning,
-    AdmitPipeline,
-    Dispatch,
-    CollectWait,
-    Merge,
-    PutPhase,
-    FlushStore,
-    ServeFound,
-    NextPhase,
-    PhaseArena,
-    Finish,
-    MakeLines,
-    PrintAnswer,
-    SaveAnswer,
-    CommitStore,
-}
-
-impl CoordinatorOp {
-    /// Four low bits hold the operation (`0..=15`); the remaining bits hold exact nanoseconds for
-    /// commands lasting up to ~36 years. Saturate rather than wrap beyond that range.
-    fn pack(self, now_ns: u64) -> u64 {
-        let tag = match self {
-            Self::Idle => 0,
-            Self::Planning => 1,
-            Self::AdmitPipeline => 2,
-            Self::Dispatch => 3,
-            Self::CollectWait => 4,
-            Self::Merge => 5,
-            Self::PutPhase => 6,
-            Self::FlushStore => 7,
-            Self::ServeFound => 8,
-            Self::NextPhase => 9,
-            Self::PhaseArena => 10,
-            Self::Finish => 11,
-            Self::MakeLines => 12,
-            Self::PrintAnswer => 13,
-            Self::SaveAnswer => 14,
-            Self::CommitStore => 15,
-        };
-        (now_ns.min(u64::MAX >> 4) << 4) | tag
-    }
-
-    fn unpack(packed: u64) -> (Self, u64) {
-        let op = match packed & 15 {
-            0 => Self::Idle,
-            1 => Self::Planning,
-            2 => Self::AdmitPipeline,
-            3 => Self::Dispatch,
-            4 => Self::CollectWait,
-            5 => Self::Merge,
-            6 => Self::PutPhase,
-            7 => Self::FlushStore,
-            8 => Self::ServeFound,
-            9 => Self::NextPhase,
-            10 => Self::PhaseArena,
-            11 => Self::Finish,
-            12 => Self::MakeLines,
-            13 => Self::PrintAnswer,
-            14 => Self::SaveAnswer,
-            15 => Self::CommitStore,
-            _ => Self::Idle,
-        };
-        (op, packed >> 4)
-    }
-
-    /// Concise lowercase label for the live dashboard hint when no worker slots are active.
-    const fn hint_label(self) -> &'static str {
-        match self {
-            Self::Idle => "",
-            Self::Planning => "planning",
-            Self::AdmitPipeline => "admitting pipeline",
-            Self::Dispatch => "dispatching",
-            Self::CollectWait => "waiting on scripts",
-            Self::Merge => "merging phase",
-            Self::PutPhase => "writing phase records",
-            Self::FlushStore => "flushing store",
-            Self::ServeFound => "serving discovered files",
-            Self::NextPhase => "next phase",
-            Self::PhaseArena => "reclaiming phase arena",
-            Self::Finish => "finishing engine",
-            Self::MakeLines => "rendering diagnostics",
-            Self::PrintAnswer => "printing answer",
-            Self::SaveAnswer => "saving answer",
-            Self::CommitStore => "committing store",
-        }
-    }
 }
 
 /// Stage-end memory and phase-arena recordings kept under one lock on [`Board`].
@@ -1059,59 +925,6 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     writeln!(into)
 }
 
-/// What the watcher does at a look.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Act {
-    Nothing,
-    Status(By),
-    Line,
-    /// The workers did not stop within [`STOP_BOUND`]: the stop is the watcher's.
-    Stopped(By),
-}
-
-/// The watcher's core (rule 14): a function of the time and what is asked.
-#[derive(Debug)]
-pub(crate) struct Watch {
-    every: Option<u64>,
-    next_line: u64,
-    stop_from: Option<(By, u64)>,
-    done: bool,
-}
-
-impl Watch {
-    pub(crate) fn new(every: Option<Duration>) -> Watch {
-        let every = every.map(ns).filter(|every| *every > 0);
-        Watch { every, next_line: every.unwrap_or(0), stop_from: None, done: false }
-    }
-
-    /// At `now`: the stop asked, the status asked (taken), whether the driver claimed the stop.
-    pub(crate) fn look(&mut self, now: u64, stop: Option<By>, status: Option<By>, claimed: bool) -> Act {
-        if self.done {
-            return Act::Nothing;
-        }
-        if let Some(by) = stop {
-            let (by, from) = *self.stop_from.get_or_insert((by, now));
-            if claimed {
-                self.done = true;
-            } else if now.saturating_sub(from) >= ns(STOP_BOUND) {
-                self.done = true;
-                return Act::Stopped(by);
-            }
-            return Act::Nothing;
-        }
-        if let Some(by) = status {
-            return Act::Status(by);
-        }
-        match self.every {
-            Some(every) if now >= self.next_line => {
-                self.next_line = now.saturating_add(every);
-                Act::Line
-            }
-            Some(_) | None => Act::Nothing,
-        }
-    }
-}
-
 /// Why the watcher could not watch.
 #[derive(Debug)]
 pub(crate) enum StatusError {
@@ -1440,7 +1253,7 @@ pub(crate) fn watched<R>(
     run_watched(cx, host, root, err, clock, board, every, live, work)
 }
 
-/// Watches held process signals (`SIGINFO`/`SIGUSR1` mid-phase and [`STOP_BOUND`] on stuck
+/// Watches held process signals (`SIGINFO`/`SIGUSR1` mid-phase and [`blaze_driver::status::STOP_BOUND`] on stuck
 /// workers) during a long multi-phase drive when [`watched`] did not already spawn a watcher for
 /// `every` or `live`. Disables per-task slot locking while no live TTY/periodic watcher is
 /// attached so workers never contend on slot mutexes. No watcher thread is spawned when
@@ -1568,25 +1381,10 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
     }
 }
 
-/// `d` in ns.
-fn ns(d: Duration) -> u64 {
-    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
-}
-
 /// Seconds to a tenth, from ns.
 struct Secs(u64);
 
 impl fmt::Display for Secs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let tenths = self.0 / 100_000_000;
-        write!(f, "{}.{}", tenths / 10, tenths % 10)
-    }
-}
-
-/// Gigabytes (10^9) to a tenth.
-struct Gb(u64);
-
-impl fmt::Display for Gb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let tenths = self.0 / 100_000_000;
         write!(f, "{}.{}", tenths / 10, tenths % 10)

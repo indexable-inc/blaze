@@ -15,6 +15,7 @@ use blaze_ids::ContentId;
 use blaze_manifest::layout::{self, Entry, Layout, LayoutError, Need, Pass, Source, Span};
 use blaze_own::Alloc;
 pub(crate) use blaze_driver::edition::syntax_of;
+pub(crate) use blaze_driver::package_selectors::{all_selectors_simple, package_selector_matches};
 use blaze_unit_graph::{StdIs, UnitKind, implicit};
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
@@ -184,52 +185,6 @@ pub(crate) fn active_packages<'f>(frame: &'f Frame) -> GuardedVec<'f, &'f str> {
         }
         out
     })
-}
-
-/// Whether all `-p` selectors are plain package names or simple `*`/`?` globs (no Cargo PkgID
-/// `@`/`/`/`:` specifiers or `[...]` character classes). Complex selectors safely fall back to
-/// unscoped workspace resolution.
-pub(crate) fn all_selectors_simple(selectors: &[&str]) -> bool {
-    selectors.iter().all(|s| !s.is_empty() && !s.bytes().any(|b| matches!(b, b'@' | b':' | b'/' | b'[')))
-}
-
-/// Matches a `-p` package selector (exact name or simple `*`/`?` glob) against a package name.
-pub(crate) fn package_selector_matches(spec: &str, name: &str) -> bool {
-    if !spec.bytes().any(|b| matches!(b, b'*' | b'?')) {
-        return spec == name;
-    }
-    glob_match(spec.as_bytes(), name.as_bytes())
-}
-
-fn glob_match(pat: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while let Some(&tb) = text.get(t) {
-        match pat.get(p).copied() {
-            Some(pb) if pb == b'?' || pb == tb => {
-                p += 1;
-                t += 1;
-            }
-            Some(b'*') => {
-                star_p = Some(p);
-                p += 1;
-                star_t = t;
-            }
-            Some(_) | None => {
-                if let Some(sp) = star_p {
-                    p = sp + 1;
-                    star_t += 1;
-                    t = star_t;
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-    while pat.get(p) == Some(&b'*') {
-        p += 1;
-    }
-    p == pat.len()
 }
 
 /// Normalizes a `--manifest-path` CLI argument to its anchor-relative start directory

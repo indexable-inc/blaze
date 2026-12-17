@@ -86,6 +86,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use blaze_build::compiled_world::shards::SHARD_TARGET_ITEMS;
 use blaze_build::compiled_world::{DagBuilder, PriorityMode, ScheduleMode, SchedulerError};
+use blaze_driver::head_shards::greedy_file_splits;
+pub(crate) use blaze_driver::head_shards::{MergeError, MergePlant, file_splits, in_split_order};
 use blaze_driver::source_scan::{body_holds_items, covering_entry_view, holding_entry_view, static_head_prefix};
 use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
@@ -2358,15 +2360,6 @@ pub(crate) enum HeadSplit {
     Even(NonZeroU32),
 }
 
-/// How the split jobs' results are merged ([`in_split_order`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MergePlant {
-    /// The rule: each in its split's place, whatever finished first.
-    Rule,
-    /// As they arrived: the control of the merge's test (rule 23).
-    Arrival,
-}
-
 /// The Heads stage's jobs: how a crate's tasks are split, and the listings' and the merge's
 /// plants (the command's: [`HeadJobs::RULE`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2380,10 +2373,6 @@ impl HeadJobs {
     pub(crate) const RULE: HeadJobs = HeadJobs { split: HeadSplit::Rule, listings: ListingsPlant::Rule, merge: MergePlant::Rule };
 }
 
-/// Explicit job controls can request cuts smaller than the command's fixed item budget.
-const LARGE_FILE_MIN_TASKS: usize = 64;
-const LARGE_FILE_CHUNK: usize = 32;
-
 /// The base shard count before whole-file placement. The worker pool affects dispatch only.
 pub(crate) fn split_count(split: HeadSplit, tasks: usize, _total: usize, _workers: usize) -> usize {
     match split {
@@ -2392,63 +2381,6 @@ pub(crate) fn split_count(split: HeadSplit, tasks: usize, _total: usize, _worker
         #[cfg(test)]
         HeadSplit::Even(n) => usize::try_from(n.get()).unwrap_or(usize::MAX).min(tasks),
     }
-}
-
-/// Greedily take the longest prefix of whole files within `limit`. A file larger than
-/// `target` stands alone unless it reaches [`LARGE_FILE_MIN_TASKS`] and exceeds `target` (with
-/// `split_large` enabled), in which case it is cut into balanced chunks of `target.max(LARGE_FILE_CHUNK)`.
-fn greedy_file_splits(files: &[usize], target: usize, limit: usize, split_large: bool) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
-    let mut files = files.iter().copied().peekable();
-    let mut end = 0usize;
-    let mut pending: Option<(usize, usize, usize)> = None;
-    core::iter::from_fn(move || {
-        if let Some((cur, file_end, chunk)) = pending {
-            let next_end = cur.saturating_add(chunk).min(file_end);
-            pending = (next_end < file_end).then_some((next_end, file_end, chunk));
-            return Some(cur..next_end);
-        }
-        let start = end;
-        let first = files.next()?;
-        end += first;
-        if split_large && first >= LARGE_FILE_MIN_TASKS && first > target {
-            let chunk = target.max(LARGE_FILE_CHUNK);
-            let pieces = first / chunk + usize::from(first % chunk != 0);
-            let balanced = first / pieces + usize::from(first % pieces != 0);
-            let first_end = start.saturating_add(balanced).min(end);
-            pending = (first_end < end).then_some((first_end, end, balanced));
-            return Some(start..first_end);
-        }
-        if first <= target {
-            while let Some(next) = files.next_if(|&next| next <= target && end - start + next <= limit) {
-                end += next;
-            }
-        }
-        Some(start..end)
-    })
-}
-
-/// Fill toward the target, `ceil(tasks / requested)`, in sorted file order. Whole files stay whole
-/// unless a single oversized file reaches [`LARGE_FILE_MIN_TASKS`] and exceeds `target` with
-/// `requested > 1`, unlocking 128-core parallelism on mega-files.
-pub(crate) fn file_splits(files: &[usize], tasks: usize, requested: usize) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
-    let count = requested.max(1);
-    let target = tasks / count + usize::from(tasks % count != 0);
-    let split_large = requested > 1;
-    let runs = |limit| greedy_file_splits(files, target, limit, split_large);
-    let mut limit = target;
-    if files.len() > requested && runs(limit).count() > requested {
-        let mut upper = target.saturating_add(files.iter().copied().max().unwrap_or(0)).min(tasks);
-        let budget = requested.max(runs(upper).count());
-        while limit < upper {
-            let mid = limit + (upper - limit) / 2;
-            if runs(mid).count() <= budget {
-                upper = mid;
-            } else {
-                limit = mid + 1;
-            }
-        }
-    }
-    runs(limit)
 }
 
 /// One prepared holder in unit-prefix order. The same signature may occur in several
@@ -2563,63 +2495,6 @@ fn plan_head_shards<'a, 'p>(
         total = total.saturating_add(len);
     }
     Ok(HeadShardPlan { worker_count: workers.min(shards.len()), shards, total, most_splits, split_files: split_files.len() })
-}
-
-/// Why the split jobs' results could not be put in split order ([`in_split_order`]): the
-/// merge's own inconsistency, named (rule 3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MergeError {
-    /// A split's result came twice.
-    Twice { split: u32 },
-    /// A split's result is past the splits made.
-    Past { split: u32, splits: u32 },
-    /// A split's result never came.
-    Missing { split: u32 },
-}
-
-impl core::fmt::Display for MergeError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            MergeError::Twice { split } => write!(f, "head split job {split}'s result came twice (engine_heads.rs `in_split_order`)"),
-            MergeError::Past { split, splits } => write!(f, "head split job {split}'s result is past the {splits} split jobs made (engine_heads.rs `in_split_order`)"),
-            MergeError::Missing { split } => write!(f, "head split job {split}'s result never came (engine_heads.rs `in_split_order`)"),
-        }
-    }
-}
-
-/// The split jobs' results (`arrived`: (split, result) as each finished) in split order, which
-/// is task order: what the merge reads, so no order of completion shows in a row (rule 25).
-/// Each split exactly once, or a typed refusal. Under [`MergePlant::Arrival`], as they arrived.
-pub(crate) fn in_split_order<'a, T>(arrived: SVec<'a, (u32, T)>, splits: usize, plant: MergePlant, alloc: SharedAlloc<'a>) -> Result<SVec<'a, T>, MergeError> {
-    let count = u32::try_from(splits).unwrap_or(u32::MAX);
-    let mut slots: SVec<'a, Option<T>> = SVec::with_capacity_in(splits, alloc);
-    slots.extend((0..splits).map(|_| None));
-    let mut order: SVec<'a, u32> = SVec::with_capacity_in(arrived.len(), alloc);
-    for (split, one) in arrived.into_iter() {
-        let Some(slot) = slots.get_mut(bstd::int::idx(split)) else {
-            return Err(MergeError::Past { split, splits: count });
-        };
-        if slot.is_some() {
-            return Err(MergeError::Twice { split });
-        }
-        *slot = Some(one);
-        order.push(split);
-    }
-    if let Some(split) = slots.iter().position(Option::is_none) {
-        return Err(MergeError::Missing { split: u32::try_from(split).unwrap_or(u32::MAX) });
-    }
-    if plant == MergePlant::Arrival {
-        let mut out: SVec<'a, T> = SVec::with_capacity_in(splits, alloc);
-        for split in order.iter() {
-            if let Some(one) = slots.get_mut(bstd::int::idx(*split)).and_then(Option::take) {
-                out.push(one);
-            }
-        }
-        return Ok(out);
-    }
-    let mut out: SVec<'a, T> = SVec::with_capacity_in(splits, alloc);
-    out.extend(slots.into_iter().flatten());
-    Ok(out)
 }
 
 /// A fn head records its signature, whether it has a definition and whether its body holds
@@ -6190,7 +6065,7 @@ fn merge_head_shards<'p>(
     g: Alloc<'static>,
 ) -> Result<SVec<'p, (HeadRun<HeadRows<'p>>, u64)>, CliError> {
     let ordered = in_split_order(arrived, count, plant, alloc)
-        .map_err(|error| CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("{error}")) })?;
+        .map_err(|error: MergeError| CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("{error}")) })?;
     // Every worker has joined. A dependency fault may have arrived after
     // another worker's final check but before publication.
     if let Some(what) = once.dependency_fault() {

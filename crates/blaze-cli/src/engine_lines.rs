@@ -106,40 +106,18 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// The record's form.
-pub(crate) const LINES_MAGIC: &[u8; 4] = b"BEFB";
-/// The record's form with its placement digest (module docs).
-const LINES_PLACED_MAGIC: &[u8; 4] = b"BEFC";
-/// The forms before a body's note was a noted finding (module docs): refused, never migrated.
-const OLDER_FORMS: [&[u8; 4]; 4] = [b"BEF3", b"BEF4", b"BEF5", b"BEF6"];
-/// The forms before a body's row named its view (D191, [`VIEW`]): refused, never migrated.
-const PRE_VIEW_FORMS: [&[u8; 4]; 2] = [b"BEF7", b"BEF8"];
-/// The forms before a lint unit's finding was placed in its own text ([`PLACED_OWN`]): refused,
-/// never migrated (their lint blocks hold ranges with children's lengths in them).
-const PRE_OWN_FORMS: [&[u8; 4]; 2] = [b"BEF9", b"BEFA"];
+pub(crate) use blaze_driver::line_record::{Class, LINES_MAGIC, ViewUnit};
+use blaze_driver::line_record::{
+    self, Block, FINDING, LINES_PLACED_MAGIC, NOTED, NOTE, NO_PATH, PLACED, PLACED_OWN,
+    PLACED_TOKENS, Placement, ReadError, Reader, SizeError, VIEW, wire_len, word,
+};
+
 const LINES_DOMAIN: &str = "blaze-cli engine-check lines";
 /// Maximum uncompressed `BEFB`/`BEFC` printed-lines record size encoded into or decoded from a
 /// `BZR1` envelope (512 MiB: large monorepos easily exceed the 64 MiB default while remaining
 /// strictly bounded against decompression bombs; payloads above this cap stay raw zero-copy,
 /// rules 3, 18, 26).
 pub(crate) const LINES_MAX_DECODED_BYTES: usize = 512 << 20;
-/// A finding with no path of its own.
-const NO_PATH: u32 = u32::MAX;
-const FINDING: u8 = 0;
-const NOTE: u8 = 1;
-const PLACED: u8 = 2;
-const PLACED_TOKENS: u8 = 3;
-const NOTED: u8 = 4;
-const VIEW: u8 = 5;
-const PLACED_OWN: u8 = 6;
-
-/// One unit a body's rows are at, as a [`VIEW`] entry names it: a test build or not, and its
-/// crate's name.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ViewUnit<'n> {
-    pub(crate) test: bool,
-    pub(crate) name: &'n str,
-}
 
 /// The view a block's row is at ([`VIEW`]): its body's base name, its place among the units
 /// that reach the body's file (0: the base row), and those units' labels as stored.
@@ -189,51 +167,6 @@ fn view_words(view: &RowView<'_>, held: &[bool], into: &mut blaze_own::String<&F
     into.push_str(")");
 }
 
-/// What a note counts as in the command's status (main.rs `close`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Class {
-    /// A task that failed: printed, and the command fails.
-    Failure = 0,
-    /// An item the check could not check: printed, counted apart (main.rs `UNCHECKED_ITEMS`).
-    Unchecked = 1,
-    /// A task that waited on another's failure: a failure, counted under one line.
-    Waited = 2,
-    /// A head that could not be frozen: its words are its cell, head and reason
-    /// (engine_head_notes.rs `words`), printed grouped by reason after the other notes
-    /// (engine_head_notes.rs `print_grouped`), counted apart ([`Tally::heads`]).
-    Head = 3,
-    /// Said, counted as nothing: a fact of the plan, not of a check (engine_body_plan.rs: a file
-    /// no unit of its crate holds under its cfg). Printed; fails nothing, leaves nothing unchecked.
-    Told = 4,
-    /// A body whose TYPES were checked whole and whose move and borrow check was refused
-    /// (engine_bodies.rs `Said::BorrowsUnchecked`): it leaves the borrows stage not whole
-    /// ([`Tally::borrows`]) and never the types stage ([`not_checked_whole`]); it fails nothing and is no item left unchecked
-    /// (the closing line's "NOT checked: borrows" says it, status 3). Printed as the old path
-    /// prints a `BORROWS_NOT_CHECKED` note (print.rs `finding`): one by one under `--each`, or
-    /// always once the borrow check is trusted (`BORROWS_ARE_ERRORS`); counted always.
-    Borrows = 5,
-    /// A file no unit of its crate holds under its cfg (engine_body_plan.rs `Outside::lines`):
-    /// kept in the lines record and counted in the profile; silent by default so normal cfg-gated
-    /// modules do not spam `blaze check`/`blaze run`, and printed under `--verbose` / `-v` or
-    /// `--each`.
-    Outside = 6,
-}
-
-impl Class {
-    fn of_byte(byte: u8) -> Option<Class> {
-        match byte {
-            0 => Some(Class::Failure),
-            1 => Some(Class::Unchecked),
-            2 => Some(Class::Waited),
-            3 => Some(Class::Head),
-            4 => Some(Class::Told),
-            5 => Some(Class::Borrows),
-            6 => Some(Class::Outside),
-            _ => None,
-        }
-    }
-}
-
 /// Why a lines record was refused, at which byte (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct LinesError {
@@ -265,72 +198,53 @@ impl fmt::Display for LinesError {
     }
 }
 
-/// One task's block of entries inside [`Lines`]: either borrowed straight from the previous
-/// request's mapped lines record (zero allocation and zero copy for standing rows) or owned in
-/// the request's arena when made or appended to this request.
-struct Block<'a> {
-    borrowed: &'a [u8],
-    owned: SVec<'a, u8>,
-}
-
-impl<'a> Block<'a> {
-    fn as_slice(&self) -> &[u8] {
-        if self.owned.is_empty() { self.borrowed } else { self.owned.as_slice() }
-    }
-
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn owned_mut(&mut self) -> &mut SVec<'a, u8> {
-        if !self.borrowed.is_empty() {
-            self.owned.extend_from_slice(self.borrowed);
-            self.borrowed = &[];
-        }
-        &mut self.owned
+impl From<ReadError> for LinesError {
+    fn from(error: ReadError) -> Self {
+        Self::at(error.at, error.what)
     }
 }
 
 /// The blocks of one request, being made: each task's entries by name.
-pub(crate) struct Lines<'a> {
+pub(crate) struct Lines<'a, State = Result<(), SizeError>> {
     blocks: SMap<'a, Name, Block<'a>>,
     alloc: SharedAlloc<'a>,
+    // Only the builder can append. Its first write failure invalidates every read.
+    written: State,
 }
 
-fn word(out: &mut SVec<'_, u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+impl<'a> Lines<'a, ()> {
+    /// An empty answer has a fixed wire representation and no append methods.
+    pub(crate) fn new_in(alloc: SharedAlloc<'a>) -> Self {
+        Self { blocks: SMap::new_in(alloc), alloc, written: () }
+    }
 
-fn len_of(bytes: &[u8]) -> u32 {
-    u32::try_from(bytes.len()).unwrap_or(u32::MAX)
+    pub(crate) fn record(&self) -> (Key, SVec<'a, u8>) {
+        let mut bytes = SVec::with_capacity_in(8, self.alloc);
+        bytes.extend_from_slice(LINES_MAGIC);
+        word(&mut bytes, 0);
+        (Key(ContentId::of(LINES_DOMAIN, &bytes)), bytes)
+    }
 }
 
 impl<'a> Lines<'a> {
-    pub(crate) fn new_in(alloc: SharedAlloc<'a>) -> Lines<'a> {
-        Lines { blocks: SMap::new_in(alloc), alloc }
+    pub(crate) fn builder_in(alloc: SharedAlloc<'a>) -> Self {
+        Lines { blocks: SMap::new_in(alloc), alloc, written: Ok(()) }
     }
 
     fn block(&mut self, name: Name) -> &mut SVec<'a, u8> {
         let alloc = self.alloc;
-        self.blocks.entry(name).or_insert_with(|| Block { borrowed: &[], owned: SVec::new_in(alloc) }).owned_mut()
+        self.blocks.entry(name).or_insert_with(|| Block::new_in(&[], alloc)).owned_mut()
+    }
+
+    fn append(&mut self, name: Name, write: impl FnOnce(&mut SVec<'a, u8>) -> Result<(), SizeError>) {
+        if self.written.is_ok() {
+            self.written = write(self.block(name));
+        }
     }
 
     /// A finding of `name`'s record: `path` for an outline's (placed at the file's start).
     pub(crate) fn finding(&mut self, name: Name, rule: u16, start: u32, end: u32, path: Option<&[u8]>, words: &[u8]) {
-        let block = self.block(name);
-        block.push(FINDING);
-        block.extend_from_slice(&rule.to_le_bytes());
-        word(block, start);
-        word(block, end);
-        match path {
-            Some(path) => {
-                word(block, len_of(path));
-                block.extend_from_slice(path);
-            }
-            None => word(block, NO_PATH),
-        }
-        word(block, len_of(words));
-        block.extend_from_slice(words);
+        self.append(name, |block| line_record::finding(block, rule, start, end, path, words));
     }
 
     /// A finding of `name` (a body's) placed in an item of the file at `path`: `start..end` from
@@ -338,41 +252,15 @@ impl<'a> Lines<'a> {
     /// file's outline of `edition`.
     #[expect(clippy::too_many_arguments, reason = "one entry's fields, each written as it is stored")]
     pub(crate) fn placed(&mut self, name: Name, rule: u16, start: u32, end: u32, path: &[u8], chain: u64, edition: blaze_surface::Edition, words: &[u8]) {
-        let block = self.block(name);
-        block.push(PLACED);
-        block.extend_from_slice(&rule.to_le_bytes());
-        word(block, start);
-        word(block, end);
-        word(block, len_of(path));
-        block.extend_from_slice(path);
-        block.extend_from_slice(&chain.to_le_bytes());
-        block.push(edition.byte());
-        word(block, len_of(words));
-        block.extend_from_slice(words);
+        self.append(name, |block| line_record::placed(block, rule, Placement::Item { start, end, chain }, path, edition, words));
     }
 
     /// A finding of `name` (a body's) placed by its tokens `at` in an item of the file at `path`
     /// (lane K1): the item the one whose chain is `chain` in the file's outline of `edition`.
     #[expect(clippy::too_many_arguments, reason = "one entry's fields, each written as it is stored")]
     pub(crate) fn placed_tokens(&mut self, name: Name, rule: u16, at: parser::token_key::TokenPlace, path: &[u8], chain: u64, edition: blaze_surface::Edition, words: &[u8]) {
-        let block = self.block(name);
-        block.push(PLACED_TOKENS);
-        block.extend_from_slice(&rule.to_le_bytes());
-        word(block, at.first);
-        word(block, at.last);
-        let (inside, (from, to)) = match at.inside {
-            Some(inside) => (1u8, inside),
-            None => (0u8, (0, 0)),
-        };
-        block.push(inside);
-        word(block, from);
-        word(block, to);
-        word(block, len_of(path));
-        block.extend_from_slice(path);
-        block.extend_from_slice(&chain.to_le_bytes());
-        block.push(edition.byte());
-        word(block, len_of(words));
-        block.extend_from_slice(words);
+        let place = Placement::Tokens { first: at.first, last: at.last, inside: at.inside, chain };
+        self.append(name, |block| line_record::placed(block, rule, place, path, edition, words));
     }
 
     /// A lint unit's finding of `name` (module docs, [`PLACED_OWN`]): `start..end` a range of the
@@ -380,64 +268,48 @@ impl<'a> Lines<'a> {
     /// the file at `path` (`None`: the file's unit).
     #[expect(clippy::too_many_arguments, reason = "one entry's fields, each written as it is stored")]
     pub(crate) fn placed_own(&mut self, name: Name, rule: u16, start: u32, end: u32, path: &[u8], chain: Option<u64>, edition: blaze_surface::Edition, words: &[u8]) {
-        let block = self.block(name);
-        block.push(PLACED_OWN);
-        block.extend_from_slice(&rule.to_le_bytes());
-        word(block, start);
-        word(block, end);
-        word(block, len_of(path));
-        block.extend_from_slice(path);
-        block.push(u8::from(chain.is_some()));
-        block.extend_from_slice(&chain.unwrap_or(0).to_le_bytes());
-        block.push(edition.byte());
-        word(block, len_of(words));
-        block.extend_from_slice(words);
+        self.append(name, |block| line_record::placed(block, rule, Placement::Own { start, end, chain }, path, edition, words));
     }
 
     /// A note of `name`, counted as `class`.
     pub(crate) fn note(&mut self, name: Name, class: Class, words: &[u8]) {
-        let block = self.block(name);
-        block.push(NOTE);
-        block.push(match class {
-            Class::Failure => 0,
-            Class::Unchecked => 1,
-            Class::Waited => 2,
-            Class::Head => 3,
-            Class::Told => 4,
-            Class::Borrows => 5,
-            Class::Outside => 6,
-        });
-        word(block, len_of(words));
-        block.extend_from_slice(words);
+        self.append(name, |block| line_record::note(block, class, words));
     }
 
     /// A noted finding of `name` (module docs): `subject` noted for `cause`, the rule the
     /// cause's, its words made only when it is printed.
     pub(crate) fn noted(&mut self, name: Name, subject: blaze_report::finding::Subject<'_>, cause: blaze_report::finding::Cause<'_>) {
-        let block = self.block(name);
-        block.push(NOTED);
-        let at = block.len();
-        word(block, 0);
-        blaze_report::finding::encode(subject, cause, &mut |piece: &[u8]| block.extend_from_slice(piece));
-        let len = len_of(&block[at + 4..]);
-        block[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        self.append(name, |block| {
+            let start = block.len();
+            block.push(NOTED);
+            let at = block.len();
+            word(block, 0);
+            let payload = block.len();
+            let mut size = Ok(0u32);
+            blaze_report::finding::encode(subject, cause, &mut |piece| {
+                size = size.and_then(|len| {
+                    let next = bstd::int::idx(len) + piece.len();
+                    let checked = wire_len(next, "a noted finding exceeds the lines record limit")?;
+                    block.extend_from_slice(piece);
+                    Ok(checked)
+                });
+            });
+            match size {
+                Ok(len) => block[at..payload].copy_from_slice(&len.to_le_bytes()),
+                Err(error) => {
+                    block.truncate(start);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
     }
 
     /// The view `name`'s row is at ([`VIEW`], D191): the row at place `at` among `units` (the
     /// units that reach its body's file, in rank, two or more) of body `base`. Written first in
     /// the row's block, before its findings, when the row has any.
     pub(crate) fn view(&mut self, name: Name, base: Name, at: u32, units: &[ViewUnit<'_>]) {
-        let block = self.block(name);
-        block.push(VIEW);
-        block.push(base.kind.wire_byte());
-        block.extend_from_slice(&base.subject.0);
-        word(block, at);
-        word(block, u32::try_from(units.len()).unwrap_or(u32::MAX));
-        for unit in units.iter() {
-            block.push(u8::from(unit.test));
-            word(block, len_of(unit.name.as_bytes()));
-            block.extend_from_slice(unit.name.as_bytes());
-        }
+        self.append(name, |block| line_record::view(block, base.kind.wire_byte(), base.subject, at, units));
     }
 
     /// A standing row's block, as the last record holds it (borrowed in place when `name` has no
@@ -447,7 +319,7 @@ impl<'a> Lines<'a> {
         match self.blocks.get_mut(&name) {
             Some(slot) => slot.owned_mut().extend_from_slice(entries),
             None => {
-                self.blocks.insert(name, Block { borrowed: entries, owned: SVec::new_in(alloc) });
+                self.blocks.insert(name, Block::new_in(entries, alloc));
             }
         }
     }
@@ -522,6 +394,30 @@ impl<'a> Lines<'a> {
         Ok(kept)
     }
 
+    /// Check the larger placed layout before exposing entries, including for replay.
+    pub(crate) fn validated(&self) -> Result<ValidatedLines<'_, 'a>, CliError> {
+        self.written.map_err(|error| CliError::Text { what: error.what })?;
+        let oversized = || CliError::Text { what: "semantic lines exceed the record size limit" };
+        let count = u32::try_from(self.blocks.len()).map_err(|_| oversized())?;
+        let placed_size = self.blocks.values().try_fold(40usize, |size, block| {
+            let len = block.as_slice().len();
+            u32::try_from(len).map_err(|_| oversized())?;
+            size.checked_add(1 + 32 + 4).and_then(|n| n.checked_add(len)).ok_or_else(oversized)
+        })?;
+        isize::try_from(placed_size).map_err(|_| oversized())?;
+        Ok(ValidatedLines { blocks: &self.blocks, alloc: self.alloc, count, placed_size })
+    }
+}
+
+/// The shared borrow keeps the checked count, lengths and capacity valid through encoding.
+pub(crate) struct ValidatedLines<'b, 'a> {
+    blocks: &'b SMap<'a, Name, Block<'a>>,
+    alloc: SharedAlloc<'a>,
+    count: u32,
+    placed_size: usize,
+}
+
+impl<'a> ValidatedLines<'_, 'a> {
     /// Even a block with no entries has a name in the semantic record.
     fn is_empty(&self) -> bool {
         self.blocks.is_empty()
@@ -533,6 +429,7 @@ impl<'a> Lines<'a> {
     }
 
     /// The record's bytes and its key (of its bytes: two requests that print alike write one).
+    #[cfg(test)]
     pub(crate) fn record(&self) -> (Key, SVec<'a, u8>) {
         self.encode(None)
     }
@@ -556,8 +453,7 @@ impl<'a> Lines<'a> {
     }
 
     fn encode(&self, placement: Option<ContentId>) -> (Key, SVec<'a, u8>) {
-        let header_bytes = if placement.is_some() { 36 } else { 4 };
-        let cap = header_bytes + 4 + self.blocks.values().map(|block| 1 + 32 + 4 + block.len()).sum::<usize>();
+        let cap = if placement.is_some() { self.placed_size } else { self.placed_size - 32 };
         let mut out = SVec::with_capacity_in(cap, self.alloc);
         match placement {
             Some(id) => {
@@ -566,12 +462,13 @@ impl<'a> Lines<'a> {
             }
             None => out.extend_from_slice(LINES_MAGIC),
         }
-        word(&mut out, u32::try_from(self.blocks.len()).unwrap_or(u32::MAX));
-        for (name, block) in self.blocks.iter() {
-            let bytes = block.as_slice();
+        word(&mut out, self.count);
+        for (name, bytes) in self.blocks() {
+            // Validation proved the length fits exactly in the four wire bytes.
+            let [a, b, c, d, ..] = bytes.len().to_le_bytes();
             out.push(name.kind.wire_byte());
             out.extend_from_slice(&name.subject.0);
-            word(&mut out, len_of(bytes));
+            out.extend_from_slice(&[a, b, c, d]);
             out.extend_from_slice(bytes);
         }
         // Selectively compress large (4 KiB..=LINES_MAX_DECODED_BYTES) `BEFB`/`BEFC` lines records
@@ -592,7 +489,7 @@ impl<'a> Lines<'a> {
     fn blocks_equal_encoded(&self, encoded_blocks: &[u8]) -> bool {
         let mut reader = Reader { bytes: encoded_blocks, at: 0 };
         let Ok(count) = reader.read_u32("the block count") else { return false };
-        if usize::try_from(count).ok() != Some(self.blocks.len()) {
+        if count != self.count {
             return false;
         }
         for (name, block) in self.blocks.iter() {
@@ -674,52 +571,6 @@ pub(crate) fn has_told(block: &[u8]) -> Result<bool, LinesError> {
         }
     }
     Ok(false)
-}
-
-/// A cursor over a record's bytes.
-struct Reader<'m> {
-    bytes: &'m [u8],
-    at: usize,
-}
-
-impl<'m> Reader<'m> {
-    fn digest(&mut self, what: &'static str) -> Result<ContentId, LinesError> {
-        let mut bytes = [0; 32];
-        bytes.copy_from_slice(self.take(32, what)?);
-        Ok(ContentId(bytes))
-    }
-
-    fn take(&mut self, n: usize, what: &'static str) -> Result<&'m [u8], LinesError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(LinesError::at(self.at, what))?;
-        let taken = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(taken)
-    }
-
-    fn byte(&mut self, what: &'static str) -> Result<u8, LinesError> {
-        Ok(self.take(1, what)?[0])
-    }
-
-    fn read_u16(&mut self, what: &'static str) -> Result<u16, LinesError> {
-        let b = self.take(2, what)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_u32(&mut self, what: &'static str) -> Result<u32, LinesError> {
-        let b = self.take(4, what)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_u64(&mut self, what: &'static str) -> Result<u64, LinesError> {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(self.take(8, what)?);
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn sized(&mut self, what: &'static str) -> Result<&'m [u8], LinesError> {
-        let len = self.read_u32(what)?;
-        self.take(usize::try_from(len).map_err(|_| LinesError::at(self.at, what))?, what)
-    }
 }
 
 /// One entry of a block.
@@ -884,21 +735,7 @@ pub(crate) fn decode<'m>(bytes: &'m [u8], alloc: SharedAlloc<'static>) -> Result
 
 fn decode_raw<'m, 'a>(bytes: &'m [u8], alloc: SharedAlloc<'a>) -> Result<Last<'m, 'a>, LinesError> {
     let mut reader = Reader { bytes, at: 0 };
-    let placement = match reader.take(4, "the form")? {
-        form if form == LINES_PLACED_MAGIC => Some(reader.digest("the placement facts")?),
-        form if form == LINES_MAGIC => None,
-        // Before a body's note was a noted finding (D164) it was its words: refused as an older
-        // form, and the request is answered in full (rule 26), as BEF1 and BEF2 were.
-        form if OLDER_FORMS.iter().any(|old| form == *old) => return Err(LinesError::at(0, "the form is BEF3 to BEF6, older than BEFB and BEFC (a body's note was its words, not a noted finding)")),
-        // Before a body's rows at its units' views named their view (D191): refused, and the
-        // request is answered in full (rule 26).
-        form if PRE_VIEW_FORMS.iter().any(|old| form == *old) => return Err(LinesError::at(0, "the form is BEF7 or BEF8, older than BEFB and BEFC (a body was one row, checked under its first holder: D191)")),
-        // Before a lint unit's finding was placed in its own text: refused, and the request is
-        // answered in full (rule 26).
-        form if PRE_OWN_FORMS.iter().any(|old| form == *old) => return Err(LinesError::at(0, "the form is BEF9 or BEFA, older than BEFB and BEFC (a lint unit's finding held its children's lengths)")),
-        _ => return Err(LinesError::at(0, "the form is neither BEFB nor BEFC")),
-    };
-    let count = reader.read_u32("the block count")?;
+    let (placement, count) = reader.header()?;
     let mut blocks: SVec<'a, (Name, &'m [u8])> = SVec::new_in(alloc);
     for _ in 0..count {
         let at = reader.at;
@@ -2302,7 +2139,7 @@ fn next_entry_path<'m>(reader: &mut Reader<'m>) -> Result<Option<&'m str>, Lines
 /// (forcing a fallthrough to full rendering) if any entry fails to parse or any referenced path
 /// lacks a single unambiguous sweep digest.
 fn observe_standing_paths<'f>(
-    lines: &Lines<'_>,
+    lines: &ValidatedLines<'_, '_>,
     rows: &crate::sweep::Rows<'_>,
     texts: &mut Option<Texts<'f>>,
     sources: &Sources<'f>,
@@ -2694,15 +2531,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         &self, cx: &Cx, root: &Dir<ReadWrite>, store: &mut crate::store::CommandStore<'m, '_, D, S>,
         lines: &Lines<'a>, rows: &mut crate::sweep::Rows<'_>, shown: &mut print::Shown<'f>, frame: &'f Frame, out: &Out,
     ) -> Result<(Tally, (Key, SVec<'a, u8>)), CliError> {
-        // Every sized field lives inside its block. Check the complete blocks before
-        // decoding any provisional lengths, emitting diagnostics or publishing BEFC.
-        let oversized = || CliError::Text { what: "semantic lines exceed the record size limit" };
-        u32::try_from(lines.blocks.len()).map_err(|_| oversized())?;
-        let size = lines.blocks.values().try_fold(40usize, |size, block| {
-            u32::try_from(block.len()).map_err(|_| oversized())?;
-            size.checked_add(1 + 32 + 4).and_then(|n| n.checked_add(block.len())).ok_or_else(oversized)
-        })?;
-        isize::try_from(size).map_err(|_| oversized())?;
+        let lines = lines.validated()?;
         let sources = Sources::new(frame);
         if !shown.ready_to_replay() {
             let mut tally = Tally::default();
@@ -2718,7 +2547,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         // Replay builds the text index at the first finding path. A miss can reuse it.
         // With no blocks, only a sweep above the cap can have too many distinct slots.
         let mut texts: Option<Texts<'f>> = None;
-        if let Some(replayed) = self.try_replay_standing(cx, store, lines, &mut texts, rows, shown, frame, out)? {
+        if let Some(replayed) = self.try_replay_standing(cx, store, &lines, &mut texts, rows, shown, frame, out)? {
             return Ok(replayed);
         }
         if texts.is_none() && (!lines.is_empty() || rows.rows.len() > MOST_BLOCKS) {
@@ -2741,7 +2570,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         &self,
         cx: &Cx,
         store: &mut crate::store::CommandStore<'m, '_, D, S>,
-        lines: &Lines<'a>,
+        lines: &ValidatedLines<'_, 'a>,
         texts: &mut Option<Texts<'f>>,
         rows: &mut crate::sweep::Rows<'_>,
         shown: &mut print::Shown<'f>,
@@ -2993,7 +2822,7 @@ mod section_tests {
             root.publish(&cx, &Path::new(path).unwrap(), Content::bytes(text.as_bytes()), Durable::No).unwrap();
             rows.push(crate::sweep::LeafKind::Slot, 0, path, None, ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
         }
-        let mut lines = Lines::new_in(alloc);
+        let mut lines = Lines::builder_in(alloc);
         for (n, (path, made_in, needle)) in [("a.rs", A_RS, "true"), ("b.rs", B_RS, "'c'")].into_iter().enumerate() {
             let (at, chain) = place_of(made_in, needle, frame);
             lines.placed_tokens(Name::new(Kind::BodyCheck, ContentId([u8::try_from(n).expect("fixture number fits u8") + 1; 32])), crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
@@ -3003,6 +2832,7 @@ mod section_tests {
         let slot = ViewSlot { name: blaze_own::String::new_in(frame), tools: tools(), previous: previous.map(|bytes| Rendered::open(bytes).expect("the last view opens")) };
         let sources = Sources::new(frame);
         let texts = texts_of(&rows, frame).unwrap();
+        let Ok(lines) = lines.validated() else { panic!("invalid placement fixture") };
         let (tally, pending) = slot.draw_with(&cx, &root, lines.blocks(), &sources, &mut shown, alloc, frame, Some(&texts)).unwrap();
         sources.cover(&mut rows).unwrap();
         let (binding, _) = lines.record_for(pending.placement);
@@ -3115,7 +2945,7 @@ mod section_tests {
     /// moving a line in a file with a finding or adding/removing a finding or note invalidates the
     /// fast path and emits the exact updated diagnostic.
     #[test]
-    fn unchanged_findings_reuse_prior_lines_with_zero_puts_and_changes_invalidate() {
+    fn unchanged_findings_reuse_prior_lines_with_zero_puts_and_changes_invalidate() -> Result<(), crate::CliError> {
         use crate::store::Store as _;
         use blaze_cas::plain::Settings;
         let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
@@ -3143,7 +2973,7 @@ mod section_tests {
             rows
         };
         let make_lines = |include_b: bool, note: Option<&[u8]>| {
-            let mut lines = Lines::new_in(alloc);
+            let mut lines = Lines::builder_in(alloc);
             let (at_a, chain_a) = place_of(A_RS, "true", frame);
             lines.placed_tokens(Name::new(Kind::BodyCheck, ContentId([1; 32])), crate::work::SYNTAX, at_a, b"a.rs", chain_a, EDITION, b"expected an expression");
             if include_b {
@@ -3247,13 +3077,14 @@ mod section_tests {
         lent.commit().unwrap();
 
         // 6. Removing all diagnostics publishes exactly the ordinary zero-block record.
-        let empty = Lines::new_in(alloc);
+        let empty = Lines::builder_in(alloc);
         let mut shown6 = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
         shown6.output_only = true;
         let out_at6 = io.script(|h| h.out.len()).unwrap();
         let slot6 = ViewSlot::load(&lent, answer_name, false, &shown6, &tools(), frame).unwrap();
         let (cold, (key6, bytes6)) = slot6.render(&cx, &root, &mut store, &empty, &mut rows5, &mut shown6, frame, &out).unwrap();
-        let (expected_key, expected) = empty.encode(Some(Sources::new(frame).digest()));
+        let validated_empty = empty.validated()?;
+        let (expected_key, expected) = validated_empty.encode(Some(Sources::new(frame).digest()));
         assert_eq!(bytes6.len(), 40);
         assert_eq!(bytes6.as_slice(), expected.as_slice());
         assert_eq!(key6, expected_key);
@@ -3292,6 +3123,28 @@ mod section_tests {
         assert_eq!(bytes.as_slice(), expected.as_slice());
         assert_eq!(lent.put_tally().copied, copied);
         assert_eq!(io.script(|h| h.out.len()).unwrap(), out_at6);
+
+        // A refused entry invalidates the entire request, even if a later entry fits.
+        let mut refused = Lines::builder_in(heap.shared());
+        let name = Name::new(Kind::BodyCheck, ContentId([7; 32]));
+        let error = super::SizeError { what: "oversized finding path", len: bstd::int::idx(u32::MAX) };
+        refused.append(name, |_| Err(error));
+        refused.note(name, Class::Told, b"fits");
+        assert_eq!(refused.written, Err(error));
+        assert!(matches!(refused.validated(), Err(crate::CliError::Text { what: "oversized finding path" })));
+        let result = slot7.render(&cx, &root, &mut store, &refused, &mut rows5, &mut listing, frame, &out);
+        assert!(matches!(result, Err(crate::CliError::Text { what: "oversized finding path" })));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_answer_matches_validated_empty_builder() -> Result<(), crate::CliError> {
+        let alloc = blaze_own::testing::heap().shared();
+        let (key, bytes) = Lines::new_in(alloc).record();
+        let (built_key, built_bytes) = Lines::builder_in(alloc).validated()?.record();
+        assert_eq!(key, built_key);
+        assert_eq!(bytes.as_slice(), built_bytes.as_slice());
+        Ok(())
     }
 
     /// Selective `BZR1` compression for `Lines` (`BEFB`/`BEFC`): small records (< 4 KiB) stay
@@ -3299,14 +3152,15 @@ mod section_tests {
     /// deterministically into `BZR1`, round-trip block-for-block through both `decode_in_frame`
     /// and `decode`, and refuse bit-flips and truncation with typed `LinesError`.
     #[test]
-    fn lines_bzr1_selective_compression_round_trips_and_refuses_bit_flips() {
+    fn lines_bzr1_selective_compression_round_trips_and_refuses_bit_flips() -> Result<(), crate::CliError> {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
         let alloc = blaze_own::testing::heap().shared();
 
         // 1. Small record (< 4 KiB): stays raw BEFB/BEFC with zero envelope overhead.
-        let mut small = Lines::new_in(alloc);
+        let mut small = Lines::builder_in(alloc);
         let one = Name::new(Kind::BodyCheck, ContentId::of("bzr1 small", b"one"));
         small.note(one, Class::Told, b"small body note");
+        let small = small.validated()?;
         let (small_key, small_bytes) = small.record();
         assert!(!crate::store::record_codec::is_envelope(&small_bytes), "small Lines record stays raw");
         assert!(small_bytes.starts_with(LINES_MAGIC), "small Lines record starts with BEFB");
@@ -3315,11 +3169,12 @@ mod section_tests {
         assert!(small_last.blocks().eq(small.blocks()));
 
         // 2. Large compressible record (>= 4 KiB): compresses into BZR1 for both BEFB and BEFC.
-        let mut big = Lines::new_in(alloc);
+        let mut big = Lines::builder_in(alloc);
         for i in 0u32..160 {
             let name = Name::new(Kind::BodyCheck, ContentId::of("bzr1 big", &i.to_le_bytes()));
             big.note(name, Class::Unchecked, b"body not checked: repeated diagnostic payload for zstd compression verification");
         }
+        let big = big.validated()?;
         let (key_befb, bytes_befb) = big.record();
         let (key_befb2, bytes_befb2) = big.record();
         assert_eq!((key_befb, bytes_befb.as_slice()), (key_befb2, bytes_befb2.as_slice()), "BZR1 BEFB encoding is deterministic");
@@ -3356,15 +3211,16 @@ mod section_tests {
         }
         let truncated = &bytes_befb[..bytes_befb.len() - 4];
         assert!(decode_in_frame(truncated, &frame, alloc).is_err(), "truncated BZR1 Lines record must be refused");
+        Ok(())
     }
 
     /// Regression for giant monorepos (e.g. >64 MiB uncompressed `BEFC` printed-lines record):
-    /// `Lines::record_for` compresses and `decode_in_frame` decodes records past the 64 MiB
+    /// `ValidatedLines::record_for` compresses and `decode_in_frame` decodes records past the 64 MiB
     /// `DEFAULT_MAX_DECODED_BYTES` cap up to `LINES_MAX_DECODED_BYTES` (512 MiB), while concrete
     /// `RecordCodecError` diagnostics (including exact byte counts and codec failures) are
     /// preserved in `LinesError` and its `Display` output (rules 3, 18, 19, 26).
     #[test]
-    fn lines_bzr1_over_64_mib_round_trips_and_surfaces_codec_errors() {
+    fn lines_bzr1_over_64_mib_round_trips_and_surfaces_codec_errors() -> Result<(), crate::CliError> {
         use crate::store::record_codec::{
             DEFAULT_MAX_DECODED_BYTES, HEADER_LEN, MAGIC, RecordCodecError, VERSION, decode_if_envelope_in,
         };
@@ -3376,7 +3232,7 @@ mod section_tests {
 
         // Build a valid BEFC Lines record whose uncompressed size exceeds 64 MiB (~65 MiB) using
         // repetitive UTF-8 note text so Level::Fast compresses and decompresses it in milliseconds.
-        let mut lines = Lines::new_in(alloc);
+        let mut lines = Lines::builder_in(alloc);
         let mut chunk = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         chunk.resize(1 << 20, b'a');
         for i in 0u32..65 {
@@ -3384,6 +3240,7 @@ mod section_tests {
             lines.note(name, Class::Unchecked, &chunk);
         }
         let placement = ContentId([0x77; 32]);
+        let lines = lines.validated()?;
         let (_placed, bytes_befc) = lines.record_for(placement);
         assert!(crate::store::record_codec::is_envelope(&bytes_befc), "65 MiB BEFC record must compress into BZR1");
 
@@ -3460,5 +3317,6 @@ mod section_tests {
                 && cap_msg.as_str().contains(want_limit.as_str()),
             "LinesError Display must include exact declared and limit byte counts: {cap_msg}"
         );
+        Ok(())
     }
 }

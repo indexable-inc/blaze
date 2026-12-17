@@ -173,17 +173,6 @@ fn the_file_split_count_catches_even_task_cuts() {
     println!("uneven head files control: 1 file in more than one split per crate job, {} total", u.split_files);
 }
 
-#[test]
-fn whole_file_cuts_fit_the_job_budget_when_possible() {
-    // Target 9. Admitting the next whole file raises the limit to 12 and fits two jobs.
-    let sizes: std::vec::Vec<_> = file_splits(&[6, 6, 6], 18, 2).map(|run| run.len()).collect();
-    assert_eq!(sizes, [12, 6]);
-    // Target 5. Both boundaries of the eight-task file are compulsory.
-    let isolated: std::vec::Vec<_> = file_splits(&[1, 8, 1], 10, 2).map(|run| run.len()).collect();
-    assert_eq!(isolated, [1, 8, 1]);
-    println!("two requested jobs: {sizes:?}; isolated oversized file: {isolated:?}");
-}
-
 /// The request's heap, by the helpers' own form (engine_check_tests.rs `opts`).
 fn heap() -> &'static blaze_own::Heap {
     let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
@@ -227,21 +216,4 @@ fn split_results_merge_in_split_order_whatever_finished_first() {
 fn the_merge_oracle_catches_arrival_order() {
     let heap = heap();
     control(Config::cases(500), MergePlant::Rule, MergePlant::Arrival, "a split's result out of split order", |tape, plant| merge(tape, plant, heap));
-}
-
-#[test]
-fn large_single_file_splits_across_workers_for_128_cores() {
-    let runs: std::vec::Vec<_> = file_splits(&[256], 256, 16).collect();
-    assert_eq!(runs.len(), 8, "a 256-task mega-file splits into 8 balanced chunks of 32: {runs:?}");
-    assert_eq!(runs.iter().map(|r| r.len()).sum::<usize>(), 256);
-    assert_eq!(runs[0], 0..32);
-    assert_eq!(runs[7], 224..256);
-
-    let wide: std::vec::Vec<_> = file_splits(&[4096], 4096, 512).collect();
-    assert_eq!(wide.len(), 128, "a 4096-task mega-file splits across 128 cores: {}", wide.len());
-    assert_eq!(wide.iter().map(|r| r.len()).sum::<usize>(), 4096);
-
-    // Single-job request keeps the file whole.
-    let single: std::vec::Vec<_> = file_splits(&[256], 256, 1).collect();
-    assert_eq!(single, [0..256]);
 }

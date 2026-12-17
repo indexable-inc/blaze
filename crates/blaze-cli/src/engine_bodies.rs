@@ -46,6 +46,8 @@ use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use blaze_driver::body_batch::{TINY_BATCH_MAX, batch_len};
+use blaze_driver::body_notes::{first_refusal_class, normalize_refused_words, push_keyless};
 use blaze_driver::source_scan::scan_stage2_unsafe_tokens;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
@@ -142,16 +144,6 @@ impl bstd::error::Why for Ignore {
 
 /// Where the rule that refuses a body on this path is.
 const RULE: &str = "engine_bodies.rs";
-
-/// Threshold in predicted bytes above which a body is always scheduled as its own single-body
-/// work item in the dynamic LPT work-stealing queue (so no two medium/heavy bodies can ever
-/// serialize on one core).
-const SINGLE_BODY_BYTES: u64 = 1024;
-
-/// Maximum number of consecutive tiny bodies (`< SINGLE_BODY_BYTES`) of the same member group
-/// grouped into one tiny work-stealing batch, and the predicted byte cap on such a batch.
-const TINY_BATCH_MAX: usize = 4;
-const TINY_BATCH_BYTES: u64 = 1024;
 
 /// The most predicted cost one macro-expansion slice checks, in bytes of its bodies' text (D167
 /// (a): work at item grain, sized by predicted cost and capped, never grouped by origin). An entry
@@ -1590,115 +1582,6 @@ pub(crate) fn refused_cause<'f>(said: &Said<&str>, head_failed: Option<crate::en
         cause.truncate(at);
     }
     cause
-}
-
-/// `words` (a verdict's not-checked words, front2 said.rs `refused_words`, which print the
-/// refusal's `Debug`) onto `into`, each `ItemKey(<hex>)` said as `ItemKey(_)`. An item key is
-/// its unit's (a library's and its test build's keys of one item differ: D191), so a note that
-/// held it differed between the rows of one body and was printed once a holder (D191's fold
-/// says a note once by its bytes, engine_lines.rs); and a key alone names nothing to a reader
-/// (rule 19: the note already names the file and the body).
-fn push_keyless(into: &mut blaze_own::String<&Frame>, words: &str) {
-    const KEY: &str = "ItemKey(";
-    let mut rest = words;
-    while let Some(at) = rest.find(KEY) {
-        let (before, from) = rest.split_at(at + KEY.len());
-        into.push_str(before);
-        let hex = from.bytes().take_while(u8::is_ascii_hexdigit).count();
-        match from.as_bytes().get(hex) {
-            Some(b')') if hex != 0 => {
-                into.push('_');
-                rest = &from[hex..];
-            }
-            Some(_) | None => rest = from,
-        }
-    }
-    into.push_str(rest);
-}
-
-fn first_refusal_class(words: &str) -> &str {
-    // BorrowRefused prints its stable reason first. Its text availability may contain
-    // "; ", and the detail after the bracket names a particular callee or source range.
-    if words.starts_with("borrows not checked: [") {
-        if let Some(end) = words.find("] ") {
-            return &words[..=end];
-        }
-    }
-    words.split("; ").next().unwrap_or(words)
-}
-
-fn normalize_refused_words(words: &str, into: &mut blaze_own::String<&Frame>) {
-    let mut chars = words.chars().peekable();
-    let mut previous = '\0';
-    while let Some(ch) = chars.next() {
-        if ch == '`' {
-            into.push('_');
-            while let Some(next) = chars.next() {
-                if next == '`' {
-                    break;
-                }
-            }
-            previous = '_';
-            continue;
-        }
-        if ch == '#' && chars.peek().map_or(false, |next| next.is_ascii_digit()) {
-            while chars.peek().map_or(false, |next| next.is_ascii_digit()) {
-                chars.next();
-            }
-            into.push('#');
-            previous = '#';
-            continue;
-        }
-        let boundary = !previous.is_ascii_alphanumeric() && previous != '_';
-        if ch == '0' && chars.peek() == Some(&'x') && boundary {
-            chars.next();
-            while chars.peek().map_or(false, |next| next.is_ascii_hexdigit()) {
-                chars.next();
-            }
-            into.push('#');
-            previous = '#';
-            continue;
-        }
-        let item_key = into.as_str().ends_with("ItemKey(");
-        if item_key && ch.is_ascii_hexdigit() && boundary {
-            while chars.peek().map_or(false, |next| next.is_ascii_hexdigit()) {
-                chars.next();
-            }
-            into.push('#');
-            previous = '#';
-            continue;
-        }
-        if ch.is_ascii_hexdigit() && boundary {
-            let mut look = chars.clone();
-            let mut has_digit = ch.is_ascii_digit();
-            let mut has_hex_letter = ch.is_ascii_hexdigit() && ch.is_ascii_alphabetic();
-            while let Some(next) = look.next() {
-                if !next.is_ascii_hexdigit() {
-                    break;
-                }
-                has_digit |= next.is_ascii_digit();
-                has_hex_letter |= next.is_ascii_alphabetic();
-            }
-            if has_digit && has_hex_letter {
-                while chars.peek().map_or(false, |next| next.is_ascii_hexdigit()) {
-                    chars.next();
-                }
-                into.push('#');
-                previous = '#';
-                continue;
-            }
-        }
-        if ch.is_ascii_digit() {
-            while chars.peek().map_or(false, |next| next.is_ascii_digit()) {
-                chars.next();
-            }
-            into.push('#');
-            previous = '#';
-            continue;
-        }
-        into.push(ch);
-        previous = ch;
-    }
 }
 
 impl Held {
@@ -10330,24 +10213,6 @@ struct RunPriority {
     reachable: bool,
 }
 
-/// Take one run from the prepared order. A batch inherits its first body's demand
-/// and member, so neither may change before the next run.
-fn batch_len(bodies: impl Iterator<Item = (u32, bool, u64)>, limit: usize) -> usize {
-    let mut bodies = bodies.take(limit);
-    let Some((group, reachable, mut cost)) = bodies.next() else { return 0 };
-    let mut len = 1;
-    if cost < SINGLE_BODY_BYTES {
-        for (member, demand, next) in bodies {
-            if member != group || demand != reachable || next >= SINGLE_BODY_BYTES || cost.saturating_add(next) > TINY_BATCH_BYTES {
-                break;
-            }
-            cost += next;
-            len += 1;
-        }
-    }
-    len
-}
-
 /// Every run, including a tiny batch, competes on the same global cursor.
 /// Slots retain their original run ordinals for the deterministic merge.
 struct RunQueues<'p> {
@@ -13845,8 +13710,8 @@ mod worker_frame_caps_tests {
         Phase, PlacedCell, Planned, PreparedStretch, Ran, RawLabel, RawTook, RawUnplaced, ReadGrains,
         ReadIds, ReadKeyer, RecordBodyScopes, Recorder, RecorderOpts, RowsIndex, RunPriority, RunQueues,
         SCRATCH_KEEP, SCRATCH_KEEP_MIN, STRETCH_KEEP, STRETCH_KEEP_MIN, SVec, Said, Scratch, Stage,
-        StretchBump, TINY_BATCH_MAX, TableRead, Tables, TablesOpts, Task, TaskError, TaskRow, Took, Vec,
-        WHOLE, WorkerFrameCaps, batch_len, build_outlined_by_path, collect_mod_blooms, lpt_tail_stats,
+        StretchBump, TableRead, Tables, TablesOpts, Task, TaskError, TaskRow, Took, Vec,
+        WHOLE, WorkerFrameCaps, build_outlined_by_path, collect_mod_blooms, lpt_tail_stats,
         outline_at_path_indexed, placed_cell_of, reported_path, retained_cell_id, should_run_inline,
         typed_owner, work,
     };
@@ -16067,15 +15932,6 @@ mod worker_frame_caps_tests {
     }
 
     #[test]
-    fn tiny_batches_do_not_cross_demand_classes() {
-        let bodies = [(0, false, 256), (0, false, 256), (0, true, 256), (0, false, 256), (1, false, 256)];
-        assert_eq!(batch_len(bodies.iter().copied(), TINY_BATCH_MAX), 2);
-        assert_eq!(batch_len(bodies[2..].iter().copied(), TINY_BATCH_MAX), 1);
-        assert_eq!(batch_len(bodies[3..].iter().copied(), TINY_BATCH_MAX), 1);
-        assert_eq!(batch_len(bodies.iter().copied(), 1), 1);
-    }
-
-    #[test]
     fn lpt_body_dispatch_orders_heaviest_first_with_deterministic_item_key_tiebreak() {
         let heap = blaze_own::testing::heap();
         let mut keyed = [
@@ -16107,7 +15963,7 @@ mod worker_frame_caps_tests {
     }
 
     #[test]
-    fn body_findings_follow_the_file_name_across_found_file_reconciliation() {
+    fn body_findings_follow_the_file_name_across_found_file_reconciliation() -> Result<(), crate::CliError> {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Query).unwrap_or_else(|e| panic!("test frame: {e:?}"));
         let shared = blaze_own::testing::heap().shared();
         let outline = |slot: u8, bytes: &[u8], edition: u8| {
@@ -16139,14 +15995,16 @@ mod worker_frame_caps_tests {
         let mut reconciled = [outline(1, b"data.txt", blaze_drive::record::DATA_FILE), source];
         assert!(reconciled[0].name < reconciled[1].name);
         assert_eq!(reconciled[0].edition, 0xD0);
-        let mut lines = crate::engine_lines::Lines::new_in(shared);
+        let mut lines = crate::engine_lines::Lines::builder_in(shared);
         stage.lines(body, &reconciled, &mut lines, &frame).unwrap_or_else(|e| panic!("place the source finding: {e:?}"));
+        let lines = lines.validated()?;
         let (name, block) = lines.blocks().next().unwrap_or_else(|| panic!("placed finding"));
         assert_eq!(name, body);
         assert!(block.windows(b"src/lib.rs".len()).any(|bytes| bytes == b"src/lib.rs"));
         // The checking member used 2021, even though the reconciled source was planned as 2024.
-        let mut expected = crate::engine_lines::Lines::new_in(shared);
+        let mut expected = crate::engine_lines::Lines::builder_in(shared);
         expected.placed(body, 1, 0, 0, b"src/lib.rs", 42, blaze_surface::Edition::E2021, b"diagnostic");
+        let expected = expected.validated()?;
         assert_eq!(block, expected.blocks().next().unwrap_or_else(|| panic!("member finding")).1);
 
         reconciled.reverse();
@@ -16159,7 +16017,7 @@ mod worker_frame_caps_tests {
         let invalid = [outline(2, b"src/\xff", blaze_surface::Edition::E2024.byte())];
         let path = reported_path(&invalid, invalid[0].name);
         assert!(path.contains("invalid UTF-8") && path.contains(std::format!("{:?}", invalid[0].name).as_str()));
-        let mut rejected = crate::engine_lines::Lines::new_in(shared);
+        let mut rejected = crate::engine_lines::Lines::builder_in(shared);
         assert!(matches!(stage.lines(body, &reconciled[..1], &mut rejected, &frame), Err(EngineCheckError::Unplaced { .. })));
         stage.ran[0].file = reconciled[0].name;
         let Err(EngineCheckError::Unplaced { body: failed, what }) = stage.lines(body, &reconciled, &mut rejected, &frame) else {
@@ -16167,7 +16025,8 @@ mod worker_frame_caps_tests {
         };
         assert_eq!(failed, body);
         assert!(what.contains("0xD0") && what.contains("data.txt") && what.contains(std::format!("{:?}", reconciled[0].name).as_str()), "{what}");
-        assert!(rejected.blocks().next().is_none());
+        assert!(rejected.validated()?.blocks().next().is_none());
+        Ok(())
     }
 
     /// Regression test: re-entering a body in a later `Bodies` wave must replace its earlier failed

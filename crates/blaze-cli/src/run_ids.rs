@@ -98,6 +98,11 @@ use blaze_drive::view::{UnitView, ViewKey, at_view};
 use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError};
 use blaze_engine::last::LastError;
 use blaze_hex::Hex;
+pub(crate) use blaze_driver::run_shards::body_bucket;
+use blaze_driver::run_shards::{
+    self, CrateDigestRow, RowError, body_row_acc_term, bucket_bit_set, page_masks_intersect,
+    prefix_of, set_bucket_bit,
+};
 use blaze_id::CrateItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::body_ids::{BodyId, BodyIds, Read};
@@ -217,13 +222,6 @@ pub(crate) fn fact_of(name: Name) -> [u8; 32] {
     let mut h = Hasher::new(DRIVE_FACT_DOMAIN);
     h.update(&[name.kind.wire_byte()]).id(&name.subject);
     h.finish().0
-}
-
-
-/// The checker key's crate prefix: its first 8 bytes as front2 keys.rs `checker_of` made it.
-fn prefix_of(item: ItemKey) -> [u8; 8] {
-    let b = item.0.to_be_bytes();
-    [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
 }
 
 /// Where a crate's text is, as the crate list places it.
@@ -2672,8 +2670,6 @@ const TABLE_KEY_DOMAIN: &str = "blaze-cli run ids table key 6";
 const SHARD_MAGIC: [u8; 4] = *b"BZRC";
 const SHARD_VERSION: u32 = 1;
 const SHARD_KEY_DOMAIN: &str = "blaze-cli run ids shard key 1";
-const BODY_ROW_ACC_DOMAIN: &str = "blaze-cli run ids body row multiset 1";
-const CRATE_BODIES_DIGEST_DOMAIN: &str = "blaze-cli run ids crate bodies digest 1";
 const MANIFEST_FLAG_EXTERNAL: u8 = 0;
 const MANIFEST_FLAG_BUNDLED: u8 = 1;
 const MANIFEST_FLAG_LOCKED_READS_CHECKOUT: u8 = 2;
@@ -2690,34 +2686,11 @@ const READ: usize = 64;
 /// The most rows of each table a record may say it has (rule 18).
 const MOST_ROWS: u32 = 1 << 24;
 
-/// Deterministic 256-way radix bucket for a workspace body's [`ItemKey`].
-/// Mixes both the 8-byte crate prefix (`hi`) and the 8-byte item hash (`lo`) so:
-/// - a single 500k-LOC crate splits evenly across all 256 shards (~32-64 KiB each);
-/// - 500 tiny crates pack into the same bounded 256 shards with zero tiny-file explosion.
-#[inline]
-pub(crate) fn body_bucket(item: ItemKey) -> u8 {
-    let hi = (item.0 >> 64).truncate_to::<u64>();
-    let lo = item.0.truncate_to::<u64>();
-    let mut x = lo ^ hi.rotate_left(17);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    (x >> 56).truncate_to::<u8>()
-}
-
 /// Deterministic 256-way radix bucket for a walked-tree edge's parent [`Name`].
 /// All edges sharing one `parent` land in one shard, so [`RunIds::children`] mounts at most 1 shard.
 #[inline]
 pub(crate) fn edge_bucket(parent: Name) -> u8 {
-    let lo = u64::from_le_bytes([
-        parent.subject.0[0], parent.subject.0[1], parent.subject.0[2], parent.subject.0[3],
-        parent.subject.0[4], parent.subject.0[5], parent.subject.0[6], parent.subject.0[7],
-    ]);
-    let mut x = lo ^ (u64::from(parent.kind.wire_byte()).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    (x >> 56).truncate_to::<u8>()
+    run_shards::edge_bucket(parent.subject, parent.kind.wire_byte())
 }
 
 #[inline]
@@ -2728,85 +2701,6 @@ fn mark_page_bit(mask: &mut [u64; 8], name: Name, page_bits: u8) {
     }
     let bit = idx(blaze_engine::pages::content_page_of(name, page_bits)) % 512;
     mask[bit / 64] |= 1u64 << (bit % 64);
-}
-
-#[inline]
-fn page_masks_intersect(a: [u64; 8], b: [u64; 8]) -> bool {
-    let mut i = 0;
-    while i < 8 {
-        if (a[i] & b[i]) != 0 {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// 256-bit additive multiset hash contribution of one canonical 192-byte `BODY_ROW`
-/// (order-independent, O(1) incremental add/subtract across dirty shards, Rule 25).
-fn body_row_acc_term(row_bytes: &[u8]) -> [u64; 4] {
-    let h = ContentId::of(BODY_ROW_ACC_DOMAIN, row_bytes).0;
-    [
-        u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
-        u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
-        u64::from_le_bytes([h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23]]),
-        u64::from_le_bytes([h[24], h[25], h[26], h[27], h[28], h[29], h[30], h[31]]),
-    ]
-}
-
-/// Per-workspace-crate summary row stored in the `BZRM` v6 manifest for O(log C)
-/// `crate_bodies_digest(prefix)` lookup with ZERO shard mounts.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct CrateDigestRow {
-    prefix: [u8; 8],
-    body_count: u32,
-    acc: [u64; 4],
-}
-
-impl CrateDigestRow {
-    fn add_row(&mut self, row_bytes: &[u8]) {
-        let term = body_row_acc_term(row_bytes);
-        for k in 0..4 {
-            self.acc[k] = self.acc[k].wrapping_add(term[k]);
-        }
-        self.body_count = self.body_count.wrapping_add(1);
-    }
-
-    fn sub_row(&mut self, row_bytes: &[u8]) {
-        let term = body_row_acc_term(row_bytes);
-        for k in 0..4 {
-            self.acc[k] = self.acc[k].wrapping_sub(term[k]);
-        }
-        self.body_count = self.body_count.wrapping_sub(1);
-    }
-
-    fn digest(&self) -> ContentId {
-        let mut h = Hasher::new(CRATE_BODIES_DIGEST_DOMAIN);
-        h.update(&self.prefix).update(&self.body_count.to_le_bytes());
-        for lane in self.acc {
-            h.update(&lane.to_le_bytes());
-        }
-        h.finish()
-    }
-
-    fn put_into(&self, mut append: impl FnMut(&[u8])) {
-        append(&self.prefix);
-        append(&self.body_count.to_le_bytes());
-        append(&0u32.to_le_bytes());
-        for lane in self.acc {
-            append(&lane.to_le_bytes());
-        }
-    }
-
-    fn decode(b: &[u8]) -> Result<CrateDigestRow, TableError> {
-        if u32::from_le_bytes(field(b, 12)?) != 0 {
-            return Err(TableError::Padding);
-        }
-        let prefix = field(b, 0)?;
-        let body_count = u32::from_le_bytes(field(b, 8)?);
-        let acc = [u64::from_le_bytes(field(b, 16)?), u64::from_le_bytes(field(b, 24)?), u64::from_le_bytes(field(b, 32)?), u64::from_le_bytes(field(b, 40)?)];
-        Ok(CrateDigestRow { prefix, body_count, acc })
-    }
 }
 
 /// One non-empty radix bucket entry in the `BZRM` v6 manifest.
@@ -3023,10 +2917,17 @@ pub(crate) fn table_key(cert: Key, toolchain: ToolchainId, tools: &[Tool; blaze_
     Key(h.finish())
 }
 
+impl From<RowError> for TableError {
+    fn from(error: RowError) -> Self {
+        match error {
+            RowError::Short { len } => Self::Short { len },
+            RowError::Padding => Self::Padding,
+        }
+    }
+}
+
 fn field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], TableError> {
-    let short = TableError::Short { len: bytes.len() };
-    let end = at.checked_add(N).ok_or(short)?;
-    bytes.get(at..end).ok_or(short)?.try_into().map_err(|_| short)
+    run_shards::field(bytes, at).map_err(TableError::from)
 }
 
 fn put_crate_row<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, row: &CrateRow) {
@@ -3716,18 +3617,6 @@ impl BodyIds for ReadableRunIds<'_> {
     fn class(&self, item: ItemKey) -> CodeClass {
         self.0.class(item)
     }
-}
-
-#[inline]
-fn set_bucket_bit(mask: &mut [u64; 4], bucket: u8) {
-    let idx = usize::from(bucket);
-    mask[idx / 64] |= 1u64 << (idx % 64);
-}
-
-#[inline]
-fn bucket_bit_set(mask: [u64; 4], bucket: u8) -> bool {
-    let idx = usize::from(bucket);
-    (mask[idx / 64] & (1u64 << (idx % 64))) != 0
 }
 
 fn all_present_mask(dir: &[ShardDirRow]) -> [u64; 4] {
