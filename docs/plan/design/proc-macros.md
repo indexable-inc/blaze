@@ -5,16 +5,21 @@ date: 2026-11-01
 ---
 # Proc macros
 
-blaze compiles proc-macro crates and pure-Rust build scripts itself, off `blaze-lir`, to native
-host modules (`crates/blaze-export/src/native_dylib.rs`, `native_so.rs`) linked against
-zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`), and runs them in-process
-(`dlopen`/`dlsym`) under explicit grants: no ambient files, network or clock, bounded memory and
-timeouts (rule 18). An existing crate's macro runs unchanged: its `proc_macro` library is blaze's.
-Code that requires `unsafe` (gated by an explicit allowlist) or native tools and C-linking build
-scripts (`cc`, `clang`, `cmake`) runs confined under OS sandboxing (Seatbelt on macOS, Landlock
-and seccomp on Linux) or blaze's hypervisor micro-VM sandbox ([end-state](end-state.md) D177's
-`Level::Execution`), which is not run without the owner's word. blaze's own code needs no macro:
-`#[comptime]` reflection. The decision is [end-state](end-state.md) D175.
+This compatibility path serves Rust 2015–2024 crates, including crates.io dependencies.
+The [Blaze edition](edition.md) bans `macro_rules!` and procedural macros from
+`blaze-2026.11` onward. Use [typed generation](comptime.md) instead.
+
+The confinement target for external proc macros is Tier 1
+software fault isolation (SFI) for pure Rust and Tier 2 hypervisor isolation
+(`hvbox` on macOS) for native tools, unsafe code and FFI.
+
+Today the [module safety marker](../../../crates/blaze-proc-macro/src/module.rs)
+selects the execution path. The [host](../../../crates/blaze-proc-macro/src/host.rs)
+runs `verified-safe` modules in process under explicit grants. It rejects
+`sfi-verified` modules because the SFI executor is unavailable. Other modules run in
+an OS-confined worker (Seatbelt on macOS, Landlock and seccomp on Linux).
+Native tools and C-linking build scripts also require confinement. The hypervisor
+route requires owner permission ([end-state](end-state.md) D175 and D177).
 
 Part of [usercode](../../plan.md). Code:
 

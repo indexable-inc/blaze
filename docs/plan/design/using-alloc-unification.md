@@ -20,19 +20,19 @@ built: [crates/blaze-own/src/cap.rs, crates/blaze-std/src/lib.rs]
   to another heap. `DropWith<Alloc<'_>>` calls `free()`. `DropWith<Bump<'_>>` and
   `DropWith<Arena<'_>>` call `drop_in_bump()` and skip individual frees. Only these
   two paths guarantee zero instructions when `!needs_drop::<T>()`.
-- **Brands.** Inside `BrandedAlloc::scope`, pass the borrowed capability to
-  `blaze_own::cap::BrandedVec<'id, T>` for growth and teardown. Its `BrandedVecIdx`
-  currently reexports [`UnmanagedVecIdx`](../../../crates/blaze-own/src/indexed_vec.rs). This brand ties the block to the allocator.
+- **Brands.** When helpers might mix allocators, use `blaze_own::cap::BrandedVec<'id, T>`
+  inside `bstd::brand::BrandedAlloc::scope`. Pass the scope's borrowed capability for
+  growth and teardown. The [brand](../../../crates/blaze-own/src/indexed_vec.rs) ties
+  the block to its allocator without storing a handle.
   Check indices independently with `as_slice().get(i)` or use a length-branded index
   for shared columns. Never assume growth preserves pointers.
-- **Migration.** Forbid new uses of `UnmanagedVec`, `UnmanagedVecIdx`, `FrameVec`,
-  `FrameVecIdx`, `blaze_mem::RegionVec` and `blaze_own::Vec<T, A: Allocator>`.
-  [Port callers together](unmanaged-conversion.md) and delete duplicate surfaces.
+- **Migration.** [Port callers together](unmanaged-conversion.md) and delete duplicate
+  vector APIs. Preserve any address-stability requirement separately.
 
 ## Safety packs 1–4
 
-The [safety module](../../../crates/blaze-std/src/safety.rs) exports the first four rows.
-Validate once at the boundary and pass the checked value onward.
+Validate once at the boundary and pass the checked value onward. Unqualified names
+below come from [`bstd::safety`](../../../crates/blaze-std/src/safety.rs).
 
 | Boundary | API and guarantee |
 |---|---|
@@ -40,18 +40,22 @@ Validate once at the boundary and pass the checked value onward.
 | Decoding | `Depth<MAX>::descend` bounds recursion. Before reserving, `WireSlice::checked_reserve_count(count, min_elem_wire_bytes)` checks the minimum encoding fits unread bytes without overflow. A nonzero count needs a positive minimum. |
 | Source identity | `FileOffset` is an absolute source byte position without `Hash`. Use the item-relative half-open `RelSpan` in keys. Filesystem offsets live in `bstd::fs`. |
 | Slices and casts | `SliceSafeExt` makes splits, ranges and copies fallible. `IntNarrowExt` makes the treatment of discarded bits explicit. |
-| Paths | [Launcher](../../../crates/blaze-launcher/src/bootstrap_stream.rs) validates relative paths with its own `bootstrap_stream::SafeRelPath<A>`. This type is local to the launcher. |
-| Secrets | For the `Secret<N>` design use [`bstd::secret::SecretBytes<N>`](../../../crates/blaze-std/src/secret.rs), which wraps `Secret<[u8; N]>` and zeroizes on drop. |
-| Publication | [`bstd::sync::{PublishedBool, PublishedU64, PublishedUsize}`](../../../crates/blaze-std/src/sync/publication.rs) publish replaceable scalars with release/acquire ordering. |
-| File replacement | For the `fs::write_atomic` design use [`bstd::fs::Dir::publish`](../../../crates/blaze-std/src/fs.rs). Choose durability explicitly. Atomic replacement alone does not promise a device flush. |
+| Paths and links | `SafeRelPath::parse` checks portable relative names lexically. Enforce filesystem confinement separately. [`SafeUrl::parse`](../../../crates/blaze-std/src/safety/url.rs) checks site links before HTML escaping. |
+| Secrets | [`bstd::secret::Secret<T>`](../../../crates/blaze-std/src/secret.rs) wipes inline storage on drop. `bstd::secret::SecretBytes<N>` wraps `Secret<[u8; N]>` and redacts debug output. Its reexport is `bstd::safety::Secret<N>`. Compare with `ct_eq`. |
+| Publication | [`PublishedBool`, `PublishedU64` and `PublishedUsize`](../../../crates/blaze-std/src/sync/publication.rs) publish replaceable scalars with release/acquire ordering. `MonotonicCounter` saturates and uses relaxed ordering for statistics. |
+| Terminal output | `truncate_utf8` preserves character boundaries within a byte budget. `sanitize_term_str` strips controls and escape sequences on display. |
+| File replacement | [`bstd::fs::write_atomic(cx, dir, path, data)`](../../../crates/blaze-std/src/fs.rs) replaces a whole file beneath a writable directory. The new name may already be visible if parent sync fails. |
+| Cleanup and retries | [`ScopeGuard`](../../../crates/blaze-std/src/safety/control.rs) runs cleanup on drop unless defused. `eintr_retry` counts the first call and makes at least one attempt. Never retry `close`. |
+| Variable-length integers | [`CheckedLeb128`](../../../crates/blaze-std/src/safety/leb.rs) bounds signed and unsigned 64-bit operations to ten bytes. Decoding returns `None` on truncation or overflow. |
+| Ordering and grouping | `sorted_entries(map, scratch)` borrows entries from a `bstd::map::Map` in ascending key order. `key_runs(slice, key)` groups adjacent equal keys. Sort first for one run per distinct key. |
 
 ## Container families
 
-One canonical 0-byte-stored-allocator type per family replaces all stored-allocator (`Vec<T, A>`, `AVec`, `BVec`), arena (`Frame*`), and branded heap (`Unmanaged*`) duplicates:
+Use one family per operation across heaps and arenas. Each stores zero allocator bytes.
 
 | # | Canonical container | Replaces (deleted on port) | Core layout / notes |
 |---|---|---|---|
-| 1 | `Vec<T>` | `Vec<T, A>`, `AVec`, `BVec`, legacy vectors above | `VecIdx<T, usize>` |
+| 1 | `cap::Vec<T>` | allocator-specific vectors | `VecIdx<T, usize>`, scoped as `BrandedVec<'id, T>` |
 | 2 | `String` | `String<A>`, `AString`, `BString`, `FrameString`, `UnmanagedString` | UTF-8 with `usize` counters |
 | 3 | `Soa<C>` | `Soa<C, A>`, `ASoa`, `FrameSoa` | Single alignment-sorted slab + `BrandedIdx<'len>` |
 | 4 | `Map<K, V>` | `HashMap<K, V, A>`, `AMap`, `FrameMap`, `UnmanagedMap` | Swiss table, explicit hasher (`FixedState` or `BuildKeyHasher`) |
@@ -80,7 +84,7 @@ Track the remaining compiler work in `crates/blaze-typeck`, `crates/blaze-borrow
 Each wave performs atomic whole-ports (`rule 24`) via `crates/blaze-codemod` and parallel crate-group lanes, deleting replaced types in the same batch so no alias or legacy family survives:
 
 - **Wave 1 (1/5) — Core `bstd` / `blaze-own` containers:** implement the 12 canonical `using alloc: Alloc<'_>` containers and `DropWith` / `BumpAlloc` elision in `crates/blaze-own` and re-export through `crates/blaze-std`, with DST + leak/failure tests.
-- **Wave 2 (2/5) — Codemod & diagnostics:** add `crates/blaze-codemod` rewrites converting `Frame*` / `Unmanaged*` / `A*` / `Vec<T, A>` signatures, `region` scopes, and `DropWith` removals automatically, plus a `blaze-lint` check forbidding new duplicate families.
+- **Wave 2 (2/5) — Codemod & diagnostics:** use `crates/blaze-codemod` to port allocator-specific signatures, region scopes and teardown. Reject new duplicate families in `blaze-lint`.
 - **Wave 3 (3/5) — Leaf & foundation crates:** port `blaze-data`, `blaze-cbor`, `blaze-json`, `blaze-toml`, `blaze-tab`, `blaze-format`, `blaze-text`, and `blaze-hash` in parallel disjoint batches.
 - **Wave 4 (4/5) — Compiler & runtime crates:** port front end, `blaze-typeck`, `blaze-borrow`, `blaze-lir`, `blaze-emit`, `blaze-graph`, `blaze-engine`, `blaze-cli`, and UI/VT/CAD/GPU crates in parallel crate groups.
 - **Wave 5 (5/5) — Final deletion & ratchet lock:** delete every remaining `Unmanaged*`, `Frame*`, `A*`/`B*`, and `<..., A: Allocator>` container type, drive `stored_alloc_adts = 0` in `tools/ratchets/sans-io.txt`, and lock the gate permanently.

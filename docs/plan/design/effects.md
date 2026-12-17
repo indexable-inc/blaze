@@ -302,7 +302,7 @@ kinds are above):
 | `Panic` | an `Assert` the MIR keeps (bounds, division, a UB check), the panic and abort entry points (`core::panicking::*`, `unwrap_failed`, `std::process::abort`, `handle_alloc_error`, ...), the `abort` intrinsic, the panic runtime's foreign symbols | yes | | |
 | `Overflow` | an optional overflow `Assert` of a body that inherits the setting (`#[rustc_inherit_overflow_checks]`); one its own crate keeps is `Panic` | when the marked crate checks overflow | | |
 | `Alloc` | `__rust_alloc*`, `alloc::alloc::{alloc, alloc_zeroed, dealloc, realloc}`, a `GlobalAlloc` impl's methods, `Global`'s and `System`'s `Allocator` methods, `malloc` and its family, `box_new` | | yes | |
-| `AllocIn` | any other `Allocator` impl's method (`Vec::new_in(frame)`) | | | |
+| `AllocIn` | any other `Allocator` impl’s method (for example, `<&Frame as Allocator>::allocate`) | | | |
 | `Block` | the blocking table (below) | | | yes |
 | `ForeignUnwind` | a foreign function blaze knows nothing of whose ABI may unwind and that is not `#[rustc_nounwind]`; `asm!(.., options(may_unwind))` | yes | | |
 | `ForeignUnknown` | a foreign function not in the foreign table; inline assembly | | yes | yes |
@@ -356,12 +356,11 @@ know is `ForeignUnwind` when its ABI may unwind (`"Rust"`, `"C-unwind"`, `"syste
 By type, in MIR, at the call: a call that dispatches to a method of an `Allocator` impl is
 `AllocIn` unless the impl's `Self`, the instance's arguments substituted and references taken
 off, is `alloc::alloc::Global` or `std::alloc::System` (the global heap), which is `Alloc`; every
-method of a `GlobalAlloc` impl is `Alloc`. So `Vec::new_in(frame).push(x)` reaches
-`<&Frame as Allocator>::allocate`, `AllocIn`, which `noalloc` allows: AGENTS.md rule 9's
-`Vec::new_in(frame)` / `Box::new_in(.., frame)` is exactly what a noalloc function may do. And
-`Vec::new().push(x)` reaches `<Global as Allocator>::allocate`, `Alloc`, refused. The allocator
-impl's own body is not walked (where a frame gets its next chunk is its business, not the
-caller's). No data flow is needed: `Global` is a type argument of every collection that uses it.
+method of a `GlobalAlloc` impl is `Alloc`. For example, `noalloc` allows
+`<&Frame as Allocator>::allocate` and rejects `<Global as Allocator>::allocate`.
+Classify the resolved allocation call without walking the allocator's implementation.
+For [`cap::Vec<T>`](using-alloc-unification.md), follow the provider supplied to growth
+via `using alloc`. The container type alone cannot identify the allocator.
 
 ### The blocking set, as data
 

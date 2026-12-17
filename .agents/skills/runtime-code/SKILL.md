@@ -7,9 +7,9 @@ description: "How code inside blaze is written: no fallbacks or unbuilt trap stu
 
 ## no-fallback (rule 3)
 
-No fallback, no legacy module, no silent trap stub, ever — across the entire codebase, compiler
-backends, libraries, tools, and scripts alike. Keep strictly one best path; breaking changes are
-explicitly welcome whenever they delete a worse path. **Stubs are NEVER allowed:** unbuilt
+Break public APIs across `bstd`, compiler crates, runtime and tools for a cleaner, safer or
+canonical abstraction. Port all callers at once. Delete compatibility shims, deprecated
+aliases and parallel shapes. **Stubs are NEVER allowed:** unbuilt
 functions, missing lowerings, or unsupported constructs are always refused loudly by default
 everywhere — zero silent trap stubs (`brk`/`ud2`/unreachable placeholders that defer compilation
 errors into runtime crashes) and NO `--deny-stubs` opt-in flag (refusing stubs is unconditional,
@@ -57,18 +57,16 @@ for a field update and never across a query call, IO or a global allocation
 `.clippy.toml` outside `crates/blaze-core/src/lock.rs`, and a contended wait records who waited
 behind whom into the profile's `lock_waits` (`blaze debug locks` ranks them and says what to use
 instead: actor ownership, arc-swap/RCU for reads, papaya for a shared map, an atomic for an integer,
-a channel for a queue); a shared runtime map is `papaya::HashMap`; single-owner collections in ADTs
-use **one canonical 0-byte-stored-allocator container per family** taking `using alloc: Alloc<'_>`
-with `region`/`T in r` and automatic `DropWith<Alloc<'_>>` (`Vec`, `String`, `Soa`, `Map`, `Set`,
-`OrderMap`, `OrderSet`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `Box`,
-`VecDeque`/`FlatMap`/`BTreeMap`; never add new `Unmanaged*`, `Frame*`, `A*`/`B*`, or `<..., A:
-Allocator>` duplicates — migrate existing ones toward unified `using alloc` types and delete
-duplicates, see `docs/plan/design/using-alloc-unification.md`; hash tables use
-`FixedState`/`KeyHasher`/`Blake3Hasher`); parallel same-length columns are `Soa<C>` (+ `soa!` +
-`BrandedIdx<'len>` / `with_soa_branded`), fixed-`K` same-type partitions are `Buckets` (1 allocation
-instead of `K` vectors), ragged rows are `Lists` (CSR, never `Vec<Vec<T>>`), dense
-booleans/tags/flags are `BitCol` / `SmallTagCol` / `bstd::packed_flags!`, and heterogeneous enum
-tables are `archetypal!`; results of parallel items come back from `blaze_graph::par` in order,
+a channel for a queue); a shared runtime map is `papaya::HashMap`.
+
+Use one container per family. `bstd::cap::Vec<T>` stores zero allocator bytes. Grow with
+`using alloc: Alloc<'_>` and tear down with `DropWith` in the owning region. Use
+`blaze_own::cap::BrandedVec<'id, T>` inside `BrandedAlloc::scope` to enforce allocator
+identity. Never add an allocator field or a parallel vector family. Use
+`FixedState`/`KeyHasher`/`Blake3Hasher` for tables, `Soa<C>` for parallel columns
+(`BrandedIdx<'len>` / `with_soa_branded`), `Buckets` for fixed partitions, `Lists` for
+ragged rows and `BitCol` / `SmallTagCol` for dense flags and tags. Keep heterogeneous rows in
+per-variant tables. Results of parallel items come back from `blaze_graph::par` in order,
 never pushed into a `Mutex<Vec>`; low-level runtime queues/channels use
 `crossbeam::queue::{SegQueue, ArrayQueue}` / `crossbeam-channel`; a counter or flag is an atomic.
 How a thread or fiber waits is `bounded-progress`. `BTreeMap` only where iteration order is part of
@@ -173,8 +171,7 @@ the file and line, worked out from the item-relative position when it is printed
 `item-relative-positions`) and the rule that refused it, in the message itself. "a template made
 against 6 references is given 7" is unfinished until it says which function and which template.
 **Lossless union errors (`ErrA | ErrB`):** never swallow underlying causes via lossy `map_err(|_|
-Generic)` — preserve causal provenance with structural union errors (`ErrA | ErrB` /
-`bstd::define_union!`) or attached causes (`own-the-language`, `one-concept-one-home`).
+Generic)`. Keep the original error in the union or attach it as a cause.
 
 ## panics-fail-one-job (rule 20)
 
@@ -214,7 +211,7 @@ Diagnose why a defect, duplication or slow path was possible. Apply this ladder 
 sweep all siblings in one change (`whole-ports`) and land via PR, smoke and admin-merge.
 
 1. **Encode the invariant.** Extend the language or `bstd` as needed (`own-the-language`).
-   Use `using` capabilities, mandatory allocators, `#[comptime]` reflection, `#[repr(wire)]`,
+   Use `using` capabilities, mandatory allocators, `#[blaze::reflect]`, `#[repr(wire)]`,
    `#[repr(soa)]` and unified `using alloc` containers. Require named locks and complete keys.
    Keep each vocabulary closed and make the safe call shortest. Name riskier calls explicitly.
    - Compute each semantic fact, plan or invariant once. Only its checker constructs the
@@ -244,25 +241,22 @@ sweep all siblings in one change (`whole-ports`) and land via PR, smoke and admi
    overlapping lints including Clippy's and extend one or explain why none fits.
 4. **Use prose last.** Reserve instructions for what the types and checks cannot enforce.
 
-**Preserve six safety guarantees by construction.** `crates/edition` defines the canonical
-policy queries on `PackageEdition`, `BlazeEdition` and `Edition`. Use `PackageEdition` for
-manifests because `Edition` records only Rust syntax. All six queries (including
-`is_blaze_safe_by_default`) return `false` for Rust 2015–2024 to preserve crates.io parity
-and `true` for `blaze-2026.11` and later Blaze editions. The compiler, lints and `bstd`
-enforce the returned policy.
+In `edition = "blaze-2026.11"` and later, forbid unsafe code by default. Deny production
+panics, `unwrap`, `expect`, unchecked indexing and narrowing `as`. Name all finite variants
+in every workspace edition. Use `Published*` atomics, linear FDs and `OrderMap` for output
+and hashes. Mark bootstrap crates `#[blaze::stage0]`.
 
-- Deny production `unwrap`, `expect`, `todo!`, `unimplemented!`, `unreachable!`, `panic!`,
-  unchecked indexing and narrowing `as` casts (`denies_prod_panics`).
-- Default to `#![forbid(unsafe_code)]` (`forbids_unsafe_by_default`). Use semantic
-  `Published*` atomics and `#[blaze::linear]` FDs.
-- Bound wire allocations with `WireSlice::checked_reserve_count` and recursion with
-  `Depth<MAX>` (`enforces_bounded_wire_alloc`).
-- Use `OrderMap` for output and hashes. Never depend on unordered `HashMap::iter`
-  (`requires_deterministic_collections`). Keep spans item-relative with `RelSpan`.
-- Exclude NaN and infinity with `FiniteF32`/`FiniteF64`. Require `Align` for power-of-two alignment.
-- Name every finite-enum variant (`denies_finite_enum_wildcards`). Independently, the Blaze
-  workspace bans wildcard arms on finite enums for every edition. Mark bootstrap crates
-  `#[blaze::stage0]`.
+**Safety Packs 1–4** use `bstd::safety` unless qualified.
+
+- Require `Align` and `FiniteF32`/`FiniteF64`. Convert source `FileOffset` to item-relative
+  `RelSpan` before hashing.
+- Bound reservations with `WireSlice::checked_reserve_count`, recursion with `Depth<MAX>`
+  and integer codecs with `CheckedLeb128`. Group adjacent equal keys with `KeyRuns`.
+- Validate extraction names with `SafeRelPath` and site links with `SafeUrl`. Use
+  `bstd::secret::Secret<T>` for values and `bstd::secret::SecretBytes<N>` for fixed bytes
+  (also `bstd::safety::Secret<N>`).
+- Use `ScopeGuard` for cleanup, `eintr_retry` for interruptions (never `close`) and `bstd::fs::write_atomic`
+  for replacement. A directory sync can fail after publication.
 
 ## nothing-ambient (rule 75)
 
@@ -272,7 +266,7 @@ read once by a driver and passed in as a typed value), randomness (a seed passed
 a failure), a hasher's domain and seed (`blaze_hash`'s named hashers and `SipKey`, never
 `RandomState` or a default), and the authority to do IO (a driver or a capability parameter, never a
 free call to `std::fs`, `std::env`, `std::net` or `std::process` from logic) are each passed in and
-named where they are used. A default that hides the choice (`Vec::new`, `Instant::now()`,
+named where they are used. A default that hides the choice (`Instant::now()`,
 `env::var`, `thread_rng`, `HashMap::new`) is the bug even when it is right today: the reader cannot
 see it, the simulation cannot replace it, and a key cannot cover it (`keys-cover-every-input`). How:
 take the thing as a parameter or a type parameter; read each ambient source in exactly one driver
@@ -356,10 +350,10 @@ Do not pass bare `&mut Vec<T>` across trait or API boundaries when the callee on
 role — consuming a batch (`Driver::submit`), appending outputs (`Driver::poll`,
 event/decision/diagnostic sinks), or iterating. Bare `&mut Vec<T>` grants over-broad authority
 (pushing into a consume-only queue, clearing/mutating an append-only output, or returning a
-mismatched count) and hard-wires `Vec` and its allocator into the signature. Wrap the caller's
+mismatched count) and hard-wires the buffer representation into the signature. Wrap the caller's
 reusable buffer in a minimal-capability newtype view (drain-only / `IntoIterator` for consumers,
 push-only `Sink` tracking count for producers) so callers keep zero-alloc buffer reuse while backing
-storage can move freely to `blaze_own::Vec`, `Soa`, or archetypal per-variant storage without
+storage can move freely to `bstd::cap::Vec`, `Soa`, or archetypal per-variant storage without
 touching callers.
 
 ## rename-surprising-methods (rule 92)
@@ -374,13 +368,13 @@ reader checks the body.
 
 ## no-manual-enum-from (rule 93)
 
-Never hand-write repetitive `impl From<Inner> for Enum` boilerplate (or manual tag/variant dispatch
-tables) for enum variants. Use `bstd::define_union!` for concrete error/value union enums (which
-generates `From<Member>`, `Display`, `Error`, `narrow`, and `widen_into` in one declaration),
-`bstd::enum_from!` (`bstd::comptime`) for generic/lifetime/mixed enums, `bstd::enum_tags!` for dense
-variant tags/names, or Blaze's `#[comptime]` reflection (`inline for` over variants). For
-`#![no_std]` leaf crates below `bstd`, define a tiny local declarative `macro_rules!` helper rather
-than repeating `impl From<T> for E` blocks by hand.
+Avoid repetitive `impl From<Inner> for Enum`. From `edition = "blaze-2026.11"`,
+`macro_rules!` and procedural macros are banned even in leaf crates.
+Use `ErrA | ErrB` for error unions and `#[blaze::reflect]` with `inline for` for variant
+dispatch. Synthesize structs and enums with Zig-style `comptime fn(...) -> type`.
+Preserve crates.io macros on Rust 2015–2024. Confine proc macros under the
+[sandbox policy](../compiler-correctness/SKILL.md#sandbox-everything-rule-9). For chaining, see
+[pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match).
 
 ## refactor-friction-by-construction (rule 96)
 
@@ -391,12 +385,9 @@ and repeated writes (`type-then-lint-then-rule`, `verify-once`, `rename-surprisi
 
 ## direct-style-actors (rule 98)
 
-**Generic Rust `std` vs `bstd` `.do` actors (never confuse the two):** Generic Rust `std` compiled
-with base-relative offset-addressed AArch64 SFI (`x26` base + in-slice shadow stack + `x23`
-`std::sys::pal::ix` hostcalls) IS already sandboxed, deterministic, and 100%
-relocatable/live-migratable across nodes at native speed without WASM. `bstd` `.do` actors build on
-top of that to add **zero-disconnect V1->V2 live code hot-reload**, **10-100x smaller slices**, and
-**compile-time `using` capabilities**. Write concurrent, networked, and serverless services
+Actor ownership and `using` capabilities do not establish sandboxing or live migration.
+Verify the execution backend separately under [rule 9](../compiler-correctness/SKILL.md#sandbox-everything-rule-9).
+Write concurrent, networked, and serverless services
 (game/world shards, RPC gateways, stateful workers) with **share-nothing ownership** over Blaze's
 **3 minimal, orthogonal PL primitives** in `bstd::actors` — explicitly **forbidding destructive
 future-cancelling `select!`**: (1) **Straight-line `.do` for linear phases (free typestate):** write
