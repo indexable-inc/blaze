@@ -62,6 +62,7 @@
   },
   "conclusions": [
     "H225 found no provenance defect in the removed shared Path cast. The transparent wrapper preserved layout, alignment, metadata and lifetime. The public Prefix variant independently admitted non-UTF-8 input that panicked on conversion.",
-    "Status remains dirty solely because placement.optimal is false pending retirement into test-utils/blaze-paths (architecture.json deletions_and_merges rank 11)."
+    "Status remains dirty solely because placement.optimal is false pending retirement into test-utils/blaze-paths (architecture.json deletions_and_merges rank 11).",
+    "H271 static sweep of src/lib.rs and src/utf8.rs found no requested unsupported Stage-0 methods. No source changes, builds or tests."
   ]
 }

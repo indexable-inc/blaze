@@ -172,7 +172,7 @@ unsafe impl Allocator for Counting {
         let Some(block) = NonNull::new(raw) else { return Err(AllocError) };
         // SAFETY: the block has `layout.size()` bytes, just allocated and unused.
         unsafe { block.as_ptr().write_bytes(POISON, layout.size()) };
-        ledger.live.insert(block.addr().get(), layout);
+        ledger.live.insert(block.as_ptr() as usize, layout);
         ledger.allocs += 1;
         Ok(NonNull::slice_from_raw_parts(block, layout.size()))
     }
@@ -181,7 +181,7 @@ unsafe impl Allocator for Counting {
     /// Supply a live block from this allocator with its original layout and relinquish it once.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         let mut ledger = self.lock();
-        match ledger.live.remove(&ptr.addr().get()) {
+        match ledger.live.remove(&(ptr.as_ptr() as usize)) {
             None => ledger.wrong.push(format!("a free of {ptr:?}, not live: freed twice, or never ours")),
             Some(made) => {
                 if made != layout {
@@ -693,7 +693,7 @@ fn over_aligned_values_are_aligned() -> Result<(), Broke> {
         let mut v: Vec<Wide, &Counting> = Vec::new_in(&alloc);
         for i in 0..100 {
             v.push(Wide(i));
-            if v.as_ptr().addr() % 64 != 0 {
+            if v.as_ptr() as usize % 64 != 0 {
                 return Err(Broke::Oracle(String::from("a vector of `Wide` misaligned")));
             }
         }
@@ -703,10 +703,10 @@ fn over_aligned_values_are_aligned() -> Result<(), Broke> {
         let mut ring: VecDeque<Wide, &Counting> = VecDeque::new_in(&alloc);
         ring.push_front(Wide(4));
         let addrs = [
-            Box::as_ptr(&b).addr(),
-            Arc::as_ptr(&a).addr(),
-            Rc::as_ptr(&r).addr(),
-            core::ptr::from_ref(&ring[0]).addr(),
+            Box::as_ptr(&b) as usize,
+            Arc::as_ptr(&a) as usize,
+            Rc::as_ptr(&r) as usize,
+            core::ptr::from_ref(&ring[0]) as usize,
         ];
         if addrs.iter().any(|addr| addr % 64 != 0) {
             return Err(Broke::Oracle(format!("misaligned `Wide`s at {addrs:x?}")));
@@ -783,8 +783,14 @@ fn pinned_box_unsizes_and_drops_its_future_once() -> Result<(), Broke> {
     use core::{
         future::Future,
         pin::Pin,
-        task::{Context, Poll, Waker},
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     };
+    unsafe fn noop_clone(data: *const ()) -> RawWaker {
+        RawWaker::new(data, &NOOP_VTABLE)
+    }
+    unsafe fn noop(_data: *const ()) {}
+    static NOOP_VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+
     tokens::fresh();
     let alloc = Counting::new();
     {
@@ -800,7 +806,9 @@ fn pinned_box_unsizes_and_drops_its_future_once() -> Result<(), Broke> {
         tokens::check(1)?;
         drop(unstarted);
         tokens::check(0)?;
-        let mut cx = Context::from_waker(Waker::noop());
+        // SAFETY: the callbacks never dereference the data or own any state, even across clones.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &NOOP_VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
         if ready.as_mut().poll(&mut cx) != Poll::Ready(7) {
             return Err(Broke::Oracle(String::from("a pinned boxed future did not finish with its value")));
         }
@@ -1048,7 +1056,7 @@ fn raw_pointers_round_trip() -> Result<(), Broke> {
     {
         // Over-aligned (the value sits 64 bytes in), byte-aligned, and unsized values.
         let (wide, a) = Arc::into_raw_with_allocator(Arc::new_in(Wide(5), &alloc));
-        if wide.addr() % 64 != 0 {
+        if wide as usize % 64 != 0 {
             return Err(Broke::Oracle(String::from("the raw pointer is misaligned")));
         }
         // SAFETY: from `into_raw_with_allocator` of this type and allocator, taken back once.
@@ -1753,7 +1761,7 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
             if ours.units().len() != model.len() || ours.tokens().len() != model.len() {
                 return Err(Broke::Oracle(String::from("a column's length is off")));
             }
-            if ours.wides().as_ptr().addr() % 64 != 0 {
+            if ours.wides().as_ptr() as usize % 64 != 0 {
                 return Err(Broke::Oracle(String::from("the over-aligned column is misaligned")));
             }
             if counted.live() > 1 {
@@ -1889,10 +1897,10 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
                 return Err(Broke::Oracle(format!("the block is {layout:?}, not {want:?}, at capacity {cap}")));
             }
             let places = [
-                ("wide", rows.wides().as_ptr().addr(), 0),
-                ("word", rows.words().as_ptr().addr(), 64 * cap),
-                ("half", rows.halves().as_ptr().addr(), 72 * cap),
-                ("byte", rows.bytes().as_ptr().addr(), 74 * cap),
+                ("wide", rows.wides().as_ptr() as usize, 0),
+                ("word", rows.words().as_ptr() as usize, 64 * cap),
+                ("half", rows.halves().as_ptr() as usize, 72 * cap),
+                ("byte", rows.bytes().as_ptr() as usize, 74 * cap),
             ];
             for (name, at, offset) in places {
                 if at != base + offset {
@@ -1906,7 +1914,7 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
     }
     {
         let mut rows = Nothings::new_in(&alloc);
-        if rows.bs().as_ptr().addr() % 8 != 0 || rows.as_().as_ptr().addr() % 8 != 0 {
+        if rows.bs().as_ptr() as usize % 8 != 0 || rows.as_().as_ptr() as usize % 8 != 0 {
             return Err(Broke::Oracle(String::from("the rows sized 0 start misaligned")));
         }
         for _ in 0..5 {
@@ -1918,7 +1926,7 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
         rows.retain(|_| true);
         let _ = rows.pop();
         let copy = rows.clone();
-        if rows.len() != 3 || copy.len() != 3 || rows.iter().count() != 3 || rows.bs().as_ptr().addr() % 8 != 0 {
+        if rows.len() != 3 || copy.len() != 3 || rows.iter().count() != 3 || rows.bs().as_ptr() as usize % 8 != 0 {
             return Err(Broke::Oracle(String::from("rows sized 0 lost count or alignment")));
         }
     }

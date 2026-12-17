@@ -214,7 +214,7 @@ impl<'id, T> GhostCell<'id, T> {
     ) -> Option<[&'a mut T; N]> {
         // Equal-width ranges overlap iff a neighbouring pair overlaps in address
         // order. Sort only the addresses so the returned borrows keep input order.
-        let mut addresses = cells.map(|cell| (cell as *const Self).addr());
+        let mut addresses = cells.map(|cell| cell as *const Self as usize);
         addresses.sort_unstable();
         let width = size_of::<T>().max(1);
         if addresses.windows(2).any(|pair| pair[1] - pair[0] < width) {

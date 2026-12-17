@@ -969,7 +969,7 @@ mod tests {
             let last = arc.clone();
             drop(arc);
             assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 0);
-            assert!(last.slice().as_ptr().is_aligned());
+            assert_eq!((last.slice().as_ptr() as usize) % align_of::<ZstDrop>(), 0);
         }
         assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 7);
         counting.assert_empty();

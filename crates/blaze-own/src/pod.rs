@@ -300,7 +300,7 @@ fn pod_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, CastError> {
         return Err(CastError::SizeMismatch);
     }
     let ptr = bytes.as_ptr().cast::<T>();
-    if !ptr.is_aligned() {
+    if (ptr as usize) % align_of::<T>() != 0 {
         return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
     }
     // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: AnyBitPattern`.
@@ -314,7 +314,7 @@ fn pod_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, CastError> {
         return Err(CastError::SizeMismatch);
     }
     let ptr = bytes.as_mut_ptr().cast::<T>();
-    if !ptr.is_aligned() {
+    if (ptr as usize) % align_of::<T>() != 0 {
         return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
     }
     // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: Pod`.
@@ -346,7 +346,7 @@ fn pod_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], CastEr
             return Err(CastError::OutputSliceWouldHaveSlop);
         }
         let ptr = a.as_ptr().cast::<B>();
-        if !ptr.is_aligned() {
+        if (ptr as usize) % align_of::<B>() != 0 {
             return Err(CastError::AlignmentMismatch);
         }
         (ptr, byte_len / size_of::<B>())
@@ -371,7 +371,7 @@ fn pod_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], CastError
             return Err(CastError::OutputSliceWouldHaveSlop);
         }
         let ptr = a.as_mut_ptr().cast::<B>();
-        if !ptr.is_aligned() {
+        if (ptr as usize) % align_of::<B>() != 0 {
             return Err(CastError::AlignmentMismatch);
         }
         (ptr, byte_len / size_of::<B>())

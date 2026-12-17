@@ -34,10 +34,12 @@
 //! identity to check against the active capability. For unmanaged containers that enforce
 //! the pairing by brand, use [`BrandedVecIdx`] and [`BrandedBox`] inside [`BrandedAlloc::scope`].
 //! Thread the scope's borrowed capability through functions returning branded owners.
-//! Use `free` for ordinary drop glue. For nested linear owners implement
-//! `DropWith<&BrandedAlloc<'id, A>>` and use `drop_with_each(cx, cx)` or
-//! `drop_with_alloc_inner(cx)`. Branding an outer container cannot establish the
-//! provenance of unbranded blocks inside its elements.
+//! On branded vectors and boxes, both `free(cx)` and `drop_with(cx)` run ordinary
+//! drop glue on the contents. To invoke the contents' own `DropWith`, use
+//! `drop_with_each(cx, cx)` or `drop_with_alloc_inner(cx)`. Each call reaches one
+//! level. For example, release a vector of boxed vectors with
+//! `rows.drop_with_fn(cx, |row| row.drop_with_alloc_inner(cx))`. Branding an outer
+//! container cannot establish the provenance of unbranded blocks inside its elements.
 
 use core::alloc::{Allocator, Layout};
 use core::{
@@ -1344,6 +1346,9 @@ impl_vec_index!(VecIdx<T, I>);
 /// growth and release to one [`BrandedAlloc::scope`]. No allocator is stored.
 pub use crate::UnmanagedVecIdx as BrandedVecIdx;
 
+/// The scoped counterpart of [`Vec`] with native-width lengths.
+pub type BrandedVec<'id, T> = BrandedVecIdx<'id, T, usize>;
+
 impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// Insert before `index`, returning the value unchanged on growth failure.
     /// Panics if `index > len`.
@@ -1693,6 +1698,25 @@ impl_container_drop!([T] Box<T>);
 /// One scoped value. The private owner carries drop-check ownership of `T`;
 /// the zero-sized invariant brand prevents escape and allocator substitution.
 ///
+/// Borrow a boxed vector in place, then release its buffer before the box.
+///
+/// ```
+/// use blaze_own::{BrandedAlloc, Inline, cap::{BrandedBox, BrandedVec}};
+/// let storage = Inline::<256>::new();
+/// BrandedAlloc::scope(&storage, |cx| {
+///     let mut values = BrandedVec::with_capacity_in(cx, 2);
+///     values.push(cx, 7u32);
+///     let slot = Some(BrandedBox::new(cx, values));
+///     if let Some(mut owner) = slot {
+///         if let Some(first) = owner.get_mut_at(0) {
+///             *first += 1;
+///         }
+///         assert_eq!(owner.as_ref().as_slice(), &[8]);
+///         owner.drop_with_alloc_inner(cx);
+///     }
+/// });
+/// ```
+///
 /// ```compile_fail
 /// use blaze_own::{BrandedAlloc, Inline, cap::BrandedBox};
 /// let storage = Inline::<256>::new();
@@ -1778,6 +1802,19 @@ impl<T> Deref for BrandedBox<'_, T> {
 impl<T> DerefMut for BrandedBox<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.inner
+    }
+}
+
+impl<T> AsRef<T> for BrandedBox<'_, T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        self
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for BrandedBox<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
     }
 }
 
@@ -5833,9 +5870,9 @@ mod tests {
             refs.free();
 
             let mut aligned = VecIdx::<Aligned, I>::new();
-            assert!(aligned.as_ptr().is_aligned());
+            assert_eq!((aligned.as_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
             aligned.push(Aligned);
-            assert!(aligned.as_ptr().is_aligned());
+            assert_eq!((aligned.as_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
             aligned.free();
         }
 

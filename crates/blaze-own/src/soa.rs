@@ -2847,7 +2847,7 @@ mod tests {
             let mut frame: crate::FrameSoa<'_, (u8, Marker, u64)> = crate::FrameSoa::new();
             for len in 0..=9 {
                 for (bytes, markers, words) in [owned.columns_mut(), frame.columns_mut()] {
-                    assert!(markers.as_ptr().is_aligned());
+                    assert_eq!((markers.as_ptr() as usize) % align_of::<Marker>(), 0);
                     assert_eq!(markers.len(), len);
                     if len > 0 {
                         bytes[len - 1] += 1;
@@ -3013,7 +3013,7 @@ mod tests {
             all_zst.push((AlignedZst, ()));
             let zst_copy = all_zst.clone();
             assert_eq!(zst_copy.len(), 2);
-            assert!(zst_copy.column::<0>().as_ptr().is_aligned());
+            assert_eq!((zst_copy.column::<0>().as_ptr() as usize) % align_of::<AlignedZst>(), 0);
             assert_eq!(counting.allocations(), 0);
 
             // Mixed over-aligned ZST + non-ZST grow, clone, sort_by_key, and retain.
@@ -3025,7 +3025,7 @@ mod tests {
             cloned.sort_by_key(|table, row| table.column::<0>()[row]);
             assert_eq!(cloned.column::<0>(), &[1, 2, 3]);
             assert_eq!(cloned.column::<2>(), &[10, 20, 30]);
-            assert!(cloned.column::<1>().as_ptr().is_aligned());
+            assert_eq!((cloned.column::<1>().as_ptr() as usize) % align_of::<AlignedZst>(), 0);
             cloned.retain(|table, row| table.column::<0>()[row] != 2);
             assert_eq!(cloned.column::<0>(), &[1, 3]);
             assert_eq!(cloned.column::<2>(), &[10, 30]);

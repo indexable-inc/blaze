@@ -521,7 +521,7 @@ unsafe impl<T: Sync, I: LenIdx> Sync for FrameVecIdx<'_, T, I> {}
 
 // Only the linear vector marks element-preserving mutable receivers with #[blaze::consumes].
 macro_rules! branded_vec_methods {
-    ($($attr:tt)*) => {
+    ($grant:ident, $accessor:ident; $($attr:tt)*) => {
         #[inline]
         pub fn len(&self) -> usize {
             self.raw.len()
@@ -571,6 +571,42 @@ macro_rules! branded_vec_methods {
         pub fn truncate(&mut self, len: usize) {
             self.raw.truncate(len);
         }
+
+        /// Truncate or append clones of `value`, moving `value` into the final slot.
+        /// Allocation failure leaves the vector unchanged. If cloning panics, the
+        /// successfully appended elements remain in the vector.
+        pub fn try_resize<A: Allocator>(
+            &mut self,
+            alloc: &$grant<'id, A>,
+            new_len: usize,
+            value: T,
+        ) -> Result<(), AllocFailure>
+        where
+            T: Clone,
+        {
+            let len = self.len();
+            if new_len <= len {
+                self.raw.truncate(new_len);
+                return Ok(());
+            }
+            let more = new_len - len;
+            self.try_reserve(alloc, more)?;
+            // SAFETY: `try_reserve` made room for `more` past `len`.
+            unsafe { self.raw.extend_elem_unchecked(value, more) };
+            Ok(())
+        }
+
+        /// Like [`Self::try_resize`], panicking with the allocator's name on refusal.
+        #[inline]
+        #[track_caller]
+        pub fn resize<A: Allocator>(&mut self, alloc: &$grant<'id, A>, new_len: usize, value: T)
+        where
+            T: Clone,
+        {
+            if let Err(failure) = self.try_resize(alloc, new_len, value) {
+                fail_in(failure, alloc.$accessor());
+            }
+        }
     };
 }
 
@@ -618,7 +654,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         Ok(vec)
     }
 
-    branded_vec_methods!();
+    branded_vec_methods!(BrandedBump, inner;);
 
     /// Reserves room for at least `additional` more elements in `arena` (amortized doubling).
     ///
@@ -812,6 +848,13 @@ unsafe impl<T: Send, I: LenIdx> Send for UnmanagedVecIdx<'_, T, I> {}
 // SAFETY: a shared `&UnmanagedVecIdx` exposes only `&[T]` (`T: Sync`).
 unsafe impl<T: Sync, I: LenIdx> Sync for UnmanagedVecIdx<'_, T, I> {}
 
+impl<'id, T, I: LenIdx> Default for UnmanagedVecIdx<'id, T, I> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// Creates an empty `UnmanagedVecIdx` with zero allocations (needs no allocator handle).
     #[inline]
@@ -834,6 +877,16 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
                 vec.free(alloc);
                 Err(failure)
             }
+        }
+    }
+
+    /// Like [`Self::try_with_capacity_in`], panicking on overflow or allocation failure.
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, capacity: usize) -> Self {
+        match Self::try_with_capacity_in(alloc, capacity) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, alloc.alloc()),
         }
     }
 
@@ -865,6 +918,18 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         // SAFETY: `guard` is empty and has capacity >= `n`.
         unsafe { guard.extend_elem_unchecked(value, n) };
         Ok(Self { raw: DropGuard::dismiss(guard), _brand: PhantomData })
+    }
+
+    /// Like [`Self::try_from_elem_in`], panicking on overflow or allocation failure.
+    #[track_caller]
+    pub fn from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, value: T, n: usize) -> Self
+    where
+        T: Clone,
+    {
+        match Self::try_from_elem_in(alloc, value, n) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
     }
 
     /// Creates an `UnmanagedVecIdx` containing clones of `slice` in `alloc`.
@@ -912,7 +977,36 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         Self::try_from_slice_in(alloc, self.as_slice())
     }
 
-    branded_vec_methods!(#[blaze::consumes]);
+    /// Clone into fresh storage in this scope, panicking on allocation failure.
+    #[inline]
+    #[track_caller]
+    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self
+    where
+        T: Clone,
+    {
+        Self::from_slice_in(alloc, self.as_slice())
+    }
+
+    branded_vec_methods!(BrandedAlloc, alloc; #[blaze::consumes]);
+
+    /// Borrow one element without shadowing range access through slice `get_mut`.
+    #[inline]
+    pub fn get_mut_at(#[blaze::consumes] &mut self, index: usize) -> Option<&mut T> {
+        self.as_mut_slice().get_mut(index)
+    }
+
+    /// Return the element at `index`, shifting later elements left.
+    #[inline]
+    #[track_caller]
+    pub fn remove_shift(#[blaze::consumes] &mut self, index: usize) -> T {
+        self.raw.remove_shift(index)
+    }
+
+    /// Return the element at `index`, filling its slot with the last element.
+    #[inline]
+    pub fn remove_swap(#[blaze::consumes] &mut self, index: usize) -> T {
+        self.raw.remove_swap(index)
+    }
 
     /// Mutable reference to the last element, or `None` if empty (preserves linear elements).
     #[inline]
@@ -958,6 +1052,19 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
             return Ok(());
         }
         self.try_grow_cold(alloc, additional, true)
+    }
+
+    /// Like [`Self::try_reserve_exact`], panicking on overflow or allocation failure.
+    #[inline]
+    #[track_caller]
+    pub fn reserve_exact<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        additional: usize,
+    ) {
+        if let Err(failure) = self.try_reserve_exact(alloc, additional) {
+            fail_in(failure, alloc.alloc());
+        }
     }
 
     #[cold]
@@ -1037,6 +1144,13 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         if let Err(failure) = self.try_extend_from_slice(alloc, other) {
             fail_in(failure, alloc.alloc());
         }
+    }
+
+    /// Reset to empty before dropping elements and releasing the previous buffer.
+    /// For nested linear owners, use [`Self::clear_elements_with`] or [`Self::free_elements_with`].
+    #[inline]
+    pub fn clear_and_free<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) {
+        crate::replace_linear(self, Self::new()).free(alloc);
     }
 
     /// Tears down every element via `f(elem, alloc)` in reverse order while keeping the backing
@@ -1294,40 +1408,6 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         // `T` that needs no drop does not need. An empty vector's pointer is dangling and
         // aligned, a valid empty slice.
         unsafe { slice::from_raw_parts_mut(this.raw.ptr_non_null().as_ptr(), this.raw.len()) }
-    }
-
-    /// Makes the length `new_len`: the tail cut and dropped, or clones of `value` appended
-    /// (`value` itself the last). A clone that panics leaves the ones before it.
-    pub fn try_resize<A: Allocator>(
-        &mut self,
-        arena: &BrandedBump<'id, A>,
-        new_len: usize,
-        value: T,
-    ) -> Result<(), AllocFailure>
-    where
-        T: Clone,
-    {
-        let len = self.len();
-        if new_len <= len {
-            self.raw.truncate(new_len);
-            return Ok(());
-        }
-        let more = new_len - len;
-        self.try_reserve(arena, more)?;
-        // SAFETY: `try_reserve` made room for `more` past `len`.
-        unsafe { self.raw.extend_elem_unchecked(value, more) };
-        Ok(())
-    }
-
-    /// [`FrameVecIdx::try_resize`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn resize<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, new_len: usize, value: T)
-    where
-        T: Clone,
-    {
-        if let Err(failure) = self.try_resize(arena, new_len, value) {
-            fail_in(failure, arena.inner());
-        }
     }
 }
 
