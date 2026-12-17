@@ -30,6 +30,17 @@ use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx, Var, VarKind};
 use crate::world::{Adt, AdtKind, World};
 
+fn field_error(err: Stop, owner: ItemKey, expr: ExprId, adt: ItemKey, field: Name) -> Stop {
+    if let Stop::Error(CheckError::Malformed(Malformed::Param {
+        index, args, site: ParamSite::Lower { at: Some(at) },
+    })) = err {
+        let site = ParamSite::Field { owner, expr, adt, field, at };
+        Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site }))
+    } else {
+        err
+    }
+}
+
 impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// The ADT a field access reads. Under the planted bug it bypasses the recorder.
     fn field_adt(&mut self, k: ItemKey) -> Result<Option<Adt<'w>>, Stop> {
@@ -93,10 +104,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             column: "ADT variants", start: 0, len: 1,
                         }))?;
                         let fields = adt.checked_fields(v)?;
-                        match self.find_adt_field(k, 0, fields, want).map(|idx| idx as usize) {
+                        match self.find_adt_field(k, 0, fields, want) {
                             Some(at) => {
-                                let &field = fields.get(at).ok_or(CheckError::Malformed(Malformed::List {
-                                    column: "ADT fields", start: at as u32, len: 1,
+                                let &field = fields.get(at as usize).ok_or(CheckError::Malformed(Malformed::List {
+                                    column: "ADT fields", start: at, len: 1,
                                 }))?;
                                 // Skip inaccessible fields of wrapper structs (e.g.
                                 // `ManuallyDrop<ScopeGuard<T, F>>::value` is private in `core`, so
@@ -105,18 +116,13 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                                 // field of that name, it is E0616 there.
                                 if !self.reads.member_visible(k, want)? {
                                     if first_private.is_none() {
-                                        first_private = Some((i, k, args, at, adt, field));
+                                        first_private = Some((i, step.ty, k, args, at, adt, field));
                                     }
                                     None
                                 } else {
-                                    let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
-                                        Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
-                                            let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
-                                            Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site }))
-                                        }
-                                        other => other,
-                                    })?;
-                                    Some((ty, 0, at as u32, adt.kind == AdtKind::Union))
+                                    let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))
+                                        .map_err(|err| field_error(err, self.body.owner, e, k, field.name))?;
+                                    Some((ty, 0, at, adt.kind == AdtKind::Union))
                                 }
                             }
                             None => None,
@@ -143,21 +149,16 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 return Ok(Flow::Done(ty));
             }
         }
-        if let Some((i, k, args, at, adt, field)) = first_private {
+        if let Some((i, owner_ty, k, args, at, adt, field)) = first_private {
             // E0616 (rustc's `ban_private_field_access`: "field `{}` of {} `{}` is private"):
             // autoderef found the field only where the body may not name it (the Reference,
             // "Visibility and privacy"). The field's type is still given, so one private
             // access reports once and nothing after it cascades.
-            self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(steps[i].ty, field.name));
-            let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
-                Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
-                    let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
-                    Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site }))
-                }
-                other => other,
-            })?;
+            self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(owner_ty, field.name));
+            let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))
+                .map_err(|err| field_error(err, self.body.owner, e, k, field.name))?;
             self.adjust_autoderef(base, &steps, i);
-            self.fields.push((e, 0, at as u32));
+            self.fields.push((e, 0, at));
             if adt.kind == AdtKind::Union {
                 self.union_fields.push(e);
             }
@@ -194,7 +195,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         let mut cur = self.lower_body_ty(ty, at)?;
         let steps = self.body.segment_list(fields)?;
         // The variant the step before named, when it named one of an enum's.
-        let mut variant: Option<usize> = None;
+        let mut variant: Option<u32> = None;
         for s in steps {
             let want = s.name;
             let here = self.structurally_resolve(cur, at)?;
@@ -219,18 +220,18 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 TyView::Adt(k, args) => match self.field_adt(k)? {
                     Some(adt) if adt.kind == AdtKind::Enum && variant.is_none() => {
                         if let Some(i) = self.find_adt_variant(k, adt.variants, want) {
-                            variant = Some(i as usize);
+                            variant = Some(i);
                             continue;
                         }
                         None
                     }
                     Some(adt) => {
                         let var_idx = variant.unwrap_or(0);
-                        let v = adt.variants.get(var_idx).ok_or(CheckError::Malformed(Malformed::List {
-                            column: "ADT variants", start: var_idx as u32, len: 1,
+                        let v = adt.variants.get(var_idx as usize).ok_or(CheckError::Malformed(Malformed::List {
+                            column: "ADT variants", start: var_idx, len: 1,
                         }))?;
                         let fs = adt.checked_fields(v)?;
-                        match self.find_adt_field(k, var_idx as u32, fs, want).map(|i| i as usize) {
+                        match self.find_adt_field(k, var_idx, fs, want) {
                             Some(_) if adt.kind != AdtKind::Enum && !self.reads.member_visible(k, want)? => {
                                 // E0616: a field the body may not name. Not autoderef's
                                 // case: no later step can have it instead.
@@ -239,8 +240,8 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             }
                             Some(i) => {
                                 variant = None;
-                                let field = fs.get(i).ok_or(CheckError::Malformed(Malformed::List {
-                                    column: "ADT fields", start: i as u32, len: 1,
+                                let field = fs.get(i as usize).ok_or(CheckError::Malformed(Malformed::List {
+                                    column: "ADT fields", start: i, len: 1,
                                 }))?;
                                 Some(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))?)
                             }
@@ -293,7 +294,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 if self.is_err(base_ty) {
                     return Ok(Flow::Done(self.common.err));
                 }
-                let (mut steps, _limit) = self.autoderef(base_ty, false)?;
+                let (mut steps, limit) = self.autoderef(base_ty, false)?;
                 if let Some(last) = steps.last().copied() {
                     if let TyView::Array(elem, _) = self.view(last.ty) {
                         let slice = self.mk(TyView::Slice(elem))?;
@@ -301,8 +302,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     }
                 }
                 let index_trait = self.lang(LangItem::Index)?;
-                for i in 0..steps.len() {
-                    let step = steps[i];
+                for (i, step) in steps.iter().enumerate() {
                     if let Some(elem) = self.builtin_index(step.ty, idx)? {
                         // An array is indexed at its own step, so the slice step is never
                         // reached by the builtin case.
@@ -323,6 +323,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             return Ok(Flow::Done(out));
                         }
                     }
+                }
+                if limit {
+                    self.diag(DiagCode::RecursionLimit, At::Expr(e), About::found(base_ty));
+                    return Ok(Flow::Done(self.common.err));
                 }
                 if index_trait.is_none() {
                     self.missing_lang(LangItem::Index, At::Expr(e));

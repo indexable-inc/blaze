@@ -24,7 +24,7 @@ use crate::world::{CtorKind, Def};
 pub enum ConstructionKind {
     /// Braced struct literal `VerifiedHeader { ... }`.
     StructLiteral,
-    /// Tuple struct constructor call `VerifiedDigest(...)`.
+    /// Tuple struct constructor used directly or as a first-class function.
     TupleCtor,
     /// Unit struct path constructor `VerifiedToken`.
     UnitCtor,
@@ -180,6 +180,9 @@ fn check_constructors<'a>(
     decls: &[VerifiedByDecl],
     alloc: Alloc<'a>,
 ) -> Result<VerifiedByProof, Vec<VerifiedByViolation, Alloc<'a>>> {
+    let (Ok(exprs_checked), Ok(decls_checked)) = (u32::try_from(expr_count), u32::try_from(decls.len())) else {
+        return Err(Vec::new_in(alloc));
+    };
     // Index only the forbidden constructors. Traversal is bounded by the input and
     // emitted diagnostics, with no prefix that can establish a whole-body proof.
     let mut forbidden = HashMap::new_in(alloc);
@@ -207,19 +210,19 @@ fn check_constructors<'a>(
     if violations.is_empty() {
         Ok(VerifiedByProof {
             owner_fn,
-            exprs_checked: u32::try_from(expr_count).unwrap_or(u32::MAX),
-            decls_checked: u32::try_from(decls.len()).unwrap_or(u32::MAX),
+            exprs_checked,
+            decls_checked,
         })
     } else {
         Err(violations)
     }
 }
 
-/// Checks every struct literal, tuple constructor call, and unit struct constructor in `body` /
+/// Checks every struct literal, tuple constructor value, and unit struct constructor in `body` /
 /// `checked` against all `#[blaze::verified_by(verifier_fn)]` declarations in `decls`.
 ///
 /// Any construction of a protected proof-token struct outside its designated `verifier_fn` is
-/// refused with [`VerifiedByViolation`]. An empty error vector means the expression count
+/// refused with [`VerifiedByViolation`]. An empty error vector means a count
 /// cannot be represented in the proof, so no whole-body proof can be issued.
 pub fn check_verified_by_constructions<'a>(
     owner_fn: ItemKey,
@@ -240,12 +243,16 @@ pub fn check_verified_by_constructions<'a>(
         if let Expr::Struct { .. } | Expr::Record { .. } = expr {
             let (Def::Adt(adt) | Def::Ctor { adt, .. }) = expr_def_of(checked, site)? else { return None };
             Some((site, adt, ConstructionKind::StructLiteral))
-        } else if let Expr::Call { callee, .. } = expr {
-            let Def::Ctor { adt, kind: CtorKind::Tuple, .. } = expr_def_of(checked, callee)? else { return None };
-            Some((site, adt, ConstructionKind::TupleCtor))
         } else if let Expr::Path(_) = expr {
-            let Def::Ctor { adt, kind: CtorKind::Unit, .. } = expr_def_of(checked, site)? else { return None };
-            Some((site, adt, ConstructionKind::UnitCtor))
+            // Check the path itself. A constructor can be stored in a local or
+            // passed as a function pointer without a direct call in this body.
+            let Def::Ctor { adt, kind, .. } = expr_def_of(checked, site)? else { return None };
+            let kind = match kind {
+                CtorKind::Tuple => ConstructionKind::TupleCtor,
+                CtorKind::Unit => ConstructionKind::UnitCtor,
+                CtorKind::Braces => return None,
+            };
+            Some((site, adt, kind))
         } else {
             None
         }

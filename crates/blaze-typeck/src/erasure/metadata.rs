@@ -1,6 +1,7 @@
 //! Rebuild sparse rows from their runtime owners. A placeholder has a type, but none
 //! of the operations, adjustments or place information of the erased block.
 
+use blaze_hash::HashMap;
 use blaze_own::{Alloc, Soa, Vec};
 
 use super::Remap;
@@ -37,7 +38,8 @@ struct Types<'a, 's> {
     blocks: Vec<Option<u32>, Alloc<'a>>,
     src: PTys<'s>,
     dst: PortableTys<'a>,
-    mapped: Vec<Option<PTy>, Alloc<'a>>,
+    // An overlay can share a very large base. Cache only the reachable rows.
+    mapped: HashMap<PTy, PTy, Alloc<'a>>,
     stack: Vec<(PTy, bool), Alloc<'a>>,
     children: Vec<PTy, Alloc<'a>>,
     args: Vec<PTy, Alloc<'a>>,
@@ -48,9 +50,7 @@ impl Types<'_, '_> {
         self.stack.push((root, false));
         while let Some((at, expanded)) = self.stack.pop() {
             let mut node = self.src.node(at)?;
-            if self.mapped.get(at.0 as usize).ok_or(CheckError::Malformed(
-                Malformed::UnseenBodyType { node: at.0 },
-            ))?.is_none() {
+            if !self.mapped.contains_key(&at) {
                 self.children.clear();
                 self.src.children_of(node, &mut self.children)?;
                 if !expanded && !self.children.is_empty() {
@@ -63,7 +63,7 @@ impl Types<'_, '_> {
                     }
                 } else {
                     for child in self.children.iter_mut() {
-                        *child = self.mapped.get(child.0 as usize).copied().flatten().ok_or(CheckError::Malformed(
+                        *child = self.mapped.get(child).copied().ok_or(CheckError::Malformed(
                             Malformed::TypeOrder { node: at.0, child: child.0 },
                         ))?;
                     }
@@ -96,13 +96,11 @@ impl Types<'_, '_> {
                     }
                     let tag = self.src.record_defaults_tag(at);
                     let ty = self.dst.rebuild(node, &self.children, tag)?;
-                    *self.mapped.get_mut(at.0 as usize).ok_or(CheckError::Malformed(
-                        Malformed::UnseenBodyType { node: at.0 },
-                    ))? = Some(ty);
+                    self.mapped.insert(at, ty);
                 }
             }
         }
-        self.mapped.get(root.0 as usize).copied().flatten()
+        self.mapped.get(&root).copied()
             .ok_or(CheckError::Malformed(Malformed::UnseenBodyType { node: root.0 }))
     }
 
@@ -140,7 +138,7 @@ pub(super) fn compact<'a>(
         blocks: Vec::new_in(alloc),
         src: checked.types.view(),
         dst: PortableTys::new_in(alloc),
-        mapped: Vec::from_elem_in(None, checked.types.len(), alloc),
+        mapped: HashMap::new_in(alloc),
         stack: Vec::new_in(alloc),
         children: Vec::new_in(alloc),
         args: Vec::new_in(alloc),
@@ -205,7 +203,7 @@ pub(super) fn compact<'a>(
     };
     for (i, expr) in map.exprs.iter().enumerate() {
         if expr.is_some() {
-            let old = ExprId(i as u32);
+            let old = ExprId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
             let ty = if map.units.binary_search(&old).is_ok() {
                 types.dst.intern(PNode::Tuple(List::EMPTY))?
             } else {
@@ -216,7 +214,7 @@ pub(super) fn compact<'a>(
     }
     for (i, pat) in map.pats.iter().enumerate() {
         if pat.is_some() {
-            let old = PatId(i as u32);
+            let old = PatId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
             out.pat_ty.push(types.ty(*checked.pat_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?);
             out.local_ty.push(types.ty(*checked.local_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?);
         }

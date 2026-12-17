@@ -1030,17 +1030,11 @@ fn own_slots(t: PTy, node: PNode, arity: &dyn Arity, part: u32) -> Result<u32, S
 }
 
 /// Sorts and dedups `joins[lo..]`; its new end.
-fn dedup_from<A: Allocator>(joins: &mut Vec<u32, A>, lo: usize) -> u32 {
-    joins[lo..].sort_unstable();
-    let mut kept = lo;
-    for j in lo..joins.len() {
-        if j == lo || joins[j] != joins[kept - 1] {
-            joins[kept] = joins[j];
-            kept += 1;
-        }
-    }
-    joins.truncate(kept);
-    kept as u32
+fn dedup_from<A: Allocator>(joins: &mut Vec<u32, A>, lo: u32, part: u32) -> Result<u32, ShapeRefusal> {
+    let lo = lo as usize;
+    joins.get_mut(lo..).ok_or(ShapeRefusal::Unknown { part })?.sort_unstable();
+    joins.dedup_range_by(lo.., |a, b| *a == *b);
+    u32::try_from(joins.len()).map_err(|_| ShapeRefusal::Bound { part })
 }
 
 /// Reads the generic shape of a head whose erased inputs and output are `inputs` and `output`
@@ -1072,7 +1066,7 @@ pub fn read_shape<A: Allocator + Copy>(
     // those slots too, independently of the budget for visiting type nodes.
     let mut remaining_slots = MOST_REGION_STEPS;
     for (j, &top) in inputs.iter().chain(core::iter::once(&output)).enumerate() {
-        let part = j as u32;
+        let part = u32::try_from(j).map_err(|_| ShapeRefusal::Bound { part: u32::MAX })?;
         let output_part = j == inputs.len();
         stack.clear();
         stack.push(top);
@@ -1102,7 +1096,8 @@ pub fn read_shape<A: Allocator + Copy>(
                             .map_err(|_| ShapeRefusal::Bound { part })?,
                     ),
                     PNode::FnPtr(l, _) => {
-                        Skel::FnPtr(tys.list(l).map_err(unread(part))?.len() as u32)
+                        Skel::FnPtr(u32::try_from(tys.list(l).map_err(unread(part))?.len())
+                            .map_err(|_| ShapeRefusal::Bound { part })?)
                     }
                     PNode::Adt(k, _) => Skel::Adt(k),
                     PNode::Alias { .. } | PNode::Opaque(..) => Skel::Proj,
@@ -1139,10 +1134,10 @@ pub fn read_shape<A: Allocator + Copy>(
                 // The object bound, then what its bounds' arguments write (the column's slots
                 // of the node's children: `region_arity` counts `dyn` one, its children theirs).
                 PNode::Dynamic(l) => {
-                    let lo = out.joins.len() as u32;
+                    let lo = u32::try_from(out.joins.len()).map_err(|_| ShapeRefusal::Bound { part })?;
                     let written =
                         under(tys, l, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
-                    let hi = dedup_from(&mut out.joins, lo as usize);
+                    let hi = dedup_from(&mut out.joins, lo, part)?;
                     let regions = written.checked_add(1).ok_or(ShapeRefusal::Bound { part })?;
                     remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part })?;
                     out.marks.push(Mark::Object { lo, hi, regions });
@@ -1151,10 +1146,10 @@ pub fn read_shape<A: Allocator + Copy>(
                 PNode::Alias { args, .. } | PNode::Opaque(_, args) => {
                     projections |= output_part;
                     let own = own_slots(t, node, arity, part)?;
-                    let lo = out.joins.len() as u32;
+                    let lo = u32::try_from(out.joins.len()).map_err(|_| ShapeRefusal::Bound { part })?;
                     let written =
                         under(tys, args, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
-                    let hi = dedup_from(&mut out.joins, lo as usize);
+                    let hi = dedup_from(&mut out.joins, lo, part)?;
                     let regions = own.checked_add(written).ok_or(ShapeRefusal::Bound { part })?;
                     remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part })?;
                     let opaque = if let PNode::Opaque(k, _) = node { Some(k) } else { None };
@@ -1173,7 +1168,7 @@ pub fn read_shape<A: Allocator + Copy>(
             }
         }
         if j < inputs.len() {
-            out.ends.push(out.marks.len() as u32);
+            out.ends.push(u32::try_from(out.marks.len()).map_err(|_| ShapeRefusal::Bound { part })?);
         }
     }
     if !projections {
@@ -1304,29 +1299,31 @@ impl<A: Allocator> TyStack<A> {
 
     #[inline]
     pub fn new(root: PTy, alloc: A) -> Self {
-        let mut inline = [PTy(0); 16];
-        inline[0] = root;
-        Self { inline, len: 1, spill: Vec::new_in(alloc) }
+        Self { inline: [root; 16], len: 1, spill: Vec::new_in(alloc) }
     }
 
     #[inline]
     pub fn push(&mut self, t: PTy) {
-        if self.spill.is_empty() && self.len < self.inline.len() {
-            self.inline[self.len] = t;
-            self.len += 1;
-        } else {
-            self.spill.push(t);
+        if self.spill.is_empty() {
+            if let Some(slot) = self.inline.get_mut(self.len) {
+                *slot = t;
+                self.len += 1;
+                return;
+            }
         }
+        self.spill.push(t);
     }
 
     #[inline]
     pub fn extend_from_slice(&mut self, slice: &[PTy]) {
-        if self.spill.is_empty() && self.len + slice.len() <= self.inline.len() {
-            self.inline[self.len..self.len + slice.len()].copy_from_slice(slice);
-            self.len += slice.len();
-        } else {
-            self.spill.extend_from_slice(slice);
+        if self.spill.is_empty() {
+            if let Some(dst) = self.inline.get_mut(self.len..).and_then(|tail| tail.get_mut(..slice.len())) {
+                dst.copy_from_slice(slice);
+                self.len += slice.len();
+                return;
+            }
         }
+        self.spill.extend_from_slice(slice);
     }
 
     #[inline]
@@ -1336,27 +1333,29 @@ impl<A: Allocator> TyStack<A> {
         }
         if self.len > 0 {
             self.len -= 1;
-            return Some(self.inline[self.len]);
+            return self.inline.get(self.len).copied();
         }
         None
     }
 }
 
 /// Builds a dense O(1) first-match index table (`u32::MAX` sentinel) from a column of row ids.
+/// An empty table signals no index, including when a dense index would exceed 64 MiB
+/// or a row number cannot be distinguished from the sentinel.
 pub fn index_rows<T: Copy, A: Allocator>(
     col: &[T],
     len: usize,
     ix: impl Fn(T) -> usize,
     alloc: A,
 ) -> Vec<u32, A> {
-    if col.is_empty() {
+    if col.is_empty() || len > crate::machine::MAX_BODY_NODES || col.len() > u32::MAX as usize {
         return Vec::new_in(alloc);
     }
     let mut table = Vec::from_elem_in(u32::MAX, len, alloc);
-    for (i, &k) in col.iter().enumerate() {
+    for (i, &k) in (0..u32::MAX).zip(col.iter()) {
         if let Some(slot) = table.get_mut(ix(k)) {
             if *slot == u32::MAX {
-                *slot = i as u32;
+                *slot = i;
             }
         }
     }

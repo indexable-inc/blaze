@@ -242,10 +242,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// the inputs and the output, regions erased (rustc compares `inputs_and_output` after
     /// `normalize_erasing_late_bound_regions`). Runs after the end sequence, before writeback.
     pub(crate) fn tail_call_signatures(&mut self) -> Result<(), Stop> {
-        if self.errors > 0 || self.tail_calls.is_empty() {
+        if self.errors > 0 {
             return Ok(());
         }
-        let first = self.tail_calls[0].at;
+        let Some(first) = self.tail_calls.first().map(|call| call.at) else { return Ok(()) };
         let Some((own_inputs, own_output)) = self.own_sig else {
             return Err(CheckError::Malformed(Malformed::TailCallee(first)).into());
         };
@@ -313,8 +313,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             xs.clear();
             ys.clear();
-            self.ty_children(vx, &mut xs);
-            self.ty_children(vy, &mut ys);
+            let remaining = blaze_own::blaze_int::idx(MOST_SIG_STEPS - steps).saturating_sub(work.len());
+            self.bounded_ty_children(vx, &mut xs, remaining)?;
+            self.bounded_ty_children(vy, &mut ys, remaining)?;
             if xs.len() != ys.len() {
                 return Ok(false);
             }

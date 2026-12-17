@@ -27,18 +27,18 @@ pub struct Filed<'a> {
 impl<'a> Filed<'a> {
     /// The bytes the list and the needs hold, by capacity: what keeping them costs.
     pub fn live_bytes(&self) -> usize {
-        read_list_bytes(&self.reads) + needs_bytes(&self.needs)
+        read_list_bytes(&self.reads).saturating_add(needs_bytes(&self.needs))
     }
 }
 
 /// The bytes `list` holds, by capacity: each row a question and its answer's 8-byte hash.
 fn read_list_bytes(list: &ReadList<'_>) -> usize {
-    list.rows.capacity() * (core::mem::size_of::<Question>() + core::mem::size_of::<u64>())
+    list.rows.capacity().saturating_mul(core::mem::size_of::<Question>() + core::mem::size_of::<u64>())
 }
 
 /// The bytes `needs` holds, by capacity.
 fn needs_bytes(needs: &Needs<'_>) -> usize {
-    (needs.questions.capacity() + needs.missing.capacity()) * core::mem::size_of::<Question>()
+    needs.questions.capacity().saturating_add(needs.missing.capacity()).saturating_mul(core::mem::size_of::<Question>())
 }
 
 impl<'a> Checked<'a> {
@@ -55,6 +55,6 @@ impl<'a> Checked<'a> {
     /// The bytes this record's read list and needs still hold, by capacity: 0 once filed out.
     /// What a test counts to show no kept record holds a list.
     pub fn read_list_bytes(&self) -> usize {
-        read_list_bytes(&self.reads) + needs_bytes(&self.needs)
+        read_list_bytes(&self.reads).saturating_add(needs_bytes(&self.needs))
     }
 }

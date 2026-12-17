@@ -31,7 +31,7 @@ use blaze_own::Alloc;
 
 use crate::body::{Expr, Segment};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx, RecordSchema};
 use crate::machine::{Expectation, FieldNameSet, Flow, Frame, Lower, Machine, Then};
 use crate::portable::PTy;
@@ -57,22 +57,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             f.a = 0;
         }
-        let n = if f.c == 1 { self.ty.list_len(f.l) as usize } else { 0 };
+        let n = if f.c == 1 { self.ty.list_len(f.l) } else { 0 };
         if let Some(&el) = ids.get(f.a as usize) {
-            let i = f.a as usize;
+            let i = f.a;
             f.a += 1;
             self.resume(f, 1)?;
             if i < n {
-                let to = self.ty.list_get(f.l, i as u32);
+                let to = self.ty.list_get(f.l, i);
                 self.push_coercible(el, to)?;
             } else {
                 self.push_expr(el, Expectation::None, Then::Nothing)?;
             }
             return Ok(Flow::Wait);
         }
-        let mut tys: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
-        for (i, &el) in ids.iter().enumerate() {
-            tys.push(if i < n { self.ty.list_get(f.l, i as u32) } else { self.checked_expr_ty(el)? });
+        let mut tys: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(ids.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        for (i, &el) in (0..elems.len).zip(ids.iter()) {
+            tys.push(if i < n { self.ty.list_get(f.l, i) } else { self.checked_expr_ty(el)? });
         }
         let l = self.mk_list(&tys)?;
         Ok(Flow::Done(self.mk(TyView::Tuple(l))?))
@@ -112,7 +112,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Flow::Wait);
         }
         let elem = self.coerce_many_complete(f.b)?;
-        let n = self.len_value(ids.len() as u64)?;
+        let n = self.len_value(u64::from(elems.len))?;
         Ok(Flow::Done(self.mk(TyView::Array(elem, n))?))
     }
 
@@ -170,7 +170,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut copy: Option<Option<ItemKey>> = None;
         for (ix, &node) in body.exprs.iter().enumerate() {
             let Expr::Repeat { elem, .. } = node else { continue };
-            let TyView::Array(elem_ty, len) = self.view(self.expr_ty[ix]) else { continue };
+            let id = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let TyView::Array(elem_ty, len) = self.view(self.checked_expr_ty(id)?) else { continue };
             let len = self.ty.shallow_resolve(len);
             if matches!(self.len_of(len), Some(0 | 1)) || self.repeat_operand_is_const(elem)? {
                 continue;
@@ -244,7 +245,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.defs.push((at, Def::Ctor { adt: k, variant, kind: ctor }));
             return Ok(Some((k, variant, args)));
         }
-        let mut names: blaze_own::Vec<crate::ids::Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(segs.len(), self.alloc);
+        let mut names: blaze_own::Vec<crate::ids::Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(segs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for s in segs {
             names.push(s.name);
         }
@@ -291,14 +292,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `Self::Output { .. }`, `T::Out { .. }`: one segment after `Self` or a parameter that
         // is no variant names an associated type ([`Self::assoc_struct_path`]).
         if let Ok(PathRes { def, consumed: c }) = res {
-            let c = c as usize;
-            if c != 0 && c + 1 == segs.len() {
+            if c != 0 && c.checked_add(1) == Some(bp.segments.len) {
                 use crate::rules::self_path::AssocPrefix;
-                let by_self = c == 1 && segs[0].name == SELF_NAME;
+                let seg = *segs.get(c as usize).ok_or(CheckError::Malformed(Malformed::List {
+                    column: "associated struct segment", start: c, len: 1,
+                }))?;
+                let by_self = c == 1 && segs.first().is_some_and(|s| s.name == SELF_NAME);
                 let prefix = match def {
                     Def::TyParam(i) => Some(AssocPrefix::Param(i)),
                     Def::SelfTy => Some(AssocPrefix::ImplSelf),
-                    Def::Adt(k) if by_self && self.assoc_route_for_adt(k, segs[c].name)? => Some(AssocPrefix::ImplSelf),
+                    Def::Adt(k) if by_self && self.assoc_route_for_adt(k, seg.name)? => Some(AssocPrefix::ImplSelf),
                     Def::Fn(_)
                     | Def::Const(_)
                     | Def::Static(_, _)
@@ -309,7 +312,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | Def::Alias(_) => None,
                 };
                 if let Some(prefix) = prefix {
-                    return self.assoc_struct_path(at, prefix, segs[c], last);
+                    return self.assoc_struct_path(at, prefix, seg, last);
                 }
             }
         }
@@ -330,8 +333,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             },
             // Type-relative: `Self::A`, `Alias::A`, the prefix an enum and `A` its variant.
-            Ok(PathRes { def: Def::Adt(k), consumed: c }) if c != 0 && c as usize + 1 == segs.len() => {
-                match self.struct_variant(at, k, segs[c as usize])? {
+            Ok(PathRes { def: Def::Adt(k), consumed: c }) if c != 0 && c.checked_add(1) == Some(bp.segments.len) => {
+                let seg = *segs.get(c as usize).ok_or(CheckError::Malformed(Malformed::List {
+                    column: "struct variant segment", start: c, len: 1,
+                }))?;
+                match self.struct_variant(at, k, seg)? {
                     Some((variant, def)) => (k, Some(variant), def),
                     None => return Ok(None),
                 }
@@ -350,7 +356,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let variant = match (variant, adt.kind) {
-            (Some(v), _) => v,
+            (Some(v), AdtKind::Struct | AdtKind::Union | AdtKind::Enum) => v,
             (None, AdtKind::Struct | AdtKind::Union) => 0,
             (None, AdtKind::Enum) => {
                 self.diag(DiagCode::NotAStruct, at, About::path(last));
@@ -384,7 +390,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// E0574 for an aliased type that is no ADT, an enum named whole, a struct or union with a
     /// trailing segment, or more than one trailing segment.
     fn alias_struct_path(&mut self, at: At, alias: ItemKey, segs: &[Segment], consumed: usize, last: Option<crate::ids::Name>) -> Result<Option<(ItemKey, u32, TyList)>, Stop> {
-        let (Some(&seg), true) = (consumed.checked_sub(1).and_then(|i| segs.get(i)), consumed + 1 >= segs.len()) else {
+        let (Some(&seg), true) = (consumed.checked_sub(1).and_then(|i| segs.get(i)), consumed >= segs.len().saturating_sub(1)) else {
             self.diag(DiagCode::NotAStruct, at, About::path(last));
             return Ok(None);
         };
@@ -600,7 +606,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.check_ctor_access(e, ty, k, adt, v.key)?;
         if adt.kind == AdtKind::Union {
             if inits.len() != 1 {
-                let count = About::Count { expected: 1, got: inits.len() as u32, found: Some(ty) };
+                let count = About::Count { expected: 1, got: u32::try_from(inits.len()).map_err(|_| CheckError::Limit(Limit::Table))?, found: Some(ty) };
                 self.diag(DiagCode::ArgCount, At::Expr(e), count);
             }
             for init in inits {
@@ -626,7 +632,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if adt.kind != AdtKind::Enum {
             let [v] = adt.variants else {
                 return Err(CheckError::Malformed(Malformed::List {
-                    column: "struct or union variants", start: 0, len: adt.variants.len() as u32,
+                    column: "struct or union variants", start: 0, len: u32::try_from(adt.variants.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
                 }).into());
             };
             if adt.kind == AdtKind::Union {
@@ -942,14 +948,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         if f.state == 2 || f.state == 3 {
             let cur_state = f.state;
-            if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+            if let Some(init) = inits.get(f.a as usize).copied() {
                 f.a += 1;
                 let (to, open_tail) = if let Some(TyView::Record(schema, field_tys)) = (f.b == 0).then(|| self.view(f.t)) {
                     let explicit_n = match self.record_names(schema) {
-                        Some(ns) => match blaze_own::blaze_int::len32(ns.len()) {
-                            Ok(n) => n,
-                            Err(blaze_own::blaze_int::Narrowed { .. }) => self.ty.list_len(field_tys),
-                        },
+                        Some(ns) => u32::try_from(ns.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
                         None => self.ty.list_len(field_tys),
                     };
                     let tail = if cur_state == 2
@@ -998,8 +1001,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let n = self.ty.list_len(field_tys);
                     let mut unwritten: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
                     let mut explicit_fields: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+                    let init_set = self.checked_init_set(e, f.t, inits);
                     if let Some(names) = self.record_names(schema) {
-                        let init_set = FieldNameSet::new(inits, self.alloc);
                         for (idx, &nm) in (0u32..n).zip(names.iter()) {
                             explicit_fields.push((nm, self.ty.list_get(field_tys, idx)));
                             if !init_set.contains(nm) {
@@ -1038,7 +1041,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                 } else {
-                    let init_set = FieldNameSet::new(inits, self.alloc);
+                    let init_set = self.checked_init_set(e, f.t, inits);
                     let has_omitted = self.record_names(schema).is_some_and(|names| {
                         names.iter().any(|&nm| !init_set.contains(nm))
                     });
@@ -1057,9 +1060,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     }
                                     match defaults.get(i).copied().flatten() {
                                         Some(key) => {
-                                            if let Ok(idx) = u32::try_from(i) {
-                                                unwritten.push((idx, key));
-                                            }
+                                            let idx = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+                                            unwritten.push((idx, key));
                                         }
                                         None => {
                                             if missing.is_none() {
@@ -1088,7 +1090,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // State 4: inferred anonymous record literal `{ b: 1u8, a: 2i32 }` (or wider record
         // literal coerced via width-subtyping when `f.b == 3`).
-        if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+        if let Some(init) = inits.get(f.a as usize).copied() {
             f.a += 1;
             let hint = if f.b == 3 {
                 self.record_init_hint(f.t, init.name)
@@ -1105,12 +1107,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // the expression, never a schema guessed from the field names.
         let schema = self.body.record_expr_schema(e).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?;
         let field_count = self.record_names(schema).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?.len();
-        let mut canonical: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(field_count, self.alloc);
+        if let (_, Some(name)) = FieldNameSet::with_duplicate(inits, self.alloc) {
+            self.diag(DiagCode::NoSuchFieldInit, At::Expr(e), About::name(name));
+            return Ok(Flow::Done(self.common.err));
+        }
+        if field_count != inits.len() {
+            return Err(CheckError::Malformed(Malformed::NoRecordSchema(e)).into());
+        }
+        let mut canonical: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
         canonical.resize(field_count, self.common.err);
         for init in inits {
             let outside = CheckError::Malformed(Malformed::RecordFieldOutsideSchema { expr: e, name: init.name });
             let idx = self.record_field_index(schema, init.name).ok_or(outside)?;
-            let slot = usize::try_from(idx).ok().and_then(|ix| canonical.get_mut(ix)).ok_or(outside)?;
+            let slot = canonical.get_mut(idx as usize).ok_or(outside)?;
             // State 4 pushed every init above, so each has its type.
             let &ety = self.expr_ty.get(init.expr.ix()).ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
             *slot = ety;
@@ -1138,7 +1147,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         inits: &[crate::body::FieldInit],
         spreads: &[ExprId],
     ) -> Result<Flow, Stop> {
-        if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+        if let Some(init) = inits.get(f.a as usize).copied() {
             f.a += 1;
             let hint = if let Some(exp) = f.expect.only_has_type() {
                 let exp_r = self.try_structurally_resolve(exp)?;
@@ -1156,6 +1165,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut open_spread_names = blaze_hash::HashSet::new_in(self.alloc);
         let mut positions: blaze_hash::HashMap<Name, usize, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
         let mut had_error = false;
+        // A written field may override a spread, but two written fields cannot share a name.
+        if let (_, Some(name)) = FieldNameSet::with_duplicate(inits, self.alloc) {
+            self.diag(DiagCode::NoSuchFieldInit, At::Expr(e), About::name(name));
+            had_error = true;
+        }
 
         for &spread_expr in spreads {
             let &raw_ty = self
@@ -1183,20 +1197,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                     }
-                    let mut pairs: blaze_own::Vec<(Name, Ty), Alloc<'a>> =
-                        blaze_own::Vec::with_capacity_in(explicit_n, self.alloc);
-                    if let Some(names) = self.record_names(schema) {
-                        for (i, &nm) in names.iter().enumerate() {
-                            if let Ok(idx) = blaze_own::blaze_int::len32(i) {
-                                if idx < self.ty.list_len(field_tys) {
-                                    pairs.push((nm, self.ty.list_get(field_tys, idx)));
-                                }
-                            }
-                        }
-                    }
-                    for (nm, fty) in pairs {
+                    // record_arity_and_tail verified the list contains exactly the named fields
+                    // plus the optional open tail. Only the former can take part in the merge.
+                    let names = self.record_names(schema).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(spread_expr)))?;
+                    let count = u32::try_from(explicit_n).map_err(|_| CheckError::Limit(Limit::Table))?;
+                    for (idx, &nm) in (0..count).zip(names.iter()) {
+                        let fty = self.ty.list_get(field_tys, idx);
                         if let Some(&pos) = positions.get(&nm) {
-                            merged[pos].1 = fty;
+                            merged.get_mut(pos).ok_or(CheckError::Malformed(Malformed::Expr(e)))?.1 = fty;
                         } else {
                             positions.insert(nm, merged.len());
                             merged.push((nm, fty));
@@ -1226,7 +1234,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 .get(init.expr.ix())
                 .ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
             if let Some(&pos) = positions.get(&init.name) {
-                merged[pos].1 = ety;
+                merged.get_mut(pos).ok_or(CheckError::Malformed(Malformed::Expr(e)))?.1 = ety;
             } else {
                 positions.insert(init.name, merged.len());
                 merged.push((init.name, ety));
@@ -1265,12 +1273,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(v) = adt.variants.first() else { return Ok(()) };
         let declared = adt.checked_fields(v)?;
         let init_set = self.checked_init_set(e, adt_ty, inits);
-        for (i, d) in declared.iter().enumerate() {
+        for (i, d) in (0..v.fields.len).zip(declared.iter()) {
             if init_set.contains(d.name) {
                 continue;
             }
             let t = self.lower(adt.types, d.ty, Lower::Args(args), crate::ty::Cause::Expr(e))?;
-            self.fru_fields.push((e, i as u32, t));
+            self.fru_fields.push((e, i, t));
         }
         Ok(())
     }
@@ -1317,15 +1325,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let defaults = self.reads.field_defaults(k)?;
-        for (i, d) in declared.iter().enumerate() {
+        for (i, d) in (0..v.fields.len).zip(declared.iter()) {
             if init_set.contains(d.name) {
                 continue;
             }
-            match defaults.get(first + i).copied().flatten() {
+            match defaults.get(first + i as usize).copied().flatten() {
                 Some(key) => {
                     let t = self.lower(adt.types, d.ty, Lower::Args(args), crate::ty::Cause::Expr(e))?;
-                    self.fru_fields.push((e, i as u32, t));
-                    self.default_fields.push((e, i as u32, key));
+                    self.fru_fields.push((e, i, t));
+                    self.default_fields.push((e, i, key));
                 }
                 None => self.diag(DiagCode::MissingFields, At::Expr(e), About::found_named(adt_ty, d.name)),
             }

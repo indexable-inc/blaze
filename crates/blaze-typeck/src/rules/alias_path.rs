@@ -21,7 +21,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Segment;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::ItemKey;
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TypeCtx};
@@ -44,11 +44,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The alias's arguments as `seg` writes them (module docs, "Arguments").
     fn alias_args(&mut self, at: At, cause: Cause, k: ItemKey, seg: Segment, def: &AliasDef<'_>) -> Result<TyList, Stop> {
         let n = def.generics;
+        if n > super::lit_path::MAX_PATH_ARGS {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
         if !seg.has_args {
             return self.fresh_generic_args(k, 0, n);
         }
         let written = self.body.type_list(seg.generic_args)?.len();
-        let w = u32::try_from(written).unwrap_or(u32::MAX);
+        let w = u32::try_from(written).map_err(|_| CheckError::Limit(Limit::Table))?;
         let defaulted = w < n && (w..n).all(|i| def.defaults.get(i as usize).is_some_and(|d| d.is_some()));
         if !defaulted {
             // Exactly as many as the alias declares, or a wrong count (E0107 there).

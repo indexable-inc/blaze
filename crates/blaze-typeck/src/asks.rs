@@ -185,34 +185,41 @@ pub struct Solve {
     pub entries_kept: u64,
 }
 
+fn counter_deltas<const N: usize>(mut current: [u64; N], earlier: &[u64; N]) -> [u64; N] {
+    for (count, &before) in current.iter_mut().zip(earlier) {
+        *count = count.saturating_sub(before);
+    }
+    current
+}
+
 impl Solve {
     /// Adds `o` into `self`.
     pub fn add(&mut self, o: &Solve) {
-        self.calls += o.calls;
-        self.ns += o.ns;
-        self.refills += o.refills;
+        self.calls = self.calls.saturating_add(o.calls);
+        self.ns = self.ns.saturating_add(o.ns);
+        self.refills = self.refills.saturating_add(o.refills);
         self.stats.add(&o.stats);
-        self.fills += o.fills;
-        self.fill_misses += o.fill_misses;
+        self.fills = self.fills.saturating_add(o.fills);
+        self.fill_misses = self.fill_misses.saturating_add(o.fill_misses);
         for (a, b) in self.misses_by_kind.iter_mut().zip(o.misses_by_kind.iter()) {
-            *a += *b;
+            *a = a.saturating_add(*b);
         }
-        self.entries_recorded += o.entries_recorded;
-        self.entries_kept += o.entries_kept;
+        self.entries_recorded = self.entries_recorded.saturating_add(o.entries_recorded);
+        self.entries_kept = self.entries_kept.saturating_add(o.entries_kept);
     }
 
     /// `self - e`: what happened between two readings.
     pub fn since(&self, e: &Solve) -> Solve {
         Solve {
-            calls: self.calls - e.calls,
-            ns: self.ns - e.ns,
-            refills: self.refills - e.refills,
+            calls: self.calls.saturating_sub(e.calls),
+            ns: self.ns.saturating_sub(e.ns),
+            refills: self.refills.saturating_sub(e.refills),
             stats: self.stats.since(&e.stats),
-            fills: self.fills - e.fills,
-            fill_misses: self.fill_misses - e.fill_misses,
-            misses_by_kind: core::array::from_fn(|i| self.misses_by_kind[i] - e.misses_by_kind[i]),
-            entries_recorded: self.entries_recorded - e.entries_recorded,
-            entries_kept: self.entries_kept - e.entries_kept,
+            fills: self.fills.saturating_sub(e.fills),
+            fill_misses: self.fill_misses.saturating_sub(e.fill_misses),
+            misses_by_kind: counter_deltas(self.misses_by_kind, &e.misses_by_kind),
+            entries_recorded: self.entries_recorded.saturating_sub(e.entries_recorded),
+            entries_kept: self.entries_kept.saturating_sub(e.entries_kept),
         }
     }
 }
@@ -220,47 +227,43 @@ impl Solve {
 impl Tally {
     /// Adds `o` into `self`.
     pub fn add(&mut self, o: &Tally) {
-        self.checks += o.checks;
+        self.checks = self.checks.saturating_add(o.checks);
         for (a, b) in self.asks.iter_mut().zip(o.asks.iter()) {
-            *a += *b;
+            *a = a.saturating_add(*b);
         }
-        self.missing += o.missing;
-        self.conversions += o.conversions;
-        self.entries_converted += o.entries_converted;
-        self.entries_reached += o.entries_reached;
-        self.entries_offered += o.entries_offered;
-        self.world_ns += o.world_ns;
-        self.hash_ns += o.hash_ns;
-        self.convert_ns += o.convert_ns;
-        self.check_ns += o.check_ns;
-        self.dropped += o.dropped;
+        self.missing = self.missing.saturating_add(o.missing);
+        self.conversions = self.conversions.saturating_add(o.conversions);
+        self.entries_converted = self.entries_converted.saturating_add(o.entries_converted);
+        self.entries_reached = self.entries_reached.saturating_add(o.entries_reached);
+        self.entries_offered = self.entries_offered.saturating_add(o.entries_offered);
+        self.world_ns = self.world_ns.saturating_add(o.world_ns);
+        self.hash_ns = self.hash_ns.saturating_add(o.hash_ns);
+        self.convert_ns = self.convert_ns.saturating_add(o.convert_ns);
+        self.check_ns = self.check_ns.saturating_add(o.check_ns);
+        self.dropped = self.dropped.saturating_add(o.dropped);
         self.solve.add(&o.solve);
         for (a, b) in self.late_holes.iter_mut().zip(o.late_holes.iter()) {
-            *a += *b;
+            *a = a.saturating_add(*b);
         }
     }
 
     /// `self - earlier`: what happened between two readings of one tally.
     pub fn since(&self, earlier: &Tally) -> Tally {
-        let mut asks = [0u64; QUESTION_KINDS.len()];
-        for (i, a) in asks.iter_mut().enumerate() {
-            *a = self.asks[i] - earlier.asks[i];
-        }
         Tally {
-            checks: self.checks - earlier.checks,
-            asks,
-            missing: self.missing - earlier.missing,
-            conversions: self.conversions - earlier.conversions,
-            entries_converted: self.entries_converted - earlier.entries_converted,
-            entries_reached: self.entries_reached - earlier.entries_reached,
-            entries_offered: self.entries_offered - earlier.entries_offered,
-            world_ns: self.world_ns - earlier.world_ns,
-            hash_ns: self.hash_ns - earlier.hash_ns,
-            convert_ns: self.convert_ns - earlier.convert_ns,
-            check_ns: self.check_ns - earlier.check_ns,
-            dropped: self.dropped - earlier.dropped,
+            checks: self.checks.saturating_sub(earlier.checks),
+            asks: counter_deltas(self.asks, &earlier.asks),
+            missing: self.missing.saturating_sub(earlier.missing),
+            conversions: self.conversions.saturating_sub(earlier.conversions),
+            entries_converted: self.entries_converted.saturating_sub(earlier.entries_converted),
+            entries_reached: self.entries_reached.saturating_sub(earlier.entries_reached),
+            entries_offered: self.entries_offered.saturating_sub(earlier.entries_offered),
+            world_ns: self.world_ns.saturating_sub(earlier.world_ns),
+            hash_ns: self.hash_ns.saturating_sub(earlier.hash_ns),
+            convert_ns: self.convert_ns.saturating_sub(earlier.convert_ns),
+            check_ns: self.check_ns.saturating_sub(earlier.check_ns),
+            dropped: self.dropped.saturating_sub(earlier.dropped),
             solve: self.solve.since(&earlier.solve),
-            late_holes: core::array::from_fn(|i| self.late_holes[i] - earlier.late_holes[i]),
+            late_holes: counter_deltas(self.late_holes, &earlier.late_holes),
         }
     }
 }
@@ -328,23 +331,25 @@ pub fn restarts(log: &AskLog<'_>, order: Order, alloc: Alloc<'_>) -> Restarts {
     let mut r = Restarts { total_steps: u64::from(log.end_step), total_ns: log.end_ns, ..Restarts::default() };
     // Restarts cannot miss in an already fetched prefix. Hints become available
     // only when a run stops, so defer inserting them until its first miss.
-    let mut fetched = 0;
+    let mut pending = log.asks.iter().enumerate();
     r.entries = 1;
     for (i, a) in log.asks.iter().enumerate() {
         if !missable(a) || have.contains(&a.question) {
             continue;
         }
-        r.entries += 1;
-        r.wasted_steps += u64::from(a.step);
-        r.wasted_ns += a.at_ns;
-        r.serial_rounds += 1;
-        for b in &log.asks[fetched..=i] {
+        r.entries = r.entries.saturating_add(1);
+        r.wasted_steps = r.wasted_steps.saturating_add(u64::from(a.step));
+        r.wasted_ns = r.wasted_ns.saturating_add(a.at_ns);
+        r.serial_rounds = r.serial_rounds.saturating_add(1);
+        for (j, b) in pending.by_ref() {
             have.insert(b.question);
+            if j == i {
+                break;
+            }
         }
-        fetched = i + 1;
         if order == Order::KindWithGoals && a.ground_goal {
             // This suffix is walked once. All subsequent goal misses are now hits.
-            for b in &log.asks[fetched..] {
+            for (_, b) in pending.clone() {
                 if b.ground_goal && missable(b) {
                     have.insert(b.question);
                 }
@@ -361,7 +366,9 @@ pub fn entries_histogram<const N: usize>(all: &[Restarts]) -> [u32; N] {
     let Some(last) = N.checked_sub(1) else { return counts };
     for r in all {
         let n = (r.entries.saturating_sub(1) as usize).min(last);
-        counts[n] = counts[n].saturating_add(1);
+        if let Some(count) = counts.get_mut(n) {
+            *count = count.saturating_add(1);
+        }
     }
     counts
 }

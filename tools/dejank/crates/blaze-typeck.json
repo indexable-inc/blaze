@@ -199,6 +199,20 @@
         "crates/blaze-typeck/src/rules/using_regions.rs",
         "crates/blaze-typeck/src/zir.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H307",
+      "severity": "P1",
+      "summary": "Preserve borrows across short-circuit paths and assignment, retain record schemas, parse quoted alternatives and bound defer expansion.",
+      "mechanism": "Join skipped and evaluated RHS paths. Evaluate assignment values before places. Register available field names for RowLacks, skip escaped quotes and literal pipes when splitting patterns, and share a cleanup budget across exits.",
+      "files": [
+        "crates/blaze-typeck/src/borrow_air/emit.rs",
+        "crates/blaze-typeck/src/infer/mod.rs",
+        "crates/blaze-typeck/src/instance.rs",
+        "crates/blaze-typeck/src/rules/do_expr.rs",
+        "crates/blaze-typeck/src/zir.rs"
+      ]
     }
   ],
   "open": [],
@@ -215,6 +229,7 @@
     "Downstream blaze-ladder note #1: crates/blaze-ladder/src/front2/heads.rs:7396 and crates/blaze-ladder/src/world_items.rs:1451 still omit variant-level #[non_exhaustive] attributes.",
     "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks.",
     "H235 preserves blaze_typeck::typed_body and the regex-gated blaze_typeck::regex_dfa through public crate re-exports.",
-    "H281 reviewed the AIR and regex re-exports, solver traits and ZIR interfaces. As in #4134, ResolvedComptimeType::Struct keeps its public cap::Box and releases it with into_inner before dropping the slab. Returned columns, cached ImplTree storage and ZIR results still require their original allocator. Static review only."
+    "H281 reviewed the AIR and regex re-exports, solver traits and ZIR interfaces. As in #4134, ResolvedComptimeType::Struct keeps its public cap::Box and releases it with into_inner before dropping the slab. Returned columns, cached ImplTree storage and ZIR results still require their original allocator. Static review only.",
+    "H307 keeps the borrow of x live across req.do in slots[req.do] = &x and bounds repeated defer emission across returns. Static review only."
   ]
 }

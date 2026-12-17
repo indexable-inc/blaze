@@ -159,6 +159,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return false;
         }
         let Goal::Trait { trait_, args } = err.obligation.goal else { return false };
+        if self.ty.list_len(args) != 2 {
+            return false;
+        }
         let source = self.ty.list_get(args, 0);
         let diag = PendingDiag::unmet(DiagCode::Unsatisfied, at, Some(source), PendingGoal::Trait { trait_, args }, None);
         self.stalled.push(crate::stalled::PendingStalled { trait_, ty: source, diag });
@@ -171,12 +174,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn holds_fixed_interior(&mut self, t: Ty) -> Result<bool, Stop> {
         let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(t);
-        let mut met = 0u32;
+        let mut remaining = usize::try_from(MOST_NODES).map_err(|_| CheckError::Limit(Limit::Steps))?;
         while let Some(x) = work.pop() {
-            met += 1;
-            if met > MOST_NODES {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             let x = self.ty.shallow_resolve(x);
             let v = self.view(x);
             if matches!(v, TyView::Future(..) | TyView::CoroutineOf { .. } | TyView::Opaque(..)) {
@@ -189,10 +189,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // to `Box<dyn FnMut() -> bool + Send>`, the `Gen` captured holding an async block's
             // `Pin<Box<F>>`, was E0283 on the block's undecided interior, never deferred to
             // its exact one. The same walk as `stored_witness_source` (rules/async_fn.rs).
+            let mut available = remaining.checked_sub(work.len()).ok_or(CheckError::Limit(Limit::Steps))?;
             if let Some((_, Some(env))) = self.closure_witness(v) {
+                available = available.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
                 work.push(env);
             }
-            self.ty_children(v, &mut work);
+            self.bounded_ty_children(v, &mut work, available)?;
         }
         Ok(false)
     }
@@ -206,25 +208,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut done: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(Step::Enter(t));
         let mut dropped = false;
-        let mut met = 0u32;
+        // Reserve each entry before pushing it, including exits and object predicates.
+        let mut remaining = MOST_NODES - 1;
         while let Some(step) = work.pop() {
-            met += 1;
-            if met > MOST_NODES {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
             match step {
                 Step::Enter(x) => {
                     let x = self.ty.shallow_resolve(x);
                     match self.view(x) {
                         TyView::Dynamic(preds) => {
-                            let rows = self.list(preds);
-                            let mut kept: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(rows.len(), self.alloc);
-                            for &row in rows.iter() {
+                            let n = self.ty.list_len(preds);
+                            remaining = remaining.checked_sub(n).ok_or(CheckError::Limit(Limit::Steps))?;
+                            let mut kept: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+                            for i in 0..n {
+                                let row = self.ty.list_get(preds, i);
                                 if !matches!(self.view(row), TyView::ExAuto(_)) {
                                     kept.push(row);
                                 }
                             }
-                            if kept.len() == rows.len() {
+                            if u32::try_from(kept.len()) == Ok(n) {
                                 done.push(x);
                             } else {
                                 dropped = true;
@@ -234,15 +235,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         TyView::Adt(_, args) => {
+                            let n = self.ty.list_len(args);
+                            remaining = remaining.checked_sub(1).and_then(|r| r.checked_sub(n))
+                                .ok_or(CheckError::Limit(Limit::Steps))?;
                             work.push(Step::Exit(x));
-                            let args = self.list(args);
                             // Reversed, so the first argument is rebuilt first and the results
                             // stack holds them in order.
-                            for &arg in args.iter().rev() {
-                                work.push(Step::Enter(arg));
+                            for i in (0..n).rev() {
+                                work.push(Step::Enter(self.ty.list_get(args, i)));
                             }
                         }
                         TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) => {
+                            remaining = remaining.checked_sub(2).ok_or(CheckError::Limit(Limit::Steps))?;
                             work.push(Step::Exit(x));
                             work.push(Step::Enter(pointee));
                         }
@@ -259,13 +263,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Step::Exit(x) => {
                     let y = match self.view(x) {
                         TyView::Adt(k, args) => {
-                            let old = self.list(args);
-                            let Some(start) = done.len().checked_sub(old.len()) else {
+                            let n = self.ty.list_len(args);
+                            let count = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                            let Some(start) = done.len().checked_sub(count) else {
                                 return Err(CheckError::Limit(Limit::Steps).into());
                             };
-                            let changed = done[start..].iter().zip(old.iter()).any(|(n, o)| n != o);
+                            let rebuilt = done.get(start..).ok_or(CheckError::Limit(Limit::Steps))?;
+                            let changed = rebuilt.iter().zip(0..n).any(|(&ty, i)| ty != self.ty.list_get(args, i));
                             let y = if changed {
-                                let l = self.mk_list(&done[start..])?;
+                                let l = self.mk_list(rebuilt)?;
                                 self.mk(TyView::Adt(k, l))?
                             } else {
                                 x
@@ -292,15 +298,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
                         | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
                         | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
-                        | TyView::Foreign(..) => x,
+                        | TyView::Foreign(..) => return Err(CheckError::Limit(Limit::Steps).into()),
                     };
                     done.push(y);
                 }
             }
         }
-        if !dropped {
-            return Ok(None);
-        }
-        Ok(done.pop())
+        let [result] = done.as_slice() else { return Err(CheckError::Limit(Limit::Steps).into()) };
+        Ok(dropped.then_some(*result))
     }
 }

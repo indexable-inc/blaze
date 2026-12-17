@@ -37,7 +37,7 @@
 
 use blaze_own::{Alloc, Vec};
 
-use crate::error::{CheckError, Limit};
+use crate::error::{CheckError, Limit, Malformed};
 use crate::ids::{ExprId, ItemKey, List, Name};
 use crate::portable::{PNode, PTy, PTys};
 
@@ -108,6 +108,56 @@ pub(crate) const MOST_PROJECTED: usize = 1 << 16;
 /// arguments (rule 18): past it the check stops with `Limit::Solver`.
 pub(crate) const MOST_NODES: u32 = 1 << 16;
 
+/// Charge work when scheduled. A single wide list must not allocate past
+/// the walk's limit before its first child is examined.
+pub(crate) struct TypeStack<'a> {
+    pending: Vec<PTy, Alloc<'a>>,
+    remaining: usize,
+}
+
+impl<'a> TypeStack<'a> {
+    pub(crate) fn new(roots: &[PTy], alloc: Alloc<'a>) -> Result<Self, CheckError> {
+        let remaining = (MOST_NODES as usize).checked_sub(roots.len()).ok_or(CheckError::Limit(Limit::Solver))?;
+        Ok(Self { pending: Vec::from_slice_in(roots, alloc), remaining })
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<PTy> {
+        self.pending.pop()
+    }
+
+    pub(crate) fn children(&mut self, tys: PTys<'_>, parent: PTy, node: PNode) -> Result<(), CheckError> {
+        let mut children = Children { stack: self, parent, result: Ok(()) };
+        tys.children_of(node, &mut children)?;
+        children.result
+    }
+}
+
+struct Children<'s, 'a> {
+    stack: &'s mut TypeStack<'a>,
+    parent: PTy,
+    result: Result<(), CheckError>,
+}
+
+impl Extend<PTy> for Children<'_, '_> {
+    fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
+        for ty in iter {
+            if self.result.is_err() {
+                break;
+            }
+            if ty >= self.parent {
+                self.result = Err(CheckError::Malformed(Malformed::TypeOrder { node: self.parent.0, child: ty.0 }));
+                break;
+            }
+            if self.stack.remaining == 0 {
+                self.result = Err(CheckError::Limit(Limit::Solver));
+                break;
+            }
+            self.stack.remaining -= 1;
+            self.stack.pending.push(ty);
+        }
+    }
+}
+
 /// How deep a selected impl's where-clauses are filed as further rows (an impl's clause
 /// selected through another impl ..; rule 18): blaze-borrow relate.rs `MOST_IMPL_NESTING`,
 /// the depth the borrow check relates them to. A clause past it gets no row, and the borrow
@@ -129,21 +179,15 @@ pub(crate) const MOST_ROW_NESTING: u32 = 32;
 /// is kept as `Vec<&u8>` is; the borrow check's `inert` drops a row whose instance holds no
 /// position (blaze-borrow relate.rs).
 pub(crate) fn may_relate(tys: PTys<'_>, roots: &[PTy], alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.extend_from_slice(roots);
-    let mut steps = 0u32;
+    let mut stack = TypeStack::new(roots, alloc)?;
     while let Some(t) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
-        }
         let node = tys.node(t)?;
         match node {
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
             | PNode::ConstParam(_) | PNode::ConstValue { .. } | PNode::ExAuto(_) => {}
             // An extern type has no generics, so no region.
             PNode::Foreign(_) => {}
-            PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Array(..) | PNode::Slice(_) | PNode::Ptr(..) | PNode::Pat(..) => tys.children_of(node, &mut stack)?,
+            PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Array(..) | PNode::Slice(_) | PNode::Ptr(..) | PNode::Pat(..) => stack.children(tys, t, node)?,
             PNode::Ref(..) | PNode::OutRef(_) | PNode::Dynamic(_) | PNode::Param(_) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
             | PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Future(..) | PNode::Opaque(..) | PNode::Alias { .. }
             | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::Infer | PNode::Error => return Ok(true),
@@ -158,19 +202,13 @@ pub(crate) fn may_relate(tys: PTys<'_>, roots: &[PTy], alloc: Alloc<'_>) -> Resu
 /// second projection obligation and file a second named row at the call, past the count the
 /// borrow check numbers hidden positions by; its tie is refused by name downstream (no row).
 pub(crate) fn holds_alias(tys: PTys<'_>, l: List, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.extend_from_slice(tys.list(l)?);
-    let mut steps = 0u32;
+    let mut stack = TypeStack::new(tys.list(l)?, alloc)?;
     while let Some(t) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
-        }
         let node = tys.node(t)?;
         if matches!(node, PNode::Alias { .. }) {
             return Ok(true);
         }
-        tys.children_of(node, &mut stack)?;
+        stack.children(tys, t, node)?;
     }
     Ok(false)
 }

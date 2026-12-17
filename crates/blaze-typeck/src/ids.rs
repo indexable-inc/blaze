@@ -61,7 +61,7 @@ impl RecordSchema {
     /// Computes the closed schema hash from canonical sorted field names.
     pub fn of_sorted_names(names: &[Name]) -> RecordSchema {
         let mut h = StableHasher::new("record-schema");
-        h.u64(u64::try_from(names.len()).unwrap_or(u64::MAX));
+        h.u64(blaze_own::blaze_int::Cast::<usize, u64>::widen(names.len()));
         for &name in names {
             h.u64(name.0);
         }
@@ -84,7 +84,7 @@ impl RecordSchema {
     /// `list_len` total list entries carries an open row tail at `list[names_len]`.
     #[inline]
     pub const fn is_open_arity(names_len: usize, list_len: u32) -> bool {
-        blaze_own::blaze_int::idx(list_len) == names_len + 1
+        list_len != 0 && blaze_own::blaze_int::idx(list_len - 1) == names_len
     }
 
     /// Deterministic synthetic key under which anonymous record type-level field defaults are
@@ -151,6 +151,7 @@ pub enum Edition {
 /// The lang items the driver itself asks for. Each is a question to the world, so a body's
 /// read list says which it used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum LangItem {
     Sized,
     Copy,

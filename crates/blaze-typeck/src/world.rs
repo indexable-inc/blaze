@@ -15,7 +15,7 @@ use blaze_own::{Alloc, Soa, Vec};
 use crate::asks::{Ask, AskLog, Clock, Cursor, Tally, Tallying, question_kind};
 use crate::body::BodyView;
 use crate::columns::columns_eq;
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::hash::{ContentHash, StableHasher};
 use crate::ids::{FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PathIdx, ScopeId, UintTy};
 use crate::portable::{PTy, PTys};
@@ -682,7 +682,10 @@ impl ArgsAfterSelf {
         match all.first() {
             None => Err(SplitSelf::NoSelf),
             Some(&found) if found != self_ty => Err(SplitSelf::OtherSelf { found, self_ty }),
-            Some(_) => Ok(ArgsAfterSelf(List { start: with_self.start + 1, len: with_self.len - 1 })),
+            Some(_) => Ok(ArgsAfterSelf(List {
+                start: with_self.start.checked_add(1).ok_or(SplitSelf::OutsideTable)?,
+                len: with_self.len.checked_sub(1).ok_or(SplitSelf::NoSelf)?,
+            })),
         }
     }
 
@@ -966,7 +969,7 @@ impl TypeAttrs {
 
     /// Minimum alignment declared by `#[repr(align(N))]`, or `1` when absent.
     pub const fn repr_min_align(self) -> u32 {
-        let code = ((self.0 & Self::REPR_ALIGN_MASK) >> Self::REPR_ALIGN_SHIFT) as u32;
+        let code = (self.0 & Self::REPR_ALIGN_MASK) >> Self::REPR_ALIGN_SHIFT;
         if code == 0 {
             1
         } else {
@@ -987,7 +990,7 @@ impl TypeAttrs {
 
     /// Maximum field alignment declared by `#[repr(packed(N))]`, or `None` when unpacked.
     pub const fn repr_packed_max_align(self) -> Option<u32> {
-        let code = ((self.0 & Self::REPR_PACKED_MASK) >> Self::REPR_PACKED_SHIFT) as u32;
+        let code = (self.0 & Self::REPR_PACKED_MASK) >> Self::REPR_PACKED_SHIFT;
         if code != 0 {
             Some(1u32 << (code - 1))
         } else if (self.0 & Self::PACKED) != 0 {
@@ -1090,7 +1093,8 @@ impl TypeAttrs {
 
     /// The complexity cost contract carried by this item (`CostContract::NONE` when unannotated).
     pub const fn cost(self) -> CostContract {
-        CostContract(((self.0 & Self::COST_MASK) >> Self::COST_SHIFT) as u16)
+        let [lo, hi, ..] = ((self.0 & Self::COST_MASK) >> Self::COST_SHIFT).to_le_bytes();
+        CostContract(u16::from_le_bytes([lo, hi]))
     }
 
     /// These attributes with an enum's discriminant type set.
@@ -1106,11 +1110,16 @@ impl TypeAttrs {
 
     /// An enum's discriminant type, as the world read it.
     pub const fn discr(self) -> DiscrRepr {
-        const I: [IntTy; 6] = [IntTy::Isize, IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128];
-        const U: [UintTy; 6] = [UintTy::Usize, UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128];
-        match (self.0 & Self::DISCR) >> 8 {
-            c @ 1..=6 => DiscrRepr::Int(I[c as usize - 1]),
-            c @ 7..=12 => DiscrRepr::Uint(U[c as usize - 7]),
+        let [code, ..] = ((self.0 & Self::DISCR) >> 8).to_le_bytes();
+        match code as u32 {
+            c @ 1..=6 => match IntTy::of_code(c - 1) {
+                Some(i) => DiscrRepr::Int(i),
+                None => DiscrRepr::Unread,
+            },
+            c @ 7..=12 => match UintTy::of_code(c - 7) {
+                Some(u) => DiscrRepr::Uint(u),
+                None => DiscrRepr::Unread,
+            },
             _ => DiscrRepr::Unread,
         }
     }
@@ -1233,7 +1242,8 @@ impl CostContract {
 
     /// Declared asymptotic time class (`CostClass::None` if omitted).
     pub const fn time(self) -> CostClass {
-        match CostClass::from_u8((self.0 & 0x7) as u8) {
+        let [lo, _] = self.0.to_le_bytes();
+        match CostClass::from_u8(lo & 0x7) {
             Some(c) => c,
             None => CostClass::Invalid,
         }
@@ -1241,7 +1251,8 @@ impl CostContract {
 
     /// Declared asymptotic space class (`CostClass::None` if omitted).
     pub const fn space(self) -> CostClass {
-        match CostClass::from_u8(((self.0 >> 4) & 0x7) as u8) {
+        let [lo, _] = self.0.to_le_bytes();
+        match CostClass::from_u8((lo >> 4) & 0x7) {
             Some(c) => c,
             None => CostClass::Invalid,
         }
@@ -1249,7 +1260,8 @@ impl CostContract {
 
     /// Declared concurrency / synchronization class (`SyncCost::None` if unspecified).
     pub const fn sync(self) -> SyncCost {
-        match SyncCost::from_u8(((self.0 >> 7) & 0x3) as u8) {
+        let [lo, _] = (self.0 >> 7).to_le_bytes();
+        match SyncCost::from_u8(lo & 0x3) {
             Some(s) => s,
             None => SyncCost::None,
         }
@@ -1640,7 +1652,7 @@ impl<'a> ReadList<'a> {
     /// The hash recorded for `q`, if it was read.
     pub fn hash_of(&self, q: &Question) -> Option<u64> {
         match self.rows.column::<0>().binary_search(q) {
-            Ok(i) => Some(self.rows.column::<1>()[i]),
+            Ok(i) => self.rows.column::<1>().get(i).copied(),
             Err(_) => None,
         }
     }
@@ -1788,7 +1800,7 @@ pub struct Reads<'w, 'a, W: World> {
 /// outlives the answers it was read from.
 pub(crate) struct Hashes<'a> {
     alloc: Alloc<'a>,
-    seen: HashMap<(usize, usize), u32, Alloc<'a>>,
+    seen: HashMap<crate::portable::MemoIdentity, u32, Alloc<'a>>,
     memo: HashMap<(u32, u32), u64, Alloc<'a>>,
     roots: Vec<Root, Alloc<'a>>,
     work: Vec<(u32, bool), Alloc<'a>>,
@@ -1865,8 +1877,8 @@ impl<'a> Hashes<'a> {
         let mut roots = core::mem::replace(&mut self.roots, Vec::new_in(self.alloc));
         let t = v.parts(&mut roots);
         if let Some(t) = t {
-            let id = t.identity();
-            let next = self.seen.len() as u32;
+            let id = t.memo_identity();
+            let next = u32::try_from(self.seen.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
             let tab = *self.seen.entry(id).or_insert(next);
             for r in &roots {
                 match *r {
@@ -1934,6 +1946,32 @@ impl<T: Tabled> Tabled for Option<T> {
             None => h.tag(0),
         }
     }
+}
+
+/// ConstHolds supplies substitution, deep resolution and param-env matching
+/// for row exclusions. Reserve a disjoint key range at both clause inputs.
+const ROW_CONDITION: u128 = 0x524f_574c_4143_4b53_u128 << 64;
+
+pub(crate) fn row_condition(field: Name) -> ItemKey {
+    ItemKey(ROW_CONDITION | u128::from(field.0))
+}
+
+pub(crate) fn row_field(cond: ItemKey) -> Option<Name> {
+    match u64::try_from(cond.0 ^ ROW_CONDITION) {
+        Ok(field) => Some(Name(field)),
+        Err(_) => None,
+    }
+}
+
+fn check_condition_keys(clauses: &[PClause]) -> Result<(), CheckError> {
+    for &clause in clauses {
+        if let PClause::Const { cond, .. } = clause {
+            if row_field(cond).is_some() {
+                return Err(CheckError::Malformed(Malformed::ConditionKey { cond }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A clause's shape: its kind and keys, never its handles (`Tabled::hash_shape`).
@@ -2029,13 +2067,25 @@ impl Tabled for TraitDef<'_> {
     }
 }
 
+// Preserve the existing digest stream for every representable list length.
+// Oversized input must still hash its full length rather than wrap to zero.
+fn hash_list_len(h: &mut StableHasher, len: usize) {
+    match u32::try_from(len) {
+        Ok(n) => h.u32(n),
+        Err(_) => {
+            h.u32(u32::MAX);
+            h.u64(len as u64);
+        }
+    }
+}
+
 impl Tabled for ConstParams<'_> {
     fn parts(&self, roots: &mut Vec<Root, Alloc<'_>>) -> Option<PTys<'_>> {
         roots.extend(self.params.iter().map(|&(_, p)| Root::Ty(p)));
         Some(self.types)
     }
     fn hash_shape(&self, h: &mut StableHasher) {
-        h.u32(self.params.len() as u32);
+        hash_list_len(h, self.params.len());
         for &(i, _) in self.params {
             h.u32(i);
         }
@@ -2383,7 +2433,7 @@ impl CoroutineFacts<'_> {
 /// `where const` condition's record with the condition's key ([`Question::ConstHolds`]).
 pub fn ground_args_digest(args: &[PTy], types: PTys<'_>) -> u64 {
     let mut h = StableHasher::new("where const args");
-    h.u32(args.len() as u32);
+    hash_list_len(&mut h, args.len());
     for a in args {
         h.u32(a.0);
     }
@@ -2455,8 +2505,8 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub(crate) fn count_solve(&mut self, at: u64) {
         let end = self.stamp();
         if let Some(t) = self.tally() {
-            t.solve.calls += 1;
-            t.solve.ns += end.saturating_sub(at);
+            t.solve.calls = t.solve.calls.saturating_add(1);
+            t.solve.ns = t.solve.ns.saturating_add(end.saturating_sub(at));
         }
     }
 
@@ -2619,10 +2669,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     fn count(&mut self, q: Question, missing: bool, asked_at: u64, answered_at: u64) {
         if let Some(t) = &mut self.tally {
             let hashed_at = t.clock.now_ns();
-            t.tally.asks[question_kind(q)] += 1;
-            t.tally.missing += missing as u64;
-            t.tally.world_ns += answered_at.saturating_sub(asked_at);
-            t.tally.hash_ns += hashed_at.saturating_sub(answered_at);
+            if let Some(count) = t.tally.asks.get_mut(question_kind(q)) {
+                *count = count.saturating_add(1);
+            }
+            t.tally.missing = t.tally.missing.saturating_add(u64::from(missing));
+            t.tally.world_ns = t.tally.world_ns.saturating_add(answered_at.saturating_sub(asked_at));
+            t.tally.hash_ns = t.tally.hash_ns.saturating_add(hashed_at.saturating_sub(answered_at));
         }
     }
 
@@ -2634,10 +2686,11 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub(crate) fn prefetch_syntactic(&mut self, body: &BodyView<'_>, alloc: Alloc<'a>) {
         let mut first: Vec<Question, Alloc<'a>> = Vec::new_in(alloc);
         let mut names: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, bp) in body.paths.iter().enumerate() {
+        // Only paths representable by PathIdx can be requested by the checker.
+        for (i, bp) in (0..=u32::MAX).zip(body.paths.iter()) {
             first.push(match bp.lang {
                 Some(l) => Question::LangPath(l),
-                None => Question::Path(bp.scope, PathIdx(i as u32)),
+                None => Question::Path(bp.scope, PathIdx(i)),
             });
         }
         let mut scopes = blaze_hash::HashSet::new_in(alloc);
@@ -2652,14 +2705,14 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.world.prefetch(Self::seal(), &first);
         // The second round: what the answers already there name.
         let mut second: Vec<Question, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, bp) in body.paths.iter().enumerate() {
+        for (i, bp) in (0..=u32::MAX).zip(body.paths.iter()) {
             let def = match bp.lang {
                 Some(l) => self.ask_ahead(Question::LangPath(l), |w| w.lang_path(Self::seal(), l)),
                 None => {
                     names.clear();
                     let Ok(segs) = body.segment_list(bp.segments) else { continue };
                     names.extend(segs.iter().map(|s| s.name));
-                    let path = PathIdx(i as u32);
+                    let path = PathIdx(i);
                     self.ask_ahead(Question::Path(bp.scope, path), |w| w.resolve_path(Self::seal(), bp.scope, path, &names)).map(|r| r.ok().map(|r| r.def))
                 }
             };
@@ -2713,7 +2766,9 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub fn predicates(&mut self, item: ItemKey) -> Result<Predicates<'w>, Stop> {
         let asked_at = self.ask(Question::Predicates(item));
                 let got = self.world.predicates(Self::seal(), item);
-        self.record_tabled(Question::Predicates(item), got, asked_at)
+        let preds = self.record_tabled(Question::Predicates(item), got, asked_at)?;
+        check_condition_keys(preds.clauses)?;
+        Ok(preds)
     }
 
     pub fn adt(&mut self, item: ItemKey) -> Result<Option<Adt<'w>>, Stop> {
@@ -2909,7 +2964,11 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub fn trait_def(&mut self, trait_: ItemKey) -> Result<Option<TraitDef<'w>>, Stop> {
         let asked_at = self.ask(Question::TraitDef(trait_));
                 let got = self.world.trait_def(Self::seal(), trait_);
-        self.record_tabled(Question::TraitDef(trait_), got, asked_at)
+        let def = self.record_tabled(Question::TraitDef(trait_), got, asked_at)?;
+        if let Some(t) = &def {
+            check_condition_keys(t.supertraits)?;
+        }
+        Ok(def)
     }
 
     pub fn assoc_parent(&mut self, item: ItemKey) -> Result<Option<AssocParent>, Stop> {
@@ -3003,11 +3062,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.entries.dedup();
         let kept = self.entries.len() as u64;
         if let Some(t) = self.tally() {
-            t.solve.entries_recorded += recorded;
-            t.solve.entries_kept += kept;
+            t.solve.entries_recorded = t.solve.entries_recorded.saturating_add(recorded);
+            t.solve.entries_kept = t.solve.entries_kept.saturating_add(kept);
         }
-        let mut rows = Soa::with_capacity_in(self.entries.len(), alloc);
-        let mut needs = Vec::with_capacity_in(self.entries.len(), alloc);
+        let capacity = self.entries.len().min(1024);
+        let mut rows = Soa::with_capacity_in(capacity, alloc);
+        let mut needs = Vec::with_capacity_in(capacity, alloc);
         for &(q, h) in self.entries.iter() {
             rows.push((q, h));
             if needs.last() != Some(&q) {
@@ -3023,12 +3083,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// the solver, not by this seam): a hole like the others, the last one met.
     pub(crate) fn finish_need(self, stopped: Option<Question>, alloc: Alloc<'a>) -> Needs<'a> {
         let first = self.holes.first().map(|h| h.question).or(stopped);
-        let mut missing = Vec::with_capacity_in(self.holes.len() + 1, alloc);
+        let mut missing = Vec::with_capacity_in(self.holes.len().min(1024) + 1, alloc);
         missing.extend(self.holes.iter().map(|h| h.question));
         missing.extend(stopped);
         missing.sort_unstable();
         missing.dedup();
-        let mut questions = Vec::with_capacity_in(self.entries.len() + missing.len(), alloc);
+        let mut questions = Vec::with_capacity_in(self.entries.len().saturating_add(missing.len()).min(1024), alloc);
         questions.extend(self.entries.iter().map(|&(q, _)| q));
         questions.extend_from_slice(&missing);
         questions.sort_unstable();
@@ -3159,7 +3219,7 @@ impl ContentHash for Predicates<'_> {
 
 impl ContentHash for ConstParams<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u32(self.params.len() as u32);
+        hash_list_len(h, self.params.len());
         for &(i, t) in self.params {
             h.u32(i);
             h.u32(t.0);

@@ -37,6 +37,9 @@ fn reachable<'a>(body: &BodyView<'_>, inline_fors: &[InlineForSite]) -> Result<R
         stmts: Vec::new_in(alloc),
         units: Vec::new_in(alloc),
     };
+    ids.exprs.try_reserve_exact(body.exprs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+    ids.pats.try_reserve_exact(body.pats.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+    ids.stmts.try_reserve_exact(body.stmts.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
     ids.exprs.resize(body.exprs.len(), None);
     ids.pats.resize(body.pats.len(), None);
     ids.stmts.resize(body.stmts.len(), None);
@@ -534,6 +537,8 @@ pub(super) fn compact<'a>(
     let root = ids.expr(body.root)?.ok_or(CheckError::Malformed(Malformed::Expr(body.root)))?;
     let mut out = Guarded::new(TypeckBody::empty(body.owner, body.edition, root), alloc);
     let mut paths: Vec<Option<PathIdx>, Alloc<'a>> = Vec::new_in(alloc);
+    index(body.paths.len())?;
+    paths.try_reserve_exact(body.paths.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
     paths.resize(body.paths.len(), None);
     CopyNodes { source: body, original, ids: &ids, paths, out: out.value_mut() }.copy_nodes()?;
     side_columns(body, &ids, out.value_mut())?;

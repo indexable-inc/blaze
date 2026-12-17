@@ -89,7 +89,7 @@ pub fn check_union_try_sites<'a>(
     dst_union: &UnionTy<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Vec<UnionTryDecision<'a>, Alloc<'a>>, UnionTryError> {
-    let mut decisions = Vec::with_capacity_in(sites.len(), alloc);
+    let mut decisions = Vec::with_capacity_in(sites.len().min(super::MAX_INITIAL_CAPACITY), alloc);
     for &(expr, ok_ty, src_err) in sites {
         decisions.push(check_union_try_operator(cx, expr, ok_ty, src_err, dst_union, alloc)?);
     }
@@ -150,19 +150,20 @@ pub fn check_union_match_narrowing<'a>(
 ) -> Result<UnionMatchDecision<'a>, UnionTryError> {
     let scratch = cx.tys.allocator();
 
-    let mut raw_arms: Vec<MatchArm, Alloc<'_>> = Vec::with_capacity_in(arms.len(), scratch);
+    let initial = arms.len().min(super::MAX_INITIAL_CAPACITY);
+    let mut raw_arms: Vec<MatchArm, Alloc<'_>> = Vec::with_capacity_in(initial, scratch);
     for input in arms {
         raw_arms.push(input.arm);
     }
     let exhaustiveness = check_match_exhaustiveness(cx, scrutinee, &raw_arms, alloc)?;
 
     let member_count = scrutinee.len();
-    let mut keep: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(member_count, scratch);
+    let mut keep: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(member_count.min(super::MAX_INITIAL_CAPACITY), scratch);
     keep.resize(member_count, true);
     let mut remaining_count = member_count;
 
     let mut arm_decisions: Vec<UnionMatchArmDecision<'a>, Alloc<'a>> =
-        Vec::with_capacity_in(arms.len(), alloc);
+        Vec::with_capacity_in(initial, alloc);
 
     for input in arms {
         match input.arm.kind {
@@ -172,8 +173,8 @@ pub fn check_union_match_narrowing<'a>(
                     return Err(UnionError::UnknownMember { key }.into());
                 };
                 let pos = usize::from(tag_u16);
-                let is_live = keep.get(pos).copied().unwrap_or(false);
-                if !is_live {
+                let live = keep.get_mut(pos).ok_or(UnionError::UnknownMember { key })?;
+                if !*live {
                     let remaining_after = scrutinee.narrow_keep_mask(&keep, alloc);
                     arm_decisions.push(UnionMatchArmDecision {
                         pat: input.pat,
@@ -182,11 +183,9 @@ pub fn check_union_match_narrowing<'a>(
                         remaining_after,
                     });
                 } else {
-                    let member_ty = scrutinee.members().get(pos).map_or(ty, |m| m.ty);
+                    let member_ty = scrutinee.members().get(pos).ok_or(UnionError::UnknownMember { key })?.ty;
                     if !input.arm.guarded {
-                        if let Some(slot) = keep.get_mut(pos) {
-                            *slot = false;
-                        }
+                        *live = false;
                         remaining_count = remaining_count.saturating_sub(1);
                     }
                     let remaining_after = scrutinee.narrow_keep_mask(&keep, alloc);
@@ -217,8 +216,8 @@ pub fn check_union_match_narrowing<'a>(
                     }
                     let (union_pat, bound_ty) = match sole {
                         Some((sole_idx, sole_ty)) => {
-                            let tag = u32::try_from(sole_idx).unwrap_or(u32::MAX);
-                            (Some(UnionPat::Variant(tag)), NarrowResult::Single(sole_ty))
+                            let tag = u16::try_from(sole_idx).map_err(|_| UnionError::TooManyMembers { count: member_count })?;
+                            (Some(UnionPat::Variant(u32::from(tag))), NarrowResult::Single(sole_ty))
                         }
                         None => (None, NarrowResult::Empty),
                     };

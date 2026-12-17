@@ -620,7 +620,7 @@ pub fn check_blaze_record_layout<'a>(
     }
 
     let mut verified_fields: Vec<VerifiedFieldLayout, Alloc<'a>> =
-        Vec::try_with_capacity_in(input.fields.len(), alloc)
+        Vec::try_with_capacity_in(input.fields.len().min(super::MAX_INITIAL_CAPACITY), alloc)
             .map_err(|_| RecordLayoutError::AllocFailed)?;
     let mut pending_slices: Vec<(u32, u64, u32, u32, SliceVerificationKind), Alloc<'a>> =
         Vec::new_in(alloc);
@@ -716,7 +716,7 @@ pub fn check_blaze_record_layout<'a>(
 
     let header_stride = cursor;
     let mut slice_bounds: Vec<VerifiedSliceBounds, Alloc<'a>> =
-        Vec::try_with_capacity_in(pending_slices.len(), alloc)
+        Vec::try_with_capacity_in(pending_slices.len().min(super::MAX_INITIAL_CAPACITY), alloc)
             .map_err(|_| RecordLayoutError::AllocFailed)?;
 
     for &(field_index, descriptor_offset, elem_stride, elem_align, verification) in
@@ -890,7 +890,7 @@ fn check_adt_layout_core<'a, 'w, W: World>(
     };
 
     let mut verified_fields: Vec<VerifiedFieldLayout, Alloc<'a>> =
-        match Vec::try_with_capacity_in(fields.len(), alloc) {
+        match Vec::try_with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
             Ok(v) => v,
             Err(_) => return Ok(Err(RecordLayoutError::AllocFailed)),
         };

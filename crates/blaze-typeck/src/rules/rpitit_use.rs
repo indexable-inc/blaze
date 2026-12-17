@@ -35,10 +35,6 @@ use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{TyList, TyView, TypeCtx};
 use crate::world::World;
 
-/// The most type nodes one walk of a signature's output visits (rule 18): a signature's
-/// output is far smaller.
-const MOST_NODES: usize = 1 << 16;
-
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The rows [`Machine::rpitit`] holds while trait fn `k`'s output `output` (of `types`) is
     /// lowered at `args`: (opaque, trait, synthetic name) per `impl Trait` of the output that
@@ -48,20 +44,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn rpitit_rows(&mut self, k: ItemKey, types: PTys<'_>, output: PTy, args: TyList) -> Result<Vec<(ItemKey, ItemKey, Name), Alloc<'a>>, Stop> {
         let mut rows: Vec<(ItemKey, ItemKey, Name), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut opaques = blaze_hash::HashSet::new_in(self.alloc);
-        let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(output);
-        let mut seen = 0usize;
+        let mut work = crate::selected::TypeStack::new(&[output], self.alloc)?;
         while let Some(t) = work.pop() {
-            seen += 1;
-            if seen > MOST_NODES {
-                let limit = crate::error::Limit::LowerSteps { owner: self.body.owner, node: output, steps: seen, limit: MOST_NODES };
-                return Err(crate::error::CheckError::Limit(limit).into());
-            }
             let node = types.node(t)?;
             if let PNode::Opaque(o, _) = node {
                 opaques.insert(o);
             }
-            types.children_of(node, &mut work)?;
+            work.children(types, t, node)?;
         }
         if opaques.is_empty() || self.ty.list_len(args) == 0 {
             return Ok(rows);

@@ -29,10 +29,11 @@ impl<'a> ListIndex<'a> {
             if at == NONE {
                 return None;
             }
+            let &previous = self.prev.get(at as usize)?;
             if eq(at) {
                 return Some(at);
             }
-            at = self.prev[at as usize];
+            at = previous;
         }
         None
     }

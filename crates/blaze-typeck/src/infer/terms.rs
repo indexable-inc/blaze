@@ -159,14 +159,18 @@ impl TermCx<'_> {
 /// The arena key of a solver def.
 pub fn item_key(d: u128) -> blaze_id::ItemKey {
     let mut b = [0u8; 32];
-    b[..16].copy_from_slice(&d.to_le_bytes());
+    for (byte, src) in b.iter_mut().zip(d.to_le_bytes()) {
+        *byte = src;
+    }
     blaze_id::ItemKey(blaze_ids::ContentId(b))
 }
 
 /// The solver def of an arena key (bytes 0..16).
 pub fn def_of(k: blaze_id::ItemKey) -> u128 {
     let mut lo = [0u8; 16];
-    lo.copy_from_slice(&k.0.0[..16]);
+    for (byte, src) in lo.iter_mut().zip(k.0.0) {
+        *byte = src;
+    }
     u128::from_le_bytes(lo)
 }
 
@@ -579,6 +583,10 @@ impl<'a> Terms<'a> {
             let mut seen = blaze_hash::HashSet::new_in(alloc);
             let mut work = Vec::new_in(alloc);
             let sig = self.slist(io);
+            // Count scheduled edges as well as distinct nodes. Nested binders
+            // can reach the same DAG node at many different depths.
+            let limit = || SolveError::Limit(blaze_solve::error::Limit::Walk);
+            let mut fuel = blaze_solve::fold::MAX_WALK.checked_sub(sig.len as usize).ok_or_else(limit)?;
             for i in 0..sig.len {
                 work.push((self.list_get(sig, i), 0u32));
             }
@@ -593,23 +601,31 @@ impl<'a> Terms<'a> {
                         if index >= 0x07ff {
                             return Err(SolveError::Limit(blaze_solve::error::Limit::Arena));
                         }
-                        count = count.max((index + 1) as u16);
+                        count = count.max(u16::try_from(index + 1)
+                            .map_err(|_| SolveError::Limit(blaze_solve::error::Limit::Arena))?);
                     }
                 }
-                let next = depth + u32::from(matches!(k, K::FnPtr(..) | K::ExTrait(..) | K::ExProj(..)));
+                let next = depth.checked_add(u32::from(matches!(k, K::FnPtr(..) | K::ExTrait(..) | K::ExProj(..))))
+                    .ok_or_else(limit)?;
                 let children = s::children(k);
                 match children {
                     Children::None => {}
-                    Children::One(x) => work.push((x, next)),
+                    Children::One(x) => {
+                        fuel = fuel.checked_sub(1).ok_or_else(limit)?;
+                        work.push((x, next));
+                    }
                     Children::Two(x, y) => {
+                        fuel = fuel.checked_sub(2).ok_or_else(limit)?;
                         work.push((x, next));
                         work.push((y, next));
                     }
                     Children::List(l) | Children::ListThen(l, _) => {
+                        fuel = fuel.checked_sub(l.len as usize).ok_or_else(limit)?;
                         for i in 0..l.len {
                             work.push((self.list_get(l, i), next));
                         }
                         if let Children::ListThen(_, x) = children {
+                            fuel = fuel.checked_sub(1).ok_or_else(limit)?;
                             work.push((x, next));
                         }
                     }
@@ -814,18 +830,23 @@ impl<'a> Terms<'a> {
         let root = if let Var(r) = self.cx.tys.region_kind(value) { Some(r as usize) } else { None };
         let last = i.max(root.unwrap_or(i));
         if self.cx.re_binds.len() <= last {
-            self.cx.re_binds.resize(last + 1, RegionClass { link: None, size: 1 });
+            let Some(len) = last.checked_add(1) else { return false };
+            self.cx.re_binds.resize(len, RegionClass { link: None, size: 1 });
         }
-        if self.cx.re_binds[i].link.is_some() {
+        let Some(class) = self.cx.re_binds.get(i) else { return false };
+        if class.link.is_some() || root == Some(i) {
             return false;
         }
-        if let Some(r) = root {
-            let size = self.cx.re_binds[i].size;
-            self.cx.re_binds[r].size += size;
-        }
+        let size = class.size;
         let pos = blaze_solve::Tys::bindings_len(self);
+        if let Some(r) = root {
+            let Some(parent) = self.cx.re_binds.get_mut(r) else { return false };
+            let Some(combined) = parent.size.checked_add(size) else { return false };
+            parent.size = combined;
+        }
+        let Some(class) = self.cx.re_binds.get_mut(i) else { return false };
+        class.link = Some(value);
         self.cx.re_log.push((pos, v));
-        self.cx.re_binds[i].link = Some(value);
         true
     }
 
@@ -858,8 +879,7 @@ impl<'a> Terms<'a> {
         // Structural descent under a binder can expose an open term to
         // generalization. A free inference variable cannot capture that
         // binder. Inspect only roots changed by this relation.
-        for i in before..self.cx.vars.bindings().len() {
-            let id = self.cx.vars.bindings()[i];
+        for &id in self.cx.vars.bindings().iter().skip(before) {
             let Some(n) = self.cx.var_node(id) else {
                 self.rollback_to(snap);
                 return Err(sort(id.index, Met::Nothing));
@@ -870,7 +890,10 @@ impl<'a> Terms<'a> {
             }
         }
         for i in 0..self.cx.outlives().len() {
-            let edge = self.cx.outlives()[i];
+            let Some(&edge) = self.cx.outlives().get(i) else {
+                self.rollback_to(snap);
+                return Err(sort(a.0, Met::Nothing));
+            };
             if !self.equate_regions(edge.longer, edge.shorter) {
                 self.rollback_to(snap);
                 return Ok(false);
@@ -1043,7 +1066,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
     /// its only reader).
     fn markers(&self, t: STy) -> Markers {
         match self.cx.tys.node_at(t.0).and_then(Node::as_ty) {
-            Some(ty) => Markers(self.cx.tys.markers(ty) as u8),
+            Some(ty) => {
+                let [solver_bits, ..] = self.cx.tys.markers(ty).to_le_bytes();
+                Markers(solver_bits)
+            }
             None => Markers(0),
         }
     }

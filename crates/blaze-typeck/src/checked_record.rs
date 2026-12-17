@@ -40,7 +40,7 @@ use crate::columns::{
 };
 use crate::error::CheckError;
 use crate::ids::{ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, RecordSchema, ScopeId, UintTy};
-use crate::portable::{PNode, PTy, PortableTys};
+use crate::portable::{MAX_OBJECT_PREDS, PNode, PTy, PortableTys, object_pred_key};
 use crate::rules::suggest::Suggests;
 use crate::selected::{Projected, Selected};
 use crate::ty::ClosureKind;
@@ -263,7 +263,7 @@ pub enum CheckedRecordError {
     Width { column: &'static str, row: u32 },
     /// The bytes do not start with [`CHECKED_RECORD_MAGIC`].
     Magic,
-    /// The header names `have` columns where this version has 28.
+    /// The header names a different column count than this version.
     Columns { have: u32 },
     /// The bytes are `have` long where the header's columns need `need`.
     Length { need: u64, have: u64 },
@@ -276,7 +276,7 @@ pub enum CheckedRecordError {
     /// The list rows do not cover the list entries in order: row `row` starts at `start`
     /// where the rows before it end at `expected`.
     ListRows { row: u32, start: u32, expected: u32 },
-    /// Re-interning a type or list changed its index, or a capture owner was out of order.
+    /// The row has a noncanonical payload, index, or sort order.
     NotCanonical { column: &'static str, row: u32 },
     /// The type table refused a node or list.
     Types(CheckError),
@@ -298,7 +298,7 @@ impl core::fmt::Display for CheckedRecordError {
                 write!(f, "{AT}: row {row} of `{column}` names the list {start}+{len}, outside the list entries")
             }
             CheckedRecordError::ListRows { row, start, expected } => write!(f, "{AT}: list row {row} starts at {start}, where the rows before it end at {expected}"),
-            CheckedRecordError::NotCanonical { column, row } => write!(f, "{AT}: row {row} of `{column}` is out of canonical order"),
+            CheckedRecordError::NotCanonical { column, row } => write!(f, "{AT}: row {row} of `{column}` is not canonical"),
             CheckedRecordError::Types(e) => write!(f, "{AT}: the type table refused a row: {e:?}"),
         }
     }
@@ -360,10 +360,11 @@ impl Put {
     /// The row, `col.width()` bytes, appended to `out`.
     fn finish(self, col: Col, row: usize, out: &mut Vec<u8, Alloc<'_>>) -> Result<(), E> {
         let width = col.width();
+        let bad = E::Width { column: col.name(), row: rows_u32(row, col.name())? };
         if self.over || self.at > width {
-            return Err(E::Width { column: col.name(), row: u32::try_from(row).unwrap_or(u32::MAX) });
+            return Err(bad);
         }
-        out.extend_from_slice(&self.buf[..width]);
+        out.extend_from_slice(self.buf.get(..width).ok_or(bad)?);
         Ok(())
     }
 }
@@ -378,26 +379,18 @@ struct Get<'r> {
 
 impl<'r> Get<'r> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], E> {
-        let b = self.row.get(self.at..self.at + N).ok_or(E::Width { column: self.col.name(), row: self.n })?;
-        self.at += N;
-        let mut out = [0; N];
-        out.copy_from_slice(b);
-        Ok(out)
+        let width = E::Width { column: self.col.name(), row: self.n };
+        let end = self.at.checked_add(N).ok_or(width)?;
+        let b = self.row.get(self.at..end).ok_or(width)?;
+        self.at = end;
+        b.try_into().map_err(|_| width)
     }
     fn u8(&mut self) -> Result<u8, E> {
-        Ok(self.take::<1>()?[0])
+        let [value] = self.take::<1>()?;
+        Ok(value)
     }
     fn u32(&mut self) -> Result<u32, E> {
         Ok(u32::from_le_bytes(self.take()?))
-    }
-    /// Both capture tables are searched by owner with partition_point.
-    fn capture_owner(&mut self, previous: &mut Option<ExprId>) -> Result<ExprId, E> {
-        let owner = ExprId(self.u32()?);
-        if previous.is_some_and(|old| old > owner) {
-            return Err(E::NotCanonical { column: self.col.name(), row: self.n });
-        }
-        *previous = Some(owner);
-        Ok(owner)
     }
     fn u64(&mut self) -> Result<u64, E> {
         Ok(u64::from_le_bytes(self.take()?))
@@ -414,8 +407,18 @@ impl<'r> Get<'r> {
     fn raw_list(&mut self) -> Result<List, E> {
         Ok(List { start: self.u32()?, len: self.u32()? })
     }
-    fn to(&mut self, at: usize) {
-        self.at = at;
+    // Fixed-size nested payloads must use the writer's canonical padding
+    // and sentinel values even when the decoder ignores a field.
+    fn check_payload(&mut self, start: usize, put: Put) -> Result<(), E> {
+        let end = start.checked_add(put.at).ok_or_else(|| self.noncanonical())?;
+        if put.over || self.at > end || self.row.get(start..end) != put.buf.get(..put.at) {
+            return Err(self.noncanonical());
+        }
+        self.at = end;
+        Ok(())
+    }
+    fn noncanonical(&self) -> E {
+        E::NotCanonical { column: self.col.name(), row: self.n }
     }
     fn bad(&self, tag: u8) -> E {
         E::Tag { column: self.col.name(), row: self.n, tag }
@@ -628,14 +631,15 @@ fn put_node(p: &mut Put, n: PNode, record_defaults_tag: u64) {
     }
 }
 
-/// What a decode checks every type id and list against: the table's lengths.
+/// Only the start of an interned list has a nonzero length. Its largest child
+/// proves descent for every node sharing that list in constant time.
 #[derive(Clone, Copy)]
-struct Bounds {
+struct Bounds<'a> {
     nodes: u32,
-    lists: u32,
+    list_bounds: &'a [(u32, u32)],
 }
 
-impl Bounds {
+impl Bounds<'_> {
     /// A type id of a column (`below`: the node's own index, for a child).
     fn ty(self, g: &mut Get<'_>, below: u32) -> Result<PTy, E> {
         let t = g.raw_ty()?;
@@ -646,29 +650,46 @@ impl Bounds {
     }
     fn list(self, g: &mut Get<'_>) -> Result<List, E> {
         let l = g.raw_list()?;
-        if u64::from(l.start) + u64::from(l.len) > u64::from(self.lists) {
-            return Err(E::ListOutside { column: g.col.name(), row: g.n, start: l.start, len: l.len });
+        if l == List::EMPTY {
+            return Ok(l);
+        }
+        let outside = E::ListOutside { column: g.col.name(), row: g.n, start: l.start, len: l.len };
+        let end = l.start.checked_add(l.len).ok_or(outside)?;
+        if end as usize > self.list_bounds.len() {
+            return Err(outside);
+        }
+        let &(len, largest) = self.list_bounds.get(l.start as usize).ok_or(outside)?;
+        if len == 0 || len != l.len {
+            return Err(g.noncanonical());
+        }
+        if g.col == Col::TyNodes && largest >= g.n {
+            return Err(E::TypeOrder { column: g.col.name(), row: g.n, ty: largest });
         }
         Ok(l)
     }
     fn opt_ty(self, g: &mut Get<'_>) -> Result<Option<PTy>, E> {
         let flag = g.u8()?;
         if !bool_of(g, flag)? {
-            // An absent type is written as id 0 (zeros), checked against nothing.
-            let _ = g.raw_ty()?;
+            // An absent type uses zero even when there are no nodes.
+            if g.raw_ty()? != PTy(0) {
+                return Err(g.noncanonical());
+            }
             return Ok(None);
         }
         Ok(Some(self.ty(g, u32::MAX)?))
     }
 }
 
-fn get_node(g: &mut Get<'_>, b: Bounds) -> Result<(PNode, u64), E> {
+fn get_node(g: &mut Get<'_>, b: Bounds<'_>) -> Result<(PNode, u64), E> {
     let me = g.n;
     let tag = g.u8()?;
     if tag == 33 {
         let s = RecordSchema(g.u64()?);
         let l = b.list(g)?;
         let dtag = g.u64()?;
+        if dtag == 0 {
+            return Err(g.noncanonical());
+        }
         return Ok((PNode::Record(s, l), dtag));
     }
     Ok((match tag {
@@ -703,7 +724,12 @@ fn get_node(g: &mut Get<'_>, b: Bounds) -> Result<(PNode, u64), E> {
         15 => {
             let h = g.u8()?;
             let header = FnPtrHeader::from_bits(h).ok_or(g.bad(h))?;
-            PNode::FnPtr(b.list(g)?, header)
+            let signature = b.list(g)?;
+            // Even a zero-argument signature has a return type.
+            if signature.len == 0 {
+                return Err(g.noncanonical());
+            }
+            PNode::FnPtr(signature, header)
         }
         16 => PNode::Closure { owner: g.key()?, ordinal: g.u32()?, args: b.list(g)? },
         17 => PNode::Future(ExprId(g.u32()?), b.ty(g, me)?, b.ty(g, me)?),
@@ -833,13 +859,14 @@ fn put_def(p: &mut Put, d: Def) {
 }
 
 fn get_def(g: &mut Get<'_>) -> Result<Def, E> {
+    let start = g.at;
     let tag = g.u8()?;
     let a = g.u8()?;
     let b = g.u8()?;
     let _pad = g.u8()?;
     let n = g.u32()?;
     let key = g.key()?;
-    Ok(match tag {
+    let def = match tag {
         0 => Def::Fn(key),
         1 => Def::Const(key),
         2 => Def::Static(key, mutbl_of(g, a)?),
@@ -868,7 +895,11 @@ fn get_def(g: &mut Get<'_>) -> Result<Def, E> {
         8 => Def::SelfTy,
         9 => Def::Alias(key),
         _ => return Err(g.bad(tag)),
-    })
+    };
+    let mut put = Put::new();
+    put_def(&mut put, def);
+    g.check_payload(start, put)?;
+    Ok(def)
 }
 
 /// A [`Shape`] in [`SHAPE`] bytes: tag, a sub-byte or flag, then a `u32` or a key.
@@ -994,7 +1025,9 @@ fn get_shape(g: &mut Get<'_>) -> Result<Shape, E> {
         25 => Shape::OutRef,
         _ => return Err(g.bad(tag)),
     };
-    g.to(start + SHAPE);
+    let mut put = Put::new();
+    put_shape(&mut put, s);
+    g.check_payload(start, put)?;
     Ok(s)
 }
 
@@ -1223,85 +1256,79 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         c.local_region_owners.len(),
     ];
     let mut size = HEADER_LEN;
-    for col in COLS {
+    for (col, count) in COLS.into_iter().zip(rows) {
+        rows_u32(count, col.name())?;
         let full = E::TooBig { column: col.name() };
         let aligned = size.checked_add(COL_MASK).ok_or(full)? & !COL_MASK;
-        let bytes = rows[col.at()].checked_mul(col.width()).ok_or(full)?;
+        let bytes = count.checked_mul(col.width()).ok_or(full)?;
         size = aligned.checked_add(bytes).ok_or(full)?;
         if size > isize::MAX as usize {
             return Err(full);
         }
     }
-    let mut out = Vec::with_capacity_in(size, alloc);
+    let mut out = Vec::try_with_capacity_in(size, alloc).map_err(|_| E::TooBig { column: "record" })?;
     out.extend_from_slice(&CHECKED_RECORD_MAGIC);
     out.extend_from_slice(&rows_u32(COLS.len(), "columns")?.to_le_bytes());
-    for col in COLS {
-        out.extend_from_slice(&rows_u32(rows[col.at()], col.name())?.to_le_bytes());
+    for (col, count) in COLS.into_iter().zip(rows) {
+        out.extend_from_slice(&rows_u32(count, col.name())?.to_le_bytes());
     }
     out.resize(HEADER_LEN, 0);
     let mut w = Writer { out: &mut out };
     w.column(Col::TyNodes, view.nodes().enumerate(), |p, (i, &n)| {
-        let tag = u32::try_from(i).map_or(0, |idx| view.record_defaults_tag(PTy(idx)));
-        put_node(p, n, tag);
+        // Row counts were checked before allocating the output.
+        match u32::try_from(i) {
+            Ok(idx) => put_node(p, n, view.record_defaults_tag(PTy(idx))),
+            Err(_) => p.over = true,
+        }
     })?;
     w.column(Col::TyLists, view.lists(), |p, &t| p.ty(t))?;
     w.column(Col::TyListRows, list_rows.iter(), |p, &l| p.list(l))?;
     w.column(Col::ExprTy, c.expr_ty.iter(), |p, &t| p.ty(t))?;
     w.column(Col::PatTy, c.pat_ty.iter(), |p, &t| p.ty(t))?;
     w.column(Col::LocalTy, c.local_ty.iter(), |p, &t| p.ty(t))?;
-    let a = &c.adjusts;
-    w.column(Col::Adjusts, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        put_adjust(p, a.column::<1>()[i]);
-        p.ty(a.column::<2>()[i]);
+    w.column(Col::Adjusts, c.adjusts.iter(), |p, (&expr, &kind, &ty)| {
+        p.u32(expr.0);
+        put_adjust(p, kind);
+        p.ty(ty);
     })?;
-    let a = &c.callees;
-    w.column(Col::Callees, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.key(a.column::<1>()[i]);
-        p.list(a.column::<2>()[i]);
+    w.column(Col::Callees, c.callees.iter(), |p, (&expr, &key, &args)| {
+        p.u32(expr.0);
+        p.key(key);
+        p.list(args);
     })?;
-    let a = &c.expr_defs;
-    w.column(Col::ExprDefs, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        put_def(p, a.column::<1>()[i]);
+    w.column(Col::ExprDefs, c.expr_defs.iter(), |p, (&expr, &def)| {
+        p.u32(expr.0);
+        put_def(p, def);
     })?;
-    let a = &c.const_args;
-    w.column(Col::ConstArgs, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.list(a.column::<1>()[i]);
+    w.column(Col::ConstArgs, c.const_args.iter(), |p, (&expr, &args)| {
+        p.u32(expr.0);
+        p.list(args);
     })?;
-    let a = &c.pat_const_args;
-    w.column(Col::PatConstArgs, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.list(a.column::<1>()[i]);
+    w.column(Col::PatConstArgs, c.pat_const_args.iter(), |p, (&pat, &args)| {
+        p.u32(pat.0);
+        p.list(args);
     })?;
-    let a = &c.pat_defs;
-    w.column(Col::PatDefs, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        put_def(p, a.column::<1>()[i]);
+    w.column(Col::PatDefs, c.pat_defs.iter(), |p, (&pat, &def)| {
+        p.u32(pat.0);
+        put_def(p, def);
     })?;
-    let a = &c.fields;
-    w.column(Col::Fields, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.u32(a.column::<1>()[i]);
-        p.u32(a.column::<2>()[i]);
+    w.column(Col::Fields, c.fields.iter(), |p, (&expr, &variant, &field)| {
+        p.u32(expr.0);
+        p.u32(variant);
+        p.u32(field);
     })?;
-    let a = &c.captures;
-    w.column(Col::Captures, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.u32(a.column::<1>()[i].0);
-        p.u8(capture_tag(a.column::<2>()[i]));
+    w.column(Col::Captures, c.captures.iter(), |p, (&expr, &pat, &kind)| {
+        p.u32(expr.0);
+        p.u32(pat.0);
+        p.u8(capture_tag(kind));
     })?;
-    let a = &c.closures;
-    w.column(Col::Closures, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.u8(closure_kind_tag(a.column::<1>()[i]));
-        p.ty(a.column::<2>()[i]);
-        let places = a.column::<3>()[i];
+    w.column(Col::Closures, c.closures.iter(), |p, (&owner, &kind, &sig, &places, &from)| {
+        p.u32(owner.0);
+        p.u8(closure_kind_tag(kind));
+        p.ty(sig);
         p.u8(u8::from(places.is_some()));
         p.ty(places.unwrap_or(PTy(0)));
-        match a.column::<4>()[i] {
+        match from {
             SigFrom::Clause { expr, nth, output, output_trait } => {
                 p.u8(0);
                 p.u32(expr.0);
@@ -1382,45 +1409,40 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
             Selected::Builtin => p.u8(7),
         }
     })?;
-    let a = &c.fru_fields;
-    w.column(Col::FruFields, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.u32(a.column::<1>()[i]);
-        p.ty(a.column::<2>()[i]);
+    w.column(Col::FruFields, c.fru_fields.iter(), |p, (&expr, &field, &ty)| {
+        p.u32(expr.0);
+        p.u32(field);
+        p.ty(ty);
     })?;
-    let a = &c.default_fields;
-    w.column(Col::DefaultFields, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.u32(a.column::<1>()[i]);
-        p.key(a.column::<2>()[i]);
+    w.column(Col::DefaultFields, c.default_fields.iter(), |p, (&expr, &field, &key)| {
+        p.u32(expr.0);
+        p.u32(field);
+        p.key(key);
     })?;
     w.column(Col::IndexMut, c.index_mut.iter(), |p, &e| p.u32(e.0))?;
     w.column(Col::NeedQuestions, c.needs.questions.iter(), |p, &q| put_question(p, q))?;
     w.column(Col::NeedMissing, c.needs.missing.iter(), |p, &q| put_question(p, q))?;
     w.column(Col::NeedFirst, first.iter(), |p, &q| put_question(p, q))?;
-    let a = &c.capture_places;
-    w.column(Col::CapturePlaces, 0..a.len(), |p, i| {
-        p.u32(a.column::<0>()[i].0);
-        p.u32(a.column::<1>()[i].0);
-        p.u32(a.column::<2>()[i]);
-        p.u32(a.column::<3>()[i]);
-        p.u8(capture_tag(a.column::<4>()[i]));
-        p.ty(a.column::<5>()[i]);
+    w.column(Col::CapturePlaces, c.capture_places.iter(), |p, (&expr, &pat, &start, &len, &kind, &ty)| {
+        p.u32(expr.0);
+        p.u32(pat.0);
+        p.u32(start);
+        p.u32(len);
+        p.u8(capture_tag(kind));
+        p.ty(ty);
     })?;
-    let a = &c.capture_projs;
-    w.column(Col::CaptureProjs, 0..a.len(), |p, i| {
-        p.u8(a.column::<0>()[i]);
-        p.u32(a.column::<1>()[i]);
-        p.u32(a.column::<2>()[i]);
-        p.ty(a.column::<3>()[i]);
+    w.column(Col::CaptureProjs, c.capture_projs.iter(), |p, (&tag, &variant, &field, &ty)| {
+        p.u8(tag);
+        p.u32(variant);
+        p.u32(field);
+        p.ty(ty);
     })?;
     w.column(Col::TyRecordSchemas, view.record_schema_rows(), |p, &(s, l)| {
         p.u64(s.0);
         p.list(l);
     })?;
     w.column(Col::TyRecordNames, view.record_names_iter(), |p, &n| p.u64(n.0))?;
-    let a = &c.union_pats;
-    w.column(Col::UnionPats, a.column::<0>().iter().copied().zip(a.column::<1>().iter().copied()), |p, (pat, kind)| {
+    w.column(Col::UnionPats, c.union_pats.iter(), |p, (&pat, &kind)| {
         p.u32(pat.0);
         match kind {
             UnionPat::Variant(v) => {
@@ -1464,6 +1486,22 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
 
 // ---- the record, read in place -------------------------------------------------------------
 
+fn word_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let bytes = bytes.get(offset..offset.checked_add(4)?)?;
+    let &[a, b, c, d] = bytes else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
+}
+
+// Chunks are exactly four bytes. Building the word by iteration keeps the
+// mapped iterator exact-sized without a fallible conversion or indexing.
+fn words(bytes: &[u8]) -> impl ExactSizeIterator<Item = u32> + '_ {
+    bytes.chunks_exact(4).map(|chunk| {
+        let mut word = [0; 4];
+        word.copy_from_slice(chunk);
+        u32::from_le_bytes(word)
+    })
+}
+
 /// Zero-copy direct view over a fixed-width 4-byte `u32`-backed column in a mapped
 /// [`CheckedRecord<'r>`] (zero heap allocations, O(1) indexed reads).
 #[derive(Clone, Copy, Debug)]
@@ -1491,9 +1529,7 @@ impl<'r, T: Copy> ColU32View<'r, T> {
 
     #[inline]
     pub fn raw_u32(&self, i: usize) -> Option<u32> {
-        let off = i.checked_mul(4)?;
-        let b = self.bytes.get(off..off.checked_add(4)?)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        word_at(self.bytes, i.checked_mul(4)?)
     }
 
     #[inline]
@@ -1510,11 +1546,7 @@ impl<'r> ColU32View<'r, PTy> {
 
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = PTy> + 'r {
-        let bytes = self.bytes;
-        (0..self.len).map(move |i| {
-            let off = i * 4;
-            PTy(u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]))
-        })
+        words(self.bytes).map(PTy)
     }
 }
 
@@ -1526,11 +1558,7 @@ impl<'r> ColU32View<'r, ExprId> {
 
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = ExprId> + 'r {
-        let bytes = self.bytes;
-        (0..self.len).map(move |i| {
-            let off = i * 4;
-            ExprId(u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]))
-        })
+        words(self.bytes).map(ExprId)
     }
 
     /// Binary search over a sorted `ExprId` column directly on mapped bytes.
@@ -1568,23 +1596,13 @@ impl<'r> ColListView<'r> {
     #[inline]
     pub fn get(&self, i: usize) -> Option<List> {
         let off = i.checked_mul(8)?;
-        let b = self.bytes.get(off..off.checked_add(8)?)?;
-        Some(List {
-            start: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            len: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        })
+        Some(List { start: word_at(self.bytes, off)?, len: word_at(self.bytes, off.checked_add(4)?)? })
     }
 
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = List> + 'r {
-        let bytes = self.bytes;
-        (0..self.len).map(move |i| {
-            let off = i * 8;
-            List {
-                start: u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]),
-                len: u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]),
-            }
-        })
+        words(self.bytes).step_by(2).zip(words(self.bytes).skip(1).step_by(2))
+            .map(|(start, len)| List { start, len })
     }
 }
 
@@ -1604,22 +1622,20 @@ impl<'r> CheckedRecord<'r> {
     /// in the bytes).
     pub fn open(bytes: &'r [u8]) -> Result<CheckedRecord<'r>, CheckedRecordError> {
         let magic = CHECKED_RECORD_MAGIC.len();
-        if bytes.get(..magic) != Some(&CHECKED_RECORD_MAGIC[..]) {
+        if bytes.get(..magic) != Some(CHECKED_RECORD_MAGIC.as_slice()) {
             return Err(E::Magic);
         }
         let word = |at: usize| -> Result<u32, E> {
-            let b = bytes.get(at..at + 4).ok_or(E::Length { need: (at + 4) as u64, have: bytes.len() as u64 })?;
-            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            word_at(bytes, at).ok_or(E::Length { need: (at + 4) as u64, have: bytes.len() as u64 })
         };
         let have = word(magic)?;
         if have as usize != COLS.len() {
             return Err(E::Columns { have });
         }
         let raw_hdr_end = magic + 4 + 4 * COLS.len();
-        if bytes.len() < HEADER_LEN {
-            return Err(E::Length { need: HEADER_LEN as u64, have: bytes.len() as u64 });
-        }
-        if let Some(&b) = bytes[raw_hdr_end..HEADER_LEN].iter().find(|&&b| b != 0) {
+        let padding = bytes.get(raw_hdr_end..HEADER_LEN)
+            .ok_or(E::Length { need: HEADER_LEN as u64, have: bytes.len() as u64 })?;
+        if let Some(&b) = padding.iter().find(|&&b| b != 0) {
             return Err(E::Tag { column: "header", row: 0, tag: b });
         }
         let mut rows = [0u32; COLS.len()];
@@ -1630,14 +1646,15 @@ impl<'r> CheckedRecord<'r> {
             let n = word(magic + 4 + 4 * col.at())?;
             let mask = COL_MASK as u64;
             let aligned = next.checked_add(mask).ok_or(E::TooBig { column: col.name() })? & !mask;
-            if aligned > bytes.len() as u64 {
-                return Err(E::Length { need: aligned, have: bytes.len() as u64 });
-            }
-            if let Some(&b) = bytes[next as usize..aligned as usize].iter().find(|&&b| b != 0) {
+            let full = E::TooBig { column: col.name() };
+            let end = usize::try_from(aligned).map_err(|_| full)?;
+            let start = usize::try_from(next).map_err(|_| full)?;
+            let padding = bytes.get(start..end).ok_or(E::Length { need: aligned, have: bytes.len() as u64 })?;
+            if let Some(&b) = padding.iter().find(|&&b| b != 0) {
                 return Err(E::Tag { column: col.name(), row: 0, tag: b });
             }
-            rows[col.at()] = n;
-            at[col.at()] = aligned as usize;
+            *rows.get_mut(col.at()).ok_or(full)? = n;
+            *at.get_mut(col.at()).ok_or(full)? = end;
             next = aligned + u64::from(n) * col.width() as u64;
         }
         if next != bytes.len() as u64 {
@@ -1650,9 +1667,10 @@ impl<'r> CheckedRecord<'r> {
     /// offset within the record).
     #[inline]
     pub fn col_bytes(&self, col: Col) -> &'r [u8] {
-        let start = self.at[col.at()];
-        let len = self.rows[col.at()] as usize * col.width();
-        &self.bytes[start..start + len]
+        // Only open constructs this view, after proving the whole range fits.
+        let Some(&start) = self.at.get(col.at()) else { return &[] };
+        let len = self.rows(col) as usize * col.width();
+        self.bytes.get(start..start + len).unwrap_or_default()
     }
 
     /// Direct zero-copy view of `Col::ExprTy`.
@@ -1706,7 +1724,7 @@ impl<'r> CheckedRecord<'r> {
     /// Zero-copy binary-search lookup of `(variant_index, field_index)` for expression `e` in `Col::Fields`.
     pub fn field_of(&self, e: ExprId) -> Option<(u32, u32)> {
         let n = self.rows(Col::Fields);
-        let expr = |i: u32| self.row(Col::Fields, i).map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+        let expr = |i: u32| self.row(Col::Fields, i).and_then(|r| word_at(r, 0));
         let (mut lo, mut hi) = (0u32, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -1717,15 +1735,15 @@ impl<'r> CheckedRecord<'r> {
         }
         let r = self.row(Col::Fields, lo)?;
         Some((
-            u32::from_le_bytes([r[4], r[5], r[6], r[7]]),
-            u32::from_le_bytes([r[8], r[9], r[10], r[11]]),
+            word_at(r, 4)?,
+            word_at(r, 8)?,
         ))
     }
 
     /// Zero-copy binary-search lookup of the owning region binding for pattern `p` in `Col::LocalRegionOwners`.
     pub fn local_region_owner_of(&self, p: PatId) -> Option<PatId> {
         let n = self.rows(Col::LocalRegionOwners);
-        let pat = |i: u32| self.row(Col::LocalRegionOwners, i).map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+        let pat = |i: u32| self.row(Col::LocalRegionOwners, i).and_then(|r| word_at(r, 0));
         let (mut lo, mut hi) = (0u32, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -1735,12 +1753,12 @@ impl<'r> CheckedRecord<'r> {
             return None;
         }
         let r = self.row(Col::LocalRegionOwners, lo)?;
-        Some(PatId(u32::from_le_bytes([r[4], r[5], r[6], r[7]])))
+        Some(PatId(word_at(r, 4)?))
     }
 
     /// The rows of `col`.
     pub fn rows(&self, col: Col) -> u32 {
-        self.rows[col.at()]
+        self.rows.get(col.at()).copied().unwrap_or(0)
     }
 
     /// Row `i` of `col`, in place.
@@ -1749,13 +1767,13 @@ impl<'r> CheckedRecord<'r> {
             return None;
         }
         let w = col.width();
-        let start = self.at[col.at()] + i as usize * w;
+        let start = *self.at.get(col.at())? + i as usize * w;
         self.bytes.get(start..start + w)
     }
 
     fn one_ty(&self, col: Col, i: u32) -> Option<PTy> {
         let r = self.row(col, i)?;
-        Some(PTy(u32::from_le_bytes([r[0], r[1], r[2], r[3]])))
+        Some(PTy(word_at(r, 0)?))
     }
 
     /// Expression `e`'s type, read in place (a type of the record's table).
@@ -1777,7 +1795,7 @@ impl<'r> CheckedRecord<'r> {
     /// search over the column's expressions (sorted, as the check writes it).
     pub fn callee_of(&self, e: ExprId) -> Option<(ItemKey, List)> {
         let n = self.rows(Col::Callees);
-        let expr = |i: u32| self.row(Col::Callees, i).map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+        let expr = |i: u32| self.row(Col::Callees, i).and_then(|r| word_at(r, 0));
         let (mut lo, mut hi) = (0u32, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -1792,10 +1810,35 @@ impl<'r> CheckedRecord<'r> {
     }
 
     fn each(&self, col: Col, mut f: impl FnMut(&mut Get<'r>) -> Result<(), E>) -> Result<(), E> {
+        let sorted = matches!(col,
+            Col::Adjusts | Col::Callees | Col::ExprDefs | Col::ConstArgs | Col::PatConstArgs | Col::PatDefs
+            | Col::Fields | Col::Captures | Col::CapturePlaces | Col::Closures | Col::Promoted | Col::CoroutineWitnesses | Col::Awaited | Col::Selected
+            | Col::FruFields | Col::DefaultFields | Col::IndexMut | Col::UnionPats | Col::BoundsElided
+            | Col::CallUsingArgs | Col::LocalRegionOwners
+        );
+        let mut previous = None;
         for i in 0..self.rows(col) {
             let row = self.row(col, i).ok_or(E::Width { column: col.name(), row: i })?;
             let mut g = Get { row, at: 0, col, n: i };
+            if sorted {
+                let width = E::Width { column: col.name(), row: i };
+                let primary = word_at(row, 0).ok_or(width)?;
+                let secondary = if matches!(col, Col::CallUsingArgs | Col::FruFields | Col::DefaultFields) {
+                    word_at(row, 4).ok_or(width)?
+                } else {
+                    0
+                };
+                let key = (primary, secondary);
+                if previous.is_some_and(|old| old > key) {
+                    return Err(g.noncanonical());
+                }
+                previous = Some(key);
+            }
             f(&mut g)?;
+            let padding = row.get(g.at..).ok_or(E::Width { column: col.name(), row: i })?;
+            if padding.iter().any(|&byte| byte != 0) {
+                return Err(g.noncanonical());
+            }
         }
         Ok(())
     }
@@ -1805,15 +1848,71 @@ impl<'r> CheckedRecord<'r> {
     /// does not hold are empty (a clean check: no diagnostic, suggestion, stalled goal,
     /// finding, undecided place; the read list is the record's key, not its value).
     pub fn checked_in<'a>(&self, alloc: Alloc<'a>) -> Result<Checked<'a>, CheckedRecordError> {
-        let b = Bounds { nodes: self.rows(Col::TyNodes), lists: self.rows(Col::TyLists) };
+        // open checked every count against the mapped bytes. Reserve only
+        // that many rows, fallibly, before appending the corresponding column.
+        let nodes = self.rows(Col::TyNodes);
+        let lists = self.rows(Col::TyLists);
+        if self.rows(Col::NeedFirst) > 1 {
+            return Err(E::Tag { column: Col::NeedFirst.name(), row: 1, tag: 0 });
+        }
+        let mut entries = Vec::try_with_capacity_in(lists as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::TyLists.name() })?;
+        let mut list_bounds = Vec::try_with_capacity_in(lists as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::TyLists.name() })?;
+        self.each(Col::TyLists, |g| {
+            let t = g.raw_ty()?;
+            if t.0 >= nodes {
+                return Err(E::TypeOrder { column: g.col.name(), row: g.n, ty: t.0 });
+            }
+            entries.push(t);
+            list_bounds.push((0u32, 0u32));
+            Ok(())
+        })?;
         let mut types = PortableTys::with_capacity_in(
-            b.nodes as usize,
-            b.lists as usize,
+            nodes as usize,
+            lists as usize,
             self.rows(Col::TyListRows) as usize,
             alloc,
         ).map_err(E::Types)?;
+        let mut end = 0u32;
+        self.each(Col::TyListRows, |g| {
+            let l = g.raw_list()?;
+            if l.start != end || l.len == 0 {
+                return Err(E::ListRows { row: g.n, start: l.start, expected: end });
+            }
+            let outside = E::ListOutside { column: g.col.name(), row: g.n, start: l.start, len: l.len };
+            end = l.start.checked_add(l.len).ok_or(outside)?;
+            let values = entries.get(l.start as usize..end as usize).ok_or(outside)?;
+            let largest = values.iter().map(|t| t.0).max().ok_or(outside)?;
+            *list_bounds.get_mut(l.start as usize).ok_or(outside)? = (l.len, largest);
+            let got = types.intern_list(values).map_err(E::Types)?;
+            if got != l {
+                return Err(g.noncanonical());
+            }
+            Ok(())
+        })?;
+        if end != lists {
+            return Err(E::ListRows { row: self.rows(Col::TyListRows), start: lists, expected: end });
+        }
+        let b = Bounds { nodes, list_bounds: list_bounds.as_slice() };
         self.each(Col::TyNodes, |g| {
             let (n, dtag) = get_node(g, b)?;
+            if let PNode::Dynamic(l) = n {
+                if l.len as usize > MAX_OBJECT_PREDS {
+                    return Err(E::Types(CheckError::Limit(crate::error::Limit::ObjectPreds)));
+                }
+                let preds = entries.get(l.range())
+                    .ok_or(E::ListOutside { column: g.col.name(), row: g.n, start: l.start, len: l.len })?;
+                let view = types.view();
+                let mut previous = None;
+                for &pred in preds {
+                    let key = object_pred_key(view.node(pred).map_err(E::Types)?).ok_or_else(|| g.noncanonical())?;
+                    if previous.is_some_and(|old| old >= key) {
+                        return Err(g.noncanonical());
+                    }
+                    previous = Some(key);
+                }
+            }
             let t = match n {
                 PNode::Record(s, l) if dtag != 0 => types.intern_record_with_defaults(s, l, dtag).map_err(E::Types)?,
                 other => types.intern(other).map_err(E::Types)?,
@@ -1823,42 +1922,25 @@ impl<'r> CheckedRecord<'r> {
             }
             Ok(())
         })?;
-        let mut entries = if b.lists > 0 { Vec::with_capacity_in(b.lists as usize, alloc) } else { Vec::new_in(alloc) };
-        self.each(Col::TyLists, |g| {
-            entries.push(b.ty(g, u32::MAX)?);
-            Ok(())
-        })?;
-        let mut end = 0u32;
-        self.each(Col::TyListRows, |g| {
-            let l = b.list(g)?;
-            if l.start != end || l.len == 0 {
-                return Err(E::ListRows { row: g.n, start: l.start, expected: end });
-            }
-            end = l.start + l.len;
-            let got = types.intern_list(&entries[l.start as usize..end as usize]).map_err(E::Types)?;
-            if got != l {
-                return Err(E::NotCanonical { column: Col::TyListRows.name(), row: g.n });
-            }
-            Ok(())
-        })?;
-        if end != b.lists {
-            return Err(E::ListRows { row: self.rows(Col::TyListRows), start: b.lists, expected: end });
-        }
-        let n_rnames = usize::try_from(self.rows(Col::TyRecordNames)).unwrap_or(0);
-        let mut record_names = if n_rnames > 0 { Vec::with_capacity_in(n_rnames, alloc) } else { Vec::new_in(alloc) };
+        let n_rnames = self.rows(Col::TyRecordNames) as usize;
+        let mut record_names = Vec::try_with_capacity_in(n_rnames, alloc).map_err(|_| E::TooBig { column: Col::TyRecordNames.name() })?;
         self.each(Col::TyRecordNames, |g| {
             record_names.push(Name(g.u64()?));
             Ok(())
         })?;
-        let n_record_names = u64::try_from(record_names.len()).unwrap_or(u64::MAX);
+        let n_record_names = u64::from(self.rows(Col::TyRecordNames));
         self.each(Col::TyRecordSchemas, |g| {
             let schema = RecordSchema(g.u64()?);
             let l = g.raw_list()?;
             if u64::from(l.start) + u64::from(l.len) > n_record_names {
                 return Err(E::ListOutside { column: Col::TyRecordSchemas.name(), row: g.n, start: l.start, len: l.len });
             }
-            let names = if l.len == 0 {
-                &[][..]
+            if types.view().record_names(schema).is_some() || (l.len == 0 && l != List::EMPTY)
+                || (l.len != 0 && l.start as usize != types.view().record_names_len()) {
+                return Err(g.noncanonical());
+            }
+            let names: &[Name] = if l.len == 0 {
+                &[]
             } else {
                 record_names
                     .get(l.range())
@@ -1869,9 +1951,12 @@ impl<'r> CheckedRecord<'r> {
                 .map_err(|_| E::Types(CheckError::Limit(crate::error::Limit::Table)))?;
             Ok(())
         })?;
+        if types.view().record_names_len() != record_names.len() {
+            return Err(E::NotCanonical { column: Col::TyRecordNames.name(), row: rows_u32(types.view().record_names_len(), Col::TyRecordNames.name())? });
+        }
         let tys = |col: Col| -> Result<Vec<PTy, Alloc<'a>>, E> {
             let n = self.rows(col) as usize;
-            let mut v = if n > 0 { Vec::with_capacity_in(n, alloc) } else { Vec::new_in(alloc) };
+            let mut v = Vec::try_with_capacity_in(n, alloc).map_err(|_| E::TooBig { column: col.name() })?;
             self.each(col, |g| {
                 v.push(b.ty(g, u32::MAX)?);
                 Ok(())
@@ -1880,7 +1965,7 @@ impl<'r> CheckedRecord<'r> {
         };
         let exprs = |col: Col| -> Result<Vec<ExprId, Alloc<'a>>, E> {
             let n = self.rows(col) as usize;
-            let mut v = if n > 0 { Vec::with_capacity_in(n, alloc) } else { Vec::new_in(alloc) };
+            let mut v = Vec::try_with_capacity_in(n, alloc).map_err(|_| E::TooBig { column: col.name() })?;
             self.each(col, |g| {
                 v.push(ExprId(g.u32()?));
                 Ok(())
@@ -1889,7 +1974,7 @@ impl<'r> CheckedRecord<'r> {
         };
         let questions = |col: Col| -> Result<Vec<Question, Alloc<'a>>, E> {
             let n = self.rows(col) as usize;
-            let mut v = if n > 0 { Vec::with_capacity_in(n, alloc) } else { Vec::new_in(alloc) };
+            let mut v = Vec::try_with_capacity_in(n, alloc).map_err(|_| E::TooBig { column: col.name() })?;
             self.each(col, |g| {
                 v.push(get_question(g)?);
                 Ok(())
@@ -1900,45 +1985,52 @@ impl<'r> CheckedRecord<'r> {
         let expr_ty = tys(Col::ExprTy)?;
         let pat_ty = tys(Col::PatTy)?;
         let local_ty = tys(Col::LocalTy)?;
-        let mut adjusts = if soa_for(Col::Adjusts) > 0 { Soa::with_capacity_in(soa_for(Col::Adjusts), alloc) } else { Soa::new_in(alloc) };
+        let mut adjusts = Soa::try_with_capacity_in(soa_for(Col::Adjusts), alloc)
+            .map_err(|_| E::TooBig { column: Col::Adjusts.name() })?;
         self.each(Col::Adjusts, |g| {
             let e = ExprId(g.u32()?);
             let k = get_adjust(g)?;
             adjusts.push((e, k, b.ty(g, u32::MAX)?));
             Ok(())
         })?;
-        let mut callees = if soa_for(Col::Callees) > 0 { Soa::with_capacity_in(soa_for(Col::Callees), alloc) } else { Soa::new_in(alloc) };
+        let mut callees = Soa::try_with_capacity_in(soa_for(Col::Callees), alloc)
+            .map_err(|_| E::TooBig { column: Col::Callees.name() })?;
         self.each(Col::Callees, |g| {
             let e = ExprId(g.u32()?);
             let k = g.key()?;
             callees.push((e, k, b.list(g)?));
             Ok(())
         })?;
-        let mut expr_defs = if soa_for(Col::ExprDefs) > 0 { Soa::with_capacity_in(soa_for(Col::ExprDefs), alloc) } else { Soa::new_in(alloc) };
+        let mut expr_defs = Soa::try_with_capacity_in(soa_for(Col::ExprDefs), alloc)
+            .map_err(|_| E::TooBig { column: Col::ExprDefs.name() })?;
         self.each(Col::ExprDefs, |g| {
             let e = ExprId(g.u32()?);
             expr_defs.push((e, get_def(g)?));
             Ok(())
         })?;
-        let mut const_args = if soa_for(Col::ConstArgs) > 0 { Soa::with_capacity_in(soa_for(Col::ConstArgs), alloc) } else { Soa::new_in(alloc) };
+        let mut const_args = Soa::try_with_capacity_in(soa_for(Col::ConstArgs), alloc)
+            .map_err(|_| E::TooBig { column: Col::ConstArgs.name() })?;
         self.each(Col::ConstArgs, |g| {
             let e = ExprId(g.u32()?);
             const_args.push((e, b.list(g)?));
             Ok(())
         })?;
-        let mut pat_const_args = if soa_for(Col::PatConstArgs) > 0 { Soa::with_capacity_in(soa_for(Col::PatConstArgs), alloc) } else { Soa::new_in(alloc) };
+        let mut pat_const_args = Soa::try_with_capacity_in(soa_for(Col::PatConstArgs), alloc)
+            .map_err(|_| E::TooBig { column: Col::PatConstArgs.name() })?;
         self.each(Col::PatConstArgs, |g| {
             let p = PatId(g.u32()?);
             pat_const_args.push((p, b.list(g)?));
             Ok(())
         })?;
-        let mut pat_defs = if soa_for(Col::PatDefs) > 0 { Soa::with_capacity_in(soa_for(Col::PatDefs), alloc) } else { Soa::new_in(alloc) };
+        let mut pat_defs = Soa::try_with_capacity_in(soa_for(Col::PatDefs), alloc)
+            .map_err(|_| E::TooBig { column: Col::PatDefs.name() })?;
         self.each(Col::PatDefs, |g| {
             let p = PatId(g.u32()?);
             pat_defs.push((p, get_def(g)?));
             Ok(())
         })?;
-        let mut union_pats = if soa_for(Col::UnionPats) > 0 { Soa::with_capacity_in(soa_for(Col::UnionPats), alloc) } else { Soa::new_in(alloc) };
+        let mut union_pats = Soa::try_with_capacity_in(soa_for(Col::UnionPats), alloc)
+            .map_err(|_| E::TooBig { column: Col::UnionPats.name() })?;
         self.each(Col::UnionPats, |g| {
             let p = PatId(g.u32()?);
             let tag = g.u8()?;
@@ -1951,15 +2043,16 @@ impl<'r> CheckedRecord<'r> {
             union_pats.push((p, kind));
             Ok(())
         })?;
-        let mut fields = if soa_for(Col::Fields) > 0 { Soa::with_capacity_in(soa_for(Col::Fields), alloc) } else { Soa::new_in(alloc) };
+        let mut fields = Soa::try_with_capacity_in(soa_for(Col::Fields), alloc)
+            .map_err(|_| E::TooBig { column: Col::Fields.name() })?;
         self.each(Col::Fields, |g| {
             fields.push((ExprId(g.u32()?), g.u32()?, g.u32()?));
             Ok(())
         })?;
-        let mut captures = if soa_for(Col::Captures) > 0 { Soa::with_capacity_in(soa_for(Col::Captures), alloc) } else { Soa::new_in(alloc) };
-        let mut previous_owner = None;
+        let mut captures = Soa::try_with_capacity_in(soa_for(Col::Captures), alloc)
+            .map_err(|_| E::TooBig { column: Col::Captures.name() })?;
         self.each(Col::Captures, |g| {
-            let e = g.capture_owner(&mut previous_owner)?;
+            let e = ExprId(g.u32()?);
             let p = PatId(g.u32()?);
             let t = g.u8()?;
             let k = match t {
@@ -1971,7 +2064,8 @@ impl<'r> CheckedRecord<'r> {
             captures.push((e, p, k));
             Ok(())
         })?;
-        let mut capture_projs = if soa_for(Col::CaptureProjs) > 0 { Soa::with_capacity_in(soa_for(Col::CaptureProjs), alloc) } else { Soa::new_in(alloc) };
+        let mut capture_projs = Soa::try_with_capacity_in(soa_for(Col::CaptureProjs), alloc)
+            .map_err(|_| E::TooBig { column: Col::CaptureProjs.name() })?;
         self.each(Col::CaptureProjs, |g| {
             let t = g.u8()?;
             if t > 2 {
@@ -1982,16 +2076,16 @@ impl<'r> CheckedRecord<'r> {
             capture_projs.push((t, v, f, b.ty(g, u32::MAX)?));
             Ok(())
         })?;
-        let mut capture_places = if soa_for(Col::CapturePlaces) > 0 { Soa::with_capacity_in(soa_for(Col::CapturePlaces), alloc) } else { Soa::new_in(alloc) };
+        let mut capture_places = Soa::try_with_capacity_in(soa_for(Col::CapturePlaces), alloc)
+            .map_err(|_| E::TooBig { column: Col::CapturePlaces.name() })?;
         let n_projs = capture_projs.len() as u64;
-        let mut previous_owner = None;
         self.each(Col::CapturePlaces, |g| {
-            let e = g.capture_owner(&mut previous_owner)?;
+            let e = ExprId(g.u32()?);
             let p = PatId(g.u32()?);
             let start = g.u32()?;
             let len = g.u32()?;
             if u64::from(start) + u64::from(len) > n_projs {
-                return Err(E::ListOutside { column: Col::CapturePlaces.name(), row: capture_places.len() as u32, start, len });
+                return Err(E::ListOutside { column: Col::CapturePlaces.name(), row: g.n, start, len });
             }
             let t = g.u8()?;
             let k = match t {
@@ -2003,7 +2097,8 @@ impl<'r> CheckedRecord<'r> {
             capture_places.push((e, p, start, len, k, b.ty(g, u32::MAX)?));
             Ok(())
         })?;
-        let mut closures = if soa_for(Col::Closures) > 0 { Soa::with_capacity_in(soa_for(Col::Closures), alloc) } else { Soa::new_in(alloc) };
+        let mut closures = Soa::try_with_capacity_in(soa_for(Col::Closures), alloc)
+            .map_err(|_| E::TooBig { column: Col::Closures.name() })?;
         self.each(Col::Closures, |g| {
             let e = ExprId(g.u32()?);
             let t = g.u8()?;
@@ -2026,6 +2121,9 @@ impl<'r> CheckedRecord<'r> {
                     let ft = g.u8()?;
                     let has_trait = bool_of(g, ft)?;
                     let output_trait = g.key()?;
+                    if (!some && output != 0) || (!has_trait && output_trait != ItemKey(0)) {
+                        return Err(g.noncanonical());
+                    }
                     SigFrom::Clause { expr, nth, output: some.then_some(output), output_trait: has_trait.then_some(output_trait) }
                 }
                 1 => SigFrom::Written,
@@ -2038,8 +2136,8 @@ impl<'r> CheckedRecord<'r> {
                     let on_root = g.u32()?;
                     let origin = match ot {
                         0 => SupertraitOrigin::Clause { expr: oe, nth: on_root },
-                        1 => SupertraitOrigin::Object { expr: oe },
-                        2 => SupertraitOrigin::Other,
+                        1 if on_root == 0 => SupertraitOrigin::Object { expr: oe },
+                        2 if oe == ExprId(0) && on_root == 0 => SupertraitOrigin::Other,
                         _ => return Err(g.bad(ot)),
                     };
                     let trait_ = g.key()?;
@@ -2048,6 +2146,9 @@ impl<'r> CheckedRecord<'r> {
                     let some = bool_of(g, f)?;
                     let out_t = g.key()?;
                     let out_n = g.u32()?;
+                    if !some && (out_t != ItemKey(0) || out_n != 0) {
+                        return Err(g.noncanonical());
+                    }
                     SigFrom::Supertrait { origin, trait_, nth, output: some.then_some((out_t, out_n)) }
                 }
                 _ => return Err(g.bad(t)),
@@ -2055,14 +2156,16 @@ impl<'r> CheckedRecord<'r> {
             closures.push((e, kind, sig, places, from));
             Ok(())
         })?;
-        let mut hidden = Vec::with_capacity_in(self.rows(Col::Hidden) as usize, alloc);
+        let mut hidden = Vec::try_with_capacity_in(self.rows(Col::Hidden) as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::Hidden.name() })?;
         self.each(Col::Hidden, |g| {
             let k = g.key()?;
             hidden.push((k, b.ty(g, u32::MAX)?));
             Ok(())
         })?;
         let promoted = exprs(Col::Promoted)?;
-        let mut coroutine_witnesses = Vec::with_capacity_in(self.rows(Col::CoroutineWitnesses) as usize, alloc);
+        let mut coroutine_witnesses = Vec::try_with_capacity_in(self.rows(Col::CoroutineWitnesses) as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::CoroutineWitnesses.name() })?;
         self.each(Col::CoroutineWitnesses, |g| {
             let e = ExprId(g.u32()?);
             let t = g.u8()?;
@@ -2075,20 +2178,34 @@ impl<'r> CheckedRecord<'r> {
             coroutine_witnesses.push((e, w));
             Ok(())
         })?;
-        let mut awaited = Vec::with_capacity_in(self.rows(Col::Awaited) as usize, alloc);
+        let mut awaited = Vec::try_with_capacity_in(self.rows(Col::Awaited) as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::Awaited.name() })?;
         self.each(Col::Awaited, |g| {
             let e = ExprId(g.u32()?);
             awaited.push((e, b.ty(g, u32::MAX)?));
             Ok(())
         })?;
-        let mut selected = Vec::with_capacity_in(self.rows(Col::Selected) as usize, alloc);
+        let mut selected: Vec<Projected, Alloc<'a>> = Vec::try_with_capacity_in(self.rows(Col::Selected) as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::Selected.name() })?;
         self.each(Col::Selected, |g| {
             let expr = ExprId(g.u32()?);
             let at = g.u32()?;
             let trait_ = g.key()?;
             let f = g.u8()?;
             let has_name = bool_of(g, f)?;
+            // each checks expression order. Within a call, writeback numbers
+            // rows from zero and selected_at relies on a named prefix.
+            if let Some(prev) = selected.last().filter(|prev| prev.expr == expr) {
+                if prev.at.checked_add(1) != Some(at) || (prev.name.is_none() && has_name) {
+                    return Err(g.noncanonical());
+                }
+            } else if at != 0 {
+                return Err(g.noncanonical());
+            }
             let name = Name(g.u64()?);
+            if !has_name && name != Name(0) {
+                return Err(g.noncanonical());
+            }
             let args = b.list(g)?;
             let f = g.u8()?;
             let global_env = bool_of(g, f)?;
@@ -2107,22 +2224,24 @@ impl<'r> CheckedRecord<'r> {
             selected.push(Projected { expr, at, trait_, name: has_name.then_some(name), args, global_env, selected: sel });
             Ok(())
         })?;
-        let mut fru_fields = if soa_for(Col::FruFields) > 0 { Soa::with_capacity_in(soa_for(Col::FruFields), alloc) } else { Soa::new_in(alloc) };
+        let mut fru_fields = Soa::try_with_capacity_in(soa_for(Col::FruFields), alloc)
+            .map_err(|_| E::TooBig { column: Col::FruFields.name() })?;
         self.each(Col::FruFields, |g| {
             let e = ExprId(g.u32()?);
             let i = g.u32()?;
             fru_fields.push((e, i, b.ty(g, u32::MAX)?));
             Ok(())
         })?;
-        let mut default_fields = if soa_for(Col::DefaultFields) > 0 { Soa::with_capacity_in(soa_for(Col::DefaultFields), alloc) } else { Soa::new_in(alloc) };
+        let mut default_fields = Soa::try_with_capacity_in(soa_for(Col::DefaultFields), alloc)
+            .map_err(|_| E::TooBig { column: Col::DefaultFields.name() })?;
         self.each(Col::DefaultFields, |g| {
             default_fields.push((ExprId(g.u32()?), g.u32()?, g.key()?));
             Ok(())
         })?;
         let index_mut = exprs(Col::IndexMut)?;
         let bounds_elided = exprs(Col::BoundsElided)?;
-        let mut call_using_args = Vec::with_capacity_in(self.rows(Col::CallUsingArgs) as usize, alloc);
-        let mut cu_row = 0u32;
+        let mut call_using_args = Vec::try_with_capacity_in(self.rows(Col::CallUsingArgs) as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::CallUsingArgs.name() })?;
         self.each(Col::CallUsingArgs, |g| {
             let call = ExprId(g.u32()?);
             let ordinal = g.u32()?;
@@ -2130,6 +2249,9 @@ impl<'r> CheckedRecord<'r> {
             let tag = g.u8()?;
             let target_ty = b.ty(g, u32::MAX)?;
             let fn_key = g.key()?;
+            if !matches!(tag, 5..=8) && fn_key != ItemKey(0) {
+                return Err(g.noncanonical());
+            }
             let pass = match tag {
                 0 => UsingPassMode::CopyLocal,
                 1 => UsingPassMode::Borrow { mutbl: Mutbl::Not },
@@ -2142,13 +2264,13 @@ impl<'r> CheckedRecord<'r> {
                 8 => UsingPassMode::CanonicalDefault { witness_adt: fn_key, by_ref: true },
                 9 => UsingPassMode::Unsize { reborrow: false },
                 10 => UsingPassMode::Unsize { reborrow: true },
-                t => return Err(E::Tag { column: Col::CallUsingArgs.name(), row: cu_row, tag: t }),
+                t => return Err(E::Tag { column: Col::CallUsingArgs.name(), row: g.n, tag: t }),
             };
             call_using_args.push(ResolvedUsingArg { call, ordinal, binding, pass, target_ty });
-            cu_row = cu_row.saturating_add(1);
             Ok(())
         })?;
-        let mut local_region_owners = Vec::with_capacity_in(self.rows(Col::LocalRegionOwners) as usize, alloc);
+        let mut local_region_owners = Vec::try_with_capacity_in(self.rows(Col::LocalRegionOwners) as usize, alloc)
+            .map_err(|_| E::TooBig { column: Col::LocalRegionOwners.name() })?;
         self.each(Col::LocalRegionOwners, |g| {
             local_region_owners.push((PatId(g.u32()?), PatId(g.u32()?)));
             Ok(())
@@ -2156,9 +2278,6 @@ impl<'r> CheckedRecord<'r> {
         let needs_questions = questions(Col::NeedQuestions)?;
         let needs_missing = questions(Col::NeedMissing)?;
         let first = questions(Col::NeedFirst)?;
-        if first.len() > 1 {
-            return Err(E::Tag { column: Col::NeedFirst.name(), row: 1, tag: 0 });
-        }
         Ok(Checked {
             types,
             expr_ty,

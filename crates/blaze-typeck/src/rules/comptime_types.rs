@@ -302,7 +302,7 @@ impl fmt::Debug for ResolvedImplFor {
         f.debug_struct("ResolvedImplFor")
             .field("impl_item", &self.impl_item)
             .field("expanded_count", &self.expanded_count)
-            .field("digest_prefix", &&self.digest[..4])
+            .field("digest_prefix", &self.digest.get(..4).ok_or(fmt::Error)?)
             .finish()
     }
 }
@@ -353,21 +353,21 @@ impl ComptimeTypeResolver {
         name: &str,
         transform: ComptimeStructTransform,
     ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+        let name = TextHead::of(name);
+        if name.is_cut() {
+            return Err(ComptimeTypeError::InvalidTypeExpr { expr: name });
+        }
         self.fns
-            .try_push(RegisteredComptimeFn { name: TextHead::of(name), transform })
+            .try_push(RegisteredComptimeFn { name, transform })
             .map_err(|_| ComptimeTypeError::AllocFailed)
     }
 
     /// Borrows an interned alias name stored in `self.alias_names`.
     #[inline]
-    fn alias_str(&self, span: TextSpan) -> &str {
-        let lo = usize::try_from(span.start).unwrap_or(usize::MAX);
-        let len = usize::try_from(span.len).unwrap_or(0);
-        let hi = lo.saturating_add(len);
-        match self.alias_names.as_slice().get(lo..hi) {
-            Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
-            None => "",
-        }
+    fn alias_bytes(&self, span: TextSpan) -> Option<&[u8]> {
+        let lo = usize::try_from(span.start).ok()?;
+        let len = usize::try_from(span.len).ok()?;
+        self.alias_names.as_slice().get(lo..lo.checked_add(len)?)
     }
 
     /// Binds a type alias name of arbitrary length to a resolved [`ComptimeType`] so downstream
@@ -383,18 +383,21 @@ impl ComptimeTypeResolver {
         }
         let mut existing_idx = None;
         for (i, &(span, _)) in self.resolved_aliases.as_slice().iter().enumerate() {
-            if self.alias_str(span) == name {
+            if self.alias_bytes(span) == Some(name.as_bytes()) {
                 existing_idx = Some(i);
                 break;
             }
         }
         if let Some(i) = existing_idx {
-            self.resolved_aliases.as_mut_slice()[i].1 = ty;
+            let entry = self.resolved_aliases.as_mut_slice().get_mut(i)
+                .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+            entry.1 = ty;
             return Ok(());
         }
         let saved_names = self.alias_names.len();
         let start = u32::try_from(saved_names).map_err(|_| ComptimeTypeError::AllocFailed)?;
         let len = u32::try_from(name.len()).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        start.checked_add(len).ok_or(ComptimeTypeError::AllocFailed)?;
         self.alias_names
             .try_extend_from_slice(name.as_bytes())
             .map_err(|_| ComptimeTypeError::AllocFailed)?;
@@ -414,7 +417,7 @@ impl ComptimeTypeResolver {
         self.resolved_aliases
             .as_slice()
             .iter()
-            .find(|&&(span, _)| self.alias_str(span) == name)
+            .find(|&&(span, _)| self.alias_bytes(span) == Some(name.as_bytes()))
             .map(|&(_, ty)| ty)
     }
 
@@ -446,7 +449,8 @@ impl ComptimeTypeResolver {
             .arena
             .get_synthesized_by_ty(synth_ty)
             .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
-        let field_count = usize::try_from(entry.fields_len).unwrap_or(usize::MAX);
+        let field_count = usize::try_from(entry.fields_len)
+            .map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
         let slab = LinearGuard::new(
             synthesize_struct_slab(alias_name, &entry, &self.arena, edition, extensions)
                 .map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?,
@@ -472,11 +476,15 @@ impl ComptimeTypeResolver {
         fn_name: &str,
         requires_reflect: bool,
     ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+        let fn_name = TextHead::of(fn_name);
+        if fn_name.is_cut() {
+            return Err(ComptimeTypeError::InvalidTypeExpr { expr: fn_name });
+        }
         self.blanket_assocs
             .try_push(BlanketAssocType {
                 trait_key,
                 assoc_name,
-                fn_name: TextHead::of(fn_name),
+                fn_name,
                 requires_reflect,
             })
             .map_err(|_| ComptimeTypeError::AllocFailed)
@@ -522,6 +530,9 @@ impl ComptimeTypeResolver {
             }
             ComptimeStructTransform::Archived => synthesize_archived(&mut self.arena, target_ty)?,
             ComptimeStructTransform::WrapGeneric { fn_key, repr, ctor_key, ctor_name } => {
+                if ctor_name.is_cut() {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: ctor_name });
+                }
                 synthesize_mapped_fields(&mut self.arena, fn_key, target_ty, repr, |a, fty, al| {
                     with alloc = al { a.generic_app(ctor_key, ctor_name.kept(), &[fty]) }
                 })?
@@ -671,7 +682,8 @@ impl ComptimeTypeResolver {
             item_key: ItemKey(entry.key.type_id_u128()),
             enum_key: entry.key,
             ty: enum_ty,
-            variant_count: usize::try_from(entry.variants_len).unwrap_or(usize::MAX),
+            variant_count: usize::try_from(entry.variants_len)
+                .map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?,
             repr: entry.repr,
             cache_hit,
         })
@@ -745,7 +757,9 @@ impl ComptimeTypeResolver {
         }
         let mut clean_buf = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
         strip_rust_comments(cx, expr, &mut clean_buf)?;
-        let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
+        let trimmed = core::str::from_utf8(clean_buf.as_slice())
+            .map_err(|_| ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(expr) })?
+            .trim();
         if trimmed.is_empty() {
             return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(expr) });
         }
@@ -769,7 +783,8 @@ impl ComptimeTypeResolver {
         };
         let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
         normalize_path_head(cx, head, &mut compact_head)?;
-        let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+        let norm_head = core::str::from_utf8(compact_head.as_slice())
+            .map_err(|_| ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(head) })?;
         let short = canonical_builtin_head(norm_head);
 
         let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
@@ -777,10 +792,10 @@ impl ComptimeTypeResolver {
 
         match parse_builtin_head(short) {
             Some(BuiltinHead::KeyOf) => {
-                if args.len() != 1 {
+                let [target] = args.as_slice() else {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
-                }
-                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
+                };
+                let target_ty = self.eval_nested_ty(cx, target, 1)?;
                 let resolved = self.eval_key_of_ty(target_ty)?;
                 if record_non_struct_alias {
                     self.register_alias(alias_name, resolved.ty)?;
@@ -788,11 +803,11 @@ impl ComptimeTypeResolver {
                 Ok(ResolvedComptimeType::KeyOfEnum(resolved))
             }
             Some(BuiltinHead::FieldType) => {
-                if args.len() != 2 {
+                let [target, key] = args.as_slice() else {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
-                }
-                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
-                let key_name = parse_quoted_key(args.as_slice()[1]).ok_or_else(|| {
+                };
+                let target_ty = self.eval_nested_ty(cx, target, 1)?;
+                let key_name = parse_quoted_key(key).ok_or_else(|| {
                     ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
                 })?;
                 let resolved = self.eval_field_type_ty(target_ty, key_name)?;
@@ -825,23 +840,8 @@ impl ComptimeTypeResolver {
                 ResolvedComptimeType::from_struct(resolved)
             }
             Some(BuiltinHead::BorrowedExcept) => {
-                let slice = args.as_slice();
                 let (lifetime, target_expr, key_args) =
-                    if slice.first().is_some_and(|a| a.trim().starts_with('\'')) {
-                        if slice.len() < 3 {
-                            return Err(ComptimeTypeError::InvalidTypeExpr {
-                                expr: TextHead::of(trimmed),
-                            });
-                        }
-                        (slice[0], slice[1], &slice[2..])
-                    } else {
-                        if slice.len() < 2 {
-                            return Err(ComptimeTypeError::InvalidTypeExpr {
-                                expr: TextHead::of(trimmed),
-                            });
-                        }
-                        ("'_", slice[0], &slice[1..])
-                    };
+                    borrowed_except_args(args.as_slice(), trimmed)?;
                 let target_ty = self.eval_nested_ty(cx, target_expr, 1)?;
                 let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
                 parse_key_args(cx, key_args, trimmed, &mut keys)?;
@@ -864,12 +864,15 @@ impl ComptimeTypeResolver {
             }
             Some(BuiltinHead::Pick | BuiltinHead::Omit) => {
                 let is_pick = matches!(parse_builtin_head(short), Some(BuiltinHead::Pick));
-                if args.len() < 2 {
+                let [target, key_args @ ..] = args.as_slice() else {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
+                };
+                if key_args.is_empty() {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
-                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
+                let target_ty = self.eval_nested_ty(cx, target, 1)?;
                 let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
-                parse_key_args(cx, &args.as_slice()[1..], trimmed, &mut keys)?;
+                parse_key_args(cx, key_args, trimmed, &mut keys)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = if is_pick {
                     synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?
@@ -885,10 +888,10 @@ impl ComptimeTypeResolver {
                 let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
                     ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(norm_head) }
                 })?;
-                if args.len() != 1 {
+                let [target] = args.as_slice() else {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
-                }
-                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
+                };
+                let target_ty = self.eval_nested_ty(cx, target, 1)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = self.apply_struct_transform(transform, target_ty)?;
                 let cache_hit = self.arena.cache_hits() > hits_before;
@@ -929,28 +932,29 @@ impl ComptimeTypeResolver {
         if let Some((head, inner)) = split_type_app(trimmed) {
             let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
             normalize_path_head(cx, head, &mut compact_head)?;
-            let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+            let norm_head = core::str::from_utf8(compact_head.as_slice())
+                .map_err(|_| ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(head) })?;
             let short = canonical_builtin_head(norm_head);
             let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
             split_top_level_commas(cx, inner, &mut args)?;
             return match parse_builtin_head(short) {
                 Some(BuiltinHead::KeyOf) => {
-                    if args.len() != 1 {
+                    let [target] = args.as_slice() else {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
                         });
-                    }
-                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
+                    };
+                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
                     Ok(synthesize_key_of(&mut self.arena, target_ty)?)
                 }
                 Some(BuiltinHead::FieldType) => {
-                    if args.len() != 2 {
+                    let [target, key] = args.as_slice() else {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
                         });
-                    }
-                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
-                    let key_name = parse_quoted_key(args.as_slice()[1]).ok_or_else(|| {
+                    };
+                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
+                    let key_name = parse_quoted_key(key).ok_or_else(|| {
                         ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
                     })?;
                     Ok(self.arena.field_type(target_ty, key_name)?)
@@ -969,23 +973,8 @@ impl ComptimeTypeResolver {
                     Ok(synthesize_borrowed(&mut self.arena, target_ty, lifetime)?)
                 }
                 Some(BuiltinHead::BorrowedExcept) => {
-                    let slice = args.as_slice();
                     let (lifetime, target_expr, key_args) =
-                        if slice.first().is_some_and(|a| a.trim().starts_with('\'')) {
-                            if slice.len() < 3 {
-                                return Err(ComptimeTypeError::InvalidTypeExpr {
-                                    expr: TextHead::of(trimmed),
-                                });
-                            }
-                            (slice[0], slice[1], &slice[2..])
-                        } else {
-                            if slice.len() < 2 {
-                                return Err(ComptimeTypeError::InvalidTypeExpr {
-                                    expr: TextHead::of(trimmed),
-                                });
-                            }
-                            ("'_", slice[0], &slice[1..])
-                        };
+                        borrowed_except_args(args.as_slice(), trimmed)?;
                     let target_ty = self.eval_nested_ty(cx, target_expr, depth + 1)?;
                     let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
                     parse_key_args(cx, key_args, trimmed, &mut keys)?;
@@ -996,38 +985,36 @@ impl ComptimeTypeResolver {
                         keys.as_slice(),
                     )?)
                 }
-                Some(BuiltinHead::Pick) => {
-                    if args.len() < 2 {
+                Some(BuiltinHead::Pick | BuiltinHead::Omit) => {
+                    let [target, key_args @ ..] = args.as_slice() else {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    };
+                    if key_args.is_empty() {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
                     let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
-                    parse_key_args(cx, &args.as_slice()[1..], trimmed, &mut keys)?;
-                    Ok(synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?)
-                }
-                Some(BuiltinHead::Omit) => {
-                    if args.len() < 2 {
-                        return Err(ComptimeTypeError::InvalidTypeExpr {
-                            expr: TextHead::of(trimmed),
-                        });
+                    parse_key_args(cx, key_args, trimmed, &mut keys)?;
+                    if matches!(parse_builtin_head(short), Some(BuiltinHead::Pick)) {
+                        Ok(synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?)
+                    } else {
+                        Ok(synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?)
                     }
-                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
-                    let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
-                    parse_key_args(cx, &args.as_slice()[1..], trimmed, &mut keys)?;
-                    Ok(synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?)
                 }
                 None => {
                     let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
                         ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(norm_head) }
                     })?;
-                    if args.len() != 1 {
+                    let [target] = args.as_slice() else {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
                         });
-                    }
-                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
+                    };
+                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
                     self.apply_struct_transform(transform, target_ty)
                 }
             };
@@ -1046,7 +1033,9 @@ impl ComptimeTypeResolver {
         BrandedAlloc::scope(alloc, |cx| {
             let mut clean_buf = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
             strip_rust_comments(cx, rhs, &mut clean_buf)?;
-            let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
+            let trimmed = core::str::from_utf8(clean_buf.as_slice())
+                .map_err(|_| ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(rhs) })?
+                .trim();
             if split_indexed_access(trimmed).is_some_and(|(_, idx)| parse_quoted_key(idx).is_some()) {
                 return Ok(true);
             }
@@ -1055,7 +1044,8 @@ impl ComptimeTypeResolver {
             };
             let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
             normalize_path_head(cx, head, &mut compact_head)?;
-            let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+            let norm_head = core::str::from_utf8(compact_head.as_slice())
+                .map_err(|_| ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(head) })?;
             let short = canonical_builtin_head(norm_head);
             Ok(parse_builtin_head(short).is_some() || self.lookup_registered_fn(norm_head).is_some())
         })
@@ -1193,7 +1183,10 @@ impl ComptimeTypeResolver {
             move |list: ExpandedAssocList| list.drop_with(alloc),
         );
 
-        let mut fallback_target = "";
+        // The iterated struct may differ from the receiver (e.g. a wrapper).
+        let impl_receiver = extract_impl_receiver_name(view, impl_item)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
         for &block in blocks.as_slice() {
             let target_name = block
                 .iter_target
@@ -1203,9 +1196,6 @@ impl ComptimeTypeResolver {
                 .ok_or_else(|| ComptimeTypeError::UnsupportedIterable {
                     iter_text: TextHead::of(block.iter_target),
                 })?;
-            if fallback_target.is_empty() {
-                fallback_target = target_name;
-            }
 
             let target_ty = self
                 .arena
@@ -1247,7 +1237,6 @@ impl ComptimeTypeResolver {
         recompute_expansion_digest(&mut expanded);
         let expanded_count = expanded.len();
         let digest = expanded.digest();
-        let impl_receiver = extract_impl_receiver_name(view, impl_item).unwrap_or(fallback_target);
         let slab = expand_impl_for_to_slab(impl_receiver, &expanded, view.edition, view.extensions)
             .map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
 
@@ -1265,8 +1254,42 @@ impl DropWith<Alloc<'_>> for ComptimeTypeResolver {
     }
 }
 
+/// Keep the comment and delimiter scans in sync on quoted strings and characters.
+#[derive(Default)]
+struct LiteralScan {
+    delimiter: Option<u8>,
+    escaped: bool,
+}
+
+impl LiteralScan {
+    /// Includes the opening and closing delimiters. A lifetime has neither a
+    /// leading escape nor a closing apostrophe immediately after its first scalar.
+    fn consumes(&mut self, s: &str, i: usize, b: u8) -> bool {
+        if let Some(end) = self.delimiter {
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+            } else if b == end {
+                self.delimiter = None;
+            }
+            return true;
+        }
+        let starts_char = b == b'\''
+            && s.get(i..).and_then(|tail| tail.strip_prefix('\'')).is_some_and(|body| {
+                let mut chars = body.chars();
+                chars.next() == Some('\\') || chars.next() == Some('\'')
+            });
+        if b == b'"' || starts_char {
+            self.delimiter = Some(b);
+            return true;
+        }
+        false
+    }
+}
+
 /// Strips Rust `//...` line comments and nested `/* ... */` block comments from `s` into `out`
-/// while preserving double-quoted string literals verbatim (replacing comments with a space so
+/// while preserving quoted literals verbatim (replacing comments with a space so
 /// neighboring tokens stay separated).
 fn strip_rust_comments<'id>(
     cx: &BrandedAlloc<'id, Alloc<'_>>,
@@ -1275,12 +1298,10 @@ fn strip_rust_comments<'id>(
 ) -> Result<(), ComptimeTypeError> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
+    let mut literal = LiteralScan::default();
     let mut block_depth = 0usize;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if block_depth > 0 {
             if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
                 block_depth = block_depth.saturating_add(1);
@@ -1298,21 +1319,14 @@ fn strip_rust_comments<'id>(
             i += 1;
             continue;
         }
-        if in_str {
+        if literal.consumes(s, i, b) {
             out.try_push(cx, b).map_err(|_| ComptimeTypeError::AllocFailed)?;
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
             i += 1;
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&b| b != b'\n') {
                 i += 1;
             }
             out.try_push(cx, b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
@@ -1323,13 +1337,10 @@ fn strip_rust_comments<'id>(
             i += 2;
             continue;
         }
-        if b == b'"' {
-            in_str = true;
-        }
         out.try_push(cx, b).map_err(|_| ComptimeTypeError::AllocFailed)?;
         i += 1;
     }
-    if block_depth != 0 {
+    if block_depth != 0 || literal.delimiter.is_some() {
         return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
     }
     Ok(())
@@ -1538,15 +1549,14 @@ fn parse_quoted_key(s: &str) -> Option<&str> {
 }
 
 /// Splits top-level comma-separated arguments inside `<...>` / `(...)` / `[...]`, respecting
-/// nested delimiters and double-quoted string literals.
+/// nested delimiters and quoted literals.
 fn split_top_level_commas<'a, 'id>(
     cx: &BrandedAlloc<'id, Alloc<'_>>,
     s: &'a str,
     out: &mut BrandedVecIdx<'id, &'a str, usize>,
 ) -> Result<(), ComptimeTypeError> {
     let bytes = s.as_bytes();
-    let mut in_str = false;
-    let mut escaped = false;
+    let mut literal = LiteralScan::default();
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -1554,22 +1564,14 @@ fn split_top_level_commas<'a, 'id>(
     let mut start = 0usize;
 
     for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
+        if literal.consumes(s, i, b) {
             continue;
         }
         match b {
-            b'"' => in_str = true,
             b'<' => angle = angle.saturating_add(1),
             b'>' => {
-                let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                if prev != b'-' && prev != b'=' {
+                let prev = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
+                if !matches!(prev, Some(b'-' | b'=')) {
                     if angle == 0 {
                         return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
                     }
@@ -1598,7 +1600,9 @@ fn split_top_level_commas<'a, 'id>(
                 brace -= 1;
             }
             b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
-                let seg = s[start..i].trim();
+                let seg = s.get(start..i).ok_or_else(|| {
+                    ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) }
+                })?.trim();
                 if seg.is_empty() {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
                 }
@@ -1609,14 +1613,35 @@ fn split_top_level_commas<'a, 'id>(
         }
     }
 
-    if in_str || angle != 0 || paren != 0 || bracket != 0 || brace != 0 {
+    if literal.delimiter.is_some() || angle != 0 || paren != 0 || bracket != 0 || brace != 0 {
         return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
     }
-    let tail = s[start..].trim();
+    let tail = s.get(start..).ok_or_else(|| {
+        ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) }
+    })?.trim();
     if !tail.is_empty() {
         out.try_push(cx, tail).map_err(|_| ComptimeTypeError::AllocFailed)?;
     }
     Ok(())
+}
+
+/// Split the optional lifetime and target while requiring at least one key argument.
+fn borrowed_except_args<'a, 'b>(
+    args: &'b [&'a str],
+    expr: &str,
+) -> Result<(&'a str, &'a str, &'b [&'a str]), ComptimeTypeError> {
+    let invalid = || ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(expr) };
+    let (&first, rest) = args.split_first().ok_or_else(invalid)?;
+    let (lifetime, target, keys) = if first.starts_with('\'') {
+        let (&target, keys) = rest.split_first().ok_or_else(invalid)?;
+        (first, target, keys)
+    } else {
+        ("'_", first, rest)
+    };
+    if keys.is_empty() {
+        return Err(invalid());
+    }
+    Ok((lifetime, target, keys))
 }
 
 /// Parses `Pick`/`Omit` key arguments in either variadic form (`"id", "email"`) or bracketed
@@ -1627,8 +1652,8 @@ fn parse_key_args<'a, 'id>(
     full_expr: &str,
     out: &mut BrandedVecIdx<'id, &'a str, usize>,
 ) -> Result<(), ComptimeTypeError> {
-    if raw_args.len() == 1 {
-        let single = raw_args[0].trim();
+    if let [only] = raw_args {
+        let single = only.trim();
         if let Some(inner) = single.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
             let mut items = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
             split_top_level_commas(cx, inner, &mut items)?;
@@ -1657,8 +1682,7 @@ fn split_indexed_access(expr: &str) -> Option<(&str, &str)> {
     if bytes.last() != Some(&b']') {
         return None;
     }
-    let mut in_str = false;
-    let mut escaped = false;
+    let mut literal = LiteralScan::default();
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -1666,22 +1690,14 @@ fn split_indexed_access(expr: &str) -> Option<(&str, &str)> {
     let mut open_idx: Option<usize> = None;
 
     for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
+        if literal.consumes(t, i, b) {
             continue;
         }
         match b {
-            b'"' => in_str = true,
             b'<' => angle = angle.saturating_add(1),
             b'>' => {
-                let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                if prev != b'-' && prev != b'=' {
+                let prev = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
+                if !matches!(prev, Some(b'-' | b'=')) {
                     if angle == 0 {
                         return None;
                     }
@@ -1721,11 +1737,13 @@ fn split_indexed_access(expr: &str) -> Option<(&str, &str)> {
         }
     }
     let open = open_idx?;
-    if open == 0 || in_str || angle != 0 || paren != 0 || bracket != 0 || brace != 0 {
+    if open == 0 || literal.delimiter.is_some()
+        || angle != 0 || paren != 0 || bracket != 0 || brace != 0
+    {
         return None;
     }
-    let base = t[..open].trim();
-    let index = t[open + 1..t.len() - 1].trim();
+    let base = t.get(..open)?.trim();
+    let index = t.get(open.checked_add(1)?..t.len().checked_sub(1)?)?.trim();
     if base.is_empty() || index.is_empty() {
         return None;
     }
@@ -1755,35 +1773,23 @@ fn split_type_app(expr: &str) -> Option<(&str, &str)> {
         return None;
     }
 
-    let head = t[..open].trim();
+    let head = t.get(..open)?.trim();
     if !is_valid_type_app_head(head) {
         return None;
     }
 
-    let mut in_str = false;
-    let mut escaped = false;
+    let mut literal = LiteralScan::default();
     let mut depth = 0usize;
-    for (i, &b) in bytes[open..].iter().enumerate() {
+    for (i, &b) in bytes.get(open..)?.iter().enumerate() {
         let abs_i = open + i;
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
+        if literal.consumes(t, abs_i, b) {
             continue;
         }
         if b == open_delim {
             depth += 1;
         } else if b == close_delim {
-            let prev = if abs_i > 0 { bytes[abs_i - 1] } else { 0 };
-            if close_delim == b'>' && (prev == b'-' || prev == b'=') {
+            let prev = abs_i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
+            if close_delim == b'>' && matches!(prev, Some(b'-' | b'=')) {
                 continue;
             }
             if depth == 0 {
@@ -1795,10 +1801,10 @@ fn split_type_app(expr: &str) -> Option<(&str, &str)> {
             }
         }
     }
-    if in_str || depth != 0 {
+    if literal.delimiter.is_some() || depth != 0 {
         return None;
     }
-    Some((head, t[open + 1..t.len() - 1].trim()))
+    Some((head, t.get(open.checked_add(1)?..t.len().checked_sub(1)?)?.trim()))
 }
 
 #[cfg(test)]

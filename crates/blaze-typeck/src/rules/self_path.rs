@@ -113,7 +113,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Ok(None);
                 };
                 let rest = h.types.list(h.trait_args.list())?;
-                let mut args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(rest.len() + 1, self.alloc);
+                let mut args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(rest.len().min(super::MAX_INITIAL_CAPACITY) + 1, self.alloc);
                 args.push(self_ty);
                 for &p in rest {
                     args.push(self.lower(h.types, p, Lower::Body, cause)?);
@@ -138,7 +138,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(None);
             };
             if let Some(decl) = def.assoc_types.iter().find(|a| a.name == assoc.name) {
-                count += 1;
+                count = count.saturating_add(1);
                 if picked.is_none() {
                     picked = Some((tr, def.generics, decl.item));
                 }
@@ -160,14 +160,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // A bound's trait, or a supertrait of the impl's: its arguments after `Self` are
             // the solver's to find from the bound that holds.
             Some(_) | None => {
-                let rest = self.fresh_generic_args(tr, 1, generics.saturating_sub(1))?;
+                let rest = self.explicit_args(at, None, tr, 1, generics.saturating_sub(1))?;
                 let self_list = self.mk_list(&[self_ty])?;
                 self.concat(self_list, rest)?
             }
         };
         let projection_args = if assoc.has_args {
             let own_len = assoc.generic_args.len;
-            let written = self.ty.list_len(trait_args).saturating_add(own_len);
+            let written = self.ty.list_len(trait_args).checked_add(own_len)
+                .ok_or(CheckError::Limit(crate::error::Limit::Table))?;
             if !self.alias_arity(tr, assoc.name, written, cause)? {
                 return Ok(None);
             }
@@ -178,7 +179,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.concat(trait_args, args)?
             }
         } else if let Some(g) = self.reads.assoc_generics(tr, assoc.name)?.filter(|g| g.own > 0) {
-            let args = self.fresh_generic_args(decl_item, generics, g.own)?;
+            let args = self.explicit_args(at, None, decl_item, generics, g.own)?;
             self.concat(trait_args, args)?
         } else {
             trait_args

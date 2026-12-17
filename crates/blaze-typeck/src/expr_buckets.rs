@@ -63,7 +63,7 @@ pub(crate) enum ExprArchetype {
 }
 
 impl ExprArchetype {
-    pub(crate) const COUNT: usize = 42;
+    pub(crate) const COUNT: usize = Self::Asm as usize + 1;
 
     #[inline]
     pub(crate) const fn of(expr: &Expr) -> Self {
@@ -127,34 +127,39 @@ impl<'a> ExprBuckets<'a> {
     /// Partitions `body.exprs` into contiguous ascending-`ExprId` archetype slices in two linear
     /// passes (`O(exprs)` total, 1 slab allocation for `entries`).
     pub(crate) fn build(body: &BodyView<'_>, alloc: Alloc<'a>) -> Self {
-        let n = body.exprs.len();
+        // Machine construction checks the expression count before building columns.
+        // Enumerate in the same ID domain as the CSR offsets.
+        let exprs = body.exprs.iter().zip(0..u32::MAX);
         let mut counts = [0u32; ExprArchetype::COUNT];
-        for expr in body.exprs.iter() {
+        for (expr, _) in exprs.clone() {
             let tag = ExprArchetype::of(expr) as usize;
-            counts[tag] = counts[tag].saturating_add(1);
+            if let Some(count) = counts.get_mut(tag) {
+                *count += 1;
+            }
         }
         let mut offsets = [0u32; ExprArchetype::COUNT + 1];
         let mut acc = 0u32;
-        for tag in 0..ExprArchetype::COUNT {
-            offsets[tag] = acc;
-            acc = acc.saturating_add(counts[tag]);
+        for (end, &count) in offsets.iter_mut().skip(1).zip(counts.iter()) {
+            acc += count;
+            *end = acc;
         }
-        offsets[ExprArchetype::COUNT] = acc;
 
+        let n = acc as usize;
         let mut entries = Vec::with_capacity_in(n, alloc);
         entries.resize(n, ExprId(0));
-        let lit_count = counts[ExprArchetype::Lit as usize] as usize;
+        let lit_count = counts.get(ExprArchetype::Lit as usize).copied().unwrap_or(0) as usize;
         let mut lit_payloads = Vec::with_capacity_in(lit_count, alloc);
         let mut cursors = offsets;
-        for (i, expr) in body.exprs.iter().enumerate() {
+        for (expr, i) in exprs {
             let tag = ExprArchetype::of(expr) as usize;
-            let dst = cursors[tag] as usize;
-            if dst < entries.len() {
-                entries[dst] = ExprId(i as u32);
-                cursors[tag] += 1;
-            }
-            if let Expr::Lit(lit) = *expr {
-                lit_payloads.push(lit);
+            if let Some(cursor) = cursors.get_mut(tag) {
+                if let Some(dst) = entries.get_mut(*cursor as usize) {
+                    *dst = ExprId(i);
+                    *cursor += 1;
+                    if let Expr::Lit(lit) = *expr {
+                        lit_payloads.push(lit);
+                    }
+                }
             }
         }
         Self { offsets, entries, lit_payloads }
@@ -164,9 +169,8 @@ impl<'a> ExprBuckets<'a> {
     #[inline]
     pub(crate) fn of(&self, kind: ExprArchetype) -> &[ExprId] {
         let tag = kind as usize;
-        let lo = self.offsets[tag] as usize;
-        let hi = self.offsets[tag + 1] as usize;
-        &self.entries[lo..hi]
+        let Some(&[lo, hi]) = self.offsets.get(tag..=tag + 1) else { return &[] };
+        self.entries.get(lo as usize..hi as usize).unwrap_or_default()
     }
 
     /// Packed `(ExprId, Lit)` parallel columns for tight homogeneous literal batch sweeps.
@@ -178,8 +182,7 @@ impl<'a> ExprBuckets<'a> {
     /// `O(1)` check whether any expression of `kind` exists in the body.
     #[inline]
     pub(crate) fn has(&self, kind: ExprArchetype) -> bool {
-        let tag = kind as usize;
-        self.offsets[tag] < self.offsets[tag + 1]
+        !self.of(kind).is_empty()
     }
 
     /// Merges two ascending-`ExprId` archetype slices in exact ascending `ExprId` order
@@ -191,22 +194,18 @@ impl<'a> ExprBuckets<'a> {
         b: ExprArchetype,
         mut f: impl FnMut(ExprId) -> Result<(), E>,
     ) -> Result<(), E> {
-        let sa = self.of(a);
-        let sb = self.of(b);
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < sa.len() && j < sb.len() {
-            if sa[i].0 <= sb[j].0 {
-                f(sa[i])?;
-                i += 1;
+        let mut sa = self.of(a);
+        let mut sb = self.of(b);
+        while let (Some((&x, xs)), Some((&y, ys))) = (sa.split_first(), sb.split_first()) {
+            if x.0 <= y.0 {
+                f(x)?;
+                sa = xs;
             } else {
-                f(sb[j])?;
-                j += 1;
+                f(y)?;
+                sb = ys;
             }
         }
-        for &e in &sa[i..] {
-            f(e)?;
-        }
-        for &e in &sb[j..] {
+        for &e in sa.iter().chain(sb) {
             f(e)?;
         }
         Ok(())
@@ -217,6 +216,6 @@ impl<'a> ExprBuckets<'a> {
     #[inline]
     pub(crate) fn closure_ordinal(&self, e: ExprId) -> u32 {
         let closures = self.of(ExprArchetype::Closure);
-        closures.partition_point(|&c| c.0 < e.0) as u32
+        u32::try_from(closures.partition_point(|&c| c.0 < e.0)).unwrap_or(u32::MAX)
     }
 }

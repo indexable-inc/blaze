@@ -29,7 +29,7 @@ use crate::world::{ImplHeader, PClause, Question, Reads, World};
 
 /// Where-clause `c` of a record in `types`, imported with `Param(i)` as `subst[i]` (a
 /// parameter past `subst` stays a rigid `TyView::Param(i)`), as a goal; `None` for an outlives
-/// clause, which is the borrow checker's (D148) and taken as true here.
+/// clause (borrow checking, D148).
 pub(crate) fn clause_goal(cx: &mut InferCtxIn<'_, '_>, types: PTys<'_>, c: PClause, subst: &[Ty]) -> Result<Option<Goal>, CheckError> {
     Ok(Some(match c {
         PClause::Trait { trait_, args } => Goal::Trait { trait_, args: import_list(cx, &mut NoClosures, types, args, subst, 0)? },
@@ -45,7 +45,11 @@ pub(crate) fn clause_goal(cx: &mut InferCtxIn<'_, '_>, types: PTys<'_>, c: PClau
             trait_,
             args: import_list(cx, &mut NoClosures, types, args, subst, 0)?,
         },
-        PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(None),
+        PClause::RowLacks { row, field } => {
+            let row = import(cx, &mut NoClosures, types, row, subst, 0)?;
+            Goal::ConstHolds { cond: crate::world::row_condition(field), args: cx.mk_list(&[row])? }
+        }
+        PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(None),
     }))
 }
 
@@ -143,16 +147,16 @@ pub(crate) fn most_specific<W: World>(
     // current candidate covers the next one, keep the earlier representative
     // (including on equality). Otherwise it cannot be a winner. Incomparable
     // candidates can still have a common specialization later in the list.
-    let mut winner = 0;
+    let (mut winner, mut chosen) = (0, first);
     for (i, &other) in holding.iter().enumerate().skip(1) {
-        if !specializes(cx, reads, holding[winner], other, trait_)? {
+        if !specializes(cx, reads, chosen, other, trait_)? {
             winner = i;
+            chosen = other;
         }
     }
-    let chosen = holding[winner];
     // All later rows were proved above. Check the skipped prefix before
     // diagnosing a tie, so incomparable rows retain the original diagnostic.
-    for &other in &holding[..winner] {
+    for &other in holding.iter().take(winner) {
         if !specializes(cx, reads, chosen, other, trait_)? {
             return Err(ResolveError::Overlap { trait_, first, second });
         }

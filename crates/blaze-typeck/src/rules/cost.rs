@@ -132,7 +132,7 @@ struct Visit {
 }
 
 fn clamp_u8(v: u32) -> u8 {
-    if v > u32::from(u8::MAX) { u8::MAX } else { v as u8 }
+    u8::try_from(v).unwrap_or(u8::MAX)
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
@@ -182,21 +182,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let sync_budget = owner_cost.sync();
 
         let alloc = self.alloc;
-        let mut callees: Vec<(ExprId, ItemKey), Alloc<'a>> = Vec::with_capacity_in(self.callees.len(), alloc);
-        callees.extend(self.callees.iter().map(|&(e, k, _)| (e, k)));
-        callees.sort_unstable_by_key(|c| c.0);
+        let table_limit = CheckError::Limit(Limit::Table);
+        let mut callees: Vec<(ExprId, ItemKey), Alloc<'a>> =
+            Vec::try_with_capacity_in(self.callees.len().min(super::MAX_INITIAL_CAPACITY), alloc).map_err(|_| table_limit)?;
+        for &(e, k, _) in &self.callees {
+            callees.try_push((e, k)).map_err(|_| table_limit)?;
+        }
+        callees.sort_unstable_by_key(|&pair| pair);
 
         let mut cache: Vec<(ItemKey, CostContract), Alloc<'a>> = Vec::new_in(alloc);
-        let mut stack: Vec<Visit, Alloc<'a>> = Vec::with_capacity_in(64, alloc);
+        let mut stack: Vec<Visit, Alloc<'a>> = Vec::new_in(alloc);
         let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
 
-        stack.push(Visit { e: body.root, time_depth: 0, space_depth: 0 });
-        let mut steps: usize = 0;
+        stack.try_push(Visit { e: body.root, time_depth: 0, space_depth: 0 }).map_err(|_| table_limit)?;
+        let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
         while let Some(Visit { e, time_depth, space_depth }) = stack.pop() {
-            steps += 1;
-            if steps > 4 * body.exprs.len() + 64 {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             let x = body.expr(e)?;
             if matches!(x, Expr::ConstBlock { .. }) {
                 // Compile-time constant blocks execute at compile time, not runtime.
@@ -245,7 +246,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             // Check every resolved callee attached to expression `e`.
             let start = callees.partition_point(|c| c.0 < e);
-            for &(ce, callee) in &callees[start..] {
+            for &(ce, callee) in callees.iter().skip(start) {
                 if ce != e {
                     break;
                 }
@@ -331,6 +332,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             kids.clear();
             body.children(x, &mut kids)?;
+            if kids.len() > remaining.saturating_sub(stack.len()) {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
+            stack.try_reserve(kids.len()).map_err(|_| table_limit)?;
             for &k in kids.iter().rev() {
                 stack.push(Visit { e: k, time_depth: next_time, space_depth: next_space });
             }
@@ -347,7 +352,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(c);
         }
         let c = self.reads.attrs(callee)?.cost();
-        cache.push((callee, c));
+        cache.try_push((callee, c)).map_err(|_| CheckError::Limit(Limit::Table))?;
         Ok(c)
     }
 

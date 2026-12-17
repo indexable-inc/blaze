@@ -17,7 +17,7 @@
 //! and a wrong one is E0107 (`Because::ArgCount`), the type the error type.
 
 use crate::diag::{About, At, Because, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ItemKey, Name};
 use crate::infer::assoc_def;
 use crate::machine::Machine;
@@ -34,7 +34,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// A world that keeps no count ([`World::assoc_generics`]'s default) is not checked.
     pub(crate) fn alias_arity(&mut self, trait_: ItemKey, name: Name, written: u32, cause: Cause) -> Result<bool, Stop> {
         let Some(g) = self.reads.assoc_generics(trait_, name)? else { return Ok(true) };
-        let declared = g.parent.saturating_add(g.own);
+        let declared = g.parent.checked_add(g.own).ok_or(CheckError::Limit(Limit::Table))?;
         if written == declared {
             return Ok(true);
         }

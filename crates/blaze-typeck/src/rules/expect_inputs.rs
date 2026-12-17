@@ -106,7 +106,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let output_has_infer = self.ty.ty_flags(output).has(TyFlags::HAS_INFER);
         // Per input: `HasType(t)` binds the formal to `t`; `RvalueLikeUnsized(t)` is the
         // argument's hint only (`rvalue_hint`: `str`, a slice, a trait object, or an unsized tail).
-        let mut hints: Vec<Option<Expectation>, Alloc<'a>> = Vec::with_capacity_in(n as usize, self.alloc);
+        let mut hints: Vec<Option<Expectation>, Alloc<'a>> = Vec::with_capacity_in((n as usize).min(super::MAX_INITIAL_CAPACITY), self.alloc);
         let outer_ev = self.active_inferred_err_var();
         let mut probe_has_error = false;
         let fits = self.probe(|m| -> Result<bool, Stop> {
@@ -143,10 +143,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !fits {
             return Ok(());
         }
-        for (i, hint) in hints.iter().enumerate() {
+        for (i, hint) in (0..n).zip(hints.iter()) {
             match *hint {
                 Some(Expectation::HasType(t)) if !probe_has_error => {
-                    let formal = self.ty.list_get(inputs, i as u32);
+                    let formal = self.ty.list_get(inputs, i);
                     // `t` is `formal` under the probe's bindings, so the two unify; `false`
                     // binds nothing (`TypeCtx::unify`), and the argument is then checked
                     // against the formal as written, where any mismatch is reported.
@@ -154,7 +154,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Some(Expectation::RvalueLikeUnsized(t)) => {
                     // An argument past the formals (E0061, reported by `start_args`) has none.
-                    let Some(&arg) = args.get(i) else { continue };
+                    let Some(&arg) = args.get(i as usize) else { continue };
                     match self.unsized_arg_hints.iter_mut().find(|(e, _)| *e == arg) {
                         Some(row) => row.1 = t,
                         None => self.unsized_arg_hints.push((arg, t)),

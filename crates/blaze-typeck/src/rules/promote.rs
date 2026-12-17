@@ -27,7 +27,7 @@
 //!   `&ALIGNED_BYTES.bytes`); parentheses around one of these;
 //! - and the operand's type is `Freeze` with no drop glue, decided structurally where the type
 //!   says so (scalars, `&T`, raw and fn pointers, fn items, tuples and arrays of such) and by
-//!   the lang `freeze` trait (`may_hold`, an auto trait: core/src/marker.rs `pub unsafe auto
+//!   the lang `freeze` trait (a proven auto trait: core/src/marker.rs `pub unsafe auto
 //!   trait Freeze {}`, `impl<T: PointeeSized> !Freeze for UnsafeCell<T> {}`) and the ADT's
 //!   fields for an ADT.
 //!
@@ -64,6 +64,9 @@ enum PromotableCallee {
     /// Not a promotable callee.
     No,
 }
+
+/// Bound the three dense per-expression tables and the pending expression queue.
+const MOST_PROMOTION_EXPRS: usize = 1 << 20;
 
 /// The most types one `Freeze`-and-no-drop decision visits.
 const MOST_TYPE_STEPS: usize = 1 << 14;
@@ -134,7 +137,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn analyze_promotions(&mut self) -> Result<(), Stop> {
         self.promoted.clear();
         let expr_count = self.body.exprs.len();
-        let bound = expr_count + self.body.pats.len() + self.body.stmts.len() + 1;
+        if expr_count > MOST_PROMOTION_EXPRS {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
+        let bound = expr_count.saturating_add(self.body.pats.len())
+            .saturating_add(self.body.stmts.len()).saturating_add(1);
         // Precompute each expression's first adjustment, deref/capture flags, and last recorded
         // def in O(exprs + adjusts + defs + captures): a leading shared non-raw autoref
         // (`AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }` with no leading derefs, e.g.
@@ -186,10 +193,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if self.promotable_value(operand, &mut ctx)? {
                             found.push(x);
                         } else {
-                            let mut inner = operand;
-                            while let Expr::Paren(p) = self.body.expr(inner)? {
-                                inner = p;
-                            }
+                            let inner = self.unparen(operand)?;
                             if let Expr::Index { base, .. } = self.body.expr(inner)? {
                                 if self.promotable_index_base(inner, base, &mut ctx)? {
                                     found.push(inner);
@@ -201,10 +205,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if self.promotable_mut_empty_array(operand, &mut ctx)? {
                             found.push(x);
                         } else {
-                            let mut inner = operand;
-                            while let Expr::Paren(p) = self.body.expr(inner)? {
-                                inner = p;
-                            }
+                            let inner = self.unparen(operand)?;
                             if let Expr::Index { base, .. } = self.body.expr(inner)? {
                                 if self.promotable_mut_empty_array(base, &mut ctx)? {
                                     found.push(inner);
@@ -272,6 +273,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             kids.clear();
             pats.clear();
             self.expr_children(x, &mut kids, &mut pats)?;
+            if kids.len().saturating_add(work.len()) > bound.saturating_sub(steps).min(MOST_PROMOTION_EXPRS) {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
             for &k in kids.iter() {
                 work.push((k, under));
             }
@@ -362,7 +366,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `const` paths, `#[rustc_promotable]` calls, field projections, and unions).
     fn promotable_value(&mut self, op: ExprId, ctx: &mut PromoteCtx<'a>) -> Result<bool, Stop> {
         let (freeze, manually_drop, drop_trait) = self.promote_lang_items(ctx)?;
-        let bound = self.body.exprs.len() + 1;
+        let bound = self.body.exprs.len().saturating_add(1);
         let mut work: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(op);
         let mut steps = 0usize;
@@ -371,6 +375,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > bound {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
+            let remaining = bound.saturating_sub(steps).saturating_sub(work.len());
             match self.body.expr(x)? {
                 Expr::Lit(_) => {
                     let Some(&ty) = self.expr_ty.get(x.ix()) else {
@@ -460,8 +465,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     };
                     let t = self.ty.resolve(ty)?;
                     let inits = self.body.field_init_list(fields)?;
+                    if inits.len() > remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     if let TyView::Record(_, field_tys) = self.view(t) {
-                        if inits.len() < self.ty.list_len(field_tys) as usize && !self.freeze_without_drop(t, ctx)? {
+                        let n = usize::try_from(self.ty.list_len(field_tys))
+                            .map_err(|_| CheckError::Limit(Limit::Table))?;
+                        if inits.len() < n && !self.freeze_without_drop(t, ctx)? {
                             return Ok(false);
                         }
                         for f in inits {
@@ -500,10 +510,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     }
                                     variant
                                 };
-                                let Some(v) = adt.variants.get(variant as usize) else {
+                                let index = usize::try_from(variant).map_err(|_| CheckError::Limit(Limit::Table))?;
+                                let Some(v) = adt.variants.get(index) else {
                                     return Ok(false);
                                 };
-                                if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t, ctx)? {
+                                if inits.len() < adt.checked_fields(v)?.len() && !self.freeze_without_drop(t, ctx)? {
                                     return Ok(false);
                                 }
                             }
@@ -513,7 +524,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                 }
-                Expr::Tuple { elems } | Expr::Array { elems } => work.extend_from_slice(self.body.expr_list(elems)?),
+                Expr::Tuple { elems } | Expr::Array { elems } => {
+                    let children = self.body.expr_list(elems)?;
+                    if children.len() > remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
+                    work.extend_from_slice(children);
+                }
                 Expr::Repeat { elem, .. } => work.push(elem),
                 Expr::Closure { is_async: false, .. } => {
                     // A non-capturing closure is a zero-sized `Copy + Freeze + !Drop` value:
@@ -551,7 +568,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         PromotableCallee::No => return Ok(false),
                     }
-                    work.extend_from_slice(self.body.expr_list(args)?);
+                    let children = self.body.expr_list(args)?;
+                    if children.len() > remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
+                    work.extend_from_slice(children);
                 }
                 Expr::Ref { mutbl: Mutbl::Mut, .. } | Expr::Closure { is_async: true, .. }
                 | Expr::Record { base: crate::body::StructBase::Expr(_) | crate::body::StructBase::Defaults, .. }
@@ -571,10 +592,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether `callee` is a path to a tuple ctor or to a fn item carrying
     /// `#[rustc_promotable]`.
     fn promotable_callee(&mut self, callee: ExprId, ctx: &PromoteCtx<'a>) -> Result<PromotableCallee, Stop> {
-        let mut c = callee;
-        while let Expr::Paren(i) = self.body.expr(c)? {
-            c = i;
-        }
+        let c = self.unparen(callee)?;
         if !matches!(self.body.expr(c)?, Expr::Path(_)) {
             return Ok(PromotableCallee::No);
         }
@@ -649,6 +667,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         work.push((root, false));
         let mut steps = 0usize;
         while let Some((node, finished)) = work.pop() {
+            // Account for every queued edge, including memo hits and completion frames.
+            steps += 1;
+            if steps > MOST_TYPE_STEPS {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
             if finished {
                 active.pop();
                 ctx.freeze_memo.insert(node, true);
@@ -664,10 +687,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 continue;
             }
-            steps += 1;
-            if steps > MOST_TYPE_STEPS {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
+            let remaining = MOST_TYPE_STEPS.saturating_sub(steps).saturating_sub(work.len());
             match self.view(t) {
                 TyView::Bool
                 | TyView::Char
@@ -684,6 +704,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
                     let n = self.ty.list_len(l);
+                    let count = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))?;
+                    if count != 0 && count >= remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     if n == 0 {
                         ctx.freeze_memo.insert(t, true);
                     } else {
@@ -697,6 +721,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Array(elem, _) | TyView::Slice(elem) | TyView::Pat(elem, _) => {
                     work.push((t, true));
                     active.push(t);
+                    if remaining < 2 {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     work.push((elem, false));
                 }
                 TyView::Adt(k, args) => {
@@ -709,7 +736,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     };
                     let Some(freeze) = freeze else { return fail(&mut ctx.freeze_memo, &active, t) };
                     let one = self.mk_list(&[t])?;
-                    if !self.ty.may_hold(Goal::Trait { trait_: freeze, args: one }, &mut self.reads)? {
+                    let goal = Goal::Trait { trait_: freeze, args: one };
+                    if self.ty.probe_answer(goal, &|_| false, &mut self.reads)?.0 != blaze_solve::Answer::Yes {
                         return fail(&mut ctx.freeze_memo, &active, t);
                     }
                     // core/src/mem/manually_drop.rs: "`ManuallyDrop<T>` ... inhibit[s] the
@@ -735,6 +763,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     work.push((t, true));
                     active.push(t);
+                    if adt.fields.len() >= remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     for f in adt.fields.iter() {
                         // Promotion inspects the field immediately. A deferred projection
                         // (e.g. T::NonZeroInner) would still be an unbound inference variable.

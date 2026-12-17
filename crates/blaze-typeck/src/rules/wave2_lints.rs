@@ -2,7 +2,7 @@
 //! Library methods are checked against resolved inherent/trait items, never ADT names.
 
 use crate::body::{BinOp, Expr, Lit, Pat, Stmt, StructBase, UnOp};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{Edition, ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, Range, Safety, StmtId, UintTy};
 use crate::ty::{TyView, TypeCtx};
 use crate::world::{ConstCallStatus, Def, Shape, World};
@@ -24,13 +24,14 @@ impl WhileCondition {
         true
     }
 
-    fn binding(&mut self, local: Option<PatId>) {
-        self.locals[self.bindings] = local;
+    fn binding(&mut self, local: Option<PatId>) -> Result<(), Stop> {
+        *self.locals.get_mut(self.bindings).ok_or(CheckError::Limit(Limit::Frames))? = local;
         self.bindings += 1;
+        Ok(())
     }
 
     fn uses(&self, pat: PatId) -> bool {
-        self.locals[..self.bindings].contains(&Some(pat))
+        self.locals.contains(&Some(pat))
     }
 }
 
@@ -72,7 +73,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let mut len = 1;
         while len != 0 {
             len -= 1;
-            let e = pending[len];
+            let &e = pending.get(len).ok_or(CheckError::Limit(Limit::Frames))?;
             if !check.step() || !matches!(self.view(e),
                 TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
             {
@@ -80,11 +81,11 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             let children = match self.machine.body.expr(e)? {
                 Expr::Local(pat) => {
-                    check.binding(Some(pat));
+                    check.binding(Some(pat))?;
                     continue;
                 }
                 Expr::Path(_) if self.const_paths.get(e.ix()) == Some(&true) => {
-                    check.binding(None);
+                    check.binding(None)?;
                     continue;
                 }
                 Expr::Lit(_) => continue,
@@ -102,7 +103,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                 | Expr::Asm { .. } => return Ok(false),
             };
             for child in children.into_iter().flatten() {
-                pending[len] = child;
+                *pending.get_mut(len).ok_or(CheckError::Limit(Limit::Frames))? = child;
                 len += 1;
             }
         }
@@ -125,10 +126,11 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let mut len = 1;
         while len != 0 {
             len -= 1;
-            let work = pending[len];
-            let mut push = |work| {
-                pending[len] = work;
+            let &work = pending.get(len).ok_or(CheckError::Limit(Limit::Frames))?;
+            let mut push = |work| -> Result<(), Stop> {
+                *pending.get_mut(len).ok_or(CheckError::Limit(Limit::Frames))? = work;
                 len += 1;
+                Ok(())
             };
             match work {
                 Work::Expr(e) => {
@@ -138,36 +140,36 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                     match body.expr(e)? {
                         Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Continue { .. } => {}
                         Expr::Paren(inner) | Expr::Ref { mutbl: Mutbl::Not, operand: inner } =>
-                            push(Work::Expr(inner)),
+                            push(Work::Expr(inner))?,
                         Expr::Binary { lhs, rhs, .. } => {
-                            push(Work::Expr(rhs));
-                            push(Work::Expr(lhs));
+                            push(Work::Expr(rhs))?;
+                            push(Work::Expr(lhs))?;
                         }
                         Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
                             if !matches!(body.expr(lhs)?, Expr::Local(pat) if !check.uses(pat)) {
                                 return Ok(false);
                             }
-                            push(Work::Expr(rhs));
+                            push(Work::Expr(rhs))?;
                         }
                         Expr::If { cond, then, else_ } => {
                             if let Some(other) = else_ {
-                                push(Work::Expr(other));
+                                push(Work::Expr(other))?;
                             }
-                            push(Work::Expr(then));
-                            push(Work::Expr(cond));
+                            push(Work::Expr(then))?;
+                            push(Work::Expr(cond))?;
                         }
                         Expr::Block { stmts, tail, .. } => {
                             if let Some(tail) = tail {
-                                push(Work::Expr(tail));
+                                push(Work::Expr(tail))?;
                             }
-                            push(Work::Stmts(body.stmt_list(stmts)?));
+                            push(Work::Stmts(body.stmt_list(stmts)?))?;
                         }
                         Expr::Call { callee, args } => {
-                            push(Work::Args(args));
-                            push(Work::Expr(callee));
+                            push(Work::Args(args))?;
+                            push(Work::Expr(callee))?;
                         }
                         Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } =>
-                            push(Work::Args(elems)),
+                            push(Work::Args(elems))?,
                         // Exits, mutable borrows, implicit receivers, and unhandled shapes end the proof.
                         Expr::Missing | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
                         | Expr::Break { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. }
@@ -189,15 +191,15 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                                 || matches!(body.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none()) => init,
                         Stmt::Let { .. } | Stmt::Item => return Ok(false),
                     };
-                    push(Work::Stmts(rest));
+                    push(Work::Stmts(rest))?;
                     if let Some(value) = value {
-                        push(Work::Expr(value));
+                        push(Work::Expr(value))?;
                     }
                 }
-                Work::Args(args) => push(Work::Exprs(body.expr_list(args)?)),
+                Work::Args(args) => push(Work::Exprs(body.expr_list(args)?))?,
                 Work::Exprs([expr, rest @ ..]) => {
-                    push(Work::Exprs(rest));
-                    push(Work::Expr(*expr));
+                    push(Work::Exprs(rest))?;
+                    push(Work::Expr(*expr))?;
                 }
                 Work::Stmts([]) | Work::Exprs([]) => {}
             }
@@ -381,7 +383,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         if mask & (IterOnEmptyCollections.bit() | IterOnSingleItems.bit()) != 0
             && args.len == 0 && self.primitive_method(receiver, name, callee, false)?
         {
-            if let TyView::Array(_, len) = self.peel_refs(receiver) {
+            if let TyView::Array(_, len) = self.peel_refs(receiver)? {
                 if let TyView::ConstValue { bits, .. } = self.machine.view(len) {
                     if enabled(mask, IterOnEmptyCollections) && bits == 0 {
                         self.report_expr(IterOnEmptyCollections, e);
@@ -473,10 +475,9 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let body = self.machine.body;
         let Expr::Path(path) = body.expr(e)? else { return Ok(false) };
         let segments = body.segment_list(body.path(path)?.segments)?;
-        let segments = if segments.first().is_some_and(|s| s.name == Name::of("{{root}}")) {
-            &segments[1..]
-        } else {
-            segments
+        let segments = match segments.split_first() {
+            Some((root, tail)) if root.name == Name::of("{{root}}") => tail,
+            Some(_) | None => segments,
         };
         if segments.len() == names.len() {
             return Ok(segments.iter().zip(names).all(|(segment, name)| segment.name == Name::of(name)));
@@ -532,7 +533,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         if method_tag(name) != Some(MethodTag::Lock) || args.len != 0 {
             return Ok(None);
         }
-        let TyView::Adt(mutex, _) = self.peel_refs(receiver) else { return Ok(None) };
+        let TyView::Adt(mutex, _) = self.peel_refs(receiver)? else { return Ok(None) };
         let TyView::Adt(result, args) = self.view(e) else { return Ok(None) };
         if self.machine.ty.list_len(args) != 2 { return Ok(None) }
         let guard_ty = self.machine.ty.list_get(args, 0);
@@ -679,6 +680,8 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         {
             return Ok(());
         }
+        let additional = body.pats.len().saturating_sub(self.raw_ptr_params.len());
+        self.raw_ptr_params.try_reserve_exact(additional).map_err(|_| CheckError::Limit(Limit::Table))?;
         self.raw_ptr_params.resize(body.pats.len(), false);
         for &param in body.params {
             let slot = self.raw_ptr_params.get_mut(param.ix())

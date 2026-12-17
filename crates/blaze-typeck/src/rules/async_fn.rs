@@ -29,6 +29,7 @@ use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId};
 use crate::machine::{Lower, Machine};
+use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, Goal, Obligation, Ty, TyView, TypeCtx};
 use crate::world::{TraitFlags, World};
 
@@ -39,6 +40,36 @@ pub const EXTERNAL_WITNESS_GAP: &str = "the auto trait of another fn's future ne
 
 /// The most type nodes read to find a future inside a type (rule 18).
 const MOST_TYPE_NODES: usize = 65_536;
+
+/// Append at most `remaining` children, preserving portable declaration order.
+/// Stop the iterator on the first excess child before a large list can reserve scratch.
+pub(super) fn bounded_portable_children(
+    table: PTys<'_>, node: PNode, out: &mut Vec<PTy, Alloc<'_>>, remaining: usize, limit: Limit,
+) -> Result<(), CheckError> {
+    struct Children<'r, 'a> {
+        rows: &'r mut Vec<PTy, Alloc<'a>>,
+        remaining: usize,
+        exceeded: bool,
+    }
+    impl Extend<PTy> for Children<'_, '_> {
+        fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
+            for child in iter {
+                if self.remaining == 0 {
+                    self.exceeded = true;
+                    break;
+                }
+                self.remaining -= 1;
+                self.rows.push(child);
+            }
+        }
+    }
+    let mut kids = Children { rows: out, remaining, exceeded: false };
+    table.children_of(node, &mut kids)?;
+    if kids.exceeded {
+        return Err(CheckError::Limit(limit));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Witness {
@@ -80,9 +111,8 @@ pub(crate) fn superset_record<'w, W: World>(
     from: SupersetFrom<'w>,
     alloc: Alloc<'_>,
 ) -> Result<Option<(ItemKey, u32)>, Stop> {
-    use crate::portable::{PNode, PTy, PTys};
     let mut work: Vec<(PTy, PTys<'w>), Alloc<'_>> = Vec::new_in(alloc);
-    let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut kids = Vec::new_in(alloc);
     let mut seen = blaze_hash::HashSet::new_in(alloc);
     let importing = matches!(from, SupersetFrom::Import(_));
     match from {
@@ -147,7 +177,8 @@ pub(crate) fn superset_record<'w, W: World>(
             | PNode::ExAuto(..) | PNode::Foreign(..) => {}
         }
         kids.clear();
-        table.children_of(node, &mut kids)?;
+        let remaining = MOST_TYPE_NODES.checked_sub(work.len()).ok_or(CheckError::Limit(Limit::Steps))?;
+        bounded_portable_children(table, node, &mut kids, remaining, Limit::Steps)?;
         for &c in kids.iter() {
             work.push((c, table));
         }
@@ -214,6 +245,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     TyView::Tuple(fields) => {
+                        if m.ty.list_len(fields) as usize > MOST_TYPE_NODES.saturating_sub(work.len()) {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
                         for i in (0..m.ty.list_len(fields)).rev() {
                             work.push((m.ty.list_get(fields, i), required));
                         }
@@ -262,7 +296,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn analyze_coroutine_captures(&mut self) -> Result<(), Stop> {
         let mut held = Vec::new_in(self.alloc);
         for i in 0..self.futures.len() {
-            let f = self.futures[i];
+            let f = *self.futures.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            let malformed = CheckError::Malformed(crate::error::Malformed::Expr(f.expr));
             held.clear();
             if let Expr::Closure { params, .. } = self.body.expr(f.expr)? {
                 // Every argument is moved into the call future, even if unused.
@@ -276,7 +311,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let TyView::Tuple(env) = self.view(env) else {
                     return Err(CheckError::Malformed(crate::error::Malformed::Expr(f.expr)).into());
                 };
-                for k in 0..self.ty.list_len(env) {
+                let n = self.ty.list_len(env);
+                if n as usize > MOST_TYPE_NODES.saturating_sub(held.len()) {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
+                for k in 0..n {
                     held.push(self.ty.list_get(env, k));
                 }
             } else if f.witness != crate::CoroutineWitness::NeedsCapturePlaces {
@@ -286,7 +325,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             if f.witness == crate::CoroutineWitness::Complete || !held.is_empty() {
                 let initial = self.witness_tuple(&mut held)?;
-                self.futures[i].initial = Some(initial);
+                self.futures.get_mut(i).ok_or(malformed)?.initial = Some(initial);
                 if f.witness == crate::CoroutineWitness::Complete {
                     self.demand_eq(At::Expr(f.expr), f.interior, initial)?;
                 }
@@ -295,14 +334,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // analyze_futures writes the types it found here. Keep the solver's
                 // variable open until the precision of that tuple has been established.
                 self.pending_witnesses.push((i, f.interior));
-                self.futures[i].interior = self.fresh()?;
+                let interior = self.fresh()?;
+                self.futures.get_mut(i).ok_or(malformed)?.interior = interior;
                 // Discarding the result of a sole await adds no suspended state.
                 // Let the ordinary forwarding proof inspect its operand in either form.
                 if let Expr::Block { stmts, tail: None, .. } = self.body.expr(f.body)? {
                     if let &[stmt] = self.body.stmt_list(stmts)? {
                         if let crate::body::Stmt::Expr { expr, .. } = self.body.stmt(stmt)? {
                             if matches!(self.body.expr(expr)?, Expr::Await(_)) {
-                                self.futures[i].body = expr;
+                                self.futures.get_mut(i).ok_or(malformed)?.body = expr;
                             }
                         }
                     }
@@ -402,7 +442,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if matches!(v, TyView::Future(..) | TyView::CoroutineOf { .. }) {
                 return Ok(true);
             }
-            self.ty_children(v, &mut work);
+            let remaining = MOST_TYPE_NODES.saturating_sub(steps).saturating_sub(work.len());
+            self.bounded_ty_children(v, &mut work, remaining)?;
         }
         Ok(false)
     }
@@ -514,7 +555,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::ExAuto(..) | TyView::Foreign(..) => {}
             }
             children.clear();
-            self.ty_children(view, &mut children);
+            self.bounded_ty_children(view, &mut children, MOST_TYPE_NODES.saturating_sub(work.len()))?;
             let may_project = may_project || matches!(view, TyView::Adt(..) | TyView::Alias { .. });
             work.extend(children.iter().map(|&child| (child, may_project)));
         }

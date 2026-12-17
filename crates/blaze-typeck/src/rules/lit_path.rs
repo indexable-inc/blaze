@@ -22,6 +22,9 @@ use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx, VarKind};
 use crate::path_miss::{MissWhy, PathMiss, PathPrefix};
 use crate::world::{AssocItem, AssocKind, CtorKind, Def, FnSig, PathRes, Shape, World};
 
+/// Bound expansion of generic argument lists supplied by world headers.
+pub(super) const MAX_PATH_ARGS: u32 = 1 << 16;
+
 /// The segment `Self` (`Name::of`, as the world spells every name).
 const SELF_NAME: Name = Name::of("Self");
 
@@ -134,7 +137,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // An E0425 at a one-segment name: a hole `rules::suggest` ranks a fix for. Only on this
         // error path: a clean body pays one length compare per path.
         if self.diags.len() > before {
-            let named = self.diags[before..].iter().any(|d| d.code == DiagCode::UnresolvedPath && d.at == At::Expr(e));
+            let named = self.diags.iter().skip(before).any(|d| d.code == DiagCode::UnresolvedPath && d.at == At::Expr(e));
             if named && bp.anchor.is_none() && bp.lang.is_none() && bp.segments.len == 1 {
                 self.named_holes.push((e, expect));
             }
@@ -179,7 +182,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.diag(DiagCode::InferredVariantUnknown, at, About::found_named(expected, variant_name));
             return Ok(None);
         };
-        Ok(Some((k, i as u32, v.key, v.ctor, args)))
+        Ok(Some((k, u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?, v.key, v.ctor, args)))
     }
 
     /// Resolves a value-position inferred enum variant (unit `.Variant`, tuple callee `.Variant`
@@ -243,6 +246,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         declared: u32,
         count: u32,
     ) -> Result<TyList, Stop> {
+        if count > MAX_PATH_ARGS {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
         let Some(seg) = seg.filter(|s| s.has_args) else {
             return self.fresh_generic_args(item, from, count);
         };
@@ -258,11 +264,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let end = from.checked_add(declared).ok_or(CheckError::Limit(Limit::Table))?;
         let consts = if count == 0 { None } else { Some(self.reads.const_params(item)?) };
         let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(count as usize, self.alloc);
-        for (i, (param, &t)) in (from..end).zip(written.iter()).enumerate() {
+        for (param, &t) in (from..end).zip(written.iter()) {
             let declared = consts.and_then(|c| c.type_of(param).map(|d| (d, c.types)));
             if let (Some((ty, _)), Some(deferred)) = (declared, self.reads.deferred_const) {
                 if matches!(self.body.types.node(t)?, PNode::Infer) {
-                    if let Some(key) = deferred(seg.generic_args.start + i as u32, ty) {
+                    let index = seg.generic_args.start.checked_add(param - from)
+                        .ok_or(CheckError::Limit(Limit::Table))?;
+                    if let Some(key) = deferred(index, ty) {
                         return Err(Stop::Need(crate::world::Question::Const(key)));
                     }
                 }
@@ -345,8 +353,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if m == 0 {
             return Ok(parent);
         }
-        let len = (n as usize).checked_add(m as usize).ok_or(CheckError::Limit(Limit::Table))?;
-        let mut v = Vec::with_capacity_in(len, self.alloc);
+        let len = n.checked_add(m).ok_or(CheckError::Limit(Limit::Table))? as usize;
+        let mut v = Vec::with_capacity_in(len.min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for i in 0..n {
             v.push(self.ty.list_get(parent, i));
         }
@@ -405,7 +413,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn value_path(&mut self, at: At, cause: Cause, path: PathIdx) -> Result<Ty, Stop> {
         let bp = self.body.path(path)?;
         let segs = self.body.segment_list(bp.segments)?;
-        let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(segs.len(), self.alloc);
+        let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(segs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for s in segs {
             names.push(s.name);
         }
@@ -447,6 +455,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // associated item of that type; two are an associated type of the prefix, then an
         // item of THAT type (`T::Assoc::f`, `Self::Error::new`: rules/self_path.rs, where the
         // rules are quoted). A longer path would go through two associated types.
+        let bad_prefix = CheckError::Malformed(Malformed::List {
+            column: "resolved path prefix", start: bp.segments.start, len: res.consumed,
+        });
+        let &prefix_seg = segs.get(consumed - 1).ok_or(bad_prefix)?;
+        let &seg = segs.get(consumed).ok_or(bad_prefix)?;
         let after = segs.len() - consumed;
         if after > 2 {
             return Err(CheckError::Unported("a value path through two or more associated types (`T::A::B::f`)").into());
@@ -456,14 +469,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let prefix = match res.def {
                 Def::TyParam(i) => AssocPrefix::Param(i),
                 Def::SelfTy => AssocPrefix::ImplSelf,
-                Def::Adt(_) if consumed == 1 && segs[0].name == SELF_NAME => AssocPrefix::ImplSelf,
+                Def::Adt(_) if consumed == 1 && prefix_seg.name == SELF_NAME => AssocPrefix::ImplSelf,
                 Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Ctor { .. } | Def::Adt(_)
                 | Def::Trait(_) | Def::Prim(_) | Def::Alias(_) => AssocPrefix::Other,
             };
-            let Some(projected) = self.assoc_ty_of_prefix(at, cause, prefix, segs[consumed])? else {
+            let Some(projected) = self.assoc_ty_of_prefix(at, cause, prefix, seg)? else {
                 return Ok(self.common.err);
             };
-            return self.assoc_value(at, cause, projected, segs[consumed + 1], bp.scope);
+            return self.assoc_value(at, cause, projected, *segs.last().ok_or(bad_prefix)?, bp.scope);
         }
         let self_ty = match res.def {
             // `Self` in an impl of a type that is no ADT (the Reference, "Paths", "`Self`": "In
@@ -486,9 +499,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // the impl's `Self` type directly without reading `adt(k)` (which lowers field
                 // types and would cycle when a struct's field type names `Self::LEN` whose own
                 // body reads `Self::BITS`, e.g. `regalloc2::PRegSet`).
-                let by_self = consumed == 1 && segs[0].name == SELF_NAME;
-                let seg = segs[consumed];
-                if by_self && segs[0].has_args {
+                let by_self = consumed == 1 && prefix_seg.name == SELF_NAME;
+                if by_self && prefix_seg.has_args {
                     // The Reference, "Paths", "`Self`": "The Self path cannot include
                     // generic arguments (as in Self::<i32>)." rustc's E0109, for which the
                     // checker has no code: refused by name.
@@ -517,7 +529,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                     } else {
-                        self.explicit_args(at, Some(segs[consumed - 1]), k, 0, hdr.generics)?
+                        self.explicit_args(at, Some(prefix_seg), k, 0, hdr.generics)?
                     };
                     // `Self::A`, `Alias::A`: a variant of the enum the prefix names, in an
                     // expression or a pattern, before any associated item of that name (rustc's
@@ -533,7 +545,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if let Some(adt) = self.reads.adt(k)? {
                             if let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == seg.name) {
                                 let (vkey, ctor) = (v.key, v.ctor);
-                                let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
+                                let def = Def::Ctor { adt: k, variant: u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?, kind: ctor };
                                 // `E::A::<T>`: the arguments on the variant's segment.
                                 let args = self.explicit_args(at, Some(seg), k, 0, adt.generics)?;
                                 let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
@@ -552,7 +564,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // associated item of it, as for the type written.
             // The variant is found by [`Self::assoc_value`], as for any type-relative path.
             Def::Alias(k) => {
-                let Some(t) = self.alias_path_ty(at, cause, k, segs[consumed - 1])? else {
+                let Some(t) = self.alias_path_ty(at, cause, k, prefix_seg)? else {
                     return Ok(self.common.err);
                 };
                 t
@@ -563,12 +575,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // A name the trait does not declare fails at that segment, after the trait (rustc's
             // E0425 "cannot find value `x` in trait `Tr`"; suite/path_miss.rs).
             Def::Trait(tr) => {
-                if self.reads.assoc_item(tr, segs[consumed].name)?.is_none() {
+                if self.reads.assoc_item(tr, seg.name)?.is_none() {
                     let miss = PathMiss::At { segment: res.consumed, after: Some(PathPrefix::Def(res.def)), why: MissWhy::NotFound };
                     self.path_miss(at, &names, miss);
                     return Ok(self.common.err);
                 }
-                return self.trait_relative_value(at, cause, tr, segs[consumed - 1], segs[consumed]);
+                return self.trait_relative_value(at, cause, tr, prefix_seg, seg);
             }
             // The Reference, "Paths": a type-relative path may begin at a primitive type; its
             // items are its inherent impls' (core's `impl u32 { .. }`), then traits in scope.
@@ -589,7 +601,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(self.common.err);
             }
         };
-        let seg = segs[consumed];
         self.assoc_value(at, cause, self_ty, seg, bp.scope)
     }
 
@@ -611,7 +622,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             crate::error::CheckError::Malformed(crate::error::Malformed::List {
                 column: "segments",
                 start: 0,
-                len: segs.len() as u32,
+                len: u32::try_from(segs.len()).unwrap_or(u32::MAX),
             })
             .into()
         };
@@ -642,7 +653,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let tbp = self.body.path(tpath)?;
         let tsegs = self.body.segment_list(tbp.segments)?;
-        let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(tsegs.len(), self.alloc);
+        let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(tsegs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for s in tsegs {
             names.push(s.name);
         }
@@ -695,7 +706,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.concat(trait_args, args)?
                 }
             } else if let Some(g) = self.reads.assoc_generics(tr, assoc.name)?.filter(|g| g.own > 0) {
-                let args = self.fresh_generic_args(decl.item, def.generics, g.own)?;
+                let args = self.explicit_args(at, None, decl.item, def.generics, g.own)?;
                 self.concat(trait_args, args)?
             } else {
                 trait_args
@@ -733,7 +744,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let rest = self.explicit_args(at, Some(tseg), tr, 1, def.generics.saturating_sub(1))?;
             self.concat(self_ty, rest)?
         } else {
-            self.fresh_generic_args(tr, 0, def.generics)?
+            self.explicit_args(at, None, tr, 0, def.generics)?
         };
         let Some(item) = self.reads.assoc_item(tr, seg.name)? else {
             let self_ty = if self.ty.list_len(trait_args) == 0 { self.common.err } else { self.ty.list_get(trait_args, 0) };
@@ -837,9 +848,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             [.., tseg, _] if tseg.has_args && count > 0 => Some(*tseg),
             _ => None,
         };
-        let Some(tseg) = written else { return self.fresh_generic_args(item, 0, count) };
-        let Some(parent) = self.reads.assoc_parent(item)? else { return self.fresh_generic_args(item, 0, count) };
-        let Some(def) = self.reads.trait_def(parent.container)? else { return self.fresh_generic_args(item, 0, count) };
+        let Some(tseg) = written else { return self.explicit_args(at, None, item, 0, count) };
+        let Some(parent) = self.reads.assoc_parent(item)? else { return self.explicit_args(at, None, item, 0, count) };
+        let Some(def) = self.reads.trait_def(parent.container)? else { return self.explicit_args(at, None, item, 0, count) };
         if def.generics != count {
             let site = crate::error::ParamSite::ExplicitArgs { item };
             return Err(CheckError::Malformed(Malformed::Param { index: def.generics, args: count, site }).into());
@@ -880,7 +891,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Ok(self.common.err);
                 };
                 let parent = self.parent_args(at, k, segs, sig.parent_count)?;
-                let own = self.fresh_generic_args(k, sig.parent_count, sig.own_count)?;
+                let own = self.explicit_fn_args(at, None, k, &sig)?;
                 let args = self.concat(parent, own)?;
                 self.register_predicates(k, args, cause)?;
                 if let Def::Const(_) = def {
@@ -1031,7 +1042,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let goal = Goal::Trait { trait_: tr, args: trait_args };
                 // A candidate the world cannot decide stops here as the body's gap (`?`).
                 if self.ty.may_hold(goal, &mut self.reads)? {
-                    count += 1;
+                    count = count.saturating_add(1);
                     if picked.is_none() {
                         picked = Some((tr, item, trait_args, sig));
                     }
@@ -1062,7 +1073,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(imp) = first_unmet {
             if let Some(args) = self.impl_args(imp, self_ty, Cause::Body)? {
                 if let Some(goal) = self.first_unmet_impl_clause(imp, args)? {
-                    self.errors += 1;
+                    self.errors = self.errors.saturating_add(1);
                     self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(self_ty), goal, None).with_name(Some(seg.name)));
                     return Ok(self.common.err);
                 }
@@ -1101,7 +1112,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut seen = HashSet::new_in(self.alloc);
         for (i, cand) in cands.as_slice().iter().enumerate() {
             let duplicate = if cands.len() <= NAME_HASH_THRESHOLD {
-                cands.as_slice()[..i].iter().any(|c| c.item == cand.item)
+                cands.iter().take(i).any(|c| c.item == cand.item)
             } else {
                 !seen.insert(cand.item)
             };
@@ -1129,7 +1140,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         *left_out = true;
                         continue;
                     }
-                    count += 1;
+                    count = count.saturating_add(1);
                     if found.is_none() {
                         found = Some(*cand);
                     }
@@ -1166,7 +1177,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Unported("generic arguments on a variant named through a type-relative path (E0109)").into());
         }
         let (vkey, ctor) = (v.key, v.ctor);
-        let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
+        let def = Def::Ctor { adt: k, variant: u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?, kind: ctor };
         let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
         if !self.is_err(t) {
             self.defs.push((at, def));
@@ -1208,8 +1219,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             seen.insert(key);
         }
         let mut at = start;
-        while at < out.len() {
-            let t = out[at];
+        while let Some(&t) = out.get(at) {
+            if at - start >= 1 << 16 {
+                return Err(CheckError::Limit(Limit::Supertraits).into());
+            }
             at += 1;
             let Some(def) = self.reads.trait_def(t)? else { continue };
             for clause in def.supertraits {
@@ -1229,7 +1242,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `[self_ty, fresh..]`: a trait's arguments for an item of it, `Self` first.
     pub(super) fn trait_args_for(&mut self, item: ItemKey, self_ty: Ty, sig: Option<&FnSig<'_>>) -> Result<TyList, Stop> {
         let parent = sig.map_or(1, |s| s.parent_count);
-        let rest = self.fresh_generic_args(item, 1, parent.saturating_sub(1))?;
+        let rest = self.explicit_args(At::Body, None, item, 1, parent.saturating_sub(1))?;
         let self_list = self.mk_list(&[self_ty])?;
         self.concat(self_list, rest)
     }

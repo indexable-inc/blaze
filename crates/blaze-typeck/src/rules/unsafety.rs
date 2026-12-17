@@ -169,18 +169,18 @@ pub fn check_body_unsafe_policy<'a>(
         });
     }
     for (idx, expr) in body.exprs.iter().enumerate() {
-        let Ok(raw) = u32::try_from(idx) else { break };
-        let e = ExprId(raw);
-        if body.is_unsafe_block(e) {
+        // Only representable IDs can appear in the block table. Assembly is
+        // carried by the expression itself and must be checked even past it.
+        if u32::try_from(idx).is_ok_and(|raw| body.is_unsafe_block(ExprId(raw))) {
             out.push(UnsafeDisallowedDiag {
                 kind: UnsafeDisallowedKind::UnsafeBlock,
-                at: body.expr_range(e),
+                at: body.expr_ranges.get(idx).copied().unwrap_or_default(),
             });
         }
         if matches!(expr, Expr::Asm { .. }) {
             out.push(UnsafeDisallowedDiag {
                 kind: UnsafeDisallowedKind::InlineAsm,
-                at: body.expr_range(e),
+                at: body.expr_ranges.get(idx).copied().unwrap_or_default(),
             });
         }
     }
@@ -205,18 +205,16 @@ pub fn first_body_unsafe_violation(
         });
     }
     for (idx, expr) in body.exprs.iter().enumerate() {
-        let Ok(raw) = u32::try_from(idx) else { break };
-        let e = ExprId(raw);
-        if body.is_unsafe_block(e) {
+        if u32::try_from(idx).is_ok_and(|raw| body.is_unsafe_block(ExprId(raw))) {
             return Some(UnsafeDisallowedDiag {
                 kind: UnsafeDisallowedKind::UnsafeBlock,
-                at: body.expr_range(e),
+                at: body.expr_ranges.get(idx).copied().unwrap_or_default(),
             });
         }
         if matches!(expr, Expr::Asm { .. }) {
             return Some(UnsafeDisallowedDiag {
                 kind: UnsafeDisallowedKind::InlineAsm,
-                at: body.expr_range(e),
+                at: body.expr_ranges.get(idx).copied().unwrap_or_default(),
             });
         }
     }
@@ -351,7 +349,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Some(_) | None => Ctx::Safe,
         };
         // The settled facts, each sorted by expression for a binary search.
-        let mut union_fields: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(self.union_fields.len(), alloc);
+        let mut union_fields: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
         union_fields.extend_from_slice(&self.union_fields);
         union_fields.sort_unstable();
         union_fields.dedup();
@@ -379,14 +377,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.union_pats(p, owner, &mut pats)?;
         }
         stack.push(Visit { e: body.root, ctx: owner, assigned: false });
-        let mut steps: usize = 0;
+        let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
         while let Some(Visit { e, ctx, assigned }) = stack.pop() {
-            steps += 1;
             // Each node is under one parent, so the walk meets it once; the bound is the
             // frame column's (rule 18), past which the body is malformed.
-            if steps > 4 * body.exprs.len() + 64 {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             let x = body.expr(e)?;
             let ctx = if body.is_unsafe_block(e) {
                 if forbid_unsafe {
@@ -434,7 +429,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Expr::Path(_) if open && !raw => {
                     if let Ok(i) = statics.binary_search_by_key(&e, |s| s.0) {
-                        let (_, k, m) = statics[i];
+                        let &(_, k, m) = statics.get(i).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
                         let op = if m == Mutbl::Mut {
                             Some(UnsafeOp::MutStatic(k))
                         } else if self.reads.fn_sig(k)?.is_some_and(|s| s.header.safety == Safety::Unsafe) {
@@ -503,6 +498,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             kids.clear();
             body.children(x, &mut kids)?;
+            if kids.len() > remaining.saturating_sub(stack.len()) {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
             // Pushed in reverse, so the walk meets them in source order.
             for &k in kids.iter().rev() {
                 let assigned = match x {
@@ -622,35 +620,43 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let body = self.body;
         stack.clear();
         stack.push(p);
-        let mut steps: usize = 0;
+        let mut remaining = body.pats.len().saturating_mul(4).saturating_add(64);
         while let Some(p) = stack.pop() {
-            steps += 1;
-            if steps > 4 * body.pats.len() + 64 {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            let available = remaining.saturating_sub(stack.len());
             match body.pat(p)? {
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
                 Pat::Bind { sub, .. } => stack.extend(sub),
                 Pat::Ref { inner, .. } => stack.push(inner),
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
-                    stack.extend_from_slice(body.pat_list(elems)?);
+                    let children = body.pat_list(elems)?;
+                    if children.len() > available {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
+                    stack.extend_from_slice(children);
                 }
                 Pat::Struct { fields, .. } => {
                     let fields = body.field_pat_list(fields)?;
                     let union = match self.pat_ty.get(p.ix()).copied() {
                         Some(ty) => self.is_union(ty)?,
-                        None => false,
+                        None => return Err(CheckError::Malformed(Malformed::Pat(p)).into()),
                     };
                     if union {
                         if fields.iter().any(|f| !matches!(body.pat(f.pat), Ok(Pat::Wild))) {
                             self.refuse(ctx, At::Pat(p), UnsafeOp::UnionField);
                         }
                     } else {
+                        if fields.len() > available {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
                         stack.extend(fields.iter().map(|f| f.pat));
                     }
                 }
                 Pat::Record { fields, .. } => {
                     let fields = body.field_pat_list(fields)?;
+                    if fields.len() > available {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     stack.extend(fields.iter().map(|f| f.pat));
                 }
             }

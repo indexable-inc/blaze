@@ -34,21 +34,21 @@
 //! `segment_ranges`, `method_name_ranges` and `Anchor::ty_range` (body.rs); an empty range, or
 //! an index past a column, means "no range known", and the rule goes on to the next piece.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::body::Expr;
 use crate::diag::At;
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, List, Range};
-use crate::machine::{Machine, children};
+use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
+use crate::selected::TypeStack;
 use crate::ty::{Cause, TypeCtx};
 use crate::world::{Def, PClause, World};
 
 /// The most type nodes (counted with repeats) the search for a clause's subject, or for the
-/// input that mentions it, visits. Where-clauses are a few nodes; past this bound the search
-/// stops and the clause is placed by the next piece of the rule (deterministically: the same
-/// clause always stops at the same node).
+/// input that mentions it, visits. An incomplete search leaves the diagnostic at the
+/// enclosing expression. Only a complete search can identify the first matching input.
 const MAX_SEARCH_NODES: u32 = 1024;
 
 /// The arguments of the call an item was named by.
@@ -79,8 +79,7 @@ fn known(r: Range) -> Option<Range> {
 }
 
 /// The first generic parameter (type or const) a clause mentions: its arguments in order (the
-/// self type first), then a projection's term; `None` when it mentions none, or past
-/// [`MAX_SEARCH_NODES`].
+/// self type first), then a projection's term; `None` when it mentions none.
 fn subject(clause: PClause, types: PTys<'_>, alloc: Alloc<'_>) -> Result<Option<u32>, CheckError> {
     let (first, list, last) = match clause {
         PClause::Trait { args, .. } | PClause::Const { args, .. } => (None, args, None),
@@ -90,18 +89,16 @@ fn subject(clause: PClause, types: PTys<'_>, alloc: Alloc<'_>) -> Result<Option<
         PClause::TypeOutlives { ty, .. } => (None, List::EMPTY, Some(ty)),
         PClause::RegionOutlives { .. } => (None, List::EMPTY, None),
     };
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
     let mut budget = MAX_SEARCH_NODES;
     for &top in first.iter().chain(types.list(list)?.iter()).chain(last.iter()) {
-        stack.clear();
-        stack.push(top);
+        let mut stack = TypeStack::new(&[top], alloc)?;
         while let Some(t) = stack.pop() {
-            let Some(left) = budget.checked_sub(1) else { return Ok(None) };
-            budget = left;
-            match types.node(t)? {
-                PNode::Param(i) | PNode::ConstParam(i) => return Ok(Some(i)),
-                node => children(node, types, &mut stack)?,
+            budget = budget.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            let node = types.node(t)?;
+            if let PNode::Param(i) | PNode::ConstParam(i) = node {
+                return Ok(Some(i));
             }
+            stack.children(types, t, node)?;
         }
     }
     Ok(None)
@@ -109,16 +106,15 @@ fn subject(clause: PClause, types: PTys<'_>, alloc: Alloc<'_>) -> Result<Option<
 
 /// Whether `t` mentions generic parameter `param` (within [`MAX_SEARCH_NODES`]).
 fn mentions(t: PTy, param: u32, types: PTys<'_>, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.push(t);
+    let mut stack = TypeStack::new(&[t], alloc)?;
     let mut budget = MAX_SEARCH_NODES;
     while let Some(t) = stack.pop() {
-        let Some(left) = budget.checked_sub(1) else { return Ok(false) };
-        budget = left;
-        match types.node(t)? {
-            PNode::Param(i) | PNode::ConstParam(i) if i == param => return Ok(true),
-            node => children(node, types, &mut stack)?,
+        budget = budget.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+        let node = types.node(t)?;
+        if matches!(node, PNode::Param(i) | PNode::ConstParam(i) if i == param) {
+            return Ok(true);
         }
+        stack.children(types, t, node)?;
     }
     Ok(false)
 }
@@ -151,12 +147,15 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let Some(u) = self.clause_use(expr)? else { return Ok(whole) };
         let preds = self.reads.predicates(u.item)?;
-        let Some(&clause) = preds.clauses.get(nth as usize) else {
+        let Some(&clause) = preds.clauses.get(blaze_own::blaze_int::idx(nth)) else {
             let len = u32::try_from(preds.clauses.len()).unwrap_or(u32::MAX);
             return Err(CheckError::Malformed(Malformed::List { column: "predicates", start: nth, len }).into());
         };
-        let Some(param) = subject(clause, preds.types, self.alloc)? else {
-            return Ok(u.naming.map_or(whole, At::Written));
+        let param = match subject(clause, preds.types, self.alloc) {
+            Ok(Some(param)) => param,
+            Ok(None) => return Ok(u.naming.map_or(whole, At::Written)),
+            Err(CheckError::Limit(_)) => return Ok(whole),
+            Err(error) => return Err(error.into()),
         };
         let sig = self.reads.fn_sig(u.item)?;
         // 2. A generic argument written for the parameter.
@@ -183,11 +182,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // 4. The argument passed for the first input that mentions the parameter.
         if let (Some(sig), Some(args)) = (&sig, u.args) {
             for (j, &input) in sig.inputs.iter().enumerate() {
-                if mentions(input, param, sig.types, self.alloc)? {
-                    if let Some(arg) = self.arg_for(args, j)? {
-                        return Ok(At::Expr(arg));
+                match mentions(input, param, sig.types, self.alloc) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        if let Some(arg) = self.arg_for(args, j)? {
+                            return Ok(At::Expr(arg));
+                        }
+                        break;
                     }
-                    break;
+                    Err(CheckError::Limit(_)) => return Ok(whole),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -210,7 +214,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             });
             let Some(item) = item else { return Ok(None) };
             let segs = self.body.segment_list(bp.segments)?;
-            let last = segs.last().copied().map(|s| (bp.segments.start + bp.segments.len - 1, s));
+            let last = segs.last().copied().and_then(|s| {
+                let offset = bp.segments.len.checked_sub(1)?;
+                Some((bp.segments.start.checked_add(offset)?, s))
+            });
             let written = last.and_then(|(_, s)| s.has_args.then_some(s.generic_args));
             let naming = last.and_then(|(ix, _)| self.body.segment_range(ix));
             let anchor = bp.anchor.filter(|a| a.trait_.is_some()).and_then(|a| known(a.ty_range));

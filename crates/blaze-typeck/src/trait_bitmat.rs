@@ -45,11 +45,16 @@ fn bit(slot: usize) -> (usize, u64) {
 impl Masks {
     #[inline]
     fn filter(&self, word: usize, want: u64, eligible: u64) -> ObligationFilter<u64> {
-        let proven = want & self.unconditional_mask[word];
+        let (Some(&unconditional), Some(&present)) =
+            (self.unconditional_mask.get(word), self.present_mask.get(word))
+        else {
+            return ObligationFilter { unsat: 0, residual: want };
+        };
+        let proven = want & unconditional;
         if proven == want {
             return ObligationFilter { unsat: 0, residual: 0 };
         }
-        let unsat = want & eligible & !self.present_mask[word];
+        let unsat = want & eligible & !present;
         ObligationFilter { unsat, residual: want & !(proven | unsat) }
     }
 }
@@ -70,14 +75,20 @@ impl TraitBitRow<'_> {
             return BitMatVerdict::NeedFullSolver;
         }
         let (word, flag) = bit(slot);
-        let mask = self.masks.unconditional_mask;
-        if mask[word] & flag != 0 {
+        let [lo, hi] = self.masks.unconditional_mask;
+        let [eligible_lo, eligible_hi] = self.eligible;
+        let [present_lo, present_hi] = self.masks.present_mask;
+        let (mask, earlier, eligible, present) = if word == 0 {
+            (lo, 0, eligible_lo, present_lo)
+        } else {
+            (hi, lo.count_ones(), eligible_hi, present_hi)
+        };
+        if mask & flag != 0 {
             // CSR rank: each earlier set bit contributes exactly one impl key.
-            let earlier = if word == 0 { 0 } else { mask[0].count_ones() };
-            let rank = earlier + (mask[word] & (flag - 1)).count_ones();
-            return BitMatVerdict::ProvenUnconditional(self.base + rank);
+            let rank = earlier + (mask & (flag - 1)).count_ones();
+            return self.base.checked_add(rank).map_or(BitMatVerdict::NeedFullSolver, BitMatVerdict::ProvenUnconditional);
         }
-        if flag & self.eligible[word] & !self.masks.present_mask[word] != 0 {
+        if flag & eligible & !present != 0 {
             return BitMatVerdict::ProvenUnsat;
         }
         BitMatVerdict::NeedFullSolver
@@ -89,13 +100,16 @@ impl TraitBitRow<'_> {
 
     #[inline]
     pub fn filter_obligations_mask(&self, want: u64) -> ObligationFilter<u64> {
-        self.masks.filter(0, want, self.eligible[0])
+        let [lo, _] = self.eligible;
+        self.masks.filter(0, want, lo)
     }
 
     #[inline]
     pub fn filter_obligations_mask128(&self, want: [u64; 2]) -> ObligationFilter<[u64; 2]> {
-        let lo = self.filter_obligations_mask(want[0]);
-        let hi = self.masks.filter(1, want[1], self.eligible[1]);
+        let [low, high] = want;
+        let [_, eligible] = self.eligible;
+        let lo = self.filter_obligations_mask(low);
+        let hi = self.masks.filter(1, high, eligible);
         ObligationFilter { unsat: [lo.unsat, hi.unsat], residual: [lo.residual, hi.residual] }
     }
 }
@@ -162,7 +176,7 @@ impl Masks {
     ) -> Result<Option<ItemKey>, ResolveError> {
         let (word, flag) = bit(slot);
         if !bucket.is_empty() {
-            self.present_mask[word] |= flag;
+            *self.present_mask.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
         }
         let [imp] = bucket else { return Ok(None) };
         let h = reads.impl_header(*imp)?.ok_or(ResolveError::Missing(Question::ImplHeader(*imp)))?;
@@ -177,7 +191,7 @@ impl Masks {
         if predicates.regions.is_some() || !predicates.clauses.is_empty() || reads.holed() {
             return Ok(None);
         }
-        self.unconditional_mask[word] |= flag;
+        *self.unconditional_mask.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
         Ok(Some(*imp))
     }
 }
@@ -224,7 +238,8 @@ impl<'a> TraitBitMatrix<'a> {
             if let Some(def) = reads.trait_def(key)? {
                 let builtin = builtins.contains(&Some(key));
                 let rank = if builtin { 0 } else { priority(&def) };
-                definitions[rank].push((key, !builtin && ordinary(&def)));
+                definitions.get_mut(rank).ok_or(crate::CheckError::Limit(crate::Limit::Table))?
+                    .push((key, !builtin && ordinary(&def)));
             }
         }
         let mut slots = HashMap::new_in(alloc);
@@ -241,15 +256,15 @@ impl<'a> TraitBitMatrix<'a> {
             let eligible = ordinary && reads.impls_of(key, Shape::Param)?.is_empty();
             let slot = slots.len();
             let (word, flag) = bit(slot);
-            tracked[word] |= flag;
+            *tracked.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
             if !eligible {
-                blanket_or_wildcard_mask[word] |= flag;
+                *blanket_or_wildcard_mask.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
             }
             slots.insert(key, slot);
             columns.push(Column { key, eligible });
         }
-        let mut rows = Vec::with_capacity_in(heads.len(), alloc);
-        let mut bases = Vec::with_capacity_in(heads.len(), alloc);
+        let mut rows = Vec::new_in(alloc);
+        let mut bases = Vec::new_in(alloc);
         let mut impls = Vec::new_in(alloc);
         for &shape in heads.iter() {
             bases.push(u32::try_from(impls.len()).map_err(|_| crate::CheckError::Limit(crate::Limit::Table))?);
@@ -280,14 +295,14 @@ impl<'a> TraitBitMatrix<'a> {
 
     /// Unknown heads have no eligible bits, including for negative proofs.
     pub fn row(&self, node: PNode) -> TraitBitRow<'_> {
-        let Some(i) = head(node).and_then(|s| self.heads.binary_search(&s).ok()) else {
-            return TraitBitRow { masks: Masks::default(), eligible: [0; 2], base: 0, impls: &[] };
-        };
-        let eligible = [
-            self.tracked[0] & !self.blanket_or_wildcard_mask[0],
-            self.tracked[1] & !self.blanket_or_wildcard_mask[1],
-        ];
-        TraitBitRow { masks: self.rows[i], eligible, base: self.bases[i], impls: &self.impls }
+        let unknown = TraitBitRow { masks: Masks::default(), eligible: [0; 2], base: 0, impls: &[] };
+        let Some(shape) = head(node) else { return unknown };
+        let Ok(i) = self.heads.binary_search(&shape) else { return unknown };
+        let (Some(&masks), Some(&base)) = (self.rows.get(i), self.bases.get(i)) else { return unknown };
+        let [lo, hi] = self.tracked;
+        let [blocked_lo, blocked_hi] = self.blanket_or_wildcard_mask;
+        let eligible = [lo & !blocked_lo, hi & !blocked_hi];
+        TraitBitRow { masks, eligible, base, impls: &self.impls }
     }
 
     /// Convenience lookup. Resolve the row and slot ahead of repeated probes.

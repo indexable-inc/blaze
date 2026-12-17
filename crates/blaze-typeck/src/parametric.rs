@@ -193,7 +193,7 @@ pub fn type_index(slot: u32, consts: &[(u32, PTy)]) -> Option<usize> {
     if consts.get(before).is_some_and(|&(index, _)| index == slot) {
         return None;
     }
-    usize::try_from(slot).ok()?.checked_sub(before)
+    blaze_own::blaze_int::idx(slot).checked_sub(before)
 }
 
 /// Collect caller slots from a checked substitution, visiting shared subtrees
@@ -206,9 +206,8 @@ pub fn argument_params<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<usize, Alloc<'a>>, ParametricViolation> {
     let mut params = Vec::new_in(alloc);
-    let mut stack = Vec::new_in(alloc);
+    let mut stack = crate::selected::TypeStack::new(&[root], alloc).map_err(ParametricViolation::InvalidArgument)?;
     let mut seen = HashSet::new_in(alloc);
-    stack.push(root);
     while let Some(ty) = stack.pop() {
         if !seen.insert(ty) {
             continue;
@@ -220,7 +219,7 @@ pub fn argument_params<'a>(
         if let PNode::Param(index) = node {
             params.push(type_index(index, consts).ok_or(ParametricViolation::UnresolvedArgument { ty })?);
         }
-        tys.children_of(node, &mut stack).map_err(ParametricViolation::InvalidArgument)?;
+        stack.children(tys, ty, node).map_err(ParametricViolation::InvalidArgument)?;
     }
     Ok(params)
 }

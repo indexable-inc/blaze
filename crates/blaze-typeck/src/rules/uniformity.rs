@@ -266,7 +266,10 @@ impl<'a> UniformityTracker<'a> {
         table: &'b mut Vec<Uniformity, Alloc<'a>>,
         ix: usize,
     ) -> Result<&'b mut Uniformity, CheckError> {
-        if ix >= u32::MAX as usize {
+        // Public tracker calls may carry sparse ids. Bound each dense one-byte
+        // column before reserving or initializing the gap.
+        const MAX_SLOTS: usize = 1 << 24;
+        if ix >= MAX_SLOTS {
             return Err(CheckError::Limit(Limit::Table));
         }
         if table.len() <= ix {
@@ -308,14 +311,10 @@ impl<'a> UniformityTracker<'a> {
         if self.plant == UniformityPlant::SkipConvergenceCheck {
             return Ok(());
         }
-        let effective_req = if callee_effects.contains(EffectSet::CONVERGENT) {
-            if (required as u8) < (Uniformity::Uniform as u8) {
-                required
-            } else {
-                // `EffectSet::CONVERGENT` defaults to workgroup-uniform unless narrowed to
-                // `SubgroupUniform` by the caller's explicit requirement.
-                if required == Uniformity::Varying { Uniformity::Uniform } else { required }
-            }
+        // A convergent call with no stricter explicit requirement defaults to
+        // workgroup uniformity. An explicit subgroup requirement is preserved.
+        let effective_req = if callee_effects.contains(EffectSet::CONVERGENT) && required == Uniformity::Varying {
+            Uniformity::Uniform
         } else {
             required
         };
@@ -398,6 +397,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
             Expr::Lit(_) | Expr::Path(_) | Expr::Missing | Expr::Underscore | Expr::OffsetOf { .. } => {}
             Expr::Paren(inner)
+            | Expr::Let { init: inner, .. }
+            | Expr::OutRef { operand: inner }
+            | Expr::Await(inner)
+            | Expr::Do(inner)
             | Expr::Unary { operand: inner, .. }
             | Expr::Cast { operand: inner, .. }
             | Expr::Ref { operand: inner, .. }
@@ -416,7 +419,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     .join(self.uniformity.expr_uniformity(base))
                     .join(self.uniformity.expr_uniformity(index));
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { callee, args } => {
+                u = u.join(self.uniformity.expr_uniformity(callee));
                 for &arg in self.body.expr_list(args)? {
                     u = u.join(self.uniformity.expr_uniformity(arg));
                 }
@@ -445,13 +449,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Expr::Match { scrutinee, arms } => {
                 u = u.join(self.uniformity.expr_uniformity(scrutinee));
                 for arm in self.body.arm_list(arms)? {
+                    if let Some(guard) = arm.guard {
+                        u = u.join(self.uniformity.expr_uniformity(guard));
+                    }
                     u = u.join(self.uniformity.expr_uniformity(arm.body));
                 }
             }
             Expr::Block { tail: Some(tail), .. } | Expr::ConstBlock { tail: Some(tail), .. } => {
                 u = u.join(self.uniformity.expr_uniformity(tail));
             }
-            Expr::Tuple { elems } | Expr::Array { elems } => {
+            Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                 for &el in self.body.expr_list(elems)? {
                     u = u.join(self.uniformity.expr_uniformity(el));
                 }
@@ -468,10 +475,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 }
             }
             Expr::Block { tail: None, .. } | Expr::ConstBlock { tail: None, .. }
-            | Expr::Let { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
-            | Expr::Return { .. } | Expr::Become { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
-            | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. }
-            | Expr::OutRef { .. } | Expr::Asm { .. } => {}
+            | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
+            | Expr::Return { .. } | Expr::Become { .. } | Expr::Closure { .. }
+            | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Asm { .. } => {}
         }
         // Any expression evaluated inside divergent control flow is at least as divergent as its
         // enclosing branch unless explicitly wrapped as `Uniform<T>`.
@@ -521,7 +527,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 .divergent_branch
                 .and_then(|be| self.body.expr_ranges.get(be.ix()).copied())
                 .unwrap_or_default();
-            self.errors += 1;
+            self.errors = self.errors.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
             self.diags.push(PendingDiag::because(
                 DiagCode::DivergentConvergentCall,
                 At::Expr(call_expr),

@@ -94,7 +94,11 @@ pub(crate) fn impl_buckets(shape: Shape) -> impl Iterator<Item = Shape> {
 /// nonzero lanes together, or leaves them all zero. A partial key is
 /// conservatively treated as unknown on either side.
 fn deep_key(bytes: &[u8], stride: usize) -> u32 {
-    let lanes = [bytes[0], bytes[stride], bytes[2 * stride], bytes[3 * stride]];
+    let mut lanes = [0; 4];
+    for (i, lane) in lanes.iter_mut().enumerate() {
+        let Some(&byte) = i.checked_mul(stride).and_then(|at| bytes.get(at)) else { return 0 };
+        *lane = byte;
+    }
     if lanes.contains(&0) { 0 } else { u32::from_le_bytes(lanes) }
 }
 
@@ -150,7 +154,7 @@ impl Iterator for Candidates<'_> {
         let rows = match (self.exact.first(), self.blanket.first()) {
             (Some(a), Some(b)) if a < b => &mut self.exact,
             (Some(_), None) => &mut self.exact,
-            (_, Some(_)) => &mut self.blanket,
+            (None | Some(_), Some(_)) => &mut self.blanket,
             (None, None) => return None,
         };
         let (&row, rest) = rows.split_first()?;
@@ -185,18 +189,28 @@ impl<'a> ImplTree<'a> {
     fn from_sorted(rows: &[(u32, u32)], lane: usize, alloc: Alloc<'a>) -> Self {
         let (blankets, rigid) = rows.split_at(rows.partition_point(|row| row.0 == 0));
         // Count first so no allocation grows or retains spare capacity.
-        let inline = |run: &[(u32, u32)]| run.len() == 1 && run[0].1 < POSTING;
+        let runs = || {
+            let mut rest = rigid;
+            core::iter::from_fn(move || {
+                let &(key, first) = rest.first()?;
+                let len = rest.iter().take_while(|row| row.0 == key).count();
+                let (run, tail) = rest.split_at(len);
+                rest = tail;
+                Some((key, first, run))
+            })
+        };
+        let inline = |run: &[(u32, u32)]| matches!(run, [(_, first)] if *first < POSTING);
         let mut keys = 0;
         let mut words = 0usize;
-        for run in rigid.chunk_by(|a, b| a.0 == b.0) {
+        for (_, _, run) in runs() {
             keys += 1;
             if !inline(run) {
-                words += 1 + run.len();
+                words = words.saturating_add(1 + run.len());
             }
         }
         // Install the owner before any reservation can unwind. CompactVec
         // relies on the tree's Drop to free previously allocated buffers.
-        let mut tree = Self {
+        let empty = || Self {
             keys: CompactVec::new(),
             entries: CompactVec::new(),
             postings: CompactVec::new(),
@@ -205,6 +219,7 @@ impl<'a> ImplTree<'a> {
             lane,
             alloc,
         };
+        let mut tree = empty();
         // An empty index delegates to the full scan. Never truncate a tagged offset.
         if words > POSTING as usize {
             return tree;
@@ -217,16 +232,20 @@ impl<'a> ImplTree<'a> {
             for &(_, row) in blankets {
                 tree.wildcards.push(row);
             }
-            for run in rigid.chunk_by(|a, b| a.0 == b.0) {
-                let (key, first) = run[0];
+            for (key, first, run) in runs() {
                 let (word, flag) = Self::presence_bit(key);
-                tree.present_mask[word] |= flag;
+                let [lo, hi] = &mut tree.present_mask;
+                let mask = if word == 0 { lo } else { hi };
+                *mask |= flag;
                 tree.keys.push(key);
                 if inline(run) {
                     tree.entries.push(first);
                 } else {
-                    tree.entries.push(POSTING | tree.postings.len() as u32);
-                    tree.postings.push(run.len() as u32);
+                    let (Ok(at), Ok(count)) = (u32::try_from(tree.postings.len()), u32::try_from(run.len())) else {
+                        return empty();
+                    };
+                    tree.entries.push(POSTING | at);
+                    tree.postings.push(count);
                     for &(_, row) in run {
                         tree.postings.push(row);
                     }
@@ -237,7 +256,10 @@ impl<'a> ImplTree<'a> {
     }
 
     pub(crate) fn compile(cols: Columns<'_>, alloc: Alloc<'a>) -> Self {
-        if !cols.valid_layout() {
+        // The index is optional. Above one million rows use the streaming
+        // filter instead of reserving proportional scratch and posting buffers.
+        const MAX_INDEX_ROWS: u32 = 1 << 20;
+        if !cols.valid_layout() || cols.len > MAX_INDEX_ROWS {
             return Self::from_sorted(&[], DEEP, alloc);
         }
         let stride = cols.stride as usize;
@@ -249,17 +271,23 @@ impl<'a> ImplTree<'a> {
         let mut lane = DEEP;
         let mut best = cols.len;
         for p in (0..prefilter::WIDTH).rev() {
-            let values = &cols.bytes[p * stride..p * stride + len];
+            let start = p * stride;
+            let Some(values) = cols.bytes.get(start..start + len) else {
+                return Self::from_sorted(&[], DEEP, alloc);
+            };
             let mut counts = [0u32; 256];
             let mut largest = 0;
             for &v in values {
-                let count = &mut counts[usize::from(v)];
+                let Some(count) = counts.get_mut(usize::from(v)) else {
+                    return Self::from_sorted(&[], DEEP, alloc);
+                };
                 *count += 1;
                 if v != 0 {
                     largest = largest.max(*count);
                 }
             }
-            let worst = largest + counts[0];
+            let [wildcards, ..] = counts;
+            let worst = largest + wildcards;
             if worst < best {
                 lane = p.min(DEEP);
                 best = worst;
@@ -277,7 +305,10 @@ impl<'a> ImplTree<'a> {
         let mut rows = Vec::with_capacity_in(len, alloc);
         for i in 0..cols.len {
             let at = lane * stride + i as usize;
-            let key = if lane == DEEP { deep_key(&cols.bytes[at..], stride) } else { u32::from(cols.bytes[at]) };
+            let Some(bytes @ [first, ..]) = cols.bytes.get(at..) else {
+                return Self::from_sorted(&[], DEEP, alloc);
+            };
+            let key = if lane == DEEP { deep_key(bytes, stride) } else { u32::from(*first) };
             rows.push((key, i));
         }
         // Ordinal is the tie-breaker, including within the wildcard run.
@@ -287,22 +318,26 @@ impl<'a> ImplTree<'a> {
 
     fn exact(&self, key: u32) -> &[u32] {
         let (word, flag) = Self::presence_bit(key);
-        if self.present_mask[word] & flag == 0 {
+        let [lo, hi] = self.present_mask;
+        let mask = if word == 0 { lo } else { hi };
+        if mask & flag == 0 {
             return &[];
         }
         let Ok(index) = self.keys.as_slice().binary_search(&key) else { return &[] };
-        let entry = &self.entries.as_slice()[index];
+        let Some(entry) = self.entries.as_slice().get(index) else { return &[] };
         if *entry < POSTING {
             return core::slice::from_ref(entry);
         }
         let at = (*entry & !POSTING) as usize;
-        let words = &self.postings.as_slice()[at..];
-        &words[1..1 + words[0] as usize]
+        let Some((count, rows)) = self.postings.as_slice().get(at..).and_then(|words| words.split_first()) else {
+            return &[];
+        };
+        rows.get(..*count as usize).unwrap_or(&[])
     }
 
     /// A goal wildcard admits every row.
     fn candidates(&self, goal: &Fingerprint) -> Option<Candidates<'_>> {
-        let key = if self.lane == DEEP { deep_key(&goal[DEEP..], 1) } else { u32::from(goal[self.lane]) };
+        let key = if self.lane == DEEP { deep_key(goal.get(DEEP..)?, 1) } else { u32::from(*goal.get(self.lane)?) };
         if key == 0 || self.keys.is_empty() {
             return None;
         }
@@ -322,8 +357,8 @@ impl<'a> ImplTree<'a> {
                 break;
             }
             if goal.iter().enumerate().all(|(p, &g)| {
-                let b = cols.bytes[p * cols.stride as usize + row as usize];
-                g == 0 || b == 0 || b == g
+                let at = p * cols.stride as usize + row as usize;
+                g == 0 || cols.bytes.get(at).map_or(true, |&b| b == 0 || b == g)
             }) {
                 out.push(row);
             }

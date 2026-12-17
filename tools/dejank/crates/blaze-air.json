@@ -13,6 +13,17 @@
       "files": [
         "crates/blaze-air/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H307",
+      "severity": "P1",
+      "summary": "Bound AIR record validation and check wire layouts before emission.",
+      "mechanism": "Preflight and emission walk fields in declaration order. Nested records share a validation budget and use a bounded stack.",
+      "files": [
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/record.rs"
+      ]
     }
   ],
   "open": [],
@@ -24,6 +35,7 @@
   "conclusions": [
     "H235 moved typed_body and its unit tests from blaze-typeck into blaze-air.",
     "blaze-typeck re-exports the crate as typed_body to preserve existing imports.",
-    "H281 checked LIR columns, ZIR metadata, flow masks and lowering callers. Public AIR owners and with_tys retain the existing column types and DropWith<Alloc> contract. No listed Stage-0 calls found. Static review only."
+    "H281 checked LIR columns, ZIR metadata, flow masks and lowering callers. Public AIR owners and with_tys retain the existing column types and DropWith<Alloc> contract. No listed Stage-0 calls found. Static review only.",
+    "H307 limits record size, nesting and cumulative validation work. Static review only."
   ]
 }

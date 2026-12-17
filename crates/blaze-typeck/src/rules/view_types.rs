@@ -30,7 +30,7 @@ use blaze_ty::view_ty::{FieldSet, FieldView, PlaceViewTy, ViewError, ViewMut};
 use crate::body::{BodyView, Expr, Pat, Stmt, UnOp};
 use crate::columns::{AdjustKind, Checked};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, Mutbl, Name, PatId};
 use crate::machine::Machine;
 use crate::portable::PNode;
@@ -299,7 +299,7 @@ impl<'a> ViewScope<'a> {
         call_args: &[ScopedCallArg],
         scratch: Alloc<'_>,
     ) -> Result<(), ViewCheckError> {
-        let mut staged: Vec<ViewCallArg, Alloc<'_>> = Vec::with_capacity_in(call_args.len(), scratch);
+        let mut staged: Vec<ViewCallArg, Alloc<'_>> = Vec::with_capacity_in(call_args.len().min(super::MAX_INITIAL_CAPACITY), scratch);
         for &arg in call_args {
             let caller_view = self
                 .lookup(arg.base_place)
@@ -368,7 +368,7 @@ fn peel_local_for_arg(body: &BodyView<'_>, mut e: ExprId, on_limit: Option<&mut 
     None
 }
 
-/// Extract a simple binding `PatId` from a parameter pattern (`self`, `x`, `mut x`).
+/// An outer binding names the whole value even in an `x @ pattern` binding.
 fn simple_bind_pat(body: &BodyView<'_>, p: PatId) -> Option<PatId> {
     matches!(body.pats.get(p.ix()), Some(Pat::Bind { .. })).then_some(p)
 }
@@ -438,14 +438,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         // Build active `(PatId, FieldView, Option<ItemKey>, Ty)` bindings for view-typed parameters.
-        let mut bindings = HashMap::with_capacity_in(param_views.len(), self.alloc);
+        let mut bindings = HashMap::with_capacity_in(param_views.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for &(param_idx, view) in &param_views {
             if view.is_whole() {
                 continue;
             }
-            let Some(&param_pat) = self.body.params.get(param_idx as usize) else { continue };
-            let Some(bind) = simple_bind_pat(&self.body, param_pat) else { continue };
-            let pty = self.pat_ty.get(bind.ix()).copied().unwrap_or(self.common.err);
+            let Some(&param_pat) = self.body.params.get(usize::from(param_idx)) else {
+                return Err(CheckError::Malformed(Malformed::List {
+                    column: "param_views", start: u32::from(param_idx), len: 1,
+                }).into());
+            };
+            let pty = self.checked_pat_ty(param_pat)?;
+            if matches!(self.body.pats.get(param_pat.ix()), Some(Pat::Wild)) {
+                continue;
+            }
+            let Some(bind) = simple_bind_pat(&self.body, param_pat) else {
+                self.diag(DiagCode::ViewInvalidNarrowing, At::Pat(param_pat), About::found(pty));
+                continue;
+            };
             let resolved = self.try_structurally_resolve(pty)?;
             let struct_ty = if let TyView::Ref(_, inner) = self.view(resolved) {
                 self.try_structurally_resolve(inner)?
@@ -464,7 +474,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if bindings.is_empty() {
             for (ix, &node) in self.body.exprs.iter().enumerate() {
                 if !matches!(node, Expr::MethodCall { .. } | Expr::Call { .. }) { continue; }
-                let Some(k) = machine_callee(self, ExprId(ix as u32), &mut defs) else { continue };
+                let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+                let Some(k) = machine_callee(self, e, &mut defs) else { continue };
                 if self.reads.fn_sig(k)?.is_some_and(|sig| !sig.param_views.is_empty()) {
                     any_view_callee = true;
                     break;
@@ -494,7 +505,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         let n = self.body.exprs.len();
-        let mut consumed_local_use: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
+        let mut consumed_local_use: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n.min(super::MAX_INITIAL_CAPACITY), self.alloc);
         if !bindings.is_empty() {
             for _ in 0..n {
                 consumed_local_use.push(false);
@@ -517,7 +528,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         if !bindings.is_empty() {
             // Compute mutable-place expressions using `mut_places::mutable_roots`.
-            let mut mutable: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
+            let mut mutable: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n.min(super::MAX_INITIAL_CAPACITY), self.alloc);
             for _ in 0..n {
                 mutable.push(MUT_UNUSED);
             }
@@ -564,7 +575,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
 
             // Pass 1: keep the last projection per expression.
-            let mut field_indices = HashMap::with_capacity_in(self.fields.len(), self.alloc);
+            let mut field_indices = HashMap::with_capacity_in(self.fields.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
             for &(e, _, index) in &self.fields {
                 field_indices.insert(e, index);
             }
@@ -580,9 +591,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Some(&(view, adt_key, struct_ty)) = bindings.get(&pat) else {
                     continue;
                 };
-                mark_chain(&self.body, base, &mut consumed_local_use);
-                let e = ExprId(ix as u32);
+                let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
                 let Some(&field_idx) = field_indices.get(&e) else { continue };
+                mark_chain(&self.body, base, &mut consumed_local_use);
                 let Ok(f16) = u16::try_from(field_idx) else {
                     let name = match field_name {
                         Some(nm) => nm,
@@ -591,7 +602,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.diag(DiagCode::ViewFieldOutside, At::Expr(e), About::found_named(struct_ty, name));
                     continue;
                 };
-                let is_mut = mutable[ix] == MUT_DIRECT;
+                let is_mut = *mutable.get(ix).ok_or(CheckError::Malformed(Malformed::Expr(e)))? == MUT_DIRECT;
                 match view.check_field_access(f16, is_mut) {
                     Ok(()) => {}
                     Err(ViewError::FieldOutsideView { .. }) => {
@@ -614,7 +625,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         };
                         self.diag(DiagCode::ViewMutatingShared, At::Expr(e), About::found_named(struct_ty, name));
                     }
-                    Err(_) => {
+                    Err(ViewError::MissingPublicView
+                        | ViewError::UnknownCallee { .. }
+                        | ViewError::PartialCannotSatisfyWhole { .. }
+                        | ViewError::WholeSharedCannotSatisfyUnique
+                        | ViewError::BodyExceedsDeclaredView { .. }) => {
                         self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(e), About::found(struct_ty));
                     }
                 }
@@ -624,7 +639,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Pass 2: check every call / method call passing a view-bound local OR calling a
         // view-typed callee, verifying BOTH narrowing AND pairwise non-conflict on shared bases!
         for (ix, &node) in self.body.exprs.iter().enumerate() {
-            let e = ExprId(ix as u32);
+            let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
             let (recv_opt, args_list) = if let Expr::MethodCall { receiver, args, .. } = node {
                 (Some(receiver), args)
             } else if let Expr::Call { args, .. } = node {
@@ -645,9 +660,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 for &(idx, view) in sig.param_views {
                     want_views.entry(idx).or_insert(view);
                 }
-                formal_mut.reserve(sig.inputs.len());
+                formal_mut.reserve(sig.inputs.len().min(super::MAX_INITIAL_CAPACITY));
                 for &inp in sig.inputs {
-                    let is_mut_ref = matches!(sig.types.node(inp), Ok(PNode::Ref(Mutbl::Mut, _)));
+                    let is_mut_ref = matches!(sig.types.node(inp)?, PNode::Ref(Mutbl::Mut, _));
                     formal_mut.push(is_mut_ref);
                 }
             }
@@ -657,20 +672,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             let arg_exprs = self.body.expr_list(args_list)?;
             let mut pairs: Vec<(u16, ExprId), Alloc<'a>> =
-                Vec::with_capacity_in(arg_exprs.len() + usize::from(recv_opt.is_some()), self.alloc);
+                Vec::with_capacity_in((arg_exprs.len() + usize::from(recv_opt.is_some())).min(super::MAX_INITIAL_CAPACITY), self.alloc);
             if let Some(r) = recv_opt {
                 pairs.push((0, r));
             }
             let offset: u16 = if recv_opt.is_some() { 1 } else { 0 };
             for (j, &a) in arg_exprs.iter().enumerate() {
-                if let Ok(idx) = u16::try_from(j) {
-                    pairs.push((offset.saturating_add(idx), a));
-                }
+                let idx = u16::try_from(j).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let param = offset.checked_add(idx).ok_or(CheckError::Limit(Limit::Table))?;
+                pairs.push((param, a));
             }
 
             // Track `(root_pat, arg_expr, want_view, adt_key, struct_ty)` for pairwise conflict checks.
             let mut call_views: Vec<(PatId, ExprId, FieldView, Option<ItemKey>, Ty), Alloc<'a>> =
-                Vec::with_capacity_in(pairs.len(), self.alloc);
+                Vec::with_capacity_in(pairs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
 
             for &(param_idx, arg_expr) in &pairs {
                 let Some((pat, forced_shared)) = peel_local_for_arg(&self.body, arg_expr, None) else {
@@ -682,7 +697,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let want = match want_explicit {
                     Some(v) => v,
                     None => {
-                        if formal_mut.get(param_idx as usize).copied().unwrap_or(false) {
+                        if formal_mut.get(usize::from(param_idx)).copied().unwrap_or(false) {
                             FieldView::WHOLE_MUT
                         } else {
                             FieldView::WHOLE_SHARED
@@ -695,7 +710,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         mark_chain(&self.body, arg_expr, &mut consumed_local_use);
                         (rh, ak, sty, true)
                     } else if want_explicit.is_some() || !want_views.is_empty() {
-                        let pty = self.pat_ty.get(pat.ix()).copied().unwrap_or(self.common.err);
+                        let pty = self.checked_pat_ty(pat)?;
                         let resolved = self.try_structurally_resolve(pty)?;
                         let resolved_view = self.view(resolved);
                         let (mutable, ak, sty) = if let TyView::Ref(mutbl, inner) = resolved_view {
@@ -749,9 +764,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // Pairwise aliasing conflict check across arguments sharing the same root place:
             // two views conflict iff either's `writable` set overlaps the other's `readable` set
             // (covering both `&S.{mut a} + &S.{mut a}` and `&S.{a} + &S.{mut a}`).
-            for i in 0..call_views.len() {
-                let (root_a, _, want_a, _, _) = call_views[i];
-                for &(root_b, arg_b, want_b, adt_b, sty_b) in call_views.get(i + 1..).unwrap_or(&[]) {
+            let mut remaining = call_views.as_slice();
+            while let Some((&(root_a, _, want_a, _, _), rest)) = remaining.split_first() {
+                remaining = rest;
+                for &(root_b, arg_b, want_b, adt_b, sty_b) in rest {
                     if root_a != root_b {
                         continue;
                     }
@@ -778,13 +794,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // returning `self` as whole `&Self`, escaping into a tuple/closure, etc.).
         if !bindings.is_empty() {
             for (ix, &node) in self.body.exprs.iter().enumerate() {
-                if consumed_local_use[ix] {
+                if consumed_local_use.get(ix) == Some(&true) {
                     continue;
                 }
                 let Expr::Local(pat) = node else { continue };
                 let Some(&(view, _, struct_ty)) = bindings.get(&pat) else { continue };
                 if !view.is_whole() {
-                    self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(ExprId(ix as u32)), About::found(struct_ty));
+                    let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+                    self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(e), About::found(struct_ty));
                 }
             }
         }
@@ -842,7 +859,7 @@ pub fn infer_private_method_view<'a>(
 
     // Compute mutable-place expressions over `(body, checked.adjusts)`.
     let n = body.exprs.len();
-    let mut mutable: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
+    let mut mutable: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n.min(super::MAX_INITIAL_CAPACITY), alloc);
     for _ in 0..n {
         mutable.push(MUT_UNUSED);
     }
@@ -854,6 +871,7 @@ pub fn infer_private_method_view<'a>(
         }
     }
     let mut lhs_work: Vec<(ExprId, bool), Alloc<'a>> = Vec::new_in(alloc);
+    let mut remaining_edges = n.saturating_mul(16).saturating_add(1024);
     for &node in body.exprs {
         if let Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand } = node {
             roots.push(operand);
@@ -862,8 +880,10 @@ pub fn infer_private_method_view<'a>(
         }
     }
     // Reuse the consumed flags for the active DFS path. Completed subtrees may be shared.
-    let mut consumed: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
-    consumed.resize(n, false);
+    let mut consumed: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n.min(super::MAX_INITIAL_CAPACITY), alloc);
+    for _ in 0..n {
+        consumed.push(false);
+    }
     let mut seen_lhs = HashSet::new_in(alloc);
     while let Some((l, leaving)) = lhs_work.pop() {
         let Some(active) = consumed.get_mut(l.ix()) else {
@@ -886,6 +906,10 @@ pub fn infer_private_method_view<'a>(
                 let Ok(es) = body.expr_list(elems) else {
                     return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
                 };
+                let Some(left) = remaining_edges.checked_sub(es.len()) else {
+                    return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
+                };
+                remaining_edges = left;
                 for &elem in es {
                     lhs_work.push((elem, false));
                 }
@@ -902,10 +926,13 @@ pub fn infer_private_method_view<'a>(
         let mut how = MUT_DIRECT;
         let mut depth = 0;
         loop {
-            if depth == path.len() || path[..depth].contains(&x) {
+            if path.get(..depth).is_some_and(|seen| seen.contains(&x)) {
                 return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
             }
-            path[depth] = x;
+            let Some(slot) = path.get_mut(depth) else {
+                return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
+            };
+            *slot = x;
             depth += 1;
             let Some(&node) = body.exprs.get(x.ix()) else {
                 return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
@@ -986,7 +1013,10 @@ pub fn infer_private_method_view<'a>(
             continue;
         }
         mark_chain(base, &mut consumed);
-        let e = ExprId(ix as u32);
+        let Ok(index) = u32::try_from(ix) else {
+            return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
+        };
+        let e = ExprId(index);
         let Some(field_idx) = field_at(e) else {
             escapes_whole = true;
             continue;
@@ -995,9 +1025,13 @@ pub fn infer_private_method_view<'a>(
             escapes_whole = true;
             continue;
         }
-        let bit = FieldSet::singleton(field_idx as u16);
+        let Ok(field) = u16::try_from(field_idx) else {
+            escapes_whole = true;
+            continue;
+        };
+        let bit = FieldSet::singleton(field);
         readable = readable.union(bit);
-        if mutable[ix] == MUT_DIRECT {
+        if mutable.get(ix) == Some(&MUT_DIRECT) {
             writable = writable.union(bit);
         }
     }
@@ -1005,7 +1039,10 @@ pub fn infer_private_method_view<'a>(
     // 2. Method calls and free calls passing `self`.
     let mut seen_uses: HashSet<(ItemKey, u16), Alloc<'a>> = HashSet::new_in(alloc);
     for (ix, &node) in body.exprs.iter().enumerate() {
-        let e = ExprId(ix as u32);
+        let Ok(index) = u32::try_from(ix) else {
+            return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
+        };
+        let e = ExprId(index);
         let (recv_opt, args_list) = if let Expr::MethodCall { receiver, args, .. } = node {
             (Some(receiver), args)
         } else if let Expr::Call { args, .. } = node {
@@ -1017,6 +1054,10 @@ pub fn infer_private_method_view<'a>(
             escapes_whole = true;
             continue;
         };
+        let offset: u16 = if recv_opt.is_some() { 1 } else { 0 };
+        if args.len() > usize::from(u16::MAX - offset) + 1 {
+            return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
+        }
         let mut check_arg = |param_idx: u16, arg_expr: ExprId| {
             let Some((pat, _)) = peel_local_for_arg(body, arg_expr, Some(&mut escapes_whole)) else { return };
             if !self_pats.contains(&pat) {
@@ -1035,18 +1076,15 @@ pub fn infer_private_method_view<'a>(
         if let Some(r) = recv_opt {
             check_arg(0, r);
         }
-        let offset: u16 = if recv_opt.is_some() { 1 } else { 0 };
-        for (j, &a) in args.iter().enumerate() {
-            if let Ok(idx) = u16::try_from(j) {
-                check_arg(offset.saturating_add(idx), a);
-            }
+        for (param, &a) in (offset..=u16::MAX).zip(args.iter()) {
+            check_arg(param, a);
         }
     }
 
     // 3. Any remaining unconsumed reference to `self` escapes the whole receiver.
     for (ix, &node) in body.exprs.iter().enumerate() {
         let Expr::Local(pat) = node else { continue };
-        if !consumed[ix] && self_pats.contains(&pat) {
+        if consumed.get(ix) != Some(&true) && self_pats.contains(&pat) {
             escapes_whole = true;
             break;
         }

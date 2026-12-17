@@ -25,7 +25,7 @@
 //! variable included (it falls back to `i32` or `f64`, both promoted types already).
 
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, UintTy};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
@@ -53,6 +53,8 @@ pub(crate) fn promotion_refusal(t: TyView) -> Option<Promote> {
         TyView::Float(FloatTy::F32) => Some(Promote::ToCDouble),
         TyView::Int(IntTy::I8 | IntTy::I16) | TyView::Bool => Some(Promote::ToCInt),
         TyView::Uint(UintTy::U8 | UintTy::U16) => Some(Promote::ToCUint),
+        TyView::Int(IntTy::Bits(width)) if width.get() < 32 => Some(Promote::ToCInt),
+        TyView::Uint(UintTy::Bits(width)) if width.get() < 32 => Some(Promote::ToCUint),
         TyView::FnDef(..) => Some(Promote::ToFnPtr),
         TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str | TyView::Never
         | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
@@ -89,7 +91,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if n <= declared {
             return Ok(inputs);
         }
-        let mut all: Vec<Ty, _> = Vec::with_capacity_in(n, self.alloc);
+        u32::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))?;
+        let mut all: Vec<Ty, _> = Vec::with_capacity_in(n.min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for t in self.list(inputs) {
             all.push(t);
         }
@@ -107,28 +110,34 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn check_c_variadic_args(&mut self, e: ExprId, callee: ExprId, args: &[ExprId]) -> Result<(), Stop> {
         let declared = if let Some((k, _)) = self.last_callee(e) {
             match self.reads.fn_sig(k)? {
-                Some(sig) if sig.c_variadic => sig.inputs.len(),
+                Some(sig) if sig.c_variadic => sig.explicit_input_count(),
                 Some(_) | None => return Ok(()),
             }
         } else {
-            let Some(ct) = self
-                .adjust
-                .last_ty(callee)
-                .or_else(|| self.expr_ty.get(callee.ix()).copied())
-            else {
-                return Ok(());
+            let ct = match self.adjust.last_ty(callee) {
+                Some(ty) => ty,
+                None => self.checked_expr_ty(callee)?,
             };
             let ct = self.try_structurally_resolve(ct)?;
             let TyView::FnPtr(l, h) = self.view(ct) else { return Ok(()) };
             if !h.c_variadic {
                 return Ok(());
             }
-            usize::try_from(self.ty.list_len(l)).ok().unwrap_or(0).saturating_sub(1)
+            self.ty.list_len(l).checked_sub(1).ok_or(CheckError::Malformed(Malformed::List {
+                column: "function pointer output", start: 0, len: 1,
+            }))? as usize
         };
         for &arg in args.iter().skip(declared) {
             let t = self.checked_expr_ty(arg)?;
             let t = self.try_structurally_resolve(t)?;
-            let view = self.view(t);
+            // A pattern restricts values, but retains the ABI of its base.
+            let mut view = self.view(t);
+            let mut remaining = 128u32;
+            while let TyView::Pat(base, _) = view {
+                remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+                let base = self.try_structurally_resolve(base)?;
+                view = self.view(base);
+            }
             if promotion_refusal(view).is_some() {
                 self.diag(DiagCode::VariadicArg, At::Expr(arg), About::found(t));
             }

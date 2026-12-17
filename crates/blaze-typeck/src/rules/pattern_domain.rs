@@ -83,6 +83,8 @@ pub enum DomainCheckError {
     Syntax(DomainSyntaxError),
     /// An `impl` block declared more than one `proof` item for the same trait `law`.
     DuplicateProof { law_name: TextHead<64> },
+    /// The explicit allocator could not grow the coverage or report tables.
+    AllocFailed,
 }
 
 impl From<DomainSyntaxError> for DomainCheckError {
@@ -216,7 +218,7 @@ impl PatternDomainCheck {
             BuiltinDomainKind::IntInterval => {
                 let a = parse_int_pat(sub.pattern)?;
                 let b = parse_int_pat(sup.pattern)?;
-                match int_missing_witness(&a, &[b]) {
+                match missing(a.intervals()?, b.intervals()?) {
                     None => Ok(DomainSubtypeVerdict::Subtype),
                     Some(v) => Ok(DomainSubtypeVerdict::NotSubtype {
                         witness: DomainWitness::Int(v),
@@ -226,20 +228,20 @@ impl PatternDomainCheck {
             BuiltinDomainKind::Semver => {
                 let a = parse_semver_pat(sub.pattern)?;
                 let b = parse_semver_pat(sup.pattern)?;
-                match semver_missing_witness(&a, &[b]) {
+                match missing(a.intervals()?, b.intervals()?) {
                     None => Ok(DomainSubtypeVerdict::Subtype),
-                    Some((major, minor, patch)) => Ok(DomainSubtypeVerdict::NotSubtype {
-                        witness: DomainWitness::Semver { major, minor, patch },
+                    Some(key) => Ok(DomainSubtypeVerdict::NotSubtype {
+                        witness: sem_witness(key),
                     }),
                 }
             }
             BuiltinDomainKind::Ipv4Cidr => {
                 let a = parse_cidr_pat(sub.pattern)?;
                 let b = parse_cidr_pat(sup.pattern)?;
-                match cidr_missing_witness(&a, &[b]) {
+                match missing(a.intervals()?, b.intervals()?) {
                     None => Ok(DomainSubtypeVerdict::Subtype),
                     Some(ip) => Ok(DomainSubtypeVerdict::NotSubtype {
-                        witness: DomainWitness::Ipv4(ip),
+                        witness: DomainWitness::Ipv4(Ipv4Addr::from(ip)),
                     }),
                 }
             }
@@ -271,57 +273,21 @@ impl PatternDomainCheck {
         let mut dead_arms: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
         let missing_witness = match universe.domain {
             BuiltinDomainKind::IntInterval => {
-                let u = parse_int_pat(universe.pattern)?;
-                let mut arms: Vec<IntPat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-                for &src in arm_patterns {
-                    arms.push(parse_int_pat(src)?);
-                }
-                for (i, arm) in arms.iter().enumerate() {
-                    let narrowed = int_intersect(arm, &u);
-                    if int_missing_witness(&narrowed, &arms[..i]).is_none() {
-                        dead_arms.push(i);
-                    }
-                }
-                match plant {
-                    TypeckDomainPlant::None => int_missing_witness(&u, &arms).map(DomainWitness::Int),
-                    TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
-                }
+                check_intervals(universe.pattern, arm_patterns, parse_int_pat, alloc, &mut dead_arms)?
+                    .map(DomainWitness::Int)
             }
             BuiltinDomainKind::Semver => {
-                let u = parse_semver_pat(universe.pattern)?;
-                let mut arms: Vec<SemPat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-                for &src in arm_patterns {
-                    arms.push(parse_semver_pat(src)?);
-                }
-                for (i, arm) in arms.iter().enumerate() {
-                    let narrowed = semver_intersect(arm, &u);
-                    if semver_missing_witness(&narrowed, &arms[..i]).is_none() {
-                        dead_arms.push(i);
-                    }
-                }
-                match plant {
-                    TypeckDomainPlant::None => semver_missing_witness(&u, &arms)
-                        .map(|(major, minor, patch)| DomainWitness::Semver { major, minor, patch }),
-                    TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
-                }
+                check_intervals(universe.pattern, arm_patterns, parse_semver_pat, alloc, &mut dead_arms)?
+                    .map(sem_witness)
             }
             BuiltinDomainKind::Ipv4Cidr => {
-                let u = parse_cidr_pat(universe.pattern)?;
-                let mut arms: Vec<CidrPat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-                for &src in arm_patterns {
-                    arms.push(parse_cidr_pat(src)?);
-                }
-                for (i, arm) in arms.iter().enumerate() {
-                    let narrowed = cidr_intersect(arm, &u);
-                    if cidr_missing_witness(&narrowed, &arms[..i]).is_none() {
-                        dead_arms.push(i);
-                    }
-                }
-                match plant {
-                    TypeckDomainPlant::None => cidr_missing_witness(&u, &arms).map(DomainWitness::Ipv4),
-                    TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
-                }
+                check_intervals(universe.pattern, arm_patterns, parse_cidr_pat, alloc, &mut dead_arms)?
+                    .map(|addr| DomainWitness::Ipv4(Ipv4Addr::from(addr)))
             }
+        };
+        let missing_witness = match plant {
+            TypeckDomainPlant::None => missing_witness,
+            TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
         };
         let exhaustive = missing_witness.is_none();
         Ok(DomainMatchCheckReport { dead_arms, missing_witness, exhaustive })
@@ -352,15 +318,16 @@ impl PatternDomainCheck {
             return Err(DomainCheckError::RequiresBlazeEdition);
         }
         let universe = D::parse(universe_src)?;
-        let mut arms: Vec<D::Pat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-        for &src in arm_patterns {
-            arms.push(D::parse(src)?);
-        }
+        let mut arms: Vec<D::Pat, Alloc<'a>> = Vec::new_in(alloc);
         let mut dead_arms: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, arm) in arms.iter().enumerate() {
-            if D::missing_witness(arm, &arms[..i]).is_none() {
-                dead_arms.push(i);
+        for (i, &src) in arm_patterns.iter().enumerate() {
+            let arm = D::parse(src)?;
+            // The generic interface has no intersection operation. Both complete
+            // coverage of the arm and exhaustion of the universe prove shadowing.
+            if D::missing_witness(&arm, &arms).is_none() || D::missing_witness(&universe, &arms).is_none() {
+                dead_arms.try_push(i).map_err(|_| DomainCheckError::AllocFailed)?;
             }
+            arms.try_push(arm).map_err(|_| DomainCheckError::AllocFailed)?;
         }
         let missing_witness = D::missing_witness(&universe, &arms);
         let exhaustive = missing_witness.is_none();
@@ -409,9 +376,10 @@ impl PatternDomainCheck {
                         ZirProofKind::Auto => LawDischargeKind::Auto,
                         ZirProofKind::Expr(_) => LawDischargeKind::Expr,
                     };
-                    discharged.push(DischargedLaw { law_name: TextHead::of(law.name), kind });
+                    discharged.try_push(DischargedLaw { law_name: TextHead::of(law.name), kind })
+                        .map_err(|_| DomainCheckError::AllocFailed)?;
                 } else {
-                    missing_laws.push(TextHead::of(law.name));
+                    missing_laws.try_push(TextHead::of(law.name)).map_err(|_| DomainCheckError::AllocFailed)?;
                 }
             }
         }
@@ -427,21 +395,108 @@ impl PatternDomainCheck {
 // ---- Self-contained `#![no_std]` domain evaluators (IntInterval, Semver, Ipv4Cidr) --------------
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct IntIv {
-    lo: i64,
-    hi: i64,
+struct Interval<T> {
+    lo: T,
+    hi: T,
 }
 
-#[derive(Clone, Copy)]
-struct IntPat {
-    ivs: [IntIv; MAX_BRANCHES],
-    len: u8,
+/// A sorted literal, bounded independently of the number of match arms.
+struct Parsed<T> {
+    data: [Interval<T>; MAX_BRANCHES],
+    len: usize,
 }
 
-impl IntPat {
-    fn as_slice(&self) -> &[IntIv] {
-        &self.ivs[..usize::from(self.len)]
+impl<T: Copy + Ord + Default> Parsed<T> {
+    fn new() -> Self {
+        let zero = T::default();
+        Self { data: [Interval { lo: zero, hi: zero }; MAX_BRANCHES], len: 0 }
     }
+
+    fn push(&mut self, iv: Interval<T>) -> Result<(), DomainSyntaxError> {
+        *self.data.get_mut(self.len).ok_or(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES })? = iv;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn sorted(mut self) -> Result<Self, DomainSyntaxError> {
+        self.data.get_mut(..self.len).ok_or(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES })?
+            .sort_unstable();
+        Ok(self)
+    }
+
+    fn intervals(&self) -> Result<&[Interval<T>], DomainSyntaxError> {
+        self.data.get(..self.len).ok_or(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES })
+    }
+}
+
+/// First gap in an inclusive range. Coverage is sorted by lower endpoint,
+/// so after a gap no later interval can fill it.
+fn gap<T>(iv: Interval<T>, covered: &[Interval<T>]) -> Option<T>
+where
+    T: Copy + Ord + From<u8> + core::ops::Add<Output = T>,
+{
+    let mut cur = iv.lo;
+    for c in covered {
+        if c.lo > cur {
+            break;
+        }
+        if c.hi >= iv.hi {
+            return None;
+        }
+        if c.hi >= cur {
+            // Strictly below iv.hi, including at the maximum representable endpoint.
+            cur = c.hi + T::from(1u8);
+        }
+    }
+    Some(cur)
+}
+
+fn missing<T>(universe: &[Interval<T>], covered: &[Interval<T>]) -> Option<T>
+where
+    T: Copy + Ord + From<u8> + core::ops::Add<Output = T>,
+{
+    universe.iter().find_map(|&iv| gap(iv, covered))
+}
+
+fn check_intervals<'a, T>(
+    universe: &str,
+    arms: &[&str],
+    parse: fn(&str) -> Result<Parsed<T>, DomainSyntaxError>,
+    alloc: Alloc<'a>,
+    dead: &mut Vec<usize, Alloc<'a>>,
+) -> Result<Option<T>, DomainCheckError>
+where
+    T: Copy + Ord + Default + From<u8> + core::ops::Add<Output = T>,
+{
+    let parsed = parse(universe)?;
+    let universe = parsed.intervals()?;
+    let mut covered: Vec<Interval<T>, Alloc<'a>> = Vec::new_in(alloc);
+    for (i, &src) in arms.iter().enumerate() {
+        let parsed_arm = parse(src)?;
+        let arm = parsed_arm.intervals()?;
+        // Two legal literals can intersect in more than MAX_BRANCHES pieces.
+        // Stream every overlap so a late live piece cannot be truncated.
+        let live = arm.iter().any(|a| universe.iter().any(|u| {
+            let lo = a.lo.max(u.lo);
+            let hi = a.hi.min(u.hi);
+            lo <= hi && gap(Interval { lo, hi }, &covered).is_some()
+        }));
+        if !live {
+            dead.try_push(i).map_err(|_| DomainCheckError::AllocFailed)?;
+        } else {
+            covered.try_extend_from_slice(arm).map_err(|_| DomainCheckError::AllocFailed)?;
+            covered.as_mut_slice().sort_unstable();
+            covered.dedup_by(|next, prev| {
+                if next.lo <= prev.hi {
+                    prev.hi = prev.hi.max(next.hi);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+    Ok(missing(universe, &covered))
 }
 
 fn parse_i64(s: &str) -> Result<i64, DomainSyntaxError> {
@@ -452,31 +507,30 @@ fn parse_i64(s: &str) -> Result<i64, DomainSyntaxError> {
     t.parse::<i64>().map_err(|_| DomainSyntaxError::InvalidNumber)
 }
 
-fn parse_int_pat(src: &str) -> Result<IntPat, DomainSyntaxError> {
+fn parse_int_pat(src: &str) -> Result<Parsed<i64>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
     }
-    let mut raw = [IntIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
+    let mut raw = Parsed::new();
     for part in trimmed.split('|') {
         let s = part.trim();
         if s.is_empty() {
             return Err(DomainSyntaxError::Empty);
         }
         let iv_opt = if s == "*" || s == ".." {
-            Some(IntIv { lo: i64::MIN, hi: i64::MAX })
+            Some(Interval { lo: i64::MIN, hi: i64::MAX })
         } else if let Some((lhs, rhs)) = s.split_once("..=") {
             let lo = if lhs.trim().is_empty() { i64::MIN } else { parse_i64(lhs)? };
             let hi = parse_i64(rhs)?;
             if lo > hi {
                 return Err(DomainSyntaxError::InvalidRange);
             }
-            Some(IntIv { lo, hi })
+            Some(Interval { lo, hi })
         } else if let Some((lhs, rhs)) = s.split_once("..") {
             let lo = if lhs.trim().is_empty() { i64::MIN } else { parse_i64(lhs)? };
             if rhs.trim().is_empty() {
-                Some(IntIv { lo, hi: i64::MAX })
+                Some(Interval { lo, hi: i64::MAX })
             } else {
                 let end = parse_i64(rhs)?;
                 if lo > end {
@@ -485,166 +539,37 @@ fn parse_int_pat(src: &str) -> Result<IntPat, DomainSyntaxError> {
                 if lo == end {
                     None
                 } else {
-                    Some(IntIv { lo, hi: end - 1 })
+                    Some(Interval { lo, hi: end - 1 })
                 }
             }
         } else {
             let v = parse_i64(s)?;
-            Some(IntIv { lo: v, hi: v })
+            Some(Interval { lo: v, hi: v })
         };
         if let Some(iv) = iv_opt {
-            if n >= MAX_BRANCHES {
-                return Err(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES });
-            }
-            raw[n] = iv;
-            n += 1;
+            raw.push(iv)?;
         }
     }
-    for i in 1..n {
-        let key = raw[i];
-        let mut j = i;
-        while j > 0 && raw[j - 1] > key {
-            raw[j] = raw[j - 1];
-            j -= 1;
-        }
-        raw[j] = key;
-    }
-    let mut out = [IntIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut out_len = 0usize;
-    for &iv in &raw[..n] {
-        if out_len == 0 {
-            out[0] = iv;
-            out_len = 1;
-            continue;
-        }
-        let prev = &mut out[out_len - 1];
-        if iv.lo <= prev.hi || prev.hi.checked_add(1) == Some(iv.lo) {
-            if iv.hi > prev.hi {
-                prev.hi = iv.hi;
-            }
-        } else {
-            out[out_len] = iv;
-            out_len += 1;
-        }
-    }
-    Ok(IntPat { ivs: out, len: u8::try_from(out_len).unwrap_or(0) })
-}
-
-fn int_missing_witness(universe: &IntPat, covered: &[IntPat]) -> Option<i64> {
-    for &u in universe.as_slice() {
-        let mut cur = u.lo;
-        loop {
-            let mut best_hi: Option<i64> = None;
-            for pat in covered {
-                for &c in pat.as_slice() {
-                    if c.lo <= cur && cur <= c.hi {
-                        best_hi = Some(match best_hi {
-                            Some(p) => p.max(c.hi),
-                            None => c.hi,
-                        });
-                    }
-                }
-            }
-            match best_hi {
-                None => return Some(cur),
-                Some(hi) if hi >= u.hi => break,
-                Some(hi) => cur = hi + 1,
-            }
-        }
-    }
-    None
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SemIv {
-    lo: u128,
-    hi: u128,
-}
-
-#[derive(Clone, Copy)]
-struct SemPat {
-    ivs: [SemIv; MAX_BRANCHES],
-    len: u8,
-}
-
-impl SemPat {
-    fn as_slice(&self) -> &[SemIv] {
-        &self.ivs[..usize::from(self.len)]
-    }
+    raw.sorted()
 }
 
 #[inline]
-const fn sem_key(major: u32, minor: u32, patch: u32) -> u128 {
-    ((major as u128) << 64) | ((minor as u128) << 32) | (patch as u128)
+fn sem_key(major: u32, minor: u32, patch: u32) -> u128 {
+    (u128::from(major) << 64) | (u128::from(minor) << 32) | u128::from(patch)
 }
 
-fn int_intersect(a: &IntPat, b: &IntPat) -> IntPat {
-    let mut out = [IntIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
-    for &ia in a.as_slice() {
-        for &ib in b.as_slice() {
-            let lo = ia.lo.max(ib.lo);
-            let hi = ia.hi.min(ib.hi);
-            if lo <= hi && n < MAX_BRANCHES {
-                out[n] = IntIv { lo, hi };
-                n += 1;
-            }
-        }
+fn sem_witness(key: u128) -> DomainWitness {
+    let [_, _, _, _, a, b, c, d, e, f, g, h, i, j, k, l] = key.to_be_bytes();
+    DomainWitness::Semver {
+        major: u32::from_be_bytes([a, b, c, d]),
+        minor: u32::from_be_bytes([e, f, g, h]),
+        patch: u32::from_be_bytes([i, j, k, l]),
     }
-    IntPat { ivs: out, len: u8::try_from(n).unwrap_or(0) }
-}
-
-fn semver_intersect(a: &SemPat, b: &SemPat) -> SemPat {
-    let mut out = [SemIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
-    for &ia in a.as_slice() {
-        for &ib in b.as_slice() {
-            let lo = ia.lo.max(ib.lo);
-            let hi = ia.hi.min(ib.hi);
-            if lo <= hi && n < MAX_BRANCHES {
-                out[n] = SemIv { lo, hi };
-                n += 1;
-            }
-        }
-    }
-    SemPat { ivs: out, len: u8::try_from(n).unwrap_or(0) }
-}
-
-fn cidr_intersect(a: &CidrPat, b: &CidrPat) -> CidrPat {
-    let mut out = [CidrNet::ALL; MAX_BRANCHES];
-    let mut n = 0usize;
-    for &na in a.as_slice() {
-        for &nb in b.as_slice() {
-            let common = if na.contains_net(nb) {
-                Some(nb)
-            } else if nb.contains_net(na) {
-                Some(na)
-            } else {
-                None
-            };
-            if let Some(net) = common {
-                if n < MAX_BRANCHES {
-                    out[n] = net;
-                    n += 1;
-                }
-            }
-        }
-    }
-    CidrPat { nets: out, len: u8::try_from(n).unwrap_or(0) }
-}
-
-#[inline]
-const fn key_to_sem(k: u128) -> (u32, u32, u32) {
-    (
-        ((k >> 64) & 0xFFFF_FFFF) as u32,
-        ((k >> 32) & 0xFFFF_FFFF) as u32,
-        (k & 0xFFFF_FFFF) as u32,
-    )
 }
 
 fn parse_u32_part(s: &str) -> Result<u32, DomainSyntaxError> {
     let b = s.as_bytes();
-    if b.is_empty() || (b.len() > 1 && b[0] == b'0') || !b.iter().all(|c| c.is_ascii_digit()) {
+    if b.is_empty() || (b.len() > 1 && b.first() == Some(&b'0')) || !b.iter().all(|c| c.is_ascii_digit()) {
         return Err(DomainSyntaxError::InvalidSemver);
     }
     s.parse::<u32>().map_err(|_| DomainSyntaxError::InvalidSemver)
@@ -671,24 +596,24 @@ fn parse_sem_parts(raw: &str) -> Result<(u32, Option<u32>, Option<u32>), DomainS
     Ok((major, minor, patch))
 }
 
-fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
+fn parse_sem_comp(raw: &str) -> Result<Option<Interval<u128>>, DomainSyntaxError> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(DomainSyntaxError::InvalidSemver);
     }
     if s == "*" {
-        return Ok(Some(SemIv { lo: 0, hi: SEMVER_MAX_KEY }));
+        return Ok(Some(Interval { lo: 0, hi: SEMVER_MAX_KEY }));
     }
     if let Some(rest) = s.strip_prefix(">=") {
         let (maj, min, pat) = parse_sem_parts(rest)?;
-        return Ok(Some(SemIv {
+        return Ok(Some(Interval {
             lo: sem_key(maj, min.unwrap_or(0), pat.unwrap_or(0)),
             hi: SEMVER_MAX_KEY,
         }));
     }
     if let Some(rest) = s.strip_prefix("<=") {
         let (maj, min, pat) = parse_sem_parts(rest)?;
-        return Ok(Some(SemIv {
+        return Ok(Some(Interval {
             lo: 0,
             hi: sem_key(maj, min.unwrap_or(u32::MAX), pat.unwrap_or(u32::MAX)),
         }));
@@ -699,17 +624,17 @@ fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
         return if bound >= SEMVER_MAX_KEY {
             Ok(None)
         } else {
-            Ok(Some(SemIv { lo: bound + 1, hi: SEMVER_MAX_KEY }))
+            Ok(Some(Interval { lo: bound + 1, hi: SEMVER_MAX_KEY }))
         };
     }
     if let Some(rest) = s.strip_prefix('<') {
         let (maj, min, pat) = parse_sem_parts(rest)?;
         let bound = sem_key(maj, min.unwrap_or(0), pat.unwrap_or(0));
-        return if bound == 0 { Ok(None) } else { Ok(Some(SemIv { lo: 0, hi: bound - 1 })) };
+        return if bound == 0 { Ok(None) } else { Ok(Some(Interval { lo: 0, hi: bound - 1 })) };
     }
     if let Some(rest) = s.strip_prefix("==").or_else(|| s.strip_prefix('=')) {
         let (maj, min, pat) = parse_sem_parts(rest)?;
-        return Ok(Some(SemIv {
+        return Ok(Some(Interval {
             lo: sem_key(maj, min.unwrap_or(0), pat.unwrap_or(0)),
             hi: sem_key(maj, min.unwrap_or(u32::MAX), pat.unwrap_or(u32::MAX)),
         }));
@@ -721,7 +646,7 @@ fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
             Some(m) => sem_key(maj, m, u32::MAX),
             None => sem_key(maj, u32::MAX, u32::MAX),
         };
-        return Ok(Some(SemIv { lo, hi }));
+        return Ok(Some(Interval { lo, hi }));
     }
     let rest = s.strip_prefix('^').unwrap_or(s);
     let (maj, min, pat) = parse_sem_parts(rest)?;
@@ -739,16 +664,15 @@ fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
     } else {
         sem_key(0, u32::MAX, u32::MAX)
     };
-    Ok(Some(SemIv { lo, hi }))
+    Ok(Some(Interval { lo, hi }))
 }
 
-fn parse_semver_pat(src: &str) -> Result<SemPat, DomainSyntaxError> {
+fn parse_semver_pat(src: &str) -> Result<Parsed<u128>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
     }
-    let mut raw = [SemIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
+    let mut raw = Parsed::new();
     for chunk in trimmed.split("||") {
         if chunk.trim().is_empty() {
             return Err(DomainSyntaxError::Empty);
@@ -757,138 +681,34 @@ fn parse_semver_pat(src: &str) -> Result<SemPat, DomainSyntaxError> {
             if branch.trim().is_empty() {
                 return Err(DomainSyntaxError::Empty);
             }
-            let mut acc = Some(SemIv { lo: 0, hi: SEMVER_MAX_KEY });
+            let mut acc = Some(Interval { lo: 0, hi: SEMVER_MAX_KEY });
             for comp in branch.split(',') {
                 let parsed = parse_sem_comp(comp)?;
                 acc = match (acc, parsed) {
                     (Some(a), Some(b)) => {
                         let lo = a.lo.max(b.lo);
                         let hi = a.hi.min(b.hi);
-                        if lo <= hi { Some(SemIv { lo, hi }) } else { None }
+                        if lo <= hi { Some(Interval { lo, hi }) } else { None }
                     }
                     (None, _) | (Some(_), None) => None,
                 };
             }
             if let Some(iv) = acc {
-                if n >= MAX_BRANCHES {
-                    return Err(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES });
-                }
-                raw[n] = iv;
-                n += 1;
+                raw.push(iv)?;
             }
         }
     }
-    for i in 1..n {
-        let key = raw[i];
-        let mut j = i;
-        while j > 0 && raw[j - 1] > key {
-            raw[j] = raw[j - 1];
-            j -= 1;
-        }
-        raw[j] = key;
-    }
-    let mut out = [SemIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut out_len = 0usize;
-    for &iv in &raw[..n] {
-        if out_len == 0 {
-            out[0] = iv;
-            out_len = 1;
-            continue;
-        }
-        let prev = &mut out[out_len - 1];
-        if iv.lo <= prev.hi || prev.hi.checked_add(1) == Some(iv.lo) {
-            if iv.hi > prev.hi {
-                prev.hi = iv.hi;
-            }
-        } else {
-            out[out_len] = iv;
-            out_len += 1;
-        }
-    }
-    Ok(SemPat { ivs: out, len: u8::try_from(out_len).unwrap_or(0) })
+    raw.sorted()
 }
 
-fn semver_missing_witness(universe: &SemPat, covered: &[SemPat]) -> Option<(u32, u32, u32)> {
-    for &u in universe.as_slice() {
-        let mut cur = u.lo;
-        loop {
-            let mut best_hi: Option<u128> = None;
-            for pat in covered {
-                for &c in pat.as_slice() {
-                    if c.lo <= cur && cur <= c.hi {
-                        best_hi = Some(match best_hi {
-                            Some(p) => p.max(c.hi),
-                            None => c.hi,
-                        });
-                    }
-                }
-            }
-            match best_hi {
-                None => return Some(key_to_sem(cur)),
-                Some(hi) if hi >= u.hi => break,
-                Some(hi) => cur = hi + 1,
-            }
-        }
-    }
-    None
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CidrNet {
-    addr: u32,
-    prefix: u8,
-}
-
-impl CidrNet {
-    const ALL: Self = Self { addr: 0, prefix: 0 };
-
-    #[inline]
-    const fn mask(prefix: u8) -> u32 {
-        if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) }
-    }
-
-    #[inline]
-    const fn contains_net(self, other: Self) -> bool {
-        self.prefix <= other.prefix && (other.addr & Self::mask(self.prefix)) == self.addr
-    }
-
-    #[inline]
-    const fn subnets(self) -> Option<(Self, Self)> {
-        if self.prefix >= 32 {
-            return None;
-        }
-        let next = self.prefix + 1;
-        let bit = 1u32 << (32 - next);
-        Some((Self { addr: self.addr, prefix: next }, Self { addr: self.addr | bit, prefix: next }))
-    }
-
-    #[inline]
-    const fn network(self) -> Ipv4Addr {
-        let [a, b, c, d] = self.addr.to_be_bytes();
-        Ipv4Addr::new(a, b, c, d)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CidrPat {
-    nets: [CidrNet; MAX_BRANCHES],
-    len: u8,
-}
-
-impl CidrPat {
-    fn as_slice(&self) -> &[CidrNet] {
-        &self.nets[..usize::from(self.len)]
-    }
-}
-
-fn parse_cidr_one(raw: &str) -> Result<CidrNet, DomainSyntaxError> {
+fn parse_cidr_one(raw: &str) -> Result<Interval<u32>, DomainSyntaxError> {
     let s = raw.trim();
     let Some((ip_str, pref_str)) = s.split_once('/') else {
         return Err(DomainSyntaxError::InvalidIpv4Cidr);
     };
     let ip: Ipv4Addr = ip_str.parse().map_err(|_| DomainSyntaxError::InvalidIpv4Cidr)?;
     let pb = pref_str.as_bytes();
-    if pb.is_empty() || (pb.len() > 1 && pb[0] == b'0') || !pb.iter().all(|b| b.is_ascii_digit()) {
+    if pb.is_empty() || (pb.len() > 1 && pb.first() == Some(&b'0')) || !pb.iter().all(|b| b.is_ascii_digit()) {
         return Err(DomainSyntaxError::InvalidIpv4Cidr);
     }
     let prefix: u8 = pref_str.parse().map_err(|_| DomainSyntaxError::InvalidIpv4Cidr)?;
@@ -896,76 +716,20 @@ fn parse_cidr_one(raw: &str) -> Result<CidrNet, DomainSyntaxError> {
         return Err(DomainSyntaxError::InvalidIpv4Cidr);
     }
     let raw_addr = u32::from_be_bytes(ip.octets());
-    Ok(CidrNet { addr: raw_addr & CidrNet::mask(prefix), prefix })
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    Ok(Interval { lo: raw_addr & mask, hi: raw_addr | !mask })
 }
 
-fn parse_cidr_pat(src: &str) -> Result<CidrPat, DomainSyntaxError> {
+fn parse_cidr_pat(src: &str) -> Result<Parsed<u32>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
     }
-    let mut nets = [CidrNet::ALL; MAX_BRANCHES];
-    let mut n = 0usize;
+    let mut nets = Parsed::new();
     for part in trimmed.split('|') {
-        if n >= MAX_BRANCHES {
-            return Err(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES });
-        }
-        nets[n] = parse_cidr_one(part)?;
-        n += 1;
+        nets.push(parse_cidr_one(part)?)?;
     }
-    for i in 1..n {
-        let key = nets[i];
-        let mut j = i;
-        while j > 0 && nets[j - 1] > key {
-            nets[j] = nets[j - 1];
-            j -= 1;
-        }
-        nets[j] = key;
-    }
-    Ok(CidrPat { nets, len: u8::try_from(n).unwrap_or(0) })
-}
-
-fn cidr_missing_witness(universe: &CidrPat, covered: &[CidrPat]) -> Option<Ipv4Addr> {
-    for &u_net in universe.as_slice() {
-        let mut stack = [CidrNet::ALL; 33];
-        let mut sp = 1usize;
-        stack[0] = u_net;
-
-        while sp > 0 {
-            sp -= 1;
-            let cur = stack[sp];
-            let mut full = false;
-            let mut strict_overlap = false;
-            for pat in covered {
-                for &c in pat.as_slice() {
-                    if c.contains_net(cur) {
-                        full = true;
-                        break;
-                    }
-                    if cur.contains_net(c) {
-                        strict_overlap = true;
-                    }
-                }
-                if full {
-                    break;
-                }
-            }
-            if full {
-                continue;
-            }
-            if !strict_overlap {
-                return Some(cur.network());
-            }
-            if let Some((left, right)) = cur.subnets() {
-                if sp + 2 <= stack.len() {
-                    stack[sp] = right;
-                    stack[sp + 1] = left;
-                    sp += 2;
-                }
-            }
-        }
-    }
-    None
+    nets.sorted()
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_ty::Mutability;
 use blaze_ty::context_ty::{
     BindingId, ContextClause, ContextCoercion, ContextError, ContextLoweringPlan, ContextParam,
-    ContextPassMode, ContextScope, LoweringPosition, ty_from_raw,
+    ContextPassMode, ContextScope, LoweringPosition, MAX_CONTEXT_PARAMS, ty_from_raw,
 };
 
 use crate::ids::{ExprId, ItemKey, Mutbl, Name};
@@ -347,6 +347,13 @@ impl<'a> ContextEnv<'a> {
         using_params: &[ContextReq],
         alloc: Alloc<'a>,
     ) -> Result<Self, ContextDiagnostic> {
+        if using_params.len() > MAX_CONTEXT_PARAMS {
+            return Err(ContextDiagnostic {
+                at: decl_expr,
+                callee: Some(owner),
+                kind: ContextDiagKind::TooManyContextParams { count: using_params.len(), limit: MAX_CONTEXT_PARAMS },
+            });
+        }
         let mut raw_params: Vec<ContextParam, Alloc<'a>> =
             Vec::with_capacity_in(using_params.len(), alloc);
         for &req in using_params {
@@ -361,14 +368,13 @@ impl<'a> ContextEnv<'a> {
         })?;
 
         let mut env = Self::new_in(owner, alloc);
-        for (idx, &param) in clause.params().iter().enumerate() {
-            let param_index = u32::try_from(idx).unwrap_or(u32::MAX);
-            let id = env.scope.bind(param).map_err(|err| ContextDiagnostic {
+        for (param_index, &param) in (0u32..).zip(clause.params().iter()) {
+            env.scope.bind(param).map_err(|err| ContextDiagnostic {
                 at: decl_expr,
                 callee: Some(owner),
                 kind: ContextDiagKind::from_context_error(err, None),
             })?;
-            env.record_origin(id, ContextBindingOrigin::FnUsingParam { owner, param_index });
+            env.origins.push(ContextBindingOrigin::FnUsingParam { owner, param_index });
         }
         Ok(env)
     }
@@ -400,17 +406,7 @@ impl<'a> ContextEnv<'a> {
     /// Provenance of lexical binding `id`.
     #[inline]
     pub fn origin_of(&self, id: BindingId) -> Option<ContextBindingOrigin> {
-        let idx = usize::try_from(id.0).ok()?;
-        self.origins.get(idx).copied()
-    }
-
-    fn record_origin(&mut self, id: BindingId, origin: ContextBindingOrigin) {
-        let idx = usize::try_from(id.0).unwrap_or(self.origins.len());
-        if idx == self.origins.len() {
-            self.origins.push(origin);
-        } else if let Some(slot) = self.origins.get_mut(idx) {
-            *slot = origin;
-        }
+        self.origins.get(blaze_own::blaze_int::idx(id.0)).copied()
     }
 
     /// Binds one entry in the current innermost lexical frame, returning its [`BindingId`].
@@ -424,10 +420,8 @@ impl<'a> ContextEnv<'a> {
             callee: None,
             kind: ContextDiagKind::from_context_error(err, binding.name),
         })?;
-        self.record_origin(
-            id,
-            ContextBindingOrigin::WithExpr { with_expr, value_expr: binding.value_expr },
-        );
+        // ContextScope issues monotonically increasing IDs, even across frame pops.
+        self.origins.push(ContextBindingOrigin::WithExpr { with_expr, value_expr: binding.value_expr });
         Ok(id)
     }
 
@@ -445,9 +439,11 @@ impl<'a> ContextEnv<'a> {
                 kind: ContextDiagKind::from_context_error(err, req.name),
             }
         })?;
-        let origin = self.origin_of(resolved.binding.id).unwrap_or(
-            ContextBindingOrigin::FnUsingParam { owner: self.owner, param_index: 0 },
-        );
+        let origin = self.origin_of(resolved.binding.id).ok_or(ContextDiagnostic {
+            at,
+            callee,
+            kind: ContextDiagKind::MissingContext { required: req.ty, param_name: req.name },
+        })?;
         Ok((resolved.binding.id, origin, resolved.binding.depth, resolved.coercion))
     }
 }
@@ -548,6 +544,13 @@ pub fn resolve_call_contexts<'a>(
     explicit_borrows: &[ExplicitBorrow],
     alloc: Alloc<'a>,
 ) -> Result<CallContextResolution<'a>, ContextDiagnostic> {
+    if callee_using.len() > MAX_CONTEXT_PARAMS {
+        return Err(ContextDiagnostic {
+            at: call_expr,
+            callee: Some(callee),
+            kind: ContextDiagKind::TooManyContextParams { count: callee_using.len(), limit: MAX_CONTEXT_PARAMS },
+        });
+    }
     // 1. Check for duplicate requirements in `callee_using`, distinguishing `&mut` aliasing from
     //    duplicate shared types.
     for (i, &req) in callee_using.iter().enumerate() {
@@ -577,6 +580,15 @@ pub fn resolve_call_contexts<'a>(
             kind: ContextDiagKind::from_context_error(err, None),
         }
     })?;
+    // The ABI planner requires the combined parameter count to fit its u32 slot IDs.
+    let available = blaze_own::blaze_int::idx(u32::MAX - explicit_arg_count);
+    if clause.len() > available {
+        return Err(ContextDiagnostic {
+            at: call_expr,
+            callee: Some(callee),
+            kind: ContextDiagKind::TooManyContextParams { count: clause.len(), limit: available },
+        });
+    }
     let plan = ContextLoweringPlan::from_clause_in(&clause, position, explicit_arg_count, alloc);
 
     // 3. Resolve each canonical requirement strictly from `env` and verify zero `&mut` aliasing

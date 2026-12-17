@@ -173,15 +173,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.futures.is_empty() {
             return Ok(());
         }
-        let mut seen_expr: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.exprs.len(), self.alloc);
-        let mut bound: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.pats.len(), self.alloc);
+        let mut seen_expr = blaze_hash::HashSet::new_in(self.alloc);
+        let mut bound = blaze_hash::HashSet::new_in(self.alloc);
         let mut exprs: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut locals: Vec<(PatId, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut held: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        let bound_steps = self.body.exprs.len() + self.body.pats.len() + self.body.stmts.len() + 1;
+        let bound_steps = self.body.exprs.len().saturating_add(self.body.pats.len())
+            .saturating_add(self.body.stmts.len()).saturating_add(1);
         for fi in 0..self.futures.len() {
-            let future = self.futures[fi];
+            let future = *self.futures.get(fi).ok_or(CheckError::Limit(Limit::Table))?;
             let PendingFuture { expr, body, interior, capture, .. } = future;
             if future.witness == crate::CoroutineWitness::Complete {
                 continue;
@@ -200,26 +201,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     held.push(pending);
                     let state = self.witness_tuple(&mut held)?;
                     self.demand_eq(At::Expr(expr), interior, state)?;
-                    self.futures[fi].witness = crate::CoroutineWitness::Complete;
+                    self.futures.get_mut(fi).ok_or(CheckError::Malformed(Malformed::Expr(expr)))?.witness =
+                        crate::CoroutineWitness::Complete;
                     continue;
                 }
             }
             seen_expr.clear();
-            seen_expr.resize(self.body.exprs.len(), false);
             bound.clear();
-            bound.resize(self.body.pats.len(), false);
             locals.clear();
             exprs.clear();
             exprs.push(body);
             let mut steps = 0usize;
             while let Some(x) = exprs.pop() {
                 steps += 1;
-                if steps > bound_steps {
+                if steps > bound_steps || exprs.len() > bound_steps.saturating_sub(steps) {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                if let Some(s) = seen_expr.get_mut(x.ix()) {
-                    *s = true;
-                }
+                seen_expr.insert(x);
                 let expr_ty = self.checked_expr_ty(x)?;
                 held.push(expr_ty);
                 if let Expr::Local(p) = self.body.expr(x)? {
@@ -230,12 +228,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // Every pattern under this expression: its type, and each binding's.
                 while let Some(p) = pats.pop() {
                     steps += 1;
-                    if steps > bound_steps {
+                    if steps > bound_steps || pats.len() > bound_steps.saturating_sub(steps) {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
-                    if let Some(b) = bound.get_mut(p.ix()) {
-                        *b = true;
-                    }
+                    bound.insert(p);
                     held.push(self.checked_pat_ty(p)?);
                     held.push(self.checked_local_ty(p)?);
                     self.pat_children(p, &mut pats)?;
@@ -244,14 +240,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // A capture by reference holds `&T` (module doc: `T` is held too).
             if capture == Capture::Ref {
                 for &(p, t) in locals.iter() {
-                    if !bound.get(p.ix()).copied().unwrap_or(true) {
+                    self.body.pat(p)?;
+                    if !bound.contains(&p) {
                         let r = self.mk(TyView::Ref(Mutbl::Not, t))?;
                         held.push(r);
                     }
                 }
             }
             for &(aw, t) in self.awaited.iter() {
-                if seen_expr.get(aw.ix()).copied().unwrap_or(false) {
+                if seen_expr.contains(&aw) {
                     held.push(t);
                 }
             }
@@ -298,8 +295,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     at = tail;
                 }
                 Expr::Await(operand) => {
-                    let args = match self.body.expr(operand)? {
-                        Expr::Local(_) | Expr::AsyncBlock { .. } => &[][..],
+                    let args: &[ExprId] = match self.body.expr(operand)? {
+                        Expr::Local(_) | Expr::AsyncBlock { .. } => &[],
                         Expr::Call { callee, args } => {
                             let callee_ty = self.checked_expr_ty(callee)?;
                             let callee_ty = self.ty.shallow_resolve(callee_ty);
@@ -312,8 +309,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             // Borrowing a local receiver needs no backing temporary.
                             // An arbitrary receiver adjustment can create one.
                             let kinds = self.adjust.column::<1>();
-                            let mut adjustments = self.adjust.rows_rev(receiver).map(|i| kinds[i]);
-                            if !matches!(adjustments.next(), None | Some(crate::columns::AdjustKind::Borrow { raw: false, .. }))
+                            let mut adjustments = self.adjust.rows_rev(receiver).map(|i| kinds.get(i));
+                            if !matches!(adjustments.next(), None | Some(Some(crate::columns::AdjustKind::Borrow { raw: false, .. })))
                                 || adjustments.next().is_some()
                             {
                                 return Ok(None);
@@ -396,22 +393,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         pats.clear();
         if !rows.is_empty() {
             whole.clear();
+            let captures = self.captures.get(rows.clone()).ok_or(CheckError::Malformed(Malformed::Expr(body)))?;
             for &(p, mode) in inherited {
-                if let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat) {
-                    if self.captures[rows.start + i].2 == mode {
-                        whole.insert(p);
+                if let Ok(i) = captures.binary_search_by_key(&p, |&(_, pat, _)| pat) {
+                    if captures.get(i).ok_or(CheckError::Malformed(Malformed::Pat(p)))?.2 == mode && !whole.insert_checked(p) {
+                        return Err(CheckError::Malformed(Malformed::Pat(p)).into());
                     }
                 }
             }
             self.mark_whole_capture(capture, rows, body, None, whole)?;
         }
-        let needs_places = self.captures[rows.clone()].iter().any(|&(_, p, _)| !whole.contains(p));
+        let needs_places = self.captures.get(rows.clone()).ok_or(CheckError::Malformed(Malformed::Expr(body)))?
+            .iter().any(|&(_, p, _)| !whole.contains(p));
         exprs.push(body);
         let mut steps = 0;
         let mut suspends = false;
         while let Some(e) = exprs.pop() {
             steps += 1;
-            if steps > self.body.exprs.len() {
+            if steps > self.body.exprs.len() || exprs.len() > self.body.exprs.len().saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             if self.body.verification_block(e) {
@@ -516,8 +515,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             pats.clear();
             self.expr_children(e, exprs, pats)?;
         }
-        for i in rows.clone() {
-            let p = self.captures[i].1;
+        for &(_, p, _) in self.captures.get(rows.clone()).ok_or(CheckError::Malformed(Malformed::Expr(body)))? {
             if !whole.contains(p) {
                 return Ok(None);
             }
@@ -537,13 +535,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if capture == Capture::Move {
             // The use may be written through parentheses or explicit dereferences.
             // A field reached without dereferencing its base can be disjoint.
-            for _ in 0..=self.body.exprs.len() {
+            for step in 0..=self.body.exprs.len() {
+                if step == self.body.exprs.len() {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
                 let expr = self.body.expr(place)?;
                 if let Expr::Paren(inner) | Expr::Unary { op: crate::body::UnOp::Deref, operand: inner } = expr {
                     place = inner;
                 } else if let Expr::Field { base, .. } | Expr::TupleField { base, .. } = expr {
                     let kinds = self.adjust.column::<1>();
-                    if !self.adjust.rows_rev(base).any(|i| matches!(kinds[i], crate::columns::AdjustKind::Deref { .. })) {
+                    if !self.adjust.rows_rev(base).any(|i| matches!(kinds.get(i), Some(crate::columns::AdjustKind::Deref { .. }))) {
                         break;
                     }
                     place = base;
@@ -553,14 +554,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         let Expr::Local(p) = self.body.expr(place)? else { return Ok(()) };
-        let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat) else { return Ok(()) };
+        let malformed = CheckError::Malformed(Malformed::Pat(p));
+        let captures = self.captures.get(rows.clone()).ok_or(malformed)?;
+        let Ok(i) = captures.binary_search_by_key(&p, |&(_, pat, _)| pat) else { return Ok(()) };
+        let actual = captures.get(i).ok_or(malformed)?.2;
         // A move capture ends before the first dereference. The receiver of
         // `move || shared.lock()` is the owned smart pointer, even though the
         // method expects a reference to its target. The same holds for a
         // by-value argument that undergoes a coercion.
         if capture == Capture::Move {
-            if self.captures[rows.start + i].2 == CaptureKind::ByValue {
-                whole.insert(p);
+            if actual == CaptureKind::ByValue && !whole.insert_checked(p) {
+                return Err(malformed.into());
             }
             return Ok(());
         }
@@ -569,23 +573,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // precision proof. Builtin reborrows through references do too.
         let is_deref_borrow = {
             let kinds = self.adjust.column::<1>();
-            let mut rev_steps = self.adjust.rows_rev(value).map(|idx| kinds[idx]);
-            matches!(rev_steps.next(), Some(crate::columns::AdjustKind::Borrow { raw: false, mutbl: Mutbl::Not, .. }))
-                && matches!(rev_steps.last(), Some(crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) }))
+            let mut rev_steps = self.adjust.rows_rev(value).map(|idx| kinds.get(idx));
+            matches!(rev_steps.next(), Some(Some(crate::columns::AdjustKind::Borrow { raw: false, mutbl: Mutbl::Not, .. })))
+                && matches!(rev_steps.last(), Some(Some(crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) })))
         };
         if is_deref_borrow && borrow.is_none() {
             let local = self.checked_local_ty(p)?;
             let ty = self.ty.shallow_resolve(local);
             if let TyView::Adt(adt, _) = self.view(ty) {
-                if self.lang(LangItem::OwnedBox)? != Some(adt) && self.captures[rows.start + i].2 == CaptureKind::ByRef {
-                    whole.insert(p);
+                if self.lang(LangItem::OwnedBox)? != Some(adt) && actual == CaptureKind::ByRef && !whole.insert_checked(p) {
+                    return Err(malformed.into());
                 }
             }
             return Ok(());
         }
         let kinds = self.adjust.column::<1>();
         for idx in self.adjust.rows_rev(value) {
-            let adjustment = kinds[idx];
+            let &adjustment = kinds.get(idx).ok_or(CheckError::Malformed(Malformed::Expr(value)))?;
             // Borrowing the unprojected receiver still uses the entire binding. An
             // autoderef, unsizing, or other coercion needs the adjusted place instead.
             let crate::columns::AdjustKind::Borrow { mutbl, raw: false, .. } = adjustment else { return Ok(()) };
@@ -601,7 +605,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             (Capture::Ref, None) if self.block_moved_out(value)? => CaptureKind::ByValue,
             (Capture::Ref, None) => CaptureKind::ByRef,
         };
-        if self.captures[rows.start + i].2 == mode {
+        if actual == mode {
             if !whole.insert_checked(p) {
                 return Err(CheckError::Malformed(Malformed::Pat(p)).into());
             }

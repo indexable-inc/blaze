@@ -37,6 +37,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// ([`CheckError::TraitDefaultsNotKnown`]), never inferred: inferring is the wrong answer
     /// above, not a weaker one.
     pub(crate) fn qpath_trait_args(&mut self, tr: ItemKey, def: &TraitDef<'_>, self_ty: Ty, cause: Cause) -> Result<TyList, Stop> {
+        if def.generics > super::lit_path::MAX_PATH_ARGS {
+            return Err(CheckError::Limit(crate::error::Limit::Table).into());
+        }
         let after_self = def.generics.saturating_sub(1);
         if after_self == 0 {
             return self.mk_list(&[self_ty]);
@@ -52,8 +55,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let consts = self.reads.const_params(tr)?;
         let mut args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(def.generics as usize, self.alloc);
         args.push(self_ty);
-        for (at, default) in defaults.iter().enumerate() {
-            let i = at as u32 + 1;
+        for (i, default) in (1..def.generics).zip(defaults.iter()) {
             let t = match *default {
                 Some(d) => {
                     let before = self.mk_list(&args)?;
