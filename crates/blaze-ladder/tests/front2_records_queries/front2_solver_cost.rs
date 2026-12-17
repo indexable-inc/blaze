@@ -161,7 +161,7 @@ struct Mono(Instant);
 
 impl Clock for Mono {
     fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
+        u64::try_from(self.0.elapsed().as_nanos()).expect("elapsed nanos fit u64")
     }
 }
 

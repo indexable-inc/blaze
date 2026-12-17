@@ -170,13 +170,13 @@ fn manifest_statics_evaluate() {
     // The `params` half: the relocation whose target is the one-`Param` array (PARAM's bytes).
     let params_reloc = root.relocs.iter().copied().find_map(|(at, target)| {
         let DataTarget::Local(n) = target else { return None };
-        let array = manifest.get(n as usize)?;
+        let array = manifest.get(usize::try_from(n).expect("manifest offset"))?;
         (array.bytes == param[0].bytes).then_some((at, array))
     });
     let (at, array) = params_reloc.unwrap_or_else(|| panic!("MANIFEST's root points at an array holding PARAM's bytes; relocs at {:?}", offsets(root)));
     let half = at - at % 16;
     let len_at = half + if at % 16 == 0 { 8 } else { 0 };
-    assert_eq!(le8(&root.bytes, len_at as usize), 1, "MANIFEST's `params` slice holds one `Param`");
+    assert_eq!(le8(&root.bytes, usize::try_from(len_at).expect("manifest offset")), 1, "MANIFEST's `params` slice holds one `Param`");
     // The `defaults` half: `&[]`, length 0 (whichever of its two words is the length).
     let other = if half == 0 { 16usize } else { 0 };
     assert!(
@@ -187,7 +187,7 @@ fn manifest_statics_evaluate() {
     assert_eq!(array.bytes, param[0].bytes, "MANIFEST's one `Param` is PARAM");
     let name = array.relocs.iter().find_map(|(_, t)| {
         let DataTarget::Local(n) = t else { return None };
-        Some(&manifest[*n as usize])
+        Some(&manifest[usize::try_from(*n).expect("manifest offset")])
     });
     let name = name.unwrap_or_else(|| panic!("the `Param`'s name points into MANIFEST's record"));
     assert_eq!(&name.bytes[..], b"out", "`stringify!(out)` is \"out\"");

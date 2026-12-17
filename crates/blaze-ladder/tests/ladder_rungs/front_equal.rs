@@ -522,7 +522,7 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
             }
             let idx = self.got_values.len();
             assert!(idx < self.got_cap, "GOT capacity exceeded");
-            let slot = self.got_base + (idx as u64) * 8;
+            let slot = self.got_base + u64::try_from(idx).expect("GOT slot") * 8;
             self.got_slots.insert(target, slot);
             self.got_values.push((slot, val));
             Ok(slot)
@@ -547,8 +547,8 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
     let mut homes: HashMap<Target, u64> = HashMap::new();
     let mut data = Vec::new();
     for (symbol, datum) in statics {
-        let mapping = Code::map(align_up(datum.len() as usize, page)).unwrap();
-        homes.insert(Target { space: Space::Static, symbol }, mapping.base() as u64);
+        let mapping = Code::map(align_up(usize::try_from(datum.len()).expect("datum length"), page)).unwrap();
+        homes.insert(Target { space: Space::Static, symbol }, u64::try_from(mapping.base()).expect("code address or offset"));
         data.push((symbol, datum, mapping));
     }
     let got_cap = walk.len().max(16).checked_mul(4).expect("fixture GOT capacity");
@@ -562,14 +562,14 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
         layout.push((c_off, r_off));
     }
     let mut memory = Code::map(align_up(off, page)).unwrap();
-    let base = memory.base() as u64;
+    let base = u64::try_from(memory.base()).expect("code address or offset");
     for (i, &(symbol, _)) in members.iter().enumerate() {
-        homes.insert(Target { space: Space::Func, symbol }, base + layout[i].0 as u64);
+        homes.insert(Target { space: Space::Func, symbol }, base + u64::try_from(layout[i].0).expect("code address or offset"));
     }
     let mut table = Table { homes, got_base: base, got_slots: HashMap::new(), got_values: Vec::new(), got_cap };
     for (symbol, datum, mapping) in &mut data {
         let mut bytes = vec![0; datum.bytes().len()];
-        blaze_code::datum::fill(datum, *symbol, mapping.base() as u64, &mut table, &mut bytes).unwrap();
+        blaze_code::datum::fill(datum, *symbol, u64::try_from(mapping.base()).expect("code address or offset"), &mut table, &mut bytes).unwrap();
         mapping.write(0, &bytes).unwrap();
     }
     for (i, &(symbol, view)) in members.iter().enumerate() {
@@ -586,7 +586,7 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
         blaze_tier::record::place_resolved(
             &view,
             symbol,
-            At { code: base + c_off as u64, relro: base + r_off as u64 },
+            At { code: base + u64::try_from(c_off).expect("code address or offset"), relro: base + u64::try_from(r_off).expect("code address or offset") },
             &mut table,
             &mut code,
             &mut relro,
@@ -599,12 +599,12 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
         }
     }
     for &(slot, val) in &table.got_values {
-        memory.write((slot - base) as usize, &val.to_le_bytes()).unwrap();
+        memory.write(usize::try_from(slot - base).expect("GOT offset"), &val.to_le_bytes()).unwrap();
     }
     let entry = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
     // SAFETY: row zero is the exported extern "C-unwind" fn main() -> i32 in
     // each fixture. All its imports have been bound and all mappings live across the call.
-    let main: extern "C-unwind" fn() -> i32 = unsafe { std::mem::transmute(entry as usize) };
+    let main: extern "C-unwind" fn() -> i32 = unsafe { std::mem::transmute(usize::try_from(entry).expect("entry address")) };
     main()
 }
 

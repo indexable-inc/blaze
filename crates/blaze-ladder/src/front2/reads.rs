@@ -311,7 +311,7 @@ impl core::hash::Hasher for Fixed {
         self.write(&v.to_le_bytes());
     }
     fn write_usize(&mut self, v: usize) {
-        self.write(&(v as u64).to_le_bytes());
+        self.write(&blaze_own::Int::widen_to::<u64>(v).to_le_bytes());
     }
     fn write_i8(&mut self, v: i8) {
         self.write(&v.to_le_bytes());
@@ -329,7 +329,7 @@ impl core::hash::Hasher for Fixed {
         self.write(&v.to_le_bytes());
     }
     fn write_isize(&mut self, v: isize) {
-        self.write(&(v as i64).to_le_bytes());
+        self.write(&blaze_own::Int::widen_to::<i64>(v).to_le_bytes());
     }
     fn finish(&self) -> u64 {
         self.0.finish()
@@ -365,7 +365,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
             if written.scope != scope || written.lang.is_some() || written.inferred_enum {
                 return Err(ReadsError::UnnamedPath(q));
             }
-            let (start, len) = (written.segments.start as usize, written.segments.len as usize);
+            let (start, len) = (blaze_own::blaze_int::idx(written.segments.start), blaze_own::blaze_int::idx(written.segments.len));
             let names = start.checked_add(len).and_then(|end| segments.get(start..end)).ok_or(ReadsError::UnnamedPath(q))?;
             let mut h = StableHasher::new(NAME_DOMAIN);
             h.u32(scope.0);

@@ -132,7 +132,7 @@ fn verdict_text(v: &BodyVerdict<'_>) -> String {
 fn chain_without_parents(_outline: &Outline<'_>, item: &Item, text: &str) -> ContentId {
     let mut h = Hasher::new(CHAIN_DOMAIN);
     let name = item.name.map_or("", |range| item.text(text, range));
-    h.update(&[item.kind().byte()]).update(&(name.len() as u32).to_le_bytes()).update(name.as_bytes()).update(&item.disambiguator.to_le_bytes());
+    h.update(&[item.kind().byte()]).update(&u32::try_from(name.len()).expect("name length").to_le_bytes()).update(name.as_bytes()).update(&item.disambiguator.to_le_bytes());
     if item.name.is_none() {
         h.update(&head_of(item).0);
     }
@@ -196,7 +196,7 @@ fn compare(label: &str, files: &[(String, String)]) -> Compared {
                 );
             }
         }
-        assert_eq!(rows.len() + unplaced as usize, listed.len(), "{label}: every listed body is indexed or counted unplaced");
+        assert_eq!(rows.len() + usize::try_from(unplaced).expect("unplaced count"), listed.len(), "{label}: every listed body is indexed or counted unplaced");
         // The unplaced bodies by name and place: a body with no outline entry must be one a macro
         // wrote (its place an expansion), never one of the file's that lost its entry.
         let unplaced_bodies: Vec<String> = world
@@ -293,7 +293,7 @@ fn compare(label: &str, files: &[(String, String)]) -> Compared {
 fn a_world_over_records_checks_every_body_as_the_solved_names_do() {
     let files = [("src/main.rs".to_string(), MAIN.to_string())];
     let got = compare("hello", &files);
-    assert_eq!(got.bodies - got.unplaced as usize, 3, "three file-written bodies: `bad`, `A::get`, and `B::get`");
+    assert_eq!(got.bodies - usize::try_from(got.unplaced).expect("got.unplaced fits usize"), 3, "three file-written bodies: `bad`, `A::get`, and `B::get`");
     assert!(got.unplaced >= 1, "at least one unplaced body from std::main's expansion");
     assert!(
         got.unplaced_bodies.iter().all(|s| s.ends_with(" written by an expansion")),
@@ -303,7 +303,7 @@ fn a_world_over_records_checks_every_body_as_the_solved_names_do() {
     println!("PROJECT RECORDS: {} bodies, every verdict equal over both sources", got.bodies);
     println!(
         "BODY IDENTITY: {} bodies found by (file, chain) over both sources, {} unplaced ({})",
-        got.bodies - got.unplaced as usize,
+        got.bodies - usize::try_from(got.unplaced).expect("got.unplaced fits usize"),
         got.unplaced,
         got.unplaced_bodies.join(", ")
     );
@@ -365,7 +365,7 @@ pub fn sid() -> usize {
     ];
     let got = compare("multi_mounted_path", &files);
     // `a::Rig::f`, `b::Rig::f`, `a::sid`, `b::sid`, `A::get`, `B::get` (6 file-written fns).
-    assert_eq!(got.bodies - got.unplaced as usize, 6, "six file-written fns across both mounts of shared.rs plus A::get and B::get");
+    assert_eq!(got.bodies - usize::try_from(got.unplaced).expect("got.unplaced fits usize"), 6, "six file-written fns across both mounts of shared.rs plus A::get and B::get");
     // Negative control: broken chain without enclosing impl still refuses `A::get` vs `B::get`.
     let planted = got.planted.expect("the planted bug (a chain without its impl's part) must still collide `A::get` and `B::get`");
     assert!(planted.contains("have one item chain"), "the refusal names the collision: {planted}");

@@ -411,6 +411,7 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
     shown_file: OnceCell<Option<Covariant<'h, String>>>,
     module_path: Option<&'h str>,
+    blaze_edition: Option<edition::BlazeEdition>,
     cfg: CrateCfg<'h>,
     alloc: Alloc<'h>,
 }
@@ -463,6 +464,7 @@ impl<'h> BodyHost<'h> {
             placed: Lookup::new(placed),
             shown_file: OnceCell::new(),
             module_path: names.module_path(module),
+            blaze_edition: names.blaze_edition(krate),
             cfg: CrateCfg::of(names, krate, names.cfg_atoms(krate).unwrap_or(&[])),
             alloc,
         }
@@ -496,6 +498,10 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
 
     fn cfg_version_enabled(&self) -> bool {
         self.cfg.cfg_version
+    }
+
+    fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
+        self.blaze_edition
     }
 
     fn include(&self, written: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -696,8 +702,75 @@ mod tests {
             placed: Lookup::new(placed),
             shown_file: OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
+            blaze_edition: None,
             cfg: super::CrateCfg::atoms_only(&[("unix", None)]),
             alloc: blaze_own::testing::heap().alloc(),
+        }
+    }
+
+    #[test]
+    fn body_host_applies_the_callers_edition_to_rust_macros() {
+        use blaze_expand::{
+            BlazeEdition, Call, CallSite, DefAt, DefSite, Edition, ExpandError, Expanded,
+            Export, ForbiddenMacroKind, LocalInner, TokenStream, expand, lex,
+        };
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+
+        struct Caller;
+        impl<'a> SourceTexts<'a> for Caller {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                (krate == 0 && path == "/caller/lib.rs").then_some("#![no_core]\npub fn f() {}")
+            }
+        }
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("caller frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let site = CallSite::root(Edition::E2024);
+        let at = DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([1; 32])), module: None },
+            edition: site.edition,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        };
+        let def = MacroDefinition::rules(lex("() => { 7 }", site.edition, alloc).expect("rules"), at);
+        let args = TokenStream::new_in(alloc);
+        let call = Call::fn_like(&args, site);
+        for (manifest, expected) in [
+            ("2024", None),
+            ("blaze-2026.11", Some(BlazeEdition::Blaze2026_11)),
+            ("blaze-2027", Some(BlazeEdition::Blaze2027)),
+        ] {
+            let package = edition::PackageEdition::of_manifest(manifest).expect("edition");
+            let input = CrateInput {
+                name: "caller",
+                key: CrateItemKey(ContentId::of("caller", manifest.as_bytes())),
+                root: "/caller/lib.rs",
+                shown_from: "/caller/",
+                edition: Edition::E2024,
+                implicit: blaze_unit_graph::implicit(package, &blaze_unit_graph::UnitKind::Lib),
+                features: &[], deps: &[], cfg: &[], script: None,
+            };
+            let names = resolve_crates(&[input], Sysroot::default(), &Caller, &Serial, bump)
+                .expect("resolve caller");
+            let (item, module, _) = names.items(0)
+                .find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f"))
+                .expect("caller function");
+            let host = BodyHost::of(&names, None, 0, item, module, alloc);
+            assert_eq!(host.blaze_edition(), expected);
+            let result = expand(&def, &call, &host, alloc);
+            match expected {
+                Some(edition) => assert_eq!(result.err(), Some(ExpandError::MacrosForbiddenInBlazeEdition {
+                    edition, kind: ForbiddenMacroKind::MacroRules,
+                })),
+                None => assert!(matches!(result, Ok(Expanded::Expansion(out))
+                    if !out.tokens.is_empty() && out.diagnostics.is_empty())),
+            }
         }
     }
 

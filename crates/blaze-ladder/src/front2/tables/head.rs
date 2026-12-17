@@ -3381,7 +3381,7 @@ mod freeze_scratch {
     static THREAD_TAG: u8 = 0;
 
     fn current_thread_tag() -> usize {
-        ptr::addr_of!(THREAD_TAG) as usize
+        ptr::addr_of!(THREAD_TAG).addr()
     }
 
     type Block = Result<NonNull<[u8]>, AllocError>;

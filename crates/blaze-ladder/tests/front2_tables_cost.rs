@@ -47,13 +47,13 @@ struct Counting;
 // SAFETY: every call is forwarded to `System` unchanged; only a counter is added.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        BYTES.fetch_add(blaze_own::Int::widen_to::<u64>(layout.size()), Ordering::Relaxed);
         // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        BYTES.fetch_add(blaze_own::Int::widen_to::<u64>(layout.size()), Ordering::Relaxed);
         // SAFETY: the same nonzero layout reaches the zeroing allocator.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -64,7 +64,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        BYTES.fetch_add(new_size.saturating_sub(layout.size()) as u64, Ordering::Relaxed);
+        BYTES.fetch_add(blaze_own::Int::widen_to::<u64>(new_size.saturating_sub(layout.size())), Ordering::Relaxed);
         // SAFETY: System owns this block and receives the original layout and requested size.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -77,7 +77,7 @@ struct Clock(Instant);
 
 impl Gauge for Clock {
     fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
+        u64::try_from(self.0.elapsed().as_nanos()).expect("elapsed nanos fit u64")
     }
 
     fn bytes(&self) -> u64 {
@@ -469,8 +469,7 @@ fn frame() -> &'static blaze_mem::Frame {
 fn parts(s: &Spent, n: u64) -> String {
     let n = n.max(1);
     let mut out = String::new();
-    for p in PARTS {
-        let i = p as usize;
+    for (i, p) in PARTS.into_iter().enumerate() {
         out.push_str(&format!(" {} {}us/{}KB", p.name(), s.ns[i] / 1000 / n, s.bytes[i] / 1024 / n));
         if matches!(p, blaze_ladder::front2::tables::cost::Part::Heads | blaze_ladder::front2::tables::cost::Part::Impls) {
             out.push_str(&format!("(x{})", s.entries[i] / n));
@@ -499,23 +498,16 @@ fn the_cost_of_one_body_by_part() {
 
 fn cost_of_one_body() {
     let mut said = String::new();
-    macro_rules! say {
-        ($($t:tt)*) => {{
-            let line = format!($($t)*);
-            println!("{line}");
-            said.push_str(&line);
-            said.push('\n');
-            // Kept as it is said: a crash still leaves the stages reached.
-            let _ = std::fs::write(std::env::temp_dir().join("front2_tables_cost.out"), &said);
-        }};
-    }
-    // A line for the file only (the queue cuts a long output before a failure's text).
-    macro_rules! note {
-        ($($t:tt)*) => {{
-            said.push_str(&format!($($t)*));
-            said.push('\n');
-        }};
-    }
+    let note = |said: &mut String, line: &str| {
+        said.push_str(line);
+        said.push('\n');
+    };
+    let say = |said: &mut String, line: &str| {
+        println!("{line}");
+        note(said, line);
+        // Keep each stage on disk in case the following stage crashes.
+        std::fs::write(std::env::temp_dir().join("front2_tables_cost.out"), said.as_bytes()).expect("record census progress");
+    };
     let home = std::env::var("HOME").expect("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
@@ -548,7 +540,7 @@ fn cost_of_one_body() {
         let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
         Box::leak(Box::new(Records::new(keys, load, log, frame(), g)))
     };
-    say!("SOLVED {} crates in {} ms", crate_names.len(), start.elapsed().as_millis());
+    say(&mut said, &format!("SOLVED {} crates in {} ms", crate_names.len(), start.elapsed().as_millis()));
 
     // Every crate's impl tables.
     let start = Instant::now();
@@ -560,7 +552,7 @@ fn cost_of_one_body() {
         tables.put(write_impl_tables(records, krate, &rows, g).unwrap_or_else(|e| panic!("`{}`'s impl tables: {e}", crate_names[krate])));
     }
     let tables: &'static TableSet<'static> = Box::leak(Box::new(tables));
-    say!("IMPL TABLES of {} crates in {} ms", crate_names.len(), start.elapsed().as_millis());
+    say(&mut said, &format!("IMPL TABLES of {} crates in {} ms", crate_names.len(), start.elapsed().as_millis()));
 
     // The program's bodies by item key (a member by its own key), in key order.
     let listing = ProjectWorld::from_records(records, frame(), lang, g).unwrap_or_else(|e| panic!("the world did not start: {e}"));
@@ -597,15 +589,15 @@ fn cost_of_one_body() {
     for (key, body) in bodies.iter() {
         let (before, t0) = (cost.spent(), Instant::now());
         let (verdict, borrows) = today.check_borrows(*body, g);
-        today_us.insert(*key, t0.elapsed().as_micros() as u64);
+        today_us.insert(*key, u64::try_from(t0.elapsed().as_micros()).expect("elapsed micros fit u64"));
         today_sum.add(&cost.spent().since(&before));
         if verdict.is_clean() && borrows.refused.is_none() && borrows.findings.is_empty() {
             today_clean += 1;
         }
     }
     let today_total = start.elapsed();
-    let n = bodies.len() as u64;
-    say!("TODAY {} bodies ({today_clean} clean) in {} ms: {} us a body;{}", bodies.len(), today_total.as_millis(), today_total.as_micros() as u64 / n, parts(&today_sum, n));
+    let n = u64::try_from(bodies.len()).expect("body count");
+    say(&mut said, &format!("TODAY {} bodies ({today_clean} clean) in {} ms: {} us a body;{}", bodies.len(), today_total.as_millis(), u64::try_from(today_total.as_micros()).expect("elapsed micros fit u64") / n, parts(&today_sum, n)));
 
     // 2. THE TASK: a fresh world per body over the view with the impl tables.
     let task_records = reader();
@@ -625,7 +617,7 @@ fn cost_of_one_body() {
         let body_frame = BodyFrame { frame: frame(), alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let (before, b0, t0) = (cost.spent(), BYTES.load(Ordering::Relaxed), Instant::now());
         let out = check_body(view, &task_of(*key), &body_frame, &NameMake, shared).unwrap_or_else(|e| panic!("the body task of {key:x}: {e}"));
-        let us = t0.elapsed().as_micros() as u64;
+        let us = u64::try_from(t0.elapsed().as_micros()).expect("elapsed micros fit u64");
         let bytes = BYTES.load(Ordering::Relaxed) - b0;
         let spent = cost.spent().since(&before);
         sum.add(&spent);
@@ -655,7 +647,7 @@ fn cost_of_one_body() {
             entry.0 += 1;
             entry.1 += ns;
         }
-        note!(
+        note(&mut said, &format!(
             "BODY {label}: task {us} us ({} KB), today {} us; {} reads, {} whole; failed {} findings {};{}",
             bytes / 1024,
             today_us.get(key).copied().unwrap_or(0),
@@ -664,21 +656,21 @@ fn cost_of_one_body() {
             out.done.failed,
             out.done.findings,
             parts(&spent, 1)
-        );
+        ));
     }
     let total = start.elapsed();
-    say!("TASK {} bodies ({clean} clean) in {} ms: {} us a body;{}", bodies.len(), total.as_millis(), total.as_micros() as u64 / n, parts(&sum, n));
+    say(&mut said, &format!("TASK {} bodies ({clean} clean) in {} ms: {} us a body;{}", bodies.len(), total.as_millis(), u64::try_from(total.as_micros()).expect("elapsed micros fit u64") / n, parts(&sum, n)));
     let named: u64 = sum.ns.iter().sum();
-    say!("TASK named parts {} us a body of {} us; unnamed {} us a body", named / 1000 / n, total.as_micros() as u64 / n, (total.as_nanos() as u64).saturating_sub(named) / 1000 / n);
+    say(&mut said, &format!("TASK named parts {} us a body of {} us; unnamed {} us a body", named / 1000 / n, u64::try_from(total.as_micros()).expect("elapsed micros fit u64") / n, (u64::try_from(total.as_nanos()).expect("elapsed nanos fit u64")).saturating_sub(named) / 1000 / n));
     let mut slow: Vec<(String, (u64, u64))> = slow.into_iter().collect();
     slow.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(&b.0)));
     for (want, (bodies_in, ns)) in slow.iter().take(12) {
-        say!("SLOW HEAD {want}: among the 4 costliest of {bodies_in} bodies, {} ms in all (inclusive)", ns / 1_000_000);
+        say(&mut said, &format!("SLOW HEAD {want}: among the 4 costliest of {bodies_in} bodies, {} ms in all (inclusive)", ns / 1_000_000));
     }
     let mut sections: Vec<(String, usize)> = whole_sections.into_iter().collect();
     sections.sort();
-    say!("WHOLE READS: {with_whole} of {} bodies read a whole section; by section {sections:?}", bodies.len());
-    say!("ANSWERS {answers:?}");
+    say(&mut said, &format!("WHOLE READS: {with_whole} of {} bodies read a whole section; by section {sections:?}", bodies.len()));
+    say(&mut said, &format!("ANSWERS {answers:?}"));
 
     // 3. THE SAME TASKS with a trait made again after each need (heads.rs `NeedsMet::First`,
     //    the form before): equal bytes and read lists, body by body.
@@ -691,7 +683,7 @@ fn cost_of_one_body() {
         let label = NamesSource::name_of(task_records, *key).unwrap_or("?");
         if out.bytes.as_slice() != bytes.as_slice() {
             differ.push(format!("`{label}` answer"));
-            note!("DIFFER `{label}` all:\n{}\nfirst:\n{}", String::from_utf8_lossy(bytes), String::from_utf8_lossy(&out.bytes));
+            note(&mut said, &format!("DIFFER `{label}` all:\n{}\nfirst:\n{}", String::from_utf8_lossy(bytes), String::from_utf8_lossy(&out.bytes)));
         }
         if &format!("{:?}", out.done.reads) != reads {
             let first: Vec<String> = out.reads.iter().map(|r| format!("{r:?}")).collect();
@@ -702,10 +694,10 @@ fn cost_of_one_body() {
             // made in its own store, so it moves with which heads were made on the way; the
             // answers do not. Counted, not asserted, until frozen heads replace the store.
             reads_differ.push(format!("`{label}` +{} -{}", only_all.len(), only_first.len()));
-            note!("READS DIFFER `{label}`: only when all needs are met {only_all:?}; only one at a time {only_first:?}");
+            note(&mut said, &format!("READS DIFFER `{label}`: only when all needs are met {only_all:?}; only one at a time {only_first:?}"));
         }
     }
-    say!("NEEDS ONE AT A TIME: {} bodies in {} ms; answers differ: {differ:?}; read lists differ (reads only with all needs met +, only one at a time -): {reads_differ:?}", kept_outs.len(), start.elapsed().as_millis());
+    say(&mut said, &format!("NEEDS ONE AT A TIME: {} bodies in {} ms; answers differ: {differ:?}; read lists differ (reads only with all needs met +, only one at a time -): {reads_differ:?}", kept_outs.len(), start.elapsed().as_millis()));
 
     // 3b. SHARED GOALS (blaze-solve share.rs, plan row A4): the same tasks over ONE request's
     //     table of trait goals, forward and reversed, THE AUDIT ON (every hit solved again in
@@ -725,7 +717,6 @@ fn cost_of_one_body() {
             let out = check_body(view, &task_of(*key), &body_frame, &NameMake, shared).unwrap_or_else(|e| panic!("the body task of {key:x}: {e}"));
             let label = NamesSource::name_of(task_records, *key).unwrap_or("?").to_string();
             if out.bytes.as_slice() != bytes.as_slice() {
-                // (Printed plainly: `note!` holds the said-so-far buffer, which the lines after this closure also write.)
                 println!("SHARED DIFFER `{label}`:\n{}\nalone:\n{}", String::from_utf8_lossy(&out.bytes), String::from_utf8_lossy(bytes));
                 differ.push(label.clone());
             }
@@ -739,16 +730,16 @@ fn cost_of_one_body() {
     let (fwd_differ, fwd_rows, fwd_hits) = shared_pass(audit, false);
     let (rev_differ, rev_rows, rev_hits) = shared_pass(audit, true);
     let hits: usize = fwd_hits.iter().map(|h| h.1).sum();
-    say!("SHARED GOALS (audit on): {} bodies forward and reversed in {} ms; {fwd_rows} goals put forward, {rev_rows} reversed; {hits} hits forward, {} reversed",
-        kept_outs.len(), start.elapsed().as_millis(), rev_hits.iter().map(|h| h.1).sum::<usize>());
+    say(&mut said, &format!("SHARED GOALS (audit on): {} bodies forward and reversed in {} ms; {fwd_rows} goals put forward, {rev_rows} reversed; {hits} hits forward, {} reversed",
+        kept_outs.len(), start.elapsed().as_millis(), rev_hits.iter().map(|h| h.1).sum::<usize>()));
     for (label, n) in fwd_hits.iter().filter(|h| h.1 != 0) {
-        say!("SHARED BODY `{label}`: {n} goals taken from the table forward");
+        say(&mut said, &format!("SHARED BODY `{label}`: {n} goals taken from the table forward"));
     }
     assert!(fwd_differ.is_empty() && rev_differ.is_empty(), "shared goals changed answers: forward {fwd_differ:?}, reversed {rev_differ:?}");
     assert!(hits > 0, "no body took a shared goal: the table is not reached");
     let plant = blaze_solve::share::ShareOpts { audit: true, plant_hit_without_read: true, ..Default::default() };
     let (plant_differ, _, _) = shared_pass(plant, false);
-    say!("SHARED PLANT (a hit without its read, audit on): bodies refused {plant_differ:?}");
+    say(&mut said, &format!("SHARED PLANT (a hit without its read, audit on): bodies refused {plant_differ:?}"));
     assert!(!plant_differ.is_empty(), "the audit missed the planted hit without its read");
 
     // 4. SEEDED: the request's heads frozen ONCE (lane FJ's `SeededHeads`, each item lowered
@@ -774,7 +765,7 @@ fn cost_of_one_body() {
         let body_frame = BodyFrame { frame: frame(), alloc: g, plant_drop: None, cost: None, needs: NeedsMet::All, heads: Some(freezing), sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         if let Err(e) = check_body(view, &task_of(*key), &body_frame, &NameMake, shared) {
             let label = NamesSource::name_of(task_records, *key).unwrap_or("?");
-            note!("SEED REFUSED `{label}`: {e}");
+            note(&mut said, &format!("SEED REFUSED `{label}`: {e}"));
             refused.insert(*key, e.to_string());
         }
     }
@@ -785,19 +776,19 @@ fn cost_of_one_body() {
     }
     let mut reasons: Vec<(String, usize)> = reasons.into_iter().collect();
     reasons.sort();
-    say!("SEED REFUSED {} of {} bodies (record form limits); by reason {reasons:?}", refused.len(), kept_outs.len());
+    say(&mut said, &format!("SEED REFUSED {} of {} bodies (record form limits); by reason {reasons:?}", refused.len(), kept_outs.len()));
     let frozen: &'static FrozenTable<'static> = Box::leak(Box::new(FrozenTable::of(freezing, g).unwrap_or_else(|e| panic!("the frozen table: {e:?}"))));
     // Read through the BODIES' own names, not the freezer's: one table of frozen bytes serves
     // every reader (seeds.rs `TableView`).
     let table: &'static TableView<'static, 'static, &'static Records<'static>> = Box::leak(Box::new(frozen.view(task_records)));
     let (froze_lowered, reentered, attempts) = { let h = freezing.heads.borrow(); (h.lowered, h.reentered, h.attempts) };
-    say!("FREEZE ONCE: {} cells in {} ms ({} wants lowered in all, {} met up the stack, {attempts} freeze attempts)", frozen.len(), start.elapsed().as_millis(), froze_lowered, reentered);
+    say(&mut said, &format!("FREEZE ONCE: {} cells in {} ms ({} wants lowered in all, {} met up the stack, {attempts} freeze attempts)", frozen.len(), start.elapsed().as_millis(), froze_lowered, reentered));
     let (mut seeded_sum, mut seeded_differ, mut seeded_wrong) = (Spent::default(), Vec::new(), Vec::new());
     let mut seeded_gaps: HashMap<String, usize> = HashMap::new();
     // The seeded bodies that answer as lowered: their cost alone, and today's (one world) for them.
     let (mut equal_sum, mut equal_n, mut equal_us, mut lowered_us) = (Spent::default(), 0u64, 0u64, 0u64);
     let start = Instant::now();
-    let seeded_n = (kept_outs.len() - refused.len()) as u64;
+    let seeded_n = u64::try_from(kept_outs.len() - refused.len()).expect("body count");
     // Per seeded body: its rounds, the heads it asked (imports on the spot and between rounds,
     // `Part::Heads` entries) and its impl questions filed (`Part::Impls` entries), its name.
     let mut per_body: Vec<(u64, u64, u64, String)> = Vec::new();
@@ -811,13 +802,13 @@ fn cost_of_one_body() {
             use blaze_ladder::front2::tables::cost::Part;
             let label = NamesSource::name_of(task_records, *key).unwrap_or("?").to_string();
             let (heads, impls) = (spent.entries[Part::Heads as usize], spent.entries[Part::Impls as usize]);
-            say!("SEEDED BODY `{label}`: rounds {} heads asked {heads} impl questions {impls}", spent.rounds);
+            say(&mut said, &format!("SEEDED BODY `{label}`: rounds {} heads asked {heads} impl questions {impls}", spent.rounds));
             per_body.push((spent.rounds, heads, impls, label));
         }
         if out.bytes.as_slice() == bytes.as_slice() {
             equal_sum.add(&spent);
             equal_n += 1;
-            equal_us += t0.elapsed().as_micros() as u64;
+            equal_us += u64::try_from(t0.elapsed().as_micros()).expect("elapsed micros fit u64");
             lowered_us += today_us.get(key).copied().unwrap_or(0);
         }
         if out.bytes.as_slice() != bytes.as_slice() {
@@ -831,7 +822,7 @@ fn cost_of_one_body() {
             let gap = text.split("gaps [").nth(1).map(|g| g.split(['{', '(', ']']).take(3).collect::<Vec<_>>().join("/")).unwrap_or_default();
             *seeded_gaps.entry(gap).or_default() += 1;
             seeded_differ.push(format!("`{label}`"));
-            note!("SEEDED DIFFER `{label}` lowered:\n{}\nseeded:\n{}", String::from_utf8_lossy(bytes), String::from_utf8_lossy(&out.bytes));
+            note(&mut said, &format!("SEEDED DIFFER `{label}` lowered:\n{}\nseeded:\n{}", String::from_utf8_lossy(bytes), String::from_utf8_lossy(&out.bytes)));
         }
     }
     let total = start.elapsed();
@@ -842,23 +833,23 @@ fn cost_of_one_body() {
         }
         let most = |f: fn(&(u64, u64, u64, String)) -> u64| per_body.iter().map(f).max().unwrap_or(0);
         let sum = |f: fn(&(u64, u64, u64, String)) -> u64| per_body.iter().map(f).sum::<u64>();
-        let n = per_body.len().max(1) as u64;
+        let n = u64::try_from(per_body.len().max(1)).expect("body count");
         let mut over: Vec<&(u64, u64, u64, String)> = per_body.iter().filter(|b| b.0 > 1).collect();
         over.sort_by(|a, b| b.0.cmp(&a.0).then(a.3.cmp(&b.3)));
         let over: Vec<String> = over.iter().take(8).map(|b| format!("`{}` {} rounds {} heads {} impls", b.3, b.0, b.1, b.2)).collect();
-        say!(
+        say(&mut said, &format!(
             "SEEDED ROUNDS a body (rounds: bodies) {by_rounds:?}; heads asked a body {} (most {}); impl questions a body {} (most {}); most rounds: {over:?}",
             sum(|b| b.1) / n,
             most(|b| b.1),
             sum(|b| b.2) / n,
             most(|b| b.2)
-        );
+        ));
     }
-    say!("SEEDED {seeded_n} bodies in {} ms: {} us a body;{}", total.as_millis(), total.as_micros() as u64 / seeded_n.max(1), parts(&seeded_sum, seeded_n));
-    say!("SEEDED EQUAL {equal_n} bodies: {} us a body (today's one world: {} us a body for the same);{}", equal_us / equal_n.max(1), lowered_us / equal_n.max(1), parts(&equal_sum, equal_n));
+    say(&mut said, &format!("SEEDED {seeded_n} bodies in {} ms: {} us a body;{}", total.as_millis(), u64::try_from(total.as_micros()).expect("elapsed micros fit u64") / seeded_n.max(1), parts(&seeded_sum, seeded_n)));
+    say(&mut said, &format!("SEEDED EQUAL {equal_n} bodies: {} us a body (today's one world: {} us a body for the same);{}", equal_us / equal_n.max(1), lowered_us / equal_n.max(1), parts(&equal_sum, equal_n)));
     let mut seeded_gaps: Vec<(String, usize)> = seeded_gaps.into_iter().collect();
     seeded_gaps.sort();
-    say!("SEEDED answers differ from the lowering task: {} of {seeded_n} (each a refusal, by first gap {seeded_gaps:?}): {seeded_differ:?}; a different clean answer: {seeded_wrong:?}", seeded_differ.len());
+    say(&mut said, &format!("SEEDED answers differ from the lowering task: {} of {seeded_n} (each a refusal, by first gap {seeded_gaps:?}): {seeded_differ:?}; a different clean answer: {seeded_wrong:?}", seeded_differ.len()));
 
     let out = std::env::temp_dir().join("front2_tables_cost.out");
     std::fs::write(&out, &said).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
@@ -884,7 +875,7 @@ fn cost_of_one_body() {
     assert!(!per_body.is_empty(), "no seeded body was checked");
     assert!(over.is_empty(), "{} of {} seeded bodies took other than one round: {over:?}", over.len(), per_body.len());
     let errors: Vec<String> = task_records.errors().iter().map(|e| e.to_string()).collect();
-    say!("RECORD ERRORS: {errors:?}");
+    say(&mut said, &format!("RECORD ERRORS: {errors:?}"));
     let out = std::env::temp_dir().join("front2_tables_cost.out");
     std::fs::write(&out, said).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
 }

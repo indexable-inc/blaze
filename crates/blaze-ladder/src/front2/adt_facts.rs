@@ -295,7 +295,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                                 let h = &mut current.input;
                                 h.tag(0xfa);
                                 hash_failed_type(h, tys, c.ty(), self.alloc);
-                                h.u64(c.as_slice().len() as u64);
+                                h.u64(blaze_own::Int::widen_to::<u64>(c.as_slice().len()));
                                 for &r in c.as_slice() {
                                     hash_region(h, r);
                                 }
@@ -1082,14 +1082,14 @@ fn lay_hashed<F: Arity + ?Sized>(
     h: &mut StableHasher, tys: tc::PTys<'_>, ty: tc::PTy, arity: &F,
     col: &[Region], laid: &mut Vec<LaidNode>, alloc: Alloc<'_>,
 ) -> Result<(), LaidError> {
-    h.u64(col.len() as u64);
+    h.u64(blaze_own::Int::widen_to::<u64>(col.len()));
     for &r in col {
         hash_region(h, r);
     }
     let lo = laid.len();
     let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
     let result = with alloc = alloc { lay_out(tys, ty, arity, len, laid) };
-    h.u64((laid.len() - lo) as u64);
+    h.u64(blaze_own::Int::widen_to::<u64>(laid.len() - lo));
     for node in laid.as_slice().get(lo..).ok_or(LaidError::Bound { ty })? {
         hash_node(h, node);
     }
@@ -1117,7 +1117,7 @@ fn hash_failed_type(h: &mut StableHasher, tys: tc::PTys<'_>, root: tc::PTy, allo
             h.u64(ordinal);
         } else if let Some(&node) = tys.get(ty) {
             h.tag(1);
-            let ordinal = seen.len() as u64;
+            let ordinal = blaze_own::Int::widen_to::<u64>(seen.len());
             seen.insert(ty.0, ordinal);
             tc::PTys::flat(&[tc::node_shape(node)], &[]).hash_into(h);
             if matches!(node, tc::PNode::Record(..)) {
@@ -1131,7 +1131,7 @@ fn hash_failed_type(h: &mut StableHasher, tys: tc::PTys<'_>, root: tc::PTy, allo
                     hash_table_error(h, error);
                 }
             }
-            h.u64((stack.len() - start) as u64);
+            h.u64(blaze_own::Int::widen_to::<u64>(stack.len() - start));
             if let Some(children) = stack.as_mut_slice().get_mut(start..) {
                 children.reverse();
             }
@@ -1347,7 +1347,7 @@ mod digest_tests {
         let mut input = AdtFactsInput::new_in(Alloc::global());
         input.adt(1, AdtLang::Plain, 1, 0);
         let tys = tc::PTys::flat(nodes, &[]);
-        let ty = tc::PTy((nodes.len() - 1) as u32);
+        let ty = tc::PTy(u32::try_from(nodes.len() - 1).expect("test node index"));
         match bound {
             Some(r) => input.declared_type(tys, &NoNominal, ty, col, r),
             None => input.field(tys, &NoNominal, ty, col),

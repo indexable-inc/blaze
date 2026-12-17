@@ -155,7 +155,7 @@ fn async_futures_are_send_by_their_witnesses() {
     assert!(d.text.contains("`r` (`Rc<u8>`) is held across `tick().await` by the async block"), "the held value, by name and type, and the await: {}", d.text.as_str());
     assert!(d.text.contains("(a negative impl)"), "the leaf: `Rc<u8>: Send` has a negative impl: {}", d.text.as_str());
     let item = SOURCE.lines().find(|l| l.starts_with("fn holds_rc_local")).expect("the fixture's line");
-    let at = |n: &blaze_ladder::front2::project::DiagNote| item.get(n.start as usize..n.end as usize);
+    let at = |n: &blaze_ladder::front2::project::DiagNote| item.get(usize::try_from(n.start).expect("source offset")..usize::try_from(n.end).expect("source offset"));
     let held: Vec<_> = d.notes.iter().filter(|n| n.what == blaze_ladder::front2::project::NoteKind::HeldValue).filter_map(at).collect();
     let across: Vec<_> = d.notes.iter().filter(|n| n.what == blaze_ladder::front2::project::NoteKind::HeldAcross).filter_map(at).collect();
     assert_eq!(held, ["r"], "the note of the held value is the binding `r`: {:?}", d.notes);

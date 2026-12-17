@@ -93,7 +93,7 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     let atoms = names.cfg_atoms(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the cfg of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let edition = names.edition_of(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the edition of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let scoped = ScopedBy { names, module, prepared: None, blocks: None }.with_owner(owner);
-    let mut expand = ByName::with_names(&scoped, NoHost, alloc);
+    let mut expand = ByName::with_names(&scoped, NoHost(names.blaze_edition(krate)), alloc);
     // Each word of the type keeps the mark the item's text gives it (drive.md, "A token keeps
     // its mark"; blaze-zir `lower_type_text_expanding_marked`): a macro call's path is read
     // where its first word's mark says (pin-project-lite's `pin_project!` writes
@@ -122,6 +122,10 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
         None => blaze_zir::body::lower_type_text_expanding(text, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
     }
     .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
+    // Recovery can still produce a type root after a refused nested call.
+    if let Some(finding) = expand.findings().iter().find(|m| super::body::call_error(&m.why)) {
+        return Err(Why::TypeMacro(format!("`{text}`: {}", finding.why).into_boxed_str(), r));
+    }
     let root = lowered.view().type_root().ok_or_else(|| Why::TypeMacro(format!("`{text}` expanded to no type").into_boxed_str(), r))?;
     let marks_bytes = with alloc = alloc {
         lowered.view().expanded_marks().ok().flatten()

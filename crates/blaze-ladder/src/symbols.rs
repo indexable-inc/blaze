@@ -293,7 +293,7 @@ fn ty_hash(t: PTy) -> u64 {
 
 /// The slot `hash` starts at in a table of `len` (a power of two).
 fn slot_of(hash: u64, len: usize) -> usize {
-    ((hash ^ (hash >> 31)) as usize) & (len - 1)
+    blaze_own::Int::truncate_to::<usize>(hash ^ (hash >> 31)) & (len - 1)
 }
 
 /// The row of `slots` whose hash is `hash` and that `is` accepts, or the empty slot it would
@@ -305,7 +305,7 @@ fn probe(slots: &[u32], hash: u64, mut is: impl FnMut(usize) -> bool) -> Result<
         if n == 0 {
             return Err(at);
         }
-        let row = n as usize - 1;
+        let row = blaze_own::blaze_int::idx(n) - 1;
         if is(row) {
             return Ok(row);
         }
@@ -386,9 +386,9 @@ impl<'s> Forest<'s> {
         self.open(t, ground)?;
         let mut last = 0;
         while let Some(&f) = self.frames.last() {
-            let have = self.done.len().checked_sub(f.done_at as usize).ok_or(SymbolError::TableFull)?;
-            if have < f.kids_len as usize {
-                let at = (f.kids_at as usize).checked_add(have).ok_or(SymbolError::TableFull)?;
+            let have = self.done.len().checked_sub(blaze_own::blaze_int::idx(f.done_at)).ok_or(SymbolError::TableFull)?;
+            if have < blaze_own::blaze_int::idx(f.kids_len) {
+                let at = (blaze_own::blaze_int::idx(f.kids_at)).checked_add(have).ok_or(SymbolError::TableFull)?;
                 let child = *self.kids.get(at).ok_or(SymbolError::TableFull)?;
                 match self.memo_get(child) {
                     Some(node) => self.done.push(node),
@@ -400,13 +400,13 @@ impl<'s> Forest<'s> {
             self.node.clear();
             head(f.node, &mut self.node)?;
             self.node.extend_from_slice(&f.kids_len.to_le_bytes());
-            for &r in self.done.as_slice().get(f.done_at as usize..).ok_or(SymbolError::TableFull)? {
+            for &r in self.done.as_slice().get(blaze_own::blaze_int::idx(f.done_at)..).ok_or(SymbolError::TableFull)? {
                 self.node.extend_from_slice(&r.to_le_bytes());
             }
             let node = self.write(out, base)?;
             self.memo_put(f.ty, node)?;
-            self.kids.truncate(f.kids_at as usize);
-            self.done.truncate(f.done_at as usize);
+            self.kids.truncate(blaze_own::blaze_int::idx(f.kids_at));
+            self.done.truncate(blaze_own::blaze_int::idx(f.done_at));
             self.frames.pop();
             if !self.frames.is_empty() {
                 self.done.push(node);
@@ -442,7 +442,7 @@ impl<'s> Forest<'s> {
             let rows: &[(u32, u32)] = spans.as_slice();
             let at = move |row: usize| {
                 let &(start, len) = rows.get(row)?;
-                written.get(start as usize..start.checked_add(len)? as usize)
+                written.get(blaze_own::blaze_int::idx(start)..blaze_own::blaze_int::idx(start.checked_add(len)?))
             };
             // FNV-1a: fixed and seedless, it decides only where a node is looked for, never
             // what is written.
@@ -477,7 +477,7 @@ fn head(node: PNode, out: &mut CapVec<u8>) -> Result<(), SymbolError> using allo
         PNode::Char => out.push(1),
         PNode::Int(i) => out.extend_from_slice(&[2, i.code_u8()]),
         PNode::Uint(u) => out.extend_from_slice(&[3, u.code_u8()]),
-        PNode::Float(x) => out.extend_from_slice(&[4, x as u8]),
+        PNode::Float(x) => out.extend_from_slice(&[4, crate::front2::head_record::float_tag(x)]),
         PNode::Str => out.push(5),
         PNode::Never => out.push(6),
         PNode::Tuple(_) => out.push(7),
@@ -486,9 +486,9 @@ fn head(node: PNode, out: &mut CapVec<u8>) -> Result<(), SymbolError> using allo
             out.extend_from_slice(&s.0.to_le_bytes());
         }
         PNode::Union(_) => out.push(26),
-        PNode::Ref(m, _) => out.extend_from_slice(&[8, m as u8]),
+        PNode::Ref(m, _) => out.extend_from_slice(&[8, crate::front2::head_record::mutbl_tag(m)]),
         PNode::OutRef(_) => out.push(27),
-        PNode::Ptr(m, _) => out.extend_from_slice(&[9, m as u8]),
+        PNode::Ptr(m, _) => out.extend_from_slice(&[9, crate::front2::head_record::mutbl_tag(m)]),
         PNode::Array(..) => out.push(10),
         PNode::Slice(_) => out.push(11),
         PNode::Adt(k, _) => {
@@ -583,7 +583,7 @@ impl Reader<'_> {
     fn count(&mut self, least: usize) -> Result<u32, SymbolError> {
         let at = self.at;
         let n = self.u32()?;
-        if n as usize > self.left() / least {
+        if blaze_own::blaze_int::idx(n) > self.left() / least {
             return Err(SymbolError::Truncated { at });
         }
         Ok(n)
@@ -622,7 +622,7 @@ pub fn decode_instance(name: &[u8], ground: &mut PortableTys<'_>, scratch: Alloc
 fn decode_forest(r: &mut Reader<'_>, ground: &mut PortableTys<'_>) -> Result<List, SymbolError>
 using alloc: Alloc<'_> {
     let bytes = r.left();
-    let top = r.count(REF)? as usize;
+    let top = blaze_own::blaze_int::idx(r.count(REF)?);
     if top == 0 {
         return ground.intern_list(&[]).map_err(|_| SymbolError::TableFull);
     }
@@ -630,7 +630,7 @@ using alloc: Alloc<'_> {
     if bytes > NAME_MOST_BYTES || count > NAME_MOST_NODES {
         return Err(SymbolError::TooLarge { nodes: count, bytes });
     }
-    let mut nodes = guard(CapVec::with_capacity(count as usize), alloc);
+    let mut nodes = guard(CapVec::with_capacity(blaze_own::blaze_int::idx(count)), alloc);
     let mut kids = guard(CapVec::new(), alloc);
     for _ in 0..count {
         let at = r.at;
@@ -655,7 +655,7 @@ using alloc: Alloc<'_> {
         kids.0.clear();
         for _ in 0..want {
             let ref_at = r.at;
-            let k = r.u32()? as usize;
+            let k = blaze_own::blaze_int::idx(r.u32()?);
             kids.0.push(*nodes.0.get(k).ok_or(SymbolError::Ref { at: ref_at })?);
         }
         let t = intern_node(Open { tag, wide, name: name_part, ordinal }, &kids.0, ground)?;
@@ -664,7 +664,7 @@ using alloc: Alloc<'_> {
     let mut args = guard(CapVec::with_capacity(top), alloc);
     for _ in 0..top {
         let ref_at = r.at;
-        let k = r.u32()? as usize;
+        let k = blaze_own::blaze_int::idx(r.u32()?);
         args.0.push(*nodes.0.get(k).ok_or(SymbolError::Ref { at: ref_at })?);
     }
     ground.intern_list(&args.0).map_err(|_| SymbolError::TableFull)
@@ -831,14 +831,14 @@ mod tests {
     /// The nodes of `t`'s TREE (form 1 wrote each), counted over the DAG with a memo: the
     /// control the forest is measured against.
     fn tree_nodes(ground: PTys<'_>, t: PTy, memo: &mut [Option<u128>], scratch: Alloc<'_>) -> u128 {
-        if let Some(n) = memo[t.0 as usize] {
+        if let Some(n) = memo[blaze_own::blaze_int::idx(t.0)] {
             return n;
         }
         let node = ground.node(t).expect("a ground type");
         let mut kids = guard(CapVec::new(), scratch);
         ground.children_of(node, &mut ExtendScratch(&mut kids.0, scratch)).expect("its children");
         let n = 1 + kids.0.iter().map(|&k| tree_nodes(ground, k, memo, scratch)).sum::<u128>();
-        memo[t.0 as usize] = Some(n);
+        memo[blaze_own::blaze_int::idx(t.0)] = Some(n);
         n
     }
 

@@ -123,7 +123,7 @@ impl RowPath {
             if let Some((enum_, index)) = names.variant_of(lib) {
                 let name = names
                     .variants(enum_)
-                    .and_then(|vs| vs.get(index as usize))
+                    .and_then(|vs| vs.get(blaze_own::blaze_int::idx(index)))
                     .map(|v| v.name)
                     .ok_or_else(|| refuse_at(at, "a variant whose enum's variant list the names source does not give at its index"))?;
                 segments.push(String::from(name));

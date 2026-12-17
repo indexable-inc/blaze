@@ -296,16 +296,16 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     let pos = |key: blaze_id::ItemKey, text: &str| -> (u32, u32, u32, String) {
         let mut k = key;
         let mut inner: Option<u32> = None;
-        let mut sub_text = text.as_ptr() as usize;
+        let mut sub_text = text.as_ptr().addr();
         for _ in 0..16 {
             let Some(p) = names.place(k) else { break };
             let Some((base, _)) = cn.outline_at(p.at) else { break };
-            let b = base.as_ptr() as usize;
-            let off = if sub_text >= b && sub_text <= b + base.len() { (sub_text - b) as u32 } else { 0 };
+            let b = base.as_ptr().addr();
+            let off = if sub_text >= b && sub_text <= b + base.len() { u32::try_from(sub_text - b).expect("source offset") } else { 0 };
             match p.at {
                 At::File(f) => {
-                    let line = base.as_bytes()[..off as usize].iter().filter(|c| **c == b'\n').count() + 1;
-                    let path = cn.files.get(f as usize).map_or("?", |s| s.path);
+                    let line = base.as_bytes()[..usize::try_from(off).expect("source offset")].iter().filter(|c| **c == b'\n').count() + 1;
+                    let path = cn.files.get(usize::try_from(f).expect("file index")).map_or("?", |s| s.path);
                     let shown = match inner {
                         Some(i) => format!("{path}:{line} (in a macro expansion, offset {i})"),
                         None => format!("{path}:{line}"),
@@ -315,7 +315,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                 At::Expansion(call) => {
                     inner.get_or_insert(off);
                     k = call;
-                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr() as usize);
+                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr().addr());
                 }
             }
         }
@@ -517,7 +517,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
         if slot.2.len() < EXAMPLES {
             let text = match (base_text(names, x), x.range) {
                 (Some(t), Some(rg)) if rg.end == 0 => format!("(no range; item: {})", short(t, 60)),
-                (Some(t), Some(rg)) => t.get(rg.start as usize..rg.end as usize).map_or_else(|| format!("(range {}..{} past the item's text)", rg.start, rg.end), |s| format!("`{}`", short(s, 80))),
+                (Some(t), Some(rg)) => t.get(usize::try_from(rg.start).expect("source offset")..usize::try_from(rg.end).expect("source offset")).map_or_else(|| format!("(range {}..{} past the item's text)", rg.start, rg.end), |s| format!("`{}`", short(s, 80))),
                 (None, _) | (Some(_), None) => "(no range)".to_string(),
             };
             slot.2.push(format!("{} [{}] at {}: {text}", r.path, r.kind, r.at));

@@ -20,6 +20,7 @@
 //! - in an ADT (`Mode::Adt`) `'static` is no target (RFC 2093: `T: 'static` is never
 //!   inferred; it stays an ADT's own declared bound); in a signature (`Mode::Fn`) it is.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_typeck::regions::Region;
@@ -107,7 +108,7 @@ pub fn requirements_of(laid: &[LaidNode], col: &[Region], mode: Mode, req: &dyn 
     for (i, n) in laid.iter().enumerate() {
         match n.node {
             N::Ref(..) => {
-                let Some(&r) = col.get(n.start as usize) else { continue };
+                let Some(&r) = col.get(u32_idx(n.start)) else { continue };
                 if let Some(c) = child_of(laid, i, 0) {
                     outlives(laid, col, c, r, mode, out);
                 }
@@ -143,10 +144,10 @@ fn apply(laid: &[LaidNode], col: &[Region], at: usize, adt: u128, mode: Mode, re
     if r.params.is_empty() && r.regions.is_empty() {
         return Ok(());
     }
-    let own = col.get(n.start as usize..(n.start + n.own) as usize).unwrap_or(&[]);
+    let own = col.get(u32_idx(n.start)..u32_idx(n.start + n.own)).unwrap_or(&[]);
     let inst = |x: Region| -> Result<Region, OutlivesRefusal> {
         match x {
-            Region::Param(i) => own.get(i as usize).copied().ok_or(OutlivesRefusal::ParamPast { adt, index: i, count: n.own }),
+            Region::Param(i) => own.get(u32_idx(i)).copied().ok_or(OutlivesRefusal::ParamPast { adt, index: i, count: n.own }),
             other => Ok(other),
         }
     };
@@ -188,12 +189,12 @@ fn outlives(laid: &[LaidNode], col: &[Region], at: usize, target: Region, mode: 
     // `Param`s, and a clause under its own `for<..>` is not given) is no component; the
     // subject's other components still are (`&'b for<'x> fn(&'x T)` requires `T: 'b`).
     let mut d = at;
-    while d < n.after as usize {
+    while d < u32_idx(n.after) {
         let Some(m) = laid.get(d) else { return };
         match m.node {
             // A projection, an opaque type: one component this record does not hold.
             N::Alias { .. } | N::Opaque(..) => {
-                d = (m.after as usize).max(d + 1);
+                d = u32_idx(m.after).max(d + 1);
                 continue;
             }
             N::Param(p) => out.param(p, target),
@@ -203,7 +204,7 @@ fn outlives(laid: &[LaidNode], col: &[Region], at: usize, target: Region, mode: 
             | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Error | N::ConstValue { .. }
             | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => {}
         }
-        for &r in col.get(m.start as usize..(m.start + m.own) as usize).unwrap_or(&[]).iter() {
+        for &r in col.get(u32_idx(m.start)..u32_idx(m.start + m.own)).unwrap_or(&[]).iter() {
             if let Region::Param(_) = r {
                 out.region(r, target);
             }

@@ -71,7 +71,7 @@ const INLINE_KEYS: usize = 4;
 // The recorder checks its cap before inserting. Pack the generation into the rest
 // of each slot so a small check following a large one has no table-sized clear.
 const GENERATION: u32 = 1 << 20;
-const _: () = assert!(MOST_READS == GENERATION as usize);
+const _: () = assert!(MOST_READS == blaze_own::blaze_int::idx(GENERATION));
 const INDEX_MASK: u32 = GENERATION - 1;
 
 pub(super) struct DenseReadIndex<'a, K> {

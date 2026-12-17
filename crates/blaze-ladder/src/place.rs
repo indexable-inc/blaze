@@ -198,7 +198,7 @@ impl Vtables<'_> {
             // here and never freed; nothing else refers to it yet.
             unsafe { core::ptr::copy_nonoverlapping(image.bytes.as_ptr(), base, image.bytes.len()) };
             with alloc = alloc {
-                at.push(base as u64);
+                at.push(blaze_own::Int::widen_to::<u64>(base.expose_provenance()));
             }
         }
         let mut tables = Vtables { images, at, slots_filled: false };
@@ -246,7 +246,7 @@ impl Vtables<'_> {
             }
             self.slots_filled = true;
         }
-        self.at.as_slice().get(t as usize).copied().ok_or_else(|| format!("vtable {t} is not one of the program's {}", self.at.len()))
+        self.at.as_slice().get(idx(t)).copied().ok_or_else(|| format!("vtable {t} is not one of the program's {}", self.at.len()))
     }
 }
 
@@ -426,7 +426,7 @@ fn symbol(name: &str) -> Option<u64> {
         // Hidden linker symbol in ELF objects (`crtbeginS.o`), never exported to `dlsym`.
         // Matches `blaze-launch-rt`'s `LauncherOwn` / `signals` interception.
         static DSO_HANDLE: u8 = 0;
-        return Some(core::ptr::addr_of!(DSO_HANDLE) as u64);
+        return Some(blaze_own::Int::widen_to::<u64>(core::ptr::addr_of!(DSO_HANDLE).expose_provenance()));
     }
     let name = CString::new(name).ok()?;
     #[cfg(unix)]
@@ -437,11 +437,11 @@ fn symbol(name: &str) -> Option<u64> {
         let at = unsafe {
             blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, name.as_ptr())
         };
-        (!at.is_null()).then_some(at as u64)
+        (!at.is_null()).then_some(blaze_own::Int::widen_to::<u64>(at.expose_provenance()))
     }
     #[cfg(windows)]
     {
-        blaze_sys::windows::system::find_process_symbol(&name).map(|at| at as u64)
+        blaze_sys::windows::system::find_process_symbol(&name).map(|at| blaze_own::Int::widen_to::<u64>(at))
     }
 }
 
@@ -457,12 +457,12 @@ impl Records for Table<'_> {
     fn code(&mut self, bind: &wire::Bind<'_>, place: Place, into: &mut Vec<u8>) -> Result<(), String> {
         into.clear();
         let slot = bind.slot.0;
-        let Some(body) = self.bodies.get(slot as usize) else {
+        let Some(body) = self.bodies.get(idx(slot)) else {
             return Err(format!("slot {slot} has no body in the skeleton's table"));
         };
         into.extend_from_slice(&body.code.bytes);
         for &Fixup { at, place: p } in body.code.fixups.iter() {
-            let value = match body.targets.get(p as usize) {
+            let value = match body.targets.get(idx(p)) {
                 Some(Target::Slot(callee)) => match place.word(Slot(*callee)) {
                     Some(word) => word,
                     None => return Err(format!("slot {slot}: callee slot {callee} is not declared")),
@@ -476,12 +476,12 @@ impl Records for Table<'_> {
                 },
                 Some(Target::Stops) => {
                     let owner = self.stub_owner.get_or_insert_with(|| Rc::clone(self.stops));
-                    Rc::as_ptr(owner) as u64
+                    blaze_own::Int::widen_to::<u64>(Rc::as_ptr(owner).expose_provenance())
                 }
-                Some(Target::Stop) => crate::stub::stopped as *const () as u64,
+                Some(Target::Stop) => blaze_own::Int::widen_to::<u64>((crate::stub::stopped as *const ()).expose_provenance()),
                 None => return Err(format!("slot {slot}: reference {p} is not in the body's table")),
             };
-            let at = at as usize;
+            let at = idx(at);
             match into.get_mut(at..).and_then(|tail| tail.get_mut(..8)) {
                 Some(word) => word.copy_from_slice(&value.to_le_bytes()),
                 None => return Err(format!("slot {slot}: a literal word at {at} is past the code's end")),
@@ -493,7 +493,7 @@ impl Records for Table<'_> {
                     .ok_or_else(|| format!("slot {slot}: code address overflows at offset {offset}"))?,
                 // A function's address as a value: its slot's entry thunk, which stays the same
                 // however often the slot word is patched; an outside function's own address.
-                RelocTo::SlotStub(p) | RelocTo::Func(p) => match body.targets.get(p as usize) {
+                RelocTo::SlotStub(p) | RelocTo::Func(p) => match body.targets.get(idx(p)) {
                     Some(Target::Slot(callee)) => match place.thunk(Slot(*callee)) {
                         Some(thunk) => thunk,
                         None => return Err(format!("slot {slot}: slot {callee} is not declared")),
@@ -521,7 +521,7 @@ impl Records for Table<'_> {
                         }
                     }
                 }
-                RelocTo::Static(p) => match body.statics.get(p as usize) {
+                RelocTo::Static(p) => match body.statics.get(idx(p)) {
                     Some(StaticAt::Image(key)) => {
                         let found = self.image.and_then(|(image, base)| base.checked_add(u64::from(image.static_at(*key)?)));
                         match found {
@@ -540,11 +540,11 @@ impl Records for Table<'_> {
                 },
                 // The code builder's `Built::vtables` names the (type, principal) table at each
                 // place; run.rs made each program table once (`Body::vtables`).
-                RelocTo::Vtable(p) => match body.vtables.get(p as usize) {
+                RelocTo::Vtable(p) => match body.vtables.get(idx(p)) {
                     Some(&t) => self.vtables.address(t, place)?,
                     None => return Err(format!("slot {slot}: vtable reference {p} is not in the body's table")),
                 },
-                RelocTo::TlsIndex(p) => match body.tls.get(p as usize) {
+                RelocTo::TlsIndex(p) => match body.tls.get(idx(p)) {
                     Some(&index) => u64::from(index),
                     None => return Err(format!("slot {slot}: thread-local reference {p} is not in the body's table")),
                 },
@@ -563,7 +563,7 @@ impl Records for Table<'_> {
                 }
             };
             let value = base.wrapping_add_signed(addend);
-            let at = at as usize;
+            let at = idx(at);
             match into.get_mut(at..).and_then(|tail| tail.get_mut(..8)) {
                 Some(word) => word.copy_from_slice(&value.to_le_bytes()),
                 None => return Err(format!("slot {slot}: an address word at {at} is past the code's end")),
@@ -573,7 +573,7 @@ impl Records for Table<'_> {
             return Err(PositionError::Count { slot, rows: body.code.positions.len(), values: body.positions.len() }.to_string());
         }
         for (p, &value) in body.code.positions.iter().zip(body.positions.iter()) {
-            let at = p.at as usize;
+            let at = idx(p.at);
             match into.get_mut(at..).and_then(|tail| tail.get_mut(..4)) {
                 Some(field) => field.copy_from_slice(&value.to_le_bytes()),
                 None => return Err(PositionError::Past { slot, at: p.at }.to_string()),
@@ -605,7 +605,7 @@ pub fn load_statics(image: &StaticImage<Global>) -> Result<u64, PlaceError> {
     let align = 1usize.checked_shl(u32::from(image.align)).ok_or(PlaceError::Statics(DataError::Placement))?;
     let layout = Layout::from_size_align(bytes, align).map_err(|_| PlaceError::NoMemory { bytes })?;
     let memory = Global.allocate_zeroed(layout).map_err(|_| PlaceError::NoMemory { bytes })?;
-    Ok(memory.as_ptr().cast::<u8>() as u64)
+    Ok(blaze_own::Int::widen_to::<u64>(memory.as_ptr().cast::<u8>().expose_provenance()))
 }
 
 /// Writes `image` at `base` (from [`load_statics`]), each fn word the entry thunk of the slot
@@ -688,14 +688,14 @@ pub unsafe fn place(
 ) -> Result<Placed, PlaceError> {
     let stops = Rc::new(crate::stub::Stops::new(said));
     let mut vtables = Vtables::write(vtables)?;
-    let page = blaze_launch_rt::sys::page().map_err(|e| PlaceError::Launcher(e.into()))? as u64;
+    let page = blaze_own::Int::widen_to::<u64>(blaze_launch_rt::sys::page().map_err(|e| PlaceError::Launcher(e.into()))?);
     // Match the launcher's Area::plan: align each start, including when
     // consecutive bodies have different alignments. Bind stores alignment in u32.
     let mut code_len = 0u64;
     for body in bodies {
         let align = 1u32.checked_shl(u32::from(body.code.align)).ok_or(PlaceError::LayoutOverflow)?;
         code_len = blaze_mem::align::checked_align_up_u64(code_len, u64::from(align))
-            .and_then(|at| at.checked_add(body.code.bytes.len() as u64))
+            .and_then(|at| at.checked_add(blaze_own::Int::widen_to::<u64>(body.code.bytes.len())))
             .ok_or(PlaceError::LayoutOverflow)?;
     }
     let minimum = page.checked_mul(16).ok_or(PlaceError::LayoutOverflow)?;
@@ -723,7 +723,7 @@ pub unsafe fn place(
                 record: RecordId(id),
                 code: CodeId(id),
                 tier: Tier::Zero,
-                len: body.code.bytes.len() as u64,
+                len: blaze_own::Int::widen_to::<u64>(body.code.bytes.len()),
                 align: 1 << body.code.align,
                 refs: List::of(&[]),
             });
@@ -776,7 +776,7 @@ impl Placed {
     /// The address of `slot`'s entry thunk: what the function's address is. `None` for a slot
     /// not declared.
     pub fn thunk(&self, slot: u32) -> Option<u64> {
-        self._driver.thunk(Slot(slot)).map(|at| at as u64)
+        self._driver.thunk(Slot(slot)).map(|at| blaze_own::Int::widen_to::<u64>(at))
     }
 
     /// Calls the function in `slot` on this thread: the process status it ends with, or the
@@ -801,10 +801,10 @@ impl Placed {
         // crate::argv invariant 4); zero where the entry takes nothing (it reads neither).
         let (first, second) = match entry {
             Entry::Unit | Entry::I32 => (0, 0),
-            Entry::Hosted(table) => (table.as_ptr() as usize, 0),
+            Entry::Hosted(table) => (table.as_ptr().expose_provenance(), 0),
             Entry::Main(args) => (
                 usize::try_from(args.argc).map_err(|_| PlaceError::LayoutOverflow)?,
-                args.argv.as_ptr() as usize,
+                args.argv.as_ptr().expose_provenance(),
             ),
             // Refused at the top of this function.
             Entry::CMainShim => return Err(PlaceError::ShimInProcess),
@@ -841,7 +841,7 @@ impl Placed {
             // `fn()`: nothing is returned.
             Entry::Unit => 0,
             // An `i32` in `w0`: its low 8 bits, as the C runtime's `exit` takes it.
-            Entry::I32 | Entry::Hosted(_) | Entry::Main(_) | Entry::CMainShim => (left.value & 0xff) as u8,
+            Entry::I32 | Entry::Hosted(_) | Entry::Main(_) | Entry::CMainShim => blaze_own::Int::truncate_to::<u8>(left.value),
         }))
     }
 }

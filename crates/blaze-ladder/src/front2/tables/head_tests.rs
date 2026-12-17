@@ -245,7 +245,7 @@ pub(crate) fn paired_world_with_core(app: &'static str, core: &'static str) -> (
     let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, g));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("core crate index"))), ..Sysroot::default() };
     let solved = resolve_crates(&crates, sysroot, &Texts { app, core }, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let solved: &'static Names<'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, g));
     let crates = solved.crates();

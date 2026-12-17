@@ -149,7 +149,7 @@ fn check_bodies(user: &'static str, dep: Option<&'static str>, bodies: &[&str]) 
     let names = match dep {
         None => inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names"),
         Some(_) => {
-            let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
+            let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("crate index")));
             let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
             let dep_at = crates.len();
             let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("w3dep", dep_at)].into_boxed_slice());

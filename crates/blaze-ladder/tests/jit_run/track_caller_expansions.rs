@@ -248,8 +248,8 @@ macro_rules! Other { derive() ($($t:tt)*) => {}; }
 fn line_col(text: &str, written: &str) -> (u32, u32) {
     assert_eq!(text.matches(written).count(), 1, "`{written}` stands once in the fixture");
     let prefix = &text[..text.find(written).expect("written in the fixture")];
-    let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count() as u32;
-    let col = 1 + prefix.rsplit('\n').next().expect("a line").chars().count() as u32;
+    let line = 1 + u32::try_from(prefix.bytes().filter(|&b| b == b'\n').count()).expect("source position");
+    let col = 1 + u32::try_from(prefix.rsplit('\n').next().expect("a line").chars().count()).expect("source position");
     (line, col)
 }
 
@@ -302,7 +302,7 @@ fn check_expansion_site_calling(
                 exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
             let (i, _) = calls.next().expect("the call of `tracked`");
             assert!(calls.next().is_none(), "only the call of `tracked` is in `sample`");
-            let s = front.caller_site(row.key, ExprId(i as u32)).unwrap_or_else(|gap| {
+            let s = front.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).unwrap_or_else(|gap| {
                 panic!("{label}: the call in `sample` has no source site: {gap}")
             });
             assert!(s.file.ends_with(ROOT), "{label}: shown path {}", s.file);
@@ -343,7 +343,7 @@ fn check_expansion_site_calling(
             .enumerate()
             .find(|(_, e)| matches!(e, Expr::Call { .. }))
             .expect("the call");
-        let s = lazy.caller_site(row.key, ExprId(i as u32)).expect("the moved call's site");
+        let s = lazy.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).expect("the moved call's site");
         assert_eq!(lazy.source_position(s.item, s.offset), Ok((moved_line, moved_col)));
         (s.file.to_owned(), s.item, s.offset)
     });
@@ -537,7 +537,7 @@ fn a_cfg_attr_attribute_after_a_derive_and_helper_skips_the_keep_stage() {
                 .enumerate()
                 .find(|(_, e)| matches!(e, Expr::Call { .. }))
                 .expect("the call of `tracked`");
-            let site = front.caller_site(row.key, ExprId(i as u32)).unwrap_or_else(|gap| {
+            let site = front.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).unwrap_or_else(|gap| {
                 panic!("{label}: `sample` through keep stage has no site: {gap}")
             });
             let pos = front.source_position(site.item, site.offset);
@@ -748,7 +748,7 @@ fn a_body_written_by_an_expansion_without_a_call_part_is_made_and_only_its_locat
                 .enumerate()
                 .find(|(_, e)| matches!(e, Expr::Call { .. }))
                 .expect("the call");
-            lazy.caller_site(row.key, ExprId(i as u32))
+            lazy.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index")))
                 .ok()
                 .map(|s| lazy.source_position(s.item, s.offset))
         })
@@ -1033,7 +1033,7 @@ fn caller_site_at_resolves_members_and_locals_via_cold_records() {
                 .enumerate()
                 .find(|(_, e)| matches!(e, Expr::Call { .. }))
                 .unwrap_or_else(|| panic!("no call in `{fn_name}`"));
-            let expr = ExprId(call_idx as u32);
+            let expr = ExprId(u32::try_from(call_idx).expect("ExprId index"));
             let span_lo = body_view.expr_ranges[call_idx].start;
 
             let by_expr_lazy = lazy.caller_site(key, expr).expect("lazy caller_site");

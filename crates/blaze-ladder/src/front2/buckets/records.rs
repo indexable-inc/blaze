@@ -1351,7 +1351,7 @@ impl<'a> SharedPages<'a> {
         // This address identifies an immutable range only inside its owner.
         // Neither the digest nor the iteration order depends on it. Do not
         // hold the map lock while asking the source or hashing the page.
-        let range = (bytes.as_ptr() as usize, bytes.len());
+        let range = (bytes.as_ptr().addr(), bytes.len());
         let mut layouts = self.layouts.lock();
         // The header has no crate field. Keep only offsets and the digest,
         // never a crate-specific diagnosis or a caller's crate key.
@@ -2646,7 +2646,7 @@ impl<'a> TableSet<'a> {
             ImplPart::Directory => self.directory(krate),
             ImplPart::Bucket(id) => self.bucket(krate, id),
         }.map_err(missing)?;
-        let key = (bytes.as_ptr() as usize, bytes.len(), tag);
+        let key = (bytes.as_ptr().addr(), bytes.len(), tag);
         if self.local_checks.borrow().contains_key(&key) {
             return verified(bytes).map_err(invalid);
         }
@@ -3968,7 +3968,7 @@ mod read_id_tests {
         aligned_bytes[first_length..first_length + 4].fill(0);
         assert_eq!(check_framed(krate, aligned_bytes), Err(ShelfError::Malformed { krate, at: first_length }));
         aligned_bytes.copy_from_slice(&raw);
-        let row_at = read_u32_le(aligned_bytes, 44) as usize;
+        let row_at = blaze_own::blaze_int::idx(read_u32_le(aligned_bytes, 44));
         aligned_bytes.copy_within(row_at..row_at + 32, row_at + 32);
         assert_eq!(check_framed(krate, aligned_bytes),
             Err(ShelfError::Malformed { krate, at: row_at + 32 }));
@@ -4238,8 +4238,8 @@ mod read_id_tests {
         // A malformed nested record must never become a deleted impl in a
         // successful delta, even when the outer frame still checks out.
         let frame = FramedView::open_header_unaligned(krate_key, &framed_v1).unwrap();
-        let first_bucket = read_u32_le(&framed_v1, frame.toc.offsets) as usize;
-        let digest_at = read_u32_le(&framed_v1, 44) as usize + frame.row_count() * 32;
+        let first_bucket = blaze_own::blaze_int::idx(read_u32_le(&framed_v1, frame.toc.offsets));
+        let digest_at = blaze_own::blaze_int::idx(read_u32_le(&framed_v1, 44)) + frame.row_count() * 32;
         let hash_at = digest_at + frame.row_count() * 32;
         for at in [first_bucket, frame.no_impls_off, digest_at, hash_at] {
             framed_v1[at] ^= 1;

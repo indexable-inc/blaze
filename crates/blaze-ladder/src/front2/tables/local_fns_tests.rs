@@ -52,7 +52,7 @@ fn run(records: Src, frame: &'static blaze_mem::Frame, coverage: Coverage) -> Bo
 
 fn type_errors(out: &BodyOut<'_>, paths: &[Option<&str>]) {
     assert!(!out.done.failed, "checking stopped: {:?}", out.said);
-    assert_eq!(out.done.findings as usize, paths.len(), "{:?}", out.said);
+    assert_eq!(blaze_own::blaze_int::idx(out.done.findings), paths.len(), "{:?}", out.said);
     assert_eq!(out.said.len(), paths.len(), "{:?}", out.said);
     for (line, path) in out.said.iter().zip(paths) {
         assert!(matches!(line.what, SaidWhat::Type { code: "E0308" }), "{line:?}");

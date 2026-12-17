@@ -189,7 +189,7 @@ impl Groups {
 /// The text of `text` at the item-relative `lo..hi`, its first [`SNIPPET`] characters on one
 /// line; `?` when the range is not in the text.
 fn snippet(text: &str, lo: u32, hi: u32, out: &mut Text) using alloc: Alloc<'_> {
-    let Some(s) = text.get(lo as usize..(hi as usize).min(text.len())) else {
+    let Some(s) = text.get(usize::try_from(lo).expect("source offset")..usize::try_from(hi).expect("source offset").min(text.len())) else {
         out.push('?');
         return;
     };
@@ -509,12 +509,12 @@ pub fn census<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, krate: usi
         start.elapsed()
     );
     out.push_str("path: the engine's own, `ProjectWorld::check_borrows` (front2/borrows.rs): types, facts from the heads, the body's flow and each closure's and async block's flow; no body sources set (a body's `env!`, include and proc macro calls are refused by name)\n");
-    let per = |ns: u64, n: usize| Duration::from_nanos(if n == 0 { 0 } else { ns / n as u64 });
+    let per = |ns: u64, n: usize| Duration::from_nanos(if n == 0 { 0 } else { ns / u64::try_from(n).expect("body count") });
     format_into!(&mut out, "time per body checked ({} bodies, the cost meter's parts):", t.checked);
     let mut parts_ns = 0u64;
     for (i, p) in PARTS.iter().enumerate() {
-        parts_ns += t.spent.ns[*p as usize];
-        format_into!(&mut out, "{} {} {:?}", if i == 0 { "" } else { "," }, p.name(), per(t.spent.ns[*p as usize], t.checked));
+        parts_ns += t.spent.ns[i];
+        format_into!(&mut out, "{} {} {:?}", if i == 0 { "" } else { "," }, p.name(), per(t.spent.ns[i], t.checked));
     }
     let wall = u64::try_from(checking.as_nanos()).unwrap_or(u64::MAX);
     format_into!(&mut out, "; outside every part {:?}\n", per(wall.saturating_sub(parts_ns), t.checked));

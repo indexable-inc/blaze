@@ -127,12 +127,9 @@ pub enum BodyFinding {
     CfgOut,
 }
 
-/// A macro call in a body whose expansion is the macro's OWN error (the Reference, "Macros":
-/// `compile_error!` "causes compilation to fail with the given error message"; `env!` of an
-/// unset variable and `include_str!`/`include_bytes!` of a file that is not there, not UTF-8 or
-/// does not lex fail "at compile time" at the call): an error of the program at the call, as
-/// rustc reports it there, with the expander's words (ZIR's `by_name`
-/// `Failure::Diagnostic`'s display, "including `x.json`: no such file").
+/// A program error at a macro call. The caller's edition can forbid the macro, or the
+/// macro itself can report a compile-time error. Preserve the expander's message at the
+/// call site, e.g. "including `x.json`: no such file".
 #[derive(Debug)]
 pub struct CallError {
     /// The call's range in the item's text.
@@ -141,19 +138,21 @@ pub struct CallError {
     pub why: Box<str, Global>,
 }
 
-/// Whether a body call's finding is the macro's own error ([`CallError`]) rather than a call
-/// blaze could not take. Only the builtins whose failure is the program's: an include of a
+/// Whether a body call's finding is a program error ([`CallError`]). Edition policy can
+/// refuse a macro during scoped lookup or expansion. Builtins can report an included
 /// file that is missing, not UTF-8 or does not lex (Rust's rules), or whose path leaves what
 /// the crate may read (D60 as D111 amends it: "refused by its path and the rule", an error at
 /// the call naming the path and D60, blaze-cli include_outside_tests.rs), `compile_error!`, an
 /// unset `env!`. Every include failure is named (no `..`), so a new kind is decided. A rule
 /// that did not match may be the expander's own gap: it stays a finding of a refused body.
 pub fn call_error(why: &blaze_zir::body::by_name::NotExpanded<'_>) -> bool {
-    use blaze_expand::{Diagnostic as D, IncludeFailure as I};
+    use blaze_expand::{Diagnostic as D, ExpandError, IncludeFailure as I};
     use blaze_zir::body::by_name::{Failure, NotExpanded};
     matches!(
         why,
-        NotExpanded::Failed(Failure::Diagnostic {
+        NotExpanded::NoMacro(NoMacro::Names(MacroLookupError::Refused { category: super::scoped::FORBIDDEN_MACRO, .. }))
+        | NotExpanded::Failed(Failure::Expand(ExpandError::MacrosForbiddenInBlazeEdition { .. }))
+        | NotExpanded::Failed(Failure::Diagnostic {
             diagnostic: D::Include { why: I::Missing | I::NotUtf8 | I::DoesNotLex | I::Outside, .. } | D::CompileError { .. } | D::EnvNotDefined { .. },
             ..
         })
@@ -523,15 +522,18 @@ impl<'n> Body<'n> {
     }
 }
 
-/// The expansion's host while no crate environment reaches a body: every read refused, by
-/// what it asked.
-pub(super) struct NoHost;
+/// Signature expansion knows the caller's edition but refuses all host reads.
+pub(super) struct NoHost(pub(super) Option<edition::BlazeEdition>);
 
 fn refused(ask: HostAsk) -> HostError {
     HostError { ask, why: HostWhy::Refused }
 }
 
 impl ExpandCx for NoHost {
+    fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
+        self.0
+    }
+
     fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
         Err(refused(HostAsk::Env))
     }
@@ -2427,7 +2429,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let lowered = lowered.map_err(|_| BodyError::Cfg(item))?;
     let view = lowered.view();
     let mut findings = Vec::new_in(Global);
-    // The calls whose finding is the macro's own error ([`call_error`]): each also stays a
+    // The calls whose finding is a program error ([`call_error`]): each also stays a
     // finding below, so a lowering with any other finding is refused exactly as before.
     let mut calls: Vec<CallError, Global> = Vec::new_in(Global);
     for m in expand.findings() {
@@ -2460,12 +2462,9 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let record = |why: Why| BodyError::Record { item, owner, why };
     for u in view.unhandled() {
         let range = view.site(u.range).map_err(|t| record(Why::from(t)))?;
-        // The lowering's own note of a call whose expansion failed, at the very range of a
-        // call whose failure is the macro's own error (above): the same error said twice, so
-        // it is that call's, not a finding of its own (D189: an `include_str!` of a missing
-        // file is the program's error at the call; the twin, any other unexpanded call, has
-        // no call error at its range and stays a finding).
-        if u.why == lf::Why::ExpansionFailed && calls.iter().any(|c| c.at == range) {
+        // ZIR marks a refusal during lookup as NotExpanded and one during expansion as
+        // ExpansionFailed. Drop the duplicate note only at a reported program error.
+        if matches!(u.why, lf::Why::ExpansionFailed | lf::Why::NotExpanded) && calls.iter().any(|c| c.at == range) {
             continue;
         }
         findings.push(BodyFinding::Unhandled { syntax: blaze_zir::syntax_kind(u.syntax), why: u.why, range });

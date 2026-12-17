@@ -120,8 +120,8 @@ fn fn_named(names: &Names<'_>, name: &str) -> blaze_id::ItemKey {
         if !matches!(item.detail, ItemDetail::Fn { .. }) {
             continue;
         }
-        let at = item.range.start as usize;
-        if item.name.is_some_and(|r| &text[at + r.start as usize..at + r.end as usize] == name) {
+        let at = usize::try_from(item.range.start).expect("source offset");
+        if item.name.is_some_and(|r| &text[at + usize::try_from(r.start).expect("source offset")..at + usize::try_from(r.end).expect("source offset")] == name) {
             return key;
         }
     }

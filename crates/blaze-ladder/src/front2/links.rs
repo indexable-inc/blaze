@@ -12,6 +12,7 @@
 //!
 //! A new stage: it changes what no existing producer makes, so no key domain is bumped.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use blaze_expand::AttrLiteralError;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{CrateItemKey, ItemKey};
@@ -475,7 +476,7 @@ struct Outer<'a> {
 
 /// `r` of `text`; `None` past its end or across a character.
 fn cut(text: &str, r: Range) -> Option<&str> {
-    text.get(r.start as usize..r.end as usize)
+    text.get(u32_idx(r.start)..u32_idx(r.end))
 }
 
 /// A plain string literal's contents (no escape, no raw form): borrowed as written, the value
@@ -698,7 +699,7 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// The 1-based line of `part` (an entry's text) in the walked text of the crate.
     fn line_of(&self, part: &str, at: ItemIndex) -> Result<u32, LinksError<'a>> {
         let start = blaze_scope::expansion_origins::offset_in(self.whole, part).ok_or(self.attr_err(at, "an entry outside the text walked"))?;
-        let before = self.whole.as_bytes().get(..start as usize).ok_or(self.attr_err(at, "an entry outside the text walked"))?;
+        let before = self.whole.as_bytes().get(..u32_idx(start)).ok_or(self.attr_err(at, "an entry outside the text walked"))?;
         let lines = before.iter().filter(|b| **b == b'\n').count();
         Ok(u32::try_from(lines).unwrap_or(u32::MAX).saturating_add(1))
     }
@@ -944,7 +945,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     (true, ..) => return Err(self.unkeyed(text, outline, at, KeyFor::Body)),
                 };
                 for item in nested.items.iter() {
-                    if written.as_ref().is_some_and(|w| w.get(item.block as usize).copied().flatten().is_some()) {
+                    if written.as_ref().is_some_and(|w| w.get(u32_idx(item.block)).copied().flatten().is_some()) {
                         continue;
                     }
                     if !candidate(item) {
@@ -995,7 +996,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         // A chain is at most as long as the body's blocks.
         for _ in 0..nested.blocks.len() {
             let Some(here) = next else { break };
-            let block = nested.blocks.get(here as usize).ok_or(self.attr_err(at, "a block the scan of its body does not hold"))?;
+            let block = nested.blocks.get(u32_idx(here)).ok_or(self.attr_err(at, "a block the scan of its body does not hold"))?;
             let attrs = cut(body, block.attrs).ok_or(self.attr_err(at, "a block's attributes outside its body"))?;
             // Outer ones only, as the library reads them: an inner `#![..]` at the start of the
             // block around is that block's own.

@@ -173,7 +173,7 @@ fn make<'a>(
     // Every row the region facts give names a `T: 'r` clause of the list with its region.
     for o in declared.iter() {
         if let Outlives::Type { clause, region } = *o {
-            if !matches!(clauses.get(clause as usize), Some(&tc::PClause::TypeOutlives { region: r, .. }) if r == region) {
+            if !matches!(clauses.get(blaze_own::blaze_int::idx(clause)), Some(&tc::PClause::TypeOutlives { region: r, .. }) if r == region) {
                 return Err(CallBoundsRefusal::Malformed { clause });
             }
         }
@@ -233,7 +233,7 @@ pub fn call_bounds_read(item: u128, made: Result<&CallBoundsBuf<'_>, CallBoundsR
                 h.u32(outlives);
             } else {
                 h.tag(3);
-                h.u64(b.outlives.len() as u64);
+                h.u64(blaze_own::Int::widen_to::<u64>(b.outlives.len()));
             }
             for &(subject, r) in b.outlives.iter() {
                 h.tag(match subject {
@@ -248,7 +248,7 @@ pub fn call_bounds_read(item: u128, made: Result<&CallBoundsBuf<'_>, CallBoundsR
             if let (Ok(_), Ok(trait_bounded)) = counts {
                 h.u32(trait_bounded);
             } else {
-                h.u64(b.trait_bounded.len() as u64);
+                h.u64(blaze_own::Int::widen_to::<u64>(b.trait_bounded.len()));
             }
             for &p in b.trait_bounded.iter() {
                 h.u32(p);

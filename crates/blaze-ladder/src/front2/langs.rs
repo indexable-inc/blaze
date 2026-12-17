@@ -167,7 +167,7 @@ fn in_core_kind<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve:
     let too_long = "its path in core is longer than three segments";
     texts.get_mut(1..n).ok_or(too_long)?.copy_from_slice(path);
     let found = resolver.path(module, false, texts.get(..n).ok_or(too_long)?, ns).map_err(|_| "its path in core does not resolve")?;
-    if found.consumed as usize != n || found.kind != kind {
+    if blaze_own::blaze_int::idx(found.consumed) != n || found.kind != kind {
         return Err(if kind == Kind::Trait { "its path in core names no trait" } else { "its path in core names no function" });
     }
     Ok(Some(found.key))

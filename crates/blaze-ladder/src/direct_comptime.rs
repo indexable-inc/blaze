@@ -272,13 +272,16 @@ impl CompiledComptime {
         let exec = Executable::written(code_bytes, relro_len + align - 1, |code, data| {
             // written supplies exactly the requested data length, and the
             // distance to the first aligned byte is at most align - 1.
-            let skip = (align - data.as_ptr() as usize % align) % align;
+            let skip = (align - data.as_ptr().addr() % align) % align;
             let got = data.len().saturating_sub(skip);
             let Some(relro) = data.get_mut(skip..skip + relro_len) else {
                 place_res = Err(PlaceError::Size { symbol: sym, what: "relro", want: relro_len, got });
                 return;
             };
-            let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+            let at = At {
+                code: blaze_own::Int::widen_to::<u64>(code.as_ptr().expose_provenance()),
+                relro: blaze_own::Int::widen_to::<u64>(relro.as_ptr().expose_provenance()),
+            };
             let mut words = PureLeafWords;
             place_res = place(&rec_view, sym, at, &mut words, code, relro);
         })

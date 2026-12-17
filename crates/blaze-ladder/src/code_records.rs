@@ -366,7 +366,7 @@ pub(crate) struct Fixed<'v, 'a>(pub(crate) &'v mut Covariant<'a, CapVec<u8>>);
 impl core::hash::Hasher for Fixed<'_, '_> {
     /// Never asked by a derived `Hash`; the bytes written are the value.
     fn finish(&self) -> u64 {
-        self.0.len() as u64
+        blaze_own::Int::widen_to::<u64>(self.0.len())
     }
     fn write(&mut self, bytes: &[u8]) {
         with alloc = self.0.get().1 { self.0.extend_from_slice(bytes) };
@@ -387,7 +387,7 @@ impl core::hash::Hasher for Fixed<'_, '_> {
         self.write(&v.to_le_bytes());
     }
     fn write_usize(&mut self, v: usize) {
-        self.write(&(v as u64).to_le_bytes());
+        self.write(&blaze_own::Int::widen_to::<u64>(v).to_le_bytes());
     }
     fn write_i8(&mut self, v: i8) {
         self.write(&v.to_le_bytes());
@@ -405,7 +405,7 @@ impl core::hash::Hasher for Fixed<'_, '_> {
         self.write(&v.to_le_bytes());
     }
     fn write_isize(&mut self, v: isize) {
-        self.write(&(v as i64).to_le_bytes());
+        self.write(&blaze_own::Int::widen_to::<i64>(v).to_le_bytes());
     }
 }
 

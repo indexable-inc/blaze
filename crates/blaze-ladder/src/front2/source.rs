@@ -301,6 +301,12 @@ pub trait NamesSource<'n>: Copy {
     /// The index of Rust's `std` among the crates (`Some(None)`: the program has none).
     fn sysroot_std(self) -> Option<Option<usize>>;
 
+    /// Standard library rules implement public macros and helpers emitted by
+    /// compiler builtins (e.g. panic_2021). Never classify by invocation spelling.
+    fn library_macros(self, _krate: usize) -> bool {
+        false
+    }
+
     /// Question 16: whether the crate may write incoherent impls (its root text names
     /// `rustc_attrs` or `rustc_coherence_is_core`).
     fn may_write_incoherent(self, krate: usize) -> Option<bool>;
@@ -766,6 +772,11 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
 
     fn sysroot_std(self) -> Option<Option<usize>> {
         Some(self.graph().sysroot().std.map(|s| s.index()))
+    }
+
+    fn library_macros(self, krate: usize) -> bool {
+        let root = self.graph().sysroot();
+        [root.core, root.alloc, root.std].into_iter().flatten().any(|id| id.index() == krate)
     }
 
     fn may_write_incoherent(self, krate: usize) -> Option<bool> {
@@ -2655,6 +2666,19 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             }
         }
         Some(found)
+    }
+
+    fn library_macros(self, krate: usize) -> bool {
+        // Records have no sysroot slots. Require the defining library's own
+        // language item as well as its name, including for renamed imports.
+        let Some(record) = self.items_of(krate) else { return false };
+        let lang = match self.read(krate, record.name()) {
+            Some("core") => "sized",
+            Some("alloc") => "owned_box",
+            Some("std") => "start",
+            Some(_) | None => return false,
+        };
+        matches!(self.read(krate, record.lang(lang)), Some(Some(_)))
     }
 
     fn may_write_incoherent(self, krate: usize) -> Option<bool> {

@@ -166,7 +166,7 @@ fn oracle(modules: &'static Names<'static>, bodies: &'static Names<'static>, cra
     let mut scopes = blaze_ladder::Covariant::new(blaze_own::cap::Vec::<BodyScope<'static>>::new(), alloc);
     for held in c_bod.bodies.iter() {
         let surface = (0..spans.len()).any(|i| {
-            let span = &USER[spans[i].start as usize..spans[i].end as usize];
+            let span = &USER[usize::try_from(spans[i].start).expect("source offset")..usize::try_from(spans[i].end).expect("source offset")];
             record.is_surface(u32::try_from(i).expect("two bodies")) && span.contains(held.src.text)
         });
         if surface {

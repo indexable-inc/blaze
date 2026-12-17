@@ -41,9 +41,7 @@ use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
-const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
-    Ok(())
-}
+const MAIN: &str = "fn main() {}
 struct Count(u8);
 impl Iterator for Count { type Item = u8; fn next(&mut self) -> Option<u8> { None } }
 macro_rules! it { ($t:ty) => { impl Iterator<Item = $t> } }
@@ -85,7 +83,7 @@ fn return_type_macro_impls_through_front2() {
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/rmac/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user = UserCrate { name: "rmac", dir: "/rmac/", root: "/rmac/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();

@@ -52,7 +52,7 @@ fn a_body_edit_imports_the_fresh_head_with_todays_text() {
     let [(here, head @ Head::Fn { head: row, .. })] = &reused[..] else { panic!("expected f's head") };
     let [(there, new_head)] = &new[..] else { panic!("expected one fresh head") };
     assert_eq!((*here, *there), (at, at));
-    assert_eq!(row.text_prefix, Some("pub fn f(/* { */ x: u8) -> u8 ".len() as u32));
+    assert_eq!(row.text_prefix, Some(u32::try_from("pub fn f(/* { */ x: u8) -> u8 ".len()).expect("prefix length")));
     assert_eq!(row.text, "pub fn f(/* { */ x: u8) -> u8 { let y = x; y }");
     assert_eq!(head_record::same(head.as_ref(), new_head.as_ref(), tys.view()), None);
     refuses_text(&frozen, at, "pub fn f(/* { */ x: i8) -> u8 { 0 }");
@@ -79,7 +79,7 @@ fn static_heads_import_with_todays_initializer() {
     let reused = import(&frozen, &mut |k| (k == at).then_some(today), &tys, a(), a())
         .unwrap_or_else(|e| panic!("import after initializer edit: {e}"));
     let [(_, Head::Fn { head, .. })] = &reused[..] else { panic!("expected the static head") };
-    assert_eq!(head.text_prefix, Some("static f: u8 /* = */ ".len() as u32));
+    assert_eq!(head.text_prefix, Some(u32::try_from("static f: u8 /* = */ ".len()).expect("prefix length")));
     assert_eq!(head.text, today);
     refuses_text(&frozen, at, "static f: i8 /* = */ = 1;");
     refuses_text(&frozen, at, "static f: u8 /* = */ { 1 }");

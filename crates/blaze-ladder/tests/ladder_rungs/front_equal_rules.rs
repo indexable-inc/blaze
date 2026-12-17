@@ -686,7 +686,7 @@ fn a_stored_caller_site_uses_the_current_file_before_building_a_body() {
         let (_, start) = names.item_start(lib).expect("main is written in the fixture file");
         let call = TRACKED.find("    tracked_free();").unwrap() + 4;
         let site = u32::try_from(call).unwrap() - start;
-        let line = 1 + TRACKED[..call].bytes().filter(|&b| b == b'\n').count() as u32;
+        let line = 1 + u32::try_from(TRACKED[..call].bytes().filter(|&b| b == b'\n').count()).expect("source position");
         assert_eq!(whole.source_position(key, site), Ok((line, 5)));
         assert_eq!(lazy.source_position(key, site), Ok((line, 5)));
 
@@ -747,8 +747,8 @@ fn check_site(decls: &str, main: &str, owner: &'static str, written: &'static st
         let at = text.find(written).expect("the invocation is written in the fixture");
         assert_eq!(text.matches(written).count(), 1);
         let prefix = &text[..at];
-        let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count() as u32;
-        let col = 1 + prefix.rsplit('\n').next().unwrap().chars().count() as u32;
+        let line = 1 + u32::try_from(prefix.bytes().filter(|&b| b == b'\n').count()).expect("source position");
+        let col = 1 + u32::try_from(prefix.rsplit('\n').next().unwrap().chars().count()).expect("source position");
         let ident = owner.split_whitespace().last().expect("fixture owner name");
         let mut owners = (0..whole.fn_count()).map(|i| whole.function(i).expect("indexed function row"))
             .filter(|f| f.body.is_some() && f.path.rsplit("::").next() == Some(ident));
@@ -764,11 +764,11 @@ fn check_site(decls: &str, main: &str, owner: &'static str, written: &'static st
             let mut calls = exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
             let (i, _) = calls.next().expect("a direct call to tracked");
             assert!(calls.next().is_none(), "only the tracked call belongs to this body");
-            let s = front.caller_site(row.key, ExprId(i as u32)).unwrap_or_else(|gap| panic!("{label}: call in {owner} has no source site: {gap}"));
+            let s = front.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).unwrap_or_else(|gap| panic!("{label}: call in {owner} has no source site: {gap}"));
             assert!(s.file.ends_with(ROOT), "shown path {}", s.file);
             if written.starts_with("tracked(") {
                 let start = prefix.rfind(owner).expect("written declaration containing the tracked call");
-                assert_eq!(s.offset as usize, at - start, "{label}: offset from the written declaration");
+                assert_eq!(usize::try_from(s.offset).expect("s.offset fits usize"), at - start, "{label}: offset from the written declaration");
             }
             if owner == "const SAMPLE" || owner == "static SAMPLE" {
                 let (lib, _, _) = names.items(0).find(|&(k, _, _)| names.name_of(k) == Some(ident)).expect("initializer item");
@@ -811,8 +811,8 @@ fn a_member_offset_applied_to_the_impl_start_is_caught() {
         let (_, checked) = lazy.check_one(key).expect("check the method").expect("method body");
         let &[call] = checked.callees.column::<0>() else { panic!("sample calls tracked once") };
         let site = lazy.caller_site(key, call).expect("method's call site");
-        let offset = "fn sample() -> u8 { ".len() as u32;
-        let expected = (SITE_HEAD.lines().count() as u32 + 4, 5 + offset);
+        let offset = u32::try_from("fn sample() -> u8 { ".len()).expect("source offset");
+        let expected = (u32::try_from(SITE_HEAD.lines().count()).expect("source position") + 4, 5 + offset);
         for (label, front) in [("whole", whole), ("lazy", &*lazy)] {
             assert_eq!(front.source_position(site.item, site.offset), Ok(expected), "{label}: method's own declaration");
             let planted = front.source_position(imp, offset).expect("the impl has a start");
@@ -920,9 +920,9 @@ fn removing_a_function_local_method_refuses_its_stored_site() {
         let member = names.items(0).find_map(|(lib, _, _)| {
             names.members(lib)?.iter().find(|m| m.name == Some("sample")).map(|m| m.key)
         }).expect("the original method row");
-        let offset = "fn sample() -> u8 { ".len() as u32;
-        let col = text.lines().find_map(|line| line.find("tracked(16)")).expect("original call") as u32 + 1;
-        assert_eq!(cold_position(names, text, checker_of(member), offset), Ok((SITE_HEAD.lines().count() as u32 + 1, col)));
+        let offset = u32::try_from("fn sample() -> u8 { ".len()).expect("source offset");
+        let col = u32::try_from(text.lines().find_map(|line| line.find("tracked(16)")).expect("original call") + 1).expect("column");
+        assert_eq!(cold_position(names, text, checker_of(member), offset), Ok((u32::try_from(SITE_HEAD.lines().count()).expect("source position") + 1, col)));
         assert_eq!(cold_position(names, changed, checker_of(member), offset), Err(blaze_ladder::seam::PositionGap::NoItem));
         println!("removed local method: NoItem for its stored site");
     });
@@ -976,7 +976,7 @@ fn pure_initializers_place_their_calls_without_a_runtime_function_row() {
                     "C" => (1, "const C: u8 = ".len() + 1),
                     _ => (2, "static S: u8 = ".len() + 1),
                 };
-                let expected = (SITE_HEAD.lines().count() as u32 + line + shift, col as u32);
+                let expected = (u32::try_from(SITE_HEAD.lines().count()).expect("source position") + line + shift, u32::try_from(col).expect("column"));
                 assert_eq!(whole.source_position(site.item, site.offset), Ok(expected));
                 assert_eq!(lazy.source_position(site.item, site.offset), Ok(expected));
                 (site.file.to_owned(), site.item, site.offset)

@@ -21,6 +21,7 @@
 //! What the public tables do not hold is printed as `not recorded: <what>`, naming the record
 //! that would answer it.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use core::fmt::{self, Write as _};
 
 use blaze_id::ItemKey as LibKey;
@@ -322,7 +323,7 @@ pub fn why_of<'n, 'a>(names: &'n Names<'n>, row: &LeftOut, alloc: Alloc<'a>) -> 
                 let text = names.item_text(*item).map(|t| t.text);
                 block.line(format_args!("the item {}: its head was refused: {said}", ItemShown::of_lib(names, *item)));
                 with alloc = alloc {
-                    refused_range(names, *item, None, text, r.start as usize, r.end as usize, &mut block);
+                    refused_range(names, *item, None, text, u32_idx(r.start), u32_idx(r.end), &mut block);
                 }
                 return block;
             }
@@ -522,7 +523,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
             }
             found += 1;
             let attrs = item_attrs(&c.cfg, &f.outline, item, f.text, alloc);
-            let line_no = 1 + f.text.bytes().take(item.range.start as usize).filter(|&b| b == b'\n').count();
+            let line_no = 1 + f.text.bytes().take(u32_idx(item.range.start)).filter(|&b| b == b'\n').count();
             let mut cfgs = Covariant::new(String::new(), alloc);
             for a in f.outline.attrs(item) {
                 if matches!(a.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
@@ -739,9 +740,9 @@ fn place_line(names: &Names<'_>, key: LibKey, out: &mut String) using alloc: All
     };
     let c = names.krate(place.krate);
     match place.at {
-        At::File(file) => match c.files.get(file as usize) {
+        At::File(file) => match c.files.get(u32_idx(file)) {
             Some(f) => {
-                let start = f.outline.items().get(place.item.at()).map_or(0, |it| it.range.start as usize).min(f.text.len());
+                let start = f.outline.items().get(place.item.at()).map_or(0, |it| u32_idx(it.range.start)).min(f.text.len());
                 let _ = write!(TextWriter(out, alloc), "{}:{}", f.shown, 1 + f.text.bytes().take(start).filter(|&b| b == b'\n').count());
             }
             None => {

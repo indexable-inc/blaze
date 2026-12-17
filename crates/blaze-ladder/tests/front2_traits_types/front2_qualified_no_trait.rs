@@ -26,9 +26,7 @@ use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
-const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
-    Ok(())
-}
+const MAIN: &str = "fn main() {}
 pub trait Variant { type Counter: Copy; }
 pub struct Legacy;
 impl Variant for Legacy { type Counter = u32; }
@@ -56,7 +54,7 @@ fn qualified_path_with_no_trait_is_type_relative() {
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/qnt/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
     let user = UserCrate { name: "qnt", dir: "/qnt/", root: "/qnt/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();

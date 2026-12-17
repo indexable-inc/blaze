@@ -390,7 +390,7 @@ fn an_expansion_s_text_and_its_marks_are_one_read() {
     let (planted, planted_opened, planted_said) = counted_reads(true);
     assert_eq!(planted_said, said, "the plant changes no answer, only the reads");
     assert_eq!(planted_opened, opened);
-    let twice = planted.iter().filter(|(_, n)| *n == 2).count() as u64;
+    let twice = u64::try_from(planted.iter().filter(|(_, n)| *n == 2).count()).expect("duplicate mark count");
     // Every marks ask reads again under the plant, a text with no column too, and an opened
     // column is one marks ask: at least the opened ones are read twice.
     assert!(twice >= opened, "control: with the second read planted, each expansion whose marks were opened is read twice: {planted:?}");

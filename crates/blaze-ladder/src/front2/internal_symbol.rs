@@ -283,7 +283,7 @@ fn runtime_attr(text: &str, outline: &blaze_zir::file_items::Outline<'_>) -> boo
         if !a.inner {
             return false;
         }
-        let Some(written) = text.get(a.range.start as usize..a.range.end as usize) else { return false };
+        let Some(written) = text.get(blaze_own::blaze_int::idx(a.range.start)..blaze_own::blaze_int::idx(a.range.end)) else { return false };
         let inside = written.trim().strip_prefix("#!").map(str::trim_start).and_then(|s| s.strip_prefix('[')).and_then(|s| s.strip_suffix(']'));
         inside.is_some_and(|s| s.trim() == PANIC_RUNTIME)
     })

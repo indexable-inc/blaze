@@ -244,11 +244,11 @@ pub fn item_place(names: &Names<'_>, key: LibKey) -> Box<str> {
     let Some(krate) = names.crate_of(key) else { return "(no crate)".into() };
     let cn = names.krate(krate);
     let mut k = key;
-    let mut text = names.item_text(k).map_or(0, |t| t.text.as_ptr() as usize);
+    let mut text = names.item_text(k).map_or(0, |t| t.text.as_ptr().addr());
     for _ in 0..16 {
         let Some(p) = names.place(k) else { break };
         let Some((base, _)) = cn.outline_at(p.at) else { break };
-        let b = base.as_ptr() as usize;
+        let b = base.as_ptr().addr();
         let off = if text >= b && text <= b + base.len() { text - b } else { 0 };
         match p.at {
             At::File(f) => {
@@ -258,7 +258,7 @@ pub fn item_place(names: &Names<'_>, key: LibKey) -> Box<str> {
             }
             At::Expansion(call) => {
                 k = call;
-                text = names.item_text(call).map_or(0, |t| t.text.as_ptr() as usize);
+                text = names.item_text(call).map_or(0, |t| t.text.as_ptr().addr());
             }
         }
     }

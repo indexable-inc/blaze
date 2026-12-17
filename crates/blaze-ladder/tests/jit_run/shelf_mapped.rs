@@ -31,7 +31,7 @@ fn shelf_packs_are_mapped() {
         seen.push(row.krate);
         let krate = view.krate(row.krate);
         let pack: ShelfFile = open_pack(&mut shelf, PINNED, &krate).unwrap_or_else(|e| panic!("the pack of `{}`: {e}", krate.name));
-        assert_eq!(pack.as_ref().len() as u64, krate.pack_len, "`{}`: the mapping is the whole pack", krate.name);
+        assert_eq!(u64::try_from(pack.as_ref().len()).expect("byte length"), krate.pack_len, "`{}`: the mapping is the whole pack", krate.name);
         packs += 1;
         bytes += pack.as_ref().len();
     }

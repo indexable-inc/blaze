@@ -2036,13 +2036,13 @@ mod tests {
                         let idx = (i + t * 17) % items;
                         let mut head_key = [0u8; WANT_BYTES];
                         head_key[0] = 2;
-                        head_key[9..17].copy_from_slice(&(idx as u64).to_le_bytes());
-                        let payload = (idx as u64).to_le_bytes();
+                        head_key[9..17].copy_from_slice(&blaze_own::Int::widen_to::<u64>(idx).to_le_bytes());
+                        let payload = blaze_own::Int::widen_to::<u64>(idx).to_le_bytes();
                         let _ = s.put_head(head_key, &payload);
                         let got = s.get_head(&head_key).expect("head present after put");
                         assert_eq!(got.as_slice(), &payload);
 
-                        let ik = ItemKey((idx as u128) + 1000);
+                        let ik = ItemKey(blaze_own::Int::widen_to::<u128>(idx) + 1000);
                         let _ = s.put_typed_bytes(ik, &payload);
                         let got_t = s.get_typed_bytes(ik).expect("typed present after put");
                         assert_eq!(got_t.as_slice(), &payload);
@@ -2054,10 +2054,10 @@ mod tests {
         let stats = shared.stats();
         assert_eq!(shared.heads_len(), items);
         assert_eq!(shared.typed_len(), items);
-        assert_eq!(stats.head_puts, items as u64, "each head key inserted exactly once");
-        assert_eq!(stats.typed_puts, items as u64, "each typed key inserted exactly once");
-        assert_eq!(stats.head_hits, (threads * items) as u64);
-        assert_eq!(stats.typed_hits, (threads * items) as u64);
+        assert_eq!(stats.head_puts, blaze_own::Int::widen_to::<u64>(items), "each head key inserted exactly once");
+        assert_eq!(stats.typed_puts, blaze_own::Int::widen_to::<u64>(items), "each typed key inserted exactly once");
+        assert_eq!(stats.head_hits, blaze_own::Int::widen_to::<u64>(threads * items));
+        assert_eq!(stats.typed_hits, blaze_own::Int::widen_to::<u64>(threads * items));
     }
 
     #[test]
@@ -2231,8 +2231,8 @@ mod tests {
     fn oracle_const_entry(idx: usize) -> (LibKey, u128, Option<blaze_typeck::PNode>) {
         use blaze_typeck::{IntTy, PNode, UintTy};
         let mut bytes = [0u8; 32];
-        bytes[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
-        bytes[8] = (idx as u8).wrapping_mul(37).wrapping_add(11);
+        bytes[0..8].copy_from_slice(&blaze_own::Int::widen_to::<u64>(idx).to_le_bytes());
+        bytes[8] = blaze_own::Int::truncate_to::<u8>(idx).wrapping_mul(37).wrapping_add(11);
         let key = LibKey(ContentId(bytes));
         let ty = match idx % 7 {
             0 => Some(PNode::Bool),
@@ -2244,10 +2244,10 @@ mod tests {
             _ => None,
         };
         let bits = match idx % 7 {
-            0 => u128::from(((idx / 7) & 1) as u64),
-            1 => u128::from(b'a' + (idx % 26) as u8),
-            2 => u128::from(((idx * 13) & 0xff) as u64),
-            _ => (u128::from(idx as u64) << 16) ^ 0xA55A_1234,
+            0 => blaze_own::Int::widen_to::<u128>((idx / 7) & 1),
+            1 => u128::from(b'a' + u8::try_from(idx % 26).unwrap()),
+            2 => blaze_own::Int::widen_to::<u128>((idx * 13) & 0xff),
+            _ => (blaze_own::Int::widen_to::<u128>(idx) << 16) ^ 0xA55A_1234,
         };
         (key, bits, ty)
     }
@@ -2300,7 +2300,7 @@ mod tests {
         inserted_any.extend_in(core::iter::repeat(false).take(universe));
 
         for step in 0..steps {
-            let idx = (xorshift64(&mut rng) as usize) % universe;
+            let idx = blaze_own::Int::truncate_to::<usize>(xorshift64(&mut rng)) % universe;
             let op = xorshift64(&mut rng) % 3;
             let (key, bits, expected_ty) = oracle_const_entry(idx);
             if op == 0 {
@@ -2359,7 +2359,7 @@ mod tests {
                 scope.spawn(move || {
                     let mut rng = (t + 1).wrapping_mul(0x517C_C1B7_2722_0A95);
                     for _ in 0..1500 {
-                        let idx = (xorshift64(&mut rng) as usize) % universe;
+                        let idx = blaze_own::Int::truncate_to::<usize>(xorshift64(&mut rng)) % universe;
                         let (key, bits, expected_ty) = oracle_const_entry(idx);
                         if xorshift64(&mut rng) & 1 == 0 {
                             let _ = s.put_const_bit(key, bits, expected_ty);
@@ -2414,7 +2414,7 @@ mod tests {
         });
         assert_eq!(producers.load(Ordering::SeqCst), 1, "singleflight must run producer exactly once");
         let stats = shared.stats();
-        assert_eq!(stats.typed_singleflight_hits, (threads - 1) as u64);
+        assert_eq!(stats.typed_singleflight_hits, blaze_own::Int::widen_to::<u64>(threads - 1));
 
         // 2. Concurrent head freeze storm on one key: exactly 1 worker freezes the head.
         let mut head_key = [0u8; WANT_BYTES];
@@ -2445,7 +2445,7 @@ mod tests {
         });
         assert_eq!(head_producers.load(Ordering::SeqCst), 1, "head singleflight must freeze once");
         let stats2 = shared.stats();
-        assert_eq!(stats2.head_singleflight_hits, (threads - 1) as u64);
+        assert_eq!(stats2.head_singleflight_hits, blaze_own::Int::widen_to::<u64>(threads - 1));
 
         // 3. Same-thread re-entry and bounded wait timeout when owner abandons or stalls never deadlock.
         let stalled_key = ItemKey(0x0000_0000_0000_0002_0000_0000_0000_0888);
@@ -2672,7 +2672,7 @@ mod tests {
         // Bounded cap enforcement on `SharedVerifiedTexts` (Rule 18).
         let tiny = SharedVerifiedTexts::new_in(4, alloc);
         for i in 0..16u128 {
-            tiny.insert((ItemKey(i + 1), None, [i as u8; 32], 16, i as u64));
+            tiny.insert((ItemKey(i + 1), None, [u8::try_from(i).unwrap(); 32], 16, u64::try_from(i).unwrap()));
         }
         assert_eq!(tiny.len(), 4, "SharedVerifiedTexts must strictly enforce its entry cap");
     }
@@ -2847,7 +2847,7 @@ mod tests {
                     }
                     for i in 0..crates {
                         let krate = CrateItemKey(ContentId::of("sharded-members-test", &i.to_le_bytes()));
-                        let count = i as u32;
+                        let count = u32::try_from(i).unwrap();
                         let cm = s.put_crate_members(krate, SharedMemberIndex::new_in(count, s.alloc()));
                         assert!(cm.containers == count);
                         let cm_got = s.get_crate_members(krate).expect("crate_members hit");
@@ -2863,7 +2863,7 @@ mod tests {
         });
 
         let stats = shared.stats();
-        assert!(stats.member_index_hits == (threads * crates * 2) as u64);
+        assert!(stats.member_index_hits == blaze_own::Int::widen_to::<u64>(threads * crates * 2));
         assert!(stats.member_index_misses == 0);
     }
 }

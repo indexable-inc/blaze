@@ -66,7 +66,7 @@ impl TypeMiss {
             Why::Refused { .. } | Why::NotRead { .. } | Why::Unbounded | Why::Empty => return None,
         };
         // The path as written, its generic arguments cut (`a::T<u8>` is `a`, `T`).
-        let written = text.get(at.start as usize..at.end as usize)?;
+        let written = text.get(blaze_own::blaze_int::idx(at.start)..blaze_own::blaze_int::idx(at.end))?;
         let path = written.split('<').next()?.trim();
         let abs = path.starts_with("::");
         let mut segs: Vec<&str, Alloc<'_>> = Vec::new_in(alloc);
@@ -162,7 +162,7 @@ impl HeadMiss {
 /// path as written; `None` where it does not resolve whole here.
 fn prefix<'n, S: NamesSource<'n>>(names: S, module: LibKey, abs: bool, segs: &[&str]) -> Option<(tc::PathPrefix, String)> {
     let t = (Paths { names }).path(module, abs, segs, Ns::Type).ok()?;
-    if t.consumed as usize != segs.len() {
+    if blaze_own::blaze_int::idx(t.consumed) != segs.len() {
         return None;
     }
     let k = checker_of(t.key);

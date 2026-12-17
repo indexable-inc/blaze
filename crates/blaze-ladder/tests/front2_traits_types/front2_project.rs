@@ -76,7 +76,7 @@ fn own_bodies_checked_with_item_relative_diagnostics() {
     let d = &b.diagnostics[0];
     assert_eq!(d.code, "E0308", "bad: {b:?}");
     let item = names.item_text(match bad { BodyRef::Free(k) => k, BodyRef::Member { container, .. } => container }).expect("bad's text").text;
-    let shown = &item[d.start as usize..d.end as usize];
+    let shown = &item[usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")];
     println!("bad's E0308 covers {shown:?} of its item text");
     assert!(shown.contains("\"a\""), "the range {}..{} of {item:?} is {shown:?}", d.start, d.end);
 }

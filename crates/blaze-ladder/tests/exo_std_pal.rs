@@ -331,7 +331,7 @@ fn exo_std_host_bridge_typechecks_and_runs() {
     };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs::new: {e}"));
     let crates: Vec<CrateInput<'_>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("crate index")));
     let std_idx = crates.iter().position(|c| c.name == "std").expect("std crate");
     let sysroot = Sysroot {
         core: at("core"),
@@ -399,7 +399,7 @@ fn exo_target_os_pal_resolves_and_typechecks() {
     };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs::new: {e}"));
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("crate index")));
     let std_idx = crates.iter().position(|c| c.name == "std").expect("std crate");
     let sysroot = Sysroot {
         core: at("core"),

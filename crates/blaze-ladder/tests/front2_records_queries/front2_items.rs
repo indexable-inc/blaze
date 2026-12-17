@@ -56,7 +56,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                 match check_body(&mut records, &body, &scope) {
                     Ok(done) if done.diags.is_empty() => "clean".to_string(),
                     Ok(done) => {
-                        let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(d.at.start as usize..d.at.end as usize).unwrap_or("?"))).collect();
+                        let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).expect("source offset")..usize::try_from(d.at.end).expect("source offset")).unwrap_or("?"))).collect();
                         format!("diags {d:?}")
                     }
                     Err(e) => format!("not checked: {e}"),

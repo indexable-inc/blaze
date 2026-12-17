@@ -88,7 +88,7 @@ async fn clean_async_fn(t: Token) -> u8 {
 /// One body's verdict as the line the test prints: each finding's code and the text its range
 /// covers in the body's item text.
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>"))).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>"))).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 
@@ -134,7 +134,7 @@ fn closures_and_async_bodies_are_move_and_borrow_checked() {
     assert_eq!(v.findings.len(), 1, "closure_conflict: {}", shown(item, &v));
     let d = v.findings[0];
     assert_eq!(d.code, "E0502", "closure_conflict: {}", shown(item, &v));
-    let covered = item.get(d.start as usize..d.end as usize).unwrap_or("");
+    let covered = item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("");
     assert!(covered.contains("&n"), "the range {}..{} of {item:?} is {covered:?}, not `&n`", d.start, d.end);
 
     // Clean bodies, each checked to its end: no finding, not refused.
@@ -156,6 +156,6 @@ fn closures_and_async_bodies_are_move_and_borrow_checked() {
     assert_eq!(v.findings.len(), 1, "moved_into_closure: {}", shown(item, &v));
     let d = v.findings[0];
     assert_eq!(d.code, "E0382", "moved_into_closure: {}", shown(item, &v));
-    let used = item.find("let u = t").expect("the later use") as u32 + "let u = ".len() as u32;
+    let used = u32::try_from(item.find("let u = t").expect("the later use") + "let u = ".len()).expect("source offset");
     assert!(d.start <= used && d.end >= used + 1, "the range {}..{} of {item:?} is not the `t` of `let u = t` at {used}", d.start, d.end);
 }

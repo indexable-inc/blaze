@@ -914,7 +914,7 @@ pub fn record_key(symbol: Symbol, body: &BodyId<'_>, facts: &[Read], builder: &B
     h.part(&symbol.0);
     h.id(&body.key);
     for list in [body.reads, facts] {
-        h.update(&(list.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(list.len()).to_le_bytes());
         for read in list {
             h.update(&read.fact);
             h.update(&read.digest);
@@ -1373,7 +1373,7 @@ pub struct Pending {
 impl Pending {
     /// The row being made.
     pub fn row(&self) -> usize {
-        self.row as usize
+        blaze_own::blaze_int::idx(self.row)
     }
 
     /// The make, apart from the walk: what a worker runs ([`Order::make`]).
@@ -1694,7 +1694,7 @@ pub const DEFAULT_RECURSION_LIMIT: u32 = 128;
 /// The longest instance name the walk files (rule 18): a forest at its cap
 /// ([`crate::symbols::NAME_MOST_BYTES`]) and its header (item key, argument count, node count)
 /// and argument references, the arguments bounded by the cap's nodes.
-pub const WALK_MOST_NAME: usize = crate::symbols::NAME_MOST_BYTES + 24 + 4 * crate::symbols::NAME_MOST_NODES as usize;
+pub const WALK_MOST_NAME: usize = crate::symbols::NAME_MOST_BYTES + 24 + 4 * blaze_own::blaze_int::idx(crate::symbols::NAME_MOST_NODES);
 
 /// Reusable output for a make. Grow it with the allocator returned by `entry.get().1`.
 pub type EntryBuffer<'a> = Covariant<'a, CapVec<u8>>;
@@ -2570,7 +2570,7 @@ impl<'a> Walk<'a> {
             let body = ids.body_check(tabled).ok_or(WalkError::NoBody { tabled })?;
             let mut digest = Hasher::new("blaze-ladder verified body check 1");
             digest.id(&body.key);
-            digest.update(&(body.reads.len() as u64).to_le_bytes());
+            digest.update(&blaze_own::Int::widen_to::<u64>(body.reads.len()).to_le_bytes());
             for read in body.reads {
                 digest.update(&read.fact).update(&read.digest);
             }
@@ -2991,7 +2991,7 @@ mod tests {
                     at += 20;
                     continue;
                 }
-                let len = len as usize;
+                let len = blaze_own::blaze_int::idx(len);
                 out.push(ItemKey(u128::from_le_bytes(wide)), &entry[at + 20..at + 20 + len]);
                 at += 20 + len;
             }
@@ -3018,7 +3018,7 @@ mod tests {
                 let name = name_of(callee, arg, self.alloc);
                 with alloc = entry.get().1 {
                     entry.extend_from_slice(&callee.to_le_bytes());
-                    entry.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    entry.extend_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
                     entry.extend_from_slice(&name);
                 }
             }
@@ -3150,7 +3150,7 @@ mod tests {
 
     /// The crate of a model item: `app`'s keys start 0xA0, `lib`'s 0xB0.
     fn crate_fact_name(item: u128) -> [u8; 32] {
-        ContentId::of("d106 test crate", &[(item >> 8) as u8]).0
+        ContentId::of("d106 test crate", &[blaze_own::Int::truncate_to::<u8>(item >> 8)]).0
     }
 
     /// The command's side: each fn's text version, each crate's exports version, and the
@@ -3448,17 +3448,17 @@ mod tests {
                 let row = walk.reach::<NameError>(ItemKey(R), &name, RowKind::Instance, 16384, by).expect("chain");
                 assert_eq!(walk.rows.depth()[row], depth);
                 assert!(walk.depth_nodes.len() - before <= 129, "one leaf and at most one branch per bit");
-                by = row as u32;
+                by = u32::try_from(row).unwrap();
             }
         }
         // A second edge to the first instance cannot reparent it. Its new
         // descendants inherit the original snapshot through non-instance rows.
         let first = name_of(MAIN, Some(APP), alloc);
-        assert_eq!(walk.root_from::<NameError>(by as usize, (ItemKey(R), &first), 16384).expect("revisit"), 0);
+        assert_eq!(walk.root_from::<NameError>(blaze_own::blaze_int::idx(by), (ItemKey(R), &first), 16384).expect("revisit"), 0);
         assert_eq!(walk.declarer(0), None);
         let key = ItemKey(MAIN);
         let static_row = walk.reach::<NameError>(key, &static_name(key), RowKind::Static, 16384, 0).expect("static");
-        let tls = walk.reach::<NameError>(key, &static_name(key), RowKind::ThreadLocal, 16384, static_row as u32).expect("tls");
+        let tls = walk.reach::<NameError>(key, &static_name(key), RowKind::ThreadLocal, 16384, u32::try_from(static_row).unwrap()).expect("tls");
         let sibling = name_of(MAIN, Some(LEAF), alloc);
         let row = walk.root_from::<NameError>(tls, (ItemKey(R), &sibling), 16384).expect("sibling");
         assert_eq!(walk.rows.depth()[row], 1);
@@ -3483,7 +3483,7 @@ mod tests {
                 }
                 with alloc = entry.get().1 {
                     entry.extend_from_slice(&R.to_le_bytes());
-                    entry.extend_from_slice(&(callee.len() as u32).to_le_bytes());
+                    entry.extend_from_slice(&u32::try_from(callee.len()).unwrap().to_le_bytes());
                     entry.extend_from_slice(&callee);
                 }
             }
@@ -3578,14 +3578,14 @@ mod tests {
         let Stepped::Made(key) = one.stepped else { panic!("main was not made under a key: {:?}", one.stepped) };
         assert_eq!(walk.key(root), Some(key));
         assert_eq!(walk.how(root), How::Done(Stepped::Made(key)), "the row holds what the step answered");
-        assert_eq!(declared.map(|row| walk.tabled(row as usize).0), [HELPER, TWICE, PLAIN], "the entry's order");
+        assert_eq!(declared.map(|row| walk.tabled(blaze_own::blaze_int::idx(row)).0), [HELPER, TWICE, PLAIN], "the entry's order");
         let twice = name_of(TWICE, Some(APP), alloc);
-        assert_eq!(walk.name(declared[1] as usize), twice.as_slice(), "the second is twice::<App>");
-        assert!(declared.iter().all(|&row| walk.how(row as usize) == How::Waiting && walk.key(row as usize).is_none()));
+        assert_eq!(walk.name(blaze_own::blaze_int::idx(declared[1])), twice.as_slice(), "the second is twice::<App>");
+        assert!(declared.iter().all(|&row| walk.how(blaze_own::blaze_int::idx(row)) == How::Waiting && walk.key(blaze_own::blaze_int::idx(row)).is_none()));
         assert_eq!((walk.len(), model.calls, store.puts, store.len()), (4, 1, 1, 1));
         let leaf = name_of(LEAF, None, alloc);
         assert_eq!(walk.row_of(&fn_symbol_of_name(&leaf)), None, "leaf is not reached: nothing walked ahead");
-        assert_eq!(walk.row_of(&fn_symbol_of_name(&twice)), Some(declared[1] as usize));
+        assert_eq!(walk.row_of(&fn_symbol_of_name(&twice)), Some(blaze_own::blaze_int::idx(declared[1])));
     }
 
     /// D194's seam (rule 78): the walk driven apart, as the code pool drives it (every waiting
@@ -3650,7 +3650,7 @@ mod tests {
             let declared = |walk: &Walk<'_>, row: usize| {
                 with alloc = alloc {
                     let mut out = Covariant::new(CapVec::new(), alloc);
-                    out.extend_from_iter(walk.declared(row).iter().map(|&c| walk.symbol(c as usize)));
+                    out.extend_from_iter(walk.declared(row).iter().map(|&c| walk.symbol(blaze_own::blaze_int::idx(c))));
                     out
                 }
             };
@@ -3776,8 +3776,8 @@ mod tests {
             let symbol = eager.symbol(row);
             let other = lazy.row_of(&symbol).expect("every instance run reached is reached");
             assert_eq!((lazy.tabled(other), lazy.name(other), lazy.key(other), lazy.how(other)), (eager.tabled(row), eager.name(row), eager.key(row), eager.how(row)));
-            let eager_declared = eager.declared(row).iter().map(|&r| eager.symbol(r as usize));
-            let lazy_declared = lazy.declared(other).iter().map(|&r| lazy.symbol(r as usize));
+            let eager_declared = eager.declared(row).iter().map(|&r| eager.symbol(blaze_own::blaze_int::idx(r)));
+            let lazy_declared = lazy.declared(other).iter().map(|&r| lazy.symbol(blaze_own::blaze_int::idx(r)));
             assert!(eager_declared.eq(lazy_declared), "the same callees in the same order");
             let key = eager.key(row).expect("every model instance is keyed");
             assert_eq!(lazy_store.get(key).expect("a memory store reads"), eager_store.get(key).expect("a memory store reads"));

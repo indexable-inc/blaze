@@ -80,7 +80,7 @@ fn awaits_in_callback_futures_belong_to_the_future() {
         if name == "lending" {
             let Some(BorrowRefused::Lower(why)) = borrows.refused else { panic!("{name}: {borrows:?}") };
             assert_eq!(why.form, blaze_borrow::lower::Form::AsyncClosure);
-            assert!(item[why.range.start as usize..why.range.end as usize].starts_with("async ||"));
+            assert!(item[usize::try_from(why.range.start).expect("source offset")..usize::try_from(why.range.end).expect("source offset")].starts_with("async ||"));
             assert!(borrows.findings.is_empty(), "{borrows:?}");
             println!("lending: refused AsyncClosure");
             continue;
@@ -97,7 +97,7 @@ fn awaits_in_callback_futures_belong_to_the_future() {
         if name == "conflict" {
             let [d] = &borrows.findings[..] else { panic!("expected one live-loan conflict: {borrows:?}") };
             assert_eq!(d.code, "E0502");
-            assert_eq!(&item[d.start as usize..d.end as usize], "&mut n");
+            assert_eq!(&item[usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")], "&mut n");
             println!("conflict: E0502 at &mut n");
         } else {
             assert!(borrows.is_clean(), "{name}: {borrows:?}");

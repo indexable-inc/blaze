@@ -257,7 +257,7 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
     // The sysroot `Inputs::resolve` gives, by the units' library names (the crate's index is
     // its `CrateId`).
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("crate index")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     assert!(sysroot.core.is_some() && sysroot.std.is_some(), "the toolchain at {shelf} has `core` and `std` units");
     let dep = crates.len();

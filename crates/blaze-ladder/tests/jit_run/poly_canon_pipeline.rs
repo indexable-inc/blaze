@@ -1219,17 +1219,17 @@ pub extern "C-unwind" fn main() -> u64 {
             if op != Op::Call && op != Op::Invoke {
                 continue;
             }
-            let start = main_v.data[at] as usize;
+            let start = usize::try_from(main_v.data[at]).expect("LIR index or count");
             let words = &main_v.extra[start..];
-            let ref_id = words[0] as usize;
+            let ref_id = usize::try_from(words[0]).expect("LIR index or count");
             let (count_idx, args_start) = if op == Op::Call { (2, 3) } else { (4, 5) };
-            let arg_count = words[count_idx] as usize;
+            let arg_count = usize::try_from(words[count_idx]).expect("LIR index or count");
             let call_args = &words[args_start..args_start + arg_count];
             let r = main_v.refs[ref_id];
-            if r.kind != RefKind::Func as u32 {
+            if RefKind::from_word(r.kind) != Some(RefKind::Func) {
                 continue;
             }
-            let BuiltCallee::Symbol(callee_sym) = main_built.funcs[r.place as usize] else {
+            let BuiltCallee::Symbol(callee_sym) = main_built.funcs[usize::try_from(r.place).expect("LIR index or count")] else {
                 continue;
             };
             let Some(callee_built) = by_sym.get(&callee_sym) else {
@@ -1244,7 +1244,7 @@ pub extern "C-unwind" fn main() -> u64 {
             );
             for (k, param_inst) in callee_params.enumerate() {
                 let want = Ty(callee_v.tys[param_inst]);
-                let has = Ty(main_v.tys[call_args[k] as usize]);
+                let has = Ty(main_v.tys[usize::try_from(call_args[k]).expect("LIR index or count")]);
                 assert_eq!(
                     want, has,
                     "LIR param {k} Ty mismatch at main inst v{at} (lir_only={lir_only}): callee expects {want:?}, caller passed {has:?}"

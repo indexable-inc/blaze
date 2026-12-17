@@ -397,7 +397,7 @@ impl<'a, 'data: 'a> Load<'a> for Saved<'data> {
 fn item<'n, S: NamesSource<'n>>(names: S, krate: usize, path: &[&str]) -> ItemKey {
     let target = Paths { names }.path(names.root_module(krate).expect("crate root"), false, path, Ns::Value)
         .unwrap_or_else(|e| panic!("{path:?}: {e:?}"));
-    assert_eq!(target.consumed as usize, path.len(), "{path:?}");
+    assert_eq!(usize::try_from(target.consumed).expect("path length"), path.len(), "{path:?}");
     target.key
 }
 

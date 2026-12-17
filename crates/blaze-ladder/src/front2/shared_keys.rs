@@ -73,7 +73,7 @@ const PLACE_DOMAIN: &str = "blaze-ladder front2 relative place 1";
 pub const SELF_PREFIX: u64 = u64::MAX;
 
 /// The relative key of the unit's crate itself (a `CrateBucket` fact's key).
-pub const SELF_CRATE: u128 = (SELF_PREFIX as u128) << 64;
+pub const SELF_CRATE: u128 = blaze_own::blaze_int::Cast::<u64, u128>::widen(SELF_PREFIX) << 64;
 /// The relative key of the unit's root module.
 pub const SELF_ROOT: u128 = SELF_CRATE | 1;
 
@@ -210,7 +210,7 @@ impl Relative for PrefixSwap {
         if key == self.own_crate {
             return SELF_CRATE;
         }
-        match (key >> 64) as u64 == self.own {
+        match blaze_own::Int::truncate_to::<u64>(key >> 64) == self.own {
             true => (u128::from(SELF_PREFIX) << 64) | (key & u128::from(u64::MAX)),
             false => key,
         }
@@ -236,7 +236,7 @@ impl<'a> ByPlace<'a> {
         for (lib, _module, place) in names.items(krate) {
             let At::File(file) = place.at else { continue };
             let Some((text, outline)) = names.outline_at(place.krate, place.at) else { continue };
-            let Some(source) = names.krate(krate).files.get(file as usize) else { continue };
+            let Some(source) = names.krate(krate).files.get(blaze_own::blaze_int::idx(file)) else { continue };
             let chain = blaze_zir::item_chain(outline, outline.item(place.item), text);
             let id = Hasher::new(PLACE_DOMAIN).part(source.path.as_bytes()).id(&chain).finish();
             let low = u64::from_le_bytes({
@@ -249,7 +249,7 @@ impl<'a> ByPlace<'a> {
         }
         rows.sort_unstable();
         dedup_sorted(&mut rows);
-        ByPlace { own: (own_crate >> 64) as u64, own_crate, root: checker_of(names.root(krate)).0, rows }
+        ByPlace { own: blaze_own::Int::truncate_to::<u64>(own_crate >> 64), own_crate, root: checker_of(names.root(krate)).0, rows }
     }
 }
 
@@ -261,7 +261,7 @@ impl Relative for ByPlace<'_> {
         if key == self.root {
             return SELF_ROOT;
         }
-        if (key >> 64) as u64 != self.own {
+        if blaze_own::Int::truncate_to::<u64>(key >> 64) != self.own {
             return key;
         }
         match self.rows.binary_search_by(|(k, _)| k.cmp(&key)) {

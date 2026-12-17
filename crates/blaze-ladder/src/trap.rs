@@ -384,7 +384,7 @@ impl Watch {
             #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
             stack,
             #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
-            jump: jump as usize,
+            jump: jump.expose_provenance(),
             caught: UnsafeCell::new(None),
         })
     }
@@ -467,7 +467,7 @@ pub fn locate(driver: &blaze_launch_rt::Driver, caught: &Caught) -> Result<(Trap
     let base = driver.base();
     let at = |address: usize, kind: FrameKind| -> Located {
         let Some(offset) = address.checked_sub(base) else { return Located::NoBody { area_offset: 0 } };
-        let offset = offset as u64;
+        let offset = blaze_own::Int::widen_to::<u64>(offset);
         match driver.placed(Frame { at: offset, kind }) {
             Some(body) => Located::Body { slot: body.slot.0, offset: offset - body.range.at },
             None => Located::NoBody { area_offset: offset },
@@ -582,7 +582,7 @@ impl core::fmt::Debug for Trap {
 /// `slot`'s path, or the slot by number when `paths` has none for it (a placement with more
 /// slots than the build named: said as such, never guessed).
 fn name_slot(out: &mut String, paths: &[Box<str>], slot: u32) using alloc: Alloc<'_> {
-    match paths.get(slot as usize) {
+    match paths.get(blaze_own::blaze_int::idx(slot)) {
         Some(path) => out.push_str(path),
         None => {
             format_into(out, format_args!("slot {slot}, which the build gave no path"));
@@ -667,7 +667,7 @@ fn install_now() -> Result<(), TrapError> {
         };
         (*PREVIOUS.0.get()).write(previous);
         let mut action = blaze_sys::posix::signal::sigaction::DEFAULT;
-        action.sa_sigaction = on_trap as usize;
+        action.sa_sigaction = (on_trap as *const ()).expose_provenance();
         action.sa_flags = blaze_sys::posix::signal::SA_SIGINFO | blaze_sys::posix::signal::SA_ONSTACK;
         action.sa_mask = blaze_sys::posix::signal::SIGSET_EMPTY;
         if let Err(error) = blaze_sys::posix::signal::set_action(blaze_sys::posix::signal::SIGTRAP, &action) {
@@ -685,7 +685,7 @@ fn install_now() -> Result<(), TrapError> {
 fn thread_token() -> usize {
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::thread::pthread_self() as usize
+        blaze_sys::posix::thread::pthread_self().addr()
     }
     #[cfg(target_os = "linux")]
     {
@@ -732,9 +732,9 @@ unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; sigreturn loads the thread state from this context.
     let ss = unsafe { &mut (*(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext).__ss };
     let [arg0, arg1, ..] = &mut ss.__x;
-    *arg0 = x0 as u64;
-    *arg1 = x1 as u64;
-    ss.__pc = pc as u64;
+    *arg0 = blaze_own::Int::widen_to::<u64>(x0);
+    *arg1 = blaze_own::Int::widen_to::<u64>(x1);
+    ss.__pc = blaze_own::Int::widen_to::<u64>(pc);
 }
 
 /// # Safety
@@ -745,9 +745,9 @@ unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; rt_sigreturn loads the registers from this context.
     let mc = unsafe { &mut (*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext };
     let [arg0, arg1, ..] = &mut mc.regs;
-    *arg0 = x0 as u64;
-    *arg1 = x1 as u64;
-    mc.pc = pc as u64;
+    *arg0 = blaze_own::Int::widen_to::<u64>(x0);
+    *arg1 = blaze_own::Int::widen_to::<u64>(x1);
+    mc.pc = blaze_own::Int::widen_to::<u64>(pc);
 }
 
 /// The SIGTRAP handler (the module doc says what it may do and why).
@@ -777,7 +777,7 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
             unsafe {
                 watch.caught.get().write_volatile(Some(caught));
                 core::sync::atomic::compiler_fence(Ordering::SeqCst);
-                resume_at(context, crate::stub::leave as usize, watch.jump, 0);
+                resume_at(context, (crate::stub::leave as *const ()).expose_provenance(), watch.jump, 0);
             }
             return;
         }
@@ -793,7 +793,7 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
         // as `Watch::catch` says).
         let word = unsafe { (regs.pc as *const u32).read_volatile() };
         if let Some(brk) = brk_code(word) {
-            say_other_thread(TrapCode::of(brk), (regs.pc - lo) as u64);
+            say_other_thread(TrapCode::of(brk), blaze_own::Int::widen_to::<u64>(regs.pc - lo));
             // SAFETY: the process's end, as stub.rs `stopped` ends it from another thread:
             // other threads may hold any lock, so nothing is flushed or unwound.
             blaze_sys::posix::signal::exit_now(c_int::from(PROGRAM_TRAPPED))
@@ -841,7 +841,7 @@ fn hex(value: u64, out: &mut [u8; 16]) -> &[u8] {
     let mut rest = value;
     let mut start = 0;
     for (at, byte) in out.iter_mut().enumerate().rev() {
-        let digit = (rest & 0xf) as u8;
+        let digit = blaze_own::Int::truncate_to::<u8>(rest & 0xf);
         *byte = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
         rest >>= 4;
         if rest == 0 {

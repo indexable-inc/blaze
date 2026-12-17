@@ -105,7 +105,7 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
                 if i == 0 || word == field || matches!(word, "Layout" | "u8") {
                     let from = (0..count).find(|&j| call.input.text_at(j) == word).ok_or(refused)?;
                     tokens.push_from(call.input, from).map_err(|_| refused)?;
-                    origins.push(TokenOrigin::Input(from as u32));
+                    origins.push(TokenOrigin::Input(u32::try_from(from).expect("TokenOrigin::Input index")));
                 } else {
                     tokens.push_from(&layout, i).map_err(|_| refused)?;
                     origins.push(TokenOrigin::Made(Transparency::Transparent));
@@ -124,7 +124,7 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
         } else if call.kind == ProcKind::Attr && matches!(def.proc_name(), Some("again" | "test_case")) {
             for i in 0..count {
                 tokens.push_from(call.input, i).map_err(|_| refused)?;
-                origins.push(TokenOrigin::Input(i as u32));
+                origins.push(TokenOrigin::Input(u32::try_from(i).expect("TokenOrigin::Input index")));
             }
             if def.proc_name() == Some("test_case") {
                 // test-case re-emits the original async helper and puts its generated
@@ -222,8 +222,8 @@ fn check_recording_captures(body: &Body<'_>) {
         let args = formats.next().expect("the recording step formats both credit balances");
         assert_eq!(args.len(), positional + captures.len());
         for (expr, &word) in args[positional..].iter().zip(captures) {
-            let Expr::Local(pat) = lowered.exprs[expr.0 as usize] else { panic!("{{{word}}} lost its local binding") };
-            let Pat::Bind { name, .. } = lowered.pats[pat.0 as usize] else { panic!("{{{word}}} must refer to a let binding") };
+            let Expr::Local(pat) = lowered.exprs[usize::try_from(expr.0).expect("expr.0 fits usize")] else { panic!("{{{word}}} lost its local binding") };
+            let Pat::Bind { name, .. } = lowered.pats[usize::try_from(pat.0).expect("pat.0 fits usize")] else { panic!("{{{word}}} must refer to a let binding") };
             assert_eq!(name, Name::of(word), "{{{word}}} selects its own binding");
         }
     }

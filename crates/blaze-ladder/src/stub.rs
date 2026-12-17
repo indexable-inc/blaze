@@ -280,7 +280,7 @@ pub unsafe extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
 #[cfg(target_arch = "aarch64")]
 fn thread_token() -> u64 {
     #[cfg(target_os = "macos")]
-    { blaze_sys::posix::thread::pthread_self() as usize as u64 }
+    { blaze_own::Int::widen_to::<u64>(blaze_sys::posix::thread::pthread_self().addr()) }
     #[cfg(target_os = "linux")]
     { blaze_sys::posix::thread::thread_id() }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

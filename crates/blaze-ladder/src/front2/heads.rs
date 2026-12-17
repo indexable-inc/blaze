@@ -10232,7 +10232,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
                             seen.len() - 1
                         }
                     };
-                    Region::Param(i as u32)
+                    Region::Param(u32::try_from(i).expect("region index"))
                 }
                 other => other,
             })

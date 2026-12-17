@@ -347,7 +347,7 @@ fn lib_and_test_units_share_what_reads_no_test() {
         println!("SHARED add: lib key {add_lib:#034x}, test key {add_test:#034x} (prefix and low bits differ)");
         assert!(add_lib >> 64 != add_test >> 64, "the units' crate prefixes are equal");
         assert!(
-            add_lib as u64 != add_test as u64,
+            (add_lib ^ add_test) & u128::from(u64::MAX) != 0,
             "`add`'s low 64 bits are equal in both units: blaze-scope `key_of` no longer hashes the parent's prefix; switch UnitBase to PrefixSwap"
         );
 
@@ -398,11 +398,11 @@ fn lib_and_test_units_share_what_reads_no_test() {
 }
 
 /// The own crate's names in a reach (last path segment, sorted) and how many fns outside it.
-fn own_part(suite: &Suite<'_, '_, '_>, own: u64, reach: &Reach<'_>) -> (Vec<String>, usize) {
+fn own_part(suite: &Suite<'_, '_, '_>, own: u128, reach: &Reach<'_>) -> (Vec<String>, usize) {
     let mut out = Vec::new();
     let mut outside = 0usize;
     for &k in reach.fns.iter() {
-        if (k.0 >> 64) as u64 != own {
+        if k.0 >> 64 != own {
             outside += 1;
             continue;
         }
@@ -416,7 +416,7 @@ fn own_part(suite: &Suite<'_, '_, '_>, own: u64, reach: &Reach<'_>) -> (Vec<Stri
 /// Each row's reach (own names, the count outside the crate) and digest.
 fn reaches(tc: &Toolchain, text: &str) -> Vec<(String, Vec<String>, usize, ContentId)> {
     with_suite(tc, text, |names, suite| {
-        let own = (checker_of(names.root(0)).0 >> 64) as u64;
+        let own = checker_of(names.root(0)).0 >> 64;
         let mut out = Vec::new();
         for (i, r) in suite.rows.iter().enumerate() {
             let reach = suite.reach_of(i, Alloc::global()).unwrap_or_else(|| panic!("row {i}'s reach"));

@@ -576,7 +576,7 @@ impl core::hash::Hasher for Fed<'_> {
         self.0.part(&v.to_le_bytes());
     }
     fn write_usize(&mut self, v: usize) {
-        self.0.part(&(v as u64).to_le_bytes());
+        self.0.part(&blaze_own::Int::widen_to::<u64>(v).to_le_bytes());
     }
     fn write_i8(&mut self, v: i8) {
         self.0.part(&v.to_le_bytes());
@@ -594,7 +594,7 @@ impl core::hash::Hasher for Fed<'_> {
         self.0.part(&v.to_le_bytes());
     }
     fn write_isize(&mut self, v: isize) {
-        self.0.part(&(v as i64).to_le_bytes());
+        self.0.part(&blaze_own::Int::widen_to::<i64>(v).to_le_bytes());
     }
 }
 
@@ -824,7 +824,7 @@ impl core::hash::Hasher for Parts<'_, '_> {
         self.0.part(&v);
     }
     fn write_usize(&mut self, v: usize) {
-        self.0.part(&(v as u64));
+        self.0.part(&blaze_own::Int::widen_to::<u64>(v));
     }
     fn write_i8(&mut self, v: i8) {
         self.0.part(&v);
@@ -842,7 +842,7 @@ impl core::hash::Hasher for Parts<'_, '_> {
         self.0.part(&v);
     }
     fn write_isize(&mut self, v: isize) {
-        self.0.part(&(v as i64));
+        self.0.part(&blaze_own::Int::widen_to::<i64>(v));
     }
 }
 
@@ -1145,7 +1145,7 @@ impl<'w, 'a> Recorded<'w, 'a> {
 
     fn fn_mode(&self, item: ItemKey) -> blaze_typeck::FnMode {
         let mode = self.world.fn_sig_meta(item).fn_mode;
-        self.log.ask(ReadKind::FnMode, item, 0, &[], Ok(answer(ReadKind::FnMode, &(mode as u8))));
+        self.log.ask(ReadKind::FnMode, item, 0, &[], Ok(answer(ReadKind::FnMode, &crate::front2::head_record::fn_mode_byte(mode))));
         mode
     }
 }
@@ -2014,7 +2014,7 @@ mod tests {
             if level == 16 {
                 // Fully expand the diamond into 131071 handles, but only 17 definitions.
                 let leaves = 1u32 << 16;
-                let mut nodes = std::vec![PNode::Bool; leaves as usize];
+                let mut nodes = std::vec![PNode::Bool; blaze_own::blaze_int::idx(leaves)];
                 let mut lists = Vec::new();
                 for i in 0..leaves - 1 {
                     lists.extend_from_slice(&[PTy(2 * i), PTy(2 * i + 1)]);
@@ -2059,8 +2059,8 @@ mod tests {
     fn shared_pattern_lists_charge_full_arity_before_descent() {
         let alloc = blaze_own::testing::heap().alloc();
         let depth = 1024u32;
-        let arity = TERM_EDGES / depth as usize;
-        let ranges = List { start: 0, len: (arity - 1) as u32 };
+        let arity = TERM_EDGES / blaze_own::blaze_int::idx(depth);
+        let ranges = List { start: 0, len: u32::try_from(arity - 1).unwrap() };
         let lists = std::vec![PTy(0); arity - 1];
         let mut nodes = std::vec![PNode::Bool];
         for i in 0..=depth {
@@ -2074,13 +2074,13 @@ mod tests {
         let small = 32u32;
         let mut count = TermCount(0);
         term(&mut count, PTy(small), types, alloc).expect("shared lists fit");
-        assert_eq!(count.0, 3 + small as usize * (2 + arity));
+        assert_eq!(count.0, 3 + blaze_own::blaze_int::idx(small) * (2 + arity));
     }
 
     #[test]
     fn shallow_tuple_charges_each_fresh_definition() {
         let alloc = blaze_own::testing::heap().alloc();
-        let len = TERM_NODES as u32;
+        let len = u32::try_from(TERM_NODES).unwrap();
         let mut nodes: Vec<_> = (0..len).map(PNode::Param).collect();
         let lists: Vec<_> = (0..len).map(PTy).collect();
         nodes.push(PNode::Tuple(List { start: 0, len }));

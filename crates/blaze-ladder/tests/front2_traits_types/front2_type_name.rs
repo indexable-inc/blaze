@@ -113,7 +113,7 @@ fn type_name_prints_item_paths_from_the_records() {
                 // allocation of the same record the address points to.
                 let root = rec.data.allocs.first().map(|a| a.bytes.as_slice()).unwrap_or(&[]);
                 let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
-                let text = rec.data.allocs.iter().skip(1).find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(t.len() as u64) == len));
+                let text = rec.data.allocs.iter().skip(1).find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).expect("byte length")) == len));
                 match text {
                     Some(t) => format!("{name}: {t}"),
                     None => format!("{name}: a record that is no `&str`: {rec:?}"),
@@ -604,7 +604,7 @@ pub extern "C" fn main() -> i32 {
                 .allocs
                 .iter()
                 .skip(1)
-                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(t.len() as u64) == len))
+                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).expect("byte length")) == len))
                 .unwrap_or_else(|| panic!("{name}: record is not a &str: {rec:?}"));
             assert_eq!(text, *want, "{name}");
         }
@@ -750,7 +750,7 @@ pub extern "C" fn main() -> i32 {
                 .allocs
                 .iter()
                 .skip(1)
-                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(t.len() as u64) == len))
+                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(u64::try_from(t.len()).expect("byte length")) == len))
                 .unwrap_or_else(|| panic!("{name}: record is not a &str: {rec:?}"));
             note(&format!("{name}: {text}"));
             assert_eq!(text, *want, "{name}");

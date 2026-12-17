@@ -159,7 +159,7 @@ fn a() -> Alloc<'static> {
 }
 
 fn sysroot() -> Sysroot {
-    Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() }
+    Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() }
 }
 
 fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)]) -> CrateInput<'static> {

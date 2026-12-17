@@ -145,13 +145,13 @@ fn compare_call_graph(shape: Shape, n: usize, entry: ItemKey, new: &mut Side<'_>
     let (_, main_name) = seen.iter().find(|(item, _)| *item == entry).unwrap();
     assert_eq!(new.make(entry, main_name, alloc).as_slice(), old.make(entry, main_name, alloc).as_slice());
 
-    let bodies = (n + 1) as u64;
+    let bodies = u64::try_from(n + 1).expect("body count fits u64");
     let counts = new.program.lowering_counts();
     let planted = old.program.lowering_counts();
     let bound = |c: LoweringCounts| c.bodies_lowered + c.lower_again <= bodies;
     assert!(bound(counts), "{shape:?}({n}): {counts}");
     assert_eq!(counts, LoweringCounts { bodies_lowered: bodies, lower_again: 0, forks: 0, typing: None });
-    assert_eq!(new.program.counts().live as u64, bodies);
+    assert_eq!(u64::from(new.program.counts().live), bodies);
     assert_eq!(planted, LoweringCounts { bodies_lowered: bodies, lower_again: bodies * (bodies + 1) / 2, forks: bodies, typing: None });
     assert!(!bound(planted), "the same bound must catch the actual re-lower-all loop");
     println!("{shape:?} N={n}: {bodies} equal records, {counts}, control caught {} re-lowerings", planted.lower_again);
@@ -265,7 +265,8 @@ pub extern "C" fn main() -> u32 {
                 Stmt::Let { .. } | Stmt::Expr { .. } | Stmt::Item => None,
             }).expect("the written pair in its owner's table");
             let heads = new.program.types();
-            assert!(ty.0 as usize >= types.base_len() && (ty.0 as usize) < heads.len(), "a later head must occupy {owner:?}'s tuple index");
+            let index = usize::try_from(ty.0).expect("tuple index");
+            assert!((types.base_len()..heads.len()).contains(&index), "a later head must occupy {owner:?}'s tuple index");
             assert_ne!(pair_fields(heads, ty), Some(fields), "the reused head index must denote a different type");
         }
 

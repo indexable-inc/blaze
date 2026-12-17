@@ -56,9 +56,7 @@ use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
-const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
-    Ok(())
-}
+const MAIN: &str = "fn main() {}
 mod inner { pub const K: bool = true; }
 mod __inner { pub enum E { A(bool) } }
 macro_rules! set_k {
@@ -141,7 +139,7 @@ fn run(planted: Planted, cases: &[(&'static str, &str)]) -> Vec<Verdict> {
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user = UserCrate { name: "locs", dir: "/locs/", root: "/locs/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -182,7 +180,7 @@ fn run(planted: Planted, cases: &[(&'static str, &str)]) -> Vec<Verdict> {
         let mut modules = Vec::new();
         if let Some(locals) = store.locals.body(body.owner) {
             for (s, at) in locals.scopes.iter().enumerate() {
-                let written_by_expansion = matches!(view.scope_origin(ScopeId(s as u32)), Ok(ScopeOrigin::Expansion { .. }));
+                let written_by_expansion = matches!(view.scope_origin(ScopeId(u32::try_from(s).expect("ScopeId index"))), Ok(ScopeOrigin::Expansion { .. }));
                 if let (true, ScopeAt::Own(m)) = (written_by_expansion, *at) {
                     if !modules.contains(&m) {
                         modules.push(m);
@@ -245,11 +243,11 @@ fn a_missing_expanded_type_names_its_segment_at_the_call() {
     let verdicts = run(Planted::None, &[("missing_written_type", "an undeclared type in an expansion")]);
     let result = &verdicts[0];
     let item = "fn missing_written_type() { missing!() }";
-    let start = item.find("missing!()").unwrap() as u32;
+    let start = u32::try_from(item.find("missing!()").unwrap()).expect("source offset");
     let [(from, to, name)] = result.type_misses.as_slice() else { panic!("one type miss: {}", result.line) };
     assert_eq!(name, "Absent");
     assert_eq!(*from, start);
-    assert_eq!(&item[*from as usize..*to as usize], "missing!()");
+    assert_eq!(&item[usize::try_from(*from).expect("source offset")..usize::try_from(*to).expect("source offset")], "missing!()");
     assert!(result.line.contains("cannot find type `Absent`"), "{}", result.line);
     println!("missing_written_type: cannot find type `Absent` at missing!()");
 }
