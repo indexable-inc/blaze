@@ -51,12 +51,22 @@ pub const FOOTER: usize = 48;
 pub const ENTRY: usize = 48;
 /// What every payload and the index start on: the flat format's alignment, so a record read in
 /// place is a record [`blaze_format::open`] takes.
-pub const ALIGN: u64 = blaze_format::ALIGN as u64;
+pub const ALIGN: u64 = 16;
 /// The most a segment can be, in bytes: what a fetch reads into memory at most, refused before
 /// a byte is fetched.
 pub const SEGMENT_MOST: u64 = 4 << 30;
 
-const _: () = assert!(HEADER as u64 % ALIGN == 0 && ENTRY as u64 % ALIGN == 0 && FOOTER as u64 % ALIGN == 0);
+// SegmentRef::new is const, where TryFrom cannot widen the host layout sizes.
+const HEADER_BYTES: u64 = 128;
+const FOOTER_BYTES: u64 = 48;
+const ENTRY_BYTES: u64 = 48;
+const _: () = {
+    assert!(blaze_format::ALIGN == 16 && ALIGN == 16);
+    assert!(HEADER == 128 && HEADER_BYTES == 128);
+    assert!(FOOTER == 48 && FOOTER_BYTES == 48);
+    assert!(ENTRY == 48 && ENTRY_BYTES == 48);
+    assert!(HEADER_BYTES % ALIGN == 0 && ENTRY_BYTES % ALIGN == 0 && FOOTER_BYTES % ALIGN == 0);
+};
 
 /// What a put did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,7 +111,7 @@ pub struct SegmentLen(u64);
 
 impl SegmentLen {
     /// The least a segment can be: its header and its footer.
-    pub const LEAST: u64 = (HEADER + FOOTER) as u64;
+    pub const LEAST: u64 = HEADER_BYTES + FOOTER_BYTES;
     /// The most a segment can be.
     pub const MOST: u64 = SEGMENT_MOST;
 
@@ -141,15 +151,17 @@ impl SegmentRef {
             Ok(len) => len,
             Err(why) => return Err(why),
         };
-        let ends = match index_at.checked_add(count as u64 * ENTRY as u64) {
-            Some(run) => run.checked_add(FOOTER as u64),
+        let [a, b, c, d] = count.to_le_bytes();
+        let entries = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) * ENTRY_BYTES;
+        let ends = match index_at.checked_add(entries) {
+            Some(run) => run.checked_add(FOOTER_BYTES),
             None => None,
         };
         let whole = match ends {
             Some(end) => end == len.get(),
             None => false,
         };
-        if index_at < HEADER as u64 || index_at % ALIGN != 0 || !whole {
+        if index_at < HEADER_BYTES || index_at % ALIGN != 0 || !whole {
             return Err(WireError::Index { len: len.get(), index_at, count });
         }
         Ok(SegmentRef { digest, len, index_at, count })
@@ -193,10 +205,15 @@ impl SegmentRef {
         if row.len() != SegmentRef::ROW {
             return Err(WireError::Length { len: row.len(), wanted: SegmentRef::ROW });
         }
-        if u32_at(row, 52) != 0 {
+        if field_at::<4>(row, 52)? != [0; 4] {
             return Err(WireError::Padding { at: 52 });
         }
-        SegmentRef::new(SegmentId(id_at(row, 0)), u64_at(row, 32), u64_at(row, 40), u32_at(row, 48))
+        SegmentRef::new(
+            SegmentId(ContentId(field_at(row, 0)?)),
+            u64::from_le_bytes(field_at(row, 32)?),
+            u64::from_le_bytes(field_at(row, 40)?),
+            u32::from_le_bytes(field_at(row, 48)?),
+        )
     }
 }
 
@@ -255,7 +272,7 @@ impl Statement {
         out[48..56].copy_from_slice(&self.len.get().to_le_bytes());
         out[56..88].copy_from_slice(&self.toolchain.0);
         out[88..92].copy_from_slice(&self.records.to_le_bytes());
-        out[92] = self.tier as u8;
+        out[92] = self.tier.byte();
         out[96..104].copy_from_slice(&self.issued.to_le_bytes());
         out[104..136].copy_from_slice(&self.signer);
         out
@@ -275,35 +292,33 @@ impl Statement {
         if bytes.len() != Statement::LEN {
             return Err(WireError::Length { len: bytes.len(), wanted: Statement::LEN });
         }
-        if bytes[0..4] != Statement::MAGIC {
-            return Err(WireError::Magic { found: [bytes[0], bytes[1], bytes[2], bytes[3]] });
+        let magic = field_at::<4>(bytes, 0)?;
+        if magic != Statement::MAGIC {
+            return Err(WireError::Magic { found: magic });
         }
-        let format = u32_at(bytes, 4);
+        let format = u32::from_le_bytes(field_at(bytes, 4)?);
         if format != Statement::FORMAT {
             return Err(WireError::Format { found: format, wanted: Statement::FORMAT });
         }
-        if let Some(at) = (93..96).find(|&at| bytes[at] != 0) {
-            return Err(WireError::Padding { at });
+        let [tier, a, b, c] = field_at::<4>(bytes, 92)?;
+        if let Some(offset) = [a, b, c].iter().position(|&byte| byte != 0) {
+            return Err(WireError::Padding { at: 93 + offset });
         }
-        let tier = match bytes[92] {
+        let tier = match tier {
             0 => Tier::Top,
             1 => Tier::Fast,
             found => return Err(WireError::Tier { found }),
         };
-        let mut signer = [0u8; 32];
-        signer.copy_from_slice(&bytes[104..136]);
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(&bytes[Statement::BODY..]);
         Ok(Statement {
-            namespace: Namespace(u64_at(bytes, 8)),
-            segment: SegmentId(id_at(bytes, 16)),
-            len: SegmentLen::new(u64_at(bytes, 48))?,
-            toolchain: id_at(bytes, 56),
-            records: u32_at(bytes, 88),
+            namespace: Namespace(u64::from_le_bytes(field_at(bytes, 8)?)),
+            segment: SegmentId(ContentId(field_at(bytes, 16)?)),
+            len: SegmentLen::new(u64::from_le_bytes(field_at(bytes, 48)?))?,
+            toolchain: ContentId(field_at(bytes, 56)?),
+            records: u32::from_le_bytes(field_at(bytes, 88)?),
             tier,
-            issued: u64_at(bytes, 96),
-            signer,
-            signature,
+            issued: u64::from_le_bytes(field_at(bytes, 96)?),
+            signer: field_at(bytes, 104)?,
+            signature: field_at(bytes, Statement::BODY)?,
         })
     }
 }
@@ -851,20 +866,7 @@ impl Source for NoSource {
     }
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    let mut out = [0u8; 4];
-    out.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(out)
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(out)
-}
-
-fn id_at(bytes: &[u8], at: usize) -> ContentId {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes[at..at + 32]);
-    ContentId(out)
+fn field_at<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], WireError> {
+    bytes.get(at..).and_then(|tail| tail.first_chunk::<N>()).copied()
+        .ok_or(WireError::Length { len: bytes.len(), wanted: at.saturating_add(N) })
 }

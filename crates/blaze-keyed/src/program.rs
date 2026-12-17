@@ -50,7 +50,7 @@ use blaze_ids::ContentId;
 use crate::{
     driver::TaskFailed,
     kind::{CodeRecord, Key, Namespace, PlanRecord, ProgramManifest, SpanTable, UnitManifest},
-    record::{KeptParts, KeptRow, StableId},
+    record::{KeptParts, KeptRow, StableId, kept_range},
 };
 
 /// One program a request builds.
@@ -154,29 +154,32 @@ impl<'a> Kept<'a> {
 
     /// The kept row of `instance` (one binary search).
     pub fn row(&self, instance: &ContentId) -> Option<&'a KeptRow> {
-        self.rows.binary_search_by(|row| row.instance.cmp(instance)).ok().map(|at| &self.rows[at])
+        match self.rows.binary_search_by(|row| row.instance.cmp(instance)) {
+            Ok(at) => self.rows.get(at),
+            Err(_) => None,
+        }
     }
 
     /// What `row` refers to: its callees' instance keys, then its statics'.
-    pub fn targets_of(&self, row: &KeptRow) -> &'a [ContentId] {
-        let start = row.target_at as usize;
-        &self.targets[start..start + row.target_len as usize]
+    /// Returns `None` if the range falls outside this view.
+    pub fn targets_of(&self, row: &KeptRow) -> Option<&'a [ContentId]> {
+        kept_range(self.targets, row.target_at, row.target_len)
     }
 
     /// The instances `row` calls, sorted.
-    pub fn callees_of(&self, row: &KeptRow) -> &'a [ContentId] {
-        &self.targets_of(row)[..row.call_len as usize]
+    pub fn callees_of(&self, row: &KeptRow) -> Option<&'a [ContentId]> {
+        self.targets_of(row)?.get(..crate::index(row.call_len))
     }
 
     /// The statics `row` reads the address of, sorted.
-    pub fn statics_of(&self, row: &KeptRow) -> &'a [ContentId] {
-        &self.targets_of(row)[row.call_len as usize..]
+    pub fn statics_of(&self, row: &KeptRow) -> Option<&'a [ContentId]> {
+        self.targets_of(row)?.get(crate::index(row.call_len)..)
     }
 
     /// The front end's ask `row`'s plan task was given.
-    pub fn ask_of(&self, row: &KeptRow) -> &'a [u8] {
-        let start = row.ask_at as usize;
-        &self.asks[start..start + row.ask_len as usize]
+    /// Returns `None` if the range falls outside this view.
+    pub fn ask_of(&self, row: &KeptRow) -> Option<&'a [u8]> {
+        kept_range(self.asks, row.ask_at, row.ask_len)
     }
 }
 
@@ -273,27 +276,24 @@ impl Walker for NoWalk {
 /// moved), and each of `gone` the kept rows hold (went), in instance order. `kept` and `walked`
 /// sorted by instance, `gone` sorted. Floor: one merge, `O(walked + gone)` binary searches.
 pub fn changes<E: Extend<RowChange>>(kept: Kept<'_>, walked: &[Row], gone: &[Key<PlanRecord>], out: &mut E) {
-    let (mut w, mut g) = (0, 0);
-    while w < walked.len() || g < gone.len() {
-        let take_walked = match (walked.get(w), gone.get(g)) {
-            (Some(row), Some(went)) => row.instance.id() <= went.id(),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if take_walked {
-            let row = walked[w];
-            w += 1;
+    let (mut walked, mut gone) = (walked, gone);
+    loop {
+        if let Some((row, rest)) = walked.split_first().filter(|(row, _)| {
+            gone.first().map_or(true, |went| row.instance.id() <= went.id())
+        }) {
+            walked = rest;
             let was = kept.row(&row.instance.id()).map(|kept| Key::<CodeRecord>::from_id(kept.code));
             let moved = was.is_some_and(|was| was != row.code);
             if was.is_none() || (moved && !crate::planted(crate::Plant::LinkMissesMovedRow)) {
                 out.extend([RowChange { instance: row.instance, was, now: Some(row.code) }]);
             }
-        } else {
-            let went = gone[g];
-            g += 1;
+        } else if let Some((&went, rest)) = gone.split_first() {
+            gone = rest;
             if let Some(kept) = kept.row(&went.id()) {
                 out.extend([RowChange { instance: went, was: Some(Key::from_id(kept.code)), now: None }]);
             }
+        } else {
+            break;
         }
     }
 }

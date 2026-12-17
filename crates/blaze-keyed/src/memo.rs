@@ -130,9 +130,9 @@ impl Memo for Resident {
         let table = self.arenas.get(&arena)?;
         let wanted = (TypeId::of::<K>(), key.id());
         match table.entries.binary_search_by(|(kind, id, _)| (*kind, *id).cmp(&wanted)) {
-            Ok(at) => Some(&*table.entries[at].2),
+            Ok(at) => Some(&*table.entries.get(at)?.2),
             Err(_) if planted(Plant::StaleResident) && wanted.0 == TypeId::of::<Mark>() => {
-                table.last_manifest.map(|at| &*table.entries[at].2)
+                Some(&*table.entries.get(table.last_manifest?)?.2)
             }
             Err(_) => None,
         }
@@ -144,7 +144,7 @@ impl Memo for Resident {
         }
         let key = hit.holds().key();
         let record = hit.bytes();
-        let len = record.len() as u64;
+        let len = crate::wide(record.len());
         if len > self.cap_bytes - self.bytes {
             // Over the bound: every arena goes, wholesale; they refill from the store.
             self.arenas.clear();
@@ -248,7 +248,7 @@ mod tests {
         let bytes = Aligned::copy_from(&record::write_mark(
             &key, ContentId([2; 32]), ContentId([3; 32]), ContentId([4; 32]), Global,
         ));
-        let len = bytes.len() as u64;
+        let len = crate::wide(bytes.len());
         let mut memo = Resident::new(2 * len);
         proof::scope(|snap| {
             let hit = proof::hit(snap, key, &bytes).unwrap();

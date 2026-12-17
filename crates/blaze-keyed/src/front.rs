@@ -104,12 +104,15 @@ impl<'u> Table<'u> {
     /// The table of unit `unit` owned by `owner` whose surface record is `surface` and whose
     /// bodies made `made`: its fact table read in place.
     pub fn of(unit: u32, owner: Owner, surface: &'u [u8], made: &'u [Fact]) -> Result<Table<'u>, Unanswerable> {
-        let refused = Unanswerable::NotASurface { unit };
-        let root = blaze_format::open::<Traced>(surface).map_err(|_| refused)?;
+        let invalid = |error| {
+            let (at, what) = crate::format_location(error);
+            Unanswerable::SurfaceFormat { unit, at, what }
+        };
+        let root = blaze_format::open::<Traced>(surface).map_err(invalid)?;
         if root.head.tag != Surface::TAG.0 || root.head.version != Surface::VERSION {
-            return Err(refused);
+            return Err(Unanswerable::NotASurface { unit });
         }
-        let facts = root.facts.follow(surface).map_err(|_| refused)?;
+        let facts = root.facts.follow(surface).map_err(invalid)?;
         Ok(Table { unit, owner, surface, facts, made })
     }
 }
@@ -141,6 +144,8 @@ pub enum Unanswerable {
     NoLate { id: ContentId },
     /// A table whose surface record does not open.
     NotASurface { unit: u32 },
+    /// Malformed surface bytes or a broken reference to the fact table.
+    SurfaceFormat { unit: u32, at: u64, what: &'static str },
     /// A fact only the driver answers: a file a span table reads or a body a plan reads.
     /// No table holds it, so a table's `absent` would be a wrong answer.
     DriverOwn { id: ContentId },
@@ -155,6 +160,7 @@ impl Unanswerable {
                 Unanswerable::NoAsker { .. } => "an ask of what the asking unit sees, by a task with no own surface",
                 Unanswerable::NoLate { .. } => "a late read the request did not read (rule keys-cover-every-input)",
                 Unanswerable::NotASurface { .. } => "a table of the universe whose surface record does not open",
+                Unanswerable::SurfaceFormat { what, .. } => what,
                 Unanswerable::DriverOwn { .. } => "only the driver answers a span file or a body's MIR",
             },
         }
@@ -162,7 +168,8 @@ impl Unanswerable {
 }
 
 fn row(facts: &[Fact], id: &ContentId) -> Option<ContentId> {
-    facts.binary_search_by(|fact| fact.id.cmp(id)).ok().map(|at| facts[at].digest)
+    let at = facts.binary_search_by(|fact| fact.id.cmp(id)).ok()?;
+    facts.get(at).map(|fact| fact.digest)
 }
 
 /// Only these routes can be replayed by a surface or body task's universe.
@@ -177,7 +184,8 @@ pub(crate) fn table_route(id: &ContentId) -> Result<Route, Unanswerable> {
 impl<'u> Universe<'u> {
     /// The table owned by `owner`.
     pub fn table(&self, owner: Owner) -> Option<&Table<'u>> {
-        self.tables.binary_search_by(|table| table.owner.cmp(&owner)).ok().map(|at| &self.tables[at])
+        let at = self.tables.binary_search_by(|table| table.owner.cmp(&owner)).ok()?;
+        self.tables.get(at)
     }
 
     /// The asking unit's own table, if the task has one.
@@ -215,7 +223,13 @@ impl<'u> Universe<'u> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::Global;
+    use alloc::alloc::Global;
+
+    #[test]
+    fn a_malformed_surface_reports_the_unit_and_format_error() {
+        let error = Table::of(7, Owner([1; 8]), &[], &[]).unwrap_err();
+        assert!(matches!(error, Unanswerable::SurfaceFormat { unit: 7, what, .. } if !what.is_empty()));
+    }
 
     #[test]
     fn a_body_shares_the_traced_layout_but_is_no_surface() {

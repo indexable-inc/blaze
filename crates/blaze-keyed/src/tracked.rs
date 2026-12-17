@@ -150,6 +150,13 @@ impl<'s, G: Grain> KeyProof<'s, G> {
     }
 }
 
+/// A failed source lookup or a read that cannot fit in the key's count field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError<E> {
+    Source(E),
+    CountOverflow,
+}
+
 /// Tracked read recorder for a single computation of grain `G` inside snapshot `'s`.
 pub struct Tracked<'s, 'a, G: Grain, S: ?Sized> {
     snap: Snapshot<'s>,
@@ -192,27 +199,32 @@ impl<'s, 'a, G: Grain, S: ?Sized> Tracked<'s, 'a, G, S> {
 
     /// Executes an infallible read against `source`, folding `(fact_tag, fact_key, answer_digest)`
     /// into the session hasher and returning the read value.
+    ///
+    /// Panics if the session already contains `u32::MAX` reads. Use [`Self::read_fallible`]
+    /// when the caller cannot bound the number of reads.
     pub fn read<R>(
         &mut self,
         fact_tag: u16,
         fact_key: ContentId,
         f: impl FnOnce(&'a S) -> (R, ContentId),
     ) -> R {
+        assert!(self.reads < u32::MAX, "tracked read count overflowed u32");
         let (value, answer_digest) = f(self.source);
-        self.record_read(fact_tag, fact_key, answer_digest);
+        self.record_read(self.reads + 1, fact_tag, fact_key, answer_digest);
         value
     }
 
-    /// Executes a fallible read against `source`. On `Ok((value, answer_digest))`, folds
-    /// `(fact_tag, fact_key, answer_digest)` into the session hasher and returns `Ok(value)`.
+    /// Checks the read budget before calling `f`. A rejected read or a source error
+    /// leaves both the digest and the count unchanged.
     pub fn read_fallible<R, E>(
         &mut self,
         fact_tag: u16,
         fact_key: ContentId,
         f: impl FnOnce(&'a S) -> Result<(R, ContentId), E>,
-    ) -> Result<R, E> {
-        let (value, answer_digest) = f(self.source)?;
-        self.record_read(fact_tag, fact_key, answer_digest);
+    ) -> Result<R, ReadError<E>> {
+        let next = self.reads.checked_add(1).ok_or(ReadError::CountOverflow)?;
+        let (value, answer_digest) = f(self.source).map_err(ReadError::Source)?;
+        self.record_read(next, fact_tag, fact_key, answer_digest);
         Ok(value)
     }
 
@@ -229,7 +241,6 @@ impl<'s, 'a, G: Grain, S: ?Sized> Tracked<'s, 'a, G, S> {
             .update(&reads_digest.0)
             .update(&self.reads.to_le_bytes());
         let key = key_hasher.finish();
-        let _ = self.snap;
         KeyProof {
             brand: PhantomData,
             _grain: PhantomData,
@@ -240,8 +251,7 @@ impl<'s, 'a, G: Grain, S: ?Sized> Tracked<'s, 'a, G, S> {
     }
 
     #[inline]
-    fn record_read(&mut self, fact_tag: u16, fact_key: ContentId, answer_digest: ContentId) {
-        let next = self.reads.checked_add(1).expect("tracked read count overflowed u32");
+    fn record_read(&mut self, next: u32, fact_tag: u16, fact_key: ContentId, answer_digest: ContentId) {
         self.hasher
             .update(&fact_tag.to_le_bytes())
             .update(&fact_key.0)
@@ -300,7 +310,7 @@ mod tests {
         proof::scope,
         store::Put,
         tracked::{
-            BodyGrain, BundleGrain, CoarseDigest, Grain, MacroGrain, SigGrain, Tracked,
+            BodyGrain, BundleGrain, CoarseDigest, Grain, MacroGrain, ReadError, SigGrain, Tracked,
             TrackedStore,
         },
     };
@@ -393,12 +403,20 @@ mod tests {
             let mut tracked = Tracked::<BodyGrain, ()>::new(snap, &(), cid(b"subject"));
             tracked.reads = u32::MAX;
             let before = tracked.hasher.finish();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tracked.record_read(1, cid(b"fact"), cid(b"answer"));
-            }));
-            assert!(result.is_err());
+            let result = tracked.read_fallible(1, cid(b"fact"), |_| Ok::<_, ()>(((), cid(b"answer"))));
+            assert_eq!(result, Err(ReadError::CountOverflow));
             assert_eq!(tracked.hasher.finish(), before);
             assert_eq!(tracked.read_count(), u32::MAX);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "tracked read count overflowed u32")]
+    fn infallible_read_cannot_return_an_untracked_answer() {
+        scope(|snap| {
+            let mut tracked = Tracked::<BodyGrain, ()>::new(snap, &(), cid(b"subject"));
+            tracked.reads = u32::MAX;
+            tracked.read(1, cid(b"fact"), |_| ((), cid(b"answer")));
         });
     }
 
@@ -491,12 +509,12 @@ mod tests {
 
         scope(|snap| {
             let mut tracked = Tracked::<'_, '_, MacroGrain, StubSource>::new(snap, &src, subject);
-            let err: Result<u32, &'static str> =
+            let err: Result<u32, ReadError<&'static str>> =
                 tracked.read_fallible(3, fk, |_| Err("missing fact"));
-            assert_eq!(err, Err("missing fact"));
+            assert_eq!(err, Err(ReadError::Source("missing fact")));
             assert_eq!(tracked.read_count(), 0);
 
-            let ok: Result<u32, &'static str> =
+            let ok: Result<u32, ReadError<&'static str>> =
                 tracked.read_fallible(3, fk, |s| Ok((s.answer_a, ans)));
             assert_eq!(ok, Ok(7));
             assert_eq!(tracked.read_count(), 1);

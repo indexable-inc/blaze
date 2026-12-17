@@ -6,8 +6,8 @@
 //! What holds by construction (rule 73):
 //!
 //! - two variants cannot share a value: an enum's discriminants never repeat (the compiler
-//!   refuses it, E0081); [`ReservedTag::ALL`] is made by the same macro as the enum, so it lists
-//!   every variant, and a `const` assertion over it fails the BUILD on a repeat as well;
+//!   refuses it, E0081); [`ReservedTag::ALL`] lists the variants in descending
+//!   order, checked at compile time;
 //! - every reserved tag is at or above [`RESERVED_FROM`], and every kind's tag below it (a
 //!   `const` assertion over [`super::TAGS`]): the two ranges never meet;
 //! - what the store's reach walk does with a record is the registry's answer ([`reach_of`]),
@@ -47,76 +47,118 @@ pub enum TagReach {
     Target,
 }
 
-macro_rules! reserved {
-    ($($(#[$meta:meta])* $name:ident = $value:expr, reach: $reach:ident;)*) => {
-        /// A reserved record tag: one variant a tag, its value the tag (`as u16`).
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        #[repr(u16)]
-        pub enum ReservedTag {
-            $($(#[$meta])* $name = $value,)*
-        }
+// The discriminants and the wire encoder share these values.
+const ROOT: u16 = u16::MAX;
+const IMAGE: u16 = u16::MAX - 1;
+const DRIVE: u16 = u16::MAX - 2;
+const CODE: u16 = u16::MAX - 3;
+const POINTER: u16 = u16::MAX - 4;
+const START_LIST: u16 = u16::MAX - 5;
+const INDEX: u16 = u16::MAX - 6;
+const INDEXED_ROOT: u16 = u16::MAX - 7;
+const FLOOR: u16 = u16::MAX - 8;
+const EXPANSION: u16 = u16::MAX - 9;
 
-        impl ReservedTag {
-            /// Every reserved tag, in the order declared (descending values).
-            pub const ALL: [ReservedTag; [$(ReservedTag::$name),*].len()] = [$(ReservedTag::$name),*];
-
-            /// What the reach walk does with a record of this tag.
-            pub const fn reach(self) -> TagReach {
-                match self {
-                    $(ReservedTag::$name => TagReach::$reach,)*
-                }
-            }
-
-            /// Its name, for an error or a report.
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(ReservedTag::$name => ::core::stringify!($name),)*
-                }
-            }
-        }
-    };
-}
-
-reserved! {
+/// A reserved record tag. Its discriminant is its wire value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u16)]
+pub enum ReservedTag {
     /// The store's root records: a root's sorted keys, under `Namespace::LOCAL` (blaze-cas
     /// `Plain::root_for`).
-    Root = u16::MAX, reach: RootKeys;
+    Root = ROOT,
     /// A program's startup image: the code records a run placed before `main` (blaze-cas
     /// image.rs `StartupImage`).
-    Image = u16::MAX - 1, reach: Opaque;
+    Image = IMAGE,
     /// Every drive record (blaze-cli store/plain_place.rs): the record's own head says which
     /// drive kind it is.
-    Drive = u16::MAX - 2, reach: Opaque;
+    Drive = DRIVE,
     /// A code entry of the code store (blaze-cli code_store.rs), and a code key's pointer's
     /// target.
-    Code = u16::MAX - 3, reach: Opaque;
+    Code = CODE,
     /// A pointer: a name's record whose payload is another record's key, replaced by a newer
     /// commit (blaze-cas `Lent::point`).
-    Pointer = u16::MAX - 4, reach: Target;
+    Pointer = POINTER,
     /// A start list's bytes (blaze-cli start_list.rs), under their content key, a pointer of
     /// the list's name naming them.
-    StartList = u16::MAX - 5, reach: Opaque;
+    StartList = START_LIST,
     /// An index: sorted 32-byte keys, keyed by its bytes or filed beside its owner
     /// (blaze-cas `Plain::index`, `Plain::index_beside`).
-    Index = u16::MAX - 6, reach: IndexKeys;
+    Index = INDEX,
     /// An indexed root's record: sorted keys, each an index (blaze-cas `Plain::root_through`).
-    IndexedRoot = u16::MAX - 7, reach: Indexes;
+    IndexedRoot = INDEXED_ROOT,
     /// A published set's floor record (blaze-cli store/published.rs).
-    Floor = u16::MAX - 8, reach: Opaque;
+    Floor = FLOOR,
     /// A macro expansion's record: a call's text and origin column, keyed by its bytes
     /// (blaze-scope expansion_records.rs), put beside its crate's `CrateScope` record.
-    Expansion = u16::MAX - 9, reach: Opaque;
+    Expansion = EXPANSION,
 }
 
 impl ReservedTag {
+    /// Every reserved tag, in the order declared (descending values).
+    pub const ALL: [ReservedTag; 10] = [
+        Self::Root,
+        Self::Image,
+        Self::Drive,
+        Self::Code,
+        Self::Pointer,
+        Self::StartList,
+        Self::Index,
+        Self::IndexedRoot,
+        Self::Floor,
+        Self::Expansion,
+    ];
+
+    /// What the reach walk does with a record of this tag.
+    pub const fn reach(self) -> TagReach {
+        match self {
+            Self::Root => TagReach::RootKeys,
+            Self::Image => TagReach::Opaque,
+            Self::Drive => TagReach::Opaque,
+            Self::Code => TagReach::Opaque,
+            Self::Pointer => TagReach::Target,
+            Self::StartList => TagReach::Opaque,
+            Self::Index => TagReach::IndexKeys,
+            Self::IndexedRoot => TagReach::Indexes,
+            Self::Floor => TagReach::Opaque,
+            Self::Expansion => TagReach::Opaque,
+        }
+    }
+
+    /// Its name, for an error or a report.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Root => "Root",
+            Self::Image => "Image",
+            Self::Drive => "Drive",
+            Self::Code => "Code",
+            Self::Pointer => "Pointer",
+            Self::StartList => "StartList",
+            Self::Index => "Index",
+            Self::IndexedRoot => "IndexedRoot",
+            Self::Floor => "Floor",
+            Self::Expansion => "Expansion",
+        }
+    }
+
     /// The tag a record of this reservation is filed under.
     pub const fn tag(self) -> Tag {
-        Tag(self as u16)
+        Tag(match self {
+            Self::Root => ROOT,
+            Self::Image => IMAGE,
+            Self::Drive => DRIVE,
+            Self::Code => CODE,
+            Self::Pointer => POINTER,
+            Self::StartList => START_LIST,
+            Self::Index => INDEX,
+            Self::IndexedRoot => INDEXED_ROOT,
+            Self::Floor => FLOOR,
+            Self::Expansion => EXPANSION,
+        })
     }
 
     /// Whether `tag` is this reservation's.
     pub const fn is(self, tag: Tag) -> bool {
-        tag.0 == self as u16
+        tag.0 == self.tag().0
     }
 
     /// The reservation `tag` is, if any: `None` for a kind's tag and an unreserved value.
@@ -124,12 +166,12 @@ impl ReservedTag {
         if tag.0 < RESERVED_FROM {
             return None;
         }
-        let mut at = 0;
-        while at < ReservedTag::ALL.len() {
-            if ReservedTag::ALL[at] as u16 == tag.0 {
-                return Some(ReservedTag::ALL[at]);
+        let mut all: &[Self] = &Self::ALL;
+        while let [candidate, rest @ ..] = all {
+            if candidate.is(tag) {
+                return Some(*candidate);
             }
-            at += 1;
+            all = rest;
         }
         None
     }
@@ -150,38 +192,27 @@ pub const fn reach_of(tag: Tag) -> TagReach {
     }
 }
 
-/// Every reserved value once, each in the reserved block: the build fails on a repeat or a
-/// value below [`RESERVED_FROM`] (the enum already refuses a repeated discriminant; this
-/// states it over the table the registry answers from).
+/// All kinds fall below the reserved block. Reservations descend strictly within it,
+/// and only Index can be followed where an index belongs.
 const _: () = {
-    let all = ReservedTag::ALL;
-    let mut i = 0;
-    while i < all.len() {
-        assert!(all[i] as u16 >= RESERVED_FROM, "a reserved tag below RESERVED_FROM: in the kinds' range");
-        let mut j = i + 1;
-        while j < all.len() {
-            assert!(all[i] as u16 != all[j] as u16, "two reserved tags of one value");
-            j += 1;
-        }
-        i += 1;
+    let mut kinds: &[(Tag, &str)] = &TAGS;
+    while let [(tag, _), rest @ ..] = kinds {
+        assert!(tag.0 < RESERVED_FROM, "a kind's tag reaches the reserved block");
+        kinds = rest;
     }
-};
 
-/// The kinds' range (1 to `TAGS.len()`, kind.rs `listed`) ends below the reserved block.
-const _: () = assert!(TAGS.len() < RESERVED_FROM as usize, "the kinds' tags reach the reserved block (RESERVED_FROM)");
-
-/// Exactly one reservation is followed where an index belongs, and it is the index: what
-/// restores the store's `NotAnIndex` guard (an expansion record once shared its value).
-const _: () = {
-    let all = ReservedTag::ALL;
+    let mut all: &[ReservedTag] = &ReservedTag::ALL;
     let mut indexes = 0;
-    let mut i = 0;
-    while i < all.len() {
-        if matches!(all[i].reach(), TagReach::IndexKeys) {
-            indexes += 1;
-            assert!(all[i] as u16 == ReservedTag::Index as u16, "a reservation other than Index is followed as an index");
+    while let [current, rest @ ..] = all {
+        assert!(current.tag().0 >= RESERVED_FROM, "a reserved tag below RESERVED_FROM");
+        if let [next, ..] = rest {
+            assert!(current.tag().0 > next.tag().0, "reserved tags must be strictly descending");
         }
-        i += 1;
+        if matches!(current.reach(), TagReach::IndexKeys) {
+            indexes += 1;
+            assert!(current.is(ReservedTag::Index.tag()), "a reservation other than Index is followed as an index");
+        }
+        all = rest;
     }
     assert!(indexes == 1, "exactly one reservation is followed as an index");
 };
