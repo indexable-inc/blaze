@@ -332,11 +332,11 @@ impl SpawnSetting {
             tools
         };
         tools.sort_unstable_by(|a, b| a.guest_path.cmp(&b.guest_path));
-        if tools.windows(2).any(|pair| pair[0].guest_path == pair[1].guest_path) {
+        if tools.windows(2).any(|pair| matches!(pair, [a, b] if a.guest_path == b.guest_path)) {
             return None;
         }
         tools.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        if tools.windows(2).any(|pair| pair[0].name == pair[1].name) {
+        if tools.windows(2).any(|pair| matches!(pair, [a, b] if a.name == b.name)) {
             return None;
         }
         let mut hash = blaze_ids::Hasher::new("blaze build-script executor grant 1");
@@ -460,7 +460,7 @@ impl Files for SpawnFiles<'_> {
     fn bytes(&self, path: &str) -> Option<&[u8]> {
         if let Some(rel) = self.seen.in_tree(path) {
             let at = self.tree.binary_search_by(|(have, _)| have.as_str().cmp(rel)).ok()?;
-            return Some(self.tree[at].1.as_slice());
+            return self.tree.get(at).map(|(_, bytes)| bytes.as_slice());
         }
         let rel = path.strip_prefix(self.out_dir).and_then(|rest| rest.strip_prefix('/'))?;
         self.sandbox.out.get(rel).and_then(|held| held.as_deref())
@@ -618,7 +618,7 @@ impl ScriptSandbox {
     pub(crate) fn deliver(&mut self, program: &str, modes: [u8; 2], code: i32, stdout: &[u8], stderr: &[u8]) -> Result<(), Stop> {
         let mut reply_out: &[u8] = &[];
         let mut reply_err: &[u8] = &[];
-        for (stream, (mode, bytes)) in ["stdout", "stderr"].into_iter().zip([(modes[0], stdout), (modes[1], stderr)]) {
+        for ((stream, bytes), mode) in [("stdout", stdout), ("stderr", stderr)].into_iter().zip(modes) {
             match (stream, mode) {
                 (_, 1) => {}
                 ("stdout", 2) => reply_out = bytes,
@@ -828,7 +828,7 @@ impl ScriptSandbox {
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::TreeOnDisk { program: program.to_owned(), args: args.to_vec() })));
         };
         if let Some((sub, commit)) = submodules.first() {
-            let hex = blaze_hex::Hex(&commit[..]);
+            let hex = blaze_hex::Hex(commit);
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!(
                 "`{program}`: package contains unpopulated git submodule `{sub}` at commit {hex}; executor spawns refuse unpopulated submodules"
             )))));
@@ -939,7 +939,7 @@ impl ScriptSandbox {
     fn record_executor_tree(&mut self, tree: &[(String, Vec<u8>)]) -> bool using alloc: Alloc<'_> {
         use crate::script_sandbox::{READS_CAP, file_answer, listing_answer};
         let room = READS_CAP.saturating_sub(self.reads.len());
-        if room < 2 || tree.len() > room - 2 || tree.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        if room < 2 || tree.len() > room - 2 || tree.windows(2).any(|pair| matches!(pair, [a, b] if a.0 >= b.0)) {
             return false;
         }
         // Every edge is one immediate directory entry. A well-formed tree with N edges
@@ -1039,7 +1039,7 @@ impl ScriptSandbox {
                     }
                     Some(None) => {
                         let prefix = format!("{rel}/");
-                        if self.out.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(prefix.as_str())) {
+                        if self.out.range(prefix.clone()..).next().map_or(false, |(key, _)| key.starts_with(prefix.as_str())) {
                             return Err(self.refuse(Refusal::Path(format!("the spawned `{program}` removed {path}, a folder of OUT_DIR that is not empty"))));
                         }
                         self.out.edit().remove(rel);

@@ -576,14 +576,14 @@ impl<'r> ProcMacros<'r> {
         // of allocation addresses and which worker registered its package first.
         slots.sort_unstable_by_key(|slot| slot.results.krate().0);
         let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
-        let mut remaining = slots.as_slice();
-        while let Some(first) = remaining.first() {
+        let mut remaining = slots.as_slice().iter().peekable();
+        while let Some(first) = remaining.next() {
             let results = &first.results;
             verdicts.clear();
-            for slot in remaining.iter().take_while(|slot| Arc::ptr_eq(&slot.results, results)) {
+            verdicts.push(&first.verdicts);
+            while let Some(slot) = remaining.next_if(|slot| Arc::ptr_eq(&slot.results, results)) {
                 verdicts.push(&slot.verdicts);
             }
-            remaining = &remaining[verdicts.len()..];
             if let Kept::Written { rows, bytes } = results.keep(self.store, verdicts.as_slice())? {
                 kept.tables += 1;
                 kept.rows += rows;

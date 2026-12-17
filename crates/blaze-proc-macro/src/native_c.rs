@@ -104,7 +104,7 @@ fn join<'b>(buf: &'b mut [u8; PATH_MOST], parts: &[&str]) -> Option<&'b str> {
         buf.get_mut(len..end)?.copy_from_slice(part.as_bytes());
         len = end;
     }
-    core::str::from_utf8(&buf[..len]).ok()
+    core::str::from_utf8(buf.get(..len)?).ok()
 }
 
 /// The laid root `guest` is under and the rest of it (empty, or starting with `/`).
@@ -149,7 +149,7 @@ impl<'a> DiskFacts<'a> {
 
     fn held(&self, key: ContentId) -> Result<Option<Fact>, u16> {
         let memo = self.memo.try_lock_for(LOCK_MOST).ok_or(BUSY)?;
-        Ok(memo.0.binary_search_by(|(k, _)| k.0.cmp(&key.0)).ok().map(|at| memo.0[at].1))
+        Ok(memo.0.binary_search_by(|(k, _)| k.0.cmp(&key.0)).ok().and_then(|at| memo.0.get(at)).map(|entry| entry.1))
     }
 
     fn keep(&self, key: ContentId, fact: Fact) -> Result<(), u16> {
@@ -186,7 +186,7 @@ impl HostFacts for DiskFacts<'_> {
                     if n == 0 {
                         break;
                     }
-                    hasher.update(&buf[..n]);
+                    hasher.update(buf.get(..n).ok_or(INCOMPLETE)?);
                 }
                 verify_unchanged(&opened, &meta).map_err(|e| os_code(&e))?;
                 Some((Digest(hasher.finalize()), meta.len()))
@@ -216,7 +216,7 @@ impl HostFacts for DiskFacts<'_> {
                 let mut previous = None;
                 for entry in &listed {
                     let name = entry.name.as_str();
-                    if previous.is_some_and(|before| before >= name) {
+                    if previous.map_or(false, |before| before >= name) {
                         return Err(UNSORTED);
                     }
                     previous = Some(name);
@@ -327,7 +327,8 @@ impl Area for FileArea<'_> {
                 return false;
             }
             left -= n as u64;
-            hash.update(&buf[..n]);
+            let Some(chunk) = buf.get(..n) else { return false };
+            hash.update(chunk);
         }
         matches!(opened.read(&mut [0u8; 1]), Ok(0)) && hash.finish() == file.sha256
     }

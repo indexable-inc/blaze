@@ -126,12 +126,18 @@ impl Bindings {
     pub(crate) fn root(&self, binder: u32) -> Option<Binding> {
         match self.roots.get(binder as usize).copied() {
             None | Some(NONE) => None,
-            Some(node) => Some(self.nodes[node as usize]),
+            Some(node) => self.nodes.get(node as usize).copied(),
         }
     }
 
     pub(crate) fn child(&self, start: u32, idx: u32) -> Binding {
-        self.nodes[self.children[(start + idx) as usize] as usize]
+        // The builder validates every child link before publishing the tree.
+        // Asking for an absent iteration denotes an empty binding.
+        start.checked_add(idx)
+            .and_then(|at| self.children.get(at as usize))
+            .and_then(|&node| self.nodes.get(node as usize))
+            .copied()
+            .unwrap_or(Binding::Empty)
     }
 
     /// How many values a node binds.
@@ -168,17 +174,20 @@ impl super::linear::Values for Bindings {
         use super::linear::NodeKind;
         match node {
             Binding::Empty => NodeKind::Empty,
-            Binding::Fragment(fragment) => NodeKind::Fragment(self.fragments[fragment as usize]),
+            Binding::Fragment(fragment) => match self.fragments.get(fragment as usize) {
+                Some(&value) => NodeKind::Fragment(value),
+                None => NodeKind::Empty,
+            },
             Binding::Missing(kind) => NodeKind::Missing(kind),
             Binding::Nested { len, .. } => NodeKind::Nested(len),
         }
     }
 
     fn child(&self, node: Binding, idx: u32) -> Binding {
-        let Binding::Nested { start, .. } = node else {
-            unreachable!("an iteration is asked of a nested node")
-        };
-        Bindings::child(self, start, idx)
+        match node {
+            Binding::Nested { start, len } if idx < len => Bindings::child(self, start, idx),
+            Binding::Nested { .. } | Binding::Empty | Binding::Fragment(_) | Binding::Missing(_) => Binding::Empty,
+        }
     }
 }
 
@@ -434,21 +443,28 @@ impl Buffers {
         out.clear();
         self.build_levels(head, binders, out, budget)?;
         out.roots.resize(binders, NONE);
-        for &binder in self.touched[0].iter() {
-            out.roots[binder as usize] = core::mem::replace(&mut self.slots[binder as usize], NONE);
+        let touched = self.touched.first_mut().ok_or(Bound::Invalid)?;
+        for &binder in touched.iter() {
+            let root = out.roots.get_mut(binder as usize).ok_or(Bound::Invalid)?;
+            let slot = self.slots.get_mut(binder as usize).ok_or(Bound::Invalid)?;
+            *root = core::mem::replace(slot, NONE);
         }
-        self.touched[0].clear();
-        for node in 0..out.nodes.len() {
-            if let Binding::Nested { start: list, .. } = out.nodes[node] {
-                let List { head, len, .. } = self.lists[list as usize];
+        touched.clear();
+        let node_count = out.nodes.len();
+        for node in out.nodes.iter_mut() {
+            if let Binding::Nested { start: list, .. } = *node {
+                let List { head, len, .. } = *self.lists.get(list as usize).ok_or(Bound::Invalid)?;
                 let start = crate::tokens::index(out.children.len());
                 let mut at = head;
                 while at != NONE {
-                    let link = self.links[at as usize];
+                    let link = self.links.get(at as usize).copied().ok_or(Bound::Invalid)?;
+                    if link.node as usize >= node_count {
+                        return Err(Bound::Invalid);
+                    }
                     out.children.push(link.node);
                     at = link.next;
                 }
-                out.nodes[node] = Binding::Nested { start, len };
+                *node = Binding::Nested { start, len };
             }
         }
         self.lists.clear();
@@ -471,22 +487,22 @@ impl Buffers {
                         self.touched.push(Vec::new());
                     }
                     let slots = (level + 1).checked_mul(binders)
-                        .ok_or(Bound(crate::error::RulesLimit::Steps))?;
+                        .ok_or(Bound::Limit(crate::error::RulesLimit::Steps))?;
                     if self.slots.len() < slots {
                         crate::limit::check_table::<u32>(0, slots, crate::error::Table::Tokens)
-                            .map_err(|_| Bound(crate::error::RulesLimit::Steps))?;
+                            .map_err(|_| Bound::Limit(crate::error::RulesLimit::Steps))?;
                         budget.charge((slots - self.slots.len()) as u64)?;
                         self.slots.resize(slots, NONE);
                     }
                     while at != NONE {
                         self.order.push(Build::Entry(at));
-                        at = self.entries[at as usize].prev;
+                        at = self.entries.get(at as usize).copied().ok_or(Bound::Invalid)?.prev;
                     }
                     continue;
                 }
                 Build::Iteration(head) => {
                     if level >= DEPTH_BOUND {
-                        return Err(Bound(crate::error::RulesLimit::Depth));
+                        return Err(Bound::Limit(crate::error::RulesLimit::Depth));
                     }
                     level += 1;
                     self.order.push(Build::Append(idx));
@@ -499,7 +515,7 @@ impl Buffers {
                     idx = iteration + 1;
                     continue;
                 }
-                Build::Entry(at) => self.entries[at as usize],
+                Build::Entry(at) => self.entries.get(at as usize).copied().ok_or(Bound::Invalid)?,
             };
             let node = match entry.kind {
                 EntryKind::Empty => out.push_node(Binding::Empty),
@@ -508,7 +524,7 @@ impl Buffers {
                     out.push_node(Binding::Fragment(fragment))
                 }
                 EntryKind::Fragment(fragment) => {
-                    let fragment = out.push_fragment(self.fragments[fragment as usize]);
+                    let fragment = out.push_fragment(self.fragments.get(fragment as usize).copied().ok_or(Bound::Invalid)?);
                     out.push_node(Binding::Fragment(fragment))
                 }
                 EntryKind::Missing(kind) => out.push_node(Binding::Missing(kind)),
@@ -517,16 +533,19 @@ impl Buffers {
                     self.order.push(Build::Iteration(last));
                     let mut at = iterations;
                     while at != NONE {
-                        let iteration = self.iterations[at as usize];
+                        let iteration = self.iterations.get(at as usize).copied().ok_or(Bound::Invalid)?;
                         self.order.push(Build::Iteration(iteration.head));
                         at = iteration.prev;
                     }
                     continue;
                 }
             };
-            let slot = &mut self.slots[level * binders + entry.binder as usize];
+            if entry.binder as usize >= binders {
+                return Err(Bound::Invalid);
+            }
+            let slot = self.slots.get_mut(level * binders + entry.binder as usize).ok_or(Bound::Invalid)?;
             if *slot == NONE {
-                self.touched[level].push(entry.binder);
+                self.touched.get_mut(level).ok_or(Bound::Invalid)?.push(entry.binder);
             }
             *slot = node;
         }
@@ -538,29 +557,30 @@ impl Buffers {
         &mut self, level: usize, idx: usize, binders: usize, out: &mut Bindings, budget: &mut super::Budget,
     ) -> Result<(), Bound> using alloc: Alloc<'_> {
         let inner = (level + 1) * binders;
-        for at in 0..self.touched[level + 1].len() {
-            let binder = self.touched[level + 1][at];
+        let count = self.touched.get(level + 1).ok_or(Bound::Invalid)?.len();
+        for at in 0..count {
+            let binder = *self.touched.get(level + 1).and_then(|row| row.get(at)).ok_or(Bound::Invalid)?;
             budget.step()?;
-            let value = core::mem::replace(&mut self.slots[inner + binder as usize], NONE);
+            let value = core::mem::replace(self.slots.get_mut(inner + binder as usize).ok_or(Bound::Invalid)?, NONE);
             let slot = level * binders + binder as usize;
-            let mut target = self.slots[slot];
+            let mut target = *self.slots.get(slot).ok_or(Bound::Invalid)?;
             if target == NONE {
                 let list = self.new_list();
                 target = out.push_node(Binding::Nested { start: list, len: 0 });
-                self.slots[slot] = target;
-                self.touched[level].push(binder);
+                *self.slots.get_mut(slot).ok_or(Bound::Invalid)? = target;
+                self.touched.get_mut(level).ok_or(Bound::Invalid)?.push(binder);
             }
-            if let Binding::Nested { start: list, .. } = out.nodes[target as usize] {
-                while (self.lists[list as usize].len as usize) < idx {
+            if let Binding::Nested { start: list, .. } = out.nodes.get(target as usize).copied().ok_or(Bound::Invalid)? {
+                while (self.lists.get(list as usize).copied().ok_or(Bound::Invalid)?.len as usize) < idx {
                     budget.step()?;
                     let empty = self.new_list();
                     let empty = out.push_node(Binding::Nested { start: empty, len: 0 });
-                    self.append(list, empty);
+                    self.append(list, empty)?;
                 }
-                self.append(list, value);
+                self.append(list, value)?;
             }
         }
-        self.touched[level + 1].clear();
+        self.touched.get_mut(level + 1).ok_or(Bound::Invalid)?.clear();
         Ok(())
     }
 
@@ -569,17 +589,18 @@ impl Buffers {
         crate::tokens::index(self.lists.len() - 1)
     }
 
-    fn append(&mut self, list: u32, node: u32) using alloc: Alloc<'_> {
+    fn append(&mut self, list: u32, node: u32) -> Result<(), Bound> using alloc: Alloc<'_> {
         let link = crate::tokens::index(self.links.len());
         self.links.push(Link { node, next: NONE });
-        let list = &mut self.lists[list as usize];
+        let list = self.lists.get_mut(list as usize).ok_or(Bound::Invalid)?;
         if list.len == 0 {
             list.head = link;
         } else {
-            self.links[list.tail as usize].next = link;
+            self.links.get_mut(list.tail as usize).ok_or(Bound::Invalid)?.next = link;
         }
         list.tail = link;
         list.len += 1;
+        Ok(())
     }
 }
 
@@ -595,12 +616,12 @@ pub(crate) fn match_<'f>(
     with alloc = res.bindings.1 {
         let outcome = match_loop(engine, arm, view, a, res, track)?;
         let bindings = &res.bindings.0;
-        res.bound = bindings
-            .roots
-            .iter()
-            .filter(|&&node| node != NONE)
-            .map(|&node| bindings.bound(bindings.nodes[node as usize]))
-            .sum();
+        let mut total = 0;
+        for &node in bindings.roots.iter().filter(|&&node| node != NONE) {
+            let binding = *bindings.nodes.get(node as usize).ok_or(Bound::Invalid)?;
+            total += bindings.bound(binding);
+        }
+        res.bound = total;
         Ok(outcome)
     }
 }
@@ -667,12 +688,13 @@ fn match_loop_inner<'f>(
         if let Some(track) = track.as_deref_mut() {
             track.before_loc(program, item.dot, item.sep_matched, a.cur_items.is_empty());
         }
-        match program.locs[item.dot as usize] {
+        let loc = *program.locs.get(item.dot as usize).ok_or(Bound::Invalid)?;
+        match loc {
             Loc::Eof => try_push!(eof_items, item),
             Loc::RepEnd(rep) => {
-                let rep = program.reps[rep as usize];
+                let rep = program.reps.get(rep as usize).copied().ok_or(Bound::Invalid)?;
                 if !item.sep_matched {
-                    let mut new_pos = a.ups[item.up as usize];
+                    let mut new_pos = a.ups.get(item.up as usize).copied().ok_or(Bound::Invalid)?;
                     a.push(
                         &mut new_pos.cur,
                         NONE,
@@ -683,7 +705,7 @@ fn match_loop_inner<'f>(
                     a.cur_items.push(new_pos);
                 }
                 if rep.sep != NONE && !item.sep_matched {
-                    let sep = program.seps[rep.sep as usize];
+                    let sep = program.seps.get(rep.sep as usize).copied().ok_or(Bound::Invalid)?;
                     if let Some(after) = expect_separator(view, def, src, sep) {
                         item.meta = a.push_meta(after, NONE);
                         item.sep_matched = true;
@@ -697,11 +719,12 @@ fn match_loop_inner<'f>(
                 }
             }
             Loc::RepStart(rep) => {
-                let rep = program.reps[rep as usize];
+                let rep = program.reps.get(rep as usize).copied().ok_or(Bound::Invalid)?;
                 if matches!(rep.kind, RepKind::ZeroOrMore | RepKind::ZeroOrOne) {
                     let mut new_item = item;
                     new_item.dot = rep.after;
-                    let vars = &program.rep_vars[rep.vars as usize..(rep.vars + rep.vars_len) as usize];
+                    let end = rep.vars.checked_add(rep.vars_len).ok_or(Bound::Invalid)?;
+                    let vars = program.rep_vars.get(rep.vars as usize..end as usize).ok_or(Bound::Invalid)?;
                     engine.budget.charge(u64::from(rep.vars_len))?;
                     for &binder in vars {
                         a.push(&mut new_item.cur, binder, EntryKind::Empty);
@@ -713,7 +736,7 @@ fn match_loop_inner<'f>(
                 a.cur_items.push(Pos { up, ..Pos::start(rep.body) });
             }
             Loc::Subtree(delim) => {
-                if token.is_some_and(|at| view.kind(at) == TokenKind::Open(delim)) {
+                if token.map_or(false, |at| view.kind(at) == TokenKind::Open(delim)) {
                     item.dot += 1;
                     a.cur_items.push(item);
                 }
@@ -769,13 +792,13 @@ fn match_loop_inner<'f>(
                 try_push!(next_items, item);
             }
             Loc::Ident(lhs) | Loc::Crate(lhs) => {
-                let is_crate = matches!(program.locs[item.dot as usize], Loc::Crate(_));
+                let is_crate = matches!(loc, Loc::Crate(_));
                 let (want_text, want_raw) = match is_crate {
                     true => ("$crate", Raw::No),
                     false => match def.kind(lhs) {
                         TokenKind::Ident { raw, .. } => (def.text(lhs), raw),
                         TokenKind::Punct { .. } | TokenKind::Literal { .. }
-                        | TokenKind::Open(_) | TokenKind::Close(_) => unreachable!("an identifier location is an identifier"),
+                        | TokenKind::Open(_) | TokenKind::Close(_) => return Err(Bound::Invalid),
                     },
                 };
                 match token.map(|at| view.kind(at)) {
@@ -834,7 +857,7 @@ fn match_loop_inner<'f>(
                 a.error_items.push(item);
             }
             Loc::Open(_) => {
-                if token.is_some_and(|at| matches!(view.kind(at), TokenKind::Open(_))) {
+                if token.map_or(false, |at| matches!(view.kind(at), TokenKind::Open(_))) {
                     item.dot += 1;
                     try_push!(next_items, item);
                 }
@@ -879,7 +902,7 @@ fn match_loop<'f>(
             error_recover_item = Some(state.cur);
         }
         if src.is_empty() && a.stack.is_empty() {
-            if let &[state] = &a.eof_items[..] {
+            if let &[state] = a.eof_items.as_slice() {
                 res.clear();
                 a.build(arm.binders, state.cur, &mut res.bindings.0, &mut engine.budget)?;
                 return Ok(Outcome::Matched);
@@ -910,9 +933,9 @@ fn match_loop<'f>(
             }
             return Ok(Outcome::Failed);
         } else if !a.next_items.is_empty() {
-            let meta = a.next_items[0].meta;
+            let meta = a.next_items.first().ok_or(Bound::Invalid)?.meta;
             if meta != NONE {
-                src.at = a.metas[meta as usize].at;
+                src.at = a.metas.get(meta as usize).copied().ok_or(Bound::Invalid)?.at;
                 for item in a.next_items.iter_mut() {
                     item.meta = NONE;
                 }
@@ -924,7 +947,7 @@ fn match_loop<'f>(
                             let close = view.close_of(at);
                             a.stack.push(Level { at: close + 1, end: src.end });
                             if a.stack.len() > DEPTH_BOUND {
-                                return Err(Bound(crate::error::RulesLimit::Depth));
+                                return Err(Bound::Limit(crate::error::RulesLimit::Depth));
                             }
                             src = view.inside(at);
                         }
@@ -944,12 +967,12 @@ fn match_loop<'f>(
             // match_loop_inner drains the current positions before advancing.
             blaze_own::swap_linear(&mut a.cur_items, &mut a.next_items);
         } else {
-            let mut item = a.bb_items.pop().expect("one position waits on a fragment");
-            let Loc::Var { binder, .. } = engine.program.locs[item.dot as usize] else {
-                unreachable!("a position waiting on a fragment is at a metavariable")
+            let mut item = a.bb_items.pop().ok_or(Bound::Invalid)?;
+            let Loc::Var { binder, .. } = engine.program.locs.get(item.dot as usize).copied().ok_or(Bound::Invalid)? else {
+                return Err(Bound::Invalid);
             };
             let meta = core::mem::replace(&mut item.meta, NONE);
-            let Meta { at, fragment } = a.metas[meta as usize];
+            let Meta { at, fragment } = a.metas.get(meta as usize).copied().ok_or(Bound::Invalid)?;
             let entry = match fragment != NONE {
                 true => EntryKind::Fragment(fragment),
                 false => EntryKind::Optional,

@@ -18,7 +18,7 @@
 //!   `transcribe::join_prev`'s decision (the run's first token is joined by the caller);
 //! - after each fragment, [`set_last_alone`], as the token-by-token writer does after each.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     input::View,
@@ -67,31 +67,32 @@ pub enum CopyPlant {
     DropLastToken = 1,
 }
 
-static PLANT: AtomicU8 = AtomicU8::new(CopyPlant::Off as u8);
+static DROP_LAST: AtomicBool = AtomicBool::new(false);
 
 /// Plants `plant` in the range copy for the process (the oracle's control; a test binary of
 /// its own sets it, as no other expansion of that process may see it).
 #[doc(hidden)]
 pub fn rules_copy_plant(plant: CopyPlant) {
-    PLANT.store(plant as u8, Ordering::Relaxed);
+    let drop_last = match plant {
+        CopyPlant::Off => false,
+        CopyPlant::DropLastToken => true,
+    };
+    DROP_LAST.store(drop_last, Ordering::Relaxed);
 }
 
 /// What a token's context is looked up by: its stream's role and its context there, as the
 /// transcriber's memo keys it.
-pub(super) fn source_key(out: &Out<'_, '_>, origin: TokenOrigin) -> (u8, u32) {
-    match origin {
-        TokenOrigin::Input(at) => (0, out.call.input().tokens()[at as usize].ctx.raw()),
-        TokenOrigin::AttrArgs(at) => {
-            let args = out.call.attr_args().expect("an origin of the arguments is of an attribute call");
-            (1, args.tokens()[at as usize].ctx.raw())
-        }
-        TokenOrigin::Def(at) => (2, out.def.body().tokens()[at as usize].ctx.raw()),
-        TokenOrigin::Params(at) => {
-            let params = out.def.params().expect("an origin of the parameters is of `macro m(..)`");
-            (3, params.tokens()[at as usize].ctx.raw())
-        }
-        TokenOrigin::Made(transparency) => (4 + transparency as u8, 0),
-    }
+pub(super) fn source_key(out: &Out<'_, '_>, origin: TokenOrigin) -> Result<(u8, u32), ExpandError> {
+    let foreign = ExpandError::ForeignOrigin { origin };
+    let (role, stream, at) = match origin {
+        TokenOrigin::Input(at) => (0, out.call.input(), at),
+        TokenOrigin::AttrArgs(at) => (1, out.call.attr_args().ok_or(foreign)?, at),
+        TokenOrigin::Def(at) => (2, out.def.body(), at),
+        TokenOrigin::Params(at) => (3, out.def.params().ok_or(foreign)?, at),
+        TokenOrigin::Made(transparency) => return Ok((4 + transparency.byte(), 0)),
+    };
+    let token = stream.tokens().get(at as usize).ok_or(foreign)?;
+    Ok((role, token.ctx.raw()))
 }
 
 /// A token's `JointHidden` is cleared to `Alone` when written, and restored only when the next
@@ -142,7 +143,10 @@ pub(super) fn joint(out: &Out<'_, '_>, a: TokenOrigin, b: TokenOrigin) -> bool {
     if i.checked_add(1) != Some(j) {
         return false;
     }
-    let (ti, tj) = (stream.tokens()[i as usize], stream.tokens()[j as usize]);
+    let tokens = stream.tokens();
+    let (Some(ti), Some(tj)) = (tokens.get(i as usize), tokens.get(j as usize)) else {
+        return false;
+    };
     ti.kind.spacing() != Spacing::Alone
         && (ti.ctx == tj.ctx || stream.edition_of(ti.ctx) == stream.edition_of(tj.ctx))
 }
@@ -151,8 +155,8 @@ pub(super) fn joint(out: &Out<'_, '_>, a: TokenOrigin, b: TokenOrigin) -> bool {
 /// made `Alone`.
 pub(super) fn set_last_alone(out: &mut Out<'_, '_>) {
     let tokens = out.exp.tokens.tokens();
-    let last = tokens.iter().rposition(|token| !matches!(token.kind, TokenKind::Close(_)));
-    if let Some(at) = last.filter(|&at| matches!(tokens[at].kind, TokenKind::Punct { .. })) {
+    let last = tokens.iter().enumerate().rev().find(|(_, t)| !matches!(t.kind, TokenKind::Close(_)));
+    if let Some((at, _)) = last.filter(|(_, t)| matches!(t.kind, TokenKind::Punct { .. })) {
         out.exp.tokens.set_spacing(at, Spacing::Alone);
     }
 }
@@ -165,19 +169,19 @@ pub(super) fn copy_frags(
     out: &mut Out<'_, '_>,
     view: &View<'_, '_>,
     count: u32,
-    frag: impl Fn(u32) -> Toks,
+    frag: impl Fn(u32) -> Option<Toks>,
     alone: bool,
     mut ctx_of: impl FnMut(&mut Out<'_, '_>, TokenOrigin, (u8, u32)) -> Result<Ctx, ExpandError>,
 ) -> Result<(), ExpandError> {
-    let plant = PLANT.load(Ordering::Relaxed) == CopyPlant::DropLastToken as u8;
+    let plant = DROP_LAST.load(Ordering::Relaxed);
     // The context of the run so far: its source key, and the context made for it.
     let mut cur: Option<((u8, u32), Ctx)> = None;
     // The origin of the token written last in this run, when an identifier or literal.
     let mut prev: Option<TokenOrigin> = None;
     for f in 0..count {
-        let toks = frag(f);
+        let toks = frag(f).ok_or(ExpandError::ForeignOrigin { origin: super::SITE })?;
         let end = match plant && f + 1 == count {
-            true => toks.end - 1,
+            true => toks.end.saturating_sub(1),
             false => toks.end,
         };
         let n = end.saturating_sub(toks.at) as usize;
@@ -185,11 +189,11 @@ pub(super) fn copy_frags(
         out.exp.origins.try_reserve(n, crate::error::Table::Tokens)?;
         for at in toks.at..end {
             let origin = view.origin(at);
-            if prev.is_some_and(|before| joint(out, before, origin)) {
-                let last = out.exp.tokens.len() - 1;
+            if matches!(prev, Some(before) if joint(out, before, origin)) {
+                let last = out.exp.tokens.len().checked_sub(1).ok_or(ExpandError::ForeignOrigin { origin })?;
                 out.exp.tokens.set_spacing(last, Spacing::JointHidden);
             }
-            let this = source_key(out, origin);
+            let this = source_key(out, origin)?;
             let ctx = match cur {
                 Some((key, ctx)) if key == this => ctx,
                 Some(_) | None => {
@@ -210,10 +214,10 @@ pub(super) fn copy_frags(
         }
         if alone {
             set_last_alone(out);
-            if out.exp.tokens.tokens().last().is_some_and(|last| {
+            if out.exp.tokens.tokens().last().map_or(false, |last| {
                 matches!(last.kind, TokenKind::Punct { spacing: Spacing::Alone, .. })
             }) {
-                prev = Some(*out.exp.origins.last().expect("one origin per token"));
+                prev = Some(*out.exp.origins.last().ok_or(ExpandError::ForeignOrigin { origin: super::SITE })?);
             }
         }
     }

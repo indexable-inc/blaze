@@ -78,7 +78,7 @@ impl core::fmt::Display for FetchedTreeError {
             Self::Decode { path, why } => write!(f, "`{path}` of the fetched record does not decode: {why:?}"),
             Self::SubmoduleRow { path } => write!(f, "the submodule row `{path}` of the fetched record holds no 20-byte commit"),
             Self::SubmoduleCommit { path, gitlink } => {
-                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names ({})", blaze_hex::Hex(&gitlink[..]))
+                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names ({})", blaze_hex::Hex(gitlink))
             }
             Self::SubmoduleUnlinked { path } => write!(f, "a submodule record was handed for `{path}`, which no gitlink of the repository names"),
         }
@@ -132,21 +132,21 @@ pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
     // own gitlinks join `unfilled` for the next round. Bounded: each record is used once.
     let mut submodules: Vec<(String, [u8; 20])> = Vec::new();
     while let Some((path, gitlink)) = unfilled.pop() {
-        let Some(at) = populated.iter().position(|it| it.path == path) else {
+        let Some((entry, filled)) = populated.iter().zip(&mut used).find(|(it, _)| it.path == path) else {
             submodules.push((path, gitlink));
             continue;
         };
-        let sub = &populated[at].view;
-        if used[at] || sub.kind() != blaze_fetch::pack::Kind::Git || sub.source()[..20] != gitlink || sub.source()[20..] != [0u8; 12] {
+        let sub = &entry.view;
+        if *filled || sub.kind() != blaze_fetch::pack::Kind::Git || !sub.source().starts_with(&gitlink) || !sub.source().ends_with(&[0u8; 12]) {
             return Err(FetchedTreeError::SubmoduleCommit { path, gitlink });
         }
-        used[at] = true;
+        *filled = true;
         let (sub_files, sub_links) = record_rows(sub, &path, alloc, &mut remaining)?;
         files.extend(sub_files);
         unfilled.extend(sub_links);
     }
-    if let Some(at) = used.iter().position(|used| !used) {
-        return Err(FetchedTreeError::SubmoduleUnlinked { path: populated[at].path.to_owned() });
+    if let Some((entry, _)) = populated.iter().zip(used).find(|(_, filled)| !*filled) {
+        return Err(FetchedTreeError::SubmoduleUnlinked { path: entry.path.to_owned() });
     }
     let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), "", Some(commit));
     Ok((tree, root))
@@ -169,7 +169,7 @@ fn record_rows<A: core::alloc::Allocator + Copy>(
     remaining.most_bytes = remaining.most_bytes.checked_sub(view.raw_data_len())
         .ok_or_else(|| refuse(blaze_fetch::PackRefused::BytesOver { most: limits.most_bytes }))?;
     let under = |path: &str| if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") };
-    let (mut files, mut links) = (Vec::with_capacity(view.len()), Vec::new());
+    let (mut files, mut links) = (Vec::with_capacity(view.len().min(4096)), Vec::new());
     for entry in view.entries() {
         if prefix.len() + usize::from(!prefix.is_empty()) + entry.path.len() > usize::from(limits.most_path) {
             return Err(refuse(blaze_fetch::PackRefused::PathOver { most: limits.most_path }));
@@ -323,7 +323,7 @@ impl core::fmt::Display for TreeFault {
                     "`{}` is inside unpopulated git submodule `{}` at commit {}",
                     path.display(),
                     submodule.display(),
-                    blaze_hex::Hex(&commit[..])
+                    blaze_hex::Hex(commit)
                 )
             }
             Self::Io { path, op, error } => write!(f, "cannot {op} `{}` in the served tree: {error}", path.display()),
@@ -481,10 +481,10 @@ impl Tree {
                         }
                         // A listing reports the resolved kind of each link. Its
                         // target can change independently of the folder stamp.
-                        !meta.is_dir() || std::fs::read_dir(real).is_ok_and(|mut entries| entries.all(|entry| {
-                            entry.is_ok_and(|entry| {
+                        !meta.is_dir() || std::fs::read_dir(real).map_or(false, |mut entries| entries.all(|entry| {
+                            entry.map_or(false, |entry| {
                                 !(rel.is_empty() && entry.file_name() == blaze_build_script::served::CARGO_TARGET)
-                                    && entry.file_type().is_ok_and(|kind| !kind.is_symlink())
+                                    && entry.file_type().map_or(false, |kind| !kind.is_symlink())
                             })
                         }))
                     }
@@ -525,7 +525,7 @@ impl Tree {
                 if let Some((submodule, commit)) = self.submodule_covering(rel) {
                     return Err(TreeFault::Submodule { path: PathBuf::from(rel), submodule: PathBuf::from(submodule), commit });
                 }
-                Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().map(|at| Cow::Borrowed(files[at].1.as_slice())))
+                Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().and_then(|at| files.get(at)).map(|(_, bytes)| Cow::Borrowed(bytes.as_slice())))
             }
         }
     }
@@ -552,7 +552,7 @@ impl Tree {
                         let kind = entry.file_type().map_err(|error| fault("stat a directory entry of", error))?;
                         let is_dir = if kind.is_symlink() {
                             let child = Path::new(rel).join(&name);
-                            disk_node(root, child, blaze_own::planted::NoPlant)?.is_some_and(|(_, meta)| meta.is_dir())
+                            disk_node(root, child, blaze_own::planted::NoPlant)?.map_or(false, |(_, meta)| meta.is_dir())
                         } else {
                             kind.is_dir()
                         };
@@ -566,17 +566,14 @@ impl Tree {
                 Ok(Some(Node::File(Cow::Owned(bytes))))
             }
             Tree::Mem { files, submodules, .. } => {
-                if let Some((submodule, commit)) = self.submodule_covering(rel) {
-                    return Err(TreeFault::Submodule { path: PathBuf::from(rel), submodule: PathBuf::from(submodule), commit });
-                }
-                if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
-                    return Ok(Some(Node::File(Cow::Borrowed(&files[at].1))));
+                if let Some(bytes) = self.file_bytes(rel)? {
+                    return Ok(Some(Node::File(bytes)));
                 }
                 let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
                 let start = files.partition_point(|(path, _)| path.as_str() < prefix.as_str());
                 let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
-                for (path, _) in files[start..].iter().take_while(|(path, _)| path.starts_with(&prefix)) {
-                    let below = &path[prefix.len()..];
+                for (path, _) in files.iter().skip(start) {
+                    let Some(below) = path.strip_prefix(prefix.as_str()) else { break };
                     let (name, filetype) = match below.split_once('/') {
                         Some((name, _)) => (name, Filetype::Directory),
                         None => (below, Filetype::RegularFile),
@@ -796,7 +793,7 @@ impl core::fmt::Display for SpawnRefusal {
                     f,
                     "asked the compiler `rustc {}` about a snippet blaze cannot answer yet for the target `{target}` (probe {:02x?}, first line {first:?}): no row of the pinned table for `{target}` answers it",
                     args.join(" "),
-                    &key.0[..8]
+                    key.0.get(..8).unwrap_or(&key.0)
                 )
             }
             SpawnRefusal::RustcArgs { args } => write!(f, "asked the compiler `rustc {}`, which blaze does not answer", args.join(" ")),
@@ -808,8 +805,8 @@ impl core::fmt::Display for SpawnRefusal {
                 Some(arg) => write!(f, "asked the compiler `rustc {}`: its argument {at}, `{arg}`, is refused: {why}", args.join(" ")),
                 None => write!(f, "asked the compiler `rustc {}`, which is refused: {why}", args.join(" ")),
             },
-            SpawnRefusal::ProbeUnknown { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), &key.0[..8]),
-            SpawnRefusal::ProbeRecords { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), &key.0[..8]),
+            SpawnRefusal::ProbeUnknown { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), key.0.get(..8).unwrap_or(&key.0)),
+            SpawnRefusal::ProbeRecords { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), key.0.get(..8).unwrap_or(&key.0)),
             SpawnRefusal::Program { program, args } => write!(f, "spawned `{program} {}`, a program a build script may not run", args.join(" ")),
             SpawnRefusal::Git { command, why } => write!(f, "asked `git {command}`, which blaze does not answer from the checkout: {why}"),
             SpawnRefusal::Malformed(why) => write!(f, "made a spawn request blaze cannot read: {why}"),
@@ -1085,7 +1082,7 @@ impl ScriptSandbox {
             }
         }
         let limit = self.script.limits.out_dir_bytes;
-        let mut entries: OutState = Vec::with_capacity(self.out.len());
+        let mut entries: OutState = Vec::with_capacity(self.out.len().min(4096));
         let mut over = None;
         for (name, bytes) in self.out.iter() {
             if name.is_empty() {
@@ -1130,7 +1127,7 @@ impl ScriptSandbox {
             return; // the overflow witness already refuses this whole run
         }
         if let Some(&index) = self.read_index.get(&subject) {
-            if self.reads[index].digest == digest {
+            if matches!(self.reads.get(index), Some(read) if read.digest == digest) {
                 return;
             }
             // Both answers contributed to one run. A single cell can never
@@ -1172,19 +1169,21 @@ impl ScriptSandbox {
             return Err(self.refuse(Refusal::Path(format!("named /{text}, which climbs above the root"))));
         };
         let mount = self.script.root.seen().mount();
-        if parts.first().is_some_and(|first| mount.strip_prefix('/') == Some(*first)) {
-            return Ok(Place::Work(parts[1..].join("/")));
+        if let Some((first, rest)) = parts.split_first() {
+            if mount.strip_prefix('/') == Some(*first) {
+                return Ok(Place::Work(rest.join("/")));
+            }
         }
         let out_dir = self.script.out_dir().to_owned();
         let out: Vec<&str> = out_dir.split('/').filter(|it| !it.is_empty()).collect();
-        if parts.len() >= out.len() && parts[..out.len()] == out[..] {
-            return Ok(Place::Out(parts[out.len()..].join("/")));
+        if let Some(rest) = parts.strip_prefix(out.as_slice()) {
+            return Ok(Place::Out(rest.join("/")));
         }
         if let Some(place) = self.script.deps.place(&parts, &out) {
             return Ok(place);
         }
-        if parts.len() < out.len() && out[..parts.len()] == parts[..] {
-            return Ok(Place::Above(out[parts.len()].as_bytes().to_vec()));
+        if let Some(child) = out.strip_prefix(parts.as_slice()).and_then(|rest| rest.first()) {
+            return Ok(Place::Above(child.as_bytes().to_vec()));
         }
         Err(self.refuse(Refusal::Path(format!("named /{}, outside {mount} and OUT_DIR ({out_dir})", parts.join("/")))))
     }
@@ -1207,7 +1206,7 @@ impl ScriptSandbox {
                 joined.extend_from_slice(path);
                 Ok(joined)
             }
-            Some(_) => Err(Errno::NOTDIR),
+            Some(Opened::Ro { entries: None, .. } | Opened::Out { .. }) => Err(Errno::NOTDIR),
             None => Err(Errno::BADF),
         }
     }
@@ -1217,8 +1216,11 @@ impl ScriptSandbox {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         self.out
             .iter()
-            .filter(|(path, _)| !path.is_empty() && path.starts_with(&prefix) && !path[prefix.len()..].contains('/'))
-            .map(|(path, bytes)| (path[prefix.len()..].as_bytes().to_vec(), if bytes.is_some() { Filetype::RegularFile } else { Filetype::Directory }))
+            .filter_map(|(path, bytes)| {
+                let name = path.strip_prefix(prefix.as_str())?;
+                if path.is_empty() || name.contains('/') { return None; }
+                Some((name.as_bytes().to_vec(), if bytes.is_some() { Filetype::RegularFile } else { Filetype::Directory }))
+            })
             .collect()
     }
 
@@ -1348,15 +1350,15 @@ impl ScriptSandbox {
     pub fn set_size(&mut self, fd: u32, size: u64) -> Answer<()> {
         let path = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Out { path, write: true, .. }) => path.clone(),
-            Some(_) => return Ok(Err(Errno::BADF)),
-            None => return Ok(Err(Errno::BADF)),
+            Some(Opened::Out { write: false, .. } | Opened::Ro { .. }) | None => return Ok(Err(Errno::BADF)),
         };
         let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
         let now = file.len() as u64;
         if size > isize::MAX as u64 { return Ok(Err(Errno::FBIG)); }
+        let Ok(new_len) = usize::try_from(size) else { return Ok(Err(Errno::FBIG)) };
         self.grow(size.saturating_sub(now))?;
         if let Some(Some(bytes)) = self.out.edit().get_mut(&path) {
-            bytes.resize(size as usize, 0);
+            bytes.resize(new_len, 0);
         }
         self.out_bytes = self.out_bytes - now + size;
         Ok(Ok(()))
@@ -1843,7 +1845,10 @@ impl<'s> GitView<'s> {
             return Reach::Absent;
         }
         for (end, _) in rel.match_indices('/') {
-            let folder = &rel[..end];
+            let Some(folder) = rel.get(..end) else {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return Reach::Absent;
+            };
             let Err(at) = self.real_folders.0.binary_search_by(|known| known.0.as_bytes().cmp(folder.as_bytes())) else { continue };
             match std::fs::symlink_metadata(root.join(folder)) {
                 Ok(meta) if meta.is_dir() => {}
@@ -1934,7 +1939,8 @@ impl GitFiles for GitView<'_> {
                     if into.try_reserve(n).is_err() {
                         return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
                     }
-                    into.extend_from_slice(&chunk[..n]);
+                    let part = chunk.get(..n).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                    into.extend_from_slice(part);
                 }
             });
             if read.is_err() {
@@ -1942,7 +1948,11 @@ impl GitFiles for GitView<'_> {
                 self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                 return false;
             }
-            return self.noted(rel, Some(&into[start..]));
+            let Some(bytes) = into.as_slice().get(start..) else {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return false;
+            };
+            return self.noted(rel, Some(bytes));
         }
         let bytes = match tree.file_bytes(rel) {
             Ok(bytes) => bytes,
@@ -2067,11 +2077,15 @@ impl GitFiles for GitView<'_> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let (Ok(mtime_ns), Ok(ctime_ns)) = (u32::try_from(meta.mtime_nsec()), u32::try_from(meta.ctime_nsec())) else {
+                        self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                        return None;
+                    };
                     Some(git::FileStat {
                         kind,
                         size: meta.len(),
-                        mtime: (meta.mtime(), meta.mtime_nsec() as u32),
-                        ctime: (meta.ctime(), meta.ctime_nsec() as u32),
+                        mtime: (meta.mtime(), mtime_ns),
+                        ctime: (meta.ctime(), ctime_ns),
                         ino: meta.ino(),
                         uid: meta.uid(),
                         gid: meta.gid(),
@@ -2170,7 +2184,11 @@ impl GitFiles for GitView<'_> {
                 };
                 into.push(blaze_build_script::guarded::GuardedString::from_str(&name));
             }
-            into[start..].sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            let Some(names) = into.as_mut_slice().get_mut(start..) else {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return;
+            };
+            names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             return;
         }
         let entries = match self.tree.node(rel) {
@@ -2229,7 +2247,7 @@ impl System for ScriptSandbox {
                 return Ok(Ok(bytes.len()));
             }
             2 => {
-                let tail = &bytes[bytes.len().saturating_sub(STDERR_TAIL)..];
+                let Some(tail) = bytes.get(bytes.len().saturating_sub(STDERR_TAIL)..) else { return Ok(Err(Errno::OVERFLOW)) };
                 let discard = self.stderr.len().saturating_sub(STDERR_TAIL - tail.len());
                 self.stderr.drain(..discard);
                 self.stderr.extend_from_slice(tail);
@@ -2247,12 +2265,14 @@ impl System for ScriptSandbox {
         let start = if append { len } else { pos };
         let Some(end) = start.checked_add(bytes.len() as u64) else { return Ok(Err(Errno::OVERFLOW)) };
         if end > isize::MAX as u64 { return Ok(Err(Errno::FBIG)); }
+        let (Ok(lo), Ok(hi)) = (usize::try_from(start), usize::try_from(end)) else { return Ok(Err(Errno::FBIG)) };
         self.grow(end.saturating_sub(len))?;
         if let Some(Some(file)) = self.out.edit().get_mut(&path) {
-            if (file.len() as u64) < end {
-                file.resize(end as usize, 0);
+            if file.len() < hi {
+                file.resize(hi, 0);
             }
-            file[start as usize..end as usize].copy_from_slice(bytes);
+            let Some(dest) = file.get_mut(lo..hi) else { return Ok(Err(Errno::OVERFLOW)) };
+            dest.copy_from_slice(bytes);
         }
         self.out_bytes += end.saturating_sub(len);
         if let Some(Opened::Out { pos, .. }) = vfs::opened(&mut self.opened, fd) {

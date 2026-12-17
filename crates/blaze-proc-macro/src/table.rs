@@ -99,15 +99,19 @@ fn whole_file(krate: &ContentId) -> RecordName {
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> usize {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    let Some(&[a, b, c, d, ..]) = bytes.get(at..) else {
+        return usize::MAX;
+    };
+    u32::from_le_bytes([a, b, c, d]) as usize
 }
 
 /// A 64-bit place at `at`: `usize::MAX` (inside no table) when this machine's addresses do
 /// not hold it.
 fn place_at(bytes: &[u8], at: usize) -> usize {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    usize::try_from(u64::from_le_bytes(word)).unwrap_or(usize::MAX)
+    let Some(&[a, b, c, d, e, f, g, h, ..]) = bytes.get(at..) else {
+        return usize::MAX;
+    };
+    usize::try_from(u64::from_le_bytes([a, b, c, d, e, f, g, h])).unwrap_or(usize::MAX)
 }
 
 /// A body whose seal was checked, or vouched for in this boot: made only by [`read_whole`].
@@ -137,6 +141,17 @@ struct Row<'t> {
     answer: &'t [u8],
 }
 
+impl Row<'_> {
+    const INVALID: Self = Self { key: &[], list: usize::MAX, answer: &[] };
+
+    fn checked(self) -> Result<Self, Corrupt> {
+        if self.key.len() != 32 || self.list == usize::MAX {
+            return Err(Corrupt("row outside table"));
+        }
+        Ok(self)
+    }
+}
+
 impl Table {
     /// No rows: what a crate with no record has.
     const fn empty() -> Table {
@@ -144,23 +159,24 @@ impl Table {
     }
 
     /// The table's atoms: what a dense answer's token rows name.
-    fn atoms(&self) -> Atoms<'_> {
+    fn atoms(&self) -> Result<Atoms<'_>, Corrupt> {
         let text_at = self.atoms_at + self.atoms * ATOM;
-        let (atoms, text) = (&self.body[self.atoms_at..text_at], &self.body[text_at..text_at + self.text_len]);
+        let atoms = self.body.get(self.atoms_at..text_at).ok_or(Corrupt("atom bounds"))?;
+        let text = self.body.get(text_at..text_at + self.text_len).ok_or(Corrupt("atom text bounds"))?;
         // SAFETY: `proved` is set only where a `Table` is made: in `Table::of`, from
-        // `Atoms::of(&body[atoms_at..text_at], &body[text_at..data_at])`, with `text_len` =
+        // the validated atom and text sections, with `text_len` =
         // `data_at - text_at` and these same `atoms_at`, `atoms` and `body` stored beside it; or
         // `Checked::EMPTY` in `Table::empty`, whose sections are both empty. `body` is private to
         // `Table` and no method writes it after it is made (every use takes `&self`), so these are
         // the very bytes the proof was taken of, unchanged.
         unsafe { self.proved.atoms(atoms, text) }
-            .expect("`Table::of` proved these two sections of the body, which nothing writes after")
+            .ok_or(Corrupt("atom proof length"))
     }
 
     /// Row `row`'s answer in the loose form ([`answer_into`]'s bytes): what a run's answer is
     /// compared with.
     fn loose_answer(&self, row: usize) -> Result<Vec<u8>, Corrupt> {
-        loosen(&self.atoms(), self.row(row).answer)
+        loosen(&self.atoms()?, self.row(row).checked()?.answer)
     }
 
     /// `whole`'s body as a table, or what in it is not one.
@@ -169,7 +185,7 @@ impl Table {
         if body.len() < HEAD {
             return Err("shorter than its head");
         }
-        if u64::from_le_bytes([body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7]]) != MAGIC {
+        if body.get(..8) != Some(MAGIC.to_le_bytes().as_slice()) {
             return Err("its layout word");
         }
         let (rows, lists, atoms, text_len) = (u32_at(&body, 8), u32_at(&body, 12), u32_at(&body, 16), u32_at(&body, 20));
@@ -180,7 +196,7 @@ impl Table {
         if data_at > body.len() {
             return Err("its tables run past its end");
         }
-        let proved = Atoms::of(&body[atoms_at..text_at], &body[text_at..data_at]).map_err(|_| "its atoms")?.checked();
+        let proved = Atoms::of(body.get(atoms_at..text_at).ok_or("atom bounds")?, body.get(text_at..data_at).ok_or("atom text bounds")?).map_err(|_| "its atoms")?.checked();
         // The writer packs lists then answers. Aliases would let a tiny file
         // multiply a long answer by the row count when rebuilding the table.
         let mut next = data_at;
@@ -204,7 +220,9 @@ impl Table {
             // the index by its little-endian bytes, so the two are compared apart.
             if row > 0 {
                 let before = entry - ROW;
-                let order = body[before..before + 32].cmp(&body[entry..entry + 32]).then(u32_at(&body, before + 32).cmp(&u32_at(&body, entry + 32)));
+                let order = body.get(before..before + 32).ok_or("previous key")?
+                    .cmp(body.get(entry..entry + 32).ok_or("row key")?)
+                    .then(u32_at(&body, before + 32).cmp(&u32_at(&body, entry + 32)));
                 if order != core::cmp::Ordering::Less {
                     return Err("its rows' order");
                 }
@@ -231,15 +249,27 @@ impl Table {
     }
 
     fn row(&self, row: usize) -> Row<'_> {
+        if row >= self.rows {
+            return Row::INVALID;
+        }
         let entry = HEAD + row * ROW;
         let (at, len) = (place_at(&self.body, entry + 40), u32_at(&self.body, entry + 36));
-        Row { key: &self.body[entry..entry + 32], list: u32_at(&self.body, entry + 32), answer: &self.body[at..at + len] }
+        if let (Some(key), Some(answer)) = (self.body.get(entry..entry + 32), self.body.get(at..at.saturating_add(len))) {
+            Row { key, list: u32_at(&self.body, entry + 32), answer }
+        } else {
+            // No valid row has an empty key. Consumers reject this through Row::checked.
+            Row::INVALID
+        }
     }
 
     fn list(&self, list: usize) -> &[u8] {
+        if list >= self.lists {
+            return &[];
+        }
         let entry = HEAD + self.rows * ROW + list * LIST;
         let (at, len) = (place_at(&self.body, entry), u32_at(&self.body, entry + 8));
-        &self.body[at..at + len]
+        // A valid list always contains at least its four-byte count.
+        self.body.get(at..at.saturating_add(len)).unwrap_or_default()
     }
 
     /// The rows of `key`, by a binary search of the row table.
@@ -248,14 +278,14 @@ impl Table {
         while low < high {
             let mid = low + (high - low) / 2;
             let entry = HEAD + mid * ROW;
-            if self.body[entry..entry + 32] < key.0[..] {
+            if self.body.get(entry..entry + 32) < Some(key.0.as_slice()) {
                 low = mid + 1;
             } else {
                 high = mid;
             }
         }
         let mut end = low;
-        while end < self.rows && self.body[HEAD + end * ROW..HEAD + end * ROW + 32] == key.0[..] {
+        while end < self.rows && self.body.get(HEAD + end * ROW..HEAD + end * ROW + 32) == Some(key.0.as_slice()) {
             end += 1;
         }
         low..end
@@ -417,7 +447,8 @@ fn dense_head<'b>(c: &mut Cursor<'b>) -> Result<(u32, u32, &'b [u8]), Corrupt> {
 /// The [`Produced`] of a table's row: its read list's reads and its dense answer over `atoms`
 /// (the token count, the run count, a row a token, the runs, then the diagnostics and their
 /// text as the loose form has them). The tokens are read with room made once.
-fn dense_produced<'a>(atoms: &Atoms<'_>, list: &[u8], answer: &[u8], edition: Edition, alloc: Alloc<'a>) -> Result<Produced<'a>, Corrupt> {
+fn dense_produced<'a>(atoms: &Result<Atoms<'_>, Corrupt>, list: &[u8], answer: &[u8], edition: Edition, alloc: Alloc<'a>) -> Result<Produced<'a>, Corrupt> {
+    let atoms = atoms.as_ref().map_err(|error| (*error).clone())?;
     let reads = reads_of(list, alloc)?;
     let mut c = Cursor { bytes: answer };
     let (count, runs, rows) = dense_head(&mut c)?;
@@ -447,7 +478,7 @@ fn loosen(atoms: &Atoms<'_>, answer: &[u8]) -> Result<Vec<u8>, Corrupt> {
     let too_large = Corrupt("the expanded answer length");
     let mut len = (count as usize).checked_mul(17).and_then(|n| n.checked_add(4)).ok_or(too_large.clone())?;
     for id in rows.chunks_exact(blaze_expand::atoms::ROW) {
-        let id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+        let id = u32::from_le_bytes(id.try_into().map_err(|_| Corrupt("token row width"))?);
         let (_, text) = atoms.atom(id).ok_or(Corrupt("a token row past the table's atoms"))?;
         len = len.checked_add(text.len()).ok_or(too_large.clone())?;
     }
@@ -461,7 +492,7 @@ fn loosen(atoms: &Atoms<'_>, answer: &[u8]) -> Result<Vec<u8>, Corrupt> {
     out.try_reserve_exact(len).map_err(|_| Corrupt("no room for the expanded answer"))?;
     out.extend_from_slice(&count.to_le_bytes());
     for id in rows.chunks_exact(blaze_expand::atoms::ROW) {
-        let id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+        let id = u32::from_le_bytes(id.try_into().map_err(|_| Corrupt("token row width"))?);
         let (kind, text) = atoms.atom(id).ok_or(Corrupt("a token row past the table's atoms"))?;
         out.extend_from_slice(&token_bytes(kind));
         out.extend_from_slice(&u32::try_from(text.len()).map_err(|_| Corrupt("atom text length"))?.to_le_bytes());
@@ -517,20 +548,18 @@ struct Part<'r> {
 }
 
 /// `part`'s tail: of `made`, the buffer loose answers' runs were made in, or its own bytes.
-fn tail_bytes<'m>(part: &'m Part<'_>, made: &'m [u8]) -> &'m [u8] {
+fn tail_bytes<'m>(part: &'m Part<'_>, made: &'m [u8]) -> Option<&'m [u8]> {
     match &part.tail {
         // clone: a range, two words.
-        Tail::Made(range) => &made[range.clone()],
-        Tail::Kept(bytes) => bytes,
+        Tail::Made(range) => made.get(range.clone()),
+        Tail::Kept(bytes) => Some(*bytes),
     }
 }
 
 fn run_into(made: &mut Vec<u8>,(tag, first, len, stride): (u8, u32, u32, u32)) {
-    let mut run = [0u8; RUN];
-    run[..4].copy_from_slice(&len.to_le_bytes());
-    run[4] = tag;
-    run[5] = u8::from(stride == 1);
-    run[8..].copy_from_slice(&first.to_le_bytes());
+    let [a, b, c, d] = len.to_le_bytes();
+    let [e, f, g, h] = first.to_le_bytes();
+    let run: [u8; RUN] = [a, b, c, d, tag, u8::from(stride == 1), 0, 0, e, f, g, h];
     made.extend_from_slice(&run);
 }
 
@@ -582,7 +611,7 @@ fn kept_part<'r>(bytes: &'r [u8], old: Option<&Atoms<'_>>, remap: &mut [u32], bu
     let (count, runs, rows) = dense_head(&mut c)?;
     let first_id = ids.len();
     for id in rows.chunks_exact(blaze_expand::atoms::ROW) {
-        let id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+        let id = u32::from_le_bytes(id.try_into().map_err(|_| Corrupt("token row width"))?);
         let slot = remap.get_mut(id as usize).ok_or(past.clone())?;
         if *slot == u32::MAX {
             let (kind, text) = old.and_then(|old| old.atom(id)).ok_or(past.clone())?;
@@ -695,7 +724,9 @@ impl Verdicts {
 /// (over `old`, the atoms of the table they were found in) are mapped onto the new table's
 /// atoms, which are sorted by content: the bytes do not depend on which rows were found and
 /// which were run, or in what order.
-fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[u8], Answer<'_>)>, alloc: Alloc<'_>) -> Result<Vec<u8>, RecordError> {
+fn file_of(krate: &ContentId, old: Option<&Result<Atoms<'_>, Corrupt>>, rows: &mut Vec<(&[u8], &[u8], Answer<'_>)>, alloc: Alloc<'_>) -> Result<Vec<u8>, RecordError> {
+    let old = old.map(|result| result.as_ref()).transpose()
+        .map_err(|error| RecordError::Table { krate: *krate, what: error.0 })?;
     let mut lists: Vec<&[u8]> = rows.iter().map(|row| row.1).collect();
     lists.sort_unstable();
     lists.dedup();
@@ -715,15 +746,14 @@ fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[
     let mut parts: Vec<Part<'_>> = Vec::new();
     parts.try_reserve_exact(rows.len()).map_err(|_| RecordError::Table { krate: *krate, what: "no room for answer parts" })?;
     for (key, _, answer) in rows.iter() {
+        let base: &[u8; 32] = (*key).try_into().map_err(|_| RecordError::Table { krate: *krate, what: "row key length" })?;
         let part = match *answer {
             Answer::Loose(bytes) => loose_part(bytes, &mut builder, &mut ids, &mut made),
             Answer::Kept(bytes) => kept_part(bytes, old, &mut remap, &mut builder, &mut ids),
         };
         parts.push(part.map_err(|error| match error {
             Undense::Corrupt(Corrupt(what)) => {
-                let mut base = [0u8; 32];
-                base.copy_from_slice(key);
-                RecordError::Corrupt { base: ContentId(base), what }
+                RecordError::Corrupt { base: ContentId(*base), what }
             }
             Undense::Atoms => too_large("atoms or bytes of their text", builder.len()),
         })?);
@@ -734,7 +764,7 @@ fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[
     let answer_len = |part: &Part<'_>| {
         let bytes = (part.tokens as usize).checked_mul(blaze_expand::atoms::ROW)
             .and_then(|n| n.checked_add(8))
-            .and_then(|n| n.checked_add(tail_bytes(part, &made).len())).ok_or_else(overflow)?;
+            .and_then(|n| n.checked_add(tail_bytes(part, &made)?.len())).ok_or_else(overflow)?;
         word("bytes of one answer", bytes)
     };
     let lists_at = rows.len().checked_mul(ROW).and_then(|n| n.checked_add(HEAD)).ok_or_else(overflow)?;
@@ -785,10 +815,12 @@ fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[
     for part in &parts {
         out.extend_from_slice(&part.tokens.to_le_bytes());
         out.extend_from_slice(&part.runs.to_le_bytes());
-        for id in &ids[part.ids..part.ids + part.tokens as usize] {
-            out.extend_from_slice(&built.ids[*id as usize].to_le_bytes());
+        let end = part.ids.checked_add(part.tokens as usize).ok_or_else(overflow)?;
+        for id in ids.get(part.ids..end).ok_or_else(overflow)? {
+            let atom = built.ids.get(*id as usize).ok_or(RecordError::Table { krate: *krate, what: "invalid atom id" })?;
+            out.extend_from_slice(&atom.to_le_bytes());
         }
-        out.extend_from_slice(tail_bytes(part, &made));
+        out.extend_from_slice(tail_bytes(part, &made).ok_or_else(overflow)?);
     }
     let seal: [u8; SEAL_LEN] = ContentId::of(TABLE_SEAL, &out).0;
     out.extend_from_slice(&seal);
@@ -815,22 +847,23 @@ fn read_whole(store: &DirStore, krate: &ContentId) -> Result<Option<Whole>, File
         store.torn.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     };
+    let (body, seal) = bytes.split_at(body_len);
     // A host with no boot fact vouches for nothing: the body is hashed at every open.
     let boot = store.files.boot;
     let mut vouched = false;
     if let (true, Some(boot)) = (single, &boot) {
         if let Held::Whole(said) = store.files.read(&whole_file(krate), (boot.0.len() + SEAL_LEN) as u64)? {
-            vouched = said.len() == boot.0.len() + SEAL_LEN && said[..boot.0.len()] == boot.0 && said[boot.0.len()..] == bytes[body_len..];
+            vouched = said.strip_prefix(boot.0.as_slice()) == Some(seal);
         }
     }
     if !vouched && store.plant != RecordPlant::SealSkipped {
-        if ContentId::of(TABLE_SEAL, &bytes[..body_len]).0 != bytes[body_len..] {
+        if ContentId::of(TABLE_SEAL, body).0.as_slice() != seal {
             store.torn.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         store.hashed.fetch_add(1, Ordering::Relaxed);
         if let Some(boot) = &boot {
-            store.files.publish(&whole_file(krate), &voucher(&boot.0, &bytes[body_len..]))?;
+            store.files.publish(&whole_file(krate), &voucher(&boot.0, seal))?;
         }
     }
     bytes.truncate(body_len);
@@ -839,7 +872,7 @@ fn read_whole(store: &DirStore, krate: &ContentId) -> Result<Option<Whole>, File
 
 /// What `whole/<name>` holds: the boot a table was written or checked in, then its seal.
 fn voucher(boot: &[u8], seal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(boot.len() + seal.len());
+    let mut out = Vec::with_capacity(16 + SEAL_LEN);
     out.extend_from_slice(boot);
     out.extend_from_slice(seal);
     out
@@ -849,6 +882,8 @@ fn voucher(boot: &[u8], seal: &[u8]) -> Vec<u8> {
 /// name or not there (a publish of the slice as it lies), then vouched for in this boot, as
 /// bytes this process wrote.
 fn write_whole(store: &DirStore, krate: &ContentId, file: &[u8]) -> Result<(), FilesError> {
+    let seal = file.len().checked_sub(SEAL_LEN).and_then(|start| file.get(start..))
+        .ok_or(FilesError::Stopped { name: table_file(krate) })?;
     match store.plant {
         RecordPlant::RenameFirst => store.files.write_in_place(&table_file(krate), file)?,
         RecordPlant::FramedPublish => store.files.publish_framed(&table_file(krate), file)?,
@@ -861,7 +896,7 @@ fn write_whole(store: &DirStore, krate: &ContentId, file: &[u8]) -> Result<(), F
         }
     }
     if let Some(boot) = store.files.boot {
-        store.files.publish(&whole_file(krate), &voucher(&boot.0, &file[file.len() - SEAL_LEN..]))?;
+        store.files.publish(&whole_file(krate), &voucher(&boot.0, seal))?;
     }
     Ok(())
 }
@@ -949,7 +984,7 @@ impl CrateResults {
     ) -> Result<Option<Produced<'a>>, RecordError> {
         let corrupt = |Corrupt(what)| RecordError::Corrupt { base: *base, what };
         for at in self.table.rows_of(base) {
-            let row = self.table.row(at);
+            let row = self.table.row(at).checked().map_err(corrupt)?;
             if self.current(verdicts, row.list, package, file).map_err(corrupt)? {
                 return dense_produced(&self.table.atoms(), self.table.list(row.list), row.answer, edition, alloc).map(Some).map_err(corrupt);
             }
@@ -961,7 +996,7 @@ impl CrateResults {
         // Another package of this name may have run the row: its reads are valued here, as a
         // table row's are (a call's own package's hold; a repeat inside one command is rare).
         for (_, &at) in pending.index.range((base.0, [0; 32])..=(base.0, [u8::MAX; 32])) {
-            let row = &pending.rows[at];
+            let row = pending.rows.get(at).ok_or(RecordError::Corrupt { base: *base, what: "missing pending row" })?;
             if list_holds(row.list.0.as_slice(), package, file, &self.valued).map_err(corrupt)?.holds {
                 return produced_of(row.list.0.as_slice(), row.answer.0.as_slice(), edition, alloc).map(Some).map_err(corrupt);
             }
@@ -1009,8 +1044,12 @@ impl CrateResults {
     /// [`CrateResults::insert`] of a read list and an answer already in canonical bytes.
     fn insert_bytes(&self, store: &DirStore, base: ContentId, list: Bytes, answer: Bytes) -> Result<(), RecordError> {
         for at in self.table.rows_of(&base) {
-            let row = self.table.row(at);
-            if self.table.list(row.list) == list.0.as_slice() {
+            let row = self.table.row(at).checked().map_err(|Corrupt(what)| RecordError::Corrupt { base, what })?;
+            let held_list = self.table.list(row.list);
+            if held_list.is_empty() {
+                return Err(RecordError::Corrupt { base, what: "missing read list" });
+            }
+            if held_list == list.0.as_slice() {
                 // The found row is dense: compared in the loose form the run's answer is in.
                 let held = self.table.loose_answer(at).map_err(|Corrupt(what)| RecordError::Corrupt { base, what })?;
                 return if held.as_slice() == answer.0.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
@@ -1019,7 +1058,7 @@ impl CrateResults {
         let key = (base.0, ContentId::of("blaze proc-macro pending read list", list.0.as_slice()).0);
         let mut pending = self.pending(store)?;
         if let Some(&at) = pending.index.get(&key) {
-            let row = &pending.rows[at];
+            let row = pending.rows.get(at).ok_or(RecordError::Corrupt { base, what: "missing pending row" })?;
             if row.list.0.as_slice() != list.0.as_slice() {
                 return Err(RecordError::Corrupt { base, what: "read-list digest collision" });
             }
@@ -1042,12 +1081,12 @@ impl CrateResults {
         if verdicts.iter().any(|it| it.lists.len() != self.table.lists) {
             return Err(RecordError::Table { krate: self.krate, what: "read list verdict count" });
         }
-        let verdict = |list: usize, wanted: u8| verdicts.iter().any(|it| it.lists[list].load(Ordering::Relaxed) == wanted);
+        let verdict = |list: usize, wanted: u8| verdicts.iter().any(|it| matches!(it.lists.get(list), Some(value) if value.load(Ordering::Relaxed) == wanted));
         let mut rows: Vec<(&[u8], &[u8], Answer<'_>)> = Vec::new();
         let count = self.table.rows.checked_add(pending.rows.len()).ok_or(RecordError::Table { krate: self.krate, what: "row count" })?;
         rows.try_reserve_exact(count).map_err(|_| RecordError::Table { krate: self.krate, what: "no room for rows" })?;
         for at in 0..self.table.rows {
-            let row = self.table.row(at);
+            let row = self.table.row(at).checked().map_err(|Corrupt(what)| RecordError::Table { krate: self.krate, what })?;
             if verdict(row.list, CURRENT) || !verdict(row.list, STALE) {
                 rows.push((row.key, self.table.list(row.list), Answer::Kept(row.answer)));
             }

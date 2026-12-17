@@ -108,9 +108,9 @@ impl<'a> Nests<'a> {
     /// Declared depth survives even a match with zero iterations.
     pub(super) fn binder_depth(&self, arm: &Arm, binder: u32) -> u32 {
         let tables = &self.tables.0;
-        match tables.var_rep[(arm.names + binder) as usize] {
-            NONE => 0,
-            rep => tables.rep_depth[rep as usize] + 1,
+        match arm.names.checked_add(binder).and_then(|i| tables.var_rep.get(i as usize)).copied() {
+            None | Some(NONE) => 0,
+            Some(rep) => tables.rep_depth.get(rep as usize).map_or(0, |depth| *depth + 1),
         }
     }
 
@@ -131,7 +131,9 @@ impl<'a> Nests<'a> {
 /// call of it is matched.
 pub(crate) fn nest(program: &mut Program<'_>) {
     with alloc = program.nests.tables.1 {
-        nest_in(program);
+        if nest_in(program).is_none() {
+            program.error = Some(super::DefError::Message("invalid macro repetition table"));
+        }
     }
 }
 
@@ -142,10 +144,10 @@ pub(super) fn force_exact(program: &mut Program<'_>) {
     }
 }
 
-fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
+fn nest_in(program: &mut Program<'_>) -> Option<()> using alloc: Alloc<'_> {
     const UNSEEN: u32 = NONE - 1;
     if program.error.is_some() {
-        return;
+        return Some(());
     }
     let Program { columns, binder_count, nests, .. } = program;
     let super::ProgramColumns { arms, locs, reps, ops, concat, .. } = &columns.0;
@@ -157,25 +159,26 @@ fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
     for arm in arms.iter() {
         // Only skip references in top-level, separator-free `$($x)*` runs. A single
         // other use (including a count or concat) requires ordinary bindings.
-        let direct = &mut nests.direct[arm.names as usize..(arm.names + arm.binders) as usize];
+        let direct = nests.direct.get_mut(arm.names as usize..arm.names.checked_add(arm.binders)? as usize)?;
         let mut outer_end = arm.ops;
         let mut pc = arm.ops;
         while pc < arm.ops_end {
-            match ops[pc as usize] {
+            match *ops.get(pc as usize)? {
                 Op::Repeat { end, sep, .. } if pc >= outer_end => {
-                    if sep == NONE && end == pc + 2 && matches!(ops[pc as usize + 1], Op::Var { .. }) {
+                    if sep == NONE && pc.checked_add(2) == Some(end)
+                        && matches!(ops.get(pc as usize + 1), Some(Op::Var { .. })) {
                         pc = end;
                         continue;
                     }
                     outer_end = end;
                 }
                 Op::Var { binder, .. } | Op::Ignore { binder, .. } | Op::Count { binder, .. }
-                    if binder != NONE => direct[binder as usize] = false,
+                    if binder != NONE => *direct.get_mut(binder as usize)? = false,
                 Op::Concat { start, len, .. } => {
-                    for &elem in &concat[start as usize..(start + len) as usize] {
+                    for &elem in concat.get(start as usize..start.checked_add(len)? as usize)? {
                         if let ConcatElem::Var { binder, .. } = elem {
                             if binder != NONE {
-                                direct[binder as usize] = false;
+                                *direct.get_mut(binder as usize)? = false;
                             }
                         }
                     }
@@ -191,22 +194,22 @@ fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
         let mut dup = false;
         let mut at = arm.locs as usize;
         loop {
-            match locs[at] {
+            match *locs.get(at)? {
                 Loc::Eof => break,
                 Loc::RepStart(rep) => {
-                    nests.rep_parent[rep as usize] = cur;
-                    nests.rep_depth[rep as usize] = depth;
+                    *nests.rep_parent.get_mut(rep as usize)? = cur;
+                    *nests.rep_depth.get_mut(rep as usize)? = depth;
                     cur = rep;
                     depth += 1;
                     lo = lo.min(rep);
                     hi = hi.max(rep + 1);
                 }
                 Loc::RepEnd(rep) => {
-                    cur = nests.rep_parent[rep as usize];
-                    depth -= 1;
+                    cur = *nests.rep_parent.get(rep as usize)?;
+                    depth = depth.checked_sub(1)?;
                 }
                 Loc::Var { binder, .. } => {
-                    let slot = &mut nests.var_rep[(arm.names + binder) as usize];
+                    let slot = nests.var_rep.get_mut(arm.names.checked_add(binder)? as usize)?;
                     dup |= *slot != UNSEEN;
                     *slot = cur;
                 }
@@ -218,6 +221,7 @@ fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
         let rep_lo = if lo == NONE { 0 } else { lo };
         nests.arms.push(ArmNest { rep_lo, reps: hi.saturating_sub(rep_lo), dup });
     }
+    Some(())
 }
 
 /// What a position did to the bindings.
@@ -277,11 +281,11 @@ impl<'p> Flat<'p> {
             self.offs.reserve(1);
             self.offs.push(CapVec::new());
         }
-        for vals in self.vals[..binders].iter_mut() {
+        for vals in self.vals.iter_mut().take(binders) {
             vals.fragments.clear();
             vals.run = None;
         }
-        for offs in self.offs[..reps].iter_mut() {
+        for offs in self.offs.iter_mut().take(reps) {
             offs.clear();
         }
         self.total.clear();
@@ -289,42 +293,57 @@ impl<'p> Flat<'p> {
     }
 
     #[inline]
-    fn apply(&mut self, event: Event) using alloc: Alloc<'_> {
+    fn apply(&mut self, event: Event) -> Result<(), Refused> using alloc: Alloc<'_> {
         match event {
-            Event::Bind(binder, fragment) => self.vals[binder as usize].fragments.push(fragment),
+            Event::Bind(binder, fragment) => self.vals.get_mut(binder as usize)
+                .ok_or(Refused::Invalid)?.fragments.push(fragment),
             Event::Enter(rep) => {
-                let rep = (rep - self.rep_lo) as usize;
-                let total = self.total[rep];
-                self.offs[rep].push(total);
+                let rep = rep.checked_sub(self.rep_lo).ok_or(Refused::Invalid)? as usize;
+                let total = *self.total.get(rep).ok_or(Refused::Invalid)?;
+                self.offs.get_mut(rep).ok_or(Refused::Invalid)?.push(total);
             }
-            Event::Iter(rep) => self.total[(rep - self.rep_lo) as usize] += 1,
+            Event::Iter(rep) => {
+                let rep = rep.checked_sub(self.rep_lo).ok_or(Refused::Invalid)? as usize;
+                *self.total.get_mut(rep).ok_or(Refused::Invalid)? += 1;
+            }
         }
+        Ok(())
     }
 
     pub(super) fn run(&self, binder: u32) -> Option<(Toks, u32)> {
         if binder >= self.binders {
             return None;
         }
-        let toks = self.vals[binder as usize].run?;
-        let rep = self.nests.tables.0.var_rep[(self.names + binder) as usize];
-        Some((toks, self.total[(rep - self.rep_lo) as usize]))
+        let toks = self.vals.get(binder as usize)?.run?;
+        let rep = *self.nests.tables.0.var_rep.get(self.names.checked_add(binder)? as usize)?;
+        Some((toks, *self.total.get(rep.checked_sub(self.rep_lo)? as usize)?))
     }
 
     /// The repetition `level` repetitions deep around `binder`, or `None` when the binder is
     /// under only `level` of them.
     fn rep_at(&self, binder: u32, level: u32) -> Option<u32> {
-        let mut rep = self.nests.tables.0.var_rep[(self.names + binder) as usize];
+        let mut rep = *self.nests.tables.0.var_rep.get(self.names.checked_add(binder)? as usize)?;
         if rep == NONE {
             return None;
         }
-        let depth = self.nests.tables.0.rep_depth[rep as usize] + 1;
+        let depth = *self.nests.tables.0.rep_depth.get(rep as usize)? + 1;
         if level >= depth {
             return None;
         }
         for _ in 0..depth - 1 - level {
-            rep = self.nests.tables.0.rep_parent[rep as usize];
+            rep = *self.nests.tables.0.rep_parent.get(rep as usize)?;
         }
         Some(rep)
+    }
+
+    /// Global iteration ordinals for this occurrence, ending at the next
+    /// occurrence's first ordinal or the repetition total.
+    fn iterations(&self, rep: u32, ord: u32) -> Option<core::ops::Range<u32>> {
+        let rep = rep.checked_sub(self.rep_lo)? as usize;
+        let offs = self.offs.get(rep)?;
+        let start = *offs.get(ord as usize)?;
+        let end = offs.get(ord.checked_add(1)? as usize).or_else(|| self.total.get(rep))?;
+        Some(start..*end)
     }
 }
 
@@ -337,24 +356,23 @@ impl Values for Flat<'_> {
 
     fn kind(&self, node: FlatNode) -> NodeKind {
         match self.rep_at(node.binder, node.level) {
-            None => NodeKind::Fragment(self.vals[node.binder as usize].fragments[node.ord as usize]),
-            Some(rep) => {
-                let rep = (rep - self.rep_lo) as usize;
-                let offs = &self.offs[rep];
-                let start = offs[node.ord as usize];
-                let end = offs.get(node.ord as usize + 1).copied().unwrap_or(self.total[rep]);
-                match end - start {
-                    0 => NodeKind::Empty,
-                    len => NodeKind::Nested(len),
-                }
-            }
+            None => self.vals.get(node.binder as usize)
+                .and_then(|vals| vals.fragments.get(node.ord as usize))
+                .copied().map_or(NodeKind::Empty, NodeKind::Fragment),
+            Some(rep) => match self.iterations(rep, node.ord) {
+                Some(range) if range.start < range.end => NodeKind::Nested(range.end - range.start),
+                Some(_) | None => NodeKind::Empty,
+            },
         }
     }
 
     fn child(&self, node: FlatNode, idx: u32) -> FlatNode {
-        let rep = self.rep_at(node.binder, node.level).expect("a nested node is of a repetition");
-        let start = self.offs[(rep - self.rep_lo) as usize][node.ord as usize];
-        FlatNode { binder: node.binder, level: node.level + 1, ord: start + idx }
+        // An absent iteration has no value. NONE cannot be a stored ordinal.
+        let ord = self.rep_at(node.binder, node.level)
+            .and_then(|rep| self.iterations(rep, node.ord))
+            .and_then(|range| range.start.checked_add(idx).filter(|&ord| ord < range.end))
+            .unwrap_or(NONE);
+        FlatNode { binder: node.binder, level: node.level + 1, ord }
     }
 }
 
@@ -488,10 +506,10 @@ fn fit(view: &View<'_, '_>, def: Def<'_>, loc: Loc, under: Under, glued: &mut Op
             Some(at) if view.kind(at) == TokenKind::Open(delim) => Fit::Inside,
             Some(_) | None => Fit::No,
         },
-        Loc::Open(_) => taken(token.is_some_and(|at| matches!(view.kind(at), TokenKind::Open(_)))),
+        Loc::Open(_) => taken(token.map_or(false, |at| matches!(view.kind(at), TokenKind::Open(_)))),
         Loc::Close(_) => taken(under.closed),
-        Loc::Literal(lhs) => taken(token.is_some_and(|at| same_literal(view, at, def, lhs))),
-        Loc::Ident(lhs) => taken(token.is_some_and(|at| super::matcher::same_name(view, at, def, lhs))),
+        Loc::Literal(lhs) => taken(token.map_or(false, |at| same_literal(view, at, def, lhs))),
+        Loc::Ident(lhs) => taken(token.map_or(false, |at| super::matcher::same_name(view, at, def, lhs))),
         Loc::Crate(_) => taken(match token.map(|at| view.kind(at)) {
             Some(TokenKind::Ident { raw, .. }) => raw == Raw::No && view.bytes(src.at) == b"$crate",
             Some(TokenKind::Literal { .. } | TokenKind::Punct { .. }
@@ -598,27 +616,29 @@ impl<'p> Linear<'p> {
 
     /// Writes the events ending at `pend`, oldest first: the position that made them is the
     /// only one left, so every other event is of a position that ended.
-    fn flush(&mut self, mut pend: u32) using alloc: Alloc<'_> {
+    fn flush(&mut self, mut pend: u32) -> Result<(), Refused> using alloc: Alloc<'_> {
         while pend != NONE {
             self.order.push(pend);
-            pend = self.events[pend as usize].1;
+            pend = self.events.get(pend as usize).ok_or(Refused::Invalid)?.1;
         }
         while let Some(at) = self.order.pop() {
-            self.flat.apply(self.events[at as usize].0);
+            self.flat.apply(self.events.get(at as usize).ok_or(Refused::Invalid)?.0)?;
         }
         self.events.clear();
+        Ok(())
     }
 
     /// An event of `thread`: written now when it is `alone`, else kept with the position.
     #[inline]
-    fn emit(&mut self, thread: &mut Thread, event: Event, alone: bool) using alloc: Alloc<'_> {
+    fn emit(&mut self, thread: &mut Thread, event: Event, alone: bool) -> Result<(), Refused> using alloc: Alloc<'_> {
         match alone {
-            true => self.flat.apply(event),
+            true => self.flat.apply(event)?,
             false => {
                 self.events.push((event, thread.pend));
                 thread.pend = crate::tokens::index(self.events.len() - 1);
             }
         }
+        Ok(())
     }
 }
 
@@ -642,8 +662,8 @@ fn match_in<'f>(
 ) -> Result<Outcome, Refused> using alloc: Alloc<'_> {
     let program = engine.program;
     let def = engine.def;
-    let arm = program.arms[arm_idx];
-    let nest = program.nests.tables.0.arms[arm_idx];
+    let arm = *program.arms.get(arm_idx).ok_or(Refused::Invalid)?;
+    let nest = *program.nests.tables.0.arms.get(arm_idx).ok_or(Refused::Invalid)?;
     if nest.dup {
         return Ok(Outcome::Exact);
     }
@@ -671,16 +691,16 @@ fn match_in<'f>(
             let solo = failed_starts == 0
                 && m.work.is_empty() && m.next.is_empty() && m.bb.is_empty() && m.eof.is_empty();
             if solo && t.pend != NONE {
-                m.flush(t.pend);
+                m.flush(t.pend)?;
                 t.pend = NONE;
             }
-            let loc = program.locs[t.dot as usize];
+            let loc = *program.locs.get(t.dot as usize).ok_or(Refused::Invalid)?;
             match loc {
                 Loc::RepStart(r) => {
-                    let rep = program.reps[r as usize];
-                    m.emit(&mut t, Event::Enter(r), solo);
-                    let after = program.locs[rep.after as usize];
-                    let first = program.locs[rep.body as usize];
+                    let rep = *program.reps.get(r as usize).ok_or(Refused::Invalid)?;
+                    m.emit(&mut t, Event::Enter(r), solo)?;
+                    let after = *program.locs.get(rep.after as usize).ok_or(Refused::Invalid)?;
+                    let first = *program.locs.get(rep.body as usize).ok_or(Refused::Invalid)?;
                     // One `tt` a time up to the group's close: every tree of the level, in
                     // one loop. With trees left, the way out (a close, the end) does not
                     // take the token, so the one position is the one in the body.
@@ -694,23 +714,26 @@ fn match_in<'f>(
                             && rep.sep == NONE
                             && rep.kind != RepKind::ZeroOrOne
                             && matches!(after, Loc::Close(_) | Loc::Eof)
-                            && program.locs[rep.body as usize + 1] == Loc::RepEnd(r)
+                            && program.locs.get(rep.body as usize + 1) == Some(&Loc::RepEnd(r))
                             && !src.is_empty()
                     }) {
                         // One invocation of this repetition in the match, and no use of an
                         // individual iteration. Keep the stack machine for runs reaching
                         // its rollback limit and fragments requiring spacing corrections.
                         let at = src.at;
-                        let mut direct = program.nests.tables.0.rep_depth[r as usize] == 0
-                            && program.nests.tables.0.direct[(arm.names + binder) as usize];
+                        let tables = &program.nests.tables.0;
+                        let slot = arm.names.checked_add(binder).ok_or(Refused::Invalid)? as usize;
+                        let local = r.checked_sub(nest.rep_lo).ok_or(Refused::Invalid)? as usize;
+                        let mut direct = *tables.rep_depth.get(r as usize).ok_or(Refused::Invalid)? == 0
+                            && *tables.direct.get(slot).ok_or(Refused::Invalid)?;
                         while !src.is_empty() {
                             engine.budget.step()?;
                             let start = src.at;
                             if !expect_tt(view, &mut src) {
                                 return Ok(Outcome::Failed);
                             }
-                            m.flat.apply(Event::Iter(r));
-                            if direct && (m.flat.total[(r - nest.rep_lo) as usize] == REP_LIMIT
+                            m.flat.apply(Event::Iter(r))?;
+                            if direct && (*m.flat.total.get(local).ok_or(Refused::Invalid)? == REP_LIMIT
                                 || (!src.is_empty() && needs_boundary(view, src.at)))
                             {
                                 // Materialize the preceding prefix once, without charging
@@ -718,17 +741,19 @@ fn match_in<'f>(
                                 let mut prefix = Level { at, end: src.end };
                                 while prefix.at < start {
                                     let from = prefix.at;
-                                    assert!(expect_tt(view, &mut prefix), "matched tt prefix lost a tree");
-                                    m.flat.apply(Event::Bind(binder, tt_fragment(view, from, prefix.at)));
+                                    if !expect_tt(view, &mut prefix) {
+                                        return Err(Refused::Invalid);
+                                    }
+                                    m.flat.apply(Event::Bind(binder, tt_fragment(view, from, prefix.at)))?;
                                 }
                                 direct = false;
                             }
                             if !direct {
-                                m.flat.apply(Event::Bind(binder, tt_fragment(view, start, src.at)));
+                                m.flat.apply(Event::Bind(binder, tt_fragment(view, start, src.at)))?;
                             }
                         }
                         if direct {
-                            m.flat.vals[binder as usize].run = Some(Toks { at, end: src.at });
+                            m.flat.vals.get_mut(binder as usize).ok_or(Refused::Invalid)?.run = Some(Toks { at, end: src.at });
                         }
                         // The level is at its end, and nothing of it is taken yet: the one
                         // position goes on after the repetition, with the end under it.
@@ -743,19 +768,20 @@ fn match_in<'f>(
                     }
                     if body {
                         let mut inner = Thread { dot: rep.body, sep: false, ..t };
-                        m.emit(&mut inner, Event::Iter(r), solo && !skip);
+                        m.emit(&mut inner, Event::Iter(r), solo && !skip)?;
                         m.work.push(inner);
                     }
                 }
                 Loc::RepEnd(r) => {
-                    let rep = program.reps[r as usize];
+                    let rep = *program.reps.get(r as usize).ok_or(Refused::Invalid)?;
                     let mut left = false;
-                    if !t.sep && fit(view, def, program.locs[rep.after as usize], under, &mut glued) != Fit::No {
+                    let after = *program.locs.get(rep.after as usize).ok_or(Refused::Invalid)?;
+                    if !t.sep && fit(view, def, after, under, &mut glued) != Fit::No {
                         left = true;
                         m.work.push(Thread { dot: rep.after, sep: false, ..t });
                     }
                     if rep.sep != NONE && !t.sep {
-                        let sep = program.seps[rep.sep as usize];
+                        let sep = *program.seps.get(rep.sep as usize).ok_or(Refused::Invalid)?;
                         if let Some(after) = expect_separator(view, def, src, sep) {
                             t.after = after;
                             t.sep = true;
@@ -763,11 +789,11 @@ fn match_in<'f>(
                             m.next.push(t);
                         }
                     } else if rep.kind != RepKind::ZeroOrOne
-                        && fit(view, def, program.locs[rep.body as usize], under, &mut glued) != Fit::No
+                        && fit(view, def, *program.locs.get(rep.body as usize).ok_or(Refused::Invalid)?, under, &mut glued) != Fit::No
                     {
                         t.dot = rep.body;
                         t.sep = false;
-                        m.emit(&mut t, Event::Iter(r), solo && !left);
+                        m.emit(&mut t, Event::Iter(r), solo && !left)?;
                         m.work.push(t);
                     }
                 }
@@ -785,7 +811,7 @@ fn match_in<'f>(
                             m.bb.push((t, Fragment::Empty, src.at));
                         }
                         true => {
-                            m.emit(&mut t, Event::Bind(binder, Fragment::Empty), solo);
+                            m.emit(&mut t, Event::Bind(binder, Fragment::Empty), solo)?;
                             t.dot += 1;
                             m.work.push(t);
                         }
@@ -812,9 +838,9 @@ fn match_in<'f>(
         if under.at_end {
             // "It transcribes the first successful match": a match is one position at the
             // matcher's end when the input ends.
-            return Ok(match m.eof[..] {
+            return Ok(match m.eof.as_slice() {
                 [t] => {
-                    m.flush(t.pend);
+                    m.flush(t.pend)?;
                     Outcome::Matched
                 }
                 [] => Outcome::Failed,
@@ -827,8 +853,8 @@ fn match_in<'f>(
         if m.bb.is_empty() && m.next.is_empty() {
             return Ok(Outcome::Failed);
         }
-        if !m.next.is_empty() {
-            let first = m.next[0].after;
+        if let Some(first) = m.next.first() {
+            let first = first.after;
             if first != NONE {
                 src.at = first;
             } else {
@@ -840,7 +866,7 @@ fn match_in<'f>(
                         TokenKind::Open(_) => {
                             m.stack.push(Level { at: view.close_of(at) + 1, end: src.end });
                             if m.stack.len() > DEPTH_BOUND {
-                                return Err(Refused(crate::error::RulesLimit::Depth));
+                                return Err(Refused::Limit(crate::error::RulesLimit::Depth));
                             }
                             src = view.inside(at);
                         }
@@ -859,13 +885,13 @@ fn match_in<'f>(
             }
             blaze_own::swap_linear(&mut m.work, &mut m.next);
         } else {
-            let (mut t, value, after) = m.bb.pop().expect("one position waits on a fragment");
-            let Loc::Var { binder, .. } = program.locs[t.dot as usize] else {
-                unreachable!("a position waiting on a fragment is at a metavariable")
+            let (mut t, value, after) = m.bb.pop().ok_or(Refused::Invalid)?;
+            let Loc::Var { binder, .. } = *program.locs.get(t.dot as usize).ok_or(Refused::Invalid)? else {
+                return Err(Refused::Invalid);
             };
-            m.flush(t.pend);
+            m.flush(t.pend)?;
             t.pend = NONE;
-            m.flat.apply(Event::Bind(binder, value));
+            m.flat.apply(Event::Bind(binder, value))?;
             src.at = after;
             t.dot += 1;
             m.work.push(t);

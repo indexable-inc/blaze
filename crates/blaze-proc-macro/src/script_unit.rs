@@ -343,18 +343,23 @@ impl<'g, 'u> ScriptClosureSource<'g, 'u> {
     }
 }
 
-fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [bool], stack: &mut CapVec<(UnitId, &'static str)>) using alloc: Alloc<'_> {
+fn push_unit_deps<'g, 'u>(
+    active_graph: &'g UnitGraph<'u>,
+    u: &Unit<'_>,
+    visited: &mut [bool],
+    stack: &mut CapVec<(&'g Unit<'u>, &'static str)>,
+) using alloc: Alloc<'_> {
     for dep in u.deps.iter() {
         let idx = dep.unit.index();
-        if let Some(slot) = visited.get_mut(idx).filter(|slot| !**slot) {
-            let kind_word = match active_graph.units[idx].kind {
+        if let Some((slot, unit)) = visited.get_mut(idx).filter(|slot| !**slot).zip(active_graph.units.get(idx)) {
+            let kind_word = match unit.kind {
                 UnitKind::Lib => "lib",
                 UnitKind::ProcMacro => "proc-macro",
                 UnitKind::Bin(_) | UnitKind::BuildScript | UnitKind::Test { .. }
                 | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
             };
             *slot = true;
-            stack.push((dep.unit, kind_word));
+            stack.push((unit, kind_word));
         }
     }
 }
@@ -505,7 +510,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             // Path packages NOT in `active_graph` are NEVER hashed via `path_files` here because
             // `Cargo.lock` mixes normal/dev/build deps and `UnitGraph`'s key only sweeps build-deps
             // (rule 21).
-            lock_seen[root.package.index()] = true;
+            *lock_seen.get_mut(root.package.index()).ok_or(DepsDigestError::InvalidPackage(root.package))? = true;
             for &child in root_package.deps.iter() {
                 enqueue_package(child, &mut lock_seen, &mut lock_stack)?;
             }
@@ -523,8 +528,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             }
             lines.push(row);
         }
-        while let Some((uid, kind_word)) = stack.pop() {
-            let u = &active_graph.units[uid.index()];
+        while let Some((u, kind_word)) = stack.pop() {
             let pkg = package(u.package)?;
             push_unit_deps(active_graph, u, &mut visited, &mut stack);
             if let Some(dep_bs) = u.build_script {
@@ -625,7 +629,12 @@ fn script_group<'a, 's>(tokens: &'a [&'s str]) -> (&'a [&'s str], &'a [&'s str])
     for (i, token) in tokens.iter().enumerate() {
         match *token {
             "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" if depth == 0 => return (&tokens[..i], &tokens[i + 1..]),
+            ")" | "]" | "}" if depth == 0 => {
+                if let Some(group) = tokens.get(..i).zip(tokens.get(i + 1..)) {
+                    return group;
+                }
+                break;
+            }
             ")" | "]" | "}" => depth -= 1,
             _ => {}
         }
@@ -751,7 +760,8 @@ fn script_modules(
                 visit(&path, input)?;
                 rest = tail;
             }
-            _ => rest = &rest[1..],
+            [_, tail @ ..] => rest = tail,
+            [] => break,
         }
     }
     rest = tokens.as_slice();
@@ -797,17 +807,18 @@ fn script_modules(
                             }
                             [",", "cfg_attr", "(", tail @ ..] => tail,
                             ["(" | "[" | "{", tail @ ..] => script_group(tail).1,
-                            _ => &args[1..],
+                            [_, tail @ ..] => tail,
+                            [] => break,
                         };
                     }
                 }
             }
             ["pub", "(", more @ ..] => {
                 let Some(end) = more.iter().position(|&t| t == ")") else { break };
-                rest = &more[end + 1..];
+                rest = more.get(end + 1..).ok_or_else(invalid)?;
             }
             ["pub", more @ ..] => rest = more,
-            ["mod", name, ";" | "{", more @ ..] => {
+            ["mod", name, delimiter @ (";" | "{"), more @ ..] => {
                 let name = name.strip_prefix("r#").unwrap_or(*name);
                 // A chain of cfg_attr(path) can double the candidate set
                 // at every level. Refuse an unbounded cross product.
@@ -823,7 +834,7 @@ fn script_modules(
                     }
                     for dir in &dirs {
                         let base = if in_inline { dir.as_path() } else { parent };
-                        if rest[2] == "{" {
+                        if *delimiter == "{" {
                             children.push(child_dir(base, &decoded)?);
                         } else {
                             visit(&base.join(&decoded), ScriptInput::Module { explicit: true })?;
@@ -832,7 +843,7 @@ fn script_modules(
                 }
                 if use_default {
                     for dir in &dirs {
-                        if rest[2] == "{" {
+                        if *delimiter == "{" {
                             children.push(child_dir(dir, name)?);
                         } else {
                             let sibling = (!in_inline && dir != parent).then_some(parent);
@@ -846,26 +857,27 @@ fn script_modules(
                         }
                     }
                 }
-                if rest[2] == "{" {
+                if *delimiter == "{" {
                     scopes.push(Some((std::mem::replace(&mut dirs, children), in_inline)));
                     in_inline = true;
                 }
                 use_default = true;
                 rest = more;
             }
-            _ => {
+            [token, tail @ ..] => {
                 paths.clear();
                 use_default = true;
-                if rest[0] == "{" {
+                if *token == "{" {
                     scopes.push(None);
-                } else if rest[0] == "}" {
+                } else if *token == "}" {
                     if let Some(Some((outer, was_inline))) = scopes.pop() {
                         dirs = outer;
                         in_inline = was_inline;
                     }
                 }
-                rest = &rest[1..];
+                rest = tail;
             }
+            [] => break,
         }
     }
     Ok(())
@@ -1163,7 +1175,7 @@ fn records(store: &Path) -> Result<Vec<(PathBuf, String)>, ModuleLookupError> {
         let entry = entry.map_err(|error| ModuleLookupError::List { folder: folder.clone(), error })?;
         // Skip dot-prefixed entries (staging directories like `.tmp.*` or OS metadata like `.DS_Store`)
         // and non-directory files so concurrent publishers never race with a store scan.
-        if entry.file_name().to_str().is_some_and(|n| n.starts_with('.')) {
+        if entry.file_name().to_str().map_or(false, |n| n.starts_with('.')) {
             continue;
         }
         if !entry.file_type().map_err(|error| ModuleLookupError::List { folder: folder.clone(), error })?.is_dir() {
@@ -1411,8 +1423,8 @@ pub fn prepare_viewing_on<'a>(
 ) -> Result<Prepared<'a>, UnitScriptError> {
     let unit = build_script(graph, script)?;
     let package = package(unit);
-    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package.clone() })?;
-    let serves = &graph.units[serves.index()];
+    let serves = served(graph, script).and_then(|id| graph.units.get(id.index()))
+        .ok_or_else(|| UnitScriptError::ServesNothing { package: package.clone() })?;
     let features: Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
     let module = module_for_setting(setting, unit.name.as_str(), unit.version.as_str(), &features)
         .map_err(UnitScriptError::Lookup)?
@@ -1506,7 +1518,8 @@ pub fn outputs_viewing_on<'a>(
         return Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() });
     }
     let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
-    let target_cfg = side_cfg.unwrap_or(graph.units[serves.index()].cfg.as_slice());
+    let target = graph.units.get(serves.index()).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
+    let target_cfg = side_cfg.unwrap_or(target.cfg.as_slice());
     let placement = NativePlacement { script, serves, because: script, target_cfg };
     with alloc = alloc {
         native_outputs_in(setting, graph, placement, tree, root, deps, producers).map_err(UnitScriptError::Native)
@@ -1543,11 +1556,17 @@ pub struct ServedLinks<'g> {
 /// those, each of theirs (the transitive closure brief S1b serves a forwarded path from), with
 /// the `links` each serves and whether it is a direct input. A work list, no recursion; sorted
 /// by unit, each once (a script reached directly and upstream is direct).
+/// Invalid dependency IDs invalidate the entire list.
 pub fn links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitId, &'g str, bool)> {
+    checked_links_closure(graph, script).unwrap_or_default()
+}
+
+fn checked_links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Result<Vec<(UnitId, &'g str, bool)>, UnitScriptError> {
     let mut found = BTreeMap::<UnitId, (&'g str, bool)>::new();
-    let mut stack: Vec<_> = links_inputs(graph, script).into_iter().map(|(unit, links)| (unit, links, true)).collect();
+    let target = served(graph, script).and_then(|id| graph.units.get(id.index()));
+    let mut stack: Vec<_> = inputs_of(graph, target)?.into_iter().map(|(unit, links)| (unit, links, true)).collect();
     if stack.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let index = served_index(graph);
     while let Some((unit, links, direct)) = stack.pop() {
@@ -1555,11 +1574,11 @@ pub fn links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitI
             Some(seen) => seen.1 |= direct,
             None => {
                 found.insert(unit, (links, direct));
-                stack.extend(inputs_of(graph, index.get(&unit).copied()).into_iter().map(|(up, links)| (up, links, false)));
+                stack.extend(inputs_of(graph, index.get(&unit).copied())?.into_iter().map(|(up, links)| (up, links, false)));
             }
         }
     }
-    found.into_iter().map(|(id, (links, direct))| (id, links, direct)).collect()
+    Ok(found.into_iter().map(|(id, (links, direct))| (id, links, direct)).collect())
 }
 
 /// The `links` metadata and producers build-script unit `script` is served from `given`, the
@@ -1584,8 +1603,8 @@ pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'
         }
     }
     let mut ids = Vec::new();
-    for (input, links, direct) in links_closure(graph, script) {
-        if !runs.get(&input).is_some_and(|run| run.links == links && run.direct == direct) {
+    for (input, links, direct) in checked_links_closure(graph, script)? {
+        if !runs.get(&input).map_or(false, |run| run.links == links && run.direct == direct) {
             return Err(missing(input, links));
         }
         ids.push(input);
@@ -1601,25 +1620,29 @@ pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'
         return Ok(ServedLinks { deps: Vec::new(), producers: Vec::new() });
     }
     let index = served_index(graph);
-    let inputs: Vec<Vec<UnitId>> = ids.iter().map(|id| inputs_of(graph, index.get(id).copied()).into_iter().map(|(up, _)| up).collect()).collect();
+    let mut inputs: Vec<Vec<UnitId>> = Vec::new();
+    for id in &ids {
+        inputs.push(inputs_of(graph, index.get(id).copied())?.into_iter().map(|(up, _)| up).collect());
+    }
     let order = order_after(&ids, &inputs).map_err(|_| UnitScriptError::LinksCycle { package: package(unit) })?;
     let mut deps: Vec<DepMetadata<'g>> = Vec::new();
     let mut made = BTreeMap::new();
     for id in order {
-        let run = runs[&id];
+        let run = runs.get(&id).copied().ok_or(UnitScriptError::NotAScript { unit: id })?;
         if run.direct {
             deps.extend(run.outputs.metadata().map(|(key, value)| DepMetadata { links: run.links, key, value }));
         }
-        let ups: Vec<(&str, &DepProducer)> =
-            inputs_of(graph, index.get(&id).copied()).into_iter().map(|(up, links)| (links, &made[&up])).collect();
+        let ups: Vec<(&str, &DepProducer)> = inputs_of(graph, index.get(&id).copied())?.into_iter()
+            .map(|(up, links)| made.get(&up).map(|producer| (links, producer)).ok_or_else(|| missing(up, links)))
+            .collect::<Result<_, _>>()?;
         let upstream = DepProducer::closure(&ups);
         made.insert(id, DepProducer::of_record(blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs).with_upstream(upstream));
     }
     let producers = given
         .iter()
         .filter(|run| run.direct)
-        .map(|run| (run.links, made[&run.script].clone()))
-        .collect();
+        .map(|run| made.get(&run.script).cloned().map(|producer| (run.links, producer)).ok_or_else(|| missing(run.script, run.links)))
+        .collect::<Result<_, _>>()?;
     Ok(ServedLinks { deps, producers })
 }
 
@@ -1647,8 +1670,9 @@ pub fn outputs_given<'a>(
 /// unit it serves that has `links` and a build script, that script, with the dependency's
 /// `links` (cargo: a package's `cargo::metadata` reaches the scripts of the packages that
 /// depend on it directly, as `DEP_<LINKS>_<KEY>`). Sorted by unit, each once.
+/// Invalid dependency IDs invalidate the entire list.
 pub fn links_inputs<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitId, &'g str)> {
-    inputs_of(graph, served(graph, script).and_then(|id| graph.units.get(id.index())))
+    inputs_of(graph, served(graph, script).and_then(|id| graph.units.get(id.index()))).unwrap_or_default()
 }
 
 // Same priority as served(), built once for a traversal of many scripts.
@@ -1667,19 +1691,19 @@ fn served_index<'g, 'u>(graph: &'g UnitGraph<'u>) -> BTreeMap<UnitId, &'g Unit<'
     index
 }
 
-fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<&Unit<'_>>) -> Vec<(UnitId, &'g str)> {
-    let Some(serves) = serves else { return Vec::new() };
-    let mut inputs: Vec<(UnitId, &'g str)> = serves
-        .deps
-        .iter()
-        .filter_map(|dep| {
-            let unit = &graph.units[dep.unit.index()];
-            Some((unit.build_script?, unit.links.as_ref()?.as_str()))
-        })
-        .collect();
+fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<&Unit<'_>>) -> Result<Vec<(UnitId, &'g str)>, UnitScriptError> {
+    let Some(serves) = serves else { return Ok(Vec::new()) };
+    let mut inputs = Vec::new();
+    for dep in serves.deps.iter() {
+        let unit = graph.units.get(dep.unit.index()).ok_or(UnitScriptError::NotAScript { unit: dep.unit })?;
+        if let (Some(script), Some(links)) = (unit.build_script, unit.links.as_ref()) {
+            build_script(graph, script)?;
+            inputs.push((script, links.as_str()));
+        }
+    }
     inputs.sort_unstable();
     inputs.dedup();
-    inputs
+    Ok(inputs)
 }
 
 /// The build-script units of `graph` in an order where each comes after every script of its
@@ -1694,8 +1718,14 @@ pub fn links_order(graph: &UnitGraph<'_>) -> Result<Vec<UnitId>, UnitScriptError
         }
     }
     let index = served_index(graph);
-    let inputs: Vec<Vec<UnitId>> = scripts.iter().map(|s| inputs_of(graph, index.get(s).copied()).into_iter().map(|(u, _)| u).collect()).collect();
-    order_after(&scripts, &inputs).map_err(|at| UnitScriptError::LinksCycle { package: package(&graph.units[scripts[at].index()]) })
+    let mut inputs: Vec<Vec<UnitId>> = Vec::new();
+    for id in &scripts {
+        inputs.push(inputs_of(graph, index.get(id).copied())?.into_iter().map(|(up, _)| up).collect());
+    }
+    order_after(&scripts, &inputs).map_err(|at| UnitScriptError::LinksCycle {
+        package: scripts.get(at).and_then(|id| graph.units.get(id.index())).map(package)
+            .unwrap_or_else(|| format!("script at position {at}")),
+    })
 }
 
 /// `items` ordered so each comes after its `inputs` (those of them among `items`; others are
@@ -1706,17 +1736,19 @@ fn order_after(items: &[UnitId], inputs: &[Vec<UnitId>]) -> Result<Vec<UnitId>, 
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
     for (i, ins) in inputs.iter().enumerate() {
         for d in ins.iter().filter_map(|u| at(*u)) {
-            dependents[d].push(i);
+            dependents.get_mut(d).ok_or(d)?.push(i);
         }
     }
-    let mut ready: std::collections::BTreeSet<usize> = (0..items.len()).filter(|i| waiting[*i] == 0).collect();
-    let mut order = Vec::with_capacity(items.len());
+    let mut ready: std::collections::BTreeSet<usize> = waiting.iter().enumerate()
+        .filter_map(|(i, count)| (*count == 0).then_some(i)).collect();
+    let mut order = Vec::with_capacity(items.len().min(4096));
     while let Some(i) = ready.iter().next().copied() {
         ready.remove(&i);
-        order.push(items[i]);
-        for &d in &dependents[i] {
-            waiting[d] -= 1;
-            if waiting[d] == 0 {
+        order.push(*items.get(i).ok_or(i)?);
+        for &d in dependents.get(i).ok_or(i)? {
+            let count = waiting.get_mut(d).ok_or(d)?;
+            *count = count.checked_sub(1).ok_or(d)?;
+            if *count == 0 {
                 ready.insert(d);
             }
         }
@@ -1754,8 +1786,14 @@ pub fn outputs_by_served<'a>(
     let mut ran_by_script: Vec<(UnitId, usize)> = Vec::new();
     let mut producers: Vec<(UnitId, DepProducer)> = Vec::new();
     for script in order {
-        let unit = &graph.units[script.index()];
-        let Some(serves) = served(graph, script) else {
+        let unit = match build_script(graph, script) {
+            Ok(unit) => unit,
+            Err(error) => {
+                failed.push((script, error));
+                continue;
+            }
+        };
+        let Some((serves, target)) = served(graph, script).and_then(|id| graph.units.get(id.index()).map(|target| (id, target))) else {
             failed.push((script, UnitScriptError::ServesNothing { package: package(unit) }));
             continue;
         };
@@ -1764,13 +1802,14 @@ pub fn outputs_by_served<'a>(
         let mut missing = None;
         for (input, links) in links_inputs(graph, script) {
             let producer = producers.iter().find(|(s, _)| *s == input).map(|(_, producer)| producer);
-            match (ran_by_script.iter().find(|(s, _)| *s == input), producer) {
-                (Some((_, at)), Some(producer)) => {
-                    deps.extend(dep_metadata(links, &done[*at].1.outputs));
+            let previous = ran_by_script.iter().find(|(s, _)| *s == input).and_then(|(_, at)| done.get(*at));
+            match (previous, producer) {
+                (Some((_, run)), Some(producer)) => {
+                    deps.extend(dep_metadata(links, &run.outputs));
                     given.push((links, producer));
                 }
                 (None, Some(_) | None) | (Some(_), None) => {
-                    let dependency = package(&graph.units[input.index()]);
+                    let dependency = graph.units.get(input.index()).map(package).unwrap_or_else(|| format!("unit {}", input.index()));
                     missing = Some(UnitScriptError::Dependency { package: package(unit), dependency, links: links.to_owned() });
                     break;
                 }
@@ -1789,7 +1828,7 @@ pub fn outputs_by_served<'a>(
         let ran = outputs_viewing(runtime, setting, graph, script, blaze_own::Share::share(&tree), blaze_own::Share::share(&root), &deps, &given, alloc);
         match ran {
             Ok(ran) => {
-                if graph.units[serves.index()].links.is_some() {
+                if target.links.is_some() {
                     producers.push((script, DepProducer::of(tree, root, &ran.outputs).with_upstream(upstream)));
                 }
                 ran_by_script.push((script, done.len()));

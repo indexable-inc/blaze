@@ -71,7 +71,7 @@ impl core::fmt::Display for ProbeStoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ProbeStoreError::Files(error) => write!(f, "the probe records: {error}"),
-            ProbeStoreError::Twice(key) => write!(f, "another answer is already held under probe {:02x?} (rule 21)", &key.0.0[..8]),
+            ProbeStoreError::Twice(key) => write!(f, "another answer is already held under probe {:02x?} (rule 21)", key.0.0.get(..8).ok_or(core::fmt::Error)?),
         }
     }
 }
@@ -282,7 +282,7 @@ impl ScriptSandbox {
             let mut env_refs = Scratch::with_capacity(env.len());
             env_refs.extend_from_iter(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
             // Mode 2: the child's standard output is piped to the script, which can read it.
-            answer_probe(probes, args_text, source, &self.script.host, env_refs.as_slice(), spawned.modes[0] == 2)
+            answer_probe(probes, args_text, source, &self.script.host, env_refs.as_slice(), matches!(spawned.modes, [2, _]))
         };
         match reply {
             Ok(reply) => Ok((reply.code, reply.stdout, reply.stderr)),

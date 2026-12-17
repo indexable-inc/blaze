@@ -121,10 +121,10 @@ fn read_piece<'s, 'a>(
         return Err(AttrLiteralError::Malformed { index: at(start) });
     }
     // A literal, alone or after a `-` (`concat!(-1)`).
-    let negative = end - start == 2 && matches!(tokens[start].kind, TokenKind::Punct { char: '-', .. });
+    let negative = end - start == 2 && matches!(tokens.get(start).ok_or(AttrLiteralError::Malformed { index: at(start) })?.kind, TokenKind::Punct { char: '-', .. });
     let lit_at = if negative { start + 1 } else { start };
     if end - lit_at == 1 {
-        let token = tokens[lit_at];
+        let token = *tokens.get(lit_at).ok_or(AttrLiteralError::Malformed { index: at(lit_at) })?;
         match token.kind {
             TokenKind::Literal { kind, suffix_len, .. } => {
                 let text = stream.text_of(&token);
@@ -157,7 +157,7 @@ fn read_piece<'s, 'a>(
     // A call: a path, `!`, then one delimited group that ends the piece.
     let (name, bang, built_in) = call_path(stream, start, end).ok_or(AttrLiteralError::NotALiteral { index: at(start) })?;
     let open = bang + 1;
-    if open >= end || !matches!(tokens[open].kind, TokenKind::Open(_)) || stream.close_of(open) != Some(end - 1) {
+    if open >= end || !matches!(tokens.get(open).map(|t| t.kind), Some(TokenKind::Open(_))) || stream.close_of(open) != Some(end - 1) {
         return Err(AttrLiteralError::Malformed { index: at(bang) });
     }
     let inner = open + 1..end - 1;
@@ -184,11 +184,11 @@ fn read_piece<'s, 'a>(
             let args = words
                 .list(Prefix::Expr, inner)
                 .map_err(|error| AttrLiteralError::Malformed { index: error.token })?;
-            let first = work.len();
-            for arg in args.0.iter() {
+
+            for arg in args.0.iter().rev() {
                 work.push(Piece { start: arg.start, end: arg.end, depth: depth + 1, top: false });
             }
-            work[first..].reverse();
+
             Ok(())
         }
         other => Err(AttrLiteralError::NeedsContext { mac: bump.alloc_str(other) }),
@@ -202,8 +202,8 @@ fn call_path<'s>(stream: &'s TokenStream<'_>, start: usize, end: usize) -> Optio
     let tokens = stream.tokens();
     let colons = |i: usize| {
         i + 1 < end
-            && matches!(tokens[i].kind, TokenKind::Punct { char: ':', .. })
-            && matches!(tokens[i + 1].kind, TokenKind::Punct { char: ':', .. })
+            && matches!(tokens.get(i).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }))
+            && matches!(tokens.get(i + 1).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }))
     };
     let mut i = start;
     let rooted = colons(i);
@@ -230,7 +230,7 @@ fn call_path<'s>(stream: &'s TokenStream<'_>, start: usize, end: usize) -> Optio
         }
         break;
     }
-    if i >= end || !matches!(tokens[i].kind, TokenKind::Punct { char: '!', .. }) {
+    if i >= end || !matches!(tokens.get(i).map(|t| t.kind), Some(TokenKind::Punct { char: '!', .. })) {
         return None;
     }
     // `core::stringify!` and `std::concat!` name the built-ins; any longer or other path

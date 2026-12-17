@@ -131,7 +131,7 @@ fn discriminant_type(attrs: &[RawAttr]) -> Option<&'static str> {
     // Upstream recognizes a single primitive repr and otherwise defaults to usize.
     const TYPES: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"];
     let arg = attr.args.as_deref()?.trim();
-    if arg.strip_suffix(',').is_some_and(|ty| TYPES.contains(&ty.trim())) {
+    if arg.strip_suffix(',').map_or(false, |ty| TYPES.contains(&ty.trim())) {
         return Some("usize");
     }
     if matches!(arg, "C" | "Rust") {
@@ -163,7 +163,7 @@ pub(crate) fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<S
     // The shared ADT parser tracks angle brackets when finding the next variant.
     // A comparison or shift in a discriminant can look like an opening generic.
     if adt.variants.iter().any(|variant| {
-        variant.discriminant.as_deref().is_some_and(|value| value.contains('<'))
+        variant.discriminant.as_deref().map_or(false, |value| value.contains('<'))
     }) {
         return Err(Declined::Shape);
     }
@@ -187,7 +187,7 @@ pub(crate) fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<S
     } else {
         rule
     };
-    let mut names = Vec::with_capacity(adt.variants.len());
+    let mut names = Vec::with_capacity(adt.variants.len().min(1024));
     for variant in &adt.variants {
         if variant.fields.iter().any(|field| field.attrs.iter().any(|attr| attr.path == "strum")) {
             return Err(Declined::Attribute);
@@ -218,7 +218,7 @@ pub(crate) fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<S
     }
     let repr = if which == StrumMacro::FromRepr {
         if adt.variants.iter().any(|variant| {
-            variant.discriminant.as_deref().is_some_and(|value| {
+            variant.discriminant.as_deref().map_or(false, |value| {
                 value.contains('!') || value.contains("_DISCRIMINANT")
             })
         }) {

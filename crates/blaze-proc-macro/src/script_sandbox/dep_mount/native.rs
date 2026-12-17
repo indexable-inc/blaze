@@ -132,7 +132,7 @@ pub fn lay_with_area<'a>(
 
     // Each folder once, sorted: (where the native run sees it, where the wasm sight does, its
     // inline files, its stored files). Two pairs under one tree share it.
-    let mut places = with alloc = alloc { Scratch::with_capacity(resolved.serve.len()) };
+    let mut places = with alloc = alloc { Scratch::with_capacity(resolved.serve.len().min(4096)) };
     for &(mount, producer) in resolved.serve.iter() {
         let links = match mount {
             DepMount::Out { links, .. } | DepMount::Tree { links } => links,
@@ -150,7 +150,7 @@ pub fn lay_with_area<'a>(
             DepMount::Tree { .. } => match &producer.tree {
                 Tree::Mem { files, submodules, .. } => {
                     if let Some((sub, commit)) = submodules.first() {
-                        let hex = blaze_hex::Hex(&commit[..]);
+                        let hex = blaze_hex::Hex(commit);
                         return Err(LayError::Files {
                             folder: sub.as_str().to_owned(),
                             why: format!("dependency `links = \"{links}\"` contains unpopulated git submodule `{sub}` at commit {hex}"),
@@ -178,10 +178,10 @@ pub fn lay_with_area<'a>(
     empty(work_dir, rel, &root)?;
     let io = work_dir.world();
     let world = work_dir;
-    let mut folders: GuardedVec<'a, GuardedString<'a>> = GuardedVec::with_capacity_in(places.len(), alloc);
-    let mut shown: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::with_capacity_in(places.len(), alloc);
+    let mut folders: GuardedVec<'a, GuardedString<'a>> = GuardedVec::with_capacity_in(places.len().min(4096), alloc);
+    let mut shown: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::with_capacity_in(places.len().min(4096), alloc);
     while let Some((native, wasm, files, stored)) = places.pop() {
-        if shown.last().is_some_and(|(previous, _)| previous.as_str() == native.as_str()) {
+        if shown.last().map_or(false, |(previous, _)| previous.as_str() == native.as_str()) {
             continue;
         }
         let folder = native.as_str();
@@ -192,7 +192,7 @@ pub fn lay_with_area<'a>(
         let empty_tree = files.is_empty() && stored.is_empty();
         // An empty tree is laid as an empty folder (a marker written, then removed).
         let marker: [(String, Vec<u8>); 1] = [(".blaze-made".to_owned(), Vec::new())];
-        let all = if empty_tree { &marker[..] } else { files };
+        let all = if empty_tree { marker.as_slice() } else { files };
         for (name, bytes) in all {
             let at = format!("{under}/{name}");
             let path = bstd::path::Path::new(&at).map_err(|_| failed(format!("{name}: not a relative path")))?;
@@ -210,7 +210,7 @@ pub fn lay_with_area<'a>(
         if let Some(area) = file_area {
             for (name, digest) in stored {
                 let mut digits = [0u8; 64];
-                let src = area.join(blaze_hex::encode_into(&digest[..], &mut digits).map_err(|e| failed(format!("{name}: {e}")))?);
+                let src = area.join(blaze_hex::encode_into(digest, &mut digits).map_err(|e| failed(format!("{name}: {e}")))?);
                 let dst = Path::new(folder).join(name);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| failed(format!("{name}: {e}")))?;
@@ -225,7 +225,7 @@ pub fn lay_with_area<'a>(
                 loop {
                     match std::io::Read::read(&mut file, &mut chunk) {
                         Ok(0) => break,
-                        Ok(n) => { sha.update(&chunk[..n]); }
+                        Ok(n) => { sha.update(chunk.get(..n).ok_or_else(|| failed(format!("{name}: invalid read size {n}")))?); }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(e) => return Err(failed(format!("{name}: {e}"))),
                     }

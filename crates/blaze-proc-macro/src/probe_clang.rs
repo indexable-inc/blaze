@@ -131,7 +131,7 @@ pub(crate) fn has_oversized_probe_input<'a, 'b>(
         let Some(rel) = c_tasks_probe::normalize_under_out_dir(arg, out_dir, alloc) else {
             continue;
         };
-        if input_bytes(rel.as_str()).is_some_and(|bytes| bytes.len() > MAX_PROBE_INPUT_BYTES) {
+        if input_bytes(rel.as_str()).map_or(false, |bytes| bytes.len() > MAX_PROBE_INPUT_BYTES) {
             return true;
         }
     }

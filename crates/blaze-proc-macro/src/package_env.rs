@@ -82,8 +82,10 @@ impl PackageEnv {
     /// name is unset. Sorted here; a name set twice, or set and unknown, is refused.
     pub fn new(mut set: Vec<(String, String)>, mut unknown: Vec<String>, mut unknown_prefixes: Vec<String>) -> Result<PackageEnv, PackageEnvError> {
         set.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if let Some(pair) = set.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(PackageEnvError::SetTwice { name: pair[0].0.clone() });
+        for (left, right) in set.iter().zip(set.iter().skip(1)) {
+            if left.0 == right.0 {
+                return Err(PackageEnvError::SetTwice { name: left.0.clone() });
+            }
         }
         unknown.sort_unstable();
         unknown.dedup();
@@ -105,7 +107,7 @@ impl PackageEnv {
     /// prefix), then unknown, else unset: blaze-scope `CrateEnv::get`'s order.
     pub fn get(&self, name: &str) -> EnvAnswer<'_> {
         if let Ok(at) = self.set.binary_search_by(|(it, _)| it.as_str().cmp(name)) {
-            return EnvAnswer::Set(self.set[at].1.as_str());
+            return self.set.get(at).map_or(EnvAnswer::Unknown, |(_, value)| EnvAnswer::Set(value.as_str()));
         }
         if self.unknown.binary_search_by(|it| it.as_str().cmp(name)).is_ok() || self.unknown_prefixes.iter().any(|prefix| name.starts_with(prefix.as_str())) {
             return EnvAnswer::Unknown;

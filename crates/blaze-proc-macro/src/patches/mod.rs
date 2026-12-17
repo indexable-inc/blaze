@@ -50,7 +50,7 @@ pub struct SemverRange {
 
 impl SemverRange {
     pub fn matches(&self, version: &str) -> bool {
-        parse_version(version).is_some_and(|(major, minor, patch)| {
+        parse_version(version).map_or(false, |(major, minor, patch)| {
             major == self.major
                 && (minor, patch) >= (self.min_minor, self.min_patch)
                 && (minor, patch) <= (self.max_minor, self.max_patch.unwrap_or(u32::MAX))

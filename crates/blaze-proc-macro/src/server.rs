@@ -345,7 +345,7 @@ fn source_tokens_in(text: &str, edition: Edition) -> impl Iterator<Item = &str> 
                 // A character contains one scalar or an escape. An apostrophe
                 // before a word without a closing quote starts a lifetime.
                 let mut look = chars.clone();
-                if ch == '\'' && look.next().is_some_and(word) && !look.as_str().starts_with('\'') {
+                if ch == '\'' && look.next().map_or(false, word) && !look.as_str().starts_with('\'') {
                     chars = chars.as_str().trim_start_matches(word).chars();
                 } else {
                     while let Some(c) = chars.next() {
@@ -360,12 +360,12 @@ fn source_tokens_in(text: &str, edition: Edition) -> impl Iterator<Item = &str> 
             }
             c if word(c) => {
                 let tail = chars.as_str().trim_start_matches(word);
-                let prefix = &start[..start.len() - tail.len()];
+                let prefix = start.get(..start.len().checked_sub(tail.len())?)?;
                 chars = tail.chars();
                 if matches!(prefix, "r" | "br") || (prefix == "cr" && edition >= Edition::E2021) {
                     let after = tail.trim_start_matches('#');
                     if let Some(body) = after.strip_prefix('"') {
-                        let hashes = &tail[..tail.len() - after.len()];
+                        let hashes = tail.get(..tail.len().checked_sub(after.len())?)?;
                         chars = body.chars();
                         // Each failed match examines only the hashes up to the
                         // next non-hash byte, so all quote probes together are linear.
@@ -375,14 +375,16 @@ fn source_tokens_in(text: &str, edition: Edition) -> impl Iterator<Item = &str> 
                                 break;
                             }
                         }
-                    } else if prefix == "r" && tail.starts_with('#') && tail[1..].chars().next().is_some_and(word) {
-                        chars = tail[1..].trim_start_matches(word).chars();
+                    } else if prefix == "r" {
+                        if let Some(rest) = tail.strip_prefix('#').filter(|s| s.chars().next().map_or(false, word)) {
+                            chars = rest.trim_start_matches(word).chars();
+                        }
                     }
                 }
             }
             _ => {}
         }
-        return Some(&start[..start.len() - chars.as_str().len()]);
+        return start.get(..start.len().checked_sub(chars.as_str().len())?);
     })
 }
 
@@ -483,6 +485,10 @@ fn symbol_name(text: &str, limit: usize) -> Result<std::borrow::Cow<'_, str>, Se
     Ok(std::borrow::Cow::Owned(normalized))
 }
 
+fn output_offset(value: usize) -> Result<u32, ServerError> {
+    u32::try_from(value).map_err(|_| ServerError::Limit(ProcLimit::Output))
+}
+
 impl Server {
     /// The server of one call of `edition`, and the bytes the client is run on
     /// (`ExpnGlobals` and the input's handles) written to `run_input`. The streams served
@@ -516,7 +522,7 @@ impl Server {
             Ok(file) if file.len() > limits.text => return Err(ServerError::Limit(ProcLimit::Output)),
             Ok(file) => {
                 text.extend_from_slice(file.as_bytes());
-                Ok(Sym { at: 0, len: file.len() as u32 })
+                Ok(Sym { at: 0, len: output_offset(file.len())? })
             }
             Err(why) => Err(why),
         };
@@ -594,7 +600,7 @@ impl Server {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
         self.spans.push(data);
-        Ok(self.spans.len() as SpanId)
+        output_offset(self.spans.len())
     }
 
     fn span_data(&self, method: Method, handle: SpanId) -> Result<SpanData, ServerError> {
@@ -633,9 +639,9 @@ impl Server {
         if text.len() > self.limits.text - self.text.len() {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
-        let at = self.text.len() as u32;
+        let at = output_offset(self.text.len())?;
         self.text.extend_from_slice(text.as_bytes());
-        Ok(Sym { at, len: text.len() as u32 })
+        Ok(Sym { at, len: output_offset(text.len())? })
     }
 
     fn sym_text(&self, sym: Sym) -> &str {
@@ -662,7 +668,7 @@ impl Server {
                     if delim != expected {
                         return Err(ServerError::UnbalancedGroup { at });
                     }
-                    closes[open] = at as u32;
+                    *closes.get_mut(open).ok_or(ServerError::UnbalancedGroup { at })? = output_offset(at)?;
                 }
                 TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
             }
@@ -672,11 +678,11 @@ impl Server {
         }
         let mut out = Vec::with_capacity_in(tokens.len(), Global);
         for (i, token) in tokens.iter().enumerate() {
-            let i = i as u32;
+            let i = output_offset(i)?;
             let text = stream.text_of(token);
             let tok = match token.kind {
                 TokenKind::Open(delim) => {
-                    let close = closes[i as usize];
+                    let close = *closes.get(i as usize).ok_or(ServerError::UnbalancedGroup { at: i as usize })?;
                     let open = self.span(span_of(i))?;
                     let close_span = self.span(span_of(close))?;
                     let mut entire = span_of(i);
@@ -751,7 +757,7 @@ impl Server {
         self.tokens += toks.len();
         self.live += 1;
         self.streams.push(Some(toks));
-        Ok(self.streams.len() as u32)
+        output_offset(self.streams.len())
     }
 
     fn take(&mut self, method: Method, handle: u32) -> Result<Vec<Tok, Global>, ServerError> {
@@ -1018,7 +1024,7 @@ impl Server {
             Method::SymbolNormalizeAndValidateIdent => {
                 let text = self.read_text(&mut r, method)?;
                 let mut chars = text.chars();
-                if chars.next().is_some_and(|c| c == '_' || bstd::unicode::is_xid_start(c))
+                if chars.next().map_or(false, |c| c == '_' || bstd::unicode::is_xid_start(c))
                     && chars.all(bstd::unicode::is_xid_continue)
                 {
                     w.ok(true);
@@ -1136,14 +1142,14 @@ impl Server {
         Writer { out }.usize(0);
         let mut count = 0u64;
         let mut i = 0;
-        while i < toks.len() {
+        while let Some(tok) = toks.get(i) {
             // Nested symbols stay behind group handles until those streams are requested.
-            left = Self::bound_text(left, &toks[i])?;
+            left = Self::bound_text(left, tok)?;
             count += 1;
-            match toks[i] {
+            match *tok {
                 Tok::Open { delim, open, close, entire } => {
                     let end = close_index(toks, i)?;
-                    let inner = &toks[i + 1..end];
+                    let inner = toks.get(i + 1..end).ok_or(ServerError::UnbalancedGroup { at: i })?;
                     let mut w = Writer { out };
                     w.u8(0);
                     w.u8(record::delim_byte(delim));
@@ -1324,9 +1330,9 @@ impl Server {
             if self.diags.len() >= self.limits.handles || message.len() > self.limits.text - self.diag_text.len() {
                 return Err(ServerError::Limit(ProcLimit::Output));
             }
-            let at = self.diag_text.len() as u32;
+            let at = output_offset(self.diag_text.len())?;
             self.diag_text.extend_from_slice(message.as_bytes());
-            self.diags.push(Diag { level, message: (at, message.len() as u32), span: first });
+            self.diags.push(Diag { level, message: (at, output_offset(message.len())?), span: first });
             let children = r.count().map_err(bad)?;
             left.push(children);
         }
@@ -1367,13 +1373,13 @@ impl Server {
         let mut out = with alloc = alloc { record::new_produced(TokenStream::new_in(alloc), reads) };
         let Produced { tokens, origins, text, diagnostics, .. } = &mut out;
         let ctx = Ctx::root(self.edition);
-        let origin = |spans: &[SpanData], span: SpanId| spans[span as usize - 1].hygiene;
+        let origin = |span| self.span_data(Method::TsDrop, span).map(|data| data.hygiene).map_err(ProduceError::Server);
         let mut closes = guard(CapVec::new(), alloc);
         for (at, tok) in toks.iter().enumerate() {
             match *tok {
                 Tok::Open { delim, open, close, .. } => {
                     tokens.open(delim, ctx).map_err(ProduceError::Stream)?;
-                    origins.push(origin(&self.spans, open));
+                    origins.push(origin(open)?);
                     with alloc = alloc { closes.0.push((delim, close, at)) };
                 }
                 Tok::Close { delim } => {
@@ -1384,17 +1390,17 @@ impl Server {
                         return Err(ProduceError::Server(ServerError::UnbalancedGroup { at }));
                     }
                     tokens.close(delim, ctx).map_err(ProduceError::Stream)?;
-                    origins.push(origin(&self.spans, close));
+                    origins.push(origin(close)?);
                 }
                 Tok::Ident { sym, raw, span } => {
                     let kind = TokenKind::Ident { raw: if raw { Raw::Yes } else { Raw::No }, spacing: Spacing::Alone };
                     tokens.push(kind, self.sym_text(sym), ctx).map_err(ProduceError::Stream)?;
-                    origins.push(origin(&self.spans, span));
+                    origins.push(origin(span)?);
                 }
                 Tok::Punct { ch, joint, span } => {
                     let spacing = if joint { Spacing::Joint } else { Spacing::Alone };
                     tokens.punct(char::from(ch), spacing, ctx).map_err(ProduceError::Stream)?;
-                    origins.push(origin(&self.spans, span));
+                    origins.push(origin(span)?);
                 }
                 Tok::Literal { kind, sym, suffix, span } => {
                     let mut body = self.sym_text(sym);
@@ -1404,7 +1410,7 @@ impl Server {
                                 return Err(ProduceError::Server(ServerError::Limit(ProcLimit::Output)));
                             }
                             tokens.punct('-', Spacing::Alone, ctx).map_err(ProduceError::Stream)?;
-                            origins.push(origin(&self.spans, span));
+                            origins.push(origin(span)?);
                             body = rest;
                         }
                     }
@@ -1415,8 +1421,8 @@ impl Server {
                         text.0.push_str(suffix);
                         text
                     };
-                    tokens.literal(kind, text.0.as_str(), suffix.len() as u32, ctx).map_err(ProduceError::Stream)?;
-                    origins.push(origin(&self.spans, span));
+                    tokens.literal(kind, text.0.as_str(), output_offset(suffix.len()).map_err(ProduceError::Server)?, ctx).map_err(ProduceError::Stream)?;
+                    origins.push(origin(span)?);
                 }
             }
         }
@@ -1425,16 +1431,18 @@ impl Server {
         }
         for diag in self.diags.iter() {
             let (at, len) = diag.message;
-            let message = Text { at: text.len() as u32, len };
-            text.extend_from_slice(&self.diag_text[at as usize..(at + len) as usize]);
-            let at = diag.span.map(|span| origin(&self.spans, span));
+            let message = Text { at: output_offset(text.len()).map_err(ProduceError::Server)?, len };
+            let bytes = self.diag_text.get(at as usize..).and_then(|rest| rest.get(..len as usize))
+                .ok_or(ProduceError::Server(ServerError::Malformed { method: Some(Method::EmitDiagnostic), what: Malformed::Short("diagnostic text") }))?;
+            text.extend_from_slice(bytes);
+            let at = diag.span.map(&origin).transpose()?;
             diagnostics.push(ProcDiagnostic::Emitted { level: diag.level, message, at });
         }
         if let Some(panicked) = panicked {
             if panicked.len() > self.limits.text - text.len() {
                 return Err(ProduceError::Server(ServerError::Limit(ProcLimit::Output)));
             }
-            let message = Text { at: text.len() as u32, len: panicked.len() as u32 };
+            let message = Text { at: output_offset(text.len()).map_err(ProduceError::Server)?, len: output_offset(panicked.len()).map_err(ProduceError::Server)? };
             text.extend_from_slice(panicked.as_bytes());
             diagnostics.push(ProcDiagnostic::Panicked { message });
         }

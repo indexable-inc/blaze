@@ -63,9 +63,13 @@ fn eval_version(kind: crate::tokens::LitKind, body: &str) -> Option<bool> {
             part += 1;
             digits = false;
         } else if ch.is_ascii_digit() {
-            let digit = u16::from(ch as u8 - b'0');
-            match parts[part].checked_mul(10).and_then(|n| n.checked_add(digit)) {
-                Some(n) => parts[part] = n,
+            let Some(slot) = parts.get_mut(part) else {
+                valid = false;
+                return;
+            };
+            let digit = u16::try_from(u32::from(ch) - u32::from(b'0')).unwrap_or(u16::MAX);
+            match slot.checked_mul(10).and_then(|n| n.checked_add(digit)) {
+                Some(n) => *slot = n,
                 None => valid = false,
             }
             digits = true;
@@ -79,7 +83,8 @@ fn eval_version(kind: crate::tokens::LitKind, body: &str) -> Option<bool> {
     let release = Some(blaze_pins::RUSTC_RELEASE_TRIPLE);
     #[cfg(not(feature = "pins"))]
     let release: Option<(u16, u16, u16)> = None;
-    Some(valid && digits && part >= 1 && release.is_some_and(|v| v >= (parts[0], parts[1], parts[2])))
+    let [major, minor, patch] = parts;
+    Some(valid && digits && part >= 1 && matches!(release, Some(v) if v >= (major, minor, patch)))
 }
 
 #[cfg(test)]
@@ -323,15 +328,15 @@ fn predicate_in<V: Truth, E>(
     on_cfg_version: &mut dyn FnMut(),
 ) -> Result<V, CfgPredicateError<E>> using alloc: Alloc<'_> {
     let list = tokens.tokens();
-    if list.get(range.clone()).is_none() {
+    let Some(selected) = list.get(range.clone()) else {
         return Err(CfgPredicateError::Malformed { token: u32::try_from(range.end).unwrap_or(u32::MAX) });
-    }
+    };
     // Macro-by-example captures (`$s:expr`, `$m:meta`, `$l:literal`) wrap substituted tokens in
     // invisible `Delim::Invisible` groups (e.g. `#[cfg(all(feature = $algo_s))]`); skip them while
     // preserving original token indices for error reporting.
     let mut real = guard(CapVec::<usize>::new(), alloc);
-    for i in range.clone() {
-        if !matches!(list[i].kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)) {
+    for (i, token) in range.clone().zip(selected.iter()) {
+        if !matches!(token.kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)) {
             real.0.push(i);
         }
     }
@@ -513,16 +518,20 @@ fn cfg_attr_metas_in<E>(
     // Validate once. Re-scanning every nested cfg_attr group would allocate
     // a fresh delimiter stack for every suffix on the caller's arena.
     let mut close = guard(CapVec::from_elem(u32::MAX, list.len()), alloc);
-    if attr.check_groups(|open, end| close.0[open as usize] = end).is_some()
-        || close.0[1] != index(list.len() - 1)
+    let mut invalid_open = false;
+    if attr.check_groups(|open, end| match close.0.get_mut(open as usize) {
+        Some(slot) => *slot = end,
+        None => invalid_open = true,
+    }).is_some() || invalid_open
+        || close.0.get(1).copied() != Some(index(list.len() - 1))
     {
         return Err(CfgAttrError::NotCfgAttr);
     }
     // `name(..)` at `m`: the range inside its parentheses when `name` is `cfg_attr`.
     let cfg_attr_inside = |m: &Range<usize>| -> Option<Range<usize>> {
         let mut r = m.clone();
-        while r.len() >= 2 && list[r.start].kind == TokenKind::Open(Delim::Invisible)
-            && close.0[r.start] == index(r.end - 1)
+        while r.len() >= 2 && list.get(r.start)?.kind == TokenKind::Open(Delim::Invisible)
+            && *close.0.get(r.start)? == index(r.end - 1)
         {
             r.start += 1;
             r.end -= 1;
@@ -532,7 +541,7 @@ fn cfg_attr_metas_in<E>(
         }
         let is_name = matches!(list.get(r.start).map(|t| t.kind), Some(TokenKind::Ident { .. })) && attr.text_at(r.start) == "cfg_attr";
         let is_paren = matches!(list.get(r.start + 1).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)));
-        (is_name && is_paren && close.0[r.start + 1] == index(r.end - 1)).then(|| r.start + 2..r.end - 1)
+        (is_name && is_paren && *close.0.get(r.start + 1)? == index(r.end - 1)).then(|| r.start + 2..r.end - 1)
     };
     let whole = 2..list.len() - 1;
     if cfg_attr_inside(&whole).is_none() {
@@ -554,8 +563,8 @@ fn cfg_attr_metas_in<E>(
         let mut start = inside.start;
         let mut at = start;
         while at < inside.end {
-            match list[at].kind {
-                TokenKind::Open(_) => at = close.0[at] as usize,
+            match list.get(at).ok_or(CfgAttrError::NotCfgAttr)?.kind {
+                TokenKind::Open(_) => at = *close.0.get(at).ok_or(CfgAttrError::NotCfgAttr)? as usize,
                 TokenKind::Close(_) => return Err(CfgAttrError::NotCfgAttr),
                 // astlog-ignore: expand-hand-extent (LEFT: cfg_attr's metas by depth-0 commas; to move onto the MetaItem tree's CFG_ATTR_META with a CfgAttrError variant and blaze-ladder foreign_locals.rs in one batch)
                 TokenKind::Punct { char: ',', .. } => {
@@ -567,12 +576,12 @@ fn cfg_attr_metas_in<E>(
             at += 1;
         }
         pieces.push(start..inside.end);
-        let predicate = pieces[0].clone();
+        let (predicate, rest) = pieces.split_first().ok_or(CfgAttrError::NotCfgAttr)?;
         if predicate.is_empty() {
             return Err(CfgAttrError::NoPredicate { token: index(meta.start) });
         }
-        if cfg_predicate_at_with_version(attr, predicate, cfg_version, alloc, atom).map_err(CfgAttrError::Predicate)? {
-            left.extend_from_iter(pieces[1..].iter().rev().filter(|p| !p.is_empty()).cloned());
+        if cfg_predicate_at_with_version(attr, predicate.clone(), cfg_version, alloc, atom).map_err(CfgAttrError::Predicate)? {
+            left.extend_from_iter(rest.iter().rev().filter(|p| !p.is_empty()).cloned());
         }
     }
     Ok(())

@@ -477,7 +477,7 @@ pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> 
         .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files frame")))?;
     let scratch = blaze_own::Erased::new(&frame);
     let files = with alloc = scratch.handle() { walk_package_entries(dir)? };
-    let mut out = Vec::with_capacity(files.len());
+    let mut out = Vec::with_capacity(files.len().min(4096));
     for (rel_bytes, path) in files.iter() {
         let at = core::str::from_utf8(rel_bytes.as_slice())
             .map(str::to_owned)
@@ -647,10 +647,11 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
                 for dep in u.deps.iter() {
                     let didx = dep.unit.index();
                     let du = unit_graph.units.get(didx).ok_or_else(missing_root)?;
+                    let seen = visited.get_mut(didx).ok_or_else(missing_root)?;
                     if matches!(du.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro)
-                        && !visited[didx]
+                        && !*seen
                     {
-                        visited[didx] = true;
+                        *seen = true;
                         stack.push(didx);
                     }
                 }
@@ -658,8 +659,8 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
             Ok(())
         };
         // Both matches carry an index from enumerating this same immutable graph.
-        let root_u = &unit_graph.units[root_idx];
-        visited[root_idx] = true;
+        let root_u = unit_graph.units.get(root_idx).ok_or_else(missing_root)?;
+        *visited.get_mut(root_idx).ok_or_else(missing_root)? = true;
         let mut rows = Scratch::new();
         // PackageEdition has two independent inputs to compilation. Preserve both even
         // when a Blaze edition shares its Rust syntax year with another edition.
@@ -698,8 +699,9 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
                         format_into(row, format_args!(" script-feature:{}:{feature}", feature.len()));
                     }
                 }
-                if !visited[id.index()] {
-                    visited[id.index()] = true;
+                let seen = visited.get_mut(id.index()).ok_or_else(missing_root)?;
+                if !*seen {
+                    *seen = true;
                     push_deps(script, visited, stack)?;
                 }
             }

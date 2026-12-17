@@ -293,7 +293,7 @@ impl<'a> W<'_, '_, 'a> {
     /// then the side's suffix.
     fn binding(&mut self, field: usize, side: Side) -> Written {
         let (input, adt) = (self.input, self.adt);
-        let field = &adt.fields()[field];
+        let field = adt.fields().get(field).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         self.made_ident(|text| {
             match field.name {
                 Some(at) => text.push_output(input.text_at(at))?,
@@ -473,7 +473,7 @@ impl<'a> W<'_, '_, 'a> {
             FieldsKind::Record => {
                 self.code("{")?;
                 for i in v.fields.clone() {
-                    if let Some(name) = adt.fields()[i].name {
+                    if let Some(name) = adt.fields().get(i).ok_or(StreamError::TooLarge { table: Table::Tokens })?.name {
                         self.input(name)?;
                         self.code(":")?;
                     }
@@ -504,7 +504,7 @@ impl<'a> W<'_, '_, 'a> {
         let adt = self.adt;
         let Some(v) = adt.variants().first() else { return Ok(()) };
         for i in v.fields.clone() {
-            let field = &adt.fields()[i];
+            let field = adt.fields().get(i).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
             self.code("let")?;
             self.binding(i, side)?;
             self.code("= {")?;
@@ -527,7 +527,7 @@ impl<'a> W<'_, '_, 'a> {
         if adt.packed_struct() {
             self.code("{")?;
             self.packed_lets(Side::This)?;
-            body(self, &adt.variants()[0])?;
+            body(self, adt.variants().get(0).ok_or(StreamError::TooLarge { table: Table::Tokens })?)?;
             return self.code("}");
         }
         self.code("match self {")?;
@@ -555,7 +555,7 @@ impl<'a> W<'_, '_, 'a> {
             self.code("{")?;
             self.packed_lets(Side::This)?;
             self.packed_lets(Side::Other)?;
-            body(self, &adt.variants()[0])?;
+            body(self, adt.variants().get(0).ok_or(StreamError::TooLarge { table: Table::Tokens })?)?;
             return self.code("}");
         }
         self.code("match (self, other) {")?;
@@ -625,8 +625,8 @@ impl<'a> W<'_, '_, 'a> {
     fn derive_default(&mut self) -> Written {
         let adt = self.adt;
         let (v, bound) = match adt.kind {
-            AdtKind::Struct => (&adt.variants()[0], true),
-            AdtKind::Enum { default_variant: Some(at) } => (&adt.variants()[at], false),
+            AdtKind::Struct => (adt.variants().get(0).ok_or(StreamError::TooLarge { table: Table::Tokens })?, true),
+            AdtKind::Enum { default_variant: Some(at) } => (adt.variants().get(at).ok_or(StreamError::TooLarge { table: Table::Tokens })?, false),
             AdtKind::Enum { default_variant: None } => {
                 return refuse(self.out, "no default declared");
             }
@@ -634,7 +634,7 @@ impl<'a> W<'_, '_, 'a> {
         };
         self.header("$crate::default::Default", bound, false)?;
         self.code("{ fn default() -> Self {")?;
-        let fields = &adt.fields()[v.fields.clone()];
+        let fields = adt.fields().get(v.fields.clone()).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         if v.kind == FieldsKind::Record && fields.iter().any(|f| f.defaulted) {
             // A field's declared default is its value (RFC 3681, as rustc's derive): each other
             // field is `Default::default()`, and `..` with no base takes the declared ones.
@@ -685,7 +685,7 @@ impl<'a> W<'_, '_, 'a> {
             w.code(");")?;
             for i in v.fields.clone() {
                 w.code(field)?;
-                if let Some(name) = adt.fields()[i].name {
+                if let Some(name) = adt.fields().get(i).ok_or(StreamError::TooLarge { table: Table::Tokens })?.name {
                     w.name_literal(name)?;
                     w.code(",")?;
                 }

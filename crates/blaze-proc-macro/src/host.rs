@@ -352,12 +352,12 @@ impl NativeLib {
                 *slot = unit;
                 len += 1;
             }
-            let Some(nul) = wide.get_mut(len) else {
+            // Include the first untouched zero as the terminator.
+            let Some(wide) = wide.get(..=len) else {
                 return Err(on_err("path exceeds 4095 UTF-16 code units"));
             };
-            *nul = 0;
             // SAFETY: Verified shared library path, NUL-terminated UTF-16.
-            let handle = match unsafe { blaze_sys::windows::system::load_library_w(&wide[..=len]) } {
+            let handle = match unsafe { blaze_sys::windows::system::load_library_w(wide) } {
                 Ok(h) => h,
                 Err(win) => return Err(on_err(&format!("LoadLibraryW({}) failed: Win32 error {}", path.display(), win.code()))),
             };
@@ -488,9 +488,8 @@ struct Bytes(Vec<u8>);
 impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
-        let mut word = [0; 8];
-        word.copy_from_slice(&digest[..8]);
-        u64::from_le_bytes(word)
+        let [a, b, c, d, e, f, g, h, ..] = digest;
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -696,18 +695,36 @@ impl Runtime {
         };
         let mut all: Vec<(usize, Result<Arc<Loaded>, RuntimeError>)> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
+            let mut failure = None;
             for n in 0..workers.clamp(1, modules.len().max(1)) {
                 let handle = std::thread::Builder::new()
                     .name(format!("proc-macro-load-{n}"))
                     .stack_size(MAX_WASM_STACK * 4)
                     .spawn_scoped(scope, worker);
-                handles.push(handle.map_err(RuntimeError::Spawn)?);
+                match handle {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        failure = Some(RuntimeError::Spawn(error));
+                        break;
+                    }
+                }
             }
             let mut all = Vec::new();
+            // Join every worker even after failures so the scope never rethrows a worker panic.
             for handle in handles {
-                all.extend(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+                match handle.join() {
+                    Ok(done) => all.extend(done),
+                    Err(payload) => {
+                        failure.get_or_insert_with(|| {
+                            RuntimeError::Engine(format!("module loader thread panicked: {}", panic_payload_message(&*payload)))
+                        });
+                    }
+                }
             }
-            Ok::<_, RuntimeError>(all)
+            match failure {
+                Some(error) => Err(error),
+                None => Ok(all),
+            }
         })?;
         all.sort_by_key(|(at, _)| *at);
         Ok(all.into_iter().map(|(_, loaded)| loaded).collect())
@@ -934,7 +951,7 @@ pub(crate) unsafe fn callback_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() || len > isize::MAX as usize || (ptr as usize).checked_add(len).is_none() {
+    if ptr.is_null() || isize::try_from(len).is_err() || (ptr as usize).checked_add(len).is_none() {
         return None;
     }
     // SAFETY: Non-null, non-wrapping byte range within isize. The caller guarantees its

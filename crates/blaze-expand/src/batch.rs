@@ -55,9 +55,9 @@ pub fn expand_batch_prepared_with_plant<'a, C: ExpandCx + Sync, P: BatchPar, A: 
     item_alloc: A,
     plant: BatchPlant,
 ) -> BatchResults<'a> using alloc: Alloc<'a> {
-    let mut out = guard(Vec::<Result<Expanded<'a>, ExpandError>>::with_capacity(calls.len()), alloc);
+    let mut out = guard(Vec::<Result<Expanded<'a>, ExpandError>>::with_capacity(calls.len().min(4096)), alloc);
     par.map(calls.len(), |index| {
-        let call = &calls[index];
+        let call = calls.get(index).ok_or(crate::StreamError::TooLarge { table: crate::error::Table::Tokens })?;
         expand_prepared(call.prepared, call.call, cx, item_alloc(index))
     }, &mut out.0);
     if plant == BatchPlant::ReverseOutput {

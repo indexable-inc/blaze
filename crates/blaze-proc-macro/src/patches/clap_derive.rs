@@ -26,10 +26,10 @@ pub(crate) fn plan_clap(
     // Older v4 releases generated different argument-group and argument-match APIs.
     // ValueEnum uses the same interface throughout v4.
     let version = version.and_then(super::parse_version);
-    if macro_name != "ValueEnum" && version.is_some_and(|(_, minor, _)| minor < 4) {
+    if macro_name != "ValueEnum" && version.map_or(false, |(_, minor, _)| minor < 4) {
         return Err(Declined::NotPatched);
     }
-    let legacy_errors = version.is_some_and(|version| version < (4, 5, 47));
+    let legacy_errors = version.map_or(false, |version| version < (4, 5, 47));
     match (macro_name, adt.kind) {
         ("Parser", AdtKind::Struct | AdtKind::Enum)
         | ("Args", AdtKind::Struct) | ("Subcommand", AdtKind::Enum) => {
@@ -156,7 +156,7 @@ fn wrapper(stream: &TokenStream<'_>, range: (usize, usize), name: &str) -> Optio
     // shared type helper can otherwise peel the *last* segment of a path
     // such as Option<T>::Option<U> and silently select optional extraction.
     if start >= end
-        || !matches!(stream.tokens()[start].kind, TokenKind::Ident { raw: Raw::No, .. })
+        || !matches!(stream.tokens().get(start).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. }))
         || !is_ident(stream, start, name)
         || !(is_punct(stream, start + 1, '<')
             || is_pair(stream, start + 1, ':', ':')
@@ -228,7 +228,7 @@ fn argument(
                     let character = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
                         .filter(|s| {
                             let mut chars = s.chars();
-                            chars.next().is_some_and(|c| !c.is_control() && c != '\'' && c != '\\')
+                            chars.next().map_or(false, |c| !c.is_control() && c != '\'' && c != '\\')
                                 && chars.next().is_none()
                         })
                         .ok_or(Declined::Attribute)?;
@@ -376,7 +376,7 @@ fn fields(
             );
             if shape == FieldShape::Optional {
                 let _ = write!(plan.construct,
-                    "if {MATCHES}.subcommand_name().is_some_and({dispatch}::has_subcommand) {{
+                    "if {MATCHES}.subcommand_name().map_or(false, {dispatch}::has_subcommand) {{
                         ::core::option::Option::Some({read}::from_arg_matches_mut({MATCHES})?) }} else {{ ::core::option::Option::None }},"
                 );
                 let _ = write!(plan.assign, "if let ::core::option::Option::Some(__clap_value) = &mut ({place}) {{
@@ -471,7 +471,7 @@ fn args_impl(
     command: &CommandAttrs,
     legacy_errors: bool,
 ) -> Result<String, Declined> {
-    let variant = &adt.variants[0];
+    let variant = adt.variants.first().ok_or(Declined::Shape)?;
     if variant.shape == FieldsShape::Tuple {
         return Err(Declined::Shape);
     }
@@ -509,6 +509,11 @@ fn subcommand_impl(
     let mut normal = String::new();
     let mut update = String::new();
     let mut construct = String::new();
+    let (missing, lead) = if legacy_errors {
+        ("A subcommand is required but one was not provided.", "The")
+    } else {
+        ("a subcommand is required but one was not provided", "the")
+    };
     let mut assign = String::new();
     for variant in &adt.variants {
         let command = command_attrs(&variant.attrs, true)?;
@@ -537,8 +542,12 @@ fn subcommand_impl(
                     plan.assign,
                 )
             }
-            FieldsShape::Tuple if variant.fields.len() == 1 && variant.fields[0].attrs.is_empty() => {
-                let ty = &variant.fields[0].ty;
+            FieldsShape::Tuple => {
+                let [field] = variant.fields.as_slice() else { return Err(Declined::Shape) };
+                if !field.attrs.is_empty() {
+                    return Err(Declined::Shape);
+                }
+                let ty = &field.ty;
                 let (trait_name, augment, normal) = if command.subcommand {
                     ("Subcommand", "augment_subcommands", ".subcommand_required(true).arg_required_else_help(true)")
                 } else {
@@ -552,7 +561,7 @@ fn subcommand_impl(
                     format!("<{ty} as ::clap::FromArgMatches>::update_from_arg_matches_mut(__clap_value, {MATCHES})?;"),
                 )
             }
-            FieldsShape::Unit | FieldsShape::Named | FieldsShape::Tuple => return Err(Declined::Shape),
+            FieldsShape::Unit | FieldsShape::Named => return Err(Declined::Shape),
         };
         let reset_required = if command.subcommand {
             "__clap_cmd = __clap_cmd.subcommand_required(false).arg_required_else_help(false);"
@@ -574,17 +583,12 @@ fn subcommand_impl(
         let _ = write!(construct, "{child_name} => ::core::result::Result::Ok(Self::{variant_name}{value}),");
         let _ = write!(assign,
             "Self::{variant_name}{pattern} if __clap_name == {child_name} => {{
-                let (_, mut __clap_sub) = {MATCHES}.remove_subcommand().expect(\"subcommand name was present\");
+                let (_, mut __clap_sub) = {MATCHES}.remove_subcommand().ok_or_else(|| ::clap::Error::raw(::clap::error::ErrorKind::MissingSubcommand, \"{missing}\"))?;
                 let {MATCHES} = &mut __clap_sub;
                 {updater}
             }},"
         );
     }
-    let (missing, lead) = if legacy_errors {
-        ("A subcommand is required but one was not provided.", "The")
-    } else {
-        ("a subcommand is required but one was not provided", "the")
-    };
     let matches = matches_impl(&adt.name,
         &format!(
             "let ::core::option::Option::Some((__clap_name, mut __clap_sub)) = {MATCHES}.remove_subcommand() else {{

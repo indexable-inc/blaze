@@ -249,9 +249,10 @@ impl<'a> ItemAttrs<'a> {
                         // zerovec::skip_derive(..))]`, a helper the macro consumes only as such).
                         // A later predicate may be unresolved. Keep this candidate
                         // pending until its input is ready, including across retries.
+                        let path = path_text(&attr, path, alloc)?;
                         self.apply_later_cfg_attrs(close + 1, atom)?;
                         self.at = close + 1;
-                        return Ok(NextAttr::Call { path: path_text(&attr, path, alloc), attr: index(at)..index(close + 1) });
+                        return Ok(NextAttr::Call { path, attr: index(at)..index(close + 1) });
                     }
                     self.at = close + 1;
                 }
@@ -439,7 +440,7 @@ impl<'a> ItemAttrs<'a> {
             if let Some((constness, paths)) = derive {
                 for p in paths.iter() {
                     let tokens = attr.copy_in(p.start as usize..p.end as usize, alloc)?;
-                    uses.push(DeriveUse { path: path_text(&attr, p.clone(), alloc), tokens, constness });
+                    uses.push(DeriveUse { path: path_text(&attr, p.clone(), alloc)?, tokens, constness });
                 }
             }
             at = close + 1;
@@ -531,8 +532,9 @@ fn cfg_holds<E>(
 ) -> Result<bool, ItemAttrsError<E>> {
     let open = meta.start + 1;
     let inside = match item.close_of(open) {
-        Some(end) if end + 1 == meta.end && matches!(item.tokens()[open].kind, TokenKind::Open(Delim::Paren))
-            && item.tokens()[end].kind == TokenKind::Close(Delim::Paren) => open + 1..end,
+        Some(end) if end + 1 == meta.end
+            && item.tokens().get(open).map(|t| t.kind) == Some(TokenKind::Open(Delim::Paren))
+            && item.tokens().get(end).map(|t| t.kind) == Some(TokenKind::Close(Delim::Paren)) => open + 1..end,
         Some(_) | None => open..open,
     };
     cfg_predicate_at_with_version(item, inside, cfg_version, alloc, atom).map_err(|error| ItemAttrsError::Cfg { token: index(at), error })
@@ -566,19 +568,20 @@ fn attr_copy<'a>(item: &TokenStream<'a>, at: usize, close: usize, meta: Range<us
 }
 
 /// A path for resolution, with NFC names, `::` kept and no spaces (a `$` then `crate` as `$crate`).
-fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> crate::GuardedString<'a> {
+fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> Result<crate::GuardedString<'a>, StreamError> {
     let mut out = crate::GuardedString::new_in(alloc);
     let mut scratch = crate::GuardedString::new_in(alloc);
     for at in path {
-        match attr.tokens()[at as usize].kind {
+        let token = attr.tokens().get(at as usize).ok_or(StreamError::MalformedAttribute { token: at })?;
+        match token.kind {
             TokenKind::Punct { char, .. } => out.push_char(char),
-            TokenKind::Ident { .. } => out.push_str(Ident(attr.text_at(at as usize)).nfc(&mut scratch)),
+            TokenKind::Ident { .. } => out.push_str(Ident(attr.text_of(token)).nfc(&mut scratch)),
             TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
-                out.push_str(attr.text_at(at as usize));
+                out.push_str(attr.text_of(token));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn push_attr(out: &mut TokenStream<'_>, attr: &TokenStream<'_>, meta: Range<u32>) -> Result<(), StreamError> {
@@ -648,8 +651,9 @@ fn derive_input<'a, E>(
         // From its `#` to its `]`: the range is the whole node, with an invisible group that
         // is all of the attribute.
         let at = tree.token(this);
-        let mut close = attr.end - 1;
-        while close > at && list[close].kind == TokenKind::Close(Delim::Invisible) {
+        let malformed = || StreamError::MalformedAttribute { token: index(at) };
+        let mut close = attr.end.checked_sub(1).ok_or_else(malformed)?;
+        while close > at && list.get(close).ok_or_else(malformed)?.kind == TokenKind::Close(Delim::Invisible) {
             close -= 1;
         }
         node = tree.past(this);
@@ -682,7 +686,7 @@ fn derive_input<'a, E>(
                 let mut kept = 0;
                 let mut removed = false;
                 for i in 0..metas.0.len() {
-                    let meta = &metas.0[i];
+                    let meta = metas.0.get(i).ok_or_else(malformed)?;
                     // Read a forwarded `$m:meta` inside its wrappers. Keep the
                     // original range, including wrappers, for inert attributes.
                     let inner = copy.peel_invisible(meta.start as usize..meta.end as usize);
@@ -717,7 +721,7 @@ fn derive_input<'a, E>(
             let cut = tree.removal(owner);
             // What was changed inside it goes with it: its attributes before this one too.
             // Edits are in source order. Each superseded edit is popped only once.
-            while edits.last().is_some_and(|e| e.cut.start >= cut.start) {
+            while matches!(edits.last(), Some(e) if e.cut.start >= cut.start) {
                 let _ = edits.pop();
             }
             edits.push(Edit { cut, with: None });

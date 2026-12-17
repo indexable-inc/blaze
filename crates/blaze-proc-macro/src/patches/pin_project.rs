@@ -34,11 +34,11 @@ pub(crate) struct PinProjectPlan {
 fn container_attr(attr: &RawAttr) -> bool {
     match attr.path.as_str() {
         "derive" => attr.is_list,
-        "repr" => attr.meta_items().is_some_and(|items| {
+        "repr" => attr.meta_items().map_or(false, |items| {
             !items.is_empty() && items.iter().all(|item| {
                 matches!(*item, "C" | "Rust" | "transparent")
                     || item.strip_prefix("align(").and_then(|n| n.strip_suffix(')'))
-                        .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n.is_power_of_two() && n <= 1 << 29))
+                        .map_or(false, |n| n.parse::<u32>().map_or(false, |n| n.is_power_of_two() && n <= 1 << 29))
             })
         }),
         "doc" | "deprecated" | "must_use" | "non_exhaustive" => true,
@@ -60,7 +60,7 @@ fn fresh_ident(stream: &TokenStream<'_>, base: &str) -> String {
         if matches!(token.kind, TokenKind::Ident { .. }) {
             let ident = stream.text_at(at);
             if ident.len() >= name.len()
-                && ident.strip_prefix(base).is_some_and(|tail| tail.bytes().all(|byte| byte == b'_'))
+                && ident.strip_prefix(base).map_or(false, |tail| tail.bytes().all(|byte| byte == b'_'))
             {
                 name.clear();
                 name.push_str(ident);
@@ -76,7 +76,7 @@ pub(crate) fn plan_pin_project(
     args: Option<&TokenStream<'_>>,
     version: Option<&str>,
 ) -> Result<PinProjectPlan, Declined> {
-    if args.is_some_and(|args| !args.tokens().is_empty()) {
+    if args.map_or(false, |args| !args.tokens().is_empty()) {
         return Err(Declined::Attribute);
     }
 

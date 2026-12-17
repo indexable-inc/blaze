@@ -141,10 +141,15 @@ fn drain(mut file: &File, path: &str) -> Result<u64, JobserverError> {
 /// bytes, and far more on macOS and Linux; a command has at most a few hundred workers).
 fn fill(mut file: &File, count: u32, path: &str) -> Result<(), JobserverError> {
     let buf = [TOKEN; 256];
-    let mut left = count as usize;
+    let mut left = usize::try_from(count).map_err(|_| {
+        io(path, "counting its tokens")(IoError::new(ErrorKind::InvalidInput, "token count too large"))
+    })?;
     while left > 0 {
         let n = left.min(buf.len());
-        file.write_all(&buf[..n]).map_err(io(path, "writing its tokens"))?;
+        let tokens = buf.get(..n).ok_or_else(|| {
+            io(path, "writing its tokens")(IoError::new(ErrorKind::InvalidInput, "invalid token buffer length"))
+        })?;
+        file.write_all(tokens).map_err(io(path, "writing its tokens"))?;
         left -= n;
     }
     Ok(())
@@ -171,7 +176,7 @@ impl Jobserver {
             std::fs::DirBuilder::new().recursive(true).mode(0o700)
                 .create(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
             let directory = OpenOptions::new().read(true)
-                .custom_flags((flags | OpenFlags::DIRECTORY).bits() as core::ffi::c_int)
+                .custom_flags(i32::from_ne_bytes((flags | OpenFlags::DIRECTORY).bits().to_ne_bytes()))
                 .open(&folder).map_err(io(&folder, "opening the jobservers' folder"))?;
             directory.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
@@ -185,7 +190,7 @@ impl Jobserver {
                 .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
             // Read and write: an open of a fifo for one side alone waits for the other.
             let file = OpenOptions::new().read(true).write(true)
-                .custom_flags((flags | OpenFlags::NONBLOCK).bits() as core::ffi::c_int)
+                .custom_flags(i32::from_ne_bytes((flags | OpenFlags::NONBLOCK).bits().to_ne_bytes()))
                 .open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
             let kind = file.metadata().map_err(io(&fifo, "looking at the opened fifo"))?;
             if !kind.file_type().is_fifo() {

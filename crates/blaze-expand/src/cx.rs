@@ -254,7 +254,7 @@ impl PlaceOf {
         let before = text.get(..at)?;
         let number = match self {
             PlaceOf::Line => before.bytes().filter(|b| *b == b'\n').count() + 1,
-            PlaceOf::Column => before[before.rfind('\n').map_or(0, |n| n + 1)..].chars().count() + 1,
+            PlaceOf::Column => before.rsplit('\n').next()?.chars().count() + 1,
             PlaceOf::File | PlaceOf::ModulePath => return None,
         };
         u32::try_from(number).ok()

@@ -244,7 +244,9 @@ fn hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn put_size(out: &mut Vec<u8>, n: usize) {
-    out.extend_from_slice(&u32::try_from(n).expect("bounded include field").to_le_bytes());
+    // All lengths are bounded by MAX_LOCAL before encoding. Saturation
+    // produces an invalid field (above every decoder limit) if a bound changes.
+    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
@@ -266,7 +268,7 @@ fn byte(bytes: &mut &[u8]) -> io::Result<u8> {
 }
 
 fn size(bytes: &mut &[u8], limit: usize) -> io::Result<usize> {
-    let n = u32::from_le_bytes(array(bytes)?) as usize;
+    let n = usize::try_from(u32::from_le_bytes(array(bytes)?)).map_err(|_| invalid("oversized include field"))?;
     if n > limit {
         return Err(invalid("oversized include field"));
     }
@@ -281,7 +283,7 @@ fn name<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a str> {
 fn validate_root(root: &str) -> io::Result<()> {
     #[cfg(windows)]
     let rel = match root.as_bytes() {
-        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &root[3..],
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => root.get(3..).ok_or_else(|| invalid("invalid drive prefix"))?,
         _ => return Err(invalid("expected absolute drive path for include root")),
     };
     #[cfg(not(windows))]
@@ -342,7 +344,7 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         use blaze_sys::posix::io::OpenFlags;
-        options.custom_flags((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits() as i32);
+        options.custom_flags(i32::from_ne_bytes((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     {
@@ -424,7 +426,7 @@ fn digest_file(file: File) -> io::Result<[u8; 32]> {
         if n == 0 {
             break;
         }
-        hash.update(&buffer[..n]);
+        hash.update(buffer.get(..n).ok_or_else(|| invalid("oversized include read"))?);
     }
     verify_unchanged(&input, &before)?;
     Ok(hash.finish())
@@ -511,7 +513,7 @@ fn child(dir: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File
         win::FILE_READ_DATA | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE,
         win::FILE_SHARE_READ, win::FILE_OPEN,
         win::FILE_SYNCHRONOUS_IO_NONALERT | win::FILE_OPEN_REPARSE_POINT | kind,
-    ).map_err(|error| io::Error::from_raw_os_error(error.0 as i32))?;
+    ).map_err(|error| io::Error::from_raw_os_error(i32::from_ne_bytes(error.0.to_ne_bytes())))?;
     // SAFETY: open_beneath returned a new owned handle, transferred exactly once.
     let file = unsafe { File::from_raw_handle(handle.into_raw().raw()) };
     reject_reparse(&file.metadata()?)?;
@@ -563,7 +565,7 @@ mod publication {
         let opened = open_beneath(
             handle(dir), &wide, access | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE, share, disposition,
             win::FILE_SYNCHRONOUS_IO_NONALERT | win::FILE_OPEN_REPARSE_POINT | kind,
-        ).map_err(|error| io::Error::from_raw_os_error(error.0 as i32))?;
+        ).map_err(|error| io::Error::from_raw_os_error(i32::from_ne_bytes(error.0.to_ne_bytes())))?;
         // SAFETY: transfer the newly created handle to its sole owner.
         let file = unsafe { File::from_raw_handle(opened.into_raw().raw()) };
         if directory {
@@ -608,12 +610,13 @@ mod publication {
             *info.name.get_mut(index).ok_or_else(|| invalid("publication name too long"))? = unit;
             info.bytes += 2;
         }
+        let size = u32::try_from(core::mem::size_of::<Rename>()).map_err(|_| invalid("oversized rename information"))?;
         // SAFETY: FILE_RENAME_INFO has this C layout. Its counted UTF-16 leaf
         // fits in the inline array, and both handles remain live across the call.
         unsafe {
             win::SetFileInformationByHandle(handle(file), win::FileRenameInfoEx,
-                core::ptr::addr_of!(info).cast(), core::mem::size_of::<Rename>() as u32)
-        }.ok().map_err(|error| io::Error::from_raw_os_error(error.0 as i32))
+                core::ptr::addr_of!(info).cast(), size)
+        }.ok().map_err(|error| io::Error::from_raw_os_error(i32::from_ne_bytes(error.0.to_ne_bytes())))
     }
 
     /// A writer chooses a final leaf after streaming, or None for an existing hit.
@@ -677,7 +680,7 @@ mod publication {
         #[cfg(unix)]
         let cleanup = blaze_sys::posix::proc::unlink_at(fd(dir), blaze_sys::Path::new(&entry), blaze_sys::posix::proc::Unlink::File).map_err(errno);
         #[cfg(windows)]
-        let cleanup = blaze_sys::windows::fs::dispose_posix(handle(&temp)).map_err(|e| io::Error::from_raw_os_error(e.0 as i32));
+        let cleanup = blaze_sys::windows::fs::dispose_posix(handle(&temp)).map_err(|e| io::Error::from_raw_os_error(i32::from_ne_bytes(e.0.to_ne_bytes())));
         #[cfg(any(unix, windows))]
         if let Err(error) = cleanup {
             return Err(io_error(match discarded {

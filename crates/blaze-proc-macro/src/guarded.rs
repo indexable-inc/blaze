@@ -77,7 +77,7 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        Self(guard(Vec::with_capacity(capacity.min(65_536)), alloc))
     }
 }
 

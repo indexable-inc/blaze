@@ -185,7 +185,7 @@ impl core::fmt::Display for NativeScriptError {
                     Exit::Signaled(signal) => write!(f, "was killed by signal {signal} ({})", signal_name(signal))?,
                 }
                 write!(f, " (not retried as wasm, rule 3); it ran confined by ")?;
-                write!(f, "{}", blaze_hex::Hex(&confinement.0[..8]))?;
+                write!(f, "{}", blaze_hex::Hex(confinement.0.get(..8).ok_or(core::fmt::Error)?))?;
                 if stderr.is_empty() {
                     write!(f, "; its standard error is empty")?;
                 } else {
@@ -1565,7 +1565,7 @@ fn build_script_roots_and_mounts<'a, 's>(
     let tree = RootKind::Tree { tree: Digest(key.0) };
     let mut roots = Scratch::new();
     let mut spellings = Scratch::new();
-    let mut mounted = std::collections::HashSet::new();
+    let mut mounted = std::collections::BTreeSet::new();
     for &folder in reads {
         // One mount a spelling: a folder named twice (a tool's and the shelf's) is one root.
         // The fact shim's folder is a channel, not a root (below).
@@ -1826,7 +1826,7 @@ fn collect_outputs(
 ) -> Result<CollectedOutputs, NativeScriptError> {
     let listed = listed_under_out_dir(root, c.out_dir)?;
     let world = root.world();
-    let mut kept = std::vec::Vec::with_capacity(listed.len());
+    let mut kept = std::vec::Vec::with_capacity(listed.len().min(MAX_TREE_ENTRIES));
     let mut headers = std::collections::BTreeSet::new();
     let mut header_bytes_left = TASK_FRAME;
     let mut other_reads = 0usize;
