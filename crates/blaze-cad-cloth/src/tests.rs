@@ -1,6 +1,6 @@
 use blaze_cad_field::Scratch;
 use blaze_math::Vec3;
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_units::Length;
 
 use crate::{
@@ -21,10 +21,8 @@ fn guarded<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
-fn v1<'a>(alloc: Alloc<'a>, e: SubEdge) -> Vec<SubEdge, Alloc<'a>> {
-    let mut v = Vec::new_in(alloc);
-    v.try_push(e).unwrap();
-    v
+fn v1<'a>(alloc: Alloc<'a>, e: SubEdge) -> Result<crate::PanelEdge<'a>, blaze_own::AllocFailure> {
+    crate::PanelEdge::new(alloc, &[e])
 }
 
 fn cylinder(radius: f64, y_origin: f64, angle_center: f64) -> Wrap3D {
@@ -50,20 +48,55 @@ fn rect_panel<'a>(
     [hw, h]: [f64; 2],
     [cols, rows]: [u32; 2],
     wrap: Wrap3D,
-) -> PanelSpec<'a> {
-    PanelSpec {
+) -> Result<PanelSpec<'a>, blaze_own::AllocFailure> {
+    Ok(PanelSpec {
         name,
         layer,
         fabric_idx,
         lining_fabric_idx,
-        bottom: v1(alloc, SubEdge::new(bottom, Curve2D::line([-hw, 0.0], [hw, 0.0]), cols)),
-        right: v1(alloc, SubEdge::new(right, Curve2D::line([hw, 0.0], [hw, h]), rows)),
-        top: v1(alloc, SubEdge::new(top, Curve2D::line([-hw, h], [hw, h]), cols)),
-        left: v1(alloc, SubEdge::new(left, Curve2D::line([-hw, 0.0], [-hw, h]), rows)),
+        bottom: v1(alloc, SubEdge::new(bottom, Curve2D::line([-hw, 0.0], [hw, 0.0]), cols))?,
+        right: v1(alloc, SubEdge::new(right, Curve2D::line([hw, 0.0], [hw, h]), rows))?,
+        top: v1(alloc, SubEdge::new(top, Curve2D::line([-hw, h], [hw, h]), cols))?,
+        left: v1(alloc, SubEdge::new(left, Curve2D::line([-hw, 0.0], [-hw, h]), rows))?,
         wrap,
         flip_normal: matches!(wrap, Wrap3D::VerticalCylinder { .. }),
         ..
-    }
+    })
+}
+
+#[test]
+fn pattern_and_garment_release_partial_columns_on_every_failure() {
+    use blaze_own::{AllocFailure, Erased, testing::{every_failure, heap}};
+
+    let events = every_failure(&heap().alloc(), |allocator| -> Result<(), AllocFailure> {
+        let erased = Erased::new(allocator);
+        let alloc = erased.handle();
+        let mut patterns = PatternSet::new(alloc);
+        patterns.push_fabric(Fabric::COTTON_CANVAS)?;
+        patterns.push_panel(rect_panel(
+            alloc, "front", (0, 0, None), ["b", "r", "t", "l"],
+            [0.05, 0.10], [4, 4], cylinder(0.075, 0.0, 0.0),
+        )?)?;
+        let mut garment = GarmentMesh::new(alloc);
+        let uv = blaze_math::Vec2::new(0.0, 0.0);
+        for (id, point) in (0u32..).zip([
+            Vec3::new(-0.05, 1.4, 0.0), Vec3::new(0.05, 1.4, 0.0),
+            Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.45, 0.0),
+        ]) {
+            garment.append_vertex(point, Vec3::ZERO, (uv, uv), [0; 4], None, id)?;
+        }
+        garment.append_triangle([0, 1, 2], 0, 0, Some(0))?;
+        garment.append_triangle([0, 1, 3], 1, 0, Some(1))?;
+        garment.append_triangle([0, 1, 2], 2, 1, Some(2))?;
+        assert_eq!(crate::cull_occluded_inner_layer(&mut garment, 0, 1.3, -1.0, 0.1, 1.45), 1);
+        let columns = garment.get();
+        assert_eq!(columns.triangles.as_slice(), &[[0, 1, 3], [0, 1, 2]]);
+        assert_eq!(columns.tri_fabric.as_slice(), &[1, 2]);
+        assert_eq!(columns.tri_layer.as_slice(), &[0, 1]);
+        assert_eq!(columns.tri_panel.as_slice(), &[1, 2]);
+        Ok(())
+    }).unwrap();
+    assert!(events > 0);
 }
 
 /// Build a simple 2-panel cylindrical sleeve tube wrapped around a cylinder collider to verify
@@ -71,21 +104,18 @@ fn rect_panel<'a>(
 /// determinism, studio preview PNG, and GLB round-trip!
 fn make_test_tube_pattern<'a>(alloc: Alloc<'a>, mismatch_ease: bool) -> PatternSet<'a> {
     let mut ps = PatternSet::new(alloc);
-    ps.fabrics.try_push(Fabric::COTTON_CANVAS).unwrap();
-    ps.fabrics.try_push(Fabric::BALLISTIC_CORDURA).unwrap();
+    ps.push_fabric(Fabric::COTTON_CANVAS).unwrap();
+    ps.push_fabric(Fabric::BALLISTIC_CORDURA).unwrap();
 
     let back_width = if mismatch_ease { 0.36 } else { 0.2356 };
     for (name, width, edges, angle) in [
         ("front", 0.2356, ["hem_f", "side_r", "top_f", "side_l"], 0.0),
         ("back", back_width, ["hem_b", "side_l", "top_b", "side_r"], core::f64::consts::PI),
     ] {
-        ps.panels
-            .try_push(rect_panel(
-                alloc, name, (0, 0, Some(1)), edges,
-                [width * 0.5, 0.30], [8, 10], cylinder(0.075, 0.0, angle),
-            ))
-            .map_err(|e| e.why)
-            .unwrap();
+        ps.push_panel(rect_panel(
+            alloc, name, (0, 0, Some(1)), edges,
+            [width * 0.5, 0.30], [8, 10], cylinder(0.075, 0.0, angle),
+        ).unwrap()).unwrap();
     }
 
     // Sew left and right side seams (and check ease on top/side seams).
@@ -93,36 +123,33 @@ fn make_test_tube_pattern<'a>(alloc: Alloc<'a>, mismatch_ease: bool) -> PatternS
     s_r.max_ease = 0.05;
     let mut s_l = SeamSpec::flat("seam_l", "front", "side_l", "back", "side_l");
     s_l.max_ease = 0.05;
-    ps.seams.try_push(s_r).unwrap();
-    ps.seams.try_push(s_l).unwrap();
+    ps.push_seam(s_r).unwrap();
+    ps.push_seam(s_l).unwrap();
 
     if mismatch_ease {
         let mut bad = SeamSpec::flat("seam_top_bad", "front", "top_f", "back", "top_b");
         bad.max_ease = 0.10;
-        ps.seams.try_push(bad).unwrap();
+        ps.push_seam(bad).unwrap();
     }
 
-    ps.pins.try_push(PinSpec { panel: "front", edge: "top_f", stiffness: 0.9, sewing_only: false }).unwrap();
-    ps.pins.try_push(PinSpec { panel: "back", edge: "top_b", stiffness: 0.9, sewing_only: false }).unwrap();
-    ps.patches
-        .try_push(SurfacePatchSpec {
-            name: "test_pocket",
-            panel: "front",
-            s_min: 0.25,
-            s_max: 0.75,
-            t_min: 0.30,
-            t_max: 0.70,
-            depth: Length::mm(10.0),
-            crown: Length::mm(3.0),
-            edge_bevel: 0.2,
-            flap_fraction: 0.30,
-            bottom_chamfer: 0.15,
-            fabric_idx: 0,
-            flap_fabric_idx: Some(1),
-            box_pleat: true,
-        })
-        .map_err(|e| e.why)
-        .unwrap();
+    ps.push_pin(PinSpec { panel: "front", edge: "top_f", stiffness: 0.9, sewing_only: false }).unwrap();
+    ps.push_pin(PinSpec { panel: "back", edge: "top_b", stiffness: 0.9, sewing_only: false }).unwrap();
+    ps.push_patch(SurfacePatchSpec {
+        name: "test_pocket",
+        panel: "front",
+        s_min: 0.25,
+        s_max: 0.75,
+        t_min: 0.30,
+        t_max: 0.70,
+        depth: Length::mm(10.0),
+        crown: Length::mm(3.0),
+        edge_bevel: 0.2,
+        flap_fraction: 0.30,
+        bottom_chamfer: 0.15,
+        fabric_idx: 0,
+        flap_fabric_idx: Some(1),
+        box_pleat: true,
+    }).unwrap();
     ps
 }
 
@@ -195,10 +222,10 @@ fn simulate_weld_clearance_determinism_glb_and_preview() {
     assert_eq!(rep1, rep2, "simulation must be bit-for-bit deterministic");
     assert!(rep1.welded_pairs >= 20, "expected welded seam pairs, got {}", rep1.welded_pairs);
     assert!(rep1.max_pre_weld_gap.as_mm() < 8.0, "seams should pull close before welding: {:?}", rep1.max_pre_weld_gap);
-    for i in 0..mesh1.pos.len() {
-        assert_eq!(mesh1.pos[i].x.to_bits(), mesh2.pos[i].x.to_bits());
-        assert_eq!(mesh1.pos[i].y.to_bits(), mesh2.pos[i].y.to_bits());
-        assert_eq!(mesh1.pos[i].z.to_bits(), mesh2.pos[i].z.to_bits());
+    for i in 0..mesh1.get().pos.len() {
+        assert_eq!(mesh1.get().pos[i].x.to_bits(), mesh2.get().pos[i].x.to_bits());
+        assert_eq!(mesh1.get().pos[i].y.to_bits(), mesh2.get().pos[i].y.to_bits());
+        assert_eq!(mesh1.get().pos[i].z.to_bits(), mesh2.get().pos[i].z.to_bits());
     }
 
     // Post-drape tailoring + rim solidify + 3D pocket.
@@ -211,13 +238,13 @@ fn simulate_weld_clearance_determinism_glb_and_preview() {
     assert!(clear.is_ok(), "garment penetrated body collider: {clear:?}");
 
     // Export deterministic GLB and read it back via our own sans-IO reader!
-    let glb1 = guarded(write_skinned_glb(&garment, &patterns.fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
-    let glb2 = guarded(write_skinned_glb(&garment, &patterns.fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
+    let glb1 = guarded(write_skinned_glb(&garment, &patterns.get().fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
+    let glb2 = guarded(write_skinned_glb(&garment, &patterns.get().fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
     assert_eq!(glb1.as_slice(), glb2.as_slice(), "GLB export must be byte-identical");
 
     let parsed = read_glb_skeleton_mesh(&glb1, Some(0), alloc, alloc).unwrap();
-    assert!(parsed.positions.len() >= garment.positions.len());
-    assert_eq!(parsed.triangles.len(), garment.triangles.len());
+    assert!(parsed.get().positions.len() >= garment.get().positions.len());
+    assert_eq!(parsed.get().triangles.len(), garment.get().triangles.len());
 
     // Render deterministic studio preview PNG via blaze-cad-picture!
     let png_bytes = render_studio_preview_png(
@@ -226,7 +253,7 @@ fn simulate_weld_clearance_determinism_glb_and_preview() {
         &[],
         &[],
         &garment,
-        &patterns.fabrics,
+        &patterns.get().fabrics,
         StudioAngle::FrontFull,
         160,
         240,
@@ -251,27 +278,25 @@ fn c_ipc_barrier_math_and_vt_repulsion() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let mut ps = PatternSet::new(alloc);
-    ps.fabrics.try_push(Fabric::COTTON_CANVAS).unwrap();
+    ps.push_fabric(Fabric::COTTON_CANVAS).unwrap();
     for (name, z_off) in [("sheet_a", 0.0), ("sheet_b", 0.0012)] {
         let wrap = Wrap3D::Planar {
             origin: Vec3::new(0.0, 0.0, z_off),
             u_axis: Vec3::new(1.0, 0.0, 0.0),
             v_axis: Vec3::new(0.0, 1.0, 0.0),
         };
-        ps.panels
-            .try_push(rect_panel(alloc, name, (0, 0, None), ["b", "r", "t", "l"], [0.05, 0.10], [4, 4], wrap))
-            .map_err(|e| e.why)
+        ps.push_panel(rect_panel(alloc, name, (0, 0, None), ["b", "r", "t", "l"], [0.05, 0.10], [4, 4], wrap).unwrap())
             .unwrap();
     }
     let mut mesh = build_cloth_mesh(&ps, Some(0), alloc).unwrap();
     let mut prev = crate::Scratch::new(alloc);
-    for &p in mesh.pos.iter() {
+    for &p in mesh.get().pos.iter() {
         crate::push(&mut prev, p).unwrap();
     }
     let stats = project_ipc_barriers(&mut mesh, prev.as_slice(), IpcOpts { d_hat: Length::mm(4.0), .. }, alloc).unwrap();
     assert!(stats.vt_contacts > 0, "expected active VT barrier contacts, got {stats:?}");
-    let z_a = mesh.pos[0].z;
-    let z_b = mesh.pos[blaze_int::idx(mesh.panels[1].vert_start)].z;
+    let z_a = mesh.get().pos[0].z;
+    let z_b = mesh.get().pos[blaze_int::idx(mesh.get().panels[1].vert_start)].z;
     assert!((z_b - z_a).abs() > 0.0012, "sheets should separate under C-IPC barrier: z_a={z_a}, z_b={z_b}");
 }
 
@@ -282,37 +307,31 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
 
     // 1. Pattern with a hanging flap attached via InternalSeamSpec + adaptive remeshing.
     let mut ps = make_test_tube_pattern(alloc, false);
-    ps.panels
-        .try_push(rect_panel(
-            alloc, "flap", (0, 1, None), ["fb", "fr", "ft", "fl"],
-            [0.04, 0.05], [4, 2], cylinder(0.082, 0.14, 0.0),
-        ))
-        .map_err(|e| e.why)
-        .unwrap();
-    ps.internal_seams
-        .try_push(InternalSeamSpec {
-            name: "flap_attach",
-            sub_panel: "flap",
-            sub_edge: "ft",
-            host_panel: "front",
-            host_s0: 0.30,
-            host_t0: 0.65,
-            host_s1: 0.70,
-            host_t1: 0.65,
-            reversed: false,
-            normal_offset: Length::mm(2.0),
-            fold_angle_rad: 0.0,
-            topstitch_depth: Length::mm(0.8),
-        })
-        .map_err(|e| e.why)
-        .unwrap();
+    ps.push_panel(rect_panel(
+        alloc, "flap", (0, 1, None), ["fb", "fr", "ft", "fl"],
+        [0.04, 0.05], [4, 2], cylinder(0.082, 0.14, 0.0),
+    ).unwrap()).unwrap();
+    ps.push_internal_seam(InternalSeamSpec {
+        name: "flap_attach",
+        sub_panel: "flap",
+        sub_edge: "ft",
+        host_panel: "front",
+        host_s0: 0.30,
+        host_t0: 0.65,
+        host_s1: 0.70,
+        host_t1: 0.65,
+        reversed: false,
+        normal_offset: Length::mm(2.0),
+        fold_angle_rad: 0.0,
+        topstitch_depth: Length::mm(0.8),
+    }).unwrap();
 
     let mut mesh = build_cloth_mesh(&ps, Some(0), alloc).unwrap();
-    assert_eq!(mesh.internal_stitches.len(), 5);
+    assert_eq!(mesh.get().internal_stitches.len(), 5);
 
     // Induce a sharp bend in the front panel and verify ARCSim adaptive refinement splits & flips!
-    for i in 0..mesh.pos.len() {
-        if mesh.vert_panel[i] == 0 && mesh.panel_st[i].y > 0.45 && mesh.panel_st[i].y < 0.55 {
+    for i in 0..mesh.get().pos.len() {
+        if mesh.get().vert_panel[i] == 0 && mesh.get().panel_st[i].y > 0.45 && mesh.get().panel_st[i].y < 0.55 {
             mesh.columns_mut().pos[i].z -= 0.014;
         }
     }
@@ -320,12 +339,12 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
     assert!(rem_rep.edges_split > 0, "expected adaptive splits on creased cloth: {rem_rep:?}");
     assert!(rem_rep.new_verts > 0 && rem_rep.new_tris > 0);
     // Verify EVERY refined triangle preserves its panel's exact 2D winding sign (zero inverted tris!).
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        let ua = mesh.rest_uv_m[blaze_int::idx(a)];
-        let ub = mesh.rest_uv_m[blaze_int::idx(b)];
-        let uc = mesh.rest_uv_m[blaze_int::idx(c)];
+    for (ti, &[a, b, c]) in mesh.get().triangles.iter().enumerate() {
+        let ua = mesh.get().rest_uv_m[blaze_int::idx(a)];
+        let ub = mesh.get().rest_uv_m[blaze_int::idx(b)];
+        let uc = mesh.get().rest_uv_m[blaze_int::idx(c)];
         let det = (ub - ua).cross(uc - ua);
-        let expect_neg = mesh.panels[usize::from(mesh.tri_panel[ti])].flip_normal;
+        let expect_neg = mesh.get().panels[usize::from(mesh.get().tri_panel[ti])].flip_normal;
         if expect_neg {
             assert!(det < -1e-10, "inverted refined tri {ti} on flipped panel: det={det}");
         } else {
@@ -378,7 +397,7 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
         .unwrap();
     }
     assert!(added_tris > 100, "expected manifold CAD gear triangles, got {added_tris}");
-    assert_eq!(garment.colors.len(), garment.positions.len());
+    assert_eq!(garment.get().colors.len(), garment.get().positions.len());
 
     garment.recompute_smooth_normals();
     garment.bake_curvature_wear_and_ao(alloc).unwrap();
@@ -386,7 +405,7 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
     // 3. glTF 2.0 export with COLOR_0 + dual PSD morph targets (deterministic round-trip!).
     let mut d_rifle = crate::Scratch::new(alloc);
     let mut d_crouch = crate::Scratch::new(alloc);
-    for i in 0..garment.positions.len() {
+    for i in 0..garment.get().positions.len() {
         crate::push(&mut d_rifle, Vec3::new(0.001, f64::from(u8::try_from(i % 3).unwrap()) * 0.0005, 0.0)).unwrap();
         crate::push(&mut d_crouch, Vec3::new(0.0, -0.001, 0.0005)).unwrap();
     }
@@ -394,8 +413,8 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
         MorphTarget { name: "rifle_aim", position_deltas: d_rifle.as_slice() },
         MorphTarget { name: "crouch", position_deltas: d_crouch.as_slice() },
     ];
-    let glb1 = write_skinned_glb_with_morphs(&garment, &ps.fabrics, &[], &[], &[], &morphs, alloc, alloc).unwrap();
-    let glb2 = write_skinned_glb_with_morphs(&garment, &ps.fabrics, &[], &[], &[], &morphs, alloc, alloc).unwrap();
+    let glb1 = write_skinned_glb_with_morphs(&garment, &ps.get().fabrics, &[], &[], &[], &morphs, alloc, alloc).unwrap();
+    let glb2 = write_skinned_glb_with_morphs(&garment, &ps.get().fabrics, &[], &[], &[], &morphs, alloc, alloc).unwrap();
     assert_eq!(glb1.as_slice(), glb2.as_slice(), "morph GLB export must be byte-identical");
     // Verify JSON chunk advertises COLOR_0, targets, and targetNames!
     let json_len = blaze_int::idx(u32::from_le_bytes([glb1[12], glb1[13], glb1[14], glb1[15]]));
@@ -432,8 +451,8 @@ fn garment_integrity_passes_subdivided_seams_and_catches_planted_tears_and_spike
     assert!(rep.max_seam_crack_mm < 1e-6, "expected bit-exact 0.000 mm seam crack, got {}", rep.max_seam_crack_mm);
 
     // 2. Plant a 1.5 mm seam tear -> MUST FAIL with SeamSplitCrack!
-    let twin = (0..subdiv.positions.len()).find(|&i| blaze_int::idx(subdiv.weld_of(u32::try_from(i).unwrap())) != i).unwrap();
-    let orig_p = subdiv.positions[twin];
+    let twin = (0..subdiv.get().positions.len()).find(|&i| blaze_int::idx(subdiv.weld_of(u32::try_from(i).unwrap())) != i).unwrap();
+    let orig_p = subdiv.get().positions[twin];
     subdiv.columns_mut().positions[twin] = orig_p + Vec3::new(0.0015, 0.0, 0.0);
     let err_crack = verify_garment_integrity(&subdiv, None, &[], GarmentIntegrityOpts::default());
     assert!(matches!(err_crack, Err(GarmentIntegrityFinding::SeamSplitCrack { .. })), "expected SeamSplitCrack, got {err_crack:?}");
@@ -441,7 +460,7 @@ fn garment_integrity_passes_subdivided_seams_and_catches_planted_tears_and_spike
 
     // 3. Plant a 2.0 mm morph-target seam split -> MUST FAIL with SeamMorphSplit!
     let mut bad_deltas = crate::Scratch::new(alloc);
-    for _ in 0..subdiv.positions.len() {
+    for _ in 0..subdiv.get().positions.len() {
         crate::push(&mut bad_deltas, Vec3::ZERO).unwrap();
     }
     bad_deltas.as_mut_slice()[twin] = Vec3::new(0.0, 0.002, 0.0);
@@ -450,8 +469,8 @@ fn garment_integrity_passes_subdivided_seams_and_catches_planted_tears_and_spike
 
     // 4. Plant a 140 mm stray vertex spike -> MUST FAIL with MeshSpikeDetected!
     let root = blaze_int::idx(subdiv.weld_of(u32::try_from(twin).unwrap()));
-    subdiv.columns_mut().positions[root] = subdiv.positions[root] + Vec3::new(0.0, -0.14, 0.0);
-    subdiv.columns_mut().positions[twin] = subdiv.positions[root];
+    subdiv.columns_mut().positions[root] = subdiv.get().positions[root] + Vec3::new(0.0, -0.14, 0.0);
+    subdiv.columns_mut().positions[twin] = subdiv.get().positions[root];
     let err_spike = verify_garment_integrity(&subdiv, None, &[], GarmentIntegrityOpts::default());
     assert!(matches!(err_spike, Err(GarmentIntegrityFinding::MeshSpikeDetected { .. })), "expected MeshSpikeDetected, got {err_spike:?}");
 }
@@ -533,41 +552,36 @@ fn make_rigged_test_mannequin<'a>(radius: f64, y0: f64, y1: f64, alloc: Alloc<'a
 /// Build a 2-layer front garment (layer 0 inner undershirt + layer 2 outer jacket + chest pocket).
 fn make_layered_front_garment<'a>(alloc: Alloc<'a>) -> (PatternSet<'a>, GarmentMesh<'a>) {
     let mut ps = PatternSet::new(alloc);
-    ps.fabrics.try_push(Fabric::COTTON_CANVAS).unwrap(); // 0: mat_jacket
-    ps.fabrics.try_push(Fabric::BALLISTIC_CORDURA).unwrap(); // 1: mat_cordura
-    ps.fabrics.try_push(Fabric::RIB_JERSEY).unwrap(); // 2: mat_undershirt
+    ps.push_fabric(Fabric::COTTON_CANVAS).unwrap(); // 0: mat_jacket
+    ps.push_fabric(Fabric::BALLISTIC_CORDURA).unwrap(); // 1: mat_cordura
+    ps.push_fabric(Fabric::RIB_JERSEY).unwrap(); // 2: mat_undershirt
 
     // The jacket sits 10 mm outside the undershirt.
     for (name, material, edges, radius) in [
         ("undershirt_front", (0, 2, None), ["u_b", "u_r", "u_t", "u_l"], 0.072),
         ("jacket_front", (2, 0, Some(1)), ["j_b", "j_r", "j_t", "j_l"], 0.082),
     ] {
-        ps.panels
-            .try_push(rect_panel(alloc, name, material, edges, [0.06, 0.28], [8, 8], cylinder(radius, 0.02, 0.0)))
-            .map_err(|e| e.why)
+        ps.push_panel(rect_panel(alloc, name, material, edges, [0.06, 0.28], [8, 8], cylinder(radius, 0.02, 0.0)).unwrap())
             .unwrap();
     }
 
     // Attached chest cargo pocket on `jacket_front` (upper half: t in [0.40, 0.78])
-    ps.patches
-        .try_push(SurfacePatchSpec {
-            name: "chest_cargo_pocket",
-            panel: "jacket_front",
-            s_min: 0.25,
-            s_max: 0.75,
-            t_min: 0.40,
-            t_max: 0.78,
-            depth: Length::mm(8.0),
-            crown: Length::mm(1.5),
-            edge_bevel: 0.15,
-            flap_fraction: 0.0,
-            bottom_chamfer: 0.0,
-            fabric_idx: 1,
-            flap_fabric_idx: None,
-            box_pleat: false,
-        })
-        .map_err(|e| e.why)
-        .unwrap();
+    ps.push_patch(SurfacePatchSpec {
+        name: "chest_cargo_pocket",
+        panel: "jacket_front",
+        s_min: 0.25,
+        s_max: 0.75,
+        t_min: 0.40,
+        t_max: 0.78,
+        depth: Length::mm(8.0),
+        crown: Length::mm(1.5),
+        edge_bevel: 0.15,
+        flap_fraction: 0.0,
+        bottom_chamfer: 0.0,
+        fabric_idx: 1,
+        flap_fabric_idx: None,
+        box_pleat: false,
+    }).unwrap();
 
     let cloth_inner = build_cloth_mesh(&ps, Some(0), alloc).unwrap();
     let cloth_outer = build_cloth_mesh(&ps, Some(2), alloc).unwrap();
@@ -584,7 +598,7 @@ fn cloth_readers_reject_incompatible_asset_inside_glb_v2() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let (ps, garment) = make_layered_front_garment(alloc);
-    let mut glb = guarded(write_skinned_glb(&garment, &ps.fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
+    let mut glb = guarded(write_skinned_glb(&garment, &ps.get().fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
     let version = b"\"version\":\"2.0\"";
     let start = glb.windows(version.len()).position(|s| s == version).unwrap();
     glb[start + version.len() - 4] = b'1';
@@ -599,7 +613,7 @@ fn glb_attachment_winding_follows_both_panel_orientations() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let (mut ps, _) = make_layered_front_garment(alloc);
-    ps.panels[1].wrap = Wrap3D::Planar {
+    ps.panels_mut()[1].wrap = Wrap3D::Planar {
         origin: Vec3::ZERO,
         u_axis: Vec3::new(1.0, 0.0, 0.0),
         v_axis: Vec3::new(0.0, 1.0, 0.0),
@@ -610,28 +624,28 @@ fn glb_attachment_winding_follows_both_panel_orientations() {
             width: Length::mm(20.0), height: Length::mm(10.0), thickness: Length::mm(3.0),
         }),
     ] {
-        ps.hardware.try_push(HardwareMount {
+        ps.push_hardware(HardwareMount {
             name, panel: "jacket_front", s: 0.5, t: 0.2, normal_offset: Length::mm(1.0), kind, fabric_idx: 0,
-        }).map_err(|e| e.why).unwrap();
+        }).unwrap();
     }
     for flip in [false, true] {
-        ps.panels[1].flip_normal = flip;
+        ps.panels_mut()[1].flip_normal = flip;
         let cloth = build_cloth_mesh(&ps, Some(2), alloc).unwrap();
         let mut garment = GarmentMesh::new(alloc);
         garment.append_draped_layer(&cloth, &ps, 0, alloc).unwrap();
-        let glb = guarded(write_skinned_glb(&garment, &ps.fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
+        let glb = guarded(write_skinned_glb(&garment, &ps.get().fabrics, &[], &[], &[], alloc, alloc).unwrap(), alloc);
         let mesh = read_glb_skeleton_mesh(&glb, Some(0), alloc, alloc).unwrap();
         let panels = guarded(read_glb_panel_metadata(&glb, alloc, alloc).unwrap(), alloc);
         let mut walls = 0;
         let mut hardware = 0;
-        for (i, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-            let p = mesh.positions[blaze_int::idx(a)];
-            let face = (mesh.positions[blaze_int::idx(b)] - p).cross(mesh.positions[blaze_int::idx(c)] - p);
+        for (i, &[a, b, c]) in mesh.get().triangles.iter().enumerate() {
+            let p = mesh.get().positions[blaze_int::idx(a)];
+            let face = (mesh.get().positions[blaze_int::idx(b)] - p).cross(mesh.get().positions[blaze_int::idx(c)] - p);
             let panel = panels.panel_for_triangle(i).unwrap();
             if panel.kind == PanelKind::Hardware {
                 hardware += 1;
                 for v in [a, b, c] {
-                    assert!(face.dot(garment.normals[blaze_int::idx(v)]) > 0.0);
+                    assert!(face.dot(garment.get().normals[blaze_int::idx(v)]) > 0.0);
                 }
             } else if panel.kind == PanelKind::SurfacePatch && face.z == 0.0 {
                 walls += 1;
@@ -651,11 +665,11 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     let body = make_rigged_test_mannequin(0.060, 0.0, 0.32, alloc);
     let (_ps, garment) = make_layered_front_garment(alloc);
 
-    let weights = SkinnedWeights(crate::owned(spine_weights(garment.positions.len(), alloc), alloc));
+    let weights = SkinnedWeights(crate::owned(spine_weights(garment.get().positions.len(), alloc), alloc));
 
-    let inner_pid = garment.panels.iter().find(|p| p.name == "undershirt_front").unwrap().id;
-    let outer_pid = garment.panels.iter().find(|p| p.name == "jacket_front").unwrap().id;
-    let pocket_pid = garment.panels.iter().find(|p| p.name == "chest_cargo_pocket").unwrap().id;
+    let inner_pid = garment.get().panels.iter().find(|p| p.name == "undershirt_front").unwrap().id;
+    let outer_pid = garment.get().panels.iter().find(|p| p.name == "jacket_front").unwrap().id;
+    let pocket_pid = garment.get().panels.iter().find(|p| p.name == "chest_cargo_pocket").unwrap().id;
 
     // 1. Clean layered garment MUST pass all 5 articulated motions!
     let motions = [
@@ -689,17 +703,17 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     // Helper: mark vertices owned by a given panel ID.
     let mut is_inner_vert = crate::Scratch::new(alloc);
     let mut is_pocket_vert = crate::Scratch::new(alloc);
-    for _ in 0..garment.positions.len() {
+    for _ in 0..garment.get().positions.len() {
         crate::push(&mut is_inner_vert, false).unwrap();
         crate::push(&mut is_pocket_vert, false).unwrap();
     }
-    for (ti, &[a, b, c]) in garment.triangles.iter().enumerate() {
-        if garment.tri_panel[ti] == inner_pid {
+    for (ti, &[a, b, c]) in garment.get().triangles.iter().enumerate() {
+        if garment.get().tri_panel[ti] == inner_pid {
             for v in [blaze_int::idx(a), blaze_int::idx(b), blaze_int::idx(c)] {
                 is_inner_vert.as_mut_slice()[v] = true;
             }
         }
-        if garment.tri_panel[ti] == pocket_pid {
+        if garment.get().tri_panel[ti] == pocket_pid {
             for v in [blaze_int::idx(a), blaze_int::idx(b), blaze_int::idx(c)] {
                 is_pocket_vert.as_mut_slice()[v] = true;
             }
@@ -803,7 +817,7 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     let click_clean = guarded(inspect_garment_ray(
         &garment,
         None,
-        &ps.fabrics,
+        &ps.get().fabrics,
         Vec3::new(0.0, 0.08, -0.50),
         Vec3::new(0.0, 0.0, 1.0),
         alloc,
@@ -829,7 +843,7 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     let click_pkt = guarded(inspect_garment_ray(
         &garment,
         None,
-        &ps.fabrics,
+        &ps.get().fabrics,
         Vec3::new(0.0, 0.18, -0.50),
         Vec3::new(0.0, 0.0, 1.0),
         alloc,
@@ -843,17 +857,17 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     assert_eq!(click_pkt.source_pattern_piece, Some("jacket_front"));
 
     // 3. Breakthrough / layer-inversion case: pose undershirt 4 mm in front of outer jacket!
-    let inner_pid = garment.panels.iter().find(|p| p.name == "undershirt_front").unwrap().id;
+    let inner_pid = garment.get().panels.iter().find(|p| p.name == "undershirt_front").unwrap().id;
     let mut posed = crate::Scratch::new(alloc);
-    for &p in garment.positions.iter() {
+    for &p in garment.get().positions.iter() {
         crate::push(&mut posed, p).unwrap();
     }
     let mut moved = crate::Scratch::new(alloc);
-    for _ in 0..garment.positions.len() {
+    for _ in 0..garment.get().positions.len() {
         crate::push(&mut moved, false).unwrap();
     }
-    for (ti, &[a, b, c]) in garment.triangles.iter().enumerate() {
-        if garment.tri_panel[ti] == inner_pid {
+    for (ti, &[a, b, c]) in garment.get().triangles.iter().enumerate() {
+        if garment.get().tri_panel[ti] == inner_pid {
             for v in [blaze_int::idx(a), blaze_int::idx(b), blaze_int::idx(c)] {
                 if !moved.as_slice()[v] {
                     moved.as_mut_slice()[v] = true;
@@ -865,7 +879,7 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     let click_inv = guarded(inspect_garment_ray(
         &garment,
         Some(posed.as_slice()),
-        &ps.fabrics,
+        &ps.get().fabrics,
         Vec3::new(0.0, 0.08, -0.50),
         Vec3::new(0.0, 0.0, 1.0),
         alloc,
@@ -882,11 +896,11 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     assert!((inv_sep_mm - 4.0).abs() < 1.0, "expected ~4 mm separation, got {inv_sep_mm}");
 
     // 4. GLB export + `read_glb_panel_metadata` round-trip verification!
-    let glb = write_skinned_glb_with_morphs(&garment, &ps.fabrics, &[], &[], &[], &[], alloc, alloc).unwrap();
+    let glb = write_skinned_glb_with_morphs(&garment, &ps.get().fabrics, &[], &[], &[], &[], alloc, alloc).unwrap();
     let panel_map = guarded(read_glb_panel_metadata(&glb, alloc, alloc).unwrap(), alloc);
-    assert_eq!(panel_map.panels.len(), garment.panels.len());
-    assert_eq!(panel_map.tri_panel.len(), garment.triangles.len());
-    for (orig, loaded) in garment.panels.iter().zip(panel_map.panels.iter()) {
+    assert_eq!(panel_map.panels.len(), garment.get().panels.len());
+    assert_eq!(panel_map.tri_panel.len(), garment.get().triangles.len());
+    for (orig, loaded) in garment.get().panels.iter().zip(panel_map.panels.iter()) {
         assert_eq!(orig.id, loaded.id);
         assert_eq!(Ok(orig.name), loaded.name_str());
         assert_eq!(orig.kind, loaded.kind);
@@ -906,17 +920,14 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
 
     // Build a 2-panel knee trouser cylinder (`front_knee` + `back_knee`, radius = 0.070 m, height = 0.32 m).
     let mut ps = PatternSet::new(alloc);
-    ps.fabrics.try_push(Fabric::MILITARY_TWILL).unwrap();
+    ps.push_fabric(Fabric::MILITARY_TWILL).unwrap();
     let half_circ = core::f64::consts::PI * 0.070;
     let h = 0.32;
     for (name, ang) in [("front_knee", 0.0), ("back_knee", core::f64::consts::PI)] {
-        ps.panels
-            .try_push(rect_panel(
-                alloc, name, (1, 0, None), ["b", "r", "t", "l"],
-                [half_circ * 0.5, h], [8, 12], cylinder(0.070, 0.0, ang),
-            ))
-            .map_err(|e| e.why)
-            .unwrap();
+        ps.push_panel(rect_panel(
+            alloc, name, (1, 0, None), ["b", "r", "t", "l"],
+            [half_circ * 0.5, h], [8, 12], cylinder(0.070, 0.0, ang),
+        ).unwrap()).unwrap();
     }
     let cloth = build_cloth_mesh(&ps, Some(1), alloc).unwrap();
     let mut garment = GarmentMesh::new(alloc);
@@ -954,7 +965,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     let bent_body_col = MeshCollider::build(bent_body_p.as_slice(), body_t.as_slice(), false, alloc).unwrap();
 
     let mut bent_pos = crate::Scratch::new(alloc);
-    for &p in garment.positions.iter() {
+    for &p in garment.get().positions.iter() {
         crate::push(&mut bent_pos, bend_knee(p, 0.012)).unwrap();
     }
 
@@ -1016,7 +1027,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     );
 
     // 4. Verify `_REST_POS_M` is emitted in exported `.glb` JSON!
-    let glb = write_skinned_glb_with_morphs(&garment, &ps.fabrics, &[], &[], &[], &[], alloc, alloc).unwrap();
+    let glb = write_skinned_glb_with_morphs(&garment, &ps.get().fabrics, &[], &[], &[], &[], alloc, alloc).unwrap();
     let json_len = blaze_int::idx(u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]));
     let json_str = core::str::from_utf8(&glb[20..20 + json_len]).unwrap();
     assert!(json_str.contains("\"_REST_POS_M\""), "missing _REST_POS_M attribute in exported GLB");
@@ -1037,8 +1048,8 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     let mut before_rear_bulk = 0.0;
     let mut after_rear_bulk = 0.0;
     let mut rear_cnt = 0u32;
-    for i in 0..garment.positions.len() {
-        let p0 = garment.positions[i];
+    for i in 0..garment.get().positions.len() {
+        let p0 = garment.get().positions[i];
         if p0.z > 0.04 && (p0.y - 0.16).abs() < 0.06 {
             before_rear_bulk += bent_body_col.query(bent_pos.as_slice()[i]).signed_dist;
             after_rear_bulk += bent_body_col.query(relaxed[i]).signed_dist;

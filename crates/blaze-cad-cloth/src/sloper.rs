@@ -22,10 +22,10 @@ const SLICES: u32 = 36;
 // In-place conformation is a no-op on malformed input. Check the full write set before
 // moving the first vertex, including pin targets and mates on other panels.
 fn can_conform(mesh: &crate::mesh2d::ClothMesh<'_>, patterns: &crate::pattern::PatternSet<'_>) -> bool {
-    mesh.validate_topology(patterns).is_ok()
-        && mesh.pins.iter().all(|pin| idx(pin.vertex) < mesh.init_pos.len())
-        && mesh.pos.iter().chain(mesh.init_pos.iter()).all(|&p| p.dot(p).is_finite())
-        && mesh.rest_uv_m.iter().all(|&p| p.dot(p).is_finite())
+    mesh.get().validate_topology(patterns).is_ok()
+        && mesh.get().pins.iter().all(|pin| idx(pin.vertex) < mesh.get().init_pos.len())
+        && mesh.get().pos.iter().chain(mesh.get().init_pos.iter()).all(|&p| p.dot(p).is_finite())
+        && mesh.get().rest_uv_m.iter().all(|&p| p.dot(p).is_finite())
 }
 
 /// One elliptical horizontal cross-section slice `(center_x, center_z, radius_x, radius_z)` at
@@ -243,11 +243,11 @@ impl BodySloper {
         angle_half_span: f64,
         shoulder_dome_y: f64,
     ) {
-        let Some(pslice) = mesh.panels.iter().find(|p| p.name == panel_name).copied() else {
+        let Some(pslice) = mesh.get().panels.iter().find(|p| p.name == panel_name).copied() else {
             return;
         };
         let inputs = [y_origin, angle_center, ease_x, ease_z, half_span_u, angle_half_span, shoulder_dome_y];
-        if !pslice.valid_grid(mesh.pos.len().min(mesh.init_pos.len()).min(mesh.rest_uv_m.len()))
+        if !pslice.valid_grid(mesh.get().pos.len().min(mesh.get().init_pos.len()).min(mesh.get().rest_uv_m.len()))
             || inputs.iter().any(|v| !(v.abs() <= 1e150))
             || self.shoulder_top_y.iter().any(|v| !v.is_finite())
         {
@@ -336,7 +336,7 @@ impl BodySloper {
         collar_panel: &str,
         outward_flare_m: f64,
     ) {
-        let Some(cslice) = mesh.panels.iter().find(|p| p.name == collar_panel).copied() else {
+        let Some(cslice) = mesh.get().panels.iter().find(|p| p.name == collar_panel).copied() else {
             return;
         };
         if !can_conform(mesh, patterns) || !(outward_flare_m.abs() <= 1e150) {
@@ -402,7 +402,7 @@ impl BodySloper {
         // Pull every mated torso neckline vertex (`neck_r`, `neck_b`, `neck_l`) onto its exact collar
         // base point so ALL collar seams start at **0.0 mm gap**!
         for pair in mesh.seam_pairs.iter() {
-            let Some(seam) = patterns.seams.get(idx(pair.seam_idx)) else { return };
+            let Some(seam) = patterns.get().seams.get(idx(pair.seam_idx)) else { return };
             let (source, target) = if seam.panel_a == collar_panel {
                 (pair.a, pair.b)
             } else if seam.panel_b == collar_panel {
@@ -433,7 +433,7 @@ impl BodySloper {
         patterns: &crate::pattern::PatternSet<'_>,
         sleeve_panel: &str,
     ) {
-        let Some(sslice) = mesh.panels.iter().find(|p| p.name == sleeve_panel).copied() else {
+        let Some(sslice) = mesh.get().panels.iter().find(|p| p.name == sleeve_panel).copied() else {
             return;
         };
         if !can_conform(mesh, patterns) {
@@ -445,7 +445,7 @@ impl BodySloper {
         let cap_start = sslice.vert_start;
         let cap_last = sslice.grid_vertex(sslice.nu, 0);
         let mates = mesh.seam_pairs.iter().filter_map(|pair| {
-            let seam = patterns.seams.get(idx(pair.seam_idx))?;
+            let seam = patterns.get().seams.get(idx(pair.seam_idx))?;
             let (sv, tv) = if seam.panel_a == sleeve_panel && seam.edge_a == "cap" {
                 (pair.a, pair.b)
             } else if seam.panel_b == sleeve_panel && seam.edge_b == "cap" {

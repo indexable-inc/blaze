@@ -5,8 +5,7 @@
   "last_pr": 4083,
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "src/lib.rs implements Deref for public Owned. The examples access fields through this implementation, including hull.rs out.counts and out.glb, cabin.rs asset.report, mirror.rs asset.report, power_cell.rs asset.parts and pbr_hero.rs cabin_asset.glb.",
-    "Examples cabin.rs, cost.rs, hull.rs, mirror.rs, pbr_hero.rs and power_cell.rs use std. cost.rs and pbr_hero.rs cast to f64 with as. pbr_hero.rs uses the stored-allocator blaze_own::Vec depth buffer for finish_pbr_frame and std::vec::Vec for thread handles."
+    "Rust std host I/O in examples remains. cabin, cost, hull, mirror, pbr_hero and power_cell use Rust std for timing, arguments, files, scoped threads and console output."
   ],
   "fixed": [
     {
@@ -200,6 +199,28 @@
         "crates/blaze-cad/src/tests.rs"
       ],
       "blocked_by": null
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Replace Owned dereferencing with explicit borrows across CAD and its examples.",
+      "mechanism": "Owned::get exposes the guarded value. Examples use slices, checked counts and elapsed durations. The hero renderer borrows texture maps, guards three frame buffers and joins scoped workers from a bounded array.",
+      "files": [
+        "crates/blaze-cad/examples/cabin.rs",
+        "crates/blaze-cad/examples/cost.rs",
+        "crates/blaze-cad/examples/hull.rs",
+        "crates/blaze-cad/examples/mirror.rs",
+        "crates/blaze-cad/examples/pbr_hero.rs",
+        "crates/blaze-cad/examples/power_cell.rs",
+        "crates/blaze-cad/examples/shared/hull_model.rs",
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -255,6 +276,7 @@
     "H326 Checked part, checkpoint, mesh, grid and texture access. Bounded contact and sweep work, replaced numeric casts, and made infallible length and mass conversions saturate on overflow. Six-rule static audit only. No builds or tests ran.",
     "H345 Guarded scratch vectors and found no production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
     "H364 reviewed allocation failures, conversions and test macro replacements. Static review only. No builds or tests ran.",
-    "H399 found no blocking outside calls. blaze-std/src/cad.rs only re-exports items. Preserved the example call patterns for hull, cost, cabin, mirror, pbr_hero and power_cell in crates/blaze-cad/examples. FiniteF32, FiniteF64 and IntNarrowExt adoption awaits blaze-std dependency wiring and resolution of the optional CAD facade dependency cycle. Static source and caller inspection plus jq validation only. No local builds, checks or tests."
+    "H399 found no blocking outside calls. blaze-std/src/cad.rs only re-exports items. Preserved the example call patterns for hull, cost, cabin, mirror, pbr_hero and power_cell in crates/blaze-cad/examples. FiniteF32, FiniteF64 and IntNarrowExt adoption awaits blaze-std dependency wiring and resolution of the optional CAD facade dependency cycle. Static source and caller inspection plus jq validation only. No local builds, checks or tests.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
   ]
 }

@@ -50,10 +50,10 @@ const MATERIALS: [Material<'static>; 3] = [
     },
 ];
 
-fn box_region(lo_mm: [f64; 3], hi_mm: [f64; 3]) -> FeatureRegion {
+fn box_region([x0, y0, z0]: [f64; 3], [x1, y1, z1]: [f64; 3]) -> FeatureRegion {
     FeatureRegion::Box(Aabb3::new(
-        Vec3::new(lo_mm[0] / 1000.0, lo_mm[1] / 1000.0, lo_mm[2] / 1000.0),
-        Vec3::new(hi_mm[0] / 1000.0, hi_mm[1] / 1000.0, hi_mm[2] / 1000.0),
+        Vec3::new(x0 / 1000.0, y0 / 1000.0, z0 / 1000.0),
+        Vec3::new(x1 / 1000.0, y1 / 1000.0, z1 / 1000.0),
     ))
 }
 
@@ -267,7 +267,7 @@ fn main() -> Result<(), String> {
 
     println!("=== MIRROR ASSEMBLY (HeroAsset + Per-Feature Targets) ===");
     println!("build_time: {build_ms:.1} ms");
-    println!("{}", Shown(&asset.report));
+    println!("{}", Shown(&asset.get().report));
     let proof = asset
         .check_publish(PublishCheckOpts { require_non_empty_features: true, .. })
         .map_err(|err| format!("mirror assembly failed strict publish gate: {}", Shown(&err)))?;
@@ -311,14 +311,14 @@ fn main() -> Result<(), String> {
         .preview(&MATERIALS, front_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
         .map_err(|err| format!("render front: {err:?}"))?;
     let png = pic_front.png(png_opts).map_err(|err| format!("encode mirror_front.png: {err:?}"))?;
-    std::fs::write(out_dir.join("mirror_front.png"), &png[..])
+    std::fs::write(out_dir.join("mirror_front.png"), png.as_slice())
         .map_err(|err| format!("write front: {err}"))?;
 
     let pic_back_fid = asset
         .preview_fidelity(&MATERIALS, back_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
         .map_err(|err| format!("render back fidelity: {err:?}"))?;
     let png = pic_back_fid.png(png_opts).map_err(|err| format!("encode mirror_back_fidelity.png: {err:?}"))?;
-    std::fs::write(out_dir.join("mirror_back_fidelity.png"), &png[..])
+    std::fs::write(out_dir.join("mirror_back_fidelity.png"), png.as_slice())
         .map_err(|err| format!("write back: {err}"))?;
 
     // ---- Run B: Intentionally starved budget to demonstrate missed-feature highlight in preview ----
@@ -354,8 +354,8 @@ fn main() -> Result<(), String> {
     )
     .map_err(|err| format!("build starved demo: {err:?}"))?;
     println!("=== STARVED DEMO (Missed Feature Auto-Highlight) ===");
-    println!("missed_highlights: {}", starved.missed_highlights.len());
-    println!("{}", Shown(&starved.report));
+    println!("missed_highlights: {}", starved.get().missed_highlights.len());
+    println!("{}", Shown(&starved.get().report));
     let blocked = match starved.check_publish(PublishCheckOpts { .. }) {
         Ok(_) => return Err("starved demo must be blocked by publish gate".into()),
         Err(blocked) => blocked,
@@ -366,7 +366,7 @@ fn main() -> Result<(), String> {
         .preview(&MATERIALS, front_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
         .map_err(|err| format!("render missed highlight: {err:?}"))?;
     let png = pic_missed.png(png_opts).map_err(|err| format!("encode mirror_missed_highlight.png: {err:?}"))?;
-    std::fs::write(out_dir.join("mirror_missed_highlight.png"), &png[..])
+    std::fs::write(out_dir.join("mirror_missed_highlight.png"), png.as_slice())
         .map_err(|err| format!("write missed highlight: {err}"))?;
 
     println!("preview_time: {:.1} ms", t_prev.elapsed().as_secs_f64() * 1000.0);

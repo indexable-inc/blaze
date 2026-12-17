@@ -1,9 +1,7 @@
 {
   "crate": "blaze-pbr",
-  "edition_2026_11_ready": false,
-  "edition_2026_11_blockers": [
-    "src/cc0.rs:72 implements Deref for SynthesizedPack. crates/blaze-cad/examples/pbr_hero.rs:971-979 and 1174-1182 borrow albedo, normal and orm pixel fields through that implementation."
-  ],
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 7,
   "last_pr": 4083,
@@ -117,18 +115,21 @@
       "files": [
         "crates/blaze-pbr/src/lib.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Remove SynthesizedPack dereferencing.",
+      "mechanism": "The textures accessor shares the guarded maps with view, Debug, tests and the CAD hero exporter.",
+      "files": [
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/lib.rs",
+        "crates/blaze-cad/examples/pbr_hero.rs"
+      ]
     }
   ],
   "open": [
-    {
-      "lane": "H399",
-      "severity": "P3",
-      "summary": "The SynthesizedPack guard retains one allocator for automatic cleanup across the existing example boundary. Its pixel vectors store none.",
-      "files": [
-        "crates/blaze-pbr/src/cc0.rs"
-      ],
-      "blocked_by": "Multi-crate whole-port with crates/blaze-cad/examples/pbr_hero.rs:938 (synthesize_cc0_pack), 971-979 and 1174-1182 (borrowed pixel fields), 1104-1127, 1285-1291 and 1444-1451 (view). This example is outside the editable source trees and relies on scope teardown."
-    },
     {
       "severity": "P3",
       "summary": "Frame-size mismatches reuse AllocFailure::CapacityOverflow with context; invalid texture views keep documented opaque-white fallback",
@@ -157,6 +158,7 @@
     "H326 Remove unchecked pixel and channel indexing and narrowing casts. Static review of all six production safety rules only. No compilation or tests ran.",
     "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran.",
     "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts remain. The scalar bloom reference is test-only.",
-    "H399 static source and caller review only. No builds, checks or tests ran. Pack 1-4 FiniteF32 and FiniteF64 validation for material and lighting inputs awaits dependency wiring. blaze-pbr has no blaze-std dependency and blaze-std re-exports this crate through its CAD facade."
+    "H399 static source and caller review only. No builds, checks or tests ran. Pack 1-4 FiniteF32 and FiniteF64 validation for material and lighting inputs awaits dependency wiring. blaze-pbr has no blaze-std dependency and blaze-std re-exports this crate through its CAD facade.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. No remaining edition blocker found in source or unit tests. The CAD hero example uses explicit texture borrows. One guard retains the cleanup grant for all three capability buffers."
   ]
 }

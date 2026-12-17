@@ -72,19 +72,20 @@ pub fn render_studio_preview_png<'a>(
     if !width.checked_mul(height).is_some_and(|pixels| (1..=MAX_PIXELS).contains(&pixels)) {
         return Err(PreviewError::Invalid("empty or oversized preview"));
     }
+    let geometry = garment.get();
     if fabrics.len() > usize::from(u16::MAX) + 1
-        || [body_pos.len(), boots_pos.len(), garment.positions.len(),
-            body_tris.len(), boots_tris.len(), garment.triangles.len()]
+        || [body_pos.len(), boots_pos.len(), geometry.positions.len(),
+            body_tris.len(), boots_tris.len(), geometry.triangles.len()]
             .iter().any(|&len| len > crate::MAX_ELEMENTS)
     {
         return Err(PreviewError::Invalid("preview mesh or material count"));
     }
-    if garment.normals.len() != garment.positions.len()
-        || garment.tri_fabric.len() != garment.triangles.len()
+    if geometry.normals.len() != geometry.positions.len()
+        || geometry.tri_fabric.len() != geometry.triangles.len()
     {
         return Err(PreviewError::Invalid("garment normal or fabric column length"));
     }
-    if garment.tri_fabric.iter().any(|&fi| usize::from(fi) >= fabrics.len()) {
+    if geometry.tri_fabric.iter().any(|&fi| usize::from(fi) >= fabrics.len()) {
         return Err(PreviewError::Invalid("garment fabric index"));
     }
     // Build combined material table: garment fabrics [0..F], mannequin skin [F], boots [F+1].
@@ -135,14 +136,14 @@ pub fn render_studio_preview_png<'a>(
     // Convert garment mesh with per-triangle fabric roles.
     let mut g_p = Scratch::new(scratch);
     let mut g_n = Scratch::new(scratch);
-    for (&p, &n) in garment.positions.iter().zip(garment.normals.iter()) {
+    for (&p, &n) in geometry.positions.iter().zip(geometry.normals.iter()) {
         push(&mut g_p, preview_point(p)?)?;
         let unit = n.normalized().ok_or(PreviewError::Invalid("garment normal"))?;
         push(&mut g_n, preview_point(unit)?)?;
     }
     let mut g_parts = Scratch::new(scratch);
     let mut g_roles = Scratch::new(scratch);
-    for &fi in garment.tri_fabric.iter() {
+    for &fi in geometry.tri_fabric.iter() {
         push(&mut g_parts, PartId(2))?;
         push(&mut g_roles, MaterialRole(u32::from(fi)))?;
     }
@@ -151,7 +152,7 @@ pub fn render_studio_preview_png<'a>(
     for (positions, normals, triangles, parts, roles) in [
         (b_p.as_slice(), b_n.as_slice(), b_t.as_slice(), b_parts.as_slice(), b_roles.as_slice()),
         (bt_p.as_slice(), bt_n.as_slice(), bt_t.as_slice(), bt_parts.as_slice(), bt_roles.as_slice()),
-        (g_p.as_slice(), g_n.as_slice(), garment.triangles.as_slice(), g_parts.as_slice(), g_roles.as_slice()),
+        (g_p.as_slice(), g_n.as_slice(), geometry.triangles.as_slice(), g_parts.as_slice(), g_roles.as_slice()),
     ] {
         if triangles.is_empty() {
             continue;

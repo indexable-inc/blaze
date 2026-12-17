@@ -135,6 +135,7 @@
     "H326 Checked mesh, selector, triangulation, modeling and boolean accesses. Bounded polygon, subdivision and BVH work and guarded nonfinite area and volume conversions. Six-rule static audit only. No builds or tests ran.",
     "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
     "H364 replaced four discarded pop results, all Options. Static review only. No builds or tests ran.",
-    "H399 repository search found no external callers of blaze-cad-poly and no whole-port blockers. The blaze-cad-mesh weld and check bridge retains its existing signatures. Pack 1–4 FiniteF64 and FiniteF32 adoption for vertex and soup boundaries awaits blaze-std dependency wiring. Reviewed callers and allocation paths statically. Added counting-allocator coverage for ID exhaustion without running builds, checks or tests."
+    "H399 repository search found no external callers of blaze-cad-poly and no whole-port blockers. The blaze-cad-mesh weld and check bridge retains its existing signatures. Pack 1–4 FiniteF64 and FiniteF32 adoption for vertex and soup boundaries awaits blaze-std dependency wiring. Reviewed callers and allocation paths statically. Added counting-allocator coverage for ID exhaustion without running builds, checks or tests.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and tests remain edition-ready. No production casts, Deref implementations, unchecked indexing, unwrap or expect found."
   ]
 }

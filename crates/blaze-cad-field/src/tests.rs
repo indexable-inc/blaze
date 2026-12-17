@@ -20,7 +20,7 @@
 use core::fmt;
 
 use blaze_math::{Aabb3, Interval, Vec3};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape as Draw, check, controls};
 use blaze_units::{Angle, Length};
 
@@ -529,7 +529,7 @@ fn simplified(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let tape = tape_of(&g, root, alloc())?;
     let b = cell(t);
     let mut s = Scratch::new(alloc());
-    let (_, choices) = eval_box(&tape, &b, &mut s);
+    let (_, choices) = eval_box(&tape, &b, &mut s).map_err(harness)?;
     let small = simplify_with(&tape, choices, alloc(), plant).map_err(harness)?;
     for p in points_in(t, &b) {
         let full = eval_point(&tape, p, &mut s).unwrap();
@@ -1431,7 +1431,7 @@ fn region_key<P: Planted<CadPlant>>(plant: P, ra: i64, other: &Leaf) -> Result<c
     let tape = tape_of(&g, u.id(), alloc())?;
     let cell = Aabb3::new(Vec3::new(-0.062, -0.002, -0.002), Vec3::new(-0.058, 0.002, 0.002));
     let mut s = Scratch::new(alloc());
-    let (_, choices) = eval_box(&tape, &cell, &mut s);
+    let (_, choices) = eval_box(&tape, &cell, &mut s).map_err(harness)?;
     let small = simplify_with(&tape, choices, alloc(), plant).map_err(harness)?;
     Ok(small.digest())
 }
@@ -1530,7 +1530,7 @@ fn far_parts<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
             for k in 0..nz {
                 let c0 = Vec3::new(lo.x + f64::from(i) * side, lo.y + f64::from(j) * side, lo.z + f64::from(k) * side);
                 let cell = Aabb3::new(c0, c0 + Vec3::splat(side));
-                let (iv, choices) = eval_box(&tape, &cell, &mut s);
+                let (iv, choices) = eval_box(&tape, &cell, &mut s).map_err(harness)?;
                 if !(iv.lo() <= 0.0 && iv.hi() >= 0.0) {
                     continue;
                 }
@@ -1609,8 +1609,8 @@ fn far_parts_drop_out_of_cells_controls() {
 // ---- 13. tapes round trip -------------------------------------------------------------------------------
 
 #[test]
-fn field_allocations_propagate_each_refusal_and_release_partial_buffers() {
-    use blaze_own::{AllocFailure, Erased, testing::every_failure};
+fn field_allocations_propagate_each_refusal_and_release_partial_buffers() -> Result<(), CadError> {
+    use blaze_own::{Erased, testing::every_failure};
 
     let make_sphere = |g: &mut Graph<'_>| g.sphere(SphereOpts { radius: nm(5_000_000), name: Some("test"), .. });
     let construction = every_failure(&alloc(), |failing| -> Result<(), CadError> {
@@ -1625,21 +1625,26 @@ fn field_allocations_propagate_each_refusal_and_release_partial_buffers() {
     assert!(construction.unwrap() > 0);
 
     let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
-    let sphere = make_sphere(&mut g).unwrap();
+    let sphere = make_sphere(&mut g)?;
+    // Exercise both register growth and the separate choice buffer in eval_box.
+    let shifted = g.place(sphere, Placement::shift(nm(6_000_000), Length::ZERO, Length::ZERO))?;
+    let pair = g.union(sphere, shifted)?;
     let lowering = every_failure(&alloc(), |failing| {
         let erased = Erased::new(failing);
-        compile(&g, sphere.id(), CompileOpts { alloc: erased.handle(), .. }).map(drop)
+        compile(&g, pair.id(), CompileOpts { alloc: erased.handle(), .. }).map(drop)
     });
     assert!(lowering.unwrap() > 0);
 
-    let tape = compile(&g, sphere.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let tape = compile(&g, pair.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(tape.sites() > 0);
     let evaluation = every_failure(&alloc(), |failing| -> Result<(), AllocFailure> {
         let erased = Erased::new(failing);
         let alloc = erased.handle();
         let mut scratch = Scratch::new(alloc);
         eval_point(&tape, Vec3::ZERO, &mut scratch)?;
         eval_grad(&tape, Vec3::ZERO, &mut scratch)?;
-        crate::eval_box_with(&tape, &tape.aabb(), &mut scratch, NoPlant)?;
+        let (_, choices) = eval_box(&tape, &tape.aabb(), &mut scratch)?;
+        assert!(!choices.as_slice().is_empty());
         let mut bytes = with alloc = alloc { crate::work_vec::<u8>(0)? };
         with alloc = alloc { bytes.try_push(7).map_err(|err| err.why)? };
         let encoded = with alloc = alloc { tape.encode(&mut bytes) };
@@ -1649,6 +1654,7 @@ fn field_allocations_propagate_each_refusal_and_release_partial_buffers() {
         encoded
     });
     assert!(evaluation.unwrap() > 0);
+    Ok(())
 }
 
 #[test]
@@ -1842,7 +1848,7 @@ fn eval_grads_rejects_mismatched_lengths() {
 // ---- 15. zero-overhead scratch reuse ------------------------------------------------------------------
 
 #[test]
-fn scratch_reuse_matches_fresh_across_varied_tapes() {
+fn scratch_reuse_matches_fresh_across_varied_tapes() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
     let small_s = g.sphere(SphereOpts { radius: nm(5_000_000), .. }).unwrap();
     let mut big_parts = test_vec([]);
@@ -1887,11 +1893,12 @@ fn scratch_reuse_matches_fresh_across_varied_tapes() {
                 assert!(same_bits(v1[i], v2[i]) && same_bits(g1[i].x, g2[i].x) && same_bits(g1[i].y, g2[i].y) && same_bits(g1[i].z, g2[i].z));
             }
         }
-        let (iv1, ch1) = eval_box(tape, &b, &mut reused);
-        let (iv2, ch2) = eval_box(tape, &b, &mut fresh);
+        let (iv1, ch1) = eval_box(tape, &b, &mut reused)?;
+        let (iv2, ch2) = eval_box(tape, &b, &mut fresh)?;
         assert!(same_bits(iv1.lo(), iv2.lo()) && same_bits(iv1.hi(), iv2.hi()));
         assert_eq!(ch1.as_slice(), ch2.as_slice());
     }
+    Ok(())
 }
 
 // ---- 16. balanced CSG combinators ---------------------------------------------------------------------
@@ -2061,7 +2068,7 @@ fn gyroid_prop(t: &Draw) -> R {
 
     // Interval containment over random box.
     let b = cell(t);
-    let (iv, _) = eval_box(&tape, &b, &mut sc);
+    let (iv, _) = eval_box(&tape, &b, &mut sc).map_err(harness)?;
     for p in points_in(t, &b) {
         let v = eval_point(&tape, p, &mut sc).unwrap();
         if !iv.contains(v) {
@@ -2279,7 +2286,7 @@ fn distance_between_aabb_lb_and_early_stops() {
 // ---- 19. Grid3 coarse min-max block summary -----------------------------------------------------------
 
 #[test]
-fn grid3_coarse_summary_sound_and_round_trips() {
+fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
     // Build a non-multiple-of-4 grid (29 x 25 x 33) sampling a sphere SDF so both 4^3 and 16^3
     // block summaries exercise partial tail blocks and full blocks.
     let dims = [29u32, 25u32, 33u32];
@@ -2329,8 +2336,8 @@ fn grid3_coarse_summary_sound_and_round_trips() {
         Aabb3::new(Vec3::new(0.02, 0.02, 0.02), Vec3::new(0.03, 0.03, 0.03)),
     ];
     for b in &boxes {
-        let (iv, _) = eval_box(&tape, b, &mut sc);
-        let (iv_dec, _) = eval_box(&decoded, b, &mut sc);
+        let (iv, _) = eval_box(&tape, b, &mut sc)?;
+        let (iv_dec, _) = eval_box(&decoded, b, &mut sc)?;
         assert!(same_bits(iv.lo(), iv_dec.lo()) && same_bits(iv.hi(), iv_dec.hi()));
         // Check all 8 corners + centre + intermediate samples lie inside the coarse interval.
         for c in b.corners().into_iter().chain(core::iter::once(b.center())) {
@@ -2354,12 +2361,13 @@ fn grid3_coarse_summary_sound_and_round_trips() {
             assert!(same_bits(sg.x, grads[i].x) && same_bits(sg.y, grads[i].y) && same_bits(sg.z, grads[i].z));
         }
     }
+    Ok(())
 }
 
 // ---- 20. rail-guided lofts, variable blends/offsets, and frame sweeps ---------------------------------
 
-fn check_box_contains_samples(tape: &Tape<'_>, b: &Aabb3, sc: &mut Scratch<'_>) {
-    let (iv, _) = eval_box(tape, b, sc);
+fn check_box_contains_samples(tape: &Tape<'_>, b: &Aabb3, sc: &mut Scratch<'_>) -> Result<(), AllocFailure> {
+    let (iv, _) = eval_box(tape, b, sc)?;
     let c = b.center();
     for p in b.corners().into_iter().chain(core::iter::once(c)) {
         let v = eval_point(tape, p, sc).unwrap();
@@ -2371,6 +2379,7 @@ fn check_box_contains_samples(tape: &Tape<'_>, b: &Aabb3, sc: &mut Scratch<'_>) 
         let v = eval_point(tape, q, sc).unwrap();
         assert!(iv.contains(v), "interior point {q:?} value {v} escaped box interval {iv:?} for {b:?}");
     }
+    Ok(())
 }
 
 fn check_grad_matches_fd(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) {
@@ -2395,7 +2404,7 @@ fn check_grad_matches_fd(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) {
 }
 
 #[test]
-fn guided_loft_rails_continuity_and_invariants() {
+fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
     let p_circ = g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(10.0) }, .. }).unwrap();
     let p_rrect = g
@@ -2472,7 +2481,7 @@ fn guided_loft_rails_continuity_and_invariants() {
         Aabb3::new(Vec3::new(0.040, 0.040, 0.040), Vec3::new(0.060, 0.060, 0.060)),
     ];
     for b in &test_boxes {
-        check_box_contains_samples(&tape, b, &mut sc);
+        check_box_contains_samples(&tape, b, &mut sc)?;
     }
 
     // SIMD lane parity (`eval_points` and `eval_grads` match scalar bit-for-bit).
@@ -2561,7 +2570,7 @@ fn guided_loft_rails_continuity_and_invariants() {
     let t_tw = compile(&g, twisted.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
     // Centerline at z = 50 mm is shifted to x = 4 mm (inside the solid).
     assert!(eval_point(&t_tw, Vec3::new(0.004, 0.0, 0.050), &mut sc).unwrap() < 0.0);
-    check_box_contains_samples(&t_tw, &Aabb3::new(Vec3::new(-0.015, -0.015, -0.002), Vec3::new(0.025, 0.015, 0.020)), &mut sc);
+    check_box_contains_samples(&t_tw, &Aabb3::new(Vec3::new(-0.015, -0.015, -0.002), Vec3::new(0.025, 0.015, 0.020)), &mut sc)?;
 
     // Validation errors.
     assert!(matches!(
@@ -2580,10 +2589,11 @@ fn guided_loft_rails_continuity_and_invariants() {
         g.guided_loft(GuidedLoftOpts { stations: &stations, side_rail: Some(GuideRail { points: &bad_rail }), .. }),
         Err(CadError::Argument { kind: NodeKind::GuidedLoft, arg: "side_rail", .. })
     ));
+    Ok(())
 }
 
 #[test]
-fn variable_blends_and_offsets_selective_and_sound() {
+fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
     let box_a = g.cuboid(BoxOpts { size: [Length::mm(40.0), Length::mm(10.0), Length::mm(40.0)], .. }).unwrap();
     let box_b = g.cuboid(BoxOpts { size: [Length::mm(10.0), Length::mm(40.0), Length::mm(40.0)], .. }).unwrap();
@@ -2724,7 +2734,7 @@ fn variable_blends_and_offsets_selective_and_sound() {
     ];
     for tape in [&t_round, &t_diff, &t_chamf, &t_grow, &t_erode] {
         for b in &probe_boxes {
-            check_box_contains_samples(tape, b, &mut sc);
+            check_box_contains_samples(tape, b, &mut sc)?;
         }
         for &p in &probe_pts {
             check_grad_matches_fd(tape, p, &mut sc);
@@ -2747,10 +2757,11 @@ fn variable_blends_and_offsets_selective_and_sound() {
         ),
         Err(CadError::Argument { kind: NodeKind::VariableSmoothBoolean, arg: "fade", .. })
     ));
+    Ok(())
 }
 
 #[test]
-fn sweep_frames_tapered_channel_and_circular_bead() {
+fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
     let r = 0.050; // 50 mm radius quarter-circle helical arc
     let n = 9usize;
@@ -2813,8 +2824,8 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
     seg_check(7, 0.0020, 0.0040, 0.0035, 0.0060);
 
     // Interval soundness over boxes along the swept channel.
-    check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(0.044, -0.005, -0.004), Vec3::new(0.056, 0.015, 0.006)), &mut sc);
-    check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)), &mut sc);
+    check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(0.044, -0.005, -0.004), Vec3::new(0.056, 0.015, 0.006)), &mut sc)?;
+    check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)), &mut sc)?;
 
     // Closed circular bead with smooth joins around a 6-frame ring.
     let mut ring = with alloc = alloc() { crate::work_vec(6).unwrap() };
@@ -2848,7 +2859,7 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
         assert!(eval_point(&t_bead, a, &mut sc).unwrap() < 0.0);
         assert!(eval_point(&t_bead, (a + b) * 0.5, &mut sc).unwrap() < 0.0);
     }
-    check_box_contains_samples(&t_bead, &Aabb3::new(Vec3::new(0.020, -0.010, -0.006), Vec3::new(0.036, 0.010, 0.006)), &mut sc);
+    check_box_contains_samples(&t_bead, &Aabb3::new(Vec3::new(0.020, -0.010, -0.006), Vec3::new(0.036, 0.010, 0.006)), &mut sc)?;
 
     // Exercise HalfRound, VGroove, and Rectangular cross sections.
     for sec in [
@@ -2879,6 +2890,7 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
         g.sweep_frames(SweepFramesOpts { frames: &frames[..2], closed: true, .. }),
         Err(CadError::Argument { kind: NodeKind::SweepFrames, arg: "frames", .. })
     ));
+    Ok(())
 }
 
 #[test]
@@ -3209,7 +3221,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
 }
 
 #[test]
-fn text3d_watertight_emboss_and_engrave() {
+fn text3d_watertight_emboss_and_engrave() -> Result<(), AllocFailure> {
     let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
     let mut sc = Scratch::new(alloc());
 
@@ -3244,7 +3256,7 @@ fn text3d_watertight_emboss_and_engrave() {
     assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0), &mut sc).unwrap() < 0.0);
     assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0009), &mut sc).unwrap() < 0.0);
     assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0011), &mut sc).unwrap() > 0.0);
-    check_box_contains_samples(&ti, &Aabb3::new(Vec3::new(-0.005, -0.006, -0.002), Vec3::new(0.005, 0.006, 0.002)), &mut sc);
+    check_box_contains_samples(&ti, &Aabb3::new(Vec3::new(-0.005, -0.006, -0.002), Vec3::new(0.005, 0.006, 0.002)), &mut sc)?;
 
     // Emboss and engrave onto a plate cleanly.
     let plate = g
@@ -3273,4 +3285,5 @@ fn text3d_watertight_emboss_and_engrave() {
         g.text3d(crate::Text3dOpts { text: "   ", height: Length::mm(10.0), depth: Length::mm(2.0), .. }),
         Err(CadError::Argument { kind: NodeKind::Text3d, arg: "text", .. })
     ));
+    Ok(())
 }

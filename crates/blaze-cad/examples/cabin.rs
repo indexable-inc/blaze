@@ -161,9 +161,9 @@ fn main() -> Result<(), String> {
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     println!("=== Blaze CAD Game-Asset Cabin Report ({build_ms:.1} ms) ===");
-    print!("{}", Shown(&asset.report));
+    print!("{}", Shown(&asset.get().report));
 
-    write_out("cabin.glb", &asset.glb[..])?;
+    write_out("cabin.glb", asset.get().glb.as_slice())?;
 
     // WYSIWYG previews rendered directly from the ACTUAL exported, decimated, GPU-ready meshes!
     let view = View {
@@ -190,7 +190,7 @@ fn main() -> Result<(), String> {
         MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. },
     ).map_err(|e| format!("render mesh: {e:?}"))?;
     let mesh_png = png(&mesh_pic).map_err(|e| format!("encode mesh PNG: {e:?}"))?;
-    write_out("cabin_mesh.png", &mesh_png[..])?;
+    write_out("cabin_mesh.png", mesh_png.as_slice())?;
 
     let wire_pic = asset.preview(
         &MATERIALS,
@@ -204,7 +204,7 @@ fn main() -> Result<(), String> {
         },
     ).map_err(|e| format!("render wireframe: {e:?}"))?;
     let wire_png = png(&wire_pic).map_err(|e| format!("encode wireframe PNG: {e:?}"))?;
-    write_out("cabin_wireframe.png", &wire_png[..])?;
+    write_out("cabin_wireframe.png", wire_png.as_slice())?;
 
     let parts_pic = asset.preview_part_colors(
         view,
@@ -216,13 +216,13 @@ fn main() -> Result<(), String> {
         },
     ).map_err(|e| format!("render parts: {e:?}"))?;
     let parts_png = png(&parts_pic).map_err(|e| format!("encode parts PNG: {e:?}"))?;
-    write_out("cabin_parts.png", &parts_png[..])?;
+    write_out("cabin_parts.png", parts_png.as_slice())?;
     let preview_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     println!(
         "Wrote {} ({} bytes, {} tris) + 3 exported-mesh previews in {preview_ms:.1} ms",
         dir.join("cabin.glb").display(),
-        asset.glb.len(),
+        asset.get().glb.len(),
         asset.triangles(),
     );
     Ok(())

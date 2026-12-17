@@ -171,17 +171,16 @@ impl<'a, T: DropWith<Alloc<'a>>> Owned<'a, T> {
     }
 }
 
-impl<T> core::ops::Deref for Owned<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
+impl<T> Owned<'_, T> {
+    /// Borrow the result without letting its storage escape the release grant.
+    pub fn get(&self) -> &T {
         &self.storage.0
     }
 }
 
 impl<T: core::fmt::Debug> core::fmt::Debug for Owned<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&**self, f)
+        core::fmt::Debug::fmt(self.get(), f)
     }
 }
 
@@ -272,8 +271,9 @@ fn trunc_i64(value: f64) -> i64 {
     }
 }
 
-// Both halves and the power-of-two scaling are exact. Only the addition rounds.
-fn u64_f64(value: u64) -> f64 {
+/// Convert a 64-bit count for reporting. Both halves and the power-of-two
+/// scaling are exact. Only the addition rounds.
+pub fn u64_f64(value: u64) -> f64 {
     let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
     let hi = u32::from_le_bytes([e, f, g, h]);
     let lo = u32::from_le_bytes([a, b, c, d]);

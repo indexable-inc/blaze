@@ -4,43 +4,27 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, cap};
 use blaze_text::{Put, Writes};
 
-/// Writers borrow guarded storage. Only the standalone PNG benchmark
-/// requires an allocator-carrying result.
-enum Buffer<'b, 'a> {
-    Guarded(&'b mut cap::Vec<u8>, Alloc<'a>),
-    Legacy(&'b mut Vec<u8, Alloc<'a>>),
-}
-
 pub(crate) struct Bytes<'b, 'a> {
-    buf: Buffer<'b, 'a>,
+    buf: &'b mut cap::Vec<u8>,
+    alloc: Alloc<'a>,
     status: Result<(), AllocFailure>,
 }
 
 impl<'b, 'a> Bytes<'b, 'a> {
     pub(crate) fn new(buf: &'b mut cap::Vec<u8>, alloc: Alloc<'a>) -> Self {
-        Self { buf: Buffer::Guarded(buf, alloc), status: Ok(()) }
-    }
-
-    pub(crate) fn legacy(buf: &'b mut Vec<u8, Alloc<'a>>) -> Self {
-        Self { buf: Buffer::Legacy(buf), status: Ok(()) }
+        Self { buf, alloc, status: Ok(()) }
     }
 
     pub(crate) fn reserve(&mut self, size: usize) -> Result<(), AllocFailure> {
-        match &mut self.buf {
-            Buffer::Guarded(buf, alloc) => with alloc = *alloc { buf.try_reserve_exact(size) },
-            Buffer::Legacy(buf) => buf.try_reserve_exact(size),
-        }
+        with alloc = self.alloc { self.buf.try_reserve_exact(size) }
     }
 
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
         if self.status.is_ok() {
-            self.status = match &mut self.buf {
-                Buffer::Guarded(buf, alloc) => with alloc = *alloc { buf.try_extend_from_slice(bytes) },
-                Buffer::Legacy(buf) => buf.try_extend_from_slice(bytes),
-            };
+            self.status = with alloc = self.alloc { self.buf.try_extend_from_slice(bytes) };
         }
     }
 

@@ -492,7 +492,7 @@ pub enum Choice {
 }
 
 /// One [`Choice`] per choice site of a tape, in instruction order, held in the scratch that
-/// [`eval_box`] wrote them to (a box allocates nothing).
+/// [`eval_box`] wrote them to. Subsequent boxes on the same tape reuse the storage.
 #[derive(Clone, Copy)]
 pub struct Choices<'c> {
     of: &'c [Choice],
@@ -518,19 +518,9 @@ impl<'c> Choices<'c> {
 const ULPS: f64 = 64.0 * f64::EPSILON;
 
 /// The interval of the field over `b`, and the choices it decides.
-/// Scratch growth can panic on allocation failure. Use [`eval_box_with`]
-/// with [`NoPlant`] to receive the allocation error instead.
-pub fn eval_box<'s>(t: &Tape<'_>, b: &Aabb3, s: &'s mut Scratch<'_>) -> (Interval, Choices<'s>) {
-    let buffers = &mut *s.buffers;
-    let need = idx(t.regs.min(u32::from(u16::MAX) + 1));
-    buffers.choices.clear();
-    with alloc = buffers.alloc {
-        if buffers.boxes.len() < need {
-            buffers.boxes.resize(need, Interval::point(0.0));
-        }
-        buffers.choices.reserve(idx(t.sites));
-    }
-    run_box(t, b, s, NoPlant, &mut |_, _| {})
+/// Returns the allocation error if scratch storage cannot grow.
+pub fn eval_box<'s>(t: &Tape<'_>, b: &Aabb3, s: &'s mut Scratch<'_>) -> Result<(Interval, Choices<'s>), AllocFailure> {
+    eval_box_with(t, b, s, NoPlant)
 }
 
 /// [`eval_box`] through the plant seam.
@@ -546,24 +536,12 @@ pub(crate) fn eval_box_each<'s>(
     plant: impl Planted<CadPlant>,
     seen: &mut impl FnMut(usize, Interval),
 ) -> Result<(Interval, Choices<'s>), AllocFailure> {
-    let buffers = &mut *s.buffers;
-    buffers.choices.clear();
-    with alloc = buffers.alloc {
-        ensure(&mut buffers.boxes, t.regs, Interval::point(0.0))?;
-        buffers.choices.try_reserve(idx(t.sites))?;
-    }
-    Ok(run_box(t, b, s, plant, seen))
-}
-
-// Both entry points reserve exactly one choice per Min, Max or Select.
-fn run_box<'s>(
-    t: &Tape<'_>,
-    b: &Aabb3,
-    s: &'s mut Scratch<'_>,
-    plant: impl Planted<CadPlant>,
-    seen: &mut impl FnMut(usize, Interval),
-) -> (Interval, Choices<'s>) {
     let s = &mut *s.buffers;
+    s.choices.clear();
+    with alloc = s.alloc {
+        ensure(&mut s.boxes, t.regs, Interval::point(0.0))?;
+        s.choices.try_reserve(idx(t.sites))?;
+    }
     let inward = plant.has(CadPlant::IntervalNotOutward);
     let alloc = s.alloc;
     let ch = &mut s.choices;
@@ -571,7 +549,7 @@ fn run_box<'s>(
     let regs = &mut s.boxes;
     for (j, ri) in t.buffers.prog.iter().enumerate() {
         let Some(([a, bb, c, d], [k0, k1, k2, k3, k4, k5], dst)) = operands(t, ri, regs) else {
-            return (Interval::ENTIRE, Choices::of(&[]));
+            return Ok((Interval::ENTIRE, Choices::of(&[])));
         };
         let v = match ri.op {
             Op::X => bx,
@@ -604,7 +582,7 @@ fn run_box<'s>(
                 } else {
                     Choice::Both
                 };
-                with alloc = alloc { ch.push(choice) };
+                with alloc = alloc { ch.try_push(choice).map_err(|err| err.why)? };
                 a.min(bb)
             }
             Op::Max => {
@@ -615,7 +593,7 @@ fn run_box<'s>(
                 } else {
                     Choice::Both
                 };
-                with alloc = alloc { ch.push(choice) };
+                with alloc = alloc { ch.try_push(choice).map_err(|err| err.why)? };
                 a.max(bb)
             }
             Op::Select => {
@@ -626,7 +604,7 @@ fn run_box<'s>(
                 } else {
                     Choice::Both
                 };
-                with alloc = alloc { ch.push(choice) };
+                with alloc = alloc { ch.try_push(choice).map_err(|err| err.why)? };
                 Interval::select_lt(a, bb, c, d)
             }
             Op::Atan2 => a.atan2(bb),
@@ -642,16 +620,16 @@ fn run_box<'s>(
             }
             Op::Path2 => {
                 let Some((_, rows)) = rows(t, ri) else {
-                    return (Interval::ENTIRE, Choices::of(&[]));
+                    return Ok((Interval::ENTIRE, Choices::of(&[])));
                 };
                 path_box(rows, a, bb)
             }
             Op::Grid3 => {
                 let Some((tb, vals)) = rows(t, ri) else {
-                    return (Interval::ENTIRE, Choices::of(&[]));
+                    return Ok((Interval::ENTIRE, Choices::of(&[])));
                 };
                 let Some(sum) = t.buffers.grid_summaries.get(idx(ri.extra)) else {
-                    return (Interval::ENTIRE, Choices::of(&[]));
+                    return Ok((Interval::ENTIRE, Choices::of(&[])));
                 };
                 grid_box(&tb.head, vals, sum, &t.buffers.grid_blocks, [a, bb, c])
             }
@@ -660,8 +638,8 @@ fn run_box<'s>(
         seen(j, v);
     }
     match output(t, regs) {
-        Some(out) => (out, Choices { of: &s.choices }),
-        None => (Interval::ENTIRE, Choices::of(&[])),
+        Some(out) => Ok((out, Choices { of: ch })),
+        None => Ok((Interval::ENTIRE, Choices::of(&[]))),
     }
 }
 
@@ -1265,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn chunked_points_grads_and_simplify_match_scalar_bits() {
+    fn chunked_points_grads_and_simplify_match_scalar_bits() -> Result<(), AllocFailure> {
         let a = blaze_own::testing::heap().alloc();
         let mut g = Graph::new(GraphOpts { alloc: a, .. });
         let s = g.sphere(SphereOpts { radius: Length::nm(10_000_000), .. }).unwrap().weaken::<Bound>();
@@ -1329,11 +1307,12 @@ mod tests {
 
         // Simplify over a box well inside the sphere's side must agree bit-for-bit with full tape.
         let region = Aabb3::new(Vec3::new(-0.005, -0.005, -0.005), Vec3::new(0.005, 0.005, 0.005));
-        let (_iv, choices) = eval_box(&tape, &region, &mut scratch);
+        let (_iv, choices) = eval_box(&tape, &region, &mut scratch)?;
         let simp = simplify(&tape, choices, a).unwrap();
         let probe = Vec3::new(0.001, -0.002, 0.003);
         let full_v = eval_point(&tape, probe, &mut scratch).unwrap();
         let simp_v = eval_point(&simp, probe, &mut scratch).unwrap();
         assert!(full_v.to_bits() == simp_v.to_bits(), "simplified tape must match full tape bits");
+        Ok(())
     }
 }

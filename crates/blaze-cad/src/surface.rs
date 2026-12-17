@@ -2170,9 +2170,9 @@ impl BakedMaps<'_> {
     #[inline]
     pub fn as_material_maps(&self, normal_scale: f64) -> MaterialMaps<'_> {
         MaterialMaps {
-            base_colour: Some(self.base_colour.as_texture_map()),
-            metallic_roughness: Some(self.metallic_roughness.as_texture_map()),
-            normal: Some(self.normal.as_texture_map()),
+            base_colour: Some(self.base_colour.get().as_texture_map()),
+            metallic_roughness: Some(self.metallic_roughness.get().as_texture_map()),
+            normal: Some(self.normal.get().as_texture_map()),
             normal_scale,
         }
     }

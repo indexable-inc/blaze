@@ -137,10 +137,12 @@ impl From<AllocFailure> for PngError {
     }
 }
 
-pub fn png<'a>(image: Image<'_>, opts: PngOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, PngError> {
-    let mut out = Vec::new_in(opts.alloc);
-    write_png(image, opts, NoPlant, Bytes::legacy(&mut out))?;
-    Ok(out)
+/// Encode an image and release its bytes through the output allocator when the guard drops.
+pub fn png<'a>(
+    image: Image<'_>,
+    opts: PngOpts<'a, '_>,
+) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'a>>, PngError> {
+    Ok(crate::guard(png_planted(image, opts, NoPlant)?, opts.alloc))
 }
 
 /// One row and the row above it (zeros above the first), `bpp` bytes per pixel.

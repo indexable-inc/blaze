@@ -1677,7 +1677,22 @@ kernel void silicon_saxpy(
 
     impl Drop for ArchiveDir {
         fn drop(&mut self) {
-            let _ = self.remove();
+            if let Err(err) = self.remove() {
+                // The success path checks remove explicitly. During unwinding,
+                // report cleanup failures without triggering a second panic.
+                let msg = ErrorMsg::from_fmt(format_args!("archive cleanup failed: {}\n", err.as_str()));
+                let mut bytes = msg.as_str().as_bytes();
+                while !bytes.is_empty() {
+                    // SAFETY: write borrows this live slice only for the call.
+                    let n = unsafe { objc::write(2, bytes.as_ptr().cast(), bytes.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                    let Ok(count) = usize::try_from(n) else { break };
+                    let Some(rest) = bytes.get(count..) else { break };
+                    bytes = rest;
+                }
+            }
         }
     }
 

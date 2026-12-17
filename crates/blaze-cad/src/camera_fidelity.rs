@@ -222,7 +222,7 @@ impl DropWith<Alloc<'_>> for CameraFidelityRows {
 
 impl CameraFidelityReport<'_> {
     pub fn rows(&self) -> &CameraFidelityRows {
-        &self.rows
+        self.rows.get()
     }
 }
 

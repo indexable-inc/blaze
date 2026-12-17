@@ -52,26 +52,27 @@ pub struct RemeshReport {
     pub edges_split: u32,
     /// Number of newly created midpoint vertices appended to `mesh`.
     pub new_verts: u32,
-    /// Net number of newly added triangles in `mesh.triangles`.
+    /// Net number of newly added triangles in `mesh.get().triangles`.
     pub new_tris: u32,
 }
 
 fn validate_remesh(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
-    mesh.validate_topology(patterns)?;
+    let columns = mesh.get();
+    columns.validate_topology(patterns)?;
     // Bound fourth-order squared cross products, including accumulation at a welded root.
-    if mesh.pos.iter().chain(mesh.init_pos.iter()).any(|&p| !(p.dot(p) <= 1e140))
-        || mesh.normals.iter().any(|&p| !p.dot(p).is_finite())
-        || mesh.rest_uv_m.iter().chain(mesh.panel_st.iter()).any(|&p| !(p.dot(p) <= 1e140))
-        || mesh.seam_depth_m.iter().any(|&d| !d.is_finite())
-        || mesh.inv_mass.iter().any(|&m| !m.is_finite() || m < 0.0)
+    if columns.pos.iter().chain(columns.init_pos.iter()).any(|&p| !(p.dot(p) <= 1e140))
+        || columns.normals.iter().any(|&p| !p.dot(p).is_finite())
+        || columns.rest_uv_m.iter().chain(columns.panel_st.iter()).any(|&p| !(p.dot(p) <= 1e140))
+        || columns.seam_depth_m.iter().any(|&d| !d.is_finite())
+        || columns.inv_mass.iter().any(|&m| !m.is_finite() || m < 0.0)
     {
         return Err(Mesh2DError::InvalidInput { what: "remesh geometry or mass" });
     }
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        let uv = at(&mesh.rest_uv_m, idx(a))?;
-        let det = (at(&mesh.rest_uv_m, idx(b))? - uv).cross(at(&mesh.rest_uv_m, idx(c))? - uv);
-        let fabric = usize::from(at(&mesh.tri_fabric, ti)?);
-        let density = patterns.fabrics.get(fabric).ok_or(Mesh2DError::InvalidTopology)?.density_kg_m2();
+    for (ti, &[a, b, c]) in columns.triangles.iter().enumerate() {
+        let uv = at(&columns.rest_uv_m, idx(a))?;
+        let det = (at(&columns.rest_uv_m, idx(b))? - uv).cross(at(&columns.rest_uv_m, idx(c))? - uv);
+        let fabric = usize::from(at(&columns.tri_fabric, ti)?);
+        let density = patterns.get().fabrics.get(fabric).ok_or(Mesh2DError::InvalidTopology)?.density_kg_m2();
         // Keep the smallest accepted child mass positive and the largest welded sum finite.
         if det.abs() <= 1e-12 || !(density >= 1e-140 && density <= 1e140) {
             return Err(Mesh2DError::InvalidInput { what: "remesh rest triangle or fabric density" });
@@ -79,18 +80,18 @@ fn validate_remesh(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<()
     }
     // Splitting preserves triangle order, so panel ranges can be rebuilt with a prefix sum.
     let mut cursor = 0usize;
-    for (index, panel) in mesh.panels.iter().enumerate() {
+    for (index, panel) in columns.panels.iter().enumerate() {
         if idx(panel.tri_start) != cursor {
             return Err(Mesh2DError::InvalidTopology);
         }
         let end = cursor.checked_add(idx(panel.tri_count)).ok_or(Mesh2DError::SizeOverflow)?;
-        let ids = mesh.tri_panel.get(cursor..end).ok_or(Mesh2DError::InvalidTopology)?;
+        let ids = columns.tri_panel.get(cursor..end).ok_or(Mesh2DError::InvalidTopology)?;
         if ids.iter().any(|&id| usize::from(id) != index) {
             return Err(Mesh2DError::InvalidTopology);
         }
         cursor = end;
     }
-    if cursor != mesh.triangles.len() {
+    if cursor != columns.triangles.len() {
         return Err(Mesh2DError::InvalidTopology);
     }
     Ok(())
@@ -141,14 +142,14 @@ fn recompute_rest_mechanics_preserving_pins(
     patterns: &PatternSet<'_>,
     scratch: Alloc<'_>,
 ) -> Result<(), Mesh2DError> {
-    let n_verts = mesh.pos.len();
+    let n_verts = mesh.get().pos.len();
     let mut root_pinned = Scratch::<bool>::new(scratch);
     let mut root_mass = Scratch::<f64>::new(scratch);
     for _ in 0..n_verts {
         push(&mut root_pinned, false)?;
         push(&mut root_mass, 0.0f64)?;
     }
-    for (&mass, &root) in mesh.inv_mass.iter().zip(mesh.weld_rep.iter()) {
+    for (&mass, &root) in mesh.get().inv_mass.iter().zip(mesh.get().weld_rep.iter()) {
         if mass <= 0.0 {
             *at_mut(root_pinned.as_mut_slice(), idx(root))? = true;
         }
@@ -186,8 +187,8 @@ fn raw_edge_exists(edges: &[HalfEdge], u: u32, v: u32) -> bool {
 }
 
 fn welded_position(mesh: &ClothMesh<'_>, vertex: u32) -> Result<Vec3, Mesh2DError> {
-    let root = at(&mesh.weld_rep, idx(vertex))?;
-    at(&mesh.pos, idx(root))
+    let root = at(&mesh.get().weld_rep, idx(vertex))?;
+    at(&mesh.get().pos, idx(root))
 }
 
 /// Deterministically flip interior manifold edges `(v0, v1)` shared by two same-panel, same-fabric
@@ -201,12 +202,12 @@ pub fn flip_fold_edges(
     scratch: Alloc<'_>,
 ) -> Result<u32, Mesh2DError> {
     validate_remesh(mesh, patterns)?;
-    let n_tris = mesh.triangles.len();
+    let n_tris = mesh.get().triangles.len();
     if n_tris < 2 {
         return Ok(0);
     }
 
-    let edges = collect_half_edges(&mesh.triangles, None, scratch)?;
+    let edges = collect_half_edges(&mesh.get().triangles, None, scratch)?;
     let mut tri_touched = Scratch::<bool>::new(scratch);
     for _ in 0..n_tris {
         push(&mut tri_touched, false)?;
@@ -221,8 +222,8 @@ pub fn flip_fold_edges(
             && e0.v0 == e1.v1
             && e0.v1 == e1.v0
             && e0.opp != e1.opp
-            && at(&mesh.tri_panel, t0)? == at(&mesh.tri_panel, t1)?
-            && at(&mesh.tri_fabric, t0)? == at(&mesh.tri_fabric, t1)?
+            && at(&mesh.get().tri_panel, t0)? == at(&mesh.get().tri_panel, t1)?
+            && at(&mesh.get().tri_fabric, t0)? == at(&mesh.get().tri_fabric, t1)?
         {
             let v0 = e0.v0;
             let v1 = e0.v1;
@@ -231,10 +232,10 @@ pub fn flip_fold_edges(
 
             // Never introduce a duplicate edge that already exists in the mesh.
             if !raw_edge_exists(edges.as_slice(), v2, v3) {
-                let u0 = at(&mesh.rest_uv_m, idx(v0))?;
-                let u1 = at(&mesh.rest_uv_m, idx(v1))?;
-                let u2 = at(&mesh.rest_uv_m, idx(v2))?;
-                let u3 = at(&mesh.rest_uv_m, idx(v3))?;
+                let u0 = at(&mesh.get().rest_uv_m, idx(v0))?;
+                let u1 = at(&mesh.get().rest_uv_m, idx(v1))?;
+                let u2 = at(&mesh.get().rest_uv_m, idx(v2))?;
+                let u3 = at(&mesh.get().rest_uv_m, idx(v3))?;
 
                 // Preserve exact panel winding orientation (`flip_normal` panels have negative 2D det).
                 let area_old0 = (u1 - u0).cross(u2 - u0);
@@ -302,8 +303,8 @@ pub fn adaptive_refine_cloth(
     if !opts.curvature_rad_threshold.is_finite() || !opts.compression_threshold.is_finite() {
         return Err(Mesh2DError::InvalidInput { what: "remesh thresholds" });
     }
-    let orig_verts = u32::try_from(mesh.pos.len())?;
-    let orig_tris = u32::try_from(mesh.triangles.len())?;
+    let orig_verts = u32::try_from(mesh.get().pos.len())?;
+    let orig_tris = u32::try_from(mesh.get().triangles.len())?;
 
     if orig_tris == 0 {
         return Ok(RemeshReport::default());
@@ -318,7 +319,7 @@ pub fn adaptive_refine_cloth(
     let mut new_tris = 0u32;
 
     if opts.max_splits > 0 {
-        let half_edges = collect_half_edges(&mesh.triangles, None, scratch)?;
+        let half_edges = collect_half_edges(&mesh.get().triangles, None, scratch)?;
 
         #[derive(Clone, Copy)]
         struct SplitCandidate {
@@ -336,16 +337,16 @@ pub fn adaptive_refine_cloth(
             let t1 = idx(e1.tri);
             let lo = idx(e0.lo);
             let hi = idx(e0.hi);
-            let panel = at(&mesh.tri_panel, t0)?;
-            let same_panel = panel == at(&mesh.tri_panel, t1)?
-                && at(&mesh.vert_panel, lo)? == panel
-                && at(&mesh.vert_panel, hi)? == panel;
-            let pslice = at(&mesh.panels, usize::from(panel))?;
+            let panel = at(&mesh.get().tri_panel, t0)?;
+            let same_panel = panel == at(&mesh.get().tri_panel, t1)?
+                && at(&mesh.get().vert_panel, lo)? == panel
+                && at(&mesh.get().vert_panel, hi)? == panel;
+            let pslice = at(&mesh.get().panels, usize::from(panel))?;
             let is_narrow_band = pslice.nu.min(pslice.nv) <= 6;
-            let is_border_edge = at(&mesh.is_open_border, lo)? && at(&mesh.is_open_border, hi)?;
+            let is_border_edge = at(&mesh.get().is_open_border, lo)? && at(&mesh.get().is_open_border, hi)?;
             if same_panel && !is_narrow_band && !is_border_edge && e0.v0 == e1.v1 && e0.v1 == e1.v0 && e0.opp != e1.opp
             {
-                let len_2d = (at(&mesh.rest_uv_m, hi)? - at(&mesh.rest_uv_m, lo)?).length();
+                let len_2d = (at(&mesh.get().rest_uv_m, hi)? - at(&mesh.get().rest_uv_m, lo)?).length();
                 if len_2d > min_len {
                     let p0 = welded_position(mesh, e0.v0)?;
                     let p1 = welded_position(mesh, e0.v1)?;

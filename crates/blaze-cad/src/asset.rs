@@ -950,21 +950,21 @@ const PART_PALETTE: [[u8; 3]; 10] = [
 impl GameAsset<'_> {
     /// Total triangles written across every part.
     pub fn triangles(&self) -> u64 {
-        self.report.total_written
+        self.get().report.total_written
     }
 
     /// Strict publish gate: requires budgets, per-part fidelity, and every requested feature
     /// target to pass according to `opts`, minting a [`PublishProof`] on success or returning the
     /// exact typed [`PublishFailure`].
     pub fn check_publish(&self, opts: PublishCheckOpts) -> Result<PublishProof, PublishFailure> {
-        self.report.check_publish(opts)
+        self.get().report.check_publish(opts)
     }
 
     /// Return the publishable GLB bytes once [`Self::check_publish`] has minted a [`PublishProof`]
     /// (rule 74: verify once and pass the proof forward).
     #[inline]
     pub fn publish_glb(&self, _proof: PublishProof) -> &[u8] {
-        &self.glb
+        &self.get().glb
     }
 
     fn scene_parts<'s>(
@@ -974,14 +974,14 @@ impl GameAsset<'_> {
         what: &'static str,
     ) -> Result<VecGuard<'s, MeshScenePart<'_>>, ModelError> {
         let mut scene_parts: VecGuard<'_, MeshScenePart<'_>> = VecGuard::new(scratch);
-        scene_parts.try_reserve(self.parts.len()).map_err(crate::allocation(what))?;
-        for (i, p) in self.parts.iter().enumerate() {
+        scene_parts.try_reserve(self.get().parts.len()).map_err(crate::allocation(what))?;
+        for (i, p) in self.get().parts.iter().enumerate() {
             scene_parts
                 .try_push(MeshScenePart {
                     mesh: p.mesh.view(),
                     parent: p.parent.map(|id| id.0),
                     transform: node_transform(
-                        p.placement, p.parent, self.parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
+                        p.placement, p.parent, self.get().parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
                     )?,
                     tint_override: if colors { PART_PALETTE.get(i % PART_PALETTE.len()).copied() } else { None },
                 })
@@ -996,13 +996,13 @@ impl GameAsset<'_> {
         materials: &[Material<'m>],
         scratch: Alloc<'s>,
     ) -> Result<Option<VecGuard<'s, Material<'m>>>, ModelError> {
-        if !self.parts.iter().any(|p| p.baked.is_some() || p.baked_role.is_some()) {
+        if !self.get().parts.iter().any(|p| p.baked.is_some() || p.baked_role.is_some()) {
             return Ok(None);
         }
         let mut palette = VecGuard::new(scratch);
         palette.try_extend_from_slice(materials).map_err(crate::allocation("asset materials"))?;
         let mut next = None;
-        for p in self.parts.iter() {
+        for p in self.get().parts.iter() {
             if p.baked.is_some() != p.baked_role.is_some() {
                 return Err(ModelError::Argument {
                     function: "baked_palette", arg: "baked_role", accepted: "one role per baked atlas",
@@ -1011,7 +1011,7 @@ impl GameAsset<'_> {
             if let (Some(_), Some(role)) = (&p.baked, p.baked_role) {
                 let idx = usize::try_from(role.0).map_err(mesh_range)?;
                 // Each indexed material occupies at least one byte of the GLB JSON.
-                if idx >= self.glb.len() || next.is_some_and(|expected| idx != expected) {
+                if idx >= self.get().glb.len() || next.is_some_and(|expected| idx != expected) {
                     return Err(ModelError::Argument {
                         function: "baked_palette", arg: "baked_role", accepted: "consecutive atlas roles in GLB order",
                     });
@@ -1039,7 +1039,7 @@ impl GameAsset<'_> {
             while maps.as_slice().len() < len {
                 maps.try_push(MaterialMaps::NONE).map_err(crate::push_failure("preview maps"))?;
             }
-            for p in self.parts.iter() {
+            for p in self.get().parts.iter() {
                 if let (Some(baked), Some(role)) = (&p.baked, p.baked_role) {
                     let idx = usize::try_from(role.0).map_err(mesh_range)?;
                     if idx >= overrides.len() {
@@ -1066,7 +1066,7 @@ impl GameAsset<'_> {
         let palette = self.baked_palette(materials, opts.scratch)?;
         let maps = self.preview_maps(palette.as_ref().map(|p| p.as_slice().len()), opts.material_maps, opts.scratch)?;
         let eff_opts = MeshPictureOpts {
-            highlights: if opts.highlights.is_empty() { &self.missed_highlights } else { opts.highlights },
+            highlights: if opts.highlights.is_empty() { &self.get().missed_highlights } else { opts.highlights },
             material_maps: if palette.is_some() { maps.as_slice() } else { opts.material_maps },
             ..opts
         };
@@ -1089,7 +1089,7 @@ impl GameAsset<'_> {
         };
         let eff_opts = MeshPictureOpts {
             wireframe: wf,
-            highlights: if opts.highlights.is_empty() { &self.all_highlights } else { opts.highlights },
+            highlights: if opts.highlights.is_empty() { &self.get().all_highlights } else { opts.highlights },
             ..opts
         };
         self.preview(materials, view, eff_opts)
@@ -1149,15 +1149,15 @@ impl GameAsset<'_> {
     ) -> Result<Owned<'p, Vec<u8>>, ModelError> {
         let alloc = opts.alloc;
         let s = opts.scratch;
-        let names = unique_part_index(&self.parts, |p| p.name, s)?;
+        let names = unique_part_index(&self.get().parts, |p| p.name, s)?;
         if sockets.iter().any(|ps| for_part(names.as_slice(), ps.part).is_empty()) {
             return Err(ModelError::Argument { function: "export_flecs_prefab", arg: "sockets", accepted: "an existing part name" });
         }
         let mut all_sockets: VecGuard<'_, Socket<'_>> = VecGuard::new(s);
         let mut sock_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
-        sock_ranges.try_reserve(self.parts.len()).map_err(crate::allocation("flecs socket ranges"))?;
+        sock_ranges.try_reserve(self.get().parts.len()).map_err(crate::allocation("flecs socket ranges"))?;
         let by_part = part_index(sockets, |ps| ps.part, s)?;
-        for ep in self.parts.iter() {
+        for ep in self.get().parts.iter() {
             let start = all_sockets.as_slice().len();
             for &(_, j) in for_part(by_part.as_slice(), ep.name) {
                 let ps = sockets.get(j).ok_or(MeshError::OutOfRange)?;
@@ -1169,15 +1169,15 @@ impl GameAsset<'_> {
         }
 
         let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
-        nodes.try_reserve(self.parts.len()).map_err(crate::allocation("flecs nodes"))?;
-        for (i, ep) in self.parts.iter().enumerate() {
+        nodes.try_reserve(self.get().parts.len()).map_err(crate::allocation("flecs nodes"))?;
+        for (i, ep) in self.get().parts.iter().enumerate() {
             let (ss, se) = *sock_ranges.as_slice().get(i).ok_or(MeshError::OutOfRange)?;
             nodes
                 .try_push(blaze_cad_out::Part {
                     name: ep.name.as_str(),
                     parent: ep.parent.map(|p| p.0),
                     transform: node_transform(
-                        ep.placement, ep.parent, self.parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
+                        ep.placement, ep.parent, self.get().parts.get(..i).ok_or(MeshError::OutOfRange)?, |part| part.placement,
                     )?,
                     mesh: Some(ep.mesh.view()),
                     lods: &[],
@@ -1188,8 +1188,8 @@ impl GameAsset<'_> {
                 })
                 .map_err(crate::push_failure("flecs nodes"))?;
         }
-        if self.report.parts.len() != self.parts.len()
-            || self.report.parts.iter().zip(self.parts.iter()).any(|(report, part)| report.name != part.name)
+        if self.get().report.parts.len() != self.get().parts.len()
+            || self.get().report.parts.iter().zip(self.get().parts.iter()).any(|(report, part)| report.name != part.name)
         {
             return Err(ModelError::Argument {
                 function: "export_flecs_prefab", arg: "report.parts", accepted: "one report per part in GLB order",
@@ -1197,7 +1197,7 @@ impl GameAsset<'_> {
         }
         // Preview can shade absent roles with fallback colours. A prefab has to bind
         // actual named slots, so never emit synthetic copies of the first atlas.
-        if self.parts.iter().find_map(|p| p.baked_role)
+        if self.get().parts.iter().find_map(|p| p.baked_role)
             .is_some_and(|role| usize::try_from(role.0).map_or(true, |idx| idx > materials.len()))
         {
             return Err(ModelError::Argument {
@@ -1209,7 +1209,7 @@ impl GameAsset<'_> {
         let bytes = blaze_cad_out::flecs::flecs_prefab_with_aux_meshes(&scene, opts, |i| {
             // The paired lengths were checked above. Any invalid callback index must
             // overflow the writer's checked mesh count, never emit a partial prefab.
-            self.report.parts.get(i).map_or((u32::MAX, 1), |report| (report.lod_count, report.collider_hulls))
+            self.get().report.parts.get(i).map_or((u32::MAX, 1), |report| (report.lod_count, report.collider_hulls))
         }).map_err(ModelError::Flecs)?;
         Ok(Owned::new(bytes, alloc))
     }
@@ -1218,8 +1218,8 @@ impl GameAsset<'_> {
     /// named part (ideal for verifying part boundaries, wireframe density, and budget allocation).
     pub fn preview_part_colors<'p>(&self, view: View, opts: MeshPictureOpts<'p, '_, '_>) -> Result<Picture<'p>, ModelError> {
         let scene_parts = self.scene_parts(opts.scratch, true, "asset preview parts")?;
-        let eff_opts = if opts.highlights.is_empty() && !self.missed_highlights.is_empty() {
-            MeshPictureOpts { highlights: &self.missed_highlights, ..opts }
+        let eff_opts = if opts.highlights.is_empty() && !self.get().missed_highlights.is_empty() {
+            MeshPictureOpts { highlights: &self.get().missed_highlights, ..opts }
         } else {
             opts
         };
@@ -2045,10 +2045,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             if let Some(ref baked) = ep.baked {
                 let idx_base = u32::try_from(png_images.as_slice().len()).map_err(crate::out_of_range(too_many_materials))?;
                 idx_base.checked_add(3).ok_or(too_many_materials)?;
-                png_images.try_push(&baked.base_colour.png).map_err(crate::push_failure("asset pngs"))?;
-                png_images.try_push(&baked.metallic_roughness.png).map_err(crate::push_failure("asset pngs"))?;
-                png_images.try_push(&baked.normal.png).map_err(crate::push_failure("asset pngs"))?;
-                let translucent = baked.base_colour.rgba.iter().skip(3).step_by(4).any(|&alpha| alpha < 255);
+                png_images.try_push(baked.base_colour.get().png.as_slice()).map_err(crate::push_failure("asset pngs"))?;
+                png_images.try_push(baked.metallic_roughness.get().png.as_slice()).map_err(crate::push_failure("asset pngs"))?;
+                png_images.try_push(baked.normal.get().png.as_slice()).map_err(crate::push_failure("asset pngs"))?;
+                let translucent = baked.base_colour.get().rgba.iter().skip(3).step_by(4).any(|&alpha| alpha < 255);
                 png_alpha.try_extend_from_slice(&[translucent, false, false])
                     .map_err(crate::allocation("asset texture alpha"))?;
                 all_mats
