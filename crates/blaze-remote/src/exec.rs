@@ -28,6 +28,9 @@
 //! zero u32, cpu ns u64, peak bytes u64, then segments of 56 bytes (as a bundle's), the log,
 //! and for status 1 the record asked (36 bytes).
 //!
+//! Batch and outcome counts fit in u32 by construction. If those limits change,
+//! the encoders use u32::MAX so the decoder rejects an oversized count instead of wrapping.
+//!
 //! Everything owned is in the allocator `'a` its caller names.
 
 #![blaze::sans_io]
@@ -147,8 +150,10 @@ fn put_ref(out: &mut Vec<u8, Alloc<'_>>, it: &RecordRef) {
 }
 
 fn ref_at(bytes: &[u8], at: usize) -> Option<RecordRef> {
-    let field = bytes.get(at..at + 36)?;
-    (field[2..4] == [0, 0]).then(|| RecordRef { tag: Tag(u16::from_le_bytes([field[0], field[1]])), key: id_at(field, 4) })
+    let [lo, hi, 0, 0, key @ ..] = bytes.get(at..)?.get(..36)? else {
+        return None;
+    };
+    Some(RecordRef { tag: Tag(u16::from_le_bytes([*lo, *hi])), key: id_at(key, 0)? })
 }
 
 impl<'a> Batch<'a> {
@@ -177,16 +182,17 @@ impl<'a> Batch<'a> {
     }
 
     pub fn encode<'o>(&self, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
-        let mut out = Vec::with_capacity_in(56 + self.actions.iter().map(Sent::wire_len).sum::<u64>() as usize, alloc);
+        let len = 56 + self.actions.iter().map(Sent::wire_len).sum::<u64>();
+        let mut out = Vec::with_capacity_in(usize::try_from(len).unwrap_or(0), alloc);
         out.extend_from_slice(b"BLRA");
         put_u32(&mut out, 1);
         put_u64(&mut out, self.namespace.0);
         out.extend_from_slice(&self.toolchain.0);
-        put_u32(&mut out, self.actions.len() as u32);
+        put_u32(&mut out, u32::try_from(self.actions.len()).unwrap_or(u32::MAX));
         put_u32(&mut out, 0);
         for action in &self.actions {
             put_ref(&mut out, &action.made);
-            put_u32(&mut out, action.inputs.len() as u32);
+            put_u32(&mut out, u32::try_from(action.inputs.len()).unwrap_or(u32::MAX));
             for input in &action.inputs {
                 put_ref(&mut out, input);
             }
@@ -199,10 +205,10 @@ impl<'a> Batch<'a> {
         if bytes.len() as u64 > BATCH_MOST {
             return Err(ExecRefused::BatchTooLarge);
         }
-        if bytes.len() < 56 || bytes[0..4] != *b"BLRA" || u32_at(bytes, 4) != 1 || u32_at(bytes, 52) != 0 {
+        if bytes.len() < 56 || !bytes.starts_with(b"BLRA") || u32_at(bytes, 4).ok_or(ExecRefused::CutShort)? != 1 || u32_at(bytes, 52).ok_or(ExecRefused::CutShort)? != 0 {
             return Err(ExecRefused::NotABatch);
         }
-        let count = u32_at(bytes, 48) as usize;
+        let count = usize::try_from(u32_at(bytes, 48).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::TooManyActions)?;
         if count > ACTIONS_MOST {
             return Err(ExecRefused::TooManyActions);
         }
@@ -213,7 +219,7 @@ impl<'a> Batch<'a> {
         let mut actions = Vec::with_capacity_in(count, alloc);
         for _ in 0..count {
             let made = ref_at(bytes, at).ok_or(ExecRefused::CutShort)?;
-            let n = bytes.get(at + 36..at + 40).map(|it| u32_at(it, 0) as usize).ok_or(ExecRefused::CutShort)?;
+            let n = usize::try_from(u32_at(bytes, at + 36).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::TooManyInputs)?;
             if n > INPUTS_MOST || n > (bytes.len() - at - 40) / 36 {
                 return Err(ExecRefused::TooManyInputs);
             }
@@ -229,7 +235,7 @@ impl<'a> Batch<'a> {
         if at != bytes.len() {
             return Err(ExecRefused::BatchTrailing);
         }
-        Batch::new(Namespace(u64_at(bytes, 8)), id_at(bytes, 16), actions)
+        Batch::new(Namespace(u64_at(bytes, 8).ok_or(ExecRefused::CutShort)?), id_at(bytes, 16).ok_or(ExecRefused::CutShort)?, actions)
     }
 }
 
@@ -269,8 +275,8 @@ impl<'a> Outcome<'a> {
             Status::Failed => (2, &[]),
         };
         put_u32(&mut out, status);
-        put_u32(&mut out, segments.len() as u32);
-        put_u32(&mut out, self.logs.len() as u32);
+        put_u32(&mut out, u32::try_from(segments.len()).unwrap_or(u32::MAX));
+        put_u32(&mut out, u32::try_from(self.logs.len()).unwrap_or(u32::MAX));
         put_u32(&mut out, 0);
         put_u64(&mut out, self.usage.cpu_ns);
         put_u64(&mut out, self.usage.peak_bytes);
@@ -286,14 +292,16 @@ impl<'a> Outcome<'a> {
 
     /// The outcome in `bytes` for the action making `action`, in `alloc`.
     pub fn decode(bytes: &[u8], action: RecordRef, alloc: Alloc<'a>) -> Result<Outcome<'a>, ExecRefused> {
-        if bytes.len() < 72 || bytes[0..4] != *b"BLRO" || u32_at(bytes, 4) != 1 {
+        if bytes.len() < 72 || !bytes.starts_with(b"BLRO") || u32_at(bytes, 4).ok_or(ExecRefused::CutShort)? != 1 {
             return Err(ExecRefused::NotAnOutcome);
         }
-        if id_at(bytes, 8) != action.key {
+        if id_at(bytes, 8).ok_or(ExecRefused::CutShort)? != action.key {
             return Err(ExecRefused::OtherAction);
         }
-        let (status, segments, log) = (u32_at(bytes, 40), u32_at(bytes, 44) as usize, u32_at(bytes, 48) as usize);
-        if log > LOG_MOST || segments > SEGMENTS_MOST || u32_at(bytes, 52) != 0 {
+        let status = u32_at(bytes, 40).ok_or(ExecRefused::CutShort)?;
+        let segments = usize::try_from(u32_at(bytes, 44).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::OutcomePastBounds)?;
+        let log = usize::try_from(u32_at(bytes, 48).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::OutcomePastBounds)?;
+        if log > LOG_MOST || segments > SEGMENTS_MOST || u32_at(bytes, 52).ok_or(ExecRefused::CutShort)? != 0 {
             return Err(ExecRefused::OutcomePastBounds);
         }
         if status != 0 && segments != 0 {
@@ -313,7 +321,7 @@ impl<'a> Outcome<'a> {
         let status = match status {
             0 => {
                 let mut refs = Vec::with_capacity_in(segments, alloc);
-                for row in bytes[72..logs_at].chunks_exact(ROW) {
+                for row in bytes.get(72..logs_at).ok_or(ExecRefused::CutShort)?.chunks_exact(ROW) {
                     refs.push(SegmentRef::decode(row).map_err(|_| ExecRefused::MalformedSegment)?);
                 }
                 Status::Made(Bounded::new(refs).map_err(|_| ExecRefused::OutcomePastBounds)?)
@@ -325,8 +333,9 @@ impl<'a> Outcome<'a> {
             2 => Status::Failed,
             other => return Err(ExecRefused::UnknownStatus(other)),
         };
-        let logs = Bounded::new(Vec::from_slice_in(&bytes[logs_at..end], alloc)).map_err(|_| ExecRefused::OutcomePastBounds)?;
-        Ok(Outcome { action: action.key, status, logs, usage: Usage { cpu_ns: u64_at(bytes, 56), peak_bytes: u64_at(bytes, 64) } })
+        let logs = bytes.get(logs_at..end).ok_or(ExecRefused::CutShort)?;
+        let logs = Bounded::new(Vec::from_slice_in(logs, alloc)).map_err(|_| ExecRefused::OutcomePastBounds)?;
+        Ok(Outcome { action: action.key, status, logs, usage: Usage { cpu_ns: u64_at(bytes, 56).ok_or(ExecRefused::CutShort)?, peak_bytes: u64_at(bytes, 64).ok_or(ExecRefused::CutShort)? } })
     }
 
     /// The outcome as the record the store files it under: of the core's `ActionResult` kind,

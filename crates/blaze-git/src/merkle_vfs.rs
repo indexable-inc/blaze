@@ -32,7 +32,10 @@ use crate::{
 };
 
 /// Maximum directory nesting depth enforced on all Merkle VFS walks (rule `bounded-progress`).
-pub const MAX_VFS_DEPTH: u16 = crate::MAX_PATH_DEPTH as u16;
+pub const MAX_VFS_DEPTH: u16 = {
+    let [lo, hi, ..] = crate::MAX_PATH_DEPTH.to_le_bytes();
+    if crate::MAX_PATH_DEPTH > u16::MAX as usize { u16::MAX } else { u16::from_le_bytes([lo, hi]) }
+};
 
 /// One file, symlink, submodule, or directory entry returned by [`MerkleVfs::lookup`] / `list_dir`.
 #[derive(PartialEq, Eq, Debug)]
@@ -256,7 +259,7 @@ fn load_tree_entries<'a>(
             kind: ErrorKind::Missing,
         }));
     };
-    out.reserve(view.len() as usize);
+    out.reserve((view.len() as usize).min(65_536));
     let mut child_buf = Scratch::new();
     let mut totals = (0u32, 0u64);
     for i in 0..view.len() {
@@ -483,7 +486,7 @@ impl MerkleVfs {
         let Some(view) = store.read_tree_b3_into(&dir_b3, &mut buf)? else {
             return Err(VfsError::NoEnt);
         };
-        out.reserve(view.len() as usize);
+        out.reserve((view.len() as usize).min(65_536));
         let mut sub_buf = Scratch::new();
         let depth = if dir.is_empty() { 0 } else { dir.split('/').count() };
         for i in 0..view.len() {
@@ -549,12 +552,10 @@ impl MerkleVfs {
             return Err(VfsError::IsDir);
         }
         let parts = (with alloc = alloc { split_path(path) })?;
-        if parts.is_empty() {
-            return Err(VfsError::IsDir);
-        }
+        let (name, parents) = parts.split_last().ok_or(VfsError::IsDir)?;
         if !matches!(mode, 0o100644 | 0o100755 | 0o120000)
-            || !crate::git_name_allows_kind(parts[parts.len() - 1].as_bytes(), mode != 0o120000)
-            || (mode == 0o120000 && !crate::valid_symlink_target(bytes, parts.len() - 1))
+            || !crate::git_name_allows_kind(name.as_bytes(), mode != 0o120000)
+            || (mode == 0o120000 && !crate::valid_symlink_target(bytes, parents.len()))
         {
             return Err(VfsError::Inval);
         }
@@ -577,11 +578,11 @@ impl MerkleVfs {
         alloc: Alloc<'a>,
     ) -> Result<DualId, VfsError> {
         let parts = (with alloc = alloc { split_path(path) })?;
-        if parts.is_empty() {
+        let Some(name) = parts.last() else {
             let sha1 = tree_sha1(store, root)?;
             return Ok(DualId { b3: root, sha1 });
-        }
-        if !crate::git_name_allows_kind(parts[parts.len() - 1].as_bytes(), false) {
+        };
+        if !crate::git_name_allows_kind(name.as_bytes(), false) {
             return Err(VfsError::Inval);
         }
         let empty = empty_tree_dual();
@@ -632,18 +633,18 @@ impl MerkleVfs {
     ) -> Result<DualId, VfsError> {
         let src_parts = (with alloc = alloc { split_path(src) })?;
         let dst_parts = (with alloc = alloc { split_path(dst) })?;
-        if src_parts.is_empty() || dst_parts.is_empty() {
+        let dst_name = dst_parts.last().ok_or(VfsError::Inval)?.as_bytes();
+        if src_parts.is_empty() {
             return Err(VfsError::Inval);
         }
 
         // Prevent moving a directory inside itself.
-        if dst_parts.len() > src_parts.len() && dst_parts[..src_parts.len()] == src_parts[..] {
+        if dst_parts.len() > src_parts.len() && dst_parts.starts_with(src_parts.as_slice()) {
             return Err(VfsError::Inval);
         }
         let Some(found) = MerkleVfs::lookup(store, root, src, alloc)? else {
             return Err(VfsError::NoEnt);
         };
-        let dst_name = dst_parts[dst_parts.len() - 1].as_bytes();
         if !crate::git_name_allows_kind(dst_name, matches!(found.mode, 0o100644 | 0o100755)) {
             return Err(VfsError::Inval);
         }
@@ -1153,9 +1154,10 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
 ) -> Result<DualId, VfsError> {
     let old_sha1 = store.b3_to_sha1(&cur_tree);
     let mut entries = (with alloc = alloc { load_tree_entries(store, cur_tree) })?;
-    let comp = parts[0].as_bytes();
+    let (name, tail) = parts.split_first().ok_or(VfsError::Inval)?;
+    let comp = name.as_bytes();
 
-    if parts.len() == 1 {
+    if tail.is_empty() {
         let mut replaced = false;
         for e in entries.iter_mut() {
             if e.name.as_slice() == comp {
@@ -1196,21 +1198,16 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
     }
 
     // Intermediate directory component.
-    let mut existing_idx: Option<usize> = None;
-    for (idx, e) in entries.iter().enumerate() {
-        if e.name.as_slice() == comp {
-            if !e.is_dir() {
-                return Err(VfsError::NotDir);
-            }
-            existing_idx = Some(idx);
-            break;
-        }
-    }
-    let child_root = existing_idx.map_or_else(empty_tree_b3, |i| entries[i].child_b3);
+    let existing = entries.iter_mut().find(|e| e.name.as_slice() == comp);
+    let child_root = match existing.as_deref() {
+        Some(e) if e.is_dir() => e.child_b3,
+        Some(_) => return Err(VfsError::NotDir),
+        None => empty_tree_b3(),
+    };
     let new_child = insert_rec_planted(
         store,
         child_root,
-        &parts[1..],
+        tail,
         leaf,
         replace_subtree,
         alloc,
@@ -1222,12 +1219,12 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
     } else {
         return Err(missing_object());
     };
-    match existing_idx {
-        Some(idx) => {
-            entries[idx].child_b3 = new_child.b3;
-            entries[idx].child_sha1 = new_child.sha1;
-            entries[idx].subtree_files = sub_files;
-            entries[idx].subtree_bytes = sub_bytes;
+    match existing {
+        Some(entry) => {
+            entry.child_b3 = new_child.b3;
+            entry.child_sha1 = new_child.sha1;
+            entry.subtree_files = sub_files;
+            entry.subtree_bytes = sub_bytes;
         }
         None => {
             with alloc = alloc {
@@ -1257,29 +1254,21 @@ fn remove_rec<'a>(
         return Err(VfsError::NoEnt);
     }
     let mut entries = (with alloc = alloc { load_tree_entries(store, cur_tree) })?;
-    let comp = parts[0].as_bytes();
-    let mut pos: Option<usize> = None;
-    for (idx, e) in entries.iter().enumerate() {
-        if e.name.as_slice() == comp {
-            pos = Some(idx);
-            break;
-        }
-    }
-    let Some(idx) = pos else {
-        return Err(VfsError::NoEnt);
-    };
+    let (name, tail) = parts.split_first().ok_or(VfsError::Inval)?;
+    let (idx, entry) = entries.iter_mut().enumerate()
+        .find(|(_, e)| e.name.as_slice() == name.as_bytes())
+        .ok_or(VfsError::NoEnt)?;
 
-    if parts.len() == 1 {
-        if entries[idx].is_dir() && entries[idx].subtree_files > 0 && !recursive {
+    if tail.is_empty() {
+        if entry.is_dir() && entry.subtree_files > 0 && !recursive {
             return Err(VfsError::NotEmpty);
         }
         entries.remove_swap(idx);
     } else {
-        if !entries[idx].is_dir() {
+        if !entry.is_dir() {
             return Err(VfsError::NotDir);
         }
-        let child_root = entries[idx].child_b3;
-        match remove_rec(store, child_root, &parts[1..], recursive, alloc)? {
+        match remove_rec(store, entry.child_b3, tail, recursive, alloc)? {
             Some(new_child) => {
                 let mut sub_buf = with alloc = alloc { Scratch::new() };
                 let (sf, sb) = if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
@@ -1287,10 +1276,10 @@ fn remove_rec<'a>(
                 } else {
                     return Err(missing_object());
                 };
-                entries[idx].child_b3 = new_child.b3;
-                entries[idx].child_sha1 = new_child.sha1;
-                entries[idx].subtree_files = sf;
-                entries[idx].subtree_bytes = sb;
+                entry.child_b3 = new_child.b3;
+                entry.child_sha1 = new_child.sha1;
+                entry.subtree_files = sf;
+                entry.subtree_bytes = sb;
             }
             None => {
                 entries.remove_swap(idx);
@@ -1328,8 +1317,7 @@ fn prune_empty_rec<'a>(
     let mut changed = false;
     let mut sub_buf = with alloc = alloc { Scratch::new() };
     let mut index = 0;
-    while index < entries.len() {
-        let e = &mut entries[index];
+    while let Some(e) = entries.get_mut(index) {
         let len = prefix_len + usize::from(depth != 0) + e.name.len();
         if depth >= MAX_VFS_DEPTH || len > crate::MAX_PATH_BYTES {
             return Err(VfsError::NameTooLong);
@@ -1573,17 +1561,18 @@ fn merge_trees_rec<'a>(
     let mut t_blob = Scratch::new();
     let mut sub_buf = Scratch::new();
 
-    for group in entries.as_slice().chunk_by(|a, b| a.1.name.as_slice() == b.1.name.as_slice()) {
-        let name_sl = group[0].1.name.as_slice();
+    let mut pending = entries.iter().copied().peekable();
+    while let Some(&(_, first)) = pending.peek() {
+        let name_sl = first.name.as_slice();
         if depth >= MAX_VFS_DEPTH || prefix.len() + usize::from(depth != 0) + name_sl.len() > crate::MAX_PATH_BYTES {
             return Err(VfsError::NameTooLong);
         }
         let mut sides = [None; 3];
-        for &(side, entry) in group {
+        while let Some((side, entry)) = pending.next_if(|(_, e)| e.name.as_slice() == name_sl) {
             if entry.mode == 0o120000 {
                 check_link(store, entry.child_b3, usize::from(depth))?;
             }
-            sides[side] = Some(entry);
+            *sides.get_mut(side).ok_or(VfsError::Inval)? = Some(entry);
         }
         let [be, oe, te] = sides;
 
@@ -1836,54 +1825,47 @@ fn write_ustar_header(
     }
     let mut hdr = [0u8; 512];
 
-    // Split into `(prefix[..=155], name[..=100])` per POSIX.1-1988 ustar when path > 100 bytes.
-    if path.len() <= 100 {
-        hdr[0..path.len()].copy_from_slice(path);
+    // A ustar prefix may occupy 155 bytes and the final name 100 bytes.
+    let (prefix, name) = if path.len() <= 100 {
+        (b"".as_slice(), path)
     } else {
-        let mut split_at: Option<usize> = None;
-        for idx in (0..path.len() - 1).rev() {
-            if path[idx] == b'/' && idx <= 155 && path.len() - idx - 1 <= 100 {
-                split_at = Some(idx);
-                break;
-            }
-        }
-        let Some(pos) = split_at else {
-            return Err(VfsError::NameTooLong);
-        };
-        let (prefix, name) = (&path[..pos], &path[pos + 1..]);
-        hdr[0..name.len()].copy_from_slice(name);
-        hdr[345..345 + prefix.len()].copy_from_slice(prefix);
-    }
-
-    write_tar_octal(&mut hdr[100..108], u64::from(mode));
-    write_tar_octal(&mut hdr[108..116], 0); // uid
-    write_tar_octal(&mut hdr[116..124], 0); // gid
-    write_tar_octal(&mut hdr[124..136], size);
-    write_tar_octal(&mut hdr[136..148], 0); // deterministic mtime = 0 (rule 25)
-    hdr[148..156].fill(b' '); // checksum field filled with spaces during sum
-    hdr[156] = typeflag;
-    if linkname.len() > 100 {
+        let (_, before_last) = path.split_last().ok_or(VfsError::NameTooLong)?;
+        let pos = before_last.iter().take(156).rposition(|&b| b == b'/')
+            .ok_or(VfsError::NameTooLong)?;
+        (path.get(..pos).ok_or(VfsError::NameTooLong)?, path.get(pos + 1..).ok_or(VfsError::NameTooLong)?)
+    };
+    if name.len() > 100 || linkname.len() > 100 {
         return Err(VfsError::NameTooLong);
     }
-    hdr[157..157 + linkname.len()].copy_from_slice(linkname);
-    hdr[257..263].copy_from_slice(b"ustar\0");
-    hdr[263..265].copy_from_slice(b"00");
+    hdr.get_mut(..name.len()).ok_or(VfsError::Inval)?.copy_from_slice(name);
+    hdr.get_mut(345..345 + prefix.len()).ok_or(VfsError::Inval)?.copy_from_slice(prefix);
+    write_tar_octal(hdr.get_mut(100..108).ok_or(VfsError::Inval)?, u64::from(mode))?;
+    write_tar_octal(hdr.get_mut(108..116).ok_or(VfsError::Inval)?, 0)?; // uid
+    write_tar_octal(hdr.get_mut(116..124).ok_or(VfsError::Inval)?, 0)?; // gid
+    write_tar_octal(hdr.get_mut(124..136).ok_or(VfsError::Inval)?, size)?;
+    write_tar_octal(hdr.get_mut(136..148).ok_or(VfsError::Inval)?, 0)?; // deterministic mtime
+    hdr.get_mut(148..156).ok_or(VfsError::Inval)?.fill(b' ');
+    *hdr.get_mut(156).ok_or(VfsError::Inval)? = typeflag;
+    hdr.get_mut(157..157 + linkname.len()).ok_or(VfsError::Inval)?.copy_from_slice(linkname);
+    hdr.get_mut(257..265).ok_or(VfsError::Inval)?.copy_from_slice(b"ustar\0\x30\x30");
 
     let chksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
-    write_tar_octal(&mut hdr[148..155], chksum);
-    hdr[155] = b' ';
+    write_tar_octal(hdr.get_mut(148..155).ok_or(VfsError::Inval)?, chksum)?;
 
     out.extend_from_slice(&hdr);
     Ok(())
 }
 
-fn write_tar_octal(field: &mut [u8], mut val: u64) {
-    let last = field.len() - 1;
-    field[last] = 0;
-    let mut i = last;
-    while i > 0 {
-        i -= 1;
-        field[i] = b'0' + (val & 7) as u8;
+fn write_tar_octal(field: &mut [u8], mut val: u64) -> Result<(), VfsError> {
+    let (nul, digits) = field.split_last_mut().ok_or(VfsError::Inval)?;
+    *nul = 0;
+    for slot in digits.iter_mut().rev() {
+        let [digit, ..] = val.to_le_bytes();
+        *slot = b'0' + (digit & 7);
         val >>= 3;
     }
+    if val != 0 {
+        return Err(VfsError::NoSpc);
+    }
+    Ok(())
 }

@@ -68,13 +68,17 @@ pub(crate) fn read_transfer(r: &mut impl Read) -> io::Result<Vec<u8>> {
 /// complete pkt-line sequence, including the final flush.
 pub(crate) fn read_pkt_request(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
-    let mut hdr = [0u8; 4];
-    match r.read_exact(&mut hdr[..1]) {
+    let mut first = [0u8; 1];
+    match r.read_exact(&mut first) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
-    r.read_exact(&mut hdr[1..])?;
+    let mut tail = [0u8; 3];
+    r.read_exact(&mut tail)?;
+    let [a] = first;
+    let [b, c, d] = tail;
+    let mut hdr = [a, b, c, d];
     loop {
         if !hdr.iter().all(u8::is_ascii_hexdigit) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid pkt-line header"));
@@ -217,9 +221,9 @@ pub(crate) fn default_clone_dir_name(url: &str) -> String {
 }
 
 fn parse_http_target(rest: &str, tls: bool) -> io::Result<HttpTarget> {
-    let (authority_raw, path_raw) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
+    let boundary = rest.find('/').unwrap_or(rest.len());
+    let (Some(authority_raw), Some(path_raw)) = (rest.get(..boundary), rest.get(boundary..)) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP path boundary"));
     };
     let (creds, host_port) = match authority_raw.rsplit_once('@') {
         Some((user_info, hp)) => {
@@ -351,7 +355,9 @@ impl BlazeTlsStream {
     fn pump_buffered_tls(&mut self) -> io::Result<bool> {
         let mut progressed = false;
         while self.unread_pos < self.unread_wire.len() {
-            let pending = &self.unread_wire[self.unread_pos..];
+            let pending = self.unread_wire.get(self.unread_pos..).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid TLS input offset")
+            })?;
             let taken = self
                 .tls
                 .read_tls(pending)
@@ -828,7 +834,7 @@ impl<'a> SmartHttpSession<'a> {
                     ));
                 }
                 status => {
-                    let snippet = String::from_utf8_lossy(&reply.body[..reply.body.len().min(200)]);
+                    let snippet = String::from_utf8_lossy(io_prefix(&reply.body, reply.body.len().min(200))?);
                     return Err(io::Error::other(format!(
                         "HTTP {status} from {}{full_path}: {}",
                         self.target.authority(),
@@ -1002,8 +1008,10 @@ fn h2_exchange(
         // 1. Feed remaining request body chunks within flow-control window.
         let sent_before = sent;
         while sent < body.len() {
-            let remaining = &body[sent..];
-            let chunk = &remaining[..remaining.len().min(65_536)];
+            let remaining = body.get(sent..).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP/2 request offset")
+            })?;
+            let chunk = io_prefix(remaining, remaining.len().min(65_536))?;
             let is_last = chunk.len() == remaining.len();
             let n = h2
                 .send_body(stream_id, chunk, is_last)
@@ -1040,7 +1048,7 @@ fn h2_exchange(
                 "TLS peer closed HTTP/2 stream before response completed",
             ));
         }
-        let now = H2Instant::from_nanos(epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        let now = H2Instant::from_nanos(u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX));
         h2.received(io_prefix(&rx_buf, n_read)?, now)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h2 received: {e}")))?;
 
@@ -1181,7 +1189,8 @@ fn h1_exchange<S: Read + Write>(
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF reading HTTP/1.1 headers"));
         }
-        hdr_buf.push(b[0]);
+        let [byte] = b;
+        hdr_buf.push(byte);
         if hdr_buf.len() > 64 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP/1.1 headers exceed 64 KiB"));
         }
@@ -1276,7 +1285,8 @@ pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
         line.clear();
         let size_line = loop {
             r.read_exact(&mut b)?;
-            line.push(b[0]);
+            let [byte] = b;
+            line.push(byte);
             if line.len() + trailer_bytes > 64 << 10 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk header or trailers exceed 64 KiB"));
             }

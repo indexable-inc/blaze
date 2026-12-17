@@ -201,10 +201,8 @@ impl AttestedBuildManifest {
         let bin = copy_fixed::<96>(input.bin, ManifestField::Bin)?;
 
         let mut stored = [MinimalEntry::EMPTY; MAX_MINIMAL_ENTRIES];
-        let mut idx = 0usize;
-        while idx < entries.len() {
-            stored[idx] = entries[idx];
-            idx += 1;
+        for (slot, entry) in stored.iter_mut().zip(entries) {
+            *slot = *entry;
         }
         Ok(AttestedBuildManifest {
             repo,
@@ -224,8 +222,7 @@ impl AttestedBuildManifest {
 
     /// Returns the populated entries slice bounded by [`MAX_MINIMAL_ENTRIES`].
     pub fn entries(&self) -> &[MinimalEntry] {
-        let len = self.entry_count.min(MAX_MINIMAL_ENTRIES);
-        &self.entries[..len]
+        self.entries.get(..self.entry_count).unwrap_or(&self.entries)
     }
 }
 
@@ -511,9 +508,7 @@ impl MinimalBundleGuard {
         let mut has_pgo_profile = false;
         let mut payload_count = 0usize;
 
-        let mut idx = 0usize;
-        while idx < entries.len() {
-            let entry = &entries[idx];
+        for (idx, entry) in entries.iter().enumerate() {
             let path = entry.path.as_str();
 
             if entry.kind == EntryKind::Symlink {
@@ -527,12 +522,8 @@ impl MinimalBundleGuard {
             }
 
             // Refuse duplicate or case-colliding entries (APFS / macOS safety).
-            let mut prev = 0usize;
-            while prev < idx {
-                if entries[prev].path.as_str().eq_ignore_ascii_case(path) {
-                    return Err(MinimalBundleError::DuplicatePath { path: entry.path });
-                }
-                prev += 1;
+            if entries.iter().take(idx).any(|prev| prev.path.as_str().eq_ignore_ascii_case(path)) {
+                return Err(MinimalBundleError::DuplicatePath { path: entry.path });
             }
 
             // Strict whitelist: ONLY `manifest.json`, `SHA256SUMS`, optional `profile.blzpgo`,
@@ -586,8 +577,6 @@ impl MinimalBundleGuard {
                     });
                 }
             }
-
-            idx += 1;
         }
 
         if !saw_manifest {

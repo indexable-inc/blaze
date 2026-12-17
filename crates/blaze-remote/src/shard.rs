@@ -108,14 +108,27 @@ impl Entry {
     }
 
     fn decode(bytes: &[u8]) -> Result<Entry, Why> {
-        let segment = SegmentRef::new(SegmentId(id_at(bytes, 64)), u64_at(bytes, 96), u64_at(bytes, 104), u32_at(bytes, 124)).map_err(Why::Wire)?;
-        Entry::new(key_at(bytes, 0), id_at(bytes, 32), segment, u64_at(bytes, 112), u32_at(bytes, 120))
+        let truncated = || Why::Malformed("truncated shard entry");
+        let segment = SegmentRef::new(
+            SegmentId(id_at(bytes, 64).ok_or_else(truncated)?),
+            u64_at(bytes, 96).ok_or_else(truncated)?,
+            u64_at(bytes, 104).ok_or_else(truncated)?,
+            u32_at(bytes, 124).ok_or_else(truncated)?,
+        ).map_err(Why::Wire)?;
+        Entry::new(
+            key_at(bytes, 0).ok_or_else(truncated)?,
+            id_at(bytes, 32).ok_or_else(truncated)?,
+            segment,
+            u64_at(bytes, 112).ok_or_else(truncated)?,
+            u32_at(bytes, 120).ok_or_else(truncated)?,
+        )
     }
 }
 
 /// A shard's head length for `count` entries.
 pub fn head_len(count: u32) -> usize {
-    HEAD + blocks_of(count as usize) * HEAD_BLOCK
+    let Ok(count) = usize::try_from(count) else { return usize::MAX };
+    HEAD + blocks_of(count) * HEAD_BLOCK
 }
 
 fn blocks_of(count: usize) -> usize {
@@ -124,7 +137,8 @@ fn blocks_of(count: usize) -> usize {
 
 /// A shard's whole length for `count` entries.
 pub fn shard_len(count: u32) -> usize {
-    head_len(count).saturating_add((count as usize).saturating_mul(ENTRY))
+    let entries = usize::try_from(count).unwrap_or(usize::MAX);
+    head_len(count).saturating_add(entries.saturating_mul(ENTRY))
 }
 
 /// A shard of `entries` (sorted, distinct, 1 to [`SHARD_MOST`]): its digest and its bytes, in
@@ -133,7 +147,7 @@ pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], allo
     if entries.is_empty() || entries.len() > SHARD_MOST {
         return Err(Why::Malformed("a shard of no entries or too many"));
     }
-    if entries.windows(2).any(|pair| pair[0].key >= pair[1].key) {
+    if entries.windows(2).any(|pair| matches!(pair, [a, b] if a.key >= b.key)) {
         return Err(Why::Malformed("shard keys are not strictly sorted"));
     }
     let blocks = blocks_of(entries.len());
@@ -145,11 +159,11 @@ pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], allo
     out.extend_from_slice(b"BLRS");
     put_u32(&mut out, 1);
     put_u64(&mut out, namespace.0);
-    put_u32(&mut out, entries.len() as u32);
-    put_u32(&mut out, blocks as u32);
+    put_u32(&mut out, u32::try_from(entries.len()).map_err(|_| Why::Malformed("too many shard entries"))?);
+    put_u32(&mut out, u32::try_from(blocks).map_err(|_| Why::Malformed("too many shard blocks"))?);
     put_u64(&mut out, generation);
-    for (i, block) in body.chunks(BLOCK).enumerate() {
-        out.extend_from_slice(&entries[i * BLOCK_ENTRIES].key);
+    for (first, block) in entries.iter().step_by(BLOCK_ENTRIES).zip(body.chunks(BLOCK)) {
+        out.extend_from_slice(&first.key);
         out.extend_from_slice(&ContentId::of(BLOCK_DOMAIN, block).0);
     }
     let digest = ContentId::of(SHARD_DOMAIN, &out);
@@ -180,7 +194,8 @@ impl<'a> Head<'a> {
         ledger: &Ledger<'_>,
     ) -> Result<(Head<'a>, u64), Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
-        shard.validate().map_err(refuse)?;
+        let truncated = || refuse(Why::Malformed("truncated shard head"));
+        let n = blocks_of(shard.validate().map_err(refuse)?);
         let want = head_len(shard.count);
         if bytes.len() != want {
             return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
@@ -189,20 +204,27 @@ impl<'a> Head<'a> {
         if ContentId::of(SHARD_DOMAIN, bytes) != shard.digest {
             return Err(refuse(Why::Digest));
         }
-        if bytes[0..4] != *b"BLRS" || u32_at(bytes, 4) != 1 || u32_at(bytes, 16) != shard.count || u32_at(bytes, 20) as usize != blocks_of(shard.count as usize) {
+        if !bytes.starts_with(b"BLRS")
+            || u32_at(bytes, 4).ok_or_else(truncated)? != 1
+            || u32_at(bytes, 16).ok_or_else(truncated)? != shard.count
+            || usize::try_from(u32_at(bytes, 20).ok_or_else(truncated)?) != Ok(n)
+        {
             return Err(refuse(Why::Malformed("a shard head that does not say what its root says")));
         }
-        if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
-            return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
+        let found = u64_at(bytes, 8).ok_or_else(truncated)?;
+        if found != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
+            return Err(refuse(Why::Namespace { found, wanted: namespace.0 }));
         }
-        let generation = u64_at(bytes, 24);
+        let generation = u64_at(bytes, 24).ok_or_else(truncated)?;
         if expected_generation.is_some_and(|expected| expected != generation) {
             return Err(refuse(Why::Malformed("shard generation differs from its run")));
         }
-        let n = blocks_of(shard.count as usize);
         let mut blocks: Vec<([u8; 32], ContentId), Alloc<'a>> = Vec::with_capacity_in(n, alloc);
-        blocks.extend((0..n).map(|i| (key_at(bytes, HEAD + i * HEAD_BLOCK), id_at(bytes, HEAD + i * HEAD_BLOCK + 32))));
-        if blocks[0].0 != shard.first || blocks.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        for i in 0..n {
+            let at = HEAD + i * HEAD_BLOCK;
+            blocks.push((key_at(bytes, at).ok_or_else(truncated)?, id_at(bytes, at + 32).ok_or_else(truncated)?));
+        }
+        if blocks.first().map(|block| block.0) != Some(shard.first) || blocks.windows(2).any(|pair| matches!(pair, [a, b] if a.0 >= b.0)) {
             return Err(refuse(Why::Malformed("shard block keys disagree with the root or are not strictly sorted")));
         }
         Ok((Head { count: shard.count, blocks }, generation))
@@ -210,7 +232,8 @@ impl<'a> Head<'a> {
 
     /// Entries in block `i`, zero past the end.
     pub fn block_entries(&self, i: usize) -> usize {
-        (self.count as usize).saturating_sub(i.saturating_mul(BLOCK_ENTRIES)).min(BLOCK_ENTRIES)
+        let count = usize::try_from(self.count).unwrap_or(usize::MAX);
+        count.saturating_sub(i.saturating_mul(BLOCK_ENTRIES)).min(BLOCK_ENTRIES)
     }
 
     /// The block that would hold `key`, if any.
@@ -221,8 +244,8 @@ impl<'a> Head<'a> {
     /// The byte range of block `i`, or an empty range at the end of the shard.
     pub fn block_range(&self, i: usize) -> (u64, u64) {
         let entries = self.block_entries(i);
-        let before = if entries == 0 { self.count as usize } else { i * BLOCK_ENTRIES };
-        (head_len(self.count) as u64 + before as u64 * ENTRY as u64, (entries * ENTRY) as u64)
+        let before = if entries == 0 { u64::from(self.count) } else { (i * BLOCK_ENTRIES) as u64 };
+        (head_len(self.count) as u64 + before * ENTRY as u64, (entries * ENTRY) as u64)
     }
 }
 
@@ -230,14 +253,15 @@ impl<'a> Head<'a> {
 /// inside its segment, the block's first key the head's.
 pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
     let refuse = |why| Refusal::new(object, None, why);
-    if head.count as usize > SHARD_MOST || i >= blocks_of(head.count as usize) || head.blocks.len() != blocks_of(head.count as usize) {
+    let count = usize::try_from(head.count).map_err(|_| refuse(Why::Malformed("shard count exceeds address space")))?;
+    if count > SHARD_MOST || i >= blocks_of(count) || head.blocks.len() != blocks_of(count) {
         return Err(refuse(Why::Malformed("block outside the shard head")));
     }
     let want = head.block_entries(i) * ENTRY;
     if bytes.len() != want {
         return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
     }
-    let (first, digest) = head.blocks[i];
+    let &(first, digest) = head.blocks.get(i).ok_or_else(|| refuse(Why::Malformed("missing shard block")))?;
     ledger.note(Check::Digest, digest.0);
     if ContentId::of(BLOCK_DOMAIN, bytes) != digest {
         return Err(refuse(Why::Digest));
@@ -288,28 +312,30 @@ pub(crate) fn decode_whole_for<'a>(
     alloc: Alloc<'a>,
     ledger: &Ledger<'_>,
 ) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
-    shard.validate().map_err(|why| Refusal::new(object, None, why))?;
+    let count = shard.validate().map_err(|why| Refusal::new(object, None, why))?;
     let len = shard_len(shard.count);
     if bytes.len() != len {
         return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }));
     }
     let hl = head_len(shard.count);
+    let truncated = || Refusal::new(object, None, Why::Malformed("a shard cut short"));
+    let header = bytes.get(..hl).ok_or_else(truncated)?;
+    let body = bytes.get(hl..).ok_or_else(truncated)?;
     let head = match known.head(shard, namespace, expected_generation) {
         Some(head) => head.clone(),
         None => {
-            let (head, generation) = Head::decode_for(object, &bytes[..hl], shard, namespace, expected_generation, alloc, ledger)?;
+            let (head, generation) = Head::decode_for(object, header, shard, namespace, expected_generation, alloc, ledger)?;
             known.keep_head(shard.digest, namespace, generation, head.clone());
             head
         }
     };
-    let mut out = Vec::with_capacity_in(shard.count as usize, alloc);
-    for i in 0..head.blocks.len() {
+    let mut out = Vec::with_capacity_in(count, alloc);
+    for (i, block) in body.chunks(BLOCK).enumerate() {
         if let Some(entries) = known.block(&shard.digest, i) {
             out.extend_from_slice(entries);
             continue;
         }
-        let (at, n) = head.block_range(i);
-        let entries = decode_block(object, &head, i, &bytes[at as usize..(at + n) as usize], alloc, ledger)?;
+        let entries = decode_block(object, &head, i, block, alloc, ledger)?;
         out.extend_from_slice(&entries);
         known.keep_merged_block(shard.digest, i, entries);
     }
@@ -328,11 +354,12 @@ pub struct ShardRef {
 }
 
 impl ShardRef {
-    fn validate(&self) -> Result<(), Why> {
-        if self.count == 0 || self.count as usize > SHARD_MOST {
+    fn validate(&self) -> Result<usize, Why> {
+        let count = usize::try_from(self.count).map_err(|_| Why::Malformed("shard count exceeds address space"))?;
+        if count == 0 || count > SHARD_MOST {
             return Err(Why::Malformed("a shard of no entries or too many"));
         }
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -354,7 +381,7 @@ impl<'a> Run<'a> {
         for shard in &shards {
             shard.validate()?;
         }
-        if shards.windows(2).any(|pair| pair[0].first >= pair[1].first) {
+        if shards.windows(2).any(|pair| matches!(pair, [a, b] if a.first >= b.first)) {
             return Err(Why::Malformed("a run whose shards are not sorted"));
         }
         Ok(Run { generation, shards: Bounded::new(shards)? })
@@ -406,13 +433,12 @@ impl<'a> Root<'a> {
         put_u64(&mut out, self.generation);
         put_u64(&mut out, self.keys_serial);
         put_u64(&mut out, self.issued);
-        put_u32(&mut out, self.runs.len() as u32);
-        put_u32(&mut out, 0);
+        // Each bounded count fits the low u32, leaving the reserved high word zero.
+        put_u64(&mut out, self.runs.len() as u64);
         out.extend_from_slice(&self.previous.0);
         for run in &self.runs {
             put_u64(&mut out, run.generation);
-            put_u32(&mut out, run.shards.len() as u32);
-            put_u32(&mut out, 0);
+            put_u64(&mut out, run.shards.len() as u64);
             for shard in run.shards() {
                 out.extend_from_slice(&shard.first);
                 out.extend_from_slice(&shard.digest.0);
@@ -430,22 +456,25 @@ impl<'a> Root<'a> {
     /// (whether the key is trusted is the caller's, from the key list the root names).
     pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Root<'a>, PublicKey), Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
+        let truncated = || refuse(Why::Malformed("a root cut short"));
         if bytes.len() as u64 > ROOT_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: ROOT_MOST }));
         }
-        if bytes.len() < 80 + 96 || bytes[0..4] != *b"BLRR" || u32_at(bytes, 4) != 1 {
+        if bytes.len() < 80 + 96 || !bytes.starts_with(b"BLRR") || u32_at(bytes, 4).ok_or_else(truncated)? != 1 {
             return Err(refuse(Why::Malformed("not a root of format 1")));
         }
         let body = bytes.len() - 64;
-        let signer = PublicKey(key_at(bytes, body - 32));
-        if let Err(why) = verify_sig(&signer, ROOT_DOMAIN, &bytes[..body], &sig_at(bytes, body), ledger) {
+        let signer = PublicKey(key_at(bytes, body - 32).ok_or_else(truncated)?);
+        let signed = bytes.get(..body).ok_or_else(truncated)?;
+        if let Err(why) = verify_sig(&signer, ROOT_DOMAIN, signed, &sig_at(bytes, body).ok_or_else(truncated)?, ledger) {
             return Err(Refusal::new(object, Some(About::Signer(signer)), Why::Signature(why)));
         }
-        if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
-            return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
+        let found = u64_at(bytes, 8).ok_or_else(truncated)?;
+        if found != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
+            return Err(refuse(Why::Namespace { found, wanted: namespace.0 }));
         }
-        let runs_n = u32_at(bytes, 40) as usize;
-        if u32_at(bytes, 44) != 0 {
+        let runs_n = usize::try_from(u32_at(bytes, 40).ok_or_else(truncated)?).map_err(|_| refuse(Why::Malformed("too many runs")))?;
+        if u32_at(bytes, 44).ok_or_else(truncated)? != 0 {
             return Err(refuse(Why::Malformed("nonzero reserved root field")));
         }
         let end = body - 32;
@@ -459,10 +488,10 @@ impl<'a> Root<'a> {
             if at + 16 > end {
                 return Err(refuse(Why::Malformed("a root cut short")));
             }
-            let generation = u64_at(bytes, at);
-            let n = u32_at(bytes, at + 8) as usize;
+            let generation = u64_at(bytes, at).ok_or_else(truncated)?;
+            let n = usize::try_from(u32_at(bytes, at + 8).ok_or_else(truncated)?).map_err(|_| refuse(Why::Malformed("too many shards")))?;
             at += 16;
-            if u32_at(bytes, at - 4) != 0 || n > SHARDS_MOST {
+            if u32_at(bytes, at - 4).ok_or_else(truncated)? != 0 || n > SHARDS_MOST {
                 return Err(refuse(Why::Malformed("invalid run header")));
             }
             if n > (end - at) / 72 {
@@ -470,10 +499,14 @@ impl<'a> Root<'a> {
             }
             let mut shards: Vec<ShardRef, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
             for _ in 0..n {
-                if u32_at(bytes, at + 68) != 0 {
+                if u32_at(bytes, at + 68).ok_or_else(truncated)? != 0 {
                     return Err(refuse(Why::Malformed("a shard reference whose last four bytes are not zero")));
                 }
-                shards.push(ShardRef { first: key_at(bytes, at), digest: id_at(bytes, at + 32), count: u32_at(bytes, at + 64) });
+                shards.push(ShardRef {
+                    first: key_at(bytes, at).ok_or_else(truncated)?,
+                    digest: id_at(bytes, at + 32).ok_or_else(truncated)?,
+                    count: u32_at(bytes, at + 64).ok_or_else(truncated)?,
+                });
                 at += 72;
             }
             runs.push(Run::new(generation, shards).map_err(refuse)?);
@@ -482,7 +515,14 @@ impl<'a> Root<'a> {
             return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: (at + 96) as u64 }));
         }
         let runs = Bounded::new(runs).map_err(refuse)?;
-        let root = Root { namespace, generation: u64_at(bytes, 16), keys_serial: u64_at(bytes, 24), issued: u64_at(bytes, 32), previous: id_at(bytes, 48), runs };
+        let root = Root {
+            namespace,
+            generation: u64_at(bytes, 16).ok_or_else(truncated)?,
+            keys_serial: u64_at(bytes, 24).ok_or_else(truncated)?,
+            issued: u64_at(bytes, 32).ok_or_else(truncated)?,
+            previous: id_at(bytes, 48).ok_or_else(truncated)?,
+            runs,
+        };
         Ok((root, signer))
     }
 }
@@ -495,7 +535,7 @@ pub fn root_digest(bytes: &[u8]) -> ContentId {
 /// Whether the newest two runs are merged: while the newest is at least a quarter of the next
 /// (so a run is merged O(log n) times), or while there are more than [`RUNS_KEPT`].
 pub fn merge_next(runs: &[Run<'_>]) -> bool {
-    runs.len() >= 2 && (runs[0].entries() * 4 >= runs[1].entries() || runs.len() > RUNS_KEPT)
+    matches!(runs, [newer, older, ..] if newer.entries() * 4 >= older.entries() || runs.len() > RUNS_KEPT)
 }
 
 /// `entries` (sorted, distinct) cut into shards: each shard's entries.

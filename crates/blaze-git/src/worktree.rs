@@ -130,10 +130,10 @@ pub fn decode_worktrees<'a>(
     if bytes.len() < 16 {
         return Err(mal(0));
     }
-    if &bytes[0..4] != BGWT_MAGIC {
+    if !bytes.starts_with(BGWT_MAGIC) {
         return Err(mal(0));
     }
-    let ver = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| mal(4))?);
+    let ver = u32::from_le_bytes(bytes.get(4..).and_then(crate::read_array).ok_or(mal(4))?);
     if ver != BGWT_VERSION {
         return Err(GitError {
             file: GitFile::Worktree,
@@ -142,8 +142,9 @@ pub fn decode_worktrees<'a>(
         });
     }
     let body_end = bytes.len() - 4;
-    let stored_crc = u32::from_le_bytes(bytes[body_end..].try_into().map_err(|_| mal(body_end))?);
-    if blaze_deflate::crc32(&bytes[..body_end]) != stored_crc {
+    let stored_crc = u32::from_le_bytes(bytes.get(body_end..).and_then(crate::read_array).ok_or(mal(body_end))?);
+    let bytes = bytes.get(..body_end).ok_or(mal(body_end))?;
+    if blaze_deflate::crc32(bytes) != stored_crc {
         return Err(GitError {
             file: GitFile::Worktree,
             at: body_end as u64,
@@ -151,34 +152,31 @@ pub fn decode_worktrees<'a>(
         });
     }
 
-    let count = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| mal(8))?) as usize;
+    let count = u32::from_le_bytes(bytes.get(8..).and_then(crate::read_array).ok_or(mal(8))?);
     let most_records = most_records.min(MAX_WORKTREES);
-    if count > most_records {
+    if count as usize > most_records {
         return Err(GitError {
             file: GitFile::Worktree,
             at: 8,
-            kind: ErrorKind::TooManyEntries { count: count as u32, most: most_records as u32 },
+            kind: ErrorKind::TooManyEntries { count, most: u32::try_from(most_records).map_err(|_| mal(8))? },
         });
     }
 
     let mut at = 12usize;
     // Four length prefixes, three OIDs and one flag byte per record, at minimum.
-    let mut out = Scratch::with_capacity(count.min((body_end - at) / 77));
+    let mut out = Scratch::with_capacity((count as usize).min((body_end - at) / 77));
     for _ in 0..count {
-        let name = read_str(bytes, &mut at, body_end)?;
-        let path = read_str(bytes, &mut at, body_end)?;
-        let branch = read_str(bytes, &mut at, body_end)?;
-        let track_branch = read_str(bytes, &mut at, body_end)?;
+        let name = read_str(bytes, &mut at)?;
+        let path = read_str(bytes, &mut at)?;
+        let branch = read_str(bytes, &mut at)?;
+        let track_branch = read_str(bytes, &mut at)?;
         if !valid_record(name, path, branch, track_branch) || body_end - at < 61 {
             return Err(mal(at));
         }
-        let mut base_raw = [0u8; 20];
-        let mut head_raw = [0u8; 20];
-        let mut tree_raw = [0u8; 20];
-        base_raw.copy_from_slice(&bytes[at..at + 20]);
-        head_raw.copy_from_slice(&bytes[at + 20..at + 40]);
-        tree_raw.copy_from_slice(&bytes[at + 40..at + 60]);
-        let flags = bytes[at + 60];
+        let base_raw = bytes.get(at..).and_then(crate::read_array).ok_or(mal(at))?;
+        let head_raw = bytes.get(at + 20..).and_then(crate::read_array).ok_or(mal(at + 20))?;
+        let tree_raw = bytes.get(at + 40..).and_then(crate::read_array).ok_or(mal(at + 40))?;
+        let flags = *bytes.get(at + 60).ok_or(mal(at + 60))?;
         if flags & !(FLAG_IS_VFS | FLAG_AUTO_DELETE_ON_MERGE) != 0 {
             return Err(mal(at + 60));
         }
@@ -205,32 +203,13 @@ pub fn decode_worktrees<'a>(
 fn read_str<'a>(
     bytes: &'a [u8],
     at: &mut usize,
-    end: usize,
 ) -> Result<&'a str, GitError> {
-    if end.saturating_sub(*at) < 4 {
-        return Err(GitError {
-            file: GitFile::Worktree,
-            at: *at as u64,
-            kind: ErrorKind::Malformed,
-        });
-    }
-    let len = u32::from_le_bytes(bytes[*at..*at + 4].try_into().map_err(|_| GitError {
-        file: GitFile::Worktree, at: *at as u64, kind: ErrorKind::Malformed,
-    })?) as usize;
+    let mal = |pos: usize| GitError { file: GitFile::Worktree, at: pos as u64, kind: ErrorKind::Malformed };
+    let len = u32::from_le_bytes(bytes.get(*at..).and_then(crate::read_array).ok_or(mal(*at))?) as usize;
     *at += 4;
-    if len > end - *at {
-        return Err(GitError {
-            file: GitFile::Worktree,
-            at: *at as u64,
-            kind: ErrorKind::Malformed,
-        });
-    }
-    let s = core::str::from_utf8(&bytes[*at..*at + len]).map_err(|_| GitError {
-        file: GitFile::Worktree,
-        at: *at as u64,
-        kind: ErrorKind::Malformed,
-    })?;
-    *at += len;
+    let end = at.checked_add(len).ok_or(mal(*at))?;
+    let s = core::str::from_utf8(bytes.get(*at..end).ok_or(mal(*at))?).map_err(|_| mal(*at))?;
+    *at = end;
     Ok(s)
 }
 
@@ -252,7 +231,7 @@ pub fn is_ancestor<'a>(
     }
     with alloc = alloc {
         let bases = find_merge_bases_in(store, graph, ancestor, descendant, limits)?;
-        Ok(bases.len() == 1 && bases[0] == ancestor)
+        Ok(bases.len() == 1 && bases.first() == Some(&ancestor))
     }
 }
 
@@ -485,7 +464,7 @@ where
         plan.output.subtrees_skipped = plan.output.subtrees_skipped.saturating_add(1);
         return Ok(());
     }
-    let most = opts.limits.most_tree_depth.min(crate::MAX_PATH_DEPTH as u16);
+    let most = opts.limits.most_tree_depth.min(u16::try_from(crate::MAX_PATH_DEPTH).unwrap_or(u16::MAX));
     if depth > most || usize::from(depth) >= crate::MAX_PATH_DEPTH {
         return Err(GitError {
             file: GitFile::Worktree,

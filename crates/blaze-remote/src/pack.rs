@@ -122,10 +122,6 @@ impl fmt::Display for PackEncodeError {
 
 impl core::error::Error for PackEncodeError {}
 
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
 fn validate_segment(seg: &PackSegment) -> Result<(), &'static str> {
     if seg.raw_len > SEGMENT_MOST || seg.raw_len < (HEADER + FOOTER) as u64 {
         return Err("raw segment length out of bounds");
@@ -162,17 +158,21 @@ pub fn encode_pack_index(
     if namespace == Namespace::LOCAL {
         return Err(PackEncodeError::LocalNamespace);
     }
-    if segments.len() > PACK_SEGMENTS_MOST as usize {
-        return Err(PackEncodeError::TooManySegments {
-            count: segments.len(),
-            most: PACK_SEGMENTS_MOST,
-        });
+    let too_many_segments = PackEncodeError::TooManySegments {
+        count: segments.len(),
+        most: PACK_SEGMENTS_MOST,
+    };
+    let segment_count = u32::try_from(segments.len()).map_err(|_| too_many_segments)?;
+    if segment_count > PACK_SEGMENTS_MOST {
+        return Err(too_many_segments);
     }
-    if records.len() > PACK_RECORDS_MOST as usize {
-        return Err(PackEncodeError::TooManyRecords {
-            count: records.len(),
-            most: PACK_RECORDS_MOST,
-        });
+    let too_many_records = PackEncodeError::TooManyRecords {
+        count: records.len(),
+        most: PACK_RECORDS_MOST,
+    };
+    let record_count = u32::try_from(records.len()).map_err(|_| too_many_records)?;
+    if record_count > PACK_RECORDS_MOST {
+        return Err(too_many_records);
     }
     let total_u64 = (PACK_HEADER as u64)
         .saturating_add((segments.len() as u64).saturating_mul(PACK_SEG_ROW as u64))
@@ -194,19 +194,18 @@ pub fn encode_pack_index(
         seg_order.push((seg.segment, i));
     }
     seg_order.sort_unstable_by_key(|(id, _)| *id);
-    for pair in seg_order.as_slice().windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(PackEncodeError::DuplicateSegment { segment: pair[0].0 });
+    for (a, b) in seg_order.iter().zip(seg_order.iter().skip(1)) {
+        if a.0 == b.0 {
+            return Err(PackEncodeError::DuplicateSegment { segment: a.0 });
         }
     }
     let mut remap: Vec<u16, Alloc<'_>> = Vec::with_capacity_in(segments.len(), alloc);
     remap.resize(segments.len(), 0);
     for (new_idx, &(_, old_idx)) in seg_order.iter().enumerate() {
-        let new_u16 = u16::try_from(new_idx).map_err(|_| PackEncodeError::TooManySegments {
-            count: segments.len(),
-            most: PACK_SEGMENTS_MOST,
-        })?;
-        remap[old_idx] = new_u16;
+        let new_u16 = u16::try_from(new_idx).map_err(|_| too_many_segments)?;
+        *remap.as_mut_slice().get_mut(old_idx).ok_or(PackEncodeError::InvalidSegment {
+            index: old_idx, what: "missing segment remap slot",
+        })? = new_u16;
     }
 
     let mut sorted_recs: Vec<PackRecord, Alloc<'_>> = Vec::with_capacity_in(records.len(), alloc);
@@ -231,30 +230,35 @@ pub fn encode_pack_index(
             });
         }
         sorted_recs.push(PackRecord {
-            seg_idx: remap[old_seg_idx],
+            seg_idx: *remap.get(old_seg_idx).ok_or(PackEncodeError::InvalidRecord {
+                index: i, what: "missing segment remap",
+            })?,
             ..*rec
         });
     }
     sorted_recs.sort_unstable_by_key(|r| r.key);
-    for pair in sorted_recs.as_slice().windows(2) {
-        if pair[0].key == pair[1].key {
-            return Err(PackEncodeError::DuplicateRecord { key: pair[0].key });
+    for (a, b) in sorted_recs.iter().zip(sorted_recs.iter().skip(1)) {
+        if a.key == b.key {
+            return Err(PackEncodeError::DuplicateRecord { key: a.key });
         }
     }
 
     out.clear();
-    out.reserve(total_u64 as usize);
+    out.reserve(usize::try_from(total_u64).map_err(|_| PackEncodeError::TooLarge {
+        len: total_u64, most: usize::MAX as u64,
+    })?);
     out.extend_from_slice(&PACK_MAGIC);
     put_u32(out, PACK_VERSION);
     put_u64(out, namespace.0);
-    put_u32(out, segments.len() as u32);
-    put_u32(out, records.len() as u32);
+    put_u32(out, segment_count);
+    put_u32(out, record_count);
     put_u64(out, 0);
     out.extend_from_slice(&closure_id.0);
-    debug_assert_eq!(out.len(), PACK_HEADER);
 
     for &(_, old_idx) in seg_order.iter() {
-        let seg = &segments[old_idx];
+        let seg = segments.get(old_idx).ok_or(PackEncodeError::InvalidSegment {
+            index: old_idx, what: "missing sorted segment",
+        })?;
         out.extend_from_slice(&seg.segment.0);
         put_u64(out, seg.raw_len);
         put_u64(out, seg.wire_len);
@@ -271,7 +275,6 @@ pub fn encode_pack_index(
         out.extend_from_slice(&rec.seg_idx.to_le_bytes());
         out.extend_from_slice(&rec.tag.0.to_le_bytes());
     }
-    debug_assert_eq!(out.len() as u64, total_u64);
 
     Ok(ContentId::of(PACK_INDEX_DOMAIN, out.as_slice()))
 }
@@ -321,10 +324,11 @@ impl<'a> VerifiedPackIndex<'a> {
         {
             return Err(Refused::Digest { object });
         }
-        if bytes[0..4] != PACK_MAGIC {
+        if !bytes.starts_with(&PACK_MAGIC) {
             return Err(bad("does not start with `BZPK`", 0));
         }
-        let version = u32_at(bytes, 4);
+        let short = bad("truncated pack header", len_u64);
+        let version = u32_at(bytes, 4).ok_or(short)?;
         if version != PACK_VERSION {
             return Err(Refused::Format {
                 object,
@@ -332,7 +336,7 @@ impl<'a> VerifiedPackIndex<'a> {
                 wanted: PACK_VERSION,
             });
         }
-        let found_ns = Namespace(u64_at(bytes, 8));
+        let found_ns = Namespace(u64_at(bytes, 8).ok_or(short)?);
         if found_ns == Namespace::LOCAL {
             return Err(bad("a local namespace has no remote pack", 8));
         }
@@ -342,7 +346,7 @@ impl<'a> VerifiedPackIndex<'a> {
                 wanted: expected_namespace,
             });
         }
-        let segments = u32_at(bytes, 16);
+        let segments = u32_at(bytes, 16).ok_or(short)?;
         if segments > PACK_SEGMENTS_MOST {
             return Err(Refused::TooLarge {
                 object,
@@ -351,7 +355,7 @@ impl<'a> VerifiedPackIndex<'a> {
                 most: u64::from(PACK_SEGMENTS_MOST),
             });
         }
-        let records = u32_at(bytes, 20);
+        let records = u32_at(bytes, 20).ok_or(short)?;
         if records > PACK_RECORDS_MOST {
             return Err(Refused::TooLarge {
                 object,
@@ -360,13 +364,15 @@ impl<'a> VerifiedPackIndex<'a> {
                 most: u64::from(PACK_RECORDS_MOST),
             });
         }
-        if u64_at(bytes, 24) != 0 {
+        if u64_at(bytes, 24).ok_or(short)? != 0 {
             return Err(bad("reserved header word is not zero", 24));
         }
-        let closure_id = id_at(bytes, 32);
+        let closure_id = id_at(bytes, 32).ok_or(short)?;
 
-        let segs_len = (segments as usize).saturating_mul(PACK_SEG_ROW);
-        let recs_len = (records as usize).saturating_mul(PACK_REC_ROW);
+        let segment_count = usize::try_from(segments).map_err(|_| bad("segment count exceeds address space", 16))?;
+        let record_count = usize::try_from(records).map_err(|_| bad("record count exceeds address space", 20))?;
+        let segs_len = segment_count.saturating_mul(PACK_SEG_ROW);
+        let recs_len = record_count.saturating_mul(PACK_REC_ROW);
         let expected_len = PACK_HEADER.saturating_add(segs_len).saturating_add(recs_len);
         if bytes.len() != expected_len {
             return Err(bad("byte length does not match header counts", len_u64));
@@ -377,13 +383,13 @@ impl<'a> VerifiedPackIndex<'a> {
 
         // Validate segment table once.
         let mut prev_seg: Option<ContentId> = None;
-        for i in 0..segments as usize {
+        for i in 0..segment_count {
             let at = PACK_HEADER + i * PACK_SEG_ROW;
-            let row = &bytes[at..at + PACK_SEG_ROW];
-            if u32_at(row, 60) != 0 {
+            let row = bytes.get(at..at + PACK_SEG_ROW).ok_or_else(|| bad("truncated segment", at as u64))?;
+            if u32_at(row, 60).ok_or_else(|| bad("truncated segment", at as u64))? != 0 {
                 return Err(bad("segment row reserved word is not zero", at as u64));
             }
-            let seg = decode_seg_row(row);
+            let seg = decode_seg_row(row).ok_or_else(|| bad("missing segment fields", at as u64))?;
             if !skip_bounds {
                 if let Err(what) = validate_segment(&seg) {
                     return Err(bad(what, at as u64));
@@ -398,17 +404,18 @@ impl<'a> VerifiedPackIndex<'a> {
         // Validate record table once.
         let recs_start = PACK_HEADER + segs_len;
         let mut prev_key: Option<ContentId> = None;
-        for i in 0..records as usize {
+        for i in 0..record_count {
             let at = recs_start + i * PACK_REC_ROW;
-            let row = &bytes[at..at + PACK_REC_ROW];
-            let rec = decode_rec_row(row);
+            let row = bytes.get(at..at + PACK_REC_ROW).ok_or_else(|| bad("truncated record", at as u64))?;
+            let rec = decode_rec_row(row).ok_or_else(|| bad("missing record fields", at as u64))?;
             let seg_idx = usize::from(rec.seg_idx);
-            if seg_idx >= segments as usize {
+            if seg_idx >= segment_count {
                 return Err(bad("record seg_idx out of segment table bounds", at as u64));
             }
             if !skip_bounds {
                 let seg_at = PACK_HEADER + seg_idx * PACK_SEG_ROW;
-                let seg = decode_seg_row(&bytes[seg_at..seg_at + PACK_SEG_ROW]);
+                let seg = bytes.get(seg_at..seg_at + PACK_SEG_ROW).and_then(decode_seg_row)
+                    .ok_or_else(|| bad("missing referenced segment", seg_at as u64))?;
                 let end = rec.offset.checked_add(u64::from(rec.len));
                 if rec.offset < HEADER as u64 || end.map_or(true, |e| e > seg.index_at) {
                     return Err(bad(
@@ -450,27 +457,27 @@ impl<'a> VerifiedPackIndex<'a> {
     }
 
     pub fn segment_count(&self) -> usize {
-        self.segments as usize
+        usize::try_from(self.segments).unwrap_or(usize::MAX)
     }
 
     pub fn record_count(&self) -> usize {
-        self.records as usize
+        usize::try_from(self.records).unwrap_or(usize::MAX)
     }
 
     pub fn segment(&self, index: usize) -> Option<PackSegment> {
-        if index >= self.segments as usize {
+        if index >= self.segment_count() {
             return None;
         }
         let at = PACK_HEADER + index * PACK_SEG_ROW;
-        Some(decode_seg_row(&self.bytes[at..at + PACK_SEG_ROW]))
+        self.bytes.get(at..at + PACK_SEG_ROW).and_then(decode_seg_row)
     }
 
     pub fn record(&self, index: usize) -> Option<PackRecord> {
-        if index >= self.records as usize {
+        if index >= self.record_count() {
             return None;
         }
-        let at = PACK_HEADER + (self.segments as usize) * PACK_SEG_ROW + index * PACK_REC_ROW;
-        Some(decode_rec_row(&self.bytes[at..at + PACK_REC_ROW]))
+        let at = PACK_HEADER + self.segment_count() * PACK_SEG_ROW + index * PACK_REC_ROW;
+        decode_rec_row(self.bytes.get(at..at + PACK_REC_ROW)?)
     }
 
     /// Zero-copy binary search for `key` inside this verified pack index.
@@ -479,14 +486,14 @@ impl<'a> VerifiedPackIndex<'a> {
     }
 
     fn record_index(&self, key: &ContentId) -> Option<usize> {
-        let recs_start = PACK_HEADER + (self.segments as usize) * PACK_SEG_ROW;
-        let n = self.records as usize;
+        let recs_start = PACK_HEADER + self.segment_count() * PACK_SEG_ROW;
+        let n = self.record_count();
         let (mut lo, mut hi) = (0usize, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let at = recs_start + mid * PACK_REC_ROW;
-            let cur = &self.bytes[at..at + 32];
-            match cur.cmp(&key.0[..]) {
+            let cur = self.bytes.get(at..at + 32)?;
+            match cur.cmp(key.0.as_slice()) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(mid),
@@ -496,25 +503,26 @@ impl<'a> VerifiedPackIndex<'a> {
     }
 }
 
-fn decode_seg_row(row: &[u8]) -> PackSegment {
-    PackSegment {
-        segment: id_at(row, 0),
-        raw_len: u64_at(row, 32),
-        wire_len: u64_at(row, 40),
-        index_at: u64_at(row, 48),
-        count: u32_at(row, 56),
-    }
+fn decode_seg_row(row: &[u8]) -> Option<PackSegment> {
+    Some(PackSegment {
+        segment: id_at(row, 0)?,
+        raw_len: u64_at(row, 32)?,
+        wire_len: u64_at(row, 40)?,
+        index_at: u64_at(row, 48)?,
+        count: u32_at(row, 56)?,
+    })
 }
 
-fn decode_rec_row(row: &[u8]) -> PackRecord {
-    PackRecord {
-        key: id_at(row, 0),
-        value_digest: id_at(row, 32),
-        offset: u64_at(row, 64),
-        len: u32_at(row, 72),
-        seg_idx: u16_at(row, 76),
-        tag: Tag(u16_at(row, 78)),
-    }
+fn decode_rec_row(row: &[u8]) -> Option<PackRecord> {
+    let &[lo, hi, tag_lo, tag_hi] = row.get(76..80)? else { return None };
+    Some(PackRecord {
+        key: id_at(row, 0)?,
+        value_digest: id_at(row, 32)?,
+        offset: u64_at(row, 64)?,
+        len: u32_at(row, 72)?,
+        seg_idx: u16::from_le_bytes([lo, hi]),
+        tag: Tag(u16::from_le_bytes([tag_lo, tag_hi])),
+    })
 }
 
 // --- Sans-IO PackFetchMachine ---
@@ -787,7 +795,16 @@ pub struct PackFetchStats {
     pub records_verified: u32,
 }
 
+fn plan_index(value: u32) -> Result<usize, PackFetchError> {
+    usize::try_from(value).map_err(|_| PackFetchError::Misuse { what: "plan index exceeds address space" })
+}
+
 impl<'a> PackFetchMachine<'a> {
+    fn segment_id(&self, index: u32) -> Result<ContentId, PackFetchError> {
+        self.segments.get(plan_index(index)?).map(|s| s.meta.segment)
+            .ok_or(PackFetchError::Misuse { what: "missing planned segment" })
+    }
+
     pub fn new(limits: PackFetchLimits, alloc: Alloc<'a>) -> PackFetchMachine<'a> {
         PackFetchMachine {
             alloc,
@@ -838,7 +855,7 @@ impl<'a> PackFetchMachine<'a> {
             let meta = pack.segment(usize::from(rec.seg_idx))
                 .ok_or(PackFetchError::Misuse { what: "record references missing pack segment" })?;
             if let Some(&slot) = self.segment_slots.get(&meta.segment) {
-                if self.segments[slot].meta != meta {
+                if self.segments.get(slot).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?.meta != meta {
                     return Err(PackFetchError::ConflictingSegment { segment: meta.segment });
                 }
             }
@@ -850,15 +867,15 @@ impl<'a> PackFetchMachine<'a> {
                 tag: rec.tag,
             };
             if let Some(&(slot, at)) = self.record_slots.get(&rec.key) {
-                let seg = &self.segments[slot];
-                let existing = seg.records[at];
+                let seg = self.segments.get(slot).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+                let existing = seg.records.get(at).ok_or(PackFetchError::Misuse { what: "missing planned record" })?;
                 if existing.value_digest != row.value_digest || existing.tag != row.tag
                     || existing.len != row.len || (seg.meta == meta && existing.offset != row.offset)
                 {
                     return Err(PackFetchError::ConflictingRecord { key: rec.key });
                 }
             } else {
-                if self.record_slots.len().saturating_add(additions.len()) >= PACK_RECORDS_MOST as usize {
+                if self.record_slots.len().saturating_add(additions.len()) >= usize::try_from(PACK_RECORDS_MOST).unwrap_or(usize::MAX) {
                     return Err(PackFetchError::Misuse { what: "combined pack record limit exceeded" });
                 }
                 additions.push((rec.seg_idx, row));
@@ -871,7 +888,8 @@ impl<'a> PackFetchMachine<'a> {
             selected.resize(pack.record_count(), false);
             for key in keys {
                 if let Some(i) = pack.record_index(key) {
-                    selected[i] = true;
+                    *selected.as_mut_slice().get_mut(i)
+                        .ok_or(PackFetchError::Misuse { what: "missing selection slot" })? = true;
                 }
             }
             for (i, &wanted) in selected.iter().enumerate() {
@@ -902,7 +920,8 @@ impl<'a> PackFetchMachine<'a> {
                     idx
                 }
             };
-            let records = &mut self.segments[slot].records;
+            let seg = self.segments.as_mut_slice().get_mut(slot).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+            let records = &mut seg.records;
             self.record_slots.insert(row.key, (slot, records.len()));
             records.push(row);
         }
@@ -955,7 +974,7 @@ impl<'a> PackFetchMachine<'a> {
             by_off.sort_unstable_by_key(|r| (r.offset, r.key));
             // Distinct keys cannot claim the same payload bytes. Otherwise a
             // single range could expand into arbitrarily many callback writes.
-            if by_off.len() > seg.meta.count as usize {
+            if by_off.len() as u64 > u64::from(seg.meta.count) {
                 return Err(PackFetchError::ConflictingSegment { segment: seg.meta.segment });
             }
 
@@ -1091,13 +1110,15 @@ impl<'a> PackFetchMachine<'a> {
     /// Strategy chosen for segment `segment` after [`PackFetchMachine::plan`].
     pub fn strategy_of(&self, segment: &ContentId) -> Option<SegmentStrategy> {
         let idx = *self.segment_slots.get(segment)?;
-        Some(self.segments[idx].strategy)
+        Some(self.segments.get(idx)?.strategy)
     }
 
     /// Segment digests for an emitted [`PackAction::ProbePeers`].
     pub fn probe_segments(&self, seg_start: u32, seg_count: u32) -> &[ContentId] {
-        let start = seg_start as usize;
-        let end = start.saturating_add(seg_count as usize);
+        let (Ok(start), Ok(count)) = (usize::try_from(seg_start), usize::try_from(seg_count)) else {
+            return &[];
+        };
+        let end = start.saturating_add(count);
         self.probe_digests.as_slice().get(start..end).unwrap_or(&[])
     }
 
@@ -1120,11 +1141,11 @@ impl<'a> PackFetchMachine<'a> {
             if now_ns >= slot.deadline_ns {
                 let object = match slot.kind {
                     ActiveKind::PeerWire { seg_idx } | ActiveKind::OriginWire { seg_idx } => {
-                        Object::SegmentWire(self.segments[seg_idx as usize].meta.segment)
+                        Object::SegmentWire(self.segment_id(seg_idx)?)
                     }
                     ActiveKind::OriginRange { range_idx } => {
-                        let r = self.ranges[range_idx as usize];
-                        Object::Segment(self.segments[r.seg_idx as usize].meta.segment)
+                        let r = self.ranges.get(plan_index(range_idx)?).ok_or(PackFetchError::Misuse { what: "missing planned range" })?;
+                        Object::Segment(self.segment_id(r.seg_idx)?)
                     }
                 };
                 return Err(PackFetchError::Late {
@@ -1134,7 +1155,7 @@ impl<'a> PackFetchMachine<'a> {
             }
         }
 
-        let cap = (self.limits.in_flight_most.max(1) as usize).min(32);
+        let cap = usize::try_from(self.limits.in_flight_most.max(1)).unwrap_or(usize::MAX).min(32);
 
         // The driver reports a mask without a timestamp. Only this next clock
         // sample can authorize routing the wave, even for a synchronous probe.
@@ -1153,21 +1174,23 @@ impl<'a> PackFetchMachine<'a> {
             }
             Probe::Reported { hit_mask, .. } => {
                 self.probe = Probe::Idle;
-                self.route_probe(hit_mask);
+                self.route_probe(hit_mask)?;
             }
         }
 
-        while self.next_wire < self.segments.len()
-            && self.segments[self.next_wire].wire_state == WireSlotState::Done
+        while self.segments.get(self.next_wire).is_some_and(|seg| seg.wire_state == WireSlotState::Done)
         {
             self.next_wire += 1;
         }
         let ask_deadline = now_ns.saturating_add(self.limits.ask_ns).min(batch_deadline);
         if now_ns >= ask_deadline {
-            let pending = self.segments.get(self.next_wire)
-                .map(|s| Object::SegmentWire(s.meta.segment))
-                .or_else(|| self.ranges.get(self.next_range)
-                    .map(|r| Object::Segment(self.segments[r.seg_idx as usize].meta.segment)));
+            let pending = if let Some(seg) = self.segments.get(self.next_wire) {
+                Some(Object::SegmentWire(seg.meta.segment))
+            } else if let Some(r) = self.ranges.get(self.next_range) {
+                Some(Object::Segment(self.segment_id(r.seg_idx)?))
+            } else {
+                None
+            };
             if let Some(object) = pending {
                 return Err(PackFetchError::Late {
                     object,
@@ -1180,8 +1203,7 @@ impl<'a> PackFetchMachine<'a> {
         {
             self.probe_digests.clear();
             self.probe_seg_indices.clear();
-            for idx in self.next_wire..self.segments.len() {
-                let seg = &mut self.segments[idx];
+            for (idx, seg) in self.segments.iter_mut().enumerate().skip(self.next_wire) {
                 if seg.strategy == SegmentStrategy::WireWhole
                     && seg.wire_state == WireSlotState::NeedsProbe
                 {
@@ -1210,7 +1232,7 @@ impl<'a> PackFetchMachine<'a> {
 
         while self.next_wire < self.segments.len() && self.active.len() < cap {
             let idx = self.next_wire;
-            let seg = &mut self.segments[idx];
+            let seg = self.segments.as_mut_slice().get_mut(idx).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
             match seg.wire_state {
                 WireSlotState::PeerPending if !self.peer_disabled => {
                     let id = self.next_action_id;
@@ -1260,10 +1282,10 @@ impl<'a> PackFetchMachine<'a> {
         while self.next_range < self.ranges.len() && self.active.len() < cap {
             let idx = self.next_range;
             self.next_range += 1;
-            let range = &mut self.ranges[idx];
+            let range = self.ranges.get(idx).ok_or(PackFetchError::Misuse { what: "missing planned range" })?;
             let id = self.next_action_id;
             self.next_action_id = self.next_action_id.saturating_add(1);
-            let segment = self.segments[range.seg_idx as usize].meta.segment;
+            let segment = self.segment_id(range.seg_idx)?;
             self.active.push(ActiveSlot {
                 id,
                 kind: ActiveKind::OriginRange {
@@ -1307,17 +1329,17 @@ impl<'a> PackFetchMachine<'a> {
     }
 
     fn late_probe(&self, waited_ns: u64) -> PackFetchError {
-        PackFetchError::Late {
-            object: Object::SegmentWire(self.probe_digests[0]),
-            waited_ns,
+        match self.probe_digests.first() {
+            Some(&segment) => PackFetchError::Late { object: Object::SegmentWire(segment), waited_ns },
+            None => PackFetchError::Misuse { what: "expired probe has no segments" },
         }
     }
 
-    fn route_probe(&mut self, hit_mask: Option<u32>) {
+    fn route_probe(&mut self, hit_mask: Option<u32>) -> Result<(), PackFetchError> {
         match hit_mask {
             Some(mask) => {
                 for (bit, &seg_idx) in self.probe_seg_indices.iter().enumerate() {
-                    let seg = &mut self.segments[seg_idx as usize];
+                    let seg = self.segments.as_mut_slice().get_mut(plan_index(seg_idx)?).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
                     if bit < 32 && (mask & (1u32 << bit)) != 0 {
                         seg.wire_state = WireSlotState::PeerPending;
                     } else {
@@ -1328,7 +1350,8 @@ impl<'a> PackFetchMachine<'a> {
             None => {
                 self.peer_disabled = true;
                 for &seg_idx in self.probe_seg_indices.iter() {
-                    self.segments[seg_idx as usize].wire_state = WireSlotState::OriginPending;
+                    self.segments.as_mut_slice().get_mut(plan_index(seg_idx)?)
+                        .ok_or(PackFetchError::Misuse { what: "missing probed segment" })?.wire_state = WireSlotState::OriginPending;
                 }
                 for seg in self.segments.iter_mut() {
                     if seg.strategy == SegmentStrategy::WireWhole
@@ -1339,6 +1362,7 @@ impl<'a> PackFetchMachine<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Delivers raw `BZS1` wire bytes for a `FetchPeerWire` or `FetchOriginWire` action `id`,
@@ -1361,17 +1385,17 @@ impl<'a> PackFetchMachine<'a> {
                 what: "wire_received for unknown action id",
             });
         };
-        let slot = self.active[pos];
+        let slot = *self.active.get(pos).ok_or(PackFetchError::Misuse { what: "missing active transfer" })?;
         let (is_peer, seg_idx) = match slot.kind {
-            ActiveKind::PeerWire { seg_idx } => (true, seg_idx as usize),
-            ActiveKind::OriginWire { seg_idx } => (false, seg_idx as usize),
+            ActiveKind::PeerWire { seg_idx } => (true, plan_index(seg_idx)?),
+            ActiveKind::OriginWire { seg_idx } => (false, plan_index(seg_idx)?),
             ActiveKind::OriginRange { .. } => {
                 return Err(PackFetchError::Misuse {
                     what: "wire_received called for range action id",
                 });
             }
         };
-        let seg = &mut self.segments[seg_idx];
+        let seg = self.segments.as_mut_slice().get_mut(seg_idx).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
         let meta = seg.meta;
         let expected_ns = seg.namespace;
         let object = Object::SegmentWire(meta.segment);
@@ -1438,8 +1462,8 @@ impl<'a> PackFetchMachine<'a> {
         let mut matched_needed = 0usize;
         for (key, tag, payload) in verified.iter() {
             if let Ok(at) = needed.binary_search_by_key(&key, |r| r.key) {
-                let want = needed[at];
-                if want.tag != tag || payload.len() != want.len as usize
+                let want = needed.get(at).ok_or(PackFetchError::Misuse { what: "missing needed record" })?;
+                if want.tag != tag || payload.len() as u64 != u64::from(want.len)
                     || crate::segment::value_digest(tag, payload) != want.value_digest
                 {
                     if is_peer {
@@ -1488,7 +1512,8 @@ impl<'a> PackFetchMachine<'a> {
         pos: usize,
     ) -> Result<(), PackFetchError> {
         // The peer request already spent the segment's planned allowance.
-        let extra = self.segments[failed_seg_idx].meta.wire_len;
+        let failed = self.segments.as_mut_slice().get_mut(failed_seg_idx).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+        let extra = failed.meta.wire_len;
         let most = self.limits.wire_bytes_most;
         self.committed_bytes = self.committed_bytes.checked_add(extra)
             .filter(|&total| total <= most)
@@ -1500,7 +1525,7 @@ impl<'a> PackFetchMachine<'a> {
         self.next_wire = self.next_wire.min(failed_seg_idx);
         self.peer_disabled = true;
         self.stats.peer_wire_failures = self.stats.peer_wire_failures.saturating_add(1);
-        self.segments[failed_seg_idx].wire_state = WireSlotState::OriginPending;
+        failed.wire_state = WireSlotState::OriginPending;
         for seg in self.segments.iter_mut() {
             if seg.strategy == SegmentStrategy::WireWhole
                 && matches!(seg.wire_state, WireSlotState::NeedsProbe | WireSlotState::PeerPending)
@@ -1526,17 +1551,17 @@ impl<'a> PackFetchMachine<'a> {
                 what: "range_received for unknown action id",
             });
         };
-        let slot = self.active[pos];
+        let slot = *self.active.get(pos).ok_or(PackFetchError::Misuse { what: "missing active transfer" })?;
         let range_idx = match slot.kind {
-            ActiveKind::OriginRange { range_idx } => range_idx as usize,
+            ActiveKind::OriginRange { range_idx } => plan_index(range_idx)?,
             ActiveKind::PeerWire { .. } | ActiveKind::OriginWire { .. } => {
                 return Err(PackFetchError::Misuse {
                     what: "range_received called for wire action id",
                 });
             }
         };
-        let range = self.ranges[range_idx];
-        let seg_id = self.segments[range.seg_idx as usize].meta.segment;
+        let range = self.ranges.get(range_idx).ok_or(PackFetchError::Misuse { what: "missing planned range" })?;
+        let seg_id = self.segment_id(range.seg_idx)?;
         let object = Object::Segment(seg_id);
 
         if now_ns >= slot.deadline_ns {
@@ -1546,7 +1571,7 @@ impl<'a> PackFetchMachine<'a> {
             });
         }
         let buf = bytes.map_err(|error| PackFetchError::Origin { object, error })?;
-        if buf.len() != range.len as usize {
+        if buf.len() as u64 != u64::from(range.len) {
             return Err(PackFetchError::Short {
                 object,
                 got: buf.len() as u64,
@@ -1554,17 +1579,19 @@ impl<'a> PackFetchMachine<'a> {
             });
         }
 
-        let start = range.rec_start as usize;
+        let start = plan_index(range.rec_start)?;
+        let count = plan_index(range.rec_count)?;
         let recs = self.range_records.as_slice().get(start..)
-            .and_then(|tail| tail.get(..range.rec_count as usize))
+            .and_then(|tail| tail.get(..count))
             .ok_or(PackFetchError::Misuse { what: "planned range outside record table" })?;
         let payload_for = |rec: &PlannedRecord| {
             let offset = rec.offset.checked_sub(range.at)
                 .ok_or(PackFetchError::Misuse { what: "record precedes planned range" })?;
             let rel = usize::try_from(offset)
                 .map_err(|_| PackFetchError::Misuse { what: "record offset exceeds address space" })?;
+            let len = plan_index(rec.len)?;
             buf.get(rel..)
-                .and_then(|tail| tail.get(..rec.len as usize))
+                .and_then(|tail| tail.get(..len))
                 .ok_or(PackFetchError::Short {
                     object,
                     got: buf.len() as u64,

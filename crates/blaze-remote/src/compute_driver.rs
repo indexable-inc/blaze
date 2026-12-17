@@ -1584,7 +1584,7 @@ where
             // as a hint only. Decode the frame before applying cancellation so malformed
             // frames still fail and blob digests sharing this prefix are never dropped.
             let at = blaze_compute_quic::FRAME_HEADER_LEN;
-            let slice_hint = bytes.get(at..at + 8).map(|raw| crate::wire::u64_at(raw, 0));
+            let slice_hint = crate::wire::u64_at(bytes, at);
             *slot = SendSlot {
                 peer_id: peer, offset: offset_u32, len: len_u32, slice_hint, cancelled: false,
             };

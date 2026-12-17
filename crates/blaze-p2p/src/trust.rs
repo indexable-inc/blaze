@@ -180,29 +180,17 @@ fn write_signing_message(
     publisher_key: &[u8; 32],
     out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES],
 ) -> usize {
-    let mut pos = 0usize;
-
-    let domain_end = pos + RECORD_STATEMENT_DOMAIN.len();
-    out[pos..domain_end].copy_from_slice(RECORD_STATEMENT_DOMAIN);
-    pos = domain_end;
-
-    out[pos..pos + 2].copy_from_slice(&u16::from(namespace_len).to_le_bytes());
-    pos += 2;
-
-    let ns_end = pos + namespace.len();
-    out[pos..ns_end].copy_from_slice(namespace);
-    pos = ns_end;
-
-    out[pos..pos + 32].copy_from_slice(record_digest);
-    pos += 32;
-
-    out[pos..pos + 8].copy_from_slice(&byte_len.to_le_bytes());
-    pos += 8;
-
-    out[pos..pos + 32].copy_from_slice(publisher_key);
-    pos += 32;
-
-    pos
+    let ns_len = u16::from(namespace_len).to_le_bytes();
+    let size = byte_len.to_le_bytes();
+    let fields: [&[u8]; 6] = [
+        RECORD_STATEMENT_DOMAIN, &ns_len, namespace, record_digest, &size, publisher_key,
+    ];
+    let mut written = 0;
+    for (dst, &byte) in out.iter_mut().zip(fields.into_iter().flatten()) {
+        *dst = byte;
+        written += 1;
+    }
+    written
 }
 
 /// Signed metadata statement attesting that `publisher_key` published `record_digest` of
@@ -222,7 +210,7 @@ impl fmt::Debug for SignedRecordStatement {
         f.debug_struct("SignedRecordStatement")
             .field("namespace", &self.namespace_str())
             .field("byte_len", &self.byte_len)
-            .field("publisher_key_prefix", &&self.publisher_key[..4])
+            .field("publisher_key_prefix", &self.publisher_key.get(..4).unwrap_or_default())
             .finish_non_exhaustive()
     }
 }
@@ -238,7 +226,9 @@ impl SignedRecordStatement {
     ) -> Result<Self, TrustError> {
         let namespace_len = validate_namespace(namespace)?;
         let mut ns_buf = [0u8; MAX_NAMESPACE_LEN];
-        ns_buf[..namespace.len()].copy_from_slice(namespace);
+        ns_buf.get_mut(..namespace.len())
+            .ok_or(TrustError::InvalidNamespace)?
+            .copy_from_slice(namespace);
         Ok(Self {
             namespace: ns_buf,
             namespace_len,
@@ -253,7 +243,7 @@ impl SignedRecordStatement {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 
     /// Validated UTF-8 namespace string.
@@ -306,7 +296,9 @@ impl TrustedNamespacePolicy {
         let sorted = keys.get_mut(..publisher_keys.len()).ok_or(TrustError::InvalidPublisherSet)?;
 
         let mut ns_buf = [0u8; MAX_NAMESPACE_LEN];
-        ns_buf[..namespace.len()].copy_from_slice(namespace.as_bytes());
+        ns_buf.get_mut(..namespace.len())
+            .ok_or(TrustError::InvalidNamespace)?
+            .copy_from_slice(namespace.as_bytes());
         let ns_hash = namespace_hash(namespace.as_bytes());
 
         // Sort compact references once, before decoding the larger verification keys.
@@ -314,7 +306,7 @@ impl TrustedNamespacePolicy {
             *slot = key;
         }
         sorted.sort_unstable();
-        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        if sorted.windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
             return Err(TrustError::DuplicatePublisherKey);
         }
         let mut publishers: [Option<VerifyingKey>; MAX_TRUSTED_PUBLISHERS] =
@@ -338,7 +330,7 @@ impl TrustedNamespacePolicy {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 
     /// Policy namespace string.
@@ -370,11 +362,11 @@ impl TrustedNamespacePolicy {
     }
 
     fn find_publisher(&self, key: &[u8; 32]) -> Option<&VerifyingKey> {
-        let publishers = &self.publishers[..self.publisher_count];
+        let publishers = self.publishers.get(..self.publisher_count)?;
         match publishers.binary_search_by(|slot| {
             slot.as_ref().map(VerifyingKey::as_bytes).cmp(&Some(key))
         }) {
-            Ok(index) => publishers[index].as_ref(),
+            Ok(index) => publishers.get(index)?.as_ref(),
             Err(_) => None,
         }
     }
@@ -418,7 +410,7 @@ impl VerifiedStatement {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 }
 
@@ -461,7 +453,7 @@ impl<'a> VerifiedArtifactBytes<'a> {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 
     /// Copies the already-verified payload bytes into `dst[..len]` and returns a new proof token
@@ -492,7 +484,8 @@ pub fn verify_statement_only(
     expected_digest: &[u8; 32],
     statement: &SignedRecordStatement,
 ) -> Result<VerifiedStatement, TrustError> {
-    if statement.namespace_bytes() != policy.namespace_bytes() {
+    let namespace = statement.namespace_bytes();
+    if namespace.is_empty() || namespace != policy.namespace_bytes() {
         return Err(TrustError::NamespaceMismatch);
     }
     if statement.record_digest != *expected_digest {
@@ -510,7 +503,8 @@ pub fn verify_statement_only(
 
     let mut msg = [0u8; MAX_STATEMENT_SIGNING_BYTES];
     let msg_len = statement.encode_signing_message(&mut msg);
-    vk.verify(&msg[..msg_len], &statement.ed25519_sig)
+    let message = msg.get(..msg_len).ok_or(TrustError::InvalidNamespace)?;
+    vk.verify(message, &statement.ed25519_sig)
         .map_err(TrustError::InvalidSignature)?;
 
     Ok(VerifiedStatement {

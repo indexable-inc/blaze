@@ -392,9 +392,7 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
                 .ok_or(PkgIndexError::PoolTooLarge { bytes: usize::MAX })?;
         }
     }
-    if pool_bytes > (u32::MAX as usize) {
-        return Err(PkgIndexError::PoolTooLarge { bytes: pool_bytes });
-    }
+    let pool_len_u32 = u32::try_from(pool_bytes).map_err(|_| PkgIndexError::PoolTooLarge { bytes: pool_bytes })?;
     let table_bytes = entries
         .len()
         .checked_mul(ENTRY_BYTES)
@@ -407,7 +405,6 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
         return Err(PkgIndexError::PoolTooLarge { bytes: total_bytes });
     }
 
-    let pool_len_u32 = u32::try_from(pool_bytes).map_err(|_| PkgIndexError::PoolTooLarge { bytes: pool_bytes })?;
     let mut out = OwnVec::new_in(alloc);
     out.try_reserve_exact(total_bytes).map_err(PkgIndexError::Alloc)?;
 
@@ -530,29 +527,35 @@ pub fn search_view<'a>(view: PkgIndexView<'a>, raw_query: &str, out: &mut [PkgMa
     // When the output can hold the whole index, use it as scratch. Group by
     // target with the best match first, then rank only the distinct targets.
     if out.len() >= view.len() {
-        for entry in view.entries() {
+        let matches = view.entries().filter_map(|entry| {
             let score = score_entry(entry, q);
-            if score > 0 {
-                out[len] = PkgMatch { entry, score };
-                len += 1;
-            }
+            (score > 0).then_some(PkgMatch { entry, score })
+        });
+        for (slot, item) in out.iter_mut().zip(matches) {
+            *slot = item;
+            len += 1;
         }
-        out[..len].sort_unstable_by(|a, b| {
+        let Some(hits) = out.get_mut(..len) else { return 0 };
+        hits.sort_unstable_by(|a, b| {
             let folded = |byte: u8| byte.to_ascii_lowercase();
             a.entry.target.bytes().map(folded)
                 .cmp(b.entry.target.bytes().map(folded))
                 .then_with(|| rank_cmp(*a, *b))
         });
         let mut unique = 0usize;
+        let mut previous: Option<&str> = None;
         for i in 0..len {
-            let item = out[i];
-            if unique == 0 || !out[unique - 1].entry.target.eq_ignore_ascii_case(item.entry.target) {
-                out[unique] = item;
+            let Some(&item) = hits.get(i) else { return 0 };
+            if !previous.is_some_and(|target| target.eq_ignore_ascii_case(item.entry.target)) {
+                let Some(slot) = hits.get_mut(unique) else { return 0 };
+                *slot = item;
+                previous = Some(item.entry.target);
                 unique += 1;
             }
         }
-        out[..unique].sort_unstable_by(|a, b| rank_cmp(*a, *b));
-        return unique;
+        let Some(ranked) = hits.get_mut(..unique) else { return 0 };
+        ranked.sort_unstable_by(|a, b| rank_cmp(*a, *b));
+        return ranked.len();
     }
     for entry in view.entries() {
         let score = score_entry(entry, q);
@@ -768,26 +771,31 @@ fn rank_cmp(a: PkgMatch<'_>, b: PkgMatch<'_>) -> Ordering {
 
 /// Inserts `item` into top-K sorted slice `out[..*len]` with zero heap allocation.
 fn insert_ranked<'a>(out: &mut [PkgMatch<'a>], len: &mut usize, item: PkgMatch<'a>) {
-    if out.is_empty() {
-        return;
-    }
-    if *len == out.len() && rank_cmp(item, out[*len - 1]) != Ordering::Less {
+    let Some(&last) = out.last() else { return };
+    if *len == out.len() && rank_cmp(item, last) != Ordering::Less {
         return;
     }
     // A later alias may match more strongly. Move it up in place, shifting
     // only the entries between its new rank and the previous match.
-    let end = if let Some(i) = out[..*len].iter().position(|m| m.entry.target.eq_ignore_ascii_case(item.entry.target)) {
-        if rank_cmp(item, out[i]) != Ordering::Less {
+    let Some(ranked) = out.get(..*len) else { return };
+    let duplicate = ranked.iter().enumerate()
+        .find(|(_, m)| m.entry.target.eq_ignore_ascii_case(item.entry.target));
+    let end = if let Some((i, &existing)) = duplicate {
+        if rank_cmp(item, existing) != Ordering::Less {
             return;
         }
         i
     } else {
-        *len = (*len + 1).min(out.len());
-        *len - 1
+        (*len).min(out.len() - 1)
     };
-    let pos = out[..end].partition_point(|m| rank_cmp(*m, item) != Ordering::Greater);
-    out.copy_within(pos..end, pos + 1);
-    out[pos] = item;
+    let Some(prefix) = ranked.get(..end) else { return };
+    let pos = prefix.partition_point(|m| rank_cmp(*m, item) != Ordering::Greater);
+    let Some(window) = out.get_mut(pos..=end) else { return };
+    // The inclusive window always contains at least the insertion slot.
+    window.rotate_right(1);
+    let Some(first) = window.first_mut() else { return };
+    *first = item;
+    *len = (*len).max(end + 1);
 }
 
 #[cfg(test)]

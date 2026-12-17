@@ -136,7 +136,7 @@ impl Digest {
             return None;
         }
         let mut all = [0; 64];
-        all[..bytes.len()].copy_from_slice(bytes);
+        all.get_mut(..bytes.len())?.copy_from_slice(bytes);
         Some(Digest { algo, bytes: all })
     }
 
@@ -159,16 +159,16 @@ impl Digest {
             }
             return Err(DigestRefused::Length { algo, digits });
         }
-        let bytes = match algo {
+        match algo {
             Algo::Sha256 | Algo::Blake3 => {
                 let decoded = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?;
-                let mut padded = [0; 64];
-                padded[..32].copy_from_slice(&decoded);
-                padded
+                Self::new(algo, &decoded).ok_or(DigestRefused::Length { algo, digits })
             }
-            Algo::Sha512 => blaze_hex::decode_array::<64>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?,
-        };
-        Ok(Digest { algo, bytes })
+            Algo::Sha512 => {
+                let bytes = blaze_hex::decode_array::<64>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?;
+                Ok(Digest { algo, bytes })
+            }
+        }
     }
 
     /// The digest of `bytes` in `algo`, in one pass.
@@ -181,7 +181,7 @@ impl Digest {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.algo.len()]
+        self.bytes.get(..self.algo.len()).unwrap_or(&self.bytes)
     }
 
     /// The hex digits, lower case, without the algo: inline, at most 128 (SHA-512's).
@@ -214,10 +214,8 @@ impl core::str::FromStr for Digest {
 #[inline]
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
+    for (&left, &right) in a.iter().zip(b) {
+        diff |= left ^ right;
     }
     diff == 0
 }
@@ -292,7 +290,9 @@ impl Hashing {
         let blake3 = Blake3(self.blake3.finalize());
         let short = |algo, hash: [u8; 32]| {
             let mut bytes = [0; 64];
-            bytes[..32].copy_from_slice(&hash);
+            for (slot, byte) in bytes.iter_mut().zip(hash) {
+                *slot = byte;
+            }
             Digest { algo, bytes }
         };
         let digest = match self.other {

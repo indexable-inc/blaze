@@ -165,7 +165,7 @@ mod lay {
             match self {
                 LayOutError::TwoValues { key, tags } => {
                     f.write_str("two values under the key ")?;
-                    for byte in &key.0[..6] {
+                    for byte in key.0.iter().take(6) {
                         write!(f, "{byte:02x}")?;
                     }
                     write!(f, " (tags {} and {}): the key misses an input of its value", tags.0, tags.1)
@@ -196,37 +196,28 @@ mod lay {
         if !(1..=PAGE_ENTRIES_MOST).contains(&layout.page_entries) {
             return Err(LayOutError::Layout { what: "entries a page", value: u64::from(layout.page_entries) });
         }
-        if candidates.len() > COUNT_MOST as usize {
+        if candidates.len() as u64 > u64::from(COUNT_MOST) {
             return Err(LayOutError::TooMany { records: candidates.len() as u64 });
         }
         // 1. Kept by the proof alone.
-        let mut kept: Vec<(u32, Publishable), Alloc<'_>> = Vec::with_capacity_in(candidates.len(), alloc);
+        let mut kept: Vec<(&Candidate<'_>, Publishable), Alloc<'_>> = Vec::with_capacity_in(candidates.len(), alloc);
         let mut left_out = 0u32;
-        for (i, candidate) in candidates.iter().enumerate() {
+        for candidate in candidates {
             match publishable(candidate.namespace, candidate.class) {
-                Ok(proof) => kept.push((i as u32, proof)),
+                Ok(proof) => kept.push((candidate, proof)),
                 Err(_) => left_out += 1,
             }
         }
         // 2. Sorted by everything a record is, so equal records sit together whatever the
         //    order given; two values under one key are refused.
-        kept.sort_unstable_by(|a, b| {
-            let (a, b) = (&candidates[a.0 as usize], &candidates[b.0 as usize]);
+        kept.as_mut_slice().sort_unstable_by(|(a, _), (b, _)| {
             (a.key, a.tag, a.bytes).cmp(&(b.key, b.tag, b.bytes))
         });
-        let mut run: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(kept.len(), alloc);
-        for &(i, _proof) in kept.iter() {
-            let candidate = &candidates[i as usize];
-            if let Some(&last) = run.as_slice().last() {
-                let last = &candidates[last as usize];
-                if last.key == candidate.key {
-                    if last.tag == candidate.tag && last.bytes == candidate.bytes {
-                        continue;
-                    }
-                    return Err(LayOutError::TwoValues { key: candidate.key, tags: (last.tag.0, candidate.tag.0) });
-                }
+        kept.dedup_by(|(a, _), (b, _)| a.key == b.key && a.tag == b.tag && a.bytes == b.bytes);
+        for ((last, _), (candidate, _)) in kept.iter().zip(kept.iter().skip(1)) {
+            if last.key == candidate.key {
+                return Err(LayOutError::TwoValues { key: candidate.key, tags: (last.tag.0, candidate.tag.0) });
             }
-            run.push(i);
         }
         // 3. Cut by size, in key order: the cut depends on the sorted run alone.
         // Each sealed by `crate::segment::make`, the one home of making a segment (a std vector
@@ -234,13 +225,12 @@ mod lay {
         let mut segments = Vec::new_in(alloc);
         let mut records: Vec<(RecordRef, &[u8]), Alloc<'_>> = Vec::new_in(alloc);
         let mut held = 0u64;
-        for &i in run.iter() {
-            let candidate = &candidates[i as usize];
+        for &(candidate, _proof) in kept.iter() {
             let len = candidate.bytes.len() as u64;
             if !records.is_empty() && held.checked_add(len).map_or(true, |total| total > layout.segment_bytes) {
                 segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
                 // The current candidate already needs another manifest row.
-                if segments.len() >= ROWS_MOST as usize {
+                if segments.len() as u64 >= u64::from(ROWS_MOST) {
                     return Err(LayOutError::Publish(PublishError::TooMany { segments: segments.len() as u64 + 1 }));
                 }
                 records.clear();
@@ -258,6 +248,8 @@ mod lay {
             refs.push(segment.as_slice());
         }
         let objects = publish_bound(Namespace::PUBLIC, layout.generation, signer, bound, &refs, layout.page_entries, alloc).map_err(LayOutError::Publish)?;
-        Ok(Laid { objects, published: run.len() as u32, left_out, segments: segments.len() as u32 })
+        let published = u32::try_from(kept.len()).map_err(|_| LayOutError::TooMany { records: kept.len() as u64 })?;
+        let segments = u32::try_from(segments.len()).map_err(|_| LayOutError::Publish(PublishError::TooMany { segments: segments.len() as u64 }))?;
+        Ok(Laid { objects, published, left_out, segments })
     }
 }

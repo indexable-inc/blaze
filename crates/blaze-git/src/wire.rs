@@ -158,7 +158,7 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
     if wants.len() > limits.most_wants || haves.len() > limits.most_haves {
         return Err(wire_budget(0));
     }
-    let most = limits.pack_limits().most_objects as usize;
+    let most = usize::try_from(limits.pack_limits().most_objects).map_err(|_| wire_budget(0))?;
     let mut seen = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
     let mut buf = Scratch::new();
     let mut commits = Scratch::new();
@@ -283,13 +283,18 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
 fn write_sideband(band: u8, payload: &[u8], out: &mut CodecVec<u8, impl Allocator>) -> Result<(), GitError> {
     // Max pkt-line payload is 65516; reserve 1 byte for band prefix.
     const CHUNK: usize = 65_500;
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        let take = (payload.len() - pos).min(CHUNK);
-        pkt::line(&[&[band], &payload[pos..pos + take]], out).map_err(|_| pkt_err(out.len()))?;
-        pos += take;
+    for chunk in payload.chunks(CHUNK) {
+        pkt::line(&[&[band], chunk], out).map_err(|_| pkt_err(out.len()))?;
     }
     Ok(())
+}
+
+fn split_capabilities(line: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut parts = line.splitn(2, |&b| b == 0);
+    match (parts.next(), parts.next()) {
+        (Some(prefix), Some(caps)) => (prefix, Some(pkt::text(caps))),
+        (None, _) | (Some(_), None) => (pkt::text(line), None),
+    }
 }
 
 fn advertised_refs<'a, S: RepoStore<'a> + ?Sized>(
@@ -755,10 +760,7 @@ impl ReceivePackServer {
                         if updates.len() >= limits.most_commands || lines.offset() > MAX_CONTROL_BYTES {
                             return Err(wire_budget(lines.offset()));
                         }
-                        let (cmd_part, caps_part) = match line.iter().position(|&b| b == 0) {
-                            Some(nul) => (&line[..nul], Some(pkt::text(&line[nul + 1..]))),
-                            None => (pkt::text(line), None),
-                        };
+                        let (cmd_part, caps_part) = split_capabilities(line);
                         if let Some(caps) = caps_part {
                             if !updates.is_empty() || caps.contains(&0) {
                                 return Err(pkt_err(lines.offset()));
@@ -773,15 +775,17 @@ impl ReceivePackServer {
                             }
                         }
                         // `<40-hex-old> <40-hex-new> <refname>`
-                        if cmd_part.len() < 83 || cmd_part[40] != b' ' || cmd_part[81] != b' ' {
+                        let mut fields = cmd_part.splitn(3, |&b| b == b' ');
+                        let bad = || pkt_err(lines.offset());
+                        let old = fields.next().ok_or_else(bad)?;
+                        let new = fields.next().ok_or_else(bad)?;
+                        let name = fields.next().ok_or_else(bad)?;
+                        if old.len() != 40 || new.len() != 40 || name.is_empty() {
                             return Err(pkt_err(lines.offset()));
                         }
-                        let old_oid =
-                            Oid::parse_hex(&cmd_part[0..40]).ok_or_else(|| pkt_err(lines.offset()))?;
-                        let new_oid =
-                            Oid::parse_hex(&cmd_part[41..81]).ok_or_else(|| pkt_err(lines.offset()))?;
-                        let ref_str = core::str::from_utf8(&cmd_part[82..])
-                            .map_err(|_| pkt_err(lines.offset()))?;
+                        let old_oid = Oid::parse_hex(old).ok_or_else(bad)?;
+                        let new_oid = Oid::parse_hex(new).ok_or_else(bad)?;
+                        let ref_str = core::str::from_utf8(name).map_err(|_| bad())?;
                         if !valid_ref_name(ref_str.as_bytes()) || !names.0.insert(ref_str) {
                             return Err(pkt_err(lines.offset()));
                         }
@@ -890,7 +894,7 @@ impl ReceivePackServer {
                     }
                 }
             } else {
-                handled.rejected_refs = updates.len() as u32;
+                handled.rejected_refs = u32::try_from(updates.len()).map_err(|_| wire_budget(lines.offset()))?;
                 pkt::data(unpack_err_msg, &mut report_raw).map_err(|_| pkt_err(0))?;
                 for u in updates.iter() {
                     pkt::line(&[b"ng ", u.name.as_str().as_bytes(), b" unpacker error\n"], &mut report_raw)
@@ -1094,17 +1098,9 @@ impl WireClient {
         }
         if let Some(d) = deepen {
             let mut digits = [0u8; 10];
-            let mut at = digits.len();
-            let mut v = d.max(1);
-            loop {
-                at -= 1;
-                digits[at] = b'0' + (v % 10) as u8;
-                v /= 10;
-                if v == 0 {
-                    break;
-                }
-            }
-            pkt::line(&[b"deepen ", &digits[at..], b"\n"], out).map_err(|_| pkt_err(0))?;
+            let depth = usize::try_from(d.max(1)).map_err(|_| wire_budget(0))?;
+            let decimal = format_usize_dec(depth, &mut digits);
+            pkt::line(&[b"deepen ", decimal, b"\n"], out).map_err(|_| pkt_err(0))?;
         }
         pkt::data(b"done\n", out).map_err(|_| pkt_err(0))?;
         pkt::flush(out).map_err(|_| pkt_err(0))?;
@@ -1168,10 +1164,7 @@ impl WireClient {
                 Pkt::Data(line) => {
                     let (ref_part, caps_part) = if is_first {
                         is_first = false;
-                        match line.iter().position(|&b| b == 0) {
-                            Some(nul) => (&line[..nul], Some(pkt::text(&line[nul + 1..]))),
-                            None => (pkt::text(line), None),
-                        }
+                        split_capabilities(line)
                     } else {
                         (pkt::text(line), None)
                     };
@@ -1192,10 +1185,11 @@ impl WireClient {
                         if hex.len() != 40 || !Oid::parse_hex(hex).is_some_and(|oid| oid != ZERO_OID) {
                             return Err(pkt_err(lines.offset()));
                         }
-                    } else if ref_part.len() >= 42 && ref_part[40] == b' ' {
-                        let oid = Oid::parse_hex(&ref_part[..40])
+                    } else if ref_part.len() >= 42 && ref_part.get(40) == Some(&b' ') {
+                        let oid = ref_part.get(..40).and_then(Oid::parse_hex)
                             .ok_or_else(|| pkt_err(lines.offset()))?;
-                        let name_s = core::str::from_utf8(&ref_part[41..])
+                        let name = ref_part.get(41..).ok_or_else(|| pkt_err(lines.offset()))?;
+                        let name_s = core::str::from_utf8(name)
                             .map_err(|_| pkt_err(lines.offset()))?;
                         if name_s == "capabilities^{}" {
                             if oid != ZERO_OID || caps_part.is_none() {
@@ -1414,7 +1408,7 @@ pub fn parse_http_request<'a>(
     bytes: &[u8],
     max_body: usize,
 ) -> Result<HttpParse<'a>, GitError> using alloc: Alloc<'a> {
-    let max_body = max_body.min(WireLimits::SHIPPED.most_pack_bytes as usize);
+    let max_body = max_body.min(usize::try_from(WireLimits::SHIPPED.most_pack_bytes).unwrap_or(usize::MAX));
     let Some(hdr_end) = find_subslice(bytes, b"\r\n\r\n") else {
         if bytes.len() > 64 * 1024 {
             return Err(pkt_err(0));
@@ -1424,7 +1418,8 @@ pub fn parse_http_request<'a>(
     if hdr_end > 64 * 1024 {
         return Err(wire_budget(0));
     }
-    let head_str = core::str::from_utf8(&bytes[..hdr_end]).map_err(|_| pkt_err(0))?;
+    let header = bytes.get(..hdr_end).ok_or_else(|| pkt_err(0))?;
+    let head_str = core::str::from_utf8(header).map_err(|_| pkt_err(0))?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().ok_or_else(|| pkt_err(0))?;
     let mut parts = req_line.split(' ');
@@ -1462,14 +1457,15 @@ pub fn parse_http_request<'a>(
     }
 
     let body_start = hdr_end + 4;
-    let rest = &bytes[body_start..];
+    let rest = bytes.get(body_start..).ok_or_else(|| pkt_err(body_start))?;
     let mut body = Scratch::new();
 
     let consumed = if chunked {
         let mut pos = 0usize;
         loop {
-            let Some(crlf) = find_subslice(&rest[pos..], b"\r\n") else {
-                if rest.len() - pos > 64 * 1024 {
+            let pending = rest.get(pos..).ok_or_else(|| pkt_err(pos))?;
+            let Some(crlf) = find_subslice(pending, b"\r\n") else {
+                if pending.len() > 64 * 1024 {
                     return Err(wire_budget(pos));
                 }
                 return Ok(HttpParse::Incomplete);
@@ -1477,7 +1473,8 @@ pub fn parse_http_request<'a>(
             if crlf > 64 * 1024 {
                 return Err(wire_budget(pos));
             }
-            let size_line = core::str::from_utf8(&rest[pos..pos + crlf]).map_err(|_| pkt_err(pos))?;
+            let size_bytes = pending.get(..crlf).ok_or_else(|| pkt_err(pos))?;
+            let size_line = core::str::from_utf8(size_bytes).map_err(|_| pkt_err(pos))?;
             let size_hex = size_line.split(';').next().ok_or_else(|| pkt_err(pos))?;
             if !size_hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
                 return Err(pkt_err(pos));
@@ -1486,7 +1483,7 @@ pub fn parse_http_request<'a>(
             pos += crlf + 2;
             if chunk_len == 0 {
                 // Consume final `\r\n` after 0-chunk (and any optional trailers).
-                let trailers = &rest[pos..];
+                let trailers = rest.get(pos..).ok_or_else(|| pkt_err(pos))?;
                 if trailers.starts_with(b"\r\n") {
                     pos += 2;
                 } else if let Some(end) = find_subslice(trailers, b"\r\n\r\n") {
@@ -1506,13 +1503,13 @@ pub fn parse_http_request<'a>(
             }
             let end = pos.checked_add(chunk_len).ok_or_else(|| wire_budget(pos))?;
             let next = end.checked_add(2).ok_or_else(|| wire_budget(pos))?;
-            if next > rest.len() {
+            let Some(terminator) = rest.get(end..next) else {
                 return Ok(HttpParse::Incomplete);
-            }
-            if &rest[end..next] != b"\r\n" {
+            };
+            if terminator != b"\r\n" {
                 return Err(pkt_err(end));
             }
-            body.extend_from_slice(&rest[pos..end]);
+            body.extend_from_slice(rest.get(pos..end).ok_or_else(|| pkt_err(pos))?);
             pos = next;
         }
         body_start + pos
@@ -1520,10 +1517,10 @@ pub fn parse_http_request<'a>(
         if len > max_body {
             return Err(wire_budget(body_start));
         }
-        if rest.len() < len {
+        let Some(payload) = rest.get(..len) else {
             return Ok(HttpParse::Incomplete);
-        }
-        body.extend_from_slice(&rest[..len]);
+        };
+        body.extend_from_slice(payload);
         body_start + len
     } else {
         body_start
@@ -1628,17 +1625,13 @@ fn write_http_response(
 }
 
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    let first = needle[0];
+    let first = *needle.first()?;
+    let last = haystack.len().checked_sub(needle.len())?;
     let mut pos = 0usize;
-    while pos + needle.len() <= haystack.len() {
-        let Some(off) = blaze_memchr::memchr(first, &haystack[pos..]) else {
-            return None;
-        };
+    while pos <= last {
+        let off = blaze_memchr::memchr(first, haystack.get(pos..=last)?)?;
         let at = pos + off;
-        if at + needle.len() <= haystack.len() && &haystack[at..at + needle.len()] == needle {
+        if haystack.get(at..)?.starts_with(needle) {
             return Some(at);
         }
         pos = at + 1;

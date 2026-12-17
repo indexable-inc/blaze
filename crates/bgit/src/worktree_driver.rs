@@ -182,10 +182,10 @@ fn cmd_wt_add<'a>(
     let auto_delete = !matches.flag("no-auto-delete");
 
     let pos = matches.positionals();
-    let (repo_dir, wt_path_raw, branch_arg) = match pos.len() {
-        2 => (cwd.to_path_buf(), resolve_path(cwd, pos[0]), pos[1]),
-        3 => (resolve_path(cwd, pos[0]), resolve_path(cwd, pos[1]), pos[2]),
-        _ => {
+    let (repo_dir, wt_path_raw, branch_arg) = match pos {
+        [path, branch] => (cwd.to_path_buf(), resolve_path(cwd, path), *branch),
+        [repo, path, branch] => (resolve_path(cwd, repo), resolve_path(cwd, path), *branch),
+        [] | [_] | [_, _, _, _, ..] => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "usage: bgit worktree add [repo] <path> <branch> [--from <rev>] [--track <branch>] [--vfs]",
@@ -442,10 +442,10 @@ fn cmd_wt_remove<'a>(
 ) -> io::Result<()> {
     let force = matches.flag("force");
     let pos = matches.positionals();
-    let (repo_dir, target) = match pos.len() {
-        1 => (cwd.to_path_buf(), pos[0]),
-        2 => (resolve_path(cwd, pos[0]), pos[1]),
-        _ => {
+    let (repo_dir, target) = match pos {
+        [target] => (cwd.to_path_buf(), *target),
+        [repo, target] => (resolve_path(cwd, repo), *target),
+        [] | [_, _, _, ..] => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "usage: bgit worktree remove [repo] <path-or-branch> [--force]",
@@ -804,9 +804,8 @@ pub(crate) fn sync_all_worktrees<'a>(
                 }
 
                 // Write merge commit on the worktree's branch and project actions onto disk!
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
+                let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+                let now = i64::try_from(elapsed.as_secs()).map_err(io::Error::other)?;
                 let sig =
                     Signature { name: "bgit", email: "bgit@ix.dev", timestamp: now, tz: "+0000" };
                 let msg = format!(
@@ -1243,7 +1242,8 @@ fn ref_tree_fingerprint(repo_dir: &Path) -> io::Result<u64> {
             Ok(m) => {
                 h = h.bytes(p.as_os_str().as_encoded_bytes())
                     .word(m.ino()).word(m.len())
-                    .word(m.mtime() as u64).word(m.mtime_nsec() as u64);
+                    .word(u64::from_le_bytes(m.mtime().to_le_bytes()))
+                    .word(u64::from_le_bytes(m.mtime_nsec().to_le_bytes()));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(fs_err(FsOp::ReadStateFile, p)(e)),

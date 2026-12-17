@@ -308,10 +308,11 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     return Turn::Fail(RefUpdateError::UnexpectedState("invalid ref or lock path"));
                 }
                 let line = oid_buf.as_slice();
-                if line.len() != 41 || line[40] != b'\n'
-                    || !line[..40].iter().all(u8::is_ascii_hexdigit)
-                    || line[..40].iter().all(|&byte| byte == b'0')
-                {
+                if !line.strip_suffix(b"\n").is_some_and(|hex| {
+                    hex.len() == 40
+                        && hex.iter().all(u8::is_ascii_hexdigit)
+                        && hex.iter().any(|&byte| byte != b'0')
+                }) {
                     oid_buf.release();
                     return Turn::Fail(RefUpdateError::UnexpectedState("invalid Git ref OID line"));
                 }

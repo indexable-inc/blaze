@@ -27,7 +27,7 @@
 use core::fmt;
 
 use blaze_cas::plain::Namespace;
-use blaze_ids::ContentId;
+use blaze_ids::{ContentId, Hasher};
 
 use crate::read::form::{HEAD_DOMAIN, HeadCheck, Object, SignatureWhy};
 use crate::trust::{Ledger, PublicKey};
@@ -111,12 +111,11 @@ impl<'s> SetName<'s> {
     /// The set's id: the digest of `toolchain || 0 || target`, which its head's signature is
     /// bound to.
     pub fn id(&self) -> ContentId {
-        let mut bytes = [0u8; 2 * PART_MOST + 1];
-        let (toolchain, target) = (self.toolchain.as_bytes(), self.target.as_bytes());
-        bytes[..toolchain.len()].copy_from_slice(toolchain);
-        let at = toolchain.len() + 1;
-        bytes[at..at + target.len()].copy_from_slice(target);
-        ContentId::of(SET_DOMAIN, &bytes[..at + target.len()])
+        let mut hasher = Hasher::new(SET_DOMAIN);
+        hasher.update(self.toolchain.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(self.target.as_bytes());
+        hasher.finish()
     }
 
     /// The set's folder beneath an origin, part by part: `public`, the toolchain, the target.
@@ -145,10 +144,9 @@ impl HeadCheck for SetCheck<'_, '_> {
         crate::trust::verify_bound(signer, domain, &self.set.0, message, signature, self.ledger).map_err(SignatureWhy::Invalid)?;
         // Believed only now that the signature stands: the head's generation (bytes 16..24,
         // read/form.rs).
-        if domain == HEAD_DOMAIN && message.len() >= 24 {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(&message[16..24]);
-            let generation = u64::from_le_bytes(word);
+        if domain == HEAD_DOMAIN {
+            let generation = crate::wire::u64_at(message, 16)
+                .ok_or(SignatureWhy::Invalid(blaze_ed25519::Refused::Mismatch))?;
             if generation < self.seen {
                 return Err(SignatureWhy::Stale { generation, seen: self.seen });
             }

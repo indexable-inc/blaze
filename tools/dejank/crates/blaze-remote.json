@@ -105,6 +105,40 @@
         "crates/blaze-remote/src/shard.rs",
         "crates/blaze-remote/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H310",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing and narrowing conversions from production remote cache paths.",
+      "mechanism": "Used checked slices, iterators and explicit integer conversions for wire fields, offsets and counts. Bounded initial reservations, matched trust refusal variants explicitly and replaced trim_ascii_end with a Stage-0-compatible ASCII whitespace scan.",
+      "files": [
+        "crates/blaze-remote/src/bundle.rs",
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/cmd.rs",
+        "crates/blaze-remote/src/compute_driver.rs",
+        "crates/blaze-remote/src/exec.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/name.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/published/set.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/machine.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/s3.rs",
+        "crates/blaze-remote/src/segment.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/store_bundle.rs",
+        "crates/blaze-remote/src/trust.rs",
+        "crates/blaze-remote/src/wire.rs",
+        "crates/blaze-remote/src/wire_segment.rs"
+      ]
     }
   ],
   "open": [],
@@ -119,6 +153,7 @@
     "H102 cross-crate seam audit across (blaze-remote, blaze-fetch, blaze-p2p) verified digest domains, signed statements, namespaces, framing, and CAS contracts with zero P0/P1 mismatches (#3959).",
     "#3982 (H123) closed the HTTP/3 duplicate response-header observation on the blaze-http/src/h3/endpoint/requests.rs transport seam by rejecting duplicate singleton headers before delivery.",
     "H194 path/symlink containment, bounded allocation/decompression/transport caps, digest verification, and panic-free decoding sweep hardened 29 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
-    "H275 static review found no signature drift in workspace calls, including CAS, keyed storage, format, HTTP, compute and signing APIs. No compilation ran."
+    "H275 static review found no signature drift in workspace calls, including CAS, keyed storage, format, HTTP, compute and signing APIs. No compilation ran.",
+    "H310 reviewed all 34 production Rust files against the six Safe-by-Default rules and Stage-0 restrictions. Public and crate-visible signatures were preserved. Review was static only."
   ]
 }

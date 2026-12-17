@@ -315,21 +315,20 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                 // ResponseHead retains only one value per field. Repeated QPACK fields
                 // must be rejected by the endpoint before it constructs this head.
                 let length = head.content_length.map(|len| format_in!(self.alloc, "{len}"));
+                let fields = [
+                    head.content_range.as_ref().map(|span| ("content-range", span.as_str())),
+                    head.etag.as_ref().map(|etag| ("etag", etag.as_str())),
+                    length.as_ref().map(|len| ("content-length", len.as_str())),
+                ];
                 let mut headers = [("", ""); 3];
-                let mut fields = 0;
-                if let Some(span) = &head.content_range {
-                    headers[fields] = ("content-range", span.as_str());
-                    fields += 1;
+                let count = fields.iter().flatten().count();
+                let Some(headers) = headers.get_mut(..count) else {
+                    return Reply::Failed { why: format_in!(self.alloc, "{object}: too many HTTP/3 response fields") };
+                };
+                for (slot, field) in headers.iter_mut().zip(fields.into_iter().flatten()) {
+                    *slot = field;
                 }
-                if let Some(etag) = &head.etag {
-                    headers[fields] = ("etag", etag.as_str());
-                    fields += 1;
-                }
-                if let Some(length) = &length {
-                    headers[fields] = ("content-length", length.as_str());
-                    fields += 1;
-                }
-                reply_for(&object, want, head.status, &headers[..fields], body, self.alloc, range)
+                reply_for(&object, want, head.status, headers, body, self.alloc, range)
             }
             RequestEnd::TimedOut => Reply::TimedOut,
             RequestEnd::NotStarted { why } => Reply::Failed { why: self.quic_failed(&object, &why) },
@@ -461,7 +460,11 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             self.endpoint.advance_clock(now);
             let mut start = 0;
             for &(from, end) in self.came_ends.iter() {
-                self.endpoint.received(from, &self.came[start..end]);
+                let Some(packet) = self.came.as_slice().get(start..end) else {
+                    self.fail_pending(&"invalid HTTP/3 datagram boundary");
+                    return core::mem::replace(&mut self.answered, Vec::new_in(self.alloc));
+                };
+                self.endpoint.received(from, packet);
                 start = end;
             }
         }
@@ -599,19 +602,26 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
 /// The tickets file's bytes for `tickets`, in `alloc`: at most the [`TICKETS_KEPT`] newest of
 /// those within the bounds [`decode_tickets`] holds a file to.
 pub fn encode_tickets<'o>(tickets: &[h3::Ticket<'_>], alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
-    let fits = |it: &&h3::Ticket<'_>| it.server_name.len() <= TICKET_NAME_MOST && it.bytes.len() <= TICKET_BYTES_MOST;
-    let fitting = tickets.iter().filter(fits).count();
-    let kept = fitting.min(TICKETS_KEPT);
+    let fitting = tickets.iter().filter_map(|ticket| {
+        if ticket.server_name.len() > TICKET_NAME_MOST || ticket.bytes.len() > TICKET_BYTES_MOST {
+            return None;
+        }
+        let Ok(name_len) = u16::try_from(ticket.server_name.len()) else { return None };
+        let Ok(bytes_len) = u32::try_from(ticket.bytes.len()) else { return None };
+        Some((ticket, name_len, bytes_len))
+    });
+    let count = fitting.clone().count();
+    let kept = u8::try_from(count.min(TICKETS_KEPT)).unwrap_or(u8::MAX);
     let mut out = Vec::new_in(alloc);
     out.extend_from_slice(TICKETS_MAGIC);
     out.push(TICKETS_LAYOUT);
-    out.push(kept as u8);
-    for ticket in tickets.iter().filter(fits).skip(fitting - kept) {
-        out.extend_from_slice(&(ticket.server_name.len() as u16).to_le_bytes());
+    out.push(kept);
+    for (ticket, name_len, bytes_len) in fitting.skip(count - usize::from(kept)) {
+        out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(ticket.server_name.as_bytes());
         out.extend_from_slice(&ticket.issued_unix_s.to_le_bytes());
         out.extend_from_slice(&ticket.lifetime_s.to_le_bytes());
-        out.extend_from_slice(&(ticket.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes_len.to_le_bytes());
         out.extend_from_slice(&ticket.bytes);
     }
     out
@@ -733,7 +743,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let head = self.bytes.get(..n)?;
-        self.bytes = &self.bytes[n..];
+        self.bytes = self.bytes.get(n..)?;
         Some(head)
     }
 

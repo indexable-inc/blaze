@@ -129,7 +129,7 @@ pub fn encode_have(nonce: u64, hashes: &[[u8; 32]], out: &mut [u8; HAVE_MAX_BYTE
 pub fn decode_have(bytes: &[u8]) -> Option<HaveRef<'_>> {
     let mut head = [0; HAVE_HEADER_BYTES];
     head.copy_from_slice(bytes.get(..HAVE_HEADER_BYTES)?);
-    let payload = &bytes[HAVE_HEADER_BYTES..];
+    let payload = bytes.get(HAVE_HEADER_BYTES..)?;
     let [m0, m1, m2, m3, ver, kind, c0, c1, n0, n1, n2, n3, n4, n5, n6, n7] = head;
     if [m0, m1, m2, m3] != MAGIC || ver != VERSION || kind != KIND_HAVE {
         return None;
@@ -287,7 +287,7 @@ pub enum PeerRequest {
 /// Parses an HTTP/1.x request head for the peer server (`GET /v1/crate/<64-lower-hex>`).
 pub fn parse_http_request(buf: &[u8]) -> PeerRequest {
     // The final CRLF pair is part of the head budget.
-    let head_end = find_crlf_crlf(&buf[..buf.len().min(MAX_REQUEST_HEAD)]);
+    let head_end = find_crlf_crlf(buf.get(..MAX_REQUEST_HEAD).unwrap_or(buf));
     let Some(end) = head_end else {
         if buf.len() >= MAX_REQUEST_HEAD {
             return PeerRequest::BadRequest;

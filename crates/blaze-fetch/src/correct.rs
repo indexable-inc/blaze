@@ -219,8 +219,10 @@ impl Arguments {
     }
 }
 
-fn same(text: &str, a: Sig, pattern: &str, b: Sig) -> bool {
-    a.kind == b.kind && text[a.start as usize..a.end as usize] == pattern[b.start as usize..b.end as usize]
+impl Sig {
+    fn text(self, source: &str) -> Option<&str> {
+        source.get(usize::try_from(self.start).ok()?..usize::try_from(self.end).ok()?)
+    }
 }
 
 impl<A: Allocator + Clone> Row<A> {
@@ -310,31 +312,44 @@ impl<A: Allocator + Clone> Row<A> {
         let Some(tokens) = significant(text, cpu, alloc.clone()) else {
             return Corrected { text: Text::Same(text), replaced };
         };
+        let matched_range = |start: usize, end: usize| {
+            let run = tokens.as_slice().get(start..end)?;
+            if run.len() != pattern.len() {
+                return None;
+            }
+            for (a, b) in run.iter().zip(pattern.iter()) {
+                if a.kind != b.kind || a.text(text)? != b.text(&self.find)? {
+                    return None;
+                }
+            }
+            Some(run.first()?.start..run.last()?.end)
+        };
         let mut groups: Vec<(Arguments, usize), B> = Vec::new_in(alloc.clone());
         for (i, token) in tokens.iter().enumerate() {
             if matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
                 let mut args = Arguments::Other;
                 if token.kind == TokenKind::OpenBracket
-                    && ((i >= 1 && tokens[i - 1].kind == TokenKind::Pound)
-                        || (i >= 2 && tokens[i - 2].kind == TokenKind::Pound && tokens[i - 1].kind == TokenKind::Bang))
+                    && matches!(tokens.as_slice().get(..i),
+                        Some([.., Sig { kind: TokenKind::Pound, .. }])
+                        | Some([.., Sig { kind: TokenKind::Pound, .. }, Sig { kind: TokenKind::Bang, .. }]))
                 {
                     args = Arguments::Attributes;
                 } else if token.kind == TokenKind::OpenParen {
                     if let Some((parent, start)) = groups.as_slice().last() {
-                        if i == *start + 1 && tokens[*start].kind == TokenKind::Ident {
-                            let ident = tokens[*start];
-                            args = parent.nested(&text[ident.start as usize..ident.end as usize]);
+                        if let Some([ident @ Sig { kind: TokenKind::Ident, .. }]) = tokens.as_slice().get(*start..i) {
+                            if let Some(name) = ident.text(text) {
+                                args = parent.nested(name);
+                            }
                         }
                     }
                 }
                 groups.push((args, i + 1));
             } else if matches!(token.kind, TokenKind::Comma | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 if let Some((args, start)) = groups.last_mut() {
-                    if matches!(args, Arguments::Predicates | Arguments::Condition)
-                        && i - *start == pattern.len()
-                        && pattern.iter().enumerate().all(|(p, &b)| same(text, tokens[*start + p], &self.find, b))
-                    {
-                        replaced.push(tokens[*start].start..tokens[i - 1].end);
+                    if matches!(args, Arguments::Predicates | Arguments::Condition) {
+                        if let Some(range) = matched_range(*start, i) {
+                            replaced.push(range);
+                        }
                     }
                     if matches!(args, Arguments::Condition) {
                         *args = Arguments::Attributes;
@@ -350,20 +365,28 @@ impl<A: Allocator + Clone> Row<A> {
         if replaced.is_empty() {
             return Corrected { text: Text::Same(text), replaced };
         }
-        let kept = replaced.iter().fold(text.len(), |n, r| n - (r.end - r.start) as usize);
-        if self.replace.len() > (MAX_SOURCE_BYTES - kept) / replaced.len() {
+        let rewrite = || {
+            let kept = replaced.iter().try_fold(text.len(), |n, r| {
+                n.checked_sub(usize::try_from(r.end.checked_sub(r.start)?).ok()?)
+            })?;
+            if self.replace.len() > (MAX_SOURCE_BYTES - kept) / replaced.len() {
+                return None;
+            }
+            let mut out = String::new_in(alloc.clone());
+            let mut at = 0usize;
+            for range in replaced.iter() {
+                out.push_str(text.get(at..usize::try_from(range.start).ok()?)?);
+                out.push_str(&self.replace);
+                at = usize::try_from(range.end).ok()?;
+            }
+            out.push_str(text.get(at..)?);
+            Some(out)
+        };
+        match rewrite() {
+            Some(out) => Corrected { text: Text::New(out), replaced },
             // As with an oversized token stream, correct_crate refuses this as a stale row.
-            return Corrected { text: Text::Same(text), replaced: Vec::new_in(alloc) };
+            None => Corrected { text: Text::Same(text), replaced: Vec::new_in(alloc) },
         }
-        let mut out = String::new_in(alloc);
-        let mut at = 0usize;
-        for range in replaced.iter() {
-            out.push_str(&text[at..range.start as usize]);
-            out.push_str(&self.replace);
-            at = range.end as usize;
-        }
-        out.push_str(&text[at..]);
-        Corrected { text: Text::New(out), replaced }
     }
 
     /// Every file the row lists, corrected, in the row's order; `files` gives a file's bytes
@@ -446,8 +469,8 @@ impl<A: Allocator + Clone> Table<A> {
         if let Some(row) = self.find_text(name, version) {
             out.push_str(" corrected ");
             for byte in row.digest() {
-                out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-                out.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
+                out.push(char::from(blaze_hex::digit(byte >> 4)));
+                out.push(char::from(blaze_hex::digit(byte & 0x0f)));
             }
         }
         out

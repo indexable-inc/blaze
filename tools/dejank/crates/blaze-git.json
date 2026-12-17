@@ -109,6 +109,34 @@
         "crates/blaze-git/src/slab.rs",
         "crates/blaze-git/src/ssh_sign.rs"
       ]
+    },
+    {
+      "lane": "H310",
+      "severity": "P1",
+      "summary": "Remove unchecked production indexing, narrowing casts and remaining Stage-0 incompatibilities.",
+      "mechanism": "Use checked field and range reads, iterators, explicit integer conversions and bounded allocation hints. Order object IDs before export and refs before peeling. Replace array::from_fn, chunk_by, trim_ascii and split_at.",
+      "files": [
+        "crates/blaze-git/src/commit_graph.rs",
+        "crates/blaze-git/src/ignore.rs",
+        "crates/blaze-git/src/index.rs",
+        "crates/blaze-git/src/infect.rs",
+        "crates/blaze-git/src/lib.rs",
+        "crates/blaze-git/src/machine.rs",
+        "crates/blaze-git/src/merge.rs",
+        "crates/blaze-git/src/merkle.rs",
+        "crates/blaze-git/src/merkle_vfs.rs",
+        "crates/blaze-git/src/nfs3.rs",
+        "crates/blaze-git/src/objects.rs",
+        "crates/blaze-git/src/pack_write.rs",
+        "crates/blaze-git/src/refs.rs",
+        "crates/blaze-git/src/slab.rs",
+        "crates/blaze-git/src/ssh_sign.rs",
+        "crates/blaze-git/src/storage.rs",
+        "crates/blaze-git/src/vfs.rs",
+        "crates/blaze-git/src/wal.rs",
+        "crates/blaze-git/src/wire.rs",
+        "crates/blaze-git/src/worktree.rs"
+      ]
     }
   ],
   "open": [
@@ -132,6 +160,7 @@
     "Only P2 scalar-reduction deduplication (ssh_sign.rs -> blaze-ed25519) remains open.",
     "H171 production panic-free untrusted-input sweep hardened 16 production files and confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 path/symlink/ref containment, delta-chain/decompression/allocation bounding, and digest-integrity sweep hardened 24 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
-    "H275 static review found no signature drift in workspace calls, including Git fetch re-exports, hashing, compression and allocator APIs. No compilation ran."
+    "H275 static review found no signature drift in workspace calls, including Git fetch re-exports, hashing, compression and allocator APIs. No compilation ran.",
+    "H310 reviewed all 23 production Rust files for the six Safe-by-Default rules and listed Stage-0 traps. Source review only, with no builds or tests."
   ]
 }

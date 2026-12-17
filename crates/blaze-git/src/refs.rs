@@ -77,21 +77,24 @@ pub fn parse_gitdir_file(bytes: &[u8]) -> Result<&str, GitError> {
 }
 
 pub(crate) fn packed_record(line: &[u8]) -> Option<(Oid, &str)> {
-    if line.get(40) != Some(&b' ') || !valid_ref_name(&line[41..]) {
+    let name = line.get(41..)?;
+    if line.get(40) != Some(&b' ') || !valid_ref_name(name) {
         return None;
     }
-    let oid = Oid::parse_hex(&line[..40])?;
+    let oid = Oid::parse_hex(line.get(..40)?)?;
     if oid == crate::storage::ZERO_OID {
         return None;
     }
-    Some((oid, core::str::from_utf8(&line[41..]).ok()?))
+    Some((oid, core::str::from_utf8(name).ok()?))
 }
 
 /// Look up `ref_name` in `.git/packed-refs` bytes using SIMD newline scanning.
 pub fn lookup_packed_ref(packed_refs: &[u8], ref_name: &str) -> Option<Oid> {
     let target = ref_name.as_bytes();
     for line in crate::metadata_lines(packed_refs) {
-        if line.len() > 41 && line[0] != b'#' && line[0] != b'^' && line[40] == b' ' && &line[41..] == target {
+        if !matches!(line.first().copied(), Some(b'#' | b'^'))
+            && line.get(40) == Some(&b' ') && line.get(41..) == Some(target)
+        {
             return packed_record(line).map(|(oid, _)| oid);
         }
     }
@@ -232,16 +235,16 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
 
     for line in crate::metadata_lines(bytes) {
         let line = trim_ws(line);
-        if line.is_empty() || line[0] == b'#' || line[0] == b';' {
+        if matches!(line.first().copied(), None | Some(b'#' | b';')) {
             continue;
         }
 
-        if line[0] == b'[' {
+        if let Some(rest) = line.strip_prefix(b"[") {
             section = Section::Other;
-            let Some(close) = memchr(b']', line) else {
+            let Some(header) = memchr(b']', rest).and_then(|close| rest.get(..close)) else {
                 continue;
             };
-            let header = trim_ws(&line[1..close]);
+            let header = trim_ws(header);
             if header.eq_ignore_ascii_case(b"core") {
                 section = Section::Core;
             } else if branch.is_some_and(|name| parse_branch_section(header) == Some(name.as_bytes())) {
@@ -254,11 +257,12 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
             continue;
         }
 
-        let Some(eq) = memchr(b'=', line) else {
+        let mut fields = line.splitn(2, |&byte| byte == b'=');
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let key = trim_ws(&line[..eq]);
-        let val = strip_config_value(&line[eq + 1..]);
+        let key = trim_ws(key);
+        let val = strip_config_value(value);
 
         match section {
             Section::Core => {
@@ -305,28 +309,23 @@ fn config_path<'a>(val: &[u8]) -> Option<Guarded<'a, String>> using alloc: Alloc
 }
 
 fn parse_branch_section(header: &[u8]) -> Option<&[u8]> {
-    if header.len() < 8 || !header[..6].eq_ignore_ascii_case(b"branch") {
+    if !header.get(..6)?.eq_ignore_ascii_case(b"branch") {
         return None;
     }
-    let rest = trim_ws(&header[6..]);
-    if rest.len() >= 2 && rest[0] == b'"' && rest[rest.len() - 1] == b'"' {
-        Some(&rest[1..rest.len() - 1])
-    } else {
-        None
-    }
+    trim_ws(header.get(6..)?).strip_prefix(b"\"")?.strip_suffix(b"\"")
 }
 
 fn trim_ws(mut b: &[u8]) -> &[u8] {
-    while let Some(&first) = b.first() {
+    while let Some((&first, rest)) = b.split_first() {
         if first == b' ' || first == b'\t' {
-            b = &b[1..];
+            b = rest;
         } else {
             break;
         }
     }
-    while let Some(&last) = b.last() {
+    while let Some((&last, rest)) = b.split_last() {
         if last == b' ' || last == b'\t' {
-            b = &b[..b.len() - 1];
+            b = rest;
         } else {
             break;
         }
@@ -354,12 +353,8 @@ fn strip_config_value(raw: &[u8]) -> &[u8] {
             _ => {}
         }
     }
-    let trimmed = trim_ws(&raw[..end]);
-    if trimmed.len() >= 2 && trimmed[0] == b'"' && trimmed[trimmed.len() - 1] == b'"' {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    }
+    let trimmed = trim_ws(raw.get(..end).unwrap_or(raw));
+    trimmed.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or(trimmed)
 }
 
 fn parse_bool(val: &[u8]) -> Option<bool> {

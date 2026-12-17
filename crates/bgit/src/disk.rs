@@ -322,7 +322,8 @@ impl ObjectIndex {
         let idx = SlabIndex::parse(bytes, MAX_ROWS)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix: {e}")))?;
         let mut rows = Vec::new();
-        rows.try_reserve_exact(idx.len() as usize).map_err(io::Error::other)?;
+        let count = usize::try_from(idx.len()).map_err(io::Error::other)?;
+        rows.try_reserve_exact(count).map_err(io::Error::other)?;
         for i in 0..idx.len() {
             let loc = idx.loc_at(i);
             rows.push(SlabIndexEntry {
@@ -372,7 +373,7 @@ impl<'a> ObjectStore<'a> for MappedSlabView<'_> {
         let (record, kind) = reader.read_into(loc.offset, MAX_OBJECT_BYTES, alloc, out)?;
         // SlabReader verifies header + body against the record ID. Bind that
         // verified ID to the requested index key as well.
-        if record != *oid || out.len() != loc.raw_len as usize {
+        if record != *oid || usize::try_from(loc.raw_len) != Ok(out.len()) {
             out.clear();
             return Err(GitError { file: GitFile::Slab, at: loc.offset, kind: ErrorKind::ChecksumMismatch });
         }
@@ -676,7 +677,10 @@ impl<'a> BgitDiskStore<'a> {
             let mut all_entries = Scratch::new_in(self.alloc);
             if let Some(old_idx) = self.index.as_ref() {
                 with alloc = self.alloc {
-                    all_entries.reserve(old_idx.rows.len() + new_entries.len());
+                    let count = old_idx.rows.len().checked_add(new_entries.len())
+                        .filter(|&n| n as u64 <= u64::from(MAX_ROWS))
+                        .ok_or_else(|| io::Error::other("merged slab index exceeds row limit"))?;
+                    all_entries.reserve(count);
                     all_entries.extend_from_slice(&old_idx.rows);
                     all_entries.extend_from_slice(&new_entries);
                 }
@@ -705,8 +709,9 @@ impl<'a> BgitDiskStore<'a> {
                     let layer = blaze_git::commit_graph::CommitGraphLayer::parse(cg_mapped.bytes(), 0)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("graph.bggp: {e}")))?;
                     let old_n = layer.len();
-                    let count = (old_n as usize).checked_add(new_commits.len())
-                        .filter(|&n| n <= MAX_ROWS as usize)
+                    let count = usize::try_from(old_n).map_err(io::Error::other)?
+                        .checked_add(new_commits.len())
+                        .filter(|&n| n as u64 <= u64::from(MAX_ROWS))
                         .ok_or_else(|| io::Error::other("commit graph exceeds index limit"))?;
                     let mut all_commits = Scratch::with_capacity_in(count, self.alloc);
                     for i in 0..old_n {
@@ -793,7 +798,10 @@ impl<'a> BgitDiskStore<'a> {
             return Ok(None);
         }
         // Split base revision from trailing `~` / `^` suffix chain.
-        let (base_raw, suffix) = rev.split_at(rev.find(['~', '^']).unwrap_or(rev.len()));
+        let mid = rev.find(['~', '^']).unwrap_or(rev.len());
+        let (Some(base_raw), Some(suffix)) = (rev.get(..mid), rev.get(mid..)) else {
+            return Ok(None);
+        };
         let base_str = if base_raw == "@" { "HEAD" } else { base_raw };
         let Some(mut oid) = self.resolve_base_rev(base_str)? else {
             return Ok(None);
@@ -1009,7 +1017,9 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
         let hex = oid.hex();
         let hex_str = core::str::from_utf8(&hex).map_err(io::Error::other)?;
         // Oid::hex always produces 40 ASCII digits.
-        let (fanout, name) = hex_str.split_at(2);
+        let (Some(fanout), Some(name)) = (hex_str.get(..2), hex_str.get(2..)) else {
+            return Err(io::Error::other("invalid loose object hex path"));
+        };
         let dir = obj_root.join(fanout);
         let dst = dir.join(name);
         check_dir(&dir).map_err(io::Error::other)?;
@@ -1119,7 +1129,7 @@ pub(crate) fn mirror_head_to_git(repo_root: &Path, target: &RefTarget<'_>) -> io
 // An omitted parent number means one. Overflow invalidates the revision.
 fn revision_number(after: &str) -> Option<(usize, &str)> {
     let len = after.bytes().take_while(u8::is_ascii_digit).count();
-    let (digits, rest) = after.split_at(len);
+    let (digits, rest) = (after.get(..len)?, after.get(len..)?);
     if digits.is_empty() {
         return Some((1, rest));
     }
@@ -1131,17 +1141,22 @@ fn revision_number(after: &str) -> Option<(usize, &str)> {
 
 // Both disk stores append IDs from two sources. Keep the caller's prefix intact,
 // even if it contains duplicates or ends with the first ID we append.
-fn sort_appended_ids<T: Copy + Ord>(out: &mut CapVec<T>, start: usize) {
-    out[start..].sort_unstable();
-    let mut kept = start;
-    for read in start..out.len() {
-        let id = out[read];
-        if kept == start || id != out[kept - 1] {
-            out[kept] = id;
+fn sort_appended_ids<T: Copy + Ord>(out: &mut CapVec<T>, start: usize) -> Result<(), GitError> {
+    let invalid = || GitError { file: GitFile::SlabIndex, at: start as u64, kind: ErrorKind::UnexpectedReply };
+    let ids = out.get_mut(start..).ok_or_else(invalid)?;
+    ids.sort_unstable();
+    let mut kept = 0;
+    let mut previous = None;
+    for read in 0..ids.len() {
+        let id = *ids.get(read).ok_or_else(invalid)?;
+        if previous != Some(id) {
+            *ids.get_mut(kept).ok_or_else(invalid)? = id;
+            previous = Some(id);
             kept += 1;
         }
     }
-    out.truncate(kept);
+    out.truncate(start + kept);
+    Ok(())
 }
 
 impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
@@ -1190,7 +1205,7 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
             }
             return Ok(oid);
         }
-        if self.object_count() >= MAX_ROWS as usize {
+        if self.object_count() as u64 >= u64::from(MAX_ROWS) {
             return Err(GitError { file: GitFile::SlabIndex, at: 0, kind: ErrorKind::BudgetExceeded });
         }
         self.dirty_objects = true;
@@ -1205,8 +1220,7 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
             }
         }
         self.overlay.list_oids_into(out)?;
-        sort_appended_ids(out, start);
-        Ok(())
+        sort_appended_ids(out, start)
     }
 }
 
@@ -1377,7 +1391,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
             let n = builder
                 .feed_packfile(mapped.bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", pack_path.display())))?;
-            if builder.store().object_count() > MAX_ROWS as usize {
+            if builder.store().object_count() as u64 > u64::from(MAX_ROWS) {
                 return Err(io::Error::other("packed object count exceeds index limit"));
             }
             packfiles_in = packfiles_in.checked_add(1).ok_or_else(|| io::Error::other("pack count overflow"))?;
@@ -1409,7 +1423,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
                 }
                 let full_hex = format!("{fan_str}{rest_str}");
                 if let Some(oid) = Oid::parse_hex(full_hex.as_bytes()) {
-                    if loose_paths.len() >= MAX_ROWS as usize - builder.store().object_count() {
+                    if loose_paths.len() as u64 + builder.store().object_count() as u64 >= u64::from(MAX_ROWS) {
                         return Err(io::Error::other("loose object count exceeds index limit"));
                     }
                     loose_paths.push((oid, obj.path()));
@@ -1495,8 +1509,10 @@ pub(crate) fn infect_repo_on_disk<'a>(
     with alloc = alloc { builder.store().list_oids_into(&mut packed_oids) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     let mut obj_buf = Scratch::new_in(alloc);
-    let mut all_objects: Vec<(Oid, ObjectKind, Vec<u8>)> =
-        Vec::with_capacity(packed_oids.len() + extra_objects.len());
+    let count = packed_oids.len().checked_add(extra_objects.len())
+        .filter(|&n| n as u64 <= u64::from(MAX_ROWS))
+        .ok_or_else(|| io::Error::other("combined object count exceeds index limit"))?;
+    let mut all_objects: Vec<(Oid, ObjectKind, Vec<u8>)> = Vec::with_capacity(count);
     for oid in &packed_oids {
         if let Some(kind) = (with alloc = alloc { builder.store().read_object_into(oid, &mut obj_buf) })
             .map_err(|e| io::Error::other(format!("{e}")))?
@@ -2055,7 +2071,7 @@ impl VfsIndex {
         let mut by_sha1 = Vec::new();
         by_sha1.try_reserve_exact(count).map_err(io::Error::other)?;
         by_sha1.extend(0..count);
-        by_sha1.sort_unstable_by_key(|&i| rows[i].id.sha1);
+        by_sha1.sort_unstable_by_key(|&i| rows.get(i).map(|row| row.id.sha1));
         Ok(Self { mapping, rows, by_sha1 })
     }
 
@@ -2067,7 +2083,7 @@ impl VfsIndex {
     }
 
     fn lookup_sha1(&self, oid: &Oid) -> Option<DualIndexRow> {
-        match self.by_sha1.binary_search_by_key(oid, |&i| self.rows[i].id.sha1) {
+        match self.by_sha1.binary_search_by_key(&Some(*oid), |&i| self.rows.get(i).map(|row| row.id.sha1)) {
             Ok(i) => self.rows.get(*self.by_sha1.get(i)?).copied(),
             Err(_) => None,
         }
@@ -2236,7 +2252,7 @@ impl<'a> BgitVfsDiskStore<'a> {
             io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl CRC/record error: {e}"))
         })?;
 
-        if wal_entries.len() > MAX_ROWS as usize {
+        if wal_entries.len() as u64 > u64::from(MAX_ROWS) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL exceeds index limit"));
         }
         let wal_buf = Scratch::from_slice_in(wal_reader.committed_bytes(), alloc);
@@ -2553,7 +2569,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
             return Err(GitError { file: GitFile::Wal, at: self.wal_buf.len() as u64, kind: ErrorKind::ChecksumMismatch });
         }
         let indexed = self.index.as_ref().map_or(0, |index| index.rows.len());
-        if indexed + self.wal_record_count as usize >= MAX_ROWS as usize {
+        if indexed as u64 + u64::from(self.wal_record_count) >= u64::from(MAX_ROWS) {
             return Err(GitError { file: GitFile::Wal, at: self.wal_buf.len() as u64, kind: ErrorKind::BudgetExceeded });
         }
         // append_wal_record verifies both IDs and checks the exact compressed,
@@ -2589,8 +2605,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
         for e in self.wal_by_b3.values() {
             out.push(e.id);
         }
-        sort_appended_ids(out, start);
-        Ok(())
+        sort_appended_ids(out, start)
     }
 }
 

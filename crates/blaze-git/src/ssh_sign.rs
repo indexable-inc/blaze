@@ -37,21 +37,30 @@ const fn wide(x: u64) -> u128 {
     x as u128
 }
 
+// Extract the low limb without branching on secret data. The high limb
+// is propagated separately in the schoolbook product.
+#[inline]
+const fn low_word(x: u128) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = x.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
 #[inline]
 const fn carry_wide(c: [u128; 5]) -> Fe {
     let mask = wide(MASK51);
-    let c1 = c[1] + (c[0] >> 51);
-    let c2 = c[2] + (c1 >> 51);
-    let c3 = c[3] + (c2 >> 51);
-    let c4 = c[4] + (c3 >> 51);
-    let l0 = (c[0] & mask) + (c4 >> 51) * 19;
+    let [c0, c1, c2, c3, c4] = c;
+    let c1 = c1 + (c0 >> 51);
+    let c2 = c2 + (c1 >> 51);
+    let c3 = c3 + (c2 >> 51);
+    let c4 = c4 + (c3 >> 51);
+    let l0 = (c0 & mask) + (c4 >> 51) * 19;
     let l1 = (c1 & mask) + (l0 >> 51);
     Fe([
-        (l0 & mask) as u64,
-        l1 as u64,
-        (c2 & mask) as u64,
-        (c3 & mask) as u64,
-        (c4 & mask) as u64,
+        low_word(l0 & mask),
+        low_word(l1),
+        low_word(c2 & mask),
+        low_word(c3 & mask),
+        low_word(c4 & mask),
     ])
 }
 
@@ -70,69 +79,57 @@ impl Fe {
     }
 
     const fn carried(&self) -> Fe {
-        let mut l = self.0;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        l[2] += l[1] >> 51;
-        l[1] &= MASK51;
-        l[3] += l[2] >> 51;
-        l[2] &= MASK51;
-        l[4] += l[3] >> 51;
-        l[3] &= MASK51;
-        l[0] += (l[4] >> 51) * 19;
-        l[4] &= MASK51;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        Fe(l)
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.0;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        l2 += l1 >> 51;
+        l1 &= MASK51;
+        l3 += l2 >> 51;
+        l2 &= MASK51;
+        l4 += l3 >> 51;
+        l3 &= MASK51;
+        l0 += (l4 >> 51) * 19;
+        l4 &= MASK51;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        Fe([l0, l1, l2, l3, l4])
     }
 
-    const fn to_bytes(&self) -> [u8; 32] {
-        let mut l = self.carried().0;
-        let mut q = (l[0] + 19) >> 51;
-        q = (l[1] + q) >> 51;
-        q = (l[2] + q) >> 51;
-        q = (l[3] + q) >> 51;
-        q = (l[4] + q) >> 51;
-        l[0] += 19 * q;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        l[2] += l[1] >> 51;
-        l[1] &= MASK51;
-        l[3] += l[2] >> 51;
-        l[2] &= MASK51;
-        l[4] += l[3] >> 51;
-        l[3] &= MASK51;
-        l[4] &= MASK51;
+    fn to_bytes(&self) -> [u8; 32] {
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.carried().0;
+        let mut q = (l0 + 19) >> 51;
+        q = (l1 + q) >> 51;
+        q = (l2 + q) >> 51;
+        q = (l3 + q) >> 51;
+        q = (l4 + q) >> 51;
+        l0 += 19 * q;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        l2 += l1 >> 51;
+        l1 &= MASK51;
+        l3 += l2 >> 51;
+        l2 &= MASK51;
+        l4 += l3 >> 51;
+        l3 &= MASK51;
+        l4 &= MASK51;
         let words = [
-            l[0] | (l[1] << 51),
-            (l[1] >> 13) | (l[2] << 38),
-            (l[2] >> 26) | (l[3] << 25),
-            (l[3] >> 39) | (l[4] << 12),
+            l0 | (l1 << 51),
+            (l1 >> 13) | (l2 << 38),
+            (l2 >> 26) | (l3 << 25),
+            (l3 >> 39) | (l4 << 12),
         ];
-        let mut out = [0u8; 32];
-        let mut i = 0;
-        while i < 4 {
-            let b = words[i].to_le_bytes();
-            out[8 * i] = b[0];
-            out[8 * i + 1] = b[1];
-            out[8 * i + 2] = b[2];
-            out[8 * i + 3] = b[3];
-            out[8 * i + 4] = b[4];
-            out[8 * i + 5] = b[5];
-            out[8 * i + 6] = b[6];
-            out[8 * i + 7] = b[7];
-            i += 1;
-        }
-        out
+        scalar_to_32(&words)
     }
 
     const fn add(&self, rhs: &Fe) -> Fe {
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
         Fe([
-            self.0[0] + rhs.0[0],
-            self.0[1] + rhs.0[1],
-            self.0[2] + rhs.0[2],
-            self.0[3] + rhs.0[3],
-            self.0[4] + rhs.0[4],
+            a0 + b0,
+            a1 + b1,
+            a2 + b2,
+            a3 + b3,
+            a4 + b4,
         ])
         .carried()
     }
@@ -141,60 +138,61 @@ impl Fe {
         // Add 4*p (each limb < 2^52) so subtraction never underflows.
         const P4_0: u64 = 4 * ((1u64 << 51) - 19);
         const P4_REST: u64 = 4 * ((1u64 << 51) - 1);
-        let r = rhs.carried().0;
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [r0, r1, r2, r3, r4] = rhs.carried().0;
         Fe([
-            (self.0[0] + P4_0) - r[0],
-            (self.0[1] + P4_REST) - r[1],
-            (self.0[2] + P4_REST) - r[2],
-            (self.0[3] + P4_REST) - r[3],
-            (self.0[4] + P4_REST) - r[4],
+            (a0 + P4_0) - r0,
+            (a1 + P4_REST) - r1,
+            (a2 + P4_REST) - r2,
+            (a3 + P4_REST) - r3,
+            (a4 + P4_REST) - r4,
         ])
         .carried()
     }
 
     const fn mul(&self, rhs: &Fe) -> Fe {
-        let a = self.0;
-        let b = rhs.0;
-        let (b1_19, b2_19, b3_19, b4_19) = (b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
+        let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
         carry_wide([
-            wide(a[0]) * wide(b[0])
-                + wide(a[4]) * wide(b1_19)
-                + wide(a[3]) * wide(b2_19)
-                + wide(a[2]) * wide(b3_19)
-                + wide(a[1]) * wide(b4_19),
-            wide(a[1]) * wide(b[0])
-                + wide(a[0]) * wide(b[1])
-                + wide(a[4]) * wide(b2_19)
-                + wide(a[3]) * wide(b3_19)
-                + wide(a[2]) * wide(b4_19),
-            wide(a[2]) * wide(b[0])
-                + wide(a[1]) * wide(b[1])
-                + wide(a[0]) * wide(b[2])
-                + wide(a[4]) * wide(b3_19)
-                + wide(a[3]) * wide(b4_19),
-            wide(a[3]) * wide(b[0])
-                + wide(a[2]) * wide(b[1])
-                + wide(a[1]) * wide(b[2])
-                + wide(a[0]) * wide(b[3])
-                + wide(a[4]) * wide(b4_19),
-            wide(a[4]) * wide(b[0])
-                + wide(a[3]) * wide(b[1])
-                + wide(a[2]) * wide(b[2])
-                + wide(a[1]) * wide(b[3])
-                + wide(a[0]) * wide(b[4]),
+            wide(a0) * wide(b0)
+                + wide(a4) * wide(b1_19)
+                + wide(a3) * wide(b2_19)
+                + wide(a2) * wide(b3_19)
+                + wide(a1) * wide(b4_19),
+            wide(a1) * wide(b0)
+                + wide(a0) * wide(b1)
+                + wide(a4) * wide(b2_19)
+                + wide(a3) * wide(b3_19)
+                + wide(a2) * wide(b4_19),
+            wide(a2) * wide(b0)
+                + wide(a1) * wide(b1)
+                + wide(a0) * wide(b2)
+                + wide(a4) * wide(b3_19)
+                + wide(a3) * wide(b4_19),
+            wide(a3) * wide(b0)
+                + wide(a2) * wide(b1)
+                + wide(a1) * wide(b2)
+                + wide(a0) * wide(b3)
+                + wide(a4) * wide(b4_19),
+            wide(a4) * wide(b0)
+                + wide(a3) * wide(b1)
+                + wide(a2) * wide(b2)
+                + wide(a1) * wide(b3)
+                + wide(a0) * wide(b4),
         ])
     }
 
     const fn square(&self) -> Fe {
-        let a = self.0;
-        let (a3_19, a4_19) = (a[3] * 19, a[4] * 19);
-        let (d0, d1, d2) = (a[0] * 2, a[1] * 2, a[2] * 2);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let (a3_19, a4_19) = (a3 * 19, a4 * 19);
+        let (d0, d1, d2) = (a0 * 2, a1 * 2, a2 * 2);
         carry_wide([
-            wide(a[0]) * wide(a[0]) + wide(d1) * wide(a4_19) + wide(d2) * wide(a3_19),
-            wide(a[3]) * wide(a3_19) + wide(d0) * wide(a[1]) + wide(d2) * wide(a4_19),
-            wide(a[1]) * wide(a[1]) + wide(d0) * wide(a[2]) + wide(a[4] * 2) * wide(a3_19),
-            wide(a[4]) * wide(a4_19) + wide(d0) * wide(a[3]) + wide(d1) * wide(a[2]),
-            wide(a[2]) * wide(a[2]) + wide(d0) * wide(a[4]) + wide(d1) * wide(a[3]),
+            wide(a0) * wide(a0) + wide(d1) * wide(a4_19) + wide(d2) * wide(a3_19),
+            wide(a3) * wide(a3_19) + wide(d0) * wide(a1) + wide(d2) * wide(a4_19),
+            wide(a1) * wide(a1) + wide(d0) * wide(a2) + wide(a4 * 2) * wide(a3_19),
+            wide(a4) * wide(a4_19) + wide(d0) * wide(a3) + wide(d1) * wide(a2),
+            wide(a2) * wide(a2) + wide(d0) * wide(a4) + wide(d1) * wide(a3),
         ])
     }
 
@@ -227,12 +225,14 @@ impl Fe {
     /// Constant-time select: returns `if_one` when `mask == u64::MAX`, else `if_zero` (`mask == 0`).
     #[inline]
     const fn ct_select(mask: u64, if_zero: &Fe, if_one: &Fe) -> Fe {
+        let [a0, a1, a2, a3, a4] = if_zero.0;
+        let [b0, b1, b2, b3, b4] = if_one.0;
         Fe([
-            (if_zero.0[0] & !mask) | (if_one.0[0] & mask),
-            (if_zero.0[1] & !mask) | (if_one.0[1] & mask),
-            (if_zero.0[2] & !mask) | (if_one.0[2] & mask),
-            (if_zero.0[3] & !mask) | (if_one.0[3] & mask),
-            (if_zero.0[4] & !mask) | (if_one.0[4] & mask),
+            (a0 & !mask) | (b0 & mask),
+            (a1 & !mask) | (b1 & mask),
+            (a2 & !mask) | (b2 & mask),
+            (a3 & !mask) | (b3 & mask),
+            (a4 & !mask) | (b4 & mask),
         ])
     }
 }
@@ -299,14 +299,14 @@ impl ExtPoint {
     fn scalar_mul_base(scalar: &[u8; 32]) -> ExtPoint {
         let base = ExtPoint::basepoint();
         let mut acc = ExtPoint::IDENTITY;
-        let mut bit = 256usize;
-        while bit > 0 {
-            bit -= 1;
-            acc = acc.add(&acc);
-            let added = acc.add(&base);
-            let b = u64::from((scalar[bit / 8] >> (bit % 8)) & 1);
-            let mask = 0u64.wrapping_sub(b);
-            acc = ExtPoint::ct_select(mask, &acc, &added);
+        for &byte in scalar.iter().rev() {
+            for bit in (0..8).rev() {
+                acc = acc.add(&acc);
+                let added = acc.add(&base);
+                let b = u64::from((byte >> bit) & 1);
+                let mask = 0u64.wrapping_sub(b);
+                acc = ExtPoint::ct_select(mask, &acc, &added);
+            }
         }
         acc
     }
@@ -316,7 +316,9 @@ impl ExtPoint {
         let z_inv = self.z.invert();
         let x = self.x.mul(&z_inv).to_bytes();
         let mut y = self.y.mul(&z_inv).to_bytes();
-        y[31] |= (x[0] & 1) << 7;
+        let [first, ..] = x;
+        let [.., last] = &mut y;
+        *last |= (first & 1) << 7;
         y
     }
 }
@@ -333,13 +335,11 @@ const SCALAR_L: [u64; 4] =
 fn sub_4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     let mut out = [0u64; 4];
     let mut borrow = false;
-    let mut i = 0;
-    while i < 4 {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
+    for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
+        let (d1, b1) = x.overflowing_sub(y);
         let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
-        out[i] = d2;
+        *slot = d2;
         borrow = b1 | b2;
-        i += 1;
     }
     (out, borrow)
 }
@@ -347,24 +347,20 @@ fn sub_4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
 /// Constant-time reduction of any 512-bit little-endian integer modulo `L`.
 fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
     let mut rem = [0u64; 4];
-    let mut bit = 512usize;
-    while bit > 0 {
-        bit -= 1;
-        let incoming = u64::from((bytes[bit / 8] >> (bit % 8)) & 1);
-        rem = [
-            (rem[0] << 1) | incoming,
-            (rem[1] << 1) | (rem[0] >> 63),
-            (rem[2] << 1) | (rem[1] >> 63),
-            (rem[3] << 1) | (rem[2] >> 63),
-        ];
-        let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
-        let mask = 0u64.wrapping_sub(u64::from(!borrow));
-        rem = [
-            (rem[0] & !mask) | (subbed[0] & mask),
-            (rem[1] & !mask) | (subbed[1] & mask),
-            (rem[2] & !mask) | (subbed[2] & mask),
-            (rem[3] & !mask) | (subbed[3] & mask),
-        ];
+    for &byte in bytes.iter().rev() {
+        for bit in (0..8).rev() {
+            let mut incoming = u64::from((byte >> bit) & 1);
+            for limb in &mut rem {
+                let high = *limb >> 63;
+                *limb = (*limb << 1) | incoming;
+                incoming = high;
+            }
+            let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
+            let mask = 0u64.wrapping_sub(u64::from(!borrow));
+            for (limb, &diff) in rem.iter_mut().zip(&subbed) {
+                *limb = (*limb & !mask) | (diff & mask);
+            }
+        }
     }
     rem
 }
@@ -382,8 +378,8 @@ fn scalar_from_32(bytes: &[u8; 32]) -> [u64; 4] {
 #[inline]
 fn scalar_to_32(limbs: &[u64; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for i in 0..4 {
-        out[8 * i..8 * i + 8].copy_from_slice(&limbs[i].to_le_bytes());
+    for (chunk, limb) in out.chunks_exact_mut(8).zip(limbs) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
     }
     out
 }
@@ -391,29 +387,26 @@ fn scalar_to_32(limbs: &[u64; 4]) -> [u8; 32] {
 /// Computes `(r + k * a) mod L` using exact 512-bit schoolbook multiplication + `reduce_512_mod_l`.
 fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
     let mut wide_sum = [0u64; 8];
-    for i in 0..4 {
+    for (i, &factor) in k.iter().enumerate() {
         let mut carry = 0u128;
-        for j in 0..4 {
-            let acc = wide(wide_sum[i + j]) + wide(k[i]) * wide(a[j]) + carry;
-            wide_sum[i + j] = acc as u64;
+        // The zero fifth limb deposits the final carry into the next fresh word.
+        let row = a.iter().copied().chain(core::iter::once(0));
+        for (slot, limb) in wide_sum.iter_mut().skip(i).zip(row) {
+            let acc = wide(*slot) + wide(factor) * wide(limb) + carry;
+            *slot = low_word(acc);
             carry = acc >> 64;
         }
-        wide_sum[i + 4] = (wide(wide_sum[i + 4]) + carry) as u64;
     }
     let mut carry = 0u128;
-    for i in 0..4 {
-        let acc = wide(wide_sum[i]) + wide(r[i]) + carry;
-        wide_sum[i] = acc as u64;
-        carry = acc >> 64;
-    }
-    for slot in &mut wide_sum[4..8] {
-        let acc = wide(*slot) + carry;
-        *slot = acc as u64;
+    let addend = r.iter().copied().chain(core::iter::repeat(0));
+    for (slot, limb) in wide_sum.iter_mut().zip(addend) {
+        let acc = wide(*slot) + wide(limb) + carry;
+        *slot = low_word(acc);
         carry = acc >> 64;
     }
     let mut bytes64 = [0u8; 64];
-    for i in 0..8 {
-        bytes64[8 * i..8 * i + 8].copy_from_slice(&wide_sum[i].to_le_bytes());
+    for (chunk, limb) in bytes64.chunks_exact_mut(8).zip(&wide_sum) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
     }
     scalar_to_32(&reduce_512_mod_l(&bytes64))
 }
@@ -451,7 +444,8 @@ pub struct Ed25519SigningKey {
 
 impl core::fmt::Debug for Ed25519SigningKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Ed25519SigningKey(pub={:02x}{:02x}{:02x}{:02x}..)", self.public_key[0], self.public_key[1], self.public_key[2], self.public_key[3])
+        let [a, b, c, d, ..] = self.public_key;
+        write!(f, "Ed25519SigningKey(pub={a:02x}{b:02x}{c:02x}{d:02x}..)")
     }
 }
 
@@ -462,12 +456,13 @@ impl Ed25519SigningKey {
         h.update(&seed);
         let digest = h.finalize();
         let mut clamped = [0u8; 32];
-        clamped.copy_from_slice(&digest[0..32]);
-        clamped[0] &= 248;
-        clamped[31] &= 127;
-        clamped[31] |= 64;
         let mut nonce_prefix = [0u8; 32];
-        nonce_prefix.copy_from_slice(&digest[32..64]);
+        for (slot, &byte) in clamped.iter_mut().chain(&mut nonce_prefix).zip(&digest) {
+            *slot = byte;
+        }
+        let [first, .., last] = &mut clamped;
+        *first &= 248;
+        *last = (*last & 127) | 64;
         let public_key = ExtPoint::scalar_mul_base(&clamped).encode();
         Ed25519SigningKey { seed, public_key, clamped_scalar: clamped, nonce_prefix }
     }
@@ -500,8 +495,9 @@ impl Ed25519SigningKey {
         let s_bytes = mul_add_mod_l(&r_limbs, &k_limbs, &a_limbs);
 
         let mut sig = [0u8; 64];
-        sig[0..32].copy_from_slice(&r_point);
-        sig[32..64].copy_from_slice(&s_bytes);
+        for (slot, &byte) in sig.iter_mut().zip(r_point.iter().chain(&s_bytes)) {
+            *slot = byte;
+        }
         sig
     }
 
@@ -553,8 +549,9 @@ impl Ed25519SigningKey {
         const BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
         const END: &str = "-----END OPENSSH PRIVATE KEY-----\n";
         let mut sk64 = [0u8; 64];
-        sk64[0..32].copy_from_slice(&self.seed);
-        sk64[32..64].copy_from_slice(&self.public_key);
+        for (slot, &byte) in sk64.iter_mut().zip(self.seed.iter().chain(&self.public_key)) {
+            *slot = byte;
+        }
         push_ssh_str(&mut priv_sec, &sk64);
         push_ssh_str(&mut priv_sec, comment.as_bytes());
         let mut pad = 1u8;
@@ -594,14 +591,8 @@ impl Ed25519SigningKey {
         let (cipher, rest) = read_ssh_str(rest)?;
         let (kdf, rest) = read_ssh_str(rest)?;
         let (kdfopts, rest) = read_ssh_str(rest)?;
-        if rest.len() < 4 {
-            return Err(SshKeyError::Malformed);
-        }
-        let nkeys = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-        if nkeys != 1 {
-            return Err(SshKeyError::Malformed);
-        }
-        let (pub_blob, rest) = read_ssh_str(&rest[4..])?;
+        let rest = rest.strip_prefix(&1u32.to_be_bytes()).ok_or(SshKeyError::Malformed)?;
+        let (pub_blob, rest) = read_ssh_str(rest)?;
         let (pub_alg, pub_rest) = read_ssh_str(pub_blob)?;
         if pub_alg.starts_with(b"sk-") {
             return Err(SshKeyError::HardwareKeyRequiresTouch);
@@ -614,15 +605,16 @@ impl Ed25519SigningKey {
         }
         let outer_pk = final_ssh_str(pub_rest)?;
         let priv_sec = final_ssh_str(rest)?;
-        if !kdfopts.is_empty() || outer_pk.len() != 32 || priv_sec.len() < 8 || priv_sec.len() % 8 != 0 {
+        if !kdfopts.is_empty() || outer_pk.len() != 32 || priv_sec.len() % 8 != 0 {
             return Err(SshKeyError::Malformed);
         }
-        let c1 = u32::from_be_bytes([priv_sec[0], priv_sec[1], priv_sec[2], priv_sec[3]]);
-        let c2 = u32::from_be_bytes([priv_sec[4], priv_sec[5], priv_sec[6], priv_sec[7]]);
-        if c1 != c2 {
+        let [a, b, c, d, e, f, g, h, private @ ..] = priv_sec else {
+            return Err(SshKeyError::Malformed);
+        };
+        if [a, b, c, d] != [e, f, g, h] {
             return Err(SshKeyError::CheckFailed);
         }
-        let (priv_alg, p_rest) = read_ssh_str(&priv_sec[8..])?;
+        let (priv_alg, p_rest) = read_ssh_str(private)?;
         if priv_alg.starts_with(b"sk-") {
             return Err(SshKeyError::HardwareKeyRequiresTouch);
         }
@@ -638,16 +630,16 @@ impl Ed25519SigningKey {
         {
             return Err(SshKeyError::Malformed);
         }
-        let seed: [u8; 32] = sk_bytes[..32].try_into().map_err(|_| SshKeyError::Malformed)?;
+        let seed = crate::read_array(sk_bytes).ok_or(SshKeyError::Malformed)?;
         let key = Ed25519SigningKey::from_seed(seed);
-        if key.public_key != pk_bytes || &sk_bytes[32..64] != pk_bytes || outer_pk != pk_bytes {
+        if key.public_key != pk_bytes || sk_bytes.get(32..) != Some(pk_bytes) || outer_pk != pk_bytes {
             return Err(SshKeyError::CheckFailed);
         }
         Ok(key)
     }
 }
 
-fn ed25519_blob<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+fn ed25519_blob<'a, const N: usize>(bytes: &[u8; N]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let mut blob = Scratch::with_capacity(19 + bytes.len());
     push_ssh_str(&mut blob, b"ssh-ed25519");
     push_ssh_str(&mut blob, bytes);
@@ -657,23 +649,21 @@ fn ed25519_blob<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
 #[inline]
 fn push_ssh_str(out: &mut Vec<u8>, s: &[u8]) using alloc: Alloc<'_> {
     // All fields are fixed-size except the bounded comment and its enclosing record.
-    let len = s.len() as u32;
-    out.extend_from_slice(&len.to_be_bytes());
+    let [lo, b1, b2, hi, ..] = s.len().to_le_bytes();
+    out.extend_from_slice(&[hi, b2, b1, lo]);
     out.extend_from_slice(s);
 }
 
 #[inline]
 fn read_ssh_str(buf: &[u8]) -> Result<(&[u8], &[u8]), SshKeyError> {
-    if buf.len() < 4 {
+    let [a, b, c, d, rest @ ..] = buf else {
         return Err(SshKeyError::Malformed);
-    }
-    let len = usize::try_from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]))
+    };
+    let len = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d]))
         .map_err(|_| SshKeyError::Malformed)?;
-    let rest = &buf[4..];
-    if len > rest.len() {
-        return Err(SshKeyError::Malformed);
-    }
-    Ok(rest.split_at(len))
+    let field = rest.get(..len).ok_or(SshKeyError::Malformed)?;
+    let tail = rest.get(len..).ok_or(SshKeyError::Malformed)?;
+    Ok((field, tail))
 }
 
 fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {
@@ -704,7 +694,20 @@ fn decode_pem_block<'a>(
     begin_marker: &[u8],
     end_marker: &[u8],
 ) -> Result<Scratch<'a, u8>, SshKeyError> using alloc: Alloc<'a> {
-    let inner = pem.trim_ascii()
+    let mut trimmed = pem;
+    while let [first, rest @ ..] = trimmed {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        trimmed = rest;
+    }
+    while let [rest @ .., last] = trimmed {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        trimmed = rest;
+    }
+    let inner = trimmed
         .strip_prefix(begin_marker)
         .and_then(|body| body.strip_suffix(end_marker))
         .ok_or(SshKeyError::Malformed)?;
@@ -805,10 +808,8 @@ fn verify_sshsig_parts(
         )?
     };
     let rest = wire.as_slice().strip_prefix(b"SSHSIG").ok_or(SshKeyError::Malformed)?;
-    if rest.len() < 4 || u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) != 1 {
-        return Err(SshKeyError::Malformed);
-    }
-    let (pub_blob, rest) = read_ssh_str(&rest[4..])?;
+    let rest = rest.strip_prefix(&1u32.to_be_bytes()).ok_or(SshKeyError::Malformed)?;
+    let (pub_blob, rest) = read_ssh_str(rest)?;
     let (namespace, rest) = read_ssh_str(rest)?;
     let (reserved, rest) = read_ssh_str(rest)?;
     let (hash_alg, rest) = read_ssh_str(rest)?;
@@ -847,7 +848,9 @@ pub fn sign_git_commit_ssh(
 ) -> Result<(), SshKeyError> using alloc: Alloc<'_> {
     // Locate the blank line (`\n\n`) separating commit headers from commit message.
     let split_pos = find_header_end(unsigned_commit).ok_or(SshKeyError::Malformed)?;
-    if unsigned_commit[..split_pos].split(|&b| b == b'\n').any(|line| line.starts_with(b"gpgsig ")) {
+    let headers = unsigned_commit.get(..split_pos).ok_or(SshKeyError::Malformed)?;
+    let body = unsigned_commit.get(split_pos..).ok_or(SshKeyError::Malformed)?;
+    if headers.split(|&b| b == b'\n').any(|line| line.starts_with(b"gpgsig ")) {
         return Err(SshKeyError::Malformed);
     }
     let armored = guard(sign_sshsig_git(key, unsigned_commit), alloc);
@@ -858,7 +861,7 @@ pub fn sign_git_commit_ssh(
     }
     out.clear();
     out.reserve(capacity);
-    out.extend_from_slice(&unsigned_commit[..split_pos]);
+    out.extend_from_slice(headers);
     out.extend_from_slice(b"gpgsig ");
     for (idx, line) in armored.0.as_str().split('\n').enumerate() {
         if idx > 0 {
@@ -868,7 +871,7 @@ pub fn sign_git_commit_ssh(
         out.extend_from_slice(line.as_bytes());
     }
     out.push(b'\n');
-    out.extend_from_slice(&unsigned_commit[split_pos..]);
+    out.extend_from_slice(body);
     Ok(())
 }
 
@@ -891,16 +894,19 @@ fn verify_git_commit(signed_commit: &[u8]) -> Result<[u8; 32], SshKeyError> usin
 
     let mut pos = 0usize;
     while pos < signed_commit.len() {
-        let nl = memchr(b'\n', &signed_commit[pos..]).map_or(signed_commit.len(), |i| pos + i);
-        let line = &signed_commit[pos..nl];
+        let rest = signed_commit.get(pos..).ok_or(SshKeyError::Malformed)?;
+        let nl = memchr(b'\n', rest).map_or(signed_commit.len(), |i| pos + i);
+        let line = signed_commit.get(pos..nl).ok_or(SshKeyError::Malformed)?;
         let next = if nl < signed_commit.len() { nl + 1 } else { nl };
         if line.is_empty() {
             let (start, end) = signature.ok_or(SshKeyError::Malformed)?;
-            return verify_sshsig_parts(&armored, &signed_commit[..start], &signed_commit[end..], alloc);
+            let prefix = signed_commit.get(..start).ok_or(SshKeyError::Malformed)?;
+            let suffix = signed_commit.get(end..).ok_or(SshKeyError::Malformed)?;
+            return verify_sshsig_parts(&armored, prefix, suffix, alloc);
         }
         if let Some((_, end)) = &mut signature {
             if *end == pos && line.starts_with(b" ") {
-                let cont = &line[1..];
+                let cont = line.get(1..).ok_or(SshKeyError::Malformed)?;
                 if cont.len() >= MAX_SSHSIG_ARMOR - armored.len() {
                     return Err(SshKeyError::Malformed);
                 }
@@ -927,7 +933,7 @@ fn verify_git_commit(signed_commit: &[u8]) -> Result<[u8; 32], SshKeyError> usin
 fn find_header_end(commit: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while pos < commit.len() {
-        let nl = memchr(b'\n', &commit[pos..]).map_or(commit.len(), |i| pos + i);
+        let nl = memchr(b'\n', commit.get(pos..)?).map_or(commit.len(), |i| pos + i);
         if nl == pos {
             return Some(pos);
         }

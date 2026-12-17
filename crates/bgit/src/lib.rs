@@ -393,8 +393,7 @@ pub fn try_run_git_via_bgit<'a>(
         }
     }
 
-    let sub = *args.get(idx)?;
-    let rest = &args[idx + 1..];
+    let (&sub, rest) = args.get(idx..)?.split_first()?;
 
     match sub {
         "status" | "st" => try_git_status_in_process(rest, &work_dir, use_color, alloc),
@@ -1121,9 +1120,13 @@ fn dispatch<'a>(
             let stats = infect_repo_on_disk(&dir, compression, alloc)?;
             let elapsed = t0.elapsed();
             let ratio = if stats.stored_slab_bytes > 0 {
-                stats.raw_object_bytes as f64 / stats.stored_slab_bytes as f64
+                let stored = u128::from(stats.stored_slab_bytes);
+                let scaled = u128::from(stats.raw_object_bytes) * 100;
+                let whole = scaled / stored;
+                let twice_rem = 2 * (scaled % stored);
+                whole + u128::from(twice_rem > stored || (twice_rem == stored && whole % 2 == 1))
             } else {
-                1.0
+                100
             };
             writeln!(
                 io.out,
@@ -1131,7 +1134,7 @@ fn dispatch<'a>(
                  objects: {} unique (from {} loose + {} in {} packfiles)\n  \
                  commits in CGPH graph: {}\n  \
                  refs in BGRF table: {}\n  \
-                 bytes: {} raw -> {} stored ({:.2}x)",
+                 bytes: {} raw -> {} stored ({}.{:02}x)",
                 dir.display(),
                 dir.display(),
                 elapsed.as_secs_f64() * 1000.0,
@@ -1143,7 +1146,8 @@ fn dispatch<'a>(
                 stats.refs_out,
                 stats.raw_object_bytes,
                 stats.stored_slab_bytes,
-                ratio,
+                ratio / 100,
+                ratio % 100,
             )?;
             Ok(())
         }
@@ -1651,20 +1655,21 @@ fn cmd_status<'a>(
     write!(io.out, "{out}")?;
 
     if show_timing {
+        let ms = |us| std::time::Duration::from_micros(us).as_secs_f64() * 1000.0;
         writeln!(
             io.err,
             "timing: total={:.2}ms machine={:.2}ms list_dirs={:.2}ms(n={}) stat_paths={:.2}ms(n={}) read_files={:.2}ms(n={}) read_with_stat={:.2}ms links={:.2}ms ranges={:.2}ms rounds={}",
-            timing.total_us as f64 / 1000.0,
-            timing.machine_us as f64 / 1000.0,
-            timing.list_dirs_us as f64 / 1000.0,
+            ms(timing.total_us),
+            ms(timing.machine_us),
+            ms(timing.list_dirs_us),
             timing.list_dirs_count,
-            timing.stat_paths_us as f64 / 1000.0,
+            ms(timing.stat_paths_us),
             timing.stat_paths_count,
-            timing.read_files_us as f64 / 1000.0,
+            ms(timing.read_files_us),
             timing.read_files_count,
-            timing.read_with_stat_us as f64 / 1000.0,
-            timing.read_links_us as f64 / 1000.0,
-            timing.read_ranges_us as f64 / 1000.0,
+            ms(timing.read_with_stat_us),
+            ms(timing.read_links_us),
+            ms(timing.read_ranges_us),
             timing.rounds,
         )?;
     }
@@ -1689,47 +1694,58 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         refs.len()
     )?;
 
-    let mut bgit_refs_us = [0u64; 5];
+    let mut bgit_refs_us = [0u128; 5];
     for slot in &mut bgit_refs_us {
         let t0 = Instant::now();
         let mut r = Scratch::new_in(alloc);
         with alloc = alloc { store.list_refs_into("", &mut r) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
-        *slot = t0.elapsed().as_micros() as u64;
+        *slot = t0.elapsed().as_micros();
     }
     bgit_refs_us.sort_unstable();
 
-    let mut git_refs_us = [0u64; 5];
+    let mut git_refs_us = [0u128; 5];
     for slot in &mut git_refs_us {
         let t0 = Instant::now();
         let output = Command::new("git").arg("-C").arg(repo_dir).arg("show-ref").output()?;
         if !output.status.success() && !(output.status.code() == Some(1) && refs.is_empty()) {
             return Err(io::Error::other(format!("git show-ref: {}", String::from_utf8_lossy(&output.stderr))));
         }
-        *slot = t0.elapsed().as_micros() as u64;
+        *slot = t0.elapsed().as_micros();
     }
     git_refs_us.sort_unstable();
+    let [_, _, git_refs, _, _] = git_refs_us;
+    let [_, _, bgit_refs, _, _] = bgit_refs_us;
+    // Duration in microseconds fits in u128 even when scaled to tenths.
+    let speedup = |git: u128, bgit: u128| {
+        let divisor = bgit.max(1);
+        let scaled = git * 10;
+        let whole = scaled / divisor;
+        let twice_rem = 2 * (scaled % divisor);
+        let tenths = whole + u128::from(twice_rem > divisor || (twice_rem == divisor && whole % 2 == 1));
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
     writeln!(
         io.out,
-        "ls-refs / show-ref:     bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster)",
-        bgit_refs_us[2],
-        git_refs_us[2],
-        git_refs_us[2] as f64 / bgit_refs_us[2].max(1) as f64
+        "ls-refs / show-ref:     bgit = {:>6} us  vs  git = {:>6} us  ({}x faster)",
+        bgit_refs,
+        git_refs,
+        speedup(git_refs, bgit_refs)
     )?;
 
     let sample_n = oids.len().min(100);
     if sample_n > 0 {
         let mut buf = Scratch::new_in(alloc);
         let t0 = Instant::now();
-        for oid in &oids[..sample_n] {
+        for oid in oids.iter().take(sample_n) {
             with alloc = alloc { store.read_object_into(oid, &mut buf) }
                 .map_err(|e| io::Error::other(format!("{e}")))?
                 .ok_or_else(|| io::Error::other(format!("missing listed object {oid}")))?;
         }
-        let bgit_obj_us = t0.elapsed().as_micros() as u64;
+        let bgit_obj_us = t0.elapsed().as_micros();
 
         let mut batch_in = String::new();
-        for oid in &oids[..sample_n] {
+        for oid in oids.iter().take(sample_n) {
             batch_in.push_str(&format!("{oid}\n"));
         }
         let t1 = Instant::now();
@@ -1749,13 +1765,13 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         if !status.success() {
             return Err(io::Error::other(format!("git cat-file failed: {status}")));
         }
-        let git_obj_us = t1.elapsed().as_micros() as u64;
+        let git_obj_us = t1.elapsed().as_micros();
         writeln!(
             io.out,
-            "read {sample_n} objects:       bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster)",
+            "read {sample_n} objects:       bgit = {:>6} us  vs  git = {:>6} us  ({}x faster)",
             bgit_obj_us,
             git_obj_us,
-            git_obj_us as f64 / bgit_obj_us.max(1) as f64
+            speedup(git_obj_us, bgit_obj_us)
         )?;
     }
 
@@ -1767,7 +1783,7 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         if written.len() != oids.len() {
             return Err(io::Error::other("benchmark pack omitted listed objects"));
         }
-        let bgit_pack_us = t0.elapsed().as_micros() as u64;
+        let bgit_pack_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
         let output = Command::new("git")
@@ -1780,14 +1796,14 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         if !output.status.success() {
             return Err(io::Error::other(format!("git pack-objects: {}", String::from_utf8_lossy(&output.stderr))));
         }
-        let git_pack_us = t1.elapsed().as_micros() as u64;
+        let git_pack_us = t1.elapsed().as_micros();
         writeln!(
             io.out,
-            "pack all ({:>4} objs):   bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster, {} B)",
+            "pack all ({:>4} objs):   bgit = {:>6} us  vs  git = {:>6} us  ({}x faster, {} B)",
             oids.len(),
             bgit_pack_us,
             git_pack_us,
-            git_pack_us as f64 / bgit_pack_us.max(1) as f64,
+            speedup(git_pack_us, bgit_pack_us),
             pack_out.len(),
         )?;
     }
@@ -1818,7 +1834,7 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
             if !bases.contains(&parent_oid) {
                 return Err(io::Error::other("merge-base did not return the parent commit"));
             }
-            let bgit_mb_us = t0.elapsed().as_micros() as u64;
+            let bgit_mb_us = t0.elapsed().as_micros();
 
             let t1 = Instant::now();
             let output = Command::new("git")
@@ -1829,13 +1845,13 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
             if !output.status.success() {
                 return Err(io::Error::other(format!("git merge-base: {}", String::from_utf8_lossy(&output.stderr))));
             }
-            let git_mb_us = t1.elapsed().as_micros() as u64;
+            let git_mb_us = t1.elapsed().as_micros();
             writeln!(
                 io.out,
-                "merge-base (CGPH):      bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster)",
+                "merge-base (CGPH):      bgit = {:>6} us  vs  git = {:>6} us  ({}x faster)",
                 bgit_mb_us,
                 git_mb_us,
-                git_mb_us as f64 / bgit_mb_us.max(1) as f64
+                speedup(git_mb_us, bgit_mb_us)
             )?;
         }
     }

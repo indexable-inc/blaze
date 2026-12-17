@@ -310,8 +310,10 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         if raw_blps.get(..HEADER) != Some(header(described.namespace).as_slice()) {
             return Err(WireSegmentError::NonCanonical { what: "header differs from canonical format-4 prefix", at: 0 });
         }
-        let temperature = footer_temperature(&raw_blps[raw_blps.len() - FOOTER..])
-            .ok_or(WireSegmentError::NonCanonical { what: "invalid format-4 footer temperature", at: (raw_blps.len() - FOOTER) as u64 })?;
+        let footer_at = raw_blps.len().checked_sub(FOOTER)
+            .ok_or(WireSegmentError::NonCanonical { what: "missing format-4 footer", at: 0 })?;
+        let temperature = raw_blps.get(footer_at..).and_then(footer_temperature)
+            .ok_or(WireSegmentError::NonCanonical { what: "invalid format-4 footer temperature", at: footer_at as u64 })?;
 
         let count = usize::try_from(described.count).map_err(|_| WireSegmentError::TooLarge {
             what: "record count",
@@ -385,15 +387,18 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
                 self.old_to_new.try_reserve(extra)?;
                 self.old_to_new.resize(key + 1, 0);
             }
-            let mut slot_u16 = self.old_to_new[key];
+            let slot = self.old_to_new.as_mut_slice().get_mut(key)
+                .ok_or(WireSegmentError::Malformed { what: "missing tag slot", at: entry.at })?;
+            let mut slot_u16 = *slot;
             if self.tag_table.as_slice().get(usize::from(slot_u16)).map(|meta| meta.tag) != Some(tag_val) {
                 slot_u16 = u16::try_from(self.tag_table.len()).map_err(|_| WireSegmentError::Malformed {
                     what: "tag slot exceeds u16 domain", at: entry.at,
                 })?;
                 self.tag_table.try_push(TagMeta { tag: tag_val, record_count: 0, raw_bytes: 0, group_start: 0, cursor: 0 }).map_err(|r| r.why)?;
-                self.old_to_new[key] = slot_u16;
+                *slot = slot_u16;
             }
-            let meta = &mut self.tag_table[usize::from(slot_u16)];
+            let meta = self.tag_table.as_mut_slice().get_mut(usize::from(slot_u16))
+                .ok_or(WireSegmentError::Malformed { what: "missing tag metadata", at: entry.at })?;
             meta.record_count += 1;
             meta.raw_bytes += u64::from(entry.len);
             self.record_stream.try_push(slot_u16).map_err(|r| r.why)?;
@@ -412,7 +417,7 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
             self.perm.try_push(i).map_err(|r| r.why)?;
         }
         let tag_table_slice = self.tag_table.as_slice();
-        self.perm.as_mut_slice().sort_unstable_by_key(|&old_idx| tag_table_slice[old_idx].tag);
+        self.perm.as_mut_slice().sort_unstable_by_key(|&old_idx| tag_table_slice.get(old_idx).map(|meta| meta.tag));
 
         self.sorted_tags.clear();
         self.sorted_tags.try_reserve(stream_count)?;
@@ -435,7 +440,8 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
                 len: u64::try_from(new_idx).unwrap_or(u64::MAX),
                 most: u64::from(u16::MAX),
             })?;
-            self.old_to_new[old_idx] = new_u16;
+            *self.old_to_new.as_mut_slice().get_mut(old_idx)
+                .ok_or(WireSegmentError::Malformed { what: "tag remapping index", at: 0 })? = new_u16;
             self.sorted_tags.try_push(TagMeta {
                 tag: meta.tag,
                 record_count: meta.record_count,
@@ -452,12 +458,13 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         self.grouped.clear();
         self.grouped.try_reserve(total_payload_bytes)?;
         self.grouped.resize(total_payload_bytes, 0);
-        for i in 0..count {
-            let old_slot = self.record_stream[i];
-            let new_slot = self.old_to_new[usize::from(old_slot)];
-            let (start, end) = self.record_ranges[i];
-            let payload = &raw_blps[start..end];
-            let meta = &mut self.sorted_tags[usize::from(new_slot)];
+        for (&old_slot, &(start, end)) in self.record_stream.as_slice().iter().zip(self.record_ranges.as_slice()) {
+            let &new_slot = self.old_to_new.as_slice().get(usize::from(old_slot))
+                .ok_or(WireSegmentError::Malformed { what: "missing tag remapping", at: start as u64 })?;
+            let payload = raw_blps.get(start..end)
+                .ok_or(WireSegmentError::Malformed { what: "record range out of bounds", at: start as u64 })?;
+            let meta = self.sorted_tags.as_mut_slice().get_mut(usize::from(new_slot))
+                .ok_or(WireSegmentError::Malformed { what: "missing sorted tag metadata", at: start as u64 })?;
             let dst_start = meta.cursor;
             let dst_end = dst_start.checked_add(payload.len()).ok_or(WireSegmentError::Malformed {
                 what: "grouped payload offset overflow", at: 0,
@@ -589,7 +596,7 @@ fn decode_columns<'w, A: Allocator + Copy>(
     }
 
     let namespace = Namespace(read_u64(wire, 8)?);
-    let temperature = Temperature::from_code(u32::from(wire[64]))
+    let temperature = wire.get(64).and_then(|&code| Temperature::from_code(u32::from(code)))
         .ok_or(WireSegmentError::Malformed { what: "unknown segment temperature", at: 64 })?;
     let count_u32 = read_u32(wire, 16)?;
     let stream_count_u32 = read_u32(wire, 20)?;
@@ -947,12 +954,13 @@ impl<'w, A: Allocator + Copy> VerifiedWireSegment<'w, A> {
 
     /// Iterates over every verified `(key, tag, payload)` in ascending key order.
     pub fn iter(&self) -> impl Iterator<Item = (ContentId, Tag, &[u8])> + '_ {
-        self.records.as_slice().iter().map(|rec| {
-            let payload = match rec.loc {
-                PayloadLoc::Wire { start, len } => &self.wire[start..][..len],
-                PayloadLoc::Decoded { start, len } => &self.decoded_streams.as_slice()[start..][..len],
+        // Verification reads each range from these same immutable buffers before storing it.
+        self.records.as_slice().iter().map_while(|rec| {
+            let (bytes, start, len) = match rec.loc {
+                PayloadLoc::Wire { start, len } => (self.wire, start, len),
+                PayloadLoc::Decoded { start, len } => (self.decoded_streams.as_slice(), start, len),
             };
-            (rec.key, rec.tag, payload)
+            Some((rec.key, rec.tag, bytes.get(start..)?.get(..len)?))
         })
     }
 }

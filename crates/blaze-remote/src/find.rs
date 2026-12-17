@@ -107,7 +107,11 @@ impl<'a> Cache<'a> {
     #[cfg(feature = "sign")]
     pub(crate) fn whole(&self, shard: &ShardRef, namespace: Namespace, generation: u64) -> Option<Vec<Entry, Alloc<'a>>> {
         let head = self.head(shard, namespace, Some(generation))?;
-        let mut out = Vec::with_capacity_in(shard.count as usize, self.alloc);
+        let Ok(count) = usize::try_from(shard.count) else { return None };
+        if count > shard::SHARD_MOST {
+            return None;
+        }
+        let mut out = Vec::with_capacity_in(count, self.alloc);
         for i in 0..head.blocks.len() {
             out.extend_from_slice(self.blocks.get(&(shard.digest, i))?);
         }
@@ -357,7 +361,9 @@ impl<'a> Find<'a> {
                     for key in self.open_keys(seen, cache) {
                         for run in &seen.root.runs {
                             if let Some(i) = run.shard_of(&key) {
-                                let shard = run.shards()[i];
+                                let &shard = run.shards().get(i).ok_or_else(|| {
+                                    Refusal::new(&self.root_object, None, Why::Malformed("shard index outside run"))
+                                })?;
                                 if !cache.heads.contains_key(&shard.digest) {
                                     wanted.insert(shard.digest, shard);
                                 }
@@ -379,7 +385,9 @@ impl<'a> Find<'a> {
                     for key in self.open_keys(seen, cache) {
                         for run in &seen.root.runs {
                             let Some(i) = run.shard_of(&key) else { continue };
-                            let shard = run.shards()[i];
+                            let &shard = run.shards().get(i).ok_or_else(|| {
+                                Refusal::new(&self.root_object, None, Why::Malformed("shard index outside run"))
+                            })?;
                             let head = cache.head(&shard, self.namespace, Some(run.generation)).ok_or_else(|| {
                                 Refusal::new(&self.root_object, None, Why::Malformed("cached shard disagrees with the root"))
                             })?;
@@ -393,18 +401,16 @@ impl<'a> Find<'a> {
                     for (digest, (shard, blocks)) in wanted {
                         let head = &cache.heads.get(&digest)
                             .ok_or_else(|| Refusal::new(&self.root_object, None, Why::Malformed("missing cached shard head")))?.2;
-                        let blocks: Vec<usize, Alloc<'a>> = blocks.into_iter().collect_in(alloc);
-                        let mut start = 0;
-                        while start < blocks.len() {
-                            let mut end = start + 1;
-                            while end < blocks.len() && blocks[end] == blocks[end - 1] + 1 {
-                                end += 1;
+                        let mut blocks = blocks.into_iter().peekable();
+                        while let Some(first) = blocks.next() {
+                            let mut last = first;
+                            while let Some(next) = blocks.next_if(|&index| last.checked_add(1) == Some(index)) {
+                                last = next;
                             }
-                            let (at, _) = head.block_range(blocks[start]);
-                            let (last_at, last_len) = head.block_range(blocks[end - 1]);
+                            let (at, _) = head.block_range(first);
+                            let (last_at, last_len) = head.block_range(last);
                             let len = last_at + last_len - at;
-                            asks.push((shard, blocks[start], end - start, at, len));
-                            start = end;
+                            asks.push((shard, first, last - first + 1, at, len));
                         }
                     }
                     for (shard, first, n, at, len) in asks {
@@ -434,7 +440,9 @@ impl<'a> Find<'a> {
             let mut hit = None;
             for run in &seen.root.runs {
                 let Some(i) = run.shard_of(&key) else { continue };
-                let shard = run.shards()[i];
+                let &shard = run.shards().get(i).ok_or_else(|| {
+                    Refusal::new(&self.root_object, None, Why::Malformed("shard index outside run"))
+                })?;
                 let Some(head) = cache.head(&shard, self.namespace, Some(run.generation)) else {
                     let (object, _) = self.shard_object(&shard.digest)?;
                     return Err(Failure::Misused(Misuse::BlocksWithoutHead { object }));
@@ -448,10 +456,13 @@ impl<'a> Find<'a> {
                         return Err(Refusal::new(&self.root_object, None, Why::Malformed("overlapping shards in a run")).into());
                     }
                 }
-                let hit_at = entries.binary_search_by(|it| it.key.cmp(&key)).map(|at| entries[at]);
+                if let Ok(at) = entries.binary_search_by(|it| it.key.cmp(&key)) {
+                    hit = Some(*entries.get(at).ok_or_else(|| {
+                        Refusal::new(&self.root_object, None, Why::Malformed("entry index outside shard block"))
+                    })?);
+                }
                 cache.touch_block((shard.digest, b));
-                if let Ok(entry) = hit_at {
-                    hit = Some(entry);
+                if hit.is_some() {
                     break;
                 }
             }

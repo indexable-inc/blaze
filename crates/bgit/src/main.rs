@@ -41,5 +41,5 @@ fn main() -> ExitCode {
 
     let mut stdout = io::stdout().lock();
     let code = bgit::run_bgit_to_writers(&arg_refs, &cwd, use_color, &mut stdout, &mut stderr, alloc);
-    ExitCode::from(code.clamp(0, 255) as u8)
+    ExitCode::from(u8::try_from(code.max(0)).unwrap_or(u8::MAX))
 }

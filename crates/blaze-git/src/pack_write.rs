@@ -96,39 +96,40 @@ pub struct WrittenPackEntry {
 }
 
 /// Encodes Git's variable-length pack entry header: type (3 bits) + uncompressed size.
-fn pack_entry_header(type_num: u8, mut size: u64, out: &mut [u8; 10]) -> &[u8] {
-    let mut byte = ((type_num & 0x07) << 4) | ((size & 0x0f) as u8);
+fn pack_entry_header(type_num: u8, mut size: u64, out: &mut [u8; 10]) -> Result<&[u8], GitError> {
+    let [low, ..] = size.to_le_bytes();
+    let mut byte = ((type_num & 0x07) << 4) | (low & 0x0f);
     size >>= 4;
     let mut len = 0;
     while size > 0 {
-        out[len] = byte | 0x80;
+        *out.get_mut(len).ok_or(pack_error(0, ErrorKind::BudgetExceeded))? = byte | 0x80;
         len += 1;
-        byte = (size & 0x7f) as u8;
+        let [low, ..] = size.to_le_bytes();
+        byte = low & 0x7f;
         size >>= 7;
     }
-    out[len] = byte;
-    &out[..=len]
+    *out.get_mut(len).ok_or(pack_error(0, ErrorKind::BudgetExceeded))? = byte;
+    out.get(..=len).ok_or(pack_error(0, ErrorKind::BudgetExceeded))
 }
 
 /// Encodes Git's `OFS_DELTA` negative offset encoding (`((back + 1) << 7) | low` in reverse).
-fn ofs_back(mut back: u64, buf: &mut [u8; 10]) -> &[u8] {
-    let mut pos = buf.len() - 1;
-    buf[pos] = (back & 0x7f) as u8;
-    back >>= 7;
-    while back > 0 {
-        back -= 1;
-        pos -= 1;
-        buf[pos] = 0x80 | ((back & 0x7f) as u8);
+fn ofs_back(mut back: u64, buf: &mut [u8; 10]) -> Result<&[u8], GitError> {
+    for (pos, slot) in buf.iter_mut().enumerate().rev() {
+        let [low, ..] = back.to_le_bytes();
+        *slot = (low & 0x7f) | if pos == 9 { 0 } else { 0x80 };
         back >>= 7;
+        if back == 0 {
+            return buf.get(pos..).ok_or(pack_error(0, ErrorKind::BudgetExceeded));
+        }
+        back -= 1;
     }
-    &buf[pos..]
+    Err(pack_error(0, ErrorKind::BudgetExceeded))
 }
-
 
 /// Encodes a standard Git binary delta transforming `base` into `target`.
 ///
 /// Uses a fast 16-byte block hash index over `base` so encoding runs in O(|base| + |target|)
-/// time with zero recursion. Returns `None` if the resulting delta is not smaller than `target`.
+/// time with zero recursion. Returns `false` if the resulting delta is not smaller than `target`.
 pub fn encode_delta(
     base: &[u8],
     target: &[u8],
@@ -144,18 +145,19 @@ pub fn encode_delta(
     // above are git's own forms).
     let (base_size, base_size_len) = blaze_leb128::encode_u64(base.len() as u64);
     let (target_size, target_size_len) = blaze_leb128::encode_u64(target.len() as u64);
-    out.extend_from_slice(&base_size[..base_size_len]);
-    out.extend_from_slice(&target_size[..target_size_len]);
+    let Some(base_prefix) = base_size.get(..base_size_len) else { return false };
+    let Some(target_prefix) = target_size.get(..target_size_len) else { return false };
+    out.extend_from_slice(base_prefix);
+    out.extend_from_slice(target_prefix);
 
     // Index non-overlapping 16-byte chunks of `base` by a fast 64-bit fingerprint.
     let mut index = guard(Map::with_capacity((base.len() / BLOCK).min(65_536)), alloc);
-    let mut bpos = 0usize;
-    while bpos + BLOCK <= base.len() {
-        let h = hash16(&base[bpos..bpos + BLOCK]);
+    for (i, block) in base.chunks_exact(BLOCK).enumerate() {
+        let Some(h) = hash16(block) else { return false };
         if !index.0.contains_key(&h) {
-            index.0.insert(h, bpos as u32);
+            let Ok(offset) = u32::try_from(i * BLOCK) else { return false };
+            index.0.insert(h, offset);
         }
-        bpos += BLOCK;
     }
 
     let mut pending_lit_start = 0usize;
@@ -166,23 +168,24 @@ pub fn encode_delta(
         if out.len() + pending_lit_len >= target.len() {
             return false;
         }
-        if tpos + BLOCK <= target.len() {
-            let h = hash16(&target[tpos..tpos + BLOCK]);
+        if let Some(block) = target.get(tpos..tpos + BLOCK) {
+            let Some(h) = hash16(block) else { return false };
             if let Some(&b_off_u32) = index.0.get(&h) {
-                let mut b_off = b_off_u32 as usize;
-                if &base[b_off..b_off + BLOCK] == &target[tpos..tpos + BLOCK] {
+                let Ok(mut b_off) = usize::try_from(b_off_u32) else { return false };
+                if base.get(b_off..b_off + BLOCK) == Some(block) {
                     // Extend match backwards into pending literals!
                     let mut back = 0usize;
                     while back < pending_lit_len
                         && b_off > 0
-                        && base[b_off - 1] == target[tpos - 1]
+                        && tpos > 0
+                        && base.get(b_off - 1) == target.get(tpos - 1)
                     {
                         b_off -= 1;
                         tpos -= 1;
                         back += 1;
                     }
                     pending_lit_len -= back;
-                    flush_insert(target, pending_lit_start, pending_lit_len, out);
+                    if !flush_insert(target, pending_lit_start, pending_lit_len, out) { return false; }
                     pending_lit_len = 0;
 
                     // Extend match forwards up to 0x10000 bytes (single copy instruction).
@@ -190,11 +193,13 @@ pub fn encode_delta(
                     while mlen < 0x10000
                         && b_off + mlen < base.len()
                         && tpos + mlen < target.len()
-                        && base[b_off + mlen] == target[tpos + mlen]
+                        && base.get(b_off + mlen) == target.get(tpos + mlen)
                     {
                         mlen += 1;
                     }
-                    emit_copy(b_off as u32, mlen as u32, out);
+                    let Ok(offset) = u32::try_from(b_off) else { return false };
+                    let Ok(size) = u32::try_from(mlen) else { return false };
+                    emit_copy(offset, size, out);
                     tpos += mlen;
                     pending_lit_start = tpos;
                     continue;
@@ -207,73 +212,45 @@ pub fn encode_delta(
         pending_lit_len += 1;
         tpos += 1;
     }
-    flush_insert(target, pending_lit_start, pending_lit_len, out);
+    if !flush_insert(target, pending_lit_start, pending_lit_len, out) { return false; }
     out.len() + 8 < target.len()
 }
 
 #[inline]
-fn hash16(b: &[u8]) -> u64 {
-    let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-    let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-    lo.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hi.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+fn hash16(b: &[u8]) -> Option<u64> {
+    let lo = u64::from_le_bytes(crate::read_array(b)?);
+    let hi = u64::from_le_bytes(crate::read_array(b.get(8..)?)?);
+    Some(lo.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hi.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9))
 }
 
-fn flush_insert(target: &[u8], mut start: usize, mut len: usize, out: &mut Vec<u8>)
+fn flush_insert(target: &[u8], start: usize, len: usize, out: &mut Vec<u8>) -> bool
 using alloc: Alloc<'_> {
-    while len > 0 {
-        let take = len.min(127);
-        out.push(take as u8);
-        out.extend_from_slice(&target[start..start + take]);
-        start += take;
-        len -= take;
+    let Some(literals) = target.get(start..).and_then(|rest| rest.get(..len)) else { return false };
+    for chunk in literals.chunks(127) {
+        let Ok(take) = u8::try_from(chunk.len()) else { return false };
+        out.push(take);
+        out.extend_from_slice(chunk);
     }
+    true
 }
 
 fn emit_copy(offset: u32, size: u32, out: &mut Vec<u8>) using alloc: Alloc<'_> {
-    let mut cmd: u8 = 0x80;
-    let mut extra = [0u8; 7];
-    let mut elen = 0usize;
-
-    if offset & 0x0000_00ff != 0 {
-        cmd |= 0x01;
-        extra[elen] = (offset & 0xff) as u8;
-        elen += 1;
-    }
-    if offset & 0x0000_ff00 != 0 {
-        cmd |= 0x02;
-        extra[elen] = ((offset >> 8) & 0xff) as u8;
-        elen += 1;
-    }
-    if offset & 0x00ff_0000 != 0 {
-        cmd |= 0x04;
-        extra[elen] = ((offset >> 16) & 0xff) as u8;
-        elen += 1;
-    }
-    if offset & 0xff00_0000 != 0 {
-        cmd |= 0x08;
-        extra[elen] = ((offset >> 24) & 0xff) as u8;
-        elen += 1;
-    }
-
+    let [a, b, c, d] = offset.to_le_bytes();
     let enc_size = if size == 0x10000 { 0 } else { size };
-    if enc_size & 0x0000_00ff != 0 {
-        cmd |= 0x10;
-        extra[elen] = (enc_size & 0xff) as u8;
-        elen += 1;
+    let [e, f, g, _] = enc_size.to_le_bytes();
+    let fields = [a, b, c, d, e, f, g];
+    let mut cmd = 0x80u8;
+    for (bit, &byte) in fields.iter().enumerate() {
+        if byte != 0 {
+            cmd |= 1 << bit;
+        }
     }
-    if enc_size & 0x0000_ff00 != 0 {
-        cmd |= 0x20;
-        extra[elen] = ((enc_size >> 8) & 0xff) as u8;
-        elen += 1;
-    }
-    if enc_size & 0x00ff_0000 != 0 {
-        cmd |= 0x40;
-        extra[elen] = ((enc_size >> 16) & 0xff) as u8;
-        elen += 1;
-    }
-
     out.push(cmd);
-    out.extend_from_slice(&extra[..elen]);
+    for byte in fields {
+        if byte != 0 {
+            out.push(byte);
+        }
+    }
 }
 
 /// One chunk of encoded PACK v2 entries produced independently on a worker thread (offsets are
@@ -410,9 +387,10 @@ fn write_pack<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> using alloc: Alloc<'a> {
     out.clear();
     let payload = most_pack_bytes.checked_sub(32).ok_or(pack_error(0, ErrorKind::BudgetExceeded))?;
-    let most_objects = opts.most_objects.min((payload / 9).min(MAX_PACK.most_objects as u64) as u32);
+    let payload_objects = u32::try_from(payload / 9).unwrap_or(u32::MAX);
+    let most_objects = opts.most_objects.min(payload_objects).min(MAX_PACK.most_objects);
     // Deduplicate OIDs preserving order.
-    let capacity = oids.len().min(most_objects as usize).min(65_536);
+    let capacity = oids.len().min(usize::try_from(most_objects).unwrap_or(usize::MAX)).min(65_536);
     let mut seen = guard(Map::with_capacity_and_hasher(capacity, BuildKeyHasher::default()), alloc);
     let mut uniq = Scratch::with_capacity(capacity);
     for &oid in oids {
@@ -430,7 +408,8 @@ fn write_pack<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
     let entries = write_entries(store, &uniq, opts, out, most_pack_bytes - 20)?;
     let mut trailer = blaze_sha1::digest(out);
     if plant.has(GitEnginePlant::CorruptPackTrailer) {
-        trailer[0] ^= 0xff;
+        let [first, ..] = &mut trailer;
+        *first ^= 0xff;
     }
     out.extend_from_slice(&trailer);
     Ok(entries)
@@ -477,15 +456,15 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
             };
             if let Some(base) = cand.filter(|base| encode_delta(&base.bytes.0, &body, &mut delta_buf)) {
                 let back = (entry_start as u64) - base.offset;
-                out.extend_from_slice(pack_entry_header(6, delta_buf.len() as u64, &mut header));
-                out.extend_from_slice(ofs_back(back, &mut header));
+                out.extend_from_slice(pack_entry_header(6, delta_buf.len() as u64, &mut header)?);
+                out.extend_from_slice(ofs_back(back, &mut header)?);
                 zlib_append(&delta_buf, opts.deflate_level, alloc, out, most_bytes)?;
                 wrote_delta = true;
             }
         }
 
         if !wrote_delta {
-            out.extend_from_slice(pack_entry_header(kind_to_u8(kind), body.len() as u64, &mut header));
+            out.extend_from_slice(pack_entry_header(kind_to_u8(kind), body.len() as u64, &mut header)?);
             zlib_append(&body, opts.deflate_level, alloc, out, most_bytes)?;
             if opts.use_ofs_delta && body.len() <= (4 << 20) {
                 let slot = match kind {
@@ -501,7 +480,7 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
         }
 
         let mut crc = Crc32::new();
-        crc.update(&out[entry_start..]);
+        crc.update(out.get(entry_start..).ok_or(pack_error(entry_start as u64, ErrorKind::Malformed))?);
         entries.push(WrittenPackEntry { oid, offset: entry_start as u64, crc32: crc.finish() });
     }
 
@@ -565,15 +544,17 @@ pub fn encode_loose_object<'a>(
 
 pub(crate) fn format_usize_dec(mut n: usize, buf: &mut [u8]) -> &[u8] {
     let mut at = buf.len();
-    loop {
+    for digit in buf.iter_mut().rev() {
         at -= 1;
-        buf[at] = b'0' + (n % 10) as u8;
+        let [value, ..] = (n % 10).to_le_bytes();
+        *digit = b'0' + value;
         n /= 10;
         if n == 0 {
-            break;
+            return buf.get(at..).unwrap_or_default();
         }
     }
-    &buf[at..]
+    // A short buffer cannot represent the number. Never return truncated digits.
+    &[]
 }
 
 // Validate the exact language emitted by write_entries. Every delta points to the
@@ -666,16 +647,20 @@ fn encode_pack_index(
     entries: &[WrittenPackEntry],
     out: &mut Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'_> {
-    if verify_pack(pack_bytes, MAX_PACK)? as usize != entries.len() {
+    let count = usize::try_from(verify_pack(pack_bytes, MAX_PACK)?)
+        .map_err(|_| pack_error(8, ErrorKind::BudgetExceeded))?;
+    if count != entries.len() {
         return Err(pack_error(8, ErrorKind::Malformed));
     }
-    verify_written(&pack_bytes[12..pack_bytes.len() - 20], entries, 12, MAX_PACK.most_total, alloc)?;
-    let pack_sha = &pack_bytes[pack_bytes.len() - 20..];
+    let end = pack_bytes.len() - 20;
+    let body = pack_bytes.get(12..end).ok_or(pack_error(12, ErrorKind::Malformed))?;
+    verify_written(body, entries, 12, MAX_PACK.most_total, alloc)?;
+    let pack_sha = pack_bytes.get(end..).ok_or(pack_error(end as u64, ErrorKind::Malformed))?;
 
     let mut sorted = Scratch::with_capacity(entries.len());
     sorted.extend_from_iter(entries.iter().enumerate());
     sorted.sort_unstable_by_key(|&(index, entry)| (entry.oid, index));
-    if sorted.windows(2).any(|pair| pair[0].1.oid == pair[1].1.oid) {
+    if sorted.windows(2).any(|pair| matches!(pair, [a, b] if a.1.oid == b.1.oid)) {
         return Err(pack_error(8, ErrorKind::Malformed));
     }
 
@@ -687,7 +672,11 @@ fn encode_pack_index(
     let mut running = 0u32;
     let mut idx = 0usize;
     for byte in 0..256usize {
-        while idx < sorted.len() && usize::from(sorted[idx].1.oid.0[0]) <= byte {
+        while let Some((_, entry)) = sorted.get(idx) {
+            let [first, ..] = entry.oid.0;
+            if usize::from(first) > byte {
+                break;
+            }
             running += 1;
             idx += 1;
         }
@@ -705,12 +694,14 @@ fn encode_pack_index(
     let mut large_offsets = Scratch::new();
     for &(_, e) in sorted.iter() {
         if e.offset < 0x8000_0000 {
-            out.extend_from_slice(&(e.offset as u32).to_be_bytes());
+            let offset = u32::try_from(e.offset).map_err(|_| pack_error(e.offset, ErrorKind::BudgetExceeded))?;
+            out.extend_from_slice(&offset.to_be_bytes());
         } else {
             if large_offsets.len() >= 0x8000_0000 {
                 return Err(pack_error(e.offset, ErrorKind::BudgetExceeded));
             }
-            let lidx = large_offsets.len() as u32;
+            let lidx = u32::try_from(large_offsets.len())
+                .map_err(|_| pack_error(e.offset, ErrorKind::BudgetExceeded))?;
             large_offsets.push(e.offset);
             out.extend_from_slice(&(0x8000_0000 | lidx).to_be_bytes());
         }
@@ -790,28 +781,32 @@ impl<'a, S: ObjectStore<'a> + ?Sized> PackSink for GitSink<'_, 'a, S> {
 }
 
 fn verify_pack(pack: &[u8], limits: PackLimits) -> Result<u32, GitError> {
-    if pack.len() < 32 || &pack[0..4] != b"PACK" {
+    if pack.len() < 32 || !pack.starts_with(b"PACK") {
         return Err(pack_error(0, ErrorKind::Malformed));
     }
-    let version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
+    let version = pack.get(4..).and_then(crate::read_array).map(u32::from_be_bytes)
+        .ok_or(pack_error(4, ErrorKind::Malformed))?;
     if version != 2 && version != 3 {
         return Err(pack_error(4, ErrorKind::UnsupportedVersion(version)));
     }
-    let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]);
-    pack_count(count as usize, limits.most_objects)?;
+    let count = pack.get(8..).and_then(crate::read_array).map(u32::from_be_bytes)
+        .ok_or(pack_error(8, ErrorKind::Malformed))?;
+    let len = usize::try_from(count).map_err(|_| pack_error(8, ErrorKind::BudgetExceeded))?;
+    pack_count(len, limits.most_objects)?;
     if pack.len() as u64 > MAX_PACK.most_total {
         return Err(pack_error(0, ErrorKind::BudgetExceeded));
     }
 
-    // Verify trailing 20-byte SHA-1 checksum over pack[..len-20].
+    // Verify trailing 20-byte SHA-1 checksum over the preceding bytes.
     let body_end = pack.len() - 20;
     // One header byte plus at least eight bytes for an empty zlib stream.
     if u64::from(count) > ((body_end - 12) / 9) as u64 {
         return Err(pack_error(8, ErrorKind::Malformed));
     }
     let mut h = Sha1::new();
-    h.update(&pack[..body_end]);
-    if h.finish() != pack[body_end..] {
+    h.update(pack.get(..body_end).ok_or(pack_error(0, ErrorKind::Malformed))?);
+    let trailer = pack.get(body_end..).ok_or(pack_error(body_end as u64, ErrorKind::Malformed))?;
+    if h.finish().as_slice() != trailer {
         return Err(pack_error(body_end as u64, ErrorKind::ChecksumMismatch));
     }
 
@@ -856,7 +851,8 @@ fn unpack_entries<'a>(
             most_ratio: blaze_deflate::MAX_RATIO,
             most_header: 0,
         };
-        let consumed = blaze_deflate::unzlib_prefix(&pack[start..body_end], zlimits, alloc, out)
+        let compressed = pack.get(start..body_end).ok_or(pack_error(start as u64, ErrorKind::Malformed))?;
+        let consumed = blaze_deflate::unzlib_prefix(compressed, zlimits, alloc, out)
             .map_err(|_| pack_error(start as u64, ErrorKind::Compression))?;
         if out.len() as u64 != size {
             return Err(pack_error(start as u64, ErrorKind::Malformed));
@@ -869,7 +865,7 @@ fn unpack_entries<'a>(
             return Err(pack_error(pos as u64, ErrorKind::Malformed));
         }
         let entry_offset = pos as u64;
-        let window = &pack[pos..body_end];
+        let window = pack.get(pos..body_end).ok_or(pack_error(entry_offset, ErrorKind::Malformed))?;
         let head = store::entry_head(window).map_err(|why| pack_error(entry_offset, ErrorKind::ObjectStore(why)))?;
         if head.size > limits.most_object
             || (matches!(head.base, Base::Whole(_)) && head.size > limits.most_total - total_bytes)
@@ -925,6 +921,7 @@ fn unpack_entries<'a>(
             external.push_in(oid);
         }
     }
+    external.sort_unstable();
     let mut result_buf = CodecVec::new_in(alloc);
     loop {
         let (offset, base_oid, depth) = match ready.pop() {
@@ -944,7 +941,7 @@ fn unpack_entries<'a>(
         }
         for mut pending in [ofs, refs] {
             while let Some(i) = pending {
-                let entry = &entries[i];
+                let entry = entries.get(i).ok_or(pack_error(offset.unwrap_or(0), ErrorKind::Malformed))?;
                 pending = entry.next;
                 let at = entry.offset;
                 let (kind, base) = sink.read_base(&base_oid, at)?;
@@ -1044,7 +1041,7 @@ impl<'a, S: DualObjectStore<'a> + ?Sized> PackSink for DualSink<'_, 'a, S> {
 
     fn read_base(&mut self, oid: &Oid, at: u64) -> Result<(ObjectKind, &[u8]), GitError> {
         if let Some(&idx) = self.by_oid.0.get(oid) {
-            let obj = &self.pending[idx];
+            let obj = self.pending.get(idx).ok_or(pack_error(at, ErrorKind::Malformed))?;
             return Ok((obj.kind, obj.body.0.as_slice()));
         }
         let missing = pack_error(at, ErrorKind::ObjectMissing(*oid));
@@ -1154,7 +1151,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
         for root in 0..pending_non_blobs.len() {
             stack.push((root, false));
             while let Some((i, expanded)) = stack.pop() {
-                let obj = &mut pending_non_blobs[i];
+                let obj = pending_non_blobs.get_mut(i).ok_or(pack_error(0, ErrorKind::Malformed))?;
                 if child_meta.0.contains_key(&obj.oid) {
                     continue;
                 }

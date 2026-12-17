@@ -171,11 +171,13 @@ pub fn parse_remote_spec(raw: &str) -> Result<RemoteSpec<'_>, RemoteSpecError<'_
             Ok(RemoteSpec { owner, repo, rev: RemoteRev::DefaultBranch })
         }
         Some(idx) => {
-            let (repo_raw, suffix) = after_owner.split_at(idx);
-            let delim = suffix.as_bytes()[0];
-            let tail = &suffix[1..];
+            let repo_raw = after_owner.get(..idx).ok_or(RemoteSpecError::UnsupportedPath(raw))?;
+            let suffix = after_owner.get(idx..).ok_or(RemoteSpecError::UnsupportedPath(raw))?;
+            let mut chars = suffix.chars();
+            let delim = chars.next().ok_or(RemoteSpecError::UnsupportedPath(suffix))?;
+            let tail = chars.as_str();
             match delim {
-                b'@' => {
+                '@' => {
                     let repo = strip_dot_git(repo_raw);
                     if !is_valid_segment(repo) {
                         return Err(RemoteSpecError::InvalidRepo(repo));
@@ -183,7 +185,7 @@ pub fn parse_remote_spec(raw: &str) -> Result<RemoteSpec<'_>, RemoteSpecError<'_
                     let rev = parse_rev(tail)?;
                     Ok(RemoteSpec { owner, repo, rev })
                 }
-                b'/' => {
+                '/' => {
                     let repo = strip_dot_git(repo_raw);
                     if !is_valid_segment(repo) {
                         return Err(RemoteSpecError::InvalidRepo(repo));
@@ -208,7 +210,7 @@ pub fn parse_remote_spec(raw: &str) -> Result<RemoteSpec<'_>, RemoteSpecError<'_
                         Err(RemoteSpecError::UnsupportedPath(tail))
                     }
                 }
-                // `b'?'` (the only remaining delimiter matched by `find`).
+                // `'?'` (the only remaining delimiter matched by `find`).
                 _ => Err(RemoteSpecError::UnsupportedPath(suffix)),
             }
         }
@@ -225,7 +227,7 @@ fn is_valid_segment(segment: &str) -> bool {
     if bytes.is_empty() || bytes.len() > 100 {
         return false;
     }
-    if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+    if segment.starts_with('.') || segment.ends_with('.') {
         return false;
     }
     bytes

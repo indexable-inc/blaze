@@ -39,7 +39,10 @@ impl Group {
         // The group is nonempty, so count its last byte's slot plus one.
         let count = (len - 1) / WIDTH + 1;
         let width = (len - 1) / count + 1;
-        let shape = Shape::new(count as u16, width as u16).map_err(|_| Error::Frame)?;
+        let shape = Shape::new(
+            u16::try_from(count).map_err(|_| Error::Frame)?,
+            u16::try_from(width).map_err(|_| Error::Frame)?,
+        ).map_err(|_| Error::Frame)?;
         Ok(Self { count, width, shape })
     }
 
@@ -76,21 +79,26 @@ pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result
     let mut expanded = [0; SOURCES];
     for bytes in batch.chunks(GROUP_BYTES) {
         let group = Group::new(bytes.len())?;
-        let source = &mut padded[..group.count * group.width];
-        source[..bytes.len()].copy_from_slice(bytes);
-        source[bytes.len()..].fill(0);
+        let source = padded.get_mut(..group.count * group.width).ok_or(Error::Frame)?;
+        source.get_mut(..bytes.len()).ok_or(Error::Frame)?.copy_from_slice(bytes);
+        source.get_mut(bytes.len()..).ok_or(Error::Frame)?.fill(0);
         let encoder = rlnc::Encoder::new(group.shape, source).map_err(|_| Error::Frame)?;
         let parity = rlnc::recode(group.shape, encoder.systematics().map(|packet| (1, packet)), RecodeBuffer {
-            output: PacketBuffer { row: &mut row[..group.count], payload: &mut payload[..group.width] },
-            expanded: &mut expanded[..group.count],
+            output: PacketBuffer {
+                row: row.get_mut(..group.count).ok_or(Error::Frame)?,
+                payload: payload.get_mut(..group.width).ok_or(Error::Frame)?,
+            },
+            expanded: expanded.get_mut(..group.count).ok_or(Error::Frame)?,
         }).map_err(|_| Error::Frame)?;
         for (packet, slot) in encoder.systematics().chain(core::iter::once(parity)).zip(group.slots()) {
             out.try_reserve(slot).map_err(|_| Error::Capacity)?;
             let start = out.len();
-            out.resize(start + slot, 0);
-            let (wire, checksum) = out[start..].split_at_mut(slot - CRC_BYTES);
+            let end = start.checked_add(packet.wire_len()).ok_or(Error::Capacity)?;
+            out.resize(end, 0);
+            let wire = out.as_mut_slice().get_mut(start..).ok_or(Error::Frame)?;
             packet.encode(wire).map_err(|_| Error::Frame)?;
-            checksum.copy_from_slice(&crc32c(wire).to_le_bytes());
+            let checksum = crc32c(wire);
+            out.extend_from_slice(&checksum.to_le_bytes());
         }
     }
     Ok(())
@@ -108,11 +116,13 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
         let mut complete = false;
         for slot_len in group.slots() {
             let slot = bytes.get(..slot_len).ok_or(Error::Frame)?;
-            bytes = &bytes[slot_len..];
+            bytes = bytes.get(slot_len..).ok_or(Error::Frame)?;
             if complete {
                 continue;
             }
-            let (wire, checksum) = slot.split_at(slot_len - CRC_BYTES);
+            let end = slot_len.checked_sub(CRC_BYTES).ok_or(Error::Frame)?;
+            let wire = slot.get(..end).ok_or(Error::Frame)?;
+            let checksum = slot.get(end..).ok_or(Error::Frame)?;
             if crc32c(wire).to_le_bytes().as_slice() != checksum {
                 continue;
             }
@@ -120,7 +130,8 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
             complete = decoder.push(packet).map_err(|_| Error::Frame)? == Progress::Complete;
         }
         let data = decoder.recovered().ok_or(Error::Incomplete)?;
-        batch.extend_from_slice(&data[..data.len().min(len - batch.len())]);
+        let take = data.len().min(len - batch.len());
+        batch.extend_from_slice(data.get(..take).ok_or(Error::Frame)?);
     }
     if !bytes.is_empty() || batch.len() != len {
         return Err(Error::Frame);
