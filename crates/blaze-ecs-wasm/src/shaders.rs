@@ -14,7 +14,7 @@ use gpu::emit::{
 use gpu::prelude::{InstanceIndex, Position, Vec2, Vec4, VertexIndex, vec2, vec4};
 
 /// 32-byte GPU Pod carrier (`[Vec4; 2]`) matching `Cam`, `EdgeInst`, and `NodeInst` layouts
-/// without introducing any `unsafe` into `#![forbid(unsafe_code)]` `blaze-ecs`.
+/// without introducing any `unsafe` into `#![forbid(unsafe_code)]` `blaze-ecs-explorer`.
 pub type Pod32 = [Vec4; 2];
 
 #[derive(Clone, Copy, gpu::Varyings)]
@@ -296,7 +296,7 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let n_xy = IrExpr::Call("bounded", &[IrExpr::Field(&n_var, "xy"), IrExpr::LitF32(super::MAX_COORD)]);
     let params = IrExpr::Call("bounded", &[
         IrExpr::Construct(IrTy::Vec2, &[IrExpr::Field(&n_var, "radius"), IrExpr::Field(&n_var, "flags")]),
-        IrExpr::LitF32(blaze_ecs::ui::graph::MAX_NODE_RADIUS),
+        IrExpr::LitF32(blaze_ecs_explorer::ui::graph::MAX_NODE_RADIUS),
     ]);
     let n_r = IrExpr::Field(&params, "x");
     let n_flags = IrExpr::Field(&params, "y");

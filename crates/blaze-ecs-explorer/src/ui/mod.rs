@@ -16,15 +16,14 @@ pub mod icons;
 use core::fmt::Write as _;
 
 use blaze_data::{Map, Value};
+use blaze_ecs::guarded::{
+    CapStringWriter, ReleaseIn, dismiss_in, f64_to_f32_no_cast, guard, guard_in, guard_vec_linear,
+};
+use blaze_ecs::{Builtins, EcsError, Entity, World};
 use blaze_int::Int as _;
 use blaze_json::Limits as JsonLimits;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, DropWith, swap_linear};
-
-use crate::guarded::{
-    CapStringWriter, ReleaseIn, dismiss_in, f64_to_f32_no_cast, guard, guard_in, guard_vec_linear,
-};
-use crate::{Builtins, EcsError, Entity, World};
 
 use self::graph::{GraphBuffers, GraphMode, GraphNode, NodeEntry, RemoteSlot, SpatialBody};
 use self::icons::{BLAZE_LOGO_SVG, Icon, schema_icon, write_icon};

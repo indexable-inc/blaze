@@ -1,6 +1,6 @@
 [package]
 name = "blaze-ecs"
-description = "Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` Flecs 4.2-equivalent relational Entity-Component-System (`World`, generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance, incrementally synced `CachedQuery`, reactive observers, conflict-free phased `Pipeline`, `blaze-data` reflection, sans-IO Explorer HTTP/JSON/TAB API, and Relational ECS UI + WebGPU scene engine); compiles natively to `wasm32-unknown-unknown`"
+description = "Sans-IO relational entity-component system with generational entities, prefab inheritance, cached queries, observers, phased scheduling, and component reflection"
 publish = false
 
 version.workspace = true
@@ -16,20 +16,14 @@ doctest = false
 [dependencies]
 # Compile-time structural type construction (`ComptimeTypeArena`, `Type::struct_from`) for the Flecs query DSL.
 blaze-comptime.workspace = true
-# Format-neutral values for live component reflection and Explorer JSON/TAB snapshots.
+# Format-neutral values for live component reflection.
 blaze-data.workspace = true
 # Explicit integer conversions (zero `as` casts).
 blaze-int.workspace = true
-# The Explorer's `%XX` percent escapes read.
-blaze-hex.workspace = true
-# Zero-copy JSON parser and writer for the sans-IO Explorer API and WASM client.
+# JSON codecs for reflected component snapshots.
 blaze-json.workspace = true
-# Deterministic `#![no_std]` math (`sqrt`, etc.) for the ECS force-graph and WebGPU layout.
-blaze-math.workspace = true
 # Explicit-allocator owning collections (`Vec`, `String`, `Box`, `Alloc`).
 blaze-own.workspace = true
-# Deterministic TAB snapshots for Explorer `/api/world.tab`.
-blaze-tab.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`: root allocator for unit and property tests (D102).

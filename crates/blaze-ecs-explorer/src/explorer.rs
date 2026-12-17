@@ -8,12 +8,11 @@
 use core::fmt::Write as _;
 
 use blaze_data::{Int, Map, Value};
+use blaze_ecs::guarded::{CapStringWriter, Release, dismiss, guard};
+use blaze_ecs::{EcsError, Entity, Id, QuerySpec, ReflectError, World};
 use blaze_json::{Limits as JsonLimits, WriteOptions as JsonWriteOptions};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, String as OwnString};
-
-use crate::guarded::{CapStringWriter, Release, dismiss, guard};
-use crate::{EcsError, Entity, Id, QuerySpec, ReflectError, World};
 
 /// Structured HTTP response produced by [`handle_request`].
 #[blaze::linear]

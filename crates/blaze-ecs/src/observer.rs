@@ -13,7 +13,7 @@ use super::query::QueryTerm;
 /// Default per-observer bounded event buffer capacity (`bounded-progress`).
 pub const DEFAULT_OBSERVER_CAP: usize = 4096;
 
-/// Lifecycle event kind observed by an [`Observer`] or [`Monitor`].
+/// Lifecycle event kind observed by an [observer](ObserverId) or [monitor](MonitorId).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum EventKind {
     /// Fired when a component, tag, or pair is newly added to an entity.

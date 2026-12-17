@@ -50,7 +50,7 @@ crates/blaze-core	0	crates/blaze-base64,crates/blaze-check,crates/blaze-hash,cra
 crates/blaze-data	0	crates/blaze-hex,crates/blaze-own
 crates/blaze-deflate	0	crates/blaze-own
 crates/blaze-drive	0	crates/blaze-fetch,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-text,crates/blaze-unit-graph
-crates/blaze-ecs	0	crates/blaze-comptime,crates/blaze-data,crates/blaze-hex,crates/blaze-int,crates/blaze-json,crates/blaze-math,crates/blaze-own,crates/blaze-tab
+crates/blaze-ecs	0	crates/blaze-comptime,crates/blaze-data,crates/blaze-int,crates/blaze-json,crates/blaze-own
 crates/blaze-ed25519	0	crates/blaze-int,crates/blaze-own
 crates/blaze-effects	0	crates/blaze-cap,crates/blaze-ids,crates/blaze-int,crates/blaze-own,crates/blaze-ty,crates/blaze-typeck
 crates/blaze-emit	0	crates/blaze-bpg2,crates/blaze-code,crates/blaze-lir,crates/blaze-own,crates/blaze-sfi-verify,crates/blaze-tier

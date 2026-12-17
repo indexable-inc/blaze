@@ -415,6 +415,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-comptime"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cbor",
+ "blaze-own",
+ "blaze-roots",
+ "blaze-unicode",
+]
+
+[[package]]
 name = "blaze-cond"
 version = "0.0.0"
 dependencies = [
@@ -491,7 +502,19 @@ dependencies = [
 name = "blaze-ecs"
 version = "0.0.0"
 dependencies = [
+ "blaze-comptime",
  "blaze-data",
+ "blaze-int",
+ "blaze-json",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-ecs-explorer"
+version = "0.0.0"
+dependencies = [
+ "blaze-data",
+ "blaze-ecs",
  "blaze-hex",
  "blaze-int",
  "blaze-json",
@@ -504,8 +527,7 @@ dependencies = [
 name = "blaze-ecs-wasm"
 version = "0.0.0"
 dependencies = [
- "blaze-ecs",
- "blaze-int",
+ "blaze-ecs-explorer",
  "blaze-own",
  "gpu",
 ]
@@ -1846,11 +1868,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "flecs-distr"
-version = "4.2.0"
-source = "git+https://github.com/indexable-inc/flecs?rev=ab8b8e051c6f8ac014557136c97847941bd3caa0#ab8b8e051c6f8ac014557136c97847941bd3caa0"
-
-[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2079,6 +2096,7 @@ name = "harness-native"
 version = "0.0.0"
 dependencies = [
  "blaze-data",
+ "blaze-ecs",
  "blaze-hash",
  "blaze-json",
  "blaze-own",
@@ -2094,7 +2112,6 @@ dependencies = [
  "harness-mach",
  "harness-native-api",
  "harness-native-blaze",
- "harness-native-ecs",
  "harness-native-flecs",
  "harness-native-model",
  "harness-native-render",
@@ -2119,8 +2136,6 @@ dependencies = [
  "harness-native-ui-view",
  "harness-proto",
  "harness-vt",
- "hyperion-ecs",
- "hyperion-flecs-c",
  "icu_properties",
  "icu_segmenter",
  "libc",
@@ -2163,19 +2178,14 @@ dependencies = [
 [[package]]
 name = "harness-native-ecs"
 version = "0.0.0"
-dependencies = [
- "blaze-own",
- "blaze-std",
- "blaze-text",
- "hyperion-ecs",
- "hyperion-flecs-c",
-]
 
 [[package]]
 name = "harness-native-flecs"
 version = "0.0.0"
 dependencies = [
  "blaze-data",
+ "blaze-ecs",
+ "blaze-ecs-explorer",
  "blaze-json",
  "blaze-own",
  "blaze-std",
@@ -2183,8 +2193,6 @@ dependencies = [
  "harness-native-flecs-derive",
  "hyperion-abi-layout",
  "hyperion-api-layouts",
- "hyperion-ecs",
- "hyperion-ecs-core",
  "hyperion-panic",
  "inventory",
 ]
@@ -2479,7 +2487,6 @@ dependencies = [
  "harness-native-flecs",
  "harness-native-ui-node-api",
  "harness-native-ui-timeline-api",
- "hyperion-ecs",
 ]
 
 [[package]]
@@ -2532,7 +2539,6 @@ dependencies = [
  "harness-native",
  "harness-native-api",
  "harness-native-blaze",
- "harness-native-ecs",
  "harness-native-flecs",
  "harness-native-render",
  "harness-native-ui-draw",
@@ -2541,14 +2547,14 @@ dependencies = [
  "harness-native-ui-input-api",
  "harness-native-ui-layout",
  "harness-native-ui-layout-api",
+ "harness-native-ui-look-api",
  "harness-native-ui-motion",
  "harness-native-ui-motion-api",
  "harness-native-ui-node-api",
+ "harness-native-ui-prims",
  "harness-native-ui-text-api",
  "harness-native-ui-timeline",
  "harness-native-ui-timeline-api",
- "hyperion-ecs",
- "hyperion-flecs-c",
  "objc2",
  "objc2-av-foundation",
  "objc2-avf-audio",
@@ -2623,36 +2629,6 @@ dependencies = [
  "hyperion-abi",
  "hyperion-abi-layout",
  "hyperion-wyhash",
-]
-
-[[package]]
-name = "hyperion-ecs"
-version = "0.1.0"
-dependencies = [
- "hyperion-abi-layout",
- "hyperion-ecs-sys",
- "hyperion-panic",
-]
-
-[[package]]
-name = "hyperion-ecs-core"
-version = "0.1.0"
-dependencies = [
- "hyperion-abi-layout",
- "hyperion-api-layouts",
- "hyperion-ecs",
-]
-
-[[package]]
-name = "hyperion-ecs-sys"
-version = "0.1.0"
-
-[[package]]
-name = "hyperion-flecs-c"
-version = "0.1.0"
-dependencies = [
- "cc",
- "flecs-distr",
 ]
 
 [[package]]

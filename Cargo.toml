@@ -393,6 +393,7 @@ blaze-db = { path = "crates/blaze-db" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
+blaze-ecs-explorer = { path = "crates/blaze-ecs-explorer" }
 blaze-ed25519 = { path = "crates/blaze-ed25519" }
 blaze-effects = { path = "crates/blaze-effects", features = ["cap"] }
 blaze-emit = { path = "crates/blaze-emit", features = ["sfi"] }
