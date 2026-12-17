@@ -64,6 +64,7 @@
     "Cross-crate follow-up (blaze-data): shared blaze_data::Build still uses infallible container allocations under arbitrary allocator exhaustion; CBOR value/payload budgets bound amplification.",
     "Wave-3 H188 audit closed nested container length amplification and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static review confirmed workspace signatures, canonical float widths and map order, UTF-8 validation and the documented i64 lower bound.",
-    "H260 static audit found no listed Stage-0 incompatibility or deterministic decoding defect. Extended src/tests.rs to cover a break inside and after a map, non-minimal and invalid UTF-8 key encodings, and a duplicate empty key after a nested list across check, read_in and decoder retries. Tests were not run."
+    "H260 static audit found no listed Stage-0 incompatibility or deterministic decoding defect. Extended src/tests.rs to cover a break inside and after a map, non-minimal and invalid UTF-8 key encodings, and a duplicate empty key after a nested list across check, read_in and decoder retries. Tests were not run.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

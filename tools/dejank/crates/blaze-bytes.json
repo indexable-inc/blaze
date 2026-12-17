@@ -32,6 +32,7 @@
     {
       "lane": "H260",
       "summary": "Static review found no listed Stage-0 calls or bounds defects. Added UTF-8 truncation offset and complete sequence cases at offsets 0, 1, 15, 16, 31, 32, 63 and 64. Tests not run."
-    }
+    },
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

@@ -91,6 +91,7 @@
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected unknown page types and recomputed uncompressed chunk/group metadata during concat recoding, and validated INT32/INT64 DECIMAL precision and scale bounds in read.rs.",
     "Wave-3 H188 audit bounded level/dictionary pre-allocation, indexed column lookups, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found matching workspace signatures, strict UTF-8 decoding, bit-preserving doubles with NaN-excluding and signed-zero-aware bounds, wrapping integer deltas and stable schema and dictionary order.",
-    "H260 source review confirmed existing active delta width bounds, checked hybrid run arithmetic and exact LZ4 block consumption. Verbatim chunk copies preserve checksums without parsing pages. No builds or tests were run."
+    "H260 source review confirmed existing active delta width bounds, checked hybrid run arithmetic and exact LZ4 block consumption. Verbatim chunk copies preserve checksums without parsing pages. No builds or tests were run.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

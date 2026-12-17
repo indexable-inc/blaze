@@ -84,6 +84,7 @@
     "PostgreSQL backend restrictions on invalid UTF-8, embedded text NULs, and out-of-range integer conversions remain explicit backend limitations rather than silent mismatches (#3935).",
     "Wave-3 H188 audit bounded recursion depth, pre-allocation, and O(N^2) scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. SQL takes UTF-8 str input, rejects non-finite literals, preserves unary minus for -0.0 and i64::MIN, and emits DDL in schema order.",
-    "H260 static review only. Added dialect rendering coverage for 0/0, remainder by zero and i64::MIN / -1. PostgreSQL retains NULLIF for zero divisors. Transaction control stays outside the grammar. No builds or tests ran."
+    "H260 static review only. Added dialect rendering coverage for 0/0, remainder by zero and i64::MIN / -1. PostgreSQL retains NULLIF for zero divisors. Transaction control stays outside the grammar. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

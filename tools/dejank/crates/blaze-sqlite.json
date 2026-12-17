@@ -48,6 +48,13 @@
       "files": [
         "crates/blaze-sqlite/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H288",
+      "summary": "Replace three C string literals with checked CStr constants.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -61,6 +68,7 @@
     "Double-quoted string literal fallback (DQS_DML/DQS_DDL) is disabled on open so quoted identifier resolution cannot silently fall back to string literals (#3935).",
     "Wave-3 H188 audit verified all unsafe FFI invariants, bounded allocations/formatting, and eliminated quadratic schema lookup (#4066).",
     "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. Text reads validate UTF-8, NaN binds fail explicitly, and SQLite receives infinities, signed zero and i64::MIN directly.",
-    "H260 static review only. Bound text remains length-delimited. Added regressions for pragma side effects and nested savepoints surviving a failed schema creation. No builds or tests ran."
+    "H260 static review only. Bound text remains length-delimited. Added regressions for pragma side effects and nested savepoints surviving a failed schema creation. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no remaining listed traps."
   ]
 }

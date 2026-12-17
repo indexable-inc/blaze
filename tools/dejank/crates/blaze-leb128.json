@@ -46,6 +46,7 @@
     "Cross-crate seam audit with blaze-parquet confirmed exact integer widths and exhaustive error mapping (#3947, H92).",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
     "H234 static review confirmed workspace signatures, i64::MIN encoding and decoding, padded forms and terminal-byte overflow handling.",
-    "H260 static review confirmed shortest-form readers reject redundant groups before advancing the cursor. Ordinary readers intentionally accept bounded padding for relocations."
+    "H260 static review confirmed shortest-form readers reject redundant groups before advancing the cursor. Ordinary readers intentionally accept bounded padding for relocations.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

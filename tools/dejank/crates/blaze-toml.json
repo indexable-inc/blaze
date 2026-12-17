@@ -67,6 +67,7 @@
     "Cross-crate seam audit with blaze-tab over shared blaze-data::Value representation found zero interface mismatches (#3947, H92).",
     "Wave-3 H188 audit removed recursive lowering and quadratic edit scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. Scalar validation, signed zero, nonfinite floats, i64::MIN and insertion order are preserved. Workspace signatures match.",
-    "H260 source audit found no listed Stage-0 incompatibilities. Extended src/tests.rs coverage for escaped table redefinitions, closed inline tables, key controls, invalid Unicode scalars, leap years, offset bounds and subsecond truncation. Preserved documented TOML 1.1 extensions. No builds or tests run."
+    "H260 source audit found no listed Stage-0 incompatibilities. Extended src/tests.rs coverage for escaped table redefinitions, closed inline tables, key controls, invalid Unicode scalars, leap years, offset bounds and subsecond truncation. Preserved documented TOML 1.1 extensions. No builds or tests run.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

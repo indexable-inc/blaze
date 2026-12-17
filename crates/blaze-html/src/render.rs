@@ -1,8 +1,8 @@
 //! Sans-IO HTML-to-visual-blocks renderer: lowers a [`Document`] into layout-ready
 //! [`RenderBlock`]s using an explicit stack worklist (zero recursion, zero IO, bounded output).
 
-use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::{BrandedVecIdx, String, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::dom::{ColorScheme, Document, HtmlLimits, NodeId, NodeKind, Tag, TextAlign, parse_html};
 
@@ -162,18 +162,27 @@ pub fn render_document(
     scheme: ColorScheme,
     max_blocks: usize,
 ) -> Vec<RenderBlock> using alloc: Alloc<'_> {
+    BrandedAlloc::scope(alloc, |cx| render_document_scoped(doc, scheme, max_blocks, cx))
+}
+
+fn render_document_scoped(
+    doc: &Document,
+    scheme: ColorScheme,
+    max_blocks: usize,
+    cx: &BrandedAlloc<'_, Alloc<'_>>,
+) -> Vec<RenderBlock> using alloc: Alloc<'_> {
     let mut blocks: Vec<RenderBlock> = Vec::new();
     let mut cur_spans: Vec<RenderSpan> = Vec::new();
     let mut cur_align = TextAlign::Left;
     let mut cur_style = InlineStyle::default();
-    let mut href_stack: Vec<&str> = Vec::new();
-    let mut list_stack: Vec<ListKind> = Vec::new();
+    let mut href_stack = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+    let mut list_stack = LinearGuard::new(BrandedVecIdx::<ListKind, usize>::new(), |v| v.free(cx));
     let mut quote_depth: u8 = 0;
     let mut active_heading: Option<u8> = None;
     let mut pending_li_marker: Option<(u8, Option<u32>)> = None;
 
-    let mut work: Vec<Frame> = Vec::new();
-    work.push(Frame::Enter(NodeId::ROOT));
+    let mut work = LinearGuard::new(BrandedVecIdx::<Frame, usize>::new(), |v| v.free(cx));
+    work.push(cx, Frame::Enter(NodeId::ROOT));
 
     while let Some(frame) = work.pop() {
         if blocks.len() >= max_blocks {
@@ -251,7 +260,7 @@ pub fn render_document(
                 match &node.kind {
                     NodeKind::Comment => {}
                     NodeKind::Document => {
-                        push_children_rev(doc, id, &mut work, Frame::Enter);
+                        push_children_rev(doc, id, cx, &mut work, Frame::Enter);
                     }
                     NodeKind::Text(text) => {
                         let href = href_stack.last().copied();
@@ -358,7 +367,7 @@ pub fn render_document(
                                 max_blocks,
                             );
                             if blocks.len() < max_blocks {
-                                let (lang, code) = collect_pre_code(doc, id);
+                                let (lang, code) = collect_pre_code(doc, id, cx);
                                 blocks.push(RenderBlock::CodeFence { lang, code });
                             }
                             continue;
@@ -375,7 +384,7 @@ pub fn render_document(
                                 max_blocks,
                             );
                             if blocks.len() < max_blocks {
-                                if let Some(tbl) = collect_table(doc, id) {
+                                if let Some(tbl) = collect_table(doc, id, cx) {
                                     blocks.push(RenderBlock::Table(tbl));
                                 }
                             }
@@ -383,7 +392,7 @@ pub fn render_document(
                         }
 
                         if tag == Tag::Summary {
-                            let summary = collect_inline_spans(doc, id);
+                            let summary = collect_inline_spans(doc, id, cx);
                             if !summary.is_empty() && blocks.len() < max_blocks {
                                 let open_flag = node
                                     .parent
@@ -468,7 +477,7 @@ pub fn render_document(
                                         prev_align,
                                         max_blocks,
                                     );
-                                    list_stack.push(ListKind::Unordered);
+                                    list_stack.push(cx, ListKind::Unordered);
                                     pushed_list = true;
                                 }
                                 Tag::Ol => {
@@ -485,7 +494,7 @@ pub fn render_document(
                                         .attr(id, "start")
                                         .and_then(|s| s.trim().parse::<u32>().ok())
                                         .unwrap_or(1);
-                                    list_stack.push(ListKind::Ordered(start));
+                                    list_stack.push(cx, ListKind::Ordered(start));
                                     pushed_list = true;
                                 }
                                 Tag::Li => {
@@ -539,7 +548,7 @@ pub fn render_document(
                                 Tag::A => {
                                     cur_style.link = true;
                                     if let Some(h) = doc.attr(id, "href") {
-                                        href_stack.push(h);
+                                        href_stack.push(cx, h);
                                         had_href = true;
                                     }
                                 }
@@ -555,7 +564,7 @@ pub fn render_document(
                             }
                         }
 
-                        work.push(Frame::Exit {
+                        work.push(cx, Frame::Exit {
                             tag,
                             prev_align,
                             prev_style,
@@ -566,7 +575,7 @@ pub fn render_document(
                             entered_li,
                             entered_p,
                         });
-                        push_children_rev(doc, id, &mut work, Frame::Enter);
+                        push_children_rev(doc, id, cx, &mut work, Frame::Enter);
                     }
                 }
             }
@@ -585,9 +594,9 @@ pub fn render_document(
         );
     }
 
-    work.drop_with(alloc);
-    href_stack.drop_with(alloc);
-    list_stack.drop_with(alloc);
+    drop(work);
+    drop(list_stack);
+    drop(href_stack);
     cur_spans.drop_with_alloc_elems(alloc);
     blocks
 }
@@ -686,15 +695,16 @@ fn trim_span_edges(spans: &mut Vec<RenderSpan>) using alloc: Alloc<'_> {
     }
 }
 
-fn push_children_rev<T>(
+fn push_children_rev<'id, T>(
     doc: &Document,
     parent: NodeId,
-    work: &mut Vec<T>,
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+    work: &mut BrandedVecIdx<'id, T, usize>,
     frame: impl Fn(NodeId) -> T,
-) using alloc: Alloc<'_> {
+) {
     let start = work.len();
     for (cid, _) in doc.children(parent) {
-        work.push(frame(cid));
+        work.push(cx, frame(cid));
     }
     if let Some(children) = work.as_mut_slice().get_mut(start..) {
         children.reverse();
@@ -748,11 +758,15 @@ fn append_collapsed_text(
     });
 }
 
-fn collect_pre_code(doc: &Document, pre_id: NodeId) -> (String, String) using alloc: Alloc<'_> {
+fn collect_pre_code(
+    doc: &Document,
+    pre_id: NodeId,
+    cx: &BrandedAlloc<'_, Alloc<'_>>,
+) -> (String, String) using alloc: Alloc<'_> {
     let mut lang = String::new();
     let mut code = String::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-    stack.push(pre_id);
+    let mut stack = LinearGuard::new(BrandedVecIdx::<NodeId, usize>::new(), |v| v.free(cx));
+    stack.push(cx, pre_id);
 
     while let Some(nid) = stack.pop() {
         let Some(node) = doc.node(nid) else {
@@ -775,12 +789,12 @@ fn collect_pre_code(doc: &Document, pre_id: NodeId) -> (String, String) using al
                         }
                     }
                 }
-                push_children_rev(doc, nid, &mut stack, |cid| cid);
+                push_children_rev(doc, nid, cx, &mut stack, |cid| cid);
             }
             NodeKind::Document | NodeKind::Comment => {}
         }
     }
-    stack.drop_with(alloc);
+    drop(stack);
     // Trim leading/trailing newline inside `<pre><code>\n...\n</code></pre>`.
     let trimmed = code.as_str().trim_matches('\n');
     if trimmed.len() == code.len() {
@@ -791,13 +805,20 @@ fn collect_pre_code(doc: &Document, pre_id: NodeId) -> (String, String) using al
     (lang, out)
 }
 
-fn collect_inline_spans(doc: &Document, root: NodeId) -> Vec<RenderSpan> using alloc: Alloc<'_> {
+fn collect_inline_spans(
+    doc: &Document,
+    root: NodeId,
+    cx: &BrandedAlloc<'_, Alloc<'_>>,
+) -> Vec<RenderSpan> using alloc: Alloc<'_> {
     let mut spans: Vec<RenderSpan> = Vec::new();
     let mut style = InlineStyle::default();
-    let mut href_stack: Vec<&str> = Vec::new();
-    let mut stack: Vec<(NodeId, bool, InlineStyle, bool)> = Vec::new();
+    let mut href_stack = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+    let mut stack = LinearGuard::new(
+        BrandedVecIdx::<(NodeId, bool, InlineStyle, bool), usize>::new(),
+        |v| v.free(cx),
+    );
 
-    push_children_rev(doc, root, &mut stack, |cid| (cid, true, style, false));
+    push_children_rev(doc, root, cx, &mut stack, |cid| (cid, true, style, false));
 
     while let Some((nid, entering, prev_style, had_href)) = stack.pop() {
         if !entering {
@@ -832,7 +853,7 @@ fn collect_inline_spans(doc: &Document, root: NodeId) -> Vec<RenderSpan> using a
                     Tag::A => {
                         style.link = true;
                         if let Some(h) = doc.attr(nid, "href") {
-                            href_stack.push(h);
+                            href_stack.push(cx, h);
                             pushed_href = true;
                         }
                     }
@@ -853,27 +874,31 @@ fn collect_inline_spans(doc: &Document, root: NodeId) -> Vec<RenderSpan> using a
                     | Tag::Time | Tag::Q | Tag::Area | Tag::Base | Tag::Col | Tag::Embed
                     | Tag::Input | Tag::Param | Tag::Track | Tag::Wbr | Tag::Unknown => {}
                 }
-                stack.push((nid, false, saved, pushed_href));
-                push_children_rev(doc, nid, &mut stack, |cid| (cid, true, style, false));
+                stack.push(cx, (nid, false, saved, pushed_href));
+                push_children_rev(doc, nid, cx, &mut stack, |cid| (cid, true, style, false));
             }
             NodeKind::Document | NodeKind::Comment => {}
         }
     }
-    stack.drop_with(alloc);
-    href_stack.drop_with(alloc);
+    drop(stack);
+    drop(href_stack);
     trim_span_edges(&mut spans);
     spans
 }
 
-fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using alloc: Alloc<'_> {
+fn collect_table(
+    doc: &Document,
+    table_id: NodeId,
+    cx: &BrandedAlloc<'_, Alloc<'_>>,
+) -> Option<RenderTable> using alloc: Alloc<'_> {
     let mut headers: Vec<Vec<RenderSpan>> = Vec::new();
     let mut alignments: Vec<TextAlign> = Vec::new();
     let mut rows: Vec<Vec<Vec<RenderSpan>>> = Vec::new();
 
     // Gather `<tr>` elements in document order via an explicit stack.
-    let mut tr_ids: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-    stack.push(table_id);
+    let mut tr_ids = LinearGuard::new(BrandedVecIdx::<NodeId, usize>::new(), |v| v.free(cx));
+    let mut stack = LinearGuard::new(BrandedVecIdx::<NodeId, usize>::new(), |v| v.free(cx));
+    stack.push(cx, table_id);
     while let Some(nid) = stack.pop() {
         let Some(node) = doc.node(nid) else {
             continue;
@@ -881,7 +906,7 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
         if nid != table_id {
             if let NodeKind::Element { tag, .. } = node.kind {
                 if tag == Tag::Tr {
-                    tr_ids.push(nid);
+                    tr_ids.push(cx, nid);
                     continue;
                 }
                 if tag == Tag::Table || tag.is_non_visual() {
@@ -889,10 +914,10 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
                 }
             }
         }
-        push_children_rev(doc, nid, &mut stack, |cid| cid);
+        push_children_rev(doc, nid, cx, &mut stack, |cid| cid);
     }
 
-    stack.drop_with(alloc);
+    drop(stack);
     for &tr_id in tr_ids.iter() {
         let mut is_header_row = doc
             .node(tr_id)
@@ -908,7 +933,7 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
                 if matches!(cell_node.kind, NodeKind::Element { tag: Tag::Th, .. }) {
                     saw_th = true;
                 }
-                cells.push(collect_inline_spans(doc, cid));
+                cells.push(collect_inline_spans(doc, cid, cx));
                 cell_aligns.push(doc.element_align(cid).unwrap_or(TextAlign::Left));
             }
         }
@@ -936,7 +961,7 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
         }
     }
 
-    tr_ids.drop_with(alloc);
+    drop(tr_ids);
     let table = RenderTable { headers, alignments, rows };
     if table.headers.is_empty() && table.rows.is_empty() {
         table.drop_with(alloc);

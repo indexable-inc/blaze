@@ -51,6 +51,7 @@
     "Deferred bounded block allocation, cumulative output limits, strict selector/alphabet rejection, inverse-BWT indexing, and CRC handling are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
     "Wave-3 H188 audit hardened reused block buffer output budgets and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. The decoder handles arbitrary bytes without text or numeric serialization. Stage-0 and workspace signature review found no changes needed.",
-    "H260 static review found existing block and combined CRC checks, end magic, trailing stream handling, randomized block refusal and original pointer bounds intact. No decoder changes or local test runs."
+    "H260 static review found existing block and combined CRC checks, end magic, trailing stream handling, randomized block refusal and original pointer bounds intact. No decoder changes or local test runs.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

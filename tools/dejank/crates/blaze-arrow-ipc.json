@@ -62,6 +62,7 @@
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected nonempty zero-column batches, and preflighted dictionary delta text-byte overflow before mutating stream dictionaries in read.rs.",
     "Wave-3 H188 audit linearized block overlap checks, bounded schema/dictionary allocations, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found matching workspace signatures, strict UTF-8 and offset checks, bit-preserving f64 and i64 encoding, and deterministic field, dictionary and metadata order.",
-    "H260 static review retained legacy length prefixes, optional stream EOF, single-stream trailing-byte rejection and concatenated StreamReader semantics. Added inline framing, bitmap and nullable UTF-8 cases without running builds or tests."
+    "H260 static review retained legacy length prefixes, optional stream EOF, single-stream trailing-byte rejection and concatenated StreamReader semantics. Added inline framing, bitmap and nullable UTF-8 cases without running builds or tests.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

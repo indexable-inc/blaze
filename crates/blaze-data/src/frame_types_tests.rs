@@ -60,7 +60,10 @@ fn a_box_writes_what_its_value_writes() {
         assert_eq!(new.to_value(alloc), (&old).to_value(alloc));
         let mut list = LinearGuard::new(
             with alloc = alloc { cap::Box::new(cap::Vec::new()) },
-            |b: cap::Box<cap::Vec<i64>>| b.drop_with_alloc_inner(alloc),
+            |b: cap::Box<cap::Vec<i64>>| {
+                let inner = with alloc = alloc { b.into_inner() };
+                inner.drop_with(alloc);
+            },
         );
         with alloc = alloc { list.extend_from_slice(&[1i64, -2]) };
         assert_eq!(ToValue::to_value(&*list, alloc), [1i64, -2].to_value(alloc));
