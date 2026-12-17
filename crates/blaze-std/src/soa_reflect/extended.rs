@@ -5,7 +5,7 @@
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, AllocFailure};
 
-use super::{SoaColumnPlan, plan_soa_columns};
+use super::{SoaColumnPlan, SoaRow, plan_soa_columns};
 use crate::reflect::{FieldDesc, fields_of};
 
 /// Visits every declared field of plain `struct T` at compile time via `inline for` with zero
@@ -23,6 +23,27 @@ pub fn for_each_reflected_field<T>(mut visit: impl FnMut(FieldDesc)) {
             f.type_tag,
         ));
     }
+}
+
+/// Checks the names, indices, layout and type tags exposed by compiler reflection.
+/// Reflection does not expose field `TypeId`s, which remain part of the [`SoaRow`] contract.
+pub fn verify_soa_row_schema<T: SoaRow>() -> bool {
+    let fields = T::LAYOUT.fields();
+    let mut count = 0usize;
+    inline for f in fields_of::<T>() {
+        let Some(meta) = fields.get(count) else { return false };
+        if meta.name != f.name
+            || meta.index != f.index
+            || meta.src_offset != f.offset
+            || meta.size != f.size
+            || meta.align != f.align
+            || meta.type_tag.as_str() != f.type_tag
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == fields.len()
 }
 
 /// Collects deterministic [`FieldDesc`] metadata for any plain `struct T` into a zero-stored-allocator

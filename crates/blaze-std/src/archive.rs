@@ -25,7 +25,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 use core::num::TryFromIntError;
 
 use blaze_own::cap::Vec as CapVec;
@@ -169,134 +169,443 @@ impl core::error::Error for ArchiveError {}
 // Little-endian unaligned wire primitives (align = 1, zero `as` casts)
 // ---------------------------------------------------------------------------
 
-macro_rules! define_le_int {
-    ($name:ident, $native:ty, $size:expr, $doc:expr) => {
-        #[doc = $doc]
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-        #[repr(transparent)]
-        pub struct $name([u8; $size]);
-
-        impl $name {
-            /// Encodes a native value in little-endian wire order.
-            #[inline(always)]
-            #[must_use]
-            pub const fn from_native(value: $native) -> Self {
-                Self(value.to_le_bytes())
-            }
-
-            /// Decodes this wire primitive back into native endianness.
-            #[inline(always)]
-            #[must_use]
-            pub const fn to_native(self) -> $native {
-                <$native>::from_le_bytes(self.0)
-            }
-
-            /// Constructs from exact little-endian wire bytes.
-            #[inline(always)]
-            #[must_use]
-            pub const fn from_le_bytes(bytes: [u8; $size]) -> Self {
-                Self(bytes)
-            }
-
-            /// Returns the exact little-endian wire bytes.
-            #[inline(always)]
-            #[must_use]
-            pub const fn to_le_bytes(self) -> [u8; $size] {
-                self.0
-            }
-        }
-
-        impl From<$native> for $name {
-            #[inline(always)]
-            fn from(value: $native) -> Self {
-                Self::from_native(value)
-            }
-        }
-
-        impl From<$name> for $native {
-            #[inline(always)]
-            fn from(value: $name) -> Self {
-                value.to_native()
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&self.to_native(), f)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&self.to_native(), f)
-            }
-        }
-
-        impl ArchiveValidate for $name {
-            const WIRE_SIZE: usize = $size;
-            const WIRE_ALIGN: usize = 1;
-            const IS_POD: bool = true;
-
-            #[inline]
-            fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
-                ctx.check_in_bounds(pos, $size)
-            }
-
-            #[inline]
-            fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
-                let raw = read_exact_array::<$size>(bytes, pos)?;
-                Ok(Self(raw))
-            }
-        }
-
-        impl ArchiveWrite for $name {
-            type Archived = Self;
-
-            #[inline]
-            fn write_archive(
-                &self,
-                writer: &mut ArchiveWriter,
-                pos: usize,
-            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-                let _ = alloc;
-                writer.patch_bytes(pos, &self.0)
-            }
-        }
-
-        impl ArchiveWrite for $native {
-            type Archived = $name;
-
-            #[inline]
-            fn write_archive(
-                &self,
-                writer: &mut ArchiveWriter,
-                pos: usize,
-            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-                $name::from_native(*self).write_archive(writer, pos)
-            }
-        }
-
-        impl ArchiveDecode for $name {
-            type Owned = $native;
-
-            #[inline]
-            fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
-            using alloc: Alloc<'_> {
-                let _ = alloc;
-                Ok(Self::read_at(bytes, pos)?.to_native())
-            }
-        }
-    };
+/// An unaligned little-endian wire value. Equality and hashing compare the encoded
+/// bytes, preserving floating-point NaN payloads and the sign of zero.
+#[derive(PartialEq)]
+#[repr(transparent)]
+pub struct Le<T, const N: usize> {
+    bytes: [u8; N],
+    _prim: PhantomData<T>,
 }
 
-define_le_int!(LeU16, u16, 2, "Unaligned little-endian `u16` wire primitive (2 bytes, align 1).");
-define_le_int!(LeU32, u32, 4, "Unaligned little-endian `u32` wire primitive (4 bytes, align 1).");
-define_le_int!(LeU64, u64, 8, "Unaligned little-endian `u64` wire primitive (8 bytes, align 1).");
-define_le_int!(LeI16, i16, 2, "Unaligned little-endian `i16` wire primitive (2 bytes, align 1).");
-define_le_int!(LeI32, i32, 4, "Unaligned little-endian `i32` wire primitive (4 bytes, align 1).");
-define_le_int!(LeI64, i64, 8, "Unaligned little-endian `i64` wire primitive (8 bytes, align 1).");
-define_le_int!(LeF32, f32, 4, "Unaligned little-endian IEEE-754 `f32` wire primitive (4 bytes, align 1).");
-define_le_int!(LeF64, f64, 8, "Unaligned little-endian IEEE-754 `f64` wire primitive (8 bytes, align 1).");
+/// Unaligned little-endian `u16` wire primitive (2 bytes, align 1).
+pub type LeU16 = Le<u16, 2>;
+/// Unaligned little-endian `u32` wire primitive (4 bytes, align 1).
+pub type LeU32 = Le<u32, 4>;
+/// Unaligned little-endian `u64` wire primitive (8 bytes, align 1).
+pub type LeU64 = Le<u64, 8>;
+/// Unaligned little-endian `i16` wire primitive (2 bytes, align 1).
+pub type LeI16 = Le<i16, 2>;
+/// Unaligned little-endian `i32` wire primitive (4 bytes, align 1).
+pub type LeI32 = Le<i32, 4>;
+/// Unaligned little-endian `i64` wire primitive (8 bytes, align 1).
+pub type LeI64 = Le<i64, 8>;
+/// Unaligned little-endian IEEE-754 `f32` wire primitive (4 bytes, align 1).
+pub type LeF32 = Le<f32, 4>;
+/// Unaligned little-endian IEEE-754 `f64` wire primitive (8 bytes, align 1).
+pub type LeF64 = Le<f64, 8>;
+
+// Only this module can associate a primitive with its exact wire width.
+// The concrete conversions below also work in const contexts.
+trait LePrim<const N: usize>: Copy + fmt::Debug + fmt::Display + From<Le<Self, N>> {
+    fn encode(self) -> Le<Self, N>;
+}
+
+impl<T, const N: usize> Le<T, N> {
+    /// Constructs from exact little-endian wire bytes.
+    #[must_use]
+    pub const fn from_le_bytes(bytes: [u8; N]) -> Self {
+        Self { bytes, _prim: PhantomData }
+    }
+
+    /// Returns the exact little-endian wire bytes.
+    #[must_use]
+    pub const fn to_le_bytes(self) -> [u8; N] {
+        self.bytes
+    }
+}
+
+impl<T, const N: usize> Copy for Le<T, N> {}
+
+impl<T, const N: usize> Clone for Le<T, N> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: PartialEq, const N: usize> Eq for Le<T, N> {}
+
+impl<T, const N: usize> Hash for Le<T, N> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
+
+impl<T, const N: usize> Default for Le<T, N> {
+    fn default() -> Self {
+        Self::from_le_bytes([0; N])
+    }
+}
+
+impl<T: LePrim<N>, const N: usize> From<T> for Le<T, N> {
+    fn from(value: T) -> Self {
+        value.encode()
+    }
+}
+
+impl<T: LePrim<N>, const N: usize> fmt::Debug for Le<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&T::from(*self), f)
+    }
+}
+
+impl<T: LePrim<N>, const N: usize> fmt::Display for Le<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&T::from(*self), f)
+    }
+}
+
+impl<T: LePrim<N>, const N: usize> ArchiveValidate for Le<T, N> {
+    const WIRE_SIZE: usize = N;
+    const IS_POD: bool = true;
+
+    #[inline]
+    fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
+        ctx.check_in_bounds(pos, N)
+    }
+
+    #[inline]
+    fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
+        Ok(Self::from_le_bytes(read_exact_array::<N>(bytes, pos)?))
+    }
+}
+
+impl<T: LePrim<N>, const N: usize> ArchiveWrite for Le<T, N> {
+    type Archived = Self;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        let _ = alloc;
+        writer.patch_bytes(pos, &self.bytes)
+    }
+}
+
+impl<T: LePrim<N>, const N: usize> ArchiveDecode for Le<T, N> {
+    type Owned = T;
+
+    #[inline]
+    fn decode_at(bytes: &[u8], pos: usize) -> Result<T, ArchiveError>
+    using alloc: Alloc<'_> {
+        let _ = alloc;
+        Ok(T::from(Self::read_at(bytes, pos)?))
+    }
+}
+
+impl LeU16 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: u16) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> u16 {
+        u16::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<2> for u16 {
+    fn encode(self) -> LeU16 {
+        LeU16::from_native(self)
+    }
+}
+
+impl From<LeU16> for u16 {
+    fn from(value: LeU16) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for u16 {
+    type Archived = LeU16;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeU16::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeU32 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: u32) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> u32 {
+        u32::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<4> for u32 {
+    fn encode(self) -> LeU32 {
+        LeU32::from_native(self)
+    }
+}
+
+impl From<LeU32> for u32 {
+    fn from(value: LeU32) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for u32 {
+    type Archived = LeU32;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeU32::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeU64 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: u64) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> u64 {
+        u64::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<8> for u64 {
+    fn encode(self) -> LeU64 {
+        LeU64::from_native(self)
+    }
+}
+
+impl From<LeU64> for u64 {
+    fn from(value: LeU64) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for u64 {
+    type Archived = LeU64;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeU64::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeI16 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: i16) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> i16 {
+        i16::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<2> for i16 {
+    fn encode(self) -> LeI16 {
+        LeI16::from_native(self)
+    }
+}
+
+impl From<LeI16> for i16 {
+    fn from(value: LeI16) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for i16 {
+    type Archived = LeI16;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeI16::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeI32 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: i32) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> i32 {
+        i32::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<4> for i32 {
+    fn encode(self) -> LeI32 {
+        LeI32::from_native(self)
+    }
+}
+
+impl From<LeI32> for i32 {
+    fn from(value: LeI32) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for i32 {
+    type Archived = LeI32;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeI32::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeI64 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: i64) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> i64 {
+        i64::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<8> for i64 {
+    fn encode(self) -> LeI64 {
+        LeI64::from_native(self)
+    }
+}
+
+impl From<LeI64> for i64 {
+    fn from(value: LeI64) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for i64 {
+    type Archived = LeI64;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeI64::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeF32 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: f32) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> f32 {
+        f32::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<4> for f32 {
+    fn encode(self) -> LeF32 {
+        LeF32::from_native(self)
+    }
+}
+
+impl From<LeF32> for f32 {
+    fn from(value: LeF32) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for f32 {
+    type Archived = LeF32;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeF32::from_native(*self).write_archive(writer, pos)
+    }
+}
+
+impl LeF64 {
+    /// Encodes a native value in little-endian wire order.
+    #[must_use]
+    pub const fn from_native(value: f64) -> Self {
+        Self::from_le_bytes(value.to_le_bytes())
+    }
+
+    /// Decodes this wire primitive back into native endianness.
+    #[must_use]
+    pub const fn to_native(self) -> f64 {
+        f64::from_le_bytes(self.bytes)
+    }
+}
+
+impl LePrim<8> for f64 {
+    fn encode(self) -> LeF64 {
+        LeF64::from_native(self)
+    }
+}
+
+impl From<LeF64> for f64 {
+    fn from(value: LeF64) -> Self {
+        value.to_native()
+    }
+}
+
+impl ArchiveWrite for f64 {
+    type Archived = LeF64;
+
+    #[inline]
+    fn write_archive(
+        &self,
+        writer: &mut ArchiveWriter,
+        pos: usize,
+    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+        LeF64::from_native(*self).write_archive(writer, pos)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Relative pointers: RelPtr<T> (4 B), RelSlice<T> (8 B), RelStr (8 B)
@@ -571,14 +880,14 @@ impl fmt::Debug for RelStr {
     }
 }
 
-const _: () = assert!(size_of::<LeU16>() == 2);
-const _: () = assert!(size_of::<LeU32>() == 4);
-const _: () = assert!(size_of::<LeU64>() == 8);
-const _: () = assert!(size_of::<LeI16>() == 2);
-const _: () = assert!(size_of::<LeI32>() == 4);
-const _: () = assert!(size_of::<LeI64>() == 8);
-const _: () = assert!(size_of::<LeF32>() == 4);
-const _: () = assert!(size_of::<LeF64>() == 8);
+const _: () = assert!(size_of::<LeU16>() == 2 && align_of::<LeU16>() == 1);
+const _: () = assert!(size_of::<LeU32>() == 4 && align_of::<LeU32>() == 1);
+const _: () = assert!(size_of::<LeU64>() == 8 && align_of::<LeU64>() == 1);
+const _: () = assert!(size_of::<LeI16>() == 2 && align_of::<LeI16>() == 1);
+const _: () = assert!(size_of::<LeI32>() == 4 && align_of::<LeI32>() == 1);
+const _: () = assert!(size_of::<LeI64>() == 8 && align_of::<LeI64>() == 1);
+const _: () = assert!(size_of::<LeF32>() == 4 && align_of::<LeF32>() == 1);
+const _: () = assert!(size_of::<LeF64>() == 8 && align_of::<LeF64>() == 1);
 const _: () = assert!(size_of::<RelPtr<LeU32>>() == 4);
 const _: () = assert!(size_of::<RelSlice<LeU32>>() == 8);
 const _: () = assert!(size_of::<RelStr>() == 8);

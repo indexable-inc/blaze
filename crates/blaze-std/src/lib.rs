@@ -564,18 +564,18 @@ pub mod rows {
     pub use blaze_own::{BucketBuilder, BucketCounts, BucketsIter};
 }
 
-/// Comptime-reflected Structure-of-Arrays ([`soa::Soa<T>`] for **any plain `struct T`** without
-/// `#[repr(soa)]`), alignment-sorted tuple columns ([`soa::TupleSoa`]), bit-packed columns
+/// Single-slab structure of arrays ([`soa::Soa<T>`] for rows implementing [`soa::SoaRow`]),
+/// alignment-sorted tuple columns ([`soa::TupleSoa`]), bit-packed columns
 /// ([`soa::BitCol`], [`soa::SmallTagCol`]), and length-branded zero-bounds-check indexing
 /// ([`soa::BrandedIdx`] / [`soa::with_soa_branded`]).
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 24 B header, 0 stored allocator, comptime-reflected columns (`bool` bit-packed) |
+/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 24 B header on 64-bit, 0 stored allocator, 1 slab of contiguous columns, 1 bit per `bool` |
 /// | [`soa::TupleSoa<C>`] | explicit alignment-sorted single-slab tuple columns | 16 B header, 0 stored allocator, 1 slab |
 /// | [`soa::BrandedIdx`] / [`soa::with_soa_branded`] | repeated bounds checks across parallel columns | 4 B index, length verified once at scope entry |
 pub mod soa {
-    pub use blaze_own::cap::{BitCol, SmallTagCol, Soa as TupleSoa};
+    pub use blaze_own::cap::{BitCol, SmallTagCol, Soa as TupleSoa, SoaSlab};
     pub use blaze_own::soa::{CloneColumns, ColumnAt, Columns, DebugColumns};
     pub use blaze_own::{
         BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
@@ -584,9 +584,13 @@ pub mod soa {
         try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
     };
     #[cfg(blaze)]
-    pub use crate::soa_reflect::{for_each_reflected_field, reflect_fields, soa_column_plan};
     pub use crate::soa_reflect::{
-        Soa, SoaColumnDesc, SoaColumnPlan, SoaColumnStorage, SoaPushError, plan_soa_columns,
+        for_each_reflected_field, reflect_fields, soa_column_plan, verify_soa_row_schema,
+    };
+    pub use crate::soa_reflect::{
+        SOA_BIT_BLOCK, Soa, SoaBitCol, SoaBitColMut, SoaBitField, SoaColumnDesc, SoaColumnPlan,
+        SoaColumnStorage, SoaField, SoaFieldMeta, SoaLayout, SoaPushError, SoaRow, SoaSchema,
+        plan_soa_columns,
     };
 }
 
@@ -689,7 +693,7 @@ pub mod set {
 }
 
 /// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
-/// layout-free logical [`cap::Table<T>`], reflection-driven [`cap::StructSoa<T>`],
+/// layout-free logical [`cap::Table<T>`], single-slab [`cap::StructSoa<T>`],
 /// `Provide` / `with_alloc` / `LinearGuard`, and zero-alloc `ScratchBuf` / `SliceWriter`
 /// (`docs/plan/design/using-alloc-unification.md`).
 pub mod cap {
