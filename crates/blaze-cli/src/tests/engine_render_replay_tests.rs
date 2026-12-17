@@ -91,7 +91,7 @@ fn snapshot(moved: bool, view: View, previous: Option<&Snapshot>) -> Snapshot {
         rows.push(kind, 0, path, None, ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
     }
     let sources = Sources::new(frame);
-    let mut lines = Lines::new_in(alloc);
+    let mut lines = Lines::builder_in(alloc);
     let edition = crate::fix::ITEM_GRAMMAR;
     let (_, _, chain) = crate::fix::item_of(BODY, 3, Some(edition), frame);
     lines.placed(Name::file(FILE.as_bytes()), crate::work::SYNTAX, 3, 9, FILE.as_bytes(), chain, edition, b"expected an expression");
@@ -102,6 +102,7 @@ fn snapshot(moved: bool, view: View, previous: Option<&Snapshot>) -> Snapshot {
         let name = Name::new(Kind::Signature, ContentId([u8::try_from(i).expect("fixture id fits u8"); 32]));
         lines.note(name, Class::Head, crate::engine_head_notes::seed_words(head, "missing type", frame).as_bytes());
     }
+    let Ok(lines) = lines.validated() else { panic!("invalid diagnostic fixture") };
     let mut fresh = shown(view, frame);
     let tally = print_all(&cx, &root, lines.blocks(), &mut fresh, alloc, frame, &out).unwrap();
     crate::engine_head_notes::print_grouped(&cx, lines.blocks(), &fresh, frame, &out).unwrap();
@@ -388,7 +389,7 @@ fn a_new_view_is_pinned_and_read_after_reopening_the_store() {
                 slot.certified(&cx, key, &mut request, frame, &out).unwrap().expect("the previous process published this view")
             }
         } else {
-            let mut lines = Lines::new_in(heap.shared());
+            let mut lines = Lines::builder_in(heap.shared());
             lines.note(Name::file(b"lib.rs"), Class::Unchecked, b"not checked");
             let mut rows = crate::sweep::Rows::new_in(frame);
             let (tally, (key, bytes)) = slot.render(&cx, &root, &mut store, &lines, &mut rows, &mut request, frame, &out).unwrap();

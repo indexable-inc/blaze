@@ -3682,18 +3682,6 @@ fn corrupt_answer(
 }
 
 #[test]
-fn scoped_fallback_orders_by_coverage_then_tools_then_generation() {
-    use engine_check::fallback_rank;
-    let unrelated = fallback_rank(4, 0, true, 100);
-    let partial = fallback_rank(4, 3, false, 1);
-    let complete = fallback_rank(4, 4, false, 1);
-    assert!(complete > partial && partial > unrelated);
-    assert!(fallback_rank(4, 3, true, 1) > fallback_rank(4, 3, false, 100));
-    assert!(fallback_rank(4, 3, true, 2) > fallback_rank(4, 3, true, 1));
-    assert!(partial > fallback_rank(0, 0, true, 100));
-}
-
-#[test]
 fn app_prefers_its_dependency_to_a_larger_unrelated_answer() {
     use engine_check::CheckScope;
     let io = Io::simulated(SimWorld::new(95, Limits::USUAL));

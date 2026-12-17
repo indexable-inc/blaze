@@ -238,6 +238,77 @@ pub fn cuts_of_view<'g>(view: &FileItemsView<'_>, edition: Edition, g: Alloc<'g>
     }
 }
 
+pub mod package_selectors {
+    //! Package selection for scoped workspace resolution.
+
+    /// Whether all `-p` selectors are plain package names or simple `*`/`?` globs (no Cargo PkgID
+    /// `@`/`/`/`:` specifiers or `[...]` character classes). Complex selectors safely fall back to
+    /// unscoped workspace resolution.
+    pub fn all_selectors_simple(selectors: &[&str]) -> bool {
+        selectors.iter().all(|s| !s.is_empty() && !s.bytes().any(|b| matches!(b, b'@' | b':' | b'/' | b'[')))
+    }
+
+    /// Matches a `-p` package selector (exact name or simple `*`/`?` glob) against a package name.
+    pub fn package_selector_matches(spec: &str, name: &str) -> bool {
+        if !spec.bytes().any(|b| matches!(b, b'*' | b'?')) {
+            return spec == name;
+        }
+        glob_match(spec, name)
+    }
+
+    fn glob_match(mut pattern: &str, text: &str) -> bool {
+        let mut text = text.chars();
+        let mut star = None;
+        while let Some(ch) = text.next() {
+            while let Some(rest) = pattern.strip_prefix('*') {
+                star = Some((rest, text.as_str()));
+                pattern = rest;
+            }
+            if let Some(rest) = pattern.strip_prefix('?').or_else(|| pattern.strip_prefix(ch)) {
+                pattern = rest;
+            } else if let Some((rest, retry)) = star {
+                // Let the last star consume one more character and save its next retry.
+                text = retry.chars();
+                let mut next = text.clone();
+                star = next.next().map(|_| (rest, next.as_str()));
+                pattern = rest;
+            } else {
+                return false;
+            }
+        }
+        pattern.chars().all(|ch| ch == '*')
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{all_selectors_simple, package_selector_matches};
+
+        #[test]
+        fn complex_selectors_require_workspace_resolution() {
+            assert!(all_selectors_simple(&["app", "lib-*", "tool-?"]));
+            for spec in ["", "app@1", "app:1", "dir/app", "app[12]"] {
+                assert!(!all_selectors_simple(&["app", spec]));
+            }
+        }
+
+        #[test]
+        fn package_globs_match_the_entire_name() {
+            assert!(package_selector_matches("app", "app"));
+            assert!(!package_selector_matches("app", "app-core"));
+            assert!(package_selector_matches("app*", "app"));
+            assert!(package_selector_matches("*-lib-?", "my-lib-lib-a"));
+            assert!(!package_selector_matches("*-lib-?", "my-lib-ab"));
+        }
+
+        #[test]
+        fn package_globs_advance_by_unicode_character() {
+            assert!(package_selector_matches("?", "é"));
+            assert!(!package_selector_matches("??", "é"));
+            assert!(package_selector_matches("*é-?", "雪é-é-λ"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AttrKind, Edition, Hasher, Tri, attr_cut, hash_cfg_tokens};

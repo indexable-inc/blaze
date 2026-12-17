@@ -19,6 +19,10 @@
 
 use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::{WireError, WireWhy};
+pub use blaze_driver::edition::source_slot::{AT_BL, AT_MOD_RS, BOTH, MODULE, module_slot_stem};
+pub(crate) use blaze_driver::edition::source_slot::{
+    alternate_paths, both_id, real_path, real_path_parts, split_above,
+};
 use blaze_ids::ContentId;
 use blaze_own::{AllocFailure, Arena, BTreeMap, Vec, cap};
 use bstd::clock::Clock;
@@ -473,7 +477,6 @@ pub(crate) fn outlined_source(one: &crate::engine_tasks::Outlined<'_>) -> Option
 }
 
 const LISTING_DOMAIN: &str = "blaze-cli listing 1";
-pub(crate) const BOTH_DOMAIN: &str = "blaze-cli module at both 1";
 const UNITS_SOURCE_DOMAIN: &str = "blaze-cli units source 2";
 
 /// What a row is of.
@@ -571,16 +574,8 @@ impl LeafKind {
     }
 }
 
-/// A slot of `mod x;`: `x.rs` and `x/mod.rs` are both probed; the row's stamp and id are the one
-/// found.
-pub const MODULE: u8 = 1;
-/// The slot was found at `x/mod.rs`.
-pub const AT_MOD_RS: u8 = 2;
 /// Nothing is there: a probe that came back absent. Its stamp is none and its id zeros.
 pub const ABSENT: u8 = 4;
-/// Both `x.rs` and `x/mod.rs` are there (rustc's E0761): a finding whatever they hold, so
-/// neither is read; the id is of the slot's path, the stamp none.
-pub const BOTH: u8 = 8;
 /// Set on a `ScriptFile` / `ScriptStat` / `ScriptListing` row when every path component from
 /// the checkout root to this path was verified not to be a symlink, so the journal's own reach
 /// (`Index::reaches`) suffices instead of re-reading every script file on unrelated edits.
@@ -596,8 +591,6 @@ pub const POST_GRAPH_MACRO: u8 = 32;
 /// bytes, so normal function-body edits inside `src/lib.rs` do not trip `layout_moved` while any
 /// change to `#![no_std]` / `#![deny(blaze::std_use)]` / shipped hatches still triggers a sound re-lay.
 pub const ROOT_MARKS: u8 = 64;
-/// The `mod x;` slot was found at a `.bl` file (`x.bl`, or `x/mod.bl` when combined with [`AT_MOD_RS`]).
-pub const AT_BL: u8 = 128;
 
 /// One row: what was read (or probed) at a path, and how it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -814,29 +807,6 @@ pub(crate) fn look(
     }
 }
 
-/// Splits a canonical checkout-relative path climbing above the checkout root
-/// (`"../../far/code.rs"`) into `(up, tail)` = `(2, "far/code.rs")`.
-/// Returns `None` for normal checkout paths, non-canonical paths (`"a/../b"`, `"./a"`),
-/// absolute paths, paths with no tail (`"../.."`), or `up > u8::MAX`.
-pub(crate) fn split_above(path: &str) -> Option<(u8, &str)> {
-    if !path.starts_with("../") {
-        return None;
-    }
-    let mut rest = path;
-    let mut up: u8 = 0;
-    while let Some(after) = rest.strip_prefix("../") {
-        up = up.checked_add(1)?;
-        rest = after;
-    }
-    if rest.is_empty() || rest == ".." || rest.starts_with('/') {
-        return None;
-    }
-    if rest.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
-        return None;
-    }
-    Some((up, rest))
-}
-
 fn ancestor_err_to_fs(op: bstd::fs::FsOp, root: &Dir<ReadWrite>, err: bstd::fs::AncestorError) -> bstd::fs::FsError {
     use bstd::fs::AncestorKind;
     let kind = match err.kind {
@@ -1026,42 +996,6 @@ fn look_at(
     }
 }
 
-/// Alternative files in sweep variant order (1, 2, 3).
-pub(crate) fn alternate_paths<'f>(slot: &str, frame: &'f Frame) -> [&'f str; 3] {
-    [
-        real_path(slot, AT_MOD_RS, frame),
-        real_path(slot, AT_BL, frame),
-        real_path(slot, AT_MOD_RS | AT_BL, frame),
-    ]
-}
-
-/// If `real` is an alternate physical path for a canonical `x.rs` module slot
-/// (`x/mod.rs`, `x/mod.bl`, or `x.bl`), returns the stem `x` so the caller can form `x.rs`.
-pub fn module_slot_stem(real: &str) -> Option<&str> {
-    if let Some(stem) = real.strip_suffix("/mod.rs") {
-        Some(stem)
-    } else if let Some(stem) = real.strip_suffix("/mod.bl") {
-        Some(stem)
-    } else {
-        real.strip_suffix(".bl")
-    }
-}
-
-/// Content id of a [`BOTH`] module-slot conflict covering which candidate files exist
-/// (`bit 0 = x.rs`, `bit 1 = x/mod.rs`, `bit 2 = x.bl`, `bit 3 = x/mod.bl`).
-/// Keeps `ContentId::of(BOTH_DOMAIN, slot.as_bytes())` for the pure-Rust `x.rs` + `x/mod.rs`
-/// pair (`0b0011`) while giving every `.bl`-involving conflict mask its own digest so replacing
-/// one conflicting file with another invalidates cached diagnostics.
-pub(crate) fn both_id(slot: &str, presence_mask: u8) -> ContentId {
-    if presence_mask == 0b0011 {
-        ContentId::of(BOTH_DOMAIN, slot.as_bytes())
-    } else {
-        let mut h = blaze_ids::Hasher::new(BOTH_DOMAIN);
-        h.part(slot.as_bytes()).update(&[presence_mask]);
-        h.finish()
-    }
-}
-
 /// The two conflicting candidate files currently present on disk for a [`BOTH`] module slot.
 /// Falls back to `(slot, x/mod.rs)` if disk state changed between sweep and outline.
 pub fn both_paths<'f>(
@@ -1082,27 +1016,6 @@ pub fn both_paths<'f>(
         }
     }
     Ok((slot_in, mod_rs))
-}
-
-/// The file a slot was found at: `x.rs`, `x/mod.rs` ([`AT_MOD_RS`]), `x.bl` ([`AT_BL`]),
-/// or `x/mod.bl` ([`AT_MOD_RS`] | [`AT_BL`]).
-pub(crate) fn real_path<'f>(slot: &str, flags: u8, frame: &'f Frame) -> &'f str {
-    let (stem, suffix) = real_path_parts(slot, flags);
-    let mut out = blaze_own::String::with_capacity_in(stem.len() + suffix.len(), frame);
-    out.push_str(stem);
-    out.push_str(suffix);
-    out.into_bump_str()
-}
-
-/// The same spellings feed both frame paths and shared outline records.
-pub(crate) fn real_path_parts(slot: &str, flags: u8) -> (&str, &'static str) {
-    let suffix = match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
-        (false, false) => return (slot, ""),
-        (true, false) => "/mod.rs",
-        (false, true) => ".bl",
-        (true, true) => "/mod.bl",
-    };
-    (edition::strip_source_ext(slot).map_or(slot, |(stem, _)| stem), suffix)
 }
 
 /// Where a slot is today: its flags and stamp and id, or absent. `old` is its last row.
@@ -2695,6 +2608,7 @@ mod tests {
     use std::collections::BTreeMap as StdMap;
     use std::string::{String, ToString};
 
+    use blaze_driver::edition::source_slot::BOTH_DOMAIN;
     use blaze_sim::{Broke, Config, Tape, check, control};
     use bstd::fs::{Content, Durable};
     use bstd::io::{Io, Limits, SimWorld};
@@ -2702,11 +2616,11 @@ mod tests {
     use bstd::test::BUDGET;
 
     use super::{
-        ABSENT, AT_MOD_RS, BOTH, BOTH_DOMAIN, Bytes, CapTexts, CliError, ContentId, DIRECT_PATH,
+        ABSENT, AT_MOD_RS, BOTH, Bytes, CapTexts, CliError, ContentId, DIRECT_PATH,
         Dir, FILE_DOMAIN, Follow, FromMeta, FsKind, LEAVES_MAGIC, LeafKind, Leaves, MODULE, Meta,
         Path, Plant, ReadWrite, Rows, SNAPSHOT_BYTES, Stamp, Stamps, TARGET_TAG, Unread, WireError,
         idx, list_dir, listing_id, opened, probe_slot, read_c_probe_reply_with, read_checkout_file,
-        read_home_listing, read_listing, read_manifest, split_above, stat_checkout_entry, units_source,
+        read_home_listing, read_listing, read_manifest, stat_checkout_entry, units_source,
     };
 
     const TICK: u64 = 1_000;
@@ -3407,14 +3321,6 @@ mod tests {
         use bstd::io::{Io, Limits, SimWorld};
         use bstd::mem::TASK_FRAME;
         use bstd::test::BUDGET;
-
-        assert_eq!(split_above("src/main.rs"), None);
-        assert_eq!(split_above("../far/code.rs"), Some((1, "far/code.rs")));
-        assert_eq!(split_above("../../far/code.rs"), Some((2, "far/code.rs")));
-        assert_eq!(split_above("../.."), None);
-        assert_eq!(split_above("../../"), None);
-        assert_eq!(split_above("../a/../b.rs"), None);
-        assert_eq!(split_above("/etc/passwd"), None);
 
         let mut world = SimWorld::new(1638, Limits::USUAL);
         world.above = std::vec![
