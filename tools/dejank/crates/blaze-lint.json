@@ -111,6 +111,30 @@
         "crates/blaze-lint/src/units.rs",
         "crates/blaze-lint/src/wave2_attr.rs"
       ]
+    },
+    {
+      "lane": "H280",
+      "severity": "P0",
+      "summary": "Add permanent prevention rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen",
+      "mechanism": "Widened dispatch, cost and suppression masks and encoded five little-endian level masks in 160 bytes (163-byte MarksKey). Preserved local exemptions across item holes. Added boundary, guard, partition and suppression fixtures. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
+      "files": [
+        "crates/blaze-lint/src/allowed.rs",
+        "crates/blaze-lint/src/dup.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/marks.rs",
+        "crates/blaze-lint/src/message.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/func_scan.rs",
+        "crates/blaze-lint/src/rules/parallel_maps.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/stage0_unsupported_std.rs",
+        "crates/blaze-lint/src/rules/unchecked_align_round.rs",
+        "crates/blaze-lint/src/rules/unbounded_with_capacity.rs",
+        "crates/blaze-lint/src/rules/unordered_map_iter_in_codegen.rs",
+        "crates/blaze-lint/src/tests.rs",
+        "crates/blaze-lint/tests/prevention.rs"
+      ]
     }
   ],
   "open": [],
@@ -123,6 +147,7 @@
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
     "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985).",
     "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054).",
-    "H222 completes the production panic-free & Stage-0 sweep (removing 4 first_chunk calls, recursive attribute traversal, and inactive cfg_attr suppression), hardens Rules 122-126 (v2), and adds Rule 127 unchecked_nan_partial_cmp_sort (127 dense Rule IDs consuming final u128 bit, 33 streaming templates, 57 edition rules, RuleSet cache v7) (#4110)."
+    "H222 completes the production panic-free & Stage-0 sweep (removing 4 first_chunk calls, recursive attribute traversal, and inactive cfg_attr suppression), hardens Rules 122-126 (v2), and adds Rule 127 unchecked_nan_partial_cmp_sort (127 dense Rule IDs consuming final u128 bit, 33 streaming templates, 57 edition rules, RuleSet cache v7) (#4110).",
+    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits)."
   ]
 }

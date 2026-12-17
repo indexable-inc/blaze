@@ -19,7 +19,7 @@ use core::iter::Peekable;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, Tokens, tokenize};
 use edition::BlazeEdition;
 
-use crate::{FileMarks, Level, Levels, Rule, RuleSet, Scope, TestBits};
+use crate::{FileMarks, Level, Levels, Rule, RuleMask, RuleSet, Scope, TestBits};
 
 /// The level an inner lint attribute sets (Rust's lint levels; `#![expect(..)]` reads as
 /// `allow`: whether the expectation was met is not checked here).
@@ -37,37 +37,43 @@ pub enum LevelSet {
 /// to lower (Rust's E0453); the `forbid` stands for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct LintLevels {
-    allow: u128,
-    warn: u128,
-    deny: u128,
-    forbid: u128,
-    refused: u128,
+    allow: RuleMask,
+    warn: RuleMask,
+    deny: RuleMask,
+    forbid: RuleMask,
+    refused: RuleMask,
 }
 
 impl LintLevels {
     /// No level set.
-    pub const NONE: LintLevels = LintLevels { allow: 0, warn: 0, deny: 0, forbid: 0, refused: 0 };
+    pub const NONE: LintLevels = LintLevels {
+        allow: RuleMask::EMPTY,
+        warn: RuleMask::EMPTY,
+        deny: RuleMask::EMPTY,
+        forbid: RuleMask::EMPTY,
+        refused: RuleMask::EMPTY,
+    };
 
     /// `self` with `level` set for the rules of `bits`: each leaves the mask it was in. A rule
     /// `self` forbids keeps `forbid`, and an attempt to lower it is kept in `refused`.
-    pub const fn set(self, bits: u128, level: LevelSet) -> LintLevels {
+    pub const fn set(self, bits: RuleMask, level: LevelSet) -> LintLevels {
         let lowered = match level {
-            LevelSet::Forbid => 0,
-            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits & self.forbid,
+            LevelSet::Forbid => RuleMask::EMPTY,
+            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits.intersect(self.forbid),
         };
-        let bits = bits & !lowered;
+        let bits = bits.without(lowered);
         let mut out = LintLevels {
-            allow: self.allow & !bits,
-            warn: self.warn & !bits,
-            deny: self.deny & !bits,
-            forbid: self.forbid & !bits,
-            refused: self.refused | lowered,
+            allow: self.allow.without(bits),
+            warn: self.warn.without(bits),
+            deny: self.deny.without(bits),
+            forbid: self.forbid.without(bits),
+            refused: self.refused.union(lowered),
         };
         match level {
-            LevelSet::Allow => out.allow |= bits,
-            LevelSet::Warn => out.warn |= bits,
-            LevelSet::Deny => out.deny |= bits,
-            LevelSet::Forbid => out.forbid |= bits,
+            LevelSet::Allow => out.allow = out.allow.union(bits),
+            LevelSet::Warn => out.warn = out.warn.union(bits),
+            LevelSet::Deny => out.deny = out.deny.union(bits),
+            LevelSet::Forbid => out.forbid = out.forbid.union(bits),
         }
         out
     }
@@ -76,19 +82,18 @@ impl LintLevels {
     /// root's): `inner`'s set over `self`'s, each rule's inner level winning but over a `forbid`.
     pub const fn under(self, inner: LintLevels) -> LintLevels {
         let out = self.set(inner.allow, LevelSet::Allow).set(inner.warn, LevelSet::Warn).set(inner.deny, LevelSet::Deny).set(inner.forbid, LevelSet::Forbid);
-        LintLevels { refused: out.refused | inner.refused, ..out }
+        LintLevels { refused: out.refused.union(inner.refused), ..out }
     }
 
     /// The level set for `rule`, if any attribute names it.
     pub const fn of(&self, rule: Rule) -> Option<LevelSet> {
-        let bit = rule.bit();
-        if self.forbid & bit != 0 {
+        if self.forbid.contains(rule) {
             Some(LevelSet::Forbid)
-        } else if self.deny & bit != 0 {
+        } else if self.deny.contains(rule) {
             Some(LevelSet::Deny)
-        } else if self.warn & bit != 0 {
+        } else if self.warn.contains(rule) {
             Some(LevelSet::Warn)
-        } else if self.allow & bit != 0 {
+        } else if self.allow.contains(rule) {
             Some(LevelSet::Allow)
         } else {
             None
@@ -97,7 +102,7 @@ impl LintLevels {
 
     /// Whether a `forbid` of `rule` refused an attribute that tried to lower it (E0453).
     pub const fn refused(&self, rule: Rule) -> bool {
-        self.refused & rule.bit() != 0
+        self.refused.contains(rule)
     }
 
     /// The canonical bytes of the levels, for a key: the five masks in a fixed order.
@@ -105,20 +110,26 @@ impl LintLevels {
         let masks = [self.allow, self.warn, self.deny, self.forbid, self.refused];
         let mut out = [0u8; LintLevels::KEY_BYTES];
         let mut mask = 0;
-        // Bounded: one turn per mask, sixteen per mask's bytes.
+        // Each mask is encoded low word first, little endian within each word.
+        let mut at = 0;
         while mask < masks.len() {
-            let bytes = masks[mask].to_le_bytes();
-            let mut at = 0;
-            while at < bytes.len() {
-                out[mask * 16 + at] = bytes[at];
-                at += 1;
+            let mut word = 0;
+            while word < masks[mask].0.len() {
+                let bytes = masks[mask].0[word].to_le_bytes();
+                let mut byte = 0;
+                while byte < bytes.len() {
+                    out[at] = bytes[byte];
+                    byte += 1;
+                    at += 1;
+                }
+                word += 1;
             }
             mask += 1;
         }
         out
     }
 
-    pub const KEY_BYTES: usize = 5 * 16;
+    pub const KEY_BYTES: usize = 5 * (RuleMask::BITS / 8);
 }
 
 /// What a module file is under ([`RootMarks::inherited`] of the file that declares it: its crate
@@ -271,7 +282,6 @@ impl RootMarks {
     /// are equal. The rules they add ([`RootMarks::rules`]) and the levels they give
     /// ([`RootMarks::levels`]) are a function of it, so a key that has it covers them.
     pub const fn key(&self) -> MarksKey {
-        const _: () = assert!(Rule::COUNT < 128, "LintLevels holds a rule's bit in a u128 mask");
         let mut out = [0u8; MarksKey::BYTES];
         let levels = self.levels.key();
         let mut at = 0;
@@ -603,9 +613,9 @@ fn edition_mark(sig: &mut Peekable<Sig<'_>>) -> bool {
 /// `(blaze::a, blaze::b, other, reason = "..")` after a lint level (`allow`, `expect`, `warn`,
 /// `deny`, `forbid`): the rules of the `blaze::` lints named, as bits; the list read up to and
 /// with its `)`.
-fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> u128 {
+fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> RuleMask {
     sig.next(); // The caller checked the opening parenthesis.
-    let mut bits = 0;
+    let mut bits = RuleMask::EMPTY;
     let mut depth = 1usize;
     let mut at_start = true;
     let mut direct = false;
@@ -615,14 +625,14 @@ fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> u128 {
         if depth == 0 {
             // As for local attributes, only a documented direct expect may suppress this rule.
             if head == "allow" || (head == "expect" && !(direct && documented)) {
-                bits &= !Rule::PreferExpectOverAllow.bit();
+                bits = bits.without(Rule::PreferExpectOverAllow.bit());
             }
-            return if kind == TokenKind::CloseParen && peek_is(sig, TokenKind::CloseBracket) { bits } else { 0 };
+            return if kind == TokenKind::CloseParen && peek_is(sig, TokenKind::CloseBracket) { bits } else { RuleMask::EMPTY };
         }
         if at_start && kind == TokenKind::Ident && word == "blaze" {
             if let Some(name) = blaze_path(sig) {
                 if matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _))) {
-                    bits |= Rule::lint_bits(name);
+                    bits = bits.union(Rule::lint_bits(name));
                     direct |= Rule::PreferExpectOverAllow.lint() == Some(name);
                 }
             }
@@ -636,7 +646,7 @@ fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> u128 {
         }
         at_start = depth == 1 && kind == TokenKind::Comma;
     }
-    0
+    RuleMask::EMPTY
 }
 
 /// `(unsafe, reason = "..")` after `blaze::trust`: consumes from `(` through its matching `)`,

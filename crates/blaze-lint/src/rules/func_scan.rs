@@ -17,17 +17,19 @@ use crate::engine::K;
 use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{View, find_fn_parts, find_loop_body_open, nested_item_end};
 use crate::sequences::{BUCKET_VEC_TYPES, W_FN, W_FOR, W_IMPL, W_LET, W_MOD, W_TRAIT};
-use crate::{Rule, RuleSet, Template};
+use crate::{Rule, RuleMask, RuleSet, Template};
 
 const VEC_CTORS: [&str; 4] = ["new", "new_in", "with_capacity", "with_capacity_in"];
 
-const LOOP_RULES: u128 = Rule::ManualAnyAllFind.bit()
-    | Rule::ManualMapFilterPush.bit()
-    | Rule::ManualFoldReduce.bit()
-    | Rule::TempVecBetweenLoops.bit();
-const BINDING_RULES: u128 = LOOP_RULES | Rule::ImpureCombinatorCapture.bit();
-const RULES: u128 = BINDING_RULES | Rule::ManualOptionResultCombinator.bit();
-const VEC_RULES: u128 = Rule::ManualMapFilterPush.bit() | Rule::TempVecBetweenLoops.bit();
+const LOOP_RULES: RuleMask = RuleSet::only(&[
+    Rule::ManualAnyAllFind,
+    Rule::ManualMapFilterPush,
+    Rule::ManualFoldReduce,
+    Rule::TempVecBetweenLoops,
+]).enabled_bits();
+const BINDING_RULES: RuleMask = LOOP_RULES.union(Rule::ImpureCombinatorCapture.bit());
+const RULES: RuleMask = BINDING_RULES.union(Rule::ManualOptionResultCombinator.bit());
+const VEC_RULES: RuleMask = Rule::ManualMapFilterPush.bit().union(Rule::TempVecBetweenLoops.bit());
 const MAX_FN_DEPTH: usize = 32;
 const MAX_BLOCK_DEPTH: usize = 128;
 

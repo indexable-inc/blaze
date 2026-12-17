@@ -1,0 +1,205 @@
+//! Exercise the first three rules in the third mask word through the public item pass.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, lint};
+
+const CAPACITY: Rule = Rule::UnboundedWithCapacity;
+const STAGE0: Rule = Rule::Stage0UnsupportedStd;
+const ORDER: Rule = Rule::UnorderedMapIterInCodegen;
+const RULES: [Rule; 3] = [CAPACITY, STAGE0, ORDER];
+const FILE: Scope = Scope::file(TestBits::NONE, false, false);
+
+fn expect(rule: Rule, text: &str, count: usize) {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let unit = Unit { text, holes: &[], scope: FILE };
+    lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).expect("lint fixture");
+    assert_eq!(out.list.len(), count, "{rule:?} in {text}");
+    assert!(out.list.iter().all(|f| f.rule() == rule && !f.range.of(text).is_empty()));
+}
+
+#[test]
+fn wire_counts_reach_all_four_reservation_forms() {
+    for text in [
+        "fn f() { Vec::with_capacity(r.read_u32()? as usize); }",
+        "fn f() { String::with_capacity(read_usize(r)?); }",
+        "fn f() { let n = r.read_u64()? as usize; buf.reserve(n); }",
+        "fn f() { let n = read_varint(r)?; let size = n as usize; buf.reserve_exact(size); }",
+        "fn f() { let n = decode_count(input)?; Vec::<u8>::with_capacity(n); }",
+        "fn f() { buf.reserve(u32::from_le_bytes(bytes) as usize); }",
+        "fn f() { let n = usize::from_be_bytes(bytes); buf.reserve(n); }",
+        "fn f() { let n = header.count as usize; buf.reserve(n); }",
+        "fn f() { v.reserve(usize::try_from(r.read_u64_le()?)?); }",
+        "fn f() { let n = read_usize(r)?; if n < MAX || bypass { v.reserve(n); } }",
+        "fn f() { v.reserve(reader_count); }",
+        "fn f() { v.reserve(reader.u32()? as usize); }",
+        "fn f() { let n = read_usize(r)?; let _ = checked_reserve_count(n, MAX); v.reserve(n); }",
+        "fn f() { if bypass || MAX >= wire_count { v.reserve(wire_count); } }",
+        "fn f() { if wire_count <= wire_count { v.reserve(wire_count); } }",
+        "fn f() { if wire_count <= wire_count + 1 { v.reserve(wire_count); } }",
+        "fn f() { if (wire_count as u8) <= MAX { v.reserve(wire_count); } }",
+        "fn f() { if ignore(wire_count <= MAX) { v.reserve(wire_count); } }",
+        "fn f() { let mut n = read_usize(r)?; n = { v.reserve(n); 0 }; }",
+        "#[cfg(test)] fn f() { v.reserve(decoded_len); }",
+    ] {
+        expect(CAPACITY, text, 1);
+    }
+}
+
+#[test]
+fn bounds_and_unrelated_counts_do_not_trigger_reservation_lint() {
+    for text in [
+        "fn f() { Vec::with_capacity(64); String::with_capacity(MAX); buf.reserve(size); }",
+        "fn f() { let bytes = decode_bytes(r)?; v.reserve(bytes.len()); v.reserve(bytes.capacity()); }",
+        "fn f() { v.reserve(r.read_usize()?.saturating_add(1)); }",
+        "fn f() { let n = read_usize(r)?; Vec::with_capacity(n.min(MAX)); }",
+        "fn f() { v.reserve(checked_reserve_count(read_usize(r)?, MAX)?); }",
+        "fn f() { let n = read_usize(r)?; checked_reserve_count(n, MAX)?; v.reserve(n); }",
+        "fn f() { let n = read_usize(r)?; if n <= LIMIT { v.reserve(n); } }",
+        "fn f() { let n = read_usize(r)?; if n < LIMIT { v.reserve(n); } }",
+        "fn f() { let n = read_usize(r)?; if n > LIMIT { return; } v.reserve(n); }",
+        "fn f() { let n = read_usize(r)?; if n >= LIMIT { return; } v.reserve(n); }",
+        "fn f() { let n = read_usize(r)?; assert!(n <= MAX); v.reserve(n); }",
+        "fn f() { assert!(MAX >= wire_count, \"too many\"); v.reserve(wire_count); }",
+        "fn f() { if valid && wire_count <= MAX { v.reserve(wire_count); } }",
+        "fn f() { let n = read_usize(r)?; if MAX >= n { v.reserve_exact(n); } }",
+        "fn f() { let n = r.read_u32()?.min(MAX) as usize; buf.reserve(n); }",
+        "fn f() { let n = read_usize(r)?; let n = n.min(MAX); buf.reserve(n); }",
+        "fn f() { let n = read_usize(r)?; v.reserve(n.saturating_add(1)); }",
+        "fn f() { let n = read_usize(r)?; if LIMIT < n { return; } buf.reserve(n); }",
+        "fn f() { let n = read_usize(r)?; let n = other.len(); v.reserve(n); }",
+        "fn f() { let n = 0; { let mut n = 0; n = read_usize(r)?; } v.reserve(n); }",
+    ] {
+        expect(CAPACITY, text, 0);
+    }
+    expect(CAPACITY, "fn f() { let n = read_usize(r)?; if m > MAX { return; } v.reserve(n); }", 1);
+    expect(CAPACITY, "fn f() { let n = read_usize(r)?; if n <= MAX { v.reserve(n); } v.reserve(n); }", 1);
+}
+
+#[test]
+fn unsupported_std_requires_call_syntax() {
+    for text in [
+        "fn f() { x.split_at_checked(i); }",
+        "fn f() { x.split_at_mut_checked(i); }",
+        "fn f() { x.first_chunk::<4>(); }",
+        "fn f() { x.first_chunk_mut(); }",
+        "fn f() { x.last_chunk(); }",
+        "fn f() { x.split_first_chunk(); }",
+        "fn f() { x.split_last_chunk(); }",
+        "fn f() { x.div_ceil /* trivia */ (n); }",
+        "#[cfg(test)] fn f() { assert_eq!(usize::div_ceil(x, n), 2); }",
+        "fn f() { assert!(x.is_none_or(p)); }",
+        "fn f() { x.is_none_or(p); }",
+        "fn f() { x.next_multiple_of(n); }",
+        "fn f() { x.checked_next_multiple_of(n); }",
+        "fn f() { x.is_multiple_of(n); }",
+        "fn f() { x.cast_signed(); }",
+        "fn f() { x.cast_unsigned(); }",
+        "fn f() { x.as_chunks::<8>(); }",
+        "fn f() { x.as_flattened(); }",
+        "fn f() { x.is_sorted_by_key(k); }",
+        "fn f() { x.extract_if(p); }",
+        "fn f() { x.inspect_err(g); }",
+        "fn f() { x.floor_char_boundary(i); }",
+        "fn f() { x.ceil_char_boundary(i); }",
+        "fn f() { Waker::noop(); }",
+        "fn f() { task::Waker::noop(); }",
+        "fn f() { core::task::Waker::noop(); }",
+        "#[test] fn f() { std::task::Waker::noop(); }",
+    ] {
+        expect(STAGE0, text, 1);
+    }
+    expect(STAGE0, r#"
+        fn div_ceil() {}
+        fn f() {
+            // x.div_ceil(n)
+            /* Waker::noop() */
+            let s = "x.first_chunk()";
+            let p = Waker::noop;
+            let field = x.as_chunks;
+            div_ceil();
+            Other::noop();
+            stringify!(x.div_ceil(n));
+            assert_eq!(stringify!(x.div_ceil(n)), s);
+            math::div_ceil(x, n);
+            x.div_ceil_custom(n);
+        }
+    "#, 0);
+}
+
+#[test]
+fn unordered_iteration_needs_codegen_context_and_an_unordered_source() {
+    for text in [
+        "fn emit(m: &HashMap<K, V>) { for key in m.keys() { write(key); } }",
+        "fn codegen(m: HashSet<K>) { for key in &m { write(key); } }",
+        "fn codegen_items() { let m: std::collections::HashMap<K,V> = load(); for kv in m.values() { emit(kv); } }",
+        "fn emit_items() { let m = HashMap::new(); for kv in m.iter() { write(kv); } }",
+        "fn emit() { let m: _ = HashMap::new(); for kv in (&m) {} }",
+    ] {
+        expect(ORDER, text, 1);
+    }
+    for text in [
+        "fn inspect(m: HashMap<K, V>) { for kv in m { visit(kv); } }",
+        "fn emit(m: BTreeMap<K, V>) { for kv in m { write(kv); } }",
+        "fn emit(m: IndexMap<K, V>) { for kv in m { write(kv); } }",
+        "fn emit(m: HashMap<K,V>) { let (m, _) = sorted(); for kv in m {} }",
+        "fn emit(m: Vec<HashMap<K, V>>) { for kv in m { write(kv); } }",
+        "fn emit(m: HashMap<K, V>) { let m = sorted(); for kv in m { write(kv); } }",
+        "fn emit(m: HashMap<K, V>) { for key in m.keys().sorted() { write(key); } }",
+        "#[test] fn emit(m: HashMap<K, V>) { for kv in m { write(kv); } }",
+        "#[cfg(test)] mod tests { fn emit(m: HashMap<K, V>) { for kv in m { write(kv); } } }",
+    ] {
+        expect(ORDER, text, 0);
+    }
+}
+
+#[test]
+fn local_allows_stop_at_the_next_item() {
+    expect(CAPACITY, "#[allow(blaze::unbounded_with_capacity)]
+        fn a() { v.reserve(read_usize(r)?); } fn b() { v.reserve(read_usize(r)?); }", 1);
+    expect(STAGE0, "#[allow(blaze::stage0_unsupported_std)]
+        fn a() { x.div_ceil(n); } fn b() { x.div_ceil(n); }", 1);
+    expect(ORDER, "#[allow(blaze::unordered_map_iter_in_codegen)]
+        fn emit_a(m: HashMap<K, V>) { for kv in m { write(kv); } }
+        fn emit_b(m: HashMap<K, V>) { for kv in m { write(kv); } }", 1);
+}
+
+#[test]
+fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() {
+    let text = "mod outer { fn emit(m: HashMap<K, V>) {
+        v.reserve(read_usize(r)?); x.div_ceil(n); for kv in m { write(kv); }
+    } }";
+    let start = text.find("fn emit").unwrap() as u32;
+    let hole = Span::new(start, text.len() as u32 - 2);
+    let alloc = blaze_own::testing::heap().alloc();
+    for subset in 1u8..8 {
+        let mut rules = RuleSet::only(&[]);
+        for (i, rule) in RULES.into_iter().enumerate() {
+            if subset & (1 << i) != 0 {
+                rules = rules.with(rule);
+            }
+        }
+        let mut whole = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: FILE };
+        let pass = lint(&rules, &unit, alloc, &mut whole).unwrap();
+        let mut split = Findings::new_in(alloc);
+        let parent = Unit { text, holes: &[hole], scope: FILE };
+        let root = lint(&rules, &parent, alloc, &mut split).unwrap();
+        assert!(split.list.is_empty());
+        let child = Unit { text: hole.of(text), holes: &[], scope: root.children[0] };
+        lint(&rules, &child, alloc, &mut split).unwrap();
+        assert_eq!(whole.list.len(), subset.count_ones() as usize);
+        assert_eq!(split.list.len(), whole.list.len());
+        for (i, rule) in RULES.into_iter().enumerate() {
+            let enabled = subset & (1 << i) != 0;
+            assert_eq!(rules.runs(rule), enabled);
+            assert_eq!(pass.cost.of(rule), u32::from(enabled));
+            let absolute = whole.list.iter().find(|f| f.rule() == rule).map(|f| f.range);
+            let relative = split.list.iter().find(|f| f.rule() == rule).map(|f| f.range);
+            assert_eq!(absolute.is_some(), enabled);
+            assert_eq!(absolute, relative.map(|s| Span::new(start + s.start, start + s.end)));
+        }
+    }
+}

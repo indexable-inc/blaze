@@ -205,7 +205,7 @@ pub(crate) fn for_each_struct_field_type(
 }
 
 /// Invokes `f(ty_from, ty_to)` for each typed parameter in a `fn` parameter list `( ... )`.
-fn for_each_fn_param_type(view: &View<'_, '_>, open: usize, close: usize, mut f: impl FnMut(usize, usize)) {
+pub(super) fn for_each_fn_param_type(view: &View<'_, '_>, open: usize, close: usize, mut f: impl FnMut(usize, usize)) {
     let mut k = open + 1;
     // Bounded: each turn advances `k` strictly past one parameter.
     while k < close {

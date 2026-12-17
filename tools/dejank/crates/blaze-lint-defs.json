@@ -66,6 +66,18 @@
         "crates/blaze-lint-defs/src/set.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H280",
+      "severity": "P0",
+      "summary": "Add permanent prevention rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen",
+      "mechanism": "Registered all three at Deny in blaze::general. Seed 0 places all lint names in 4,096 slots with 367 buckets and maximum pilot 19. LintIds 605, 606 and 607 occupy slots 2752, 3056 and 1329. All 130 other names including aliases fit 512 slots. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -80,6 +92,7 @@
     "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985).",
     "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general (125 members, 349 Blaze definitions, 1462 total lints in 23 bitset words and 4096 PHF slots) (#4054).",
-    "H222 makes LintId::from_bit panic-free (Option) and registers unchecked_nan_partial_cmp_sort at Deny in blaze::general (126 members, 350 Blaze definitions, 1,463 total lints in 23 bitset words and 4,096 PHF slots) (#4110)."
+    "H222 makes LintId::from_bit panic-free (Option) and registers unchecked_nan_partial_cmp_sort at Deny in blaze::general (126 members, 350 Blaze definitions, 1,463 total lints in 23 bitset words and 4,096 PHF slots) (#4110).",
+    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits)."
   ]
 }

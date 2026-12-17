@@ -2,7 +2,7 @@
 
 use blaze_own::{Alloc, cap::Vec};
 
-use crate::Rule;
+use crate::{Rule, RuleMask};
 use crate::engine::K;
 use crate::rules::{View, prefer_expect_over_allow::has_non_empty_reason};
 use crate::sequences::{W_ALLOW, W_CFG_ATTR, W_EXPECT};
@@ -10,8 +10,8 @@ use crate::sequences::{W_ALLOW, W_CFG_ATTR, W_EXPECT};
 /// The lexer has already paired delimiters. Index only units with allow/expect tokens,
 /// and allocate only for recognized suppressions. Attribute starts are monotone, so
 /// each rule paints each covered token at most once, even with nested duplicate masks.
-pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: Alloc<'_> {
-    let mut covered = [0usize; 128];
+pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc: Alloc<'_> {
+    let mut covered = [0usize; RuleMask::BITS];
     let mut inner_end = view.len();
     let mut i = 0;
     while i < view.len() {
@@ -36,7 +36,7 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
             if view.tok(open + 1).is_some_and(|tok| tok.word() == W_CFG_ATTR) {
                 continue;
             }
-            let mut bits = 0;
+            let mut bits = RuleMask::EMPTY;
             lint_attrs(view, open + 1, close, false, |expect, from, to| {
                 let documented = expect && from == open + 3 && has_non_empty_reason(view, from, to);
                 let mut j = from;
@@ -48,13 +48,13 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
                             let selected = if qualified {
                                 Rule::lint_bits(word)
                             } else {
-                                Rule::from_lint(word).map_or(0, Rule::bit)
+                                Rule::from_lint(word).map_or(RuleMask::EMPTY, Rule::bit)
                             };
                             // A group cannot self-suppress this lint, even with a reason.
                             if documented && Rule::PreferExpectOverAllow.lint() == Some(word) {
-                                bits |= selected;
+                                bits = bits.union(selected);
                             } else {
-                                bits |= selected & !Rule::PreferExpectOverAllow.bit();
+                                bits = bits.union(selected.without(Rule::PreferExpectOverAllow.bit()));
                             }
                         }
                     }
@@ -64,7 +64,7 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
                     j += 1;
                 }
             });
-            if bits == 0 {
+            if bits.is_empty() {
                 continue;
             }
             let end = if inner {
@@ -76,15 +76,14 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
                 continue;
             }
             if masks.is_empty() {
-                masks.resize(view.len(), 0);
+                masks.resize(view.len(), RuleMask::EMPTY);
             }
-            while bits != 0 {
-                let id = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
+            while let Some(bit) = bits.pop_first() {
+                let id = bit as usize;
                 let start = i.max(covered[id]);
                 if start < end {
                     for mask in &mut masks[start..end] {
-                        *mask |= 1u128 << id;
+                        *mask = mask.union(RuleMask::bit(bit));
                     }
                     covered[id] = end;
                 }
@@ -127,7 +126,7 @@ pub(crate) fn lint_attrs(
 #[inline]
 pub(crate) fn is_locally_allowed(view: &View<'_, '_>, target_idx: usize, lint_name: &str) -> bool {
     let Some(&mask) = view.local_allows.get(target_idx) else { return false };
-    mask != 0 && Rule::from_lint(lint_name).is_some_and(|rule| mask & rule.bit() != 0)
+    !mask.is_empty() && Rule::from_lint(lint_name).is_some_and(|rule| mask.contains(rule))
 }
 
 /// Inclusive last token index covered by an outer attribute whose `]` is at `at - 1`.

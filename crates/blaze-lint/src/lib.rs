@@ -616,6 +616,12 @@ pub enum Rule {
     TransmuteLifetimeExtend = 126,
     /// A sort comparator assumes partial comparisons always succeed.
     UncheckedNanPartialCmpSort = 127,
+    /// Unbounded allocation from a decoded count.
+    UnboundedWithCapacity = 128,
+    /// Calls unavailable in the Stage-0 standard library.
+    Stage0UnsupportedStd = 129,
+    /// Code generation depends on hash table iteration order.
+    UnorderedMapIterInCodegen = 130,
 }
 
 impl Rule {
@@ -637,7 +643,7 @@ impl Rule {
     ];
 
     pub const fn is_blaze_edition_gate(self) -> bool {
-        self.bit() & RuleSet::BLAZE_EDITION_MASK != 0
+        RuleSet::BLAZE_EDITION_MASK.contains(self)
     }
 
     /// How many rules there are: the largest id.
@@ -646,7 +652,7 @@ impl Rule {
     /// Every rule, by id: the built-in rules and the module rules (rules.rs `MODULES`), each at
     /// `id - 1` (the module rules hold 49..57; the built-in rules added after them go on at 58).
     pub const ALL: [Rule; Rule::COUNT] = {
-        assert!(Rule::COUNT < u128::BITS as usize, "rule ids must fit in RuleSet, with bit zero reserved");
+        assert!(Rule::COUNT < RuleMask::BITS, "rule ids must fit in RuleSet, with bit zero reserved");
         let mut all = [Rule::Casts; Rule::COUNT];
         let mut filled = [false; Rule::COUNT];
         let mut b = 0;
@@ -863,7 +869,8 @@ impl Rule {
             | Rule::SilentStoreErrorDrop | Rule::IncompleteKeyHashDestructure | Rule::LossyMapErr
             | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan
             | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
-            | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort => {
+            | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort
+            | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -886,11 +893,11 @@ impl Rule {
     }
 
     /// Project a qualified Blaze lint, alias or group onto this pass's rule ids.
-    fn lint_bits(name: &str) -> u128 {
-        let mut bits = 0;
+    fn lint_bits(name: &str) -> RuleMask {
+        let mut bits = RuleMask::EMPTY;
         for lint in blaze_lint_defs::Store::default().lints_named(Some(blaze_lint_defs::BLAZE_TOOL), name) {
             if let Some(rule) = lint.name.strip_prefix("blaze::").and_then(Rule::from_lint) {
-                bits |= rule.bit();
+                bits = bits.union(rule.bit());
             }
         }
         bits
@@ -927,10 +934,10 @@ impl Rule {
         self.metadata().2
     }
 
-    /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks: room for 127 rules.
+    /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks. Bit zero is reserved.
     #[inline]
-    const fn bit(self) -> u128 {
-        1u128 << (self as u16)
+    pub const fn bit(self) -> RuleMask {
+        RuleMask::bit(self as u8)
     }
 
     /// The test code a site in exempts it from this rule: allocs.rs reads only `#[cfg(test)]`
@@ -1243,6 +1250,9 @@ pub enum Template {
     UncheckedSymbolUnderscoreStrip = 1125,
     TransmuteLifetimeExtend = 1126,
     UncheckedNanPartialCmpSort = 1127,
+    UnboundedWithCapacity = 1128,
+    Stage0UnsupportedStd = 1129,
+    UnorderedMapIterInCodegen = 1130,
 }
 
 impl Template {
@@ -1380,7 +1390,8 @@ impl Template {
             | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
             | Template::NestedLinearScan
             | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
-            | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort => {
+            | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
+            | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1683,7 +1694,7 @@ pub struct Scope {
     /// The IO module names the file makes its own ([`OwnHeads`]): a bare head of one (`io::x`)
     /// is the crate's module there, which `sans-io-core` does not report.
     pub own_heads: OwnHeads,
-    /// Bits 0..10 select [`ALLOWED_STATICS`], bits 10..14 carry inherited symbol context and lint exemptions,
+    /// Bits 0..7 select [`ALLOWED_STATICS`], bits 7..14 carry inherited symbol context and lint exemptions,
     /// and bit 14 identifies the implementation of branded allocation.
     pub statics: u16,
     /// An ancestor item carries `#[blaze::lock_exception(..)]` (D179): the locks the item
@@ -2013,39 +2024,104 @@ pub const RENAMES: [Rename; 15] = [
 /// unknown type is reported for a person (its `Vec` row), not fixed.
 const ONLY_OWN: [&str; 2] = ["insert_many", "try_insert_many"];
 
+/// A bit per stable rule id. The registry checks the id range before narrowing to u8.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RuleMask([u64; 4]);
+
+impl RuleMask {
+    const EMPTY: Self = Self([0; 4]);
+    const BITS: usize = 256;
+
+    #[inline]
+    const fn bit(id: u8) -> Self {
+        let mut mask = Self::EMPTY;
+        mask.0[(id / 64) as usize] = 1u64 << (id % 64);
+        mask
+    }
+
+    #[inline]
+    const fn contains(self, rule: Rule) -> bool {
+        let id = rule as usize;
+        self.0[id / 64] & (1u64 << (id % 64)) != 0
+    }
+
+    const fn union(mut self, other: Self) -> Self {
+        let mut i = 0;
+        while i < self.0.len() {
+            self.0[i] |= other.0[i];
+            i += 1;
+        }
+        self
+    }
+
+    const fn intersect(mut self, other: Self) -> Self {
+        let mut i = 0;
+        while i < self.0.len() {
+            self.0[i] &= other.0[i];
+            i += 1;
+        }
+        self
+    }
+
+    const fn without(mut self, other: Self) -> Self {
+        let mut i = 0;
+        while i < self.0.len() {
+            self.0[i] &= !other.0[i];
+            i += 1;
+        }
+        self
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.0[0] | self.0[1] | self.0[2] | self.0[3] == 0
+    }
+
+    fn pop_first(&mut self) -> Option<u8> {
+        for (index, word) in self.0.iter_mut().enumerate() {
+            if *word != 0 {
+                let id = index * 64 + word.trailing_zeros() as usize;
+                *word &= *word - 1;
+                return Some(id as u8);
+            }
+        }
+        None
+    }
+}
+
 /// Which rules run, with their tables: what [`RuleSet::id`] digests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleSet {
-    enabled: u128,
+    enabled: RuleMask,
     renames: &'static [Rename],
 }
 
 impl RuleSet {
-    pub(crate) const BLAZE_EDITION_MASK: u128 = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
+    pub(crate) const BLAZE_EDITION_MASK: RuleMask = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
     /// Every rule that applies exclusively on Blaze editions (`.bl` / `blaze-2026.11` /
     /// `blaze-2027`, complete no-op on Rust 2015–2024): the mandatory unsuppressible gates in
     /// [`Self::BLAZE_EDITION_MASK`], [`Rule::BlazeEditionAsCast`], and
     /// [`Rule::RedundantAutoDerive`].
-    pub(crate) const BLAZE_EDITION_ONLY_MASK: u128 =
-        Self::BLAZE_EDITION_MASK | Rule::BlazeEditionAsCast.bit() | Rule::RedundantAutoDerive.bit();
+    pub(crate) const BLAZE_EDITION_ONLY_MASK: RuleMask =
+        Self::BLAZE_EDITION_MASK.union(Rule::BlazeEditionAsCast.bit()).union(Rule::RedundantAutoDerive.bit());
     /// Bitmask of [`Rule::COMPLEXITY_DENY`].
-    pub(crate) const COMPLEXITY_DENY_MASK: u128 = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
+    pub(crate) const COMPLEXITY_DENY_MASK: RuleMask = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
 
     /// Every rule, with [`RENAMES`].
-    pub const ALL: RuleSet = RuleSet { enabled: u128::MAX, renames: &RENAMES };
+    pub const ALL: RuleSet = RuleSet::only(&Rule::ALL);
 
     /// No rule runs: a driver makes no lint task for it.
     pub const fn is_empty(&self) -> bool {
-        self.enabled == 0
+        self.enabled.is_empty()
     }
 
     /// Only `rules`.
     pub const fn only(rules: &[Rule]) -> RuleSet {
-        let mut enabled = 0;
+        let mut enabled = RuleMask::EMPTY;
         let mut at = 0;
         // Bounded: one turn per rule given.
         while at < rules.len() {
-            enabled |= rules[at].bit();
+            enabled = enabled.union(rules[at].bit());
             at += 1;
         }
         RuleSet { enabled, renames: &RENAMES }
@@ -2053,28 +2129,28 @@ impl RuleSet {
 
     /// `self` and `rule`: how a workspace adds a rule its step does not run.
     pub const fn with(self, rule: Rule) -> RuleSet {
-        RuleSet { enabled: self.enabled | rule.bit(), renames: self.renames }
+        RuleSet { enabled: self.enabled.union(rule.bit()), renames: self.renames }
     }
 
     /// `self` with all deny-by-default complexity & bump-arena leak rules enabled
     /// ([`Rule::COMPLEXITY_DENY`]).
     pub const fn with_complexity_deny(self) -> RuleSet {
-        RuleSet { enabled: self.enabled | Self::COMPLEXITY_DENY_MASK, renames: self.renames }
+        RuleSet { enabled: self.enabled.union(Self::COMPLEXITY_DENY_MASK), renames: self.renames }
     }
 
     /// The same set with its Blaze edition gates made consistent with the active edition.
     pub(crate) const fn with_edition(self, blaze_edition: bool) -> RuleSet {
         let enabled = if blaze_edition {
-            self.enabled | Self::BLAZE_EDITION_MASK
+            self.enabled.union(Self::BLAZE_EDITION_MASK)
         } else {
-            self.enabled & !Self::BLAZE_EDITION_ONLY_MASK
+            self.enabled.without(Self::BLAZE_EDITION_ONLY_MASK)
         };
         RuleSet { enabled, ..self }
     }
 
     #[inline]
     pub const fn runs(&self, rule: Rule) -> bool {
-        self.enabled & rule.bit() != 0
+        self.enabled.contains(rule)
     }
 
     /// Whether direct use items must supply name bindings to sibling lint units.
@@ -2090,12 +2166,12 @@ impl RuleSet {
     }
 
     #[inline]
-    pub(crate) const fn runs_any(&self, mask: u128) -> bool {
-        (self.enabled & mask) != 0
+    pub(crate) const fn runs_any(&self, mask: RuleMask) -> bool {
+        !self.enabled.intersect(mask).is_empty()
     }
 
     #[inline]
-    pub(crate) const fn enabled_bits(&self) -> u128 {
+    pub(crate) const fn enabled_bits(&self) -> RuleMask {
         self.enabled
     }
 
@@ -2111,7 +2187,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 7");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 8");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2207,7 +2283,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 57] = [
+    pub const EDITION: [Rule; 60] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2265,6 +2341,9 @@ impl Step {
         Rule::UncheckedSymbolUnderscoreStrip,
         Rule::TransmuteLifetimeExtend,
         Rule::UncheckedNanPartialCmpSort,
+        Rule::UnboundedWithCapacity,
+        Rule::Stage0UnsupportedStd,
+        Rule::UnorderedMapIterInCodegen,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2338,7 +2417,10 @@ impl Step {
                 .with(Rule::UncheckedSliceCopyCast)
                 .with(Rule::UncheckedSymbolUnderscoreStrip)
                 .with(Rule::TransmuteLifetimeExtend)
-                .with(Rule::UncheckedNanPartialCmpSort),
+                .with(Rule::UncheckedNanPartialCmpSort)
+                .with(Rule::UnboundedWithCapacity)
+                .with(Rule::Stage0UnsupportedStd)
+                .with(Rule::UnorderedMapIterInCodegen),
         }
     }
 
@@ -2371,6 +2453,9 @@ impl Step {
             .with(Rule::UncheckedSymbolUnderscoreStrip, edition_error)
             .with(Rule::TransmuteLifetimeExtend, edition_error)
             .with(Rule::UncheckedNanPartialCmpSort, edition_error)
+            .with(Rule::UnboundedWithCapacity, edition_error)
+            .with(Rule::Stage0UnsupportedStd, edition_error)
+            .with(Rule::UnorderedMapIterInCodegen, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)

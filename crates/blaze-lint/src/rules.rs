@@ -32,7 +32,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use crate::engine::{Cand, K, Plan, Tok};
 use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_ENUM, W_FN, W_IF, W_MATCH, W_STRUCT};
-use crate::{Arg, Rule, RuleSet, Scope, Span, Template, TestBits};
+use crate::{Arg, Rule, RuleMask, RuleSet, Scope, Span, Template, TestBits};
 
 pub(crate) mod alloc_in_loop;
 pub(crate) mod aos_hot_traversal;
@@ -78,6 +78,9 @@ pub(crate) mod unchecked_slice_copy_cast;
 pub(crate) mod unchecked_symbol_underscore_strip;
 pub(crate) mod transmute_lifetime_extend;
 pub(crate) mod unchecked_nan_partial_cmp_sort;
+pub(crate) mod unbounded_with_capacity;
+pub(crate) mod stage0_unsupported_std;
+pub(crate) mod unordered_map_iter_in_codegen;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -170,14 +173,17 @@ pub(crate) const MODULES: &[&Module] = &[
     &unchecked_symbol_underscore_strip::RULE,
     &transmute_lifetime_extend::RULE,
     &unchecked_nan_partial_cmp_sort::RULE,
+    &unbounded_with_capacity::RULE,
+    &stage0_unsupported_std::RULE,
+    &unordered_map_iter_in_codegen::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
-const MODULE_RULES_MASK: u128 = {
-    let mut mask = 0u128;
+const MODULE_RULES_MASK: RuleMask = {
+    let mut mask = RuleMask::EMPTY;
     let mut i = 0;
     while i < MODULES.len() {
-        mask |= 1u128 << (MODULES[i].rule as u16);
+        mask = mask.union(MODULES[i].rule.bit());
         i += 1;
     }
     mask
@@ -319,7 +325,7 @@ pub(crate) struct View<'u, 't> {
     pub(crate) match_pos: &'t [u32],
     pub(crate) saw_allow_attr: bool,
     /// Local suppression mask per token. Empty when no recognized lint is suppressed.
-    pub(crate) local_allows: &'t [u128],
+    pub(crate) local_allows: &'t [RuleMask],
     pub(crate) scope: Scope,
 }
 
@@ -493,12 +499,13 @@ impl Sink<'_, '_> {
 
 /// Charge each enabled module rule once per unit, independently of token events.
 pub(crate) fn record_cost(rules: &RuleSet, scope: Scope, cost: &mut crate::Cost) {
-    let flags = if scope.blaze_edition { u128::MAX } else { !RuleSet::BLAZE_EDITION_ONLY_MASK };
-    let mut enabled = rules.enabled_bits() & MODULE_RULES_MASK & flags;
-    while enabled != 0 {
-        let bit = enabled.trailing_zeros() as usize;
-        cost.0[bit - 1] = cost.0[bit - 1].saturating_add(1);
-        enabled &= enabled - 1;
+    let mut enabled = rules.enabled_bits().intersect(MODULE_RULES_MASK);
+    if !scope.blaze_edition {
+        enabled = enabled.without(RuleSet::BLAZE_EDITION_ONLY_MASK);
+    }
+    while let Some(id) = enabled.pop_first() {
+        let slot = &mut cost.0[id as usize - 1];
+        *slot = slot.saturating_add(1);
     }
 }
 
@@ -598,7 +605,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 33] = [
+const STREAM_TEMPLATES: [Template; 36] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -632,15 +639,18 @@ const STREAM_TEMPLATES: [Template; 33] = [
     Template::UncheckedSymbolUnderscoreStrip,
     Template::TransmuteLifetimeExtend,
     Template::UncheckedNanPartialCmpSort,
+    Template::UnboundedWithCapacity,
+    Template::Stage0UnsupportedStd,
+    Template::UnorderedMapIterInCodegen,
 ];
 
-const STREAM_MASK: u128 = {
-    let mut mask = 0;
+const STREAM_MASK: RuleMask = {
+    let mut mask = RuleMask::EMPTY;
     let mut i = 0;
     while i < STREAM_TEMPLATES.len() {
         let bit = STREAM_TEMPLATES[i].rule().bit();
-        assert!(mask & bit == 0, "a streaming rule has exactly one bucket");
-        mask |= bit;
+        assert!(mask.intersect(bit).is_empty(), "a streaming rule has exactly one bucket");
+        mask = mask.union(bit);
         i += 1;
     }
     mask
@@ -695,6 +705,7 @@ pub(crate) struct Stream<'u> {
     transmutes: transmute_lifetime_extend::Stream<'u>,
     scans: Option<nested_linear_scan::Stream<'u>>,
     macro_skip_until: usize,
+    stage0_skip_until: usize,
     state_skip_until: usize,
     attr_skip_until: usize,
 }
@@ -723,6 +734,7 @@ impl<'u> Stream<'u> {
             transmutes: transmute_lifetime_extend::Stream::new(),
             scans: None,
             macro_skip_until: 0,
+            stage0_skip_until: 0,
             state_skip_until: 0,
             attr_skip_until: 0,
         }
@@ -755,6 +767,14 @@ impl<'u> Stream<'u> {
         if i >= self.macro_skip_until && tok.k == K::Ident && word == W_FN
             && !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
         {
+            if rules.runs(Rule::UnboundedWithCapacity) && view.scope.statics & crate::allowed::ALLOW_CAPACITY == 0 {
+                unbounded_with_capacity::check_fn(view, &mut self.findings.sink(Template::UnboundedWithCapacity, alloc), i);
+            }
+            if rules.runs(Rule::UnorderedMapIterInCodegen) && view.scope.statics & crate::allowed::ALLOW_UNORDERED == 0 {
+                unordered_map_iter_in_codegen::check_fn(
+                    view, &mut self.findings.sink(Template::UnorderedMapIterInCodegen, alloc), i,
+                );
+            }
             if rules.runs(Rule::UncheckedSliceCopyCast) {
                 unchecked_slice_copy_cast::check_fn(view, &mut self.findings.sink(Template::UncheckedSliceCopyCast, alloc), i);
             }
@@ -766,6 +786,24 @@ impl<'u> Stream<'u> {
             }
             if rules.runs(Rule::LossyIoInDigest) {
                 lossy_io_in_digest::check_fn(view, &mut self.findings.sink(Template::LossyIoInDigest, alloc), i);
+            }
+        }
+        if i >= self.stage0_skip_until && !tok.in_attr() && rules.runs(Rule::Stage0UnsupportedStd)
+            && view.scope.statics & crate::allowed::ALLOW_STAGE0 == 0
+        {
+            // Assertions and formatting macros evaluate their arguments. Keep
+            // skipping quoted tokens, including stringify! nested inside them.
+            if let Some(end) = macro_input_end(view, i) {
+                if !matches!(view.ident(i - 1), Some("assert" | "assert_eq" | "assert_ne" | "debug_assert"
+                    | "debug_assert_eq" | "debug_assert_ne" | "format" | "format_args" | "write" | "writeln"
+                    | "print" | "println" | "eprint" | "eprintln" | "panic" | "dbg" | "vec"))
+                {
+                    self.stage0_skip_until = end + 1;
+                }
+            } else if let Some(end) = macro_definition_end(view, i) {
+                self.stage0_skip_until = end + 1;
+            } else if (tok.after_dot() || tok.after_colons()) && stage0_unsupported_std::is_call(view, i) {
+                self.findings.sink(Template::Stage0UnsupportedStd, alloc).report(view.span(i, i), 0);
             }
         }
         if i >= self.macro_skip_until && tok.k == K::P(b'&') && rules.runs(Rule::UncheckedAlignRound) {

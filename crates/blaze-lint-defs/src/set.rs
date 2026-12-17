@@ -5,7 +5,7 @@ use blaze_ids::bits::BitArray;
 
 use super::{LintId, index::LINT_COUNT};
 
-const WORDS: usize = LINT_COUNT.div_ceil(64);
+const WORDS: usize = (LINT_COUNT + 63) / 64;
 
 impl LintId {
     /// Decode an external bit index without admitting the last word's padding.

@@ -158,6 +158,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::unchecked_symbol_underscore_strip",
             "blaze::transmute_lifetime_extend",
             "blaze::unchecked_nan_partial_cmp_sort",
+            "blaze::unbounded_with_capacity",
+            "blaze::stage0_unsupported_std",
+            "blaze::unordered_map_iter_in_codegen",
         ],
     ),
     (

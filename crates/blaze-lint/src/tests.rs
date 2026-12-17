@@ -18,7 +18,7 @@ use crate::pgo::{
 };
 use crate::sequences::{DFA_STATES, LIVE, OTHER, PATTERNS, SEQ_DFA};
 use crate::{
-    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, Levels, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
+    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, Levels, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleMask, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
     apply_all, is_hermetic_path, lint, show_message, statics_of_path,
 };
 
@@ -819,15 +819,59 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
-    assert_eq!(Rule::COUNT, 127);
-    assert_eq!(crate::rules::MODULES.len(), 64);
-    assert_eq!(RuleSet::only(&Rule::ALL).enabled_bits(), u128::MAX - 1);
-    assert_eq!(Step::EDITION.len(), 57);
-    assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), 1u128 << 125);
-    assert_eq!(Rule::TransmuteLifetimeExtend.bit(), 1u128 << 126);
-    assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), 1u128 << 127);
+    assert_eq!(Rule::COUNT, 130);
+    assert_eq!(crate::rules::MODULES.len(), 67);
+    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 7, 0]));
+    assert_eq!(Step::EDITION.len(), 60);
+    assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), RuleMask::bit(125));
+    assert_eq!(Rule::TransmuteLifetimeExtend.bit(), RuleMask::bit(126));
+    assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), RuleMask::bit(127));
     assert_eq!(Rule::ALL.len(), Rule::COUNT);
     assert!(Rule::ALL.iter().enumerate().all(|(at, rule)| rule.id() as usize == at + 1));
+}
+
+#[test]
+fn rule_masks_cross_every_word_boundary() {
+    let ids = [0, 63, 64, 127, 128, 129, 130, 255];
+    let mut mask = RuleMask::EMPTY;
+    for id in ids {
+        let bit = RuleMask::bit(id);
+        assert!(mask.intersect(bit).is_empty());
+        mask = mask.union(bit);
+        assert_eq!(mask.intersect(bit), bit);
+        assert!(mask.without(bit).intersect(bit).is_empty());
+    }
+    let ends = (1u64 << 63) | 1;
+    assert_eq!(mask, RuleMask([ends, ends, 7, 1u64 << 63]));
+    for id in ids {
+        assert_eq!(mask.pop_first(), Some(id));
+    }
+    assert_eq!(mask.pop_first(), None);
+    assert!(mask.is_empty());
+}
+
+#[test]
+fn high_rule_bits_survive_level_keys_and_forbid() {
+    use crate::{LintLevels, MarksKey};
+    assert_eq!(LintLevels::KEY_BYTES, 160);
+    assert_eq!(MarksKey::BYTES, 163);
+    let rules = [Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen];
+    for (offset, rule) in rules.into_iter().enumerate() {
+        let set = RuleSet::only(&[rule]);
+        assert_eq!(set.enabled_bits(), RuleMask([0, 0, 1 << offset, 0]));
+        assert_ne!(set.id(), RuleSet::only(&[]).id());
+        for other in rules {
+            assert_eq!(set.id() == RuleSet::only(&[other]).id(), rule == other);
+        }
+        let levels = LintLevels::NONE.set(rule.bit(), LevelSet::Forbid)
+            .under(LintLevels::NONE.set(rule.bit(), LevelSet::Allow));
+        assert!(levels.refused(rule));
+        assert_eq!(levels.of(rule), Some(LevelSet::Forbid));
+        let mut expected = [0; LintLevels::KEY_BYTES];
+        expected[3 * 32 + 16] = 1 << offset;
+        expected[4 * 32 + 16] = 1 << offset;
+        assert_eq!(levels.key(), expected);
+    }
 }
 
 #[test]
@@ -850,7 +894,7 @@ fn item_rules_round_trip_through_the_tool_registry() {
             }
             for group in groups() {
                 if let Some(short) = group.name.strip_prefix("blaze::") {
-                    assert_eq!(Rule::lint_bits(short) & rule.bit() != 0, group.has(lint.id()), "{short}: {name}");
+                    assert_eq!(Rule::lint_bits(short).contains(rule), group.has(lint.id()), "{short}: {name}");
                 }
             }
         }
@@ -922,6 +966,12 @@ fn edition_module_rules_follow_step_and_file_levels() {
             "transmute-lifetime-extend", "transmute_lifetime_extend"),
         (Rule::UncheckedNanPartialCmpSort, Template::UncheckedNanPartialCmpSort, 127,
             "unchecked-nan-partial-cmp-sort", "unchecked_nan_partial_cmp_sort"),
+        (Rule::UnboundedWithCapacity, Template::UnboundedWithCapacity, 128,
+            "unbounded-with-capacity", "unbounded_with_capacity"),
+        (Rule::Stage0UnsupportedStd, Template::Stage0UnsupportedStd, 129,
+            "stage0-unsupported-std", "stage0_unsupported_std"),
+        (Rule::UnorderedMapIterInCodegen, Template::UnorderedMapIterInCodegen, 130,
+            "unordered-map-iter-in-codegen", "unordered_map_iter_in_codegen"),
     ] {
         assert_eq!(rule.id(), id);
         assert_eq!(template as u16, crate::TEMPLATE_BASE + id);
@@ -931,8 +981,10 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(rule.lint(), Some(lint_name));
         assert_eq!(Rule::from_name(name), Some(rule));
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
-        let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast);
-        let version_one = rule == Rule::UncheckedNanPartialCmpSort;
+        let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
+            | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd);
+        let version_one = matches!(rule, Rule::UncheckedNanPartialCmpSort | Rule::UnboundedWithCapacity
+            | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen);
         assert_eq!(rule.version(), if version_one { 1 } else { 2 });
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
@@ -986,7 +1038,7 @@ fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
             Template::UncheckedAlignRound,
             "fn round(x: usize) -> usize { (x + 7) & !7 }",
             "fn round(x: usize) -> Option<usize> { x.checked_add(7).map(|v| v & !7) }",
-            "unchecked-align-round", "(x + 7) & !7", "checked_next_multiple_of",
+            "unchecked-align-round", "(x + 7) & !7", "checked_add",
         ),
         (
             Template::BrandedAllocNew,
@@ -2243,6 +2295,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "    fn scan() { for e in fs::read_dir(p)?.flatten() { Vec::contains(&seen, &e); } }\n",
         "    fn round(x: usize) -> usize { (x + 15) & !15 }\n",
         "    fn make() { BrandedAlloc::new(a, brand); }\n",
+        "    fn emit(m: HashMap<K, V>) { v.reserve(read_usize(r)?); x.div_ceil(n); for k in m.keys() { write(k); } }\n",
         "    fn lookup() { sym.trim_start_matches('_'); }\n",
         "    fn sort(xs: &mut [f32]) { xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }\n",
         "    fn extend() { unsafe { mem::transmute::<_, &'static str>(s) } }\n",
@@ -2261,6 +2314,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Rule::FailOpenBudgetBreak, Rule::BoolStateAcrossTry, Rule::LossyIoInDigest, Rule::NestedLinearScan,
         Rule::UncheckedAlignRound, Rule::BrandedAllocNew, Rule::UncheckedSliceCopyCast,
         Rule::UncheckedSymbolUnderscoreStrip, Rule::TransmuteLifetimeExtend, Rule::UncheckedNanPartialCmpSort,
+        Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -2279,6 +2333,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Template::FailOpenBudgetBreak, Template::BoolStateAcrossTry, Template::LossyIoInDigest, Template::NestedLinearScan,
         Template::UncheckedAlignRound, Template::BrandedAllocNew, Template::UncheckedSliceCopyCast,
         Template::UncheckedSymbolUnderscoreStrip, Template::TransmuteLifetimeExtend, Template::UncheckedNanPartialCmpSort,
+        Template::UnboundedWithCapacity, Template::Stage0UnsupportedStd, Template::UnorderedMapIterInCodegen,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
@@ -2809,6 +2864,9 @@ fn symbol_context_survives_item_holes_and_stops_at_branch_boundaries() {
 #[test]
 fn inherited_rule_context_has_distinct_scope_key_bits() {
     for (flag, shift) in [
+        (crate::allowed::ALLOW_UNORDERED, 51),
+        (crate::allowed::ALLOW_STAGE0, 52),
+        (crate::allowed::ALLOW_CAPACITY, 53),
         (crate::allowed::ALLOW_PARTIAL_SORT, 54),
         (crate::allowed::SYMBOL_CONTEXT, 55),
         (crate::allowed::ALLOW_SYMBOL_STRIP, 56),
@@ -2824,6 +2882,15 @@ fn inherited_rule_context_has_distinct_scope_key_bits() {
 fn inherited_rule_exemptions_stop_at_item_boundaries() {
     let alloc = blaze_own::testing::heap().alloc();
     for (template, text, method) in [
+        (Template::UnboundedWithCapacity,
+            "mod a { #![allow(blaze::unbounded_with_capacity)] fn f() { v.reserve(read_usize(r)?); } }
+             fn g() { v.reserve(read_usize(r)?); }", "reserve"),
+        (Template::Stage0UnsupportedStd,
+            "mod a { #![allow(blaze::stage0_unsupported_std)] fn f() { x.div_ceil(n); } }
+             fn g() { x.div_ceil(n); }", "div_ceil"),
+        (Template::UnorderedMapIterInCodegen,
+            "mod a { #![allow(blaze::unordered_map_iter_in_codegen)] fn emit(m: HashSet<K>) { for k in m {} } }
+             fn emit(m: HashSet<K>) { for k in m {} }", "m"),
         (Template::UncheckedSymbolUnderscoreStrip,
             "mod a { #![allow(blaze::unchecked_symbol_underscore_strip)] fn f() { sym.strip_prefix('_'); } }
              #[cfg(target_os = \"macos\")] mod b { fn f() { sym.strip_prefix('_'); } }
