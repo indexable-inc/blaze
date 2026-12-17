@@ -54,8 +54,8 @@ fn the_constants_are_libcs() {
         ("F_DUPFD_CLOEXEC", abi_number(fd::F_DUPFD_CLOEXEC), abi_number(libc::F_DUPFD_CLOEXEC)),
         ("FD_CLOEXEC", abi_number(fd::FD_CLOEXEC), abi_number(libc::FD_CLOEXEC)),
         ("FIONBIO", abi_number(FIONBIO), abi_number(libc::FIONBIO)),
-        ("SEEK_DATA", Whence::Data as i64, abi_number(libc::SEEK_DATA)),
-        ("SEEK_HOLE", Whence::Hole as i64, abi_number(libc::SEEK_HOLE)),
+        ("SEEK_DATA", abi_number(Whence::Data.raw()), abi_number(libc::SEEK_DATA)),
+        ("SEEK_HOLE", abi_number(Whence::Hole.raw()), abi_number(libc::SEEK_HOLE)),
         ("GETENTROPY_MAX", abi_number(GETENTROPY_MAX), 256),
     ];
     for &(name, ours, libcs) in pairs {

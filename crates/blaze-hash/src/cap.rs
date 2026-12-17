@@ -756,6 +756,14 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     using alloc: Alloc<'_>
     {
         let hash = self.hash_of(&key);
+        #[cfg(test)]
+        {
+            use crate::frame_map::plant::{self, FrameMapPlant};
+            if plant::on(FrameMapPlant::EntryMissesHeld) && self.growth_left > 0 {
+                let at = vacant(hash, self.groups_usize(), |group| self.word(group));
+                return Ok(Entry::Vacant(VacantEntry { map: self, key, hash, at }));
+            }
+        }
         match self.slot_for(hash, &key) {
             Ok(Ok(index)) => Ok(Entry::Occupied(OccupiedEntry { map: self, index })),
             Ok(Err(at)) => Ok(Entry::Vacant(VacantEntry { map: self, key, hash, at })),

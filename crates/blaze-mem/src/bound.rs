@@ -194,7 +194,13 @@ impl Frame {
         let bump = SharedBump::new_as(lease.bytes, tag, lease.who)?;
         // On refusal the returned bump drops its reservation before the lease
         // restores the parent's share.
-        let bump = Box::try_new_in(bump, boxed_in).map_err(|_refused| {
+        let bump = Box::try_new_in(bump, boxed_in).map_err(|refused| {
+            let bytes = match refused.why {
+                blaze_own::AllocFailure::Refused { layout, .. } => layout.size(),
+                blaze_own::AllocFailure::CapacityOverflow { what, len, additional } => {
+                    return MemError::TooLarge { tag, what, wanted: len.saturating_add(additional) };
+                }
+            };
             if let Some(full) = boxed_in.refusal() {
                 return MemError::Exhausted {
                     tag,
@@ -202,7 +208,6 @@ impl Frame {
                     wanted: full.used.saturating_add(full.wanted),
                 };
             }
-            let bytes = core::mem::size_of::<SharedBump>();
             MemError::Reserve { tag, bytes, os: OsError::WholeRefused { bytes } }
         })?;
         Ok(SharedChild { bump, lease })

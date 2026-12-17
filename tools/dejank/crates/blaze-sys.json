@@ -315,6 +315,40 @@
         "crates/blaze-sys/src/windows/threading.rs",
         "crates/blaze-sys/src/windows/whpx.rs"
       ]
+    },
+    {
+      "lane": "H409",
+      "severity": "P2",
+      "summary": "Make ABI conversions explicit and handle cleanup failures.",
+      "mechanism": "Use Rust 1.85 pointer APIs and function address comparisons. Preserve the timebase errno and encode the stack query errno as a Darwin Unix error. Handle advisory refusals, termination and cleanup failures explicitly. Keep four never-dereferenced sentinel casts because the Stage-0 mblaze C emitter only lowers without_provenance and without_provenance_mut at runtime, even though Rust 1.84 supports both in constants. The other casts are nine function addresses, one independent libc QoS discriminant comparison, one CStr slice metadata conversion on the no-panic path and one saturating load conversion. No new libc or libSystem imports were declared. The macOS ratchet still lists 89 rows. Source counts including tests cover eligible internal legacy containers 0→0, numeric and pointer as casts 37→16, macro_rules! definitions 24→24, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 2→0, ignored Result sites using let _ = 8→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-sys/src/bulk_io/linux.rs",
+        "crates/blaze-sys/src/bulk_io/ro_map.rs",
+        "crates/blaze-sys/src/bulk_io/slab.rs",
+        "crates/blaze-sys/src/bulk_io/windows.rs",
+        "crates/blaze-sys/src/facts.rs",
+        "crates/blaze-sys/src/hv_macos.rs",
+        "crates/blaze-sys/src/lib.rs",
+        "crates/blaze-sys/src/linux/fs.rs",
+        "crates/blaze-sys/src/linux/probe.rs",
+        "crates/blaze-sys/src/linux/signal.rs",
+        "crates/blaze-sys/src/linux/vdso.rs",
+        "crates/blaze-sys/src/live_proc.rs",
+        "crates/blaze-sys/src/macos.rs",
+        "crates/blaze-sys/src/macos_facts.rs",
+        "crates/blaze-sys/src/macos_kernel.rs",
+        "crates/blaze-sys/src/macos_proc.rs",
+        "crates/blaze-sys/src/macos_sample.rs",
+        "crates/blaze-sys/src/posix/io/fd.rs",
+        "crates/blaze-sys/src/posix/io/tests.rs",
+        "crates/blaze-sys/src/posix/proc/exec.rs",
+        "crates/blaze-sys/src/posix/proc/tests.rs",
+        "crates/blaze-sys/src/posix/signal.rs",
+        "crates/blaze-sys/src/power.rs",
+        "crates/blaze-sys/src/tty.rs",
+        "crates/blaze-sys/src/windows.rs",
+        "crates/blaze-sys/src/windows/threading.rs"
+      ]
     }
   ],
   "open": [

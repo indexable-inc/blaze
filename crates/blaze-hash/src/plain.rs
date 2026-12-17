@@ -289,16 +289,18 @@ macro_rules! borrow_hash {
 
 borrow_hash!([T: ?Sized] &T);
 borrow_hash!([T: ?Sized] &mut T);
-borrow_hash!([T: ?Sized] blaze_own::FrameBox<'_, T>);
+borrow_hash!([T] blaze_own::cap::Box<T>);
+borrow_hash!([T] blaze_own::cap::BrandedBox<'_, T>);
 borrow_hash!([T] blaze_own::cap::Arc<T>);
 borrow_hash!([T] blaze_own::cap::Rc<T>);
+// Only the unit-header alias compares by the slice alone.
+borrow_hash!([T] blaze_own::cap::ThinArcSlice<T>);
+borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::cap::VecIdx<T, I>);
+borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::cap::BrandedVecIdx<'_, T, I>);
 borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Box<T, A>);
 borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Arc<T, A>);
 borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Rc<T, A>);
 borrow_hash!([T, A: core::alloc::Allocator] blaze_own::Vec<T, A>);
-borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::cap::VecIdx<T, I>);
-borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::FrameVecIdx<'_, T, I>);
-borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::UnmanagedVecIdx<'_, T, I>);
 
 #[cfg(test)]
 mod tests {
@@ -408,6 +410,32 @@ mod tests {
         }
         exercise(*b"12345678");
         exercise(*b"123456789");
+    }
+
+    #[test]
+    fn capability_owners_follow_their_plain_targets() {
+        use super::BorrowedHash;
+        use blaze_own::cap;
+
+        let bytes = *b"123456789";
+        let expected = Some(hash_plain(&bytes));
+        with alloc = blaze_own::testing::heap().alloc() {
+            let boxed = cap::Box::new(bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&boxed), expected);
+            boxed.free();
+            let shared = cap::ThinArcSlice::from_header_and_slice((), &bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&shared), expected);
+            shared.free();
+        }
+        blaze_own::BrandedAlloc::scope(&Global, |alloc| {
+            let boxed = cap::BrandedBox::new(alloc, bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&boxed), expected);
+            boxed.free(alloc);
+            let mut values = cap::BrandedVec::new();
+            values.extend_from_slice(alloc, &bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&values), expected);
+            values.free(alloc);
+        });
     }
 
     /// `Borrow<[T]>` hash parity under `FixedState`: `blaze_own::Vec<u8, _>` and

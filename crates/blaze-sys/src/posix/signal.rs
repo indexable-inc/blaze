@@ -1784,7 +1784,8 @@ mod tests {
         extern "C" fn nothing(_: c_int, _: *mut siginfo_t, _: *mut c_void) {}
         let before = get_action(SIGUSR2).expect("a read of SIGUSR2's action");
         let mut ours = sigaction::DEFAULT;
-        ours.sa_sigaction = nothing as extern "C" fn(c_int, *mut siginfo_t, *mut c_void) as sighandler_t;
+        let handler: extern "C" fn(c_int, *mut siginfo_t, *mut c_void) = nothing;
+        ours.sa_sigaction = (handler as *const ()).expose_provenance();
         ours.sa_flags = SA_SIGINFO;
         // SAFETY: `nothing` is async-signal-safe and lives as long as the process.
         let was = unsafe { set_action(SIGUSR2, &ours) }.expect("SIGUSR2's action set");
@@ -1798,9 +1799,9 @@ mod tests {
         // Linux: glibc reads the kernel's action as it is: this file's restorer and its flag.
         #[cfg(target_os = "linux")]
         {
-            let restorer = crate::linux::signal::restore_rt as unsafe extern "C" fn() as usize;
+            let restorer: unsafe extern "C" fn() = crate::linux::signal::restore_rt;
             assert_eq!(theirs.sa_flags & crate::linux::signal::SA_RESTORER, crate::linux::signal::SA_RESTORER);
-            assert_eq!(theirs.sa_restorer.map(|it| it as usize), Some(restorer));
+            assert!(theirs.sa_restorer.is_some_and(|it| core::ptr::fn_addr_eq(it, restorer)));
         }
         // SAFETY: SIGUSR2 is reserved for this test and its original disposition remains valid.
         unsafe { set_action(SIGUSR2, &before) }.expect("SIGUSR2's action put back");
@@ -1816,7 +1817,8 @@ mod tests {
         }
         let signal = private_signal(0);
         let mut ours = sigaction::DEFAULT;
-        ours.sa_sigaction = mark as extern "C" fn(c_int, *mut siginfo_t, *mut c_void) as sighandler_t;
+        let handler: extern "C" fn(c_int, *mut siginfo_t, *mut c_void) = mark;
+        ours.sa_sigaction = (handler as *const ()).expose_provenance();
         ours.sa_flags = SA_SIGINFO;
         // SAFETY: `mark` is async-signal-safe (one atomic store) and lives as long as the process.
         let before = unsafe { set_action(signal, &ours) }.expect("the handler set");
@@ -1837,10 +1839,11 @@ mod tests {
             RAN.store(signal, Ordering::SeqCst);
         }
         let signal = private_signal(1);
-        let ours = crate::linux::signal::restore_rt as unsafe extern "C" fn() as usize;
+        let ours: unsafe extern "C" fn() = crate::linux::signal::restore_rt;
         // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
         let mut theirs: libc::sigaction = unsafe { core::mem::zeroed() };
-        theirs.sa_sigaction = glibcs as extern "C" fn(c_int) as libc::sighandler_t;
+        let handler: extern "C" fn(c_int) = glibcs;
+        theirs.sa_sigaction = (handler as *const ()).expose_provenance();
         // SAFETY: zero denotes SIG_DFL, an empty mask, clear flags and no restorer.
         let mut before: libc::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: live locals; `glibcs` is async-signal-safe and lives as long as the process.
@@ -1853,15 +1856,16 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             assert_eq!(read.sa_flags & crate::linux::signal::SA_RESTORER, crate::linux::signal::SA_RESTORER);
-            assert!(read.sa_restorer.is_some_and(|it| it as usize != ours), "glibc's own restorer");
+            assert!(read.sa_restorer.is_some_and(|it| !core::ptr::fn_addr_eq(it, ours)), "glibc's own restorer");
         }
         #[cfg(target_arch = "aarch64")]
         {
-            assert_ne!(read.sa_restorer.map(|it| it as usize), Some(ours));
+            assert!(!read.sa_restorer.is_some_and(|it| core::ptr::fn_addr_eq(it, ours)));
         }
         // SAFETY: glibc's action, its handler as above.
         unsafe { set_action(signal, &read) }.expect("glibc's action put back here");
-        assert_eq!(get_action(signal).expect("read again").sa_restorer.map(|it| it as usize), Some(ours));
+        let installed = get_action(signal).expect("read again").sa_restorer;
+        assert!(installed.is_some_and(|it| core::ptr::fn_addr_eq(it, ours)));
         raise_signal(signal).expect("the signal raised");
         assert_eq!(RAN.load(Ordering::SeqCst), signal);
         // SAFETY: the action before the test, put back by glibc.
@@ -1881,7 +1885,7 @@ mod tests {
         // data borrow of the instruction bytes.
         use crate::linux::task::{RemoteSlice, process_vm_readv};
         use crate::linux::{IoSliceMut, getpid};
-        let base = crate::linux::signal::restore_rt as unsafe extern "C" fn() as usize;
+        let base = (crate::linux::signal::restore_rt as *const ()).addr();
         let remote = RemoteSlice { base, len: expected.len() };
         let mut ours = [0u8; 9];
         let read = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut ours)], &[remote]).expect("read restorer");

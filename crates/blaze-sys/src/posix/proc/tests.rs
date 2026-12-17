@@ -159,12 +159,14 @@ fn the_constants_are_libcs() {
         assert_eq!(abi_number(PROX_FDTYPE_VNODE), abi_number(libc::PROX_FDTYPE_VNODE), "PROX_FDTYPE_VNODE");
         assert_eq!(abi_number(PROX_FDTYPE_SOCKET), abi_number(libc::PROX_FDTYPE_SOCKET), "PROX_FDTYPE_SOCKET");
         assert_eq!(abi_number(VM_FLAGS_SUPERPAGE_SIZE_2MB), abi_number(libc::VM_FLAGS_SUPERPAGE_SIZE_2MB), "VM_FLAGS_SUPERPAGE_SIZE_2MB");
-        assert_eq!(abi_number(QOS_CLASS_USER_INTERACTIVE), libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as i64, "QOS_CLASS_USER_INTERACTIVE");
-        assert_eq!(abi_number(QOS_CLASS_USER_INITIATED), libc::qos_class_t::QOS_CLASS_USER_INITIATED as i64, "QOS_CLASS_USER_INITIATED");
-        assert_eq!(abi_number(QOS_CLASS_DEFAULT), libc::qos_class_t::QOS_CLASS_DEFAULT as i64, "QOS_CLASS_DEFAULT");
-        assert_eq!(abi_number(QOS_CLASS_UTILITY), libc::qos_class_t::QOS_CLASS_UTILITY as i64, "QOS_CLASS_UTILITY");
-        assert_eq!(abi_number(QOS_CLASS_BACKGROUND), libc::qos_class_t::QOS_CLASS_BACKGROUND as i64, "QOS_CLASS_BACKGROUND");
-        assert_eq!(abi_number(QOS_CLASS_UNSPECIFIED), libc::qos_class_t::QOS_CLASS_UNSPECIFIED as i64, "QOS_CLASS_UNSPECIFIED");
+        // Read libc's actual discriminants. A local numeric match would defeat the ABI comparison.
+        let qos = |class: libc::qos_class_t| class as i64;
+        assert_eq!(abi_number(QOS_CLASS_USER_INTERACTIVE), qos(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE), "QOS_CLASS_USER_INTERACTIVE");
+        assert_eq!(abi_number(QOS_CLASS_USER_INITIATED), qos(libc::qos_class_t::QOS_CLASS_USER_INITIATED), "QOS_CLASS_USER_INITIATED");
+        assert_eq!(abi_number(QOS_CLASS_DEFAULT), qos(libc::qos_class_t::QOS_CLASS_DEFAULT), "QOS_CLASS_DEFAULT");
+        assert_eq!(abi_number(QOS_CLASS_UTILITY), qos(libc::qos_class_t::QOS_CLASS_UTILITY), "QOS_CLASS_UTILITY");
+        assert_eq!(abi_number(QOS_CLASS_BACKGROUND), qos(libc::qos_class_t::QOS_CLASS_BACKGROUND), "QOS_CLASS_BACKGROUND");
+        assert_eq!(abi_number(QOS_CLASS_UNSPECIFIED), qos(libc::qos_class_t::QOS_CLASS_UNSPECIFIED), "QOS_CLASS_UNSPECIFIED");
         assert_eq!(abi_number(XATTR_CREATE), abi_number(libc::XATTR_CREATE), "XATTR_CREATE");
         assert_eq!(abi_number(XATTR_REPLACE), abi_number(libc::XATTR_REPLACE), "XATTR_REPLACE");
         assert_eq!(abi_number(RenameFlags::SWAP.bits()), abi_number(libc::RENAME_SWAP), "RenameFlags::SWAP.bits()");
@@ -373,11 +375,13 @@ fn a_child_is_waited_for() {
     assert_eq!(status.exit_code(), Some(3));
     assert_eq!(status.signal(), None);
 
-    // SAFETY: the child calls only `pause`, until the signal ends it.
+    // SAFETY: the child only pauses or exits via raw exit_group on a Linux pause error.
     let Some(child) = (unsafe { forked() }) else {
         loop {
             #[cfg(target_os = "linux")]
-            let _ = pause();
+            if pause() != Errno::Intr {
+                crate::linux::exit_group(1);
+            }
             // SAFETY: pause is async-signal-safe and takes no arguments.
             #[cfg(target_os = "macos")]
             unsafe {
@@ -441,5 +445,6 @@ fn sched_yield_is_the_layers_own() {
     let layers: fn() -> Result<(), Errno> = crate::linux::sched_yield;
     #[cfg(target_os = "macos")]
     let layers: fn() -> Result<(), Errno> = crate::macos::sched_yield;
-    assert_eq!(sched_yield as fn() -> Result<(), Errno> as usize, layers as usize);
+    let exported: fn() -> Result<(), Errno> = sched_yield;
+    assert!(core::ptr::fn_addr_eq(exported, layers));
 }

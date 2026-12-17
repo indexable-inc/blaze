@@ -113,7 +113,31 @@ impl Tag {
     ];
 
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Tag::Parse => 0,
+            Tag::Nameres => 1,
+            Tag::Expand => 2,
+            Tag::Infer => 3,
+            Tag::Mir => 4,
+            Tag::Codegen => 5,
+            Tag::Link => 6,
+            Tag::Store => 7,
+            Tag::Vfs => 8,
+            Tag::Usercode => 9,
+            Tag::Diagnostics => 10,
+            Tag::Query => 11,
+            Tag::Plane => 12,
+            Tag::Io => 13,
+            Tag::Intern => 14,
+            Tag::Frames => 15,
+            Tag::Chunks => 16,
+            Tag::Api => 17,
+            Tag::Fuzz => 18,
+            Tag::Profile => 19,
+            Tag::Other => 20,
+            Tag::Solver => 21,
+            Tag::Pool => 22,
+        }
     }
 
     pub const fn name(self) -> &'static str {
@@ -531,7 +555,10 @@ thread_local! {
 /// gathered left: its caller adds straight to the lines.
 #[inline]
 pub(crate) fn gathered<R>(f: impl FnOnce(&Gathered) -> R) -> Option<R> {
-    GATHERED.try_with(f).ok()
+    match GATHERED.try_with(f) {
+        Ok(value) => Some(value),
+        Err(_destroyed) => None,
+    }
 }
 
 /// Adds `bytes` to `tag`'s `allocated` line: what a [`Gathered`] handed back to fold.
@@ -583,13 +610,15 @@ pub fn task_ended(tag: Tag, peak: usize, copied: Copied) {
         let line = line(tag);
         line.grow_copies.fetch_add(copied.copies, Ordering::Relaxed);
         line.grow_copied.fetch_add(copied.bytes, Ordering::Relaxed);
-        _ = COPIED.try_with(|it| {
+        if let Err(_destroyed) = COPIED.try_with(|it| {
             let was = it.get();
             it.set(Copied {
                 copies: was.copies.saturating_add(copied.copies),
                 bytes: was.bytes.saturating_add(copied.bytes),
             });
-        });
+        }) {
+            // The tag totals above survive teardown of the thread's counter.
+        }
     }
     // The thread's meter (D169): a task's frame reset, and the most it held, by its tag.
     blaze_meter::frame_reset(tag.index(), as_u64(peak));

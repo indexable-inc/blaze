@@ -160,10 +160,12 @@ impl Aux {
         let page_size = table.get(AT_PAGESZ).ok_or(AuxError::Missing { key: "AT_PAGESZ" })?;
         let clock_ticks = table.get(AT_CLKTCK).ok_or(AuxError::Missing { key: "AT_CLKTCK" })?;
         let (page_size, clock_ticks) = checked(page_size, clock_ticks)?;
-        let address = |key| table.get(key).filter(|it| *it != 0).and_then(|it| usize::try_from(it).ok());
+        // Linux's supported auxv entries and pointers are both 64-bit words.
+        let word = |key| table.get(key).map(|it| usize::from_ne_bytes(it.to_ne_bytes()));
+        let address = |key| word(key).filter(|it| *it != 0);
         let phent_ok = table.get(AT_PHENT) == Some(56);
         let phdr = if phent_ok {
-            address(AT_PHDR).zip(table.get(AT_PHNUM).and_then(|it| usize::try_from(it).ok()))
+            address(AT_PHDR).zip(word(AT_PHNUM))
         } else {
             None
         };

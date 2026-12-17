@@ -176,12 +176,14 @@ impl<T> Slab<T> {
             return Ok(handle);
         }
         let index = self.entries.len();
-        let index =
-            u32::try_from(index).ok().filter(|&index| index != NONE).ok_or(MemError::TooLarge {
+        let index = match u32::try_from(index) {
+            Ok(slot) if slot != NONE => slot,
+            Ok(_) | Err(_) => return Err(MemError::TooLarge {
                 tag: self.tag(),
                 what: "a slab's slot count",
                 wanted: index,
-            })?;
+            }),
+        };
         let handle = Handle { index, generation: 1, _of: PhantomData };
         self.entries.reserve(1)?;
         let value = make(handle);

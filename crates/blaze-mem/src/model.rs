@@ -55,7 +55,7 @@ fn model_pops_and_pushes_from_two_threads_lose_nothing() {
         };
         let a = spawn(2);
         let b = spawn(3);
-        let (a, b) = (a.join().unwrap_or(None), b.join().unwrap_or(None));
+        let (a, b) = (a.join().expect("first popper"), b.join().expect("second popper"));
         assert!(a.is_some() && b.is_some(), "two items were on the stack for two pops");
         assert_eq!(drain(&stack, &links), vec![0, 1, 2, 3]);
     });
@@ -86,8 +86,8 @@ fn model_a_stale_top_does_not_link_a_popped_next() {
                 second
             })
         };
-        let popped = popper.join().unwrap_or(None);
-        let kept = shuffler.join().unwrap_or(None);
+        let popped = popper.join().expect("popper");
+        let kept = shuffler.join().expect("shuffler");
         let mut held: Vec<u32> = drain(&stack, &links);
         held.extend(popped);
         held.extend(kept);
@@ -121,8 +121,8 @@ fn model_a_pop_of_some_racing_a_chain_push_holds_each_item_once() {
                 stack.push_all(&back, &*links);
             })
         };
-        let mut held = popper.join().unwrap_or_default();
-        shuffler.join().unwrap_or(());
+        let mut held = popper.join().expect("popper");
+        shuffler.join().expect("shuffler");
         held.extend(drain(&stack, &links));
         held.sort_unstable();
         assert_eq!(held, vec![0, 1, 2, 3], "each item is on the stack or held by one thread");
@@ -151,8 +151,8 @@ fn model_a_pop_sees_what_its_pusher_wrote() {
                 stack.pop(&*links).map(|_| payload.load(crate::sync::atomic::Ordering::Relaxed))
             })
         };
-        pusher.join().ok();
-        if let Ok(Some(seen)) = popper.join() {
+        pusher.join().expect("payload pusher");
+        if let Some(seen) = popper.join().expect("payload popper") {
             assert_eq!(seen, 7, "the push's release orders the payload before the pop");
         }
     });

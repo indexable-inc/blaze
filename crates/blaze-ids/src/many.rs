@@ -1,4 +1,4 @@
-//! [`ContentId::of_many_in`](crate::ContentId::of_many_in): many short inputs hashed a lane each.
+//! [`ContentId::of_many_into`](crate::ContentId::of_many_into): many short inputs hashed a lane each.
 //!
 //! A one-chunk input's blocks before its last go through [`leading_lanes`], and each input's
 //! last block, of any length, through the same lane-wise compression as [`b3::tree`]'s chunks
@@ -78,37 +78,21 @@ fn leading(len: usize) -> Option<u32> {
     }
 }
 
-/// The content IDs of `inputs` in a vector of `alloc`, the call's scratch in `alloc` too.
-pub(crate) fn of_many_in<A: Allocator + Clone>(
+/// Hash with backend `L`. The caller checked one output slot per input.
+pub(super) fn of_many_into<L: Leading, A: Allocator + Clone>(
     key: &ContextKey,
     inputs: &[&[u8]],
-    alloc: A,
-) -> blaze_own::Vec<ContentId, A> {
-    // alloc: the result, which the caller keeps, and the call's scratch, freed on return
-    let mut out = blaze_own::Vec::with_capacity_in(inputs.len(), alloc.clone());
-    let mut scratch = ManyScratch::new_in(alloc);
-    of_many_into::<b3::Many, _, _>(key, inputs, &mut out, &mut scratch);
-    out
-}
-
-/// [`of_many_in`] by the backend `L`, replacing `out`, working in `scratch`: a warm
-/// call whose `out` and `scratch` have the room allocates nothing.
-pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
-    key: &ContextKey,
-    inputs: &[&[u8]],
-    out: &mut blaze_own::Vec<ContentId, A>,
-    scratch: &mut ManyScratch<B>,
+    out: &mut [ContentId],
+    scratch: &mut ManyScratch<A>,
 ) {
     // Beyond the CSR's u32 positions and prefix sums, use the stack-only lane path.
     // A later batch must not need to grow scratch after earlier output was written.
     let Ok(count) = u32::try_from(inputs.len()) else {
-        out.resize(inputs.len(), ContentId::default());
-        crate::each::fill_slots(key, inputs, out.as_mut_slice());
+        crate::each::fill_slots(key, inputs, out);
         return;
     };
     crate::hashed_many(inputs);
     if count == 0 {
-        out.clear();
         return;
     }
     let words = words_of(key);
@@ -125,7 +109,6 @@ pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
         let erased = Erased::new(cursors.allocator());
         with alloc = erased.handle() { cvs.resize(largest, [0; 8]) }
     }
-    out.resize(inputs.len(), ContentId::default());
     for (slot, input) in out.iter_mut().zip(inputs) {
         if leading(input.len()).is_none() {
             *slot = ContentId(L::long(key, input));
@@ -432,8 +415,8 @@ fn chunk_and_parent_batches_match_scalar_digests() {
     }
     let domain = "blaze batched tree test";
     let key = b3::context_key(domain);
-    let ids = ContentId::of_many_in(domain, &inputs, blaze_own::testing::TestHeap);
-    for (input, id) in inputs.into_iter().zip(&ids) {
+    let ids = crate::tests::of_many(domain, &inputs);
+    for (input, id) in inputs.into_iter().zip(ids.iter()) {
         let plain = digest_on(Engine::SCALAR, Mode::Hash, input);
         assert_eq!(b3::hash(input), plain, "{} bytes", input.len());
         assert_eq!(id.0, digest_on(Engine::SCALAR, Mode::DeriveKey(key), input));

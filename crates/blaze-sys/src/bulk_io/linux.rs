@@ -250,7 +250,9 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: `self` is the sole userspace owner of this queue mapping, dropped after `fd`.
-        _ = unsafe { munmap(self.ptr, self.len) };
+        if let Err(_errno) = unsafe { munmap(self.ptr, self.len) } {
+            // Drop cannot report a leaked queue mapping. Linux removes it at process exit.
+        }
     }
 }
 

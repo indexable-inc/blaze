@@ -848,7 +848,7 @@ mod tests {
     fn every_kernel_entry_exists_and_says_why() {
         assert_eq!(KERNEL_ENTRIES.len(), Entry::ALL.len());
         for (at, entry) in Entry::ALL.iter().enumerate() {
-            assert_eq!(*entry as usize, at);
+            assert_eq!(entry.select(core::array::from_fn(|index| index)), at);
             let symbol = entry.symbol();
             assert!(
                 !find(symbol.name).is_null(),

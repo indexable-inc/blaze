@@ -93,7 +93,7 @@ pub enum FactsError {
     /// `kern.osproductversion` was not a version (or did not fit the buffer).
     Version,
     /// `mach_timebase_info` failed or gave a zero numerator or denominator.
-    Timebase,
+    Timebase(Errno),
 }
 
 impl core::fmt::Display for FactsError {
@@ -105,7 +105,9 @@ impl core::fmt::Display for FactsError {
             FactsError::Version => {
                 write!(f, "blaze_sys::macos_facts: sysctl kern.osproductversion is not `major.minor[.patch]` (D185)")
             }
-            FactsError::Timebase => write!(f, "blaze_sys::macos_facts: mach_timebase_info failed or gave a zero term (D185)"),
+            FactsError::Timebase(errno) => {
+                write!(f, "blaze_sys::macos_facts: mach_timebase_info failed or gave a zero term: {} (D185)", errno.name())
+            }
         }
     }
 }
@@ -152,9 +154,9 @@ impl MacFacts {
         let os = OsVersion::parse(version).ok_or(FactsError::Version)?;
 
         let crate::macos_proc::MachTimebase { numer, denom } =
-            crate::macos_proc::mach_timebase().map_err(|_| FactsError::Timebase)?;
+            crate::macos_proc::mach_timebase().map_err(FactsError::Timebase)?;
         let (Some(numer), Some(denom)) = (NonZeroU32::new(numer), NonZeroU32::new(denom)) else {
-            return Err(FactsError::Timebase);
+            return Err(FactsError::Timebase(Errno::Inval));
         };
 
         let mut present = [false; KERNEL_ENTRIES.len()];

@@ -17,13 +17,13 @@
 use core::alloc::{AllocError, Allocator, Layout};
 use core::{
     cell::Cell,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
     slice, str,
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use blaze_own::{Headed, Header};
+use blaze_own::{DropWith, Headed, Header, LinearGuard, cap};
 
 use crate::{
     MemError, Region, Tag,
@@ -43,6 +43,22 @@ pub(crate) fn copy_into_slots<'a, T: Copy>(slots: &'a mut [MaybeUninit<T>], valu
     unsafe {
         ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
         slice::from_raw_parts_mut(dst, values.len())
+    }
+}
+
+/// Keep the grant paired with the vector, including if iteration unwinds.
+pub(crate) fn collect_in<'a, T>(
+    arena: blaze_own::Arena<'a>,
+    items: impl IntoIterator<Item = T>,
+) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
+    let items = items.into_iter();
+    with alloc = arena.alloc() {
+        let values = cap::Vec::<T>::with_capacity(items.size_hint().0);
+        // Returning the top block rewinds the frame even when iteration unwinds.
+        // DropWith<Arena> only drops elements and would retain every temporary buffer.
+        let mut out = LinearGuard::new(values, move |values| values.drop_with(arena.alloc()));
+        out.extend_from_iter(items);
+        out
     }
 }
 
@@ -401,7 +417,7 @@ impl<'a> ArenaLocal<'a> {
     fn alone(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.align() <= BLOCK && layout.size() <= CHUNK {
             let blocks = crate::align::units_for(layout.size(), BLOCK).max(1);
-            let n = u32::try_from(blocks).map_err(|_| MemError::TooLarge {
+            let n = u32::try_from(blocks).map_err(|_overflow| MemError::TooLarge {
                 tag: self.arena.tag,
                 what: "an arena block count",
                 wanted: blocks,
@@ -481,17 +497,13 @@ impl<'a> ArenaLocal<'a> {
         unsafe { str::from_utf8_unchecked_mut(bytes) }
     }
 
-    /// Keeps what `vec` holds for the arena's life, as a slice: a vector built in the arena
-    /// and then frozen.
-    pub fn keep<T>(&self, vec: blaze_own::Vec<T, &ArenaLocal<'a>>) -> &'a mut [T] {
-        let mut vec = ManuallyDrop::new(vec);
-        let len = vec.len();
-        let ptr = vec.as_mut_ptr();
-        // SAFETY: the vector's buffer is a block of an arena that lives for `'a` (its
-        // allocator is an `ArenaLocal<'a>`, which borrows its arena for `'a`), its first `len`
-        // elements are initialized, and the vector is forgotten, so nothing frees the buffer
-        // or drops the elements.
-        unsafe { slice::from_raw_parts_mut(ptr, len) }
+    /// Collects directly in this arena and freezes the initialized elements for its lifetime.
+    pub fn keep<T>(&self, items: impl IntoIterator<Item = T>) -> &'a mut [T] {
+        let values = collect_in(self.as_arena(), items);
+        let (ptr, len, _) = LinearGuard::dismiss(values).into_raw_parts();
+        // SAFETY: construction here fixes the allocation to this local's arena, which lives
+        // for 'a. Consuming the vector transfers exclusive access to its initialized prefix.
+        unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) }
     }
 
     /// Whether `[ptr, ptr + size)` is in the local block and ends where its free part begins.

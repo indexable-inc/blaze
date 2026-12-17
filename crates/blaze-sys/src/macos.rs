@@ -670,7 +670,9 @@ pub fn set_process_name(name: &'static CStr) {
     // `getprogname()` aliasing, and `pthread_setname_np` copies it into the thread structure.
     unsafe {
         cold::setprogname(ptr);
-        let _ = cold::pthread_setname_np(ptr);
+        if cold::pthread_setname_np(ptr) != 0 {
+            // The thread label is advisory. The process name is already installed.
+        }
     }
 }
 

@@ -1914,10 +1914,10 @@ impl Root {
                 let grow = add_needed.max(META_GROW_SLOTS);
                 let new_cap_usize =
                     old_cap.checked_add(grow).ok_or(Refused::Exhausted { wanted: usize::MAX })?;
-                let new_cap = u32::try_from(new_cap_usize)
-                    .ok()
-                    .filter(|&c| c < NONE_NODE)
-                    .ok_or(Refused::Exhausted { wanted: new_cap_usize })?;
+                let new_cap = match u32::try_from(new_cap_usize) {
+                    Ok(cap) if cap < NONE_NODE => cap,
+                    Ok(_) | Err(_) => return Err(Refused::Exhausted { wanted: new_cap_usize }),
+                };
                 let want_bytes = new_cap_usize
                     .checked_mul(size_of::<ExtentNode>())
                     .ok_or(Refused::Exhausted { wanted: usize::MAX })?;

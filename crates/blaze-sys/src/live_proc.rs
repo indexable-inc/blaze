@@ -98,6 +98,8 @@ pub fn process_is_alive(pid: u32) -> bool {
 /// Returns the OS-reported start timestamp for `pid` in nanoseconds (Unix epoch ns on macOS via
 /// `pbi_start_tvsec`/`pbi_start_tvusec`; monotonic boot-relative ns on Linux via `/proc/<pid>/stat`
 /// field 22 `starttime`). Used as a stable PID-reuse guard inside live slots.
+/// Returns `None` for invalid PIDs and unavailable start times, including when the
+/// process has exited or its metadata is hidden from this user.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn process_start_time_ns(pid: u32) -> Option<u64> {
@@ -120,7 +122,7 @@ pub fn process_start_time_ns(pid: u32) -> Option<u64> {
         let mut data_buf = [0u8; PROC_BUF];
         let stat_path = crate::proc_telemetry::format_proc_path(pid, b"stat", &mut path_buf).ok()?;
         let len = read_proc_file(stat_path, &mut data_buf, 8).ok()?;
-        parse_linux_proc_pid_start_ns(data_buf.get(..len).unwrap_or(&[]), LINUX_CLK_TCK)
+        parse_linux_proc_pid_start_ns(data_buf.get(..len)?, LINUX_CLK_TCK)
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -200,7 +202,8 @@ fn load_x100(value: f64) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
     }
-    // The float-to-integer conversion saturates at u32::MAX.
+    // Rust's saturating float cast truncates after rounding, even if scaling overflowed
+    // to infinity. There is no f64 -> u32 TryFrom in core.
     (value * 100.0 + 0.5) as u32
 }
 

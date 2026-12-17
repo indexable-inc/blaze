@@ -16,7 +16,7 @@ use crate::linux::{Advice, MapFlags, Prot, madvise, mmap, munmap};
 use crate::posix::io::{MapFlags, Prot, mmap, munmap};
 #[cfg(windows)]
 use crate::windows::memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    MEM_COMMIT, MEM_RESERVE, MemFree, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, virtual_free,
 };
 
 /// Monotonic slab identifier distinguishing recycled virtual addresses across `io_uring` buffer
@@ -285,12 +285,16 @@ impl Drop for FixedSlabPool {
         {
             // SAFETY: `self` uniquely owns `[self.base, self.base + self.total_len)` and no
             // borrows can outlive `Drop`.
-            let _ = unsafe { munmap(self.base, self.total_len) };
+            if let Err(_errno) = unsafe { munmap(self.base, self.total_len) } {
+                // Drop has no error channel. The OS reclaims leaked pages at process exit.
+            }
         }
         #[cfg(windows)]
         {
             // SAFETY: `self.reserve_base` is the exact base returned by `VirtualAlloc(MEM_RESERVE)`.
-            let _ = unsafe { VirtualFree(self.reserve_base.as_ptr(), 0, MEM_RELEASE) };
+            if let Err(_error) = unsafe { virtual_free(self.reserve_base, MemFree::Release) } {
+                // Drop cannot return a failed release. Windows reclaims it at process exit.
+            }
         }
     }
 }
@@ -398,8 +402,8 @@ fn alloc_windows(
     let Some(committed_base) = NonNull::new(committed) else {
         let errno = crate::windows::WinError::last().to_errno();
         // SAFETY: release our entire reservation on commit failure.
-        unsafe { VirtualFree(reserve_base.as_ptr(), 0, MEM_RELEASE) }
-            .ok().map_err(|error| BulkError::Os { op: BulkOp::SlabAlloc, errno: error.to_errno() })?;
+        unsafe { virtual_free(reserve_base, MemFree::Release) }
+            .map_err(|error| BulkError::Os { op: BulkOp::SlabAlloc, errno: error.to_errno() })?;
         return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     };
     Ok((reserve_base, committed_base.cast::<u8>()))

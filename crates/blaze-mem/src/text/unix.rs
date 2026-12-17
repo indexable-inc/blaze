@@ -46,12 +46,6 @@ impl<A: Allocator> OsString<A> {
         OsString { bytes }
     }
 
-    /// Any bytes: on unix every byte string is an `OsStr`.
-    #[inline]
-    pub fn from_bytes(bytes: Vec<u8, A>) -> OsString<A> {
-        OsString { bytes }
-    }
-
     #[inline]
     pub fn as_os_str(&self) -> &OsStr {
         OsStr::from_bytes(&self.bytes)
@@ -97,11 +91,6 @@ impl<A: Allocator> OsString<A> {
     #[inline]
     pub fn allocator(&self) -> &A {
         self.bytes.allocator()
-    }
-
-    #[inline]
-    pub fn into_bytes(self) -> Vec<u8, A> {
-        self.bytes
     }
 
     /// The same bytes as a path.
@@ -388,11 +377,6 @@ impl<A: Allocator> PathBuf<A> {
         }
         self.bytes.extend_from_slice(bytes);
     }
-
-    #[inline]
-    pub fn into_bytes(self) -> Vec<u8, A> {
-        self.bytes
-    }
 }
 
 impl<A: Allocator> From<String<A>> for PathBuf<A> {
@@ -517,7 +501,7 @@ mod tests {
         let mut theirs = PathBuf::from_path_in("/a", &buffer);
         theirs.push("b");
         assert_eq!(path.as_host_path().as_bytes(), theirs.as_os_str().as_encoded_bytes());
-        assert_eq!(path.as_rooted().ok().map(|rooted| rooted.as_bytes()), Some(&b"/a/b"[..]));
+        assert!(path.as_rooted().is_ok_and(|rooted| rooted.as_bytes() == b"/a/b"));
         path.push_host(HostPath::from_text("/root"));
         assert_eq!(path.as_host_path().as_bytes(), b"/root");
         let relative = PathBuf::from_host_path_in(HostPath::from_text("x"), &buffer);

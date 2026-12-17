@@ -153,8 +153,8 @@ impl<T> Column<T> {
                 .ok_or_else(|| self.exhausted(start.saturating_add(count)))?;
             let block = Block {
                 column: self.id,
-                next: u32::try_from(start).map_err(|_| self.exhausted(start))?,
-                end: u32::try_from(end).map_err(|_| self.exhausted(end))?,
+                next: u32::try_from(start).map_err(|_overflow| self.exhausted(start))?,
+                end: u32::try_from(end).map_err(|_overflow| self.exhausted(end))?,
             };
             // A single push cannot return a retryable block on commit failure. Prepare
             // its pages first. Losing the CAS only leaves those pages warm for the winner.

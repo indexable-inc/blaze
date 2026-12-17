@@ -167,8 +167,7 @@ pub(crate) fn choose(value: Option<&[u8]>) -> Result<Pages, OsError> {
 #[cold]
 pub fn choice(value: Option<&[u8]>) -> Result<HugeChoice, OsError> {
     let Some(value) = value else { return Ok(HugeChoice::UNSET) };
-    match core::str::from_utf8(value).ok().and_then(HugeChoice::from_setting) {
-        Some(choice) => Ok(choice),
-        None => Err(OsError::HugeSetting { value: SettingText::of(value) }),
-    }
+    let invalid = || OsError::HugeSetting { value: SettingText::of(value) };
+    let setting = core::str::from_utf8(value).map_err(|_invalid_utf8| invalid())?;
+    HugeChoice::from_setting(setting).ok_or_else(invalid)
 }

@@ -120,8 +120,9 @@ pub fn abandoned_on_thread() -> Abandoned {
 pub(super) fn report(tag: crate::Tag, abandoned: Abandoned) {
     if abandoned.growths != 0 {
         crate::tag::frame_abandoned(tag, abandoned.growths, abandoned.bytes);
-        // A thread being torn down has no sum left to add to.
-        _ = ON_THREAD.try_with(|it| it.set(it.get().plus(abandoned)));
+        if let Err(_destroyed) = ON_THREAD.try_with(|it| it.set(it.get().plus(abandoned))) {
+            // The tag total above survives teardown of the thread's counter.
+        }
     }
 }
 

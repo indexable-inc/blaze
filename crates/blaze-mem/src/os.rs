@@ -139,7 +139,7 @@ fn query_page_size() -> Result<usize, PageSizeError> {
     }
     // SAFETY: getpagesize takes no arguments and reads process configuration.
     usize::try_from(unsafe { getpagesize() })
-        .map_err(|_| PageSizeError::Invalid { field: "page_size" })
+        .map_err(|_negative| PageSizeError::Invalid { field: "page_size" })
 }
 
 /// Windows' page is 4 KB on every architecture it runs blaze on (x86-64, arm64); without
@@ -397,7 +397,9 @@ fn advise_pages(ptr: NonNull<u8>, bytes: usize, huge: bool) {
     let advice = if huge { Advice::HugePage } else { Advice::NoHugePage };
     // SAFETY: both huge-page hints preserve all bytes and permissions, even
     // when the kernel refuses the hint. Neither discards the caller's data.
-    let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, advice) });
+    if let Err(_errno) = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, advice) }) {
+        // The mapping remains usable under the host's default page policy.
+    }
 }
 
 /// Keeps `[ptr, ptr + bytes)`, a mapping its caller made outside a region (a fiber's stack),
@@ -607,7 +609,8 @@ fn whole(bytes: usize) -> OsResult<core::alloc::Layout> {
     if bytes == 0 {
         return Err(OsError::Overflow { bytes });
     }
-    core::alloc::Layout::from_size_align(bytes, RESERVE_ALIGN).map_err(|_| OsError::Overflow { bytes })
+    core::alloc::Layout::from_size_align(bytes, RESERVE_ALIGN)
+        .map_err(|_invalid_layout| OsError::Overflow { bytes })
 }
 
 /// Makes `[ptr, ptr + bytes)` readable and writable. On Linux and macOS it is already
@@ -796,7 +799,9 @@ pub(crate) unsafe fn commit_reserved(
 pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
     // SAFETY: the caller says the range is committed memory of ours; collapsing copies its
     // pages into one, keeping every byte, while other threads may read and write it.
-    let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, Advice::Collapse) });
+    if let Err(_errno) = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, Advice::Collapse) }) {
+        // The committed base pages still serve this range. The kernel may coalesce them later.
+    }
 }
 
 /// # Safety

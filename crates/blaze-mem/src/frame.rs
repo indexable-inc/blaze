@@ -946,7 +946,10 @@ impl Frame {
             .and_then(|it| it.checked_add(layout.size()))
             .ok_or(MemError::TooLarge { tag, what: "a frame allocation", wanted: layout.size() })?;
         let pooled = if self.task {
-            SHELF_OF.try_with(|shelf| shelf.take_span(need)).ok().flatten()
+            match SHELF_OF.try_with(|shelf| shelf.take_span(need)) {
+                Ok(span) => span,
+                Err(_destroyed) => None, // No cached span is available during TLS teardown.
+            }
         } else {
             take_pooled_span(need)
         };
@@ -1357,9 +1360,10 @@ impl Frame {
         }
         if header(current).span.is_some() {
             let in_use = self.cursor.get().addr() - current.addr();
-            // This span still holds live allocations. On refusal keep it and let
-            // change_span account for the actual committed prefix, even on partial discard.
-            _ = self.change_span(current, |region| region.discard_after(in_use.max(HEADER)));
+            if let Err(_refused) = self.change_span(current, |region| region.discard_after(in_use.max(HEADER))) {
+                // Live allocations pin the span. change_span accounts for the actual
+                // committed prefix even when the kernel discards only part of the tail.
+            }
         }
     }
 
@@ -2098,7 +2102,9 @@ pub fn trim_span_pool() {
 /// with the size its pool was handed ([`ShelfSize::for_threads`] of the pool's workers). What
 /// the shelf keeps past the size goes to the process's pools now.
 pub fn size_shelf(size: ShelfSize) {
-    _ = SHELF_OF.try_with(|shelf| shelf.resize(size));
+    if let Err(_destroyed) = SHELF_OF.try_with(|shelf| shelf.resize(size)) {
+        // TLS teardown has already released the shelf.
+    }
 }
 
 impl Shelf {
@@ -2606,25 +2612,28 @@ fn begin_task() -> (*const Frame, usize, u64) {
 
 #[inline(never)]
 fn enter_task(frame: &Frame, below: usize) {
-    _ = STACK.try_with(|stack| {
+    if let Err(_destroyed) = STACK.try_with(|stack| {
         stack.current.set(frame);
         stack.below.set(below);
-    });
+    }) {
+        // During TLS teardown begin_task assigned a standalone id without an enclosing stack.
+    }
 }
 
 /// `frame`'s task ended on this thread: `outer` is innermost again, and the thread's peak is
 /// at least `held`.
 #[inline(never)]
 fn end_task(frame: &Frame, outer: *const Frame, outer_below: usize, held: usize) {
-    // A thread being torn down has no stack left to put back.
-    _ = STACK.try_with(|stack| {
+    if let Err(_destroyed) = STACK.try_with(|stack| {
         frame.ended_on.set(ptr::from_ref(stack).addr());
         stack.current.set(outer);
         stack.below.set(outer_below);
         if held > stack.peak.get() {
             stack.peak.set(held);
         }
-    });
+    }) {
+        // A thread being torn down has no stack left to restore.
+    }
 }
 
 /// Runs `f` with the frame of the innermost [`task`] the calling thread is in: for code a task
@@ -2734,8 +2743,9 @@ pub fn heap_of<R>(tag: Tag, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Tag>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            // During TLS destruction the stack is already gone and needs no restoration.
-            let _ = STACK.try_with(|stack| stack.heap.set(self.0));
+            if let Err(_destroyed) = STACK.try_with(|stack| stack.heap.set(self.0)) {
+                // During TLS destruction the stack is already gone and needs no restoration.
+            }
         }
     }
     let _restore = Restore(STACK.try_with(|stack| stack.heap.replace(Some(tag))).unwrap_or(None));
@@ -2805,7 +2815,9 @@ fn thread_peak() -> usize {
 
 #[inline(never)]
 fn set_thread_peak(peak: usize) {
-    _ = STACK.try_with(|stack| stack.peak.set(peak));
+    if let Err(_destroyed) = STACK.try_with(|stack| stack.peak.set(peak)) {
+        // No thread peak survives TLS teardown.
+    }
 }
 
 /// Blocks of frame memory (chunks and spans) the calling thread keeps warm for its next tasks.
@@ -2822,13 +2834,17 @@ pub fn spare_bytes() -> usize {
 /// Trims the frame memory the calling thread keeps warm to `keep` bytes, the rest given back
 /// to the kernel: what a worker does when it goes idle after a burst.
 pub fn trim_spare(keep: usize) {
-    _ = SHELF_OF.try_with(|shelf| shelf.trim(keep));
+    if let Err(_destroyed) = SHELF_OF.try_with(|shelf| shelf.trim(keep)) {
+        // TLS teardown already released the cached blocks.
+    }
 }
 
 /// Gives back pages of the calling thread's warm frame memory without unmapping spans: chunks go
 /// cold to the chunk cache and spans move to the cold span pool (decommitted to one granule).
 pub fn cool_spare() {
-    _ = SHELF_OF.try_with(Shelf::cool);
+    if let Err(_destroyed) = SHELF_OF.try_with(Shelf::cool) {
+        // TLS teardown already released the cached blocks.
+    }
 }
 
 /// Settles any pending process-wide trim/cool request ([`settle_spare`]) and then cools this
@@ -2868,11 +2884,12 @@ pub fn ask_spare_trim() {
 pub fn ask_spare_cool() {
     // Wrapping increment of the low 32-bit cool counter without carrying into the high 32 bits.
     // The closure always returns Some, so fetch_update retries contention until it succeeds.
-    let _ = SPARE_TRIMS.0.fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+    let updated = SPARE_TRIMS.0.fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
         let hi = cur & !0xFFFF_FFFFu64;
         let lo = (cur & 0xFFFF_FFFFu64).wrapping_add(1) & 0xFFFF_FFFFu64;
         Some(hi | lo)
     });
+    debug_assert!(updated.is_ok(), "the cool counter update always requests a write");
 }
 
 /// Gives the calling thread's warm frame memory back if [`ask_spare_trim`] or [`ask_spare_cool`]
@@ -2904,18 +2921,11 @@ pub fn settle_spare() -> bool {
 /// The items of `items` in a vector in `frame`, its room the iterator's lower bound to start:
 /// `bumpalo`'s `Vec::from_iter_in`.
 #[inline]
-pub fn collect<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> blaze_own::Vec<T, &'f Frame> {
-    let items = items.into_iter();
-    let mut out = blaze_own::Vec::with_capacity_in(items.size_hint().0, frame);
-    out.extend(items);
-    out
-}
-
-/// A copy of `text` in `frame`, to grow: `bumpalo`'s `String::from_str_in`. For finished text
-/// that won't grow, [`Frame::alloc_str`]; for formatting, [`format_in!`](crate::format_in).
-#[inline]
-pub fn string<'f>(frame: &'f Frame, text: &str) -> crate::text::String<&'f Frame> {
-    crate::text::String::from_str_in(text, frame)
+pub fn collect<'f, T: 'f>(
+    frame: &'f Frame,
+    items: impl IntoIterator<Item = T> + 'f,
+) -> impl core::ops::Deref<Target = blaze_own::cap::Vec<T>> + 'f {
+    crate::arena::collect_in(frame.arena(), items)
 }
 
 /// A copy of `path` in `frame`, to push onto or pop (unix only, [`crate::text`]).

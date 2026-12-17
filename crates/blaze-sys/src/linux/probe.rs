@@ -908,10 +908,11 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // Fallback on an early return. Drop cannot report a secondary error.
         // SAFETY: the mapping is this value's, made in `new`, and nothing points into it past
         // its drop.
-        _ = unsafe { munmap(self.at, self.len) };
+        if let Err(_errno) = unsafe { munmap(self.at, self.len) } {
+            // Early-return cleanup cannot report a secondary error or safely retry an unmap.
+        }
     }
 }
 

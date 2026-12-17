@@ -182,7 +182,7 @@ impl Socket {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn as_handle(self) -> Handle {
-        Handle(self.0 as *mut c_void)
+        Handle(core::ptr::without_provenance_mut(self.0))
     }
 }
 

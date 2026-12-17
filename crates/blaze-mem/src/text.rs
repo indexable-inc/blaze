@@ -3,7 +3,7 @@
 //! [`Frame`](crate::Frame) (`String<&Frame>`) or its request's
 //! [`ArenaLocal`](crate::ArenaLocal) rather than on the global heap. std's `String`,
 //! `OsString` and `PathBuf` take no allocator. [`format_in!`](crate::format_in) is `format!`
-//! into an allocator; [`frame::string`](crate::frame::string), [`frame::path`](crate::frame::path)
+//! into an allocator. [`String::from_str_in`], [`frame::path`](crate::frame::path)
 //! and [`frame::os_string`](crate::frame::os_string) make one in a frame.
 //!
 //! [`String`] is `blaze_own`'s, over `blaze_own::Vec<u8, A>`, re-exported here: text has one

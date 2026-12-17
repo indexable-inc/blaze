@@ -155,6 +155,31 @@
         "crates/blaze-mem/src/tests.rs",
         "crates/blaze-mem/src/text.rs"
       ]
+    },
+    {
+      "lane": "H409",
+      "severity": "P2",
+      "summary": "Use guarded capability vectors for frame and arena collection and make memory failures explicit.",
+      "mechanism": "Migrate frame::collect and ArenaLocal::keep and remove three uncalled Unix vector conversions. Remove the test-only frame::string helper. Keep RegionVec exported for blaze-core and retain the scratch buffers used by syntax, parser and blaze-core. Match all 23 Tag indices. Name payload-free conversion failures, retain the requested size and allocation context, and handle TLS teardown, counter updates and advisory failures. Source counts including tests cover eligible internal legacy Vec signatures 5→0, numeric and pointer as casts 1→0, macro_rules! definitions 3→3, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 6→0, ignored Result sites using let _ = 6→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-mem/src/append.rs",
+        "crates/blaze-mem/src/arena.rs",
+        "crates/blaze-mem/src/blocks/tests.rs",
+        "crates/blaze-mem/src/bound.rs",
+        "crates/blaze-mem/src/column.rs",
+        "crates/blaze-mem/src/frame.rs",
+        "crates/blaze-mem/src/frame/grow.rs",
+        "crates/blaze-mem/src/handle.rs",
+        "crates/blaze-mem/src/huge.rs",
+        "crates/blaze-mem/src/model.rs",
+        "crates/blaze-mem/src/os.rs",
+        "crates/blaze-mem/src/root.rs",
+        "crates/blaze-mem/src/scratch.rs",
+        "crates/blaze-mem/src/tag.rs",
+        "crates/blaze-mem/src/tests.rs",
+        "crates/blaze-mem/src/text.rs",
+        "crates/blaze-mem/src/text/unix.rs"
+      ]
     }
   ],
   "open": [],

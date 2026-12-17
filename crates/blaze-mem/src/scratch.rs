@@ -184,12 +184,16 @@ macro_rules! shelves {
                 }
 
                 fn unshelve() -> Option<Self> {
-                    $shelf.try_with(|shelf| shelf.borrow_mut().take()).ok().flatten()
+                    match $shelf.try_with(|shelf| shelf.borrow_mut().take()) {
+                        Ok(buffer) => buffer,
+                        Err(_destroyed) => None, // No shelf remains during thread teardown.
+                    }
                 }
 
                 fn shelve(self) {
-                    // A thread that is ending: the buffer is freed.
-                    let _ = $shelf.try_with(|shelf| shelf.borrow_mut().give(self));
+                    if let Err(_destroyed) = $shelf.try_with(|shelf| shelf.borrow_mut().give(self)) {
+                        // TLS teardown drops the unused closure and frees its buffer.
+                    }
                 }
             }
 
@@ -238,12 +242,16 @@ impl Shelved for PathBuf {
     }
 
     fn unshelve() -> Option<Self> {
-        PATHS.try_with(|shelf| shelf.borrow_mut().take()).ok().flatten()
+        match PATHS.try_with(|shelf| shelf.borrow_mut().take()) {
+            Ok(path) => path,
+            Err(_destroyed) => None, // No shelf remains during thread teardown.
+        }
     }
 
     fn shelve(self) {
-        // A thread that is ending: the buffer is freed.
-        let _ = PATHS.try_with(|shelf| shelf.borrow_mut().give(self));
+        if let Err(_destroyed) = PATHS.try_with(|shelf| shelf.borrow_mut().give(self)) {
+            // TLS teardown drops the unused closure and frees its path.
+        }
     }
 }
 
