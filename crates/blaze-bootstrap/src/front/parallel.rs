@@ -5,7 +5,7 @@
 use super::{
     Alloc, BodyBuildAdts, BodyConsts, BootstrapWorld, Buffer, BuildAbi, Built, Bump, FixedState,
     FnSig, FnTrait, Instance, InstanceKey, ItemKey, LangItem, List, Map, MapOpts, Name, PNode,
-    PTy, PTys, PortableTys, Subst, Vec, VtableRef, build, build_builtin_clone, build_closure,
+    PTy, PTys, PortableTys, Subst, Vec, VtableRef, arguments, build_builtin_clone,
     build_ctor_fn, build_drop_glue, build_fn_shim, build_table_helper, closure_of, coroutines,
     fn_trait_of_item, holds, instance_key, item_symbol_id, pointer_candidate, ready_constants,
 };
@@ -177,14 +177,14 @@ fn lower<'s, 'a>(
             let source = if matches!(slot.job, Job::DropGlue) { None } else { Some(&zir) };
             let adts = BodyBuildAdts::new(world, owner, source, constants, bump);
             let mut subst = Subst { args: params, ground: &mut ground, scratch };
-            let bv = entry.body_view();
             let built = match slot.job {
-                Job::Ordinary => build(&bv, &entry.checked, &sig, &mut subst, &adts, scratch),
-                Job::Closure(cl, which) => build_closure(&bv, &entry.checked, cl.ordinal, which,
+                Job::Ordinary => arguments::build(entry, &sig, &mut subst, &adts, scratch),
+                Job::Closure(cl, which) => arguments::build_closure(entry, cl.ordinal, which,
                     &sig, &mut subst, &adts, scratch),
-                Job::Outline(target) => blaze_build::build_mono_outline(&bv, &entry.checked,
-                    &sig, target, &mut subst, &adts, scratch),
-                Job::DropGlue => build_drop_glue(&bv, &entry.checked, &sig, &mut subst, &adts, scratch),
+                Job::Outline(target) => arguments::build_mono_outline(entry, &sig, target,
+                    &mut subst, &adts, scratch),
+                Job::DropGlue => build_drop_glue(&entry.body_view(), &entry.checked, &sig,
+                    &mut subst, &adts, scratch),
                 Job::Table | Job::Constructor(_) | Job::FnShim(_) | Job::CloneGlue => return None,
             }.ok()?;
             adts.finish(built)

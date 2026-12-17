@@ -21,7 +21,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_scope::names::{PathError, Resolved, Why, Written};
 use blaze_scope::resolve::{At, CrateNames, Names};
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
+use blaze_ty::effect_ty::EffectSet;
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver};
+use blaze_typeck::typed_body::const_eval_seam::ConstUsingCaps;
 use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
 use blaze_typeck::{
     Abi, DiscrRepr, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PClause,
@@ -75,13 +77,14 @@ pub fn item_symbol_id(item: ItemKey) -> ContentId {
 /// definitions at file scope, once per file containing a candidate.
 pub(crate) fn free_function_starts<'a>(
     text: &str,
+    edition: blaze_surface::Edition,
     alloc: Alloc<'a>,
 ) -> Map<u32, (), FixedState, Alloc<'a>> {
     let mut starts = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     if text.len() > crate::index(u32::MAX) {
         return starts;
     }
-    let lex = parser::LexedStr::new(parser::Edition::Edition2024, text);
+    let lex = parser::LexedStr::new(blaze_zir::parser_edition(edition), text);
     if lex.errors().next().is_some() {
         return starts;
     }
@@ -121,11 +124,11 @@ pub(crate) fn free_function_starts<'a>(
 /// sole (implicitly Sized) parameter behind a pointer on both sides, and
 /// verify the lowered body separately. Reject all attributes, bounds, parent
 /// references, const parameters, casts, adjustments and calls.
-pub(crate) fn pointer_identity(text: &str) -> Option<bool> {
+pub(crate) fn pointer_identity(text: &str, edition: blaze_surface::Edition) -> Option<bool> {
     if text.len() > 1024 {
         return None;
     }
-    let lex = parser::LexedStr::new(parser::Edition::Edition2024, text);
+    let lex = parser::LexedStr::new(blaze_zir::parser_edition(edition), text);
     if lex.errors().next().is_some() {
         return None;
     }
@@ -174,23 +177,28 @@ pub(crate) fn pointer_identity(text: &str) -> Option<bool> {
 fn shape_identity_requires_the_complete_definition() {
     let arena = blaze_own::HeapArena::new();
     let text = "impl<const N: usize> C<N> { fn id<T>(x: &T) -> &T { x } } fn yes<T>(x: &T) -> &T { x }";
-    let starts = free_function_starts(text, arena.alloc());
+    let edition = blaze_surface::Edition::E2021;
+    let starts = free_function_starts(text, edition, arena.alloc());
+    let classify = |source: &str| pointer_identity(source, edition);
+    let legacy = "fn gen<T>(x: &T) -> &T { x }";
+    assert_eq!(classify(legacy), Some(true));
+    assert_eq!(pointer_identity(legacy, blaze_surface::Edition::E2024), None);
     let offset = |position: Option<usize>| {
         let start = crate::must_some(position, "locate function in fixture");
         crate::must_ok(u32::try_from(start), "function offset fits u32")
     };
     assert!(starts.get(&offset(text.find("fn id"))).is_none());
     assert!(starts.get(&offset(text.find("fn yes"))).is_some());
-    assert_eq!(pointer_identity("fn id<T>(x: *const T) -> *const T { x }"), Some(false));
-    assert_eq!(pointer_identity("fn id<A>(p: &A) -> &A { /* } */ p }"), Some(true));
-    assert_eq!(pointer_identity("pub fn id<A>(p: &A) -> &A { p }"), None);
-    assert_eq!(pointer_identity("fn main<A>(p: &A) -> &A { p }"), None);
-    assert_eq!(pointer_identity("fn id<A>(p: &A) -> &A { p } /*"), None);
-    assert_eq!(pointer_identity("fn id<0>(p: &0) -> &0 { p }"), None);
-    assert_eq!(pointer_identity("fn id<A>(p: &A) - > &A { p }"), None);
-    assert_eq!(pointer_identity("fn id<T, const N: usize>(x: &T) -> &T { x }"), None);
-    assert_eq!(pointer_identity("fn id<T>(x: &T) -> &T { x.clone() }"), None);
-    assert_eq!(pointer_identity("#[track_caller] fn id<T>(x: &T) -> &T { x }"), None);
+    assert_eq!(classify("fn id<T>(x: *const T) -> *const T { x }"), Some(false));
+    assert_eq!(classify("fn id<A>(p: &A) -> &A { /* } */ p }"), Some(true));
+    assert_eq!(classify("pub fn id<A>(p: &A) -> &A { p }"), None);
+    assert_eq!(classify("fn main<A>(p: &A) -> &A { p }"), None);
+    assert_eq!(classify("fn id<A>(p: &A) -> &A { p } /*"), None);
+    assert_eq!(classify("fn id<0>(p: &0) -> &0 { p }"), None);
+    assert_eq!(classify("fn id<A>(p: &A) - > &A { p }"), None);
+    assert_eq!(classify("fn id<T, const N: usize>(x: &T) -> &T { x }"), None);
+    assert_eq!(classify("fn id<T>(x: &T) -> &T { x.clone() }"), None);
+    assert_eq!(classify("#[track_caller] fn id<T>(x: &T) -> &T { x }"), None);
     for text in [
         "#[track_caller] fn id<T>(x: &T) -> &T { x }",
         "#[no_mangle] fn id<T>(x: &T) -> &T { x }",
@@ -203,7 +211,7 @@ fn shape_identity_requires_the_complete_definition() {
         "fn outer() { let x = 1; fn id<T>(x: &T) -> &T { x } }",
         "m! { fn id<T>(x: &T) -> &T { x } }",
     ] {
-        let starts = free_function_starts(text, arena.alloc());
+        let starts = free_function_starts(text, edition, arena.alloc());
         assert!(starts.get(&offset(text.find("fn id"))).is_none(), "{text}");
     }
 }
@@ -246,6 +254,13 @@ struct ParamBounds<'a> {
 /// Lifetimes are omitted from portable parameter indices (matching `blaze-typeck`'s erased-region
 /// `Param(i)` / `ConstParam(i)` convention).
 pub struct ParamScope<'a> {
+    // The portable FnPtrHeader carries only ABI, safety and variadic status.
+    // Key bounds by written type, since equal portable types can differ here.
+    pointer_bounds: Map<u32, EffectSet, FixedState, Alloc<'a>>,
+    // Only signature roots have storage for a pointer contract.
+    in_component: bool,
+    // Aggregate pointer and item diagnostics while lowering a signature.
+    pub(crate) effect_marks: Option<crate::effects::Marks>,
     entries: Buffer<'a, ParamEntry>,
     by_name: Map<Name, usize, FixedState, Alloc<'a>>,
     bounds: Buffer<'a, ParamBounds<'a>>,
@@ -262,6 +277,7 @@ pub struct ParamScope<'a> {
     pub self_trait: Option<ItemKey>,
     /// Inside an impl the trait's arguments are not the impl's generic parameters.
     pub self_impl: Option<(ItemKey, List)>,
+    pub const_container: Option<ConstContainer<'a>>,
     pub body_owner: Option<ItemKey>,
     /// Scope's original declaration, including for a synthetic anonymous constant.
     pub macro_owner: Option<ScopeItemKey>,
@@ -277,9 +293,150 @@ pub struct ParamScope<'a> {
     pub const_params: Buffer<'a, (u32, PTy)>,
 }
 
+/// Follow the same substitutions as portable alias expansion, stopping at
+/// a written override or a concrete default. Each step consumes an earlier
+/// declaration, even when several defaults forward the same argument.
+fn pointer_source(
+    tys: PTys<'_>, defaults: &[Option<PTy>], mut slot: u32, written: usize,
+) -> Result<u32, Refused> {
+    while crate::index(slot) >= written {
+        let Some(&Some(default)) = defaults.get(crate::index(slot)) else { break };
+        let PNode::Param(previous) = tys.node(default)? else { break };
+        if previous >= slot {
+            return Err(Refused::Form {
+                what: "alias default depends on a non-earlier parameter", range: Default::default(),
+            });
+        }
+        slot = previous;
+    }
+    Ok(slot)
+}
+
+// A selected default may embed an earlier slot through other defaults.
+fn default_uses_slot(
+    tys: PTys<'_>, defaults: &[Option<PTy>], root: PTy, written: usize, slot: usize,
+) -> Result<bool, Refused> {
+    let scratch = blaze_own::HeapArena::new();
+    let alloc = scratch.alloc();
+    let mut work = Buffer::from_slice_in(&[root], alloc);
+    let mut seen: Map<PTy, (), FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+    while let Some(ty) = work.pop() {
+        if seen.insert(ty, ()).is_some() { continue; }
+        let node = tys.node(ty)?;
+        if let PNode::Param(param) = node {
+            let index = crate::index(param);
+            if index == slot { return Ok(true); }
+            if index >= written {
+                if let Some(&Some(default)) = defaults.get(index) {
+                    work.push(default);
+                }
+            }
+        } else {
+            tys.children_of(node, &mut work)?;
+        }
+    }
+    Ok(false)
+}
+
 impl<'a> ParamScope<'a> {
+    pub(crate) fn pointer_bound(&self, tid: TypeId) -> Option<EffectSet> {
+        if self.pointer_bounds.is_empty() { return None; }
+        self.pointer_bounds.get(&tid.0).copied()
+    }
+
+    fn nested_pointer(&mut self, view: &ZirBodyView<'_>, tid: TypeId) -> Result<(), Refused> {
+        let range = view.site(view.type_range(tid)?)?;
+        Err(self.effect_marks.get_or_insert_with(Default::default).nested_pointer_bound(range))
+    }
+
+    fn check_pointer_bound(&mut self, view: &ZirBodyView<'_>, tid: TypeId) -> Result<(), Refused> {
+        if self.in_component {
+            return self.nested_pointer(view, tid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_pointer_bounds(&mut self) {
+        if !self.pointer_bounds.is_empty() {
+            self.pointer_bounds.clear();
+        }
+        self.effect_marks = Some(crate::effects::Marks::default());
+    }
+
+    pub(crate) fn output_pointer_bound(&self, view: &ZirBodyView<'_>) -> Option<EffectSet> {
+        view.head_opt(head::TY).and_then(|id| self.pointer_bound(TypeId(id)))
+    }
+
+    fn check_generic_bound(
+        &mut self, view: &ZirBodyView<'_>, tid: TypeId, owner: Option<ItemKey>, ctx: &dyn LowerContext<'a>,
+    ) -> Result<(), Refused> {
+        if self.pointer_bound(tid).is_some()
+            && !owner.and_then(|key| ctx.items().get(&key))
+                .is_some_and(|i| i.detail == ItemDetail::TypeAlias && i.container.is_none())
+        {
+            return self.nested_pointer(view, tid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alias_pointer_bound(
+        &mut self, view: &ZirBodyView<'_>, tys: PTys<'_>, ty: PTy, defaults: &[Option<PTy>],
+    ) -> Result<Option<EffectSet>, Refused> {
+        if self.pointer_bounds.is_empty() { return Ok(None); }
+        let bound = self.output_pointer_bound(view);
+        self.substitution_bound(view, tys, ty, defaults, None, 0, bound)
+    }
+
+    // At declaration time inspect concrete defaults. At use time inspect the
+    // written overrides, retaining the declaration bound only for omitted slots.
+    fn substitution_bound(
+        &mut self, view: &ZirBodyView<'_>, tys: PTys<'_>, ty: PTy, defaults: &[Option<PTy>],
+        args: Option<List>, written: usize, mut bound: Option<EffectSet>,
+    ) -> Result<Option<EffectSet>, Refused> {
+        let selected = if let PNode::Param(param) = tys.node(ty)? {
+            Some(crate::index(pointer_source(tys, defaults, param, written)?))
+        } else {
+            None
+        };
+        let mut index = 0;
+        for &row in view.rows(args.unwrap_or_else(|| view.list(head::GENERICS)))? {
+            let input = if args.is_some() {
+                match GenericArg::decode(row)? {
+                    GenericArg::Type(id) => Some(id),
+                    GenericArg::Const(_) => None,
+                    GenericArg::Lifetime(_) | GenericArg::AssocType { .. }
+                    | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => continue,
+                }
+            } else {
+                match GenericParam::decode(row)? {
+                    GenericParam::Lifetime { .. } => continue,
+                    GenericParam::Type { default, .. } => default,
+                    GenericParam::Const { .. } => None,
+                }
+            };
+            let slot = index;
+            index += 1;
+            let row_bound = input.and_then(|id| self.pointer_bound(id));
+            if selected == Some(slot) {
+                bound = row_bound;
+            } else if let (Some(id), Some(_)) = (input, row_bound) {
+                if let Some(root) = selected {
+                    if root < written || slot >= root { continue; }
+                    let Some(&Some(default)) = defaults.get(root) else { continue };
+                    if !default_uses_slot(tys, defaults, default, written, slot)? { continue; }
+                }
+                self.nested_pointer(view, id)?;
+            }
+        }
+        Ok(bound)
+    }
+
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
+            pointer_bounds: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            in_component: false,
+            effect_marks: None,
             entries: Buffer::new_in(alloc),
             by_name: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             bounds: Buffer::new_in(alloc),
@@ -290,6 +447,7 @@ impl<'a> ParamScope<'a> {
             self_ty: None,
             self_trait: None,
             self_impl: None,
+            const_container: None,
             body_owner: None,
             macro_owner: None,
             body_modules: Buffer::new_in(alloc),
@@ -520,10 +678,10 @@ pub trait LowerContext<'n> {
     fn defer_const_param(&self, item: ItemKey, index: u32) -> bool;
     fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)>;
     fn type_defaults(&self, item: ItemKey) -> Option<(&[Option<PTy>], Option<PTys<'_>>)>;
-    /// Returns `(generics, aliased_ty, source_tys)`. When `source_tys` is `None`, `aliased_ty`
+    /// Returns `(generics, aliased_ty, source_tys, pointer_bound)`. When `source_tys` is `None`, `aliased_ty`
     /// already lives in the caller's target `PortableTys` and can be substituted in place via
     /// `tys.subst(...)`; when `Some(src)`, `tys.copy_from(src, ...)` is used instead.
-    fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>)>;
+    fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>, Option<EffectSet>)>;
     fn trait_alias(&self, item: ItemKey) -> Option<(u32, &[PClause], Option<PTys<'_>>)>;
     fn trait_is_auto(&self, trait_: ItemKey) -> bool;
     fn direct_supers(&self, trait_: ItemKey) -> Option<(&[blaze_build::vtable::ObjectSuper], Option<PTys<'_>>)>;
@@ -557,7 +715,7 @@ pub fn collect_generic_params<'n>(
             GenericParam::Const { name, ty, .. } => {
                 let text = view.name_text(name)?;
                 let idx = scope.reserve_declared();
-                let cty = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                let cty = lower_component(view, ty, module, ctx, scope, None, tys, alloc)?;
                 scope.push_entry(ParamEntry {
                     name: Name::of(text),
                     index: idx,
@@ -588,7 +746,11 @@ pub fn lower_generic_defaults<'n>(
             GenericParam::Lifetime { .. } => {}
             GenericParam::Type { default, .. } => {
                 let lowered = match default {
-                    Some(tid) => Some(lower_type_ref(view, tid, module, ctx, scope, None, tys, alloc)?),
+                    Some(tid) => {
+                        let ty = lower_type_ref(view, tid, module, ctx, scope, None, tys, alloc)?;
+                        scope.check_generic_bound(view, tid, scope.signature_owner, ctx)?;
+                        Some(ty)
+                    }
                     None => None,
                 };
                 defaults.push(lowered);
@@ -658,7 +820,7 @@ pub fn lower_predicates<'n>(
                         }
                     }
                 }
-                let subj = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                let subj = lower_component(view, ty, module, ctx, scope, None, tys, alloc)?;
                 let PNode::Param(index) = tys.view().node(subj)? else { continue };
                 if index < scope.parent_count || index >= scope.total_count() {
                     continue;
@@ -723,7 +885,7 @@ pub fn lower_predicates<'n>(
             let pred = WherePred::decode(node)?;
             match pred {
                 WherePred::Type { ty, bounds, .. } => {
-                    let subj = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                    let subj = lower_component(view, ty, module, ctx, scope, None, tys, alloc)?;
                     lower_bound_list(
                         view,
                         subj,
@@ -745,7 +907,7 @@ pub fn lower_predicates<'n>(
                 }
                 WherePred::ForFields { container, bounds, .. } => {
                     let cont_ty =
-                        lower_type_ref(view, container, module, ctx, scope, None, tys, alloc)?;
+                        lower_component(view, container, module, ctx, scope, None, tys, alloc)?;
                     lower_for_fields_bounds(
                         view,
                         cont_ty,
@@ -1047,7 +1209,7 @@ fn lower_trait_bound_path<'n>(
             let arg_rows = view.rows(last_seg.args)?;
             for &an in arg_rows {
                 if let GenericArg::Type(t) = GenericArg::decode(an)? {
-                    inputs.push(lower_type_ref(view, t, module, ctx, scope, None, tys, alloc)?);
+                    inputs.push(lower_component(view, t, module, ctx, scope, None, tys, alloc)?);
                 }
             }
         }
@@ -1061,7 +1223,7 @@ fn lower_trait_bound_path<'n>(
         push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, range)?;
 
         let out_ty = match last_seg.ty {
-            Some(ret) => lower_type_ref(view, ret, module, ctx, scope, None, tys, alloc)?,
+            Some(ret) => lower_component(view, ret, module, ctx, scope, None, tys, alloc)?,
             None => {
                 let unit = tys.intern_list(&[])?;
                 tys.intern(PNode::Tuple(unit))?
@@ -1113,7 +1275,7 @@ fn lower_trait_bound_path<'n>(
             match GenericArg::decode(an)? {
                 GenericArg::AssocType { name, args: gat_args, ty } => {
                     let assoc_name = Name::of(view.name_text(name)?);
-                    let term = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                    let term = lower_component(view, ty, module, ctx, scope, None, tys, alloc)?;
                     let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
                         .unwrap_or((trait_, trait_args));
                     let proj_args = append_gat_args(
@@ -1475,12 +1637,14 @@ pub fn collect_positional_generic_args<'n>(
                     if expected.is_some() {
                         if let TypeRef::Path(pid) = view.ty(t)? {
                             out.push(lower_path_type(
-                                view, pid, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc, expected,
+                                view, t, pid, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc, expected,
                             )?);
+                            scope.check_generic_bound(view, t, None, ctx)?;
                             continue;
                         }
                     }
                     out.push(lower_type_ref(view, t, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc)?);
+                    scope.check_generic_bound(view, t, declaration, ctx)?;
                 }
                 GenericArg::Const(c) => {
                     out.push(match expected {
@@ -1693,7 +1857,7 @@ fn lower_const_expr_arg<'n>(
         if let Some((adt, index)) = ctx.unit_variant(key) {
             return Ok(tys.variant_value(adt, index)?);
         }
-        if let Some(val) = signature_usize(ctx, key, alloc, None) {
+        if let Some(val) = signature_usize(ctx, key, None) {
             return Ok(tys.usize_value(val)?);
         }
     }
@@ -1920,46 +2084,102 @@ fn integer_size_bound<'n>(
 /// Type heads can refer to free constants before any bodies have been checked.
 /// Only fold a complete, single-token usize initializer here. Expressions need
 /// the ordinary evaluator, even when the first token happens to be a number.
-fn signature_usize<'n>(
-    ctx: &dyn LowerContext<'n>,
+fn signature_usize(
+    ctx: &dyn LowerContext<'_>,
     key: ItemKey,
-    alloc: Alloc<'n>,
     pending: Option<&mut Option<ItemKey>>,
 ) -> Option<u64> {
-    use blaze_expand::{LitKind, Raw, TokenKind};
     let info = ctx.items().get(&key)?;
     if info.container.is_some() || !matches!(info.detail, ItemDetail::Const { .. }) {
         return None;
     }
-    let stream = blaze_expand::lex(info.text, ctx.names().edition(info.krate), alloc).ok()?;
-    // The declaration may have attributes and visibility before the keyword.
-    let start = stream.tokens().windows(5).position(|tokens| {
-        let [kw, name, colon, ty, eq] = tokens else { return false };
-        matches!(kw.kind, TokenKind::Ident { raw: Raw::No, .. }) && stream.text_of(kw) == "const"
-            && matches!(name.kind, TokenKind::Ident { .. }) && Some(stream.text_of(name)) == info.name
-            && matches!(colon.kind, TokenKind::Punct { char: ':', .. })
-            && matches!(ty.kind, TokenKind::Ident { raw: Raw::No, .. }) && stream.text_of(ty) == "usize"
-            && matches!(eq.kind, TokenKind::Punct { char: '=', .. })
-    })?;
-    if let Some(value) = ctx.eval_const_u64(key) {
-        return Some(value);
+    let krate = ctx.names().krate(info.krate);
+    let extensions = ctx.extensions_for(info.krate, Some(info.scope_key))?;
+    match usize_initializer(
+        info.text, krate.edition, extensions, &mut crate::front::CrateCfg(&krate.cfg),
+        || ctx.eval_const_u64(key),
+    )? {
+        UsizeInitializer::Value(value) => Some(value),
+        UsizeInitializer::Pending => {
+            if let Some(slot) = pending { *slot = Some(key); }
+            None
+        }
     }
-    let [value, semi] = stream.tokens().get(start + 5..)? else {
-        if let Some(slot) = pending { *slot = Some(key); }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UsizeInitializer {
+    Value(u64),
+    Pending,
+}
+
+fn usize_initializer(
+    text: &str,
+    edition: blaze_surface::Edition,
+    extensions: edition::Extensions,
+    cfg: &mut dyn blaze_zir::body::Cfg,
+    evaluated: impl FnOnce() -> Option<u64>,
+) -> Option<UsizeInitializer> {
+    use blaze_zir::body::{NoModule, lower_body_with_extensions, lower_signature_with_extensions};
+    use form::{Expr, IntSuffix, Lit};
+
+    // Signature ZIR skips the initializer. Only inspect the body's root if
+    // this declaration actually needs a literal before evaluation settles.
+    let scratch = blaze_own::HeapArena::new();
+    let signature = lower_signature_with_extensions(text, edition, extensions, cfg, scratch.alloc()).ok()?;
+    let head_view = signature.view();
+    let ty = TypeId(head_view.head_opt(head::TY)?);
+    if head_view.cfg_out() || head_view.diags().next().is_some()
+        || head_view.head_opt(head::FLAGS)? & sig::HAS_BODY == 0
+        || head_view.text_at(head_view.type_range(ty).ok()?).ok()? != "usize"
+    {
         return None;
+    }
+    if let Some(value) = evaluated() {
+        return Some(UsizeInitializer::Value(value));
+    }
+    let body = lower_body_with_extensions(text, edition, extensions, cfg, &mut NoModule, scratch.alloc()).ok()?;
+    let view = body.view();
+    let (root, _) = view.body()?;
+    if view.diags().next().is_some() || view.unhandled().next().is_some() {
+        return Some(UsizeInitializer::Pending);
+    }
+    let Expr::Lit(Lit::Int(suffix)) = view.expr(root).ok()? else {
+        return Some(UsizeInitializer::Pending);
     };
-    if !matches!(semi.kind, TokenKind::Punct { char: ';', .. }) { return None; }
-    let TokenKind::Literal { kind: LitKind::Integer, suffix_len, .. } = value.kind else {
-        if let Some(slot) = pending { *slot = Some(key); }
+    if !matches!(suffix, None | Some(IntSuffix::Uint(UintTy::Usize))) {
         return None;
-    };
-    let literal = stream.text_of(value);
-    let digits = match suffix_len {
-        0 => literal,
-        5 => literal.strip_suffix("usize")?,
-        _ => return None,
-    };
-    u64::try_from(parse_int_literal(digits)?).ok()
+    }
+    let literal = view.text_at(view.expr_range(root).ok()?).ok()?;
+    Some(UsizeInitializer::Value(u64::try_from(parse_int_literal(literal)?).ok()?))
+}
+
+#[cfg(test)]
+#[test]
+fn usize_initializer_ignores_attribute_tokens_and_requires_a_complete_literal() {
+    let arena = blaze_own::HeapArena::new();
+    let cfg = blaze_scope::task::Cfg::from_atoms(&[], arena.alloc());
+    let read = |text: &str| usize_initializer(
+        text, blaze_surface::Edition::E2021, edition::Extensions::NONE,
+        &mut crate::front::CrateCfg(&cfg), || None,
+    );
+    assert_eq!(read("#[attr(const N: usize = 88)] pub const N: usize = 3usize;"), Some(UsizeInitializer::Value(3)));
+    assert_eq!(read("#[attr(const N: usize = 88)] const N: u32 = 3;"), None);
+    assert_eq!(read("const N: usize = 3 + 4;"), Some(UsizeInitializer::Pending));
+    assert_eq!(read("const N: usize = 3u8;"), None);
+}
+
+/// Portable components have no slot for a pointer bound. Restore the enclosing
+/// position even when lowering fails and the caller defers the type.
+pub(crate) fn lower_component<'n>(
+    view: &ZirBodyView<'_>, tid: TypeId, module: ScopeItemKey, ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>, clauses: Option<&mut Buffer<'n, PClause>>,
+    tys: &mut PortableTys<'_>, alloc: Alloc<'n>,
+) -> Result<PTy, Refused> {
+    let outer = core::mem::replace(&mut scope.in_component, true);
+    let result = lower_type_ref(view, tid, module, ctx, scope, clauses, tys, alloc);
+    scope.in_component = outer;
+    result
 }
 
 /// Lowers any ZIR `TypeRef` into `tys` using the active `ParamScope` and `LowerContext`.
@@ -1982,29 +2202,29 @@ pub fn lower_type_ref<'n>(
         TypeRef::Infer => PNode::Infer,
         TypeRef::Ref { mutbl, inner, .. } => {
             let inner_ty =
-                lower_type_ref(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+                lower_component(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             PNode::Ref(mutbl, inner_ty)
         }
         TypeRef::OutRef { inner, .. } => {
             let inner_ty =
-                lower_type_ref(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+                lower_component(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             PNode::OutRef(inner_ty)
         }
         TypeRef::Ptr { mutbl, inner } => {
             let inner_ty =
-                lower_type_ref(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+                lower_component(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             PNode::Ptr(mutbl, inner_ty)
         }
         TypeRef::Slice(inner) => {
             let inner_ty =
-                lower_type_ref(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+                lower_component(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             PNode::Slice(inner_ty)
         }
         TypeRef::Tuple(list) => {
             let ids = view.ids(list)?;
             let mut elems = Buffer::with_capacity_in(ids.len(), alloc);
             for &id in ids {
-                elems.push(lower_type_ref(
+                elems.push(lower_component(
                     view,
                     TypeId(id),
                     module,
@@ -2020,11 +2240,29 @@ pub fn lower_type_ref<'n>(
         }
         TypeRef::Array { elem, len } => {
             let elem_ty =
-                lower_type_ref(view, elem, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+                lower_component(view, elem, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             let len_ty = lower_usize_expr(view, len, tid, module, ctx, scope, tys, alloc)?;
             PNode::Array(elem_ty, len_ty)
         }
-        TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, .. } => {
+        TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, pure, effects } => {
+            let annotated = pure || effects.is_some();
+            if annotated {
+                scope.check_pointer_bound(view, tid)?;
+            }
+            if annotated && !scope.pointer_bounds.contains_key(&tid.0) {
+                let krate = ctx.names().crate_of(module).ok_or(Refused::Form {
+                    what: "missing crate for pointer effects", range: view.site(view.type_range(tid)?)?,
+                })?;
+                let explicit = ctx.names().krate(krate).implicit.std.blaze_edition()
+                    .is_some_and(edition::BlazeEdition::forces_explicit_effects);
+                let row = match scope.effect_marks.as_mut() {
+                    Some(marks) => marks.pointer(view, explicit, pure, effects)?,
+                    None => crate::effects::pointer(view, explicit, pure, effects)?,
+                };
+                if let Some(bound) = row {
+                    scope.pointer_bounds.insert(tid.0, bound);
+                }
+            }
             let mut list = Buffer::new_in(alloc);
             for &pnode in view.rows(params)? {
                 let param = Param::decode(pnode)?;
@@ -2035,11 +2273,11 @@ pub fn lower_type_ref<'n>(
                             range: view.site(view.type_range(tid)?)?,
                         });
                     };
-                    list.push(lower_type_ref(view, pt, module, ctx, scope, None, tys, alloc)?);
+                    list.push(lower_component(view, pt, module, ctx, scope, None, tys, alloc)?);
                 }
             }
             let ret_ty = match ret {
-                Some(rt) => lower_type_ref(view, rt, module, ctx, scope, None, tys, alloc)?,
+                Some(rt) => lower_component(view, rt, module, ctx, scope, None, tys, alloc)?,
                 None => {
                     let unit = tys.intern_list(&[])?;
                     tys.intern(PNode::Tuple(unit))?
@@ -2055,7 +2293,7 @@ pub fn lower_type_ref<'n>(
             PNode::FnPtr(interned, header)
         }
         TypeRef::Path(pid) => {
-            return lower_path_type(view, pid, module, ctx, scope, impl_trait_clauses, tys, alloc, None::<PTy>);
+            return lower_path_type(view, tid, pid, module, ctx, scope, impl_trait_clauses, tys, alloc, None::<PTy>);
         }
         TypeRef::Dyn(bounds) => {
             return lower_dyn_type(view, bounds, module, ctx, scope, tys, alloc);
@@ -2095,17 +2333,18 @@ pub fn lower_type_ref<'n>(
             *bounds = clauses;
             return Ok(opaque);
         }
-        TypeRef::InRegion { ty, .. } => {
-            return lower_type_ref(view, ty, module, ctx, scope, impl_trait_clauses, tys, alloc);
-        }
-        TypeRef::For { inner, .. } => {
-            return lower_type_ref(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc);
-        }
-        TypeRef::Refined { base, .. } => {
-            return lower_type_ref(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc);
+        TypeRef::InRegion { ty: inner, .. } | TypeRef::For { inner, .. }
+        | TypeRef::Refined { base: inner, .. } => {
+            let ty = lower_type_ref(view, inner, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+            if !scope.pointer_bounds.is_empty() {
+                if let Some(&bound) = scope.pointer_bounds.get(&inner.0) {
+                    scope.pointer_bounds.insert(tid.0, bound);
+                }
+            }
+            return Ok(ty);
         }
         TypeRef::Pat { base, pat } => {
-            let base_ty = lower_type_ref(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+            let base_ty = lower_component(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             let range = view.site(view.type_range(tid)?)?;
             let mut written = Text::from_str_in(view.text_at(view.type_range(base)?)?, alloc);
             written.push_str(" is ");
@@ -2207,9 +2446,39 @@ pub fn lower_type_ref<'n>(
                 }
             }
             let root = expanded.type_root().ok_or(refusal("type macro produced no type"))?;
-            return lower_type_ref(&expanded, root, module, ctx, scope, impl_trait_clauses, tys, alloc);
+            // Keep lexical parameters and pending work in the enclosing scope, but
+            // isolate all TypeIds, including those reached through alias arguments.
+            let mut bounds = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+            core::mem::swap(&mut scope.pointer_bounds, &mut bounds);
+            let result = lower_type_ref(&expanded, root, module, ctx, scope, impl_trait_clauses, tys, alloc);
+            // Restore the caller's map even if lowering failed.
+            core::mem::swap(&mut scope.pointer_bounds, &mut bounds);
+            let ty = result?;
+            if !bounds.is_empty() {
+                if let Some(&bound) = bounds.get(&root.0) {
+                    scope.pointer_bounds.insert(tid.0, bound);
+                }
+            }
+            return Ok(ty);
         }
-        TypeRef::Record(_) | TypeRef::Union(_) | TypeRef::Error => PNode::Error,
+        // Even unsupported structural types must report nested contracts
+        // before their shape is replaced by the portable error node.
+        TypeRef::Record(fields) => {
+            for &row in view.rows(fields)? {
+                let field = form::Field::decode(row)?;
+                if !field.omitted {
+                    lower_component(view, field.ty, module, ctx, scope, None, tys, alloc)?;
+                }
+            }
+            PNode::Error
+        }
+        TypeRef::Union(members) => {
+            for &id in view.ids(members)? {
+                lower_component(view, TypeId(id), module, ctx, scope, None, tys, alloc)?;
+            }
+            PNode::Error
+        }
+        TypeRef::Error => PNode::Error,
     };
     Ok(tys.intern(node)?)
 }
@@ -2297,7 +2566,7 @@ fn lower_dyn_type<'n>(
                         let arg_rows = view.rows(last_seg.args)?;
                         for &an in arg_rows {
                             if let GenericArg::Type(t) = GenericArg::decode(an)? {
-                                inputs.push(lower_type_ref(
+                                inputs.push(lower_component(
                                     view, t, module, ctx, scope, None, tys, alloc,
                                 )?);
                             }
@@ -2309,7 +2578,7 @@ fn lower_dyn_type<'n>(
                     let list = tys.intern_list(&after_self)?;
                     preds.push(tys.intern(PNode::ExTrait(trait_, list))?);
                     let out_ty = match last_seg.ty {
-                        Some(ret) => lower_type_ref(view, ret, module, ctx, scope, None, tys, alloc)?,
+                        Some(ret) => lower_component(view, ret, module, ctx, scope, None, tys, alloc)?,
                         None => {
                             let u = tys.intern_list(&[])?;
                             tys.intern(PNode::Tuple(u))?
@@ -2346,7 +2615,7 @@ fn lower_dyn_type<'n>(
                             {
                                 let assoc_name = Name::of(view.name_text(name)?);
                                 let term =
-                                    lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                                    lower_component(view, ty, module, ctx, scope, None, tys, alloc)?;
                                 let proj_args = append_gat_args(
                                     view,
                                     list,
@@ -2487,6 +2756,7 @@ fn lower_projections<'n>(
 
 fn lower_path_type<'n>(
     view: &ZirBodyView<'_>,
+    tid: TypeId,
     pid: PathIdx,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
@@ -2511,7 +2781,7 @@ fn lower_path_type<'n>(
             let Some(anchor) = first_seg.ty else {
                 return Err(Refused::Form { what: "missing projection anchor", range: view.site(view.path_range(pid)?)? });
             };
-            lower_type_ref(view, anchor, module, ctx, scope, None, tys, alloc)?
+            lower_component(view, anchor, module, ctx, scope, None, tys, alloc)?
         } else if let Some(self_ty) = scope.self_ty {
             self_ty
         } else {
@@ -2607,7 +2877,7 @@ fn lower_path_type<'n>(
                 } else {
                     None
                 };
-                if let Some(bits) = signature_usize(ctx, to_tc_key(def.key), alloc, pending) {
+                if let Some(bits) = signature_usize(ctx, to_tc_key(def.key), pending) {
                     return Ok(tys.usize_value(bits)?);
                 }
             }
@@ -2640,7 +2910,9 @@ fn lower_path_type<'n>(
 
     // Defaults may refer to earlier arguments. Substitute each in declaration order
     // before creating an ADT node or expanding an alias.
-    if let Some((defaults, source)) = ctx.type_defaults(tc_key) {
+    let written_args = lowered_args.len();
+    let default_info = ctx.type_defaults(tc_key);
+    if let Some((defaults, source)) = default_info {
         while let Some(&Some(default)) = defaults.get(lowered_args.len()) {
             let arg = match source {
                 Some(table) => tys.copy_from(table, default, Some(&lowered_args))?,
@@ -2651,7 +2923,7 @@ fn lower_path_type<'n>(
     }
 
     // Expand type aliases eagerly when already lowered.
-    if let Some((alias_generics, alias_ty, alias_tys_opt)) = ctx.items().get(&tc_key)
+    if let Some((alias_generics, alias_ty, alias_tys_opt, mut bound)) = ctx.items().get(&tc_key)
         .filter(|info| info.detail == ItemDetail::TypeAlias)
         .and_then(|_| ctx.type_alias_body(tc_key))
     {
@@ -2663,6 +2935,19 @@ fn lower_path_type<'n>(
             None
         };
         if let Some(args_slice) = subst_slice {
+            // The declaration supplies the bound only if the selected
+            // parameter ultimately comes from a concrete default.
+            if written_args != 0 && (bound.is_some() || !scope.pointer_bounds.is_empty()) {
+                let table = alias_tys_opt.unwrap_or_else(|| tys.view());
+                let defaults = default_info.map(|(rows, _)| rows).unwrap_or_default();
+                bound = scope.substitution_bound(
+                    view, table, alias_ty, defaults, Some(last_seg.args), written_args, bound,
+                )?;
+            }
+            if let Some(row) = bound {
+                scope.check_pointer_bound(view, tid)?;
+                scope.pointer_bounds.insert(tid.0, row);
+            }
             let expanded = match alias_tys_opt {
                 Some(src_tys) => tys.copy_from(src_tys, alias_ty, Some(args_slice)),
                 None => tys.subst(alias_ty, args_slice),
@@ -2773,9 +3058,11 @@ pub fn lower_fn_params<'n>(
     predicates: &mut Buffer<'n, PClause>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
-) -> Result<(Buffer<'n, PTy>, Buffer<'n, UsingParam>, bool, Receiver), Refused> {
+) -> Result<(Buffer<'n, PTy>, Buffer<'n, UsingParam>, bool, Receiver, ConstUsingCaps, Buffer<'n, (u32, EffectSet)>), Refused> {
+    let mut pointers = Buffer::new_in(alloc);
     let mut inputs = Buffer::new_in(alloc);
     let mut using_params = Buffer::new_in(alloc);
+    let mut using_caps = ConstUsingCaps::EMPTY;
     let mut self_param = false;
     let mut receiver = Receiver::Absent;
 
@@ -2786,6 +3073,7 @@ pub fn lower_fn_params<'n>(
             if param.variadic {
                 continue;
             }
+            let missing_type = || Refused::Form { what: "a parameter with no type", range: Default::default() };
             if pi == 0 && param.self_kind != SelfKind::No {
                 self_param = true;
                 let base_self = match scope.self_ty {
@@ -2807,7 +3095,7 @@ pub fn lower_fn_params<'n>(
                     }
                     SelfKind::Typed => {
                         let typed = match param.ty {
-                            Some(tid) => lower_type_ref(
+                            Some(tid) => lower_component(
                                 view,
                                 tid,
                                 module,
@@ -2817,7 +3105,7 @@ pub fn lower_fn_params<'n>(
                                 tys,
                                 alloc,
                             )?,
-                            None => base_self,
+                            None => return Err(missing_type()),
                         };
                         receiver = typed_receiver(tys.view(), typed, base_self, receivers)?;
                         typed
@@ -2828,28 +3116,33 @@ pub fn lower_fn_params<'n>(
                 continue;
             }
 
-            let ty = match param.ty {
-                Some(tid) => {
-                    lower_type_ref(view, tid, module, ctx, scope, Some(predicates), tys, alloc)?
-                }
-                None => tys.intern(PNode::Error)?,
-            };
+            let tid = param.ty.ok_or_else(missing_type)?;
+            let ty = lower_type_ref(view, tid, module, ctx, scope, Some(predicates), tys, alloc)?;
             let param_index = u32::try_from(inputs.len()).map_err(|_| Refused::Form {
                 what: "function parameter index overflow", range: Default::default(),
             })?;
             inputs.push(ty);
+            if !scope.pointer_bounds.is_empty() && matches!(tys.view().get(ty), Some(PNode::FnPtr(..))) {
+                if let Some(&bound) = scope.pointer_bounds.get(&tid.0) {
+                    pointers.push((param_index, bound));
+                }
+            }
             if param.is_using {
-                let uname = match param.using_name {
-                    Some(n) => Name::of(view.name_text(n)?),
-                    None => UsingParam::ALLOC_NAME,
+                let (name, cap) = match param.using_name {
+                    Some(n) => {
+                        let spelling = blaze_scope::task::unraw(view.name_text(n)?);
+                        (Name(view.name(n)?), ConstUsingCaps::from_cap_name(spelling))
+                    }
+                    None => (Name(0), ConstUsingCaps::OTHER_HOST),
                 };
+                using_caps = using_caps.union(cap);
                 let mutbl = if param.using_mut { Mutbl::Mut } else { Mutbl::Not };
-                using_params.push(UsingParam { name: uname, mutbl, param_index });
+                using_params.push(UsingParam { name, mutbl, param_index });
             }
         }
     }
 
-    Ok((inputs, using_params, self_param, receiver))
+    Ok((inputs, using_params, self_param, receiver, using_caps, pointers))
 }
 
 /// Recognize a single borrowing or owning pointer to Self under any Pin layers.
@@ -3140,8 +3433,110 @@ fn signature_abi(
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ConstUnstable<'n> {
+    pub feature: &'n str,
+    pub implied_by: Option<&'n str>,
+}
+
+/// A const trait or impl supplies both constness and default stability.
+#[derive(Clone, Copy)]
+pub struct ConstContainer<'n> {
+    unstable: Option<ConstUnstable<'n>>,
+}
+
+impl<'n> ConstContainer<'n> {
+    pub fn read(
+        view: &ZirBodyView<'_>,
+        flags: u32,
+        edition: parser::Edition,
+        bump: blaze_own::Bump<'n>,
+    ) -> Result<Option<Self>, Refused> {
+        if flags & sig::CONST == 0 {
+            return Ok(None);
+        }
+        let mut unstable = None;
+        for &row in view.rows(view.list(head::ATTRS))? {
+            let attr = view.attr(row)?;
+            if view.text_at(attr.path)?.trim() == "rustc_const_unstable" {
+                unstable = Some(const_unstable(view, attr.args, edition, bump)?);
+            }
+        }
+        Ok(Some(Self { unstable }))
+    }
+}
+
+/// Parse only the selected attribute's arguments. Like front2, accept arbitrary
+/// string values for reasons but require plain strings for feature names.
+fn const_unstable<'n>(
+    view: &ZirBodyView<'_>,
+    args: BodyRange,
+    edition: parser::Edition,
+    bump: blaze_own::Bump<'n>,
+) -> Result<ConstUnstable<'n>, Refused> {
+    use parser::SyntaxKind as K;
+    let range = view.site(args)?;
+    let bad = || Refused::Form { what: "malformed rustc_const_unstable", range };
+    let lex = parser::LexedStr::new(edition, view.text_at(args)?);
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia()).peekable();
+    let parens = tokens.peek().is_some_and(|&i| lex.kind(i) == K::L_PAREN);
+    if parens {
+        tokens.next().ok_or_else(bad)?;
+    }
+    let mut feature = None;
+    let mut implied_by = None;
+    loop {
+        let Some(i) = tokens.next() else {
+            if parens { return Err(bad()); }
+            break;
+        };
+        if parens && lex.kind(i) == K::R_PAREN {
+            if tokens.next().is_some() { return Err(bad()); }
+            break;
+        }
+        if lex.kind(i) != K::IDENT || lex.error(i).is_some() {
+            return Err(bad());
+        }
+        let key = lex.text(i);
+        let mut value = None;
+        if tokens.peek().is_some_and(|&j| lex.kind(j) == K::EQ) {
+            tokens.next().ok_or_else(bad)?;
+            let j = tokens.next().filter(|&j| lex.kind(j) == K::STRING && lex.error(j).is_none())
+                .ok_or_else(bad)?;
+            value = Some(lex.text(j));
+        }
+        if matches!(key, "feature" | "implied_by") {
+            let name = value.and_then(|v| v.strip_prefix('"')).and_then(|v| v.strip_suffix('"'))
+                .filter(|s| !s.contains(['\\', '\r'])).ok_or_else(bad)?;
+            let stored: &'n str = bump.alloc_str(name);
+            if key == "feature" { feature = Some(stored); } else { implied_by = Some(stored); }
+        }
+        match tokens.peek() {
+            Some(&j) if lex.kind(j) == K::COMMA => { tokens.next().ok_or_else(bad)?; }
+            Some(&j) if parens && lex.kind(j) == K::R_PAREN => {}
+            None if !parens => {}
+            Some(_) | None => return Err(bad()),
+        }
+    }
+    let feature = feature.ok_or(Refused::Form { what: "missing const feature (E0546)", range })?;
+    Ok(ConstUnstable { feature, implied_by })
+}
+
+pub struct ConstStability<'n> {
+    pub stable: bool,
+    pub unstable: Option<ConstUnstable<'n>>,
+    pub allowed: Buffer<'n, Name>,
+}
+
+impl<'n> ConstStability<'n> {
+    pub fn unmarked(alloc: Alloc<'n>) -> Self {
+        Self { stable: false, unstable: None, allowed: Buffer::new_in(alloc) }
+    }
+}
+
 /// Function and static declaration attributes.
-pub struct ParsedFnMeta<'a> {
+pub struct ParsedFnMeta<'a, 'n> {
+    pub stability: ConstStability<'n>,
     pub no_mangle: bool,
     pub internal_symbol: bool,
     pub thread_local: bool,
@@ -3158,11 +3553,15 @@ pub struct ParsedFnMeta<'a> {
 }
 
 /// Decode linkage, storage and function flags in one walk of the active attributes.
-pub fn parse_fn_meta<'a>(
+pub fn parse_fn_meta<'a, 'n>(
     view: &ZirBodyView<'a>,
     flags: u32,
     scratch: Alloc<'_>,
-) -> Result<ParsedFnMeta<'a>, Refused> {
+    edition: parser::Edition,
+    bump: blaze_own::Bump<'n>,
+    parent: Option<ConstContainer<'n>>,
+) -> Result<ParsedFnMeta<'a, 'n>, Refused> {
+    let mut stability = ConstStability::unmarked(bump.alloc());
     let mut internal_symbol = false;
     let mut thread_local = false;
     let mut extern_weak = false;
@@ -3173,7 +3572,7 @@ pub fn parse_fn_meta<'a>(
     let mut is_track_caller = false;
     let mut fn_attrs = FnAttrs::default();
     let mut type_attrs = TypeAttrs::default();
-    if (flags & sig::CONST) != 0 {
+    if (flags & sig::CONST) != 0 || parent.is_some() {
         type_attrs.0 |= TypeAttrs::CONST_BODY;
     }
     if (flags & sig::PURE) != 0 {
@@ -3200,13 +3599,33 @@ pub fn parse_fn_meta<'a>(
                     _ => return Err(Refused::Form { what: "unsupported linkage", range: view.site(attr.args)? }),
                 }
             }
-            "blaze::pure" => type_attrs.0 |= TypeAttrs::PURE,
+            candidate if candidate.split_once("::").is_some_and(|(tool, mark)| {
+                tool.trim() == "blaze" && mark.trim() == "pure"
+            }) => type_attrs.0 |= TypeAttrs::PURE,
             "no_mangle" => no_mangle = true,
             "export_name" | "link_name" => {
                 let rhs = args_text.trim().trim_start_matches('=').trim();
                 symbol = Some((path, rhs));
             }
-            "rustc_intrinsic" | "rustc_intrinsic_const_stable_indirect" => {
+            "rustc_const_unstable" => {
+                stability.unstable = Some(const_unstable(view, attr.args, edition, bump)?);
+            }
+            "rustc_const_stable" | "rustc_const_stable_indirect" | "rustc_intrinsic_const_stable_indirect" => {
+                stability.stable = true;
+            }
+            "rustc_non_const_trait_method" => type_attrs.0 &= !TypeAttrs::CONST_BODY,
+            "rustc_allow_const_fn_unstable" if attr.meta == blaze_zir::body::AttrMeta::Tokens => {
+                let lex = parser::LexedStr::new(edition, args_text);
+                for i in 0..lex.len() {
+                    if lex.kind(i) == parser::SyntaxKind::IDENT && lex.error(i).is_none() {
+                        let name = Name::of(lex.text(i));
+                        if !stability.allowed.contains(&name) {
+                            stability.allowed.push(name);
+                        }
+                    }
+                }
+            }
+            "rustc_intrinsic" => {
                 is_intrinsic = true;
                 type_attrs.0 |= TypeAttrs::INTRINSIC;
             }
@@ -3234,7 +3653,11 @@ pub fn parse_fn_meta<'a>(
         }
     }
 
+    if type_attrs.is_const_body() && !stability.stable && stability.unstable.is_none() {
+        stability.unstable = parent.and_then(|p| p.unstable);
+    }
     Ok(ParsedFnMeta {
+        stability,
         internal_symbol,
         thread_local,
         extern_weak,
