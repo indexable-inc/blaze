@@ -1,7 +1,7 @@
 //! Hybrid post-quantum digital signatures combining classical RFC 8032 **Ed25519** and
 //! FIPS 204 **ML-DSA-65** (`Ed25519 + ML-DSA-65`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocation,
+//! Pure `#![no_std]`, safe Rust, `#![blaze::sans_io]`, zero heap allocation,
 //! zero integer narrowing `as` casts, zero panicking slice indexing, and zero ambient RNG.
 //!
 //! # Construction & Security Properties
@@ -183,13 +183,15 @@ pub struct HybridSignature {
 }
 
 impl HybridSignature {
-    /// Decode a 3373-byte hybrid signature.
+    /// Decode a 3373-byte hybrid signature and check ML-DSA response canonicality.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HybridSigError> {
         let bytes = bytes.try_into().map_err(|_| HybridSigError::InvalidLength {
             expected: HYBRID_SIG_LEN,
             got: bytes.len(),
         })?;
-        Ok(Self { bytes })
+        let sig = Self { bytes };
+        sig.mldsa65()?;
+        Ok(sig)
     }
 
     /// Assemble a hybrid signature from its 64-byte Ed25519 and 3309-byte `ML-DSA-65` components.
@@ -328,6 +330,21 @@ mod tests {
         HybridSigningKey, HybridVerifyingKey, hybrid_sig_transcript,
     };
     use crate::mldsa65::{MlDsaError, ml_dsa_65_keygen, ml_dsa_65_sign};
+
+    #[test]
+    fn hybrid_signature_import_checks_both_length_and_response() {
+        assert_eq!(
+            HybridSignature::from_bytes(&[0; HYBRID_SIG_LEN]),
+            Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed))
+        );
+        for got in [HYBRID_SIG_LEN - 1, HYBRID_SIG_LEN + 1] {
+            let bytes = [0; HYBRID_SIG_LEN + 1];
+            assert_eq!(
+                HybridSignature::from_bytes(&bytes[..got]),
+                Err(HybridSigError::InvalidLength { expected: HYBRID_SIG_LEN, got })
+            );
+        }
+    }
 
     #[test]
     fn hybrid_rejects_low_order_ed25519_key() {

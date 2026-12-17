@@ -361,6 +361,58 @@ fn unbounded_dpor_can_switch_more_than_255_times() {
 }
 
 #[test]
+fn bounded_search_reports_branch_exhaustion_before_the_terminal_switch() {
+    let mut builder = builder();
+    let strategy = Strategy::Preemption { bound: 0 };
+    builder.max_branches = 1;
+    let exhausted = builder.search(strategy, thread::yield_now).unwrap();
+    assert!(exhausted.found.unwrap().schedule.ends_with('!'));
+    builder.max_branches = 2;
+    let complete = builder.search(strategy, thread::yield_now).unwrap();
+    assert!(complete.found.is_none());
+    assert_eq!(complete.executions, 1);
+}
+
+#[test]
+fn bounded_search_explores_every_yielder_when_none_is_ready() {
+    use crate::path::{Mark, Path, schedules::Bounded};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Yield;
+    marks[1] = Mark::Yield;
+    let mut search = Bounded::new(0, Plant::None);
+    let mut first = Path::prefix("", 1).unwrap();
+    assert!(matches!(first.branch_thread(marks), Ok(Some(0))));
+    search.absorb(&first).unwrap();
+    assert!(search.next());
+    let mut second = Path::prefix(search.trail(), 1).unwrap();
+    assert!(matches!(second.branch_thread(marks), Ok(Some(1))));
+    search.absorb(&second).unwrap();
+    assert!(!search.next());
+}
+
+#[test]
+fn bounded_search_rejects_new_alternatives_on_a_replayed_prefix() {
+    use crate::path::{Mark, Path, schedules::Bounded};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    let mut search = Bounded::new(1, Plant::None);
+    let mut first = Path::prefix("", 2).unwrap();
+    assert!(matches!(first.branch_thread(marks), Ok(Some(0))));
+    assert!(matches!(first.branch_load(2), Ok(0)));
+    search.absorb(&first).unwrap();
+    assert!(search.next());
+    for (other, stores) in [(Mark::Skip, 2), (Mark::Disabled, 3)] {
+        marks[1] = other;
+        let mut replay = Path::prefix(search.trail(), 2).unwrap();
+        assert!(matches!(replay.branch_thread(marks), Ok(Some(0))));
+        assert!(matches!(replay.branch_load(stores), Ok(1)));
+        assert!(search.absorb(&replay).is_err());
+    }
+}
+
+#[test]
 fn dpor_rejects_a_disappearing_alternative_on_a_replayed_prefix() {
     use crate::path::{Mark, Mode, Path, Stuck};
 

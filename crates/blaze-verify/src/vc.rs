@@ -393,7 +393,7 @@ fn generate_vcs_in<'id>(
         frozen_measure: None,
         ir,
         budget,
-        plant_drop_inductive: plant.has(VerifyPlant::DropLoopInductiveStep),
+        plant_drop_inductive: cfg!(test) && plant.has(VerifyPlant::DropLoopInductiveStep),
     };
 
     // Freeze the caller's rank outside WP when assignment or loop havoc can
@@ -1271,7 +1271,7 @@ fn shares_any_sym(a: &[ReachSym], b: &[ReachSym]) -> bool {
 fn flatten_and_conjuncts(
     ir: &VerifyIr<'_>,
     pred: PredId,
-    out: &mut Vec<PredId>,
+    out: &mut Vec<(PredId, u32)>,
     initial_depth: u32,
     max_depth: u32,
     steps: &mut StepBudget,
@@ -1287,11 +1287,13 @@ fn flatten_and_conjuncts(
         match ir.pred(cur)? {
             Pred::True => {}
             Pred::And(a, b) => {
-                with alloc = scratch { stack.try_push((b, depth + 1)) }.map_err(|_| VerifyError::AllocFailure)?;
-                with alloc = scratch { stack.try_push((a, depth + 1)) }.map_err(|_| VerifyError::AllocFailure)?;
+                let next = depth.checked_add(1)
+                    .ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
+                with alloc = scratch { stack.try_push((b, next)) }.map_err(|_| VerifyError::AllocFailure)?;
+                with alloc = scratch { stack.try_push((a, next)) }.map_err(|_| VerifyError::AllocFailure)?;
             }
             Pred::False | Pred::Cmp { .. } | Pred::Not(_) | Pred::Or(..) | Pred::Implies(..) => {
-                with alloc = scratch { out.try_push(cur) }.map_err(|_| VerifyError::AllocFailure)?;
+                with alloc = scratch { out.try_push((cur, depth)) }.map_err(|_| VerifyError::AllocFailure)?;
             }
         }
     }
@@ -1340,7 +1342,8 @@ pub fn prune_context_for_slice<'id>(
 ) -> Result<PrunedObligation<'id>, VerifyError> {
     let max_depth = ir.limits().max_depth;
     let scratch = *alloc.alloc();
-    let mut all_assumptions = scratch_vec::<PredId>(scratch);
+    // Flattening must not reset the depth allowance of a nested hypothesis.
+    let mut all_assumptions = scratch_vec::<(PredId, u32)>(scratch);
     // A chain of implications and the subsequent reachability fixpoint
     // share a single allowance, including passes that discover no symbols.
     let mut steps = StepBudget::new(ir.limits().max_steps);
@@ -1359,6 +1362,8 @@ pub fn prune_context_for_slice<'id>(
 
     let m = all_assumptions.len();
     if m == 0 {
+        // Even an empty context can have a goal below stripped implications.
+        visit_exprs(ir, Node::Pred(goal), depth, max_depth, |_, _| Ok(()))?;
         return Ok(PrunedObligation {
             _brand: PhantomData,
             kept_assumptions: CompactVec::new(),
@@ -1382,14 +1387,14 @@ pub fn prune_context_for_slice<'id>(
     with alloc = scratch { eligible.try_reserve(m) }.map_err(|_| VerifyError::AllocFailure)?;
     with alloc = scratch { kept_flags.try_reserve(m) }.map_err(|_| VerifyError::AllocFailure)?;
 
-    for &h in all_assumptions.as_slice() {
+    for &(h, hyp_depth) in all_assumptions.as_slice() {
         let h_slice = classify_pred_theory(ir, h)?;
         let is_ok = hypothesis_compatible_with_slice(h_slice, target_slice);
         with alloc = scratch { eligible.try_push(u8::from(is_ok)) }
             .map_err(|_| VerifyError::AllocFailure)?;
 
         let start = hyp_syms.len();
-        collect_pred_syms(ir, h, &mut hyp_syms, start, 0, max_depth, scratch)?;
+        collect_pred_syms(ir, h, &mut hyp_syms, start, hyp_depth, max_depth, scratch)?;
         let len = hyp_syms.len() - start;
         with alloc = scratch { hyp_spans.try_push((start, len)) }.map_err(|_| VerifyError::AllocFailure)?;
 
@@ -1435,7 +1440,7 @@ pub fn prune_context_for_slice<'id>(
     );
     let mut kept_count = 0u32;
     let mut pruned_count = 0u32;
-    for (&flag, &hyp) in kept_flags.as_slice().iter().zip(all_assumptions.as_slice().iter()) {
+    for (&flag, &(hyp, _)) in kept_flags.as_slice().iter().zip(all_assumptions.as_slice().iter()) {
         if flag != 0 {
             with alloc = *alloc.alloc() { kept_guard.try_push(hyp) }
                 .map_err(|_| VerifyError::AllocFailure)?;

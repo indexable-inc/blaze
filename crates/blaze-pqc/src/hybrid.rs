@@ -438,6 +438,14 @@ mod tests {
     use crate::slh_dsa::SlhDsaShake128sKeyPair;
 
     #[test]
+    fn xwing_rejects_truncated_and_extended_encodings() {
+        assert!(XWingPublicKey::from_bytes(&[0; XWING_PK_LEN - 1]).is_err());
+        assert!(XWingPublicKey::from_bytes(&[0; XWING_PK_LEN + 1]).is_err());
+        assert!(XWingCiphertext::from_bytes(&[0; XWING_CT_LEN - 1]).is_err());
+        assert!(XWingCiphertext::from_bytes(&[0; XWING_CT_LEN + 1]).is_err());
+    }
+
+    #[test]
     fn xwing_round_trip_and_tamper_resistance() {
         let seed = [0x42u8; XWING_SEED_LEN];
         let kp = XWingKeyPair::generate(seed);

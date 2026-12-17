@@ -51,9 +51,13 @@ pub(crate) enum CliError {
 
 impl CliError {
     // Layout errors borrow the per-command frame. Keep the diagnostic across teardown.
-    fn layout(error: blaze_manifest::layout::LayoutError<'_>, frame: &bstd::mem::Frame) -> Self {
+    fn layout(
+        error: blaze_manifest::layout::LayoutError<'_>,
+        frame: &bstd::mem::Frame,
+        diagnostics: blaze_own::SharedAlloc<'static>,
+    ) -> Self {
         let reason = bstd::mem::format_in!(frame, "{error}");
-        match blaze_own::String::try_from_str_in(reason.as_str(), blaze_own::SharedAlloc::global()) {
+        match blaze_own::String::try_from_str_in(reason.as_str(), diagnostics) {
             Ok(text) => Self::Layout(text),
             Err(source) => Self::LayoutAllocation { reason: blaze_own::TextHead::of(reason.as_str()), source },
         }

@@ -1,6 +1,6 @@
 //! Complete FIPS 204 (August 2024 final standard) `ML-DSA-65` post-quantum digital signatures.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocation,
+//! Pure `#![no_std]`, safe Rust, `#![blaze::sans_io]`, zero heap allocation,
 //! zero integer narrowing `as` casts, zero panicking slice indexing, and zero ambient RNG.
 //!
 //! # Parameters (`ML-DSA-65`, FIPS 204 Table 1 & Table 2)
@@ -734,12 +734,12 @@ fn pack_eta(poly: &Poly, out: &mut [u8]) {
 }
 
 fn pack_nibbles(poly: &Poly, out: &mut [u8], encode: impl Fn(i32) -> i32) {
-    for (chunk, dst) in poly.0.chunks_exact(2).zip(out) {
-        let mut src = [0i32; 2];
-        src.copy_from_slice(chunk);
-        let [a, b] = src;
-        let lo = i32_to_u32_bits(encode(a)) & 0x0f;
-        let hi = i32_to_u32_bits(encode(b)) & 0x0f;
+    let mut src: &[i32] = &poly.0;
+    for dst in out {
+        let [a, b, rest @ ..] = src else { break };
+        src = rest;
+        let lo = i32_to_u32_bits(encode(*a)) & 0x0f;
+        let hi = i32_to_u32_bits(encode(*b)) & 0x0f;
         *dst = u32_low_u8(lo | (hi << 4));
     }
 }
@@ -1016,12 +1016,30 @@ pub struct MlDsa65Signature {
 }
 
 impl MlDsa65Signature {
-    /// Decode the fixed-size wire representation, rejecting any other length.
+    /// Reject malformed hints and out-of-bound responses before exposing a signature.
+    /// Authenticity still requires verification with the public key and message.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            MlDsaError::InvalidLength { expected, got }
+        let bytes = bytes.try_into().map_err(|_| MlDsaError::InvalidLength {
+            expected: ML_DSA_65_SIG_LEN,
+            got: bytes.len(),
         })?;
-        Ok(Self { bytes })
+        let sig = Self { bytes };
+        sig.decode_response(&mut [Poly::ZERO; L])?;
+        Ok(sig)
+    }
+
+    fn decode_response(&self, z: &mut [Poly; L]) -> Result<[[u8; N]; K], MlDsaError> {
+        let (_, response) = self.bytes.split_at(SIG_Z_OFFSET);
+        let (packed, hints) = response.split_at(L * POLY_Z_PACKED_LEN);
+        let mut z_bad = Choice::FALSE;
+        for (z_i, src) in z.iter_mut().zip(packed.chunks_exact(POLY_Z_PACKED_LEN)) {
+            unpack_z(src, z_i);
+            z_bad = z_bad.or(poly_check_norm_exceeded(z_i, GAMMA1 - BETA));
+        }
+        if z_bad.declassify_bool() {
+            return Err(MlDsaError::VerificationFailed);
+        }
+        unpack_hints(hints).ok_or(MlDsaError::VerificationFailed)
     }
 
     /// Borrow the wire representation.
@@ -1405,22 +1423,7 @@ fn verify_internal_parts(
     }
 
     let mut z = [Poly::ZERO; L];
-    let mut z_bad = Choice::FALSE;
-    for (i, z_i) in z.iter_mut().enumerate() {
-        let off = SIG_Z_OFFSET + i * POLY_Z_PACKED_LEN;
-        let src = sig.bytes.get(off..off + POLY_Z_PACKED_LEN).ok_or(MlDsaError::VerificationFailed)?;
-        unpack_z(src, z_i);
-        z_bad = z_bad.or(poly_check_norm_exceeded(z_i, GAMMA1 - BETA));
-    }
-    if z_bad.declassify_bool() {
-        return Err(MlDsaError::VerificationFailed);
-    }
-
-    let hint_slice = sig
-        .bytes
-        .get(SIG_HINT_OFFSET..SIG_HINT_OFFSET + HINT_PACKED_LEN)
-        .ok_or(MlDsaError::VerificationFailed)?;
-    let hints = unpack_hints(hint_slice).ok_or(MlDsaError::VerificationFailed)?;
+    let hints = sig.decode_response(&mut z)?;
 
     let mut c_hat = Poly::ZERO;
     sample_in_ball(&c_tilde, &mut c_hat);
@@ -1730,6 +1733,26 @@ mod tests {
     }
 
     #[test]
+    fn signature_import_checks_length_norm_and_canonical_hints() {
+        let mut bytes = [0u8; ML_DSA_65_SIG_LEN];
+        assert!(MlDsa65Signature::from_bytes(&bytes[..ML_DSA_65_SIG_LEN - 1]).is_err());
+        assert!(MlDsa65Signature::from_bytes(&[0; ML_DSA_65_SIG_LEN + 1]).is_err());
+        let response = &mut bytes[super::SIG_Z_OFFSET..SIG_HINT_OFFSET];
+        for chunk in response.chunks_exact_mut(POLY_Z_PACKED_LEN) {
+            pack_z(&Poly::ZERO, chunk);
+        }
+        assert!(MlDsa65Signature::from_bytes(&bytes).is_ok());
+        for boundary in [GAMMA1 - BETA, BETA - GAMMA1] {
+            let mut bad = bytes;
+            pack_z(&Poly([boundary; N]), &mut bad[super::SIG_Z_OFFSET..SIG_HINT_OFFSET]);
+            assert_eq!(MlDsa65Signature::from_bytes(&bad), Err(MlDsaError::VerificationFailed));
+        }
+        bytes[SIG_HINT_OFFSET..SIG_HINT_OFFSET + 2].fill(1);
+        bytes[SIG_HINT_OFFSET + OMEGA..].fill(2);
+        assert_eq!(MlDsa65Signature::from_bytes(&bytes), Err(MlDsaError::VerificationFailed));
+    }
+
+    #[test]
     fn norm_check_boundary_exactness() {
         let mut p = Poly::ZERO;
         p.0[0] = GAMMA1 - BETA - 1;
@@ -1820,9 +1843,10 @@ mod tests {
         for flip_pos in [0usize, 24, 48, 500, SIG_HINT_OFFSET + OMEGA] {
             let mut bad_sig_bytes = *sig.as_bytes();
             bad_sig_bytes[flip_pos] ^= 0x01;
-            let bad_sig = MlDsa65Signature::from_bytes(&bad_sig_bytes).expect("sig len");
+            let result = MlDsa65Signature::from_bytes(&bad_sig_bytes)
+                .and_then(|bad_sig| ml_dsa_65_verify(&pk, msg, ctx, &bad_sig));
             assert_eq!(
-                ml_dsa_65_verify(&pk, msg, ctx, &bad_sig),
+                result,
                 Err(MlDsaError::VerificationFailed),
                 "tamper at byte {flip_pos} must fail verification"
             );

@@ -18,7 +18,7 @@
 //! A thread that yielded is not offered (it runs when no other can, as everywhere in this crate:
 //! `pct_choose`, `Mark::explore`), so a spin loop does not multiply the schedules.
 
-use super::{Branch, Mark, Mode, Path};
+use super::{Branch, Eligibility, Mode, Path};
 use crate::rt::thread_id;
 
 /// A bug planted in the preemption-bounded search, for the test that shows the search's own
@@ -42,8 +42,10 @@ enum Frame {
         initial: Option<u8>,
         /// Preemptions on the way to this branch, before its own choice.
         before: u8,
+        /// Replay must offer the same choices, even those already explored.
+        eligibility: Eligibility,
         /// The threads still to try here, one bit each.
-        left: u16,
+        left: u8,
     },
     Load {
         pos: u16,
@@ -92,6 +94,23 @@ impl Bounded {
         let mut preemptions = self.frames.iter().rev().find_map(Frame::after).unwrap_or(0);
         let suffix = path.branches.get(self.frames.len()..path.pos)
             .ok_or_else(|| String::from("blaze-check: incomplete DFS prefix"))?;
+        // The serialized prefix carries choices only. A new alternative at a
+        // replayed branch would never enter the frontier built on the first run.
+        for (at, (frame, branch)) in self.frames.iter().zip(&path.branches).enumerate() {
+            let same = match (frame, branch) {
+                (Frame::Schedule { eligibility, .. }, Branch::Schedule(schedule)) => {
+                    *eligibility == schedule.eligibility
+                }
+                (Frame::Load { len, .. }, Branch::Load { len: now, .. }) => len == now,
+                (Frame::Spurious(_), Branch::Spurious(_)) => true,
+                (Frame::Schedule { .. }, Branch::Load { .. } | Branch::Spurious(_))
+                | (Frame::Load { .. }, Branch::Schedule(_) | Branch::Spurious(_))
+                | (Frame::Spurious(_), Branch::Schedule(_) | Branch::Load { .. }) => false,
+            };
+            if !same {
+                return Err(format!("blaze-check: DFS alternatives changed at branch {at}"));
+            }
+        }
         for branch in suffix {
             let frame = match branch {
                 Branch::Schedule(schedule) => {
@@ -100,15 +119,14 @@ impl Bounded {
                     let free = initial.is_none();
                     let spared = self.plant == Plant::SpareFirstThread && initial == Some(0);
                     let may_switch = free || (preemptions < self.bound && !spared);
-                    let mut left = 0u16;
-                    if may_switch {
-                        for (thread, &mark) in schedule.threads.iter().enumerate() {
-                            if Some(thread_id(thread)) != chosen && mark == Mark::Skip {
-                                left |= 1 << thread;
-                            }
-                        }
+                    let eligibility = schedule.eligibility;
+                    let mut left = if may_switch { eligibility.eligible() } else { 0 };
+                    if let Some(thread) = chosen {
+                        left &= !(1 << thread);
                     }
-                    let frame = Frame::Schedule { chosen, initial, before: preemptions, left };
+                    let frame = Frame::Schedule {
+                        chosen, initial, before: preemptions, eligibility, left,
+                    };
                     if let Some(after) = frame.after() {
                         preemptions = after;
                     }

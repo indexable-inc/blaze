@@ -562,7 +562,10 @@ impl<'m> Guided<'m> {
         }
         let prefix = self.scratch.get(..self.len).ok_or(GuidedError::NotProposed)?;
         if let Err(message) = ended.check_record(record, self.config.most_choices)
-            .and_then(|()| record.check_prefix(prefix))
+            .and_then(|()| match &self.tail {
+                Tail::Calm => record.check_replay(prefix),
+                Tail::Seeded(_) => record.check_prefix(prefix),
+            })
         {
             self.fail(message);
             return Ok(());

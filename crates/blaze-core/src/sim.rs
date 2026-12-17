@@ -2029,6 +2029,9 @@ impl Sim {
 
     /// `from` renamed over `to` by something outside the state machine.
     pub fn rename(&mut self, from: &FileName, to: &FileName) {
+        if from == to {
+            return;
+        }
         // A descriptor kept of `to` holds the inode renamed over, which it reads as it was; one
         // of `from` holds the inode that moved, whose bytes are those it held.
         if self.files.contains_key(from) {
@@ -2540,6 +2543,20 @@ impl Sim {
             Ok(effect) => effect,
             Err(done) => return Completion { tag, done },
         };
+        // A same-path rename replaces no inode, even in the descriptor cache.
+        // The durable form still waits for its parent directory to be synced.
+        if let Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } = &effect {
+            if from == to {
+                if !self.files.contains_key(from) {
+                    return Completion { tag, done: Done::Failed(IoError(format!("{from}: no such file"))) };
+                }
+                if matches!(&effect, Effect::Rename { .. }) {
+                    self.flushed();
+                    self.sync_names(parent_of(to));
+                }
+                return Completion { tag, done: Done::Renamed };
+            }
+        }
         let changed = crate::threads::changes(&effect);
         let done = self.complete_fs(effect, covers.changes, spawn);
         // The names this effect changed: their kept descriptors close, as the real drivers'
@@ -4130,8 +4147,6 @@ impl Sim {
             if !self.files.contains_key(from) {
                 return Err(crate::request::FsError::NotFound { path: from.share() });
             }
-            self.changed(from);
-            self.descriptors.forget(from);
             return Ok(());
         }
         let Some(sim) = self.files.remove(from) else {
@@ -5974,6 +5989,33 @@ mod tests {
         run_until_idle(sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done))
         .expect("the effects end");
         seen
+    }
+
+    #[test]
+    fn renaming_a_file_to_itself_preserves_lock_contention() {
+        let mut sim = Sim::new(3, Faults::default());
+        let file = name("history/lock");
+        let take = |tag| Effect::Lock { file: file.share(), mode: LockMode::Exclusive, tag: Tag(tag) };
+        let unsynced = || Effect::RenameUnsynced { from: file.share(), to: file.share(), tag: Tag(2) };
+        let synced = || Effect::Rename { from: file.share(), to: file.share(), tag: Tag(2) };
+        assert!(matches!(sim.direct_rename(&file, &file), Err(crate::request::FsError::NotFound { .. })));
+        for effect in [unsynced(), synced()] {
+            assert!(matches!(&ran(&mut sim, vec![effect])[&Tag(2)], Done::Failed(_)));
+        }
+        assert_eq!(ran(&mut sim, vec![take(1)])[&Tag(1)], Done::Locked);
+        let stamp = sim.stamp(&file);
+        let pending = sim.names.len();
+        assert!(pending > 0);
+        sim.rename(&file, &file);
+        assert_eq!(sim.direct_rename(&file, &file), Ok(()));
+        assert_eq!(ran(&mut sim, vec![unsynced()])[&Tag(2)], Done::Renamed);
+        assert_eq!(sim.names.len(), pending);
+        assert_eq!(sim.stamp(&file), stamp);
+        assert_eq!(ran(&mut sim, vec![take(3)])[&Tag(3)], Done::Contended);
+        assert_eq!(ran(&mut sim, vec![synced()])[&Tag(2)], Done::Renamed);
+        assert!(!sim.names.iter().any(|change| change.named.touches(&file)), "the parent directory was synced");
+        assert_eq!(sim.stamp(&file), stamp);
+        assert_eq!(ran(&mut sim, vec![take(3)])[&Tag(3)], Done::Contended);
     }
 
     /// Two exclusive locks of a file contend and an unlock lets the next take it; shared locks

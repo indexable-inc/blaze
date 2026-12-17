@@ -12,7 +12,7 @@
 //! takes changes the disk only as it completes (sim.rs: `Sim::complete`), and a write from
 //! memory, which lands sectors while in flight (sim.rs: `Sim::land_some`), is refused by name
 //! ([`Refused::NotEnumerated`]). Of each moment it enumerates every disk the crash may leave,
-//! dedupes them by their bytes, rebuilds each on a fresh [`Sim`] and calls the caller's
+//! dedupes them by their bytes within that moment, rebuilds each on a fresh [`Sim`] and calls the caller's
 //! recovery and invariant on it with the [`CrashPoint`] that names it.
 //!
 //! What a crash may leave is exactly what `Sim::crash_cut` and `Sim::crash_with` (sim.rs) can
@@ -645,9 +645,9 @@ pub struct Swept<E> {
     pub moments: usize,
     /// Crash points enumerated: every cut at every moment.
     pub cuts: u128,
-    /// The distinct disks among them: the recovery's runs, one for each.
+    /// Recovery runs, one per distinct disk at each moment.
     pub points: usize,
-    /// Each run of the recovery that failed: the first crash point that left the disk, and
+    /// Each failed run: the first crash point that left the disk at that moment, and
     /// the recovery's error.
     failures: cap::Vec<(CrashPoint, E)>,
 }
@@ -665,9 +665,9 @@ impl<E> Drop for Swept<E> {
 }
 
 /// Every crash point of `program`'s run on `sim`: the run once, one effect at a time
-/// ([`Steps::step`]); then, of every disk a crash at any moment may leave (the module's doc),
-/// each distinct one rebuilt on a fresh `Sim` and `recover` called on it with the first point
-/// that left it. Past `sweep.cap` crash points, [`Refused::TooMany`] with the count; a run
+/// ([`Steps::step`]); then, at each moment, each distinct disk a crash may leave rebuilt on a
+/// fresh `Sim` and `recover` called with the first point of that moment that left it.
+/// Past `sweep.cap` crash points, [`Refused::TooMany`] with the count; a run
 /// whose crash may do what this does not enumerate is refused by name.
 pub fn every_cut<E>(
     sim: &mut Sim,
@@ -686,6 +686,9 @@ pub fn every_cut<E>(
     let mut seen: Vec<AfterCrash> = Vec::new_in(Global);
     let mut report = Swept { moments: moments.len(), cuts, points: 0, failures: cap::Vec::new() };
     for moment in &moments {
+        // A sync can change which bytes are required without changing the disk.
+        // A successful recovery before that acknowledgement proves nothing after it.
+        seen.clear();
         for (point, disk) in enumerate(moment)? {
             let Err(at) = seen.binary_search(&disk) else { continue };
             let mut fresh = rebuilt(&disk, sweep.recovery_seed);
@@ -696,8 +699,8 @@ pub fn every_cut<E>(
             }
             seen.insert(at, disk);
         }
+        report.points += seen.len();
     }
-    report.points = seen.len();
     Ok(report)
 }
 
@@ -1192,9 +1195,37 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_disk_allowed_before_sync_must_be_checked_again_after_acknowledgement() {
+        for plant in [false, true] {
+            let mut sim = Sim::new(1, Faults::default());
+            if plant {
+                sim.plant(Plant::SyncCoversLess);
+            }
+            let file = name("log");
+            let swept = every_cut(
+                &mut sim,
+                Sweep { cap: 64, recovery_seed: 2 },
+                |steps| {
+                    steps.step("create", Effect::Write { file: file.share(), bytes: Vec::new(), tag: Tag(1) })?;
+                    steps.step("append", Effect::Append { file: file.share(), bytes: vec![42], tag: Tag(2) })?;
+                    let done = steps.step("ack", Effect::Sync { file: file.share(), tag: Tag(3) })?;
+                    assert_eq!(done, Done::Synced);
+                    Ok(())
+                },
+                |fresh, point| {
+                    if point.after == 3 && fresh.contents(&file).is_empty() {
+                        return Err(());
+                    }
+                    Ok(())
+                },
+            )
+            .expect("one byte fits the sweep");
+            assert_eq!(swept.failures().len(), usize::from(plant));
+        }
+    }
+
     /// (a) A tiny write-ahead log with a correct recovery holds at every crash point.
-    /// Prints (counted by hand from the module's rules, to verify by the run):
-    /// "every cut: 1186 crash points, 0 failures (2207 cuts at 6 moments)".
     #[test]
     fn every_crash_point_of_a_write_ahead_log_recovers() {
         let swept = sweep_wal(1 << 16, false).unwrap_or_else(|refused| panic!("{refused}"));
@@ -1217,7 +1248,7 @@ mod tests {
     /// many seeds to find it where the enumeration needs one run. Prints:
     /// "the planted bug: first at after step 1 ("append record 1"): wal: 0 of 1 changes whole,
     /// then up to change 1 torn to 8 bytes, sectors landed [0]; no change of a name undone"
-    /// and "the random crash found it after <k> seeds; the enumeration in 1 run of 1186 crash
+    /// and "the random crash found it after <k> seeds; the enumeration in 1 run of <n> crash
     /// points" (k to verify by the run; about fifty by the module's odds).
     #[test]
     fn every_cut_names_where_a_recovery_that_trusts_a_length_fails() {

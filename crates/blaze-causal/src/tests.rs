@@ -264,6 +264,26 @@ fn cycle_and_invalid_parent_resilience() {
 }
 
 #[test]
+fn imported_root_labels_must_agree_along_the_entire_path() {
+    let alloc = heap();
+    let root = task(1, "root", "x", StageKind::Units, CauseKind::New, -1);
+    let child = task(2, "child", "x", StageKind::Names, CauseKind::ReadMoved, 0);
+    let graph = attribute_causal_forest(&[root, child], alloc);
+    for forge_root in [false, true] {
+        let mut rows = with alloc = alloc { Vec::from_slice(graph.rows()) };
+        rows[1].root_label = blaze_own::String::from_str_in("other", alloc);
+        if forge_root {
+            rows[0].root_label = blaze_own::String::from_str_in("other", alloc);
+        }
+        let imported = with alloc = alloc { CausalGraph::from_rows(rows) };
+        assert!(!imported.is_valid());
+        assert_eq!(imported.shortest_path_to(0).is_empty(), forge_root);
+        assert!(imported.shortest_path_to(1).is_empty());
+        assert_cone(&imported, 0, &[]);
+    }
+}
+
+#[test]
 fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     let alloc = heap();
     let base = task(9, "task", "x", StageKind::Bodies, CauseKind::Owed, -1);

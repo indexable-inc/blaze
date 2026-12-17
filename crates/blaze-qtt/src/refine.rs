@@ -348,10 +348,12 @@ pub enum RefPred {
 }
 
 /// Fixed-capacity `#![no_std]` arena holding compound [`RefPred`] trees.
+/// A failed allocation at capacity invalidates proof queries on the truncated arena.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredArena {
     preds: [RefPred; MAX_PREDS],
     len: usize,
+    capacity_exceeded: bool,
 }
 
 impl PredArena {
@@ -361,6 +363,7 @@ impl PredArena {
         Self {
             preds: [RefPred::True; MAX_PREDS],
             len: 0,
+            capacity_exceeded: false,
         }
     }
 
@@ -372,6 +375,7 @@ impl PredArena {
     /// 2. Alignment and modular divisors are strictly positive (`> 0`).
     pub fn alloc(&mut self, pred: &RefPred) -> Result<PredId, RefineError> {
         if self.len >= MAX_PREDS {
+            self.capacity_exceeded = true;
             return Err(RefineError::ArenaFull);
         }
         match *pred {
@@ -422,6 +426,10 @@ impl PredArena {
             return Err(RefineError::InvalidPredId);
         }
         let slot = self.len;
+        // A temporary query never appends to the input, even on exhaustion.
+        if slot >= MAX_PREDS {
+            return Err(RefineError::ArenaFull);
+        }
         let goal = self.alloc(pred)?;
         let result = discharge(self, assumptions, goal, names);
         *self.preds.get_mut(slot).ok_or(RefineError::ArenaFull)? = RefPred::True;
@@ -767,7 +775,8 @@ impl LeanGoal {
         });
         buf.push_str("). -/\n");
         // Metadata is tied to the complete original query, including assumption order.
-        if assumptions.len() != usize::from(self.assumption_count)
+        if arena.capacity_exceeded
+            || assumptions.len() != usize::from(self.assumption_count)
             || arena.get(self.goal_pred).is_none()
             || assumptions.iter().any(|id| arena.get(*id).is_none())
         {
@@ -1743,7 +1752,7 @@ pub fn discharge(
     goal: PredId,
     _names: &VarNames,
 ) -> Result<DischargeResult, RefineError> {
-    if assumptions.len() > MAX_ASSUMPTIONS {
+    if arena.capacity_exceeded || assumptions.len() > MAX_ASSUMPTIONS {
         return Err(RefineError::ArenaFull);
     }
     if arena.get(goal).is_none() {
@@ -2811,7 +2820,7 @@ pub fn verify_counterexample(
     goal: PredId,
     cex: &Counterexample,
 ) -> bool {
-    if cex.overflowed || assumptions.len() > MAX_ASSUMPTIONS {
+    if arena.capacity_exceeded || cex.overflowed || assumptions.len() > MAX_ASSUMPTIONS {
         return false;
     }
     // Arena allocation is topological. Evaluate every node at most once, retaining

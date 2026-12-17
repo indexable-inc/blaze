@@ -568,6 +568,22 @@
         "crates/blaze-core/src/world/threads.rs",
         "crates/blaze-core/src/world/weak.rs"
       ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Hardened confinement, process cleanup, request discard and crash simulation.",
+      "mechanism": "Reject NUL and Windows path syntax, invalid required stamp rows and the io_uring empty bypass. Sweep the pinned Unix root and use one Unix AsFd import. Refuse non-Unix confined read/list/sweep with Unsupported. Preserve Windows exit 259 and terminate jobs even after leader exit, propagating failures. Forward enum discard to release file slots. Preserve identity on same-path renames and deduplicate crash disks per moment. Added path, stamp reset, Unix root replacement, Windows refusal, discard, rename and post-sync recovery tests. Extended io_uring sweep and Windows exit tests. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-core/src/fs/beneath.rs",
+        "crates/blaze-core/src/journal.rs",
+        "crates/blaze-core/src/lib.rs",
+        "crates/blaze-core/src/process/win_linked.rs",
+        "crates/blaze-core/src/request/handler.rs",
+        "crates/blaze-core/src/sim.rs",
+        "crates/blaze-core/src/sim/every_cut.rs",
+        "crates/blaze-core/src/tests.rs",
+        "crates/blaze-core/src/uring.rs"
+      ]
     }
   ],
   "open": [],

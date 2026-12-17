@@ -86,6 +86,15 @@
         "crates/blaze-tool-prove/src/main.rs",
         "crates/blaze-tool-prove/src/prove_command.rs"
       ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Refuse unsupported field and local refinements, missing control witnesses and blank certificate wires.",
+      "mechanism": "Invalidate earlier clean receipts and pass the command heap to layout diagnostics. Added tests for unhandled refinements, missing or blank control evidence and mixed verdict aggregation. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
     }
   ],
   "open": [],

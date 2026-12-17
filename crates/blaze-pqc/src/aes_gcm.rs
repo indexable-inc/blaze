@@ -1218,6 +1218,27 @@ mod tests {
     use super::*;
     use crate::decode_hex;
 
+    #[test]
+    fn tag_check_always_wipes_expected_and_only_wipes_failed_payloads() {
+        let tag = [0xa5; 16];
+        let mut expected = tag;
+        let mut payload = [0x5a; 17];
+        assert_eq!(verify_tag(&mut expected, &tag, &mut payload), Ok(()));
+        assert_eq!(expected, [0; 16]);
+        assert_eq!(payload, [0x5a; 17]);
+
+        let mut bad = tag;
+        for offset in 0..tag.len() {
+            bad[offset] ^= 1;
+            expected = tag;
+            payload.fill(0x5a);
+            assert_eq!(verify_tag(&mut expected, &bad, &mut payload), Err(AesGcmAuthError));
+            assert_eq!(expected, [0; 16]);
+            assert_eq!(payload, [0; 17]);
+            bad[offset] ^= 1;
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn aead_counter_and_aad_limits() {

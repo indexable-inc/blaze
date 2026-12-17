@@ -17,9 +17,14 @@ use crate::FileName;
 /// its completion carries. A column longer is refused as a whole before any name is stamped.
 pub const STAMP_MOST: usize = 1 << 20;
 
-/// `names` refused as a whole, before any is stamped, when there are more than [`STAMP_MOST`]:
-/// what every driver's [`crate::Effect::Stamp`] asks first.
+/// Refuse the whole stamp before any I/O if a row was invalid or the column is too long.
 pub(crate) fn stamp_rows(names: &Names) -> std::io::Result<()> {
+    if let Some((row, why)) = names.invalid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid stamp name at row {row}: {why}"),
+        ));
+    }
     match names.len() <= STAMP_MOST {
         true => Ok(()),
         false => Err(std::io::Error::other(format!(
@@ -40,6 +45,8 @@ pub struct Names {
     starts: Vec<u32>,
     /// Only offsets beyond 4 GiB need a wider index. Starts increase strictly.
     wide: Vec<usize>,
+    /// The first rejected row from a caller that requires every row to be stamped.
+    invalid: Option<(usize, crate::JoinError)>,
 }
 
 impl Names {
@@ -48,6 +55,7 @@ impl Names {
             bytes: Vec::with_capacity(bytes.min(1 << 20)),
             starts: Vec::with_capacity(names.min(STAMP_MOST)),
             wide: Vec::new(),
+            invalid: None,
         }
     }
 
@@ -57,18 +65,24 @@ impl Names {
 
     /// Adds `name` if it is a [`FileName`]'s text; `false`, adding nothing, if not.
     pub fn push_str(&mut self, name: &str) -> bool {
-        let ok = FileName::is_valid(name) && !name.as_bytes().contains(&0);
+        let ok = FileName::is_valid(name);
         if ok {
             self.push_unchecked(name);
         }
         ok
     }
 
-    /// Adds `name`, which the caller holds as a [`FileName`]'s text already (a name of a column
-    /// that was checked as it was opened): not checked again.
+    /// Adds a required row. Invalid text never enters the column and causes the whole
+    /// [`crate::Effect::Stamp`] to fail until [`Self::clear`].
     pub fn push_checked(&mut self, name: &str) {
-        debug_assert!(FileName::is_valid(name) && !name.as_bytes().contains(&0), "{name:?}");
-        self.push_unchecked(name);
+        match FileName::validate(name) {
+            Ok(()) => self.push_unchecked(name),
+            Err(why) => {
+                if self.invalid.is_none() {
+                    self.invalid = Some((self.len(), why));
+                }
+            }
+        }
     }
 
     /// Copy a column after checking that its offsets partition the bytes into valid
@@ -80,12 +94,12 @@ impl Names {
         for (at, &start) in starts.iter().enumerate() {
             let end = starts.get(at + 1).map_or(bytes.len(), |&it| it.to_usize());
             let name = bytes.get(start.to_usize()..end)?.strip_suffix(&[0])?;
-            if name.contains(&0) || !core::str::from_utf8(name).is_ok_and(FileName::is_valid) {
+            if !core::str::from_utf8(name).is_ok_and(FileName::is_valid) {
                 return None;
             }
         }
         // alloc: one copy of each column.
-        Some(Names { bytes: bytes.to_vec(), starts: starts.to_vec(), wide: Vec::new() })
+        Some(Names { bytes: bytes.to_vec(), starts: starts.to_vec(), ..Self::default() })
     }
 
     /// `dir`, a `/`, then `rest`, if that is a name.
@@ -97,7 +111,7 @@ impl Names {
         }
         self.bytes.extend_from_slice(rest.as_bytes());
         let ok = core::str::from_utf8(self.bytes.get(start..).unwrap_or_default())
-            .is_ok_and(|it| FileName::is_valid(it) && !it.as_bytes().contains(&0));
+            .is_ok_and(FileName::is_valid);
         if ok {
             self.bytes.push(0);
             self.record_start(start);
@@ -133,6 +147,7 @@ impl Names {
         self.bytes.clear();
         self.starts.clear();
         self.wide.clear();
+        self.invalid = None;
     }
 
     /// The name at `at` with its NUL. An absent row is the empty C string,
@@ -503,6 +518,23 @@ mod tests {
         assert_eq!(Names::from_checked(b"x\0", &[0, 3]), None);
         assert_eq!(Names::from_checked(b"x", &[0]), None);
         assert_eq!(Names::from_checked(b"x\0y\0", &[0]), None);
+    }
+
+    #[test]
+    fn a_bad_required_row_refuses_the_whole_stamp_until_clear() {
+        let mut names = Names::with_capacity(2, 32);
+        names.push_checked("../outside");
+        assert!(names.is_empty());
+        assert_eq!(stamp_rows(&names).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        names.push_checked("src/lib.rs");
+        assert_eq!(names.get(0), "src/lib.rs");
+        assert!(stamp_rows(&names).is_err());
+        names.clear();
+        names.push_checked("src/lib.rs");
+        assert!(stamp_rows(&names).is_ok());
+        names.push_checked("file\0suffix");
+        assert_eq!(names.len(), 1);
+        assert!(stamp_rows(&names).is_err());
     }
 
     #[test]

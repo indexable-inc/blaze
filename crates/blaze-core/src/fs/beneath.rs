@@ -5,11 +5,12 @@
 
 use core::{alloc::Allocator, mem::MaybeUninit};
 use std::{
-    fs::{self, File},
+    fs::File,
     io,
     path::Path,
 };
 
+#[cfg(unix)]
 use blaze_own::Share as _;
 
 #[cfg(unix)]
@@ -50,10 +51,7 @@ impl RootDir {
 
     #[cfg(unix)]
     pub(crate) fn as_fd(&self) -> Option<BorrowedFd<'_>> {
-        self.fd.as_ref().map(|f| {
-            use std::os::fd::AsFd as _;
-            f.as_fd()
-        })
+        self.fd.as_ref().map(|f| f.as_fd())
     }
 }
 
@@ -379,9 +377,16 @@ fn openat_one(dir_fd: RawFd, component: &str, flags: sys_io::OpenFlags) -> io::R
     })
 }
 
+// A joined path can follow a reparse point. Confined operations require
+// handle-relative traversal, including for directory enumeration and removal.
 #[cfg(not(unix))]
-pub(crate) fn open_beneath_readonly(_root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Result<File> {
-    File::open(root.join(rel.as_str()))
+fn confinement_unavailable() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "handle-relative filesystem confinement unavailable on this platform")
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_beneath_readonly(_root_dir: &RootDir, _root: &Path, _rel: &FileName) -> io::Result<File> {
+    Err(confinement_unavailable())
 }
 
 /// Positional read directly into an uninitialized slice (zero `memset(0)` on Unix via `pread`).
@@ -743,17 +748,23 @@ pub(crate) fn sweep_parts_confined(
     rel: Option<&FileName>,
     mut should_remove: impl FnMut(&str, u64) -> bool,
 ) -> io::Result<u32> {
-    let dir_fd = match rel {
-        Some(rel) => match open_beneath_dir(root_dir, root, rel) {
-            Ok(fd) => fd,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err),
+    let opened = match rel {
+        Some(rel) => open_beneath_dir(root_dir, root, rel),
+        // Reopen the pinned directory with its own cursor. A duplicate would
+        // share an offset, and resolving the original path can change roots.
+        None => match root_dir.as_fd() {
+            Some(fd) => openat_one(
+                fd.as_raw_fd(),
+                ".",
+                sys_io::OpenFlags::READ | sys_io::OpenFlags::DIRECTORY | sys_io::OpenFlags::CLOSE_ON_EXEC,
+            ),
+            None => open_dir_fd(root),
         },
-        None => match open_dir_fd(root) {
-            Ok(fd) => fd,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err),
-        },
+    };
+    let dir_fd = match opened {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
     };
     let mut removed = 0u32;
     for_each_entry(dir_fd, |borrowed, cname| {
@@ -785,50 +796,44 @@ pub(crate) fn sweep_parts_confined(
     Ok(removed)
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 pub(crate) fn entries_confined(
     _root_dir: &RootDir,
-    root: &Path,
-    rel: &FileName,
-    name: &crate::DirName,
+    _root: &Path,
+    _rel: &FileName,
+    _name: &crate::DirName,
 ) -> io::Result<crate::Listing> {
-    crate::iocp::entries(&root.join(rel.as_str()), name)
+    Err(confinement_unavailable())
 }
 
 #[cfg(not(unix))]
 pub(crate) fn sweep_parts_confined(
     _root_dir: &RootDir,
-    root: &Path,
-    rel: Option<&FileName>,
-    mut should_remove: impl FnMut(&str, u64) -> bool,
+    _root: &Path,
+    _rel: Option<&FileName>,
+    _should_remove: impl FnMut(&str, u64) -> bool,
 ) -> io::Result<u32> {
-    let dir = match rel {
-        Some(rel) => root.join(rel.as_str()),
-        None => root.to_path_buf(),
-    };
-    let read = match fs::read_dir(&dir) {
-        Ok(read) => read,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-    let mut removed = 0u32;
-    for entry in read {
-        let entry = entry?;
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
-        let Some(tag) = crate::reserve::part_tag(name) else { continue };
-        if !should_remove(name, tag) {
-            continue;
-        }
-        if entry.file_type()?.is_file() {
-            match fs::remove_file(entry.path()) {
-                Ok(()) => removed = removed.saturating_add(1),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-    }
-    Ok(removed)
+    Err(confinement_unavailable())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn confined_operations_refuse_unprotected_path_lookup() {
+    let root = crate::temp::TempDir::for_test("blaze-beneath-refusal-");
+    let pinned = RootDir::open(root.path());
+    let rel = FileName::new("sub").unwrap();
+    let name = crate::DirName::Named(rel.clone());
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let scratch = root.join("sub/key.part-7");
+    std::fs::write(&scratch, b"keep").unwrap();
+    let file = FileName::new("sub/key.part-7").unwrap();
+    let read = open_beneath_readonly(&pinned, root.path(), &file);
+    let list = entries_confined(&pinned, root.path(), &rel, &name);
+    let sweep = sweep_parts_confined(&pinned, root.path(), Some(&rel), |_, _| true);
+    assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    assert!(matches!(list, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    assert!(matches!(sweep, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    assert!(scratch.try_exists().unwrap());
 }
 
 #[cfg(all(test, unix))]
@@ -874,6 +879,26 @@ mod tests {
         let said = error.to_string();
         assert!(said.contains("dir/missing"), "{said}");
         assert!(said.contains(route.name()), "{said}");
+    }
+
+    #[test]
+    fn root_sweeps_keep_the_pinned_directory_and_start_at_the_first_entry() {
+        let parent = crate::temp::TempDir::for_test("blaze-beneath-sweep-");
+        let root = parent.join("root");
+        let moved = parent.join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let pinned = super::RootDir::open(&root);
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let scratch = "key.part-7";
+        std::fs::write(root.join(scratch), b"replacement").unwrap();
+        for _ in 0..2 {
+            std::fs::write(moved.join(scratch), b"original").unwrap();
+            let removed = super::sweep_parts_confined(&pinned, &root, None, |_, tag| tag == 7).unwrap();
+            assert_eq!(removed, 1);
+            assert!(!moved.join(scratch).try_exists().unwrap());
+            assert!(root.join(scratch).try_exists().unwrap());
+        }
     }
 
     /// `entries_confined` (using `getattrlistbulk` on macOS, `getdents64` + `fstatat` on Linux)

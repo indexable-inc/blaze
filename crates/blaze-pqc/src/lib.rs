@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, zero-`unsafe`, sans-IO post-quantum and hybrid cryptography for blaze.
+//! Pure `#![no_std]`, sans-IO post-quantum and hybrid cryptography for blaze.
 //!
 //! # Modules
 //!
@@ -20,14 +20,15 @@
 //!
 //! # Design invariants
 //!
-//! - `#![forbid(unsafe_code)]`, zero implicit allocations in core algorithms, zero panicking slice
+//! - Unsafe code is confined to volatile secret erasure in `ct`.
+//! - Zero implicit allocations in core algorithms, zero panicking slice
 //!   indexing, zero narrowing `as` casts, and no ambient RNG: every keygen, encapsulation, and
 //!   randomized signing call takes explicit caller-supplied seed or entropy bytes.
 //! - Secret keys and shared secrets redact themselves in `Debug` and zeroize their backing storage
 //!   on `Drop`.
 
 #![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![feature(const_convert, const_trait_impl, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 

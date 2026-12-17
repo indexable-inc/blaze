@@ -119,6 +119,16 @@ impl<A: Allocator + Clone> RecordIn<A> {
 }
 
 impl<A: Allocator> RecordIn<A> {
+    /// Given tapes and shrink candidates have a calm tail. Guided mutations
+    /// can have a seeded tail and validate just the prefix instead.
+    pub(crate) fn check_replay(&self, prefix: &[u64]) -> Result<(), &'static str> {
+        self.check_prefix(prefix)?;
+        if self.choices.iter().skip(prefix.len()).any(|choice| choice.value != 0) {
+            return Err("blaze-sim: nonzero choice past the end of a calm replay");
+        }
+        Ok(())
+    }
+
     /// A driver must return the choices of its pending proposal, including the
     /// exact number of lowered and unused values when a mutation changes shape.
     pub(crate) fn check_prefix(&self, prefix: &[u64]) -> Result<(), &'static str> {

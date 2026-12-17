@@ -142,6 +142,15 @@
         "crates/blaze-check/src/sync/atomic.rs",
         "crates/blaze-check/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Reject changed alternatives during bounded DFS prefix replay.",
+      "mechanism": "Compare thread eligibility and load counts against retained frames. Use the same eligibility mask to enumerate choices. Added tests for prefix drift, all-yield choices and exact versus insufficient branch fuel. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-check/src/path/schedules.rs",
+        "crates/blaze-check/src/explore/search/tests.rs"
+      ]
     }
   ],
   "open": [],

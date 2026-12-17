@@ -6,6 +6,14 @@
   "last_pr": 3968,
   "fixed": [
     {
+      "lane": "H485",
+      "summary": "Reserve x18, reject overlapping LDP destinations, confine SSBS to entry and return sequences and admit guard targets and compiler division and unreachable traps.",
+      "mechanism": "Added plain and charged rejection cases across five policies, both pair destinations, XZR aliases, branch overflow, guard interiors, compiler traps, uncharged bounds destinations and framed strict SSBS returns. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-sfi-verify/src/lib.rs"
+      ]
+    },
+    {
       "pr": 3839,
       "lane": "prior",
       "severity": "P0",

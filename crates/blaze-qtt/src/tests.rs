@@ -1243,6 +1243,24 @@ fn final_measure_and_highest_graph_bit_cannot_hide_a_weak_cycle() {
 }
 
 #[test]
+fn failed_predicate_allocation_invalidates_proofs_and_witnesses() -> Result<(), RefineError> {
+    let mut arena = PredArena::new();
+    let truth = arena.alloc(&RefPred::True)?;
+    let falsehood = arena.alloc(&RefPred::False)?;
+    for _ in 2..crate::MAX_PREDS {
+        arena.alloc(&RefPred::True)?;
+    }
+    let names = VarNames::new();
+    let witness = crate::Counterexample::empty();
+    assert!(matches!(discharge(&arena, &[], truth, &names)?, DischargeResult::Proved(_)));
+    assert!(verify_counterexample(&arena, &[], falsehood, &witness));
+    assert_eq!(arena.and(truth, falsehood), Err(RefineError::ArenaFull));
+    assert_eq!(discharge(&arena, &[], truth, &names), Err(RefineError::ArenaFull));
+    assert!(!verify_counterexample(&arena, &[], falsehood, &witness));
+    Ok(())
+}
+
+#[test]
 fn measure_derivation_rejects_dangling_assumptions_and_exhausted_arena() {
     let mut arena = PredArena::new();
     let caller = LinExpr::constant(-1);

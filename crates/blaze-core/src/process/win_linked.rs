@@ -21,7 +21,7 @@ use blaze_sys::windows::{
     io::{create_pipe_pair, peek_pipe_available},
     threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, SpawnStdio,
-        Wait, process_exit_code, resume_thread, spawn_with_stdio, terminate_process,
+        STILL_ACTIVE, Wait, process_exit_code, resume_thread, spawn_with_stdio, terminate_process,
         wait_for_single_object,
     },
     u32_to_usize,
@@ -172,15 +172,13 @@ impl LinkedChild {
             clock,
         ) {
             Ok(wait::Waited::Ready(())) => {
-                let exit = self.read_exit_code()?;
-                self.reaped = true;
+                let exit = self.signaled_exit()?;
                 if self.own_group {
                     // Clean up any surviving grandchildren inside the job after reading the
                     // leader's exit code.
-                    if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
-                        let _ = err;
-                    }
+                    self.terminate_job(LinkOp::KillGroup)?;
                 }
+                self.reaped = true;
                 Ok(Waited::Ended(exit))
             }
             Ok(wait::Waited::Deadline) => Ok(Waited::Running(self)),
@@ -190,102 +188,69 @@ impl LinkedChild {
 
     /// Terminates every process in the child's Job Object and returns its exit status.
     /// Refused with [`LinkOp::NotOwnGroup`] when started with `own_group: false`.
-    pub fn kill_group(mut self) -> Result<Exit, LinkError> {
+    pub fn kill_group(self) -> Result<Exit, LinkError> {
         if !self.own_group {
             return Err(self.error(LinkOp::NotOwnGroup, 0));
         }
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => {
-                self.reaped = true;
-                if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
-                    let _ = err;
-                }
-                return Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())));
-            }
-            Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::KillGroup, i32::from_ne_bytes(err.code().to_ne_bytes()))),
-        }
-        if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
-            return match process_exit_code(self.process.handle()) {
-                Ok(Some(code)) => {
-                    self.reaped = true;
-                    Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
-                }
-                Ok(None) | Err(_) => Err(self.error(LinkOp::KillGroup, i32::from_ne_bytes(err.code().to_ne_bytes()))),
-            };
-        }
+        self.terminate_job(LinkOp::KillGroup)?;
         self.wait_and_read_after_kill(LinkOp::KillGroup)
     }
 
     /// Forcibly terminates the child process (and closes its Job Object) and returns its exit.
-    pub fn kill_now(mut self) -> Result<Exit, LinkError> {
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => {
-                self.reaped = true;
-                return Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())));
-            }
-            Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::KillGroup, i32::from_ne_bytes(err.code().to_ne_bytes()))),
-        }
-        if let Err(err) = terminate_process(self.process.handle(), KILL_EXIT_CODE) {
-            if err.code() == ERROR_ACCESS_DENIED {
-                match process_exit_code(self.process.handle()) {
-                    Ok(Some(code)) => {
-                        self.reaped = true;
-                        return Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())));
-                    }
-                    Ok(None) | Err(_) => {
-                        return Err(self.error(LinkOp::KillGroup, i32::from_ne_bytes(err.code().to_ne_bytes())));
-                    }
-                }
-            }
-            return Err(self.error(LinkOp::KillGroup, i32::from_ne_bytes(err.code().to_ne_bytes())));
-        }
+    pub fn kill_now(self) -> Result<Exit, LinkError> {
+        self.terminate_leader(LinkOp::KillGroup)?;
         self.wait_and_read_after_kill(LinkOp::KillGroup)
     }
 
     /// Asks the child (and its job when `own_group` is set) to terminate.
     pub fn terminate(&self) -> Result<(), LinkError> {
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::Terminate, i32::from_ne_bytes(err.code().to_ne_bytes()))),
-        }
-        let res = if self.own_group {
-            self.job.terminate(KILL_EXIT_CODE)
+        if self.own_group {
+            self.terminate_job(LinkOp::Terminate)
         } else {
-            terminate_process(self.process.handle(), KILL_EXIT_CODE)
-        };
-        match res {
+            self.terminate_leader(LinkOp::Terminate)
+        }
+    }
+
+    fn terminate_job(&self, op: LinkOp) -> Result<(), LinkError> {
+        // A signaled leader says nothing about descendants still in the job.
+        self.job.terminate(KILL_EXIT_CODE)
+            .map_err(|err| self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes())))
+    }
+
+    fn terminate_leader(&self, op: LinkOp) -> Result<(), LinkError> {
+        match terminate_process(self.process.handle(), KILL_EXIT_CODE) {
             Ok(()) => Ok(()),
             Err(err) if err.code() == ERROR_ACCESS_DENIED => {
-                match process_exit_code(self.process.handle()) {
-                    Ok(Some(_)) => Ok(()),
-                    Ok(None) | Err(_) => Err(self.error(LinkOp::Terminate, i32::from_ne_bytes(err.code().to_ne_bytes()))),
+                // TerminateProcess also reports ACCESS_DENIED for an already exited process.
+                match wait_for_single_object(self.process.handle(), 0) {
+                    Ok(Wait::Signaled) => Ok(()),
+                    Ok(Wait::TimedOut | Wait::Abandoned) => Err(self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes()))),
+                    Err(wait) => Err(self.error(LinkOp::Wait, i32::from_ne_bytes(wait.code().to_ne_bytes()))),
                 }
             }
-            Err(err) => Err(self.error(LinkOp::Terminate, i32::from_ne_bytes(err.code().to_ne_bytes()))),
+            Err(err) => Err(self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes()))),
         }
     }
 
     fn wait_and_read_after_kill(mut self, op: LinkOp) -> Result<Exit, LinkError> {
         match wait_for_single_object(self.process.handle(), KILL_WAIT_MS) {
-            Ok(Wait::Signaled | Wait::Abandoned) => {
-                let exit = self.read_exit_code()?;
+            Ok(Wait::Signaled) => {
+                let exit = self.signaled_exit()?;
                 self.reaped = true;
                 Ok(exit)
             }
-            Ok(Wait::TimedOut) => Err(self.error(op, 0)),
+            Ok(Wait::TimedOut | Wait::Abandoned) => Err(self.error(op, 0)),
             Err(err) => Err(self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes()))),
         }
     }
 
-    fn read_exit_code(&self) -> Result<Exit, LinkError> {
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes()))),
-            Ok(None) => Err(self.error(LinkOp::Reap, 0)),
-            Err(err) => Err(self.error(LinkOp::Reap, i32::from_ne_bytes(err.code().to_ne_bytes()))),
-        }
+    fn signaled_exit(&self) -> Result<Exit, LinkError> {
+        // Only called after a successful wait. The process has exited, so the
+        // sentinel that process_exit_code maps to None is the actual code 259.
+        let code = process_exit_code(self.process.handle())
+            .map_err(|err| self.error(LinkOp::Reap, i32::from_ne_bytes(err.code().to_ne_bytes())))?
+            .unwrap_or(STILL_ACTIVE);
+        Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
     }
 
     fn error(&self, op: LinkOp, os: i32) -> LinkError {
@@ -766,6 +731,13 @@ mod tests {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(7));
+
+        // A signaled process may have returned the numeric value of STILL_ACTIVE.
+        let started = start_run(&cmd(&["/C", "exit", "/B", "259"]), &link).expect("cmd.exe exit 259");
+        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+            panic!("cmd.exe still running");
+        };
+        assert_eq!(exit, Exit::Exited(259));
     }
 
     #[test]

@@ -24,6 +24,25 @@ const NEEDLE: [u64; 3] = [0x42, 0x13, 0xA7];
 /// What the needle says when it is found.
 const FOUND: &str = "the needle: 0x42 0x13 0xA7";
 
+#[test]
+fn a_loaded_calm_tape_rejects_a_nonzero_tail() {
+    let config = GuidedConfig::new(1).cases(1).corpus_tapes(1).tape_choices(4);
+    let mut memory = vec![0u64; config.memory_words().expect("the config fits")];
+    let bytes = [CORPUS_FORM, 1, 0].map(u64::to_le_bytes).concat();
+    let mut guided = Guided::with_corpus(config, &mut memory, &bytes).expect("one empty tape");
+    assert!(matches!(guided.next(), Next::Run(_)));
+    let wrong = Tape::replay(&[1]);
+    wrong.next_u64("tail");
+    let mut record = Record::new();
+    wrong.finish(&mut record);
+    guided.ran(&record, Ended::Passed, &[1]).expect("pending case");
+    let Next::Done(Verdict::Failed(failed)) = guided.next() else {
+        panic!("the driver changed the loaded tape");
+    };
+    assert_eq!(failed.failure.origin, Origin::Harness);
+    assert!(failed.failure.text.contains("nonzero choice"));
+}
+
 /// The bug: three nested byte comparisons, each byte drawn only once the comparison before it
 /// held. Coverage: point 0 on entry, then point `k + 1` once comparison `k` held. Plain random
 /// search meets it once in 2^24 cases (about 0.0006 within [`BUDGET`]); a phase that keeps the
