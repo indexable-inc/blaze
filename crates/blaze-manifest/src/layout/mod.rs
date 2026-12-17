@@ -1859,7 +1859,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         };
         let mut features = from.features.clone_in(alloc);
         if dep.workspace && !dep.features.is_empty() {
-            let mut seen = BTreeMap::new_in(alloc);
+            let mut seen: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(alloc);
             for feature in from.features.iter() {
                 seen.insert(feature.as_str(), ());
             }

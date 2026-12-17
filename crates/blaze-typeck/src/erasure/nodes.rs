@@ -132,10 +132,7 @@ fn reachable<'a>(body: &BodyView<'_>, inline_fors: &[InlineForSite]) -> Result<G
     Ok(map)
 }
 
-fn append<T>(
-    column: &mut Column<T>,
-    rows: impl IntoIterator<Item = Result<T, CheckError>>,
-) -> Result<List, CheckError> using alloc: Alloc<'_> {
+fn append<T: Copy>(column: &mut Column<T>, rows: &[T]) -> Result<List, CheckError> using alloc: Alloc<'_> {
     let start = index(column.len())?;
     for row in rows {
         column.try_push(row?).map_err(|r| table_alloc(r.why))?;
@@ -161,15 +158,23 @@ impl CopyNodes<'_> {
     }
 
     fn expressions(&mut self, list: List) -> Result<List, CheckError> using alloc: Alloc<'_> {
-        let ids = self.ids;
-        append(&mut self.out.expr_lists, self.source.expr_list(list)?.iter()
-            .map(|&id| ids.expr(id)?.ok_or(CheckError::Malformed(Malformed::Expr(id)))))
+        let start = index(self.out.expr_lists.len())?;
+        start.checked_add(list.len).ok_or(CheckError::Limit(Limit::Table))?;
+        for &id in self.source.expr_list(list)? {
+            let mapped = self.expr(id)?;
+            self.out.expr_lists.push(mapped);
+        }
+        Ok(List { start, len: list.len })
     }
 
     fn patterns(&mut self, list: List) -> Result<List, CheckError> using alloc: Alloc<'_> {
-        let ids = self.ids;
-        append(&mut self.out.pat_lists, self.source.pat_list(list)?.iter()
-            .map(|&id| ids.pat(id)?.ok_or(CheckError::Malformed(Malformed::Pat(id)))))
+        let start = index(self.out.pat_lists.len())?;
+        start.checked_add(list.len).ok_or(CheckError::Limit(Limit::Table))?;
+        for &id in self.source.pat_list(list)? {
+            let mapped = self.pat(id)?;
+            self.out.pat_lists.push(mapped);
+        }
+        Ok(List { start, len: list.len })
     }
 
     fn generic_args(&mut self, list: List) -> Result<List, CheckError> using alloc: Alloc<'_> {
@@ -177,7 +182,7 @@ impl CopyNodes<'_> {
         for i in list.range() {
             self.out.type_list_ranges.try_push(self.source.type_list_ranges.get(i).copied().unwrap_or_default()).map_err(|r| table_alloc(r.why))?;
         }
-        append(&mut self.out.type_lists, types.iter().copied().map(|ty| Ok(ty)))
+        append(&mut self.out.type_lists, types)
     }
 
     fn segments(&mut self, list: List) -> Result<List, CheckError> using alloc: Alloc<'_> {
@@ -280,12 +285,13 @@ impl CopyNodes<'_> {
             | Expr::RawRef { operand: x, .. } | Expr::OutRef { operand: x }
             | Expr::Cast { operand: x, .. } | Expr::AsyncBlock { body: x, .. } => *x = self.expr(*x)?,
             Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
-                *stmts = append(&mut self.out.stmt_lists, source.stmt_list(*stmts)?.iter()
-                    .filter_map(|&id| match ids.stmt(id) {
-                        Ok(Some(stmt)) => Some(Ok(stmt)),
-                        Ok(None) => None,
-                        Err(error) => Some(Err(error)),
-                    }))?;
+                let start = index(self.out.stmt_lists.len())?;
+                for &id in source.stmt_list(*stmts)? {
+                    if let Some(stmt) = ids.stmt(id)? {
+                        self.out.stmt_lists.push(stmt);
+                    }
+                }
+                *stmts = List { start, len: index(self.out.stmt_lists.len())? - start };
                 *tail = tail.map(|id| self.expr(id)).transpose()?;
             }
             Expr::If { cond, then, else_ } => {
@@ -347,12 +353,12 @@ impl CopyNodes<'_> {
             }
             Expr::Closure { params, param_tys, body, .. } => {
                 *params = self.patterns(*params)?;
-                *param_tys = append(&mut self.out.opt_types, source.opt_type_list(*param_tys)?.iter().copied().map(|ty| Ok(ty)))?;
+                *param_tys = append(&mut self.out.opt_types, source.opt_type_list(*param_tys)?)?;
                 *body = self.expr(*body)?;
             }
             Expr::FormatArgs { args, uses } => {
                 *args = self.expressions(*args)?;
-                *uses = append(&mut self.out.fmt_uses, source.fmt_use_list(*uses)?.iter().copied().map(|item| Ok(item)))?;
+                *uses = append(&mut self.out.fmt_uses, source.fmt_use_list(*uses)?)?;
             }
             Expr::OffsetOf { fields, .. } => *fields = self.segments(*fields)?,
             Expr::Asm { pieces, operands, clobber_abis, .. } => self.assembly(pieces, operands, clobber_abis)?,

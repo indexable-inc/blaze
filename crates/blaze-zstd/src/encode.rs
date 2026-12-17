@@ -107,9 +107,8 @@ fn is_all_same(bytes: &[u8]) -> Option<u8> {
     let pattern = u64::from_ne_bytes([first; 8]);
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
-        let Ok(arr) = chunk.try_into() else {
-            return None;
-        };
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(chunk);
         if u64::from_ne_bytes(arr) != pattern {
             return None;
         }

@@ -973,7 +973,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             candidates.as_mut_slice().sort_unstable();
             candidates.dedup();
         }
-        let mut requested = BTreeSet::new_in(alloc);
+        let mut requested: BTreeSet<&str, Alloc<'_>> = BTreeSet::new_in(alloc);
         for text in ask.features.iter() {
             if !requested.try_insert(text.as_str()).map_err(|refused| UnitError::Allocation(refused.why))? {
                 continue;
