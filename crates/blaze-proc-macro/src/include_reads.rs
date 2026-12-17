@@ -117,6 +117,7 @@ impl ReadSet {
         }
         let count = size(&mut bytes, MAX_COUNT)?;
         let mut set = Self::default();
+        let mut previous = None;
         for _ in 0..count {
             let scope = match byte(&mut bytes)? {
                 0 => Scope::Package,
@@ -126,11 +127,10 @@ impl ReadSet {
                 tag => return Err(invalid(format!("unknown include scope {tag}"))),
             };
             let path = name(&mut bytes)?;
-            if let Some(((last, previous), _)) = set.entries.last_key_value() {
-                if (*last, previous.as_str()) >= (scope, path) {
-                    return Err(invalid("duplicate or unordered include read"));
-                }
+            if matches!(previous, Some(last) if last >= (scope, path)) {
+                return Err(invalid("duplicate or unordered include read"));
             }
+            previous = Some((scope, path));
             let digest = match byte(&mut bytes)? {
                 0 => None,
                 1 => Some(array(&mut bytes)?),

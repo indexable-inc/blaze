@@ -1639,7 +1639,16 @@ pub fn lex_marked<'a>(
     while i < tokens.len() {
         let token = tokens[i];
         let (start, end) = places[i];
-        let mark = mark_at(start);
+        // Both halves of a lifetime share one lexer range. A rendered token column
+        // can mark the name separately, while a parser word marks only the quote.
+        let mark = if i > 0 && places[i - 1] == places[i]
+            && matches!(tokens[i - 1].kind, TokenKind::Punct { char: '\'', spacing: Spacing::Joint })
+            && matches!(token.kind, TokenKind::Ident { .. })
+        {
+            start.checked_add(1).and_then(mark_at).or_else(|| mark_at(start))
+        } else {
+            mark_at(start)
+        };
         let ctx = match mark {
             None => token.ctx,
             Some(mark) => out.context(CtxNode { parent: token.ctx, mark: mark.as_outer_mark() })?,
@@ -1668,18 +1677,7 @@ pub fn lex_marked<'a>(
             }
             None => {
                 out.push_whole(token.kind, lexed.whole_at(i), ctx)?;
-                // A lifetime `'name` is one parser word whose mark is stored at the `'`, while
-                // `body_words` reads the lifetime's hygiene and mark from its name token.
-                if mark.is_some()
-                    && matches!(token.kind, TokenKind::Punct { char: '\'', spacing: Spacing::Joint })
-                    && tokens.get(i + 1).is_some_and(|next| matches!(next.kind, TokenKind::Ident { .. }))
-                    && places.get(i + 1).is_some_and(|&(next_start, _)| next_start == end && mark_at(next_start).is_none())
-                {
-                    out.push_whole(tokens[i + 1].kind, lexed.whole_at(i + 1), ctx)?;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                i += 1;
             }
         }
     }
@@ -1853,6 +1851,45 @@ mod text_tests {
             assert_eq!(slots.0[slot], index(row) + 1);
             slots.0[slot] = 0;
         }
+    }
+
+    #[test]
+    fn marked_lifetime_and_derive_paths_keep_their_own_contexts() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mark = |hygiene| crate::origin_column::TextMark {
+            site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None },
+            transparency: Transparency::SemiOpaque,
+            edition: Edition::E2021,
+            local_inner: false,
+            hygiene,
+        };
+        for separate in [false, true] {
+            let marks = |at| match at {
+                0 => Some(mark(1)),
+                1 if separate => Some(mark(2)),
+                _ => None,
+            };
+            let stream = lex_marked("'a", Edition::E2021, &marks, alloc).unwrap();
+            let tokens = stream.tokens();
+            assert_eq!(stream.non_transparent_mark(tokens[0].ctx), Some(mark(1).as_outer_mark()));
+            assert_eq!(stream.non_transparent_mark(tokens[1].ctx),
+                Some(mark(if separate { 2 } else { 1 }).as_outer_mark()));
+        }
+
+        let sites = |first: usize| {
+            let marks = |at| match at {
+                9 => Some(mark(1)),
+                11 => Some(mark(2)),
+                _ => None,
+            };
+            let item = lex_marked("#[derive(A,B)] struct S;", Edition::E2021, &marks, alloc).unwrap();
+            let mut derives = crate::ItemAttrs::new(item).derives(&mut |_, _| Ok::<bool, ()>(true)).unwrap().unwrap();
+            let _ = derives.call_site(first, Edition::E2021).unwrap();
+            [derives.call_site(0, Edition::E2021).unwrap(), derives.call_site(1, Edition::E2021).unwrap()]
+        };
+        let forward = sites(0);
+        assert_ne!(forward[0].ctx, forward[1].ctx);
+        assert_eq!(forward, sites(1));
     }
 
     #[test]

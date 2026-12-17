@@ -96,6 +96,25 @@ impl ScriptRoot {
     }
 }
 
+/// Preserve the platform encoding in digests and listings, including non-UTF-8
+/// Unix names. The Stage-0 Unix build uses the older OS string extensions.
+pub(crate) fn os_bytes(name: &OsStr) -> &[u8] {
+    #[cfg(unix)]
+    { name.as_bytes() }
+    #[cfg(not(unix))]
+    { name.as_encoded_bytes() }
+}
+
+pub(crate) fn into_os_bytes(name: OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        name.into_vec()
+    }
+    #[cfg(not(unix))]
+    { name.into_encoded_bytes() }
+}
+
 /// Converts raw path component bytes into an `OsString` (lossless on Unix, UTF-8 on non-Unix).
 fn bytes_to_os_string(bytes: &[u8]) -> OsString {
     #[cfg(unix)]
@@ -567,14 +586,14 @@ fn listing(real: &Path) -> Result<CompleteListing, Error> {
         } else {
             Filetype::Unknown
         };
-        Ok((entry.file_name().into_encoded_bytes(), filetype))
+        Ok((into_os_bytes(entry.file_name()), filetype))
     })
 }
 
 /// What a folder's read is answered by: its canonical in-tree path and its names, in order.
 fn listing_digest(canon: &Path, entries: &CompleteListing) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
-    hasher.update(canon.as_os_str().as_encoded_bytes()).update(&[0]);
+    hasher.update(os_bytes(canon.as_os_str())).update(&[0]);
     for (name, filetype) in entries.as_slice() {
         hasher.update(name).update(&[0, *filetype as u8]);
     }
@@ -594,9 +613,9 @@ fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
 /// targets report `0`.
 fn virtual_link_len(top: &Path, mount: &str, path: &Path) -> Result<u64, Error> {
     let len = match read_normalized_link(top, path)? {
-        Some((false, rel)) => rel.as_os_str().as_encoded_bytes().len(),
+        Some((false, rel)) => os_bytes(rel.as_os_str()).len(),
         Some((true, norm)) => {
-            let n = norm.as_os_str().as_encoded_bytes().len();
+            let n = os_bytes(norm.as_os_str()).len();
             if n == 0 { mount.len() } else { mount.len() + 1 + n }
         }
         None => return Ok(0),
@@ -705,7 +724,7 @@ fn normalize_link_target(top: &Path, target: &Path) -> Option<(bool, PathBuf)> {
 /// the machine checkout path.
 fn link_target_digest(is_abs: bool, target: &Path) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
-    hasher.update(&[u8::from(is_abs)]).update(target.as_os_str().as_encoded_bytes());
+    hasher.update(&[u8::from(is_abs)]).update(os_bytes(target.as_os_str()));
     hasher.finish()
 }
 
@@ -817,7 +836,7 @@ impl Sandbox {
             Some(s) => format!("{kind}:{s}"),
             None => {
                 let mut out = format!("{kind}-hex:");
-                for &b in rel.as_os_str().as_encoded_bytes() {
+                for &b in os_bytes(rel.as_os_str()) {
                     let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
                 }
                 out

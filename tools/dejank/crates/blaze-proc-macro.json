@@ -275,6 +275,26 @@
         "crates/blaze-proc-macro/src/script_unit.rs",
         "crates/blaze-proc-macro/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H290",
+      "severity": "P1",
+      "summary": "Check worker payloads and call kinds and stabilize diagnostic order",
+      "mechanism": "Both runtime paths share call setup. Reject mismatched macro kinds, malformed worker lengths, zero input handles and invalid UTF-8 panic frames. Added worker framing regression cases. Order table writes by crate identity, findings by message and workspace discovery by name. Preserve cached load error text. Use Unix OS string byte extensions with native encoded bytes elsewhere, compare consecutive include keys with a match guard and remove the least ready script explicitly. Static review only, no compilation or test execution.",
+      "files": [
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/confined_worker.rs",
+        "crates/blaze-proc-macro/src/hook.rs",
+        "crates/blaze-proc-macro/src/host.rs",
+        "crates/blaze-proc-macro/src/include_reads.rs",
+        "crates/blaze-proc-macro/src/module.rs",
+        "crates/blaze-proc-macro/src/native_setting.rs",
+        "crates/blaze-proc-macro/src/sandbox.rs",
+        "crates/blaze-proc-macro/src/script.rs",
+        "crates/blaze-proc-macro/src/script_sandbox.rs",
+        "crates/blaze-proc-macro/src/script_tests.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs"
+      ]
     }
   ],
   "open": [],

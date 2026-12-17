@@ -451,7 +451,14 @@ impl<'a> ItemAttrs<'a> {
         let input = with alloc = alloc {
             derive_input(&self.item, self.cfg_version, atom)
         };
-        let Some(input) = input? else { return Ok(None) };
+        let Some(mut input) = input? else { return Ok(None) };
+        // The stripped item need not contain the paths' marks. Assign their context
+        // indices in source order, even when callers resolve only a subset of derives.
+        for used in uses.iter() {
+            if let Some(ctx) = crate::call::path_ctx_in(&used.tokens, 0..used.tokens.len()) {
+                input.import_ctx(&used.tokens, ctx)?;
+            }
+        }
         Ok(Some(Derives { uses, input, copy }))
     }
 }
