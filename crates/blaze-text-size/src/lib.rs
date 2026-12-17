@@ -85,8 +85,9 @@ impl TryFrom<usize> for TextSize {
 impl From<TextSize> for usize {
     #[inline]
     fn from(value: TextSize) -> Self {
-        // A `u32` fits every `usize` blaze runs on (64-bit hosts only).
-        usize::try_from(value.raw).expect("text size fits in usize")
+        const { assert!(usize::BITS >= u32::BITS) };
+        let [a, b, c, d] = value.raw.to_le_bytes();
+        usize::from(u16::from_le_bytes([a, b])) | (usize::from(u16::from_le_bytes([c, d])) << 16)
     }
 }
 
@@ -94,7 +95,7 @@ impl Add<TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
     fn add(self, other: TextSize) -> TextSize {
-        self.checked_add(other).expect("TextSize addition exceeds u32::MAX")
+        TextSize::new(self.raw.strict_add(other.raw))
     }
 }
 
@@ -121,7 +122,7 @@ impl Sub<TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
     fn sub(self, other: TextSize) -> TextSize {
-        self.checked_sub(other).expect("TextSize subtraction goes below zero")
+        TextSize::new(self.raw.strict_sub(other.raw))
     }
 }
 
@@ -356,7 +357,7 @@ impl Index<TextRange> for str {
     type Output = str;
     #[inline]
     fn index(&self, index: TextRange) -> &str {
-        index.checked_slice(self).expect("TextRange outside text or splits a UTF-8 scalar")
+        self.index(Range::<usize>::from(index))
     }
 }
 
@@ -364,21 +365,21 @@ impl Index<TextRange> for String {
     type Output = str;
     #[inline]
     fn index(&self, index: TextRange) -> &str {
-        &self.as_str()[index]
+        self.as_str().index(index)
     }
 }
 
 impl IndexMut<TextRange> for str {
     #[inline]
     fn index_mut(&mut self, index: TextRange) -> &mut str {
-        index.checked_slice_mut(self).expect("TextRange outside text or splits a UTF-8 scalar")
+        self.index_mut(Range::<usize>::from(index))
     }
 }
 
 impl IndexMut<TextRange> for String {
     #[inline]
     fn index_mut(&mut self, index: TextRange) -> &mut str {
-        &mut self.as_mut_str()[index]
+        self.as_mut_str().index_mut(index)
     }
 }
 

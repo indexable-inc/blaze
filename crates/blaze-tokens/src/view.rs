@@ -93,7 +93,7 @@ impl core::error::Error for OpenError {}
 pub struct Tokens<'a> {
     /// The view's words, then every word to the record's end and its pad.
     padded: &'a [u32],
-    len: usize,
+    len: u32,
     lexeme_of: &'a [u32],
     ctxs: &'a [u32],
     origin_values: &'a [u32],
@@ -105,7 +105,7 @@ pub struct Tokens<'a> {
     nodes: &'a [NodeRow],
     /// The record's whole groups column.
     groups: &'a [TokenRange],
-    offset: usize,
+    offset: u32,
 }
 
 // Even a one-token slice retains the padded suffix and the record's shared tables.
@@ -152,12 +152,18 @@ impl<'a> Tokens<'a> {
             true => Ok(()),
             false => Err(OpenError::Length { column, found: wide(found), wanted: wide(wanted) }),
         };
-        length(Column::Words, padded.len(), n + PAD)?;
+        let (words, padding) = padded.split_at_checked(n)
+            .filter(|(_, padding)| padding.len() == PAD)
+            .ok_or(OpenError::Length {
+                column: Column::Words,
+                found: wide(padded.len()),
+                wanted: wide(n + PAD),
+            })?;
         length(Column::Contexts, ctxs.len(), n)?;
         length(Column::OriginValues, origin_values.len(), n)?;
         length(Column::OriginTags, origin_tags.len(), n)?;
         length(Column::Joined, joined.len(), n / 64 + usize::from(n % 64 != 0))?;
-        if padded[n..].iter().any(|&word| word != parser::Tokens::EOF_WORD) {
+        if padding.iter().any(|&word| word != parser::Tokens::EOF_WORD) {
             return Err(OpenError::Invalid {
                 column: Column::Words,
                 row: wide(n),
@@ -202,7 +208,8 @@ impl<'a> Tokens<'a> {
             if let Some(what) = node.refused(j) {
                 return Err(OpenError::Invalid { column: Column::Nodes, row: wide(j), what });
             }
-            if !crate::form::fits_mark_depth(Ctx::from_raw(node.parent), &nodes[..j]) {
+            // refused() establishes that the parent is earlier, as do its ancestors.
+            if !crate::form::fits_mark_depth(Ctx::from_raw(node.parent), nodes) {
                 return Err(OpenError::Invalid {
                     column: Column::Nodes,
                     row: wide(j),
@@ -213,17 +220,17 @@ impl<'a> Tokens<'a> {
 
         // The next lexeme number a token may introduce: first-seen order.
         let mut fresh = 0u32;
-        for token in 0..tokens {
-            let i = at(token);
+        let token_words = (0..tokens).zip(words).zip(ctxs.iter().zip(lexeme_of));
+        let origins = origin_tags.iter().zip(origin_values);
+        for (((token, &word), (&raw, &index)), (&tag, &value)) in token_words.zip(origins) {
             let row = u64::from(token);
-            let ctx = Ctx::checked(ctxs[i], nodes.len()).ok_or(OpenError::Invalid {
+            let edition = Ctx::from_raw(raw).edition(nodes).ok_or(OpenError::Invalid {
                 column: Column::Contexts,
                 row,
                 what: "a context the record's table does not have",
             })?;
-            let kind = check_word(padded[i], ctx.edition(nodes))
+            let kind = check_word(word, edition)
                 .map_err(|what| OpenError::Invalid { column: Column::Words, row, what })?;
-            let index = lexeme_of[i];
             match (needs_lexeme(kind), index) {
                 (true, NO_LEXEME) => {
                     return Err(OpenError::Invalid {
@@ -243,7 +250,9 @@ impl<'a> Tokens<'a> {
                     });
                 }
                 (true, index) => {
-                    if kind != SyntaxKind::ERROR && lexeme_span(lexeme_ends, at(index)).is_empty() {
+                    let span = lexeme_span(lexeme_ends, at(index))
+                        .ok_or(OpenError::LexemeOutOfRange { token, index, lexemes })?;
+                    if kind != SyntaxKind::ERROR && span.is_empty() {
                         return Err(OpenError::Invalid {
                             column: Column::Lexemes,
                             row,
@@ -261,7 +270,7 @@ impl<'a> Tokens<'a> {
                     });
                 }
             }
-            if Origin::from_parts(origin_tags[i], origin_values[i]).is_none() {
+            if Origin::from_parts(tag, value).is_none() {
                 return Err(OpenError::Invalid {
                     column: Column::OriginTags,
                     row,
@@ -276,7 +285,7 @@ impl<'a> Tokens<'a> {
                 what: "a lexeme no token uses",
             });
         }
-        if n % 64 != 0 && joined[n / 64] >> (n % 64) != 0 {
+        if n % 64 != 0 && matches!(joined.last(), Some(&word) if word >> (n % 64) != 0) {
             return Err(OpenError::Invalid {
                 column: Column::Joined,
                 row: wide(n / 64),
@@ -286,11 +295,13 @@ impl<'a> Tokens<'a> {
 
         let mut last: Option<TokenRange> = None;
         for (j, &group) in groups.iter().enumerate() {
-            let row = u32::try_from(j).map_err(|_| OpenError::Length {
-                column: Column::Groups,
-                found: wide(groups.len()),
-                wanted: u64::from(u32::MAX),
-            })?;
+            let Ok(row) = u32::try_from(j) else {
+                return Err(OpenError::Length {
+                    column: Column::Groups,
+                    found: wide(groups.len()),
+                    wanted: u64::from(u32::MAX),
+                });
+            };
             if group.end < group.start {
                 return Err(OpenError::Invalid {
                     column: Column::Groups,
@@ -317,16 +328,16 @@ impl<'a> Tokens<'a> {
         }
 
         // Only a sorted, in-bounds group column can identify the expected fragment bits.
-        crate::form::check_delimiters(&padded[..n], groups).map_err(|(token, what)| OpenError::Invalid {
+        crate::form::check_delimiters(words, groups).map_err(|(token, what)| OpenError::Invalid {
             column: Column::Words, row: u64::from(token), what,
         })?;
-        crate::form::check_groups(&padded[..n], groups).map_err(|(row, what)| OpenError::Invalid {
+        crate::form::check_groups(words, groups).map_err(|(row, what)| OpenError::Invalid {
             column: Column::Groups, row: u64::from(row), what,
         })?;
 
         Ok(Tokens {
             padded,
-            len: n,
+            len: tokens,
             lexeme_of,
             ctxs,
             origin_values,
@@ -342,7 +353,7 @@ impl<'a> Tokens<'a> {
 
     /// How many tokens the view has.
     pub fn len(self) -> usize {
-        self.len
+        at(self.len)
     }
 
     pub fn is_empty(self) -> bool {
@@ -351,12 +362,12 @@ impl<'a> Tokens<'a> {
 
     /// Every token of the view, as a range of it.
     pub fn all(self) -> TokenRange {
-        TokenRange::new(0, u32::try_from(self.len).expect("a record's tokens fit a u32"))
+        TokenRange::new(0, self.len)
     }
 
     /// Where the view starts in its record: token `i` of the view is token `offset + i` there.
     pub fn offset(self) -> u32 {
-        u32::try_from(self.offset).expect("a record's tokens fit a u32")
+        self.offset
     }
 
     /// The tokens of `range`, a range of this view, as a view of their own sharing the
@@ -365,13 +376,13 @@ impl<'a> Tokens<'a> {
     pub fn slice(self, range: TokenRange) -> Result<Tokens<'a>, TokenRange> {
         let (start, end) = self.bounds(range)?;
         Ok(Tokens {
-            padded: &self.padded[start..],
-            len: end - start,
-            lexeme_of: &self.lexeme_of[start..end],
-            ctxs: &self.ctxs[start..end],
-            origin_values: &self.origin_values[start..end],
-            origin_tags: &self.origin_tags[start..end],
-            offset: self.offset + start,
+            padded: self.padded.get(start..).ok_or(range)?,
+            len: range.end - range.start,
+            lexeme_of: self.lexeme_of.get(start..end).ok_or(range)?,
+            ctxs: self.ctxs.get(start..end).ok_or(range)?,
+            origin_values: self.origin_values.get(start..end).ok_or(range)?,
+            origin_tags: self.origin_tags.get(start..end).ok_or(range)?,
+            offset: self.offset + range.start,
             ..self
         })
     }
@@ -381,7 +392,7 @@ impl<'a> Tokens<'a> {
     /// Returns the rejected range if inverted or outside this view.
     pub fn words(self, range: TokenRange) -> Result<&'a [u32], TokenRange> {
         let (start, end) = self.bounds(range)?;
-        Ok(&self.padded[start..end])
+        self.padded.get(start..end).ok_or(range)
     }
 
     /// The whole view as the parser's input, with no copy: `Some` when the view ends where its
@@ -390,7 +401,7 @@ impl<'a> Tokens<'a> {
     /// `without_first_fragment`, an expansion's output `ignoring_fragments`. For a view that
     /// ends before its record, [`Tokens::copy_words_into`].
     pub fn parser_tokens(self) -> Option<parser::Tokens<'a>> {
-        match self.padded.len() == self.len + PAD {
+        match self.padded.len() == self.len() + PAD {
             true => Some(parser::Tokens::new(self.padded, true)),
             false => None,
         }
@@ -400,12 +411,16 @@ impl<'a> Tokens<'a> {
     /// lexed. The parser reads a window that ends before its record only from its own buffer,
     /// which must end in the pad.
     pub fn copy_words_into(self, input: &mut parser::Input) -> Result<(), parser::WordRefused> {
-        input.extend_from_words(&self.padded[..self.len])
+        let Ok(words) = self.words(self.all()) else {
+            unreachable!("every view retains its words and the record's padded suffix");
+        };
+        input.extend_from_words(words)
     }
 
     /// The parser's word of token `i`, or EOF past the view, even for an interior slice.
     pub fn word(self, i: usize) -> u32 {
-        self.padded[..self.len].get(i).copied().unwrap_or(parser::Tokens::EOF_WORD)
+        self.padded.get(..self.len()).and_then(|words| words.get(i))
+            .copied().unwrap_or(parser::Tokens::EOF_WORD)
     }
 
     /// The kind of token `i`, or EOF past the view.
@@ -415,11 +430,11 @@ impl<'a> Tokens<'a> {
 
     /// Whether token `i` is written right against the next token. False past the view.
     pub fn is_joined(self, i: usize) -> bool {
-        if i >= self.len {
+        if i >= self.len() {
             return false;
         }
-        let bit = self.offset + i;
-        (self.joined[bit / 64] >> (bit % 64)) & 1 == 1
+        let bit = at(self.offset) + i;
+        matches!(self.joined.get(bit / 64), Some(&word) if word >> (bit % 64) & 1 == 1)
     }
 
     /// The lexeme of token `i`; `None` for fixed text or a position past the view.
@@ -437,12 +452,10 @@ impl<'a> Tokens<'a> {
 
     /// The text of `lexeme`, empty if the index belongs outside this record.
     pub fn lexeme_text(self, lexeme: Lexeme) -> &'a str {
-        let index = at(lexeme.0);
-        if index >= self.lexeme_ends.len() {
-            return "";
-        }
         // open checked every end for ordering, bounds and UTF-8 alignment.
-        &self.lexeme_bytes[lexeme_span(self.lexeme_ends, index)]
+        lexeme_span(self.lexeme_ends, at(lexeme.0))
+            .and_then(|span| self.lexeme_bytes.get(span))
+            .unwrap_or("")
     }
 
     /// The lexeme bytes of token `i`: its text as a lexer reads it from source (an identifier
@@ -454,17 +467,21 @@ impl<'a> Tokens<'a> {
 
     /// The text of token `i`: its lexeme, its kind's fixed text, or empty at EOF.
     pub fn text(self, i: usize) -> &'a str {
-        if i >= self.len {
+        if i >= self.len() {
             return "";
         }
-        self.lexeme(i)
-            .or_else(|| self.kind(i).fixed_text())
-            .expect("Tokens::open checked that every token has a lexeme or fixed text")
+        match self.lexeme(i).or_else(|| self.kind(i).fixed_text()) {
+            Some(text) => text,
+            None => unreachable!("open validated each token's lexeme or fixed text"),
+        }
     }
 
     /// The hygiene context of token `i`.
     pub fn ctx(self, i: usize) -> Ctx {
-        Ctx::from_raw(self.ctxs[i])
+        match self.ctxs.get(i) {
+            Some(&raw) => Ctx::from_raw(raw),
+            None => panic!("context requires a token inside the view"),
+        }
     }
 
     /// The node `ctx` names; `None` for a root or a node outside this table.
@@ -485,25 +502,31 @@ impl<'a> Tokens<'a> {
 
     /// The edition token `i` is read in: its root's, or its innermost mark's.
     pub fn edition(self, i: usize) -> Edition {
-        self.ctx(i).edition(self.nodes)
+        match self.ctx(i).edition(self.nodes) {
+            Some(edition) => edition,
+            None => unreachable!("open validated every token context"),
+        }
     }
 
     /// Where token `i` came from.
     pub fn origin(self, i: usize) -> Origin {
-        Origin::from_parts(self.origin_tags[i], self.origin_values[i])
-            .expect("an origin's parts are one `Origin` writes (checked at open)")
+        let Some((&tag, &value)) = self.origin_tags.get(i).zip(self.origin_values.get(i)) else {
+            panic!("origin requires a token inside the view");
+        };
+        match Origin::from_parts(tag, value) {
+            Some(origin) => origin,
+            None => unreachable!("open validated every origin"),
+        }
     }
 
     /// The invisible groups wholly inside the view, as ranges of it, outer first.
     pub fn groups(self) -> impl Iterator<Item = TokenRange> + 'a {
         let base = self.offset();
-        let start = self.offset;
-        let end = self.offset + self.len;
-        let first = self.groups.partition_point(|group| at(group.start) < start);
-        self.groups[first..]
-            .iter()
-            .take_while(move |group| at(group.start) <= end)
-            .filter(move |group| at(group.end) <= end)
+        let end = base + self.len;
+        let first = self.groups.partition_point(|group| group.start < base);
+        self.groups.iter().skip(first)
+            .take_while(move |group| group.start <= end)
+            .filter(move |group| group.end <= end)
             .map(move |group| {
                 TokenRange::new(group.start - base, group.end - base)
             })
@@ -526,21 +549,24 @@ impl<'a> Tokens<'a> {
     ///
     /// Panics if `range` is inverted or outside this view.
     pub fn digest(self, range: TokenRange) -> ContentId {
-        let inside = self.slice(range).expect("digest requires a range inside the view");
+        let Ok(inside) = self.slice(range) else {
+            panic!("digest requires a range inside the view");
+        };
         let mut h = Hasher::new(DIGEST_DOMAIN);
-        h.update(&wide(inside.len).to_le_bytes());
-        for i in 0..inside.len {
+        h.update(&u64::from(inside.len).to_le_bytes());
+        for i in 0..inside.len() {
             h.update(&inside.word(i).to_le_bytes());
             h.part(inside.text(i).as_bytes());
-            h.update(&[u8::from(i + 1 < inside.len && inside.is_joined(i))]);
+            h.update(&[u8::from(i + 1 < inside.len() && inside.is_joined(i))]);
             let mut ctx = inside.ctx(i);
             while let Some(node) = self.node(ctx) {
                 h.update(&[1]);
                 hash_mark(&mut h, node.mark);
                 ctx = node.parent;
             }
-            let root = ctx.root_edition().expect("a chain of contexts ends in a root (checked at open)");
-            h.update(&[0, root.byte()]);
+            // Every chain ends at a root, encoded as its edition byte.
+            let [edition, ..] = ctx.raw().to_le_bytes();
+            h.update(&[0, edition]);
         }
         for group in inside.groups() {
             h.update(&[1]);

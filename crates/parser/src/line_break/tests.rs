@@ -97,7 +97,7 @@ fn value(text: &str, start: usize, token: &str, kind: SyntaxKind, map: &[usize],
     };
     use rustc_lexer::LiteralKind as L;
     if let rustc_lexer::TokenKind::Literal { kind: lk, suffix_start } = lit.kind {
-        let quoted = &token[..suffix_start as usize];
+        let quoted = &token[..crate::wide(suffix_start)];
         let hashes = |n: Option<u8>| usize::from(n.unwrap_or(0));
         let (open, close) = match lk {
             L::Str { .. } | L::Char { .. } => (1, 1),

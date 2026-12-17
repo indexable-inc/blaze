@@ -1,10 +1,10 @@
 //! Borrowed views for the shared syntax grammar.
 
 use crate::{
-    node_schema::{node_display, syntax_nodes, syntax_wrapper},
+    node_schema::syntax_nodes,
     SyntaxKind::{self, *},
     T,
-    view::{self, AstChildren, AstNode, Node, Token, support},
+    view::{self as ast, AstChildren, AstNode, Node, Token, support},
 };
 
 macro_rules! view_node {
@@ -13,9 +13,8 @@ macro_rules! view_node {
         $(children $many:ident: $item:ident;)*
         $(token $token:ident: $pattern:tt;)*
     ) => {
-        syntax_wrapper!($name<'t>, Node<'t>, Copy);
-        $(impl<'t> view::$marker<'t> for $name<'t> {})*
-        node_display!($name<'t>);
+        syntax_nodes!(@node $name<'t>, Node<'t>, Copy);
+        $(impl<'t> ast::$marker<'t> for $name<'t> {})*
         impl<'t> AstNode<'t> for $name<'t> {
             #[inline]
             fn kind() -> SyntaxKind where Self: Sized { $kind }
@@ -51,8 +50,8 @@ macro_rules! view_enum {
         pub enum $name<'t> {
             $($variant($variant<'t>),)+
         }
-        $(impl<'t> view::$marker<'t> for $name<'t> {})*
-        node_display!($name<'t>);
+        $(impl<'t> ast::$marker<'t> for $name<'t> {})*
+        syntax_nodes!(@display $name<'t>);
         $(
             impl<'t> From<$variant<'t>> for $name<'t> {
                 #[inline]
@@ -76,32 +75,20 @@ macro_rules! view_choice {
     ($name:ident $markers:tt $($variant:ident: $kind:ident,)+) => {
         view_enum!($name $markers $($variant),+);
         impl<'t> AstNode<'t> for $name<'t> {
-            #[inline]
-            fn can_cast(kind: SyntaxKind) -> bool { matches!(kind, $($kind)|+) }
-            #[inline]
-            fn cast(syntax: Node<'t>) -> Option<Self> {
-                let kind = syntax.kind();
-                $(if kind == $kind { return Some($name::$variant($variant { syntax })); })+
-                None
-            }
-            #[inline]
-            fn syntax(&self) -> Node<'t> {
-                match self {
-                    $($name::$variant(it) => it.syntax,)+
-                }
-            }
+            syntax_nodes!(@variants Node<'t>, Node<'t>;
+                $($kind => $variant($variant)),+
+            );
         }
     };
 }
 
 macro_rules! view_any {
     ($name:ident $marker:ident $($variant:ident: $kind:ident,)+) => {
-        syntax_wrapper!($name<'t>, Node<'t>, Copy);
-        impl<'t> view::$marker<'t> for $name<'t> {}
-        node_display!($name<'t>);
+        syntax_nodes!(@node $name<'t>, Node<'t>, Copy);
+        impl<'t> ast::$marker<'t> for $name<'t> {}
         impl<'t> $name<'t> {
             #[inline]
-            pub fn new<T: view::$marker<'t>>(node: T) -> $name<'t> {
+            pub fn new<T: ast::$marker<'t>>(node: T) -> $name<'t> {
                 $name { syntax: node.syntax() }
             }
         }

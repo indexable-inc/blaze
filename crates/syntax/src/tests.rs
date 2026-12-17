@@ -15,7 +15,7 @@ use bstd::{
 use test_utils::expect_file;
 use parser::Edition;
 use core::fmt::Write as _;
-use test_utils::{bench, bench_fixture, project_root};
+use test_utils::{bench, bench_fixture, repo_root};
 
 mod uniq;
 
@@ -214,15 +214,15 @@ fn own_gates(text: &str) -> crate::Extensions {
 
 /// Test that Rust-analyzer can parse and validate the rust-analyzer
 #[test]
-fn self_hosting_parsing() {
-    let crates_dir = project_root().join("crates");
+fn self_hosting_parsing() -> std::io::Result<()> {
+    let crates_dir = repo_root()?.join("crates");
 
     let mut files = Vec::new();
-    let mut work = vec![crates_dir.into_std_path_buf()];
+    let mut work = vec![crates_dir];
     while let Some(dir) = work.pop() {
-        for entry in dir.read_dir().unwrap() {
-            let entry = entry.unwrap();
-            let file_type = entry.file_type().unwrap();
+        for entry in dir.read_dir()? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
             let path = entry.path();
             let file_name = &path.file_name().unwrap_or_default().to_str().unwrap_or_default();
             let is_hidden = file_name.starts_with('.');
@@ -265,13 +265,14 @@ fn self_hosting_parsing() {
         });
         panic!("Parsing errors:\n{errors}\n");
     }
+    Ok(())
 }
 
 /// An outline is the full parse once walked: through the cursor, which parses each lazy body
 /// the first time it walks into it, the same tree, and with its bodies the same errors.
 #[test]
-fn outline_is_the_full_parse() {
-    let root = project_root().into_std_path_buf();
+fn outline_is_the_full_parse() -> std::io::Result<()> {
+    let root = repo_root()?;
     let mut files = collect_rust_files(
         &root.join("crates/parser/test_data"),
         &["parser/ok", "parser/inline/ok"],
@@ -328,6 +329,7 @@ fn outline_is_the_full_parse() {
     .into_iter()
     .sum();
     assert!(lazies > 1000, "the outlines left {lazies} bodies lazy");
+    Ok(())
 }
 
 #[test]
@@ -424,7 +426,7 @@ fn doc_comment_on_literal_expr() {
 }
 
 fn test_data_dir() -> PathBuf {
-    project_root().into_std_path_buf().join("crates/syntax/test_data")
+    repo_root().expect("locate workspace root").join("crates/syntax/test_data")
 }
 
 fn assert_errors_are_present(errors: &[SyntaxError], path: &Path) {
@@ -505,7 +507,7 @@ fn exact_errors_allocate_only_their_box() {
     let want = parse.errors();
     assert!(!want.is_empty());
     assert_eq!(parse.errors_exact().as_deref(), Some(&want[..]));
-    blaze_alloc_count::assert_at_most(1 + want.len() as u64, "exact errors", || {
+    blaze_alloc_count::assert_at_most(1 + u64::try_from(want.len()).unwrap(), "exact errors", || {
         core::hint::black_box(parse.errors_exact());
     });
     let clean = SourceFile::parse("fn f() {}", Edition::CURRENT);

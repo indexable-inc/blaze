@@ -261,8 +261,8 @@ fn raw_address_at_an_overlapping_index_conflicts_only_with_a_mutable_loan_of_the
 
 /// A random small flow: up to 5 locals, 4 projections, 4 origins, 5 blocks of up to 4 rows.
 fn random_flow(t: &Tape) -> Flow<blaze_own::Alloc<'static>> {
-    let locals = 2 + t.below(4, "locals") as u32;
-    let args = t.below(u64::from(locals), "args") as u32;
+    let locals = 2 + u32::try_from(t.below(4, "locals")).unwrap();
+    let args = u32::try_from(t.below(u64::from(locals), "args")).unwrap();
     let mut b = FlowBuilder::new_in(locals, args, crate::test_alloc());
     let mut places: Vec<Place> = (0..locals).map(Place).collect();
     for _ in 0..t.below(5, "projections") {
@@ -329,7 +329,7 @@ fn random_flow(t: &Tape) -> Flow<blaze_own::Alloc<'static>> {
                     b.subset(x, y);
                 }
                 5 => {
-                    let l = crate::flow::Local(t.below(u64::from(locals), "storage") as u32);
+                    let l = crate::flow::Local(u32::try_from(t.below(u64::from(locals), "storage")).unwrap());
                     let kind = if t.coin("dead") { StmtKind::StorageDead(l) } else { StmtKind::StorageLive(l) };
                     b.stmt(kind, S);
                 }
@@ -401,7 +401,10 @@ fn oracle_moves(flow: &Flow<blaze_own::Alloc<'static>>) -> Result<Found, Broke> 
         }
         let at = Point::start(s);
         let maybe = |un: &[bool], q: Place| {
-            (0..m).any(|r| un[r] && (flow.is_prefix(Place(r as u32), q) || flow.is_prefix(q, Place(r as u32))))
+            (0..m).any(|r| {
+                let place = Place(crate::low32(r));
+                un[r] && (flow.is_prefix(place, q) || flow.is_prefix(q, place))
+            })
         };
         let mut operand = |un: &[bool], o: Operand| {
             if let Operand::Copy(p) | Operand::Move(p) = o {
@@ -415,7 +418,7 @@ fn oracle_moves(flow: &Flow<blaze_own::Alloc<'static>>) -> Result<Found, Broke> 
         };
         let set = |un: &mut Vec<bool>, p: Place, to: bool| {
             for q in 0..m {
-                if flow.is_prefix(p, Place(q as u32)) {
+                if flow.is_prefix(p, Place(crate::low32(q))) {
                     un[q] = to;
                 }
             }
@@ -1395,9 +1398,9 @@ fn large_flow_stress_and_equivalence() {
 
     // Project 3 nested levels on every group's value local (200 * 9 = 1800 extra places),
     // and re-project every field once to exercise interning hits.
-    let mut f0 = Vec::with_capacity(n_groups as usize);
-    let mut f1 = Vec::with_capacity(n_groups as usize);
-    let mut f0_0 = Vec::with_capacity(n_groups as usize);
+    let mut f0 = Vec::with_capacity(crate::wide(n_groups));
+    let mut f1 = Vec::with_capacity(crate::wide(n_groups));
+    let mut f0_0 = Vec::with_capacity(crate::wide(n_groups));
     for g in 0..n_groups {
         let base = Place(1 + g);
         let p0 = b.project(base, Proj::Field(0));
@@ -1424,23 +1427,23 @@ fn large_flow_stress_and_equivalence() {
     let ph_b = b.origin(true);
     let ph_bridge = b.origin(false);
     b.known(ph_a, ph_b);
-    let mut origins = Vec::with_capacity((n_groups * 3) as usize);
+    let mut origins = Vec::with_capacity(crate::wide(n_groups * 3));
     for _ in 0..(n_groups * 3) {
         origins.push(b.origin(false));
     }
     for g in (0..n_groups).rev() {
         let ref_local = 1 + n_groups + g;
         let scratch_local = 1 + 2 * n_groups + g;
-        b.mentions(ref_local, origins[(g * 3) as usize]);
-        b.mentions(scratch_local, origins[(g * 3 + 1) as usize]);
-        b.mentions(ref_local, origins[(g * 3) as usize]); // duplicate
+        b.mentions(ref_local, origins[crate::wide(g * 3)]);
+        b.mentions(scratch_local, origins[crate::wide(g * 3 + 1)]);
+        b.mentions(ref_local, origins[crate::wide(g * 3)]); // duplicate
     }
     b.mentions(0, ph_b);
 
     // Reserve blocks: entry + 200 diamond/chain groups (2 blocks each) + exit.
     let entry = b.block();
-    let mut left_bbs = Vec::with_capacity(n_groups as usize);
-    let mut join_bbs = Vec::with_capacity(n_groups as usize);
+    let mut left_bbs = Vec::with_capacity(crate::wide(n_groups));
+    let mut join_bbs = Vec::with_capacity(crate::wide(n_groups));
     for _ in 0..n_groups {
         left_bbs.push(b.block());
         join_bbs.push(b.block());
@@ -1453,11 +1456,11 @@ fn large_flow_stress_and_equivalence() {
     b.subset(ph_bridge, ph_b);
     b.goto(join_bbs[0], S);
 
-    let mut drop_stmts = Vec::with_capacity(n_groups as usize);
-    for g in 0..n_groups as usize {
-        let val = Place(1 + g as u32);
-        let ref_p = Place(1 + n_groups + g as u32);
-        let scr_p = Place(1 + 2 * n_groups + g as u32);
+    let mut drop_stmts = Vec::with_capacity(crate::wide(n_groups));
+    for g in 0..crate::wide(n_groups) {
+        let val = Place(1 + crate::low32(g));
+        let ref_p = Place(1 + n_groups + crate::low32(g));
+        let scr_p = Place(1 + 2 * n_groups + crate::low32(g));
         let o0 = origins[g * 3];
         let o1 = origins[g * 3 + 1];
         let o2 = origins[g * 3 + 2];
@@ -1476,7 +1479,7 @@ fn large_flow_stress_and_equivalence() {
         b.assign(Place(0), Operand::Move(f0_0[g]), S);
         let drop_s = b.stmt(StmtKind::Drop(val), S);
         drop_stmts.push((drop_s, val));
-        let next = if g + 1 < n_groups as usize { join_bbs[g + 1] } else { exit_bb };
+        let next = if g + 1 < crate::wide(n_groups) { join_bbs[g + 1] } else { exit_bb };
         b.switch(Place(0), &[left_bbs[g], next], S);
 
         b.start(left_bbs[g]);
@@ -1492,7 +1495,7 @@ fn large_flow_stress_and_equivalence() {
     let flow = finish(b);
     assert!(flow.places.len() >= 2400);
     assert!(flow.stmts.len() >= 2000);
-    assert_eq!(flow.loans.len(), (n_groups * 2) as usize);
+    assert_eq!(flow.loans.len(), crate::wide(n_groups * 2));
 
     let rec = check_body(&flow, crate::test_alloc()).expect("large stress flow converges");
     assert!(rec.moves.is_empty(), "expected no move findings, got {:?}", &rec.moves[..rec.moves.len().min(5)]);
@@ -1518,9 +1521,9 @@ fn large_flow_stress_and_equivalence() {
         let got_kind = drop_kind(&flow, &st, s, p);
         let got_may_run = st.drop_may_run(&flow, s, p);
         let brute_may_run = st.reached[b]
-            && (0..flow.places.len()).any(|q| flow.is_prefix(p, Place(q as u32)) && crate::bits::test(&cur_init, q));
+            && (0..flow.places.len()).any(|q| flow.is_prefix(p, Place(crate::low32(q))) && crate::bits::test(&cur_init, q));
         let brute_part_moved = (0..flow.places.len()).any(|q| {
-            let q = Place(q as u32);
+            let q = Place(crate::low32(q));
             q != p && flow.is_prefix(p, q) && crate::bits::test(&cur_uninit, q.index())
         });
         let brute_kind = if !st.reached[b] {
@@ -1727,8 +1730,8 @@ fn stmt_level_inits_oracle(
             }
             si.copy_from_slice(init.row(s));
             su.copy_from_slice(uninit.row(s));
-            crate::moves::transfer(flow, Stmt(s as u32), &mut si, &mut su);
-            flow.for_each_succ(Stmt(s as u32), |t| {
+            crate::moves::transfer(flow, Stmt(crate::low32(s)), &mut si, &mut su);
+            flow.for_each_succ(Stmt(crate::low32(s)), |t| {
                 let ti = t.index();
                 if !reached[ti] {
                     reached[ti] = true;
@@ -1765,7 +1768,7 @@ fn stmt_level_check_moves_oracle(
         if !reached[s] {
             continue;
         }
-        let stmt = Stmt(s as u32);
+        let stmt = Stmt(crate::low32(s));
         let (at, span) = (Point::start(stmt), flow.stmt(stmt).span);
         let urow = uninit.row(s);
         if plant == Plant::OperandsAtEntry {
@@ -1788,7 +1791,7 @@ fn stmt_level_check_moves_oracle(
                 }
                 if matches!(o, Operand::Move(_)) && plant != Plant::OperandsAtEntry {
                     for q in 0..flow.places.len() {
-                        if flow.is_prefix(p, Place(q as u32)) {
+                        if flow.is_prefix(p, Place(crate::low32(q))) {
                             crate::bits::put(&mut seen, q, true);
                         }
                     }
@@ -1995,15 +1998,15 @@ fn block_grain_moves_equals_statement_level_oracle() {
 
         // Verify `drop_kind` and `drop_may_run` match the statement-level oracle at EVERY statement × place!
         for s_idx in 0..flow.stmts.len() {
-            let s = Stmt(s_idx as u32);
+            let s = Stmt(crate::low32(s_idx));
             let b_idx = flow.stmt_block[s_idx].index();
             assert_eq!(st.reached[b_idx], o_reached[s_idx], "reached mismatch at s{s_idx} under {plant:?}");
             for p_idx in 0..flow.places.len() {
-                let p = Place(p_idx as u32);
+                let p = Place(crate::low32(p_idx));
                 let exp_may_run = o_reached[s_idx]
-                    && (0..flow.places.len()).any(|q| flow.is_prefix(p, Place(q as u32)) && o_init.get(s_idx, q));
+                    && (0..flow.places.len()).any(|q| flow.is_prefix(p, Place(crate::low32(q))) && o_init.get(s_idx, q));
                 let exp_part_moved = (0..flow.places.len()).any(|q| {
-                    let qp = Place(q as u32);
+                    let qp = Place(crate::low32(q));
                     qp != p && flow.is_prefix(p, qp) && o_uninit.get(s_idx, q)
                 });
                 let exp_kind = match (o_init.get(s_idx, p_idx), o_uninit.get(s_idx, p_idx)) {
@@ -2050,7 +2053,7 @@ fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
 
     let mut b = FlowBuilder::new_in(N_LOCALS, 1, alloc);
     let scratch = Alloc::of(&arena);
-    let mut fields = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_LOCALS as usize)) };
+    let mut fields = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(crate::wide(N_LOCALS))) };
     let mut bbs = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BLOCKS)) };
     with alloc = scratch {
         fields.extend_from_iter((0..N_LOCALS).map(|l| b.project(Place(l), Proj::Field(0))));
@@ -2061,13 +2064,13 @@ fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
     for bi in 0..N_BLOCKS {
         b.start(bbs[bi]);
         // 99 body statements + 1 terminator = 100 statements per block.
-        let slot = 2 + (bi as u32 % (N_LOCALS - 2));
+        let slot = 2 + (crate::low32(bi) % (N_LOCALS - 2));
         let p = Place(slot);
-        let pf = fields[slot as usize];
+        let pf = fields[crate::wide(slot)];
         b.stmt(StmtKind::StorageLive(Local(slot)), S);
         b.assign(p, Operand::Const, S);
         for k in 0..95usize {
-            let t_local = 2 + (((bi * 7 + k) as u32) % (N_LOCALS - 2));
+            let t_local = 2 + crate::low32(bi * 7 + k) % (N_LOCALS - 2);
             let tp = Place(t_local);
             b.assign(tp, Operand::Const, S);
         }
@@ -2251,8 +2254,8 @@ fn block_grain_facts_equals_statement_level_oracle() {
     // --- Statement-level brute-force oracle for `live` and `active` ---
     let n = flow.stmts.len();
     let nl = flow.loans.len();
-    let o = flow.origins as usize;
-    let locals = flow.locals as usize;
+    let o = crate::wide(flow.origins);
+    let locals = crate::wide(flow.locals);
 
     let stmt_def = |s: Stmt| -> Option<Local> {
         match flow.stmt(s).kind {
@@ -2316,7 +2319,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
     loop {
         let mut changed = false;
         for s in (0..n).rev() {
-            let stmt = Stmt(s as u32);
+            let stmt = Stmt(crate::low32(s));
             let mut out_s = std::vec![false; locals];
             flow.for_each_succ(stmt, |t| {
                 for l in 0..locals {
@@ -2343,7 +2346,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
     let mut drop_in = std::vec![std::vec![false; locals]; n];
     let mut drop_out = std::vec![std::vec![false; locals]; n];
     let local_mi_in = |s: usize, l: usize| -> bool {
-        f.init.drop_may_run(&flow, Stmt(s as u32), flow.local_place(Local(l as u32)))
+        f.init.drop_may_run(&flow, Stmt(crate::low32(s)), flow.local_place(Local(crate::low32(l))))
     };
     let local_mi_out = |s: usize, l: usize| -> bool {
         let blk = flow.stmt_block[s];
@@ -2356,17 +2359,17 @@ fn block_grain_facts_equals_statement_level_oracle() {
         let mut ci = std::vec![0u64; w];
         let mut cu = std::vec![0u64; w];
         f.init.copy_block_entry(&flow, blk, &mut ci, &mut cu);
-        for t in range.start..=(s as u32) {
+        for t in range.start..=crate::low32(s) {
             crate::moves::transfer(&flow, Stmt(t), &mut ci, &mut cu);
         }
         (0..flow.places.len()).any(|q| {
-            flow.places[q].local == Local(l as u32) && crate::bits::test(&ci, q)
+            flow.places[q].local == Local(crate::low32(l)) && crate::bits::test(&ci, q)
         })
     };
     loop {
         let mut changed = false;
         for s in (0..n).rev() {
-            let stmt = Stmt(s as u32);
+            let stmt = Stmt(crate::low32(s));
             let mut out_s = std::vec![false; locals];
             flow.for_each_succ(stmt, |t| {
                 for l in 0..locals {
@@ -2430,10 +2433,10 @@ fn block_grain_facts_equals_statement_level_oracle() {
     for p in 0..(2 * n) {
         for x in 0..o {
             assert_eq!(
-                f.is_live(&flow, Point(p as u32), Origin(x as u32)),
+                f.is_live(&flow, Point(crate::low32(p)), Origin(crate::low32(x))),
                 expected_live[p][x],
                 "is_live mismatch at {} 'o{x}",
-                Point(p as u32),
+                Point(crate::low32(p)),
             );
         }
     }
@@ -2449,7 +2452,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
                 continue;
             }
             let mut out_s = act_in[s].clone();
-            match flow.stmt(Stmt(s as u32)).kind {
+            match flow.stmt(Stmt(crate::low32(s))).kind {
                 StmtKind::Activate(l) => out_s[l.index()] = true,
                 StmtKind::Assign { value: Value::Borrow { loan, .. }, .. } => {
                     out_s[loan.index()] = false
@@ -2459,7 +2462,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
                 | StmtKind::Drop(_) | StmtKind::Mention(_) | StmtKind::Goto(_) | StmtKind::Switch { .. }
                 | StmtKind::Return | StmtKind::Unreachable | StmtKind::Suspend { .. } => {}
             }
-            flow.for_each_succ(Stmt(s as u32), |t| {
+            flow.for_each_succ(Stmt(crate::low32(s)), |t| {
                 let ti = t.index();
                 if !act_reached[ti] {
                     act_reached[ti] = true;
@@ -2480,16 +2483,16 @@ fn block_grain_facts_equals_statement_level_oracle() {
     for s in 0..n {
         for l in 0..nl {
             assert_eq!(
-                f.is_active(&flow, Stmt(s as u32), Loan(l as u32)),
+                f.is_active(&flow, Stmt(crate::low32(s)), Loan(crate::low32(l))),
                 act_in[s][l],
                 "is_active mismatch at s{s} L{l}",
             );
             let mut exp_inv = false;
-            crate::loans::for_each_access(&flow, Stmt(s as u32), |a| {
-                exp_inv |= crate::loans::conflicts(&flow, Loan(l as u32), a, act_in[s][l]);
+            crate::loans::for_each_access(&flow, Stmt(crate::low32(s)), |a| {
+                exp_inv |= crate::loans::conflicts(&flow, Loan(crate::low32(l)), a, act_in[s][l]);
             });
             assert_eq!(
-                invalidated(&flow, &f, Stmt(s as u32), Loan(l as u32)),
+                invalidated(&flow, &f, Stmt(crate::low32(s)), Loan(crate::low32(l))),
                 exp_inv,
                 "invalidated mismatch at s{s} L{l}",
             );
@@ -2570,10 +2573,9 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
         }
         b.mentions(0, ph_b);
         for i in 2..N_LOCALS {
-            let oi = 2 + (i as usize - 2);
-            b.mentions(i, origs[oi]);
+            b.mentions(i, origs[crate::wide(i)]);
             if i % 10 == 0 {
-                let oi2 = 600 + (((i as usize) / 10) % 390);
+                let oi2 = 600 + (crate::wide(i) / 10) % 390;
                 b.mentions_no_drop(i, origs[oi2]);
             }
         }
@@ -2600,11 +2602,11 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
             for k in 0..target_loans_in_block {
                 let loan_idx = loans_emitted;
                 loans_emitted += 1;
-                let ref_local = 10 + loan_idx as u32;
-                let target_local = 3 + ((loan_idx as u32) % 6);
+                let ref_local = 10 + crate::low32(loan_idx);
+                let target_local = 3 + crate::low32(loan_idx) % 6;
                 // Give each loan its own unique `ref_local` and `o_base` so Tier 1
                 // accepts the clean variant (`force_tier_two == false`).
-                let o_base = origs[2 + (ref_local as usize - 2)];
+                let o_base = origs[crate::wide(ref_local)];
                 let o_next = origs[600 + (loan_idx % 390)];
 
                 b.stmt(StmtKind::StorageLive(Local(ref_local)), S);
@@ -2636,7 +2638,7 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
 
             // Pad to 99 body statements + 1 terminator = 100 statements per block.
             while stmts_in_block < STMTS_PER_BLOCK - 1 {
-                let tmp = 520 + (((bi * 31 + stmts_in_block) as u32) % (N_LOCALS - 520));
+                let tmp = 520 + crate::low32(bi * 31 + stmts_in_block) % (N_LOCALS - 520);
                 b.assign(Place(tmp), Operand::Const, S);
                 stmts_in_block += 1;
             }
@@ -2653,7 +2655,7 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
         let flow = b.finish().expect("synthetic borrow flow builds");
         assert_eq!(flow.blocks.len(), N_BLOCKS);
         assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
-        assert_eq!(flow.origins as usize, N_ORIGINS);
+        assert_eq!(crate::wide(flow.origins), N_ORIGINS);
         assert_eq!(flow.loans.len(), N_LOANS);
 
         let after_build = arena.used();
@@ -2712,14 +2714,14 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
     let check_case = |t: &Tape, plant: Plant| -> Result<(), Broke> {
         let wide = t.one_in(6, "wide_places");
         let locals = if wide {
-            66 + t.below(10, "extra_locals") as u32
+            66 + u32::try_from(t.below(10, "extra_locals")).unwrap()
         } else {
-            2 + t.below(6, "locals") as u32
+            2 + u32::try_from(t.below(6, "locals")).unwrap()
         };
-        let args = t.below(u64::from(locals.min(5)), "args") as u32;
+        let args = u32::try_from(t.below(u64::from(locals.min(5)), "args")).unwrap();
         let alloc = crate::test_alloc();
         let mut b = FlowBuilder::new_in(locals, args, alloc);
-        let mut places = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(locals as usize + 8)) };
+        let mut places = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(crate::wide(locals) + 8)) };
         with alloc = alloc { places.extend_from_iter((0..locals).map(Place)); }
         let max_proj_base = places.len().min(8);
         for _ in 0..t.below(6, "projections") {
@@ -2737,7 +2739,7 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
                 with alloc = alloc { places.push(p); }
             }
         }
-        let n_blocks = 1 + t.below(7, "blocks") as usize;
+        let n_blocks = 1 + usize::try_from(t.below(7, "blocks")).unwrap();
         let mut bbs = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(n_blocks)) };
         with alloc = alloc { bbs.extend_from_iter((0..n_blocks).map(|_| b.block())); }
         let pick_place = |t: &Tape, label| {
@@ -2778,7 +2780,7 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
                         b.stmt(StmtKind::Drop(p), S);
                     }
                     5 => {
-                        let l = Local(t.below(u64::from(locals.min(10)), "stor") as u32);
+                        let l = Local(u32::try_from(t.below(u64::from(locals.min(10)), "stor")).unwrap());
                         let kind = if t.coin("dead") {
                             StmtKind::StorageDead(l)
                         } else {
@@ -2834,15 +2836,15 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
                 )));
             }
             for bi in 0..flow.blocks.len() {
-                let blk = crate::flow::Block(bi as u32);
-                let start = flow.blocks[bi].start as usize;
+                let blk = crate::flow::Block(crate::low32(bi));
+                let start = crate::wide(flow.blocks[bi].start);
                 if st.reached[bi] != o_reached[start] {
                     return Err(Broke::Oracle(format!(
                         "reached mismatch at bb{bi} (sparse={force_sparse}, {plant:?})"
                     )));
                 }
                 for p_idx in 0..flow.places.len() {
-                    let p = Place(p_idx as u32);
+                    let p = Place(crate::low32(p_idx));
                     let got = st.block_entry_state(&flow, blk, p);
                     let exp = (o_init.get(start, p_idx), o_uninit.get(start, p_idx));
                     if got != exp {
@@ -2856,14 +2858,14 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
             // (and a dense subset on wide flows to keep sim cases fast).
             let check_places = if wide { flow.places.len().min(12) } else { flow.places.len() };
             for s_idx in 0..flow.stmts.len() {
-                let s = Stmt(s_idx as u32);
+                let s = Stmt(crate::low32(s_idx));
                 for p_idx in 0..check_places {
-                    let p = Place(p_idx as u32);
+                    let p = Place(crate::low32(p_idx));
                     let exp_may_run = o_reached[s_idx]
                         && (0..flow.places.len())
-                            .any(|q| flow.is_prefix(p, Place(q as u32)) && o_init.get(s_idx, q));
+                            .any(|q| flow.is_prefix(p, Place(crate::low32(q))) && o_init.get(s_idx, q));
                     let exp_part_moved = (0..flow.places.len()).any(|q| {
-                        let qp = Place(q as u32);
+                        let qp = Place(crate::low32(q));
                         qp != p && flow.is_prefix(p, qp) && o_uninit.get(s_idx, q)
                     });
                     let exp_kind = match (o_init.get(s_idx, p_idx), o_uninit.get(s_idx, p_idx)) {
@@ -2910,10 +2912,10 @@ fn the_oracle_catches_sparse_moves_intersect() {
         let st = inits_with_sparse(&flow, plant, true, crate::test_alloc())
             .map_err(|e| Broke::Harness(format!("{e:?}")))?;
         for bi in 0..flow.blocks.len() {
-            let blk = crate::flow::Block(bi as u32);
-            let start = flow.blocks[bi].start as usize;
+            let blk = crate::flow::Block(crate::low32(bi));
+            let start = crate::wide(flow.blocks[bi].start);
             for p_idx in 0..flow.places.len() {
-                let got = st.block_entry_state(&flow, blk, Place(p_idx as u32));
+                let got = st.block_entry_state(&flow, blk, Place(crate::low32(p_idx)));
                 let exp = (o_init.get(start, p_idx), o_uninit.get(start, p_idx));
                 if got != exp {
                     return Err(Broke::Oracle(format!(
@@ -2936,6 +2938,12 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
     const N_BRANCHES: usize = 20_000;
     const LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
+    // Convert each half exactly before rounding the combined value to f64.
+    let mib = |bytes: usize| {
+        let high = u32::try_from(crate::count64(bytes) >> 32).unwrap();
+        f64::from(high) * 4096.0 + f64::from(crate::low32(bytes)) / 1_048_576.0
+    };
+
     // Shape A: Exact borrow lowering of `pub fn f(x: u32) -> u32 { if x == i { return i; } ...; 0 }`:
     // - 5 blocks per branch (`cond`, `te`, `fe`, `then_ret`, `next`) -> 100,001 blocks total.
     // - 3 locals per branch: 2 block-local inner temps (`lhs`, `rhs`, killed in `cond` -> Class 0)
@@ -2945,7 +2953,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
     {
         let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
         let alloc = &arena;
-        let locals = (2 + N_BRANCHES * 3) as u32;
+        let locals = crate::low32(2 + N_BRANCHES * 3);
         let mut b = FlowBuilder::new_in(locals, 1, alloc);
 
         let scratch = Alloc::of(&arena);
@@ -2964,7 +2972,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         }
 
         for i in 0..N_BRANCHES {
-            let base = (2 + i * 3) as u32;
+            let base = crate::low32(2 + i * 3);
             let (l_lhs, l_rhs, l_cond) = (Local(base), Local(base + 1), Local(base + 2));
             let (p_lhs, p_rhs, p_cond) = (Place(base), Place(base + 1), Place(base + 2));
 
@@ -2997,7 +3005,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
 
         let flow = b.finish().expect("20k-branch Shape A flow builds");
         assert_eq!(flow.blocks.len(), N_BRANCHES * 4 + 1);
-        assert_eq!(flow.places.len(), locals as usize);
+        assert_eq!(flow.places.len(), crate::wide(locals));
 
         let after_build = arena.used();
         let t0 = std::time::Instant::now();
@@ -3011,7 +3019,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         assert_eq!(st.tracked_places(), N_BRANCHES, "Class-0 filtering must keep only the 20,000 cross-block condition copies");
         // Spot-check exact entry states: `c_i` is initialized at `te_i` & `fe_i`, uninit at `cond_{i+1}`.
         for i in [0usize, 1, 9_999, 19_999] {
-            let p_cond = Place((2 + i * 3 + 2) as u32);
+            let p_cond = Place(crate::low32(2 + i * 3 + 2));
             assert_eq!(st.block_entry_state(&flow, b_cond[i], p_cond), (false, true));
             assert_eq!(st.block_entry_state(&flow, b_te[i], p_cond), (true, false));
             assert_eq!(st.block_entry_state(&flow, b_fe[i], p_cond), (true, false));
@@ -3036,10 +3044,10 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
             st.tracked_places(),
             st.is_sparse(),
             inits_bytes,
-            inits_bytes as f64 / (1024.0 * 1024.0),
+            mib(inits_bytes),
             inits_elapsed.as_millis(),
             check_bytes,
-            check_bytes as f64 / (1024.0 * 1024.0),
+            mib(check_bytes),
         );
         assert!(
             inits_bytes < LIMIT_BYTES,
@@ -3055,7 +3063,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
     {
         let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
         let alloc = &arena;
-        let locals = (2 + N_BRANCHES * 2) as u32;
+        let locals = crate::low32(2 + N_BRANCHES * 2);
         let mut b = FlowBuilder::new_in(locals, 1, alloc);
 
         let scratch = Alloc::of(&arena);
@@ -3070,7 +3078,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         }
 
         for i in 0..N_BRANCHES {
-            let base = (2 + i * 2) as u32;
+            let base = crate::low32(2 + i * 2);
             let (p_tmp, p_cond) = (Place(base), Place(base + 1));
             b.start(b_cond[i]);
             b.assign(p_tmp, Operand::Copy(Place(1)), S);
@@ -3105,7 +3113,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
             flow.places.len(),
             st.tracked_places(),
             inits_bytes,
-            inits_bytes as f64 / (1024.0 * 1024.0),
+            mib(inits_bytes),
             inits_elapsed.as_millis(),
         );
         assert!(
@@ -4192,12 +4200,12 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     // 1. 1,024 sequential `let` bindings carrying drop-live origins in one large block plus
     //    shared borrows & reads on local 1.
     const N: usize = 1024;
-    let locals = (2 + N) as u32;
+    let locals = crate::low32(2 + N);
     let mut b = FlowBuilder::new_in(locals, 1, alloc);
     let mut origins = Vec::with_capacity(N);
     for i in 0..N {
         let o = b.origin(false);
-        b.mentions((2 + i) as u32, o);
+        b.mentions(crate::low32(2 + i), o);
         origins.push(o);
     }
     let bb0 = b.block();
@@ -4205,7 +4213,7 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     b.start(bb0);
     let mut long_loans = Vec::with_capacity(N + 1);
     for i in 0..N {
-        let p = Place((2 + i) as u32);
+        let p = Place(crate::low32(2 + i));
         let l = b.borrow(p, BorrowKind::Shared, Place(1), origins[i], sp);
         long_loans.push((1usize, l));
         // Read local 1 while `i + 1` shared borrows are live.
@@ -4214,7 +4222,7 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     // One mutable borrow at the end of bb0 after all shared borrows are dropped.
     let mut_o = b.origin(false);
     for i in (0..N).rev() {
-        b.stmt(StmtKind::Drop(Place((2 + i) as u32)), sp);
+        b.stmt(StmtKind::Drop(Place(crate::low32(2 + i))), sp);
     }
     let mut_loan = b.borrow(Place(0), BorrowKind::Mut, Place(1), mut_o, sp);
     long_loans.push((1usize, mut_loan));
@@ -4263,11 +4271,11 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     //    `init_tracked_block` O(1) via `BlockBits` (no O(B^2 * |dl|) `single_block_entry_state` DFS).
     const NB: usize = 256;
     const NDL: usize = 128;
-    let mut mb = FlowBuilder::new_in((2 + NDL) as u32, 1, alloc);
+    let mut mb = FlowBuilder::new_in(crate::low32(2 + NDL), 1, alloc);
     let mut dl_origins = Vec::with_capacity(NDL);
     for i in 0..NDL {
         let o = mb.origin(false);
-        mb.mentions((2 + i) as u32, o);
+        mb.mentions(crate::low32(2 + i), o);
         dl_origins.push(o);
     }
     let mut bbs = Vec::with_capacity(NB);
@@ -4277,7 +4285,7 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     for bi in 0..NB {
         mb.start(bbs[bi]);
         if bi < NDL {
-            let p = Place((2 + bi) as u32);
+            let p = Place(crate::low32(2 + bi));
             mb.stmt(StmtKind::Drop(p), sp);
             mb.borrow(p, BorrowKind::Shared, Place(1), dl_origins[bi], sp);
         } else {

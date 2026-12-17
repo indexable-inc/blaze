@@ -2421,7 +2421,7 @@ mod tests {
     use blaze_ids::rng::SplitMix64;
     use blaze_core::lock::Lock;
 
-    use super::{keeps, Expand, FlatTree, Splice, HUGE, LONG};
+    use super::{keeps, wide, Expand, FlatTree, Splice, HUGE, LONG};
     use crate::{
         cursor::{SyntaxElement, SyntaxNode},
         FlatTreeBuilder, NodeOrToken, SyntaxKind, Text, TextRange, TextSize, TokenAtOffset,
@@ -2447,12 +2447,12 @@ mod tests {
         for _ in 0..rng.below(60) {
             match rng.below(4) {
                 0 if open.len() < 5 => {
-                    open.push((SyntaxKind(100 + rng.below(5) as u16), Vec::new()))
+                    open.push((SyntaxKind(100 + u16::try_from(rng.below(5)).unwrap()), Vec::new()))
                 }
                 1 if open.len() > 1 => close(&mut open),
                 _ => {
-                    let kind = SyntaxKind(rng.below(5) as u16);
-                    let text = "abc"[..rng.below(4) as usize].to_owned();
+                    let kind = SyntaxKind(u16::try_from(rng.below(5)).unwrap());
+                    let text = "abc"[..rng.index(4)].to_owned();
                     open.last_mut().unwrap().1.push(Shape::Token(kind, text));
                 }
             }
@@ -2473,18 +2473,19 @@ mod tests {
         for row in 0..100u64 {
             let mut tokens = Vec::new();
             for i in 0..170u16 {
-                let text = "abc"[..rng.below(4) as usize].to_owned();
+                let text = "abc"[..rng.index(4)].to_owned();
                 let kind = match rng.below(50) {
-                    0 => SyntaxKind(1023 + rng.below(2000) as u16),
+                    0 => SyntaxKind(1023 + u16::try_from(rng.below(2000)).unwrap()),
                     _ => SyntaxKind(i % 5),
                 };
                 tokens.push(Shape::Token(kind, text));
             }
             if row % 37 == seed % 37 {
-                let long = "x".repeat(LONG as usize + rng.below(3000) as usize);
-                tokens.insert(rng.below(170) as usize, Shape::Token(SyntaxKind(3), long));
+                let long = "x".repeat(wide(LONG) + rng.index(3000));
+                tokens.insert(rng.index(170), Shape::Token(SyntaxKind(3), long));
             }
-            rows.push(Shape::Node(SyntaxKind(101 + (row % 4) as u16), tokens, None));
+            let kind = SyntaxKind(101 + u16::try_from(row % 4).unwrap());
+            rows.push(Shape::Node(kind, tokens, None));
             rows.push(Shape::Token(SyntaxKind(0), " ".into()));
         }
         let rows = Shape::Node(SyntaxKind(102), rows, None);
@@ -2536,7 +2537,7 @@ mod tests {
         let mut builder = FlatTreeBuilder::sourced_range(source.clone(), range);
         let part = SyntaxNode::new_flat_root(Arc::new(part));
         crate::cursor::copy_element(&mut builder, &NodeOrToken::Node(part));
-        let at = TextRange::new(1.into(), (end as u32).into()) + range.start();
+        let at = TextRange::new(1.into(), u32::try_from(end).unwrap().into()) + range.start();
         (builder.finish(), vec![(at, n.to_string().into())])
     }
 
@@ -2545,7 +2546,7 @@ mod tests {
         let range = tree.range(at);
         let text = &tree.text()[range];
         let end = text.find('>').unwrap();
-        let at = TextRange::new(1.into(), (end as u32).into()) + range.start();
+        let at = TextRange::new(1.into(), u32::try_from(end).unwrap().into()) + range.start();
         vec![(at, text[1..end].into())]
     }
 
@@ -2603,7 +2604,7 @@ mod tests {
                             push(child, Some(at), i, offset, elements);
                         }
                     }
-                    Shape::Token(_, text) => *offset += text.len() as u32,
+                    Shape::Token(_, text) => *offset += u32::try_from(text.len()).unwrap(),
                 }
                 elements[at].range = TextRange::new(start.into(), (*offset).into());
                 elements[at].end = elements.len();
@@ -2758,7 +2759,7 @@ mod tests {
             Shape::Node(kind, children, Some(n)) if outline => {
                 let mut text = String::new();
                 text_of(shape, &mut text);
-                builder.lazy(*kind, text.len() as u32);
+                builder.lazy(*kind, u32::try_from(text.len()).unwrap());
                 let mut part = FlatTreeBuilder::new();
                 node(*kind, children, &mut part, false);
                 PARTS.lock().insert(*n, part.finish());
@@ -3062,8 +3063,8 @@ mod tests {
         assert_eq!(tree.end(0), tree.len());
         assert_eq!(tree.parent(tree.len() - 1), Some(0));
         assert_eq!(tree.far.len(), 1, "only the last token is far from its parent");
-        let (nodes, tokens) = (ROWS as usize + 1, tree.len() as usize - ROWS as usize - 1);
-        let budget = tokens * 4 + nodes * 8 + tree.len() as usize * 3 / 4 + 64;
+        let (nodes, tokens) = (wide(ROWS) + 1, wide(tree.len()) - wide(ROWS) - 1);
+        let budget = tokens * 4 + nodes * 8 + wide(tree.len()) * 3 / 4 + 64;
         // The block's own bytes: what the columns take, before its `Kept` class rounds it up.
         assert!(
             tree.block.size() <= budget,
@@ -3224,7 +3225,7 @@ mod tests {
         let full = builder.finish();
         assert!(full.source().ptr_eq(&source));
         assert_eq!(full, build_flat(&shape, false));
-        assert!(full.heap_size() <= full.len() as usize * 9 + 8, "arrays only, no text");
+        assert!(full.heap_size() <= wide(full.len()) * 9 + 8, "arrays only, no text");
         let root = SyntaxNode::new_flat_root(Arc::clone(&tree));
         let body = root.last_child().unwrap();
         assert!(body.is_lazy());
@@ -3348,7 +3349,7 @@ mod tests {
                 }
             }
             let nodes: Vec<u32> = (0..tree.len()).filter(|&it| !tree.is_token(it)).collect();
-            let at = nodes[rng.below(nodes.len() as u64) as usize];
+            let at = nodes[rng.index(nodes.len())];
             let mut with = random_shape(seed + 10_000);
             if let Shape::Node(kind, ..) = &mut with {
                 *kind = tree.kind(at);
@@ -3430,12 +3431,12 @@ mod tests {
                 if tokens.is_empty() {
                     break;
                 }
-                let at = tokens[rng.below(tokens.len() as u64) as usize];
+                let at = tokens[rng.index(tokens.len())];
                 let text = match rng.below(5) {
                     0 => String::new(),
                     1 => "x".into(),
                     2 => "abc".into(),
-                    3 => "y".repeat(LONG as usize + rng.below(3) as usize),
+                    3 => "y".repeat(wide(LONG) + rng.index(3)),
                     _ => "é".into(),
                 };
                 let edited =
@@ -3495,10 +3496,11 @@ mod tests {
         for seed in 0..3 {
             let shape = big_shape(seed);
             let tree = build_flat(&shape, true);
-            let row = tree.children(tree.first_child(0).unwrap()).nth(seed as usize * 40).unwrap();
+            let index = usize::try_from(seed).unwrap() * 40;
+            let row = tree.children(tree.first_child(0).unwrap()).nth(index).unwrap();
             let with = Shape::Node(
                 tree.kind(row),
-                vec![Shape::Token(SyntaxKind(3), "z".repeat(LONG as usize + 5))],
+                vec![Shape::Token(SyntaxKind(3), "z".repeat(wide(LONG) + 5))],
                 None,
             );
             let edited = replaced(&shape, row, &with, &mut 0);
@@ -3539,10 +3541,11 @@ mod tests {
             }
             // Each pick past the subtree of the one before, the first maybe the root: always one,
             // as `try_splice_all` refuses none.
-            let (mut picks, mut next) = (Vec::new(), (rng.below(3) as u32).min(tree.len() - 1));
+            let mut picks = Vec::new();
+            let mut next = u32::try_from(rng.below(3)).unwrap().min(tree.len() - 1);
             while next < tree.len() && picks.len() < 6 {
                 picks.push(next);
-                next = tree.end(next) + rng.below(4) as u32;
+                next = tree.end(next) + u32::try_from(rng.below(4)).unwrap();
             }
             let edits: Vec<(u32, Shape, Option<Arc<FlatTree>>)> = (picks.iter())
                 .map(|&at| match tree.is_token(at) {
@@ -3550,13 +3553,13 @@ mod tests {
                         let text = match rng.below(4) {
                             0 => String::new(),
                             1 => "x".into(),
-                            2 => "y".repeat(LONG as usize + rng.below(3) as usize),
+                            2 => "y".repeat(wide(LONG) + rng.index(3)),
                             _ => "é".into(),
                         };
                         (at, Shape::Token(tree.kind(at), text), None)
                     }
                     false => {
-                        let mut with = random_shape(seed * 8 + at as u64 + 40_000);
+                        let mut with = random_shape(seed * 8 + u64::from(at) + 40_000);
                         if let Shape::Node(kind, ..) = &mut with {
                             *kind = tree.kind(at);
                         }
@@ -3680,11 +3683,11 @@ mod tests {
             let all = elements(&root);
             let nodes: Vec<usize> =
                 (0..all.len()).filter(|&it| all[it].as_node().is_some()).collect();
-            let at = nodes[rng.below(nodes.len() as u64) as usize];
+            let at = nodes[rng.index(nodes.len())];
             let node = all[at].as_node().unwrap().clone();
             let n = node.children_with_tokens().count();
-            let from = rng.below(n as u64 + 1) as usize;
-            let to = from + rng.below((n - from) as u64 + 1) as usize;
+            let from = rng.index(n + 1);
+            let to = from + rng.index(n - from + 1);
             // What goes in: elements of this tree (even `node` or the root) and of another.
             let other_shape = random_shape(seed + 20_000);
             let other = SyntaxNode::new_flat_root(Arc::new(build_flat(&other_shape, false)));
@@ -3693,7 +3696,7 @@ mod tests {
             preorder(&shape, &mut shapes);
             preorder(&other_shape, &mut shapes);
             let picks: Vec<usize> =
-                (0..rng.below(4)).map(|_| rng.below(pool.len() as u64) as usize).collect();
+                (0..rng.below(4)).map(|_| rng.index(pool.len())).collect();
             let with: Vec<SyntaxElement> = picks.iter().map(|&it| pool[it].clone()).collect();
             let with_shapes: Vec<Shape> = picks.iter().map(|&it| shapes[it].clone()).collect();
             let new = node.splice_children(from..to, &with);
@@ -3715,12 +3718,13 @@ mod tests {
                 match rng.below(4) {
                     0 if depth < 5 => children.push(grow(rng, depth + 1)),
                     _ => {
-                        let text = "abcdefghij".repeat(6)[..rng.below(61) as usize].to_owned();
-                        children.push(Shape::Token(SyntaxKind(rng.below(5) as u16), text));
+                        let text = "abcdefghij".repeat(6)[..rng.index(61)].to_owned();
+                        let kind = SyntaxKind(u16::try_from(rng.below(5)).unwrap());
+                        children.push(Shape::Token(kind, text));
                     }
                 }
             }
-            Shape::Node(SyntaxKind(100 + rng.below(5) as u16), children, None)
+            Shape::Node(SyntaxKind(100 + u16::try_from(rng.below(5)).unwrap()), children, None)
         }
         grow(&mut SplitMix64::new(seed), 0)
     }
@@ -3822,7 +3826,7 @@ mod tests {
             hash_all(&tree);
 
             let nodes: Vec<u32> = (0..tree.len()).filter(|&it| !tree.is_token(it)).collect();
-            let at = nodes[rng.below(nodes.len() as u64) as usize];
+            let at = nodes[rng.index(nodes.len())];
             let mut with = nested_shape(seed + 50_000);
             if let Shape::Node(kind, ..) = &mut with {
                 *kind = tree.kind(at);
@@ -3860,9 +3864,9 @@ mod tests {
                 if tokens.is_empty() {
                     break;
                 }
-                let at = tokens[rng.below(tokens.len() as u64) as usize];
+                let at = tokens[rng.index(tokens.len())];
                 let text = match (step, rng.below(3)) {
-                    (0, _) | (_, 0) => "y".repeat(KEEP_TEXT),
+                    (0, _) | (_, 0) => "y".repeat(usize::try_from(super::KEEP).unwrap()),
                     (_, 1) => String::new(),
                     _ => "xyz".into(),
                 };
@@ -3882,16 +3886,13 @@ mod tests {
         }
     }
 
-    /// A token long enough that every node holding it keeps its hash.
-    const KEEP_TEXT: usize = super::KEEP as usize;
-
     #[test]
     fn equal_subtrees_have_equal_hashes_wherever_they_are() {
         for seed in 0..40 {
             let (inner, other) = (nested_shape(seed), nested_shape(seed + 1000));
             // `inner` under the root, and again deeper, after `other` and a token.
-            let deeper =
-                vec![other, Shape::Token(SyntaxKind(2), "x".repeat(seed as usize)), inner.clone()];
+            let padding = "x".repeat(usize::try_from(seed).unwrap());
+            let deeper = vec![other, Shape::Token(SyntaxKind(2), padding), inner.clone()];
             let children = vec![
                 Shape::Token(SyntaxKind(1), "ab".into()),
                 inner.clone(),
@@ -3968,7 +3969,7 @@ mod tests {
             let nodes: Vec<u32> = (0..tree.len()).filter(|&it| !tree.is_token(it)).collect();
             let ats: Vec<u32> = match nested {
                 true => core::iter::once(0)
-                    .chain((0..6).map(|_| nodes[rng.below(nodes.len() as u64) as usize]))
+                    .chain((0..6).map(|_| nodes[rng.index(nodes.len())]))
                     .collect(),
                 false => nodes,
             };
@@ -3977,7 +3978,7 @@ mod tests {
                     (at + 1..tree.end(at)).filter(|&it| !tree.is_token(it)).collect();
                 let mut lists = vec![Vec::new()];
                 for _ in 0..under.len().min(4) {
-                    lists.push(vec![under[rng.below(under.len() as u64) as usize]]);
+                    lists.push(vec![under[rng.index(under.len())]]);
                 }
                 let mut list = Vec::new();
                 let mut from = at + 1;

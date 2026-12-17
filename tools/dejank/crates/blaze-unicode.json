@@ -1,5 +1,6 @@
 {
   "crate": "blaze-unicode",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4170,
@@ -63,6 +64,7 @@
     "H351 Use a matches! guard for the range lookup so a missing interval still returns false. Static review found no production casts targeted by blaze_edition_as_cast or stored allocator vectors. No compilation or tests.",
     "H351 P2 files under crates/blaze-unicode/src include lib.rs.",
     "H391 Static review found no macro_rules helpers, production vectors, ignored fallible results or public panic sites to migrate. Only the test oracles use alloc vectors. This crate has no production dependencies. No source changes, compilation or tests.",
-    "H423 No macro_rules definitions or blaze-own containers. The test oracles use alloc vectors. Static review only, no compilation or tests."
+    "H423 No macro_rules definitions or blaze-own containers. The test oracles use alloc vectors. Static review only, no compilation or tests.",
+    "H449 Replaced all five direct indexes in compose_nfd. Each input emits at most one scalar, so the written prefix fits the input. Only move a retained scalar when a previous composition opened a gap. No remaining production indexing, unwrap or expect calls, casts, macro definitions, std, Deref implementations or normal dependencies. Static review only."
   ]
 }

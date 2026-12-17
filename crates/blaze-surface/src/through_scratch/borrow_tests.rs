@@ -41,7 +41,7 @@ fn held_agrees(tape: &Tape, held: Held) -> Result<(), Broke> {
 }
 
 fn check_held(tape: &Tape, held: Held) -> Result<(), Broke> using alloc: Alloc<'static> {
-    let count = 2 + tape.below(3, "worlds") as usize;
+    let count = 2 + tape.index(3, "worlds");
     let mut worlds: ScratchVec<'static, ScratchVec<'static, Spec>> = ScratchVec::new_in(alloc);
     for _ in 0..count {
         worlds.push(draw(tape));
@@ -147,10 +147,11 @@ fn the_scratch_copies_no_edge_and_no_chain() {
     let (long_bytes, _, long_ok) = cold(&long);
     let (many_bytes, many_slots, many_ok) = cold(&many);
     assert!(short_ok && long_ok && many_ok, "every ring's walk reaches the value");
-    let chain_bytes = long_bytes as i64 - short_bytes as i64;
+    let chain_bytes = i64::try_from(long_bytes).unwrap() - i64::try_from(short_bytes).unwrap();
     assert_eq!(chain_bytes, 0, "a chain 63 modules longer per node holds {chain_bytes} bytes more: a chain is copied");
-    let edge_bytes = many_bytes as i64 - short_bytes as i64;
-    let slot_bytes = (many_slots as i64 - short_slots as i64) * core::mem::size_of::<u32>() as i64;
+    let edge_bytes = i64::try_from(many_bytes).unwrap() - i64::try_from(short_bytes).unwrap();
+    let slot_bytes = (i64::try_from(many_slots).unwrap() - i64::try_from(short_slots).unwrap())
+        * i64::try_from(core::mem::size_of::<u32>()).unwrap();
     assert_eq!(edge_bytes, slot_bytes, "four times the edges hold {edge_bytes} bytes more, their slots {slot_bytes}: an edge is copied");
 
     // One scratch kept across worlds that do not outlive it, and a warm walk allocates nothing.

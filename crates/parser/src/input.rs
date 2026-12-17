@@ -525,10 +525,10 @@ mod tests {
     fn words_read_back_their_fields() {
         let mut input = Input::with_capacity(0);
         let mut expected = Vec::new();
-        for raw in 0..=(SyntaxKind::__LAST as u16) {
+        for raw in 0..=SyntaxKind::__LAST.raw() {
             let kind = SyntaxKind::from(raw);
             for edition in Edition::iter() {
-                let contextual = SyntaxKind::from(SyntaxKind::__LAST as u16 - raw);
+                let contextual = SyntaxKind::from(SyntaxKind::__LAST.raw() - raw);
                 let i = input.len();
                 let ident = raw % 3 == 0;
                 if ident {
@@ -613,11 +613,13 @@ mod tests {
 
     impl Unpadded {
         fn kind(&self, i: usize) -> SyntaxKind {
-            self.0.get(i).map_or(SyntaxKind::EOF, |&w| SyntaxKind::from((w & KIND_MASK) as u16))
+            self.0.get(i).map_or(SyntaxKind::EOF, |&w| {
+                SyntaxKind::from(u16::try_from(w & KIND_MASK).unwrap())
+            })
         }
         fn contextual_kind(&self, i: usize) -> SyntaxKind {
             self.0.get(i).map_or(SyntaxKind::EOF, |&w| {
-                SyntaxKind::from(((w >> CONTEXTUAL_SHIFT) & KIND_MASK) as u16)
+                SyntaxKind::from(u16::try_from((w >> CONTEXTUAL_SHIFT) & KIND_MASK).unwrap())
             })
         }
         fn is_joint(&self, i: usize) -> bool {
@@ -635,13 +637,14 @@ mod tests {
     #[test]
     fn the_padded_input_reads_as_the_unpadded_words() {
         let mut input = Input::with_capacity(0);
-        let last = SyntaxKind::__LAST as u16;
+        let last = SyntaxKind::__LAST.raw();
         for len in 0..=40usize {
             for round in 0..2 {
                 input.clear();
                 let mut unpadded = Vec::new();
                 for i in 0..len {
-                    let raw = ((i * 37 + len * 11 + round) % (last as usize + 1)) as u16;
+                    let index = (i * 37 + len * 11 + round) % (usize::from(last) + 1);
+                    let raw = u16::try_from(index).unwrap();
                     let edition = Edition::iter().nth(i % Edition::iter().count()).unwrap();
                     let mut w = if i % 4 == 0 {
                         let contextual = SyntaxKind::from(last - raw);
@@ -705,7 +708,7 @@ mod tests {
     fn borrowed_words_refuse_invalid_editions() {
         let mut words = [EOF_WORD; PAD + 1];
         words[0] = word(SyntaxKind::IDENT, SyntaxKind::IDENT, Edition::Edition2015)
-            | ((Edition::LATEST as u32 + 1) << EDITION_SHIFT);
+            | ((edition_bits(Edition::LATEST) + 1) << EDITION_SHIFT);
         assert_eq!(token_word(words[0]), Err(WordRefused::Edition));
         Tokens::new(&words, false);
     }
@@ -759,7 +762,7 @@ mod tests {
     fn words_copied_from_a_slice_read_as_they_did() {
         let mut source = Input::with_capacity(0);
         for i in 0..50usize {
-            let raw = (i % (SyntaxKind::__LAST as usize + 1)) as u16;
+            let raw = u16::try_from(i % (SyntaxKind::__LAST.index() + 1)).unwrap();
             source.push(SyntaxKind::from(raw), Edition::CURRENT);
             if i % 3 == 0 {
                 assert_eq!(source.was_joint(), Ok(()));

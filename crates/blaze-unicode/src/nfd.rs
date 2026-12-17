@@ -216,13 +216,14 @@ pub fn compose_nfd(chars: &mut [char]) -> &[char] {
     let mut written = 0;
     // Each input emits at most one scalar. At loop entry, written <= read < chars.len()
     // and any starter is in the already written prefix, strictly before written.
-    for read in 0..chars.len() {
-        let c = chars[read];
+    let mut read = 0;
+    while let Some(&c) = chars.get(read) {
+        read += 1;
         let class = combining_class(c);
         if last == 0 || last < class {
-            if let Some(at) = starter {
-                if let Some(composed) = compose(chars[at], c) {
-                    chars[at] = composed;
+            if let Some(slot) = starter.and_then(|at| chars.get_mut(at)) {
+                if let Some(composed) = compose(*slot, c) {
+                    *slot = composed;
                     continue;
                 }
             }
@@ -231,10 +232,12 @@ pub fn compose_nfd(chars: &mut [char]) -> &[char] {
             starter = Some(written);
         }
         last = class;
-        chars[written] = c;
+        if written < read - 1 {
+            chars.copy_within(read - 1..read, written);
+        }
         written += 1;
     }
-    &chars[..written]
+    chars.split_at(written).0
 }
 
 /// Whether `a` and `b` are canonically equivalent under Unicode Normalization (UAX #15):

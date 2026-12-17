@@ -3719,9 +3719,9 @@ mod wave26c_select_keyed_tests {
 
     struct ExactArgs<'a>(&'a [PTy]);
     impl AskArgs for ExactArgs<'_> {
-        fn count(&self) -> Option<u32> { Some(self.0.len() as u32) }
+        fn count(&self) -> Option<u32> { Some(u32::try_from(self.0.len()).unwrap()) }
         fn compare(&self, k: u32, row_arg: PTy) -> Keyed {
-            match self.0.get(k as usize) {
+            match self.0.get(crate::index32(k)) {
                 Some(&want) if want == row_arg => Keyed::Same,
                 Some(_) => Keyed::Differ,
                 None => Keyed::Differ,

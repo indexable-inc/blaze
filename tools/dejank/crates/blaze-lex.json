@@ -1,5 +1,6 @@
 {
   "crate": "blaze-lex",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 4185,
@@ -128,6 +129,7 @@
     "H351 P2 files under crates/blaze-lex/src include lexer.rs, monoid.rs.",
     "H391 Iterate CPU paths directly and propagate directory, entry, file type and source read errors with paths in corpus tests. No local macro_rules definitions or production Vec. The interpolation Frame is a scanner state. This crate has no bstd dependency. Static review only, no compilation or tests.",
     "H391 P2 files under crates/blaze-lex/src include tests.rs.",
-    "H423 No macro_rules definitions or blaze-own containers. The lexer's interpolation frames hold scanner state. Static review only, no compilation or tests."
+    "H423 No macro_rules definitions or blaze-own containers. The lexer's interpolation frames hold scanner state. Static review only, no compilation or tests.",
+    "H449 Static review covered table construction, SIMD block boundaries and bracket scanning. The delimiter lookup avoids a Stage-0 let-chain. ZIR reads Utf8 through as_str() and the cost example does not consume Utf8. Production remains no_std. The std_use lint exempts tests and the harness has no explicit extern crate std. Compilation, parity tests and SIMD performance remain unverified."
   ]
 }

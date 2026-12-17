@@ -33,14 +33,6 @@ impl<'a> Utf8<'a> {
     }
 }
 
-impl core::ops::Deref for Utf8<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.text
-    }
-}
-
 /// Bytes that are not UTF-8: the bytes before `valid_up_to` are, and a sequence that is not
 /// starts there (the same offset as `core::str::Utf8Error::valid_up_to`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +49,7 @@ impl core::fmt::Display for Invalid {
 impl core::error::Error for Invalid {}
 
 /// `bytes` as text, or the offset of its first invalid sequence.
+#[expect(blaze::forbid_unsafe_by_default, reason = "Avx2 gates SIMD dispatch and complete validation proves the str invariant")]
 pub fn validate(cpu: Cpu, bytes: &[u8]) -> Result<Utf8<'_>, Invalid> {
     let invalid = match cpu.path {
         Path::Scalar => first_invalid_scalar(bytes),
@@ -94,7 +87,7 @@ pub(crate) fn first_invalid_scalar(bytes: &[u8]) -> Option<usize> {
             // Skip only complete ASCII characters. Resume at the first high bit
             // so the sequence checks below still see every non-ASCII lead.
             at += 1;
-            while let Some(word) = ByteChunk::load_unaligned(&bytes[at..]) {
+            while let Some(word) = bytes.get(at..).and_then(ByteChunk::load_unaligned) {
                 if word.any_non_ascii() {
                     // A zero offset resumes byte-wise validation at this word.
                     at += word.to_mask().first_set().unwrap_or(0);
@@ -273,26 +266,28 @@ fn first_invalid<L: Lookup<N>, const N: usize>(lookup: L, bytes: &[u8]) -> Optio
     let blocks = bytes.chunks_exact(64);
     let tail = blocks.remainder();
     let mut padded = [0u8; 64];
-    padded[..tail.len()].copy_from_slice(tail);
-    let last = if tail.is_empty() { None } else { Some(&padded[..]) };
+    for (slot, byte) in padded.iter_mut().zip(tail) {
+        *slot = *byte;
+    }
+    let last = (!tail.is_empty()).then_some(padded.as_slice());
     for (index, block) in blocks.chain(last).enumerate() {
+        // N is 16 or 32, so every block has complete vectors.
+        let (vectors, _) = block.as_chunks::<N>();
         let mut any = zero;
-        let mut at = 0;
-        while at < 64 {
-            any |= Simd::<u8, N>::from_slice(&block[at..at + N]);
-            at += N;
+        let mut last = zero;
+        for &vector in vectors {
+            last = Simd::from_array(vector);
+            any |= last;
         }
         let mut error = zero;
         if (any & high).simd_eq_zero() {
             error = incomplete(&tables, prev);
-            prev = Simd::from_slice(&block[64 - N..]);
+            prev = last;
         } else {
-            let mut at = 0;
-            while at < 64 {
-                let input = Simd::<u8, N>::from_slice(&block[at..at + N]);
+            for &vector in vectors {
+                let input = Simd::from_array(vector);
                 error |= errors(lookup, &tables, prev, input);
                 prev = input;
-                at += N;
             }
         }
         if !error.simd_eq_zero() {
@@ -321,7 +316,7 @@ fn exact(bytes: &[u8], block: usize) -> Option<usize> {
     while stepped < 3 && start > 0 {
         start -= 1;
         stepped += 1;
-        if !(0x80..=0xBF).contains(&bytes[start]) {
+        if !matches!(bytes.get(start), Some(0x80..=0xBF)) {
             break;
         }
         if stepped == 3 {
@@ -330,7 +325,7 @@ fn exact(bytes: &[u8], block: usize) -> Option<usize> {
             start = block;
         }
     }
-    match first_invalid_scalar(&bytes[start..]) {
+    match bytes.get(start..).and_then(first_invalid_scalar) {
         Some(offset) => Some(start + offset),
         // On disagreement validate the whole input independently before
         // allowing the unchecked conversion in validate.

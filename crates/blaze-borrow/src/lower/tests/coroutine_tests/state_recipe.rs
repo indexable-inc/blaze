@@ -30,7 +30,7 @@ fn recipe_of(k: &Case) -> StateRecipe<Alloc<'static>> {
 
 /// The record's type whose node is `Uint(U8)`.
 fn u8_ty(c: &blaze_typeck::Checked<'_>) -> Option<PTy> {
-    c.types.view().nodes().position(|n| matches!(*n, PNode::Uint(UintTy::U8))).map(|i| PTy(i as u32))
+    c.types.view().nodes().position(|n| matches!(*n, PNode::Uint(UintTy::U8))).map(|i| PTy(u32::try_from(i).unwrap()))
 }
 
 /// `take(&make_rc(), ready().await)`: the `Rc<i32>` temporary is made before the `.await` and

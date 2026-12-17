@@ -395,7 +395,7 @@ mod tests {
     fn script_headers_are_opaque_to_the_body_scan() {
         for header in ["#!/bin/tool {\n", "---\n# {\n---\n", "#!/bin/tool }\r\n---\r\n# {\r\n---\r\n"] {
             let source = format!("{header}fn a(){{}}");
-            let start = header.len() as u32 + 6;
+            let start = u32::try_from(header.len()).unwrap() + 6;
             assert_eq!(LexedStr::scan_top_level_body_spans(&source), [start..start + 2]);
         }
     }
@@ -416,7 +416,7 @@ mod tests {
                     assert!((0..lexed.len()).any(|i| {
                         lexed.kind(i) == SyntaxKind::STRING && lexed.text(i) == "r\"\\\""
                     }));
-                    let end = source.len() as u32;
+                    let end = u32::try_from(source.len()).unwrap();
                     assert_eq!(
                         LexedStr::scan_top_level_body_spans_for(edition, &source),
                         [0..end - 3, end - 2..end],
@@ -432,7 +432,7 @@ mod tests {
         use crate::Edition;
 
         let source = r#"fn a(){ m!(cr#"}"); } fn b(){}"#;
-        let end = source.find("} fn b").unwrap() as u32 + 1;
+        let end = u32::try_from(source.find("} fn b").unwrap()).unwrap() + 1;
         for edition in [Edition::Edition2015, Edition::Edition2018] {
             assert_eq!(
                 LexedStr::scan_top_level_body_spans_for(edition, source),
@@ -449,7 +449,7 @@ mod tests {
             r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#,
             r##"fn a(){ m!(re#"\"} fn fake"#); } fn b(){}"##,
         ] {
-            let end = source.find("} fn b").unwrap() as u32 + 1;
+            let end = u32::try_from(source.find("} fn b").unwrap()).unwrap() + 1;
             for edition in [Edition::Edition2018, Edition::Edition2021] {
                 assert_eq!(
                     LexedStr::scan_top_level_body_spans_for(edition, source),
@@ -474,7 +474,7 @@ mod tests {
                 let padding = " ".repeat(pad);
                 let first = format!("fn f(){{let p={padding}{expr};}}");
                 let source = format!("{first} fn g(){{}}");
-                let end = first.len() as u32;
+                let end = u32::try_from(first.len()).unwrap();
                 assert_eq!(
                     LexedStr::scan_top_level_body_spans(&source),
                     [6..end, end + 7..end + 9],
@@ -510,7 +510,7 @@ mod tests {
                 .map(|i| lexed.text_range(i));
             assert_eq!(expected.len(), 2);
             for span in expected {
-                assert_eq!(bodies.next(), Some(span.start as usize..span.end as usize));
+                assert_eq!(bodies.next(), Some(crate::wide(span.start)..crate::wide(span.end)));
             }
             assert_eq!(bodies.next(), None);
         }

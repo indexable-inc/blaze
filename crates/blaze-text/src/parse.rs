@@ -178,135 +178,77 @@ pub(crate) fn decimal_u64(bytes: &[u8]) -> Decimal64 {
         return Decimal64::Value(acc, i);
     }
     // Twenty digits or more: leading zeros do not count.
-    let significant = bytes[..i].iter().take_while(|&&b| b == b'0').count();
-    match i - significant {
+    let Some(mut digits) = bytes.get(..i) else { return Decimal64::Over };
+    while let Some(rest) = digits.strip_prefix(b"0") {
+        digits = rest;
+    }
+    match digits.len() {
         0..20 => Decimal64::Value(acc, i),
-        20 if bytes[significant..i] <= b"18446744073709551615"[..] => Decimal64::Value(acc, i),
+        20 if digits <= b"18446744073709551615".as_slice() => Decimal64::Value(acc, i),
         _ => Decimal64::Over,
     }
 }
 
-macro_rules! parse_ints {
-    ($($t:ident $u:ident $signed:tt $width:tt;)*) => {$(
-        impl ParseInt for $t {
-            #[inline]
-            fn parse_with(text: &str, syntax: IntSyntax) -> Result<($t, &str), ParseError> {
-                if !(2..=36).contains(&syntax.radix) {
-                    return Err(ParseError { at: 0, expected: "a radix from 2 to 36" });
-                }
-                const OVER: ParseError =
-                    ParseError { at: 0, expected: concat!("an integer that fits in ", stringify!($t)) };
-                let bytes = text.as_bytes();
-                let mut start = 0;
-                let mut negative = false;
-                match bytes.first() {
-                    Some(b'-') if $signed => {
-                        negative = true;
-                        start = 1;
-                    }
-                    Some(b'+') if syntax.plus => start = 1,
-                    Some(_) | None => {}
-                }
-                let (acc, end): ($u, usize) = parse_ints!(@digits $width $u bytes start syntax OVER);
-                let value = parse_ints!(@sign $signed $t acc negative OVER);
-                Ok((value, &text[end..]))
-            }
-        }
-
-        impl<'a> Parse<'a> for $t {
-            #[inline]
-            fn parse(text: &'a str) -> Result<($t, &'a str), ParseError> {
-                <$t as ParseInt>::parse_with(text, IntSyntax::DECIMAL)
-            }
-
-            /// The text is the token: `core`'s parse reads it straight (the grammars agree
-            /// but for a leading `+`, which `core` reads and this one refuses); a text `core`
-            /// refuses is this crate's parser's to name the error of.
-            #[inline]
-            fn parse_whole(text: &'a str) -> Result<$t, ParseError> {
-                if text.as_bytes().first() != Some(&b'+') {
-                    if let Ok(value) = text.parse::<$t>() {
-                        return Ok(value);
-                    }
-                }
-                let (value, rest) = <$t as ParseInt>::parse_with(text, IntSyntax::DECIMAL)?;
-                match rest.is_empty() {
-                    true => Ok(value),
-                    false => Err(ParseError { at: consumed(text, rest), expected: "the end of the text" }),
-                }
-            }
-        }
-    )*};
-    // Up to 64 bits in decimal: the eight-at-a-time path into a `u64`, narrowed once.
-    (@digits small $u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        match $syntax.radix {
-            10 => match decimal_u64(&$bytes[$start..]) {
-                Decimal64::NoDigit => return Err(ParseError { at: $start, expected: "a digit" }),
-                Decimal64::Over => return Err($over),
-                Decimal64::Value(v, len) => match $u::try_from(v) {
-                    Ok(v) => (v, $start + len),
-                    Err(_) => return Err($over),
-                },
-            },
-            _ => checked_digits($bytes, $start, $syntax, $over, $u::checked_mul, $u::checked_add)?,
-        }
-    }};
-    (@digits wide $u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        checked_digits($bytes, $start, $syntax, $over, $u::checked_mul, $u::checked_add)?
-    }};
-    (@sign true $t:ident $acc:ident $negative:ident $over:ident) => {{
-        let zero: $t = 0;
-        let value = match $negative {
-            true => zero.checked_sub_unsigned($acc),
-            false => zero.checked_add_unsigned($acc),
-        };
-        match value {
-            Some(it) => it,
-            None => return Err($over),
-        }
-    }};
-    (@sign false $t:ident $acc:ident $negative:ident $over:ident) => {{
-        let _ = $negative;
-        $acc
-    }};
-}
-
-/// Digits in any radix, each step checked: `(value, end)`.
+/// Read a sign and accumulate in the target's unsigned partner. Decimal input
+/// through 64 bits uses the eight-digit path and narrows only once.
 #[inline]
-fn checked_digits<U: Copy + From<u8>>(
-    bytes: &[u8],
-    start: usize,
+pub(crate) fn magnitude<U: Copy + From<u8> + TryFrom<u64>>(
+    text: &str,
     syntax: IntSyntax,
+    signed: bool,
     over: ParseError,
     mul: impl Fn(U, U) -> Option<U>,
     add: impl Fn(U, U) -> Option<U>,
-) -> Result<(U, usize), ParseError> {
-    let radix = U::from(syntax.radix);
-    let mut acc = U::from(0);
-    let mut i = start;
-    while let Some(d) = bytes.get(i).and_then(|&b| digit_value(b, syntax.radix)) {
-        acc = mul(acc, radix).and_then(|it| add(it, U::from(d))).ok_or(over)?;
-        i += 1;
+) -> Result<(U, bool, &str), ParseError> {
+    if !(2..=36).contains(&syntax.radix) {
+        return Err(ParseError { at: 0, expected: "a radix from 2 to 36" });
     }
-    if i == start {
-        return Err(ParseError { at: start, expected: "a digit" });
-    }
-    Ok((acc, i))
+    let (negative, start) = match text.as_bytes().first() {
+        Some(b'-') if signed => (true, 1),
+        Some(b'+') if syntax.plus => (false, 1),
+        Some(_) | None => (false, 0),
+    };
+    let digits = text.get(start..).ok_or(over)?;
+    let (value, len) = if syntax.radix == 10 && size_of::<U>() <= size_of::<u64>() {
+        match decimal_u64(digits.as_bytes()) {
+            Decimal64::NoDigit => return Err(ParseError { at: start, expected: "a digit" }),
+            Decimal64::Over => return Err(over),
+            Decimal64::Value(n, len) => match U::try_from(n) {
+                Ok(n) => (n, len),
+                Err(_) => return Err(over),
+            },
+        }
+    } else {
+        let radix = U::from(syntax.radix);
+        let mut acc = U::from(0);
+        let mut len = 0;
+        for b in digits.bytes() {
+            let Some(d) = digit_value(b, syntax.radix) else { break };
+            acc = mul(acc, radix).and_then(|it| add(it, U::from(d))).ok_or(over)?;
+            len += 1;
+        }
+        if len == 0 {
+            return Err(ParseError { at: start, expected: "a digit" });
+        }
+        (acc, len)
+    };
+    Ok((value, negative, digits.get(len..).ok_or(over)?))
 }
 
-parse_ints! {
-    u8 u8 false small;
-    u16 u16 false small;
-    u32 u32 false small;
-    u64 u64 false small;
-    u128 u128 false wide;
-    usize usize false small;
-    i8 u8 true small;
-    i16 u16 true small;
-    i32 u32 true small;
-    i64 u64 true small;
-    i128 u128 true wide;
-    isize usize true small;
+/// Core accepts a leading plus. Otherwise try its whole-token path first and
+/// use the prefix parser for precise error offsets when it fails.
+#[inline]
+pub(crate) fn whole_integer<T: ParseInt + core::str::FromStr>(text: &str) -> Result<T, ParseError> {
+    if !text.starts_with('+') {
+        if let Ok(value) = text.parse::<T>() {
+            return Ok(value);
+        }
+    }
+    let (value, rest) = T::parse_with(text, IntSyntax::DECIMAL)?;
+    match rest.is_empty() {
+        true => Ok(value),
+        false => Err(ParseError { at: consumed(text, rest), expected: "the end of the text" }),
+    }
 }
 
 impl<'a> Parse<'a> for bool {

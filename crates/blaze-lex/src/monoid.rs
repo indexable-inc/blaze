@@ -132,30 +132,24 @@ pub fn classify_brace_lanes_16(chunk: &[u8; 16]) -> u32 {
 /// Each mask stores one byte per lane, with values of zero or one.
 pub fn classify_brace_masks_16(chunk: &[u8; 16]) -> ([u8; 16], [u8; 16], [u8; 16]) {
     (
-        core::array::from_fn(|lane| u8::from(chunk[lane] == b'{')),
-        core::array::from_fn(|lane| u8::from(chunk[lane] == b'}')),
-        core::array::from_fn(|lane| u8::from(hazard(chunk[lane]))),
+        chunk.map(|byte| u8::from(byte == b'{')),
+        chunk.map(|byte| u8::from(byte == b'}')),
+        chunk.map(|byte| u8::from(hazard(byte))),
     )
 }
 
 /// Summarize the raw brace prefix ending at each lane, including that lane.
 pub fn prefix_scan_braces_16(chunk: &[u8; 16]) -> [StackMonoid; 16] {
-    let (opens, closes, _) = classify_brace_masks_16(chunk);
-    let lanes = core::array::from_fn(|lane| StackMonoid {
-        close: u32::from(closes[lane]),
-        open: u32::from(opens[lane]),
-    });
+    let lanes = chunk.map(|byte| StackMonoid::from_byte(byte, b'{', b'}'));
 
     // Each Hillis–Steele stage reads only the previous stage. Combine earlier
     // lanes first because delimiter cancellation depends on order.
     fn stage<const STRIDE: usize>(previous: [StackMonoid; 16]) -> [StackMonoid; 16] {
-        core::array::from_fn(|lane| {
-            if lane < STRIDE {
-                previous[lane]
-            } else {
-                previous[lane - STRIDE].combine(previous[lane])
-            }
-        })
+        let mut next = previous;
+        for (lane, &earlier) in next.iter_mut().skip(STRIDE).zip(&previous) {
+            *lane = earlier.combine(*lane);
+        }
+        next
     }
 
     stage::<8>(stage::<4>(stage::<2>(stage::<1>(lanes))))
@@ -361,12 +355,13 @@ impl Nesting {
         open: bool,
     ) {
         let result = &mut scan.result;
-        let code: u8 = match kind {
-            BracketKind::Brace => 0,
-            BracketKind::Paren => 1,
-            BracketKind::Bracket => 2,
+        let [brace, paren, bracket] = &mut self.depths;
+        let [max_brace, max_paren, max_bracket] = &mut result.max_depths;
+        let (code, depth, peak) = match kind {
+            BracketKind::Brace => (0u8, brace, max_brace),
+            BracketKind::Paren => (1, paren, max_paren),
+            BracketKind::Bracket => (2, bracket, max_bracket),
         };
-        let index = usize::from(code);
         if open {
             let Some(slot) = self.stack.get_mut(self.depth / 4) else {
                 scan.error = Some(BracketScanError::NestingLimit { at });
@@ -374,16 +369,16 @@ impl Nesting {
             };
             let shift = (self.depth % 4) * 2;
             *slot = (*slot & !(3 << shift)) | (code << shift);
-            self.depths[index] += 1;
-            result.max_depths[index] = result.max_depths[index].max(self.depths[index]);
+            *depth += 1;
+            *peak = (*peak).max(*depth);
             self.depth += 1;
             return;
         }
-        self.depths[index] = self.depths[index].saturating_sub(1);
+        *depth = depth.saturating_sub(1);
         if self.depth != 0 {
             self.depth -= 1;
             let shift = (self.depth % 4) * 2;
-            if (self.stack[self.depth / 4] >> shift) & 3 == code {
+            if self.stack.get(self.depth / 4).is_some_and(|&slot| (slot >> shift) & 3 == code) {
                 result.matched += 1;
                 return;
             }
@@ -448,8 +443,11 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
                 if matches!(token.kind, TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenParen
                     | TokenKind::CloseParen | TokenKind::OpenBracket | TokenKind::CloseBracket)
                 {
-                    let byte = bytes[offset];
-                    if let Some((kind, open)) = delimiter(byte) {
+                    if let Some((byte, (kind, open))) = bytes
+                        .get(offset)
+                        .copied()
+                        .and_then(|byte| delimiter(byte).map(|pair| (byte, pair)))
+                    {
                         nesting.observe(&mut scan, offset, kind, open);
                         if scan.error.is_some() {
                             return scan;

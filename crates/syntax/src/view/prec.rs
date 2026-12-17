@@ -2,7 +2,7 @@
 //! parentheses where it stands or where it would replace another.
 
 use crate::{
-    T, match_ast,
+    T,
     view::{self as ast, AstNode, BinaryOp, Expr, HasArgList, Node, RangeItem, Token},
 };
 

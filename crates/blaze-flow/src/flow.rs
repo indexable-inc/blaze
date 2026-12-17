@@ -139,37 +139,100 @@ impl FieldMask {
     }
 }
 
-macro_rules! ids {
-    ($($(#[$m:meta])* $name:ident = $tag:literal;)*) => {$(
-        $(#[$m])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub struct $name(pub u32);
-        impl $name {
-            pub fn index(self) -> usize {
-                crate::wide(self.0)
-            }
-        }
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, concat!($tag, "{}"), self.0)
-            }
-        }
-    )*};
+/// A local of the body; `Local(0)` is the return place, `1..=args` the arguments.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Local(pub u32);
+
+impl Local {
+    pub fn index(self) -> usize {
+        crate::wide(self.0)
+    }
 }
 
-ids! {
-    /// A local of the body; `Local(0)` is the return place, `1..=args` the arguments.
-    Local = "_";
-    /// A row of the place table: a local, or a parent place and one projection.
-    Place = "p";
-    /// A row of the statement array (terminators included).
-    Stmt = "s";
-    /// A block: a range of the statement array whose last row is its terminator.
-    Block = "bb";
-    /// A loan: one borrow statement's borrow.
-    Loan = "L";
-    /// An origin: a set of loans a reference may hold (Polonius' "origin").
-    Origin = "'o";
+impl fmt::Display for Local {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "_{}", self.0)
+    }
+}
+
+/// A row of the place table: a local, or a parent place and one projection.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Place(pub u32);
+
+impl Place {
+    pub fn index(self) -> usize {
+        crate::wide(self.0)
+    }
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "p{}", self.0)
+    }
+}
+
+/// A row of the statement array (terminators included).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Stmt(pub u32);
+
+impl Stmt {
+    pub fn index(self) -> usize {
+        crate::wide(self.0)
+    }
+}
+
+impl fmt::Display for Stmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "s{}", self.0)
+    }
+}
+
+/// A block: a range of the statement array whose last row is its terminator.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Block(pub u32);
+
+impl Block {
+    pub fn index(self) -> usize {
+        crate::wide(self.0)
+    }
+}
+
+impl fmt::Display for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bb{}", self.0)
+    }
+}
+
+/// A loan: one borrow statement's borrow.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Loan(pub u32);
+
+impl Loan {
+    pub fn index(self) -> usize {
+        crate::wide(self.0)
+    }
+}
+
+impl fmt::Display for Loan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "L{}", self.0)
+    }
+}
+
+/// An origin: a set of loans a reference may hold (Polonius' "origin").
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Origin(pub u32);
+
+impl Origin {
+    pub fn index(self) -> usize {
+        crate::wide(self.0)
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'o{}", self.0)
+    }
 }
 
 /// A point: a statement's Start (accesses, kills) or its Mid (issues, `subset_base`).

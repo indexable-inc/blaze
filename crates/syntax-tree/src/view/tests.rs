@@ -76,7 +76,10 @@ fn group_text(rng: &mut SplitMix64, depth: u32, out: &mut String) {
         match rng.below(4) {
             0 if depth < 3 => group_text(rng, depth + 1, out),
             1 => out.push(' '),
-            _ => (0..1 + rng.below(4)).for_each(|it| out.push((b'a' + it as u8) as char)),
+            _ => {
+                let len = 1 + u8::try_from(rng.below(4)).unwrap();
+                (0..len).for_each(|it| out.push(char::from(b'a' + it)));
+            }
         }
     }
     out.push(']');
@@ -97,7 +100,7 @@ fn build(
             b'[' => {
                 let end = close_of(source, at);
                 if lazy() {
-                    builder.lazy(LAZY, (end - at) as u32);
+                    builder.lazy(LAZY, u32::try_from(end - at).unwrap());
                     at = end;
                     continue;
                 }

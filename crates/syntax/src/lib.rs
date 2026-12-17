@@ -693,44 +693,6 @@ impl SourceFile {
     }
 }
 
-/// Matches a `SyntaxNode` against an `ast` type.
-///
-/// # Example:
-///
-/// ```ignore
-/// match_ast! {
-///     match node {
-///         ast::CallExpr(it) => { ... },
-///         ast::MethodCallExpr(it) => { ... },
-///         ast::MacroCall(it) => { ... },
-///         _ => None,
-///     }
-/// }
-/// ```
-#[macro_export]
-macro_rules! match_ast {
-    (match $node:ident { $($tt:tt)* }) => { $crate::match_ast!(match ($node) { $($tt)* }) };
-
-    (match ($node:expr) { _ => $catch_all:expr $(,)? }) => { $catch_all };
-    (match ($node:expr) {
-        $( $path:ident )::+ ($it:pat) if $guard:expr => $res:expr, $($rest:tt)*
-    }) => {{
-        match $($path::)+cast($node.clone()) {
-            Some($it) if $guard => $res,
-            Some(_) | None => $crate::match_ast!(match ($node) { $($rest)* }),
-        }
-    }};
-    (match ($node:expr) {
-        $( $path:ident )::+ ($it:pat) => $res:expr, $($rest:tt)*
-    }) => {{
-        if let Some($it) = $($path::)+cast($node.clone()) {
-            $res
-        } else {
-            $crate::match_ast!(match ($node) { $($rest)* })
-        }
-    }};
-}
-
 /// This test does not assert anything and instead just shows off the crate's
 /// API.
 #[test]
@@ -858,31 +820,11 @@ fn api_walkthrough() {
         .trim()
     );
 
-    // To recursively process the tree, there are three approaches:
-    // 1. explicitly call getter methods on AST nodes.
-    // 2. use descendants and `AstNode::cast`.
-    // 3. use descendants and `match_ast!`.
-    //
-    // Here's how the first one looks like:
-    let exprs_cast: Vec<String> = file
-        .syntax()
+    // Select expressions by casting descendants to typed AST nodes.
+    let expressions: Vec<String> = expr_syntax
         .descendants()
         .filter_map(ast::Expr::cast)
         .map(|expr| expr.syntax().text().to_string())
         .collect();
-
-    // An alternative is to use a macro.
-    let mut exprs_visit = Vec::new();
-    for node in file.syntax().descendants() {
-        match_ast! {
-            match node {
-                ast::Expr(it) => {
-                    let res = it.syntax().text().to_string();
-                    exprs_visit.push(res);
-                },
-                _ => (),
-            }
-        }
-    }
-    assert_eq!(exprs_cast, exprs_visit);
+    assert_eq!(expressions, ["1 + 1", "1", "1"]);
 }

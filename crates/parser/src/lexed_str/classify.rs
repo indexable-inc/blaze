@@ -890,8 +890,9 @@ mod tests {
 
     fn texts() -> Vec<Vec<u8>> {
         let mut rng = SplitMix64::new(7);
-        let mut texts: Vec<Vec<u8>> =
-            (0..300).map(|len| (0..len).map(|_| rng.index(256) as u8).collect()).collect();
+        let mut texts: Vec<Vec<u8>> = (0..300)
+            .map(|len| (0..len).map(|_| u8::try_from(rng.index(256)).unwrap()).collect())
+            .collect();
         // Every byte value at every position of a block.
         texts.push((0..=255u8).cycle().take(64 * 257).collect());
         texts.extend(
@@ -904,7 +905,7 @@ mod tests {
     #[test]
     fn the_class_table_is_its_definition() {
         for b in 0..=255u8 {
-            let class = CLASS[b as usize];
+            let class = CLASS[usize::from(b)];
             let space = matches!(b, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ');
             assert_eq!(class & 1 != 0, b.is_ascii_alphanumeric() || b == b'_', "{b:#x}");
             assert_eq!(class & 2 != 0, space, "{b:#x}");
@@ -977,7 +978,7 @@ mod tests {
                     assert_eq!(bit(START), first_of_run, "a start at {at}");
                     assert_eq!(
                         bit(SPECIAL),
-                        first_of_run && CLASS[b as usize] & 32 != 0,
+                        first_of_run && CLASS[usize::from(b)] & 32 != 0,
                         "special at {at}"
                     );
                     assert_eq!(classes.next_bit(NEWLINE, at), find(text, at, |b| b == b'\n'));

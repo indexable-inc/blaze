@@ -14,42 +14,19 @@ use blaze_typeck::region_facts::{Outlives, ParamsView};
 use blaze_typeck::regions::{self, Arity, Count, LifetimeParams, Region};
 use blaze_typeck::{FnPtrHeader, ItemKey, List, Mutbl, Name, PNode, PTy, PortableTys, UintTy};
 
+use crate::inst::{AskArgs, Clauses, FactRefused, HeadNeed, Rpitit};
 use crate::inst::{Arg, Ask, Callee, ClauseIn, GenericArgs, ImplHead, ImplValue, ImplWhere, NotSelected, Selected, Selection, Sig, Typed, ValueKind};
 use crate::relate::{Constraints, Cx, Kind, Owner};
 use crate::types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 use crate::{Bad, Refused, Variance, call};
 
-/// A test table's answer to the clause facts it does not model: the world says there are none
-/// (`Answer::absent`), written out per table since `Selected` has no default for them
-/// (query-answers.md). `absent!(trait_clauses, opaque_clauses)` writes those two.
-macro_rules! absent {
-    (trait_clauses) => {
-        fn trait_clauses(&self, _: blaze_typeck::ItemKey) -> crate::inst::Clauses<'_> {
-            Ok(blaze_query::Answer::absent())
-        }
-    };
-    (assoc_clauses) => {
-        fn assoc_clauses(&self, _: blaze_typeck::ItemKey, _: blaze_typeck::Name) -> crate::inst::Clauses<'_> {
-            Ok(blaze_query::Answer::absent())
-        }
-    };
-    (opaque_clauses) => {
-        fn opaque_clauses(&self, _: blaze_typeck::ItemKey) -> crate::inst::Clauses<'_> {
-            Ok(blaze_query::Answer::absent())
-        }
-    };
-    (rpitit_target) => {
-        fn rpitit_target(&self, _: blaze_typeck::ItemKey, _: &dyn crate::inst::AskArgs) -> crate::inst::Rpitit<'_> {
-            Ok(blaze_query::Answer::absent())
-        }
-    };
-    ($($fact:ident),+) => {
-        $(absent!($fact);)+
-    };
+/// Each test table explicitly answers the facts it does not model.
+fn absent<T>() -> Result<blaze_query::Answer<T, HeadNeed>, FactRefused> {
+    Ok(blaze_query::Answer::absent())
 }
 
 /// A clause fact a test table models: have when `hit`, else absent.
-fn clauses_if<'s>(hit: bool, lifetimes: u32, views: &'s [blaze_typeck::region_facts::ClauseView<'s>]) -> crate::inst::Clauses<'s> {
+fn clauses_if<'s>(hit: bool, lifetimes: u32, views: &'s [blaze_typeck::region_facts::ClauseView<'s>]) -> Clauses<'s> {
     Ok(if hit { blaze_query::Answer::have((lifetimes, views)) } else { blaze_query::Answer::absent() })
 }
 
@@ -262,7 +239,10 @@ impl Selected for Sel<'_> {
             .find(|r| r.0 == ask.trait_ && r.1 == ask.name)
             .map_or(Selection::Not(NotSelected::Unanswered), |r| r.2)
     }
-    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+    fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
 }
 
 /// The caller.
@@ -1378,7 +1358,10 @@ impl Selected for WhereSel<'_> {
     fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
         Ok(if imp == self.imp { self.wh } else { ImplWhere::NONE })
     }
-    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+    fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
 }
 
 /// THE IMPL'S PROOF (D190 step 2 (iv)): `impl<'x> Visitor<'x> for Plain where 'x: 'static`
@@ -1743,13 +1726,15 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Alias))
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_> {
             Ok(match &self.bound {
                 Some((n, c)) if trait_ == T_PAT && name == SEARCHER => blaze_query::Answer::have((*n, &c[..])),
                 Some(_) | None => blaze_query::Answer::absent(),
             })
         }
-        absent!(trait_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     // `fn run<'a, P: Pattern>(s: P::Searcher<'a>, x: &'a u8) where P::Searcher<'a>: Searcher<'a>`
@@ -1800,13 +1785,14 @@ fn blanket_projection_preserves_opaque_and_gat_bound_regions() {
                 Selection::Not(NotSelected::Unanswered)
             }
         }
-        fn opaque_clauses(&self, key: ItemKey) -> crate::inst::Clauses<'_> {
+        fn opaque_clauses(&self, key: ItemKey) -> Clauses<'_> {
             clauses_if(key == K_OPAQUE, 1, &self.opaque)
         }
-        fn assoc_clauses(&self, key: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+        fn assoc_clauses(&self, key: ItemKey, name: Name) -> Clauses<'_> {
             clauses_if(key == LAST && name == READS, 1, &self.gat)
         }
-        absent!(trait_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
     let mut t = Tys::new();
     let unit = t.unit();
@@ -2075,7 +2061,7 @@ fn dynamic_co_binder_skolemizes_via_canonical_dyn_placeholder() {
         fn outlives_static(&mut self, a: Origin) { self.rec.outlives_static(a); }
         fn fresh(&mut self, kind: Kind) -> Origin { self.rec.fresh(kind) }
         fn dyn_placeholder(&mut self, ordinal: u32) -> Origin {
-            let idx = ordinal as usize;
+            let idx = crate::index32(ordinal);
             while self.dyn_ph.len() <= idx {
                 let o = self.rec.fresh(Kind::Placeholder);
                 self.dyn_ph.push(o);
@@ -2217,10 +2203,12 @@ fn assoc_type_item_outlives_bound_proves_alias_static() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_> {
             clauses_if(trait_ == T_TR && name == ERR, 0, self.views)
         }
-        absent!(trait_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let col_self = RegionCol::lay(&t.t.view(), alias_err, &facts, NONE, alloc()).expect("empty column");
@@ -2283,16 +2271,17 @@ fn opaque_ancestor_clause_elaborates_for_alias_subject() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn opaque_clauses(&self, opaque: ItemKey) -> crate::inst::Clauses<'_> {
+        fn opaque_clauses(&self, opaque: ItemKey) -> Clauses<'_> {
             if self.op_unmade && opaque == K_OP {
                 return Ok(blaze_query::Answer::need(crate::inst::HeadNeed { item: K_OP }));
             }
             clauses_if(opaque == K_OP, 1, self.op_views)
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+        fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_> {
             clauses_if(trait_ == T_SUB, 1, self.sub_views)
         }
-        absent!(assoc_clauses, rpitit_target);
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     const P0_P0: &[Region] = &[Region::Param(0), Region::Param(0)];
@@ -2356,7 +2345,7 @@ fn dyn_clause_skolemization_shares_canonical_placeholder_across_calls() {
         fn outlives_static(&mut self, a: Origin) { self.rec.outlives_static(a); }
         fn fresh(&mut self, kind: Kind) -> Origin { self.rec.fresh(kind) }
         fn dyn_placeholder(&mut self, ordinal: u32) -> Origin {
-            let idx = ordinal as usize;
+            let idx = crate::index32(ordinal);
             while self.dyn_ph.len() <= idx {
                 let o = self.rec.fresh(Kind::Placeholder);
                 self.dyn_ph.push(o);
@@ -2424,10 +2413,10 @@ fn opaque_supertrait_static_outlives_does_not_constrain_captures() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn opaque_clauses(&self, opaque: ItemKey) -> crate::inst::Clauses<'_> {
+        fn opaque_clauses(&self, opaque: ItemKey) -> Clauses<'_> {
             clauses_if(opaque == K_OP_STATIC, 2, self.op_views)
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+        fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_> {
             Ok(if trait_ == T_SUB {
                 blaze_query::Answer::have((0, self.sub_views))
             } else if trait_ == T_BASE {
@@ -2436,7 +2425,8 @@ fn opaque_supertrait_static_outlives_does_not_constrain_captures() {
                 blaze_query::Answer::absent()
             })
         }
-        absent!(assoc_clauses, rpitit_target);
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     const P0_P1: &[Region] = &[Region::Param(0), Region::Param(1)];
@@ -2512,10 +2502,12 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(SelfHead::Alias))
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+        fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_> {
             clauses_if(trait_ == T_CONF, 0, self.0)
         }
-        absent!(assoc_clauses, opaque_clauses, rpitit_target);
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
     struct HrGatOwn<'a>(&'a [ClauseView<'a>]);
     impl Owner for HrGatOwn<'_> {
@@ -2696,7 +2688,10 @@ fn higher_ranked_impl_projection_propagates_bound_type_param() {
                 Ok(ImplWhere::NONE)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let sel = WorldSel {
@@ -2795,7 +2790,7 @@ fn impl_header_walks_non_alias_arg_before_alias_arg() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn select_keyed(&self, ask: Ask, args: &dyn crate::inst::AskArgs) -> Selection<'_> {
+        fn select_keyed(&self, ask: Ask, args: &dyn AskArgs) -> Selection<'_> {
             if ask.trait_ == T_FROM && ask.name.is_none() {
                 Selection::Impl { head: self.from_head, value: None }
             } else if ask.trait_ == T_ASCX && ask.name == Some(DATA) {
@@ -2808,7 +2803,10 @@ fn impl_header_walks_non_alias_arg_before_alias_arg() {
                 Selection::Not(NotSelected::Unanswered)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let sel = StrictSel {
@@ -2886,7 +2884,10 @@ fn pointee_dyn_metadata_relates_dyn_object_lifetimes_soundly() {
         fn is_zero_slot_builtin_assoc(&self, trait_: ItemKey, name: Name) -> bool {
             trait_ == T_POINTEE && name == METADATA
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let own = Own::default();
@@ -2985,7 +2986,10 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
     impl Selected for FnSel {
         fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
         fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_MUT || trait_ == T_FN_ONCE }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
     struct ClosureOwn {
         sig_ty: PTy,
@@ -3135,10 +3139,12 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
                 Selection::Not(NotSelected::Unanswered)
             }
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_> {
             clauses_if(trait_ == T_SRC && name == ERROR, 0, self.assoc_cv)
         }
-        absent!(trait_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let from_head = ImplHead { imp: IMP_FROM_REFL, lifetimes: 0, types: 1, trait_ref: ty(from_refl_header, NONE) };
@@ -3272,7 +3278,10 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
         fn is_try_as_dyn_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_TRY_AS_DYN
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     // Positive 1: `fn trait_info_of<'a, T: TryAsDynCompatible<'a> + ?Sized>() -> ()`
@@ -3416,7 +3425,10 @@ fn impl_header_alias_enforces_assoc_impl_where_clauses() {
         fn impl_where(&self, imp: ItemKey) -> Result<crate::inst::ImplWhere<'_>, NotSelected> {
             if imp == IMP_ASCX { Ok(self.ascx_where) } else { Ok(crate::inst::ImplWhere::NONE) }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let from_head = ImplHead { imp: IMP_FROM, lifetimes: 1, types: 1, trait_ref: ty(from_header, P00) };
@@ -3506,7 +3518,10 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         fn is_future_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_FUT
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     // 1. `fn block_on<F: Future>(f: F) -> F::Output`:
@@ -3687,7 +3702,10 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
                 Err(NotSelected::Builtin)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     struct ParamOwn {
@@ -3898,7 +3916,10 @@ fn fn_trait_with_nested_invariant_hrtb_dyn_allows_alpha_renaming() {
     impl Selected for Sel {
         fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
         fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_ONCE || trait_ == T_FN_MUT }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     // Closure signature column for `for<'a> fn(&'a mut (dyn for<'s> FnMut(&'s u8) + 'a)) -> ()`:
@@ -4020,7 +4041,10 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     impl Selected for FnSel {
         fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
         fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_ONCE }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     // Closure signature: `for<'e> fn(&'e Cov<'c>) -> &'e u8` where `'c` is closure owner slot 0.
@@ -4243,7 +4267,10 @@ fn issue_1636_query_data_option_static_gat_fetch_no_false_e0515() {
         fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
             Ok(ImplWhere { params: &[], outlives: &[], views: &[] })
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
     let sel = QdSel { head: impl_head, fetch: fetch_val, item: item_val };
 
@@ -4485,10 +4512,12 @@ impl Selected for Wave19bMapSel<'_> {
     fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
         Ok(ImplWhere { params: &[], outlives: &[], views: &[] })
     }
-    fn opaque_clauses(&self, opaque: ItemKey) -> crate::inst::Clauses<'_> {
+    fn opaque_clauses(&self, opaque: ItemKey) -> Clauses<'_> {
         clauses_if(opaque == self.k_op, 0, self.op_views)
     }
-    absent!(trait_clauses, assoc_clauses, rpitit_target);
+    fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+    fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
 }
 
 struct Wave19bFoldOwn<'s> {
@@ -4701,17 +4730,18 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+        fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_> {
             clauses_if(trait_ == T_ULE, 0, self.ule_views)
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_> {
             if trait_ == T_LIFED && name == Name::of("A") {
                 clauses_if(!self.assoc_views.is_empty(), 1, self.assoc_views)
             } else {
                 clauses_if(trait_ == T_AS_ULE && name == Name::of("ULE") && !self.assoc_views.is_empty(), 0, self.assoc_views)
             }
         }
-        absent!(opaque_clauses, rpitit_target);
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     // Callee: `fn need_static<X: 'static>(_x: X)`
@@ -4901,7 +4931,10 @@ fn wave22c_toml_alias_implied_bound_emits_slot_congruence() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let callee_params = params(1, &[]);
@@ -5004,7 +5037,10 @@ fn wave22c_winnow_unbound_unbound_impl_header_bridges_existentially() {
                 Ok(ImplWhere::NONE)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let callee_params = params(0, &[]);
@@ -5111,7 +5147,7 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+        fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_> {
             if trait_ == T_GROUP {
                 clauses_if(true, 0, self.group_views)
             } else if trait_ == T_SMUL_OWNED {
@@ -5120,7 +5156,9 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
                 clauses_if(trait_ == T_SMUL, 0, self.smul_views)
             }
         }
-        absent!(assoc_clauses, opaque_clauses, rpitit_target);
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let c_owner = regions::RegionCol::lay(&t.t.view(), self_group, &facts, NONE, alloc()).expect("lay self_group");
@@ -5247,7 +5285,10 @@ fn wave22c_indicatif_unused_existential_proj_witness_soundness() {
                 Ok(ImplWhere::NONE)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let c_own_iter = regions::RegionCol::lay(&t.t.view(), own_it_iter, &facts, NONE, alloc()).expect("lay own_iter");
@@ -5363,7 +5404,10 @@ fn wave26c_reflexive_from_fallback_invariant_and_sound() {
         fn is_from_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_FROM
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let callee_params = params(0, &[]);
@@ -5588,13 +5632,14 @@ fn wave26c_cyclic_alias_normalization_probes_each_step_and_terminates() {
                 Ok(ImplWhere::NONE)
             }
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+        fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_> {
             clauses_if(trait_ == T_SBSU, 0, self.sbsu_trait_views)
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_> {
             clauses_if(trait_ == T_SBSU && name == UBS_NM && !self.assoc_views.is_empty(), 0, self.assoc_views)
         }
-        absent!(opaque_clauses, rpitit_target);
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     struct HmacOwn<'a>(&'a [blaze_typeck::region_facts::ClauseView<'a>]);
@@ -5802,7 +5847,10 @@ fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
                 Err(NotSelected::Builtin)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
 
     let sel = StaticFnSel {
@@ -5918,7 +5966,10 @@ impl Selected for FnEvidence<'_> {
         assert_eq!(item, KEEP);
         Ok((self.params, self.sig, ImplWhere { views: self.views, ..ImplWhere::NONE }))
     }
-    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+    fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+    fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
 }
 
 /// Even a zero-argument function item must prove the instantiated predicates on
@@ -6061,7 +6112,10 @@ fn signature_wf_applies_only_declared_adt_bounds() {
                 Ok(ImplWhere::NONE)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
     let mut t = Tys::new();
     let bounded = t.adt(K_HOLD, &[]);
@@ -6088,7 +6142,10 @@ fn generic_wrapper_auto_trait_requires_an_actual_bound() {
             Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Other))
         }
         fn is_auto_trait(&self, key: ItemKey) -> bool { key == T_VISITOR }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        fn trait_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn assoc_clauses(&self, _: ItemKey, _: Name) -> Clauses<'_> { absent() }
+        fn opaque_clauses(&self, _: ItemKey) -> Clauses<'_> { absent() }
+        fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
     }
     let mut t = Tys::new();
     let unit = t.unit();

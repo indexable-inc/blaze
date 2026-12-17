@@ -423,7 +423,7 @@ fn name_likes() {
     for (h, v) in some(f.nodes::<ast::NameOrNameRef, view::NameOrNameRef<'_>>()) {
         assert_eq!(h.text(), v.text());
         assert_eq!(h.to_string(), v.to_string());
-        let tag = |name: bool| name as u8;
+        let tag = |name: bool| u8::from(name);
         assert_eq!(
             tag(matches!(h, ast::NameOrNameRef::Name(_))),
             tag(matches!(v, view::NameOrNameRef::Name(_)))
@@ -1021,7 +1021,7 @@ fn literals() {
             ast::LiteralKind::FloatNumber(t) => (4, Some(htk(&t))),
             ast::LiteralKind::Char(t) => (5, Some(htk(&t))),
             ast::LiteralKind::Byte(t) => (6, Some(htk(&t))),
-            ast::LiteralKind::Bool(b) => (7 + b as usize, None),
+            ast::LiteralKind::Bool(b) => (7 + usize::from(b), None),
             ast::LiteralKind::FString(t) => (9, Some(ht(&t))),
             ast::LiteralKind::RegexString(t) => (10, Some(ht(&t))),
         };
@@ -1033,7 +1033,7 @@ fn literals() {
             view::LiteralKind::FloatNumber(t) => (4, Some(vtk(&t))),
             view::LiteralKind::Char(t) => (5, Some(vtk(&t))),
             view::LiteralKind::Byte(t) => (6, Some(vtk(&t))),
-            view::LiteralKind::Bool(b) => (7 + b as usize, None),
+            view::LiteralKind::Bool(b) => (7 + usize::from(b), None),
             view::LiteralKind::FString(t) => (9, Some(vt(&t))),
             view::LiteralKind::RegexString(t) => (10, Some(vt(&t))),
         };
@@ -1178,7 +1178,7 @@ fn numbers() {
         assert_eq!(h.value(), v.value(), "{}", v.text());
         assert_eq!(h.suffix(), v.suffix());
         assert_eq!(h.value_string(), v.value_string());
-        errors += v.value().is_err() as usize;
+        errors += usize::from(v.value().is_err());
     }
     // `340282366920938463463374607431768211456`, `0x`, `0b`, `0b102`, `0o9`.
     assert!(errors >= 4, "{errors}");
@@ -1275,7 +1275,7 @@ fn precedence_and_parens() {
         for (hp, hplace, vp, vplace) in &places {
             let answer = v.needs_parens_in_place_of(*vp, vplace.syntax());
             assert_eq!(h.needs_parens_in_place_of(hp, hplace.syntax()), answer);
-            parens += answer as usize;
+            parens += usize::from(answer);
         }
     }
     assert!(parens > 0);

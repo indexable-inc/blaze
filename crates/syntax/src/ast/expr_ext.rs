@@ -12,7 +12,6 @@ use crate::{
         operators::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering, RangeOp, UnaryOp},
         support,
     },
-    match_ast,
 };
 
 use super::RangeItem;
@@ -53,24 +52,10 @@ impl From<ast::IfExpr> for ElseBranch {
 }
 
 impl AstNode for ElseBranch {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        ast::BlockExpr::can_cast(kind) || ast::IfExpr::can_cast(kind)
-    }
-
-    fn cast(syntax: SyntaxNode) -> Option<Self> {
-        match_ast!(match syntax {
-            ast::BlockExpr(it) => Some(Self::Block(it)),
-            ast::IfExpr(it) => Some(Self::IfExpr(it)),
-            _ => None,
-        })
-    }
-
-    fn syntax(&self) -> &SyntaxNode {
-        match self {
-            ElseBranch::Block(block_expr) => block_expr.syntax(),
-            ElseBranch::IfExpr(if_expr) => if_expr.syntax(),
-        }
-    }
+    crate::node_schema::syntax_nodes!(@variants SyntaxNode, &SyntaxNode;
+        BLOCK_EXPR => Block(BlockExpr),
+        IF_EXPR => IfExpr(IfExpr)
+    );
 }
 
 impl ast::MatchExpr {
@@ -402,53 +387,7 @@ impl ast::ArrayExpr {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LiteralKind {
-    String(ast::String),
-    FString(SyntaxToken),
-    RegexString(SyntaxToken),
-    ByteString(ast::ByteString),
-    CString(ast::CString),
-    IntNumber(ast::IntNumber),
-    FloatNumber(ast::FloatNumber),
-    Char(ast::Char),
-    Byte(ast::Byte),
-    Bool(bool),
-}
-
-macro_rules! literal_kind {
-    ($token:ident) => {
-        {
-            let kind = $token.kind();
-            if kind == INT_NUMBER {
-                LiteralKind::IntNumber(ast::IntNumber { syntax: $token })
-            } else if kind == FLOAT_NUMBER {
-                LiteralKind::FloatNumber(ast::FloatNumber { syntax: $token })
-            } else if kind == STRING {
-                LiteralKind::String(ast::String { syntax: $token })
-            } else if kind == F_STRING {
-                LiteralKind::FString($token)
-            } else if kind == REGEX_STRING {
-                LiteralKind::RegexString($token)
-            } else if kind == BYTE_STRING {
-                LiteralKind::ByteString(ast::ByteString { syntax: $token })
-            } else if kind == C_STRING {
-                LiteralKind::CString(ast::CString { syntax: $token })
-            } else if kind == CHAR {
-                LiteralKind::Char(ast::Char { syntax: $token })
-            } else if kind == BYTE {
-                LiteralKind::Byte(ast::Byte { syntax: $token })
-            } else if kind == TRUE_KW {
-                LiteralKind::Bool(true)
-            } else if kind == FALSE_KW {
-                LiteralKind::Bool(false)
-            } else {
-                return Err($crate::SyntaxError::new("Invalid literal token", $token.text_range()));
-            }
-        }
-    };
-}
-pub(crate) use literal_kind;
+crate::node_schema::syntax_tokens!(@literal SyntaxToken);
 
 impl ast::Literal {
     pub fn token(&self) -> Result<SyntaxToken, SyntaxError> {
@@ -457,8 +396,7 @@ impl ast::Literal {
     }
 
     pub fn kind(&self) -> Result<LiteralKind, SyntaxError> {
-        let token = self.token()?;
-        Ok(literal_kind!(token))
+        LiteralKind::from_token(self.token()?)
     }
 }
 
@@ -475,31 +413,6 @@ pub enum BlockModifier {
     Gen(SyntaxToken),
     Label(ast::Label),
 }
-
-macro_rules! block_modifier {
-    ($block:ident) => {
-        $block.gen_token()
-            .map(|v| {
-                if $block.async_token().is_some() {
-                    BlockModifier::AsyncGen(v)
-                } else {
-                    BlockModifier::Gen(v)
-                }
-            })
-            .or_else(|| $block.async_token().map(BlockModifier::Async))
-            .or_else(|| $block.unsafe_token().map(BlockModifier::Unsafe))
-            .or_else(|| {
-                let modifier = $block.try_block_modifier()?;
-                let try_token = modifier.try_token()?;
-                let bikeshed_token = modifier.bikeshed_token();
-                let result_type = modifier.ty();
-                Some(BlockModifier::Try { try_token, bikeshed_token, result_type })
-            })
-            .or_else(|| $block.const_token().map(BlockModifier::Const))
-            .or_else(|| $block.label().map(BlockModifier::Label))
-    };
-}
-pub(crate) use block_modifier;
 
 #[inline]
 pub(crate) fn standalone_block<N: PartialEq, I: Iterator<Item = N>>(
@@ -521,7 +434,26 @@ pub(crate) fn standalone_block<N: PartialEq, I: Iterator<Item = N>>(
 
 impl ast::BlockExpr {
     pub fn modifier(&self) -> Option<BlockModifier> {
-        block_modifier!(self)
+        let async_token = self.async_token();
+        if let Some(token) = self.gen_token() {
+            return Some(if async_token.is_some() {
+                BlockModifier::AsyncGen(token)
+            } else {
+                BlockModifier::Gen(token)
+            });
+        }
+        async_token.map(BlockModifier::Async)
+            .or_else(|| self.unsafe_token().map(BlockModifier::Unsafe))
+            .or_else(|| {
+                let modifier = self.try_block_modifier()?;
+                Some(BlockModifier::Try {
+                    try_token: modifier.try_token()?,
+                    bikeshed_token: modifier.bikeshed_token(),
+                    result_type: modifier.ty(),
+                })
+            })
+            .or_else(|| self.const_token().map(BlockModifier::Const))
+            .or_else(|| self.label().map(BlockModifier::Label))
     }
 
     /// false if the block is an intrinsic part of the syntax and can't be
@@ -566,30 +498,10 @@ impl ast::HasAttrs for CallableExpr {}
 impl ast::HasArgList for CallableExpr {}
 
 impl AstNode for CallableExpr {
-    fn can_cast(kind: parser::SyntaxKind) -> bool
-    where
-        Self: Sized,
-    {
-        ast::CallExpr::can_cast(kind) || ast::MethodCallExpr::can_cast(kind)
-    }
-
-    fn cast(syntax: SyntaxNode) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        if let Some(it) = ast::CallExpr::cast(syntax.clone()) {
-            Some(Self::Call(it))
-        } else {
-            ast::MethodCallExpr::cast(syntax).map(Self::MethodCall)
-        }
-    }
-
-    fn syntax(&self) -> &SyntaxNode {
-        match self {
-            Self::Call(it) => it.syntax(),
-            Self::MethodCall(it) => it.syntax(),
-        }
-    }
+    crate::node_schema::syntax_nodes!(@variants SyntaxNode, &SyntaxNode;
+        CALL_EXPR => Call(CallExpr),
+        METHOD_CALL_EXPR => MethodCall(MethodCallExpr)
+    );
 }
 
 impl MacroDef {

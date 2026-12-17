@@ -77,7 +77,7 @@ impl Facts for World {
 // Bb::e is private to typeck. Use a one-child expression's allocated ID and range.
 fn expression(b: &mut Bb, operand: ExprId, expr: Expr) -> ExprId {
     let id = b.deref_expr(operand);
-    b.exprs[id.0 as usize] = expr;
+    b.exprs[crate::index32(id.0)] = expr;
     id
 }
 
@@ -354,7 +354,7 @@ mod generic_regions {
         let world = World { callable: Some(callable), ..World::default() };
         for nested in [false, true] {
             let mut ck = checked(&fx, &view);
-            let unit = ck.expr_ty[root.0 as usize];
+            let unit = ck.expr_ty[crate::index32(root.0)];
             let byte = ck.types.intern(PNode::Uint(blaze_typeck::UintTy::U8)).unwrap();
             let reference = ck.types.intern(PNode::Ref(Mutbl::Not, byte)).unwrap();
             let arg = if nested {
@@ -680,7 +680,7 @@ fn object_without_trait_arguments_still_checks_the_selected_impl_and_trait() {
             if !ck.call_selections(expr).iter().any(|r| r.trait_ == marker) {
                 let ty = ck.types.intern(PNode::Adt(holder, List::EMPTY)).expect("holder");
                 let args = ck.types.intern_list(&[ty]).expect("marker args");
-                let at = ck.call_selections(expr).len() as u32;
+                let at = u32::try_from(ck.call_selections(expr).len()).unwrap();
                 ck.selected.push(Projected {
                     expr, at, trait_: marker, name: None,
                     args, selected: Selected::Impl { imp, args: List::EMPTY }, global_env: true,

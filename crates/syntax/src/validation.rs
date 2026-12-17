@@ -10,7 +10,7 @@ use syntax_tree::Direction;
 use crate::{
     SyntaxError,
     SyntaxKind::{BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
-    T, TextRange, TextSize, WalkEvent, match_ast,
+    T, TextRange, TextSize, WalkEvent,
     view::{
         self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, LiteralKind, Node,
         RangeItem as _, Token,
@@ -349,29 +349,25 @@ fn validate_path_keywords<'t>(
         let start = prefixes.len();
         let mut found = false;
         for node in path.syntax().ancestors().skip(1) {
-            match_ast! {
-                match node {
-                    ast::UseTree(it) => if let Some(tree_path) = it.path() {
-                        // Even a top-level path exists within a `UseTree` so we must explicitly
-                        // allow our path but disallow anything else
-                        if tree_path != path {
-                            found = true;
-                            break;
-                        }
-                    },
-                    ast::UseTreeList(_) => {
-                        if let Some((list, result)) = cached {
-                            if node == list {
-                                found = result;
-                                break;
-                            }
-                        }
-                        prefixes.push((node, false));
-                    },
-                    ast::Path(parent) => path = parent,
-                    _ => break,
+            if let Some(tree) = ast::UseTree::cast(node) {
+                // A top-level path is itself inside a UseTree. Only a different path is a prefix.
+                if tree.path().is_some_and(|tree_path| tree_path != path) {
+                    found = true;
+                    break;
                 }
-            };
+            } else if ast::UseTreeList::can_cast(node.kind()) {
+                if let Some((list, result)) = cached {
+                    if node == list {
+                        found = result;
+                        break;
+                    }
+                }
+                prefixes.push((node, false));
+            } else if let Some(parent) = ast::Path::cast(node) {
+                path = parent;
+            } else {
+                break;
+            }
         }
         prefixes[start..].reverse();
         for (_, result) in &mut prefixes[start..] {

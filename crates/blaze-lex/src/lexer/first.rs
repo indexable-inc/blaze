@@ -19,8 +19,6 @@
 //! whitespace (ASCII or not) and a `-` before `--` are tried first ([`Cursor::frontmatter_start`]),
 //! then the byte's class.
 
-use blaze_int::Cast;
-
 use super::{Cursor, LiteralKind, Prefix, TokenKind, is_emoji, is_id_start, is_whitespace};
 
 /// What token a byte opens. One variant per single-byte punctuation token, so the second
@@ -120,10 +118,12 @@ const fn first_of(byte: u8) -> First {
 
 const fn first_table() -> [First; 256] {
     let mut table = [First::Unknown; 256];
-    let mut index = 0usize;
-    while index < 256 {
-        table[index] = first_of(Cast::<usize, u8>::truncate(index));
-        index += 1;
+    let mut rest = table.as_mut_slice();
+    let mut byte = 0u8;
+    while let Some((slot, tail)) = rest.split_first_mut() {
+        *slot = first_of(byte);
+        rest = tail;
+        byte = byte.wrapping_add(1);
     }
     table
 }
@@ -142,7 +142,7 @@ impl Cursor<'_> {
             self.pos += first.len_utf8();
             let whitespace = self.whitespace();
             // The run is nonempty and no UTF-8 continuation byte can be LF.
-            let kind = if self.bytes[self.pos - 1] != b'\n' && self.starts_with(b"---") {
+            let kind = if self.bytes.get(self.pos - 1)? != &b'\n' && self.starts_with(b"---") {
                 self.pos += 1;
                 self.frontmatter(true)
             } else {
@@ -160,7 +160,7 @@ impl Cursor<'_> {
     /// The token whose first byte, `byte`, is at the cursor; the cursor past the token.
     #[inline(always)]
     pub(super) fn by_first_byte(&mut self, byte: u8) -> TokenKind {
-        let class = FIRST[usize::from(byte)];
+        let class = FIRST.get(usize::from(byte)).copied().unwrap_or_else(|| first_of(byte));
         // Past the first byte: every class but `NonAscii` is that one byte, and `non_ascii`
         // decodes from the byte before the cursor.
         self.pos += 1;

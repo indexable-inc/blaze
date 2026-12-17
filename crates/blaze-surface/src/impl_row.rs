@@ -380,7 +380,7 @@ mod tests {
             let mut expected = rows.iter().enumerate().filter(|(_, r)| BucketKey::of(r) == bucket);
             for hot in range {
                 let (i, original) = expected.next().unwrap();
-                assert_eq!(hot.header_off() as usize, i);
+                assert_eq!(wide(hot.header_off()), i);
                 assert_eq!(table.header(hot.header_off()), Some(original));
                 assert_eq!(hot.header_flags(), original.flags.intersect(ImplFlags::HEADER));
                 assert_eq!(hot.self_head_key == 0, original.is_blanket());

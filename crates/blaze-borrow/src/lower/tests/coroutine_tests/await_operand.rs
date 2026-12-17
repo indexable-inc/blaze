@@ -348,7 +348,7 @@ fn an_async_fn_future_of_another_module_is_held_and_send() {
     let opaque = view
         .nodes()
         .position(|n| matches!(*n, PNode::Opaque(o, _) if o == lib.fetch_opaque))
-        .map(|i| PTy(i as u32))
+        .map(|i| PTy(u32::try_from(i).unwrap()))
         .expect("the record names fetch's opaque");
     assert_eq!(k.c.awaited[0].1, opaque, "the held future is the opaque itself: {:?}", k.c.awaited);
     assert!(k.interior.contains(&opaque), "the interior holds fetch's future: {:?}", k.interior);

@@ -3,19 +3,37 @@
 //! Enum order determines discriminants. Stmt also contains Item, so its cast is hand-written.
 //! A choice marked `=> Item` converts each variant to its namesake in Item.
 
-// Nodes and tokens hold one syntax handle. Only the borrowed handles are Copy.
-macro_rules! syntax_wrapper {
-    ($name:ident $(<$lt:lifetime>)?, $handle:ty $(, $copy:ident)?) => {
+macro_rules! syntax_nodes {
+    // Both generated choices and hand-written enums dispatch by the same syntax kinds.
+    (@variants $node:ty, $syntax:ty; $($kind:ident => $variant:ident($ty:ident)),+) => {
+        #[inline]
+        fn can_cast(kind: SyntaxKind) -> bool {
+            matches!(kind, $(SyntaxKind::$kind)|+)
+        }
+
+        #[inline]
+        fn cast(syntax: $node) -> Option<Self> {
+            let kind = syntax.kind();
+            $(if kind == SyntaxKind::$kind { return Some(Self::$variant(ast::$ty { syntax })); })+
+            None
+        }
+
+        #[inline]
+        fn syntax(&self) -> $syntax {
+            match self {
+                $(Self::$variant(it) => it.syntax(),)+
+            }
+        }
+    };
+    // Only borrowed nodes are Copy. They supply the owned node's typed projection.
+    (@node $name:ident $(<$lt:lifetime>)?, $handle:ty $(, $copy:ident)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash $(, $copy)?)]
         pub struct $name $(<$lt>)? {
             pub(crate) syntax: $handle,
         }
+        syntax_nodes!(@display $name $(<$lt>)?);
     };
-}
-
-// A borrowed node also supplies its owned counterpart's typed projection.
-macro_rules! node_display {
-    ($name:ident $(<$lt:lifetime>)?) => {
+    (@display $name:ident $(<$lt:lifetime>)?) => {
         impl $(<$lt>)? core::fmt::Display for $name $(<$lt>)? {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 core::fmt::Display::fmt(&self.syntax(), f)
@@ -27,11 +45,6 @@ macro_rules! node_display {
             }
         )?
     };
-}
-
-pub(crate) use {node_display, syntax_wrapper};
-
-macro_rules! syntax_nodes {
     ($node:ident, $choice:ident, $any:ident) => {
         $node! { Abi ABI []
             token extern_token: [extern];
@@ -1330,6 +1343,51 @@ macro_rules! syntax_tokens {
     // Owned tokens lend their handle. Views copy it out with its tree lifetime.
     (owned) => { syntax_tokens!(@all SyntaxToken, [&]); };
     (view) => { syntax_tokens!(@all Token<'t>, [], Copy); };
+    // The variant order is shared by token views and owned literals.
+    (@literal $token:ident $(<$lt:lifetime>)? $(, $copy:ident)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash $(, $copy)?)]
+        pub enum LiteralKind $(<$lt>)? {
+            String(ast::String $(<$lt>)?),
+            FString($token $(<$lt>)?),
+            RegexString($token $(<$lt>)?),
+            ByteString(ast::ByteString $(<$lt>)?),
+            CString(ast::CString $(<$lt>)?),
+            IntNumber(ast::IntNumber $(<$lt>)?),
+            FloatNumber(ast::FloatNumber $(<$lt>)?),
+            Char(ast::Char $(<$lt>)?),
+            Byte(ast::Byte $(<$lt>)?),
+            Bool(bool),
+        }
+
+        impl $(<$lt>)? LiteralKind $(<$lt>)? {
+            fn from_token(syntax: $token $(<$lt>)?) -> Result<Self, SyntaxError> {
+                let kind = syntax.kind();
+                Ok(if kind == INT_NUMBER {
+                    Self::IntNumber(ast::IntNumber { syntax })
+                } else if kind == FLOAT_NUMBER {
+                    Self::FloatNumber(ast::FloatNumber { syntax })
+                } else if kind == STRING {
+                    Self::String(ast::String { syntax })
+                } else if kind == F_STRING {
+                    Self::FString(syntax)
+                } else if kind == REGEX_STRING {
+                    Self::RegexString(syntax)
+                } else if kind == BYTE_STRING {
+                    Self::ByteString(ast::ByteString { syntax })
+                } else if kind == C_STRING {
+                    Self::CString(ast::CString { syntax })
+                } else if kind == CHAR {
+                    Self::Char(ast::Char { syntax })
+                } else if kind == BYTE {
+                    Self::Byte(ast::Byte { syntax })
+                } else if matches!(kind, TRUE_KW | FALSE_KW) {
+                    Self::Bool(kind == TRUE_KW)
+                } else {
+                    return Err(SyntaxError::new("Invalid literal token", syntax.text_range()));
+                })
+            }
+        }
+    };
     (@all $($mode:tt)+) => {
         syntax_tokens!(@one Byte BYTE $($mode)+);
         syntax_tokens!(@one ByteString BYTE_STRING $($mode)+);
@@ -1343,7 +1401,10 @@ macro_rules! syntax_tokens {
         syntax_tokens!(@one Whitespace WHITESPACE $($mode)+);
     };
     (@one $name:ident $kind:ident $token:ident $(<$lt:lifetime>)?, [$($borrow:tt)?] $(, $copy:ident)?) => {
-        syntax_wrapper!($name $(<$lt>)?, $token $(<$lt>)? $(, $copy)?);
+        #[derive(Debug, Clone, PartialEq, Eq, Hash $(, $copy)?)]
+        pub struct $name $(<$lt>)? {
+            pub(crate) syntax: $token $(<$lt>)?,
+        }
         impl $(<$lt>)? core::fmt::Display for $name $(<$lt>)? {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 core::fmt::Display::fmt(&self.syntax, f)

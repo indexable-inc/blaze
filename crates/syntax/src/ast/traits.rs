@@ -4,7 +4,6 @@
 use crate::{
     Either, SyntaxKind, SyntaxNode, SyntaxToken, T,
     ast::{self, AstChildren, AstNode, support},
-    match_ast,
 };
 
 pub trait HasName: AstNode {
@@ -87,36 +86,26 @@ pub trait HasAttrs: AstNode {
     /// to avoid duplicate attributes.
     fn inner_attributes_node(&self) -> Option<SyntaxNode> {
         let syntax = self.syntax();
-        Some(match_ast! {
-            match syntax {
-                // A `SourceFile` contains the inner attributes of itself.
-                ast::SourceFile(_) => syntax.clone(),
-                ast::ExternBlock(it) => it.extern_item_list()?.syntax().clone(),
-                ast::Fn(it) => {
-                    let body = it.body()?;
-                    // An outline's lazy body is parsed when a cursor enters it: one that surely
-                    // starts with no inner attribute stays unparsed.
-                    if body.syntax().is_lazy() && !may_start_with_inner_attr(body.syntax()) {
-                        return None;
-                    }
-                    body.stmt_list()?.syntax().clone()
-                },
-                ast::MatchExpr(it) => it.match_arm_list()?.syntax().clone(),
-                ast::Impl(it) => it.assoc_item_list()?.syntax().clone(),
-                ast::Trait(it) => it.assoc_item_list()?.syntax().clone(),
-                ast::Module(it) => it.item_list()?.syntax().clone(),
-                // Any block expression's, as rustc reads them (`may_carry_attributes` is where
-                // outer ones may go), but a body's, which are its function's. The parser puts
-                // them in the block's statement list.
-                ast::BlockExpr(it) => {
-                    if syntax.parent().map_or(false, |it| it.kind() == SyntaxKind::FN) {
-                        return None;
-                    }
-                    it.stmt_list()?.syntax().clone()
-                },
-                _ => return None,
+        let kind = syntax.kind();
+        if kind == SyntaxKind::SOURCE_FILE {
+            return Some(syntax.clone());
+        }
+        if kind == SyntaxKind::FN {
+            let body = syntax.child_where(ast::BlockExpr::can_cast)?;
+            // Avoid opening a lazy body that cannot start with an inner attribute.
+            if body.is_lazy() && !may_start_with_inner_attr(&body) {
+                return None;
             }
-        })
+            return body.child_where(ast::StmtList::can_cast);
+        }
+        // A function's block attributes belong to the function.
+        if kind == SyntaxKind::BLOCK_EXPR
+            && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN)
+        {
+            return None;
+        }
+        let list = crate::ast::node_ext::inner_attr_list(kind)?;
+        syntax.child_where(|child| child == list)
     }
 }
 

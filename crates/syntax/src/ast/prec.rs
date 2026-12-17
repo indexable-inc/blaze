@@ -4,7 +4,6 @@ use crate::{
     AstNode, Direction, SyntaxNode, T,
     algo::skip_trivia_token,
     ast::{self, BinaryOp, Expr, HasArgList, RangeItem},
-    match_ast,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -320,15 +319,12 @@ macro_rules! expression_precedence {
                 return true;
             }
 
-            match_ast! {
-                match parent {
-                    ast::Expr(e) => self.needs_parens_in_expr($($borrow)? e, place_of),
-                    ast::Stmt(e) => self.needs_parens_in_stmt(Some($($borrow)? e)),
-                    ast::StmtList(_) => self.needs_parens_in_stmt(None),
-                    ast::ArgList(_) => false,
-                    ast::MatchArm(_) => false,
-                    _ => false,
-                }
+            if let Some(expr) = ast::Expr::cast(parent.clone()) {
+                self.needs_parens_in_expr($($borrow)? expr, place_of)
+            } else if let Some(stmt) = ast::Stmt::cast(parent.clone()) {
+                self.needs_parens_in_stmt(Some($($borrow)? stmt))
+            } else {
+                ast::StmtList::can_cast(parent.kind()) && self.needs_parens_in_stmt(None)
             }
         }
 

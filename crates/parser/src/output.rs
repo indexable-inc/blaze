@@ -239,7 +239,7 @@ impl Output {
 
 #[test]
 fn error_indices_cannot_wrap_to_an_earlier_message() {
-    let last = (u32::MAX >> Output::ERROR_SHIFT) as usize;
+    let last = crate::wide(u32::MAX >> Output::ERROR_SHIFT);
     assert_eq!(Output::error_word(last), Some(!Output::EVENT_MASK));
     assert_eq!(Output::error_word(last + 1), None);
 }

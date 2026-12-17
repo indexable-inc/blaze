@@ -76,7 +76,7 @@ mod tests {
                 builder.finish_node();
                 builder.finish()
             });
-            let size = tree.block.held() as u64;
+            let size = u64::try_from(tree.block.held()).unwrap();
             assert!(size >= 4000, "a word a token at least");
             let made = live(tag);
             // The text's bytes, as a copy of the same text in the same tag counts them.
@@ -125,7 +125,7 @@ mod tests {
                 builder.finish()
             });
             let before = live(tag);
-            let part = tree.part(1).block.held() as u64;
+            let part = u64::try_from(tree.part(1).block.held()).unwrap();
             assert_eq!(live(tag), before + part, "the part's block, against the tree's tag");
         })
         .join()

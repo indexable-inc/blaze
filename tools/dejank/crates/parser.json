@@ -1,5 +1,6 @@
 {
   "crate": "parser",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 4185,
@@ -221,6 +222,7 @@
     "H391 Parse lowercase type in parameter, return, generic and union types as PATH_TYPE / PATH / PATH_SEGMENT / NAME_REF with an IDENT token. Keep TYPE_KW on alias items, including recovery after a missing return type or an incomplete where clause. Preserve contract paths after metatype returns. Recognize contextual comptime function pointers in ordinary and generic positions. Exclude |> from union bars. Added full and outline signature, alias recovery, chained pipe, placeholder and await-try-match cases.",
     "H391 Share clean across five test modules. Borrow padded input words, validate appends before mutation and report invalid mark positions. Emit lexical chunks by callback, restrict collecting outline scans to tests and handle TLS teardown explicitly. Retain per_thread_buffer and shelves for thread-local storage and trait implementations, and the generated token mapping. No bstd dependency. External Tokens::new and allocator contracts remain. Static review only, no compilation or tests.",
     "H391 P2 files under crates/parser/src include event.rs, grammar/generic_args.rs, grammar/generic_params.rs, grammar/types.rs, grammar/verify.rs, input.rs, lexed_str.rs, lexed_str/pmull_outline.rs, lib.rs, outline.rs, scratch.rs, shortcuts.rs, split/lexical.rs, tests.rs, tests/comptime.rs, tests/do_expr.rs, tests/lang_2040.rs, tests/nightly_items.rs, tests/regions_using.rs.",
-    "H423 Typed thread-local buffer slots and column shelves replaced both internal macros. Only the exported token mapping T_ remains. No blaze-own dependency. Static review only, no compilation or tests."
+    "H423 Typed thread-local buffer slots and column shelves replaced both internal macros. Only the exported token mapping T_ remains. No blaze-own dependency. Static review only, no compilation or tests.",
+    "H449 Removed 52 numeric casts in tests and synchronized checked opaque literal scanning with blaze-lex. Remaining blockers include the generated T_ macro exported as T and used by blaze-expand, Deref and DerefMut on event::Buffer and scratch::Lent, production expect and slice indexing in input::Tokens::new, legacy Vec storage in event.rs and unsafe conversions in syntax_kind/raw.rs. Static review only, no compilation or tests."
   ]
 }

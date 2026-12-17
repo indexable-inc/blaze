@@ -461,11 +461,12 @@ mod tests {
             state ^= state << 17;
             state
         };
+        let index = crate::Cast::<u64, usize>::truncate;
         for case in 0..24 {
-            let n = 3 + next() as usize % 70;
+            let n = 3 + index(next()) % 70;
             let mut edges = vec![(0, 1), (1, 0), (1, 1), (0, 1)];
             for _ in 0..n * 3 {
-                edges.push((next() as usize % n, next() as usize % n));
+                edges.push((index(next()) % n, index(next()) % n));
             }
             check_reachability(n, &edges);
 

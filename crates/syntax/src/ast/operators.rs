@@ -217,7 +217,9 @@ mod tests {
 
     /// hir-ty's `binary_code`, as it was.
     fn infer_code(op: BinaryOp) -> u32 {
-        let arith = |op: ArithOp| ArithOp::ALL.iter().position(|it| *it == op).unwrap() as u32;
+        let arith = |op: ArithOp| {
+            u32::try_from(ArithOp::ALL.iter().position(|it| *it == op).unwrap()).unwrap()
+        };
         match op {
             BinaryOp::LogicOp(LogicOp::And) => 0,
             BinaryOp::LogicOp(LogicOp::Or) => 1,
@@ -239,13 +241,13 @@ mod tests {
             None => 0,
             Some(BinaryOp::LogicOp(LogicOp::And)) => 1,
             Some(BinaryOp::LogicOp(LogicOp::Or)) => 2,
-            Some(BinaryOp::ArithOp(op)) => 3 + op as u32,
-            Some(BinaryOp::CmpOp(CmpOp::Eq { negated })) => 13 + negated as u32,
+            Some(BinaryOp::ArithOp(op)) => 3 + op.code(),
+            Some(BinaryOp::CmpOp(CmpOp::Eq { negated })) => 13 + u32::from(negated),
             Some(BinaryOp::CmpOp(CmpOp::Ord { ordering, strict })) => {
-                15 + 2 * ordering as u32 + strict as u32
+                15 + 2 * u32::from(ordering == Ordering::Greater) + u32::from(strict)
             }
             Some(BinaryOp::Assignment { op: None }) => 19,
-            Some(BinaryOp::Assignment { op: Some(op) }) => 20 + op as u32,
+            Some(BinaryOp::Assignment { op: Some(op) }) => 20 + op.code(),
             Some(BinaryOp::Coalesce) => 30,
             Some(BinaryOp::Pipe) => 31,
         }
@@ -261,7 +263,7 @@ mod tests {
         }
         assert_eq!(BinaryOp::from_code(BinaryOp::CODES), None);
         for (code, op) in ArithOp::ALL.into_iter().enumerate() {
-            assert_eq!(op.code() as usize, code);
+            assert_eq!(blaze_own::blaze_int::idx(op.code()), code);
         }
     }
 }

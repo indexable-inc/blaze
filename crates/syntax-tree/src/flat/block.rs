@@ -400,7 +400,7 @@ mod tests {
         for _ in 0..rng.index(3000) {
             match rng.index(8) {
                 0 if depth < 12 => {
-                    builder.start_node(SyntaxKind(rng.index(1100) as u16));
+                    builder.start_node(SyntaxKind(u16::try_from(rng.below(1100)).unwrap()));
                     depth += 1;
                 }
                 1 if depth > 1 => {
@@ -408,7 +408,10 @@ mod tests {
                     depth -= 1;
                 }
                 2 => builder.token(SyntaxKind(3), &long[..1000 + rng.index(100)]),
-                _ => builder.token(SyntaxKind(rng.index(1100) as u16), &long[..1 + rng.index(8)]),
+                _ => {
+                    let kind = SyntaxKind(u16::try_from(rng.below(1100)).unwrap());
+                    builder.token(kind, &long[..1 + rng.index(8)])
+                }
             }
         }
         for _ in 0..depth {
@@ -496,13 +499,13 @@ mod tests {
     fn columns_read_back_what_they_were_made_of() {
         for seed in 0..500 {
             let mut rng = SplitMix64::new(seed);
-            let mut len = || rng.index(70);
-            let words: Vec<u32> = (0..len()).map(|it| it as u32 ^ 0x5a5a_0000).collect();
-            let wide: Vec<u64> = (0..len()).map(|it| (it as u64) << 40 | 7).collect();
-            let pairs: Vec<(u32, u32)> = (0..len()).map(|it| (it as u32, !(it as u32))).collect();
+            let mut len = || u16::try_from(rng.below(70)).unwrap();
+            let words: Vec<u32> = (0..len()).map(|it| u32::from(it) ^ 0x5a5a_0000).collect();
+            let wide: Vec<u64> = (0..len()).map(|it| u64::from(it) << 40 | 7).collect();
+            let pairs: Vec<(u32, u32)> = (0..len()).map(u32::from).map(|it| (it, !it)).collect();
             let kinds: Vec<(u32, u16)> =
-                (0..len()).map(|it| (it as u32, it as u16 ^ 0x3c3c)).collect();
-            let filled = len();
+                (0..len()).map(|it| (u32::from(it), it ^ 0x3c3c)).collect();
+            let filled = usize::from(len());
             let mut order = [0, 1, 2, 3, 4];
             for at in (1..order.len()).rev() {
                 order.swap(at, rng.index(at + 1));
@@ -526,12 +529,12 @@ mod tests {
                     1 => b = block.put(&wide),
                     2 => c = block.put(&pairs),
                     3 => d = block.put(&kinds),
-                    _ => e = block.fill(filled, |n| n as u64 * 3),
+                    _ => e = block.fill(filled, |n| u64::try_from(n).unwrap() * 3),
                 }
             }
             assert_eq!(block.filled, block.size(), "seed {seed}");
             assert_eq!((&*a, &*b, &*c, &*d), (&words[..], &wide[..], &pairs[..], &kinds[..]));
-            assert!(e.iter().enumerate().all(|(n, &it)| it == n as u64 * 3), "seed {seed}");
+            assert!(e.iter().copied().eq((0u64..).step_by(3).take(filled)), "seed {seed}");
             if let Some(first) = a.as_mut_in(&block).first_mut() {
                 *first = 1;
                 assert_eq!((&*b, &*c), (&wide[..], &pairs[..]), "a write stays in its column");
@@ -545,8 +548,11 @@ mod tests {
     fn a_joined_column_is_its_parts_one_after_another() {
         for seed in 0..500 {
             let mut rng = SplitMix64::new(seed ^ 0x51ce);
-            let parts: Vec<Vec<u32>> = (0..rng.index(6))
-                .map(|n| (0..rng.index(40)).map(|it| (n as u32) << 16 | it as u32).collect())
+            let parts: Vec<Vec<u32>> = (0..u32::try_from(rng.below(6)).unwrap())
+                .map(|n| {
+                    let count = u32::try_from(rng.below(40)).unwrap();
+                    (0..count).map(|it| n << 16 | it).collect()
+                })
                 .collect();
             let joined = parts.concat();
             let around = [7u64, 8, 9];
@@ -608,16 +614,16 @@ mod tests {
         let (block, col) = std::thread::spawn(move || {
             frame::task(tag, |_| {
                 let mut block = Block::holding(room::<u64>(0, 64), Bytes::from_static(b"stored"));
-                let col = block.fill(64, |n| n as u64 * 7);
+                let col = block.fill(64, |n| u64::try_from(n).unwrap() * 7);
                 (block, col)
             })
         })
         .join()
         .expect("the thread ran");
         assert!(block.is_held());
-        assert_eq!(tag::snapshot().get(tag).live, before + block.held() as u64);
+        assert_eq!(tag::snapshot().get(tag).live, before + u64::try_from(block.held()).unwrap());
         let others: Vec<Vec<u64>> = (0..16).map(|_| vec![u64::MAX; 64]).collect();
-        assert!(col.iter().enumerate().all(|(n, &it)| it == n as u64 * 7), "overwritten");
+        assert!(col.iter().copied().eq((0u64..).step_by(7).take(64)), "overwritten");
         drop(others);
     }
 }

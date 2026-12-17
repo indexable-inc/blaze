@@ -1,7 +1,7 @@
 //! Owned nodes for the shared syntax grammar.
 
 use crate::{
-    node_schema::{node_display, syntax_nodes, syntax_wrapper},
+    node_schema::syntax_nodes,
     SyntaxKind::{self, *},
     SyntaxNode, SyntaxToken, T,
     ast::{self, AstChildren, AstNode, support},
@@ -13,9 +13,8 @@ macro_rules! ast_node {
         $(children $many:ident: $item:ident;)*
         $(token $token:ident: $pattern:tt;)*
     ) => {
-        syntax_wrapper!($name, SyntaxNode);
+        syntax_nodes!(@node $name, SyntaxNode);
         $(impl ast::$marker for $name {})*
-        node_display!($name);
         impl AstNode for $name {
             #[inline]
             fn kind() -> SyntaxKind where Self: Sized { $kind }
@@ -52,7 +51,7 @@ macro_rules! ast_enum {
             $($variant($variant),)+
         }
         $(impl ast::$marker for $name {})*
-        node_display!($name);
+        syntax_nodes!(@display $name);
         $(
             impl From<$variant> for $name {
                 #[inline]
@@ -76,27 +75,19 @@ macro_rules! ast_choice {
     ($name:ident $markers:tt $($variant:ident: $kind:ident,)+) => {
         ast_enum!($name $markers $($variant),+);
         impl AstNode for $name {
-            #[inline]
-            fn can_cast(kind: SyntaxKind) -> bool { matches!(kind, $($kind)|+) }
-            #[inline]
-            fn cast(syntax: SyntaxNode) -> Option<Self> {
-                let kind = syntax.kind();
-                $(if kind == $kind { return Some($name::$variant($variant { syntax })); })+
-                None
-            }
-            #[inline]
-            fn syntax(&self) -> &SyntaxNode {
-                match self {
-                    $($name::$variant(it) => &it.syntax,)+
-                }
-            }
+            syntax_nodes!(@variants SyntaxNode, &SyntaxNode;
+                $($kind => $variant($variant)),+
+            );
         }
     };
 }
 
 macro_rules! ast_any {
     ($name:ident $marker:ident $($variant:ident: $kind:ident,)+) => {
-        syntax_wrapper!($name, SyntaxNode);
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub struct $name {
+            pub(crate) syntax: SyntaxNode,
+        }
         impl ast::$marker for $name {}
         impl $name {
             #[inline]

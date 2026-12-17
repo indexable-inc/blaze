@@ -41,7 +41,7 @@ mod macro_eval {
         kind: LiteralKind,
         errors: &mut Vec<String>,
     ) -> Result<(LitKind, String), Fatal> {
-        let str_from_to = |s: u32, e: u32| &src[s as usize..e as usize];
+        let str_from_to = |s: u32, e: u32| &src[crate::wide(s)..crate::wide(e)];
         let unterminated = |errors: &mut Vec<String>, terminated: bool, m: &str| match terminated {
             true => Ok(()),
             false => {
@@ -112,7 +112,7 @@ mod macro_eval {
                     errors.push("no valid digits found for number".to_owned());
                     kind = LitKind::Err;
                 } else if matches!(base, Base::Binary | Base::Octal) {
-                    let radix = base as u32;
+                    let radix = if base == Base::Binary { 2 } else { 8 };
                     for c in str_from_to(2, end).chars() {
                         if c != '_' && c.to_digit(radix).is_none() {
                             errors.push(format!("invalid digit for a base {radix} literal"));
@@ -169,7 +169,7 @@ mod macro_eval {
         postfix_len: u32,
         errors: &mut Vec<String>,
     ) -> (LitKind, String) {
-        let lit_content = &src[prefix_len as usize..(end - postfix_len) as usize];
+        let lit_content = &src[crate::wide(prefix_len)..crate::wide(end - postfix_len)];
         check_for_errors(lit_content, mode, |range, err| {
             if let Some(message) = escape_message(lit_content, mode, range, &err) {
                 errors.push(message);
@@ -177,7 +177,7 @@ mod macro_eval {
             }
         });
         match kind {
-            LitKind::Err => (kind, src[..end as usize].to_owned()),
+            LitKind::Err => (kind, src[..crate::wide(end)].to_owned()),
             LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::Str
             | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr
             | LitKind::CStrRaw(_) => (kind, lit_content.to_owned()),
@@ -188,14 +188,14 @@ mod macro_eval {
 /// blaze-fmt's `cook_lexer_literal` as it was: the kind, the symbol and whether it reported.
 fn fmt_reference(src: &str, end: u32, kind: LiteralKind) -> (LitKind, String, bool) {
     let mut error = false;
-    let whole = || src[..end as usize].to_owned();
+    let whole = || src[..crate::wide(end)].to_owned();
     let quoted = |error: &mut bool, kind: LitKind, prefix: u32, postfix: u32| {
         let content_start = prefix;
         let content_end = end - postfix;
         if content_end < content_start {
             return (LitKind::Err, whole());
         }
-        let content = &src[content_start as usize..content_end as usize];
+        let content = &src[crate::wide(content_start)..crate::wide(content_end)];
         let mode = match kind {
             LitKind::Char => Mode::Char,
             LitKind::Byte => Mode::Byte,
@@ -257,8 +257,9 @@ fn fmt_reference(src: &str, end: u32, kind: LiteralKind) -> (LitKind, String, bo
                 error = true;
                 kind = LitKind::Err;
             } else if matches!(base, Base::Binary | Base::Octal) {
-                let radix = base as u32;
-                if src[2..end as usize].chars().any(|c| c != '_' && c.to_digit(radix).is_none()) {
+                let radix = if base == Base::Binary { 2 } else { 8 };
+                let digits = &src[2..crate::wide(end)];
+                if digits.chars().any(|c| c != '_' && c.to_digit(radix).is_none()) {
                     error = true;
                     kind = LitKind::Err;
                 }
@@ -285,7 +286,7 @@ fn fmt_now(src: &str) -> (LitKind, String, bool) {
         Ok((kind, sym)) => (kind, sym, !errors.is_empty()),
         Err(_) => {
             let (_, _, suffix_start) = literal(src).expect("a literal");
-            (LitKind::Err, src[..suffix_start as usize].to_owned(), true)
+            (LitKind::Err, src[..crate::wide(suffix_start)].to_owned(), true)
         }
     }
 }
