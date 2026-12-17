@@ -36,6 +36,15 @@
         "crates/blaze-mcp/src/lib.rs",
         "crates/blaze-mcp/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Limit diagnostic parsing and report truncation.",
+      "mechanism": "Cap diagnostic input at 4 MiB and output at 16,384 records. Warn when either limit truncates diagnostics.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -47,6 +56,7 @@
   "conclusions": [
     "H40 covered complete LF and CRLF frames, deep results and encoding errors in PR #3898.",
     "Track the out-of-scope reader bug in blaze-tool-mcp’s own lane and ledger. In crates/blaze-tool-mcp/src/main.rs, read_bounded_line uses max_keep = MAX_MESSAGE_BYTES + 1, truncating the trailing '\\n' on a valid MAX_MESSAGE_BYTES payload terminated by CRLF ('\\r\\n').",
-    "H108 cross-crate seam audit verified JSON-RPC/MCP framing, _meta handling, nonzero RPC failure fidelity, and diagnostic coordinate parsing across blaze-mcp <-> blaze-api <-> blaze-repl (#3989)."
+    "H108 cross-crate seam audit verified JSON-RPC/MCP framing, _meta handling, nonzero RPC failure fidelity, and diagnostic coordinate parsing across blaze-mcp <-> blaze-api <-> blaze-repl (#3989).",
+    "H190 verified RPC framing and JSON depth limits. No P0 or P1 findings remain."
   ]
 }

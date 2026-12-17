@@ -27,6 +27,9 @@ type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
+// One 8K UHD BGRA frame fits. PNG encoding also holds scanlines and DEFLATE data.
+const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
 /// Layers submitted to [`Renderer::draw`] / [`Renderer::render_png`].
 pub struct FrameDraw<'a> {
     pub vp: ViewportUniform,
@@ -183,7 +186,7 @@ impl Renderer {
 
     fn buffer<T: Copy>(&self, items: &[T]) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
         let len = core::mem::size_of_val(items);
-        if len == 0 || items.len() > u32::MAX as usize {
+        if len == 0 || len > MAX_FRAME_BYTES {
             return None;
         }
         let ptr = NonNull::from(items).cast::<c_void>();
@@ -199,29 +202,47 @@ impl Renderer {
         &self,
         enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         frame: &FrameDraw<'_>,
-    ) {
+    ) -> Result<(), RenderError> {
+        use core::mem::size_of_val;
+        let mut remaining = MAX_FRAME_BYTES;
+        for bytes in [
+            size_of_val(frame.clips),
+            size_of_val(frame.rects),
+            size_of_val(frame.icons),
+            size_of_val(frame.images),
+            size_of_val(frame.glyphs),
+            size_of_val(frame.over_rects),
+            size_of_val(frame.overlay_rects),
+            size_of_val(frame.overlay_icons),
+            size_of_val(frame.overlay_images),
+            size_of_val(frame.overlay_glyphs),
+        ] {
+            remaining = remaining.checked_sub(bytes).ok_or(RenderError::RenderEncoder)?;
+        }
         let fallback_clip = [ClipRectGpu {
             rect: [-1.0e6, -1.0e6, 1.0e6, 1.0e6],
             params: [0.0; 4],
         }];
         let clips = if frame.clips.is_empty() { &fallback_clip[..] } else { frame.clips };
+        let clip_count = u32::try_from(clips.len()).map_err(|_| RenderError::RenderEncoder)?;
         let (Some(vpb), Some(clipb), Some(frag_sizes)) = (
             self.buffer(&[frame.vp]),
             self.buffer(clips),
-            self.buffer(&[clips.len() as u32, 0, 0, 0]),
+            self.buffer(&[clip_count, 0, 0, 0]),
         ) else {
-            return;
+            return Err(RenderError::RenderEncoder);
         };
 
         let draw_layer = |pso: &ProtocolObject<dyn MTLRenderPipelineState>,
                           insts: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
                           n: usize,
-                          tex: Option<(&ProtocolObject<dyn MTLTexture>, &ProtocolObject<dyn MTLSamplerState>)>| {
+                          tex: Option<(&ProtocolObject<dyn MTLTexture>, &ProtocolObject<dyn MTLSamplerState>)>| -> Result<(), RenderError> {
             if n == 0 {
-                return;
+                return Ok(());
             }
-            let (Some(insts), Some(vert_sizes)) = (insts, self.buffer(&[n as u32, 0, 0, 0])) else {
-                return;
+            let count = u32::try_from(n).map_err(|_| RenderError::RenderEncoder)?;
+            let (Some(insts), Some(vert_sizes)) = (insts, self.buffer(&[count, 0, 0, 0])) else {
+                return Err(RenderError::RenderEncoder);
             };
             enc.setRenderPipelineState(pso);
             // SAFETY: every Metal buffer is retained by the command encoder until the command
@@ -243,19 +264,20 @@ impl Renderer {
                     n,
                 );
             }
+            Ok(())
         };
 
         let draw_rects = |rects: &[RectInst]| draw_layer(&self.sdf, self.buffer(rects), rects.len(), None);
         let draw_content = |icons: &[GlyphInst], images: &[GlyphInst], glyphs: &[GlyphInst]| {
-            draw_layer(&self.sprite, self.buffer(icons), icons.len(), Some((&self.icon_atlas, &self.linear_sampler)));
-            draw_layer(&self.sprite, self.buffer(images), images.len(), Some((&self.image_atlas, &self.linear_sampler)));
-            draw_layer(&self.glyph, self.buffer(glyphs), glyphs.len(), Some((&self.atlas, &self.sampler)));
+            draw_layer(&self.sprite, self.buffer(icons), icons.len(), Some((&self.icon_atlas, &self.linear_sampler)))?;
+            draw_layer(&self.sprite, self.buffer(images), images.len(), Some((&self.image_atlas, &self.linear_sampler)))?;
+            draw_layer(&self.glyph, self.buffer(glyphs), glyphs.len(), Some((&self.atlas, &self.sampler)))
         };
-        draw_rects(frame.rects);
-        draw_content(frame.icons, frame.images, frame.glyphs);
-        draw_rects(frame.over_rects);
-        draw_rects(frame.overlay_rects);
-        draw_content(frame.overlay_icons, frame.overlay_images, frame.overlay_glyphs);
+        draw_rects(frame.rects)?;
+        draw_content(frame.icons, frame.images, frame.glyphs)?;
+        draw_rects(frame.over_rects)?;
+        draw_rects(frame.overlay_rects)?;
+        draw_content(frame.overlay_icons, frame.overlay_images, frame.overlay_glyphs)
     }
 
     pub fn draw(&self, layer: &CAMetalLayer, frame: &FrameDraw<'_>) {
@@ -282,8 +304,11 @@ impl Renderer {
             let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
                 return;
             };
-            self.encode_frame(&enc, frame);
+            let encoded = self.encode_frame(&enc, frame);
             enc.endEncoding();
+            if encoded.is_err() {
+                return;
+            }
             if layer.presentsWithTransaction() {
                 // Apple Metal / `den-native` synchronized resize protocol: commit, wait until
                 // scheduled, and present inside the active CoreAnimation transaction so the window
@@ -314,6 +339,9 @@ impl Renderer {
             }
             let row_bytes = w.checked_mul(4).ok_or(target_error)?;
             let byte_len = row_bytes.checked_mul(h).ok_or(target_error)?;
+            if byte_len > MAX_FRAME_BYTES {
+                return Err(target_error);
+            }
             // SAFETY: both dimensions are in 1..=16384 for a 2D BGRA8Unorm descriptor.
             let td = unsafe {
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -348,8 +376,9 @@ impl Renderer {
                 .commandBuffer()
                 .ok_or(RenderError::CommandBuffer)?;
             let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(RenderError::RenderEncoder)?;
-            self.encode_frame(&enc, frame);
+            let encoded = self.encode_frame(&enc, frame);
             enc.endEncoding();
+            encoded?;
             cb.commit();
             cb.waitUntilCompleted();
 
@@ -377,7 +406,11 @@ impl Renderer {
                 pixel[3] = 0xff;
             }
 
-            encode_png_rgba(w as u32, h as u32, &pixels)
+            encode_png_rgba(
+                u32::try_from(w).map_err(|_| target_error)?,
+                u32::try_from(h).map_err(|_| target_error)?,
+                &pixels,
+            )
         })
     }
 }
@@ -389,7 +422,7 @@ pub enum RenderError {
     OffscreenTarget { width: usize, height: usize },
     /// The command queue gave no command buffer.
     CommandBuffer,
-    /// The command buffer gave no render encoder for the offscreen pass.
+    /// The offscreen pass could not create an encoder or fit its draw buffers.
     RenderEncoder,
 }
 
@@ -401,7 +434,7 @@ impl blaze_text::Show for RenderError {
                 _ = out.str("failed to allocate offscreen Metal render target of ").int(width).str("x").int(height)
             }
             RenderError::CommandBuffer => _ = out.str("Metal commandBuffer failed"),
-            RenderError::RenderEncoder => _ = out.str("Metal renderCommandEncoder failed"),
+            RenderError::RenderEncoder => _ = out.str("Metal render encoder or frame buffer allocation failed"),
         }
     }
 }
@@ -417,7 +450,9 @@ impl core::fmt::Display for RenderError {
 fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
     let error = RenderError::OffscreenTarget { width: width as usize, height: height as usize };
     let row_bytes = (width as usize).checked_mul(4).ok_or(error)?;
-    if row_bytes == 0 || height == 0 || row_bytes.checked_mul(height as usize) != Some(rgba.len()) {
+    if row_bytes == 0 || height == 0 || rgba.len() > MAX_FRAME_BYTES
+        || row_bytes.checked_mul(height as usize) != Some(rgba.len())
+    {
         return Err(error);
     }
     let mut raw = Vec::new();
@@ -441,7 +476,7 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
         let chunk_len = remaining.min(65_535);
         let is_final = offset + chunk_len >= raw.len();
         zlib.push(if is_final { 0x01 } else { 0x00 });
-        let len_u16 = chunk_len as u16;
+        let len_u16 = u16::try_from(chunk_len).map_err(|_| error)?;
         let nlen_u16 = !len_u16;
         zlib.extend_from_slice(&len_u16.to_le_bytes());
         zlib.extend_from_slice(&nlen_u16.to_le_bytes());
@@ -465,20 +500,22 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
     ihdr[10] = 0; // compression
     ihdr[11] = 0; // filter
     ihdr[12] = 0; // interlace
-    write_png_chunk(&mut out, b"IHDR", &ihdr);
-    write_png_chunk(&mut out, b"IDAT", &zlib);
-    write_png_chunk(&mut out, b"IEND", &[]);
+    write_png_chunk(&mut out, b"IHDR", &ihdr).map_err(|_| error)?;
+    write_png_chunk(&mut out, b"IDAT", &zlib).map_err(|_| error)?;
+    write_png_chunk(&mut out, b"IEND", &[]).map_err(|_| error)?;
     Ok(out)
 }
 
-fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), core::num::TryFromIntError> {
+    let len = u32::try_from(data.len())?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
     let mut crc = 0xffff_ffffu32;
     crc = crc32_update(crc, kind);
     crc = crc32_update(crc, data);
     out.extend_from_slice(&(!crc).to_be_bytes());
+    Ok(())
 }
 
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {

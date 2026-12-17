@@ -107,7 +107,7 @@ fn main() {
 
 #[cfg(not(target_os = "macos"))]
 fn headless_repl() {
-    use std::io::{self, BufRead, Write};
+    use std::io::{self, BufRead, Read, Write};
 
     use blaze_own::Heap;
     use blaze_sh::{EngineState, Value};
@@ -130,8 +130,40 @@ fn headless_repl() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(src) = line else { break };
+    let mut input = stdin.lock();
+    // Match the lexer budget, allowing a trailing CRLF. Never execute a partial line.
+    const MAX_LINE: usize = 8 << 20;
+    loop {
+        // The byte limit may split a UTF-8 character in an oversized command.
+        let mut bytes = Vec::new();
+        match input.by_ref().take((MAX_LINE + 2) as u64).read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("blaze-shell: reading command: {error}");
+                break;
+            }
+        }
+        let line = bytes.strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        if line.len() > MAX_LINE {
+            eprintln!("blaze-shell: command exceeds {MAX_LINE} bytes");
+            if !bytes.ends_with(b"\n") {
+                if let Err(error) = input.skip_until(b'\n') {
+                    eprintln!("blaze-shell: skipping oversized command: {error}");
+                    break;
+                }
+            }
+            continue;
+        }
+        let src = match std::str::from_utf8(line) {
+            Ok(src) => src,
+            Err(error) => {
+                eprintln!("blaze-shell: reading command: {error}");
+                break;
+            }
+        };
         let trimmed = src.trim();
         if trimmed == "exit" || trimmed == "quit" {
             break;
@@ -557,24 +589,15 @@ mod macos_app {
         },
     }
 
-    impl SendValue {
-        fn can_restore(value: &Value<'_>) -> bool {
-            match value {
-                Value::Closure(_) | Value::CellPath(_) => false,
-                Value::List(items) => items.iter().all(Self::can_restore),
-                Value::Record(record) => record.iter().all(|(_, v)| Self::can_restore(v)),
-                Value::Table(table) => (0..table.nrows()).all(|row| {
-                    (0..table.ncols()).all(|col| table.cell(row, col).is_some_and(Self::can_restore))
-                }),
-                Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
-                | Value::String(_) | Value::Path { .. } | Value::Binary(_) | Value::Output(_)
-                | Value::Error(_) => true,
-            }
-        }
+    const JOB_DEPTH: usize = 64;
+    const JOB_BYTES: usize = 64 << 20;
 
-        fn from_value(v: &Value<'_>) -> Self {
-            match v {
+    impl SendValue {
+        // Charge each occurrence before copying, even when persistent values share storage.
+        fn from_value(v: &Value<'_>, depth: usize, left: &mut usize, binding: bool) -> Option<Self> {
+            let child = depth.checked_sub(1)?;
+            *left = left.checked_sub(core::mem::size_of::<Self>())?;
+            Some(match v {
                 Value::Nothing => Self::Nothing,
                 Value::Bool(b) => Self::Bool(*b),
                 Value::Int(n) => Self::Int(*n),
@@ -582,36 +605,57 @@ mod macos_app {
                 Value::Size(b) => Self::Size(*b),
                 Value::Duration(d) => Self::Duration(*d),
                 Value::Date(dt) => Self::Date(*dt),
-                Value::String(s) => Self::String(s.as_ref().to_owned()),
-                Value::Path { path, kind } => Self::Path(path.as_ref().to_owned(), *kind),
-                Value::Binary(b) => Self::Binary(b.as_ref().to_vec()),
+                Value::String(s) => {
+                    *left = left.checked_sub(s.as_ref().len())?;
+                    Self::String(s.as_ref().to_owned())
+                }
+                Value::Path { path, kind } => {
+                    *left = left.checked_sub(path.as_ref().len())?;
+                    Self::Path(path.as_ref().to_owned(), *kind)
+                }
+                Value::Binary(b) => {
+                    *left = left.checked_sub(b.as_ref().len())?;
+                    Self::Binary(b.as_ref().to_vec())
+                }
                 Value::Output(o) => Self::Output {
                     exit_code: o.exit_code,
                     duration: o.duration,
                     chunks: o
                         .chunks
                         .iter()
-                        .map(|ch| (ch.at.0, ch.stream, ch.bytes.as_ref().to_vec()))
-                        .collect(),
+                        .map(|ch| {
+                            *left = left.checked_sub(core::mem::size_of::<(i64, blaze_sh::OutputStream, Vec<u8>)>())?;
+                            *left = left.checked_sub(ch.bytes.as_ref().len())?;
+                            Some((ch.at.0, ch.stream, ch.bytes.as_ref().to_vec()))
+                        })
+                        .collect::<Option<Vec<_>>>()?,
                 },
-                Value::List(xs) => Self::List(xs.iter().map(Self::from_value).collect()),
+                Value::List(xs) => Self::List(xs.iter()
+                    .map(|x| Self::from_value(x, child, left, binding))
+                    .collect::<Option<Vec<_>>>()?),
                 Value::Record(rec) => Self::Record(
                     rec.iter()
-                        .map(|(k, val)| (k.to_owned(), Self::from_value(val)))
-                        .collect(),
+                        .map(|(k, val)| {
+                            *left = left.checked_sub(core::mem::size_of::<String>())?;
+                            *left = left.checked_sub(k.len())?;
+                            Some((k.to_owned(), Self::from_value(val, child, left, binding)?))
+                        })
+                        .collect::<Option<Vec<_>>>()?,
                 ),
                 Value::Table(t) => {
-                    let columns = t.columns.iter().map(|c| c.as_ref().to_owned()).collect();
+                    *left = left.checked_sub(t.nrows().checked_mul(core::mem::size_of::<Vec<Self>>())?)?;
+                    *left = left.checked_sub(t.col_display.len().checked_mul(core::mem::size_of::<ColDisplay>())?)?;
+                    let columns = t.columns.iter().map(|c| {
+                        *left = left.checked_sub(core::mem::size_of::<String>())?;
+                        *left = left.checked_sub(c.as_ref().len())?;
+                        Some(c.as_ref().to_owned())
+                    }).collect::<Option<Vec<_>>>()?;
                     let displays = t.col_display.iter().copied().collect();
-                    let mut rows = Vec::with_capacity(t.nrows());
+                    let mut rows = Vec::with_capacity(t.nrows().min(4096));
                     for r in 0..t.nrows() {
-                        let mut row = Vec::with_capacity(t.ncols());
+                        let mut row = Vec::with_capacity(t.ncols().min(256));
                         for c in 0..t.ncols() {
-                            row.push(
-                                t.cell(r, c)
-                                    .map(Self::from_value)
-                                    .unwrap_or(Self::Nothing),
-                            );
+                            row.push(Self::from_value(t.cell(r, c)?, child, left, binding)?);
                         }
                         rows.push(row);
                     }
@@ -624,21 +668,32 @@ mod macos_app {
                         rows,
                     }
                 }
-                Value::Error(e) => Self::Error {
-                    kind: e.kind,
-                    span: e.span,
-                    message: e.message.as_str().to_owned(),
-                    help: e.help.as_ref().map(|h| h.as_str().to_owned()),
-                },
+                Value::Error(e) => {
+                    *left = left.checked_sub(e.message.as_str().len())?;
+                    *left = left.checked_sub(e.help.as_ref().map_or(0, |h| h.as_str().len()))?;
+                    Self::Error {
+                        kind: e.kind,
+                        span: e.span,
+                        message: e.message.as_str().to_owned(),
+                        help: e.help.as_ref().map(|h| h.as_str().to_owned()),
+                    }
+                }
                 Value::Range(r) => Self::Range(*r),
                 Value::Closure(_) | Value::CellPath(_) => {
+                    if binding {
+                        return None;
+                    }
                     let mut s = String::new();
-                    let _ = v.format_cell(&mut s);
+                    if v.format_cell(&mut s).is_err() {
+                        return None;
+                    }
+                    *left = left.checked_sub(s.len())?;
                     Self::String(s)
                 }
-            }
+            })
         }
 
+        // Only from_value constructs recursive variants, so restoration and drop share JOB_DEPTH.
         fn into_value(self, alloc: Alloc<'static>) -> Value<'static> {
             match self {
                 Self::Nothing => Value::Nothing,
@@ -708,7 +763,7 @@ mod macos_app {
     }
 
     fn session_env(state: &EngineState<'_>) -> Vec<(String, String)> {
-        let mut env = Vec::with_capacity(state.env.len());
+        let mut env = Vec::with_capacity(state.env.len().min(4096));
         state.env.for_each(&mut |k, v| {
             env.push((k.as_ref().to_owned(), v.as_ref().to_owned()));
         });
@@ -760,12 +815,14 @@ mod macos_app {
 
     /// EngineState's Rc storage stays on the UI thread. Copy only bindings the
     /// parsed job reads from the submission fork, without sharing those Rc handles.
-    #[derive(Default)]
-    struct JobBindings(std::collections::BTreeMap<String, (SendValue, bool)>);
+    struct JobBindings {
+        values: std::collections::BTreeMap<String, (SendValue, bool)>,
+        bytes_left: usize,
+    }
 
     impl JobBindings {
         fn capture(&mut self, state: &EngineState<'_>, name: &str) -> bool {
-            if matches!(name, "env" | "in") || self.0.contains_key(name) {
+            if matches!(name, "env" | "in") || self.values.contains_key(name) {
                 return true;
             }
             let Some(slot) = state.get_var(name) else {
@@ -773,30 +830,36 @@ mod macos_app {
                 return true;
             };
             // A closure or cell path has only a display representation in SendValue.
-            if !SendValue::can_restore(&slot.value) {
+            let Some(left) = self.bytes_left.checked_sub(core::mem::size_of::<String>())
+                .and_then(|left| left.checked_sub(name.len())) else {
                 return false;
-            }
-            self.0.insert(name.to_owned(), (SendValue::from_value(&slot.value), slot.mutable));
+            };
+            self.bytes_left = left;
+            let Some(value) = SendValue::from_value(&slot.value, JOB_DEPTH, &mut self.bytes_left, true) else {
+                return false;
+            };
+            self.values.insert(name.to_owned(), (value, slot.mutable));
             true
         }
 
-        fn capture_expr(&mut self, state: &EngineState<'_>, expr: &blaze_sh::ast::Expr<'_>) -> bool {
+        fn capture_expr(&mut self, state: &EngineState<'_>, expr: &blaze_sh::ast::Expr<'_>, depth: usize) -> bool {
             use blaze_sh::ast::{ExprKind, InterpPart};
+            let Some(child) = depth.checked_sub(1) else { return false };
             match &expr.kind {
                 ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_)
                 | ExprKind::String(_) | ExprKind::Size(_) | ExprKind::Duration(_) => true,
                 ExprKind::Var(name) => self.capture(state, name.as_ref()),
                 ExprKind::DotSubject => self.capture(state, "_"),
                 ExprKind::CellPath { base, .. } | ExprKind::Flatten { base }
-                | ExprKind::Unary { expr: base, .. } => self.capture_expr(state, base),
+                | ExprKind::Unary { expr: base, .. } => self.capture_expr(state, base, child),
                 ExprKind::Binary { left, right, .. } | ExprKind::IndexSlice { base: left, index: right } =>
-                    self.capture_expr(state, left) && self.capture_expr(state, right),
+                    self.capture_expr(state, left, child) && self.capture_expr(state, right, child),
                 ExprKind::Interpolated(parts) => parts.iter().all(|part| match part {
                     InterpPart::Literal(_) => true,
-                    InterpPart::Expr(expr) => self.capture_expr(state, expr),
+                    InterpPart::Expr(expr) => self.capture_expr(state, expr, child),
                 }),
-                ExprKind::List(items) => items.iter().all(|item| self.capture_expr(state, item)),
-                ExprKind::Record(fields) => fields.iter().all(|(_, v)| self.capture_expr(state, v)),
+                ExprKind::List(items) => items.iter().all(|item| self.capture_expr(state, item, child)),
+                ExprKind::Record(fields) => fields.iter().all(|(_, v)| self.capture_expr(state, v, child)),
                 ExprKind::Table { .. } | ExprKind::Closure { .. } | ExprKind::Filter { .. }
                 | ExprKind::Project { .. } | ExprKind::BarePath(_) | ExprKind::Range { .. }
                 | ExprKind::Pipeline(_) | ExprKind::Call(_) | ExprKind::If { .. }
@@ -806,7 +869,7 @@ mod macos_app {
         }
 
         fn restore(self, state: &mut EngineState<'static>) {
-            for (name, (value, mutable)) in self.0 {
+            for (name, (value, mutable)) in self.values {
                 state.set_var(&name, value.into_value(state.alloc()), mutable);
             }
         }
@@ -868,7 +931,7 @@ mod macos_app {
             }
         }
         // Avoid copying any large inputs for commands staying on the UI thread.
-        let mut bindings = JobBindings::default();
+        let mut bindings = JobBindings { values: std::collections::BTreeMap::new(), bytes_left: JOB_BYTES };
         if !slow || (needs_previous && !bindings.capture(state, "_")) {
             return None;
         }
@@ -878,7 +941,7 @@ mod macos_app {
                     continue;
                 }
                 let ExprKind::Call(call) = &stage.kind else {
-                    if !bindings.capture_expr(state, stage) {
+                    if !bindings.capture_expr(state, stage, JOB_DEPTH) {
                         return None;
                     }
                     continue;
@@ -888,7 +951,7 @@ mod macos_app {
                         CallArg::Positional(value) | CallArg::Flag { value: Some(value), .. } => value,
                         CallArg::Flag { value: None, .. } => continue,
                     };
-                    if !bindings.capture_expr(state, value) {
+                    if !bindings.capture_expr(state, value, JOB_DEPTH) {
                         return None;
                     }
                 }
@@ -1639,7 +1702,7 @@ mod macos_app {
                     &self.prompt.cwd,
                     tokens.get(1..).unwrap_or(&[]),
                 );
-                let dur_ns = t0.elapsed().as_nanos() as u64;
+                let dur_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let (exit_code, body) = match res {
                     Ok(val) => (0, BlockBody::Value(val)),
                     Err(msg) => (
@@ -1647,7 +1710,7 @@ mod macos_app {
                         BlockBody::Error {
                             err: blaze_sh::ShellError::new(
                                 blaze_sh::ErrorKind::External,
-                                blaze_sh::Span { start: 0, end: trimmed.len() as u32 },
+                                Span::from_usize(0, trimmed.len()),
                                 &msg,
                                 Alloc::global(),
                             ),
@@ -1837,7 +1900,7 @@ mod macos_app {
             let t_git = Instant::now();
             if let Some(git_val) = try_native_git_command(trimmed, &prompt_snap.cwd) {
                 let elapsed = t_git.elapsed();
-                let duration_ms = elapsed.as_millis() as u64;
+                let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
                 let mut state_after = state_before.fork();
                 state_after.last_exit = 0;
@@ -1936,13 +1999,24 @@ mod macos_app {
                             },
                         );
                         let elapsed = t0.elapsed();
-                        let duration_ms = elapsed.as_millis() as u64;
+                        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                         let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
                         let new_rust_cells = res.outcome.state.rust_cells.iter()
                             .skip(prior_count)
                             .map(|cell| cell.code.as_ref().to_owned())
                             .collect();
-                        let value = SendValue::from_value(&res.outcome.value);
+                        let mut left = JOB_BYTES;
+                        let (value, exit_code) = match SendValue::from_value(
+                            &res.outcome.value, JOB_DEPTH, &mut left, false,
+                        ) {
+                            Some(value) => (value, res.outcome.exit_code),
+                            None => (SendValue::Error {
+                                kind: ErrorKind::Budget,
+                                span: Span::ZERO,
+                                message: "shell worker result exceeds transfer limits".to_owned(),
+                                help: None,
+                            }, 1),
+                        };
                         let _ = tx.send(AsyncJobDone {
                             block_id,
                             source: src_owned,
@@ -1951,7 +2025,7 @@ mod macos_app {
                             branch,
                             duration_ms,
                             duration_ns,
-                            exit_code: res.outcome.exit_code,
+                            exit_code,
                             streamed_lines: res.streamed_lines,
                             rust_meta: res.rust_meta,
                             interactive_spawn: res.interactive_spawn,
@@ -1978,7 +2052,7 @@ mod macos_app {
                 },
             );
             let elapsed = t0.elapsed();
-            let duration_ms = elapsed.as_millis() as u64;
+            let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
 
             if let Some(spawn) = res.interactive_spawn {
@@ -2182,10 +2256,6 @@ mod macos_app {
             rows: u16,
             cell_px: (u32, u32),
         ) {
-            let mut argv_owned = Vec::with_capacity(1 + spawn.args.len());
-            argv_owned.push(spawn.program.clone());
-            argv_owned.extend(spawn.args.iter().cloned());
-            let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
             let (cols, rows) = if self.pty_fullscreen {
                 (cols, rows)
             } else {
@@ -2196,12 +2266,18 @@ mod macos_app {
                 )
             };
             let px = (
-                cols.saturating_mul(cell_px.0 as u16),
-                rows.saturating_mul(cell_px.1 as u16),
+                cols.saturating_mul(u16::try_from(cell_px.0).unwrap_or(u16::MAX)),
+                rows.saturating_mul(u16::try_from(cell_px.1).unwrap_or(u16::MAX)),
             );
 
             let alloc = Alloc::global();
             let prepared = ActivePty::require_vacant(&self.active_pty).and_then(|()| {
+                if spawn.args.len() >= 65_536 {
+                    return Err("PTY argument count exceeds 65,536".to_owned());
+                }
+                let argv_refs: Vec<&str> = core::iter::once(spawn.program.as_str())
+                    .chain(spawn.args.iter().map(String::as_str))
+                    .collect();
                 let mut opts = VtOpts::new(cols, rows, 4 << 20);
                 opts.xtversion = b"blaze-shell";
                 opts.device.secondary = blaze_vt::reply::Da2::APP;
@@ -2467,7 +2543,7 @@ mod macos_app {
     fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0)
     }
 
@@ -2476,6 +2552,11 @@ mod macos_app {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
             .unwrap_or(0)
+    }
+
+    // Bound both the initial terminal and subsequent resizes to at most 2 Mi cells.
+    fn bounded_grid(w: f64, h: f64) -> (u16, u16) {
+        (w.min(2048.0) as u16, h.min(1024.0) as u16)
     }
 
     fn grid_for(size: NSSize, m: Metrics, scale: f64) -> (u16, u16) {
@@ -2487,12 +2568,15 @@ mod macos_app {
         let h = ((size.height - f64::from(TOP_BAR_H) - 20.0) * scale / m.cell_h as f64)
             .floor()
             .max(8.0);
-        (w as u16, h as u16)
+        bounded_grid(w, h)
     }
 
     /// Device pixels of one text cell, as a PTY's window size reports them.
     fn cell_px_of(m: Metrics) -> (u32, u32) {
-        (m.cell_w as u32, m.cell_h as u32)
+        (
+            u32::try_from(m.cell_w).unwrap_or(u32::MAX),
+            u32::try_from(m.cell_h).unwrap_or(u32::MAX),
+        )
     }
 
     fn zoom_pct_of(font_points: f64) -> u16 {
@@ -2530,7 +2614,7 @@ mod macos_app {
         let rh = f64::from((rect.y1 - rect.y0).max(80.0));
         let w = ((rw - 24.0) * scale / m.cell_w as f64).floor().max(20.0);
         let h = ((rh - 16.0) * scale / m.cell_h as f64).floor().max(6.0);
-        (w as u16, h as u16)
+        bounded_grid(w, h)
     }
 
     fn sync_pty_sizes(
@@ -2556,8 +2640,8 @@ mod macos_app {
                     (raw_cols.saturating_sub(4).max(20), target_rows)
                 };
                 let px = (
-                    cols.saturating_mul(m.cell_w as u16),
-                    rows.saturating_mul(m.cell_h as u16),
+                    cols.saturating_mul(u16::try_from(m.cell_w).unwrap_or(u16::MAX)),
+                    rows.saturating_mul(u16::try_from(m.cell_h).unwrap_or(u16::MAX)),
                 );
                 ap.pty.resize(cols, rows, px);
                 if let Some(BlockBody::Terminal { term, .. }) =
@@ -3415,7 +3499,9 @@ mod macos_app {
         for (slot, rgba) in icon_atlas.pending.drain(..) {
             renderer.upload_icon(slot, &rgba);
         }
-        let anim_ms = anim_epoch.map_or(0, |epoch| epoch.elapsed().as_millis() as u64);
+        let anim_ms = anim_epoch.map_or(0, |epoch| {
+            u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
         let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
         let (overlay_images, any_ov_anim) =
             image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
@@ -3475,6 +3561,15 @@ mod macos_app {
         assert_eq!(owners, vec![(tab, second)]);
     }
 
+    // Match the renderer's 128 MiB BGRA frame budget on the onscreen Metal layer.
+    // The viewport stays in logical points even when the backing texture is smaller.
+    fn drawable_size(size: NSSize, scale: f64) -> NSSize {
+        let w = (size.width * scale).round().max(1.0).min(16_384.0);
+        let h = (size.height * scale).round().max(1.0).min(16_384.0);
+        let factor = (33_554_432.0 / (w * h)).sqrt().min(1.0);
+        NSSize::new((w * factor).floor().max(1.0), (h * factor).floor().max(1.0))
+    }
+
     /// Reflow and present the resized scene inside the active CoreAnimation transaction.
     fn handle_resize_event(
         ev: ResizeEvent,
@@ -3519,12 +3614,10 @@ mod macos_app {
                     image_atlas.set_scale(*scale);
                 }
                 *size = new_size;
-                let px_w = (size.width * *scale).round().max(1.0);
-                let px_h = (size.height * *scale).round().max(1.0);
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 layer.setContentsScale(*scale);
-                layer.setDrawableSize(NSSize::new(px_w, px_h));
+                layer.setDrawableSize(drawable_size(*size, *scale));
                 CATransaction::commit();
 
                 if !live {
@@ -3746,7 +3839,7 @@ mod macos_app {
         startup.mark("fonts and atlases");
         let mut size = view.bounds().size;
         layer.setContentsScale(scale);
-        layer.setDrawableSize(NSSize::new(size.width * scale, size.height * scale));
+        layer.setDrawableSize(drawable_size(size, scale));
 
         let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
         let mut panes: std::collections::HashMap<PaneId, ShellApp> = std::collections::HashMap::new();
@@ -3964,12 +4057,14 @@ mod macos_app {
                             true,
                         ) {
                             events.push(first);
-                            while let Some(more) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                                NSEventMask::Any,
-                                None,
-                                mode,
-                                true,
-                            ) {
+                            // Leave excess events queued in AppKit for the next frame.
+                            while events.len() < 1024 {
+                                let Some(more) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                                    NSEventMask::Any,
+                                    None,
+                                    mode,
+                                    true,
+                                ) else { break };
                                 events.push(more);
                             }
                         }
@@ -4791,11 +4886,11 @@ mod macos_app {
                                                 true
                                             }
                                             Key::PageUp => {
-                                                sm.move_selection(-(vis_rows as isize), vis_rows);
+                                                sm.move_selection(-(isize::try_from(vis_rows).unwrap_or(isize::MAX)), vis_rows);
                                                 true
                                             }
                                             Key::PageDown => {
-                                                sm.move_selection(vis_rows as isize, vis_rows);
+                                                sm.move_selection(isize::try_from(vis_rows).unwrap_or(isize::MAX), vis_rows);
                                                 true
                                             }
                                             Key::Space | Key::Enter | Key::NumpadEnter => {
@@ -4935,10 +5030,7 @@ mod macos_app {
                                                 format!("cd {dir_s}")
                                             };
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, false);
                                         }
                                     }
@@ -4985,10 +5077,7 @@ mod macos_app {
                                     } => {
                                         shell.agent_hub = None;
                                         let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                        let cpx = (
-                                            fonts.metrics(shell.font_points).cell_w as u32,
-                                            fonts.metrics(shell.font_points).cell_h as u32,
-                                        );
+                                        let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                         shell.launch_agent_session(
                                             &host, is_remote, &cwd, prompt, cols, rows, cpx,
                                         );
@@ -5182,10 +5271,7 @@ mod macos_app {
                                         let cmd = shell.editor.take_submitted();
                                         popup_engaged = false;
                                         let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                        let cpx = (
-                                            fonts.metrics(shell.font_points).cell_w as u32,
-                                            fonts.metrics(shell.font_points).cell_h as u32,
-                                        );
+                                        let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                         shell.submit_command(&cmd, cols, rows, cpx, true);
                                     }
                                 } else if let Some(offset) = digit_slot(key).filter(|_| alt) {
@@ -5261,10 +5347,7 @@ mod macos_app {
                                             let cmd = shell.editor.take_submitted();
                                             popup_engaged = false;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
                                         VimOutcome::Handled { mutated, yanked } => {
@@ -5387,10 +5470,7 @@ mod macos_app {
                                                 continue;
                                             };
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
                                     }
@@ -5543,7 +5623,7 @@ mod macos_app {
                             } else {
                                 dy as f32 * 24.0
                             };
-                            let rows_delta = (-step_px / 18.0).round() as isize;
+                            let rows_delta = (-step_px / 18.0).round().clamp(-65_536.0, 65_536.0) as isize;
 
                             // 1. Scroll active Command Palette (`Cmd+Shift+P`).
                             if let Some(pal) = &mut command_palette {
@@ -5556,7 +5636,7 @@ mod macos_app {
                             if let Some(focused) = panes.get_mut(&wm.focused_pane()) {
                                 if focused.editor.reverse_search.is_some() {
                                     // Bottom-up list: scrolling up (dy > 0) reveals older entries (+scroll).
-                                    let hist_delta = (step_px / 18.0).round() as isize;
+                                    let hist_delta = -rows_delta;
                                     if focused.editor.reverse_search_scroll_by(hist_delta) {
                                         dirty = true;
                                     }
@@ -5613,7 +5693,7 @@ mod macos_app {
                                 } else {
                                     blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
                                 };
-                                sm.scroll_by(rows_delta as isize, vis_rows);
+                                sm.scroll_by(rows_delta, vis_rows);
                                 dirty = true;
                             } else if let Some(hub) = &mut shell.agent_hub {
                                 if step_px.abs() > 0.1
@@ -5675,8 +5755,8 @@ mod macos_app {
                                     };
                                     let rel_x = (mx - target_rect.x0 - 10.0).max(0.0);
                                     let rel_y = (my - target_rect.y0 - 6.0).max(0.0);
-                                    let cols = term.screen().cols() as u32;
-                                    let rows = term.screen().rows() as u32;
+                                    let cols = u32::try_from(term.screen().cols()).unwrap_or(u32::MAX);
+                                    let rows = u32::try_from(term.screen().rows()).unwrap_or(u32::MAX);
                                     let msize = blaze_vt::input::mouse::Size {
                                         screen: blaze_vt::input::mouse::Pixels {
                                             width: (cols as f32 * cw).round().max(1.0) as u32,
@@ -6156,10 +6236,7 @@ mod macos_app {
                                             {
                                                 shell.agent_hub = None;
                                                 let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                                let cpx = (
-                                                    fonts.metrics(shell.font_points).cell_w as u32,
-                                                    fonts.metrics(shell.font_points).cell_h as u32,
-                                                );
+                                                let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                                 shell.launch_agent_session(
                                                     &host, is_remote, &cwd, prompt, cols, rows,
                                                     cpx,
@@ -6521,10 +6598,7 @@ mod macos_app {
                                         HitAction::SwitchGitBranch(branch) => {
                                             active_popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             let cmd = format!("git switch {branch}");
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                             dirty = true;
@@ -6532,10 +6606,7 @@ mod macos_app {
                                         HitAction::ChangeDir(dir) => {
                                             active_popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             let cmd = if dir.contains(' ') {
                                                 format!("cd \"{dir}\"")
                                             } else {
@@ -6565,10 +6636,7 @@ mod macos_app {
                                         HitAction::RunCommand(cmd) => {
                                             active_popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                             dirty = true;
                                         }
@@ -6644,10 +6712,7 @@ mod macos_app {
                                                     format!("open {quoted}")
                                                 };
                                                 let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                                let cpx = (
-                                                    fonts.metrics(shell.font_points).cell_w as u32,
-                                                    fonts.metrics(shell.font_points).cell_h as u32,
-                                                );
+                                                let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                                 shell.submit_command(&cmd, cols, rows, cpx, false);
                                                 dirty = true;
                                             }
@@ -7122,10 +7187,7 @@ mod macos_app {
                                             format!("open {quoted}")
                                         };
                                         let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                        let cpx = (
-                                            fonts.metrics(shell.font_points).cell_w as u32,
-                                            fonts.metrics(shell.font_points).cell_h as u32,
-                                        );
+                                        let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                         active_popover = None;
                                         shell.submit_command(&cmd, cols, rows, cpx, true);
                                         shell.auto_scroll_bottom = true;
@@ -7527,7 +7589,9 @@ mod macos_app {
             if has_animated_images
                 && !is_not_shown
                 && last_anim_tick.elapsed().as_millis() >= 15
-                && image_atlas.has_ready_animation_frame(anim_epoch.elapsed().as_millis() as u64)
+                && image_atlas.has_ready_animation_frame(
+                    u64::try_from(anim_epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
             {
                 last_anim_tick = Instant::now();
                 dirty = true;
@@ -7547,7 +7611,7 @@ mod macos_app {
                     zoom_changed = false;
                 }
                 size = new_size;
-                layer.setDrawableSize(NSSize::new(size.width * scale, size.height * scale));
+                layer.setDrawableSize(drawable_size(size, scale));
                 pty_sizes_dirty = true;
                 dirty = true;
             }

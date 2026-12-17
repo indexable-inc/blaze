@@ -39,6 +39,18 @@
         "crates/blaze-search/src/signals.rs",
         "crates/blaze-search/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Check BSG1 ranges and bound graph and index allocations.",
+      "mechanism": "Check BSG1 lengths and offsets, cap the initial reservation at 4,096 events and limit PageRank working arrays to 256 MiB. Clamp scores and check posting slots and Unicode conversions.",
+      "files": [
+        "crates/blaze-search/src/engine.rs",
+        "crates/blaze-search/src/graph.rs",
+        "crates/blaze-search/src/normalize.rs",
+        "crates/blaze-search/src/signals.rs"
+      ]
     }
   ],
   "open": [
@@ -59,6 +71,7 @@
   "conclusions": [
     "Guarded empty-corpus arithmetic, bounded PageRank iteration, deterministic tie-breakers, and checksum/length validation before BSG1 decoding verified (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], public signatures, and Stage-0 compatibility (#3894).",
-    "H108 cross-crate seam audit closed >64-token query signature order-dependence via BSG1 v2 (preserving validated v1 frecency migration) and unified Unicode/CJK normalization with blaze-ctx (#3989). Out-of-scope follow-up in tools/bfind: bump INDEX_VERSION from 3 to 4 so pre-existing decomposed-Unicode indexes rebuild with newly emitted trigrams."
+    "H108 cross-crate seam audit closed >64-token query signature order-dependence via BSG1 v2 (preserving validated v1 frecency migration) and unified Unicode/CJK normalization with blaze-ctx (#3989). Out-of-scope follow-up in tools/bfind: bump INDEX_VERSION from 3 to 4 so pre-existing decomposed-Unicode indexes rebuild with newly emitted trigrams.",
+    "H190 verified SearchEngine::upsert_doc returns Result<DocId, IndexError>. All 19 test call sites match the signature and the repository audit found no broken callers. No P0 or P1 findings remain."
   ]
 }

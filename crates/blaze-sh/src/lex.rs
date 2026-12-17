@@ -6,7 +6,7 @@
 use blaze_own::cap::{String, Vec};
 use blaze_own::{ARc, Alloc, Rc};
 
-use crate::Scoped;
+use crate::{MAX_BYTES, Scoped};
 use crate::error::{ErrorKind, ShellError};
 use crate::span::Span;
 
@@ -292,7 +292,16 @@ pub(crate) fn tokenize_with_limit<'a>(
     limit: usize,
     alloc: Alloc<'a>,
 ) -> Result<Scoped<'a, Vec<Token<'a>>>, ShellError<'a>> {
-    let mut lex = Lexer::new(src, limit);
+    // A single literal or Rust cell can consume the entire submission in one token.
+    if src.len() > MAX_BYTES {
+        return Err(ShellError::new(
+            ErrorKind::Budget,
+            Span::ZERO,
+            "shell source exceeds byte limit",
+            alloc,
+        ));
+    }
+    let mut lex = Lexer::new(src, limit.min(MAX_TOKENS));
     with alloc = alloc {
         let mut out = lex.lex_until(false)?;
         let end = Span::from_usize(src.len(), src.len());
@@ -1268,7 +1277,9 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
 /// - unclosed `"..."`, `'...'`, `r#'...'#`, or `rust { ... }`,
 /// - or ends with a trailing `|` or `\` (ignoring trailing spaces/tabs/comments).
 pub fn is_incomplete(src: &str) -> bool {
-    matches!(is_incomplete_inner(src, 0, src.len(), 0), IncompleteScan::NeedMore)
+    // Once full, the editor must submit the input so the lexer can diagnose it.
+    src.len() < MAX_BYTES
+        && matches!(is_incomplete_inner(src, 0, src.len(), 0), IncompleteScan::NeedMore)
 }
 
 enum IncompleteScan {
@@ -1426,6 +1437,9 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
                 hashes += 1;
                 p += 1;
             }
+            if hashes > MAX_RAW_HASHES {
+                return IncompleteScan::Budget;
+            }
             if hashes > 0 && p < limit && bytes[p] == b'\'' {
                 trailing_pipe = false;
                 trailing_backslash = false;
@@ -1561,6 +1575,25 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
 /// Never fails even on partial or malformed input; malformed runs emit [`HighlightKind::Error`].
 pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> Scoped<'a, Vec<HighlightSpan>> {
     let mut out = Scoped::new(Vec::new(), alloc);
+    if src.len() > MAX_BYTES {
+        // Mark just the first scalar that crosses the budget. Both offsets
+        // fit in a Span even when the full source length does not.
+        let mut start = MAX_BYTES;
+        while !src.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = MAX_BYTES + 1;
+        while !src.is_char_boundary(end) {
+            end += 1;
+        }
+        with alloc = alloc {
+            out.push(HighlightSpan {
+                kind: HighlightKind::Error,
+                span: Span::from_usize(start, end),
+            });
+        }
+        return out;
+    }
     with alloc = alloc { highlight_range(src, 0, src.len(), 0, &mut out); }
     // The last segment can emit multiple spans in one iteration.
     while out.len() > MAX_TOKENS {
@@ -1731,6 +1764,13 @@ fn highlight_range(
             while p < limit && bytes[p] == b'#' && hashes <= MAX_RAW_HASHES {
                 hashes += 1;
                 p += 1;
+            }
+            if hashes > MAX_RAW_HASHES {
+                out.push(HighlightSpan {
+                    kind: HighlightKind::Error,
+                    span: Span::from_usize(sstart, p),
+                });
+                return limit;
             }
             if hashes > 0 && p < limit && bytes[p] == b'\'' {
                 p += 1;

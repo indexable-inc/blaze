@@ -1,7 +1,7 @@
 {
   "crate": "blaze-meter",
   "status": "clean",
-  "wave": 1,
+  "wave": 3,
   "last_pr": 3894,
   "fixed": [
     {
@@ -13,6 +13,16 @@
       "files": [
         "crates/blaze-meter/src/lib.rs",
         "crates/blaze-meter/src/os.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P2",
+      "summary": "Check size-class and decimal-group conversions.",
+      "mechanism": "Use checked conversions for size classes and decimal groups when recording and printing measurements.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
         "crates/blaze-meter/src/print.rs"
       ]
     }
@@ -34,6 +44,7 @@
     "notes": "Minimal bottom-layer metering crate depending only on blaze-sys."
   },
   "conclusions": [
-    "System counter deltas saturate, percentage divisors are guarded, perf errors remain typed, and Stage-0 compatibility is verified (#3894)."
+    "System counter deltas saturate, percentage divisors are guarded, perf errors remain typed, and Stage-0 compatibility is verified (#3894).",
+    "H190 reviewed narrowing conversions in measurement and reporting. No P0 or P1 findings remain."
   ]
 }

@@ -156,12 +156,13 @@ pub struct AbPairObs {
 }
 
 /// Generate a balanced randomized interleaved schedule (`AB`/`BA` pairs cancelling linear host drift).
+/// The `runs.ab` parser limits requests to [`MAX_AB_PAIRS`]. Direct callers get one entry per pair.
 pub fn interleaved_schedule_in(
     pairs: usize,
     seed: u64,
 ) -> CompactVec<bool> using alloc: Alloc<'_> {
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut schedule = CompactVec::with_capacity(pairs);
+    let mut schedule = CompactVec::with_capacity(pairs.min(MAX_AB_PAIRS));
     for i in 0..pairs {
         if i % 2 == 0 {
             state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
@@ -1510,7 +1511,10 @@ pub fn analyze_ab_table(
         if i > 0 {
             schedule.push(',');
         }
-        push_i64(&mut schedule, s.pair_index as i64);
+        crate::session::push_u64(
+            &mut schedule,
+            u64::try_from(s.pair_index).expect("usize fits in u64 on supported targets"),
+        );
         schedule.push_str(if s.order_ab { ":AB" } else { ":BA" });
         let a = finite_or(s.a_wall_ms, 0.0);
         let b = finite_or(s.b_wall_ms, 0.0);
@@ -1591,7 +1595,7 @@ fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
         return 0.0;
     }
     diffs.sort_unstable_by(f64::total_cmp);
-    let n = diffs.len() as u64;
+    let n = diffs.len() as u128;
     let count = n * (n + 1) / 2;
     let upper = walsh_at(diffs, count / 2);
     if count % 2 == 1 {
@@ -1603,21 +1607,22 @@ fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
 
 /// Select a zero-based rank without allocating the triangular matrix of Walsh averages.
 /// Ordered bit keys reproduce total_cmp, including the distinction between signed zeros.
-fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
+fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
     const SIGN: u64 = 1 << 63;
     let decode = |key: u64| f64::from_bits(if key < SIGN { !key } else { key ^ SIGN });
 
     // Subtracting two finite samples can overflow. Isolate opposite infinities,
     // whose NaN average would break monotonicity in the negative-infinity rows.
-    let neg = sorted.partition_point(|&x| x == f64::NEG_INFINITY) as u64;
-    let pos = (sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY)) as u64;
-    let neg_rows = neg * (2 * sorted.len() as u64 + 1 - neg) / 2;
+    let first_non_neg_inf = sorted.partition_point(|&x| x == f64::NEG_INFINITY);
+    let neg = first_non_neg_inf as u128;
+    let pos = (sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY)) as u128;
+    let neg_rows = neg * (2 * sorted.len() as u128 + 1 - neg) / 2;
     let mut lo = 0_u64;
     let mut hi = u64::MAX;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let pivot = decode(mid);
-        let mut count = 0_u64;
+        let mut count = 0_u128;
         if f64::NEG_INFINITY.total_cmp(&pivot) != Ordering::Greater {
             count += neg_rows - neg * pos;
         }
@@ -1631,14 +1636,14 @@ fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
         // As the row increases, the last qualifying column can only move left.
         // Each probe visits at most n rows and decrements end at most n times.
         let mut end = sorted.len();
-        for i in neg as usize..sorted.len() {
+        for i in first_non_neg_inf..sorted.len() {
             while end > i && (0.5 * (sorted[i] + sorted[end - 1])).total_cmp(&pivot).is_gt() {
                 end -= 1;
             }
             if end <= i {
                 break;
             }
-            count += (end - i) as u64;
+            count += (end - i) as u128;
         }
         if count > rank {
             hi = mid;
@@ -1654,7 +1659,7 @@ fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
 fn walsh_ranks_match_sorted_pair_averages() {
     let expected = [1.0, 1.5, 2.0, 5.5, 6.0, 10.0];
     for (rank, &average) in expected.iter().enumerate() {
-        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], rank as u64), average);
+        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], rank as u128), average);
     }
     assert_eq!(hodges_lehmann(&mut []), 0.0);
     assert_eq!(hodges_lehmann(&mut [10.0, 1.0, 2.0]), 3.75);
@@ -1735,7 +1740,7 @@ fn no_std_ln(x: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     let bits = x.to_bits();
-    let mut e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mut e = i32::try_from((bits >> 52) & 0x7ff).expect("11-bit exponent fits in i32") - 1023;
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     if m > core::f64::consts::SQRT_2 {
         m *= 0.5;

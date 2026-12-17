@@ -44,6 +44,7 @@ fn layout_usage_line(
         }
 
         let mut rest = tok;
+        let mut may_have_placeholder = true;
         while !rest.is_empty() {
             if let Some(ch) = rest.chars().next().filter(|&ch| matches!(ch, '[' | ']' | '|' | '(' | ')')) {
                 let s = &rest[..ch.len_utf8()];
@@ -52,7 +53,7 @@ fn layout_usage_line(
                 rest = &rest[ch.len_utf8()..];
                 continue;
             }
-            if rest.starts_with('<') {
+            if may_have_placeholder && rest.starts_with('<') {
                 if let Some(end) = rest.find('>') {
                     let seg = &rest[..=end];
                     scene.text(cx, cy, seg, arg_col, false, false, clip_id);
@@ -60,11 +61,15 @@ fn layout_usage_line(
                     rest = &rest[end + 1..];
                     continue;
                 }
+                // No suffix can close a placeholder. Consume unmatched '<' as
+                // ordinary text without rescanning the token for each one.
+                may_have_placeholder = false;
             }
             let seg_end = rest
-                .find(|c: char| matches!(c, '[' | ']' | '|' | '(' | ')' | '<'))
-                .unwrap_or(rest.len())
-                .max(1); // A lone '<' is literal text. Always consume it.
+                .find(|c: char| {
+                    matches!(c, '[' | ']' | '|' | '(' | ')') || (may_have_placeholder && c == '<')
+                })
+                .unwrap_or(rest.len());
             let seg = &rest[..seg_end];
             let seg_w = seg.chars().count() as f32 * m.cw;
             if ti == 0 && seg == root_cmd.split_whitespace().next().unwrap_or("") {

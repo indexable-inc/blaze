@@ -74,7 +74,7 @@ impl FrecencyStore {
         let dir = PathBuf::from(home).join(".local/share/blaze-shell");
         let path = dir.join("zoxide.jsonl");
         let _ = fs::create_dir_all(&dir);
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(raw) = crate::prompt::read_text_limited(&path, 32 * 1024 * 1024) {
             for line in raw.lines() {
                 if let Some(entry) = parse_jsonl(line) {
                     self.join_entry(entry);
@@ -91,7 +91,7 @@ impl FrecencyStore {
             PathBuf::from(home).join(".local/share/zoxide/db.zo"),
         ];
         for path in candidates {
-            if let Ok(bytes) = fs::read(&path) {
+            if let Ok(bytes) = crate::prompt::read_limited(&path, 32 * 1024 * 1024) {
                 for entry in parse_zoxide_db_v3(&bytes, local_host) {
                     self.join_entry(entry);
                 }
@@ -291,10 +291,10 @@ pub fn parse_zoxide_db_v3(bytes: &[u8], host: &str) -> Vec<FrecencyEntry> {
     let count = u64::from_le_bytes([
         bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
     ])
-    .min(20_000) as usize;
+    .min(20_000);
     let mut pos = 12usize;
     for _ in 0..count {
-        if pos + 8 > bytes.len() {
+        if bytes.len().saturating_sub(pos) < 8 {
             break;
         }
         let len = u64::from_le_bytes([
@@ -306,9 +306,10 @@ pub fn parse_zoxide_db_v3(bytes: &[u8], host: &str) -> Vec<FrecencyEntry> {
             bytes[pos + 5],
             bytes[pos + 6],
             bytes[pos + 7],
-        ]) as usize;
+        ]);
+        let Ok(len) = usize::try_from(len) else { break };
         pos += 8;
-        if len > 4096 || pos + len + 16 > bytes.len() {
+        if len > 4096 || bytes.len().saturating_sub(pos) < len + 16 {
             break;
         }
         let path_bytes = &bytes[pos..pos + len];
@@ -410,7 +411,7 @@ pub fn detect_local_hostname() -> String {
             .nodename
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
+            .map(|&c| c.to_ne_bytes()[0])
             .collect();
         #[cfg(target_os = "linux")]
         let bytes: Vec<u8> = uts

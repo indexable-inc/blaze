@@ -7,6 +7,7 @@
 //! - Bumps [`git_meta_revision`] whenever new commit metadata or a cached avatar arrives so the
 //!   Metal UI redraws smoothly without blocking a single frame.
 
+use crate::{CaptureLimit, capture_command};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,9 @@ use blaze_sh::Scoped;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
+// A valid TSV row uses at most 144 bytes (16 key, 20 timestamp, 100 login, 4 status, 4 delimiters).
+const MAX_AVATAR_ENTRIES: usize = 16_384;
+const MAX_AVATAR_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_LOG_WORKERS: usize = 2;
 const MAX_CONCURRENT_AVATAR_WORKERS: usize = 4;
 const DIR_COMMIT_TTL: Duration = Duration::from_secs(30);
@@ -109,11 +113,11 @@ fn ensure_avatar_index() -> &'static Mutex<HashMap<String, AvatarIndexEntry>> {
     AVATAR_INDEX.get_or_init(|| {
         let mut map = HashMap::new();
         if let Some(dir) = avatar_cache_dir() {
-            if let Ok(raw) = fs::read_to_string(dir.join("index.tsv")) {
+            if let Ok(raw) = crate::prompt::read_text_limited(dir.join("index.tsv"), MAX_AVATAR_INDEX_BYTES) {
                 let alloc = Alloc::global();
                 let rows = with alloc = alloc { parse_avatar_index_in(&raw) };
                 let rows = LinearGuard::new(rows, |v| v.drop_with_alloc_elems(alloc));
-                for row in rows.as_slice() {
+                for row in rows.as_slice().iter().take(MAX_AVATAR_ENTRIES) {
                     map.insert(
                         row.email_key.as_str().to_owned(),
                         AvatarIndexEntry {
@@ -136,9 +140,10 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
     let _ = fs::create_dir_all(&dir);
     let alloc = Alloc::global();
     let encoded = with alloc = alloc {
-        let mut rows = LinearGuard::new(cap::Vec::<AvatarIndexRow>::with_capacity(index.len()), |v| {
-            v.drop_with_alloc_elems(alloc)
-        });
+        let mut rows = LinearGuard::new(
+            cap::Vec::<AvatarIndexRow>::with_capacity(index.len().min(MAX_AVATAR_ENTRIES)),
+            |v| v.drop_with_alloc_elems(alloc),
+        );
         for (k, v) in index {
             rows.push(AvatarIndexRow {
                 email_key: cap::String::from_str(k.as_str()),
@@ -150,6 +155,10 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
         rows.as_mut_slice().sort_unstable_by(|a, b| a.email_key.as_str().cmp(b.email_key.as_str()));
         Scoped::new(format_avatar_index_in(rows.as_slice()), alloc)
     };
+    if encoded.as_str().len() as u64 > MAX_AVATAR_INDEX_BYTES {
+        eprintln!("blaze-shell: avatar index exceeds {MAX_AVATAR_INDEX_BYTES} bytes");
+        return;
+    }
     let tmp = dir.join("index.tsv.tmp");
     if fs::write(&tmp, encoded.as_str()).is_ok() {
         let _ = fs::rename(&tmp, dir.join("index.tsv"));
@@ -165,13 +174,12 @@ pub fn github_repo_for_dir(dir: &Path) -> Option<(String, String)> {
             return hit.clone();
         }
     }
-    let out = Command::new("git")
-        .arg("-C")
+    let mut command = Command::new("git");
+    command.arg("-C")
         .arg(dir)
         .args(["config", "--get", "remote.origin.url"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .stdin(Stdio::null());
+    let out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024))
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
@@ -233,13 +241,12 @@ pub fn request_dir_commits(dir_path: &Path) -> Option<Arc<DirCommitSnapshot>> {
 }
 
 fn run_dir_commit_scan(dir: &Path) {
-    let prefix_out = Command::new("git")
-        .arg("-C")
+    let mut command = Command::new("git");
+    command.arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-prefix"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+        .stdin(Stdio::null());
+    let prefix_out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024));
     let Ok(prefix_out) = prefix_out else {
         publish_dir_commits(dir, None);
         return;
@@ -251,8 +258,8 @@ fn run_dir_commit_scan(dir: &Path) {
     let rel_dir = String::from_utf8_lossy(&prefix_out.stdout).trim().to_owned();
     let github_repo = github_repo_for_dir(dir);
 
-    let log_out = Command::new("git")
-        .arg("-C")
+    let mut command = Command::new("git");
+    command.arg("-C")
         .arg(dir)
         .args([
             "log",
@@ -263,9 +270,8 @@ fn run_dir_commit_scan(dir: &Path) {
             "--",
             ".",
         ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+        .stdin(Stdio::null());
+    let log_out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(16 * 1024 * 1024));
 
     let Ok(log_out) = log_out else {
         publish_dir_commits(dir, None);
@@ -281,7 +287,7 @@ fn run_dir_commit_scan(dir: &Path) {
     let parsed = with alloc = alloc { parse_dir_commits_in(&raw, &rel_dir, 256) };
     let parsed = LinearGuard::new(parsed, |v| v.drop_with_alloc_elems(alloc));
 
-    let mut entries = HashMap::with_capacity(parsed.len());
+    let mut entries = HashMap::with_capacity(parsed.len().min(256));
     let mut unique_authors: Vec<(String, String)> = Vec::new();
     let mut seen_emails: HashSet<String> = HashSet::new();
 
@@ -479,6 +485,8 @@ fn fetch_avatar_bg(
                 "-fsSL",
                 "--max-time",
                 "5",
+                "--max-filesize",
+                "2097152",
                 "--connect-timeout",
                 "3",
                 "-A",
@@ -501,6 +509,16 @@ fn fetch_avatar_bg(
 
     let index = ensure_avatar_index();
     if let Ok(mut guard) = index.lock() {
+        if guard.len() >= MAX_AVATAR_ENTRIES && !guard.contains_key(key) {
+            let now = now_unix_secs();
+            guard.retain(|_, entry| now.saturating_sub(entry.fetched_secs) < AVATAR_OK_TTL_SECS);
+            if guard.len() >= MAX_AVATAR_ENTRIES {
+                let oldest = guard.iter().min_by_key(|(_, entry)| entry.fetched_secs).map(|(k, _)| k.clone());
+                if let Some(oldest) = oldest {
+                    guard.remove(&oldest);
+                }
+            }
+        }
         guard.insert(
             key.to_owned(),
             AvatarIndexEntry {
@@ -517,16 +535,16 @@ fn fetch_avatar_bg(
 fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(String, String)> {
     let endpoint = format!("repos/{owner}/{repo}/commits/{sha}");
     // 1. Authenticated `gh api` (works seamlessly on private repos & avoids 60/hr anon cap).
-    if let Ok(out) = Command::new("gh")
+    let mut command = Command::new("gh");
+    command
         .args([
             "api",
             &endpoint,
             "--jq",
             r#"(.author.login // "") + "\t" + (.author.avatar_url // "")"#,
         ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .stdin(Stdio::null());
+    if let Ok(out) = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024))
     {
         if out.status.success() {
             let line = String::from_utf8_lossy(&out.stdout);
@@ -539,7 +557,8 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
     }
     // 2. Public GitHub REST API fallback (for public repos when `gh` isn't signed in).
     let api_url = format!("https://api.github.com/{endpoint}");
-    let out = Command::new("curl")
+    let mut command = Command::new("curl");
+    command
         .args([
             "-fsSL",
             "--max-time",
@@ -552,9 +571,8 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
             "blaze-shell",
             &api_url,
         ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .stdin(Stdio::null());
+    let out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(4 * 1024 * 1024))
         .ok()?;
     if !out.status.success() {
         return None;
@@ -583,15 +601,19 @@ fn extract_json_str_field(haystack: &str, key: &str) -> Option<String> {
 /// Verify downloaded bytes start with a valid raster image header (PNG, JPEG, GIF, WebP) so an
 /// HTML rate-limit / 404 page never poisons the local disk cache.
 fn verify_image_magic(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    if bytes.len() < 64 || bytes.len() > 2 * 1024 * 1024 {
+    let mut bytes = [0u8; 64];
+    if !file.metadata().is_ok_and(|m| (64..=2 * 1024 * 1024).contains(&m.len()))
+        || file.read_exact(&mut bytes).is_err()
+    {
         return false;
     }
     let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let is_jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
     let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
-    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_webp = &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
     is_png || is_jpeg || is_gif || is_webp
 }

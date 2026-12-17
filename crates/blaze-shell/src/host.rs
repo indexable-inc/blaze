@@ -29,6 +29,10 @@ use crate::rust_cell;
 
 /// Hard read cap per `open` / `ReadFile` call so a giant file cannot exhaust memory (rule 18).
 const MAX_READ_BYTES: u64 = 64 << 20;
+const MAX_DIR_ENTRIES: usize = 65_536;
+const MAX_COPY_DEPTH: usize = 64;
+// A pipe can deliver one byte per read. Bound message and timestamp storage too.
+const MAX_PIPE_CHUNKS: usize = 65_536;
 /// Deadline of a `ps` the shell runs itself (the process table, a stopped child's status): it
 /// answers in milliseconds, so five seconds is far past twice that and still ends a hung one.
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -149,6 +153,8 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
     let mut machine = Machine::new(src, state.fork());
     let mut streamed_lines: Vec<String> = Vec::new();
     let mut current_line = String::new();
+    let mut stream_left = MAX_STDOUT_BYTES;
+    let mut exhausted = "command exceeded host step budget";
     let mut found = LineFindings::default();
 
     for _ in 0..MAX_MACHINE_STEPS {
@@ -176,6 +182,11 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
             }
             Step::Stream(chunk) => match chunk {
                 StreamChunk::Text { text, newline } => {
+                    let Some(left) = stream_left.checked_sub(text.as_str().len()) else {
+                        exhausted = "command exceeded host stream byte budget";
+                        break;
+                    };
+                    stream_left = left;
                     current_line.push_str(text.as_str());
                     if newline {
                         streamed_lines.push(core::mem::take(&mut current_line));
@@ -184,6 +195,11 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
                 StreamChunk::Value(v) => {
                     let mut s = String::new();
                     let _ = v.format_cell(&mut s);
+                    let Some(left) = stream_left.checked_sub(s.len()) else {
+                        exhausted = "command exceeded host stream byte budget";
+                        break;
+                    };
+                    stream_left = left;
                     streamed_lines.push(s);
                 }
             },
@@ -215,13 +231,7 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
         }
     }
 
-    // Should never be reached under normal evaluation; return a bounded-budget error.
-    let err = ShellError::new(
-        ErrorKind::Budget,
-        Span::ZERO,
-        "command exceeded host step budget",
-        alloc,
-    );
+    let err = ShellError::new(ErrorKind::Budget, Span::ZERO, exhausted, alloc);
     let mut fallback_state = state;
     fallback_state.last_exit = 1;
     ExecResult {
@@ -526,6 +536,9 @@ fn read_dir_entries(
             Ok(m) => m,
             Err(_) => continue,
         };
+        if rows.len() == MAX_DIR_ENTRIES {
+            return Err(format!("ls `{}`: more than {MAX_DIR_ENTRIES} entries", path.display()));
+        }
         rows.push(dir_entry(&ent_path, &name, &meta, tz));
     }
     // Deterministic ordering by name (rule 25).
@@ -565,15 +578,8 @@ fn dir_entry(
 
 fn read_file_bounded(path: &Path) -> Result<Scoped<'static, CapVec<u8>>, String>
 using alloc: Alloc<'static> {
-    let meta = fs::metadata(path).map_err(|e| format!("open `{}`: {e}", path.display()))?;
-    if meta.len() > MAX_READ_BYTES {
-        return Err(format!(
-            "open `{}`: file size {} bytes exceeds 64 MiB shell read cap",
-            path.display(),
-            meta.len()
-        ));
-    }
-    let data = fs::read(path).map_err(|e| format!("open `{}`: {e}", path.display()))?;
+    let data = crate::prompt::read_limited(path, MAX_READ_BYTES)
+        .map_err(|e| format!("open `{}`: {e}", path.display()))?;
     Ok(Scoped::new(CapVec::from_slice(&data), alloc))
 }
 
@@ -598,7 +604,7 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
                 if !*recursive {
                     return Err(format!("cp: `{}` is a directory (pass -r)", s.display()));
                 }
-                copy_dir_recursive(&s, &d)
+                copy_dir_recursive(&s, &d, MAX_COPY_DEPTH)
             } else {
                 let target = if d.is_dir() {
                     if let Some(name) = s.file_name() { d.join(name) } else { d }
@@ -700,14 +706,16 @@ fn move_to_macos_trash(path: &Path, is_dir: bool) -> Result<Option<PathBuf>, Str
     })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_recursive(src: &Path, dst: &Path, remaining: usize) -> Result<(), String> {
+    let child_depth = remaining.checked_sub(1)
+        .ok_or_else(|| format!("cp `{}`: exceeded {MAX_COPY_DEPTH} directory levels", src.display()))?;
     fs::create_dir_all(dst).map_err(|e| format!("cp mkdir `{}`: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("cp read `{}`: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("cp entry: {e}"))?;
         let ty = entry.file_type().map_err(|e| format!("cp type: {e}"))?;
         let dest_path = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dest_path)?;
+            copy_dir_recursive(&entry.path(), &dest_path, child_depth)?;
         } else {
             fs::copy(entry.path(), &dest_path)
                 .map_err(|e| format!("cp `{}`: {e}", entry.path().display()))?;
@@ -769,7 +777,7 @@ fn local_tz_offset_secs() -> i32 {
             Ok(d) => d.as_secs().min(i64::MAX as u64) as i64,
             Err(e) => -(e.duration().as_secs().min(i64::MAX as u64) as i64),
         };
-        blaze_sys::posix::io::localtime(now_secs).map_or(0, |tm| tm.gmtoff as i32)
+        blaze_sys::posix::io::localtime(now_secs).map_or(0, |tm| i32::try_from(tm.gmtoff).unwrap_or(0))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -780,7 +788,7 @@ fn local_tz_offset_secs() -> i32 {
 fn collect_sys_snapshot() -> SysSnapshot<'static> using alloc: Alloc<'static> {
     let host = read_hostname();
     let cpu_count = thread::available_parallelism()
-        .map(|n| n.get() as u32)
+        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
         .unwrap_or(1);
     let (mem_total, mem_used, uptime_ns) = read_os_mem_uptime();
     SysSnapshot {
@@ -802,7 +810,7 @@ fn read_hostname() -> String {
             .nodename
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
+            .map(|&c| c.to_ne_bytes()[0])
             .collect();
         #[cfg(target_os = "linux")]
         let bytes: Vec<u8> = uts
@@ -859,7 +867,9 @@ fn run_ps(args: &[&str]) -> Result<Vec<u8>, ExternalError> {
     let run = run_child(cmd, "ps", None, RunBound::Deadline(PS_TIMEOUT), None, Snapshot::Skip)?;
     match run.end.outcome {
         ExternalOutcome::Exited(0) => {}
-        outcome => {
+        outcome @ (ExternalOutcome::Exited(_) | ExternalOutcome::Signaled(_)
+        | ExternalOutcome::Cancelled { .. } | ExternalOutcome::DeadlinePassed { .. }
+        | ExternalOutcome::SpawnFailed { .. } | ExternalOutcome::AttachedToTerminal) => {
             return Err(ExternalError::Failed {
                 program: "ps".to_owned(),
                 outcome,
@@ -1001,7 +1011,8 @@ fn run_external_captured(
 
     let mut stdout = Scoped::new(CapVec::new(), alloc);
     let mut stderr = Scoped::new(CapVec::new(), alloc);
-    let mut chunks = Scoped::new(CapVec::with_capacity(run.chunks.len()), alloc);
+    // Each of the two pipe readers emits at most MAX_PIPE_CHUNKS events.
+    let mut chunks = Scoped::new(CapVec::with_capacity(run.chunks.len().min(4096)), alloc);
     for chunk in &run.chunks {
         match chunk.stream {
             OutputStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
@@ -1332,6 +1343,7 @@ fn spawn_reader(
 ) {
     thread::spawn(move || {
         let mut total = 0usize;
+        let mut chunks_left = MAX_PIPE_CHUNKS;
         let mut buf = [0u8; 8192];
         let result = loop {
             match pipe.read(&mut buf) {
@@ -1339,6 +1351,10 @@ fn spawn_reader(
                 Ok(n) => {
                     let kept = n.min(cap - total);
                     if kept != 0 {
+                        if chunks_left == 0 {
+                            break Err(format!("{} exceeded the {MAX_PIPE_CHUNKS}-chunk capture limit", stream.as_str()));
+                        }
+                        chunks_left -= 1;
                         total += kept;
                         let chunk = RunChunk {
                             at_ns: nanos_of(started.elapsed()),

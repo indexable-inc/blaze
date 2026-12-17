@@ -100,6 +100,42 @@
         "crates/blaze-cli-spec/src/remote.rs",
         "crates/blaze-shell-config/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Bound shell buffers, rendering work and recursive copies.",
+      "mechanism": "Limit recursion to 64 levels and budget aggregate copies. Bound IPC, PTY, socket, base64, grid and subprocess buffers. Check image, AVIF, SVG and font dimensions and strides, cap SVG input at 2 MiB and frames at 128 MiB, and saturate timestamp and offset conversions.",
+      "files": [
+        "crates/blaze-shell/src/agent_hub.rs",
+        "crates/blaze-shell/src/agent_probe.rs",
+        "crates/blaze-shell/src/avif_dav1d.rs",
+        "crates/blaze-shell/src/cli_spec_driver.rs",
+        "crates/blaze-shell/src/config.rs",
+        "crates/blaze-shell/src/diag_view.rs",
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/find.rs",
+        "crates/blaze-shell/src/font.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/help_view.rs",
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/icons.rs",
+        "crates/blaze-shell/src/image_atlas.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/prompt.rs",
+        "crates/blaze-shell/src/pty.rs",
+        "crates/blaze-shell/src/remote_driver.rs",
+        "crates/blaze-shell/src/render.rs",
+        "crates/blaze-shell/src/rust_cell.rs",
+        "crates/blaze-shell/src/svg_icons.rs",
+        "crates/blaze-shell/src/sysmon_driver.rs",
+        "crates/blaze-shell/src/sysmon_view.rs",
+        "crates/blaze-shell/src/term_server.rs",
+        "crates/blaze-shell/src/view.rs",
+        "crates/blaze-shell/src/yazi.rs",
+        "crates/blaze-shell/src/zoxide.rs"
+      ]
     }
   ],
   "open": [],
@@ -110,6 +146,7 @@
   },
   "conclusions": [
     "H40 static review covered all 16 shell files in #3898, including regression cases for inherited pipe descriptors, partial PTY writes, concurrent registry updates, and stale completion hints.",
-    "H108 cross-crate seam audit verified blaze-shell <-> {blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, blaze-sysmon} contracts with zero remaining findings (#3989)."
+    "H108 cross-crate seam audit verified blaze-shell <-> {blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, blaze-sysmon} contracts with zero remaining findings (#3989).",
+    "H190 bounded scans in agent, Git, prompt, zoxide, yazi, find, layout, editor, diagnostic, help and sysmon paths. No P0 or P1 findings remain."
   ]
 }

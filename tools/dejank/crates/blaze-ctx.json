@@ -41,6 +41,18 @@
         "crates/blaze-ctx/src/tests.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Bound cache and embedding allocations and reject nonfinite vectors early.",
+      "mechanism": "Limit cache and embedding reservations, check node counts, heading and budget arithmetic, and guard arena sizing.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs",
+        "crates/blaze-ctx/src/embed.rs",
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -64,6 +76,7 @@
   "conclusions": [
     "Zero-norm cosine handling, guarded BM25 denominators, bounded 1-hop graph expansion, and deterministic ordered collections verified (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
-    "H108 cross-crate seam audit unified blaze-ctx <-> blaze-search Unicode/CJK tokenization, closed path-only cache staleness and duplicate canonical IDs in cache v3, and verified full-precision ranking before display rounding (#3989)."
+    "H108 cross-crate seam audit unified blaze-ctx <-> blaze-search Unicode/CJK tokenization, closed path-only cache staleness and duplicate canonical IDs in cache v3, and verified full-precision ranking before display rounding (#3989).",
+    "H190 covered cache loading, tree construction, embedding validation and search budgets. No P0 or P1 findings remain."
   ]
 }

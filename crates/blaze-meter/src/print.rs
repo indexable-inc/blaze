@@ -60,7 +60,7 @@ impl fmt::Display for Grouped {
         let mut len = 0;
         let mut rest = n;
         loop {
-            groups[len] = (rest % 1000) as u16;
+            groups[len] = u16::try_from(rest % 1000).map_err(|_| fmt::Error)?;
             len += 1;
             rest /= 1000;
             if rest == 0 {

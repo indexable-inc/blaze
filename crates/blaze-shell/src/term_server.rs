@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::prompt::{read_limited, read_text_limited};
 use blaze_own::cap::String as CapString;
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_sh::{Record, Table, Value};
@@ -137,6 +138,9 @@ impl EntitySnapshot {
 }
 
 fn decode_b64(s: &str) -> Option<Vec<u8>> {
+    if s.len() > MAX_MESSAGE_BYTES {
+        return None;
+    }
     let most = blaze_base64::STANDARD.decoded_len_most(s.len());
     let mut out = vec![0u8; most];
     let n = blaze_base64::STANDARD.decode_into(s.as_bytes(), &mut out).ok()?;
@@ -144,16 +148,15 @@ fn decode_b64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn encode_b64(bytes: &[u8]) -> String {
-    let Some(len) = blaze_base64::STANDARD.encoded_len(bytes.len()) else {
-        return String::new();
-    };
+fn encode_b64(bytes: &[u8]) -> Result<String, String> {
+    let len = blaze_base64::STANDARD.encoded_len(bytes.len())
+        .filter(|&len| len <= MAX_MESSAGE_BYTES)
+        .ok_or("base64 symbol exceeds terminal message limit")?;
     let mut buf = vec![0u8; len];
-    let Ok(n) = blaze_base64::STANDARD.encode_into(bytes, &mut buf) else {
-        return String::new();
-    };
+    let n = blaze_base64::STANDARD.encode_into(bytes, &mut buf)
+        .map_err(|_| "failed encoding terminal symbol")?;
     buf.truncate(n);
-    String::from_utf8(buf).unwrap_or_default()
+    String::from_utf8(buf).map_err(|e| format!("invalid base64 output: {e}"))
 }
 
 /// Stat `path` and return POSIX `(st_dev, st_ino)` — the stable filesystem identity that survives
@@ -289,7 +292,7 @@ impl TermServer {
 
     fn start_with(store_path: PathBuf, socket_path: PathBuf, before_spawn: impl FnOnce(&Path)) -> Arc<Self> {
         let alloc = Alloc::global();
-        let registry = match fs::read(&store_path) {
+        let registry = match read_limited(&store_path, MAX_MESSAGE_BYTES as u64) {
             Ok(bytes) if !bytes.is_empty() => match TermRegistry::decode_snapshot(&bytes, alloc) {
                 Ok(reg) => reg,
                 Err(e) => {
@@ -641,13 +644,24 @@ impl Drop for TermServer {
 }
 
 fn accept_loop(listener: UnixListener, server: Weak<TermServer>, stop: Arc<AtomicBool>) {
+    // Only this loop creates leases. Each live reader can buffer a full message.
+    const MAX_CLIENTS: usize = 16;
+    let leases = Arc::new(());
     while !stop.load(Ordering::Relaxed) {
+        if Arc::strong_count(&leases) > MAX_CLIENTS {
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        }
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let srv = Weak::clone(&server);
+                let lease = Arc::clone(&leases);
                 if let Err(e) = thread::Builder::new()
                     .name("blaze-term-api-conn".to_owned())
-                    .spawn(move || handle_client(stream, &srv))
+                    .spawn(move || {
+                        let _lease = lease;
+                        handle_client(stream, &srv);
+                    })
                 {
                     eprintln!("blaze-shell: failed to start terminal client: {e}");
                 }
@@ -743,6 +757,9 @@ fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
 /// Client helper: send one JSON-RPC request over a `blaze-shell` Unix-domain socket and return
 /// the JSON response line.
 pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<String, String> {
+    if request_json.len() > MAX_MESSAGE_BYTES {
+        return Err(format!("terminal request exceeds {MAX_MESSAGE_BYTES} bytes"));
+    }
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("failed to connect to {}: {e}", sock_path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))
@@ -753,7 +770,8 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush())
         .map_err(|e| format!("failed writing request to {}: {e}", sock_path.display()))?;
-    let mut reader = BufReader::new(stream);
+    // Allow CRLF and one extra byte to distinguish overflow from EOF.
+    let mut reader = BufReader::new(stream).take(MAX_MESSAGE_BYTES as u64 + 3);
     let mut resp = String::new();
     let n = reader
         .read_line(&mut resp)
@@ -761,7 +779,14 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
     if n == 0 {
         return Err(format!("empty response from {}", sock_path.display()));
     }
-    Ok(resp.trim_end_matches(['\r', '\n']).to_owned())
+    let Some(line) = resp.strip_suffix('\n') else {
+        return Err(format!("unterminated or oversized response from {}", sock_path.display()));
+    };
+    let body = line.strip_suffix('\r').unwrap_or(line);
+    if body.len() > MAX_MESSAGE_BYTES {
+        return Err(format!("response from {} exceeds terminal message limit", sock_path.display()));
+    }
+    Ok(body.to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -892,9 +917,9 @@ pub fn exec_term_command(
                 ("pid", Value::Int(i64::from(server.pid()))),
                 ("socket", str_val(&server.socket_path_str)),
                 ("store", str_val(&server.store_path.to_string_lossy())),
-                ("revision", Value::Int(server.revision() as i64)),
-                ("symbols", Value::Int(syms.len() as i64)),
-                ("entities", Value::Int(ents.len() as i64)),
+                ("revision", Value::Int(i64::try_from(server.revision()).unwrap_or(i64::MAX))),
+                ("symbols", Value::Int(i64::try_from(syms.len()).unwrap_or(i64::MAX))),
+                ("entities", Value::Int(i64::try_from(ents.len()).unwrap_or(i64::MAX))),
                 ("pua_range", str_val("U+E100..=U+EFFF")),
                 ("osc", str_val("OSC 7770")),
             ]))
@@ -1000,7 +1025,7 @@ fn exec_symbol_subcommand(
                     str_val(&format!("U+{:04X}", s.codepoint)),
                     str_val(kind),
                     Value::Int(i64::from(s.width_cells)),
-                    Value::Int(s.revision as i64),
+                    Value::Int(i64::try_from(s.revision).unwrap_or(i64::MAX)),
                 ]);
             }
             Ok(Value::Table(tbl))
@@ -1037,7 +1062,7 @@ fn exec_symbol_subcommand(
                         let raw = args.get(i).ok_or("--svg-file requires a path")?;
                         let p = resolve_cli_path(cwd, raw);
                         svg_markup = Some(
-                            fs::read_to_string(&p)
+                            read_text_limited(&p, MAX_MESSAGE_BYTES as u64)
                                 .map_err(|e| format!("failed reading {}: {e}", p.display()))?,
                         );
                     }
@@ -1098,9 +1123,9 @@ fn exec_symbol_subcommand(
                     .ok_or("`--font` / `--font-name` requires `--glyph <codepoint|char>`")?;
                 let font_data_b64 = if let Some(ff) = font_file {
                     let p = resolve_cli_path(cwd, &ff);
-                    let bytes =
-                        fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?;
-                    Some(CapString::from_str(&encode_b64(&bytes)))
+                    let bytes = read_limited(&p, MAX_MESSAGE_BYTES as u64)
+                        .map_err(|e| format!("failed reading {}: {e}", p.display()))?;
+                    Some(CapString::from_str(&encode_b64(&bytes)?))
                 } else {
                     None
                 };
@@ -1112,10 +1137,10 @@ fn exec_symbol_subcommand(
                 }
             } else if let Some(pf) = png_file {
                 let p = resolve_cli_path(cwd, &pf);
-                let bytes =
-                    fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?;
+                let bytes = read_limited(&p, MAX_MESSAGE_BYTES as u64)
+                    .map_err(|e| format!("failed reading {}: {e}", p.display()))?;
                 SymbolSource::Png {
-                    data_b64: CapString::from_str(&encode_b64(&bytes)),
+                    data_b64: CapString::from_str(&encode_b64(&bytes)?),
                 }
             } else if let Some(t) = text {
                 SymbolSource::Text { text: CapString::from_str(&t) }
@@ -1135,7 +1160,7 @@ fn exec_symbol_subcommand(
                 ("codepoint", str_val(&format!("U+{:04X}", snap.codepoint))),
                 ("preview", str_val(&utf8)),
                 ("width", Value::Int(i64::from(snap.width_cells))),
-                ("revision", Value::Int(snap.revision as i64)),
+                ("revision", Value::Int(i64::try_from(snap.revision).unwrap_or(i64::MAX))),
             ]))
         }
         other => Err(format!("unknown `term symbol` subcommand `{other}` (use add|list|rm)")),
@@ -1256,7 +1281,7 @@ fn exec_bind_subcommand(
         ("badge", str_val(bound.badge.as_deref().unwrap_or(""))),
         ("color", color_val(bound.color)),
         ("hint_path", str_val(bound.hint_path.as_deref().unwrap_or(""))),
-        ("revision", Value::Int(bound.revision as i64)),
+        ("revision", Value::Int(i64::try_from(bound.revision).unwrap_or(i64::MAX))),
     ]))
 }
 
@@ -1342,7 +1367,7 @@ pub fn run_cli_api(args: &[String]) -> i32 {
 }
 
 fn json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    let mut out = String::with_capacity(s.len().min(MAX_MESSAGE_BYTES) + 2);
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -1351,7 +1376,7 @@ fn json_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             c => out.push(c),
         }
     }

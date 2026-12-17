@@ -613,7 +613,7 @@ pub fn symbol_cluster_count(s: &str) -> usize {
     let mut prev_zwj = false;
     let mut prev_regional = false;
     for ch in s.chars() {
-        let cp = ch as u32;
+        let cp = u32::from(ch);
         if cp == 0x200D {
             prev_zwj = true;
             prev_regional = false;

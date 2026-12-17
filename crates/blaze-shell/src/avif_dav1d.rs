@@ -171,48 +171,47 @@ mod imp {
         Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?))
     }
 
-    fn iter_boxes(data: &[u8], mut pos: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
-        let mut out = Vec::new();
-        while pos + 8 <= end {
-            let sz32 = be_u32(data, pos).unwrap_or(0) as usize;
-            let typ: [u8; 4] = match data.get(pos + 4..pos + 8) {
-                Some(s) => [s[0], s[1], s[2], s[3]],
-                None => break,
-            };
-            let (hdr, size) = if sz32 == 1 {
-                let sz64 = be_u64(data, pos + 8).unwrap_or(0) as usize;
-                (16usize, sz64)
-            } else if sz32 == 0 {
-                (8usize, end - pos)
-            } else {
-                (8usize, sz32)
-            };
-            if size < hdr || size > end - pos {
-                break;
+    // Walk sibling boxes lazily. A file full of empty boxes needs no side table.
+    fn iter_boxes(data: &[u8], mut pos: usize, end: usize) -> impl Iterator<Item = ([u8; 4], usize, usize)> + '_ {
+        core::iter::from_fn(move || {
+            let remaining = end.checked_sub(pos)?;
+            if remaining < 8 || end > data.len() {
+                return None;
             }
-            out.push((typ, pos + hdr, pos + size));
+            let sz32 = be_u32(data, pos)?;
+            let typ: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
+            let (hdr, size) = match sz32 {
+                0 => (8, remaining),
+                1 => (16, usize::try_from(be_u64(data, pos + 8)?).ok()?),
+                n => (8, usize::try_from(n).ok()?),
+            };
+            if size < hdr || size > remaining {
+                return None;
+            }
+            let body = pos + hdr;
             pos += size;
-        }
-        out
+            Some((typ, body, pos))
+        })
     }
 
     fn find_box(data: &[u8], start: usize, end: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
         iter_boxes(data, start, end)
-            .into_iter()
             .find(|(t, _, _)| t == tag)
             .map(|(_, s, e)| (s, e))
     }
 
     /// Parse an ISOBMFF AVIF image sequence (`avis`) into its raw `av01` sample table + timing.
     pub(crate) fn parse_avif_sequence(data: &[u8]) -> Option<AvifSequence> {
-        let top = iter_boxes(data, 0, data.len());
+        if data.len() > 32 * 1024 * 1024 {
+            return None;
+        }
         // Require `ftyp` naming `avis` or `avif` and a `moov` track containing `av01`.
-        let (ftyp_s, ftyp_e) = top.iter().find(|(t, _, _)| t == b"ftyp").map(|&(_, s, e)| (s, e))?;
+        let (ftyp_s, ftyp_e) = find_box(data, 0, data.len(), b"ftyp")?;
         let ftyp_bytes = data.get(ftyp_s..ftyp_e)?;
         if !ftyp_bytes.windows(4).any(|w| w == b"avis" || w == b"avif") {
             return None;
         }
-        let (moov_s, moov_e) = top.iter().find(|(t, _, _)| t == b"moov").map(|&(_, s, e)| (s, e))?;
+        let (moov_s, moov_e) = find_box(data, 0, data.len(), b"moov")?;
 
         for (typ, trak_s, trak_e) in iter_boxes(data, moov_s, moov_e) {
             if &typ != b"trak" {
@@ -235,8 +234,8 @@ mod imp {
             if stsd_s + 8 > stsd_e {
                 continue;
             }
-            let entry_boxes = iter_boxes(data, stsd_s + 8, stsd_e);
-            let Some((_, av01_s, av01_e)) = entry_boxes.into_iter().find(|(t, _, _)| t == b"av01") else {
+            let mut entry_boxes = iter_boxes(data, stsd_s + 8, stsd_e);
+            let Some((_, av01_s, av01_e)) = entry_boxes.find(|(t, _, _)| t == b"av01") else {
                 continue;
             };
             // VisualSampleEntry payload: 6 reserved + 2 data_ref_idx + 16 reserved + 2 w + 2 h (w @ +24, h @ +26 from box body)
@@ -280,7 +279,10 @@ mod imp {
                 continue;
             }
             let fixed_sz = be_u32(data, stsz_s + 4)? as usize;
-            let count = (be_u32(data, stsz_s + 8)? as usize).min(20_000);
+            let count = be_u32(data, stsz_s + 8)? as usize;
+            if count > 20_000 {
+                return None;
+            }
             if count <= 1 {
                 continue; // Single still image — let static ImageIO path handle it.
             }
@@ -300,7 +302,7 @@ mod imp {
             let mut chunk_offsets: Vec<usize> = Vec::new();
             if let Some((stco_s, stco_e)) = find_box(data, stbl_s, stbl_e, b"stco") {
                 let n = be_u32(data, stco_s + 4)? as usize;
-                for i in 0..n {
+                for i in 0..n.min(count) {
                     if stco_s + 8 + i * 4 + 4 > stco_e {
                         break;
                     }
@@ -308,11 +310,11 @@ mod imp {
                 }
             } else if let Some((co64_s, co64_e)) = find_box(data, stbl_s, stbl_e, b"co64") {
                 let n = be_u32(data, co64_s + 4)? as usize;
-                for i in 0..n {
+                for i in 0..n.min(count) {
                     if co64_s + 8 + i * 8 + 8 > co64_e {
                         break;
                     }
-                    chunk_offsets.push(be_u64(data, co64_s + 8 + i * 8)? as usize);
+                    chunk_offsets.push(usize::try_from(be_u64(data, co64_s + 8 + i * 8)?).ok()?);
                 }
             }
             if chunk_offsets.is_empty() {
@@ -323,7 +325,7 @@ mod imp {
             let mut stsc_runs: Vec<(usize, usize)> = Vec::new();
             if let Some((stsc_s, stsc_e)) = find_box(data, stbl_s, stbl_e, b"stsc") {
                 let n = be_u32(data, stsc_s + 4).unwrap_or(0) as usize;
-                for i in 0..n {
+                for i in 0..n.min(count) {
                     let o = stsc_s + 8 + i * 12;
                     if o + 12 > stsc_e {
                         break;
@@ -331,6 +333,9 @@ mod imp {
                     let first_chunk = be_u32(data, o)? as usize;
                     let spc = be_u32(data, o + 4)? as usize;
                     if first_chunk >= 1 && spc >= 1 {
+                        if stsc_runs.last().is_some_and(|&(last, _)| first_chunk <= last) {
+                            return None;
+                        }
                         stsc_runs.push((first_chunk, spc));
                     }
                 }
@@ -343,7 +348,7 @@ mod imp {
             let mut delays_ms = Vec::with_capacity(count);
             if let Some((stts_s, stts_e)) = find_box(data, stbl_s, stbl_e, b"stts") {
                 let n = be_u32(data, stts_s + 4).unwrap_or(0) as usize;
-                for i in 0..n {
+                for i in 0..n.min(count) {
                     let o = stts_s + 8 + i * 8;
                     if o + 8 > stts_e {
                         break;
@@ -366,11 +371,8 @@ mod imp {
             let mut sample_idx = 0usize;
             for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
                 let chunk_num = ci + 1;
-                let spc = stsc_runs
-                    .iter()
-                    .rev()
-                    .find(|&&(fc, _)| fc <= chunk_num)
-                    .map_or(count, |&(_, s)| s);
+                let after = stsc_runs.partition_point(|&(first, _)| first <= chunk_num);
+                let spc = stsc_runs.get(after.checked_sub(1)?)?.1;
                 let mut cur_off = chunk_off;
                 for _ in 0..spc {
                     if sample_idx >= count {
@@ -392,7 +394,7 @@ mod imp {
                     break;
                 }
             }
-            if samples.len() > 1 {
+            if samples.len() == count {
                 return Some(AvifSequence { width, height, full_range, bt709, samples });
             }
         }
@@ -454,7 +456,7 @@ mod imp {
             bt709: bool,
             dst_rgba: &mut [u8],
         ) -> bool {
-            if sample.is_empty() {
+            if sample.is_empty() || sample.len() > 32 * 1024 * 1024 {
                 return false;
             }
             let mut data = Data::zeroed();
@@ -545,7 +547,8 @@ mod imp {
         let [y_stride, uv_stride] = pic.strides;
         let layout = pic.layout; // 0=I400, 1=I420, 2=I422, 3=I444
         let bpc = pic.bpc;
-        if pic.width <= 0 || pic.height <= 0 || !(0..=3).contains(&layout)
+        if !(1..=8192).contains(&pic.width) || !(1..=8192).contains(&pic.height)
+            || !(0..=3).contains(&layout)
             || !matches!(bpc, 8 | 10 | 12) || dst_w == 0 || dst_h == 0
             || dst_w > x_map.len() || dst_h > y_map.len()
             || dst_w > dst_rgba.len() / 4 / dst_h
@@ -680,10 +683,16 @@ mod imp {
             dst_h: usize,
         ) -> Option<(Vec<u8>, Self)> {
             // Bound the maps and buffers by the same dimensions as the sequence parser.
-            if !(1..=8192).contains(&dst_w) || !(1..=8192).contains(&dst_h) {
+            if !(1..=8192).contains(&dst_w) || !(1..=8192).contains(&dst_h)
+                || !(1..=8192).contains(&seq.width) || !(1..=8192).contains(&seq.height)
+                || bytes.len() > 32 * 1024 * 1024 || seq.samples.len() > 20_000
+            {
                 return None;
             }
             let frame_bytes = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+            if frame_bytes > 16 * 1024 * 1024 {
+                return None;
+            }
             let s0 = *seq.samples.first()?;
             for sample in &seq.samples {
                 bytes.get(sample.offset..sample.offset.checked_add(sample.size)?)?;
@@ -735,7 +744,7 @@ mod imp {
 
                     loop {
                         let (lock, cv) = &*t_shared;
-                        let now_rel = start.elapsed().as_millis() as u64;
+                        let now_rel = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                         // Sleep cleanly with 0% CPU whenever the image has been off-screen for >250ms.
                         {
                             let mut g = match lock.lock() {
@@ -751,7 +760,7 @@ mod imp {
                                     };
                                     g = ng;
                                     next_deadline = Instant::now();
-                                    let fresh_now = start.elapsed().as_millis() as u64;
+                                    let fresh_now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                                     let fresh_seen = t_seen.load(Ordering::Relaxed);
                                     if fresh_seen == 0 || fresh_now.saturating_sub(fresh_seen) <= 250 {
                                         break;
@@ -826,7 +835,9 @@ mod imp {
         /// Mark this animation visible in the current frame and take the newest decoded RGBA8
         /// buffer (if any) without ever blocking the Metal UI thread.
         pub(crate) fn poll_visible(&self) -> Option<(usize, Vec<u8>)> {
-            let now_rel = self.started_at.elapsed().as_millis() as u64 + 1;
+            let now_rel = u64::try_from(self.started_at.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
             let prev = self.last_seen_ms.swap(now_rel, Ordering::Relaxed);
             if prev == 0 || now_rel.saturating_sub(prev) > 200 {
                 self.shared.1.notify_one();

@@ -37,6 +37,7 @@
   },
   "conclusions": [
     "An empty build selection remains valid. Target::Packages still requires at least one name (#3898).",
-    "H108 cross-crate seam audit verified API/MCP/REPL wire parity and added filter/target/TAB-expansion guards (#3989). Out-of-scope follow-up in blaze-cli: preserve expanded inline run/test argv through write_program_error so debug.plain applies to pre-launch diagnostics."
+    "H108 cross-crate seam audit verified API/MCP/REPL wire parity and added filter/target/TAB-expansion guards (#3989). Out-of-scope follow-up in blaze-cli: preserve expanded inline run/test argv through write_program_error so debug.plain applies to pre-launch diagnostics.",
+    "H190 verified the 128-level JSON and TAB depth limits and preallocations based on materialized data. The audit found no Stage-0 traps or wildcard drift and required no source edits. No P0 or P1 findings remain."
   ]
 }

@@ -37,6 +37,7 @@ static APP_ICON_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 const MAX_CONCURRENT_ICON_WORKERS: usize = 4;
 const MAX_CACHED_APP_ICONS: usize = 512;
+const PROCARGS2_MAX_LEN: usize = 256 * 1024;
 
 /// Monotonic nanoseconds elapsed since this process's telemetry epoch (never jumps backwards).
 fn monotonic_now_ns() -> u64 {
@@ -82,14 +83,14 @@ pub fn parse_kern_procargs2(buf: &[u8]) -> String {
     const MAX_ARGS: usize = 64;
     const MAX_CMDLINE_CHARS: usize = 120;
 
-    if buf.len() < 4 {
+    if buf.len() < 4 || buf.len() > PROCARGS2_MAX_LEN {
         return String::new();
     }
     let raw_argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if raw_argc <= 0 {
         return String::new();
     }
-    let argc = (raw_argc as usize).clamp(1, MAX_ARGS);
+    let argc = usize::try_from(raw_argc).unwrap_or(MAX_ARGS).min(MAX_ARGS);
 
     // Skip the NUL-terminated `exec_path` immediately following `argc`.
     let mut pos = 4usize;
@@ -659,7 +660,7 @@ fn folder_proc_worker_loop() {
         let mut updated: Vec<(String, FolderProcSnapshot)> = Vec::with_capacity(active.len());
         for (folder, roots) in &active {
             let summary = with alloc = alloc { engine.folder_processes_in(folder, own_pid, roots) };
-            let mut items = Vec::with_capacity(summary.entries.len());
+            let mut items = Vec::with_capacity(summary.entries.len().min(256));
             for entry in summary.entries.iter() {
                 let app_icon_path = entry
                     .app_bundle_path
@@ -754,7 +755,7 @@ mod macos {
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-    use super::{parse_creator_pid, parse_kern_procargs2};
+    use super::{PROCARGS2_MAX_LEN, parse_creator_pid, parse_kern_procargs2};
 
     // -------------------------------------------------------------------------
     // Buffer caps and Apple Framework UI/GPU constants
@@ -762,7 +763,6 @@ mod macos {
 
     const MAX_CPU_CORES: usize = 512;
     const PROCARGS2_STACK_LEN: usize = 8192;
-    const PROCARGS2_MAX_LEN: usize = 256 * 1024;
     const MAXPATHLEN: usize = 1024;
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
@@ -871,14 +871,15 @@ mod macos {
             return Some(String::new());
         }
         let max_bytes = CFString::maximum_size_for_encoding(char_len, K_CF_STRING_ENCODING_UTF8);
-        let buf_len = usize::try_from(max_bytes.checked_add(1)?).ok()?;
+        let capacity = max_bytes.checked_add(1)?;
+        let buf_len = usize::try_from(capacity).ok()?;
         if buf_len == 0 || buf_len > 64 * 1024 {
             return None;
         }
         let mut buf = vec![0u8; buf_len];
         // SAFETY: buf provides buf_len writable bytes including the terminator.
         let ok = unsafe {
-            cf.c_string(buf.as_mut_ptr().cast::<c_char>(), buf_len as isize, K_CF_STRING_ENCODING_UTF8)
+            cf.c_string(buf.as_mut_ptr().cast::<c_char>(), capacity, K_CF_STRING_ENCODING_UTF8)
         };
         if !ok {
             return None;
@@ -1016,7 +1017,7 @@ mod macos {
                         .and_then(|n| n.as_i64())
                         .filter(|&cores| cores > 0)
                     {
-                        gpu.core_count = cores.min(i64::from(u32::MAX)) as u32;
+                        gpu.core_count = u32::try_from(cores).unwrap_or(u32::MAX);
                     }
                     if let Some(perf) = property(&props, "PerformanceStatistics")
                         .and_then(|v| v.downcast::<CFDictionary>().ok())
@@ -1079,7 +1080,7 @@ mod macos {
                     let queues = property_number(&cprops, "CommandQueueCount")
                         .and_then(|n| n.as_i64())
                         .filter(|&v| v > 0)
-                        .map_or(0u32, |v| v.min(i64::from(u32::MAX)) as u32);
+                        .map_or(0u32, |v| u32::try_from(v).unwrap_or(u32::MAX));
 
                     let mut client_gpu_ns: u64 = 0;
                     if let Some(usage) = property(&cprops, "AppUsage")
@@ -1162,7 +1163,7 @@ mod macos {
             if raw_pid <= 1 {
                 continue;
             }
-            let pid = raw_pid as u32;
+            let pid = raw_pid.unsigned_abs();
 
             // Keep the selected kernel record alive while borrowing its name.
             let bsd_info = macos_proc::proc_bsd_info(raw_pid);
@@ -1295,7 +1296,7 @@ mod macos {
         let Ok(needed) = macos_proc::proc_args2_len(raw_pid) else {
             return String::new();
         };
-        if needed < size_of::<i32>() {
+        if !(size_of::<i32>()..=PROCARGS2_MAX_LEN).contains(&needed) {
             return String::new();
         }
 
@@ -1310,8 +1311,7 @@ mod macos {
             let used = size.min(stack_buf.len());
             parse_kern_procargs2(&stack_buf[..used])
         } else {
-            let cap = needed.min(PROCARGS2_MAX_LEN);
-            let mut heap_buf = vec![0u8; cap];
+            let mut heap_buf = vec![0u8; needed];
             let Ok(size) = macos_proc::proc_args2(raw_pid, &mut heap_buf) else {
                 return String::new();
             };

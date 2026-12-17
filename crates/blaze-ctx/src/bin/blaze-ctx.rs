@@ -36,7 +36,10 @@ const INDEX_REL_PATH: &str = ".blaze/ctx-index.cbor";
 
 /// The most bytes of the repository's files (and of the cache read back) one run holds at
 /// once, in its own arena: every crate's manifest and entry file, every doc and agent note.
-const REPO_BYTES: usize = 4 << 30;
+const REPO_BYTES: usize = match 1usize.checked_shl(32) {
+    Some(bytes) => bytes,
+    None => usize::MAX >> 1, // Largest addressable slice on narrower targets.
+};
 
 /// The bounds of one walk of `docs/`.
 const WALK: WalkLimits = WalkLimits { folders: 1 << 16, entries: 1 << 22, depth: 64 };

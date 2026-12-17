@@ -6,7 +6,6 @@
 //! scrollable, resizable 2-pane Metal fleet inspector with safe kill controls.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use blaze_own::Alloc;
@@ -19,7 +18,7 @@ use crate::agent_probe::{
 use crate::blocks::BlockStore;
 use crate::icons::{Icon, draw_icon};
 use crate::layout::{TOP_BAR_H, layout_top_bar};
-use crate::prompt::{PromptInfo, abbreviate_home};
+use crate::prompt::{PromptInfo, abbreviate_home, read_text_limited};
 use crate::sysmon_view::{format_iec_bytes, format_uptime};
 use crate::theme;
 use crate::ui_widgets::{
@@ -330,10 +329,10 @@ impl AgentHub {
         let own_pid = std::process::id();
 
         // Index every process's `(ppid, app_bundle_path)` for O(depth) ancestor `.app` resolution.
+        let initial_rows = self.sysmon.rows().len().min(4096);
         let mut pid_ancestry: HashMap<u32, (u32, Option<String>)> =
-            HashMap::with_capacity(self.sysmon.rows().len());
-        let mut pid_row_idx: HashMap<u32, usize> =
-            HashMap::with_capacity(self.sysmon.rows().len());
+            HashMap::with_capacity(initial_rows);
+        let mut pid_row_idx: HashMap<u32, usize> = HashMap::with_capacity(initial_rows);
         for (i, row) in self.sysmon.rows().iter().enumerate() {
             let bundle = row
                 .app_bundle_path
@@ -527,7 +526,8 @@ impl AgentHub {
         // 4. Discover remote servers from `~/.ssh/config` via sans-IO `blaze-ssh`,
         //    deduplicating aliases that share `(user, hostname, port)` and querying O(1) reachability!
         let ssh_path = PathBuf::from(home).join(".ssh/config");
-        if let Ok(raw) = fs::read_to_string(&ssh_path) {
+        let ssh_limit = blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes as u64;
+        if let Ok(raw) = read_text_limited(&ssh_path, ssh_limit) {
             let cfg = blaze_ssh::parse_config(&raw, blaze_ssh::ConfigLimits::SHIPPED, alloc);
             struct SshGroup {
                 user: String,
@@ -767,9 +767,7 @@ impl AgentHub {
 
         // Hide unreachable and not-yet-confirmed servers by default so only reachable hosts
         // appear under ONLINE SERVERS (no flashing offline hosts during initial 650ms probes).
-        let extra = if self.show_offline { probing.len() + offline.len() } else { 0 };
-        let mut visible = Vec::with_capacity(local.len() + online.len() + extra);
-        visible.extend(local);
+        let mut visible = local;
         visible.extend(online);
         if self.show_offline {
             visible.extend(probing);
@@ -795,8 +793,7 @@ impl AgentHub {
             self.selected = 0;
             return;
         }
-        let max_idx = (self.agents.len() - 1) as isize;
-        let next = (self.selected as isize + delta).clamp(0, max_idx) as usize;
+        let next = self.selected.saturating_add_signed(delta).min(self.agents.len() - 1);
         if next != self.selected {
             self.selected = next;
             self.confirm_kill = None;
@@ -897,7 +894,7 @@ impl AgentHub {
                 (_, Some('K')) => {
                     self.confirm_kill_selected(true);
                 }
-                _ => {
+                (_, Some(_) | None) => {
                     self.cancel_kill();
                 }
             }
@@ -2566,7 +2563,8 @@ fn draw_preview_card(
         let mono_lh = m.ch + 2.0;
         let small_lh = m.line_h(TextFace::UiSmall) + 2.0;
 
-        let mut wrapped: Vec<WrappedEntry> = Vec::with_capacity(transcript.len());
+        let mut wrapped: Vec<WrappedEntry> =
+            Vec::with_capacity(transcript.len().min(TRANSCRIPT_TAIL_LIMIT));
         let mut cy = 4.0f32;
         for entry in transcript {
             let (role_label, is_mono, chars_per_line, lh) = match entry.role {

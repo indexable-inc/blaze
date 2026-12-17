@@ -20,6 +20,7 @@ use blaze_vim::{
     TextBuffer, VimMachine, VimOpts,
 };
 
+use crate::prompt::{read_limited, read_text_limited};
 use crate::svg_icons::icon_name_for_file;
 
 struct StdStringBuf<'a>(&'a mut String);
@@ -39,6 +40,13 @@ impl TextBuffer for StdStringBuf<'_> {
 
 const MAX_UNDO_DEPTH: usize = 256;
 const MAX_PATH_BINS: usize = 4096;
+const MAX_DIRECTORY_ENTRIES: usize = 16_384;
+const MAX_ABBREVIATION_BYTES: u64 = 1024 * 1024;
+const MAX_SSH_BYTES: u64 = blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes as u64;
+const MAX_PREVIEW_FIELDS: usize = 1024;
+const MAX_PREVIEW_COPY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INITIAL_TEXT_BYTES: usize = 64 * 1024;
+const MAX_MATCH_BYTES: usize = 64 * 1024;
 
 /// Kind of completion candidate (controls icon/badge and insertion spacing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +89,7 @@ pub fn is_external_command_in_path(name: &str) -> bool {
                     continue;
                 }
                 let Ok(rd) = fs::read_dir(dir) else { continue };
-                for entry in rd.flatten() {
+                for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                     if out.len() >= MAX_PATH_BINS {
                         break;
                     }
@@ -198,7 +206,7 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
         }
         let mut entries = Vec::new();
         if let Ok(rd) = fs::read_dir(cwd) {
-            for entry in rd.flatten() {
+            for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.is_empty() || name.starts_with('.') || !is_bare_data_file(&name) {
                     continue;
@@ -270,7 +278,7 @@ pub fn is_known_command_prefix(
                     continue;
                 }
                 let Ok(rd) = fs::read_dir(dir) else { continue };
-                for entry in rd.flatten() {
+                for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                     if out.len() >= MAX_PATH_BINS {
                         break;
                     }
@@ -523,7 +531,7 @@ pub const HISTORY_VISIBLE_ROWS: usize = 12;
 fn scroll_rows(scroll: &mut usize, len: usize, visible: usize, delta: isize) -> bool {
     let prev = *scroll;
     *scroll = if delta > 0 {
-        prev.saturating_add(delta as usize).min(len.saturating_sub(visible))
+        prev.saturating_add(delta.unsigned_abs()).min(len.saturating_sub(visible))
     } else {
         prev.saturating_sub(delta.unsigned_abs())
     };
@@ -533,8 +541,8 @@ fn scroll_rows(scroll: &mut usize, len: usize, visible: usize, delta: isize) -> 
 fn reveal_row(scroll: &mut usize, selected: usize, visible: usize) {
     if selected < *scroll {
         *scroll = selected;
-    } else if selected >= *scroll + visible {
-        *scroll = selected + 1 - visible;
+    } else if selected >= scroll.saturating_add(visible) {
+        *scroll = selected.saturating_sub(visible.saturating_sub(1));
     }
 }
 
@@ -580,7 +588,7 @@ impl CommandPalette {
         if self.matches.is_empty() {
             return;
         }
-        self.selected = (self.selected + 1) % self.matches.len();
+        self.selected = self.selected.saturating_add(1) % self.matches.len();
         self.keep_selected_visible();
     }
 
@@ -885,14 +893,14 @@ impl Editor {
                 home_p.join("Library/Application Support/nushell/abbreviations.nuon"),
                 home_p.join(".config/nushell/abbreviations.nuon"),
             ] {
-                if let Ok(raw) = fs::read_to_string(path) {
+                if let Ok(raw) = read_text_limited(path, MAX_ABBREVIATION_BYTES) {
                     for (k, v) in parse_nuon_abbreviations(&raw) {
                         self.abbreviations.entry(k).or_insert(v);
                     }
                 }
             }
             let blaze_path = home_p.join(".config/blaze-shell/abbreviations.nuon");
-            if let Ok(raw) = fs::read_to_string(&blaze_path) {
+            if let Ok(raw) = read_text_limited(&blaze_path, MAX_ABBREVIATION_BYTES) {
                 for (k, v) in parse_nuon_abbreviations(&raw) {
                     self.abbreviations.insert(k, v);
                 }
@@ -985,14 +993,14 @@ impl Editor {
     pub fn selection_range(&self) -> Option<(usize, usize)> {
         if let Some(vis) = self.vim.visual_selection(&self.text) {
             if !vis.is_empty() {
-                return Some((vis.start, vis.end));
+                let start = clamp_char_boundary(&self.text, vis.start);
+                let end = clamp_char_boundary(&self.text, vis.end);
+                return (start < end).then_some((start, end));
             }
         }
-        let a = self.selection_anchor?;
-        if a == self.cursor {
-            return None;
-        }
-        Some(if a < self.cursor { (a, self.cursor) } else { (self.cursor, a) })
+        let a = clamp_char_boundary(&self.text, self.selection_anchor?);
+        let b = clamp_char_boundary(&self.text, self.cursor);
+        (a != b).then_some((a.min(b), a.max(b)))
     }
 
     pub fn selected_text(&self) -> Option<&str> {
@@ -1217,7 +1225,7 @@ impl Editor {
                 .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '='));
         let needs_trailing_space = !self.text[self.cursor..].starts_with(' ');
 
-        let mut ins = String::with_capacity(quoted.len() + 2);
+        let mut ins = String::with_capacity(quoted.len().saturating_add(2).min(MAX_INITIAL_TEXT_BYTES));
         if needs_leading_space {
             ins.push(' ');
         }
@@ -1463,7 +1471,7 @@ impl Editor {
     pub fn move_down(&mut self) {
         self.last_edit_op = EditOp::Other;
         if !self.completions.is_empty() {
-            self.completion_selected = (self.completion_selected + 1) % self.completions.len();
+            self.completion_selected = self.completion_selected.saturating_add(1) % self.completions.len();
             self.sync_completion_scroll();
             self.sync_ghost_to_selected_completion();
             return;
@@ -1647,7 +1655,7 @@ impl Editor {
         let path = dir.join("history.jsonl");
         let _ = fs::create_dir_all(&dir);
         self.zoxide.load(home);
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(raw) = crate::agent_probe::read_file_tail(&path, 16 * 1024 * 1024) {
             for line in raw.lines().rev().take(4000).collect::<Vec<_>>().into_iter().rev() {
                 if let Some(mut entry) = parse_history_jsonl_line(line) {
                     if entry.host.is_empty() {
@@ -1864,7 +1872,7 @@ impl Editor {
     fn move_reverse_search(&mut self, older: bool) {
         if let Some(rs) = self.reverse_search.as_mut().filter(|rs| !rs.results.is_empty()) {
             rs.selected = if older {
-                if rs.selected + 1 < rs.results.len() { rs.selected + 1 } else { 0 }
+                if rs.selected < rs.results.len() - 1 { rs.selected + 1 } else { 0 }
             } else {
                 rs.selected.checked_sub(1).unwrap_or(rs.results.len() - 1)
             };
@@ -2134,7 +2142,7 @@ impl Editor {
                 }
                 let Ok(rd) = fs::read_dir(dir) else { continue };
                 let short_dir = crate::prompt::abbreviate_home(dir, &home);
-                for entry in rd.flatten() {
+                for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                     if bins.len() >= MAX_PATH_BINS {
                         break;
                     }
@@ -2284,7 +2292,7 @@ impl Editor {
             if self.completions.len() == 1 {
                 self.apply_selected_completion();
             } else {
-                self.completion_selected = (self.completion_selected + 1) % self.completions.len();
+                self.completion_selected = self.completion_selected.saturating_add(1) % self.completions.len();
                 self.sync_completion_scroll();
                 self.sync_ghost_to_selected_completion();
             }
@@ -2417,7 +2425,7 @@ impl Editor {
         if let Some(rest) = cur.strip_prefix("cd ") {
             let now_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
             if let Some(top) = self.zoxide.query(rest, &self.local_host, now_ns, 1).into_iter().next() {
                 let target = if top.is_local {
@@ -2467,6 +2475,9 @@ impl Editor {
         token_start: usize,
         prefix: &str,
     ) -> Vec<CompletionItem> {
+        if prefix.len() > MAX_MATCH_BYTES {
+            return Vec::new();
+        }
         let before = &self.text[..self.cursor];
         let prev_non_ws = before[..token_start].trim_end();
         let stage_words = completed_words(&before[..token_start]);
@@ -2565,13 +2576,13 @@ impl Editor {
                 });
                 if !var_prefix.is_empty() && var_matches == 1 {
                     if var_prefix == "env" {
-                        exact_container = Some(clone_value_global(&Value::Record(state.env_record())));
+                        exact_container = clone_value_global(&Value::Record(state.env_record()));
                     } else if let Some(slot) = state.get_var(var_prefix) {
                         if matches!(
                             slot.value,
                             Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_)
                         ) {
-                            exact_container = Some(clone_value_global(&slot.value));
+                            exact_container = clone_value_global(&slot.value);
                         }
                     }
                 }
@@ -3297,7 +3308,7 @@ impl Editor {
                                     .map(|(_, idxs)| idxs)
                                     .unwrap_or_default();
                                 scored.push((
-                                    2000 - rank as i32,
+                                    2000 - i32::try_from(rank).unwrap_or(i32::MAX),
                                     CompletionItem {
                                         label: sug.label,
                                         insert,
@@ -3323,7 +3334,7 @@ impl Editor {
                     let home = state.get_env("HOME").unwrap_or("");
                     let now_ns = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as i64)
+                        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                         .unwrap_or(0);
                     let anchored_prefix: Option<String> = if prefix.starts_with('/') {
                         Some(prefix.to_owned())
@@ -3439,7 +3450,7 @@ impl Editor {
         // the highlighted popup row NEVER disagree!
         let before_tok = &self.text[..token_start.min(self.cursor)];
         let ghost_predicted_tok: Option<String> = self.ghost.as_deref().and_then(|g| {
-            let mut full = String::with_capacity(prefix.len() + g.len());
+            let mut full = String::with_capacity(prefix.len().saturating_add(g.len()).min(MAX_INITIAL_TEXT_BYTES));
             full.push_str(prefix);
             full.push_str(g);
             full.split_whitespace().next().map(str::to_owned)
@@ -3569,22 +3580,18 @@ fn longest_common_prefix(items: &[CompletionItem]) -> String {
     let Some(first) = iter.next() else {
         return String::new();
     };
-    let mut prefix: Vec<char> = first.insert.chars().collect();
+    let mut prefix = first.insert.as_str();
     for item in iter {
-        let mut common = 0usize;
-        for (a, b) in prefix.iter().zip(item.insert.chars()) {
-            if *a == b {
-                common += 1;
-            } else {
-                break;
-            }
-        }
-        prefix.truncate(common);
+        let common = prefix.chars().zip(item.insert.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        prefix = &prefix[..common];
         if prefix.is_empty() {
             break;
         }
     }
-    prefix.into_iter().collect()
+    prefix.to_owned()
 }
 
 /// Fuzzy + prefix subsequence matcher returning `(score, matched_char_indices)`.
@@ -3592,6 +3599,10 @@ fn longest_common_prefix(items: &[CompletionItem]) -> String {
 pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize>)> {
     if query.is_empty() {
         return Some((100, Vec::new()));
+    }
+    // Limit the two character arrays and the returned highlight indices.
+    if candidate.len() > MAX_MATCH_BYTES || query.len() > MAX_MATCH_BYTES {
+        return None;
     }
     let cand_chars: Vec<char> = candidate.chars().collect();
     let query_chars: Vec<char> = query.chars().collect();
@@ -3816,15 +3827,16 @@ fn infer_pipeline_columns(
     if let Some(pipe_idx) = before_cursor.rfind('|') {
         let upstream = &before_cursor[..pipe_idx];
         let live_val = if upstream.trim().is_empty() {
-            state.get_var("_").map(|s| clone_value_global(&s.value))
+            state.get_var("_").and_then(|s| clone_value_global(&s.value))
         } else {
             resolve_piped_value_for_dot(upstream, state)
         };
         if let Some(val) = live_val {
             match &val {
                 Value::Table(t) => {
-                    let mut cols = Vec::with_capacity(t.ncols());
-                    for ci in 0..t.ncols() {
+                    let count = t.ncols().min(MAX_PREVIEW_FIELDS);
+                    let mut cols = Vec::with_capacity(count);
+                    for ci in 0..count {
                         if let Some(name) = t.columns.get(ci) {
                             let ty = (0..t.nrows().min(16))
                                 .find_map(|ri| {
@@ -3842,7 +3854,7 @@ fn infer_pipeline_columns(
                 }
                 Value::Record(r) => {
                     let mut cols = Vec::new();
-                    for (k, v) in r.iter() {
+                    for (k, v) in r.iter().take(MAX_PREVIEW_FIELDS) {
                         cols.push((k.to_owned(), v.type_name().to_owned()));
                     }
                     if !cols.is_empty() {
@@ -3953,7 +3965,7 @@ fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
             score += 6;
         }
         // Mild recency preference so recent commands float near the bottom/top cleanly.
-        let recency_bonus = 40i32.saturating_sub((rev_rank / 4) as i32).max(0);
+        let recency_bonus = 40 - (rev_rank / 4).min(40) as i32;
         scored.push((
             score + recency_bonus,
             rev_rank,
@@ -3980,7 +3992,7 @@ fn append_history_jsonl(path: &Path, e: &HistoryEntry) {
         return;
     };
     let esc = |s: &str| {
-        let mut out = String::with_capacity(s.len());
+        let mut out = String::with_capacity(s.len().min(MAX_INITIAL_TEXT_BYTES));
         for ch in s.chars() {
             match ch {
                 '\\' => out.push_str("\\\\"),
@@ -4030,9 +4042,11 @@ fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
             ("cwd", blaze_data::Value::Text(s)) => cwd = s.as_str().to_owned(),
             ("branch", blaze_data::Value::Text(s)) => git_branch = Some(s.as_str().to_owned()),
             ("dur", blaze_data::Value::Int(n)) => duration_ms = n.as_i64().unwrap_or(0).max(0) as u64,
-            ("exit", blaze_data::Value::Int(n)) => exit_code = n.as_i64().unwrap_or(0) as i32,
+            ("exit", blaze_data::Value::Int(n)) => exit_code = i32::try_from(n.as_i64()?).ok()?,
             ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64().unwrap_or(0),
-            _ => {}
+            (_, blaze_data::Value::Null | blaze_data::Value::Bool(_) | blaze_data::Value::Int(_)
+                | blaze_data::Value::Float(_) | blaze_data::Value::Text(_) | blaze_data::Value::Bytes(_)
+                | blaze_data::Value::List(_) | blaze_data::Value::Map(_)) => {}
         }
     }
     if cmd.is_empty() {
@@ -4618,13 +4632,15 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     let alloc = Alloc::global();
     let mut seen: HashSet<String> = HashSet::new();
 
-    if let Ok(root_text) = fs::read_to_string(ssh_dir.join("config")) {
+    if let Ok(root_text) = read_text_limited(ssh_dir.join("config"), MAX_SSH_BYTES) {
         let mut loader =
             blaze_ssh::ConfigLoader::new(&root_text, blaze_ssh::ConfigLimits::SHIPPED, alloc);
+        // Count attempted opens, including failed or oversized includes.
+        let mut remaining = usize::from(blaze_ssh::ConfigLimits::SHIPPED.max_files).saturating_sub(1);
         for depth in 2..=blaze_ssh::ConfigLimits::SHIPPED.max_include_depth {
             match loader.poll() {
                 blaze_ssh::LoadStep::NeedInclude(pat) => {
-                    let texts = read_ssh_include_pattern(&ssh_dir, home, pat.as_str());
+                    let texts = read_ssh_include_pattern(&ssh_dir, home, pat.as_str(), &mut remaining);
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
                     loader.feed_files(&refs, depth);
                 }
@@ -4659,7 +4675,7 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
         }
     }
 
-    if let Ok(kh_text) = fs::read_to_string(ssh_dir.join("known_hosts")) {
+    if let Ok(kh_text) = read_text_limited(ssh_dir.join("known_hosts"), MAX_SSH_BYTES) {
         for kh in blaze_ssh::parse_known_hosts(&kh_text, 128, alloc).iter() {
             let host = kh.host.as_str().to_owned();
             if seen.insert(host.clone()) {
@@ -4674,7 +4690,15 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     out
 }
 
-fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<String> {
+fn read_ssh_include_pattern(
+    ssh_dir: &Path,
+    home: &str,
+    raw_pat: &str,
+    remaining: &mut usize,
+) -> Vec<String> {
+    if *remaining == 0 {
+        return Vec::new();
+    }
     let expanded = if let Some(rest) = raw_pat.strip_prefix("~/") {
         PathBuf::from(home).join(rest)
     } else if raw_pat.starts_with('/') {
@@ -4684,7 +4708,8 @@ fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<St
     };
     let s = expanded.to_string_lossy();
     if !s.contains('*') && !s.contains('?') {
-        return fs::read_to_string(&expanded).into_iter().collect();
+        *remaining -= 1;
+        return read_text_limited(&expanded, MAX_SSH_BYTES).into_iter().collect();
     }
     let Some(parent) = expanded.parent() else {
         return Vec::new();
@@ -4696,6 +4721,7 @@ fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<St
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = rd
+        .take(MAX_DIRECTORY_ENTRIES)
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -4707,10 +4733,12 @@ fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<St
         })
         .collect();
     paths.sort();
+    let count = paths.len().min(32).min(*remaining);
+    *remaining -= count;
     paths
         .into_iter()
-        .take(32)
-        .filter_map(|p| fs::read_to_string(p).ok())
+        .take(count)
+        .filter_map(|p| read_text_limited(p, MAX_SSH_BYTES).ok())
         .collect()
 }
 
@@ -4735,7 +4763,7 @@ fn collect_path_completions(
         return;
     };
     let show_hidden = file_prefix.starts_with('.');
-    for entry in rd.flatten() {
+    for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -4835,7 +4863,7 @@ fn collect_path_completions(
             let Some((raw_score, idxs)) = matched else {
                 continue;
             };
-            let depth = trimmed.bytes().filter(|&b| b == b'/').count().min(i32::MAX as usize) as i32;
+            let depth = i32::try_from(trimmed.bytes().filter(|&b| b == b'/').count()).unwrap_or(i32::MAX);
             // Rank strictly below direct `cwd` matches; shallower subfolders outrank deeper ones.
             let adj_score = (raw_score - 95).saturating_sub(depth.saturating_mul(15));
             let kind_str = if is_dir { Some("dir") } else { Some("file") };
@@ -4971,15 +4999,12 @@ fn resolve_piped_value_for_dot(
     state: &EngineState<'_>,
 ) -> Option<Value<'static>> {
     let stmt_start = before_pipe.rfind([';', '\n']).map_or(0, |p| p + 1);
-    let stages: Vec<&str> = before_pipe[stmt_start..]
+    let mut stages = before_pipe[stmt_start..]
         .split('|')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let first = *stages.first()?;
-
-    let mut cur = resolve_stage0_value(first, state)?;
-    for &stage in &stages[1..] {
+        .filter(|s| !s.is_empty());
+    let mut cur = resolve_stage0_value(stages.next()?, state)?;
+    for stage in stages {
         if let Some(rest) = stage.strip_prefix('.') {
             cur = walk_dot_steps(&cur, rest)?;
         } else {
@@ -5016,13 +5041,13 @@ fn resolve_piped_value_for_dot(
 
 fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'static>> {
     if stage == "." {
-        return state.get_var("_").map(|s| clone_value_global(&s.value));
+        return state.get_var("_").and_then(|s| clone_value_global(&s.value));
     }
     if let Some(rest) = stage.strip_prefix('.')
         .filter(|rest| !rest.starts_with('/') && !rest.starts_with('.'))
     {
         let root = state.get_var("_")?;
-        let owned = clone_value_global(&root.value);
+        let owned = clone_value_global(&root.value)?;
         return walk_dot_steps(&owned, rest);
     }
     if let Some(var_rest) = stage.strip_prefix('$') {
@@ -5035,7 +5060,7 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
         } else {
             state.get_var(var_name)?.value.share()
         };
-        let owned = clone_value_global(&base);
+        let owned = clone_value_global(&base)?;
         return match dot_steps {
             Some(steps) => walk_dot_steps(&owned, steps),
             None => Some(owned),
@@ -5078,9 +5103,19 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
     None
 }
 
-fn clone_value_global(val: &Value<'_>) -> Value<'static> {
+fn clone_value_global(val: &Value<'_>) -> Option<Value<'static>> {
+    let mut remaining = MAX_PREVIEW_COPY_BYTES;
+    copy_preview_value(val, 64, &mut remaining)
+}
+
+// Charge every occurrence, including shared subtrees. An incomplete copy
+// must not produce a completion for a different value.
+fn copy_preview_value(val: &Value<'_>, depth: usize, remaining: &mut usize) -> Option<Value<'static>> {
+    const SLOT: usize = 128;
+    let child = depth.checked_sub(1)?;
+    *remaining = remaining.checked_sub(SLOT)?;
     let alloc = Alloc::global();
-    match val {
+    Some(match val {
         Value::Nothing => Value::Nothing,
         Value::Bool(b) => Value::Bool(*b),
         Value::Int(n) => Value::Int(*n),
@@ -5088,25 +5123,39 @@ fn clone_value_global(val: &Value<'_>) -> Value<'static> {
         Value::Size(b) => Value::Size(*b),
         Value::Duration(d) => Value::Duration(*d),
         Value::Date(d) => Value::Date(*d),
-        Value::String(s) => Value::string(s.as_ref(), alloc),
-        Value::Binary(b) => Value::binary(b.as_ref(), alloc),
+        Value::String(s) => {
+            *remaining = remaining.checked_sub(s.len())?;
+            Value::string(s.as_ref(), alloc)
+        }
+        Value::Binary(b) => {
+            *remaining = remaining.checked_sub(b.len())?;
+            Value::binary(b.as_ref(), alloc)
+        }
         Value::Record(r) => {
+            if r.len() > MAX_PREVIEW_FIELDS {
+                return None;
+            }
             let mut out = blaze_sh::Record::new(alloc);
             for (k, v) in r.iter() {
-                out.insert(blaze_own::Rc::from_str_in(k, alloc), clone_value_global(v));
+                *remaining = remaining.checked_sub(k.len())?;
+                out.insert(blaze_own::Rc::from_str_in(k, alloc), copy_preview_value(v, child, remaining)?);
             }
             Value::Record(out)
         }
         Value::List(items) => {
             let mut out = blaze_sh::PVec::new(alloc);
             for it in items.iter().take(256) {
-                out.push(clone_value_global(it));
+                out.push(copy_preview_value(it, child, remaining)?);
             }
             Value::List(out)
         }
         Value::Table(t) => {
+            if t.ncols() > MAX_PREVIEW_FIELDS {
+                return None;
+            }
             let mut cols = blaze_sh::PVec::new(alloc);
             for name in t.columns.iter() {
+                *remaining = remaining.checked_sub(SLOT)?.checked_sub(name.len())?;
                 cols.push(blaze_own::Rc::from_str_in(name.as_ref(), alloc));
             }
             let mut out = blaze_sh::Table::new(cols, alloc);
@@ -5114,7 +5163,7 @@ fn clone_value_global(val: &Value<'_>) -> Value<'static> {
             for ri in 0..limit {
                 let mut row_vals = Vec::with_capacity(t.ncols());
                 for ci in 0..t.ncols() {
-                    let cell = t.cell(ri, ci).map(clone_value_global).unwrap_or(Value::Nothing);
+                    let cell = copy_preview_value(t.cell(ri, ci)?, child, remaining)?;
                     row_vals.push(cell);
                 }
                 out.push_row_values(&row_vals);
@@ -5123,7 +5172,7 @@ fn clone_value_global(val: &Value<'_>) -> Value<'static> {
         }
         Value::Path { .. } | Value::Range(_) | Value::Output(_) | Value::Closure(_)
         | Value::CellPath(_) | Value::Error(_) => Value::Nothing,
-    }
+    })
 }
 
 fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>> {
@@ -5229,7 +5278,7 @@ fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
         if let Some((_, cached)) = entries.iter().find(|(k, _)| *k == key) {
             return cached.as_ref().map(Share::share);
         }
-        let bytes = fs::read(abs).ok()?;
+        let bytes = read_limited(abs, MAX_PREVIEW_BYTES).ok()?;
         let parsed = blaze_sh::builtins::parse_open_preview(&key.0, &bytes, Alloc::global());
         if entries.len() >= 16 {
             entries.remove(0);
@@ -5308,15 +5357,12 @@ fn collect_value_path_completions(
     label_leading_dot: bool,
     scored: &mut Vec<(i32, CompletionItem)>,
 ) {
-    let parts: Vec<&str> = rest_after_first_dot.split('.').collect();
-    let (done_segs, leaf_prefix) = match parts.split_last() {
-        Some((last, init)) => (init, *last),
-        None => (&[][..], ""),
-    };
+    let mut done_segs = rest_after_first_dot.split('.');
+    let leaf_prefix = done_segs.next_back().unwrap_or("");
 
     let mut cur = root.share();
     let mut built_prefix = String::from(base_prefix);
-    for &seg in done_segs {
+    for seg in done_segs {
         if seg.is_empty() {
             return;
         }
@@ -5398,15 +5444,17 @@ fn collect_value_path_completions(
                 format!("exit {} · {} B stdout", o.exit_code, o.stdout_len()),
                 is_container,
             ),
-            other => {
-                let s = other.to_display_string(Alloc::global());
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+                let s = v.to_display_string(Alloc::global());
                 let mut preview = s.as_str().to_owned();
                 if preview.chars().count() > 52 {
                     let cut = preview.char_indices().nth(51).map(|(i, _)| i).unwrap_or(preview.len());
                     preview.truncate(cut);
                     preview.push('…');
                 }
-                (other.type_name().to_owned(), preview, false)
+                (v.type_name().to_owned(), preview, false)
             }
         }
     };
@@ -5419,7 +5467,8 @@ fn collect_value_path_completions(
                       is_container: bool,
                       preview: Option<CompletionPreview>| {
         if let Some((score, mut idxs)) = fuzzy_match_score(key, leaf_prefix) {
-            let mut insert = String::with_capacity(built_prefix.len() + key.len() + 2);
+            let capacity = built_prefix.len().saturating_add(key.len()).saturating_add(2);
+            let mut insert = String::with_capacity(capacity.min(MAX_INITIAL_TEXT_BYTES));
             insert.push_str(&built_prefix);
             insert.push('.');
             insert.push_str(key);
@@ -5473,7 +5522,8 @@ fn collect_value_path_completions(
                 .take(64)
                 .any(|v| matches!(v, Value::List(_) | Value::Nothing));
             if has_nested_or_null {
-                let mut flat_insert = String::with_capacity(built_prefix.len() + leaf_prefix.len() + 3);
+                let capacity = built_prefix.len().saturating_add(leaf_prefix.len()).saturating_add(3);
+                let mut flat_insert = String::with_capacity(capacity.min(MAX_INITIAL_TEXT_BYTES));
                 flat_insert.push_str(&built_prefix);
                 flat_insert.push('.');
                 flat_insert.push_str(leaf_prefix);
@@ -5481,6 +5531,7 @@ fn collect_value_path_completions(
 
                 let alloc = Alloc::global();
                 let mut flat_list = blaze_sh::PVec::new(alloc);
+                let mut remaining = MAX_PREVIEW_COPY_BYTES;
                 for it in items.iter() {
                     if flat_list.len() >= 256 {
                         break;
@@ -5493,11 +5544,22 @@ fn collect_value_path_completions(
                                     break;
                                 }
                                 if !matches!(sub, Value::Nothing) {
-                                    flat_list.push(clone_value_global(sub));
+                                    let Some(value) = copy_preview_value(sub, 64, &mut remaining) else {
+                                        return;
+                                    };
+                                    flat_list.push(value);
                                 }
                             }
                         }
-                        other => flat_list.push(clone_value_global(other)),
+                        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+                        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_)
+                        | Value::Error(_) | Value::Record(_) | Value::Table(_) | Value::Output(_) => {
+                            let Some(value) = copy_preview_value(it, 64, &mut remaining) else {
+                                return;
+                            };
+                            flat_list.push(value);
+                        }
                     }
                 }
                 let flat_preview = build_value_preview(
@@ -5527,7 +5589,7 @@ fn collect_value_path_completions(
     match &cur {
         Value::Record(r) => {
             let total = r.len();
-            for (idx, (k, v)) in r.iter().enumerate() {
+            for (idx, (k, v)) in r.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                 let (detail, doc, is_cont) = preview_val(v);
                 let rank = (total.saturating_sub(idx)).min(24) as i32;
                 let pv = Some(build_value_preview(v, None));
@@ -5536,7 +5598,7 @@ fn collect_value_path_completions(
         }
         Value::Table(t) => {
             let ncols = t.ncols();
-            for (ci, name) in t.columns.iter().enumerate() {
+            for (ci, name) in t.columns.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                 let cname = name.as_ref();
                 let col_list = t.cols.get(ci).map(|c| Value::List(c.share()));
                 let first_non_null = (0..t.nrows().min(64)).find_map(|ri| {
@@ -5560,6 +5622,9 @@ fn collect_value_path_completions(
                 let rank = (ncols.saturating_sub(ci)).min(24) as i32 + 4;
                 push_field(scored, rank, cname, col_type, doc, false, col_preview);
             }
+            if ncols > MAX_PREVIEW_FIELDS {
+                return;
+            }
             for ri in 0..t.nrows().min(4) {
                 let idx_s = ri.to_string();
                 let row_rec = t.row_record(ri);
@@ -5576,7 +5641,7 @@ fn collect_value_path_completions(
             // If list of records, suggest record keys first!
             if let Some(Value::Record(first_rec)) = items.iter().find(|it| matches!(it, Value::Record(_))) {
                 let total = first_rec.len();
-                for (idx, (k, v)) in first_rec.iter().enumerate() {
+                for (idx, (k, v)) in first_rec.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                     let (detail, doc, _) = preview_val(v);
                     let rank = (total.saturating_sub(idx)).min(24) as i32 + 6;
                     let pv = Some(build_value_preview(v, None));
@@ -5620,6 +5685,16 @@ fn collect_value_path_completions(
 }
 
 fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
+    // A single counter bounds recursion and branching across the entire label.
+    let mut remaining = 64;
+    format_preview_part(v, max_chars, &mut remaining)
+}
+
+fn format_preview_part(v: &Value<'_>, max_chars: usize, remaining: &mut usize) -> String {
+    let Some(left) = remaining.checked_sub(1) else {
+        return "…".to_owned();
+    };
+    *remaining = left;
     match v {
         Value::Nothing => "—".to_owned(),
         Value::List(items) => {
@@ -5628,7 +5703,7 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&format_preview_scalar(it, 20));
+                out.push_str(&format_preview_part(it, 20, remaining));
                 if out.chars().count() >= max_chars.saturating_sub(4) {
                     if i + 1 < items.len() {
                         out.push_str(", …");
@@ -5650,7 +5725,7 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
                 }
                 out.push_str(k);
                 out.push_str(": ");
-                out.push_str(&format_preview_scalar(val, 16));
+                out.push_str(&format_preview_part(val, 16, remaining));
             }
             if r.len() > 3 {
                 out.push_str(&format!(", +{}", r.len() - 3));
@@ -5659,8 +5734,10 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
             truncate_preview_str(&out, max_chars)
         }
         Value::Table(t) => format!("table[{} × {}]", t.nrows(), t.ncols()),
-        other => {
-            let s = other.to_display_string(Alloc::global());
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) | Value::Output(_) => {
+            let s = v.to_display_string(Alloc::global());
             let single_line = s.as_str().replace('\n', " ↵ ");
             truncate_preview_str(&single_line, max_chars)
         }
@@ -5890,9 +5967,11 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 footer: footer_hint.unwrap_or("").to_owned(),
             }
         }
-        other => {
-            let is_null = matches!(other, Value::Nothing);
-            let txt = format_preview_scalar(other, 140);
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+            let is_null = matches!(val, Value::Nothing);
+            let txt = format_preview_scalar(val, 140);
             let mut rows = Vec::new();
             let mut rem = txt.as_str();
             for _ in 0..4 {
@@ -5908,7 +5987,7 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 rem = &rem[cut..];
             }
             CompletionPreview {
-                type_tag: other.type_name().to_owned(),
+                type_tag: val.type_name().to_owned(),
                 meta: String::new(),
                 table_headers: Vec::new(),
                 rows,

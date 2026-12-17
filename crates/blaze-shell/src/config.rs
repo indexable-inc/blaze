@@ -128,9 +128,16 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
     }
 
     let alloc = Alloc::global();
-    let parsed = fs::read_to_string(&path)
-        .map(|s| UserConfig::parse_in(&s, alloc))
-        .unwrap_or_else(|_| UserConfig::empty_in(alloc));
+    const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+    let parsed = match crate::prompt::read_text_limited(&path, MAX_CONFIG_BYTES) {
+        Ok(s) => UserConfig::parse_in(&s, alloc),
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                eprintln!("blaze-shell: cannot load {}: {err}", path.display());
+            }
+            UserConfig::empty_in(alloc)
+        }
+    };
     let rc = Rc::new(parsed);
     CACHE.with(|c| {
         let mut map = c.borrow_mut();

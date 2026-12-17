@@ -11,6 +11,8 @@ pub use blaze_diag_parse::{
 use crate::theme;
 use crate::view::{CellMetrics, HitAction, HitRect, HoverKind, Scene, TextFace};
 
+const MAX_MARKDOWN_BYTES: usize = 64 * 1024;
+
 fn copy_target(scene: &mut Scene, hit: HitRect, clip_id: u32, title: String, hint: &str) {
     scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(title.clone()));
     scene.push_hover_clipped(hit, clip_id, HoverKind::Tooltip {
@@ -69,6 +71,14 @@ pub fn layout_inline_markdown(
     m: CellMetrics,
     clip_id: u32,
 ) -> f32 {
+    if text.len() > MAX_MARKDOWN_BYTES {
+        // Never turn a truncated link or code fragment into a copy target.
+        let available = (max_w - first_line_indent - first_line_right_reserve).max(0.0);
+        let cols = (available / m.cw).floor() as usize;
+        let shown = crate::view::truncate_chars(text, cols.min(256));
+        scene.text(x0 + first_line_indent, y0, &shown, base_color, false, false, clip_id);
+        return m.ch;
+    }
     let spans = with alloc = Alloc::global() { parse_inline_markdown_in(text) };
     if spans.is_empty() {
         return m.ch;
@@ -132,19 +142,27 @@ pub fn layout_inline_markdown(
     }
 
     let mut atoms: Vec<Atom> = Vec::new();
+    let mut link_bytes = 1024 * 1024usize;
     for sp in spans.iter() {
         match sp {
             MdInline::Text(t) => push_prose_words(t.as_str(), base_color, false, false, false, None, &mut atoms),
             MdInline::Bold(t) => push_prose_words(t.as_str(), theme::INK_1, true, false, false, None, &mut atoms),
             MdInline::Italic(t) => push_prose_words(t.as_str(), base_color, false, true, false, None, &mut atoms),
             MdInline::Link { label, url } => {
+                // Each rendered word owns a copy target and a tooltip.
+                let copies = label.as_str().split_whitespace().count().saturating_mul(2);
+                let charge = copies.saturating_mul(url.as_str().len());
+                let copy = link_bytes.checked_sub(charge).map(|left| {
+                    link_bytes = left;
+                    url.as_str().to_owned()
+                });
                 push_prose_words(
                     label.as_str(),
                     theme::SERIES_BLUE,
                     false,
                     false,
-                    true,
-                    Some(url.as_str().to_owned()),
+                    copy.is_some(),
+                    copy,
                     &mut atoms,
                 );
             }
@@ -314,6 +332,9 @@ pub fn layout_stderr_diagnostic_group(
     }
 
     let has_inline_md = |s: &str| {
+        if s.len() > MAX_MARKDOWN_BYTES {
+            return false;
+        }
         let spans = with alloc = Alloc::global() { parse_inline_markdown_in(s) };
         spans.iter()
             .any(|sp| !matches!(sp, MdInline::Text(_)))

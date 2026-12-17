@@ -235,7 +235,11 @@ pub struct RecordField {
 
 impl RecordField {
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        Self { key: CompactString::from_str(self.key.as_str()), value: self.value.clone_in() }
+        self.clone_at(0)
+    }
+
+    fn clone_at(&self, depth: usize) -> Self using alloc: Alloc<'_> {
+        Self { key: CompactString::from_str(self.key.as_str()), value: self.value.clone_at(depth) }
     }
 
     #[blaze::consumes]
@@ -262,7 +266,11 @@ pub struct CapturedBinding {
 
 impl CapturedBinding {
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        Self { name: CompactString::from_str(self.name.as_str()), value: self.value.clone_in() }
+        self.clone_at(0)
+    }
+
+    fn clone_at(&self, depth: usize) -> Self using alloc: Alloc<'_> {
+        Self { name: CompactString::from_str(self.name.as_str()), value: self.value.clone_at(depth) }
     }
 
     #[blaze::consumes]
@@ -346,13 +354,17 @@ pub struct PersistedClosure {
 
 impl PersistedClosure {
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        self.clone_at(0)
+    }
+
+    fn clone_at(&self, depth: usize) -> Self using alloc: Alloc<'_> {
         let mut params = CompactVec::with_capacity(self.params.len());
         for p in self.params.iter() {
             params.push(CompactString::from_str(p.as_str()));
         }
         let mut captures = CompactVec::with_capacity(self.captures.len());
         for c in self.captures.iter() {
-            captures.push(c.clone_in());
+            captures.push(c.clone_at(depth + 1));
         }
         let mut using_caps = CompactVec::with_capacity(self.using_caps.len());
         for u in self.using_caps.iter() {
@@ -416,11 +428,18 @@ pub enum PipelineValue {
 impl PipelineValue {
     /// Whether this value can be orthogonally persisted into `.blzrepl`.
     pub fn is_persistent(&self) -> bool {
+        self.persistent_at(0)
+    }
+
+    fn persistent_at(&self, depth: usize) -> bool {
+        if depth >= MAX_PIPELINE_DEPTH {
+            return false;
+        }
         match self {
             Self::EphemeralHandle { .. } => false,
-            Self::List(items) => items.iter().all(Self::is_persistent),
-            Self::Record { fields, .. } => fields.iter().all(|f| f.value.is_persistent()),
-            Self::Closure(cl) => cl.captures.iter().all(|c| c.value.is_persistent()),
+            Self::List(items) => items.iter().all(|item| item.persistent_at(depth + 1)),
+            Self::Record { fields, .. } => fields.iter().all(|f| f.value.persistent_at(depth + 1)),
+            Self::Closure(cl) => cl.captures.iter().all(|c| c.value.persistent_at(depth + 1)),
             // JSON has no non-finite numbers. Skip the whole binding and count it
             // in SnapshotSaveStats instead of restoring a fabricated zero.
             Self::Float(n) => n.is_finite(),
@@ -451,7 +470,18 @@ impl PipelineValue {
         }
     }
 
+    /// Host-built values beyond the evaluator's depth limit get a non-persistable marker.
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        self.clone_at(0)
+    }
+
+    fn clone_at(&self, depth: usize) -> Self using alloc: Alloc<'_> {
+        if depth >= MAX_PIPELINE_DEPTH {
+            return Self::EphemeralHandle {
+                kind: CompactString::from_str("limit"),
+                label: CompactString::from_str("pipeline value depth exceeded"),
+            };
+        }
         match self {
             Self::Null => Self::Null,
             Self::Bool(b) => Self::Bool(*b),
@@ -461,14 +491,14 @@ impl PipelineValue {
             Self::List(items) => {
                 let mut out = CompactVec::with_capacity(items.len());
                 for item in items.iter() {
-                    out.push(item.clone_in());
+                    out.push(item.clone_at(depth + 1));
                 }
                 Self::List(out)
             }
             Self::Record { type_tag, fields } => {
                 let mut out = CompactVec::with_capacity(fields.len());
                 for f in fields.iter() {
-                    out.push(f.clone_in());
+                    out.push(f.clone_at(depth + 1));
                 }
                 Self::Record {
                     type_tag: type_tag.as_ref().map(|t| CompactString::from_str(t.as_str())),
@@ -477,7 +507,7 @@ impl PipelineValue {
             }
             Self::CrateSet(cs) => Self::CrateSet(cs.clone_in()),
             Self::Table(tb) => Self::Table(tb.clone_in()),
-            Self::Closure(cl) => Self::Closure(cl.clone_in()),
+            Self::Closure(cl) => Self::Closure(cl.clone_at(depth)),
             Self::EphemeralHandle { kind, label } => Self::EphemeralHandle {
                 kind: CompactString::from_str(kind.as_str()),
                 label: CompactString::from_str(label.as_str()),
@@ -487,22 +517,51 @@ impl PipelineValue {
 
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
-        match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {}
-            Self::Text(s) => s.free(),
-            Self::List(items) => items.drop_with_alloc_elems(alloc),
-            Self::Record { type_tag, fields } => {
-                type_tag.drop_with(alloc);
-                fields.drop_with_alloc_elems(alloc);
+        // A host can supply an arbitrarily deep tree, even on a rejected binding.
+        // Retain at most one unfinished container per level.
+        let mut parents = CompactVec::new();
+        let mut current = Some(self);
+        while let Some(value) = current {
+            match value {
+                Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {}
+                Self::Text(s) => s.free(),
+                Self::List(mut items) => {
+                    if let Some(child) = items.pop() {
+                        parents.push(Self::List(items));
+                        current = Some(child);
+                        continue;
+                    }
+                    items.free();
+                }
+                Self::Record { type_tag, mut fields } => {
+                    if let Some(field) = fields.pop() {
+                        field.key.free();
+                        parents.push(Self::Record { type_tag, fields });
+                        current = Some(field.value);
+                        continue;
+                    }
+                    type_tag.drop_with(alloc);
+                    fields.free();
+                }
+                Self::CrateSet(cs) => cs.free(),
+                Self::Table(tb) => tb.free(),
+                Self::Closure(mut cl) => {
+                    if let Some(cap) = cl.captures.pop() {
+                        cap.name.free();
+                        parents.push(Self::Closure(cl));
+                        current = Some(cap.value);
+                        continue;
+                    }
+                    cl.free();
+                }
+                Self::EphemeralHandle { kind, label } => {
+                    kind.free();
+                    label.free();
+                }
             }
-            Self::CrateSet(cs) => cs.free(),
-            Self::Table(tb) => tb.free(),
-            Self::Closure(cl) => cl.free(),
-            Self::EphemeralHandle { kind, label } => {
-                kind.free();
-                label.free();
-            }
+            current = parents.pop();
         }
+        parents.free();
     }
 }
 
@@ -541,6 +600,8 @@ const MAX_PIPELINE_BINDINGS: usize = 1024;
 // Leave room for the snapshot envelope, including a full-width turn and fingerprint.
 const MAX_PIPELINE_BYTES: usize = crate::MAX_SESSION_FRAME_BYTES - 256;
 const MAX_PIPELINE_DEPTH: usize = 24;
+// A decoded array may contain many small, invalid children. Grow on validation.
+const MAX_SNAPSHOT_PREALLOC: usize = 1024;
 
 fn charge_bytes(remaining: &mut usize, bytes: usize) -> bool {
     if bytes > *remaining {
@@ -1045,7 +1106,7 @@ struct ActionLogRow {
     status: CompactString,
     crates_count: i64,
     mode: CompactString,
-    wall_ms: i64,
+    wall_ms: u64,
     summary: CompactString,
     exit_code: Option<i32>,
 }
@@ -1083,7 +1144,7 @@ fn build_action_report_table(
         row.push(CellValue::Text(CompactString::from_str(entry.status.as_str())));
         row.push(CellValue::Int(entry.crates_count));
         row.push(CellValue::Text(CompactString::from_str(entry.mode.as_str())));
-        row.push(CellValue::Int(entry.wall_ms));
+        row.push(CellValue::Int(i64::try_from(entry.wall_ms).unwrap_or(i64::MAX)));
         row.push(CellValue::Text(CompactString::from_str(entry.summary.as_str())));
         row.push(match entry.exit_code {
             Some(code) => CellValue::Int(i64::from(code)),
@@ -1099,7 +1160,11 @@ fn build_action_report_table(
 fn render_tab_member(
     value: &PipelineValue,
     catalog: &WorkspaceCatalog,
+    depth: usize,
 ) -> CompactString using alloc: Alloc<'_> {
+    if depth >= MAX_PIPELINE_DEPTH {
+        return CompactString::from_str("\"pipeline value depth exceeded\"");
+    }
     if let PipelineValue::Text(s) = value {
         let mut text = CompactString::new();
         push_tab_text(&mut text, s.as_str());
@@ -1107,15 +1172,16 @@ fn render_tab_member(
     }
     // A type prefix is display syntax. A nested record occupies one Tab map.
     if let PipelineValue::Record { fields, .. } = value {
-        return render_record(None, fields.as_slice(), catalog);
+        return render_record(None, fields.as_slice(), catalog, depth);
     }
-    render_pipeline_value(value, catalog, OutputFormat::Tab)
+    render_at(value, catalog, OutputFormat::Tab, depth)
 }
 
 fn render_record(
     type_tag: Option<&CompactString>,
     fields: &[RecordField],
     catalog: &WorkspaceCatalog,
+    depth: usize,
 ) -> CompactString using alloc: Alloc<'_> {
     let mut out = CompactString::new();
     if let Some(tag) = type_tag {
@@ -1129,7 +1195,7 @@ fn render_record(
         }
         push_tab_text(&mut out, f.key.as_str());
         out.push_str(": ");
-        let vs = render_tab_member(&f.value, catalog);
+        let vs = render_tab_member(&f.value, catalog, depth + 1);
         out.push_str(vs.as_str());
         vs.free();
     }
@@ -1142,6 +1208,15 @@ pub fn render_pipeline_value(
     val: &PipelineValue,
     catalog: &WorkspaceCatalog,
     format: OutputFormat,
+) -> CompactString using alloc: Alloc<'_> {
+    render_at(val, catalog, format, 0)
+}
+
+fn render_at(
+    val: &PipelineValue,
+    catalog: &WorkspaceCatalog,
+    format: OutputFormat,
+    depth: usize,
 ) -> CompactString using alloc: Alloc<'_> {
     match val {
         PipelineValue::Null => CompactString::from_str("null"),
@@ -1178,7 +1253,7 @@ pub fn render_pipeline_value(
                 if i > 0 {
                     out.push(' ');
                 }
-                let s = render_tab_member(item, catalog);
+                let s = render_tab_member(item, catalog, depth + 1);
                 out.push_str(s.as_str());
                 s.free();
             }
@@ -1186,7 +1261,7 @@ pub fn render_pipeline_value(
             out
         }
         PipelineValue::Record { type_tag, fields } => {
-            render_record(type_tag.as_ref(), fields.as_slice(), catalog)
+            render_record(type_tag.as_ref(), fields.as_slice(), catalog, depth)
         }
         PipelineValue::Closure(cl) => {
             let mut out = CompactString::from_str("|");
@@ -2617,22 +2692,14 @@ fn decode_store_usage_query(
     for f in fields.iter() {
         match f.key.as_str() {
             "depth" => {
-                if let PipelineValue::Int(n @ 0..=16) = f.value {
-                    query.depth = n as usize;
-                } else {
-                    return Err(PipelineError::new_in(
-                        "`store.usage` `depth` must be an integer in 0..=16",
-                    ));
-                }
+                let invalid = || PipelineError::new_in("`store.usage` `depth` must be an integer in 0..=16");
+                let PipelineValue::Int(n @ 0..=16) = f.value else { return Err(invalid()) };
+                query.depth = usize::try_from(n).map_err(|_| invalid())?;
             }
             "top" => {
-                if let PipelineValue::Int(n @ 1..=256) = f.value {
-                    query.top = n as usize;
-                } else {
-                    return Err(PipelineError::new_in(
-                        "`store.usage` `top` must be an integer in 1..=256",
-                    ));
-                }
+                let invalid = || PipelineError::new_in("`store.usage` `top` must be an integer in 1..=256");
+                let PipelineValue::Int(n @ 1..=256) = f.value else { return Err(invalid()) };
+                query.top = usize::try_from(n).map_err(|_| invalid())?;
             }
             "by" => {
                 let PipelineValue::Text(s) = &f.value else {
@@ -3466,7 +3533,7 @@ fn dispatch_check_batch<H: PipelineHost>(
             status: CompactString::from_str(if exec.ok { "ok" } else { "failed" }),
             crates_count,
             mode: CompactString::from_str("check"),
-            wall_ms: exec.wall_ms as i64,
+            wall_ms: exec.wall_ms,
             summary: exec.summary,
             exit_code: Some(exec.exit_code),
         },
@@ -3515,7 +3582,7 @@ fn dispatch_build_batch<H: PipelineHost>(
             status: CompactString::from_str(if exec.ok { "ok" } else { "failed" }),
             crates_count,
             mode: mode_label,
-            wall_ms: exec.wall_ms as i64,
+            wall_ms: exec.wall_ms,
             summary: exec.summary,
             exit_code: Some(exec.exit_code),
         },
@@ -3567,7 +3634,7 @@ fn dispatch_test_batch<H: PipelineHost>(
             status: CompactString::from_str(if exec.ok { "ok" } else { "failed" }),
             crates_count,
             mode: mode_label,
-            wall_ms: exec.wall_ms as i64,
+            wall_ms: exec.wall_ms,
             summary: exec.summary,
             exit_code: Some(exec.exit_code),
         },
@@ -4031,7 +4098,7 @@ pub fn encode_session_snapshot_json(
             skipped_ephemeral += 1;
             continue;
         }
-        let Some(encoded) = encode_pipeline_value(&b.value, catalog, alloc) else {
+        let Some(encoded) = encode_pipeline_value(&b.value, catalog, alloc, 0) else {
             skipped_ephemeral += 1;
             continue;
         };
@@ -4180,7 +4247,11 @@ fn encode_pipeline_value<B: Allocator + Clone>(
     val: &PipelineValue,
     catalog: &WorkspaceCatalog,
     alloc: B,
+    depth: usize,
 ) -> Option<Value<B>> {
+    if depth >= MAX_PIPELINE_DEPTH {
+        return None;
+    }
     let mut m = Map::new_in(alloc.clone());
     match val {
         PipelineValue::Null => {
@@ -4209,7 +4280,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "list", &alloc);
             let mut list = DataVec::with_capacity_in(items.len(), alloc.clone());
             for item in items.iter() {
-                list.push(encode_pipeline_value(item, catalog, alloc.clone())?);
+                list.push(encode_pipeline_value(item, catalog, alloc.clone(), depth + 1)?);
             }
             m.insert(DataString::from_str_in("items", alloc), Value::List(list));
         }
@@ -4224,7 +4295,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 put_str(&mut fm, "k", f.key.as_str(), &alloc);
                 fm.insert(
                     DataString::from_str_in("v", alloc.clone()),
-                    encode_pipeline_value(&f.value, catalog, alloc.clone())?,
+                    encode_pipeline_value(&f.value, catalog, alloc.clone(), depth + 1)?,
                 );
                 flist.push(Value::Map(fm));
             }
@@ -4270,7 +4341,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 put_str(&mut cm, "name", cap.name.as_str(), &alloc);
                 cm.insert(
                     DataString::from_str_in("value", alloc.clone()),
-                    encode_pipeline_value(&cap.value, catalog, alloc.clone())?,
+                    encode_pipeline_value(&cap.value, catalog, alloc.clone(), depth + 1)?,
                 );
                 caps.push(Value::Map(cm));
             }
@@ -4286,7 +4357,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 if let Ok(cid_str) = core::str::from_utf8(&cid_hex) {
                     put_str(&mut cm, "code_id", cid_str, &alloc);
                 }
-                let env_hex = encode_hex_bytes(comp.env_bytes.as_slice(), alloc.clone());
+                let env_hex = encode_hex_bytes(comp.env_bytes.as_slice(), alloc.clone())?;
                 cm.insert(DataString::from_str_in("env_hex", alloc.clone()), Value::Text(env_hex));
                 cm.insert(
                     DataString::from_str_in("base_offset", alloc.clone()),
@@ -4337,7 +4408,7 @@ fn decode_pipeline_value<'a>(
             }
             4 => {
                 let items = f.cursor("items")?.list()?;
-                let mut out = CompactVec::with_capacity(items.len());
+                let mut out = CompactVec::with_capacity(items.len().min(MAX_SNAPSHOT_PREALLOC));
                 for item in items {
                     let ic = Cursor::root(item, alloc);
                     match decode_pipeline_value(&ic, catalog, depth + 1) {
@@ -4354,7 +4425,7 @@ fn decode_pipeline_value<'a>(
                 let type_tag: Option<DataString<Alloc<'_>>> = f.take_opt("type_tag")?;
                 let flist = f.cursor("fields")?.list()?;
                 let mut fields: CompactVec<RecordField> =
-                    CompactVec::with_capacity(flist.len());
+                    CompactVec::with_capacity(flist.len().min(MAX_SNAPSHOT_PREALLOC));
                 let mut keys = BTreeSet::new();
                 for item in flist {
                     let ic = Cursor::root(item, alloc);
@@ -4406,7 +4477,10 @@ fn decode_pipeline_value<'a>(
             }
             6 => {
                 let pkgs: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = f.take("packages")?;
-                let mut refs = CompactVec::with_capacity(pkgs.len());
+                if pkgs.len() > catalog.len() {
+                    return Err(c.invalid("packages", &"unknown or duplicate crate in snapshot"));
+                }
+                let mut refs = CompactVec::with_capacity(pkgs.len().min(MAX_SNAPSHOT_PREALLOC));
                 for p in pkgs.iter() {
                     refs.push(p.as_str());
                 }
@@ -4430,12 +4504,12 @@ fn decode_pipeline_value<'a>(
                     }
                 }
                 names.free();
-                let mut columns = CompactVec::with_capacity(cols_v.len());
+                let mut columns = CompactVec::with_capacity(cols_v.len().min(MAX_SNAPSHOT_PREALLOC));
                 for col in cols_v.iter() {
                     columns.push(CompactString::from_str(col.as_str()));
                 }
                 let mut rows: CompactVec<CompactVec<CellValue>> =
-                    CompactVec::with_capacity(rows_v.len());
+                    CompactVec::with_capacity(rows_v.len().min(MAX_SNAPSHOT_PREALLOC));
                 for r in rows_v {
                     let Value::List(cells_v) = r else {
                         TableValue::new(columns, rows).free();
@@ -4445,7 +4519,7 @@ fn decode_pipeline_value<'a>(
                         TableValue::new(columns, rows).free();
                         return Err(c.invalid("table.rows", &"row width must match column count"));
                     }
-                    let mut row = CompactVec::with_capacity(cells_v.len());
+                    let mut row = CompactVec::with_capacity(cells_v.len().min(MAX_SNAPSHOT_PREALLOC));
                     for cv in cells_v.iter() {
                         match value_to_cell(cv) {
                             Ok(cell) => row.push(cell),
@@ -4474,7 +4548,7 @@ fn decode_pipeline_value<'a>(
                 };
                 let comp_cursor = f.cursor_opt("compiled")?;
 
-                let mut params = CompactVec::with_capacity(params_v.len());
+                let mut params = CompactVec::with_capacity(params_v.len().min(MAX_SNAPSHOT_PREALLOC));
                 for p in params_v.iter() {
                     params.push(CompactString::from_str(p.as_str()));
                 }
@@ -4519,7 +4593,7 @@ fn decode_pipeline_value<'a>(
                         }
                     }
                 }
-                let mut using_caps = CompactVec::with_capacity(using_v.len());
+                let mut using_caps = CompactVec::with_capacity(using_v.len().min(MAX_SNAPSHOT_PREALLOC));
                 for u in using_v.iter() {
                     using_caps.push(CompactString::from_str(u.as_str()));
                 }
@@ -4539,7 +4613,7 @@ fn decode_pipeline_value<'a>(
                                 &"expected even-length hex string",
                             ));
                         };
-                        let mut cucaps = CompactVec::with_capacity(ulist.len());
+                        let mut cucaps = CompactVec::with_capacity(ulist.len().min(MAX_SNAPSHOT_PREALLOC));
                         for u in ulist.iter() {
                             cucaps.push(CompactString::from_str(u.as_str()));
                         }
@@ -4618,7 +4692,7 @@ fn value_to_cell<B: Allocator>(
         Value::Float(f) => Ok(CellValue::Float(*f)),
         Value::Text(s) => Ok(CellValue::Text(CompactString::from_str(s.as_str()))),
         Value::List(items) => {
-            let mut out = CompactVec::with_capacity(items.len());
+            let mut out = CompactVec::with_capacity(items.len().min(MAX_SNAPSHOT_PREALLOC));
             for it in items.iter() {
                 if let Value::Text(s) = it {
                     out.push(CompactString::from_str(s.as_str()));
@@ -4789,14 +4863,18 @@ fn put_str<B: Allocator + Clone>(map: &mut Map<B>, key: &str, val: &str, alloc: 
     );
 }
 
-fn encode_hex_bytes<B: Allocator>(bytes: &[u8], alloc: B) -> DataString<B> {
+fn encode_hex_bytes<B: Allocator>(bytes: &[u8], alloc: B) -> Option<DataString<B>> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = DataString::with_capacity_in(bytes.len() * 2, alloc);
+    let len = bytes.len().checked_mul(2)?;
+    if len > MAX_PIPELINE_BYTES {
+        return None;
+    }
+    let mut out = DataString::with_capacity_in(len, alloc);
     for &b in bytes {
         out.push(char::from(HEX[usize::from(b >> 4)]));
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
-    out
+    Some(out)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

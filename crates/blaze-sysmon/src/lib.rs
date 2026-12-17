@@ -1201,10 +1201,12 @@ impl<'a> MonitorState<'a> {
                     let reads = proc.disk_read_bytes.saturating_sub(prev.disk_read_bytes);
                     let writes = proc.disk_write_bytes.saturating_sub(prev.disk_write_bytes);
                     let d_disk = u128::from(reads) + u128::from(writes);
+                    // dt_ns >= 1 bounds both percentages by u64::MAX * 100,
+                    // well within finite f32 range even for multi-core usage.
                     let cpu = ((d_cpu as f64 / dt_ns as f64) * 100.0) as f32;
                     let gpu = ((d_gpu as f64 / dt_ns as f64) * 100.0) as f32;
-                    let bps = ((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
-                        .min(u128::from(u64::MAX)) as u64;
+                    let bps = u64::try_from((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
+                        .unwrap_or(u64::MAX);
                     (cpu, gpu, bps)
                 }
                 Some(_) | None => (0.0, 0.0, 0),
@@ -1412,6 +1414,9 @@ impl<'a> MonitorState<'a> {
             }
         }
 
+        path.clear();
+        state.drop_with(alloc);
+
         // 4. Build parent -> children adjacency lists and roots list.
         let mut children: Vec<Vec<usize>> = Vec::with_capacity(n);
         for _ in 0..n {
@@ -1432,16 +1437,18 @@ impl<'a> MonitorState<'a> {
 
         // 5. Compute top-down order iteratively so its reverse is a valid bottom-up post-order.
         let mut order: Vec<usize> = Vec::with_capacity(n);
-        let mut bfs_stack: Vec<usize> = Vec::with_capacity(n);
+        // Reuse the cycle walk's scratch space. Each process in the
+        // cycle-free forest enters the stack exactly once.
         for &r in roots.iter() {
-            bfs_stack.push(r);
+            path.push(r);
         }
-        while let Some(node) = bfs_stack.pop() {
+        while let Some(node) = path.pop() {
             order.push(node);
             for &child in children[node].iter() {
-                bfs_stack.push(child);
+                path.push(child);
             }
         }
+        path.drop_with(alloc);
 
         // 6. Bottom-up rollup of subtree CPU, GPU, memory, disk, threads, descendant counts, and filter visibility.
         let mut subtree_cpu: Vec<f32> = Vec::with_capacity(n);
@@ -1476,6 +1483,9 @@ impl<'a> MonitorState<'a> {
                 }
             }
         }
+
+        order.drop_with(alloc);
+        parent_idx.drop_with(alloc);
 
         // 7. Filter roots and child lists to visible nodes, and sort each sibling list by subtree values.
         let sort = self.sort;
@@ -1528,7 +1538,7 @@ impl<'a> MonitorState<'a> {
         // 8. Iterative DFS emission with clean box-drawing prefixes.
         struct DfsFrame {
             node: usize,
-            depth: usize,
+            depth: u16,
             is_last: bool,
             ancestor_mask: u64,
         }
@@ -1549,7 +1559,7 @@ impl<'a> MonitorState<'a> {
             let mut tree_prefix = String::new();
             if frame.depth > 0 {
                 // Match the 64 guide levels representable in the display mask, even for
-                // arbitrarily deep chains. Keep the full logical depth for navigation.
+                // arbitrarily deep chains. Keep depth up to the row's u16 limit.
                 for level in 0..(frame.depth - 1).min(64) {
                     if ancestor_mask & (1u64 << level) != 0 {
                         tree_prefix.push_str("│  ");
@@ -1573,7 +1583,7 @@ impl<'a> MonitorState<'a> {
             self.rows.push(ProcessRow {
                 pid: proc.pid,
                 ppid: proc.ppid,
-                depth: frame.depth.min(usize::from(u16::MAX)) as u16,
+                depth: frame.depth,
                 has_children,
                 collapsed,
                 is_last_sibling: frame.is_last,
@@ -1611,7 +1621,7 @@ impl<'a> MonitorState<'a> {
                 for (pos, &child) in node_children.iter().enumerate().rev() {
                     stack.push(DfsFrame {
                         node: child,
-                        depth: frame.depth + 1,
+                        depth: frame.depth.saturating_add(1),
                         is_last: pos + 1 == count,
                         ancestor_mask: child_mask,
                     });
@@ -1628,11 +1638,6 @@ impl<'a> MonitorState<'a> {
         subtree_mem.drop_with(alloc);
         subtree_gpu.drop_with(alloc);
         subtree_cpu.drop_with(alloc);
-        bfs_stack.drop_with(alloc);
-        order.drop_with(alloc);
-        path.drop_with(alloc);
-        state.drop_with(alloc);
-        parent_idx.drop_with(alloc);
     }
 }
 
@@ -1691,7 +1696,7 @@ fn format_u32_decimal(mut v: u32, buf: &mut [u8; 10]) -> &str {
     let mut i = buf.len();
     loop {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+        buf[i] = b'0' + u8::try_from(v % 10).expect("decimal digit fits in u8");
         v /= 10;
         if v == 0 {
             break;

@@ -68,6 +68,18 @@
         "crates/blaze-repl/src/session.rs",
         "crates/blaze-repl/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Bound nested pipeline values and snapshot allocations.",
+      "mechanism": "Cap cloning, persistence, rendering and serialization at 24 levels. Tear down values iteratively, bound snapshot and A/B preallocations, check hex and join sizes, and compute Walsh ranks and counts in u128.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/session.rs"
+      ]
     }
   ],
   "open": [],
@@ -79,6 +91,7 @@
   "conclusions": [
     "H40 static review confirmed that bare evaluation responses and wrapped session replies share bounded frame decoding (#3898).",
     "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898).",
-    "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989)."
+    "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989).",
+    "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain."
   ]
 }

@@ -752,8 +752,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             let list = &mut self.postings[term_id as usize];
             // Each pair is unique and both IDs fit in u32. Neither list contains
             // this pair yet, so each length is strictly below 2^32.
-            let doc_slot = indexed_terms.len() as u32;
-            let slot = list.len() as u32;
+            let doc_slot = u32::try_from(indexed_terms.len())
+                .expect("one slot per distinct term ID in a document");
+            let slot = u32::try_from(list.len())
+                .expect("one posting per distinct document ID for a term");
             indexed_terms.push((term_id, slot));
             list.push(Posting { doc_id, field_tf, doc_slot });
         }
@@ -842,6 +844,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     }
 
     /// Recomputes cached global PageRank authority across all indexed documents.
+    /// An empty result above the graph's working budget caches uniform authority (1.0).
     pub fn recompute_authority(&mut self) {
         self.authority = self.graph.compute_pagerank(
             self.docs.len(),
@@ -854,7 +857,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
     /// Returns the cached global PageRank authority for `doc_id` (recomputing lazily if dirty).
     pub fn authority_of(&mut self, doc_id: DocId) -> f32 {
-        if self.authority_dirty || self.authority.len() != self.docs.len() {
+        if self.authority_dirty {
             self.recompute_authority();
         }
         self.authority.get(doc_id.index()).copied().unwrap_or(1.0)
@@ -907,7 +910,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 DEFAULT_PAGERANK_EPS,
             ))
         } else {
-            if self.authority_dirty || self.authority.len() != doc_count {
+            if self.authority_dirty {
                 self.recompute_authority();
             }
             None
@@ -1070,7 +1073,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         // Fuse optional external/dense scores (both slice & callback hook).
         if let Some(ext_slice) = query.external_scores {
             let mut ext_ranked: Vec<(DocId, f32), A> =
-                Vec::with_capacity_in(ext_slice.len(), self.alloc.clone());
+                Vec::with_capacity_in(ext_slice.len().min(doc_count), self.alloc.clone());
             for &(doc_id, score) in ext_slice {
                 if !score.is_normal() || score <= 0.0 {
                     continue;

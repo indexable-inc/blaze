@@ -62,11 +62,14 @@ pub fn probe_image_size(path: &Path) -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "macos")]
+fn read_image(path: &Path) -> Option<Vec<u8>> {
+    let limit = if is_svg_path(path) { 2 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+    crate::prompt::read_limited(path, limit).ok().filter(|bytes| !bytes.is_empty())
+}
+
+#[cfg(target_os = "macos")]
 fn probe_image_size_uncached(path: &Path) -> Option<(u32, u32)> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
-        return None;
-    }
+    let bytes = read_image(path)?;
     if is_svg_path(path) {
         let text = core::str::from_utf8(&bytes).ok()?;
         return parse_svg_dims(text);
@@ -111,10 +114,11 @@ fn parse_svg_dims(svg: &str) -> Option<(u32, u32)> {
         let nums: Vec<f32> = vb
             .split(|c: char| c.is_ascii_whitespace() || c == ',')
             .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f32>().ok())
-            .collect();
-        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-            return Some((nums[2].round() as u32, nums[3].round() as u32));
+            .take(5)
+            .map(|s| s.parse::<f32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        if nums.len() == 4 && nums[2..].iter().all(|&n| n > 0.0 && n <= 16_777_216.0) {
+            return Some((nums[2].round().max(1.0) as u32, nums[3].round().max(1.0) as u32));
         }
     }
     None
@@ -176,6 +180,9 @@ mod mac_imageio {
 
     impl ImageSource {
         pub(super) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+            if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+                return None;
+            }
             let cf_data = CFData::from_bytes(bytes);
             // SAFETY: `cf_data` is a live `CFData`; `CGImageSourceCreateWithData` returns either
             // NULL or a +1 retained `CGImageSourceRef` (a `CFTypeRef`).
@@ -190,15 +197,34 @@ mod mac_imageio {
             unsafe { CGImageSourceGetCount(&self.0) }
         }
 
+        // Check the source before ImageIO allocates a decoded frame, even for tiny thumbnails.
+        pub(super) fn frame_dims(&self, index: usize) -> Option<(u32, u32)> {
+            let props = self.frame_properties(index)?;
+            let dimension = |key: &str| -> Option<u32> {
+                let value = cf_dict_get(&props, key)?.downcast::<CFNumber>().ok()?.as_f64()?;
+                if !(1.0..=16_384.0).contains(&value) || value.fract() != 0.0 {
+                    return None;
+                }
+                Some(value as u32)
+            };
+            let w = dimension("PixelWidth")?;
+            let h = dimension("PixelHeight")?;
+            (w.checked_mul(h)? <= 32 * 1024 * 1024).then_some((w, h))
+        }
+
         pub(super) fn frame_image(&self, index: usize) -> Option<CFRetained<CGImage>> {
-            if index >= self.count() {
-                return None;
-            }
+            let (w, h) = self.frame_dims(index)?;
             // SAFETY: `self.0` is a live `CGImageSourceRef`; `CGImageSourceCreateImageAtIndex`
             // returns either NULL or a +1 retained `CGImageRef`.
             unsafe {
                 let raw = CGImageSourceCreateImageAtIndex(&self.0, index, core::ptr::null())?;
-                Some(CFRetained::from_raw(raw))
+                let image = CFRetained::from_raw(raw);
+                if CGImage::width(Some(&image)) != usize::try_from(w).ok()?
+                    || CGImage::height(Some(&image)) != usize::try_from(h).ok()?
+                {
+                    return None;
+                }
+                Some(image)
             }
         }
 
@@ -260,6 +286,9 @@ mod mac_imageio {
             return None;
         }
         let src_len = stride.checked_mul(h)?;
+        if src_len > isize::MAX as usize {
+            return None;
+        }
         let mut buf = Vec::<u8>::new();
         buf.try_reserve_exact(total_bytes).ok()?;
         // SAFETY: `ctx` is still live, `data` is CoreGraphics's non-null backing
@@ -269,9 +298,8 @@ mod mac_imageio {
         if stride == row_bytes {
             buf.extend_from_slice(src);
         } else {
-            for row in 0..h {
-                let start = row * stride;
-                buf.extend_from_slice(&src[start..start + row_bytes]);
+            for row in src.chunks_exact(stride) {
+                buf.extend_from_slice(&row[..row_bytes]);
             }
         }
         drop(ctx);
@@ -391,7 +419,7 @@ mod mac_imageio {
     }
 
     pub(super) fn ct_line_glyph_ids(line: &CTLine, cap: usize) -> Vec<u16> {
-        let mut shaped_gids: Vec<u16> = Vec::with_capacity(cap);
+        let mut shaped_gids: Vec<u16> = Vec::with_capacity(cap.min(64));
         // SAFETY: `CTLine::glyph_runs` returns a `CFArray` of `CTRun` objects; each run's glyph
         // count is checked to be `1..=8`, matching the 8-element stack buffer `gbuf`.
         unsafe {
@@ -432,10 +460,7 @@ mod mac_imageio {
 fn decode_cg_image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     use mac_imageio::*;
     let src = ImageSource::from_bytes(bytes)?;
-    let img = src.frame_image(0)?;
-    let w = u32::try_from(CGImage::width(Some(&img))).ok()?;
-    let h = u32::try_from(CGImage::height(Some(&img))).ok()?;
-    if w > 0 && h > 0 { Some((w, h)) } else { None }
+    src.frame_dims(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -503,8 +528,8 @@ fn apply_circle_mask_rgba(rgba: &mut [u8], w: usize, h: usize) {
 #[cfg(target_os = "macos")]
 fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
     use mac_imageio::*;
-    let svg = std::fs::read_to_string(path).ok()?;
-    if svg.is_empty() || svg.len() > 2 * 1024 * 1024 || dst_w == 0 || dst_h == 0 {
+    let svg = String::from_utf8(read_image(path)?).ok()?;
+    if dst_w == 0 || dst_h == 0 {
         return None;
     }
     let (vb_w, vb_h) = parse_svg_dims(&svg)
@@ -519,6 +544,8 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
         .and_then(|(_, tail)| tail.split_once('>'))
         .and_then(|(_, tail)| tail.split_once("</style>"))
     {
+        // A comma-separated selector list replicates the declarations for every selector.
+        let mut css_budget = 4usize * 1024 * 1024;
         for rule in body.split('}') {
             if let Some((sel_raw, decls)) = rule.split_once('{') {
                 let mut map = HashMap::new();
@@ -530,6 +557,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                 for sel in sel_raw.split(',') {
                     let s = sel.trim();
                     if !s.is_empty() {
+                        css_budget = css_budget.checked_sub(decls.len().saturating_add(64))?;
                         css.entry(s.to_owned()).or_default().extend(map.clone());
                     }
                 }
@@ -765,7 +793,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                 label,
                                 tx * sx,
                                 dst_h as f64 - ty * sy,
-                                (fs * sy).max(8.0),
+                                (fs * sy).clamp(8.0, 1024.0),
                                 bold,
                                 col,
                                 &anchor,
@@ -859,7 +887,7 @@ fn trace_svg_path(
                 break;
             }
         }
-        if *idx == s0 { None } else { d[s0..*idx].parse::<f64>().ok() }
+        d.get(s0..*idx)?.parse::<f64>().ok().filter(|value| value.is_finite())
     };
 
     while i < len {
@@ -1231,10 +1259,7 @@ impl ImageAtlas {
             return Some(AtlasEntry { slot, anim: None });
         }
 
-        let bytes = std::fs::read(path).ok()?;
-        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
-            return None;
-        }
+        let bytes = read_image(path)?;
 
         // Fast-path: multi-frame AVIF image sequences (`avis`) decoded sequentially at 60fps via
         // macOS WebCore's built-in `dav1d` (~1.2 ms/frame vs ImageIO's O(N^2) 140-400 ms/frame!).
@@ -1349,7 +1374,7 @@ impl ImageAtlas {
         now_ms: u64,
         viewport_h: f32,
     ) -> (Vec<GlyphInst>, bool) {
-        let mut out = Vec::with_capacity(quads.len());
+        let mut out = Vec::with_capacity(quads.len().min(4096));
         let mut any_anim = false;
         let inv = 1.0 / IMAGE_ATLAS_SIZE as f32;
         for q in quads {

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cli-spec",
   "status": "clean",
-  "wave": 1,
+  "wave": 3,
   "last_pr": 3898,
   "fixed": [
     {
@@ -26,6 +26,16 @@
       "files": [
         "crates/blaze-cli-spec/src/remote.rs"
       ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Check completion sizing and preserve encoded text.",
+      "mechanism": "Remove excess reservation, check completion capacity arithmetic and use lossless Unicode and encoding conversions.",
+      "files": [
+        "crates/blaze-cli-spec/src/help_doc.rs",
+        "crates/blaze-cli-spec/src/remote.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
     "notes": "Cache, completion and provider parsers share the CLI spec model and leave I/O to drivers."
   },
   "conclusions": [
-    "The v2 cache regression checks every truncated prefix, including cuts between complete rows (#3898)."
+    "The v2 cache regression checks every truncated prefix, including cuts between complete rows (#3898).",
+    "H190 verified the 64-level JSON recursion cap. No P0 or P1 findings remain."
   ]
 }
