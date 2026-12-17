@@ -33,9 +33,7 @@ use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in, write_into,
 };
 use blaze_own::cap::{CompactString, CompactVec, String};
-use blaze_own::{
-    Alloc, DropWith, FixedString, String as DataString, Vec as DataVec, format_in, format_into,
-};
+use blaze_own::{Alloc, DropWith, FixedString, String as DataString, Vec as DataVec};
 use blaze_repl::{EvalDiagnostic, EvalResponse, ReplEdition};
 
 #[cfg(test)]
@@ -230,10 +228,12 @@ impl McpCore {
         let frame = strip_line_ending(line);
 
         if frame.len() > MAX_MESSAGE_BYTES {
-            let msg = format_in!(
+            let msg = blaze_own::text::format(
                 alloc,
-                "frame exceeds MAX_MESSAGE_BYTES ({} > {MAX_MESSAGE_BYTES})",
-                frame.len()
+                core::format_args!(
+                    "frame exceeds MAX_MESSAGE_BYTES ({} > {MAX_MESSAGE_BYTES})",
+                    frame.len()
+                ),
             );
             return Step::Reply(encode_error_message(None, ERR_INVALID_REQUEST, msg));
         }
@@ -246,7 +246,7 @@ impl McpCore {
         let value = match read_in(frame, limits, alloc) {
             Ok(v) => v,
             Err(err) => {
-                let msg = format_in!(alloc, "parse error: {err}");
+                let msg = blaze_own::text::format(alloc, core::format_args!("parse error: {err}"));
                 return Step::Reply(encode_error_message(None, ERR_PARSE, msg));
             }
         };
@@ -283,9 +283,9 @@ impl McpCore {
         // Reject unknown top-level envelope keys strictly.
         for (k, _) in map.iter() {
             if !matches!(k, "jsonrpc" | "id" | "method" | "params") {
-                let msg = format_in!(
+                let msg = blaze_own::text::format(
                     alloc,
-                    "invalid request: unexpected envelope field `{k}`"
+                    core::format_args!("invalid request: unexpected envelope field `{k}`"),
                 );
                 let reply = encode_error_message(id.as_ref(), ERR_INVALID_REQUEST, msg);
                 id.drop_with(alloc);
@@ -412,9 +412,9 @@ impl McpCore {
                     if let Value::Map(pm) = p {
                         for (k, value) in pm.iter() {
                             if !matches!(k, "cursor" | "_meta") {
-                                let msg = format_in!(
+                                let msg = blaze_own::text::format(
                                     alloc,
-                                    "invalid params: unexpected field `{k}` in tools/list"
+                                    core::format_args!("invalid params: unexpected field `{k}` in tools/list"),
                                 );
                                 let reply =
                                     encode_error_message(Some(&req_id), ERR_INVALID_PARAMS, msg);
@@ -448,7 +448,7 @@ impl McpCore {
             }
             "tools/call" => self.handle_tools_call(req_id, params),
             other => {
-                let msg = format_in!(alloc, "method not found: `{other}`");
+                let msg = blaze_own::text::format(alloc, core::format_args!("method not found: `{other}`"));
                 let reply = encode_error_message(Some(&req_id), ERR_METHOD_NOT_FOUND, msg);
                 req_id.free();
                 Step::Reply(reply)
@@ -473,9 +473,9 @@ impl McpCore {
 
         for (k, _) in pm.iter() {
             if !matches!(k, "name" | "arguments" | "_meta") {
-                let msg = format_in!(
+                let msg = blaze_own::text::format(
                     alloc,
-                    "invalid params: unexpected field `{k}` in tools/call"
+                    core::format_args!("invalid params: unexpected field `{k}` in tools/call"),
                 );
                 let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
                 id.free();
@@ -507,9 +507,9 @@ impl McpCore {
             "blaze_eval" => decode_eval_tool_call(id, args_val, &mut self.initial_edition),
             "blaze_rpc" => decode_rpc_tool_call(id, args_val),
             other => {
-                let msg = format_in!(
+                let msg = blaze_own::text::format(
                     alloc,
-                    "unknown tool `{other}` (expected `blaze_eval` or `blaze_rpc`)"
+                    core::format_args!("unknown tool `{other}` (expected `blaze_eval` or `blaze_rpc`)"),
                 );
                 let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
                 id.free();
@@ -550,7 +550,7 @@ fn decode_eval_tool_call<'a>(
             Step::CallEval { id, code: CompactString::from_str(code), reset, edition }
         }
         Err(err) => {
-            let msg = format_in!(alloc, "invalid `blaze_eval` arguments: {err}");
+            let msg = blaze_own::text::format(alloc, core::format_args!("invalid `blaze_eval` arguments: {err}"));
             let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             Step::Reply(reply)
@@ -574,9 +574,9 @@ fn decode_rpc_tool_call<'a>(
 
     for (k, _) in args_map.iter() {
         if k != "request" {
-            let msg = format_in!(
+            let msg = blaze_own::text::format(
                 alloc,
-                "invalid `blaze_rpc` arguments: unexpected field `{k}` (only `request` is allowed)"
+                core::format_args!("invalid `blaze_rpc` arguments: unexpected field `{k}` (only `request` is allowed)"),
             );
             let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
@@ -597,7 +597,7 @@ fn decode_rpc_tool_call<'a>(
     match Cursor::root(req_val, alloc).get::<Request<Alloc<'a>>>() {
         Ok(request) => Step::CallRpc { id, request },
         Err(err) => {
-            let msg = format_in!(alloc, "invalid `blaze_rpc` request: {err}");
+            let msg = blaze_own::text::format(alloc, core::format_args!("invalid `blaze_rpc` request: {err}"));
             let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             Step::Reply(reply)
@@ -637,7 +637,7 @@ fn encode_result_body<A: Allocator>(
 ) -> String using alloc: Alloc<'_> {
     let mut out = DataString::from_str_in(r#"{"id":"#, alloc);
     if let Err(err) = write_into(&id.to_value(alloc), &mut out, JsonWriteOptions::COMPACT) {
-        let msg = format_in!(alloc, "cannot encode request ID: {err}");
+        let msg = blaze_own::text::format(alloc, core::format_args!("cannot encode request ID: {err}"));
         return encode_error_message(None, ERR_INTERNAL, msg);
     }
     out.push_str(r#","jsonrpc":"2.0","result":"#);
@@ -645,7 +645,7 @@ fn encode_result_body<A: Allocator>(
         out.push_str(r#"{"content":[{"text":"#);
         let message = Value::Text(DataString::from_str_in(text, alloc));
         if let Err(err) = write_into(&message, &mut out, JsonWriteOptions::COMPACT) {
-            let msg = format_in!(alloc, "cannot encode tool text: {err}");
+            let msg = blaze_own::text::format(alloc, core::format_args!("cannot encode tool text: {err}"));
             return encode_error_message(Some(id), ERR_INTERNAL, msg);
         }
         out.push_str(r#","type":"text"}],"isError":"#);
@@ -653,7 +653,7 @@ fn encode_result_body<A: Allocator>(
         out.push_str(r#","structuredContent":"#);
     }
     if let Err(err) = write_into(body, &mut out, JsonWriteOptions::COMPACT) {
-        let msg = format_in!(alloc, "cannot encode result: {err}");
+        let msg = blaze_own::text::format(alloc, core::format_args!("cannot encode result: {err}"));
         return encode_error_message(Some(id), ERR_INTERNAL, msg);
     }
     if tool.is_some() {
@@ -1134,7 +1134,7 @@ pub fn format_rpc_summary_in<A: Allocator>(resp: &Response<A>) -> String using a
             // driver's isError decision even when the child also printed stdout.
             if *exit_code != 0 {
                 let mut status = FixedString::<{ "failed (exit_code=-2147483648)".len() }>::new();
-                format_into!(&mut status, "failed (exit_code={exit_code})");
+                blaze_own::text::format_into(&mut status, core::format_args!("failed (exit_code={exit_code})"));
                 out.push_str(status.as_str());
                 if !diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
                     for field in [stderr, tab, stdout] {

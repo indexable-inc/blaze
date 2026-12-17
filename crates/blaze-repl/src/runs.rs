@@ -841,7 +841,10 @@ pub fn parse_kpis_table(
             Ok(v) => v,
             Err(err) => {
                 TableValue::new(columns, rows).free();
-                let detail = blaze_own::format_in!(alloc, "failed to parse KPI ledger `{path}`: {err}");
+                let detail = blaze_own::text::format(
+                    alloc,
+                    core::format_args!("failed to parse KPI ledger `{path}`: {err}"),
+                );
                 return Err(CompactString::from_str(detail.as_str()));
             }
         };

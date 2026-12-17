@@ -2192,7 +2192,7 @@ pub(crate) fn push_f64(
     if write!(&mut sb, "{val}").is_ok() {
         out.push_str(sb.as_str());
     } else {
-        let decimal = blaze_own::format_in!(alloc, "{val}");
+        let decimal = blaze_own::text::format(alloc, core::format_args!("{val}"));
         out.push_str(decimal.as_str());
     }
 }

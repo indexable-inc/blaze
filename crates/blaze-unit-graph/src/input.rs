@@ -231,9 +231,18 @@ impl<'a> Package<'a> {
                     // Keep the reference in the source identity that resolution and its digest share.
                     let url = match reference {
                         GitRef::DefaultBranch => own(url),
-                        GitRef::Branch(value) => blaze_own::format_in!(alloc, "{url}?branch={value}"),
-                        GitRef::Tag(value) => blaze_own::format_in!(alloc, "{url}?tag={value}"),
-                        GitRef::Rev(value) => blaze_own::format_in!(alloc, "{url}?rev={value}"),
+                        GitRef::Branch(value) => blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{url}?branch={value}"),
+                        ),
+                        GitRef::Tag(value) => blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{url}?tag={value}"),
+                        ),
+                        GitRef::Rev(value) => blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{url}?rev={value}"),
+                        ),
                     };
                     DepSource::Git { url }
                 }

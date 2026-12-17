@@ -195,7 +195,10 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             // 20 bytes: never alias a SHA-256 checkout to its SHA-1-sized prefix.
             if let plan::PlanRefused::Commit { line, name } = why {
                 return SourceError::Plan {
-                    why: blaze_own::format_in!(alloc, "Cargo.lock line {line}, package {name}: the pack store requires a SHA-1 Git commit and cannot fetch SHA-256 repositories"),
+                    why: blaze_own::text::format(
+                        alloc,
+                        core::format_args!("Cargo.lock line {line}, package {name}: the pack store requires a SHA-1 Git commit and cannot fetch SHA-256 repositories"),
+                    ),
                 };
             }
             SourceError::Plan { why: shown(&why, alloc) }
@@ -205,12 +208,18 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         let mut git: Scratch<'a, (Oid, u32)> = scratch(alloc);
         for (at, unit) in plan.units.iter().enumerate() {
             let at = u32::try_from(at).map_err(|error| SourceError::Plan {
-                why: blaze_own::format_in!(alloc, "fetch unit index {at} exceeds u32: {error}"),
+                why: blaze_own::text::format(
+                    alloc,
+                    core::format_args!("fetch unit index {at} exceeds u32: {error}"),
+                ),
             })?;
             match unit {
                 plan::Unit::Crate { package, .. } => {
                     let slot = place.as_mut_slice().get_mut(package.index()).ok_or_else(|| SourceError::Plan {
-                        why: blaze_own::format_in!(alloc, "fetch unit {at} references invalid lock ID {}", package.0),
+                        why: blaze_own::text::format(
+                            alloc,
+                            core::format_args!("fetch unit {at} references invalid lock ID {}", package.0),
+                        ),
                     })?;
                     *slot = Where::Unit(at);
                 }
@@ -226,13 +235,22 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
                 // skip can carry the very same OID as a planned HTTPS package.
                 if plan::repo_url(url.as_str()) {
                     let oid = Oid::parse_hex(commit.as_bytes()).ok_or_else(|| SourceError::Plan {
-                        why: blaze_own::format_in!(alloc, "{}: pack store cannot represent Git commit {commit}", p.name),
+                        why: blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{}: pack store cannot represent Git commit {commit}", p.name),
+                        ),
                     })?;
                     let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).map_err(|position| SourceError::Plan {
-                        why: blaze_own::format_in!(alloc, "{}: fetch plan omitted Git commit {commit} at position {position}", p.name),
+                        why: blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{}: fetch plan omitted Git commit {commit} at position {position}", p.name),
+                        ),
                     })?;
                     let (_, at) = git.get(i).ok_or_else(|| SourceError::Plan {
-                        why: blaze_own::format_in!(alloc, "{}: invalid plan index for Git commit {commit}", p.name),
+                        why: blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{}: invalid plan index for Git commit {commit}", p.name),
+                        ),
                     })?;
                     *slot = Where::Unit(*at);
                 }
@@ -329,7 +347,7 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
     id: LockId,
 ) -> Result<(usize, PackView<'b>, &'l LockPackage<'a>), SourceError<'a>> {
     let (p, location) = lock.get_package(id).zip(place.get(id.index())).ok_or_else(|| SourceError::Plan {
-        why: blaze_own::format_in!(alloc, "invalid lock ID {}", id.0),
+        why: blaze_own::text::format(alloc, core::format_args!("invalid lock ID {}", id.0)),
     })?;
     let version = version_text(p, alloc);
     let at = match *location {
@@ -402,10 +420,16 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
         }
         Some(plan::Unit::Git { commit, .. }) => {
             let at = commits.binary_search_by_key(commit, |c| c.commit).map_err(|position| SourceError::Plan {
-                why: blaze_own::format_in!(alloc, "{name}: source index omitted Git commit {commit} at position {position}"),
+                why: blaze_own::text::format(
+                    alloc,
+                    core::format_args!("{name}: source index omitted Git commit {commit} at position {position}"),
+                ),
             })?;
             let state = commits.get_mut(at).ok_or_else(|| SourceError::Plan {
-                why: blaze_own::format_in!(alloc, "{name}: invalid source index for Git commit {commit}"),
+                why: blaze_own::text::format(
+                    alloc,
+                    core::format_args!("{name}: invalid source index for Git commit {commit}"),
+                ),
             })?;
             let (package, dir) = git_package(state, &view, name, &version, alloc)?;
             if let Some(slot) = dirs.get_mut(id.index()) {
@@ -439,7 +463,10 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         c.scan = Some(entries);
     }
     let invalid_scan = || SourceError::Plan {
-        why: blaze_own::format_in!(alloc, "{name} {version}: inconsistent Git manifest index"),
+        why: blaze_own::text::format(
+            alloc,
+            core::format_args!("{name} {version}: inconsistent Git manifest index"),
+        ),
     };
     let scanned = c.scan.as_ref().ok_or_else(invalid_scan)?.as_slice();
     let index = c.by_name.entry(own(name, alloc)).or_insert_with(|| NestedVersions {
@@ -608,11 +635,11 @@ fn own<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
 }
 
 pub(crate) fn version_text<'a>(package: &LockPackage<'_>, alloc: Alloc<'a>) -> Text<'a> {
-    blaze_own::format_in!(alloc, "{}", package.version)
+    blaze_own::text::format(alloc, core::format_args!("{}", package.version))
 }
 
 fn shown<'a, T: blaze_text::Show + Clone>(value: &T, alloc: Alloc<'a>) -> Text<'a> {
-    blaze_own::format_in!(alloc, "{}", blaze_text::Shown(value.clone()))
+    blaze_own::text::format(alloc, core::format_args!("{}", blaze_text::Shown(value.clone())))
 }
 
 #[test]

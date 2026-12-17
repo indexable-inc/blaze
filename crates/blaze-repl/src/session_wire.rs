@@ -304,7 +304,7 @@ pub fn encode_session_request(
             Ok(CompactString::from_str(s.as_str()))
         }
         Err(err) => Err(CompactString::from_str(
-            blaze_own::format_in!(alloc, "cannot encode session request: {err}").as_str(),
+            blaze_own::text::format(alloc, core::format_args!("cannot encode session request: {err}")).as_str(),
         )),
     }
 }
@@ -315,7 +315,7 @@ pub fn decode_session_request(
 ) -> Result<SessionRequest, CompactString> using alloc: Alloc<'_> {
     let frame = session_line(frame)?;
     let val = read_frame(frame, 1).map_err(|err| {
-        CompactString::from_str(blaze_own::format_in!(alloc, "{err}").as_str())
+        CompactString::from_str(blaze_own::text::format(alloc, core::format_args!("{err}")).as_str())
     })?;
     let cursor = Cursor::root(&val, alloc);
     let mut built: Option<SessionRequest> = None;
@@ -364,7 +364,7 @@ pub fn decode_session_request(
             if let Some(req) = built {
                 req.free();
             }
-            let rendered = blaze_own::format_in!(alloc, "{err}");
+            let rendered = blaze_own::text::format(alloc, core::format_args!("{err}"));
             Err(CompactString::from_str(rendered.as_str()))
         }
     }
@@ -439,7 +439,7 @@ pub fn encode_session_reply(
             Ok(CompactString::from_str(s.as_str()))
         }
         Err(err) => Err(CompactString::from_str(
-            blaze_own::format_in!(alloc, "cannot encode session reply: {err}").as_str(),
+            blaze_own::text::format(alloc, core::format_args!("cannot encode session reply: {err}")).as_str(),
         )),
     }
 }
@@ -450,7 +450,7 @@ pub fn decode_session_reply(
 ) -> Result<SessionReply, CompactString> using alloc: Alloc<'_> {
     let frame = session_line(frame)?;
     let val = read_frame(frame, 4).map_err(|err| {
-        CompactString::from_str(blaze_own::format_in!(alloc, "{err}").as_str())
+        CompactString::from_str(blaze_own::text::format(alloc, core::format_args!("{err}")).as_str())
     })?;
     let cursor = Cursor::root(&val, alloc);
     let mut built: Option<SessionReply> = None;
@@ -484,7 +484,7 @@ pub fn decode_session_reply(
             if let Some(reply) = built {
                 reply.free();
             }
-            let rendered = blaze_own::format_in!(alloc, "{err}");
+            let rendered = blaze_own::text::format(alloc, core::format_args!("{err}"));
             Err(CompactString::from_str(rendered.as_str()))
         }
     }

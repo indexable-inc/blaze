@@ -76,6 +76,15 @@
         "crates/blaze-causal/src/graph.rs",
         "crates/blaze-causal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace format_into! in the Parquet writer.",
+      "mechanism": "Pass core::format_args! to blaze_own::text::format_into for all three writes.",
+      "files": [
+        "crates/blaze-causal/src/parquet.rs"
+      ]
     }
   ],
   "open": [],
@@ -91,6 +100,7 @@
     "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran.",
     "H312 safe-by-default audit hardened graph.rs, parquet.rs, and tab.rs with zero Stage-0 traps (static review only).",
     "H373 migrated scratch storage while preserving graph and serialization interfaces.",
-    "H441. Already on blaze-2026.11 with no macro_rules definitions or numeric casts. Kept CausalGraph::shortest_path_to for blaze-cli/src/engine_why.rs and write_causal_parquet for blaze-cli/src/engine_check.rs and engine_why.rs. The default writer still returns the codec buffer directly."
+    "H441. Already on blaze-2026.11 with no macro_rules definitions or numeric casts. Kept CausalGraph::shortest_path_to for blaze-cli/src/engine_why.rs and write_causal_parquet for blaze-cli/src/engine_check.rs and engine_why.rs. The default writer still returns the codec buffer directly.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 3 -> 0."
   ]
 }

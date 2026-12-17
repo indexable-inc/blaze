@@ -1,6 +1,8 @@
 //! Site rendering substitutes a local fragment for rejected links.
 
-use bstd::safety::SafeUrl;
+#![expect(blaze::std_use, reason = "SafeUrl is a pure validator from Blaze's std::safety")]
+
+use std::safety::SafeUrl;
 
 pub(crate) fn safe_href(href: &str) -> &str {
     match SafeUrl::parse(href) {
