@@ -1258,7 +1258,7 @@ fn feed_cfg_attrs(
 
 /// Feeds a terminated `#[cfg]` / `#[cfg_attr]` slot into `feed`.
 fn feed_cfg_slot(text: &str, range: Range, feed: &mut impl FnMut(&[u8])) using alloc: Alloc<'_> {
-    let _ = feed_cfg_attrs(text, range, feed);
+    feed_cfg_attrs(text, range, feed);
     feed(&[0]);
 }
 
@@ -3537,7 +3537,7 @@ fn skip_balanced_delim(
 fn is_global_builtin_derive_list(args: &str) -> bool {
     let mut cursor = 0usize;
     let mut any = false;
-    while let Some((first_kind, first_s, first_e)) = next_non_trivia(args, &mut cursor) {
+    while let Some((first_kind, _, first_e)) = next_non_trivia(args, &mut cursor) {
         if first_kind == TokenKind::Comma {
             continue;
         }
@@ -3565,7 +3565,7 @@ fn is_global_builtin_derive_list(args: &str) -> bool {
         let mut last_seg = root_w;
         let mut segs = 1u32;
         loop {
-            let Some((k, s, e)) = next_non_trivia(args, &mut cursor) else {
+            let Some((k, _, e)) = next_non_trivia(args, &mut cursor) else {
                 break;
             };
             match k {
@@ -3590,16 +3590,12 @@ fn is_global_builtin_derive_list(args: &str) -> bool {
                     | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
                     | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar | TokenKind::Or
                     | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                    | group_tokens!() => {
-                    let _ = s;
-                    return false;
-                }
+                    | group_tokens!() => return false,
             }
         }
         if segs < 2 || BUILTIN_DERIVES.binary_search(&last_seg).is_err() {
             return false;
         }
-        let _ = first_s;
     }
     any
 }

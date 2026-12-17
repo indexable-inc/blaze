@@ -153,7 +153,9 @@ impl CheckedReprArgs {
     }
 
     pub fn merge_str(&mut self, args: &str) -> Result<(), ReprArgError> {
-        u32::try_from(args.len()).map_err(|_| ReprArgError::MalformedList)?;
+        if u32::try_from(args.len()).is_err() {
+            return Err(ReprArgError::MalformedList);
+        }
         self.merge_tokens(words(args))
     }
 

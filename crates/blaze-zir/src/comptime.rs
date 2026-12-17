@@ -56,14 +56,14 @@ pub fn synthesize_struct_slab(
         ZirFile::empty(edition, extensions),
         move |f: ZirFile| f.drop_with(alloc),
     );
-    file.line_starts.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
     let fields = arena.synthesized_fields(entry);
-    let field_count = u32::try_from(fields.len()).map_err(|_| ParseError::TooLarge)?;
+    let field_count = u32::try_from(fields.len()).map_err(ParseError::size_limit)?;
     let total_insts = 1u32.checked_add(field_count).ok_or(ParseError::TooLarge)?;
 
     let mut topology = BpTreeBuilder::new();
-    topology.open().map_err(|_| ParseError::BadExpansion("synthesized struct topology open"))?;
+    topology.open().map_err(ParseError::topology)?;
 
     // Struct item (item 0, instruction 0).
     let struct_name_ptr = push_zir_name_with_detail(&mut file, struct_name, entry.repr.as_str())?;
@@ -86,14 +86,14 @@ pub fn synthesize_struct_slab(
     // Child fields (items 1..=field_count, instructions 1..=field_count).
     let mut ty_buf = crate::scratch::vector::<u8>(alloc);
     for (idx, field) in fields.iter().enumerate() {
-        let field_item = u32::try_from(idx + 1).map_err(|_| ParseError::TooLarge)?;
-        topology.open().map_err(|_| ParseError::BadExpansion("synthesized field topology open"))?;
-        topology.close().map_err(|_| ParseError::BadExpansion("synthesized field topology close"))?;
+        let field_item = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
+        topology.open().map_err(ParseError::topology)?;
+        topology.close().map_err(ParseError::topology)?;
 
         ty_buf.clear();
         arena
             .format_type_name(field.ty, &mut ty_buf)
-            .map_err(|_| ParseError::TooLarge)?;
+            .map_err(ParseError::allocation)?;
         let ty_spelling = core::str::from_utf8(ty_buf.as_slice()).map_err(ParseError::Utf8)?;
         let fname = arena.str_at(field.name);
         let fname_ptr = push_zir_name_with_detail(&mut file, fname, ty_spelling)?;
@@ -119,13 +119,13 @@ pub fn synthesize_struct_slab(
         )?;
     }
 
-    topology.close().map_err(|_| ParseError::BadExpansion("synthesized struct topology close"))?;
-    let tree = topology.finish().map_err(|_| ParseError::BadExpansion("synthesized struct topology finish"))?;
-    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(|_| ParseError::TooLarge)?;
+    topology.close().map_err(ParseError::topology)?;
+    let tree = topology.finish().map_err(ParseError::topology)?;
+    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
 
     file.view()
         .validate()
-        .map_err(|_| ParseError::BadExpansion("synthesized struct slab failed ZirView::validate"))?;
+        .map_err(ParseError::record)?;
     let finished = LinearGuard::dismiss(file);
     Ok(ZirSlab { file: finished })
 }
@@ -143,14 +143,14 @@ pub fn expand_impl_for_to_slab(
         ZirFile::empty(edition, extensions),
         move |f: ZirFile| f.drop_with(alloc),
     );
-    file.line_starts.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
     let items = expanded.items();
-    let count = u32::try_from(items.len()).map_err(|_| ParseError::TooLarge)?;
+    let count = u32::try_from(items.len()).map_err(ParseError::size_limit)?;
     let total_insts = 1u32.checked_add(count).ok_or(ParseError::TooLarge)?;
 
     let mut topology = BpTreeBuilder::new();
-    topology.open().map_err(|_| ParseError::BadExpansion("expanded impl topology open"))?;
+    topology.open().map_err(ParseError::topology)?;
 
     let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
     let impl_data = u64::from(u16::from(K::IMPL)) | (u64::from(total_insts) << 32);
@@ -159,7 +159,7 @@ pub fn expand_impl_for_to_slab(
     // Commit to the full receiver spelling, including its generic arguments.
     let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
     key.update(&[crate::syntax::edition_byte(edition), extensions.bits()]);
-    let name_len = u64::try_from(impl_target_name.len()).map_err(|_| ParseError::TooLarge)?;
+    let name_len = u64::try_from(impl_target_name.len()).map_err(ParseError::size_limit)?;
     key.update(&name_len.to_le_bytes());
     key.update(impl_target_name.as_bytes());
     key.update(&expanded.digest());
@@ -175,9 +175,9 @@ pub fn expand_impl_for_to_slab(
     )?;
 
     for (idx, item) in items.iter().enumerate() {
-        let child_idx = u32::try_from(idx + 1).map_err(|_| ParseError::TooLarge)?;
-        topology.open().map_err(|_| ParseError::BadExpansion("expanded assoc topology open"))?;
-        topology.close().map_err(|_| ParseError::BadExpansion("expanded assoc topology close"))?;
+        let child_idx = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
+        topology.open().map_err(ParseError::topology)?;
+        topology.close().map_err(ParseError::topology)?;
 
         let name = expanded.item_name(item);
         let body_snippet = expanded.str_at(item.body_snippet);
@@ -211,13 +211,13 @@ pub fn expand_impl_for_to_slab(
         )?;
     }
 
-    topology.close().map_err(|_| ParseError::BadExpansion("expanded impl topology close"))?;
-    let tree = topology.finish().map_err(|_| ParseError::BadExpansion("expanded impl topology finish"))?;
-    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(|_| ParseError::TooLarge)?;
+    topology.close().map_err(ParseError::topology)?;
+    let tree = topology.finish().map_err(ParseError::topology)?;
+    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
 
     file.view()
         .validate()
-        .map_err(|_| ParseError::BadExpansion("expanded impl slab failed ZirView::validate"))?;
+        .map_err(ParseError::record)?;
     let finished = LinearGuard::dismiss(file);
     Ok(ZirSlab { file: finished })
 }
@@ -736,30 +736,30 @@ fn push_zir_name_with_detail(
     name: &str,
     detail: &str,
 ) -> Result<u32, ParseError> using alloc: Alloc<'_> {
-    let name_start = u32::try_from(file.strings.len()).map_err(|_| ParseError::TooLarge)?;
-    let name_len = u32::try_from(name.len()).map_err(|_| ParseError::TooLarge)?;
+    let name_start = u32::try_from(file.strings.len()).map_err(ParseError::size_limit)?;
+    let name_len = u32::try_from(name.len()).map_err(ParseError::size_limit)?;
     let detail_start = name_start.checked_add(name_len).ok_or(ParseError::TooLarge)?;
-    let detail_len = u32::try_from(detail.len()).map_err(|_| ParseError::TooLarge)?;
+    let detail_len = u32::try_from(detail.len()).map_err(ParseError::size_limit)?;
     detail_start.checked_add(detail_len).ok_or(ParseError::TooLarge)?;
-    let ptr = u32::try_from(file.extra.len()).map_err(|_| ParseError::TooLarge)?;
+    let ptr = u32::try_from(file.extra.len()).map_err(ParseError::size_limit)?;
     ptr.checked_add(4).ok_or(ParseError::TooLarge)?;
-    file.strings.try_extend_from_slice(name.as_bytes()).map_err(|_| ParseError::TooLarge)?;
-    file.strings.try_extend_from_slice(detail.as_bytes()).map_err(|_| ParseError::TooLarge)?;
+    file.strings.try_extend_from_slice(name.as_bytes()).map_err(ParseError::allocation)?;
+    file.strings.try_extend_from_slice(detail.as_bytes()).map_err(ParseError::allocation)?;
     file.extra.try_extend_from_slice(&[name_start, name_len, detail_start, detail_len])
-        .map_err(|_| ParseError::TooLarge)?;
+        .map_err(ParseError::allocation)?;
     Ok(ptr)
 }
 
 fn push_synth_inst(file: &mut ZirFile, tag: ZirTag, flag: u8, data: u64, item: u32) -> Result<(), ParseError>
 using alloc: Alloc<'_>
 {
-    file.tags.try_push(tag.byte()).map_err(|_| ParseError::TooLarge)?;
-    file.flags.try_push(flag).map_err(|_| ParseError::TooLarge)?;
-    file.data.try_push(data).map_err(|_| ParseError::TooLarge)?;
-    file.inst_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
-    file.inst_item.try_push(item).map_err(|_| ParseError::TooLarge)?;
-    file.inst_span_delta.try_push(0).map_err(|_| ParseError::TooLarge)?;
-    file.inst_span_delta.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    file.tags.try_push(tag.byte()).map_err(ParseError::refused)?;
+    file.flags.try_push(flag).map_err(ParseError::refused)?;
+    file.data.try_push(data).map_err(ParseError::refused)?;
+    file.inst_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(ParseError::refused)?;
+    file.inst_item.try_push(item).map_err(ParseError::refused)?;
+    file.inst_span_delta.try_push(0).map_err(ParseError::refused)?;
+    file.inst_span_delta.try_push(0).map_err(ParseError::refused)?;
     Ok(())
 }
 
@@ -774,20 +774,20 @@ fn push_synth_item(
     insts: RangeU32,
     hash: [u8; 32],
 ) -> Result<(), ParseError> using alloc: Alloc<'_> {
-    file.item_kind.try_push(kind.byte()).map_err(|_| ParseError::TooLarge)?;
-    file.item_flags.try_push(0).map_err(|_| ParseError::TooLarge)?;
-    file.item_metadata.try_push(metadata).map_err(|_| ParseError::TooLarge)?;
-    file.item_parent.try_push(parent).map_err(|_| ParseError::TooLarge)?;
-    file.item_name.try_push(name_ptr).map_err(|_| ParseError::TooLarge)?;
-    file.item_disambig.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    file.item_kind.try_push(kind.byte()).map_err(ParseError::refused)?;
+    file.item_flags.try_push(0).map_err(ParseError::refused)?;
+    file.item_metadata.try_push(metadata).map_err(ParseError::refused)?;
+    file.item_parent.try_push(parent).map_err(ParseError::refused)?;
+    file.item_name.try_push(name_ptr).map_err(ParseError::refused)?;
+    file.item_disambig.try_push(0).map_err(ParseError::refused)?;
     let body = insts.start.checked_add(1).ok_or(ParseError::TooLarge)?;
-    file.item_sig_range.try_push(RangeU32 { start: insts.start, end: body }).map_err(|_| ParseError::TooLarge)?;
-    file.item_body_range.try_push(RangeU32 { start: body, end: insts.end }).map_err(|_| ParseError::TooLarge)?;
-    file.item_sig_hash.try_push(hash).map_err(|_| ParseError::TooLarge)?;
-    file.item_body_hash.try_push(hash).map_err(|_| ParseError::TooLarge)?;
-    file.item_file_starts.try_push(file.source_len).map_err(|_| ParseError::TooLarge)?;
-    file.item_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
-    file.item_sig_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
+    file.item_sig_range.try_push(RangeU32 { start: insts.start, end: body }).map_err(ParseError::refused)?;
+    file.item_body_range.try_push(RangeU32 { start: body, end: insts.end }).map_err(ParseError::refused)?;
+    file.item_sig_hash.try_push(hash).map_err(ParseError::refused)?;
+    file.item_body_hash.try_push(hash).map_err(ParseError::refused)?;
+    file.item_file_starts.try_push(file.source_len).map_err(ParseError::refused)?;
+    file.item_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(ParseError::refused)?;
+    file.item_sig_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(ParseError::refused)?;
     Ok(())
 }
 
@@ -801,7 +801,7 @@ fn derive_child_hash(
     let mut h = Hasher::new_derive_key(domain);
     h.update(parent_key);
     h.update(&index.to_le_bytes());
-    let name_len = u64::try_from(name.len()).map_err(|_| ParseError::TooLarge)?;
+    let name_len = u64::try_from(name.len()).map_err(ParseError::size_limit)?;
     h.update(&name_len.to_le_bytes());
     h.update(name.as_bytes());
     h.update(ty_key);

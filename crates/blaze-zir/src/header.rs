@@ -218,7 +218,9 @@ pub fn impl_header<'t, 'a>(
     text: &'t str,
     edition: Edition,
 ) -> Result<ImplHeader<'t, 'a>, HeaderError> using alloc: Alloc<'a> {
-    u32::try_from(text.len()).map_err(|_| HeaderError::Lex)?;
+    if u32::try_from(text.len()).is_err() {
+        return Err(HeaderError::Lex);
+    }
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(HeaderError::Lex);
@@ -491,7 +493,9 @@ pub fn declared_lifetimes(text: &str, edition: Edition) -> Result<u16, GenericsE
         /// In the generics: the list's own walk is `params` ([`Params`]).
         In,
     }
-    u32::try_from(text.len()).map_err(|_| GenericsError::Lex)?;
+    if u32::try_from(text.len()).is_err() {
+        return Err(GenericsError::Lex);
+    }
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(GenericsError::Lex);
@@ -568,7 +572,9 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
         Open,
         In,
     }
-    u32::try_from(text.len()).map_err(|_| GenericsError::Lex)?;
+    if u32::try_from(text.len()).is_err() {
+        return Err(GenericsError::Lex);
+    }
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(GenericsError::Lex);

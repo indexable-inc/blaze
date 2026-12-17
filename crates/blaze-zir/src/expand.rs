@@ -59,14 +59,14 @@ fn append_metadata(
     file: &mut ZirFile, expansion: &Expansion<'_>,
 ) -> Result<(), ParseError> using alloc: Alloc<'_> {
     let stream = &expansion.tokens;
-    u32::try_from(stream.len()).map_err(|_| ParseError::TooLarge)?;
+    u32::try_from(stream.len()).map_err(ParseError::size_limit)?;
     if stream.len() != expansion.origins.len() {
         return Err(ParseError::BadExpansion("expansion needs an origin for every stream token"));
     }
     for token in stream.tokens() {
         if let TokenKind::Literal { suffix_len, .. } = token.kind {
             let text = stream.text_of(token);
-            let suffix_len = usize::try_from(suffix_len).map_err(|_| ParseError::TooLarge)?;
+            let suffix_len = usize::try_from(suffix_len).map_err(ParseError::size_limit)?;
             if text.len().checked_sub(suffix_len).map_or(true, |at| !text.is_char_boundary(at)) {
                 return Err(ParseError::BadExpansion("invalid expansion literal suffix"));
             }
@@ -91,7 +91,7 @@ fn append_expansion_tokens(
     let word_before = |end: usize| {
         let missing = || ParseError::BadExpansion("missing expansion parser word");
         let index = parser.word_at.get(end).and_then(|at| at.checked_sub(1)).ok_or_else(missing)?;
-        let index = usize::try_from(index).map_err(|_| ParseError::TooLarge)?;
+        let index = usize::try_from(index).map_err(ParseError::size_limit)?;
         parser.words.get(index).copied().ok_or_else(missing)
     };
     let invalid_range = || ParseError::BadExpansion("invalid expansion token range");
@@ -104,7 +104,7 @@ fn append_expansion_tokens(
             file.strings.push(b' ');
         }
         let spelling_start = file.strings.len();
-        let lo = u32::try_from(spelling_start).map_err(|_| ParseError::TooLarge)?;
+        let lo = u32::try_from(spelling_start).map_err(ParseError::size_limit)?;
         let mut word = word_before(range.end)?;
         let paired_root = range.len() == 1 && stream.dollar_crate_len(range.start) == Some(2);
         if paired_root {
@@ -120,13 +120,13 @@ fn append_expansion_tokens(
                 spell_token(stream, token, &mut |piece| file.strings.extend_from_slice(piece.as_bytes()));
             }
         }
-        let hi = u32::try_from(file.strings.len()).map_err(|_| ParseError::TooLarge)?;
+        let hi = u32::try_from(file.strings.len()).map_err(ParseError::size_limit)?;
         if lo == hi {
             return Err(ParseError::BadExpansion("empty expansion token spelling"));
         }
         let input = RangeU32 {
-            start: u32::try_from(range.start).map_err(|_| ParseError::TooLarge)?,
-            end: u32::try_from(range.end).map_err(|_| ParseError::TooLarge)?,
+            start: u32::try_from(range.start).map_err(ParseError::size_limit)?,
+            end: u32::try_from(range.end).map_err(ParseError::size_limit)?,
         };
         let mut start = lo;
         if matches!(parser::word_kind(word), K::INT_NUMBER | K::FLOAT_NUMBER)
@@ -156,7 +156,7 @@ fn append_expansion_tokens(
     {
         return Err(ParseError::BadExpansion("incomplete expansion parser word"));
     }
-    file.source_len = u32::try_from(file.strings.len()).map_err(|_| ParseError::TooLarge)?;
+    file.source_len = u32::try_from(file.strings.len()).map_err(ParseError::size_limit)?;
     finish_input_map(file, expansion)
 }
 
@@ -166,12 +166,23 @@ fn parse_rendered_items(
     let mut file = LinearGuard::new(file, |file: ZirFile| file.drop_with(alloc));
     file.rendered_expansion = true;
     let lexed = {
-        file.source_len = u32::try_from(items.text.len()).map_err(|_| ParseError::TooLarge)?;
+        file.source_len = u32::try_from(items.text.len()).map_err(ParseError::size_limit)?;
         file.strings.extend_from_slice(items.text.as_bytes());
         let lexed = match items.columns {
             Some(columns) => {
                 file_items::copy_rendered_tokens(&mut file, items.text, columns, &mut items.scratch.surface)
-                    .map_err(|_| ParseError::BadExpansion("invalid rendered expansion token columns"))?;
+                    .map_err(|error| {
+                        use crate::file_items::TokensRefused;
+                        match error {
+                            TokensRefused::TextTooLong { .. } => ParseError::TooLarge,
+                            TokensRefused::Empty { .. } => ParseError::BadExpansion("empty rendered token"),
+                            TokensRefused::Overlaps { .. } => ParseError::BadExpansion("overlapping rendered tokens"),
+                            TokensRefused::Word { .. } => ParseError::BadExpansion("invalid rendered token word"),
+                            TokensRefused::NotAToken { .. } => ParseError::BadExpansion("rendered trivia or EOF"),
+                            TokensRefused::OutsideText { .. } => ParseError::BadExpansion("rendered token outside text"),
+                            TokensRefused::SplitsChar { .. } => ParseError::BadExpansion("rendered token splits character"),
+                        }
+                    })?;
                 None
             }
             None => {
@@ -193,7 +204,7 @@ fn map_rendered_inputs(
 ) -> Result<(), ParseError> using alloc: Alloc<'_> {
     let stream = &expansion.tokens;
     let tokens = stream.tokens();
-    let index = |value: u32| usize::try_from(value).map_err(|_| ParseError::TooLarge);
+    let index = |value: u32| usize::try_from(value).map_err(ParseError::size_limit);
     let mut previous_end = 0;
     let mut previous_token = None;
     for &(start, end, token) in places {
@@ -289,7 +300,7 @@ using alloc: Alloc<'_> {
         {
             return Err(invalid());
         }
-        file.holes.push(Hole::new(u32::try_from(word).map_err(|_| ParseError::TooLarge)?, hole.of));
+        file.holes.push(Hole::new(u32::try_from(word).map_err(ParseError::size_limit)?, hole.of));
     }
     if file.token_inputs.len() == file.origin_map.len()
         && file.token_inputs.iter().enumerate().all(|(word, range)| {

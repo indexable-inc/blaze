@@ -180,16 +180,18 @@ pub fn split_source_chunks_with_options<'a>(
 }
 
 fn to_u32_offset(at: usize) -> Result<u32, ChunkSplitError> {
-    u32::try_from(at).map_err(|_| ChunkSplitError::SourceTooLarge { len: at })
+    let Ok(offset) = u32::try_from(at) else {
+        return Err(ChunkSplitError::SourceTooLarge { len: at });
+    };
+    Ok(offset)
 }
 
 fn fast_whole_file<'a>(end: u32) -> Result<ChunkPlan<'a>, ChunkSplitError>
 using alloc: Alloc<'a> {
-    let mut chunks = guard(
-        Vec::<Range>::try_with_capacity(1).map_err(|_| ChunkSplitError::AllocFailed)?,
-        alloc,
-    );
-    chunks.try_push(Range::new(0, end)).map_err(|_| ChunkSplitError::AllocFailed)?;
+    let Ok(ranges) = Vec::try_from_slice(&[Range::new(0, end)]) else {
+        return Err(ChunkSplitError::AllocFailed);
+    };
+    let chunks = guard(ranges, alloc);
     Ok(ChunkPlan { chunks: chunks.freeze(), path: SplitPath::FastWholeFile, bytes_scanned: 0 })
 }
 
@@ -206,10 +208,10 @@ using alloc: Alloc<'a> {
     // A tiny target on one large item must not reserve one range per byte.
     let est_chunks = (bytes.len() / target_chunk_bytes + usize::from(bytes.len() % target_chunk_bytes != 0))
         .clamp(1, 4096);
-    let mut chunks = guard(
-        Vec::<Range>::try_with_capacity(est_chunks).map_err(|_| ChunkSplitError::AllocFailed)?,
-        alloc,
-    );
+    let Ok(ranges) = Vec::<Range>::try_with_capacity(est_chunks) else {
+        return Err(ChunkSplitError::AllocFailed);
+    };
+    let mut chunks = guard(ranges, alloc);
 
     let mut chunk_start = 0u32;
     // The caller already proved that every offset fits u32. Only allocation
@@ -225,11 +227,9 @@ using alloc: Alloc<'a> {
         }
         true
     });
-    if outcome == End::Stopped {
+    if outcome == End::Stopped || chunks.try_push(Range::new(chunk_start, end)).is_err() {
         return Err(ChunkSplitError::AllocFailed);
     }
-
-    chunks.try_push(Range::new(chunk_start, end)).map_err(|_| ChunkSplitError::AllocFailed)?;
 
     Ok(ChunkPlan { chunks: chunks.freeze(), path: SplitPath::MegaFileScanned, bytes_scanned: bytes.len() })
 }

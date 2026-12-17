@@ -461,10 +461,8 @@ enum Refused<'a> {
 // TokenStream::copy_in indexes each source token directly. Validate the whole
 // range (including any delimiters) before stripping or copying any of it.
 fn token_range(
-    stream: &TokenStream<'_>, start: u32, end: u32, strip: bool,
+    stream: &TokenStream<'_>, start: usize, end: usize, strip: bool,
 ) -> Option<core::ops::Range<usize>> {
-    let start = usize::try_from(start).ok()?;
-    let end = usize::try_from(end).ok()?;
     let tokens = stream.tokens().get(start..end)?;
     if strip {
         if tokens.len() < 2 || stream.close_of(start) != Some(end - 1) {
@@ -575,7 +573,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     fn expanded_slice(&self, expansion: u32, start: u32, end: u32, strip_delims: bool) -> Result<TokenStream<'a>, Refused<'a>> {
         let (key, tokens) =
             usize::try_from(expansion).ok().and_then(|i| self.buffers.expansions.get(i)).ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
-        let range = token_range(tokens, start, end, strip_delims).ok_or(Refused::Failed(Failure::NoDelimiters))?;
+        let range = token_range(tokens, crate::wide(start), crate::wide(end), strip_delims).ok_or(Refused::Failed(Failure::NoDelimiters))?;
         let mut copy = tokens.copy_in(range, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
         copy.seal(*key);
         Ok(copy)
@@ -639,8 +637,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     false => blaze_expand::lex_marked(text, edition, &|at| marks.mark_at(at), self.alloc),
                 }
                 .map_err(|e| Refused::Failed(Failure::Lex(e)))?;
-                let end = u32::try_from(lexed.len()).map_err(|_| Refused::Failed(Failure::NoDelimiters))?;
-                let range = token_range(&lexed, 0, end, true).ok_or(Refused::Failed(Failure::NoDelimiters))?;
+                let range = token_range(&lexed, 0, lexed.len(), true).ok_or(Refused::Failed(Failure::NoDelimiters))?;
                 let mut stream = lexed.copy_in(range, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 let site = CallSite::from_text_mark(at.mark, &mut stream, edition).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 Ok((stream, site))
@@ -650,7 +647,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     .ok()
                     .and_then(|i| self.buffers.expansions.get(i))
                     .ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
-                let range = token_range(tokens, start, end, true).ok_or(Refused::Failed(Failure::NoDelimiters))?;
+                let range = token_range(tokens, crate::wide(start), crate::wide(end), true).ok_or(Refused::Failed(Failure::NoDelimiters))?;
                 let s = range.start - 1;
                 let mut copy = tokens.copy_in(range, self.alloc).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
                 let site = CallSite::before_open(tokens, s, &mut copy, edition).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
@@ -738,12 +735,12 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 if n.kind != NestedKind::FnLike {
                     return Err(Refused::Failed(Failure::EagerNotFnLike { kind: n.kind }));
                 }
-                let path = token_range(&current.input, n.path.start, n.path.end, false)
+                let path = token_range(&current.input, crate::wide(n.path.start), crate::wide(n.path.end), false)
                     .filter(|path| !path.is_empty()).ok_or(Refused::Unknown(NoMacro::NotAPath))?;
                 let (path_start, path_end) = (path.start, path.end);
                 let mut child_path = string(alloc);
                 with alloc = alloc { push_path_text(&current.input, path_start, path_end, &mut child_path) };
-                let inner = token_range(&current.input, n.args.start, n.args.end, true)
+                let inner = token_range(&current.input, crate::wide(n.args.start), crate::wide(n.args.end), true)
                     .ok_or(Refused::Failed(Failure::NoDelimiters))?;
                 let mut args = current
                     .input
@@ -918,8 +915,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 (Place::Number(value), true) => {
                     use core::fmt::Write;
                     let mut text = FixedString::<13>::new();
-                    write!(text, "{value}u32")
-                        .map_err(|_| Refused::Failed(Failure::Stream(StreamError::TooLarge { table: blaze_expand::Table::Text })))?;
+                    if write!(text, "{value}u32").is_err() {
+                        return Err(Refused::Failed(Failure::Stream(StreamError::TooLarge { table: blaze_expand::Table::Text })));
+                    }
                     let kind = TokenKind::Literal { kind: LitKind::Integer, suffix_len: 3, spacing: Spacing::Alone };
                     out.push(kind, text.as_str(), ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }

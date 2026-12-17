@@ -85,8 +85,9 @@ impl Layout {
         }
         // At most 2^31 - 2 bits and 2^21 blocks. All offsets below fit
         // even a 32-bit address space, and every excess fits i32.
-        let bits = usize::try_from(nodes).map_err(|_| BpTreeError::TooManyNodes)?
-            .checked_mul(2).ok_or(BpTreeError::TooManyNodes)?;
+        let Ok(bits) = usize::try_from(nodes * 2) else {
+            return Err(BpTreeError::TooManyNodes);
+        };
         let blocks = bits / BLOCK + usize::from(bits % BLOCK != 0);
         let words = bits / 64 + usize::from(bits % 64 != 0);
         let leaves = HEADER + words * 8;
@@ -225,7 +226,9 @@ impl<'a> BpTreeBuilder<'a> {
     fn push(&mut self, open: bool) -> Result<(), BpTreeError> {
         if self.bits % 8 == 0 {
             let pushed = with alloc = self.bytes.alloc() { self.bytes.try_push(0) };
-            pushed.map_err(|_| BpTreeError::TooManyNodes)?;
+            if pushed.is_err() {
+                return Err(BpTreeError::TooManyNodes);
+            }
         }
         if open {
             *self.bytes.last_mut().ok_or(BpTreeError::InvalidEncoding)? |= 1 << (self.bits % 8);
@@ -266,7 +269,9 @@ impl<'a> BpTreeBuilder<'a> {
         self.bytes.get_mut(4..HEADER).ok_or(BpTreeError::InvalidEncoding)?
             .copy_from_slice(&self.nodes.to_le_bytes());
         let resized = with alloc = self.bytes.alloc() { self.bytes.try_resize(layout.len, 0) };
-        resized.map_err(|_| BpTreeError::TooManyNodes)?;
+        if resized.is_err() {
+            return Err(BpTreeError::TooManyNodes);
+        }
         if self.nodes != 0 {
             layout.root().write(layout, &mut self.bytes).ok_or(BpTreeError::InvalidEncoding)?;
         }
@@ -294,12 +299,14 @@ impl<'a> BpTree<'a> {
     }
 
     fn try_from_items(items: &[Item]) -> Result<Self, BpTreeError> using alloc: Alloc<'a> {
-        let nodes = u32::try_from(items.len()).map_err(|_| BpTreeError::TooManyNodes)?;
+        let Ok(nodes) = u32::try_from(items.len()) else {
+            return Err(BpTreeError::TooManyNodes);
+        };
         let layout = Layout::new(nodes)?;
-        let mut bytes = guard(
-            Vec::<u8>::try_with_capacity(layout.len).map_err(|_| BpTreeError::TooManyNodes)?,
-            alloc,
-        );
+        let Ok(buffer) = Vec::<u8>::try_with_capacity(layout.len) else {
+            return Err(BpTreeError::TooManyNodes);
+        };
+        let mut bytes = guard(buffer, alloc);
         bytes.extend_from_slice(EMPTY_FOREST);
         let mut builder = BpTreeBuilder { bytes, bits: 0, nodes: 0, depth: 0 };
         let mut current: Option<usize> = None;
@@ -378,11 +385,10 @@ impl<'a> BpTreeView<'a> {
 
     /// Validate the complete encoding once, including padding, balance and every summary.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, BpTreeError> {
-        if !bytes.starts_with(&MAGIC) {
+        let Some(&[a, b, c, d, ..]) = bytes.strip_prefix(&MAGIC) else {
             return Err(BpTreeError::InvalidEncoding);
-        }
-        let count = bytes.get(4..HEADER).ok_or(BpTreeError::InvalidEncoding)?;
-        let nodes = u32::from_le_bytes(count.try_into().map_err(|_| BpTreeError::InvalidEncoding)?);
+        };
+        let nodes = u32::from_le_bytes([a, b, c, d]);
         let layout = Layout::new(nodes)?;
         if bytes.len() != layout.len {
             return Err(BpTreeError::InvalidEncoding);

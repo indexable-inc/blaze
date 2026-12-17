@@ -25,7 +25,7 @@ use core::fmt;
 use blaze_blake3::Hasher;
 use blaze_comptime::prim_lists::PrimListKind;
 use blaze_comptime::{strip_raw_ident, validate_ident};
-use blaze_own::cap::{Box as CapBox, BrandedVecIdx, String as CapString, Vec as CapVec};
+use blaze_own::cap::{Box as CapBox, BrandedVec, String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard, TextHead};
 use parser::{
     Edition, Extensions, LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint,
@@ -391,18 +391,20 @@ fn try_extract_item_for_blocks<'a>(
         let Some(iter_target) = slice_token_span(view, iter_start, lc - 1) else {
             return Err(invalid);
         };
-        let body_lo = usize::try_from(view.token_ranges.get(lc).ok_or(invalid)?.end)
-            .map_err(|_| invalid)?;
-        let body_hi = usize::try_from(last_range.start).map_err(|_| invalid)?;
-        let body_text = core::str::from_utf8(view.strings.get(body_lo..body_hi).ok_or(invalid)?)
-            .map_err(|_| invalid)?;
+        let text = |range: RangeU32| {
+            core::str::from_utf8(view.strings.get(range.as_range()).ok_or(invalid)?)
+                .map_err(|error| parse_error_to_item_for_error(ParseError::Utf8(error)))
+        };
+        let body_text = text(RangeU32 {
+            start: view.token_ranges.get(lc).ok_or(invalid)?.end,
+            end: last_range.start,
+        })?;
 
         let outer_attrs = if scan > start {
-            let attr_lo = usize::try_from(first_range.start).map_err(|_| invalid)?;
-            let attr_hi = usize::try_from(view.token_ranges.get(scan).ok_or(invalid)?.start)
-                .map_err(|_| invalid)?;
-            core::str::from_utf8(view.strings.get(attr_lo..attr_hi).ok_or(invalid)?)
-                .map_err(|_| invalid)?.trim()
+            text(RangeU32 {
+                start: first_range.start,
+                end: view.token_ranges.get(scan).ok_or(invalid)?.start,
+            })?.trim()
         } else {
             ""
         };
@@ -425,7 +427,7 @@ fn try_extract_item_for_blocks<'a>(
             outer_attrs,
             full_byte_range,
             token_range: toks,
-        }).map_err(|_| ItemComptimeForError::AllocFailed)?;
+        }).map_err(|refused| refused.why)?;
     }
     Ok(LinearGuard::dismiss(out))
 }
@@ -638,10 +640,9 @@ using alloc: Alloc<'_>
 fn before_block(source: &str, cursor: usize, range: RangeU32)
     -> Result<(&str, usize), ItemComptimeForError>
 {
-    let lo = usize::try_from(range.start).map_err(|_| invalid_block_range())?;
-    let hi = usize::try_from(range.end).map_err(|_| invalid_block_range())?;
-    source.get(lo..hi).ok_or_else(invalid_block_range)?;
-    Ok((source.get(cursor..lo).ok_or_else(invalid_block_range)?, hi))
+    let bytes = range.as_range();
+    source.get(bytes.clone()).ok_or_else(invalid_block_range)?;
+    Ok((source.get(cursor..bytes.start).ok_or_else(invalid_block_range)?, bytes.end))
 }
 
 /// Lowers `text` to a [`ZirSlab`], runs [`ZirView::validate`], and refuses any lexer/parser
@@ -654,9 +655,7 @@ fn lower_and_validate_expanded_slab(
 ) -> Result<ZirSlab, ItemComptimeForError> using alloc: Alloc<'_> {
     let file = crate::lower::parse(text, edition, extensions, verification, true).map_err(parse_error_to_item_for_error)?;
     let slab = LinearGuard::new(ZirSlab { file }, move |s: ZirSlab| s.drop_with(alloc));
-    slab.view().validate().map_err(|_| ItemComptimeForError::ExpandedLoweringFailed {
-        detail: TextHead::of("expanded slab failed ZirView::validate"),
-    })?;
+    slab.view().validate().map_err(ParseError::record).map_err(parse_error_to_item_for_error)?;
     if let Some(fi) = slab.view().file_items() {
         if let Some(err) = fi.errors().next() {
             return Err(ItemComptimeForError::ExpandedLoweringFailed {
@@ -840,9 +839,9 @@ fn substitution_sites<'id>(
     extensions: Extensions,
     verification: parser::VerificationEnabled,
     entry: TopEntryPoint,
-) -> Result<BrandedVecIdx<'id, Substitution, usize>, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<BrandedVec<'id, Substitution>, ItemComptimeForError> using alloc: Alloc<'_> {
     if bindings.is_empty() {
-        return Ok(BrandedVecIdx::new());
+        return Ok(BrandedVec::new());
     }
     if u32::try_from(body.len()).is_err() {
         return Err(parse_error_to_item_for_error(ParseError::TooLarge));
@@ -860,8 +859,8 @@ fn substitution_sites<'id>(
     };
     let input = lexed.to_input(edition);
     let output = entry.parse(Tokens::from(&input).with_extensions(extensions).with_verification(verification));
-    let mut stack = LinearGuard::new(BrandedVecIdx::<ShadowScope, usize>::new(), |v| v.free(cx));
-    let mut sites = LinearGuard::new(BrandedVecIdx::<Substitution, usize>::new(), |v| v.free(cx));
+    let mut stack = LinearGuard::new(BrandedVec::<ShadowScope>::new(), |v| v.free(cx));
+    let mut sites = LinearGuard::new(BrandedVec::<Substitution>::new(), |v| v.free(cx));
     let invalid = ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("inconsistent parser events in comptime for template"),
     };
@@ -888,7 +887,7 @@ fn substitution_sites<'id>(
                     // PATH_TYPE and the length a PATH_EXPR, just like the index in arr[T].
                     scope.type_path = kind == K::PATH_TYPE || (parent.type_path && kind != K::PATH_EXPR);
                 }
-                stack.try_push(cx, scope).map_err(|_| ItemComptimeForError::AllocFailed)?;
+                stack.try_push(cx, scope).map_err(|refused| refused.why)?;
             }
             Step::Exit => {
                 let scope = stack.pop().ok_or(invalid)?;
@@ -1000,7 +999,7 @@ fn substitution_sites<'id>(
                     }
                     let range = lexed.text_range(i);
                     sites.try_push(cx, Substitution { start: range.start, end: range.end, slot, qualifier })
-                        .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                        .map_err(|refused| refused.why)?;
                 }
             }
         }
@@ -1135,7 +1134,7 @@ fn resolve_type_rows<'id, 'a>(
     edition: Edition,
     extensions: Extensions,
     verification: parser::VerificationEnabled,
-) -> Result<BrandedVecIdx<'id, TypeRow<'a>, usize>, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<BrandedVec<'id, TypeRow<'a>>, ItemComptimeForError> using alloc: Alloc<'_> {
     let target = iter_target.trim();
     if u32::try_from(target.len()).is_err() {
         return Err(parse_error_to_item_for_error(ParseError::TooLarge));
@@ -1145,7 +1144,7 @@ fn resolve_type_rows<'id, 'a>(
     }
 
     let expected_arity = binding.arity();
-    let mut rows = LinearGuard::new(BrandedVecIdx::<TypeRow<'a>, usize>::new(), |v| v.free(cx));
+    let mut rows = LinearGuard::new(BrandedVec::<TypeRow<'a>>::new(), |v| v.free(cx));
 
     if let Some(rest) = target.strip_prefix('[') {
         let inner = rest.strip_suffix(']')
@@ -1168,7 +1167,7 @@ fn resolve_type_rows<'id, 'a>(
                 ItemForBinding::Single(_) | ItemForBinding::Wildcard => {
                     validate_type_element(elem, edition, extensions, verification)?;
                     rows.try_push(cx, TypeRow::single(elem))
-                        .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                        .map_err(|refused| refused.why)?;
                 }
                 ItemForBinding::Tuple { .. } => {
                     let tup_inner = elem.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
@@ -1195,7 +1194,7 @@ fn resolve_type_rows<'id, 'a>(
                         *slot = part;
                     }
                     rows.try_push(cx, TypeRow { elems, len: expected_arity })
-                        .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                        .map_err(|refused| refused.why)?;
                 }
             }
         }
@@ -1212,7 +1211,7 @@ fn resolve_type_rows<'id, 'a>(
         }
         for &ty_name in kind.type_names() {
             rows.try_push(cx, TypeRow::single(ty_name))
-                .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                .map_err(|refused| refused.why)?;
         }
         return Ok(LinearGuard::dismiss(rows));
     }
@@ -1291,12 +1290,12 @@ fn split_top_level_commas<'id, 'a>(
     inner: &'a str,
     edition: Edition,
     tuple: Option<(usize, &str)>,
-) -> Result<BrandedVecIdx<'id, &'a str, usize>, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<BrandedVec<'id, &'a str>, ItemComptimeForError> using alloc: Alloc<'_> {
     let lexed = LexedStr::new(edition, inner);
     if lexed.errors().next().is_some() {
         return Err(ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) });
     }
-    let mut out = LinearGuard::new(BrandedVecIdx::<&'a str, usize>::new(), |v| v.free(cx));
+    let mut out = LinearGuard::new(BrandedVec::<&'a str>::new(), |v| v.free(cx));
     let element = |start: usize, end: usize| inner.get(start..end).ok_or_else(|| {
         ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) }
     });
@@ -1320,7 +1319,7 @@ fn split_top_level_commas<'id, 'a>(
             count += 1;
             if count <= limit {
                 out.try_push(cx, element(start, elem_end)?)
-                    .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                    .map_err(|refused| refused.why)?;
             }
             continue;
         }
@@ -1333,7 +1332,7 @@ fn split_top_level_commas<'id, 'a>(
         count += 1;
         if count <= limit {
             out.try_push(cx, element(start, elem_end)?)
-                .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                .map_err(|refused| refused.why)?;
         }
     }
     if let Some((expected, elem)) = tuple {

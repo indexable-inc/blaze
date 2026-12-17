@@ -26,7 +26,7 @@ pub(super) fn value(
         // masquerade as the keyword or the beginning of the constructor.
         let end = v.name_range(name)?.raw().end;
         let offset = end.checked_sub(item.range.raw().start).ok_or(TextAt::Malformed(item.range))?;
-        let offset = usize::try_from(offset).map_err(|_| TextAt::Malformed(item.range))?;
+        let offset = crate::wide(offset);
         let tail = v.text_at(item.range)?.get(offset..).ok_or(TextAt::Malformed(item.range))?;
         struct_shape(tail)
     } else {

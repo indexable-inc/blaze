@@ -87,7 +87,7 @@ impl fmt::Display for TbdError {
 
 /// The install name the stub `bytes` states for arm64 macOS, or why it states none.
 pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
-    let text = core::str::from_utf8(bytes).map_err(|_| TbdError::NotUtf8)?;
+    let Ok(text) = core::str::from_utf8(bytes) else { return Err(TbdError::NotUtf8) };
     let numbers = (1..u32::MAX).chain(core::iter::repeat(u32::MAX));
     let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).zip(numbers);
     match lines.next() {

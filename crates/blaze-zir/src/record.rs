@@ -200,7 +200,9 @@ impl ZirFile {
 
 fn padded_end(bytes: &[u8], end: usize, alignment: usize) -> Result<usize, ZirRecordError> {
     let bad = || ZirRecordError::Invalid("ZIR padding");
-    let next = blaze_format::zero_copy::align_up(end, alignment).map_err(|_| bad())?;
+    let Ok(next) = blaze_format::zero_copy::align_up(end, alignment) else {
+        return Err(bad());
+    };
     if bytes.get(end..next).ok_or_else(bad)?.iter().any(|&byte| byte != 0) {
         return Err(bad());
     }
@@ -213,8 +215,9 @@ fn read_column<'a, T: Record>(
     field: &'a Verified<Slice<T>>, cursor: &mut usize, alignment: usize,
 ) -> Result<&'a [T], ZirRecordError> {
     let start = padded_end(Verified::bytes(field), *cursor, alignment)?;
-    let offset = isize::try_from(field.offset)
-        .map_err(|_| ZirRecordError::Invalid("ZIR column offset"))?;
+    let Ok(offset) = isize::try_from(field.offset) else {
+        return Err(ZirRecordError::Invalid("ZIR column offset"));
+    };
     if Verified::at(field).checked_add_signed(offset) != Some(start) {
         return Err(ZirRecordError::Invalid("ZIR column offset"));
     }
@@ -288,7 +291,11 @@ impl<'a> ZirView<'a> {
             item_parent: read_column(field!(root, ZirRecord, item_parent), &mut cursor, 8)?,
             item_topology: {
                 let bytes = read_column(field!(root, ZirRecord, item_bp_bytes), &mut cursor, 8)?;
-                Some(BpTreeView::from_bytes(bytes).map_err(|_| ZirRecordError::Invalid("BPT1 encoding"))?)
+                Some(BpTreeView::from_bytes(bytes).map_err(|error| match error {
+                    crate::BpTreeError::InvalidEncoding => ZirRecordError::Invalid("BPT1 encoding"),
+                    crate::BpTreeError::TooManyNodes => ZirRecordError::Invalid("BPT1 node limit"),
+                    crate::BpTreeError::Unbalanced => ZirRecordError::Invalid("BPT1 balance"),
+                })?)
             },
             item_name: read_column(field!(root, ZirRecord, item_name), &mut cursor, 8)?,
             item_disambig: read_column(field!(root, ZirRecord, item_disambig), &mut cursor, 8)?,
@@ -470,7 +477,7 @@ impl<'a> ZirView<'a> {
             || self.inst_span_delta.len() != n.checked_mul(2).ok_or(bad("instruction count overflow"))? {
             return Err(bad("unequal instruction columns"));
         }
-        u32::try_from(n).map_err(|_| bad("instruction count"))?;
+        let Ok(instructions) = u32::try_from(n) else { return Err(bad("instruction count")) };
         let m = self.item_kind.len();
         let topology = self.item_topology.ok_or(bad("missing BPT1 topology"))?;
         if self.file_items().map_or(0, |file| file.len()) != self.surface_names.len() {
@@ -482,7 +489,7 @@ impl<'a> ZirView<'a> {
             self.item_file_starts.len(), self.item_tokens.len(), self.item_sig_tokens.len()].iter().any(|&v| v != m) {
             return Err(bad("unequal item columns"));
         }
-        let text = core::str::from_utf8(self.strings).map_err(|_| bad("string pool UTF-8"))?;
+        let Ok(text) = core::str::from_utf8(self.strings) else { return Err(bad("string pool UTF-8")) };
         let source = text.get(..wide(self.source_len)).ok_or(bad("source length"))?;
         if let Some(file) = self.file_items() {
             if file.file() != blaze_ids::ContentId::of(crate::FILE_ITEMS_DOMAIN, source.as_bytes()) {
@@ -529,7 +536,7 @@ impl<'a> ZirView<'a> {
         let mut lines = self.line_starts.iter().copied();
         if lines.next() != Some(0) { return Err(bad("line table")); }
         blaze_memchr::simd::try_for_each_newline(source.as_bytes(), |newline| {
-            if lines.next() != Some(u32::try_from(newline + 1).map_err(|_| bad("line offset"))?) { return Err(bad("line table")); }
+            if lines.next().map(wide) != Some(newline + 1) { return Err(bad("line table")); }
             Ok(())
         })?;
         if lines.next().is_some() { return Err(bad("line table")); }
@@ -541,7 +548,8 @@ impl<'a> ZirView<'a> {
         // its preorder ID, and each close pops a previously verified link.
         let mut bit = 0;
         let mut top = NONE;
-        for (i, &kind) in self.item_kind.iter().enumerate() {
+        for (index, &kind) in (0..topology.len()).zip(self.item_kind) {
+            let i = wide(index);
             let kind = ItemKind::from_byte(kind).ok_or(bad("item kind"))?;
             if at!(item_flags, i) & !item_flags::ALL != 0 { return Err(bad("unknown item flags")); }
             let metadata = at!(item_metadata, i);
@@ -561,7 +569,7 @@ impl<'a> ZirView<'a> {
             if top != at!(item_parent, i) {
                 return Err(bad("BPT1 parent disagrees with item directory"));
             }
-            top = u32::try_from(i).map_err(|_| bad("item index"))?;
+            top = index;
             bit += 1;
             let signature = at!(item_sig_range, i);
             let body = at!(item_body_range, i);
@@ -599,10 +607,11 @@ impl<'a> ZirView<'a> {
                 (Some(ItemKind::MacroCall), 1)
             } else {
                 let data = at!(data, root);
-                let syntax = u16::try_from(data & 0xffff).map_err(|_| bad("item syntax kind"))?;
+                let [lo, hi, _, _, a, b, c, d] = data.to_le_bytes();
+                let syntax = u16::from_le_bytes([lo, hi]);
                 let root_kind = (syntax < u16::from(K::__LAST)).then(|| K::from(syntax))
                     .and_then(|syntax| lower::item_kind(syntax, None));
-                (root_kind, usize::try_from(data >> 32).map_err(|_| bad("item root size"))?)
+                (root_kind, wide(u32::from_le_bytes([a, b, c, d])))
             };
             let expected = if kind == ItemKind::TraitAlias { ItemKind::Trait } else { kind };
             if root_kind != Some(expected) || size == 0 || size > n - root || root + size < wide(body.end) {
@@ -619,8 +628,8 @@ impl<'a> ZirView<'a> {
         // variable-length event stream or block must be scanned at most once.
         let mut macro_end = 0;
         let mut opaque_token_end = 0;
-        for i in 0..n {
-            let inst = u32::try_from(i).map_err(|_| bad("instruction index"))?;
+        for inst in 0..instructions {
+            let i = wide(inst);
             let tag = ZirTag::from_byte(at!(tags, i)).ok_or(bad("instruction tag"))?;
             let tokens = at!(inst_tokens, i);
             if !valid_range(tokens, self.raw_tokens.len()) { return Err(bad("instruction token range")); }
@@ -666,7 +675,9 @@ impl<'a> ZirView<'a> {
                     || (call.hygiene_ctx != NONE && wide(call.hygiene_ctx) >= self.hygiene.len()) {
                     return Err(bad("macro payload references"));
                 }
-                let start = usize::try_from(at!(data, i) & 0xffff_ffff).map_err(|_| bad("macro offset"))?;
+                let Ok(start) = usize::try_from(at!(data, i) & 0xffff_ffff) else {
+                    return Err(bad("macro offset"));
+                };
                 let events = self.macro_events(i).ok_or(bad("macro parser events"))?;
                 if start < macro_end || !opaque::valid(events, self.raw_tokens.get(tokens.as_range()).ok_or(bad("instruction tokens"))?) {
                     return Err(bad("macro parser events"));
@@ -675,7 +686,9 @@ impl<'a> ZirView<'a> {
                 macro_end = start + MacroCallExtra::WORDS + events.len();
                 opaque_token_end = tokens.end;
             } else if tag != ZirTag::Token {
-                let size = usize::try_from(at!(data, i) >> 32).map_err(|_| bad("structural subtree size"))?;
+                let Ok(size) = usize::try_from(at!(data, i) >> 32) else {
+                    return Err(bad("structural subtree size"));
+                };
                 if size == 0 || size > n - i { return Err(bad("structural subtree size")); }
                 if tag == ZirTag::LazyBody {
                     if tokens.start < opaque_token_end || tokens.len() < 2 || size - 1 != wide(tokens.len())
@@ -683,7 +696,7 @@ impl<'a> ZirView<'a> {
                         || !is_block(self.raw_tokens.get(tokens.as_range()).ok_or(bad("instruction tokens"))?)
                         || item == NONE || at!(item_kind, wide(item)) != ItemKind::Fn.byte()
                         || at!(item_flags, wide(item)) & item_flags::LAZY_BODY == 0
-                        || at!(item_body_range, wide(item)) != (RangeU32 { start: inst, end: u32::try_from(i + size).map_err(|_| bad("body end"))? })
+                        || at!(item_body_range, wide(item)).as_range() != (i..i + size)
                     {
                         return Err(bad("deferred function body"));
                     }
@@ -813,7 +826,7 @@ fn column_ref<T>(
     let far = || blaze_format::Unfit::Far {
         field_at: u64::MAX, target_at: start, offset: "i32",
     };
-    let offset = u64::try_from(field_offset).map_err(|_| far())?;
+    let Ok(offset) = u64::try_from(field_offset) else { return Err(far()) };
     let field_at = root.checked_add(offset).ok_or_else(far)?;
     Slice::between_as(field_at, start, len)
 }

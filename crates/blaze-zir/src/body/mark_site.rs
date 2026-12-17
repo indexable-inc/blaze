@@ -213,10 +213,10 @@ pub fn column_of_copy(
     for (i, &(start, mark)) in marked.iter().enumerate() {
         let bad = blaze_expand::origin_column::ColumnError::Mark { mark: start };
         let next = match marked.get(i + 1) {
-            Some(n) => usize::try_from(n.0).map_err(|_| bad)?,
+            Some(n) => crate::wide(n.0),
             None => text.len(),
         };
-        let start = usize::try_from(start).map_err(|_| bad)?;
+        let start = crate::wide(start);
         let rest = text.get(start..next).ok_or(bad)?;
         let lead = ["$", "r#", "'"].iter().find(|p| rest.starts_with(**p)).map_or(0, |p| p.len());
         // Adjacent marks may split one identifier. Scan each byte at most once.
