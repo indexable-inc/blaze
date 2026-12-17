@@ -1546,7 +1546,8 @@ pub(crate) fn build_with_runtime_layout<
                 (Arg::Place(at), Some(to)) => Out::Scalar(s.b.load(lir(to.prim).0, Flags::NONE, at, 0, MemAttrs::aligned(fl.align))),
                 (Arg::Place(at), None) => Out::At(at),
                 (Arg::Scalar(v), None) => {
-                    let slot = s.b.slot(tl.size as u32, tl.align.max(fl.align), SlotKind::Temp);
+                    let size = u32::try_from(tl.size).map_err(|_| s.shape("a transmute result too large for a temporary"))?;
+                    let slot = s.b.slot(size, tl.align.max(fl.align), SlotKind::Temp);
                     let at = s.b.slot_addr(slot);
                     s.b.store(Flags::NONE, v, at, 0, MemAttrs::aligned(fl.align));
                     Out::At(at)
@@ -2598,7 +2599,10 @@ pub(crate) fn caller_location_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocato
             .ok_or_else(|| shape("`Location` without its fields (filename, line, col)"))
     };
     let (f, ln, cl) = (offset(0)?, offset(1)?, offset(2)?);
-    if f + 16 > l.size || ln + 4 > l.size || cl + 4 > l.size {
+    if f.checked_add(16).is_none_or(|end| end > l.size)
+        || ln.checked_add(4).is_none_or(|end| end > l.size)
+        || cl.checked_add(4).is_none_or(|end| end > l.size)
+    {
         return Err(shape("`Location`'s fields are not a wide pointer and two `u32`s"));
     }
     if at.file.len() >= 256 {

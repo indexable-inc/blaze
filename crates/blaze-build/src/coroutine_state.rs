@@ -144,9 +144,10 @@ impl<'a> StateNames<'a> {
 /// The most alignment (log2) a state field may ask (blaze-lir's `CoroutineError::TooLarge` bound).
 const MOST_ALIGN: u8 = 31;
 
-fn align_up(at: u64, align: u8) -> u64 {
-    let a = 1u64 << align;
-    (at + a - 1) & !(a - 1)
+fn align_up(at: u64, align: u8) -> Result<u64, BuildError> {
+    1u64.checked_shl(u32::from(align))
+        .and_then(|a| at.checked_next_multiple_of(a))
+        .ok_or(BuildError::UnsupportedSig { what: "coroutine state alignment overflow" })
 }
 
 /// The state of a coroutine whose upvars' tuple is `env` (size, log2 align), whose saved
@@ -262,7 +263,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     };
     let any_rest = needs_rest.iter().any(|&r| r) || upvar_has_rest.iter().any(|&r| r);
     let region_align = saved.iter().map(|f| f.1).max().unwrap_or(0).max(if any_rest { 3 } else { 0 });
-    let start = align_up(env.0, region_align);
+    let start = align_up(env.0, region_align)?;
     let mut at = start;
     let mut field: Vec<u32, A> = Vec::with_capacity_in(saved.len(), alloc);
     field.resize(saved.len(), 0);
@@ -302,7 +303,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
                 }
                 taken.sort_unstable();
             }
-            let mut here = align_up(start, align);
+            let mut here = align_up(start, align)?;
             for &(first, end) in taken.iter() {
                 if end <= here {
                     continue;
@@ -310,7 +311,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
                 if first >= here.checked_add(size).ok_or_else(too_big)? {
                     break;
                 }
-                here = align_up(end, align);
+                here = align_up(end, align)?;
             }
             let end = here.checked_add(size).ok_or_else(too_big)?;
             field[idx] = u32::try_from(here).map_err(|_| too_big())?;
@@ -328,7 +329,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
         order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved[i as usize].1), i));
         for &i in order.iter() {
             let (size, align) = saved[i as usize];
-            let here = align_up(at, align);
+            let here = align_up(at, align)?;
             field[i as usize] = u32::try_from(here).map_err(|_| too_big())?;
             at = here.checked_add(size).ok_or_else(too_big)?;
         }
@@ -337,7 +338,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let mut rest: Vec<Option<u32>, A> = Vec::with_capacity_in(saved.len(), alloc);
     for &needs in needs_rest {
         if needs {
-            let here = align_up(at, 3);
+            let here = align_up(at, 3)?;
             rest.push(Some(u32::try_from(here).map_err(|_| too_big())?));
             at = here.checked_add(u64::from(REST_BYTES)).ok_or_else(too_big)?;
         } else {
@@ -347,7 +348,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let mut upvar_rest: Vec<Option<u32>, A> = Vec::with_capacity_in(upvar_has_rest.len(), alloc);
     for &needs in upvar_has_rest {
         if needs {
-            let here = align_up(at, 3);
+            let here = align_up(at, 3)?;
             upvar_rest.push(Some(u32::try_from(here).map_err(|_| too_big())?));
             at = here.checked_add(u64::from(REST_BYTES)).ok_or_else(too_big)?;
         } else {
@@ -373,9 +374,10 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
             upvar_flag.push(u32::MAX);
         }
     }
-    let tag_offset = align_up(at, tag_align);
+    let tag_offset = align_up(at, tag_align)?;
     let align = env.1.max(region_align).max(tag_align);
-    let size = align_up(tag_offset + (1u64 << tag_align), align);
+    let tag_end = tag_offset.checked_add(1u64 << tag_align).ok_or_else(too_big)?;
+    let size = align_up(tag_end, align)?;
     if size > u64::from(u32::MAX) {
         return Err(too_big());
     }

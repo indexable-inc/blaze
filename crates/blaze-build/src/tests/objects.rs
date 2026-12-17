@@ -246,6 +246,7 @@ fn log(v: u64) {
     LOG.with(|l| l.borrow_mut().push(v));
 }
 
+#[expect(unsafe_code, reason = "allocate and initialize a tracked fixture word")]
 fn host_alloc(x: u64) -> *mut u64 {
     let layout = std::alloc::Layout::from_size_align(8, 8).expect("a layout");
     // SAFETY: the layout is of nonzero size.
@@ -259,6 +260,7 @@ fn host_alloc(x: u64) -> *mut u64 {
 
 /// A `Box<T>` is a one-field struct, an aggregate: the Rust ABI returns it through the result
 /// pointer, the first argument (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "write the box pointer into the return slot")]
 fn host_box(out: *mut *mut u64, data: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one pointer.
     unsafe { out.write(data) };
@@ -287,11 +289,13 @@ extern "C" fn host_ref_a() -> *mut u64 {
     (&raw const A).cast_mut()
 }
 
+#[expect(unsafe_code, reason = "read the live A passed to drop glue")]
 extern "C" fn host_drop_a(p: *const u64) {
     // SAFETY: the glue passes the A's address, a live u64.
     log(unsafe { p.read() });
 }
 
+#[expect(unsafe_code, reason = "read the live B passed to drop glue")]
 extern "C" fn host_drop_b(p: *const u64) {
     // SAFETY: as `host_drop_a`.
     log(unsafe { p.read() });
@@ -303,6 +307,7 @@ extern "C" fn host_drop_z(_: *const u64) {
 
 /// std's `impl Drop for Box` (`Global.deallocate(ptr, Layout::for_value_raw(ptr))` when the size
 /// is not 0), by a malloc-like table: `p` is the box, its word 0 the data pointer.
+#[expect(unsafe_code, reason = "read the box pointer and release its tracked allocation")]
 extern "C" fn host_box_drop(p: *const u64) {
     // SAFETY: the glue passes the box's address; its first word is the data pointer.
     let data = unsafe { p.read() };

@@ -483,7 +483,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             return None;
         }
         let Expr::Block { stmts, tail, .. } = root else { return None };
-        let stmt_ids = body.stmt_lists.get(stmts.range())?;
+        let stmt_ids = crate::checked_lookup::list(body.stmt_lists, stmts)?;
         // Before 2024 tail temporaries can outlive block locals. A helper
         // would instead drop them before any locals retained by the thunk.
         if tail.is_some() && body.expr_edition(body.root) != blaze_typeck::Edition::E2024 {
@@ -561,7 +561,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                     opts.max_live_ins,
                     alloc,
                 ) {
-                    let region_index = plan.regions.len() as u32;
+                    let region_index = plan.stats.outlined_regions;
                     let Some(key) = hash_ast_region_key(
                         owner,
                         region_index,
@@ -654,8 +654,11 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 ok = false;
                 break;
             }
-            live_ins.push(LiveIn { pat: PatId(p as u32), ty: checked.local_ty[p], is_copy: true });
-            if live_ins.len() as u32 > opts.max_live_ins {
+            let (Ok(id), Some(&ty)) = (u32::try_from(p), checked.local_ty.get(p)) else {
+                return MonoOutlinePlan::empty_in(alloc);
+            };
+            live_ins.push(LiveIn { pat: PatId(id), ty, is_copy: true });
+            if !u32::try_from(live_ins.len()).is_ok_and(|len| len <= opts.max_live_ins) {
                 ok = false;
                 break;
             }
@@ -664,7 +667,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             continue;
         }
 
-        let region_index = plan.regions.len() as u32;
+        let region_index = plan.stats.outlined_regions;
         let Some(key) = hash_ast_region_key(
             owner,
             region_index,
@@ -686,7 +689,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         }
         plan.stats.outlined_regions += 1;
         plan.stats.cold_regions += 1;
-        plan.stats.total_exprs_outlined += expr_size[ix];
+        plan.stats.total_exprs_outlined = plan.stats.total_exprs_outlined.saturating_add(expr_size[ix]);
         plan.regions.push(MonoRegion {
             index: region_index,
             key,
@@ -717,9 +720,7 @@ pub(crate) fn visit_extended_temps(
                 // A `super let` inside an extending block extends its lifetime to the enclosing
                 // `let` scope (RFC 3707, e.g. `core::pin::pin!`). Visit the block itself when it
                 // holds a `super let` so both `body_lower` and `mono_outline` preserve its scope.
-                let has_super_let = body
-                    .stmt_lists
-                    .get(stmts.range())?
+                let has_super_let = crate::checked_lookup::list(body.stmt_lists, stmts)?
                     .iter()
                     .any(|stmt| body.super_lets.binary_search(stmt).is_ok());
                 if has_super_let && visit(expr) {
@@ -746,7 +747,7 @@ pub(crate) fn visit_extended_temps(
                 expr = otherwise;
             }
             Expr::Match { arms, .. } => {
-                for arm in body.arms.get(arms.range())? {
+                for arm in crate::checked_lookup::list(body.arms, arms)? {
                     if visit_extended_temps(body, checked, arm.body, visit)? {
                         return Some(true);
                     }
@@ -760,7 +761,7 @@ pub(crate) fn visit_extended_temps(
                 return Some(false);
             }
             Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                for field in body.field_inits.get(fields.range())? {
+                for field in crate::checked_lookup::list(body.field_inits, fields)? {
                     if visit_extended_temps(body, checked, field.expr, visit)? {
                         return Some(true);
                     }
@@ -803,7 +804,7 @@ pub(crate) fn visit_extended_temps(
             | Expr::Asm { .. } => return Some(false),
         }
     };
-    for &elem in body.expr_lists.get(elems.range())? {
+    for &elem in crate::checked_lookup::list(body.expr_lists, elems)? {
         if visit_extended_temps(body, checked, elem, visit)? {
             return Some(true);
         }
@@ -889,7 +890,7 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
             }
         }
         Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
-            if let Some(list) = body.stmt_lists.get(stmts.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.stmt_lists, stmts) {
                 for &sid in list {
                     if let Some(&st) = body.stmts.get(sid.ix()) {
                         match st {
@@ -913,7 +914,7 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
         }
         Expr::Match { scrutinee, arms } => {
             out.push(scrutinee);
-            if let Some(list) = body.arms.get(arms.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.arms, arms) {
                 for arm in list {
                     if let Some(g) = arm.guard {
                         out.push(g);
@@ -924,18 +925,18 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
         }
         Expr::Call { callee, args } => {
             out.push(callee);
-            if let Some(list) = body.expr_lists.get(args.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.expr_lists, args) {
                 out.extend_from_slice(list);
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
             out.push(receiver);
-            if let Some(list) = body.expr_lists.get(args.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.expr_lists, args) {
                 out.extend_from_slice(list);
             }
         }
         Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
-            if let Some(list) = body.expr_lists.get(elems.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.expr_lists, elems) {
                 out.extend_from_slice(list);
             }
         }
@@ -946,7 +947,7 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
             }
         }
         Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-            if let Some(list) = body.field_inits.get(fields.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.field_inits, fields) {
                 for f in list {
                     out.push(f.expr);
                 }
@@ -1074,7 +1075,7 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
             }
         }
         Expr::Match { arms, .. } => {
-            let Some(list) = body.arms.get(arms.range()) else {
+            let Some(list) = crate::checked_lookup::list(body.arms, arms) else {
                 return false;
             };
             for arm in list {
@@ -1084,7 +1085,7 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
             }
         }
         Expr::Block { stmts, .. } => {
-            let Some(list) = body.stmt_lists.get(stmts.range()) else {
+            let Some(list) = crate::checked_lookup::list(body.stmt_lists, stmts) else {
                 return false;
             };
             for &sid in list {
@@ -1206,13 +1207,13 @@ fn pat_tree_concrete<A: Allocator + Copy>(
             | Pat::TupleStruct { elems, .. }
             | Pat::Or { alts: elems }
             | Pat::Slice { elems, .. } => {
-                let Some(list) = body.pat_lists.get(elems.range()) else {
+                let Some(list) = crate::checked_lookup::list(body.pat_lists, elems) else {
                     return false;
                 };
                 stack.extend_from_slice(list);
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                let Some(list) = body.field_pats.get(fields.range()) else {
+                let Some(list) = crate::checked_lookup::list(body.field_pats, fields) else {
                     return false;
                 };
                 for fp in list {
@@ -1293,12 +1294,12 @@ fn mark_pat_declared<A: Allocator + Copy>(
             | Pat::TupleStruct { elems, .. }
             | Pat::Or { alts: elems }
             | Pat::Slice { elems, .. } => {
-                if let Some(list) = body.pat_lists.get(elems.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.pat_lists, elems) {
                     stack.extend_from_slice(list);
                 }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                if let Some(list) = body.field_pats.get(fields.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.field_pats, fields) {
                     for fp in list {
                         stack.push(fp.pat);
                     }
@@ -1342,14 +1343,14 @@ fn mark_expr_sets<A: Allocator + Copy>(
             }
             Expr::Let { pat, .. } => mark_pat_declared(body, pat, declared, alloc),
             Expr::Match { arms, .. } => {
-                if let Some(list) = body.arms.get(arms.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.arms, arms) {
                     for arm in list {
                         mark_pat_declared(body, arm.pat, declared, alloc);
                     }
                 }
             }
             Expr::Block { stmts, .. } => {
-                if let Some(list) = body.stmt_lists.get(stmts.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.stmt_lists, stmts) {
                     for &sid in list {
                         if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix()) {
                             mark_pat_declared(body, pat, declared, alloc);
@@ -1524,9 +1525,9 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
                 }
             }
         }
-        live_ins.push(LiveIn { pat: p, ty: checked.local_ty[ix], is_copy });
+        live_ins.push(LiveIn { pat: p, ty: *checked.local_ty.get(ix)?, is_copy });
         in_live[ix] = 1;
-        if live_ins.len() as u32 > max_live_ins {
+        if !u32::try_from(live_ins.len()).is_ok_and(|len| len <= max_live_ins) {
             return None;
         }
     }
@@ -1600,14 +1601,16 @@ fn hash_ast_region_key<A: Allocator + Copy>(
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
                 h.tag(1);
                 h.u32(block.0);
-                h.u32(split_stmt as u32);
+                let Ok(split) = u32::try_from(split_stmt) else { return None };
+                h.u32(split);
             }
             MonoRegionKind::ColdExpr { expr } => {
                 h.tag(2);
                 h.u32(expr.0);
             }
         }
-        h.u32(live_ins.len() as u32);
+        let Ok(count) = u32::try_from(live_ins.len()) else { return None };
+        h.u32(count);
         for li in live_ins {
             h.u32(li.pat.0);
             h.tag(u8::from(li.is_copy));
@@ -1622,19 +1625,18 @@ fn hash_ast_region_key<A: Allocator + Copy>(
         // Hash structural expression range counts & spans (item-relative, zero host paths).
         match kind {
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
-                if let Some(Expr::Block { stmts, tail, .. }) = body.exprs.get(block.ix()).copied() {
-                    if let Some(list) = body.stmt_lists.get(stmts.range()) {
-                        h.u32((list.len() - split_stmt) as u32);
-                        for &sid in &list[split_stmt..] {
-                            h.u32(sid.0);
-                        }
-                    }
-                    if let Some(t) = tail {
-                        h.u32(t.0);
-                        if let Some(r) = body.expr_ranges.get(t.ix()) {
-                            h.u32(r.start);
-                            h.u32(r.end);
-                        }
+                let Expr::Block { stmts, tail, .. } = *body.exprs.get(block.ix())? else { return None };
+                let suffix = crate::checked_lookup::list(body.stmt_lists, stmts)?.get(split_stmt..)?;
+                let Ok(count) = u32::try_from(suffix.len()) else { return None };
+                h.u32(count);
+                for &sid in suffix {
+                    h.u32(sid.0);
+                }
+                if let Some(t) = tail {
+                    h.u32(t.0);
+                    if let Some(r) = body.expr_ranges.get(t.ix()) {
+                        h.u32(r.start);
+                        h.u32(r.end);
                     }
                 }
             }

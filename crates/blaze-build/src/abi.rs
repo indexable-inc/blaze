@@ -24,6 +24,15 @@ use blaze_lir::Ty;
 use blaze_lir::builder::{Facts, Param};
 use blaze_lir::func::{Ext, ParamKind};
 
+/// Reserve AIR index space for an ABI rewrite, including the exclusive range end.
+pub(crate) fn air_column_start(len: usize, extra: usize) -> Result<u32, crate::BuildError> {
+    let full = || crate::BuildError::Malformed { what: "an ABI rewrite exceeds the AIR column index range" };
+    let start = u32::try_from(len).map_err(|_| full())?;
+    let count = u32::try_from(extra).map_err(|_| full())?;
+    start.checked_add(count).ok_or_else(full)?;
+    Ok(start)
+}
+
 /// How one value crosses a call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pass {

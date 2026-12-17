@@ -192,6 +192,7 @@ mod tests {
             let want = ref_pmull64(a, b);
             assert_eq!(got, want, "pmull64({a:#x}, {b:#x})");
             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            #[expect(unsafe_code, reason = "compare with hardware polynomial multiplication on AES-enabled AArch64")]
             unsafe {
                 let hw = core::arch::aarch64::vmull_p64(a, b);
                 assert_eq!(got, hw, "hw mismatch pmull64({a:#x}, {b:#x})");

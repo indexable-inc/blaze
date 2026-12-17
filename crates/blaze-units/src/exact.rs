@@ -90,8 +90,12 @@ fn grid_quotient(n: u128, exp: i32, negative: bool, divisor: f64) -> GridResult<
 }
 
 /// Exact constructors and operators reject invalid results at their public boundary.
+#[track_caller]
 fn grid_value(result: GridResult<i64>, what: &'static str) -> i64 {
-    result.expect(what)
+    match result {
+        Ok(value) => value,
+        Err(cause) => panic!("{what}: {cause}"),
+    }
 }
 
 /// A length: a whole number of nanometres (see the crate's doc for why).
@@ -138,6 +142,10 @@ impl<K: Kind> Length<K> {
     }
 
     /// `x` millimetres through the plant seam, for the controls.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is nonfinite or the result is outside the nanometre grid.
     pub fn mm_with(x: f64, plant: impl Planted<UnitsPlant>) -> Length<K> {
         Length::nm(grid_value(to_grid(x, 1_000_000, plant), "blaze-units: Length::mm"))
     }
@@ -169,7 +177,7 @@ impl<K: Kind> Length<K> {
     ///
     /// At `i64::MIN` nanometres, which has none.
     pub fn abs(self) -> Length<K> {
-        Length::nm(self.nm.checked_abs().expect("blaze-units: |Length| beyond the range held"))
+        Length::nm(grid_value(self.nm.checked_abs().ok_or(OUT_OF_RANGE), "blaze-units: |Length|"))
     }
 
     /// Whether this is above zero.
@@ -194,7 +202,7 @@ impl<K: Kind> Add for Length<K> {
     ///
     /// Beyond the range held.
     fn add(self, o: Length<K>) -> Length<K> {
-        Length::nm(self.nm.checked_add(o.nm).expect("blaze-units: Length + Length beyond the range held"))
+        Length::nm(grid_value(self.nm.checked_add(o.nm).ok_or(OUT_OF_RANGE), "blaze-units: Length + Length"))
     }
 }
 
@@ -204,7 +212,7 @@ impl<K: Kind> Sub for Length<K> {
     ///
     /// Beyond the range held.
     fn sub(self, o: Length<K>) -> Length<K> {
-        Length::nm(self.nm.checked_sub(o.nm).expect("blaze-units: Length - Length beyond the range held"))
+        Length::nm(grid_value(self.nm.checked_sub(o.nm).ok_or(OUT_OF_RANGE), "blaze-units: Length - Length"))
     }
 }
 
@@ -221,6 +229,10 @@ impl<K: Kind> Neg for Length<K> {
 impl<K: Kind> Mul<f64> for Length<K> {
     type Output = Length<K>;
     /// The length scaled by a plain number, rounded to the nearest nanometre.
+    ///
+    /// # Panics
+    ///
+    /// When the scale is nonfinite or the result is outside the nanometre grid.
     fn mul(self, k: f64) -> Length<K> {
         Length::nm(grid_value(to_grid(k, self.nm, NoPlant), "blaze-units: Length * f64"))
     }
@@ -229,6 +241,10 @@ impl<K: Kind> Mul<f64> for Length<K> {
 impl<K: Kind> Div<f64> for Length<K> {
     type Output = Length<K>;
     /// The length divided by a plain number, rounded to the nearest nanometre.
+    ///
+    /// # Panics
+    ///
+    /// When the divisor is zero or nonfinite, or the result is outside the nanometre grid.
     fn div(self, k: f64) -> Length<K> {
         Length::nm(grid_value(grid_quotient(u128::from(self.nm.unsigned_abs()), 0, self.nm < 0, k), "blaze-units: Length / f64"))
     }
@@ -338,7 +354,7 @@ impl<K: Kind> Add for Angle<K> {
     ///
     /// Beyond the range held.
     fn add(self, o: Angle<K>) -> Angle<K> {
-        Angle::microarcsec(self.units.checked_add(o.units).expect("blaze-units: Angle + Angle beyond the range held"))
+        Angle::microarcsec(grid_value(self.units.checked_add(o.units).ok_or(OUT_OF_RANGE), "blaze-units: Angle + Angle"))
     }
 }
 
@@ -348,7 +364,7 @@ impl<K: Kind> Sub for Angle<K> {
     ///
     /// Beyond the range held.
     fn sub(self, o: Angle<K>) -> Angle<K> {
-        Angle::microarcsec(self.units.checked_sub(o.units).expect("blaze-units: Angle - Angle beyond the range held"))
+        Angle::microarcsec(grid_value(self.units.checked_sub(o.units).ok_or(OUT_OF_RANGE), "blaze-units: Angle - Angle"))
     }
 }
 
@@ -365,6 +381,10 @@ impl<K: Kind> Neg for Angle<K> {
 impl<K: Kind> Mul<f64> for Angle<K> {
     type Output = Angle<K>;
     /// The angle scaled by a plain number, rounded to the nearest micro-arcsecond.
+    ///
+    /// # Panics
+    ///
+    /// When the scale is nonfinite or the result is outside the micro-arcsecond grid.
     fn mul(self, k: f64) -> Angle<K> {
         Angle::microarcsec(grid_value(to_grid(k, self.units, NoPlant), "blaze-units: Angle * f64"))
     }

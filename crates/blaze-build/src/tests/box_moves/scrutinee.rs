@@ -287,6 +287,7 @@ thread_local! {
 }
 
 /// `box_e(val: E) -> Box<E>`: copies `E` (<= 16 bytes) into `E_CELL` and returns a pointer to it.
+#[expect(unsafe_code, reason = "copy the enum into the fixture box")]
 extern "C" fn host_box_e(out: *mut *mut u8, val: *const u8) {
     E_CELL.with(|cell| {
         // SAFETY: `E` is `enum E { A(P), B(G) }` (<= 16 bytes); `E_CELL` is 32 bytes aligned to 8.
@@ -299,6 +300,7 @@ extern "C" fn host_box_e(out: *mut *mut u8, val: *const u8) {
 }
 
 /// `box_bp(bx: Box<P>) -> Box<Box<P>>`: stores the inner `Box<P>` pointer in `BP_CELL`.
+#[expect(unsafe_code, reason = "initialize the nested box from the input pointer")]
 extern "C" fn host_box_bp(out: *mut *mut *mut i32, bx: *const *mut i32) {
     BP_CELL.with(|cell| {
         // SAFETY: `bx` points to a one-pointer `Box<P>` aggregate; `BP_CELL` holds 2 pointers.
@@ -311,6 +313,7 @@ extern "C" fn host_box_bp(out: *mut *mut *mut i32, bx: *const *mut i32) {
 }
 
 /// `mk_ref() -> &'static P`: returns a reference to `CELLS[2..4]`.
+#[expect(unsafe_code, reason = "return a pointer to the fixture cell")]
 extern "C" fn host_mk_ref() -> *const i32 {
     CELLS.with(|cells| {
         // SAFETY: cells 2..4 of this thread's array.

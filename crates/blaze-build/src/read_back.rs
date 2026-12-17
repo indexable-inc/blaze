@@ -154,11 +154,10 @@ pub fn read_back<A: Allocator + Clone>(
     let host_size = |n: u64| usize::try_from(n).map_err(|_| too_large());
     let limit = u64::try_from(isize::MAX).map_err(|_| too_large())? - 32;
     for a in record.allocs.iter() {
-        let align = 1u64 << a.align.min(4);
         if a.align > 4 {
             return Err(ReadBackError::Record { why: "an allocation aligned past 16 bytes" });
         }
-        let start = end.next_multiple_of(align);
+        let start = end.checked_next_multiple_of(1u64 << a.align).ok_or_else(too_large)?;
         at.push(start);
         let len = u64::try_from(a.bytes.len()).map_err(|_| too_large())?;
         end = start.checked_add(len).filter(|&n| n <= limit).ok_or_else(too_large)?;
@@ -166,10 +165,8 @@ pub fn read_back<A: Allocator + Clone>(
     let mut words: Vec<u128, A> = Vec::new_in(alloc.clone());
     let end = host_size(end)?;
     words.resize(end.div_ceil(16) + 1, 0);
-    let base = words.as_mut_ptr() as u64;
-    // SAFETY: `words` has `end` bytes or more, 16-aligned, alive until the function returns;
-    // nothing else refers to it while it is filled.
-    let buf = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), end) };
+    let buf = blaze_own::pod::as_bytes_slice_mut(words.as_mut_slice()).get_mut(..end).ok_or_else(too_large)?;
+    let base = buf.as_ptr() as u64;
     for (a, &start) in record.allocs.iter().zip(at.iter()) {
         let placed = buf.get_mut(host_size(start)?..).and_then(|rest| rest.get_mut(..a.bytes.len())).ok_or_else(too_large)?;
         placed.copy_from_slice(&a.bytes);
@@ -353,9 +350,10 @@ pub fn read_back<A: Allocator + Clone>(
                         let e = *parts.first().ok_or_else(|| refused("an array with no element type"))?;
                         charge_parts(&mut remaining, count, p.ty)?;
                         for i in (0..count).rev() {
-                            let delta = i * stride;
+                            let delta = i.checked_mul(stride).ok_or_else(|| refused("an overflowing array offset"))?;
                             let off = p.off.checked_add_unsigned(delta).ok_or_else(|| refused("an overflowing array offset"))?;
-                            stack.push(Part { ty: e, ptr: p.ptr, off, allocation: p.allocation, offset: p.offset + delta, tbi: false });
+                            let offset = p.offset.checked_add(delta).ok_or_else(outside)?;
+                            stack.push(Part { ty: e, ptr: p.ptr, off, allocation: p.allocation, offset, tbi: false });
                         }
                     }
                     Fields::Struct { .. } | Fields::Primitive => {
@@ -364,10 +362,11 @@ pub fn read_back<A: Allocator + Clone>(
                         charge_parts(&mut remaining, u64::from(len), p.ty)?;
                         for i in (0..len).rev() {
                             let fo = layouts.field_offset(vid, i).ok_or(refused("a field the layout lacks"))?;
-                            let index = host_size(u64::from(first) + u64::from(i))?;
+                            let index = host_size(first + u64::from(i))?;
                             let ft = *parts.get(index).ok_or(refused("a field type the layout lacks"))?;
                             let off = p.off.checked_add_unsigned(fo).ok_or_else(|| refused("an overflowing field offset"))?;
-                            stack.push(Part { ty: ft, ptr: p.ptr, off, allocation: p.allocation, offset: p.offset + fo, tbi });
+                            let offset = p.offset.checked_add(fo).ok_or_else(outside)?;
+                            stack.push(Part { ty: ft, ptr: p.ptr, off, allocation: p.allocation, offset, tbi });
                         }
                     }
                     Fields::Union { .. } => return Err(refused("a union (which field is live is not in the layout)")),
@@ -399,23 +398,30 @@ pub fn read_back<A: Allocator + Clone>(
     let exec = Executable::written(emitted.code.len(), 0, |o, _| o.copy_from_slice(&emitted.code))
         .map_err(|_| ReadBackError::Record { why: "the code did not map" })?;
     let mut got: Vec<u64, A> = Vec::new_in(alloc);
-    got.resize(leaves as usize, 0);
-    // SAFETY: the code is an emitted C function `fn(ptr, ptr)` that reads only the placed
-    // allocations (alive in `words`) and writes `leaves` words to `got`.
-    let f: extern "C" fn(*const u8, *mut u64) = unsafe { exec.as_fn() };
-    f((base + at[0]) as *const u8, got.as_mut_ptr());
+    got.resize(host_size(u64::from(leaves))?, 0);
+    #[expect(unsafe_code, reason = "invoke the read-back entry with its checked buffers")]
+    // SAFETY: the verified, relocation-free entry has the C signature set above.
+    // The first allocation starts at zero for every alignment. The walk
+    // bounds each load in its allocation and checks every followed relocation.
+    // Each leaf writes one distinct word of `got`; both buffers and `exec` live
+    // through this call.
+    unsafe {
+        let f: unsafe extern "C" fn(*const u8, *mut u64) = exec.as_fn();
+        f(buf.as_ptr(), got.as_mut_ptr());
+    }
     drop(words);
     Ok(got)
 }
 
 /// Where variant `index`'s fields start in `field_types`' list of a tagged enum: after the
 /// fields of the variants before it.
-fn variant_first<A: Allocator + Clone>(layouts: &Layouts<A>, id: crate::layout::LayoutId, index: u32) -> u32 {
-    let mut first = 0u32;
+fn variant_first<A: Allocator + Clone>(layouts: &Layouts<A>, id: crate::layout::LayoutId, index: u32) -> u64 {
+    // At most u32::MAX variants, each with at most u32::MAX fields.
+    let mut first = 0u64;
     for v in 0..index {
         if let Some(vid) = layouts.variant(id, v) {
             if let Fields::Struct { len, .. } = layouts.get(vid).fields {
-                first += len;
+                first += u64::from(len);
             }
         }
     }

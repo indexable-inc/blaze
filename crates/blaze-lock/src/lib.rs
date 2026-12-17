@@ -160,7 +160,7 @@ impl Span {
 // Only hosted targets can allocate a contention slot. Abort builds never
 // unwind and need no runtime query.
 #[cfg(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
-#[allow(blaze::std_use, reason = "only the hosted unwind runtime exposes the thread panic state")]
+#[expect(blaze::std_use, reason = "only the hosted unwind runtime exposes the thread panic state")]
 fn unwinding() -> bool {
     extern crate std;
     std::thread::panicking()
@@ -194,16 +194,12 @@ pub fn install(probe: &'static &'static dyn Probe) {
 }
 
 /// The process's probe, if one is installed.
+#[expect(unsafe_code, reason = "reads the static reference published by install")]
 pub fn installed() -> Option<&'static dyn Probe> {
     let probe = PROBE.load(Ordering::Acquire);
-    (!probe.is_null()).then(|| *deref_static(probe))
-}
-
-#[expect(unsafe_code, reason = "reads back a `&'static` that `install` stored as a pointer")]
-fn deref_static(probe: *mut &'static dyn Probe) -> &'static &'static dyn Probe {
-    // SAFETY: `PROBE` holds null or a pointer made from a `&'static &'static dyn Probe` in
-    // `install`, which lives for the program and is never written through.
-    unsafe { &*probe }
+    // SAFETY: Acquire observes null or install's Release of a shared static
+    // reference. Replacing the pointer never mutates or frees its referent.
+    unsafe { probe.as_ref() }.copied()
 }
 
 /// What a lock keeps of its contention: made the first time an acquire of it waits (or when
@@ -236,12 +232,13 @@ impl Contention {
 
 /// How a waiter in `mode` waited behind a holder in `holder`, for the meter.
 fn behind(mode: Mode, holder: Option<Mode>) -> blaze_meter::Behind {
-    match (mode, holder) {
-        (Mode::Read, _) => blaze_meter::Behind::ReadBehindWrite,
-        (Mode::Write, Some(Mode::Read)) => blaze_meter::Behind::WriteBehindRead,
-        (Mode::Lock, _) | (Mode::Write, None | Some(Mode::Lock | Mode::Write)) => {
-            blaze_meter::Behind::Holder
-        }
+    match mode {
+        Mode::Lock => blaze_meter::Behind::Holder,
+        Mode::Read => blaze_meter::Behind::ReadBehindWrite,
+        Mode::Write => match holder {
+            Some(Mode::Read) => blaze_meter::Behind::WriteBehindRead,
+            None | Some(Mode::Lock | Mode::Write) => blaze_meter::Behind::Holder,
+        },
     }
 }
 
@@ -249,7 +246,7 @@ fn behind(mode: Mode, holder: Option<Mode>) -> blaze_meter::Behind {
 /// and its contention slot.
 struct Meta {
     name: &'static str,
-    /// Acquires waiting for it now: what a release checks, with one relaxed load.
+    /// Outstanding waits. MAX conservatively means occupied until retirement.
     waiting: AtomicU32,
     /// Its contention slot, null until the first wait (or set at construction).
     contention: AtomicPtr<Contention>,
@@ -274,16 +271,21 @@ impl Meta {
         }
     }
 
+    #[expect(unsafe_code, reason = "borrows the slot published by this lock")]
     fn slot(&self) -> Option<&Contention> {
         let it = self.contention.load(Ordering::Acquire);
-        (!it.is_null()).then(|| self.read_slot(it))
+        // SAFETY: Acquire sees null or a fully initialized slot published by
+        // Release store or AcqRel CAS. Only exclusive Meta::drop can recycle it.
+        unsafe { it.as_ref() }
     }
 
-    #[expect(unsafe_code, reason = "the slot is a pool-allocated slot owned by this lock until drop")]
-    fn read_slot(&self, it: *mut Contention) -> &Contention {
-        // SAFETY: a non-null `contention` came from `pool::alloc_contention` and is freed only
-        // in `Drop for Meta`, which `&self` outlives.
-        unsafe { &*it }
+    fn end_wait(&self) {
+        // Forgotten Queued values can accumulate without consuming memory.
+        // Once saturated, keep reporting waiters until retirement so the graph
+        // never reuses a holder slot with forgotten rows still pointing at it.
+        let _ = self.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            if n == u32::MAX { None } else { n.checked_sub(1) }
+        });
     }
 
     /// Stamps the calling thread as the exclusive holder.
@@ -309,23 +311,29 @@ impl Meta {
     }
 
     /// The contention slot, made on the first wait.
+    #[expect(unsafe_code, reason = "publishes one pool slot and recycles only the loser")]
     fn slot_or_make(&self) -> &Contention {
         if let Some(it) = self.slot() {
             return it;
         }
         let made = pool::alloc_contention(Contention::new(None, LockPlant::None));
-        match self.contention.compare_exchange(
+        let published = match self.contention.compare_exchange(
             ptr::null_mut(),
             made,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => self.read_slot(made),
+            Ok(_) => made,
             Err(theirs) => {
-                release_slot(made);
-                self.read_slot(theirs)
+                // SAFETY: the failed CAS never published made. We still own
+                // this initialized pool allocation and have lent no references.
+                unsafe { pool::free_contention(made) };
+                theirs
             }
-        }
+        };
+        // SAFETY: either we initialized the slot or the failed strong CAS
+        // acquired the non-null winner. It stays published throughout &self.
+        unsafe { &*published }
     }
 
     /// Now on this lock's clock: the probe's, else the slot's own monotonic clock (at least 1,
@@ -368,19 +376,15 @@ impl Meta {
     }
 }
 
-#[expect(unsafe_code, reason = "returns the slot allocated by `pool::alloc_contention`")]
-fn release_slot(it: *mut Contention) {
-    // SAFETY: `it` came from `pool::alloc_contention` and is freed exactly once: by the loser
-    // of the race that made it, or by `Drop for Meta`.
-    unsafe { pool::free_contention(it) };
-}
-
 impl Drop for Meta {
+    #[expect(unsafe_code, reason = "returns the published pool slot exactly once")]
     fn drop(&mut self) {
         self.graph.retire(*self.waiting.get_mut() != 0);
         let it = *self.contention.get_mut();
         if !it.is_null() {
-            release_slot(it);
+            // SAFETY: exclusive drop ends all slot borrows. This is the sole
+            // published alloc_contention result, never the losing candidate.
+            unsafe { pool::free_contention(it) };
         }
     }
 }
@@ -428,16 +432,16 @@ impl<'a> Waiting<'a> {
         let start_ns = Meta::now_ns(probe, slot);
         // A probe may notify the holder from wait_begin. Publish before
         // that callback and roll back if registration or the probe unwinds.
-        struct Starting<'a>(&'a AtomicU32);
+        struct Starting<'a>(&'a Meta);
         impl Drop for Starting<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
+                self.0.end_wait();
             }
         }
-        if meta.waiting.fetch_add(1, Ordering::SeqCst) == 0 {
+        if meta.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1)) == Ok(0) {
             slot.since_ns.store(start_ns, Ordering::Relaxed);
         }
-        let starting = Starting(&meta.waiting);
+        let starting = Starting(meta);
         let (span, token) = match probe {
             None => (0, None),
             Some(probe) => (probe.span(), Some(Span(probe, probe.wait_begin(Awaits::Lock(meta.name, mode))))),
@@ -492,7 +496,7 @@ impl<'a> Waiting<'a> {
 
     fn unregister(&mut self) {
         self.registered = None;
-        self.meta.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.meta.end_wait();
         self.ended = true;
     }
 
@@ -1128,8 +1132,10 @@ impl fmt::Debug for Signal {
 /// name it, so its map takes the lock as a type parameter and this is the one instantiation.
 pub enum MapLock {}
 
-// SAFETY: a `Lock` hands its value to one guard at a time, and its release happens before the
-// next acquire (the raw lock's Release unlock and Acquire lock).
+// SAFETY: Lock stores the supplied T in one raw mutex. Only its Acquire
+// holder lends that cell until Release unlock. For T: Send the mutex is
+// Send + Sync and Meta owns only atomic state and a thread-safe pool slot,
+// so moving, sharing and dropping the shard across threads are sound.
 #[expect(unsafe_code, reason = "the shared map's lock contract (D64): `Lock` is a mutex")]
 unsafe impl blaze_hash::shared::ShardLock for MapLock {
     type Lock<T> = Lock<T>;
@@ -1171,7 +1177,20 @@ pub type SharedSetBy<K, S, A> = blaze_hash::shared::Set<K, S, A, MapLock>;
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
+    #![forbid(unsafe_code)]
+
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn saturated_wait_count_cannot_lose_forgotten_rows() {
+        let lock = Lock::unrecorded("saturated", ());
+        lock.meta.waiting.store(u32::MAX - 1, Ordering::SeqCst);
+        let first = lock.enqueue();
+        let second = lock.enqueue();
+        drop((first, second));
+        assert_eq!(lock.meta.waiting.load(Ordering::SeqCst), u32::MAX);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]

@@ -167,7 +167,7 @@ impl CheckScope<'_> {
 /// Why an owner has no check scope (rule 19: the crate named).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScopeError<'w> {
-    /// The owner's index is past the world's crates.
+    /// The owner, a dependency or a sysroot index is past the world's crates.
     NoSuchCrate { krate: usize, crates: usize },
     /// The owner is a crate the world could not make ([`World::refused`]: a member proc macro
     /// with no `wasm32-wasip1` cut on the shelf): its bodies have no side to be checked on.
@@ -189,7 +189,7 @@ pub enum ScopeError<'w> {
 impl core::fmt::Display for ScopeError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ScopeError::NoSuchCrate { krate, crates } => write!(f, "an owner is crate {krate}, and the world holds {crates} crates (blaze-world check_scope.rs)"),
+            ScopeError::NoSuchCrate { krate, crates } => write!(f, "the scope references crate {krate}, and the world holds {crates} crates (blaze-world check_scope.rs)"),
             ScopeError::Refused { krate } => {
                 write!(f, "the crate `{krate}` was refused by the crate list (its refusal is in the world), so its bodies have no side to be checked on (blaze-world check_scope.rs)")
             }
@@ -211,7 +211,7 @@ impl ScopeError<'_> {
     /// crate is named by [`core::fmt::Display`], and a refused crate's own names task names it).
     pub fn rule(&self) -> &'static str {
         match self {
-            ScopeError::NoSuchCrate { .. } => "an owner past the world's crates (blaze-world check_scope.rs)",
+            ScopeError::NoSuchCrate { .. } => "a scope index past the world's crates (blaze-world check_scope.rs)",
             ScopeError::Refused { .. } => "the owner was refused by the crate list, so its bodies have no side to be checked on (blaze-world check_scope.rs)",
             ScopeError::MacrosOnly { .. } => "a dependency's proc macro is kept for its macros only and has no check scope (blaze-world check_scope.rs `has_check_scope`)",
             ScopeError::OtherSide { .. } => "an edge of an owner's check scope crosses to the other side with no proc macro between (blaze-world check_scope.rs `OtherSide`)",
@@ -247,6 +247,9 @@ fn check_side_with<'n, G: CrateGraph<'n>, I: Iterator<Item = usize>>(
     }
     let mut side = if graph.proc_macro(owner) { Some(Side::Macro) } else { None };
     for dep in deps() {
+        if dep >= n {
+            return Err(ScopeError::NoSuchCrate { krate: dep, crates: n });
+        }
         if graph.proc_macro(dep) {
             continue;
         }
@@ -324,8 +327,9 @@ fn walk<'n, 'a, G: CrateGraph<'n>>(graph: &G, owner: usize, no_core: bool) -> Re
     // macro side's toolchain crates are the owner's own dependencies in the list.
     if !no_core && side == Side::Target {
         for at in graph.sysroot().iter().flatten().copied() {
-            if seen[at].is_none() {
-                seen[at] = Some(seen_as(graph, owner, owner, at, side)?);
+            let mark = seen.get_mut(at).ok_or(ScopeError::NoSuchCrate { krate: at, crates: n })?;
+            if mark.is_none() {
+                *mark = Some(seen_as(graph, owner, owner, at, side)?);
                 order.push(at);
             }
         }
@@ -338,8 +342,9 @@ fn walk<'n, 'a, G: CrateGraph<'n>>(graph: &G, owner: usize, no_core: bool) -> Re
             continue;
         }
         for dep in graph.deps(at) {
-            if seen[dep].is_none() {
-                seen[dep] = Some(seen_as(graph, owner, at, dep, side)?);
+            let mark = seen.get_mut(dep).ok_or(ScopeError::NoSuchCrate { krate: dep, crates: n })?;
+            if mark.is_none() {
+                *mark = Some(seen_as(graph, owner, at, dep, side)?);
                 order.push(dep);
             }
         }
@@ -374,11 +379,20 @@ impl<'n, 'a> WorkspaceScopes<'n, 'a> {
 
     fn build<G: CrateGraph<'n>>(graph: &G) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         let count = graph.len();
-        let closure = DependencyClosure::new(graph)?;
         let mut readers = ScopeVec::try_with_capacity(0)?;
         let mut scopes = ScopeVec::try_with_capacity(count)?;
+        let closure = match DependencyClosure::new(graph)? {
+            Ok(closure) => closure,
+            Err(krate) => {
+                // An invalid edge prevents computing a complete workspace closure.
+                let error = ScopeError::NoSuchCrate { krate, crates: count };
+                scopes.try_resize(count, [Err(error), Err(error)])?;
+                return Ok(Self { readers, scopes, #[cfg(test)] closure_order: ScopeVec::try_with_capacity(0)? });
+            }
+        };
+        let sysroot = graph.sysroot();
         let mut reached = WordSet::new(count)?;
-        for owner in 0..count {
+        'owners: for owner in 0..count {
             let side = match check_side_with(graph, owner, || closure.deps(owner).iter().copied()) {
                 Ok(side) => side,
                 Err(error) => {
@@ -399,11 +413,15 @@ impl<'n, 'a> WorkspaceScopes<'n, 'a> {
             let without = append_readers(graph, owner, side, true, &mut reached, &mut readers)?;
             let mut changed = false;
             if side == Side::Target {
-                for root in graph.sysroot().into_iter().flatten().filter(|&root| root != owner) {
+                for root in sysroot.into_iter().flatten().filter(|&root| root != owner) {
+                    if root >= count {
+                        scopes.push([Err(ScopeError::NoSuchCrate { krate: root, crates: count }), without]);
+                        continue 'owners;
+                    }
                     changed |= reached.union(closure.of(root));
                 }
             }
-            let with = if changed || (side == Side::Target && without.is_err() && graph.sysroot().iter().any(Option::is_some)) {
+            let with = if changed || (side == Side::Target && without.is_err() && sysroot.iter().any(Option::is_some)) {
                 append_readers(graph, owner, side, false, &mut reached, &mut readers)?
             } else {
                 without.clone()
@@ -439,7 +457,7 @@ fn append_readers<'n, G: CrateGraph<'n>>(
     for &word in reached.touched.iter() {
         let mut bits = reached.bits[word];
         while bits != 0 {
-            let at = word * 64 + bits.trailing_zeros() as usize;
+            let at = word * 64 + crate::index(bits.trailing_zeros());
             bits &= bits - 1;
             if at == owner {
                 continue;
@@ -455,7 +473,10 @@ fn append_readers<'n, G: CrateGraph<'n>>(
                 return match walk(graph, owner, no_core) {
                     Err(ScopeError::Memory { why, .. }) => Err(why),
                     Err(error) => Ok(Err(error)),
-                    Ok(_) => unreachable!("a reachable linked crate has the wrong check side"),
+                    Ok(scope) => {
+                        readers.try_extend_from_slice(scope.readers())?;
+                        Ok(Ok((scope.side(), start..readers.len())))
+                    }
                 };
             };
             readers.try_push((at, seen)).map_err(|refused| refused.why)?;
@@ -523,15 +544,22 @@ struct DependencyClosure<'a> {
 }
 
 impl<'a> DependencyClosure<'a> {
-    fn new<'n, G: CrateGraph<'n>>(graph: &G) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+    // The inner error identifies the first dependency outside the graph.
+    fn new<'n, G: CrateGraph<'n>>(graph: &G) -> Result<Result<Self, usize>, AllocFailure> using alloc: Alloc<'a> {
         let count = graph.len();
+        let boundaries = count.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: "dependency boundaries", len: count, additional: 1,
+        })?;
         let mut edges = ScopeVec::try_with_capacity(0)?;
         let mut incoming = ScopeVec::try_with_capacity(0)?;
-        let mut ends = ScopeVec::try_with_capacity(count + 1)?;
+        let mut ends = ScopeVec::try_with_capacity(boundaries)?;
         ends.push(0);
         for from in 0..count {
             let terminal = graph.proc_macro(from);
             for to in graph.deps(from) {
+                if to >= count {
+                    return Ok(Err(to));
+                }
                 edges.try_push(to).map_err(|refused| refused.why)?;
                 if !terminal {
                     incoming.try_push((to, from)).map_err(|refused| refused.why)?;
@@ -540,7 +568,7 @@ impl<'a> DependencyClosure<'a> {
             ends.push(edges.len());
         }
         incoming.sort_unstable();
-        let mut back_ends = ScopeVec::try_with_capacity(count + 1)?;
+        let mut back_ends = ScopeVec::try_with_capacity(boundaries)?;
         back_ends.push(0);
         let mut back = 0;
         for to in 0..count {
@@ -577,7 +605,7 @@ impl<'a> DependencyClosure<'a> {
         // components always lead to a greater component index.
         let mut components = filled(count, usize::MAX)?;
         let mut members = ScopeVec::try_with_capacity(count)?;
-        let mut component_ends = ScopeVec::try_with_capacity(count + 1)?;
+        let mut component_ends = ScopeVec::try_with_capacity(boundaries)?;
         component_ends.push(0);
         for &root in finish.iter().rev() {
             let root_component = &mut components[root];
@@ -629,7 +657,7 @@ impl<'a> DependencyClosure<'a> {
             }
             rows[component] = (start, bits.len());
         }
-        Ok(Self { edges, ends, components, bits, rows, #[cfg(test)] order })
+        Ok(Ok(Self { edges, ends, components, bits, rows, #[cfg(test)] order }))
     }
 
     fn deps(&self, at: usize) -> &[usize] {
@@ -694,7 +722,7 @@ mod tests {
     fn sparse_scopes_share_cycles_and_skip_empty_words() {
         let alloc = blaze_own::testing::heap().alloc();
         let graph = Sparse;
-        let closure = (with alloc = alloc { DependencyClosure::new(&graph) }).expect("closure");
+        let closure = (with alloc = alloc { DependencyClosure::new(&graph) }).expect("memory").expect("closure");
         // 255 singleton components plus one cycle spanning three words.
         assert_eq!(closure.bits.len(), 258);
         let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace");

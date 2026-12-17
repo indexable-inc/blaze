@@ -30,7 +30,7 @@ pub(crate) fn read<A: Allocator + Copy>(
     };
     let mut out = Vec::new_in(alloc);
     for (index, &expr) in body.exprs.iter().enumerate() {
-        let expression = ExprId(index as u32);
+        let expression = ExprId(u32::try_from(index).map_err(|_| malformed("an expression index beyond u32"))?);
         if let Some((method, self_ty)) = reads.call(expr, expression)? {
             if let Some(row) = reads.method_slot(expression, method, self_ty)? {
                 out.push(row);
@@ -162,10 +162,10 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
                 Ok(None)
             };
         };
-        self.first_arg(
-            self.checked.callees.column::<1>()[at],
-            self.checked.callees.column::<2>()[at],
-        )
+        let (&item, &args) = self.checked.callees.column::<1>().get(at)
+            .zip(self.checked.callees.column::<2>().get(at))
+            .ok_or(malformed("an incomplete checked callee row"))?;
+        self.first_arg(item, args)
     }
 
     fn first_arg(

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-world",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4014,
+  "wave": 4,
+  "last_pr": 4043,
   "fixed": [
     {
       "pr": 3950,
@@ -43,17 +43,34 @@
         "crates/blaze-world/src/list_tests.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "pr": 4043,
+      "lane": "H181",
+      "severity": "P1",
+      "summary": "Eliminate sole unsafe in checkout.rs, enforce #![forbid(unsafe_code)], and complete Stage-0/panic-free sweep across 8 files",
+      "mechanism": "Replaced the sole unsafe pointer dereference in checkout.rs with safe SharedSegs storage and added crate-level #![forbid(unsafe_code)] in lib.rs; removed unreachable! in check_scope.rs, validated graph/lock/sysroot/pack/dependency/phase indices and checked table sizes, offsets, conversions, and non-truncating World::write serialization across lib.rs, check_scope.rs, crate_list.rs, lib_features_record.rs, list.rs, and toolchain.rs; verified zero Stage-0 traps, finite-enum wildcards, or unchecked alignment roundings.",
+      "files": [
+        "crates/blaze-world/src/check_scope.rs",
+        "crates/blaze-world/src/checkout.rs",
+        "crates/blaze-world/src/crate_list.rs",
+        "crates/blaze-world/src/fixture.rs",
+        "crates/blaze-world/src/lib.rs",
+        "crates/blaze-world/src/lib_features_record.rs",
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; zero open P0/P1 findings after H36 (#3950) and H114 (#4014)."
+    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), and H181 (#4043)."
   },
   "conclusions": [
     "Stored-file SHA-256 verification, short-read accumulation, framed crate keys, and checkout/script/panic-strategy hardening landed in H36 (#3950).",
     "list.rs uses indexed UnitCrates::package_bins directly and toolchain pack replay/opening binds both pack digest and kind to the opened slice (#4014).",
-    "Cross-crate seam audit across (blaze-build, blaze-world, blaze-units, blaze-roots, blaze-lock, blaze-pins, blaze-toolchain) confirmed zero remaining split-brain invariants (#4014)."
+    "H181 (#4043) eliminated the sole unsafe in checkout.rs via SharedSegs, enforced #![forbid(unsafe_code)], and hardened all untrusted index/table/manifest/lockfile paths with zero Stage-0 traps or finite-enum wildcards."
   ]
 }

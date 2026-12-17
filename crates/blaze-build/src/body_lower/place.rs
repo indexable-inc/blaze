@@ -5,8 +5,7 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 use blaze_typeck::{Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
 
-use super::{Lower, malformed};
-use crate::{BuildError, ground};
+use super::{BuildError, Lower, ground, ix, malformed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaceKind {
@@ -163,10 +162,9 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
         let expr = self.unadjusted_parens(expr)?;
         let form = self.expr(expr)?;
         let def = if matches!(form, Expr::Path(_)) {
-            match self.expr_def(expr) {
-                Some(Def::Static(item, _)) if self.is_extern_weak_static(item) => None,
-                other => other,
-            }
+            self.expr_def(expr).filter(|&def| {
+                !matches!(def, Def::Static(item, _) if self.is_extern_weak_static(item))
+            })
         } else {
             None
         };
@@ -201,14 +199,17 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                     }
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                     let args = view.list(args).map_err(|_| malformed("AIR ADT arguments"))?;
-                    if args.len() != adt.generics as usize {
+                    let generics = usize::try_from(adt.generics)
+                        .map_err(|_| malformed("an AIR ADT generic count outside usize"))?;
+                    if args.len() != generics {
                         return Err(malformed("AIR ADT generic argument count"));
                     }
                     let mut owned_args = Vec::new_in(self.backing);
                     owned_args.extend_from_slice(args);
                     for (i, field) in adt.fields.iter().enumerate() {
+                        let i = ix(i)?;
                         work.push(ground(adt.types, field.ty, &owned_args, &mut types, scratch, facts)
-                            .map_err(|error| error.in_field(item, i as u32))?);
+                            .map_err(|error| error.in_field(item, i))?);
                     }
                 }
                 PNode::Closure { owner, ordinal, args } => {

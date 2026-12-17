@@ -138,7 +138,12 @@ pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> GuardedVec
         let mut stack: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
         stack.push(root);
         while let Some(at) = stack.pop() {
-            if core::mem::replace(&mut seen[at], true) {
+            let Some(mark) = seen.get_mut(at) else {
+                // Preserve the broken edge for features_key to refuse before scanning.
+                crates.push(at);
+                break;
+            };
+            if core::mem::replace(mark, true) {
                 continue;
             }
             crates.push(at);
@@ -221,7 +226,7 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
     }
     bytes.push(0);
     for (tree, path, text) in world.texts.corrected() {
-        let shelf = (*tree as usize).checked_sub(1).and_then(|at| world.texts.origins().get(at)).is_some_and(|origin| matches!(origin, PackOrigin::Shelf { .. }));
+        let shelf = crate::index(*tree).checked_sub(1).and_then(|at| world.texts.origins().get(at)).is_some_and(|origin| matches!(origin, PackOrigin::Shelf { .. }));
         if !shelf {
             continue;
         }
@@ -236,7 +241,11 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
         part(&mut bytes, phase.needs.krate().as_bytes());
         bytes.extend_from_slice(&crate::len_bytes(phase.crates.len()));
         for &at in phase.crates.iter() {
-            let input = &world.crates[at].input;
+            let krate = world.crates.get(at).ok_or(FeatureKeyError::NotOnShelf {
+                krate: phase.needs.krate(),
+                root: "<crate index outside world>",
+            })?;
+            let input = &krate.input;
             if shelf_tree(&world.texts, input.root).is_none() {
                 return Err(FeatureKeyError::NotOnShelf { krate: input.name, root: input.root });
             }
@@ -404,17 +413,18 @@ impl<'b> Cursor<'b> {
     }
 
     fn name(&mut self) -> Result<&'b str, FeatureRecordWhy> {
-        let len = self.u32()? as usize;
+        let len = crate::index(self.u32()?);
         let at = self.at;
         core::str::from_utf8(self.take(len)?).map_err(|_| FeatureRecordWhy::Utf8 { at })
     }
 
     /// `count` names: refused before anything is held when the bytes left cannot hold them.
     fn names<'a>(&mut self, count: u32) -> Result<GuardedVec<'a, &'b str>, FeatureRecordWhy> using alloc: Alloc<'a> {
-        let count = count as usize;
+        let count = crate::index(count);
         if count.saturating_mul(4) > self.bytes.len() - self.at {
             return Err(FeatureRecordWhy::Short { at: self.at.saturating_add(count.saturating_mul(4)) });
         }
+        core::alloc::Layout::array::<&str>(count).map_err(|_| FeatureRecordWhy::TooLarge)?;
         let mut out = GuardedVec::with_capacity(count);
         for _ in 0..count {
             out.push(self.name()?);
@@ -447,7 +457,7 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
     if count > MOST_PHASES {
         return Err(FeatureRecordWhy::Phases { count });
     }
-    let mut rows: GuardedVec<'_, (Needs, u32, u32)> = GuardedVec::with_capacity(count as usize);
+    let mut rows: GuardedVec<'_, (Needs, u32, u32)> = GuardedVec::with_capacity(crate::index(count));
     let mut next = 0;
     for _ in 0..count {
         let at = cursor.at;

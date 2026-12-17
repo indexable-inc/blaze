@@ -5,6 +5,7 @@ use super::*;
 
 /// `mark(&G) -> i32` on the host: logs `100 + x` at the moment the built code uses the value.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "inspect the borrowed guard passed by the fixture")]
 extern "C" fn host_mark(g: *const i32) -> i32 {
     // SAFETY: the built code passes the address of a `G` in a slot of `main`'s frame, which
     // lives until `main` returns (with the piece the `G` is live; without it the slot holds a

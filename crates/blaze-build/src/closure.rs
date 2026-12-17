@@ -8,11 +8,9 @@ use blaze_typeck::{BodyView, Expr, ExprId};
 /// body and never leaves it (no key, no ground type holds it).
 pub(crate) fn closures_in<'b>(body: &'b BodyView<'_>) -> impl Iterator<Item = (u32, ExprId)> + 'b {
     // An `ExprId` is a `u32`, so every index of `exprs` fits one.
-    let ids = body
-        .exprs
-        .iter()
-        .enumerate()
+    let ids = (0..=u32::MAX)
+        .zip(body.exprs.iter())
         .filter(|(_, x)| matches!(x, Expr::Closure { .. }))
-        .map(|(i, _)| ExprId(i as u32));
-    (0u32..).zip(ids)
+        .map(|(i, _)| ExprId(i));
+    (0..=u32::MAX).zip(ids)
 }

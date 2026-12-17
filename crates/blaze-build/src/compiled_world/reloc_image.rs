@@ -444,7 +444,9 @@ impl RelocWorldWriter<'_> {
         }
         let mut end = HEADER_SIZE as u64;
         for len in [crates, symbols, impls, heads, bodies, code] {
-            end = end.next_multiple_of(8).checked_add(len).ok_or(TooLarge)?;
+            end = end.checked_next_multiple_of(8)
+                .and_then(|aligned| aligned.checked_add(len))
+                .ok_or(TooLarge)?;
             if end > u64::from(u32::MAX) || end > isize::MAX as u64 {
                 return Err(TooLarge);
             }

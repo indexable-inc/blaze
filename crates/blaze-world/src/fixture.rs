@@ -1,6 +1,10 @@
 //! A small toolchain shelf for tests, here and in the driver's: core, alloc, std, proc_macro
 //! (one pack) and bstd (another), all target-side, cut for one triple. The one home of the
 //! fixture: blaze-world's tests open it from memory, blaze-cli's write it into a home.
+//!
+//! These infallible test builders assert that the caller supplied a valid synthetic
+//! manifest and pack (at most 64 files, 1 MiB and 256 bytes per path). Malformed
+//! fixtures panic at construction, before any shelf or source reader runs.
 
 use std::string::{String as StdString, ToString};
 use std::vec::Vec as StdVec;

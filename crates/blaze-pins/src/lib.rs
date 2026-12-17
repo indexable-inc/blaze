@@ -25,11 +25,12 @@
 //! blaze-toolchain (blaze-toolchain -> blaze-fetch -> blaze-manifest), so the facts cannot live
 //! in blaze-toolchain itself.
 //!
-//! The one stop (`panic!`) is [`Msg::fail`]'s, the build error: every caller of it is a `const`
-//! item's evaluation for the embedded pins. Bytes are read through [`at`] or
-//! within a bounded search window and written through [`put`].
+//! [`parse_rust`], [`archives`] and [`json_str`] assert the format of embedded pins.
+//! A malformed pin fails constant evaluation through [`Msg::fail`]. Calling these
+//! parsers at runtime with malformed pins also panics.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

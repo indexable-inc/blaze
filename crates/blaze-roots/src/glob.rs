@@ -115,8 +115,12 @@ impl<'g> Glob<'g> {
         let name = path.as_str();
         match self.1 {
             MatchKind::Literal => name == self.as_str(),
-            MatchKind::PathSuffix => name.strip_suffix(&self.as_str()[3..]).is_some_and(|head| head.is_empty() || head.ends_with('/')),
-            MatchKind::NameSuffix => !name.is_empty() && name.strip_suffix(&self.as_str()[1..]).is_some_and(|head| !head.contains('/')),
+            MatchKind::PathSuffix => self.as_str().strip_prefix("**/")
+                .and_then(|tail| name.strip_suffix(tail))
+                .is_some_and(|head| head.is_empty() || head.ends_with('/')),
+            MatchKind::NameSuffix => !name.is_empty() && self.as_str().strip_prefix('*')
+                .and_then(|tail| name.strip_suffix(tail))
+                .is_some_and(|head| !head.contains('/')),
             MatchKind::General => self.0.matches(name),
         }
     }

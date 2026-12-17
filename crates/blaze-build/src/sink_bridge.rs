@@ -50,13 +50,17 @@ fn replay_verified_lir<const FIXUPS: bool, A: Allocator + Clone, S: LirSink<A>>(
 ) -> Result<(), SinkBridgeError> {
     let table_view = view.tables();
     for (index, &slot) in table_view.slots.iter().enumerate() {
-        let expected = SlotId(index as u32);
+        let expected = SlotId(u32::try_from(index).map_err(|_| {
+            SinkBridgeError::StageB(StageBError::Build(BuildError::Full { table: "slots" }))
+        })?);
         let actual = sink.push_slot(slot);
         if actual != expected {
             return Err(SinkBridgeError::SinkSlot { expected, actual });
         }
     }
     let mut fixups = LinearGuard::new(Vec::new(), |fixups: Vec<u32>| fixups.drop_with(alloc));
+    // Verification bounds instructions and extra words by u32, and every
+    // block contains an instruction. This also bounds relative fixup offsets.
     for index in 0..view.blocks() {
         let expected = Block(index as u32);
         let actual = sink.create_block(view.block_kind(expected));
@@ -267,6 +271,12 @@ impl Journal {
                 Event::Op { op, flags, data, extra, fixups, attrs, loc } => {
                     let (operands, tail) = words.split_at(extra);
                     let (offsets, rest) = tail.split_at(fixups);
+                    for &offset in offsets {
+                        let target = Block(operands[offset as usize]);
+                        if target.index() >= places.len() {
+                            return Err(BuildError::NoSuchBlock { block: target });
+                        }
+                    }
                     words = rest;
                     let val = Value(sink.value_count());
                     sink.push_op_with_tables(
@@ -301,6 +311,7 @@ struct ColdAirSink<'a> {
     internal_fast: bool,
     current: Block,
     eligible: bool,
+    error: Option<BuildError>,
 }
 
 impl<'a> ColdAirSink<'a> {
@@ -320,6 +331,7 @@ impl<'a> ColdAirSink<'a> {
             internal_fast: opts.internal_fast,
             current: Block(NONE),
             eligible: true,
+            error: None,
         }
     }
 }
@@ -345,7 +357,7 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
     }
 
     fn begin_block(&mut self, _: Block) {
-        unreachable!("cold AIR requires block signature tables")
+        self.error.get_or_insert(BuildError::NoSignature);
     }
 
     fn begin_block_with_tables(&mut self, block: Block, tables: &LirTablesView<'_>) {
@@ -364,8 +376,8 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_slot(&mut self.direct, rec)
     }
 
-    fn push_op(&mut self, _: Value, _: Op, _: Flags, _: Ty, _: u32, _: &[u32], _: u32, _: u32) {
-        unreachable!("cold AIR requires operation tables")
+    fn push_op(&mut self, _: Value, op: Op, _: Flags, _: Ty, _: u32, _: &[u32], _: u32, _: u32) {
+        self.error.get_or_insert(BuildError::Operand { op, rule: "missing operation tables" });
     }
 
     fn push_op_with_tables(
@@ -374,6 +386,21 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
     ) {
         let alloc = self.journal.1;
         let journal = &mut self.journal.0;
+        if self.error.is_some() {
+            return;
+        }
+        if val.0 == NONE {
+            self.error = Some(BuildError::Full { table: "instructions" });
+            return;
+        }
+        // Fixup metadata is separate from the operands the stream verifier
+        // checks. Validate before journaling for both selection and replay.
+        for &offset in fixups {
+            if extra.get(offset as usize).is_none() {
+                self.error = Some(BuildError::Operand { op, rule: "block fixup outside operands" });
+                return;
+            }
+        }
         with alloc = alloc {
             journal.events.push(Event::Op {
                 op, flags, data, extra: extra.len(), fixups: fixups.len(), attrs, loc,
@@ -410,10 +437,18 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         self.journal.0.tys.get(val.index()).copied().map_or(Ty::NONE, Ty)
     }
 
+    // push_op_with_tables rejects NONE before appending the next instruction.
     fn value_count(&self) -> u32 { self.journal.0.tys.len() as u32 }
 
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
         use blaze_lir::func::RefKind;
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let blocks = u32::try_from(places.len()).map_err(|_| BuildError::Full { table: "blocks" })?;
+        let insts = self.value_count();
+        // Edge list indices reserve NONE as the end marker in has_cycle.
+        u32::try_from(self.journal.0.edges.len()).map_err(|_| BuildError::Full { table: "edges" })?;
         let admitted = self.eligible && !places.is_empty() && !places.contains(&NONE)
             && direct_tables_eligible(&tables.view(), self.internal_fast)
             && !tables.refs.iter().any(|r| matches!(RefKind::from_word(r.kind), Some(RefKind::Static | RefKind::Tls)));
@@ -427,10 +462,10 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
                 return journal.materialize(tables, places).map(ColdSelection::Materialized);
             }
             AirDirectPlan {
-                blocks: places.len() as u32,
+                blocks,
                 slots: guard(CompactVec::from_slice(&tables.slots), alloc),
                 normal_calls: self.normal_calls,
-                insts: journal.tys.len() as u32,
+                insts,
             }
         };
         Ok(ColdSelection::Direct(plan, self.direct.finish_selection()))

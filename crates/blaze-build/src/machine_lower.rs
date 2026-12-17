@@ -2,6 +2,7 @@
 
 use core::alloc::Allocator;
 
+use crate::abi::air_column_start;
 use crate::lower_lir::{CoroutinePlan, DoMachineAbi};
 use blaze_typeck::typed_body::{
     AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, Callee, Local, LocalDecl, LocalKind,
@@ -61,16 +62,35 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     backing: A,
 ) -> Result<AirCoroutine, BuildError> using alloc: Alloc<'_>
 {
-    let span = air.view().statement_at(0).span;
+    let view = air.view();
+    let invalid_entry = || BuildError::Malformed { what: "a .do machine without a valid AIR entry" };
+    let first = match view.stmt_order {
+        Some(order) => *order.first().ok_or_else(invalid_entry)? as usize,
+        None => 0,
+    };
+    let span = view.statements.get(first).ok_or_else(invalid_entry)?.span;
+    if view.blocks.is_empty() {
+        return Err(invalid_entry());
+    }
     let mut args = Vec::new_in(backing);
     let mut arg_types = Vec::new_in(backing);
-    for row in &air.builder.locals[1..] {
+    for row in view.locals.get(1..).ok_or_else(invalid_entry)? {
         if !matches!(row.kind, LocalKind::Param(_)) {
             break;
         }
         args.push(row.ty);
-        arg_types.push(air.ground_types[row.ty.index()]);
+        arg_types.push(*air.ground_types.get(row.ty.index()).ok_or(BuildError::Malformed {
+            what: "a .do machine argument without a ground type",
+        })?);
     }
+    // Account for the three hidden parameters, prefix, argument projections,
+    // initializers and the drop/cancellation blocks before remapping any IDs.
+    let extra = if args.is_empty() { 1 } else { 2 };
+    let start = air_column_start(view.stmt_len(), args.len() + extra)?;
+    let unresumed = Block(air_column_start(view.blocks.len(), extra)?);
+    air_column_start(view.places.len(), args.len() + 4)?;
+    air_column_start(view.tys.len(), 2)?;
+    air_column_start(view.tys.list_words().len(), args.len())?;
     let malformed =
         |_| BuildError::Malformed { what: "the .do machine's argument type table is full" };
     let list = subst.ground.intern_list(&arg_types).map_err(malformed)?;
@@ -108,12 +128,11 @@ pub(crate) fn prepare<A: Allocator + Copy>(
             row.kind = LocalKind::Temp(index);
         }
     }
-    let root = insert_params(body, roots, 1, 3, pointer);
+    let root = insert_params(body, roots, 1, 3, pointer)?;
     let prefix = push_place(
         body,
         Place { local: Local(1), parent: Some(root), projection: Some(Proj::Deref), ty: tuple },
     );
-    let start = body.statements.len() as u32;
     for (index, &ty) in args.iter().enumerate() {
         let local = Local(index as u32 + 4);
         let dest = roots
@@ -162,7 +181,6 @@ pub(crate) fn prepare<A: Allocator + Copy>(
             edge.statement += count;
         }
     }
-    let unresumed = Block(body.blocks.len() as u32);
     if !args.is_empty() {
         let next = Block(unresumed.0 + 1);
         append(
@@ -203,8 +221,13 @@ pub(crate) fn prepare<A: Allocator + Copy>(
 fn insert_params<A: Allocator>(
     body: &mut AirBodyBuilder, roots: &mut Vec<Option<PlaceId>, A>,
     first: u32, count: u32, pointer: AirTy,
-) -> PlaceId using alloc: Alloc<'_>
+) -> Result<PlaceId, BuildError> using alloc: Alloc<'_>
 {
+    if first == 0 || first as usize > body.locals.len() || roots.len() != body.locals.len() {
+        return Err(BuildError::Malformed { what: "inconsistent AIR parameter and root columns" });
+    }
+    air_column_start(body.locals.len(), count as usize)?;
+    let start = PlaceId(air_column_start(body.places.len(), count as usize)?);
     let remap = |local: Local| {
         if local.0 < first { local } else { Local(local.0 + count) }
     };
@@ -242,7 +265,6 @@ fn insert_params<A: Allocator>(
             | StmtKind::TailCall { .. } => {}
         }
     }
-    let start = PlaceId(body.places.len() as u32);
     for index in first..first + count {
         let root = push_place(
             body, Place { local: Local(index), parent: None, projection: None, ty: pointer },
@@ -259,7 +281,7 @@ fn insert_params<A: Allocator>(
             },
         );
     }
-    start
+    Ok(start)
 }
 
 /// Add hidden witness parameters and lower the object-safe calls that read them.
@@ -296,17 +318,24 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
     })?;
     with alloc = arena
     {
+        air_column_start(air.builder.tys.view().len(), 2)?;
         let unit = abi_type(air, unit, PortableTy::Unit);
         let pointer = abi_type(air, ptr, PortableTy::RawConst(unit));
         let body = &mut air.builder;
-        let first = 1 + body.locals[1..]
+        let params = body.locals.get(1..).ok_or(BuildError::Malformed {
+            what: "an AIR witness body without a return local",
+        })?
             .iter()
             .take_while(|row| matches!(row.kind, LocalKind::Param(_)))
-            .count() as u32;
-        let roots = insert_params(body, &mut air.facts.root_places, first, bounds.len() as u32, pointer);
+            .count();
+        let first = air_column_start(params + 1, bounds.len())?;
+        let roots = insert_params(body, &mut air.facts.root_places, first, bounds.len() as u32, pointer)?;
         let callees = &mut air.callees;
-        for (index, callee) in body.callees.iter_mut().enumerate() {
-            let crate::CalleeTarget::Direct(instance) = callees[index] else {
+        if callees.len() != body.callees.len() {
+            return Err(BuildError::Malformed { what: "inconsistent AIR witness callee columns" });
+        }
+        for (callee, target) in body.callees.iter_mut().zip(callees.iter_mut()) {
+            let crate::CalleeTarget::Direct(instance) = *target else {
                 return Err(BuildError::UnsupportedSig {
                     what: "an indirect or witness callee in a shared AIR witness body",
                 });
@@ -334,7 +363,7 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             }
             let witness = Operand::Copy(PlaceId(roots.0 + table as u32));
             *callee = Callee::WitnessMethod { witness, method: slot };
-            callees[index] = crate::CalleeTarget::WitnessSlot { table: table as u32, slot };
+            *target = crate::CalleeTarget::WitnessSlot { table: table as u32, slot };
         }
     }
     Ok(())

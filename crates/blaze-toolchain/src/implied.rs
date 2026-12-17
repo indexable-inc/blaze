@@ -39,7 +39,7 @@
 //! Only attributes that can change the answer have their predicates evaluated: a
 //! `#![cfg_attr(debug_assertions, allow(dead_code))]` is not refused.
 
-use blaze_own::cap::{BTreeSet, String, ThinStr, Vec};
+use blaze_own::cap::{BTreeSet, ThinStr, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// What a unit's root gives it from the sysroot with nothing in its manifest.
@@ -94,7 +94,7 @@ pub struct RootFacts {
 /// How many files one crate's modules may span.
 pub const MAX_FILES: usize = 4096;
 
-type ErrorPath<'a> = (String, Alloc<'a>);
+type ErrorPath<'a> = (ThinStr, Alloc<'a>);
 
 /// Why a crate's files could not be read for its sysroot: the file (its path in the pack) the
 /// refusal is in, and why (its `line` is in that file).
@@ -124,12 +124,12 @@ impl core::fmt::Display for CrateRefused<'_, '_> {
 
 impl core::error::Error for CrateRefused<'_, '_> {}
 
-/// Why a root's text could not be read for its sysroot. `line` is 1-based in the root file.
+/// Why a root's text could not be read for its sysroot. `line` is 1-based and saturates at `u32::MAX`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImpliedRefused<'t> {
     /// A comment, string, character or bracket that does not close.
     Unclosed { what: &'static str, line: u32 },
-    /// A cfg predicate this reader does not take, with the reason.
+    /// Why a cfg predicate or module's liveness could not be evaluated.
     Predicate { why: &'static str, line: u32 },
     /// A predicate word that is no `all`, `any` or `not`.
     UnknownPredicate { name: &'t str, line: u32 },
@@ -180,8 +180,8 @@ impl core::error::Error for ImpliedRefused<'_> {}
 pub const MAX_DEPTH: usize = 32;
 
 fn line_of(text: &str, at: usize) -> u32 {
-    let lines = text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count();
-    1 + u32::from_le_bytes(lines.to_le_bytes()[..4].try_into().expect("four low bytes"))
+    let lines = text.bytes().take(at).filter(|b| *b == b'\n').count();
+    u32::try_from(lines).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 /// One token of Rust's lexical grammar, as far as attributes and item heads need it.
@@ -213,7 +213,7 @@ struct Lexer<'t> {
 
 impl<'t> Lexer<'t> {
     fn byte(&self, at: usize) -> Option<u8> {
-        if at < self.end { Some(self.text.as_bytes()[at]) } else { None }
+        if at < self.end { self.text.as_bytes().get(at).copied() } else { None }
     }
 
     fn line(&self, at: usize) -> u32 {
@@ -237,7 +237,7 @@ impl<'t> Lexer<'t> {
                 (Some(b'/'), Some(b'*')) => {
                     let start = self.at;
                     self.at += 2;
-                    let mut depth = 1u32;
+                    let mut depth = 1usize;
                     while depth > 0 {
                         match (self.byte(self.at), self.byte(self.at + 1)) {
                             (None, _) => return Err(ImpliedRefused::Unclosed { what: "block comment", line: self.line(start) }),
@@ -391,7 +391,7 @@ impl<'t> Lexer<'t> {
                         }
                         None => Tok::Ident(word),
                     },
-                    _ => Tok::Ident(word),
+                    (_, Some(_)) | (_, None) => Tok::Ident(word),
                 }
             }
             b'(' | b'[' | b'{' => {
@@ -413,7 +413,7 @@ impl<'t> Lexer<'t> {
     /// Past a bracketed group whose opener was just read at `open`: the range inside it.
     fn group(&mut self, open: usize) -> Result<(usize, usize), ImpliedRefused<'t>> {
         let inside = self.at;
-        let mut depth = 1u32;
+        let mut depth = 1usize;
         loop {
             match self.next()? {
                 None => return Err(ImpliedRefused::Unclosed { what: "bracket", line: self.line(open) }),
@@ -516,7 +516,7 @@ fn predicate<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<bool, ImpliedRefuse
 /// recursion); `lx` is left just past it. A predicate this reader does not take, or a
 /// profile's atom, is `Unknown` (its refusal kept); a token no predicate holds is refused.
 fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefused<'t>> {
-    let mut stack = [(Combine::All, Holds::No, 0u32); MAX_DEPTH];
+    let mut stack = [(Combine::All, Holds::No, 0usize); MAX_DEPTH];
     let mut depth = 0usize;
     loop {
         let before = lx.at;
@@ -593,7 +593,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
 /// start, and the ranges of `a`, `b`, .. pushed onto `out`; `lx` is left past the `)`.
 fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges, child_depth: usize) -> Result<usize, ImpliedRefused<'t>> {
     let pred = lx.at;
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     // Past the predicate, to its depth-0 comma.
     loop {
         match lx.next()? {
@@ -722,9 +722,9 @@ using alloc: Alloc<'a> {
     fn release_path(#[blaze::consumes] (file, alloc): ErrorPath<'_>) {
         file.drop_with(alloc);
     }
-    let refused = |file: &str, why: ImpliedRefused<'t>| {
-        let path = with alloc = alloc { String::from_str(file) };
-        CrateRefused { file: LinearGuard::new((path, alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
+    // Keep the path even if indexing it failed for lack of memory.
+    let refused = |file: &ThinStr, why: ImpliedRefused<'t>| {
+        CrateRefused { file: LinearGuard::new((file.share(), alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
     };
     // Each file: its pack path, whether its own module's children sit beside it (a root, a
     // `mod.rs`, or a file a `#[path]` loads: rustc's owned directory) or under its stem, and
@@ -746,7 +746,7 @@ using alloc: Alloc<'a> {
     let mut owned_paths = LinearGuard::new(BTreeSet::new(), release_index);
     let mut stem_paths = LinearGuard::new(BTreeSet::new(), release_index);
     files.push(Found { path: ThinStr::from_str(root), owned: true, live: Holds::Yes });
-    remember(&mut owned_paths, &files[0].path);
+    remember(&mut owned_paths, &files[0].path).map_err(|why| refused(&files[0].path, why))?;
     let mut unique_files = 1;
     let mut facts = RootFacts { sysroot: ImplicitSysroot::Std, extern_core: false, extern_alloc: false, extern_std: false };
     let mut dir = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
@@ -754,14 +754,15 @@ using alloc: Alloc<'a> {
     while next < files.len() {
         let at = next;
         next += 1;
-        let shown = files[at].path.as_str();
+        let current = &files[at].path;
+        let shown = current.as_str();
         let path = shown.as_bytes();
         let Some(text) = read(shown) else {
             // A module file was found by `read` before it was listed: only the root can be absent.
-            return Err(refused(shown, ImpliedRefused::NoRoot));
+            return Err(refused(current, ImpliedRefused::NoRoot));
         };
         let start = if at == 0 {
-            let (sysroot, start) = root_inner(text, cfg).map_err(|why| refused(shown, why))?;
+            let (sysroot, start) = root_inner(text, cfg).map_err(|why| refused(current, why))?;
             facts.sysroot = sysroot;
             start
         } else if text.starts_with('\u{feff}') {
@@ -777,7 +778,7 @@ using alloc: Alloc<'a> {
         if !files[at].owned && name != b"mod.rs".as_slice() {
             push_segment(&mut dir, name.strip_suffix(b".rs".as_slice()).unwrap_or(name));
         }
-        scan_file(text, start, cfg, files[at].live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(shown, why))?;
+        scan_file(text, start, cfg, files[at].live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(current, why))?;
         found.reverse();
         while let Some(file) = found.pop() {
             let file = LinearGuard::new(file, move |f: Found<'t>| f.path.drop_with(alloc));
@@ -787,11 +788,11 @@ using alloc: Alloc<'a> {
             }
             if !other.contains(file.path.as_str()) {
                 if unique_files == MAX_FILES {
-                    return Err(refused(files[at].path.as_str(), ImpliedRefused::TooManyFiles));
+                    return Err(refused(&files[at].path, ImpliedRefused::TooManyFiles));
                 }
                 unique_files += 1;
             }
-            remember(seen, &file.path);
+            remember(seen, &file.path).map_err(|why| refused(&file.path, why))?;
             files.reserve(1);
             files.push(LinearGuard::dismiss(file));
         }
@@ -800,11 +801,16 @@ using alloc: Alloc<'a> {
 }
 
 /// Only called for new paths. A rejected insert returns ownership of the shared handle.
-fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) using alloc: Alloc<'_> {
+fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) -> Result<(), ImpliedRefused<'static>> using alloc: Alloc<'_> {
     if let Err(err) = seen.try_insert(path.share()) {
         err.value.drop_with(alloc);
-        panic!("indexing module path: {}", err.why);
+        let why = match err.why {
+            AllocFailure::CapacityOverflow { .. } => "module path index capacity overflow",
+            AllocFailure::Refused { .. } => "allocation refused while indexing module path",
+        };
+        return Err(ImpliedRefused::Predicate { why, line: 1 });
     }
+    Ok(())
 }
 
 /// `segment` appended to the path `dir` with a `/` between.
@@ -841,7 +847,7 @@ fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'
 struct Brace<'t> {
     live: Holds<'t>,
     dir_len: usize,
-    group: u32,
+    group: usize,
     module: bool,
 }
 
@@ -890,8 +896,8 @@ fn scan_file<'t>(
     }
     let mut prefix = Prefix::Start;
     // `(` and `[` open inside the innermost brace.
-    let mut group = 0u32;
-    let mut inline = 0u32;
+    let mut group = 0usize;
+    let mut inline = 0usize;
     let mut candidate = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     let mut path_buf = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     while let Some((tok, at)) = lx.next()? {
@@ -969,7 +975,8 @@ fn scan_file<'t>(
                             let base: &[u8] = if inline == 0 { parent } else { &dir[..] };
                             let owned = module_file(name, path, base, &dir[..], read, (&mut candidate, &mut path_buf), line)?;
                             found.reserve(1);
-                            let path = ThinStr::from_str(core::str::from_utf8(&path_buf).expect("joined UTF-8 module path"));
+                            let path = core::str::from_utf8(&path_buf).map_err(|_| ImpliedRefused::ModulePath { line: line() })?;
+                            let path = ThinStr::from_str(path);
                             found.push(Found { path, owned, live });
                         }
                         prefix = Prefix::Start;
@@ -1237,7 +1244,7 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
                     continue;
                 };
                 *next += 1;
-                let dep = usize::try_from(dep).expect("unit index fits usize");
+                let Ok(dep) = usize::try_from(dep) else { return Ok(Some(root)) };
                 match states.get(dep) {
                     Some(State::Done) => continue,
                     Some(State::Visiting) | None => return Ok(Some(root)),
@@ -1255,6 +1262,7 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::cap::String;
     use crate::record::{self, CrateIn, RecordRefused, Role, TargetIn, UnitIn, UnitKind};
     use crate::ToolchainView;
 

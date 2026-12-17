@@ -10,6 +10,8 @@
 //! and the thread's mark in a thread-local), because a wait registers from inside a lock's
 //! slow path, where no caller's value can be reached.
 
+#![forbid(unsafe_code)]
+
 use core::{
     alloc::Allocator,
     cell::Cell,
@@ -31,6 +33,13 @@ struct Entry {
     owner: Option<usize>,
 }
 
+// WAITS links a slot into the free list only after removing its last row.
+// Clear the mark on retirement so a link can never be sampled as a stamp.
+struct OwnerSlot {
+    mark: Cell<u64>,
+    next_free: Cell<usize>,
+}
+
 // Dense rows for snapshots, stable tokens for O(1) removal. Free cells link
 // to the next free index. All indices and cells are protected by WAITS.
 const END: usize = usize::MAX;
@@ -38,7 +47,7 @@ struct Registry {
     rows: PageVec<Entry>,
     positions: PageVec<Cell<usize>>,
     free: usize,
-    owners: PageVec<Cell<Result<u64, usize>>>,
+    owners: PageVec<OwnerSlot>,
     free_owner: usize,
 }
 
@@ -93,7 +102,7 @@ impl Owner {
         }
         let index = self.0.load(Ordering::SeqCst);
         if index != END {
-            WAITS.lock().owners.at(index).set(Ok(value));
+            WAITS.lock().owners.at(index).mark.set(value);
         }
     }
 
@@ -111,7 +120,9 @@ impl Owner {
                 }
             }
         }
-        waits.owners.at(index).set(Err(waits.free_owner));
+        let slot = waits.owners.at(index);
+        slot.mark.set(0);
+        slot.next_free.set(waits.free_owner);
         waits.free_owner = index;
     }
 }
@@ -191,13 +202,13 @@ pub(super) fn register_lock(meta: &super::Meta, row: WaitRow) -> Registered {
         index = waits.free_owner;
         if index == END {
             index = waits.owners.len();
-            waits.owners.push(Cell::new(Ok(0)));
+            waits.owners.push(OwnerSlot { mark: Cell::new(0), next_free: Cell::new(END) });
         } else {
-            waits.free_owner = waits.owners.at(index).get().expect_err("free holder slot");
+            waits.free_owner = waits.owners.at(index).next_free.replace(END);
         }
         meta.graph.0.store(index, Ordering::SeqCst);
     }
-    waits.owners.at(index).set(Ok(meta.owner.load(Ordering::SeqCst)));
+    waits.owners.at(index).mark.set(meta.owner.load(Ordering::SeqCst));
     waits.insert(row, Some(index))
 }
 
@@ -219,7 +230,7 @@ pub fn snapshot_into<A: Allocator>(into: &mut blaze_own::Vec<WaitRow, A>) -> Res
         for it in waits.rows.iter() {
             let mut row = it.row;
             if let Some(index) = it.owner {
-                row.holder = Some(waits.owners.at(index).get().expect("live holder slot"));
+                row.holder = Some(waits.owners.at(index).mark.get());
             }
             // A blocking acquire by the exclusive holder is a one-node
             // deadlock. Without TLS the shared mark cannot prove this.

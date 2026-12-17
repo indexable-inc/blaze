@@ -14,6 +14,7 @@ const U64: PNode = PNode::Uint(UintTy::U64);
 /// `&self.data[i]`. The counter stands in for a `Cell<u64>` field: an `Index` impl that counts
 /// its calls behind `&self` writes through interior mutability.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "project an element from the fixture receiver")]
 extern "C" fn host_index(this: *mut u64, i: u64) -> *const u64 {
     // SAFETY: the built code passes the address of a live `Widget` (`repr(C)`: `data: [u64; 4]`
     // at 0, `calls: u64` at 32) and an index below 4; the test's body indexes 0, 2 and 3.
@@ -172,6 +173,7 @@ const INDEX_MUT_FN: ItemKey = ItemKey(13);
 /// `<Widget as IndexMut<usize>>::index_mut` on the host: counts the call in `writes` (at 40)
 /// and returns `&mut self.data[i]`.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "project a mutable element from the fixture receiver")]
 extern "C" fn host_index_mut(this: *mut u64, i: u64) -> *mut u64 {
     // SAFETY: the built code passes the address of a live `Widget` (`repr(C)`: `data: [u64;
     // 4]` at 0, `calls` at 32, `writes` at 40) and an index below 4.
@@ -308,6 +310,7 @@ fn a_mutable_overloaded_index_calls_index_mut_once_per_use() {
 /// `<Rows as Index<usize>>::index` on the host, for a `repr(C)` value of two two-word rows
 /// (words 0..4), `calls` at word 4 and `writes` at word 5: counts the call, returns `&rows[i]`.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "project a row from the fixture receiver")]
 extern "C" fn host_row(this: *mut u64, i: u64) -> *const u64 {
     // SAFETY: the built code passes the address of a live value of that layout and `i < 2`.
     unsafe {
@@ -319,6 +322,7 @@ extern "C" fn host_row(this: *mut u64, i: u64) -> *const u64 {
 /// `<Rows as IndexMut<usize>>::index_mut` on the host: counts the call in `writes`, returns
 /// `&mut rows[i]`.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "project a mutable row from the fixture receiver")]
 extern "C" fn host_row_mut(this: *mut u64, i: u64) -> *mut u64 {
     // SAFETY: as `host_row`.
     unsafe {
@@ -329,6 +333,7 @@ extern "C" fn host_row_mut(this: *mut u64, i: u64) -> *mut u64 {
 
 /// `Cell::bump(&mut self)` on the host: `self.v += 100` (`v` the first word).
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "update the cell passed by mutable reference")]
 extern "C" fn host_bump(cell: *mut u64) {
     // SAFETY: the built code passes `&mut` of a live `Cell` (`repr(C)`: `v` at 0).
     unsafe { *cell += 100 }
@@ -524,6 +529,7 @@ fn a_field_and_a_mut_self_method_of_an_element_go_through_index_mut() {
 /// `<Widget as Index<&u64>>::index` on the host: dereferences `k: &u64`, increments `calls`,
 /// and returns `&self.data[*k as usize]`.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "read the borrowed index and project the corresponding element")]
 extern "C" fn host_index_by_ref(this: *mut u64, k: *const u64) -> *const u64 {
     // SAFETY: `this` points to a live `Widget` and `k` points to a live `u64` (< 4).
     unsafe {

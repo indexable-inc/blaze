@@ -105,7 +105,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             return Err(malformed("a scalar constant with relocations or insufficient bytes"));
         };
         let mut bits = [0; 16];
-        bits[..size].copy_from_slice(bytes);
+        bits.get_mut(..size).ok_or(malformed("a scalar constant wider than 128 bits"))?.copy_from_slice(bytes);
         Ok(u128::from_le_bytes(bits))
     }
 
@@ -171,8 +171,10 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
         let Evaluated { record, expr } = evaluated;
         let scratch = self.layout_cx.scratch;
         let mut rows = Vec::new_in(scratch);
-        rows.resize(record.allocs(), Allocation::Unvisited);
-        rows[0] = Allocation::Visiting;
+        let count = record.allocs();
+        rows.try_reserve_exact(count).map_err(|_| malformed("a constant allocation table too large for the host"))?;
+        rows.resize(count, Allocation::Unvisited);
+        *rows.first_mut().ok_or(malformed("a constant without a root row"))? = Allocation::Visiting;
         // Walk dependencies depth-first so every local target has a LIR row
         // when its referring allocation is emitted. A back edge is a cycle.
         let mut pending = Vec::new_in(scratch);
@@ -186,9 +188,10 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 *next += 1;
                 if let DataTarget::Local(target) = reloc.target {
                     let target = target as usize;
-                    match rows[target] {
+                    let slot = rows.get_mut(target).ok_or(malformed("a local relocation beyond the allocation table"))?;
+                    match *slot {
                         Allocation::Unvisited => {
-                            rows[target] = Allocation::Visiting;
+                            *slot = Allocation::Visiting;
                             pending.push((target, 0));
                         }
                         Allocation::Visiting => return Err(BuildError::UnsupportedSig {
@@ -213,7 +216,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             for reloc in allocation.relocs {
                 let target = match reloc.target {
                     DataTarget::Local(target) => {
-                        let Allocation::Emitted(reference) = rows[target as usize] else {
+                        let Some(Allocation::Emitted(reference)) = rows.get(target as usize).copied() else {
                             return Err(malformed("a constant allocation emitted before its target"));
                         };
                         reference
@@ -223,7 +226,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                         let instance = self.adts.const_fn_instance(key, self.layout_cx.ground)
                             .ok_or(BuildError::NoConstFnInstance { expr, key })?;
                         let target = self.reify_target(instance)?;
-                        builder.reference(RefKind::Func, self.reference(target))
+                        builder.reference(RefKind::Func, self.reference(target)?)
                     }
                     DataTarget::Vtable(key) => {
                         let table = self.adts.const_vtable_ref(key, self.layout_cx.ground)
@@ -232,7 +235,8 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                     }
                 };
                 let offset = reloc.offset as usize;
-                let word = &mut bytes[offset..offset + 8];
+                let word = bytes.get_mut(offset..).and_then(|tail| tail.get_mut(..8))
+                    .ok_or(malformed("a relocation past the constant allocation"))?;
                 let addend = i64::from_le_bytes(word.try_into()
                     .map_err(|_| malformed("a relocation word that is not eight bytes"))?);
                 word.fill(0);

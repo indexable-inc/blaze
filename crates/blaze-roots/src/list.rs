@@ -174,20 +174,22 @@ impl<'a> ReadList<'a> {
     /// [`ReadList::under`] with a plant for the simulation's controls (plant.rs).
     pub fn under_planted(mut self, roots: &Roots<'_>, plant: impl Planted<RootsPlant>) -> Result<Checked<'a>, Refused<'a>> {
         let Buffers { text, rows, .. } = &mut *self.buffers;
-        for at in 0..rows.len() {
-            let row = rows[at];
+        for (at, row) in rows.iter().copied().enumerate() {
             let path = path_of(text, &row);
             let Some(root) = roots.get(row.root) else {
                 return Err(Refused { list: self, at, why: Outside::UnknownRoot { root: row.root } });
             };
-            let admitted = match (root.kind, row.seen) {
-                (RootKind::Output, _) if plant.has(RootsPlant::OutputReadable) => true,
-                (RootKind::Output, _) => {
+            let admitted = match root.kind {
+                RootKind::Output if plant.has(RootsPlant::OutputReadable) => true,
+                RootKind::Output => {
                     return Err(Refused { list: self, at, why: Outside::OutputRead { root: row.root } });
                 }
-                (RootKind::Package { .. }, _) if plant.has(RootsPlant::GlobsIgnored) => true,
-                (_, Seen::File { .. } | Seen::Absent) => root.admits_file(path) || (row.seen == Seen::Absent && root.admits_dir(path)),
-                (_, Seen::Listing { .. } | Seen::Dir) => root.admits_dir(path),
+                RootKind::Package { .. } if plant.has(RootsPlant::GlobsIgnored) => true,
+                RootKind::Tree { .. } | RootKind::Package { .. } => match row.seen {
+                    Seen::File { .. } => root.admits_file(path),
+                    Seen::Absent => root.admits_file(path) || root.admits_dir(path),
+                    Seen::Listing { .. } | Seen::Dir => root.admits_dir(path),
+                },
             };
             if !admitted {
                 return Err(Refused { list: self, at, why: Outside::NotDeclared { root: row.root } });
@@ -196,6 +198,8 @@ impl<'a> ReadList<'a> {
         // Unstable is enough: the order compares every field, so rows it calls equal are equal.
         rows.sort_unstable_by(|a, b| order(text, a, b));
         let mut kept = 0;
+        // The slice keeps its original length throughout. At each step kept <= at,
+        // so both the previous retained row and the swap destination are in bounds.
         for at in 0..rows.len() {
             let row = rows[at];
             if kept > 0 {
@@ -334,6 +338,7 @@ impl<'a> Refused<'a> {
 
     /// The entry refused: its root and path name the file (rule 19).
     pub fn entry(&self) -> Entry<'_> {
+        // Both refusal paths move the untruncated list together with a live row index.
         self.list.entry(&self.list.buffers.rows[self.at])
     }
 

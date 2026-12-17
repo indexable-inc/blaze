@@ -4,6 +4,8 @@
 //! move and initialization facts, and call references along the way. Synthetic entries use the
 //! same ABI, layout, and drop facts directly.
 
+// Keep exceptions local to the L1 allocator, read-back entry and native test fixtures.
+#![deny(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
@@ -1795,16 +1797,17 @@ pub fn build<A: Allocator + Copy>(
 }
 
 fn do_suspend_error(body: &BodyView<'_>, span: blaze_typeck::typed_body::Span) -> BuildError {
-    let Some(expr) = body.exprs.iter().enumerate().find_map(|(index, expr)| {
-        let range = body.expr_ranges.get(index).copied().unwrap_or_default();
-        (matches!(expr, blaze_typeck::Expr::Do(_)) && range.start == span.lo && range.end == span.hi)
-            .then_some(ExprId(index as u32))
+    let Some(index) = body.exprs.iter().zip(body.expr_ranges.iter()).position(|(expr, range)| {
+        matches!(expr, blaze_typeck::Expr::Do(_)) && range.start == span.lo && range.end == span.hi
     }) else {
         return BuildError::Malformed {
             what: "a .do suspension without its source expression",
         };
     };
-    BuildError::Unsupported { expr, what: "a .do suspension outside the machine ABI" }
+    let Ok(index) = u32::try_from(index) else {
+        return BuildError::Malformed { what: "a .do expression index beyond u32" };
+    };
+    BuildError::Unsupported { expr: ExprId(index), what: "a .do suspension outside the machine ABI" }
 }
 
 fn finish_build<A: Allocator + Copy>(lowered: AirStageB<A>, alloc: A) -> Built<A> {

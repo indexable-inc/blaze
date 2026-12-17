@@ -5,8 +5,9 @@ use blaze_own::{Alloc, Vec};
 use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
 
-use super::{AbiParamTy, Lower, NonParamLocalKind, ix, malformed};
-use crate::{BuildError, FnTrait, instance::closure_method_instance};
+use super::{
+    AbiParamTy, BuildError, FnTrait, Lower, NonParamLocalKind, closure_method_instance, ix, malformed,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct CapturePlace {
@@ -30,15 +31,15 @@ using alloc: Alloc<'a> {
         self.ret = Some(ret);
 
         let closure = self.check_type(self.raw_ty(expr)?)?;
-        let closure_pty = self.ground_types[closure.index()];
+        let closure_pty = self.ground_row(closure)?;
         let mut stored = Vec::new_in(self.backing);
         let mut referents = Vec::new_in(self.backing);
-        for field in self.checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
+        for field in self.checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let ty =
                 field.place_ty(self.checked).ok_or(malformed("a closure's captured place type"))?;
             let referent = self.check_type(ty)?;
             let wrapped = self.capture_type(field, referent)?;
-            stored.push(self.ground_types[wrapped.index()]);
+            stored.push(self.ground_row(wrapped)?);
             referents.push((field, wrapped, referent));
         }
         let fields = self
@@ -56,7 +57,7 @@ using alloc: Alloc<'a> {
         let pats = self
             .body
             .pat_lists
-            .get(params.range())
+            .get(super::list_range(params)?)
             .ok_or(malformed("a closure's argument patterns"))?;
         let sig_row = self
             .checked
@@ -65,7 +66,9 @@ using alloc: Alloc<'a> {
             .iter()
             .position(|&e| e == expr)
             .ok_or(malformed("a closure without a checked signature"))?;
-        let sig = self.check_type(self.checked.closures.column::<2>()[sig_row])?;
+        let sig = *self.checked.closures.column::<2>().get(sig_row)
+            .ok_or(malformed("a missing closure signature type"))?;
+        let sig = self.check_type(sig)?;
         let PNode::FnPtr(sig_items, _) = self.node(sig)? else {
             return Err(malformed("a closure's checked signature is not a function pointer"));
         };
@@ -77,10 +80,11 @@ using alloc: Alloc<'a> {
                 .view()
                 .list(sig_items)
                 .map_err(|_| malformed("a closure's signature types outside the ground table"))?;
-            if list.len() != pats.len() + 1 {
+            let (_, inputs) = list.split_last().ok_or(malformed("a closure signature without its output"))?;
+            if inputs.len() != pats.len() {
                 return Err(malformed("a closure's signature arity does not match its parameters"));
             }
-            param_tys.extend_from_slice(&list[..pats.len()]);
+            param_tys.extend_from_slice(inputs);
         }
         for (i, &ty) in param_tys.iter().enumerate() {
             let param_ty = self.ground_param_type(ty)?;
@@ -133,7 +137,7 @@ using alloc: Alloc<'a> {
         if let Some(ty) = capture.stored {
             return self.check_type(ty);
         }
-        let ground = self.ground_types[referent.index()];
+        let ground = self.ground_row(referent)?;
         match capture.how {
             CaptureKind::ByValue => Ok(referent),
             CaptureKind::ByRef => self.new_type(PNode::Ref(Mutbl::Not, ground)),
@@ -179,9 +183,10 @@ using alloc: Alloc<'a> {
             })?,
             None => path,
         };
+        let capture = |index: usize| self.captures.get(index).ok_or(malformed("an AIR closure capture index"));
         Ok(match cover(self.checked, &self.capture_fields, &path) {
-            Cover::Exact(index) => Some(self.captures[index].referent),
-            Cover::RefOf(index) => Some(self.captures[index].field),
+            Cover::Exact(index) => Some(capture(index)?.referent),
+            Cover::RefOf(index) => Some(capture(index)?.field),
             Cover::Under { .. } | Cover::Above | Cover::NotCaptured => None,
         })
     }
@@ -200,13 +205,15 @@ using alloc: Alloc<'a> {
             .facts()
             .closure(owner, ordinal)
             .ok_or(BuildError::ClosureOwnerUnchecked { owner, ordinal })?;
-        let closure = self.ground_types[ty.index()];
+        let closure = self.ground_row(ty)?;
         let instance = closure_method_instance(
             closure, facts.kind, self.subst.ground, self.adts, self.subst.scratch,
         )
-        .map_err(|error| match error {
-            BuildError::NoLangFn { name, .. } => BuildError::NoLangFn { expr: Some(expr), name },
-            error => error,
+        .map_err(|mut error| {
+            if let BuildError::NoLangFn { expr: site, .. } = &mut error {
+                *site = Some(expr);
+            }
+            error
         })?;
         let callee = self.direct_callee(instance.item, instance.args, true)?;
         let place = self.place_base(expr)?;

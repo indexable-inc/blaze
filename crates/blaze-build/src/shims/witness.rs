@@ -84,9 +84,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         let mut empty = [false; 2];
         let mut field_types = [None; 2];
         for (index, variant) in [a, b].into_iter().enumerate() {
-            let fields = adt
-                .fields
-                .get(variant.fields.range())
+            let fields = crate::checked_lookup::list(adt.fields, variant.fields)
                 .ok_or(self.malformed("enum fields past their ADT"))?;
             match fields {
                 [] => empty[index] = true,
@@ -452,7 +450,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         }
         let result = self.b.call(Flags::NONE, callee_ref, callee_sig, &call_args);
         if self.node(output)? == PNode::Never {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
             return Ok(());
         }
         let result = if matches!(output_adapt, Adapt::Unchanged) {

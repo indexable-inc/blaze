@@ -30,6 +30,8 @@
 //! [`Toolchain::open`] over a `Shelf`, a [`Tree`] for the checkout).
 
 #![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(feature = "std", feature(allocator_api))]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
@@ -84,6 +86,31 @@ pub use machine::StoredFileFetchMachine;
 #[cfg(feature = "std")]
 pub use stored_files::StoredFiles;
 pub use toolchain::{Needs, Toolchain, ToolchainCrate};
+
+// World indices are u32 on disk. All supported hosts can address every index.
+const _: () = assert!(usize::BITS >= u32::BITS && usize::BITS <= u64::BITS);
+
+fn index(n: u32) -> usize {
+    n as usize
+}
+
+fn manifest_error<'w>(
+    id: blaze_toolchain::ToolchainId,
+    shelf: blaze_toolchain::shelf::ShelfAt,
+    why: blaze_toolchain::record::RecordRefused,
+) -> WorldError<'w> {
+    use blaze_toolchain::shelf::{ToolchainError, What, Why};
+    WorldError::Toolchain(ToolchainError { toolchain: id, what: What::Manifest, digest: id.0, shelf, why: Why::Record(why) })
+}
+
+// A shelf's AsRef implementation need not return the same slice on every call.
+fn manifest_view<'b, 'w>(
+    bytes: &'b [u8],
+    id: blaze_toolchain::ToolchainId,
+    shelf: &impl blaze_toolchain::Shelf,
+) -> Result<blaze_toolchain::ToolchainView<'b>, WorldError<'w>> {
+    blaze_toolchain::ToolchainView::open(bytes, id).map_err(|why| manifest_error(id, shelf.at(), why))
+}
 
 /// A tree of files a crate is read from: a path is `/`-separated, relative to the tree's root,
 /// without `.` or `..`.
@@ -170,7 +197,7 @@ fn checkout_place<'w>(paths: &[CheckoutPath<'w>], package: LockId, name: &str, b
 
 impl<'w, R: Records<'w>> Packages<'w> for Fetched<'_, '_, 'w, R> {
     fn place(&mut self, package: LockId) -> Result<Place<'w>, WorldError<'w>> {
-        let p = self.lock.package(package);
+        let p = self.lock.packages.get(package.index()).ok_or(WorldError::SourceRecord { package: "invalid lock package index" })?;
         if matches!(p.source, blaze_manifest::lock::LockSource::Path) {
             return checkout_place(self.paths, package, &p.name, self.alloc);
         }
@@ -260,9 +287,22 @@ impl<'w> World<'w> {
     }
 
     /// Every input as bytes, in crate order: what two builders of one graph write equal.
+    /// Variable lengths and indices in the crate and refusal rows use a u32 prefix.
+    /// A prefix of u32::MAX is followed by the full eight-byte value.
     pub fn write(&self, out: &mut GuardedVec<'_, u8>) {
+        // Preserve compact fields below u32::MAX. Escape larger values, including
+        // the marker itself, so different inputs cannot alias by truncation.
+        let number = |out: &mut GuardedVec<'_, u8>, n: usize| {
+            match u32::try_from(n) {
+                Ok(small) if small != u32::MAX => out.extend_from_slice(&small.to_le_bytes()),
+                Ok(_) | Err(_) => {
+                    out.extend_from_slice(&u32::MAX.to_le_bytes());
+                    out.extend_from_slice(&len_bytes(n));
+                }
+            }
+        };
         let text = |out: &mut GuardedVec<'_, u8>, s: &str| {
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            number(out, s.len());
             out.extend_from_slice(s.as_bytes());
         };
         for id in self.sysroot.all() {
@@ -276,20 +316,20 @@ impl<'w> World<'w> {
             let i = &c.input;
             text(out, i.name);
             out.extend_from_slice(&i.key.0.0);
-            out.push(i.edition as u8);
+            out.push(i.edition.byte());
             out.extend_from_slice(&implicit_bytes(&i.implicit));
             text(out, i.root);
             text(out, i.shown_from);
-            out.extend_from_slice(&(i.features.len() as u32).to_le_bytes());
+            number(out, i.features.len());
             for f in i.features {
                 text(out, f);
             }
-            out.extend_from_slice(&(i.deps.len() as u32).to_le_bytes());
+            number(out, i.deps.len());
             for (name, at) in i.deps {
                 text(out, name);
-                out.extend_from_slice(&(*at as u32).to_le_bytes());
+                number(out, *at);
             }
-            out.extend_from_slice(&(i.cfg.len() as u32).to_le_bytes());
+            number(out, i.cfg.len());
             for (name, value) in i.cfg {
                 text(out, name);
                 match value {
@@ -308,11 +348,11 @@ impl<'w> World<'w> {
                 }
             }
             out.push(u8::from(c.proc_macro));
-            out.push(c.side as u8);
+            out.push(crate_list::side_byte(c.side));
         }
-        out.extend_from_slice(&(self.refused.len() as u32).to_le_bytes());
+        number(out, self.refused.len());
         for r in self.refused.iter() {
-            out.extend_from_slice(&(r.krate as u32).to_le_bytes());
+            number(out, r.krate);
         }
     }
 }
@@ -420,7 +460,7 @@ impl<'w> Texts<'w> {
             return Found::Absent;
         };
         let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
-        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
+        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| index(*t) == tree && *p == inner) {
             return Found::Known(text.as_bytes());
         }
         match tree {
@@ -687,13 +727,16 @@ fn push_u32(out: &mut GuardedString<'_>, mut n: u32) {
     let mut at = digits.len();
     loop {
         at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
+        // The remainder is one decimal digit, so its low byte is the entire value.
+        digits[at] = b'0' + (n % 10).to_le_bytes()[0];
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    out.push_str(core::str::from_utf8(&digits[at..]).unwrap_or("0"));
+    for &digit in &digits[at..] {
+        out.push(char::from(digit));
+    }
 }
 
 /// The key of what a unit given `implicit` reaches of the toolchain without naming it: its
@@ -705,9 +748,9 @@ pub fn implicit_key<'w, B: AsRef<[u8]>>(toolchain: &Toolchain<'w, B>, implicit: 
         blaze_unit_graph::StdIs::Rust => (toolchain.std(), "std"),
         blaze_unit_graph::StdIs::Bstd(_) => (toolchain.bstd(), "bstd"),
     };
-    let std = std.ok_or(WorldError::NoToolchainCrate { role })?;
+    let std = std.and_then(|at| toolchain.crates().get(at)).ok_or(WorldError::NoToolchainCrate { role })?;
     let mut bytes = [0u8; 69];
-    bytes[..32].copy_from_slice(&toolchain.crates()[std].key.0.0);
+    bytes[..32].copy_from_slice(&std.key.0.0);
     if matches!(implicit.std, blaze_unit_graph::StdIs::Rust) || implicit.proc_macro {
         let pm = toolchain
             .proc_macro()

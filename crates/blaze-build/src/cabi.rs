@@ -346,13 +346,16 @@ impl State {
         let align = 1u64.checked_shl(align).ok_or(CAbiError::TooLarge)?;
         let (size, align) = match (platform, variadic) {
             (Platform::Apple, false) => (size, align),
-            (Platform::Apple, true) | (Platform::Aapcs, _) => (size.div_ceil(8) * 8, align.max(8)),
+            (Platform::Apple, true) | (Platform::Aapcs, _) => (
+                size.checked_next_multiple_of(8).ok_or(CAbiError::TooLarge)?, align.max(8),
+            ),
         };
-        let at = self.nsaa.div_ceil(align) * align;
-        self.nsaa = at + size;
-        if self.nsaa > i32::MAX as u64 {
+        let at = self.nsaa.checked_next_multiple_of(align).ok_or(CAbiError::TooLarge)?;
+        let end = at.checked_add(size).ok_or(CAbiError::TooLarge)?;
+        if end > i32::MAX as u64 {
             return Err(CAbiError::TooLarge);
         }
+        self.nsaa = end;
         Ok(Place::Stack { offset: at as u32, size: size as u32 })
     }
 

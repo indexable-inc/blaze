@@ -131,6 +131,7 @@ thread_local! {
 
 /// `D`'s `Drop::drop(&mut self)` on the host: counts one drop of a LIVE `D` (its `x` is 5: a
 /// `D` whose bytes the state did not keep fails here).
+#[expect(unsafe_code, reason = "inspect the live value passed to drop glue")]
 extern "C" fn host_drop_d(p: *const u64) {
     // SAFETY: the glue passes the D's address, a live u64 (its `x`).
     assert_eq!(unsafe { p.read() }, 5, "a drop of a value that is not a live D");
@@ -138,6 +139,7 @@ extern "C" fn host_drop_d(p: *const u64) {
 }
 
 /// `mk_d()`: `D { x: 5 }` through the result pointer (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "initialize the drop fixture in the return slot")]
 extern "C" fn host_mk_d(out: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one D.
     unsafe { out.write(5) };
@@ -150,6 +152,7 @@ extern "C" fn host_consume_d(p: *const u64) {
 }
 
 /// `mk_big()`: writes a 32-byte `Copy` `Big { 10, 10, 10, 10 }` through the result pointer.
+#[expect(unsafe_code, reason = "write the four-word fixture into the return slot")]
 extern "C" fn host_mk_big(out: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one `Big` (four u64s).
     unsafe {
@@ -160,6 +163,7 @@ extern "C" fn host_mk_big(out: *mut u64) {
 }
 
 /// `sum_big(b: Big) -> u64`: reads a `Big` passed by address and returns the sum of its four fields.
+#[expect(unsafe_code, reason = "sum the four words passed by pointer")]
 extern "C" fn host_sum_big(p: *const u64) -> u64 {
     // SAFETY: `p` points to a live `Big` (four u64s).
     unsafe { p.read() + p.add(1).read() + p.add(2).read() + p.add(3).read() }
@@ -167,6 +171,7 @@ extern "C" fn host_sum_big(p: *const u64) -> u64 {
 
 /// `tag_plus(t: Tag, n: u64) -> u64`: reads a 1-byte unit enum `Tag` passed by address and returns
 /// `discriminant * 10 + n`.
+#[expect(unsafe_code, reason = "read the fixture tag through the argument pointer")]
 extern "C" fn host_tag_plus(p: *const u8, n: u64) -> u64 {
     // SAFETY: `p` points to a live 1-byte `Tag` enum discriminant.
     u64::from(unsafe { p.read() }) * 10 + n
@@ -181,6 +186,7 @@ extern "C" fn host_zst_fut() {
 
 /// `<ZstFut as Future>::poll(self: Pin<&mut ZstFut>, cx) -> Poll<u64>`: verifies the dangling
 /// pointer is non-null, returns `Pending` once, then `Ready(77)`.
+#[expect(unsafe_code, reason = "write the zero-sized future poll result using the fixture ABI")]
 extern "C" fn host_poll_zst_fut(out: *mut u8, pin: *const *mut u8, _cx: *mut u8) {
     let l = POLL.with(Cell::get);
     // SAFETY: `pin` is the caller's `Pin<&mut ZstFut>`, holding a non-null dangling pointer;
@@ -201,6 +207,7 @@ extern "C" fn host_poll_zst_fut(out: *mut u8, pin: *const *mut u8, _cx: *mut u8)
 
 /// `twice()`: a `Twice` whose two words are both 2 (so no field order matters here: the
 /// builder never reads them, the host's `poll` takes word 0 as `left`, word 1 as `value`).
+#[expect(unsafe_code, reason = "initialize the future in the return slot")]
 extern "C" fn host_twice(out: *mut u64) {
     MADE.with(|m| m.set(m.get() + 1));
     // SAFETY: `out` is the caller's result slot of one `Twice`, two u64s.
@@ -214,6 +221,7 @@ extern "C" fn host_twice(out: *mut u64) {
 ///
 /// # Safety
 /// `out` is a `Poll<u64>`'s memory, writable.
+#[expect(unsafe_code, reason = "write the tag at the supplied poll layout offset")]
 unsafe fn write_tag(out: *mut u8, l: PollLayout, value: u64) {
     // SAFETY: the tag's `tag_bytes` (at most 8) lie inside the `Poll` at `tag_at`.
     unsafe { core::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), out.add(l.tag_at), l.tag_bytes) };
@@ -223,6 +231,7 @@ unsafe fn write_tag(out: *mut u8, l: PollLayout, value: u64) {
 ///
 /// # Safety
 /// `out` is a `Poll<u64>`'s memory, written.
+#[expect(unsafe_code, reason = "read the tag at the supplied poll layout offset")]
 unsafe fn read_tag(out: *const u8, l: PollLayout) -> u64 {
     let mut bytes = [0u8; 8];
     // SAFETY: as `write_tag`.
@@ -232,6 +241,7 @@ unsafe fn read_tag(out: *const u8, l: PollLayout) -> u64 {
 
 /// `<Twice as Future>::poll(self: Pin<&mut Twice>, cx) -> Poll<u64>`: `Pending` while `left`
 /// is not 0 (counting it down), then `Ready(value)`.
+#[expect(unsafe_code, reason = "update the pinned future and write its poll result")]
 extern "C" fn host_poll_twice(out: *mut u8, pin: *const *mut u64, _cx: *mut u8) {
     let l = POLL.with(Cell::get);
     // SAFETY: `pin` is the caller's `Pin<&mut Twice>`, one pointer to a live `Twice` (two
@@ -252,6 +262,7 @@ extern "C" fn host_poll_twice(out: *mut u8, pin: *const *mut u64, _cx: *mut u8) 
 /// The executor: polls the future at `state` through `poll` (`Future::poll` at the coroutine)
 /// as [`SCRIPT`] says, then drops it through `drop_state` (`drop_in_place` at the coroutine).
 /// Returns the `Ready` value, or `u64::MAX` when it never was ready.
+#[expect(unsafe_code, reason = "drive mapped poll and drop entries using the fixture state layout")]
 extern "C" fn host_drive(state: *mut u8, poll: usize, drop_state: usize) -> u64 {
     // SAFETY: `main` passes the addresses of the two emitted, mapped functions, whose
     // parameters are these: (result pointer, the address of a `Pin`, a context) and (state).

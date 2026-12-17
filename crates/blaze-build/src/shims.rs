@@ -39,7 +39,7 @@ use blaze_typeck::{AdtKind, FnSig, ItemKey, LangItem, List, Mutbl, PNode, PTy};
 use crate::BuildError;
 use crate::abi::Pass;
 use crate::drop_facts::NeedsDropError;
-use crate::layout::{Layout, Prim, Refusal};
+use crate::layout::{Prim, Refusal};
 use blaze_code::record::{TrapKind, TrapSource};
 
 mod witness;
@@ -184,10 +184,12 @@ enum V {
     Mem { ptr: Value, off: i32, lay: LayoutId },
 }
 
-fn second(lay: &Layout) -> i32 {
-    let Some((a, b)) = lay.pair else { return 0 };
-    let align = 1u64 << b.prim.align();
-    (a.prim.size().div_ceil(align) * align) as i32
+fn second(base: i32, first: Prim, second: Prim) -> Result<i32, BuildError> {
+    let invalid = || BuildError::Malformed { what: "a scalar pair with an invalid second offset" };
+    let delta = 1u64.checked_shl(u32::from(second.align()))
+        .and_then(|align| first.size().checked_next_multiple_of(align))
+        .ok_or_else(invalid)?;
+    base.checked_add(i32::try_from(delta).map_err(|_| invalid())?).ok_or_else(invalid)
 }
 
 /// What a shim call targets.
@@ -257,10 +259,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         })
     }
 
-    fn trap(&mut self, kind: TrapKind) {
-        let ordinal = self.traps.len() as u32;
+    fn trap(&mut self, kind: TrapKind) -> Result<(), BuildError> {
+        let ordinal = u32::try_from(self.traps.len())
+            .map_err(|_| self.malformed("a shim trap ordinal past u32"))?;
         self.traps.push(TrapSource { ordinal, kind, site: None, subject: None });
         self.b.unreachable();
+        Ok(())
     }
 
     fn malformed(&self, what: &'static str) -> BuildError {
@@ -379,7 +383,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 lir(b.prim).0,
                 Flags::NONE,
                 ptr,
-                off + second(&l),
+                second(off, a.prim, b.prim)?,
                 MemAttrs::aligned(b.prim.align()),
             );
             return Ok(V::Two(x, y));
@@ -418,7 +422,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     Flags::NONE,
                     b,
                     ptr,
-                    off + second(&l),
+                    second(off, sa.prim, sb.prim)?,
                     MemAttrs::aligned(sb.prim.align().min(align)),
                 );
             }
@@ -471,11 +475,15 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
     }
 
+    fn load_if_mem(&mut self, x: V) -> Result<V, BuildError> {
+        match x {
+            V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay),
+            V::None | V::One(_) | V::Two(..) => Ok(x),
+        }
+    }
+
     fn wide_values(&mut self, x: V) -> Result<[Value; 2], BuildError> {
-        let x = match x {
-            V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay)?,
-            v => v,
-        };
+        let x = self.load_if_mem(x)?;
         let V::Two(a, b) = x else {
             return Err(self.malformed("a wide value expected in a shim"));
         };
@@ -491,6 +499,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         align: u8,
     ) -> Result<Value, BuildError> {
         let mut word = None;
+        if size > 8 || start > 8 {
+            return Err(self.malformed("a C register outside a two-word composite"));
+        }
         let mut pos = 0u32;
         while pos < size {
             let log = (31 - (size - pos).leading_zeros()).min(3);
@@ -505,7 +516,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let a = align.min(log_u8).min(tz_u8);
             let delta = i32::try_from(start + pos)
                 .map_err(|_| self.malformed("a C register offset past i32"))?;
-            let x = self.b.load(ty, Flags::NONE, ptr, off + delta, MemAttrs::aligned(a));
+            let at = off.checked_add(delta).ok_or(self.malformed("a C register offset past i32"))?;
+            let x = self.b.load(ty, Flags::NONE, ptr, at, MemAttrs::aligned(a));
             let mut x = resize_in(&mut self.b, x, Ty::I64, false);
             if pos > 0 {
                 let by = self.b.iconst(Ty::I64, u128::from(pos * 8));
@@ -520,7 +532,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         word.ok_or(self.malformed("a C register of no bytes"))
     }
 
-    fn write_word(&mut self, word: Value, ptr: Value, off: i32, start: u32, size: u32, align: u8) {
+    fn write_word(&mut self, word: Value, ptr: Value, start: u32, size: u32, align: u8) -> Result<(), BuildError> {
+        if size > 8 || start > 8 {
+            return Err(self.malformed("a C register outside a two-word composite"));
+        }
         let mut pos = 0u32;
         while pos < size {
             let log = (31 - (size - pos).leading_zeros()).min(3);
@@ -539,10 +554,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 x = self.b.binary(Op::Lshr, Flags::NONE, x, by);
             }
             let x = resize_in(&mut self.b, x, ty, false);
-            let delta = (start + pos) as i32;
-            self.b.store(Flags::NONE, x, ptr, off + delta, MemAttrs::aligned(a));
+            let delta = i32::try_from(start + pos)
+                .map_err(|_| self.malformed("a C register offset past i32"))?;
+            self.b.store(Flags::NONE, x, ptr, delta, MemAttrs::aligned(a));
             pos += 1 << log;
         }
+        Ok(())
     }
 
     /// Reads one parameter value from the function's entry parameter iterator according to `pass`.
@@ -584,9 +601,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let slot = self.new_slot(lay, SlotKind::Temp)?;
                 let ptr = self.b.slot_addr(slot);
                 let align = self.layouts.get(lay).align;
-                self.write_word(w0, ptr, 0, 0, size.min(8), align);
+                self.write_word(w0, ptr, 0, size.min(8), align)?;
                 if let Some(w1) = w1 {
-                    self.write_word(w1, ptr, 0, 8, size - 8, align);
+                    self.write_word(w1, ptr, 8, size - 8, align)?;
                 }
                 self.load_at(ptr, 0, lay)
             }
@@ -623,10 +640,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         match pass {
             Pass::Ignore => {}
             Pass::Scalar { .. } => {
-                let x = match x {
-                    V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay)?,
-                    v => v,
-                };
+                let x = self.load_if_mem(x)?;
                 out.push(self.scalar(x)?);
             }
             Pass::Wide { .. } => out.extend(self.wide_values(x)?),
@@ -653,7 +667,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         ty,
                         Flags::NONE,
                         ptr,
-                        off + k * elem_bytes,
+                        off.checked_add(k * elem_bytes).ok_or(BuildError::Malformed {
+                            what: "a C HFA element offset past i32",
+                        })?,
                         MemAttrs::aligned(elem_align),
                     ));
                 }
@@ -673,10 +689,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         match ret_pass {
             Pass::Ignore => self.b.ret(&[]),
             Pass::Scalar { .. } => {
-                let x = match x {
-                    V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay)?,
-                    v => v,
-                };
+                let x = self.load_if_mem(x)?;
                 let v = self.scalar(x)?;
                 self.b.ret(&[v]);
             }
@@ -711,7 +724,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         ty,
                         Flags::NONE,
                         ptr,
-                        off + k * elem_bytes,
+                        off.checked_add(k * elem_bytes).ok_or(BuildError::Malformed {
+                            what: "a C HFA element offset past i32",
+                        })?,
                         MemAttrs::aligned(elem_align),
                     ));
                 }
@@ -797,10 +812,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 if size > 8 {
                     let w0 = self.b.project(r, 0);
                     let w1 = self.b.project(r, 1);
-                    self.write_word(w0, ptr, 0, 0, 8, align);
-                    self.write_word(w1, ptr, 0, 8, size - 8, align);
+                    self.write_word(w0, ptr, 0, 8, align)?;
+                    self.write_word(w1, ptr, 8, size - 8, align)?;
                 } else {
-                    self.write_word(r, ptr, 0, 0, size, align);
+                    self.write_word(r, ptr, 0, size, align)?;
                 }
                 self.load_at(ptr, 0, ret_lay)
             }
@@ -896,7 +911,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
         let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
         self.b.call(Flags::NONE, r, sig, &vs);
-        self.trap(TrapKind::AfterPanic);
+        self.trap(TrapKind::AfterPanic)?;
         Ok(())
     }
 
@@ -1218,13 +1233,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .list(args)
                     .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
             );
-            let start = usize::try_from(v.fields.start)
-                .map_err(|_| self.malformed("a field range past usize"))?;
-            let len = usize::try_from(v.fields.len)
-                .map_err(|_| self.malformed("a field range past usize"))?;
-            let fields = adt
-                .fields
-                .get(start..start + len)
+            let fields = crate::checked_lookup::list(adt.fields, v.fields)
                 .ok_or(self.malformed("a variant's fields past its ADT"))?;
             for f in fields {
                 let ft = ground(
@@ -1561,13 +1570,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .list(args)
                     .map_err(|_| self.malformed("a DST struct's args past the ground table"))?,
             );
-            let start = usize::try_from(v.fields.start)
-                .map_err(|_| self.malformed("a field range past usize"))?;
-            let len = usize::try_from(v.fields.len)
-                .map_err(|_| self.malformed("a field range past usize"))?;
-            let fields = adt
-                .fields
-                .get(start..start + len)
+            let fields = crate::checked_lookup::list(adt.fields, v.fields)
                 .ok_or(self.malformed("a DST struct's fields past its ADT"))?;
             for f in fields {
                 let ft = ground(
@@ -1979,7 +1982,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
 
         if matches!(self.node(output)?, PNode::Never) {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
         } else {
             self.ret_value(result, ret_lay, ret_pass, sret)?;
         }
@@ -2158,7 +2161,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             loc,
         )?;
         if matches!(self.node(output)?, PNode::Never) {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
         } else {
             self.ret_value(res, ret_lay, shim_ret_pass, sret)?;
         }
@@ -2369,7 +2372,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             loc,
         )?;
         if matches!(self.node(output)?, PNode::Never) {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
         } else {
             self.ret_value(res, ret_lay, ret_pass, sret)?;
         }
@@ -2605,7 +2608,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             loc,
         )?;
         if matches!(self.node(output)?, PNode::Never) {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
         } else {
             self.ret_value(res, ret_lay, ret_pass, sret)?;
         }
@@ -2637,10 +2640,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         variant: u32,
         payload: V,
     ) -> Result<(), BuildError> {
-        let payload = match payload {
-            V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay)?,
-            v => v,
-        };
+        let payload = self.load_if_mem(payload)?;
         let payload = self.scalar(payload)?;
         let bits = pack_tbi_ptr(&mut self.b, payload, variant);
         self.b.store(Flags::NONE, bits, ptr, 0, MemAttrs::aligned(3));
@@ -2917,11 +2917,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     }
                     self.b.switch(discr, (none, &[]), &cases);
                     self.b.begin(none);
-                    self.trap(TrapKind::Discriminant);
+                    self.trap(TrapKind::Discriminant)?;
                     for &(_, v, blk) in arms.iter() {
                         self.b.begin(blk);
                         let Some(vlay) = self.layouts.variant(me_lay, v) else {
-                            self.trap(TrapKind::Discriminant);
+                            self.trap(TrapKind::Discriminant)?;
                             continue;
                         };
                         let v_idx = usize::try_from(v)
@@ -3218,7 +3218,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 }
                 self.b.switch(discr, (none, &[]), &cases);
                 self.b.begin(none);
-                self.trap(TrapKind::Discriminant);
+                self.trap(TrapKind::Discriminant)?;
                 for &(_, blk, i, j, sm) in arms.iter() {
                     self.b.begin(blk);
                     copy_member(self, i, j, sm)?;
@@ -3294,7 +3294,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             test_loc,
         )?;
         if matches!(self.node(output)?, PNode::Never) {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
             return Ok(());
         }
 
@@ -3330,7 +3330,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             report_loc,
         )?;
         if matches!(self.node(exit_ty)?, PNode::Never) {
-            self.trap(TrapKind::AfterDivergingCall);
+            self.trap(TrapKind::AfterDivergingCall)?;
             return Ok(());
         }
 

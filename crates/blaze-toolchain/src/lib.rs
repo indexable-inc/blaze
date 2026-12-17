@@ -12,6 +12,7 @@
 //! The tool that cuts a toolchain from the tree is the script `scripts/src/bin/toolchain_cut.rs`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
@@ -81,35 +82,53 @@ pub fn target_desc<'a>(
 /// proc macros are given), found by their crates' roles; `None` when the manifest has no graph
 /// for the triple or lacks one of the five.
 pub fn sysroot(view: &ToolchainView<'_>, triple: &str, for_host: bool) -> Option<blaze_unit_graph::Sysroot> {
+    match find_sysroot(view, view.units(triple)?, for_host) {
+        Ok(units) => Some(units),
+        Err(_missing_role) => None,
+    }
+}
+
+fn find_sysroot<'b>(
+    view: &ToolchainView<'b>,
+    units: impl Iterator<Item = UnitRow<'b>>,
+    for_host: bool,
+) -> Result<blaze_unit_graph::Sysroot, Role> {
     use blaze_unit_graph::ToolchainUnit;
-    let mut found = [None; 5];
-    for (at, unit) in view.units(triple)?.enumerate() {
+    let (mut core, mut alloc, mut std, mut proc_macro, mut bstd) = (None, None, None, None, None);
+    // A target's unit count is a validated u32 field. Number before filtering.
+    for (at, unit) in (0..u32::MAX).zip(units) {
         if unit.kind != UnitKind::Lib || unit.for_host != for_host {
             continue;
         }
         let slot = match view.krate(unit.krate).role {
-            Role::Core => 0,
-            Role::Alloc => 1,
-            Role::Std => 2,
-            Role::ProcMacro => 3,
-            Role::Bstd => 4,
+            Role::Core => &mut core,
+            Role::Alloc => &mut alloc,
+            Role::Std => &mut std,
+            Role::ProcMacro => &mut proc_macro,
+            Role::Bstd => &mut bstd,
             Role::Library | Role::Blaze | Role::Registry => continue,
         };
-        found[slot].get_or_insert(ToolchainUnit(u32::try_from(at).expect("unit index is below a u32 count")));
+        slot.get_or_insert(ToolchainUnit(at));
     }
-    Some(blaze_unit_graph::Sysroot { core: found[0]?, alloc: found[1]?, std: found[2]?, proc_macro: found[3]?, bstd: found[4]? })
+    Ok(blaze_unit_graph::Sysroot {
+        core: core.ok_or(Role::Core)?,
+        alloc: alloc.ok_or(Role::Alloc)?,
+        std: std.ok_or(Role::Std)?,
+        proc_macro: proc_macro.ok_or(Role::ProcMacro)?,
+        bstd: bstd.ok_or(Role::Bstd)?,
+    })
 }
 
 /// The toolchain's `test` library unit (`library/test`, `Role::Library`, `lib == "test"`) for
 /// `triple` on one side, if the manifest holds one.
 pub fn test_unit(view: &ToolchainView<'_>, triple: &str, for_host: bool) -> Option<blaze_unit_graph::ToolchainUnit> {
-    for (at, unit) in view.units(triple)?.enumerate() {
+    for (at, unit) in (0..u32::MAX).zip(view.units(triple)?) {
         if unit.kind != UnitKind::Lib || unit.for_host != for_host {
             continue;
         }
         let krate = view.krate(unit.krate);
         if krate.role == Role::Library && krate.lib == "test" {
-            return Some(blaze_unit_graph::ToolchainUnit(u32::try_from(at).expect("unit index is below a u32 count")));
+            return Some(blaze_unit_graph::ToolchainUnit(at));
         }
     }
     None

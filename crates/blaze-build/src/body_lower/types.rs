@@ -7,8 +7,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_typeck::infer::assoc_def;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, UintTy};
 
-use super::{Lower, ix, malformed};
-use crate::BuildError;
+use super::{BuildError, Lower, exec_mode, hash_item_key, ix, malformed};
 
 // PortableTys is append-only. Encode the prefix immediately and keep only the suffix
 // starting at the first item reference editable until canonical ItemIds are known.
@@ -28,7 +27,7 @@ using alloc: Alloc<'a> {
         if let Some(air) = self.air_types.get(ground) {
             return Ok(air);
         }
-        if depth == 256 {
+        if depth >= 256 {
             return Err(BuildError::UnsupportedSig { what: "AIR type nesting exceeds 256 levels" });
         }
         let node =
@@ -190,11 +189,12 @@ using alloc: Alloc<'a> {
         // Read one ground handle at a time so no borrow crosses the conversion.
         let mark = self.type_children.len();
         for index in 0..self.ground_list(list)?.len() {
-            let ty = self.ground_list(list)?[index];
+            let ty = *self.ground_list(list)?.get(index).ok_or(malformed("a ground AIR type list element"))?;
             let child = self.convert_type(ty, depth)?;
             self.type_children.push(child);
         }
-        let range = self.air.0.tys.push_list(&self.type_children[mark..]);
+        let children = self.type_children.get(mark..).ok_or(malformed("a nested AIR type list"))?;
+        let range = self.air.0.tys.push_list(children);
         self.type_children.truncate(mark);
         Ok(range)
     }
@@ -205,7 +205,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn item(&mut self, key: ItemKey, kind: u16) -> Result<ItemId, BuildError>
 using alloc: Alloc<'a> {
-        let hash = crate::instance::hash_item_key(key);
+        let hash = hash_item_key(key);
         if let Some(i) = self.ref_slots.find_by(&self.refs, hash, |&item| item == key) {
             return Ok(ItemId(ix(i)?));
         }
@@ -214,13 +214,13 @@ using alloc: Alloc<'a> {
         if matches!(kind, ref_kind::FN | ref_kind::METHOD | ref_kind::INTRINSIC
             | ref_kind::CLOSURE_OWNER | ref_kind::COROUTINE_OWNER)
         {
-            crate::exec_mode(self.adts.fn_sig_meta(key).fn_mode)?;
+            exec_mode(self.adts.fn_sig_meta(key).fn_mode)?;
         }
         let idx = self.refs.len();
         let id = ItemId(ix(idx)?);
         self.refs.push(key);
         self.ref_slots.record_push(&self.refs, idx, hash, |&item| {
-            crate::instance::hash_item_key(item)
+            hash_item_key(item)
         });
         self.air.0.refs.push(RefEntry::new(
             blaze_ids::Fingerprint(key.0),
@@ -263,38 +263,38 @@ using alloc: Alloc<'a> {
             let key = ItemKey(row.fingerprint().0);
             let old = self
                 .ref_slots
-                .find_by(&self.refs, crate::instance::hash_item_key(key), |&item| item == key)
+                .find_by(&self.refs, hash_item_key(key), |&item| item == key)
                 .ok_or(malformed("a missing AIR reference"))?;
-            remap[old] = ItemId(ix(now)?);
+            *remap.get_mut(old).ok_or(malformed("an AIR reference remap index"))? = ItemId(ix(now)?);
         }
         for (now, row) in self.air.0.refs.iter().enumerate() {
-            self.refs[now] = ItemKey(row.fingerprint().0);
+            *self.refs.get_mut(now).ok_or(malformed("an AIR reference index"))? = ItemKey(row.fingerprint().0);
         }
         self.ref_slots.clear();
-        let item = |id: ItemId| remap[id.index()];
+        let item = |id: ItemId| remap.get(id.index()).copied().ok_or(malformed("an unmapped AIR item"));
         for pending in &mut self.pending_types {
             if let PendingType::Node(ty) = pending {
                 if let Some((id, member)) = type_items(ty) {
-                    *id = item(*id);
+                    *id = item(*id)?;
                     if let Some(member) = member {
-                        *member = item(*member);
+                        *member = item(*member)?;
                     }
                 }
             }
         }
         for callee in self.air.0.callees.iter_mut() {
             *callee = match *callee {
-                Callee::FnItem { item: id, args } => Callee::FnItem { item: item(id), args },
-                Callee::Method { item: id, args } => Callee::Method { item: item(id), args },
-                Callee::Intrinsic { item: id, args } => Callee::Intrinsic { item: item(id), args },
+                Callee::FnItem { item: id, args } => Callee::FnItem { item: item(id)?, args },
+                Callee::Method { item: id, args } => Callee::Method { item: item(id)?, args },
+                Callee::Intrinsic { item: id, args } => Callee::Intrinsic { item: item(id)?, args },
                 row @ (Callee::Value(_) | Callee::WitnessMethod { .. }) => row,
             };
         }
         for constant in self.air.0.consts.iter_mut() {
             constant.kind = match constant.kind {
-                ConstKind::Item { item: id, args } => ConstKind::Item { item: item(id), args },
-                ConstKind::FnItem { item: id, args } => ConstKind::FnItem { item: item(id), args },
-                ConstKind::StaticAddr(id) => ConstKind::StaticAddr(item(id)),
+                ConstKind::Item { item: id, args } => ConstKind::Item { item: item(id)?, args },
+                ConstKind::FnItem { item: id, args } => ConstKind::FnItem { item: item(id)?, args },
+                ConstKind::StaticAddr(id) => ConstKind::StaticAddr(item(id)?),
                 kind @ (ConstKind::Scalar { .. }
                 | ConstKind::Bytes(_)
                 | ConstKind::Promoted(_)
@@ -305,7 +305,7 @@ using alloc: Alloc<'a> {
         }
         for reference in self.air.0.lir.refs.iter_mut() {
             if reference.kind == blaze_lir::func::RefKind::Static as u32 {
-                reference.place = item(ItemId(reference.place)).0;
+                reference.place = item(ItemId(reference.place))?.0;
             }
         }
         Ok(())

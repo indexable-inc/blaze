@@ -459,6 +459,7 @@ fn place_table(f: &Fixture, t: ItemKey, concrete: blaze_typeck::PTy, size: u64, 
 /// first chain) is the address of `(T, B)`'s table, whose words 1 and 2 agree.
 #[test]
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "invoke the mapped function and inspect its placed vtable words")]
 fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     use blaze_emit::{Code, Isa, Os, RelocTo, emit};
     use blaze_launch_rt::exec::Executable;

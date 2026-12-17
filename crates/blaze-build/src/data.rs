@@ -168,9 +168,9 @@ pub trait DataRead {
         if n == 0 {
             return Err(DataError::Empty);
         }
-        for k in 0..n {
-            let a = k as u32;
-            let alloc = self.alloc(k).ok_or(DataError::Empty)?;
+        let last = u32::try_from(n - 1).map_err(|_| DataError::TooLarge)?;
+        for a in 0..=last {
+            let alloc = self.alloc(a as usize).ok_or(DataError::Empty)?;
             if alloc.align > MOST_ALIGN {
                 return Err(DataError::Align { alloc: a });
             }
@@ -178,7 +178,8 @@ pub trait DataRead {
             for (r, reloc) in alloc.relocs.iter().enumerate() {
                 let at = u64::from(reloc.offset);
                 if at < next || at + 8 > alloc.bytes.len() as u64 {
-                    return Err(DataError::Reloc { alloc: a, reloc: r as u32 });
+                    let reloc = u32::try_from(r).map_err(|_| DataError::TooLarge)?;
+                    return Err(DataError::Reloc { alloc: a, reloc });
                 }
                 next = at + 8;
                 if let DataTarget::Local(t) = reloc.target {
@@ -231,11 +232,6 @@ pub struct StaticImage<A: Allocator> {
     pub statics: Vec<(ItemKey, u32), A>,
 }
 
-fn align_up(at: u64, align: u8) -> u64 {
-    let a = 1u64 << align;
-    (at + a - 1) & !(a - 1)
-}
-
 impl<A: Allocator + Copy> StaticImage<A> {
     /// Lays out `statics` (each a static item and its checked record).
     pub fn new<B: Allocator>(statics: &[(ItemKey, &DataRecord<B>)], alloc: A) -> Result<StaticImage<A>, DataError> {
@@ -257,7 +253,8 @@ impl<A: Allocator + Copy> StaticImage<A> {
             record.check()?;
             let mut offsets = Vec::with_capacity_in(record.allocs.len(), alloc);
             for a in record.allocs.iter() {
-                let at = align_up(end, a.align);
+                // record.check() bounded the alignment exponent by MOST_ALIGN.
+                let at = end.checked_next_multiple_of(1u64 << a.align).ok_or(DataError::TooLarge)?;
                 let len = u64::try_from(a.bytes.len()).map_err(|_| DataError::TooLarge)?;
                 end = at.checked_add(len).ok_or(DataError::TooLarge)?;
                 if end > u64::from(u32::MAX) || isize::try_from(end).is_err() {

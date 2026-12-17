@@ -289,9 +289,9 @@ struct Directory<'a> {
 
 impl<'a> Directory<'a> {
     fn take(&mut self, width: usize, name: &'static str) -> WorldResult<&'a [u8]> {
-        let (count, rest) = self.counts.split_at_checked(4).ok_or(Invalid("world directory"))?;
+        let (count, rest) = self.counts.split_first_chunk::<4>().ok_or(Invalid("world directory"))?;
         self.counts = rest;
-        let rows = u32::from_le_bytes(count.try_into().expect("count width"));
+        let rows = u32::from_le_bytes(*count);
         let len = (rows as usize).checked_mul(width).ok_or(Overflow(name))?;
         let (column, rest) = self.data.split_at_checked(len).ok_or(Invalid(name))?;
         self.data = rest;
