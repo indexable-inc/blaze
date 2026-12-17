@@ -108,8 +108,8 @@ impl Lanterns {
     /// `time`: [`TEXEL`] points a texel on whole device pixels (`sc` a point). It lights over [`LIGHT`] seconds and,
     /// put out, goes over [`OUT`]: never there or gone in a frame. A new `lit` stamp strikes it again. Nothing in the light appearance, or in a pane too
     /// small for it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, d: &mut Draw, id: u64, on: bool, lit: f32, rect: [f32; 4], alpha: f32, dark: bool, sc: f32, time: f32) {
+    pub fn paint(&mut self, d: &mut Draw, id: u64, on: bool, lit: f32, paint: crate::paint::PicturePaint) {
+        let crate::paint::PicturePaint { rect, alpha, dark, sc, time } = paint;
         let cell = (TEXEL * sc).round().max(1.0) / sc;
         let (w, h) = (W as f32 * cell, H as f32 * cell);
         if !dark || rect[2] < w || rect[3] < h * 1.2 {

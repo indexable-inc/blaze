@@ -67,9 +67,9 @@ pub fn describe<T: ToValue<H> + ?Sized>(v: &T, a: H) -> String {
 ///
 /// # Errors
 /// `v` is not a map, naming what it is.
-pub fn record(v: Value, a: H) -> Result<Map> {
-    if v.as_map().is_some() {
-        Ok(v.into_map().expect("checked map"))
+pub fn record(mut v: Value, a: H) -> Result<Map> {
+    if let Value::Map(map) = &mut v {
+        Ok(map.take())
     } else {
         bail!("a record must be a JSON object, not {}", crate::json::line(&v, a))
     }

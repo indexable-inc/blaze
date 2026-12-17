@@ -69,9 +69,10 @@ pub(crate) struct CompEntry {
     pub(crate) clone_pair_to:
         fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, EcsEntity, Alloc<'static>) -> bool,
     pub(crate) remove_pair_data: RemovePairData,
-    pub(crate) set_on_instantiate: fn(&mut blaze_ecs::World<'static>, OnInstantiate, Alloc<'static>),
-    pub(crate) mark_sparse: fn(&mut blaze_ecs::World<'static>, Alloc<'static>),
-    pub(crate) mark_toggleable: fn(&mut blaze_ecs::World<'static>, Alloc<'static>),
+    pub(crate) set_on_instantiate:
+        fn(&mut blaze_ecs::World<'static>, OnInstantiate, Alloc<'static>) -> Result<EcsCompId, EcsError>,
+    pub(crate) mark_sparse: fn(&mut blaze_ecs::World<'static>, Alloc<'static>) -> Result<EcsCompId, EcsError>,
+    pub(crate) mark_toggleable: fn(&mut blaze_ecs::World<'static>, Alloc<'static>) -> Result<EcsCompId, EcsError>,
     pub(crate) get_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity) -> *mut u8,
     pub(crate) ensure_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
     pub(crate) get_inherited_ptr: fn(&blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
@@ -140,22 +141,20 @@ fn comp_set_on_instantiate<T: ComponentId>(
     ecs: &mut blaze_ecs::World<'static>,
     policy: OnInstantiate,
     alloc: Alloc<'static>,
-) {
-    with alloc = alloc {
-        ecs.set_on_instantiate::<T>(policy).expect("register OnInstantiate policy");
-    }
+) -> Result<EcsCompId, EcsError> {
+    with alloc = alloc { ecs.set_on_instantiate::<T>(policy) }
 }
 
-fn comp_mark_sparse<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>) {
-    with alloc = alloc {
-        ecs.mark_component_sparse::<T>().expect("register sparse component");
-    }
+fn comp_mark_sparse<T: ComponentId>(
+    ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>,
+) -> Result<EcsCompId, EcsError> {
+    with alloc = alloc { ecs.mark_component_sparse::<T>() }
 }
 
-fn comp_mark_toggleable<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>) {
-    with alloc = alloc {
-        ecs.mark_component_toggleable::<T>().expect("register toggleable component");
-    }
+fn comp_mark_toggleable<T: ComponentId>(
+    ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>,
+) -> Result<EcsCompId, EcsError> {
+    with alloc = alloc { ecs.mark_component_toggleable::<T>() }
 }
 
 fn comp_get_mut_ptr<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, e: EcsEntity) -> *mut u8 {
@@ -382,6 +381,7 @@ impl WorldCore {
         let module_tag = core.ensure_named_path("flecs::core::Module");
         core.module_tag = module_tag;
         let host_owned_tag = core.ensure_named_path("den::HostOwned");
+        assert!(!module_tag.is_null() && !host_owned_tag.is_null(), "failed to initialize ECS builtin paths");
         core.host_owned_tag = host_owned_tag;
         // Register builtin aliases so query expressions & lookups by bare name work cleanly.
         let b = core.ecs().builtins();
@@ -407,7 +407,13 @@ impl WorldCore {
     pub(crate) fn spawn_entity(&mut self) -> EcsEntity {
         let alloc = self.alloc;
         with alloc = alloc {
-            self.ecs_mut().spawn().expect("blaze-ecs spawn failed")
+            match self.ecs_mut().spawn() {
+                Ok(entity) => entity,
+                Err(error) => {
+                    record_error(-1, &format!("blaze-ecs spawn failed: {error}"));
+                    EcsEntity::NULL
+                }
+            }
         }
     }
 
@@ -459,11 +465,20 @@ impl WorldCore {
                 self.children_by_name.remove(&key);
             }
             let e = self.spawn_entity();
+            if e.is_null() {
+                return e;
+            }
             if !parent.is_null() {
                 let child_of = self.ecs().child_of();
                 let alloc = self.alloc;
                 with alloc = alloc {
-                    self.ecs_mut().add_pair(e, child_of, parent).expect("register named child");
+                    if let Err(error) = self.ecs_mut().add_pair(e, child_of, parent) {
+                        match self.ecs_mut().despawn(e) {
+                            Ok(()) => record_error(-1, &format!("register child of {path}: {error}")),
+                            Err(cleanup) => record_error(-1, &format!("register child of {path}: {error}, cleanup: {cleanup}")),
+                        }
+                        return EcsEntity::NULL;
+                    }
                 }
             }
             self.names.insert(e, seg.to_owned());
@@ -614,9 +629,14 @@ impl WorldCore {
                 .expect("blaze-ecs register_component failed")
         };
         let entity = self.ensure_named_path(T::NAME);
+        assert!(!entity.is_null(), "failed to register component path {}", T::NAME);
         let host_tag = self.host_owned_tag;
         with alloc = alloc {
-            self.ecs_mut().add_tag(entity, host_tag).expect("register HostOwned component");
+            // Reflection enforces CompEntry::host_owned even if the ECS
+            // cannot mirror the policy as a tag.
+            if let Err(error) = self.ecs_mut().add_tag(entity, host_tag) {
+                record_error(-1, &format!("register HostOwned tag for {}: {error}", T::NAME));
+            }
         }
         let idx = self.comps.len();
         self.comps.push(CompEntry {
@@ -1039,6 +1059,9 @@ impl WorldCore {
                         existing
                     } else {
                         let e = core_mut.spawn_entity();
+                        if e.is_null() {
+                            return;
+                        }
                         let _ = core_mut.reparent(e, dst);
                         core_mut.set_entity_name(e, &name);
                         let alloc = core_mut.alloc;
@@ -1054,6 +1077,9 @@ impl WorldCore {
                     }
                 } else {
                     let e = core_mut.spawn_entity();
+                    if e.is_null() {
+                        return;
+                    }
                     let _ = core_mut.reparent(e, dst);
                     let alloc = core_mut.alloc;
                     let ordered = core_mut.ecs().ordered_children();
@@ -1547,6 +1573,9 @@ impl WorldCore {
         apply: TemplateApplyFn,
     ) -> EcsEntity {
         let entity = self.ensure_named_path(path);
+        if entity.is_null() {
+            return entity;
+        }
         if let Some(old) = self.templates.insert(entity, TemplateEntry { props, apply }) {
             // Instance slots are indexed by declaration order.
             if old.props != props {

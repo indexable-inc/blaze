@@ -221,14 +221,18 @@ pub(super) fn fill_in(
 /// Whether tree `ui` has a Dialog or a Sheet open (within the caps a drawing keeps to): its row must stay while it does.
 pub(super) fn holds_modal(ui: &Value) -> bool {
     fn walk(node: &Value, depth: usize, left: &mut usize) -> bool {
+        if *left == 0 || depth >= MAX_DEPTH {
+            return false;
+        }
         match node {
-            Value::List(a) => a.iter().any(|n| walk(n, depth, left)),
-            Value::Map(_) if *left > 0 && depth < MAX_DEPTH => {
+            // A normal children list adds no element depth. Bound malformed lists of lists too.
+            Value::List(a) => a.iter().any(|n| walk(n, depth + usize::from(matches!(n, Value::List(_))), left)),
+            Value::Map(_) => {
                 *left -= 1;
                 let modal = matches!(at(node, "type").as_str(), Some("Dialog" | "Sheet")) && prop(node, "open") == &Value::Bool(true);
                 modal || walk(at(node, "children"), depth + 1, left)
             }
-            _ => false,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => false,
         }
     }
     let mut left = MAX_ELEMENTS;
@@ -251,7 +255,7 @@ fn prefab_for(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&
     match (kind, prop(node, "kind").as_str()) {
         ("Chart", Some("pie" | "donut")) => "hn.GenChartPie",
         ("Chart", Some("segments")) => "hn.GenChartSegments",
-        _ => prefab_of(kind),
+        (_, Some(_) | None) => prefab_of(kind),
     }
 }
 
@@ -273,18 +277,17 @@ fn own_refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<
         "Browser" => browser::check(node),
         "Map" => map::check(node, fx.shared()),
         k if CONTROLS.contains(&k) => control::check(node),
-        "Table" => match prop(node, "rows") {
-            Value::Null | Value::List(_) => None,
-            v => Some(format!(
-                "<Table> rows is {}, not a list of records or lists: rows={{[{{name: 'a', n: 3}}]}}",
-                match v {
-                    Value::Map(_) => "an object",
-                    Value::Text(_) => "a string",
-                    Value::Int(_) | Value::Float(_) => "a number",
-                    _ => "a bool",
-                }
-            )),
-        },
+        "Table" => {
+            let got = match prop(node, "rows") {
+                Value::Null | Value::List(_) => return None,
+                Value::Map(_) => "an object",
+                Value::Text(_) => "a string",
+                Value::Int(_) | Value::Float(_) => "a number",
+                Value::Bool(_) => "a bool",
+                Value::Bytes(_) => "a byte string",
+            };
+            Some(format!("<Table> rows is {got}, not a list of records or lists: rows={{[{{name: 'a', n: 3}}]}}"))
+        }
         _ if ELEMENTS.iter().any(|(k, _)| *k == kind) => None,
         _ => {
             let said: String = kind.chars().take(32).collect();
@@ -489,10 +492,10 @@ fn toned(v: View<'_>, s: &str, tone: &str) {
             format!("tone \u{201C}{name}\u{201D} is not a tone"),
         ),
     };
-    if let Some(f) = fill
-        && v.entity().try_cloned::<&Fill>() != Some(f)
-    {
-        v.set(f);
+    if let Some(f) = fill {
+        if v.entity().try_cloned::<&Fill>() != Some(f) {
+            v.set(f);
+        }
     }
     v.text(&s);
 }
@@ -563,7 +566,7 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
                         cols.push((n.clone(), n));
                     }
                 }
-                _ => {}
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {}
             }
         }
     }
@@ -572,8 +575,9 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
         match &rows[r] {
             Value::Map(o) => o.get(&cols[c].1).unwrap_or(&NULL_VALUE),
             Value::List(a) => a.get(c).unwrap_or(&NULL_VALUE),
-            v if c == 0 => v,
-            _ => &NULL_VALUE,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                if c == 0 { &rows[r] } else { &NULL_VALUE }
+            }
         }
     };
     // A cell `{text, open}`: its words, and a press that sends `open` to onOpen.
@@ -583,7 +587,7 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
             let c = super::value_cell(o.get("text").unwrap_or(&NULL_VALUE), "");
             match (&on_open, o.get("open")) {
                 (Some(h), Some(open)) => c.with_press(control::send(to, h, open.clone(), a)),
-                _ => c,
+                (None, _) | (Some(_), None) => c,
             }
         }
         x => super::value_cell(x, ""),
@@ -1568,7 +1572,7 @@ pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
                         Value::Text(s) if !s.trim().is_empty() => out.push(Words { sep: "\n", ..Words::at("", s.as_str().to_owned(), false) }),
                         Value::Int(n) => out.push(Words { sep: "\n", ..Words::at("", n.to_string(), false) }),
                         Value::Float(f) => out.push(Words { sep: "\n", ..Words::at("", format!("{f:?}"), false) }),
-                        _ => {}
+                        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {}
                     }
                 }
                 for kid in at(node, "children").as_list().into_iter().flatten() {

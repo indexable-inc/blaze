@@ -56,10 +56,10 @@ pub(super) fn check(node: &Value) -> Option<String> {
         }
     }
     for key in ["recommended", "ahead"] {
-        if let Some(label) = prop(node, key).as_str()
-            && !options.iter().any(|option| at(option, "label").as_str() == Some(label))
-        {
-            return Some(format!("<Question> {key} {label:?} is not an option label"));
+        if let Some(label) = prop(node, key).as_str() {
+            if !options.iter().any(|option| at(option, "label").as_str() == Some(label)) {
+                return Some(format!("<Question> {key} {label:?} is not an option label"));
+            }
         }
     }
     if options.is_empty() && prop(node, "allowText") == &Value::Bool(false) && prop(node, "answer").as_str().is_none_or(str::is_empty) {
@@ -83,7 +83,10 @@ fn optional_words(v: View<'_>, text: &str) {
 pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let a = b.fx.shared();
     let answer = prop(node, "answer").as_str().filter(|s| !s.is_empty());
-    let options = prop(node, "options").as_list().expect("Question options were checked");
+    let Some(options) = prop(node, "options").as_list() else {
+        v.text("<Question> options must be a list");
+        return;
+    };
     let recommended = prop(node, "recommended").as_str().filter(|s| !s.trim().is_empty());
     let allow_text = prop(node, "allowText") == &Value::Bool(true);
     let mut parts = Vec::with_capacity(5);
@@ -97,9 +100,9 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         if !words(node, "ahead").is_empty() { parts.push(("ahead", "hn.GenQuestionDetail")); }
     }
     view::for_each_of(v, parts.into_iter().map(|(k, p)| (k, p, ())), |_, _, _| {});
-    if let Some(receipt) = v.part("receipt") {
+    if let (Some(receipt), Some(answer)) = (v.part("receipt"), answer) {
         if let Some(t) = receipt.part("question") { t.text(&words(node, "text")); }
-        if let Some(t) = receipt.part("answer") { t.text(answer.expect("answered receipt")); }
+        if let Some(t) = receipt.part("answer") { t.text(answer); }
         return;
     }
     if let Some(heading) = v.part("heading") {
@@ -112,8 +115,11 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
             let recommended = at(o, "label").as_str() == recommended;
             (format!("o{i}"), if recommended { "hn.GenQuestionOptionRecommended" } else { "hn.GenQuestionOption" }, o)
         }), |row, option, _| {
-            let label = at(option, "label").as_str().expect("checked option label");
-            let head = row.part("head").expect("Question option heading");
+            let (Some(label), Some(head)) = (at(option, "label").as_str(), row.part("head")) else {
+                control::arm(row, None);
+                row.text("<Question> missing option label or heading");
+                return;
+            };
             if let Some(t) = head.part("label") { t.text(label); }
             if let Some(t) = row.part("detail") { optional_words(t, at(option, "detail").as_str().unwrap_or("")); }
             if let Some(t) = head.part("recommendation") { optional_words(t, if Some(label) == recommended { "Recommended" } else { "" }); }

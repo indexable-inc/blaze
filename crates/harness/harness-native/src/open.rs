@@ -8,7 +8,7 @@
 pub fn open(target: &str, reveal: bool) {
     let (path, line) = match target.split_once(':') {
         Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (rest, n.parse::<u32>().ok()),
-        _ => (target, None),
+        Some(_) | None => (target, None),
     };
     let cmd = if path.starts_with("https://") || path.starts_with("http://") {
         Some(Launch::Open(vec![path.to_owned()]))

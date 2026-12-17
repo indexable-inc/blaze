@@ -96,14 +96,14 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
     let kind = if kind == "run" { "proc" } else { kind.as_str() };
     let name = J::of(&v).k("name").str().map(str::to_string);
     let _g = SPAWN.lock();
-    if let Some(n) = &name
-        && let Some(id) = live_named(d, n)
-    {
-        let k = kind_of(d, &id, a);
-        if k != kind {
-            bail!("name {n:?} is held by running {k} object {id}, not a {kind}");
+    if let Some(n) = &name {
+        if let Some(id) = live_named(d, n) {
+            let k = kind_of(d, &id, a);
+            if k != kind {
+                bail!("name {n:?} is held by running {k} object {id}, not a {kind}");
+            }
+            return Ok(value!(in a; { "id": id, "kind": k, "name": n, "existing": true }));
         }
-        return Ok(value!(in a; { "id": id, "kind": k, "name": n, "existing": true }));
     }
     // A parent may be given by name.
     let parent_str = J::of(&v).k("parent").str().map(str::to_owned);

@@ -12,13 +12,10 @@ use crate::pack::PanelInst;
 /// The scene's caret look (prims.flecs).
 pub const LOOK: &str = "ui::caret";
 
-/// `ui.caret`'s look. The scene is compiled in, so one without it is a bug: this panics naming it.
+/// Without `ui.caret`, report the missing style and disable the caret.
 #[must_use]
 pub fn look(w: WorldRef<'_>) -> CaretLook {
-    w.try_lookup(LOOK)
-        .unwrap_or_else(|| panic!("the scene has no {LOOK} (prims.flecs)"))
-        .try_cloned::<&CaretLook>()
-        .unwrap_or_else(|| panic!("{LOOK} has no CaretLook"))
+    crate::paint::scene_component(w.try_lookup(LOOK), LOOK)
 }
 
 /// A caret's sweep, in its text node's own coordinates so that the node moving (the sidebar pushing the pane, the

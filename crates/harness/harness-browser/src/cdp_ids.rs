@@ -263,13 +263,13 @@ fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i6
             };
             continue;
         }
-        if let Event::Key(k) = item.event
-            && r.depth() == 1
-        {
-            at_id = match k.as_plain() {
-                Some(plain) => plain == "id",
-                None => k.to_string_in(scratch.clone()).as_str() == "id",
-            };
+        if let Event::Key(k) = item.event {
+            if r.depth() == 1 {
+                at_id = match k.as_plain() {
+                    Some(plain) => plain == "id",
+                    None => k.to_string_in(scratch.clone()).as_str() == "id",
+                };
+            }
         }
     }
     Ok(id)

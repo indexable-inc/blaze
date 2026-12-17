@@ -30,10 +30,7 @@ pub(super) fn fill_context_pop(
             // Open, it stays open while the pointer crosses the gap from the ring onto its window.
             || pop.part("plate").is_some_and(|plate| view::bridged(w.entity_from_id(m), plate.entity()))
     };
-    let shown = match (meter, c) {
-        (Some(m), Some(c)) if !hidden && (open || on(m)) => Some((m, c)),
-        _ => None,
-    };
+    let shown = meter.zip(c).filter(|(m, _)| !hidden && (open || on(*m)));
     view::for_each_of(pop, shown.map(|_| ("plate", "hn.ChatContextPop", ())), |_, (), _| {});
     if let (Some(plate), Some((meter, c))) = (pop.part("plate"), shown) {
         plate.anchored(meter.id());

@@ -331,10 +331,13 @@ fn write_journal(edits: &[Kept], a: H) -> Result<(), String> {
 
 /// Whether `a` and `b` edit the same thing (one component of one entity, one token), so the later replaces the earlier.
 fn same_target(a: &Call, b: &Call) -> bool {
-    match (a, b) {
-        (Call::Set { path: p, component: c, .. }, Call::Set { path: q, component: d, .. }) => p == q && c == d,
-        (Call::Token { name: n, .. }, Call::Token { name: m, .. }) => n == m,
-        _ => false,
+    match a {
+        Call::Set { path, component, .. } => {
+            matches!(b, Call::Set { path: q, component: d, .. } if path == q && component == d)
+        }
+        Call::Token { name, .. } => matches!(b, Call::Token { name: other, .. } if name == other),
+        Call::Emotion { .. } | Call::Query { .. } | Call::Get { .. } | Call::Script { .. }
+        | Call::Schema { .. } | Call::Saved | Call::Forget { .. } => false,
     }
 }
 

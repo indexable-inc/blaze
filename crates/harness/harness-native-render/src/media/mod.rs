@@ -131,15 +131,15 @@ pub struct Media {
 }
 
 impl Media {
-    #[must_use]
-    pub fn new(dev: &Dev) -> Self {
-        Self {
-            shaders: shader::Shaders::new(dev),
+    /// Returns the missing Metal resource if the shader pass cannot be initialized.
+    pub fn new(dev: &Dev) -> Result<Self, crate::gpu::ShaderError> {
+        Ok(Self {
+            shaders: shader::Shaders::new(dev)?,
             videos: video::Videos::new(dev),
             browsers: browser::Browsers::new(dev),
             serial: 0,
             done: Arc::default(),
-        }
+        })
     }
 
     /// Called by Renderer::render with draw.media before encoding: build pipelines, take in finished renders, step players

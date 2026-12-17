@@ -521,7 +521,8 @@ extern "C" fn on_event(ctx: *mut c_void) {
     // SAFETY: dispatch serializes events on the main queue and keeps
     // this Box<Ctx> alive until cancellation after the final event.
     let ctx = unsafe { &mut *ctx.cast::<Ctx>() };
-    let buf = ctx.buf.as_mut().expect("the receive buffer lives until cancellation");
+    // Once cancellation takes the buffer there is nothing left to drain.
+    let Some(buf) = ctx.buf.as_mut() else { return };
     for _ in 0..DRAIN_MAX {
         match ctx.port.recv_with(buf, 0) {
             Ok(Some(m)) => (ctx.handler)(Ok(m)),

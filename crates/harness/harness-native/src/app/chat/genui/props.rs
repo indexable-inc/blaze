@@ -115,7 +115,7 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
         match at(p, name) {
             Value::Null => Ok(None),
             v @ (Value::Int(_) | Value::Float(_)) => Ok(v.as_f64()),
-            _ => Err(bad(name, "a number")),
+            Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => Err(bad(name, "a number")),
         }
     };
     let flag = |name: &str| (!matches!(at(p, name), Value::Null | Value::Bool(_))).then(|| bad(name, "true or false")).flatten();
@@ -124,7 +124,7 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
         Value::Null => None,
         Value::Text(s) if s.chars().count() > MAX_TITLE => Some(format!("<{kind}> {name} is {} characters, more than {MAX_TITLE}", s.chars().count())),
         Value::Text(_) => None,
-        _ => bad(name, "words"),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => bad(name, "words"),
     };
     let at_least = |name: &str, lo: f64, open: bool| match number(name) {
         Err(e) => e,
@@ -148,12 +148,14 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
             (Ok(Some(c)), _) if !(1.0..=12.0).contains(&c) || c.fract() != 0.0 => bad("columns", "a whole number from 1 to 12"),
             (Ok(None), Ok(None)) => Some(format!("<{kind}> is given neither columns nor fit")),
             (_, Ok(Some(f))) if f <= 0.0 => bad("fit", "points above 0"),
-            _ => at_least("gap", 0.0, false).or_else(|| at_least("pad", 0.0, false)),
+            (Ok(Some(_)), Ok(None)) | (Ok(None), Ok(Some(_))) => at_least("gap", 0.0, false).or_else(|| at_least("pad", 0.0, false)),
         },
         "Stack" => match at(p, "align") {
             Value::Null => None,
             Value::Text(a) if ANCHORS.contains(&a.as_str()) => None,
-            _ => bad("align", &ANCHORS.join(", ")),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                bad("align", &ANCHORS.join(", "))
+            }
         },
         "Layer" => {
             if *within != Within::Stack {
@@ -162,7 +164,9 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
             match at(p, "anchor") {
                 Value::Null => {}
                 Value::Text(a) if ANCHORS.contains(&a.as_str()) => {}
-                _ => return bad("anchor", &ANCHORS.join(", ")),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("anchor", &ANCHORS.join(", "));
+                }
             }
             ["x", "y", "z"].into_iter().find_map(|n| number(n).err().flatten())
         }
@@ -200,17 +204,23 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
                 match at(p, "placement") {
                     Value::Null => {}
                     Value::Text(s) if matches!(s.as_str(), "top" | "bottom" | "left" | "right") => {}
-                    _ => return bad("placement", "top, bottom, left or right"),
+                    Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                        return bad("placement", "top, bottom, left or right");
+                    }
                 }
                 match at(p, "align") {
                     Value::Null => {}
                     Value::Text(s) if matches!(s.as_str(), "start" | "center") => {}
-                    _ => return bad("align", "start or center"),
+                    Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                        return bad("align", "start or center");
+                    }
                 }
                 match at(p, "trigger") {
                     Value::Null => {}
                     Value::Text(s) if matches!(s.as_str(), "click" | "hover") => {}
-                    _ => return bad("trigger", "click or hover"),
+                    Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                        return bad("trigger", "click or hover");
+                    }
                 }
             }
             flag("open").or_else(|| flag("context")).or_else(|| if kind == "Menu" { items(node, a).err() } else { None })
@@ -219,19 +229,23 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
         "Toast" => text("text", true).or_else(|| at_least("duration", 0.0, false)).or_else(|| match at(p, "tone") {
             Value::Null => None,
             Value::Text(t) if TONES.contains(&t.as_str()) => None,
-            _ => bad("tone", &TONES.join(", ")),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                bad("tone", &TONES.join(", "))
+            }
         }),
         "Progress" => match (number("value"), number("max")) {
             (Err(e), _) | (_, Err(e)) => e,
             (_, Ok(Some(m))) if m <= 0.0 => bad("max", "a number above 0"),
             (Ok(Some(v)), _) if v < 0.0 => bad("value", "a number of at least 0"),
-            _ => text("label", false),
+            (Ok(_), Ok(_)) => text("label", false),
         },
         "Loading" => text("label", false),
         "Kip" => {
             let mood = match at(p, "mood") {
                 Value::Text(m) => m.to_lowercase(),
-                _ => return bad("mood", "mood words (it is required)"),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("mood", "mood words (it is required)");
+                }
             };
             let words: Vec<&str> = mood.split(|c: char| !c.is_ascii_lowercase()).filter(|w| !w.is_empty() && !KIP_JOINS.contains(w)).collect();
             if let Some(w) = words.iter().find(|w| !KIP_MOODS.contains(w)) {
@@ -261,14 +275,16 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
                     Some(format!("<Icon> name \u{201C}{said}\u{201D} is not an icon: a file kind ({}) or a Nerd Font symbol (cod-…)", media::KIND_NAMES.join(", ")))
                 }
                 Value::Null => Some("<Icon> has neither name nor kind: one says what it draws".to_owned()),
-                _ => bad("name", "an icon's name"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => bad("name", "an icon's name"),
             },
-            _ => bad("kind", "a file kind"),
+            (_, Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => bad("kind", "a file kind"),
         },
         "Image" => {
             let src = match at(p, "src") {
                 Value::Text(s) => s.as_str(),
-                _ => return bad("src", "a file's absolute path (it is required)"),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("src", "a file's absolute path (it is required)");
+                }
             };
             if !src.starts_with('/') {
                 return Some(format!("<Image> src \u{201C}{src}\u{201D} is not an absolute path"));
@@ -279,7 +295,9 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
             match at(p, "fit") {
                 Value::Null => {}
                 Value::Text(f) if matches!(f.as_str(), "contain" | "cover") => {}
-                _ => return bad("fit", "contain or cover"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("fit", "contain or cover");
+                }
             }
             at_least("width", 0.0, true).or_else(|| at_least("height", 0.0, true)).or_else(|| text("alt", false)).or_else(|| text("id", false))
         }
@@ -296,7 +314,9 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
         "Video" => {
             let src = match at(p, "src") {
                 Value::Text(s) if !s.is_empty() => s.as_str(),
-                _ => return bad("src", "a video file's absolute path or an http(s) URL (it is required)"),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("src", "a video file's absolute path or an http(s) URL (it is required)");
+                }
             };
             if !(src.starts_with('/') || src.starts_with("http://") || src.starts_with("https://")) {
                 return Some(format!("<Video> src \u{201C}{src}\u{201D} is not an absolute path or an http(s) URL"));
@@ -309,12 +329,16 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
                         return Some(format!("<Video> poster: {e}"));
                     }
                 }
-                _ => return bad("poster", "an image file's absolute path"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("poster", "an image file's absolute path");
+                }
             }
             match at(p, "fit") {
                 Value::Null => {}
                 Value::Text(f) if matches!(f.as_str(), "contain" | "cover") => {}
-                _ => return bad("fit", "contain or cover"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("fit", "contain or cover");
+                }
             }
             ["autoplay", "loop", "muted", "controls", "paused"]
                 .into_iter()
@@ -330,12 +354,16 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
         "File" => text("name", true).or_else(|| text("modified", false)).or_else(|| at_least("size", 0.0, false)).or_else(|| match at(p, "kind") {
             Value::Null => None,
             Value::Text(k) if media::kind_named(k.as_str()).is_some() => None,
-            _ => bad("kind", &format!("a file kind ({})", media::KIND_NAMES.join(", "))),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                bad("kind", &format!("a file kind ({})", media::KIND_NAMES.join(", ")))
+            }
         }),
         "CellRef" => match (at(p, "task"), at(p, "call")) {
             (Value::Text(_) | Value::Int(_) | Value::Float(_), Value::Null | Value::Text(_)) => text("title", false),
             (Value::Text(_) | Value::Int(_) | Value::Float(_), _) => bad("call", "the cell's tool call id"),
-            _ => bad("task", "a cell's task, 't3' or 3 (it is required)"),
+            (Value::Null | Value::Bool(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_), _) => {
+                bad("task", "a cell's task, 't3' or 3 (it is required)")
+            }
         },
         "ColorPicker" => {
             let colour = |name: &str, s: &str| {
@@ -349,15 +377,21 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
                 Value::List(a) if a.len() > color::MAX_SWATCHES => Some(format!("<ColorPicker> has {} options: at most {}", a.len(), color::MAX_SWATCHES)),
                 Value::List(a) => a.iter().enumerate().find_map(|(i, o)| match o {
                     Value::Text(s) => colour(&format!("options[{i}]"), s.as_str()),
-                    _ => Some(format!("<ColorPicker> options[{i}] is {}, not #rrggbb or a tone", control::describe(o))),
+                    Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                        Some(format!("<ColorPicker> options[{i}] is {}, not #rrggbb or a tone", control::describe(o)))
+                    }
                 }),
-                _ => bad("options", "a list of #rrggbb words or tones"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => {
+                    bad("options", "a list of #rrggbb words or tones")
+                }
             };
             options
                 .or_else(|| match at(p, "selected") {
                     Value::Null => None,
                     Value::Text(s) => colour("selected", s.as_str()),
-                    _ => bad("selected", "#rrggbb or a tone"),
+                    Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                        bad("selected", "#rrggbb or a tone")
+                    }
                 })
                 .or_else(|| text("label", false))
                 .or_else(|| flag("disabled"))
@@ -366,7 +400,9 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
         "FileRef" => {
             let path = match at(p, "path") {
                 Value::Text(s) => s.as_str(),
-                _ => return bad("path", "a file's absolute path (it is required)"),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    return bad("path", "a file's absolute path (it is required)");
+                }
             };
             if !path.starts_with('/') {
                 return Some(format!("<FileRef> path \u{201C}{path}\u{201D} is not an absolute path"));
@@ -379,7 +415,9 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
             match at(p, "kind") {
                 Value::Null => text("name", false),
                 Value::Text(k) => file_kind(k.as_str()).or_else(|| text("name", false)),
-                _ => bad("kind", "a file kind"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    bad("kind", "a file kind")
+                }
             }
         }
         _ => None,
@@ -401,9 +439,11 @@ pub(super) fn tabs(node: &Value) -> Result<Vec<(String, Value)>, String> {
             Value::Text(s) => Ok((s.as_str().to_owned(), t.clone())),
             Value::Map(m) => match (m.get("label"), m.get("value")) {
                 (Some(Value::Text(l)), Some(v)) if !v.is_null() => Ok((l.as_str().to_owned(), v.clone())),
-                _ => Err(format!("<Tabs> tabs[{i}] is not {{label, value}}")),
+                (None, _) | (Some(_), None) | (Some(_), Some(_)) => Err(format!("<Tabs> tabs[{i}] is not {{label, value}}")),
             },
-            _ => Err(format!("<Tabs> tabs[{i}] is {}, not a tab", control::describe(t))),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {
+                Err(format!("<Tabs> tabs[{i}] is {}, not a tab", control::describe(t)))
+            }
         })
         .collect()
 }
@@ -433,7 +473,9 @@ pub(super) fn items(node: &Value, a: crate::proto::H) -> Result<Vec<Item>, Strin
             Value::Map(m) => {
                 let label = match m.get("label") {
                     Some(Value::Text(l)) => l.as_str().to_owned(),
-                    _ => return Err(format!("<Menu> items[{i}] has no label: {{label: 'Rename', value: 'rename'}}")),
+                    None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
+                        return Err(format!("<Menu> items[{i}] has no label: {{label: 'Rename', value: 'rename'}}"));
+                    }
                 };
                 let value = m.get("value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::Text(crate::proto::text(&label, a)));
                 let on = |k: &str| m.get(k) == Some(&Value::Bool(true));
@@ -444,7 +486,9 @@ pub(super) fn items(node: &Value, a: crate::proto::H) -> Result<Vec<Item>, Strin
                 };
                 Ok(Item::Pick { label, value, danger: on("danger"), disabled: on("disabled"), keys })
             }
-            _ => Err(format!("<Menu> items[{i}] is {}, not an item", control::describe(it))),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {
+                Err(format!("<Menu> items[{i}] is {}, not an item", control::describe(it)))
+            }
         })
         .collect()
 }

@@ -563,7 +563,7 @@ impl App {
                 }
                 "up" | "down" => {
                     if let (Some(run), Ok(i)) = (l.run.as_mut(), arg.parse::<usize>()) {
-                        let to = if name == "up" { i.saturating_sub(1) } else { i + 1 };
+                        let to = if name == "up" { i.saturating_sub(1) } else { i.saturating_add(1) };
                         run.step(Input::Move { from: i, to }, &mut l.saved.progress, today());
                     }
                 }

@@ -90,7 +90,7 @@ pub struct Mini {
 
 impl Mini {
     /// The item for chat `sid`, shown at the top right of `window`'s screen; `timer` steps it.
-    pub fn show(mtm: MainThreadMarker, window: &NSWindow, sid: u64, timer: Retained<NSTimer>, now: f64) -> Self {
+    pub fn show(mtm: MainThreadMarker, window: &NSWindow, sid: u64, timer: Retained<NSTimer>, now: f64) -> Option<Self> {
         let timer = StepTimer(timer);
         let side = block::SIDE as f64 * TEXEL + PAD * 2.0;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side));
@@ -118,7 +118,7 @@ impl Mini {
         );
         // SAFETY: MiniView has no ivars and inherits NSView's designated NSRect initializer.
         let view: Option<Retained<MiniView>> = unsafe { msg_send![MiniView::alloc(mtm), initWithFrame: rect] };
-        let view = view.expect("HarnessMiniView initWithFrame: returned nil");
+        let view = view?;
         view.setWantsLayer(true);
         view.setToolTip(Some(&NSString::from_str("Bring the window back")));
         // The plate: the app's ground, solid, one hairline, the radius of what floats.
@@ -142,7 +142,7 @@ impl Mini {
         let mut mini = Self { panel, plate, art, _timer: timer, sid, home, since: now, ended: None, drawn: None };
         mini.step(now, "think", true);
         mini.panel.orderFrontRegardless();
-        mini
+        Some(mini)
     }
 
     /// The picture at `now`: item `face`, moving; once its turn no longer `running`, hopping (or, for `fail`, shaking)

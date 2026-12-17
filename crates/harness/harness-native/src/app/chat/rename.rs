@@ -30,7 +30,8 @@ impl Rename {
 fn along(d: &Draft, m: Move) -> usize {
     d.target(m).unwrap_or(match m {
         Move::Up | Move::LineStart => 0,
-        _ => d.text.len(),
+        Move::Left | Move::Right | Move::Down | Move::WordLeft | Move::WordRight
+        | Move::LineEnd | Move::DocStart | Move::DocEnd => d.text.len(),
     })
 }
 

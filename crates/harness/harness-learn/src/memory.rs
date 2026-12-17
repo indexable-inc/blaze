@@ -262,7 +262,9 @@ fn wide(x: f32) -> f64 {
     digits.float_debug(x);
     match parse_all::<f64>(digits.as_str()) {
         Ok(w) => w,
-        Err(_) => unreachable!("a finite f32's shortest form reads as a double (every gap is finite: `narrow` refuses others)"),
+        // A caller can set the public gap directly. Preserve its value even if
+        // the decimal parser rejects it, leaving nonfinite values to the writer.
+        Err(_) => f64::from(x),
     }
 }
 

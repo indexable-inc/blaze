@@ -18,7 +18,7 @@ fn pane_prefab(kind: Option<PaneKind>) -> &'static str {
         Some(PaneKind::Run) => "hn.RunPane",
         Some(PaneKind::Archive) => "hn.ArchivePane",
         Some(PaneKind::Chat) => "hn.ChatPane",
-        Some(_) => "hn.TermPane",
+        Some(PaneKind::Term) => "hn.TermPane",
         None => "hn.LearnPane",
     }
 }
@@ -28,7 +28,18 @@ fn pane_prefab(kind: Option<PaneKind>) -> &'static str {
 /// off screen his clock stops (harness-native-render kips.rs).
 pub(super) fn show_kip(node: View<'_>, look: Option<(&str, Option<&str>)>, fade: f32) {
     let e = node.entity();
-    let Some((look, mood)) = look else {
+    let resolved = look.and_then(|(name, mood)| {
+        let Some(prefab) = view::prefab(e.world(), name) else {
+            eprintln!("harness-native: the scene has no {name} for Kip");
+            return None;
+        };
+        let Some(kip) = prefab.try_cloned::<&Kip>() else {
+            eprintln!("harness-native: {name} has no Kip");
+            return None;
+        };
+        Some((prefab, kip, mood))
+    });
+    let Some((p, mut k, mood)) = resolved else {
         if e.has(Kip::id()) {
             _ = e.remove(Kip::id());
         }
@@ -37,8 +48,6 @@ pub(super) fn show_kip(node: View<'_>, look: Option<(&str, Option<&str>)>, fade:
         }
         return;
     };
-    let p = view::prefab(e.world(), look).unwrap_or_else(|| panic!("the scene has no {look} (Kip's look in the chrome)"));
-    let mut k = p.try_cloned::<&Kip>().unwrap_or_else(|| panic!("{look} has no Kip"));
     if let Some(m) = mood {
         k.mood = m.into();
     }
@@ -390,10 +399,13 @@ impl App {
             if let Some((n, stage)) = run {
                 // A run (or stage): its output, read-only, from the start into a fresh parser the pane's size.
                 if !self.watching.contains_key(&e) {
+                    if let Err(err) = self.link.watch_run(n, stage) {
+                        eprintln!("harness-native: starting output reader for run {n}, stage {stage:?}: {err}");
+                        continue;
+                    }
                     self.watching.insert(e, (n, stage));
                     self.run_terms.borrow_mut().remove(&e);
                     o.set(model::Term { cols, rows, scroll: 0, seq: 0 });
-                    self.link.watch_run(n, stage);
                     continue;
                 }
                 if let Some(mut tm) =

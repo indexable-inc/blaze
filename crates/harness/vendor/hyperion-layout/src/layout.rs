@@ -284,14 +284,12 @@ pub const fn raw_name(s: &'static str) -> &'static str {
 }
 
 /// Sum of the sizes of a struct's fields: equal to the struct size iff there is no implicit padding.
+/// Overflow saturates to `usize::MAX`, larger than any valid Rust struct.
 pub const fn fields_size(fields: &[Field]) -> usize {
     let mut s = 0usize;
     let mut i = 0;
     while i < fields.len() {
-        s = match s.checked_add(fields[i].ty.size()) {
-            Some(total) => total,
-            None => panic!("recipe field size overflow"),
-        };
+        s = s.saturating_add(fields[i].ty.size());
         i += 1;
     }
     s

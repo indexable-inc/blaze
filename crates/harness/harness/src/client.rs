@@ -356,7 +356,7 @@ fn ordered(list: &[SessionInfo]) -> Vec<(&SessionInfo, usize)> {
 }
 
 fn age(ms: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let now = crate::runs::now_ms();
     let s = now.saturating_sub(ms) / 1000;
     match s {
         0..60 => format!("{s}s"),

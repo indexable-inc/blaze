@@ -19,6 +19,11 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // HARNESS_NATIVE_SHOT_BACKING: device pixels a point (2, a Retina display, unless set; 1 for a standard one).
     let backing = cfg.parsed::<f32>(Var::ShotBacking).filter(|b| *b > 0.0).unwrap_or(2.0);
     let (w, h) = (1280.0_f32, 800.0_f32);
+    // Reject empty or oversized Metal textures before the renderer tries to allocate them.
+    let (width, height) = ((w * backing) as usize, (h * backing) as usize);
+    if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height) {
+        return Err(format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture size {width}x{height}"));
+    }
     let mut renderer =
         Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc)
             .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
@@ -232,15 +237,15 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         None => None,
     };
     let start = Instant::now();
-    let tex = renderer.offscreen((w * backing) as usize, (h * backing) as usize);
+    let tex = renderer.offscreen(width, height);
     loop {
         // AVFoundation says its players' status and first frames through the main queue, and a shot runs no run loop.
         harness_native_render::media::Media::pump();
         let t = if seq.is_some() { frames as f32 / 60.0 } else { start.elapsed().as_secs_f32() };
-        if next.as_ref().is_some_and(|(secs, _)| t >= *secs)
-            && let (Some((_, tree)), Some((_, now))) = (&mut genui, next.take())
-        {
-            *tree = now;
+        if next.as_ref().is_some_and(|(secs, _)| t >= *secs) {
+            if let (Some((_, tree)), Some((_, now))) = (&mut genui, next.take()) {
+                *tree = now;
+            }
         }
         if let Some((root, tree)) = &genui {
             app.fill_genui_gallery(*root, tree);
@@ -355,8 +360,8 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
                 &format!("{path}-{:05}.png", (t * 1000.0).round() as u32),
                 &app,
                 &px,
-                (w * backing) as u32,
-                (h * backing) as u32,
+                width as u32,
+                height as u32,
             )?;
             eprintln!("harness-native: seq t={t:.3} {} shift={:.2}", app.probe(), app.window_shift());
         }
@@ -371,12 +376,12 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(16));
     }
     let px = renderer.read(&tex);
-    write_png(path, &app, &px, (w * backing) as u32, (h * backing) as u32)?;
+    write_png(path, &app, &px, width as u32, height as u32)?;
     eprintln!("harness-native: wrote {path}");
     // As the window does when the app quits: the chats' drafts are kept for the next launch.
     app.flush_drafts();
     if let Some(pfm) = cfg.get(Var::ShotPfm) {
-        write_pfm(pfm,&renderer.read_float(&tex), (w * backing) as usize, (h * backing) as usize)?;
+        write_pfm(pfm, &renderer.read_float(&tex), width, height)?;
     }
     // The tooltip AppKit would show for the hovered node (it isn't drawn offscreen), when a hover was asked for.
     if cfg.is_set(Var::ShotHover) {

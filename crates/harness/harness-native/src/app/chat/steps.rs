@@ -497,7 +497,10 @@ fn glyph(world: WorldRef<'_>, kind: &str) -> String {
     view::prefab(world, &format!("hn.StepKind.{kind}"))
         .and_then(|e| e.try_cloned::<&Icon>())
         .map(|i| i.glyph.as_str().to_owned())
-        .unwrap_or_else(|| panic!("the scene's hn.StepKind has no {kind}"))
+        .unwrap_or_else(|| {
+            eprintln!("harness-native: the scene's hn.StepKind has no {kind}");
+            String::new()
+        })
 }
 
 /// Fill a line's look (`hn.StepLook`): its kind's icon and its words.

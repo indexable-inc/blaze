@@ -94,15 +94,14 @@ fn unescaped(s: &str) -> impl Iterator<Item = u8> + '_ {
     core::iter::from_fn(move || {
         let c = *b.get(i)?;
         let hex = |c: u8| char::from(c).to_digit(16);
-        if c == b'%'
-            && let (Some(hi), Some(lo)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
-        {
-            i += 3;
-            Some((hi * 16 + lo) as u8)
-        } else {
-            i += 1;
-            Some(c)
+        if c == b'%' {
+            if let (Some(hi), Some(lo)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                i += 3;
+                return Some((hi * 16 + lo) as u8);
+            }
         }
+        i += 1;
+        Some(c)
     })
 }
 
@@ -181,7 +180,7 @@ impl<A: Allocator> Origin<A> {
             (Self::Http { https, host, port }, Ok(Read::Http { https: h, host: n, port: p })) => {
                 *https == h && *port == p && host.as_str().eq_ignore_ascii_case(n)
             }
-            _ => false,
+            (Self::File(_), Ok(Read::Http { .. }) | Err(_)) | (Self::Http { .. }, Ok(Read::File(_)) | Err(_)) => false,
         }
     }
 }

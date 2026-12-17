@@ -179,7 +179,7 @@ pub(super) fn chart(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Result
     let mut err = None;
     view::for_each_of(v, parts, |pv, part, _| {
         let r = if part == 0 {
-            plot(pv, &kind, &series, &labels, &unit, height, node, b)
+            plot(pv, Plot { kind: &kind, series: &series, labels: &labels, unit: &unit, height, node }, b)
         } else {
             keys(pv, series.iter().map(|s| (s.name.clone(), s.ink, String::new())).collect(), b);
             Ok(())
@@ -202,17 +202,17 @@ enum Item {
     Hit(String),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plot(
-    v: View<'_>,
-    kind: &str,
-    series: &[Series],
-    labels: &[String],
-    unit: &str,
+struct Plot<'a> {
+    kind: &'a str,
+    series: &'a [Series],
+    labels: &'a [String],
+    unit: &'a str,
     height: f32,
-    node: &Value,
-    b: &mut Budget<'_, '_>,
-) -> Result<(), String> {
+    node: &'a Value,
+}
+
+fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), String> {
+    let Plot { kind, series, labels, unit, height, node } = data;
     let world = v.entity().world();
     let size = Size { w: Sizing::GROW, h: Sizing::fixed(height + LABELS_GAP + LABELS_H) };
     if v.entity().try_cloned::<&Size>() != Some(size) {

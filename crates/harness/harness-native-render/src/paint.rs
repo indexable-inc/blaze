@@ -33,6 +33,15 @@ use crate::text::{AtlasGlyph, Face, Fonts, Glyph, GlyphCache, Layout, Run, SUBPX
 /// The atlas uploader a frame is drawn with: `(x, y, w, h, bytes)` into the glyph atlas.
 pub type Upload<'a> = dyn FnMut(u32, u32, u32, u32, &[u8]) + 'a;
 
+/// Geometry and frame state shared by animated pictures.
+pub struct PicturePaint {
+    pub rect: [f32; 4],
+    pub alpha: f32,
+    pub dark: bool,
+    pub sc: f32,
+    pub time: f32,
+}
+
 /// A picture decoded for drawing as pixel art: its frames, each `w` by `h` straight RGBA8.
 struct Sheet {
     w: u32,
@@ -57,7 +66,7 @@ pub struct Painter {
     alloc: Alloc<'static>,
     /// The brand marks a `Mark` node draws (icons.rs): where each is in the renderer's outline buffers, and its optical
     /// centre.
-    icons: crate::icons::Marks<'static>,
+    icons: Result<crate::icons::Marks<'static>, crate::icons::MarkError>,
     /// The file-icon drawings a `ui.Art` or a file chip draws (drawing.rs), read once.
     drawings: crate::drawing::Drawings<'static>,
     /// The inline components' vocabulary inline markdown reads tags and component links by ([`PainterOpts::forms`]).
@@ -329,15 +338,14 @@ pub struct PainterOpts {
 }
 
 impl Painter {
-    /// # Panics
-    /// When a vendored brand mark does not load (icons.rs; its test holds that every one does).
+    /// A mark loading error is reported when a node first requests a mark.
     #[must_use]
     pub fn new(opts: PainterOpts) -> Self {
         let PainterOpts { look, forms, alloc } = opts;
         Self {
             alloc,
             forms,
-            icons: crate::icons::Marks::new(alloc, alloc).unwrap_or_else(|e| panic!("{e}")),
+            icons: crate::icons::Marks::new(alloc, alloc),
             drawings: crate::drawing::Drawings::new(alloc),
             formulas: crate::math::Formulas::new(alloc),
             fonts: Fonts::new(look),
@@ -495,7 +503,7 @@ impl Painter {
 
     /// Measure every text node layout asked about and hand the sizes back; how many changed (layout runs again while any do).
     pub fn typeset(&mut self, world: WorldRef<'_>) -> usize {
-        let math = math_look(world);
+        let math = scene_component::<MathLook>(world.try_lookup("ui::formula"), "ui::formula");
         if math != self.math {
             // Every formula's hole is another size: shape and break the words again.
             self.math = math;
@@ -978,7 +986,9 @@ impl Painter {
                     // Struck-through words: a hairline over the glyphs of each line they cover, `ui.strike`'s look.
                     let struck = shown_md.as_ref().map_or(&[][..], |m| m.strike.as_slice());
                     if !struck.is_empty() {
-                        let look = strike_look(e.world());
+                        let look = e.world().try_lookup("ui::strike")
+                            .and_then(|style| style.try_cloned::<&StrikeLook>())
+                            .ok_or_else(|| format!("{}: ui::strike has no StrikeLook", e.path()))?;
                         let thick = (look.w * sc).round().max(1.0) / sc;
                         let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
                         let line_ink = [ink[0], ink[1], ink[2], ink[3] * look.alpha];
@@ -1036,7 +1046,9 @@ impl Painter {
                                     crate::inline::ChipIcon::Drawing(name) => {
                                         // A file kind's drawing in its own colours, centred where the glyph would be. The
                                         // path pass is not scaled after (below), so a transition's scale is folded in here.
-                                        let art = self.drawings.get(name, dark).ok_or_else(|| format!("{}: file icon {name:?} is not one of drawing.rs's", e.path()))?;
+                                        let art = self.drawings.lookup(name, dark)
+                                            .map_err(|err| format!("{}: {err}", e.path()))?
+                                            .ok_or_else(|| format!("{}: file icon {name:?} is not one of drawing.rs's", e.path()))?;
                                         let k = if p.scale > 0.0 { p.scale } else { 1.0 };
                                         let s = size * crate::markdown::REF_DRAWING_EM;
                                         let cx = hole[0] + before * 0.5 + icon_style.size * 0.5;
@@ -1114,7 +1126,8 @@ impl Painter {
             PaintKind::Mark => {
                 // A ui.Icon: its vector mark (icons.rs) drawn from its outline, optically sized in its box.
                 let Some(name) = e.try_cloned::<&Mark>() else { return Ok(at) };
-                let Some(&mark) = self.icons.mark(name.name.as_str()) else {
+                let icons = self.icons.as_ref().map_err(|err| format!("{}: {err}", e.path()))?;
+                let Some(&mark) = icons.mark(name.name.as_str()) else {
                     return Err(format!(
                         "{}: Mark {:?} is not one of the marks icons.rs has",
                         e.path(),
@@ -1146,10 +1159,12 @@ impl Painter {
                 // path pass is not scaled after (below): a transition's scale is folded into where it goes.
                 // No name yet (a ui.Art the host has not filled) draws nothing, as an empty glyph does.
                 let Some(name) = e.try_cloned::<&Drawing>().filter(|d| !d.name.as_str().is_empty()) else { return Ok(at) };
-                let art = self.drawings.get(name.name.as_str(), dark).ok_or_else(|| {
-                    let names: Vec<&str> = crate::drawing::names().collect(); // alloc: the error's list
-                    format!("{}: Drawing {:?} is not one of drawing.rs's ({})", e.path(), name.name.as_str(), names.join(", "))
-                })?;
+                let art = self.drawings.lookup(name.name.as_str(), dark)
+                    .map_err(|err| format!("{}: {err}", e.path()))?
+                    .ok_or_else(|| {
+                        let names: Vec<&str> = crate::drawing::names().collect(); // alloc: the error's list
+                        format!("{}: Drawing {:?} is not one of drawing.rs's ({})", e.path(), name.name.as_str(), names.join(", "))
+                    })?;
                 let k = if p.scale > 0.0 { p.scale } else { 1.0 };
                 let side = laid.w.min(laid.h) * k;
                 let (cx, cy) = (laid.x + laid.w * 0.5 * k, laid.y + laid.h * 0.5 * k);
@@ -1366,12 +1381,13 @@ impl Painter {
         }
         let path = e.path();
         let time = e.world().try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
+        let paint = PicturePaint { rect, alpha, dark, sc, time };
         if let Some(k) = e.try_cloned::<&Kip>() {
             let laid = e.try_cloned::<&Laid>().map_or(rect, |l| [l.x, l.y, l.w, l.h]);
-            return self.kips.paint(d, e, &k, rect, laid, alpha, dark, sc, time);
+            return self.kips.paint(d, e, &k, laid, paint);
         }
         if let Some(s) = e.try_cloned::<&Lantern>() {
-            self.lanterns.paint(d, e.id().0, s.on, s.lit, rect, alpha, dark, sc, time);
+            self.lanterns.paint(d, e.id().0, s.on, s.lit, paint);
             return Ok(());
         }
         if let Some(b) = e.try_cloned::<&PixelBlock>() {
@@ -1486,7 +1502,8 @@ impl Painter {
             dec.read_info().map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
         // PNG decoder limits exclude the caller's output and expanded RGBA sheets.
         let header = reader.info();
-        let pixels = u64::from(header.width) * u64::from(header.height);
+        let (header_width, header_height) = (header.width, header.height);
+        let pixels = u64::from(header_width) * u64::from(header_height);
         if pixels > 16 * 1024 * 1024 {
             return Err(format!("Picture {handle:?}: {pixels} pixels in {count} frames exceeds the sheet budget"));
         }
@@ -1494,19 +1511,28 @@ impl Painter {
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
+        if info.width == 0 || info.height == 0 || info.width > header_width || info.height > header_height {
+            return Err(format!("Picture {handle:?}: invalid frame dimensions {} by {}", info.width, info.height));
+        }
+        let data = buf.get(..info.buffer_size())
+            .ok_or_else(|| format!("Picture {handle:?}: truncated PNG output"))?;
         let rgba = match info.color_type {
-            png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-            png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
+            png::ColorType::Rgba => data.to_vec(),
+            png::ColorType::GrayscaleAlpha => data
                 .chunks_exact(2)
                 .flat_map(|c| [c[0], c[0], c[0], c[1]])
                 .collect(),
-            other => {
+            other @ (png::ColorType::Grayscale | png::ColorType::Rgb | png::ColorType::Indexed) => {
                 return Err(format!(
                     "Picture {handle:?}: {}: {other:?} pixels after expanding to 8-bit with alpha",
                     path.display()
                 ));
             }
         };
+        // The frame fits the bounded header. Verify whole pixels before splitting into nonempty rows.
+        if rgba.len() != info.width as usize * info.height as usize * 4 {
+            return Err(format!("Picture {handle:?}: RGBA size disagrees with PNG dimensions"));
+        }
         if info.height % count != 0 {
             return Err(format!(
                 "Picture {handle:?}: {} pixels tall, not a whole number of its {count} Frames",
@@ -1522,13 +1548,13 @@ impl Painter {
     }
 }
 
-/// `ui.formula`'s look (prims.flecs): LaTeX math's sizes and strokes. The scene is compiled in, so one without it is a bug:
-/// this panics naming it.
-fn math_look(w: WorldRef<'_>) -> MathLook {
-    w.try_lookup("ui::formula")
-        .unwrap_or_else(|| panic!("the scene has no ui::formula (prims.flecs)"))
-        .try_cloned::<&MathLook>()
-        .unwrap_or_else(|| panic!("ui::formula has no MathLook"))
+/// Infallible lookups used by hosts with partially loaded scenes. Missing styles draw
+/// with their zeroed component (no ink or animation), with the missing part named.
+pub(crate) fn scene_component<T: ComponentId>(e: Option<EntityView<'_>>, path: &str) -> T {
+    e.and_then(|entity| entity.try_cloned::<&T>()).unwrap_or_else(|| {
+        eprintln!("harness-native: missing {} at {path}", core::any::type_name::<T>());
+        T::default()
+    })
 }
 
 /// Formula `f` of words laid out in `lay` with their origin at `(ox, oy)`, drawn over its hole at `em` points to its em, in
@@ -1617,15 +1643,6 @@ fn emit_math(
             }
         }
     }
-}
-
-/// `ui.strike`'s look (prims.flecs): struck-through words' hairline. The scene is compiled in, so one without it is a bug:
-/// this panics naming it.
-fn strike_look(w: WorldRef<'_>) -> StrikeLook {
-    w.try_lookup("ui::strike")
-        .unwrap_or_else(|| panic!("the scene has no ui::strike (prims.flecs)"))
-        .try_cloned::<&StrikeLook>()
-        .unwrap_or_else(|| panic!("ui::strike has no StrikeLook"))
 }
 
 /// The rects (x, y from the layout's origin, w, h) of UTF-16 units `lo..hi` of `lay`, one per line they cover.

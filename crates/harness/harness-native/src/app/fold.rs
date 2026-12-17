@@ -58,9 +58,7 @@ fn content_share(x: f32, lead: f32) -> f32 {
 fn shape(row: EntityView<'_>, f: RowFold, look: FoldIn) {
     let x = f.spring.x.clamp(0.0, 1.0);
     let h = f.h * x;
-    if let Some(mut s) = row.try_cloned::<&Size>()
-        && (s.h.value - h).abs() > 0.01
-    {
+    if let Some(mut s) = row.try_cloned::<&Size>().filter(|s| (s.h.value - h).abs() > 0.01) {
         s.h = Sizing::fixed(h);
         row.set(s);
     }
@@ -245,12 +243,14 @@ impl App {
         let o = w.entity_from_id(e);
         let fold = !model::folded(o);
         let mut targets = vec![e];
-        if all && let Some(p) = o.parent() {
-            p.each_child(|c| {
-                if *c.id() != e && has_kids(c) {
-                    targets.push(*c.id());
-                }
-            });
+        if all {
+            if let Some(p) = o.parent() {
+                p.each_child(|c| {
+                    if *c.id() != e && has_kids(c) {
+                        targets.push(*c.id());
+                    }
+                });
+            }
         }
         let a = self.shared;
         let mut saved = crate::prefs::object("folds", a);

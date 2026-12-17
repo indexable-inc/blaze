@@ -150,7 +150,7 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
         let name = name_of("uniforms", i, u)?;
         let lanes = match at(u, "lanes").as_u64() {
             Some(n @ 1..=4) => n as usize,
-            _ => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(at(u, "lanes")))),
+            Some(_) | None => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(at(u, "lanes")))),
         };
         let mut value = [0.0f32; 4];
         match at(u, "value") {
@@ -362,9 +362,7 @@ impl Surfaces {
             }
             if v.wire_time != wire_time {
                 v.wire_time = wire_time;
-                if let Some(t) = wire_time
-                    && (t - at_time.unwrap_or(0.0)).abs() > SEEK_SLACK
-                {
+                if let Some(t) = wire_time.filter(|t| (*t - at_time.unwrap_or(0.0)).abs() > SEEK_SLACK) {
                     v.seek = Some(t);
                     v.told = Some(t);
                 }
@@ -376,9 +374,7 @@ impl Surfaces {
         }
         let text = |k: &str| at(p, k).as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         cell.clone_into(&mut v.cell);
-        if let Some(src) = text("src")
-            && src != v.src
-        {
+        if let Some(src) = text("src").filter(|src| *src != v.src) {
             v.src = src;
         }
         v.looped = *at(p, "loop") == true;
@@ -501,7 +497,7 @@ fn shader(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
             if let Some(t) = plate.and_then(|p| p.part("text")) {
                 toned(t, text, tone);
             }
-            if paused && let Some(p) = part.part("plate") {
+            if let Some(p) = plate.filter(|_| paused) {
                 arm(p, Some(&format!("media:resume:{e}")));
             }
         }
@@ -759,7 +755,7 @@ impl App {
             }
             ("mute", Some(El::Video(v))) => v.muted = !v.muted,
             ("resume", Some(El::Shader(s))) => s.resume = true,
-            _ => {
+            (_, None | Some(El::Shader(_) | El::Video(_))) => {
                 eprintln!("harness-native: genui: media action {a:?}: entity {e} is no {} in the cells drawn", if what == "resume" { "Shader" } else { "Video" });
                 return;
             }

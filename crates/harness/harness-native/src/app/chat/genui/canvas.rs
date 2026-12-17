@@ -226,7 +226,7 @@ fn view_box(node: &Value) -> Result<Option<[f32; 4]>, String> {
         Value::Null => return Ok(None),
         Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
         Value::List(a) => a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect(),
-        _ => Vec::new(),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => Vec::new(),
     };
     match nums[..] {
         [x, y, w, h] if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|v| v.is_finite()) => Ok(Some([x, y, w, h])),
@@ -280,7 +280,7 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
                         x => x.as_f64().map(|x| x as f32).into_iter().collect(),
                     })
                     .collect(),
-                _ => Vec::new(),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => Vec::new(),
             };
             if pts.len() < 4 || pts.len() % 2 != 0 {
                 return Err(format!("<{kind}> points are {} numbers: it takes pairs, at least two points", pts.len()));
@@ -298,7 +298,7 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
             }
             (d, !closed)
         }
-        _ => unreachable!("path_of is called for shapes"),
+        _ => return Err(format!("<{kind}> has no Canvas path")),
     })
 }
 
@@ -413,7 +413,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
     // Kept to its view box's shape when only that sizes it.
     let aspect = match (w, h, view) {
         (None, None, Some(vb)) => Some(Aspect { ratio: vb[2] / vb[3] }),
-        _ => None,
+        (Some(_), _, _) | (None, Some(_), _) | (None, None, None) => None,
     };
     match aspect {
         Some(a) if v.entity().try_cloned::<&Aspect>() != Some(a) => {
@@ -422,7 +422,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
         None if v.entity().has(Aspect::id()) => {
             v.entity().remove(Aspect::id());
         }
-        _ => {}
+        Some(_) | None => {}
     }
     // No view box: one user unit a point, from the box's corner.
     let vb = view.unwrap_or([0.0; 4]);
@@ -454,8 +454,10 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
         put_shape(sv, &s);
         shape_input(sv, &s, cell, shared, room, alloc);
     });
-    if going && let Some(live) = b.live.as_deref_mut() {
-        live.anim = true;
+    if going {
+        if let Some(live) = b.live.as_deref_mut() {
+            live.anim = true;
+        }
     }
     Ok(())
 }
@@ -501,7 +503,7 @@ fn sprung(e: EntityView<'_>, s: &Shape, now: f32, tune: Tune) -> (Affine, f32, b
         let t = target(i);
         for j in 0..5 {
             let spr = &mut sp.lv[i][j];
-            if fresh {
+            if fresh || tune.omega <= 0.0 {
                 *spr = Spring::at(t[j]);
             } else if harness_native_api::settle(spr, t[j], tune, dt) {
                 going = true;

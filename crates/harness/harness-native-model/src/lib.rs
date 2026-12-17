@@ -36,6 +36,7 @@ use core::cell::RefCell;
 // harness-native hands them a field and a bstd channel (the report's gaps).
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -435,16 +436,13 @@ impl blaze_text::DebugForm for Answer {
 }
 
 /// A daemon answer's records: a blaze-data list in the link's heap, checked to be one by [`Msg::rows`].
-pub struct Rows(Value<SharedAlloc<'static>>);
+pub struct Rows(blaze_own::Vec<Value<SharedAlloc<'static>>, SharedAlloc<'static>>);
 
 impl Rows {
     /// The records, in the order the daemon sent them.
     #[must_use]
     pub fn as_slice(&self) -> &[Value<SharedAlloc<'static>>] {
-        let Some(rows) = self.0.as_list() else {
-            unreachable!("harness-native-model: a Rows holds a list ([`Msg::rows`] refuses anything else)")
-        };
-        rows
+        self.0.as_slice()
     }
 }
 
@@ -469,11 +467,11 @@ impl blaze_text::Show for NotAList {
 
 impl Msg {
     /// `answer`'s records as the world reads them: `list` must be a blaze-data list (one record per session or run).
-    pub fn rows(answer: Answer, list: Value<SharedAlloc<'static>>) -> Result<Msg, NotAList> {
-        if list.as_list().is_none() {
-            return Err(NotAList { answer });
-        }
-        Ok(Msg::Rows { answer, rows: Rows(list) })
+    pub fn rows(answer: Answer, mut list: Value<SharedAlloc<'static>>) -> Result<Msg, NotAList> {
+        let records = list.as_list_mut().ok_or(NotAList { answer })?;
+        // Value has a destructor. Transfer the backing allocation without copying the records.
+        let empty = blaze_own::Vec::new_in(*records.allocator());
+        Ok(Msg::Rows { answer, rows: Rows(core::mem::replace(records, empty)) })
     }
 
     /// Which waiting slot of the [`Mailbox`] this replaces: a whole-tree answer (`list`, `runs`), or none.
@@ -973,15 +971,13 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             }
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
             let mut map = terms.borrow_mut();
-            if !map.contains_key(&id) {
-                match idx.term(&t) {
-                    Ok(p) => {
-                        map.insert(id, p);
-                    }
+            let p = match map.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => match idx.term(&t) {
+                    Ok(p) => entry.insert(p),
                     Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
-                }
-            }
-            let Some(p) = map.get_mut(&id) else { unreachable!("inserted above") };
+                },
+            };
             p.feed(&bytes);
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
@@ -1004,17 +1000,17 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
             let mut map = run_terms.borrow_mut();
             let key = *e.id();
-            if !map.contains_key(&key) {
-                match idx.term(&t) {
+            let p = match map.entry(key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => match idx.term(&t) {
                     Ok(mut p) => {
                         // Read-only output: no cursor.
                         p.feed(b"\x1b[?25l");
-                        map.insert(key, p);
+                        entry.insert(p)
                     }
                     Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
-                }
-            }
-            let Some(p) = map.get_mut(&key) else { unreachable!("inserted above") };
+                },
+            };
             p.feed(&plain_output(&bytes, err, alloc));
             t.seq = t.seq.wrapping_add(1);
             e.set(t);

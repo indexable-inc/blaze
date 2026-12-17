@@ -100,10 +100,14 @@ pub(super) fn elapsed(c: &GhCheck, now: i64) -> Option<i64> {
     }
     let end = match c.state {
         GhCheckState::Running | GhCheckState::Queued => now,
-        _ if c.completed > 0 => c.completed,
-        _ => return None,
+        GhCheckState::Failed | GhCheckState::Passed | GhCheckState::Skipped => {
+            if c.completed <= 0 {
+                return None;
+            }
+            c.completed
+        }
     };
-    Some((end - c.started).max(0))
+    Some(end.saturating_sub(c.started).max(0))
 }
 
 /// A short span for the checks line: `35s`, `4m`, `1h 4m`.

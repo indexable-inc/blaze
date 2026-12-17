@@ -232,10 +232,10 @@ fn now() -> f64 {
 /// the allocator its fetch was handed).
 pub fn peek(url: &str, a: H) -> PageMeta {
     let t = now();
-    if let Some((at, m)) = KEPT.lock().get(url)
-        && (m.error.is_empty() || t - at < FAILED_TTL)
-    {
-        return m.clone();
+    if let Some((at, m)) = KEPT.lock().get(url) {
+        if m.error.is_empty() || t - at < FAILED_TTL {
+            return m.clone();
+        }
     }
     let m = fetch(url, a);
     KEPT.lock().insert(url.to_owned(), (now(), m.clone()));

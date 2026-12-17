@@ -6,6 +6,7 @@ use crate::err::{Context, Error, Result, bail, ensure, err};
 use crate::frame_io;
 use crate::json::{self, J};
 use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up, Value};
+use crate::runs::now_ms;
 use crate::sync::Mutex;
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use blaze_data::value;
@@ -393,10 +394,6 @@ pub struct Daemon {
     pub last: Mutex<Option<u64>>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-
 impl Daemon {
     /// Session `id`: a live one, else a chat from before this daemon started, restored from its log (chat/mod.rs) and kept
     /// from then on as a session whose agent is not running.
@@ -528,7 +525,7 @@ impl Daemon {
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
         let raw_path = db::object_dir(&format!("s{id}")).join("pty");
-        std::fs::create_dir_all(raw_path.parent().unwrap())?;
+        std::fs::create_dir_all(raw_path.parent().context("session stream path has no parent")?)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(&raw_path)?;
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
@@ -1292,7 +1289,6 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         Ok(Some(Up::Hello { schema })) if schema == harness_proto::SCHEMA => {
             send(&mut w, &Down::Hello { schema, pid: std::process::id() }, a).await?;
         }
-        Ok(None) => return Ok(()),
         other => {
             let error = match other {
                 Ok(Some(Up::Hello { schema })) => {
@@ -1304,7 +1300,7 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     proto::describe(&m, a)
                 ),
                 Err(e) => format!("{e:#}"),
-                Ok(None) => unreachable!(),
+                Ok(None) => return Ok(()),
             };
             send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
             bail!("refused a client: {error}");

@@ -296,9 +296,12 @@ fn arc(f: f64) -> String {
     format!("M6 1 A5 5 0 {} 1 {x:.3} {y:.3}", u8::from(f > 0.5))
 }
 
-/// The Fill of scene prefab `path`; the scene always has it.
+/// The Fill of scene prefab `path`. Leave a missing swatch unpainted.
 pub(super) fn fill_of(w: WorldRef<'_>, path: &str) -> Fill {
-    view::prefab(w, path).and_then(|p| p.try_cloned::<&Fill>()).unwrap_or_else(|| panic!("scene/widgets/chat.flecs has no Fill on {path}"))
+    view::prefab(w, path).and_then(|p| p.try_cloned::<&Fill>()).unwrap_or_else(|| {
+        eprintln!("harness-native: scene/widgets/chat.flecs has no Fill on {path}");
+        Fill::default()
+    })
 }
 
 pub(super) fn set_fill(v: View<'_>, f: Fill) {
@@ -384,17 +387,33 @@ fn sidebar_meter(slot: View<'_>, sid: u64, context: Option<&super::wire::Context
     });
 }
 
+/// Model and effort state shared by the composer and its detached picker menu.
+pub(super) struct PickSession<'a> {
+    pub sid: u64,
+    pub t: &'a Transcript,
+    pub kind: &'a str,
+    pub eff: &'a mut EffortState,
+    pub listed: (&'a str, &'a str),
+    pub ended: bool,
+}
+
+pub(super) struct ComposerControls {
+    pub editable: bool,
+    pub ctx_open: bool,
+    pub menu_open: bool,
+    pub can_send: bool,
+    pub summary: Option<model::AgentContext>,
+}
+
 impl App {
     /// The composer's bar of chat `sid` (hn.ChatPane's `foot.card.bar`): the model it runs and the effort it thinks with
     /// (each a control that opens its menu, while the chat is `editable`), how full its context is (the ring, its
     /// breakdown while `ctx_open` or under the pointer) and the one button: stop while a turn runs, send while there is
     /// something to send (`can_send`), a faint disc else. Everything that says how a chat runs is here, with the words
     /// it will run on, and nowhere on its sidebar row.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::app) fn fill_composer_bar(
-        &self, bar: View<'_>, sid: u64, t: &Transcript, kind: &str, eff: &mut EffortState, listed: (&str, &str),
-        ended: bool, editable: bool, ctx_open: bool, menu_open: bool, can_send: bool, summary: Option<model::AgentContext>,
-    ) {
+    pub(super) fn fill_composer_bar(&self, bar: View<'_>, session: PickSession<'_>, controls: ComposerControls) {
+        let PickSession { sid, t, kind, eff, listed, ended } = session;
+        let ComposerControls { editable, ctx_open, menu_open, can_send, summary } = controls;
         use harness_native_ui_input_api::Pressable;
         let w = self.world.world_ref();
         let kept = self.link.agent_models();
@@ -483,11 +502,8 @@ impl App {
     }
 
     /// The selected row's model/effort menu, hosted outside tree clipping and anchored to its inline control.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fill_chat_pick(
-        &self, bar: View<'_>, sid: u64, t: &Transcript, kind: &str, open: Option<Pick>, nav: &mut PickNav, eff: &mut EffortState,
-        listed: (&str, &str), ended: bool,
-    ) {
+    pub(super) fn fill_chat_pick(&self, bar: View<'_>, session: PickSession<'_>, open: Option<Pick>, nav: &mut PickNav) {
+        let PickSession { sid, t, kind, eff, listed, ended } = session;
         let w = self.world.world_ref();
         let kept = self.link.agent_models();
         let Label { models, cur, name, effort: said, .. } = Label::of(t, kind, &kept, listed);
@@ -581,7 +597,7 @@ impl App {
         let (model, effort) = match rest.split_once(':') {
             Some(("model", m)) => (Some(m.to_owned()), None),
             Some(("effort", e)) => (None, Some(e.to_owned())),
-            _ => return,
+            Some(_) | None => return,
         };
         self.link.chat_choose(sid, model.clone(), effort.clone());
         self.remember_chat_choice(sid, model, effort);
@@ -610,9 +626,11 @@ impl App {
         self.remember_choice(&kind, Some(&m), None);
         self.spawning(&kind);
         self.spawn_on(&kind, Some(m), None, cwd);
-        if fresh && let Some(e) = e {
-            self.link.kill(sid);
-            self.archive_object(e);
+        if fresh {
+            if let Some(e) = e {
+                self.link.kill(sid);
+                self.archive_object(e);
+            }
         }
     }
 
@@ -636,7 +654,7 @@ impl App {
     fn agent_kind_of(&self, sid: u64, t: &Transcript) -> String {
         match self.entity_of(sid) {
             Some(e) if t.agent.is_empty() => model::kind_name(self.world.world_ref().entity_from_id(e)).to_owned(),
-            _ => t.agent.as_str().to_owned(),
+            Some(_) | None => t.agent.as_str().to_owned(),
         }
     }
 
@@ -820,7 +838,7 @@ impl App {
         // A swipe stays with the chat it began over, wherever the pointer goes.
         let sid = match self.swiping {
             Some(sid) if !begins => Some(sid),
-            _ => self.pick_under_pointer(),
+            Some(_) | None => self.pick_under_pointer(),
         };
         self.swiping = sid.filter(|_| ev.precise);
         let Some(sid) = sid else { return false };
@@ -849,9 +867,11 @@ impl App {
                 self.chat_effort_step(sid, steps.signum(), false, held, true);
             }
         }
-        if !held && let Some(w) = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.wish.as_mut().filter(|w| w.held) {
-            w.held = false;
-            w.at = self.time;
+        if !held {
+            if let Some(w) = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.wish.as_mut().filter(|w| w.held) {
+                w.held = false;
+                w.at = self.time;
+            }
         }
         true
     }
@@ -931,7 +951,7 @@ impl App {
                     Some(a) if a.starts_with("chat:set:") => self.chat_pick_set(&a["chat:set:".len()..]),
                     Some(a) if a.starts_with("chat:spawn:") => self.chat_pick_spawn(&a["chat:spawn:".len()..]),
                     Some(a) if a.starts_with("chat:older:") => self.chat_pick_older(&a["chat:older:".len()..]),
-                    _ => {
+                    Some(_) | None => {
                         self.chat_pick_close();
                     }
                 }
@@ -958,9 +978,10 @@ impl App {
 /// from the bar's least to its height, those up to `at` in `lit`, the rest in `off`; with no level, no bars and no room.
 pub(in crate::app) fn effort_meter(m: View<'_>, level: Option<(usize, usize)>, lit: Fill, off: Fill) {
     let w = m.entity().world();
-    let bar = view::prefab(w, "hn.ChatEffortBar")
-        .and_then(|b| b.try_cloned::<&Size>())
-        .unwrap_or_else(|| panic!("scene/widgets/chat.flecs has no Size on hn.ChatEffortBar"));
+    let Some(bar) = view::prefab(w, "hn.ChatEffortBar").and_then(|b| b.try_cloned::<&Size>()) else {
+        eprintln!("harness-native: scene/widgets/chat.flecs has no Size on hn.ChatEffortBar");
+        return;
+    };
     let (tall, short) = (bar.h.value, bar.h.min);
     let (at, n) = level.unwrap_or((0, 0));
     view::for_each_of(m, (0..n).map(|i| (i.to_string(), "hn.ChatEffortBar", i)), |b, i, _| {
@@ -975,7 +996,10 @@ pub(in crate::app) fn effort_meter(m: View<'_>, level: Option<(usize, usize)>, l
     let pad = if level.is_some() {
         view::prefab(w, "hn.ChatEffort")
             .and_then(|p| p.try_cloned::<&harness_native_ui_layout_api::Padding>())
-            .unwrap_or_else(|| panic!("scene/widgets/chat.flecs has no Padding on hn.ChatEffort"))
+            .unwrap_or_else(|| {
+                eprintln!("harness-native: scene/widgets/chat.flecs has no Padding on hn.ChatEffort");
+                harness_native_ui_layout_api::Padding::default()
+            })
     } else {
         harness_native_ui_layout_api::Padding::default()
     };
@@ -1020,11 +1044,11 @@ fn meter(v: View<'_>, (used, window): (u64, u64), ink: Fill) {
             a.set(s);
         }
         let d = arc(f);
-        if let Some(mut vec) = a.entity().try_cloned::<&Vector>()
-            && vec.d.as_str() != d
-        {
-            vec.d = d.as_str().into();
-            a.set(vec);
+        if let Some(mut vec) = a.entity().try_cloned::<&Vector>() {
+            if vec.d.as_str() != d {
+                vec.d = d.as_str().into();
+                a.set(vec);
+            }
         }
     }
 }
@@ -1239,7 +1263,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     nav.picks.clear();
     nav.picks.extend(rows.iter().map(|r| match r {
         Entry::Item { data, .. } => Some(data.action.clone()),
-        _ => None,
+        Entry::Head(_) | Entry::Note(_) | Entry::Sep => None,
     }));
     let find = |a: Option<String>| a.and_then(|a| nav.picks.iter().position(|p| p.as_ref() == Some(&a)));
     let (hot, pointer) = (find(was_hot), find(was_pointer));
@@ -1310,7 +1334,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     // The line about the highlighted model, else the chat's own, whole under the list.
     let detail = match hot.and_then(|i| rows.get(i)) {
         Some(Entry::Item { data, .. }) => data.detail.as_str(),
-        _ => own_detail.as_str(),
+        Some(Entry::Head(_) | Entry::Note(_) | Entry::Sep) | None => own_detail.as_str(),
     };
     if let Some(slot) = list.part("detail") {
         view::for_each_of(slot, (!detail.is_empty()).then_some(("about", "hn.ChatPickDetail", ())), |v, (), _| {

@@ -123,7 +123,7 @@ async fn main() -> Result<()> {
         }
         Some("tui") => match args.get(1).map(String::as_str) {
             Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => client::run(Some((kind.to_string(), args[2..].to_vec())), a).await,
-            _ => client::run(None, a).await,
+            Some(_) | None => client::run(None, a).await,
         },
         Some("daemon") => daemon::run(blaze_own::Heap::process()).await,
         Some("ls") => {
@@ -319,7 +319,7 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
     let code = match (jm.k("exit_code").i64(), jm.k("signal").str()) {
         (Some(c), _) => c as i32,
         (None, Some(_)) => 128 + 15,
-        _ => 1,
+        (None, None) => 1,
     };
     if std::io::stderr().is_terminal() {
         eprintln!("\x1b[2m[{id} exit {code}; stages: harness out {id} <n>]\x1b[0m");

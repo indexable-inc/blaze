@@ -70,7 +70,7 @@ pub fn compact(root: &str) -> Result<()> {
         return Ok(());
     }
     let out = db::archive_path(root);
-    std::fs::create_dir_all(out.parent().unwrap())?;
+    std::fs::create_dir_all(out.parent().context("archive path has no parent")?)?;
     let tmp = out.with_extension("tmp");
     let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
     let mut w = SerializedFileWriter::new(std::fs::File::create(&tmp)?, Arc::new(parse_message_type(SCHEMA)?), Arc::new(props))?;

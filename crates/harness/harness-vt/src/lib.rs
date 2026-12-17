@@ -704,13 +704,20 @@ impl Term {
             unshifted_codepoint: unshifted,
         };
         let opts: EncodeOpts = self.term.input_opts(Platform::MacOs, OptionAsAlt::False);
-        let most = key::max_len(&event);
-        let mut out = Vec::try_with_capacity_in(most, alloc)?;
-        out.resize(most, 0);
-        // `max_len` is the most `encode` writes, so the buffer is never full: `BufferFull` would be a blaze-vt bug.
-        let n = key::encode(&event, &opts, &mut out).expect("blaze-vt exceeded key::max_len").len();
-        out.truncate(n);
-        Ok(out)
+        let mut size = key::max_len(&event);
+        loop {
+            let mut out = Vec::try_with_capacity_in(size, alloc)?;
+            out.resize(size, 0);
+            // On BufferFull discard the partial escape sequence and retry the whole key.
+            match key::encode(&event, &opts, &mut out) {
+                Ok(bytes) => {
+                    let n = bytes.len();
+                    out.truncate(n);
+                    return Ok(out);
+                }
+                Err(_) => size = size.saturating_mul(2).max(1),
+            }
+        }
     }
 }
 

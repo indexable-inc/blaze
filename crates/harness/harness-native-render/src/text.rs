@@ -1250,7 +1250,7 @@ impl Shaped {
         runs: &[Run],
         holes: &[Hole],
     ) -> Typesetter {
-        let text = String::from_utf16(units).expect("no pair of surrogates is split");
+        let text = String::from_utf16_lossy(units);
         let font = fonts.ui_font(self.style.size, self.style.bold);
         typesetter(fonts, &text, units.len(), runs, holes, self.style, &font)
     }
@@ -2272,27 +2272,12 @@ impl GlyphCache {
         let f = fonts.font(font)?;
         let [bx, by, bw, bh] = f.bounds(glyph);
         let b = if bw <= 0.0 || bh <= 0.0 {
-            font::Bitmap { left: 0, top: 0, w: 0, h: 0, colour: false, rgba: Vec::new() }
+            font::Bitmap::EMPTY
         } else {
-            let colour = f.colour();
-            let x0 = (tx + bx * sx).floor() - 1.0;
-            let y0 = (ty + by * sy).floor() - 1.0;
-            let x1 = (tx + (bx + bw) * sx).ceil() + 1.0;
-            let y1 = (ty + (by + bh) * sy).ceil() + 1.0;
-            let range = f64::from(i32::MIN)..=f64::from(i32::MAX);
-            let fits = 1.0..=f64::from(self.size);
-            if !range.contains(&x0) || !range.contains(&x1) || !range.contains(&y0) || !range.contains(&y1)
-                || !fits.contains(&(x1 - x0)) || !fits.contains(&(y1 - y0))
-            {
-                return None;
-            }
-            let (w, hh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            let (x0, y0, y1) = (x0 as i32, y0 as i32, y1 as i32);
-            let len = w.checked_mul(hh)?.checked_mul(if colour { 4 } else { 1 })?;
-            let mut buf = vec![0u8; len];
-            f.draw_placed(glyph, &mut buf, w, hh, x0, y0, sx, sy, tx, ty);
-            let rgba = if colour { buf } else { buf.iter().flat_map(|&c| [c; 4]).collect() };
-            font::Bitmap { left: x0, top: y1, w: w as u32, h: hh as u32, colour, rgba }
+            let bounds = [tx + bx * sx, ty + by * sy, tx + (bx + bw) * sx, ty + (by + bh) * sy];
+            font::Bitmap::raster(bounds, [sx, sy], [tx, ty], self.size, f.colour(), |target| {
+                f.draw(glyph, target)
+            })?
         };
         let e = self.place(b, upload);
         if e.is_some() || !self.full {

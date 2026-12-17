@@ -422,7 +422,10 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
 /// window. UIKit makes the delegates by class name, with no way to hand them a value, so the grants wait in the
 /// main thread's `LAUNCH` cell until the scene takes them (a driver's capture, as `STATE` is).
 pub fn run(grants: crate::Grants) -> ! {
-    let mtm = MainThreadMarker::new().expect("harness-native runs on the main thread");
+    let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("harness-native: UIKit must start on the main thread");
+        std::process::exit(1);
+    };
     LAUNCH.with(|l| *l.borrow_mut() = Some(grants));
     // The classes UIKit makes by name exist before it asks for them.
     let _ = (SceneDelegate::class(), HarnessView::class());

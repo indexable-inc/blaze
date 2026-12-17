@@ -468,12 +468,12 @@ impl App {
         *self.library.highlight.borrow_mut() = key;
         let note = match (&self.library.error, self.library.progress, entries.is_empty()) {
             (Some(e), _, _) => format!("Needs attention · {}", e.lines().next().unwrap_or(e).chars().take(100).collect::<String>()),
-            _ if self.library.opening => "Opening chat…".to_owned(),
-            _ if self.library.searching || self.library.query.trim() != query.trim() => "Searching…".to_owned(),
-            (_, Some((done, total)), _) => format!("Indexing · {done} / {total}"),
-            (_, None, true) => "No matching chats".to_owned(),
-            _ if query.is_empty() => "Recent chats".to_owned(),
-            _ => format!("{} matches", entries.len()),
+            (None, _, _) if self.library.opening => "Opening chat…".to_owned(),
+            (None, _, _) if self.library.searching || self.library.query.trim() != query.trim() => "Searching…".to_owned(),
+            (None, Some((done, total)), _) => format!("Indexing · {done} / {total}"),
+            (None, None, true) => "No matching chats".to_owned(),
+            (None, None, false) if query.is_empty() => "Recent chats".to_owned(),
+            (None, None, false) => format!("{} matches", entries.len()),
         };
         if let Some(label) = card.part("footer").and_then(|f| f.part("status")) {
             label.text(&note);

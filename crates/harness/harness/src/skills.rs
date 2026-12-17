@@ -110,7 +110,7 @@ impl Skills {
                         had.path.display(),
                         skill.path.display()
                     ),
-                    _ => {
+                    Some(_) | None => {
                         by_name.insert(skill.name.clone(), skill);
                     }
                 }
@@ -140,9 +140,7 @@ impl Skills {
 
     /// `HARNESS_SKILLS` for the kernel: the list as compact JSON, `[{ name, description, source, path }]`, each map's
     /// keys in that order; built in `a`.
-    ///
-    /// # Panics
-    /// A skill's path is not UTF-8 (serde_json refused it too): JSON has no bytes.
+    /// If encoding fails, report the error and offer no skills.
     #[must_use]
     pub fn env(&self, a: H) -> String {
         const AS_SERDE_WROTE: blaze_json::WriteOptions = blaze_json::WriteOptions {
@@ -150,8 +148,13 @@ impl Skills {
             keys: blaze_json::KeyOrder::Insertion,
             bytes: blaze_json::BytesAs::Refuse,
         };
-        let text = blaze_json::to_string_of_in(self.0.as_slice(), AS_SERDE_WROTE, a).expect("a skill is text and a UTF-8 path");
-        text.as_str().to_owned()
+        match blaze_json::to_string_of_in(self.0.as_slice(), AS_SERDE_WROTE, a) {
+            Ok(text) => text.as_str().to_owned(),
+            Err(e) => {
+                eprintln!("HARNESS_SKILLS: could not encode skills: {e:?}");
+                "[]".to_owned()
+            }
+        }
     }
 }
 
@@ -184,6 +187,9 @@ fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
     found.sort();
     let mut out = Vec::with_capacity(found.len());
     for (name, path) in found {
+        if path.to_str().is_none() {
+            bail!("skill {path:?}: path must be UTF-8 for HARNESS_SKILLS");
+        }
         let text = std::fs::read_to_string(&path).with_context(|| format!("skill {}: reading it", path.display()))?;
         let fm = front_matter(&text, a).map_err(|why| err!("skill {}: {why}", path.display()))?;
         if fm.name != name {
@@ -223,10 +229,10 @@ fn front_matter(text: &str, a: H) -> Result<FrontMatter, String> {
         }
         // A blank line, a comment, or a nested or continued value (under a key we skip, such as `metadata:`).
         if line.trim().is_empty() || line.starts_with([' ', '\t', '#', '-']) {
-            if let Some(key @ ("name" | "description")) = last
-                && !line.trim().is_empty()
-            {
-                return Err(format!("`{key}` must be one line"));
+            if let Some(key @ ("name" | "description")) = last {
+                if !line.trim().is_empty() {
+                    return Err(format!("`{key}` must be one line"));
+                }
             }
             continue;
         }

@@ -284,10 +284,10 @@ impl Falling {
         self.fast += (noise - self.fast) * pole(a.high.max(a.low + 1.0));
         self.slow += (noise - self.slow) * pole(a.low.max(20.0));
         let mut s = a.hiss * (self.fast - self.slow);
-        if chance < a.rate / SR
-            && let Some(free) = self.drops.iter().position(|d| d.1 == u32::MAX)
-        {
-            self.drops[free] = (a.low + (a.high - a.low) * pick, 0);
+        if chance < a.rate / SR {
+            if let Some(free) = self.drops.iter_mut().find(|d| d.1 == u32::MAX) {
+                *free = (a.low + (a.high - a.low) * pick, 0);
+            }
         }
         for d in &mut self.drops {
             if d.1 == u32::MAX {

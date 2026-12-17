@@ -670,12 +670,15 @@ impl Typesetter {
                 | BidiClass::LRI
                 | BidiClass::RLI
                 | BidiClass::PDI
-                | BidiClass::BN
-                    if trailing =>
-                {
-                    levels[i - s] = para
+                | BidiClass::BN => {
+                    if trailing {
+                        levels[i - s] = para;
+                    }
                 }
-                _ => trailing = false,
+                BidiClass::AL | BidiClass::AN | BidiClass::CS | BidiClass::EN
+                | BidiClass::ES | BidiClass::ET | BidiClass::L | BidiClass::LRE
+                | BidiClass::LRO | BidiClass::NSM | BidiClass::ON | BidiClass::PDF
+                | BidiClass::R | BidiClass::RLE | BidiClass::RLO => trailing = false,
             }
         }
         levels
@@ -690,7 +693,7 @@ impl Typesetter {
         for (k, &l) in levels.iter().enumerate() {
             match runs.last_mut() {
                 Some(r) if r.2 == l => r.1 = s + k + 1,
-                _ => runs.push((s + k, s + k + 1, l)),
+                Some(_) | None => runs.push((s + k, s + k + 1, l)),
             }
         }
         let max = runs.iter().map(|r| r.2.number()).max().unwrap_or(0);
@@ -729,7 +732,7 @@ impl Typesetter {
                     Some(it) if same(it.0, i) && self.para(it.0).0 == self.para(i).0 => {
                         it.1 = i + w
                     }
-                    _ => items.push((i, i + w)),
+                    Some(_) | None => items.push((i, i + w)),
                 }
             }
             if rtl {

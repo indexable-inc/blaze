@@ -72,10 +72,10 @@ pub fn request(a: H) -> Result<Reply> {
                 Err(e) => bail!("harness browser: checking whether the host (pid {}) still runs: {e}", h.pid),
             }
         }
-        if let Some((n, error)) = &st.failed
-            && *n > seen
-        {
-            bail!("{error}");
+        if let Some((n, error)) = &st.failed {
+            if *n > seen {
+                bail!("{error}");
+            }
         }
         st.starts += 1;
         st.starts
@@ -146,10 +146,10 @@ fn find_app() -> Result<PathBuf> {
         .context("harness browser (embedded Chromium): the daemon's own path, to find Harness Browser.app beside it")?;
     let dir = exe.parent().ok_or_else(|| err!("harness browser: the daemon's path {} has no directory", exe.display()))?;
     let mut looked = vec![dir.join(APP)];
-    if matches!(dir.file_name().and_then(|n| n.to_str()), Some("deps" | "examples"))
-        && let Some(up) = dir.parent()
-    {
-        looked.push(up.join(APP));
+    if matches!(dir.file_name().and_then(|n| n.to_str()), Some("deps" | "examples")) {
+        if let Some(up) = dir.parent() {
+            looked.push(up.join(APP));
+        }
     }
     if let Some(found) = looked.iter().find(|p| p.join(EXE).is_file()) {
         return Ok(found.clone());
@@ -170,12 +170,6 @@ fn state_dir(home: &Path, a: H) -> Result<PathBuf> {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .with_context(|| format!("harness browser: making {} private (0700)", dir.display()))?;
     Ok(dir)
-}
-
-/// What the host's stdout said, line by line, until its ready line (then it is the daemon's log's).
-enum Out {
-    Line(String),
-    End,
 }
 
 /// Start the host and wait (at most [`READY_WAIT`]) for its ready line.
@@ -207,12 +201,10 @@ fn start_host(a: H) -> Result<Host> {
         let mut lines = BufReader::new(stdout).lines();
         while let Some(Ok(line)) = lines.next() {
             // Once the start is over (nobody receives), the host's words go to the daemon's log.
-            if let Err(e) = tx.send(Out::Line(line)) {
-                let Out::Line(line) = e.0 else { unreachable!() };
-                eprintln!("harness-browser[{child_pid}]: {line}");
+            if let Err(e) = tx.send(line) {
+                eprintln!("harness-browser[{child_pid}]: {}", e.0);
             }
         }
-        let _ = tx.send(Out::End);
     })?;
     let why = |what: String| -> Error {
         err!(
@@ -225,7 +217,7 @@ fn start_host(a: H) -> Result<Host> {
     let deadline = Instant::now() + READY_WAIT;
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Out::Line(line)) => {
+            Ok(line) => {
                 if let Some(pid) = line.strip_prefix(READY) {
                     let pid = pid.trim().parse::<u32>().map_err(|e| why(format!("printed a ready line whose pid is not a number ({line:?}: {e})")))?;
                     eprintln!("harness browser: host pid {pid} ready ({})", app.display());
@@ -238,7 +230,7 @@ fn start_host(a: H) -> Result<Host> {
                 }
                 eprintln!("harness-browser[{child_pid}]: {line}");
             }
-            Ok(Out::End) | Err(RecvTimeoutError::Disconnected) => {
+            Err(RecvTimeoutError::Disconnected) => {
                 let status = child.wait().map_or_else(|e| format!("could not be waited for ({e})"), |s| s.to_string());
                 return Err(why(format!("exited ({status}) before printing `{READY}<n>`")));
             }

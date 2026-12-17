@@ -127,18 +127,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// The daemon's cache, at `$HARNESS_HOME/models.cbor`, restored by [`restore`] as the daemon starts.
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-/// The daemon's cache.
-///
-/// # Panics
-/// Before [`restore`]: a daemon that reads the models before its start restored them is a bug, named here.
-fn cache() -> &'static Mutex<Cache> {
-    CACHE.get().expect("harness: the models cache was read before the daemon's start restored it (chat::models::restore)")
+/// An access before daemon startup restores the same file once, using the process heap.
+fn cache(a: Option<H>) -> &'static Mutex<Cache> {
+    CACHE.get_or_init(|| {
+        let a = a.unwrap_or_else(|| blaze_own::Heap::process().shared());
+        Mutex::new(Cache::restore(crate::paths::home().join(FILE), a))
+    })
 }
 
 /// Restore the daemon's cache now, its lists held in `a` (at start, so a corrupt file is reported then). A second call
 /// keeps the first cache.
 pub fn restore(a: H) {
-    let c = CACHE.get_or_init(|| Mutex::new(Cache::restore(crate::paths::home().join(FILE), a)));
+    let c = cache(Some(a));
     let n = c.lock().snapshot().len();
     if n > 0 {
         eprintln!("models cache: {n} agent kind(s) listed before");
@@ -171,12 +171,13 @@ pub fn check(kind: &str, model: Option<&str>, effort: Option<&str>) -> Result<()
 
 /// Every kind's list, as the daemon keeps it.
 pub fn snapshot() -> Arc<ByKind> {
-    cache().lock().snapshot()
+    cache(None).lock().snapshot()
 }
 
 /// Kind `kind`'s agent listed `models` (a `models` event it wrote): kept, and `list` clients told when it changed.
 pub fn learned(kind: &str, models: &[ModelChoice]) {
-    match cache().lock().learn(kind, models) {
+    let learned = cache(None).lock().learn(kind, models);
+    match learned {
         Ok(true) => crate::daemon::changed(),
         Ok(false) => {}
         Err(e) => eprintln!("models cache: keeping {kind}'s models: {e:#}"),

@@ -278,10 +278,10 @@ impl App {
             None if on_card => {}
             None => st.peek.open = None,
         }
-        if let Some(open) = &mut st.peek.open
-            && let Some((c, _)) = st.peek.hot.as_ref().filter(|(c, _)| c.node == open.node && c.index == open.index)
-        {
-            open.rect = c.rect;
+        if let (Some(open), Some((c, _))) = (&mut st.peek.open, &st.peek.hot) {
+            if c.node == open.node && c.index == open.index {
+                open.rect = c.rect;
+            }
         }
         if st.peek.open.is_none() {
             st.peek.checks_asked = None;
@@ -321,7 +321,9 @@ impl App {
                 // A card's component is asked after as a chip's is.
                 let card = match r {
                     Row::RefCard(src) => Some(Words::at("", src.clone(), true)),
-                    _ => None,
+                    Row::User(..) | Row::Pictures(..) | Row::Prose(_) | Row::Heading(..) | Row::ListItem { .. }
+                    | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. } | Row::Steps(_) | Row::Out(_)
+                    | Row::Grid { .. } | Row::Table(_) | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_) | Row::Error(_) => None,
                 };
                 for Words { src, md, .. } in texts(r, self.inline_cx()).into_iter().chain(card) {
                     if !md {
@@ -334,8 +336,7 @@ impl App {
                             }
                             live.keys.insert(gh, said(&key, live_alloc)).drop_with(live_alloc);
                         } else if let Some((url, key)) = page_ref(w, &tag.tag)
-                            && urls.len() < PAGES_MAX
-                            && !seen_urls.contains(url.as_str())
+                            .filter(|(url, _)| urls.len() < PAGES_MAX && !seen_urls.contains(url.as_str()))
                         {
                             if let Some(old) = live.pages.get_mut(url.as_str()) {
                                 blaze_own::replace_linear(old, said(&key, live_alloc)).drop_with(live_alloc);
@@ -345,7 +346,7 @@ impl App {
                             with alloc = alloc { urls.push(said(&url, alloc)) }
                             seen_urls.insert(url);
                         } else if let Some(place) = vocab::place(w, &tag.tag)
-                            && seen_places.insert(place.0.clone())
+                            .filter(|place| seen_places.insert(place.0.clone()))
                         {
                             with alloc = alloc { places.push(place) }
                         }
@@ -382,9 +383,12 @@ impl App {
         if peeks.rev == live.rev {
             return;
         }
-        live.rev = peeks.rev;
         let alloc = live.alloc;
-        let Some(root) = w.try_lookup(vocab::LIVE) else { panic!("the scene has no {} (inline.flecs)", vocab::LIVE) };
+        let Some(root) = w.try_lookup(vocab::LIVE) else {
+            eprintln!("harness-native: the scene has no {} (inline.flecs)", vocab::LIVE);
+            return;
+        };
+        live.rev = peeks.rev;
         let have = live_entities(root, alloc);
         for (r, it) in &peeks.gh {
             let Some(key) = live.keys.get(r) else { continue };
@@ -405,7 +409,7 @@ impl App {
                 match to {
                     Some(t) if cur != Some(*t.id()) => _ = e.add((rel, *t.id())),
                     None if cur.is_some() => _ = e.remove((rel, flecs::Wildcard::ID)),
-                    _ => {}
+                    Some(_) | None => {}
                 }
             }
         }
@@ -437,7 +441,10 @@ impl App {
         if fixed.peek().is_none() {
             return;
         }
-        let Some(root) = w.try_lookup(vocab::LIVE) else { panic!("the scene has no {} (inline.flecs)", vocab::LIVE) };
+        let Some(root) = w.try_lookup(vocab::LIVE) else {
+            eprintln!("harness-native: the scene has no {} (inline.flecs)", vocab::LIVE);
+            return;
+        };
         let have = live_entities(root, alloc);
         let rel = *w.component::<InlineState>().id();
         for (key, loc, component) in fixed {
@@ -448,9 +455,12 @@ impl App {
                 Ok(m) => (Some(if m.is_dir() { "folder" } else { "file" }), Said::new()),
                 Err(e) => (None, text_in(alloc, |out| out.str(&path).str(": ").put_display(&e))),
             };
-            let to = state.map(|s| {
-                let Some(t) = component.lookup_child(s) else { panic!("{} has no `{s}` state (inline.flecs)", component.path()) };
-                *t.id()
+            let to = state.and_then(|s| match component.lookup_child(s) {
+                Some(t) => Some(*t.id()),
+                None => {
+                    eprintln!("harness-native: {} has no `{s}` state (inline.flecs)", component.path());
+                    None
+                }
             });
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
@@ -465,7 +475,7 @@ impl App {
             match to {
                 Some(t) if cur != Some(t) => _ = e.add((rel, t)),
                 None if cur.is_some() => _ = e.remove((rel, flecs::Wildcard::ID)),
-                _ => {}
+                Some(_) | None => {}
             }
         }
         moving(&w);
@@ -722,7 +732,7 @@ impl App {
         let stale = it.ci == Some(GhCi::Pending) || known.is_none_or(|c| c.unfinished() || !c.error.is_empty());
         let due = match &st.peek.checks_asked {
             Some((asked, at)) if asked == r => stale && self.time - at >= REASK,
-            _ => stale || known.is_none(),
+            Some(_) | None => stale || known.is_none(),
         };
         if due {
             st.peek.checks_asked = Some((r.clone(), self.time));
@@ -858,13 +868,14 @@ fn breathe(m: View<'_>, on: bool) {
     let e = m.entity();
     match (on, e.has(Breath::id())) {
         (true, false) => {
-            let running = view::prefab(e.world(), "hn.chat_status.running")
-                .and_then(|p| p.try_cloned::<&Breath>())
-                .unwrap_or_else(|| panic!("the scene's hn.chat_status.running has no Breath (scene/widgets/chat_status.flecs)"));
+            let Some(running) = view::prefab(e.world(), "hn.chat_status.running").and_then(|p| p.try_cloned::<&Breath>()) else {
+                eprintln!("harness-native: hn.chat_status.running has no Breath (scene/widgets/chat_status.flecs)");
+                return;
+            };
             m.set(running);
         }
         (false, true) => _ = e.remove(Breath::id()),
-        _ => {}
+        (true, true) | (false, false) => {}
     }
 }
 
@@ -1139,8 +1150,8 @@ fn lossy(bytes: &[u8]) -> Said using alloc: Alloc<'_> {
 /// report's `App.fs`).
 pub(super) fn peek_place(target: &str, n: usize, entries: usize) -> Peeked using alloc: Alloc<'_> {
     let (from, path) = match target.split_once(':') {
-        Some((l, p)) if l.parse::<usize>().is_ok() => (l.parse::<usize>().unwrap_or(1).max(1), p),
-        _ => (1, target),
+        Some((l, p)) => l.parse::<usize>().map_or((1, target), |line| (line.max(1), p)),
+        None => (1, target),
     };
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -1205,8 +1216,7 @@ fn folder(path: &str, n: usize) -> Peeked using alloc: Alloc<'_> {
     let more = all.len().saturating_sub(n);
     let take = all.len().min(n);
     let mut entries = CapVec::with_capacity(take);
-    for i in 0..take {
-        let (file, name) = all.pop().expect("the first entries fit the directory");
+    for (i, (file, name)) in core::iter::from_fn(|| all.pop()).take(take).enumerate() {
         let drawing = files::drawing(files::kind_at(&name, !file));
         entries.push((text_in(alloc, |o| o.str("e").int(i)), drawing, name));
     }

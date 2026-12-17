@@ -446,7 +446,11 @@ impl MapDelegate {
             return;
         };
         let token = NEXT.get();
-        NEXT.set(token.checked_add(1).expect("MapKit request tokens exhausted"));
+        let Some(next) = token.checked_add(1) else {
+            eprintln!("harness-native: maps: place {place}: MapKit request tokens exhausted");
+            return;
+        };
+        NEXT.set(next);
         let done = RcBlock::new(move |item: *mut AnyObject, error: *mut NSError| {
             callback(|| {
                 let Some(pending) = take_request(token) else { return };

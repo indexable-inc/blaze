@@ -25,7 +25,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use core::time::Duration;
 
 const POLL: Duration = Duration::from_millis(400);
@@ -190,7 +190,7 @@ fn request_within(r: Request, wait: Duration, a: H) -> std::io::Result<Result<Re
 /// slider's values while it is dragged), and the sender that feeds it.
 fn ui_sender(a: H) -> Sender<UiEvent> {
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("harness-ui-events".into())
         .spawn(move || {
             for UiEvent { cell, handler, value } in rx {
@@ -204,7 +204,9 @@ fn ui_sender(a: H) -> Sender<UiEvent> {
                 }
             }
         })
-        .expect("ui events thread");
+    {
+        eprintln!("harness-native: starting the UI events thread: {e}");
+    }
     tx
 }
 
@@ -454,7 +456,7 @@ impl Link {
             alloc,
         };
         let (rtt_us, pid, agent_models) = (link.rtt_us.clone(), link.pid.clone(), link.models.clone());
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("harness-list".into())
             .spawn(move || {
                 let mut up = None;
@@ -471,7 +473,7 @@ impl Link {
                         Ok(Ok(Reply::Sessions { sessions, models })) => {
                             let models: BTreeMap<String, Vec<ModelChoice>> =
                                 models.iter().map(|(k, v)| (owned(k), v.iter().cloned().collect())).collect();
-                            let mut kept = agent_models.lock().unwrap();
+                            let mut kept = agent_models.lock().unwrap_or_else(PoisonError::into_inner);
                             if **kept != models {
                                 *kept = Arc::new(models);
                             }
@@ -569,7 +571,13 @@ impl Link {
                     while poked.try_recv().is_ok() {}
                 }
             })
-            .expect("list thread");
+        {
+            let why = format!("starting the daemon list thread: {e}");
+            eprintln!("harness-native: {why}");
+            link.tx.send(Msg::Refused(why));
+            link.tx.send(Msg::Link(LinkState::Refused));
+            (link.wake)();
+        }
         link
     }
 
@@ -587,7 +595,7 @@ impl Link {
     /// By agent kind, the models it last listed to the daemon (none before the first `list`, or for a kind that never
     /// listed).
     pub fn agent_models(&self) -> Arc<BTreeMap<String, Vec<ModelChoice>>> {
-        self.models.lock().unwrap().clone()
+        self.models.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The daemon's pid, as its `info` said when the link last came up.
@@ -597,16 +605,16 @@ impl Link {
 
     /// The bytes session `id`'s attach streams have carried since launch.
     pub fn session_bytes(&self, id: u64) -> u64 {
-        self.bytes.lock().unwrap().get(&id).map_or(0, |c| c.load(Ordering::Relaxed))
+        self.bytes.lock().unwrap_or_else(PoisonError::into_inner).get(&id).map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
     /// The bytes run `r{run}`'s output (its stage `stage`) has carried since launch.
     pub fn run_bytes(&self, run: u64, stage: Option<u32>) -> u64 {
-        self.run_bytes.lock().unwrap().get(&(run, stage)).map_or(0, |c| c.load(Ordering::Relaxed))
+        self.run_bytes.lock().unwrap_or_else(PoisonError::into_inner).get(&(run, stage)).map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
     pub fn attached(&self, id: u64) -> bool {
-        self.streams.lock().unwrap().contains_key(&id)
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&id)
     }
 
     /// Attach to `id` at `cols` x `rows`: its stream's bytes come as `Msg::Data` (a chat session's events as whole
@@ -628,10 +636,10 @@ impl Link {
         // A generation per attach: a stream detached and attached again is not removed by the old reader as it ends.
         static GEN: AtomicU64 = AtomicU64::new(1);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
-        self.streams.lock().unwrap().insert(id, (generation, w));
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (generation, w));
         let (tx, wake, streams) = (self.tx.clone(), self.wake.clone(), self.streams.clone());
-        let counted = self.bytes.lock().unwrap().entry(id).or_default().clone();
-        std::thread::Builder::new()
+        let counted = self.bytes.lock().unwrap_or_else(PoisonError::into_inner).entry(id).or_default().clone();
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("harness-attach-{id}"))
             .spawn(move || {
                 let mut s = std::io::BufReader::with_capacity(256 * 1024, s);
@@ -676,7 +684,7 @@ impl Link {
                     }
                     wake();
                 }
-                let mut map = streams.lock().unwrap();
+                let mut map = streams.lock().unwrap_or_else(PoisonError::into_inner);
                 if map.get(&id).is_some_and(|(g, _)| *g == generation) {
                     map.remove(&id);
                     drop(map);
@@ -684,12 +692,20 @@ impl Link {
                     wake();
                 }
             })
-            .expect("attach thread");
+        {
+            let mut map = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.get(&id).is_some_and(|(g, _)| *g == generation) {
+                map.remove(&id);
+            }
+            drop(map);
+            eprintln!("harness-native: starting the attach thread for {id}: {e}");
+        }
     }
 
     /// Detach from `id` (`Up::Detach` ends the attach; the session keeps running).
     pub fn detach(&self, id: u64) {
-        if let Some((_, mut s)) = self.streams.lock().unwrap().remove(&id) {
+        let removed = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        if let Some((_, mut s)) = removed {
             if let Err(e) = up(&Up::Detach, self.alloc).and_then(|b| std::io::Write::write_all(&mut s, &b)) {
                 eprintln!("harness-native: detach {id}: {e}");
             }
@@ -702,7 +718,7 @@ impl Link {
     /// A partial write would consume the next frame's header as payload. Shut down
     /// both halves so the reader detaches this generation before reconnecting.
     fn write_attached(&self, id: u64, t: u8, bytes: &[u8]) {
-        if let Some((_, s)) = self.streams.lock().unwrap().get_mut(&id) {
+        if let Some((_, s)) = self.streams.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&id) {
             if let Err(e) = frame_io::write(s, t, bytes, self.alloc) {
                 eprintln!("harness-native: attach {id} writing frame {t}: {e}");
                 if bytes.len() > frame::MAX_FRAME {
@@ -794,7 +810,7 @@ impl Link {
 
     /// The answers about chips' targets so far ([`Peeks`]).
     pub fn peeks(&self) -> std::sync::MutexGuard<'_, Peeks> {
-        self.peeks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.peeks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ask the daemon after `refs` (`github_status`, in batches of [`REFS_MAX`]; `fresh` past its cache), those not
@@ -826,7 +842,7 @@ impl Link {
                 for it in items.iter().filter(|it| !it.error.is_empty()) {
                     eprintln!("harness-native: github: {}", it.error);
                 }
-                let mut p = peeks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut p = peeks.lock().unwrap_or_else(PoisonError::into_inner);
                 for (r, it) in batch.iter().zip(items) {
                     p.asking_gh.remove(r);
                     p.gh.insert(r.clone(), it);
@@ -856,7 +872,7 @@ impl Link {
             if !checks.error.is_empty() {
                 eprintln!("harness-native: github: {}", checks.error);
             }
-            let mut p = peeks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut p = peeks.lock().unwrap_or_else(PoisonError::into_inner);
             p.asking_checks.remove(&pr);
             p.checks.insert(pr, checks);
             p.rev += 1;
@@ -904,7 +920,7 @@ impl Link {
                 if !page.error.is_empty() {
                     eprintln!("harness-native: page: {}", page.error);
                 }
-                let mut p = peeks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut p = peeks.lock().unwrap_or_else(PoisonError::into_inner);
                 p.asking_pages.remove(&url);
                 p.pages.insert(url, page);
                 p.rev += 1;
@@ -988,14 +1004,14 @@ impl Link {
     /// shows a run has its own watch. One thread
     /// long-polls `run_read` with stream "ordered" (stdout and stderr in the order they were written, from the daemon's
     /// chunk index); a run from before the index (or an older daemon) is read as two streams, each on its own thread.
-    pub fn watch_run(&self, run: u64, stage: Option<u32>) {
+    pub fn watch_run(&self, run: u64, stage: Option<u32>) -> std::io::Result<()> {
         static GEN: AtomicU64 = AtomicU64::new(1);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
-        self.run_watch.lock().unwrap().insert((run, stage), generation);
+        self.run_watch.lock().unwrap_or_else(PoisonError::into_inner).insert((run, stage), generation);
         let (a, tx, wake, watches) = (self.alloc, self.tx.clone(), self.wake.clone(), self.run_watch.clone());
-        let counted = self.run_bytes.lock().unwrap().entry((run, stage)).or_default().clone();
-        let current = move || watches.lock().unwrap().get(&(run, stage)) == Some(&generation);
-        std::thread::Builder::new()
+        let counted = self.run_bytes.lock().unwrap_or_else(PoisonError::into_inner).entry((run, stage)).or_default().clone();
+        let current = move || watches.lock().unwrap_or_else(PoisonError::into_inner).get(&(run, stage)) == Some(&generation);
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("harness-run-r{run}"))
             .spawn(move || {
                 let live = || current();
@@ -1038,12 +1054,19 @@ impl Link {
                 follow(run, stage, "out", &live, |v| send(false, text_of(v, "data")), a);
                 let _ = err_side.join();
             })
-            .expect("run reader thread");
+        {
+            let mut watches = self.run_watch.lock().unwrap_or_else(PoisonError::into_inner);
+            if watches.get(&(run, stage)) == Some(&generation) {
+                watches.remove(&(run, stage));
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Stop following run `r{run}`'s output (of its stage `stage`).
     pub fn unwatch_run(&self, run: u64, stage: Option<u32>) {
-        self.run_watch.lock().unwrap().remove(&(run, stage));
+        self.run_watch.lock().unwrap_or_else(PoisonError::into_inner).remove(&(run, stage));
     }
 
     /// A page of [`PAGE`] runs older than `r{before}` (the Archive's history): it comes as `Msg::Rows` (`Answer::RunsPage`).
