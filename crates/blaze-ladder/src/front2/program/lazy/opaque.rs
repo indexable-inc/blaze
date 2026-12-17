@@ -26,15 +26,15 @@ struct Reverse<A: Allocator> {
     rows: Vec<Owner, A>,
     // The high 64 bits selected this crate. Both opaque_key and default_key
     // preserve that prefix, so all remaining identity bits fit in one word.
-    by_key: HashMap<u64, u32, A>,
+    by_key: HashMap<u64, usize, A>,
 }
 
 impl<A: Allocator + Copy> Reverse<A> {
     fn new_in(rows: Vec<Owner, A>, alloc: A) -> Self {
-        // Four ordinals per owner, including a separate row for each twin.
-        let last = rows.len().saturating_sub(1);
-        assert!(u32::try_from(last).is_ok(), "opaque owner index exceeds u32");
-        let capacity = rows.len().checked_mul(4).expect("opaque ordinal capacity exceeds usize");
+        // Four ordinals per owner, including a separate row for each twin. The
+        // allocated rows already occupy at least four bytes per Owner (ItemKey
+        // alone is 128 bits), so this count fits in the slice's byte length.
+        let capacity = rows.len() * 4;
         let mut index = Self { by_key: HashMap::with_capacity_in(capacity, alloc), rows };
         for (at, &owner) in index.rows.iter().enumerate() {
             let key = match owner {
@@ -42,7 +42,6 @@ impl<A: Allocator + Copy> Reverse<A> {
                 Owner::Member(key) => key,
                 Owner::Twin(_) => continue,
             };
-            let at = u32::try_from(at).expect("opaque owner index exceeds u32");
             for ordinal in 0..4 {
                 let source = opaque_key(key, ordinal);
                 index.by_key.entry(source.0 as u64).or_insert(at);
@@ -65,7 +64,7 @@ impl<A: Allocator + Copy> Reverse<A> {
 
     fn get(&self, opaque: ItemKey) -> Option<Owner> {
         let at = *self.by_key.get(&(opaque.0 as u64))?;
-        Some(self.rows[at as usize])
+        Some(self.rows[at])
     }
 }
 
@@ -112,23 +111,23 @@ impl<A: Allocator + Copy> Catalog<A> {
         }
         // Resolve the fallible source outside the cell. A refusal never
         // publishes an incomplete member table for a sibling worker.
-        let shared = program.shared_crate_member_index(krate)?;
-        if shared.is_none() {
+        let members = if let Some(ix) = program.shared_crate_member_index(krate)? {
+            self.members.get_or_init(|| Reverse::members(alloc, |add| ix.each_member_fn(add)))
+        } else {
             program.member_index(krate)?;
-        }
-        let members = self.members.get_or_init(|| Reverse::members(alloc, |add| {
-            if let Some(ix) = shared {
-                ix.each_member_fn(add);
-            } else {
-                let rows = program.member_rows.borrow();
-                let ix = rows.get(&krate).expect("member_index just filed the crate");
+            let rows = program.member_rows.borrow();
+            let ix = rows.get(&krate).ok_or_else(|| LazyRefusal::Unanswered {
+                question: "member_index",
+                item: format!("crate {krate} (opaque owner of {:032x})", opaque.0).into_boxed_str(),
+            })?;
+            self.members.get_or_init(|| Reverse::members(alloc, |add| {
                 for (&key, row) in ix.rows.iter() {
                     if row.as_ref().is_some_and(|r| r.kind == MemberKind::Fn) {
                         add(key);
                     }
                 }
-            }
-        }));
+            }))
+        };
         Ok(members.get(opaque))
     }
 }
@@ -177,7 +176,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             };
             self.opaque_owners.crates.insert(krate, index);
         }
-        match self.opaque_owners.crates.get(&krate).expect("opaque catalog just filed") {
+        let catalog = self.opaque_owners.crates.get(&krate).ok_or_else(|| LazyRefusal::Unanswered {
+            question: "opaque_owner",
+            item: format!("crate {krate} (opaque catalog for {:032x})", opaque.0).into_boxed_str(),
+        })?;
+        match catalog {
             Index::Local(index) => index.lookup(self, krate, opaque, self.alloc),
             Index::Shared(index) => index.lookup(self, krate, opaque, *Arc::allocator(index)),
         }

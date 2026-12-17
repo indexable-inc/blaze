@@ -208,7 +208,7 @@ const FIRST_ROOM: usize = 64;
 
 /// The most buffers one column is ever grown through: each growth at least doubles the room
 /// from [`FIRST_ROOM`] (2^6) to at most [`MOST_ENTRIES`] (2^26), so 21 are ever used.
-const BUFFERS: usize = 32;
+const BUFFERS: usize = 21;
 
 /// A type table's column (blaze-typeck `Stable`, the `&self` form of `PortableTys`), in the
 /// allocator it was made with: contiguous (the type table reads it as one slice), and nothing it
@@ -221,9 +221,9 @@ const BUFFERS: usize = 32;
 /// per doubling; a column that interns nothing allocates nothing. Past [`MOST_ENTRIES`], or
 /// memory that cannot be had, is `Full`.
 pub struct StableColumn<T: Copy, A: Allocator> {
-    /// Each buffer ever grown to, oldest first, with its room: the last holds every entry,
+    /// Each buffer ever grown to, oldest first, with its original layout: the last holds every entry,
     /// each older one a prefix of them. `count` of them are set.
-    bufs: RefCell<[(*mut T, usize); BUFFERS]>,
+    bufs: RefCell<[(NonNull<T>, Layout); BUFFERS]>,
     count: Cell<usize>,
     /// Entries written: the first `len` of the last buffer.
     len: Cell<usize>,
@@ -233,14 +233,21 @@ pub struct StableColumn<T: Copy, A: Allocator> {
 impl<T: Copy, A: Allocator> StableColumn<T, A> {
     /// An empty column in `alloc`: nothing is allocated until an entry is.
     pub fn new_in(alloc: A) -> StableColumn<T, A> {
-        StableColumn { bufs: RefCell::new([(core::ptr::null_mut(), 0); BUFFERS]), count: Cell::new(0), len: Cell::new(0), alloc }
+        let empty = (NonNull::<T>::dangling(), Layout::new::<[T; 0]>());
+        StableColumn { bufs: RefCell::new([empty; BUFFERS]), count: Cell::new(0), len: Cell::new(0), alloc }
     }
 
     /// The live buffer and its room; `(null, 0)` before the first entry.
     fn live(&self) -> (*mut T, usize) {
         match self.count.get() {
             0 => (core::ptr::null_mut(), 0),
-            n => self.bufs.borrow()[n - 1],
+            n => {
+                let (at, layout) = self.bufs.borrow()[n - 1];
+                // One zero-sized allocation can hold the entire bounded column.
+                let width = core::mem::size_of::<T>();
+                let room = if width == 0 { MOST_ENTRIES } else { layout.size() / width };
+                (at.as_ptr(), room)
+            }
         }
     }
 }
@@ -261,16 +268,22 @@ impl<T: Copy, A: Allocator> blaze_typeck::Stable<T> for StableColumn<T, A> {
             }
             let grown = room.saturating_mul(2).max(end).max(FIRST_ROOM).min(MOST_ENTRIES);
             let layout = Layout::array::<T>(grown).map_err(|_| blaze_typeck::Full)?;
-            let made = self.alloc.allocate(layout).map_err(|_| blaze_typeck::Full)?.cast::<T>().as_ptr();
+            let made = self.alloc.allocate(layout).map_err(|_| blaze_typeck::Full)?.cast::<T>();
+            if self.len.get() != len {
+                // SAFETY: a reentrant extend published a newer prefix. This
+                // allocation has never been published and still belongs to us.
+                unsafe { self.alloc.deallocate(made.cast::<u8>(), layout) };
+                return Err(blaze_typeck::Full);
+            }
             if len > 0 {
                 // SAFETY: `at` is the live buffer, whose first `len` entries are written
                 // (below, on earlier extends); `made` is a fresh allocation of `grown >= end >
                 // len` entries, so the two do not overlap and both are aligned for `T`.
-                unsafe { core::ptr::copy_nonoverlapping(at, made, len) };
+                unsafe { core::ptr::copy_nonoverlapping(at, made.as_ptr(), len) };
             }
-            self.bufs.borrow_mut()[count] = (made, grown);
+            self.bufs.borrow_mut()[count] = (made, layout);
             self.count.set(count + 1);
-            at = made;
+            at = made.as_ptr();
         }
         // SAFETY: the live buffer `at` has room for `end` entries; slots `len..end` are past
         // every slice handed out of it (each ends at the `len` of its time, at most this one)
@@ -288,65 +301,39 @@ impl<T: Copy, A: Allocator> blaze_typeck::Stable<T> for StableColumn<T, A> {
         }
         // SAFETY: the first `len` entries of the live buffer are written and never written
         // again (a growth copies them into a new buffer and leaves these as they are), and a
-        // buffer is freed only when the column drops (`&mut self`), so they outlive `&self`.
+        // buffer is freed only on clear or drop (`&mut self`), so they outlive `&self`.
         unsafe { core::slice::from_raw_parts(at, self.len.get()) }
     }
 
     fn clear(&mut self) {
+        // Keep only a small live buffer. Move it outside the suffix to release.
         let count = self.count.get();
-        let Some(last_idx) = count.checked_sub(1) else {
-            return;
-        };
-        let bufs = self.bufs.get_mut();
-        if let Some(prefix) = bufs.get(..last_idx) {
-            for &(at, room) in prefix {
-                let (Some(at), Ok(layout)) = (NonNull::new(at), Layout::array::<T>(room)) else { continue };
-                // SAFETY: allocated by `self.alloc` in `extend` with `room` entries of `T`,
-                // freed once here; `&mut self`: no slice of it is left. `T: Copy`.
-                unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
-            }
+        let keep = count != 0 && self.live().1 <= 2048;
+        if keep {
+            self.bufs.get_mut().swap(0, count - 1);
         }
-        let Some((last_at, last_room)) = bufs.get(last_idx).copied() else {
-            self.count.set(0);
-            self.len.set(0);
-            return;
-        };
-        if last_room <= 2048 {
-            if let Some(first) = bufs.first_mut() {
-                *first = (last_at, last_room);
-            }
-            if let Some(rest) = bufs.get_mut(1..count) {
-                for slot in rest {
-                    *slot = (core::ptr::null_mut(), 0);
-                }
-            }
-            self.count.set(1);
-        } else {
-            if let (Some(at), Ok(layout)) = (NonNull::new(last_at), Layout::array::<T>(last_room)) {
-                // SAFETY: allocated by `self.alloc` in `extend` with `last_room` entries of `T`.
-                unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
-            }
-            if let Some(used) = bufs.get_mut(..count) {
-                for slot in used {
-                    *slot = (core::ptr::null_mut(), 0);
-                }
-            }
-            self.count.set(0);
-        }
+        self.release_suffix(usize::from(keep));
+    }
+}
+
+impl<T: Copy, A: Allocator> StableColumn<T, A> {
+    fn release_suffix(&mut self, keep: usize) {
+        // Retire the suffix before invoking the allocator. Even on unwind a
+        // subsequent clear or drop must never free a block a second time.
+        let count = self.count.replace(keep);
         self.len.set(0);
+        for &(at, layout) in &self.bufs.get_mut()[keep..count] {
+            // SAFETY: each retired slot is an allocation from extend with its
+            // original layout and allocator. The exclusive borrow rules out
+            // outstanding views, and T: Copy needs no destructor.
+            unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
+        }
     }
 }
 
 impl<T: Copy, A: Allocator> Drop for StableColumn<T, A> {
     fn drop(&mut self) {
-        let count = self.count.get();
-        for &(at, room) in &self.bufs.get_mut()[..count] {
-            let (Some(at), Ok(layout)) = (NonNull::new(at), Layout::array::<T>(room)) else { continue };
-            // SAFETY: allocated by `self.alloc` in `extend` with exactly this layout (`room`
-            // entries of `T`), freed once here; `&mut self`: no slice of it is left. The
-            // entries are `Copy`, so nothing is dropped.
-            unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
-        }
+        self.release_suffix(0);
     }
 }
 
@@ -371,6 +358,27 @@ mod tests {
     use crate::guarded::{Covariant, guard};
 
     use super::*;
+
+    #[test]
+    fn clear_reuses_only_the_small_live_column_buffer() {
+        use blaze_typeck::Stable;
+
+        let mut column = StableColumn::new_in(Global);
+        assert_eq!(column.extend(&[1u8; 64]), Ok(0));
+        assert_eq!(column.extend(&[2; 64]), Ok(64));
+        let live = column.as_slice().as_ptr();
+        column.clear();
+        assert!(column.as_slice().is_empty());
+        assert_eq!(column.extend(&[3]), Ok(0));
+        assert_eq!(column.as_slice().as_ptr(), live);
+        assert_eq!(column.as_slice(), &[3]);
+        assert_eq!(column.extend(&[4; 2048]), Ok(1));
+        column.clear();
+        assert_eq!(column.count.get(), 0);
+        column.clear();
+        assert_eq!(column.extend(&[5]), Ok(0));
+        assert_eq!(column.as_slice(), &[5]);
+    }
 
     /// A type table over stable columns interns as one over owned columns does (equal ids,
     /// equal tables), through `&self`, while a view taken first still reads what it read; the

@@ -30,6 +30,21 @@ pub enum MemberKind {
     Anon,
 }
 
+/// The kinds that contribute named member keys to trait and impl heads.
+pub(super) fn member_kind(kind: blaze_surface::ItemKind) -> Option<MemberKind> {
+    use blaze_surface::ItemKind;
+    match kind {
+        ItemKind::Function => Some(MemberKind::Fn),
+        ItemKind::Const => Some(MemberKind::Const),
+        ItemKind::TypeAlias => Some(MemberKind::Type),
+        ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Impl
+        | ItemKind::Static | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+        | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+        | ItemKind::TraitAlias | ItemKind::ExternBlock | ItemKind::MacroCall
+        | ItemKind::Error | ItemKind::Unhandled => None,
+    }
+}
+
 /// The key of the anonymous constant `name` of `module` ([`super::anon::Ask::name`]): a
 /// function of the module's key and the name alone, so the type builder computes it with no
 /// [`Keys`] at hand; [`Keys::member`] with [`MemberKind::Anon`] files the same key.

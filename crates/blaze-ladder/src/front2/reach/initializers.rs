@@ -77,7 +77,8 @@ impl Initializers {
         for d in c.expr_defs.column::<1>().iter() {
             let k = match *d {
                 tc::Def::Static(k, _) | tc::Def::Const(k) => k,
-                _ => continue,
+                tc::Def::Fn(_) | tc::Def::Ctor { .. } | tc::Def::Adt(_) | tc::Def::Trait(_)
+                | tc::Def::TyParam(_) | tc::Def::Prim(_) | tc::Def::SelfTy | tc::Def::Alias(_) => continue,
             };
             if let Err(at) = self.seen.binary_search(&k) {
                 self.seen.insert_shift(at, k);

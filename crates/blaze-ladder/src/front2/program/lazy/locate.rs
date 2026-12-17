@@ -33,7 +33,7 @@
 
 use super::*;
 
-use crate::front2::keys::{Keys, member_key_of};
+use crate::front2::keys::{Keys, member_key_of, member_kind};
 use crate::front2::lower_made::{LowerTarget, lower_made};
 use crate::front2::nested_exports::{Reading, Top, Unkeyed, walk_every_with_verification};
 use crate::front2::start::Entry2;
@@ -241,7 +241,7 @@ enum ChainEdge {
     Member(usize, ItemKey),
 }
 
-fn first_chain(seen: &mut Map<ChainEdge, (usize, bool), Alloc<'_>>, chain: &[LowerTarget]) -> bool {
+fn first_chain(seen: &mut Map<ChainEdge, (usize, bool), Alloc<'_>>, chain: &[LowerTarget]) -> Option<bool> {
     let mut parent = 0;
     for (i, &target) in chain.iter().enumerate() {
         let edge = match target {
@@ -251,11 +251,11 @@ fn first_chain(seen: &mut Map<ChainEdge, (usize, bool), Alloc<'_>>, chain: &[Low
         let next = seen.len() + 1;
         let (node, terminal) = seen.entry(edge).or_insert((next, false));
         if i + 1 == chain.len() {
-            return !core::mem::replace(terminal, true);
+            return Some(!core::mem::replace(terminal, true));
         }
         parent = *node;
     }
-    unreachable!("a keyed chain starts with its outermost body")
+    None
 }
 
 fn local_member_text(
@@ -415,10 +415,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             }
         } else {
-            if !self.member_rows.borrow().contains_key(&krate)
-                && let Some(found) = self.probe_fast_member(key, krate)
-            {
-                return self.file_indexed_member(key, krate, found);
+            if !self.member_rows.borrow().contains_key(&krate) {
+                if let Some(found) = self.probe_fast_member(key, krate) {
+                    return self.file_indexed_member(key, krate, found);
+                }
             }
             let containers = self.member_index(krate)?;
             let cache = self.member_rows.borrow();
@@ -510,19 +510,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let key_bytes = key.0.to_be_bytes();
         let prefix = key_bytes.get(..8)?;
         for (&trait_lib, _) in self.store.maps.traits.iter() {
-            if trait_lib.0.0.get(..8) == Some(prefix)
-                && let Some(row) = probe_container_member(names, trait_lib, key)
-            {
-                return Some(row);
+            if trait_lib.0.0.get(..8) == Some(prefix) {
+                if let Some(row) = probe_container_member(names, trait_lib, key) {
+                    return Some(row);
+                }
             }
         }
         for (&impl_ck, _) in self.store.impls.iter() {
             let impl_bytes = impl_ck.0.to_be_bytes();
-            if impl_bytes.get(..8) == Some(prefix)
-                && let Some(impl_lib) = self.front.keys.library_in(names, impl_ck)
-                && let Some(row) = probe_container_member(names, impl_lib, key)
-            {
-                return Some(row);
+            if impl_bytes.get(..8) == Some(prefix) {
+                let lib = self.front.keys.library_in(names, impl_ck);
+                if let Some(row) = lib.and_then(|k| probe_container_member(names, k, key)) {
+                    return Some(row);
+                }
             }
         }
         None
@@ -626,9 +626,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     }
                 },
                 &mut |m| {
-                    if m.body_holds_items
-                        && let Some(name) = m.name
-                    {
+                    if !m.body_holds_items {
+                        return;
+                    }
+                    if let Some(name) = m.name {
                         with alloc = alloc { matching_names.push((m.kind, name)); }
                     }
                 },
@@ -641,13 +642,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 container,
                 &mut |kind, mname| local_member_text(matching_names.as_slice(), kind, mname),
                 &mut |m| {
-                    if let Some(mkind) = match m.kind {
-                        ItemKind::Function => Some(MemberKind::Fn),
-                        ItemKind::Const => Some(MemberKind::Const),
-                        _ => None,
-                    } && m.body_holds_items
-                        && let Some(name) = m.name
-                    {
+                    if !m.body_holds_items {
+                        return;
+                    }
+                    if let (Some(mkind @ (MemberKind::Fn | MemberKind::Const)), Some(name)) = (member_kind(m.kind), m.name) {
                         let mk = member_key_of(checker_of(container), mkind, name);
                         names.read_member_body(m.key, m.written_by);
                         with alloc = alloc { tops.push(Searched { lib: m.key, member: Some((container, mk, mkind)), text: m.text, name }); }
@@ -703,17 +701,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 match l.key {
                     Ok(k) => {
                         let ck = checker_of(k);
-                        if !by_key.contains_key(&ck)
-                            && let Some(chain) = chain_of(l.within)?
-                        {
-                            by_key.insert(ck, LocalEntry { member: member_row, chain });
+                        if !by_key.contains_key(&ck) {
+                            if let Some(chain) = chain_of(l.within)? {
+                                by_key.insert(ck, LocalEntry { member: member_row, chain });
+                            }
                         }
                     }
                     Err(Unkeyed::AfterCall) => {
-                        if let Some(chain) = chain_of(l.within)?
-                            && first_chain(&mut seen_chains, &chain)
-                        {
-                            after_call.push(LocalEntry { member: member_row, chain });
+                        if let Some(chain) = chain_of(l.within)? {
+                            let fresh = first_chain(&mut seen_chains, &chain).ok_or_else(|| LazyRefusal::Head {
+                                item: self.refused_shown(checker_of(lib)),
+                                why: "an after-call chain lacks its outermost body".into(),
+                            })?;
+                            if fresh {
+                                after_call.push(LocalEntry { member: member_row, chain });
+                            }
                         }
                     }
                     // Declared in a module, impl or trait written in a block: its key is the
@@ -790,9 +792,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     LowerTarget::Free(k) => checker_of(k),
                     LowerTarget::Member(k) => k,
                 };
-                if let Some(body) = self.store.locals.body(owner)
-                    && let Some(ix) = self.local_rows.get_mut(&krate)
-                {
+                if let (Some(body), Some(ix)) = (self.store.locals.body(owner), self.local_rows.get_mut(&krate)) {
                     for row in body.rows.iter().filter(|r| {
                         matches!(
                             r.kind,
@@ -849,17 +849,6 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     }
 }
 
-/// The member kind a member row of `kind` is keyed by (heads.rs); `None` for a kind no head
-/// keys (a macro call in a container).
-fn member_kind(kind: ItemKind) -> Option<MemberKind> {
-    match kind {
-        ItemKind::Function => Some(MemberKind::Fn),
-        ItemKind::Const => Some(MemberKind::Const),
-        ItemKind::TypeAlias => Some(MemberKind::Type),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod locate_tests {
     use super::*;
@@ -878,8 +867,9 @@ mod locate_tests {
         ];
         let mut seen = Map::new_in(blaze_own::testing::heap().alloc());
         for (at, &path) in paths.iter().enumerate() {
-            assert_eq!(first_chain(&mut seen, path), !paths[..at].contains(&path));
+            assert_eq!(first_chain(&mut seen, path), Some(!paths[..at].contains(&path)));
         }
+        assert_eq!(first_chain(&mut seen, &[]), None);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use core::mem::{align_of, size_of};
 
 use std::alloc::Global;
 use std::ffi::CString;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use blaze_build::InstanceKey;
@@ -183,6 +184,7 @@ struct Vtables<'b> {
 
 impl Vtables<'_> {
     fn write(images: &[VtableImage]) -> Result<Vtables<'_>, PlaceError> {
+        u32::try_from(images.len()).map_err(|_| PlaceError::LayoutOverflow)?;
         let alloc = Alloc::global();
         let mut at = with alloc = alloc {
             Covariant::new(CapVec::with_capacity(images.len()), alloc)
@@ -215,6 +217,7 @@ impl Vtables<'_> {
 
     /// Writes `value` into table `n`'s word at byte `offset`.
     fn store(&mut self, n: usize, offset: u32, word: VtableWord, value: u64) -> Result<(), PlaceError> {
+        // Both passes enumerate the same u32-bounded slice checked in write.
         let start = word.checked_offset(offset, self.images[n].bytes.len())
             .ok_or(PlaceError::VtableWord { table: n as u32, offset })?;
         let base = self.at[n] as *mut u8;
@@ -274,14 +277,17 @@ pub enum PlaceError {
     Statics(DataError),
     /// No memory for the static image.
     NoMemory { bytes: usize },
+    /// A placement index, alignment or address range is unrepresentable.
+    LayoutOverflow,
     /// `pthread_key_create` refused the program's thread-local key: its error number.
     TlsKey { errno: i32 },
     /// The thread-locals' ender (the key's destructor) has no entry thunk: its slot is not
     /// declared, or its address is not a function's (crate::tls_index::create_key).
     NoEnder,
-    /// The descriptor's `root` offset uses bit 63, which the access sequence clears to read it
-    /// (THREADS.md D2: bit 63 is the Linux flag).
+    /// The root offset cannot be encoded, or the key overflows when scaled to bytes.
     TlsRoot { offset: u64 },
+    /// The root was invalid and releasing the unpublished key also failed.
+    TlsRootCleanup { offset: u64, errno: i32 },
     /// The program has thread-locals and its static image holds no descriptor for them.
     NoDescriptor,
     /// A vtable's word names a table the program does not have.
@@ -324,10 +330,14 @@ impl core::fmt::Display for PlaceError {
             }
             PlaceError::Statics(error) => write!(f, "the static image: {error:?}"),
             PlaceError::NoMemory { bytes } => write!(f, "no memory for the {bytes}-byte static image"),
+            PlaceError::LayoutOverflow => write!(f, "the placement index, alignment or address range overflows"),
             PlaceError::TlsKey { errno } => write!(f, "`pthread_key_create` for the thread-locals' key failed: errno {errno}"),
             PlaceError::NoEnder => write!(f, "the thread-locals' ender has no entry thunk: its slot is not declared (the key would have no destructor)"),
             PlaceError::TlsRoot { offset } => {
-                write!(f, "the thread-locals' root offset {offset:#x} uses bit 63, the flag the access sequence clears")
+                write!(f, "cannot encode the thread-local root from {offset:#x}")
+            }
+            PlaceError::TlsRootCleanup { offset, errno } => {
+                write!(f, "cannot encode the thread-local root from {offset:#x} and pthread_key_delete failed with errno {errno}")
             }
             PlaceError::NoDescriptor => write!(f, "the program has thread-locals and its static image holds no descriptor"),
             PlaceError::NoVtable { table } => write!(f, "a vtable's word names table {table}, which the program does not have"),
@@ -347,8 +357,8 @@ pub struct Placed {
     _driver: Driver,
     shared: Arc<Shared>,
     /// Where a called stub leaves the program (crate::stub); the stubs' code holds its
-    /// address, so it is boxed and lives as long as the code does.
-    stops: Box<crate::stub::Stops>,
+    /// address, so a committed stub retains a process-lifetime owner.
+    stops: Rc<crate::stub::Stops>,
     /// The code area's addresses: a trap with its pc here is the program's (crate::trap).
     code: core::ops::Range<usize>,
 }
@@ -377,7 +387,8 @@ struct Table<'b> {
     /// The first routine that was not found, said after the edit fails.
     missing_routine: Option<Routine>,
     /// The address of the placed program's `Stops`: every stub's first word.
-    stops: u64,
+    stops: &'b Rc<crate::stub::Stops>,
+    stub_owner: Option<Rc<crate::stub::Stops>>,
 }
 
 /// The library that exports `routine` on this host, named in [`PlaceError::NoRoutine`].
@@ -461,19 +472,23 @@ impl Records for Table<'_> {
                         return Err(format!("the outside symbol `{name}` is not in this process"));
                     }
                 },
-                Some(Target::Stops) => self.stops,
-                Some(Target::Stop) => crate::stub::stopped as usize as u64,
+                Some(Target::Stops) => {
+                    let owner = self.stub_owner.get_or_insert_with(|| Rc::clone(self.stops));
+                    Rc::as_ptr(owner) as u64
+                }
+                Some(Target::Stop) => crate::stub::stopped as *const () as u64,
                 None => return Err(format!("slot {slot}: reference {p} is not in the body's table")),
             };
             let at = at as usize;
-            match into.get_mut(at..at + 8) {
+            match into.get_mut(at..).and_then(|tail| tail.get_mut(..8)) {
                 Some(word) => word.copy_from_slice(&value.to_le_bytes()),
                 None => return Err(format!("slot {slot}: a literal word at {at} is past the code's end")),
             }
         }
         for &Reloc { at, to, addend } in body.code.relocs.iter() {
             let base = match to {
-                RelocTo::Code(offset) => place.at + u64::from(offset),
+                RelocTo::Code(offset) => place.at.checked_add(u64::from(offset))
+                    .ok_or_else(|| format!("slot {slot}: code address overflows at offset {offset}"))?,
                 // A function's address as a value: its slot's entry thunk, which stays the same
                 // however often the slot word is patched; an outside function's own address.
                 RelocTo::SlotStub(p) | RelocTo::Func(p) => match body.targets.get(p as usize) {
@@ -506,7 +521,7 @@ impl Records for Table<'_> {
                 }
                 RelocTo::Static(p) => match body.statics.get(p as usize) {
                     Some(StaticAt::Image(key)) => {
-                        let found = self.image.and_then(|(image, base)| Some(base + u64::from(image.static_at(*key)?)));
+                        let found = self.image.and_then(|(image, base)| base.checked_add(u64::from(image.static_at(*key)?)));
                         match found {
                             Some(address) => address,
                             None => return Err(format!("slot {slot}: static reference {p} is in no placed static image")),
@@ -531,22 +546,23 @@ impl Records for Table<'_> {
                     Some(&index) => u64::from(index),
                     None => return Err(format!("slot {slot}: thread-local reference {p} is not in the body's table")),
                 },
-                RelocTo::TlsDesc | RelocTo::TlsGetter => {
+                RelocTo::TlsDesc => match self.tls {
+                    Some(tls) => tls.desc,
+                    None => return Err(format!("slot {slot}: a word at {at} names {to:?} in a program with no thread-locals")),
+                },
+                RelocTo::TlsGetter => {
                     let Some(tls) = self.tls else {
                         return Err(format!("slot {slot}: a word at {at} names {to:?} in a program with no thread-locals"));
                     };
-                    match to {
-                        RelocTo::TlsDesc => tls.desc,
-                        _ => match place.thunk(Slot(tls.getter)) {
-                            Some(thunk) => thunk,
-                            None => return Err(format!("slot {slot}: the getter's slot {} is not declared", tls.getter)),
-                        },
+                    match place.thunk(Slot(tls.getter)) {
+                        Some(thunk) => thunk,
+                        None => return Err(format!("slot {slot}: the getter's slot {} is not declared", tls.getter)),
                     }
                 }
             };
             let value = base.wrapping_add_signed(addend);
             let at = at as usize;
-            match into.get_mut(at..at + 8) {
+            match into.get_mut(at..).and_then(|tail| tail.get_mut(..8)) {
                 Some(word) => word.copy_from_slice(&value.to_le_bytes()),
                 None => return Err(format!("slot {slot}: an address word at {at} is past the code's end")),
             }
@@ -556,7 +572,7 @@ impl Records for Table<'_> {
         }
         for (p, &value) in body.code.positions.iter().zip(body.positions.iter()) {
             let at = p.at as usize;
-            match into.get_mut(at..at + 4) {
+            match into.get_mut(at..).and_then(|tail| tail.get_mut(..4)) {
                 Some(field) => field.copy_from_slice(&value.to_le_bytes()),
                 None => return Err(PositionError::Past { slot, at: p.at }.to_string()),
             }
@@ -583,9 +599,9 @@ impl Records for Table<'_> {
 /// the whole process. The code's address words name it before it is written, which is sound:
 /// nothing runs before the placement's commit.
 pub fn load_statics(image: &StaticImage<Global>) -> Result<u64, PlaceError> {
-    use core::alloc::{Allocator, Layout};
     let bytes = image.bytes.len().max(1);
-    let layout = Layout::from_size_align(bytes, 1usize << image.align).map_err(|_| PlaceError::NoMemory { bytes })?;
+    let align = 1usize.checked_shl(u32::from(image.align)).ok_or(PlaceError::Statics(DataError::Placement))?;
+    let layout = Layout::from_size_align(bytes, align).map_err(|_| PlaceError::NoMemory { bytes })?;
     let memory = Global.allocate_zeroed(layout).map_err(|_| PlaceError::NoMemory { bytes })?;
     Ok(memory.as_ptr().cast::<u8>() as u64)
 }
@@ -593,7 +609,10 @@ pub fn load_statics(image: &StaticImage<Global>) -> Result<u64, PlaceError> {
 /// Writes `image` at `base` (from [`load_statics`]), each fn word the entry thunk of the slot
 /// `fns` gives its instance (`fns` sorted by key) and each vtable word the address of the table
 /// `static_vtables` gives its key (`static_vtables` sorted by key), from `place`'s declared slots.
-fn write_statics(
+///
+/// # Safety
+/// `base` must be the fresh, exclusively owned allocation for this exact image.
+unsafe fn write_statics(
     image: &StaticImage<Global>,
     base: u64,
     fns: &[(InstanceKey, StaticFnPlace)],
@@ -651,7 +670,12 @@ pub fn record_id(code: &Code<Global>) -> RecordId {
 /// instance (sorted by key) and each vtable pointer the table `static_vtables` gives its key
 /// (sorted by key); `tls` is what thread-local words name. `said` is each stub's refusal in
 /// words, by stub number (crate::stub; empty for a program with none).
-pub fn place(
+///
+/// # Safety
+/// Each supplied image must be paired with its own fresh allocation from
+/// [`load_statics`], exclusively writable until placement completes. The bodies
+/// and relocation targets must be trusted native code and data for this host.
+pub unsafe fn place(
     bodies: &[Body],
     vtables: &[VtableImage],
     image: Option<(&StaticImage<Global>, u64)>,
@@ -660,25 +684,36 @@ pub fn place(
     tls: Option<Tls>,
     said: Box<[Box<str>]>,
 ) -> Result<Placed, PlaceError> {
-    let stops = Box::new(crate::stub::Stops::new(said));
+    let stops = Rc::new(crate::stub::Stops::new(said));
     let mut vtables = Vtables::write(vtables)?;
     let page = blaze_launch_rt::sys::page().map_err(|e| PlaceError::Launcher(e.into()))? as u64;
-    // Each body on its own alignment (blaze-emit `Code::align`, log2: 16 bytes unless a datum of
-    // it asks more).
-    let code_len: u64 = bodies.iter().map(|b| (b.code.bytes.len() as u64).next_multiple_of(1u64 << b.code.align)).sum();
-    let area = (code_len + page).next_multiple_of(page).max(16 * page);
-    let slots = u32::try_from(bodies.len()).unwrap_or(u32::MAX).max(1);
+    // Match the launcher's Area::plan: align each start, including when
+    // consecutive bodies have different alignments. Bind stores alignment in u32.
+    let mut code_len = 0u64;
+    for body in bodies {
+        let align = 1u32.checked_shl(u32::from(body.code.align)).ok_or(PlaceError::LayoutOverflow)?;
+        code_len = code_len.checked_next_multiple_of(u64::from(align))
+            .and_then(|at| at.checked_add(body.code.bytes.len() as u64))
+            .ok_or(PlaceError::LayoutOverflow)?;
+    }
+    let minimum = page.checked_mul(16).ok_or(PlaceError::LayoutOverflow)?;
+    let area = code_len.checked_add(page).and_then(|len| len.checked_next_multiple_of(page))
+        .ok_or(PlaceError::LayoutOverflow)?.max(minimum);
+    let slots = u32::try_from(bodies.len()).map_err(|_| PlaceError::LayoutOverflow)?.max(1);
     let mut driver = Driver::new(Config { slots, area }).map_err(PlaceError::Launcher)?;
     if !bodies.is_empty() {
         driver.declare(slots).map_err(PlaceError::Launcher)?;
     }
     // The statics now: every slot has a word and a thunk, so a fn pointer or vtable word has its address.
     if let Some((image, base)) = image {
-        write_statics(image, base, static_fns, static_vtables, &mut vtables, driver.place())?;
+        // SAFETY: the caller supplies this image's exclusive allocation.
+        // No placed code can access it before the edit commits below.
+        unsafe { write_statics(image, base, static_fns, static_vtables, &mut vtables, driver.place()) }?;
     }
     let alloc = Alloc::global();
     let binds = with alloc = alloc {
         let mut binds = guard(CapVec::with_capacity(bodies.len()), alloc);
+        // The slots conversion and alignment pass above bound both fields.
         for (n, body) in bodies.iter().enumerate() {
             let RecordId(id) = record_id(&body.code);
             binds.0.push(wire::Bind {
@@ -693,7 +728,7 @@ pub fn place(
         }
         binds
     };
-    let mut table = Table { bodies, image, tls, vtables, missing: None, missing_routine: None, stops: (&raw const *stops) as u64 };
+    let mut table = Table { bodies, image, tls, vtables, missing: None, missing_routine: None, stops: &stops, stub_owner: None };
     // Not `together`: nothing runs before the commit, so no gate is needed.
     if let Err(error) = driver.edit(Txn(1), binds.0.as_slice(), false, &mut table) {
         return Err(match (table.missing_routine, table.missing) {
@@ -702,10 +737,16 @@ pub fn place(
             (None, None) => PlaceError::Edit(error),
         });
     }
+    if let Some(owner) = table.stub_owner {
+        // Driver drop leaves code mapped. Detached threads can still reach
+        // a stub after Placed drops. They read Stops, never the Rc count.
+        core::mem::forget(owner);
+    }
     let shared = driver.shared();
     // The code area's addresses (`area` bytes from its base): where a trap is the program's.
     let base = driver.base();
-    let code = base..base + area as usize;
+    let len = usize::try_from(area).map_err(|_| PlaceError::LayoutOverflow)?;
+    let code = base..base.checked_add(len).ok_or(PlaceError::LayoutOverflow)?;
     Ok(Placed { _driver: driver, shared, stops, code })
 }
 
@@ -738,7 +779,12 @@ impl Placed {
 
     /// Calls the function in `slot` on this thread: the process status it ends with, or the
     /// stub it called (a function that is not built: the program is left there, crate::stub).
-    pub fn call(&self, slot: u32, entry: Entry) -> Result<Ended, PlaceError> {
+    ///
+    /// # Safety
+    /// The slot must implement this entry's ABI. All arguments must remain
+    /// valid for the program's accesses, with exclusive access to writable
+    /// argv storage. Do not reenter this placement while the call is live.
+    pub unsafe fn call(&self, slot: u32, entry: Entry) -> Result<Ended, PlaceError> {
         // A Rust program's start runs only in its own process (run.md piece 6, D103): its
         // `process::exit` would end this one. Refused before anything starts.
         if let Entry::CMainShim = entry {
@@ -762,7 +808,10 @@ impl Placed {
         // A trap in the placed code on this thread ends the run at stub.rs `leave` (crate::trap's
         // handler resumes there), caught by this watch, armed for the run only.
         let watch = crate::trap::Watch::new(self.code.start..self.code.end, self.stops.jump()).map_err(PlaceError::Trap)?;
-        let armed = watch.arm().map_err(PlaceError::Trap)?;
+        // SAFETY: this thread constructed watch over the process-lifetime readable
+        // code mapping. Stops::run initializes the live jump buffer before entering
+        // that code. The guard is disarmed or dropped before watch on every exit.
+        let armed = unsafe { watch.arm() }.map_err(PlaceError::Trap)?;
         // SAFETY: `at` is the slot's word: the address of a body this module placed (`place`),
         // emitted by blaze-emit in the C convention for a function of no parameters (`Unit`,
         // `I32`), one pointer parameter in `x0` (`Hosted`: the host's table, alive for this

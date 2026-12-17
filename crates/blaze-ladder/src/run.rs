@@ -755,11 +755,12 @@ fn vtable_shim_plan(adts: &dyn Adts, target: Instance, ground: &PortableTys<'_>)
             None => VtableShimPlan { target, owner_args: List::EMPTY, needs_sig: false },
         });
     }
-    if adts.fn_trait_method(blaze_build::FnTrait::FnOnce) == Some(target.item)
-        && let [first, _] = ground.view().list(target.args).map_err(crate::fn_shim::past_ground)?
-        && let Some(of) = blaze_build::closure_of(ground.view(), *first)
-    {
-        return Ok(VtableShimPlan { target, owner_args: of.owner_args, needs_sig: false });
+    if adts.fn_trait_method(blaze_build::FnTrait::FnOnce) == Some(target.item) {
+        if let [first, _] = ground.view().list(target.args).map_err(crate::fn_shim::past_ground)? {
+            if let Some(of) = blaze_build::closure_of(ground.view(), *first) {
+                return Ok(VtableShimPlan { target, owner_args: of.owner_args, needs_sig: false });
+            }
+        }
     }
     Ok(VtableShimPlan { target, owner_args: target.args, needs_sig: true })
 }
@@ -873,8 +874,9 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
             FnKind::Ctor => {
                 self.program.ctor_of(item).map_or(ConstFnKind::NotConst, |(adt, variant)| ConstFnKind::Ctor { adt, variant })
             }
-            _ if function.const_fn => ConstFnKind::Const,
-            _ => ConstFnKind::NotConst,
+            FnKind::Free | FnKind::Trait(_) | FnKind::Impl(_) | FnKind::Foreign | FnKind::Const | FnKind::Static => {
+                if function.const_fn { ConstFnKind::Const } else { ConstFnKind::NotConst }
+            }
         }
     }
 
@@ -1381,10 +1383,13 @@ pub fn plain(files: &[SourceFile<'_>], refusals: &[Refusal]) -> std::string::Str
     let mut text = std::string::String::new();
     for r in refusals {
         if let Some(sf) = r.file.and_then(|f| files.get(f as usize)) {
-            let before = sf.text.get(..(r.place + r.start) as usize).unwrap_or(sf.text);
-            let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-            let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
-            let _ = write!(text, "{}:{line}:{col}: ", sf.path);
+            if let Some(before) = r.place.checked_add(r.start).and_then(|at| sf.text.get(..at as usize)) {
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+                let _ = write!(text, "{}:{line}:{col}: ", sf.path);
+            } else {
+                let _ = write!(text, "{}:invalid byte offset {}+{}: ", sf.path, r.place, r.start);
+            }
         }
         let _ = writeln!(text, "{}", r.message);
     }
@@ -1674,18 +1679,17 @@ pub fn ran_built(built: Built, host: Option<NonNull<c_void>>, alloc: blaze_own::
 /// Both come from one command line: the caller makes its `Argv` (crate::argv) once, hands the
 /// host `Argv::strings` and this `Argv::c`. An entry that needs one that is `None` is refused
 /// by name ([`RunError::NoHost`], [`RunError::NoArgs`]).
-#[derive(Clone, Copy, Debug)]
-pub struct Given {
+#[derive(Debug)]
+pub struct Given<'a> {
     /// bstd's `wire::HostTable`, alive until the run returns (the caller holds its `Hosting`).
     pub host: Option<NonNull<c_void>>,
-    /// The program's `argc` and `argv`, alive until the run returns (the caller holds the
-    /// `Argv` they point into).
-    pub args: Option<crate::argv::CArgs>,
+    /// Keeps the program's argument storage borrowed through the entry call.
+    pub args: Option<crate::argv::CArgsGuard<'a>>,
 }
 
 /// [`ran_built`], given the host's table and the command line ([`Given`]).
-pub fn ran_built_given(mut built: Built, given: Given, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
-    let entry = match (built.start, given.host, given.args) {
+pub fn ran_built_given(mut built: Built, given: Given<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
+    let entry = match (built.start, given.host, given.args.as_deref().copied()) {
         // L1b: a Rust-edition program never runs inside blaze's process (its `process::exit`
         // would end blaze, and its argv would be blaze's own): run.md piece 6. `blaze run`
         // decides that before building ([`entry_start`]) and never hands one here; a caller
@@ -1704,8 +1708,13 @@ pub fn ran_built_given(mut built: Built, given: Given, alloc: blaze_own::SharedA
     let tls = match (built.getter, image) {
         (Some(getter), Some((image, base))) if built.ender.is_some() => {
             let at = image.static_at(TLS_DESC).ok_or(RunError::Place(PlaceError::NoDescriptor))?;
+            let end = (at as usize).checked_add(tls::index::DESC_BYTES).ok_or(RunError::Place(PlaceError::NoDescriptor))?;
+            if end > image.bytes.len() {
+                return Err(RunError::Place(PlaceError::NoDescriptor));
+            }
             // The key goes into the descriptor after `place` wrote the image (below).
-            Some(place::Tls { desc: base + u64::from(at), getter })
+            let desc = base.checked_add(u64::from(at)).ok_or(RunError::Place(PlaceError::NoDescriptor))?;
+            Some(place::Tls { desc, getter })
         }
         _ => None,
     };
@@ -1715,13 +1724,23 @@ pub fn ran_built_given(mut built: Built, given: Given, alloc: blaze_own::SharedA
     // A raise's stub (D91) is no function left unbuilt: not counted.
     let raises = built.refused.iter().filter(|refusal| matches!(refusal, RunError::UnwindRaised { .. })).count();
     let not_built = u32::try_from(built.refused.len() - raises).map_err(|_| RunError::TooManyInstances)?;
-    let placed = place::place(&built.bodies, &built.vtables, image, &built.static_fns, &built.static_vtables, tls, said).map_err(RunError::Place)?;
+    // SAFETY: load_statics above allocated this exact image for this call alone.
+    // Built's private fields pair the host emitter's bodies with their placement tables.
+    let placed = unsafe {
+        place::place(&built.bodies, &built.vtables, image, &built.static_fns, &built.static_vtables, tls, said)
+    }.map_err(RunError::Place)?;
     if let (Some(tls), Some(ender)) = (tls, built.ender) {
         let ender = placed.thunk(ender).ok_or(RunError::Place(PlaceError::NoEnder))?;
-        tls_index::create_key(tls.desc, ender).map_err(RunError::Place)?;
+        // SAFETY: TlsVars::parts_of emits an 8-aligned descriptor, bounded above
+        // and initialized by placement in process-lifetime storage. No program
+        // thread runs yet. emit_tls_helpers built this C thread-table destructor
+        // and the launcher keeps its thunk and code mapped through thread exit.
+        unsafe { tls_index::create_key(tls.desc, ender) }.map_err(RunError::Place)?;
     }
-    // The entry's instance was the first reached.
-    match placed.call(0, entry).map_err(RunError::Place)? {
+    // SAFETY: the entry was reached first (slot 0), and Built records its
+    // calling convention. This is the placement's only call. Hosted and main
+    // entries rely on Given's backing storage staying live through the call.
+    match unsafe { placed.call(0, entry) }.map_err(RunError::Place)? {
         place::Ended::Status(status) => Ok(Ran { status, not_built, reached: built.reached }),
         // D91: the program raised a panic to unwind; stopped there, by its own error.
         place::Ended::Stub(stub) if matches!(built.refused.get(stub as usize), Some(RunError::UnwindRaised { .. })) => Err(built.refused.swap_remove(stub as usize)),
@@ -1982,14 +2001,14 @@ pub fn build_survey<P: FrontEnd>(program: &mut P, refused: &mut Vec<(Box<str>, B
 /// emitter's `emit:`) and the walk goes on; in the stub build, `e` kept as its slot's refusal
 /// ([`Stubs::keep`]) and the walk goes on; in a strict run, `e` stops it.
 fn filed(sink: &mut Sink<'_>, e: RunError) -> Result<(), RunError> {
-    if sink.stub_refusals
-        && let Some(stubs) = sink.stubs.as_mut()
-    {
-        if !stubbed(&e) {
-            return Err(e);
+    if sink.stub_refusals {
+        if let Some(stubs) = sink.stubs.as_mut() {
+            if !stubbed(&e) {
+                return Err(e);
+            }
+            stubs.keep(e);
+            return Ok(());
         }
-        stubs.keep(e);
-        return Ok(());
     }
     let Some(out) = sink.survey.as_deref_mut() else { return Err(e) };
     let (function, class) = match &e {
@@ -2139,12 +2158,11 @@ fn build_vtable_in_tables<P: FrontEnd>(
             .map_err(|e| fail(VtableFail::Build(e)))?;
         let mut pushed_super = false;
         for &(_, to) in table.relocs.iter() {
-            if let VtableTarget::Super(sup) = to
-                && !tables.refs.contains(&sup)
-                && !stack.0.contains(&sup)
-            {
-                with alloc = alloc { stack.0.push(sup) };
-                pushed_super = true;
+            if let VtableTarget::Super(sup) = to {
+                if !tables.refs.contains(&sup) && !stack.0.contains(&sup) {
+                    with alloc = alloc { stack.0.push(sup) };
+                    pushed_super = true;
+                }
             }
         }
         if pushed_super {
@@ -2438,12 +2456,12 @@ fn resolve_build_entry<P: FrontEnd>(
         (false, BuildEntry::Direct(_), Some(_)) => Start::Plain(Entry::Unit),
         (false, BuildEntry::TestReport(_), Some(_)) => Start::Plain(Entry::I32),
         (false, BuildEntry::Program, Some(main)) => entry_shape(program, main)?,
-        _ => Start::Plain(Entry::Unit),
+        (true, _, _) | (false, _, None) => Start::Plain(Entry::Unit),
     };
-    if let Some(main) = entry
-        && program.function(main).body.is_none()
-    {
-        return Err(RunError::MainShape { main: program.function(main).named(), what: "it has no body" });
+    if let Some(main) = entry {
+        if program.function(main).body.is_none() {
+            return Err(RunError::MainShape { main: program.function(main).named(), what: "it has no body" });
+        }
     }
     Ok((entry, test_report_entry, start))
 }
@@ -2832,10 +2850,10 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         let mut keys_todo = guard(CapVec::new(), self.alloc);
         if let Some(image) = self.image.as_ref() {
             for reloc in &image.relocs {
-                if let ImageTarget::Vtable(key) = reloc.target
-                    && !keys_todo.0.contains(&key)
-                {
-                    with alloc = self.alloc { keys_todo.0.push(key) };
+                if let ImageTarget::Vtable(key) = reloc.target {
+                    if !keys_todo.0.contains(&key) {
+                        with alloc = self.alloc { keys_todo.0.push(key) };
+                    }
                 }
             }
         }
@@ -4079,10 +4097,10 @@ fn build_from<P: FrontEnd>(
             if state.program.function(i).body.is_none() && !has_special_row {
                 return Err(callee_refusal(&*state.program, state.program.function(i).named(), instance.args, instance, crate::callee_shown::CalleeGap::NoBody, state.ground.view()));
             }
-            if let Some(run) = records.as_deref_mut()
-                && state.try_reuse_code_record(i, run, &mut record_key)?
-            {
-                continue;
+            if let Some(run) = records.as_deref_mut() {
+                if state.try_reuse_code_record(i, run, &mut record_key)? {
+                    continue;
+                }
             }
             let dispatch = state.classify_step_dispatch(i, spec_i, is_own_instance, instance)?;
             state.args.clear();
@@ -4120,10 +4138,10 @@ fn build_from<P: FrontEnd>(
             };
             if resolved == StepResolve::AskAgain {
                 // A coroutine's function was taken from its stash: put back for the step again.
-                if let Some((of, part)) = dispatch.coroutine
-                    && let Some(n) = state.coroutine_stash.iter().position(|b| b.owner == of.owner && b.ordinal == of.ordinal && b.args[..] == state.args[..])
-                {
-                    state.coroutine_stash[n].parts[part.index()] = Some(built);
+                if let Some((of, part)) = dispatch.coroutine {
+                    if let Some(n) = state.coroutine_stash.iter().position(|b| b.owner == of.owner && b.ordinal == of.ordinal && b.args[..] == state.args[..]) {
+                        state.coroutine_stash[n].parts[part.index()] = Some(built);
+                    }
                 }
                 let rounds = if state.asked_rounds.0 == state.at { state.asked_rounds.1 } else { 0 };
                 state.asked_rounds = match state.program.make_asked(i) {

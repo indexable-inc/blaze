@@ -115,9 +115,15 @@ extern "C" fn no_op_ender(_table: *mut core::ffi::c_void) {}
 #[test]
 fn create_key_writes_the_key_and_the_root() {
     let mut desc = [0u64; 5];
+    desc[0] = u64::MAX;
     let at = desc.as_mut_ptr() as u64;
-    assert!(matches!(create_key(at, 0), Err(crate::place::PlaceError::NoEnder)));
-    create_key(at, no_op_ender as usize as u64).expect("the key is made");
+    // SAFETY: desc is an exclusive, initialized five-word array. Zero is the
+    // documented missing-ender sentinel and never gets registered.
+    assert!(matches!(unsafe { create_key(at, 0) }, Err(crate::place::PlaceError::NoEnder)));
+    assert_eq!(desc[0], u64::MAX);
+    // SAFETY: the array remains live through key deletion, no thread uses it,
+    // and no_op_ender is a process-lifetime C destructor with the pthread ABI.
+    unsafe { create_key(at, no_op_ender as *const () as u64) }.expect("the key is made");
     let (key, root) = (desc[0], desc[1]);
     if cfg!(target_os = "macos") {
         assert_eq!(root, key * 8, "macOS: the key's TSD slot");
@@ -126,9 +132,10 @@ fn create_key_writes_the_key_and_the_root() {
         assert_ne!(root & index::ROOT_OWN, 0, "Linux: the getter stores the root itself");
     }
     println!("create_key: key {key}, root {root:#x}");
+    let native_key = blaze_sys::posix::thread::pthread_key_t::try_from(key).expect("the entire key word was initialized");
     assert_eq!(
         // SAFETY: the key was made above and no thread holds a value under it.
-        unsafe { blaze_sys::posix::thread::pthread_key_delete(key as blaze_sys::posix::thread::pthread_key_t) },
+        unsafe { blaze_sys::posix::thread::pthread_key_delete(native_key) },
         0,
     );
 }

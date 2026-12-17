@@ -362,10 +362,6 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.traits_in_scope_logged(&NamesInto(self.reads), module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        self.traits_exported_for(module, module, alloc)
-    }
-
     fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
         self.records.traits_exported_for_logged(&NamesInto(self.reads), target, caller, alloc)
     }

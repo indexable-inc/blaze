@@ -319,15 +319,10 @@ pub trait NamesSource<'n>: Copy {
 
     /// Question 2: the traits method resolution may use in `module`, sorted.
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
-    /// The traits exported by `module` for a block's glob import `use module::*;` (without
-    /// `module`'s crate's implicit standard prelude).
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
 
     /// Traits a glob of `target` can import at `caller`. Sources must establish
     /// visibility from the caller before returning any traits.
-    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, _alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
-        Err(PathError { module: caller, at: 0, why: Why::NotRead { module: target, layer: Unheld::Step } })
-    }
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError>;
 
     /// Question 3: an enum's variants, in declaration order, as the source holds them: read in
     /// place, never copied per question ([`VariantRows`]).
@@ -795,10 +790,6 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
 
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         Names::traits_in_scope(self, module, alloc)
-    }
-
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        self.traits_exported_for(module, module, alloc)
     }
 
     fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
@@ -2670,10 +2661,6 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
 
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         names::traits_in_scope::<&'n str, _>(self, module, alloc)
-    }
-
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        self.traits_exported_for(module, module, alloc)
     }
 
     fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {

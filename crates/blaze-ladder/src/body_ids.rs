@@ -1071,7 +1071,7 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
 /// The instances one entry declares, copied out of its bytes: (tabled fn, name) rows over one
 /// text; and the statics and thread-locals it declares, by item key.
 pub struct DeclaredList<'a> {
-    rows: Covariant<'a, CapVec<(ItemKey, u32, u32)>>,
+    rows: Covariant<'a, CapVec<(ItemKey, usize, usize)>>,
     text: Covariant<'a, CapVec<u8>>,
     statics: Covariant<'a, CapVec<ItemKey>>,
     thread_locals: Covariant<'a, CapVec<ItemKey>>,
@@ -1107,10 +1107,10 @@ impl<'a> DeclaredList<'a> {
     }
 
     pub fn push(&mut self, tabled: ItemKey, name: &[u8]) {
-        let at = self.text.len() as u32;
+        let at = self.text.len();
         with alloc = self.rows.get().1 {
             self.text.extend_from_slice(name);
-            self.rows.push((tabled, at, name.len() as u32));
+            self.rows.push((tabled, at, self.text.len()));
         }
     }
 
@@ -1138,8 +1138,8 @@ impl<'a> DeclaredList<'a> {
 
     /// Row `i`: its tabled fn and its instance name.
     pub fn row(&self, i: usize) -> (ItemKey, &[u8]) {
-        let (tabled, at, len) = self.rows[i];
-        (tabled, &self.text[at as usize..(at + len) as usize])
+        let (tabled, start, end) = self.rows[i];
+        (tabled, &self.text[start..end])
     }
 }
 

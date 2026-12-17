@@ -70,8 +70,9 @@ impl TlsVars {
     /// How many thread-locals are numbered: the descriptor's `count` once
     /// [`image_parts`](TlsVars::image_parts) wrote it.
     pub(crate) fn len(&self) -> u32 {
-        // At most `tls::index::CAP` (65,536) keys are ever pushed (`index_of`), so it fits.
-        u32::try_from(self.order.len()).unwrap_or(u32::MAX)
+        // Only index_of pushes, and it refuses the next key at CAP.
+        const _: () = assert!(index::CAP <= u32::MAX as u64);
+        self.order.len() as u32
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -129,12 +130,12 @@ impl TlsVars {
         &self,
         found: &[(ItemKey, &DataRecord<Global>)],
     ) -> Result<(DataRecord<Global>, Vec<(ItemKey, DataRecord<Global>), Global>), RunError> {
-        let count = self.order.len() as u64;
-        let row_bytes = index::ROW_BYTES as usize;
+        let count = u64::from(self.len());
+        // index_of caps the table at 65,536 rows of 32 bytes, including the final init word.
+        let row_bytes = index::ROW_BYTES;
         let mut head = DataAlloc { bytes: Default::default(), align: 3, mutable: true, relocs: Default::default() };
-        head.bytes.resize(index::DESC_BYTES as usize, 0);
-        put_word(&mut head.bytes, index::DESC_COUNT as usize, count);
-        put_word(&mut head.bytes, index::DESC_CAP as usize, count);
+        // Placement relocates vars and create_key fills key and root.
+        head.bytes.extend_from_slice(&blaze_code::tls::descriptor(0, 0, count, count, 0));
         head.relocs.push(DataReloc { offset: index::DESC_VARS as u32, target: DataTarget::Local(1) });
         // Written once here, before any body that names an index runs: the rows are immutable.
         let mut rows = DataAlloc { bytes: Default::default(), align: 3, mutable: false, relocs: Default::default() };
@@ -145,6 +146,8 @@ impl TlsVars {
                 return Err(data_error(DataError::NoStatic { static_: key }));
             };
             let template = template_of(key, found[at].1)?;
+            // template_of checked a nonempty record with alignment at most 4 KiB.
+            // The slice length fits isize, so var_row's allocation rounding fits u64.
             let root = &template.allocs[0];
             let size = root.bytes.len() as u64;
             // At least a pointer's alignment: macOS's `aligned_alloc` refuses less (EINVAL).
@@ -161,11 +164,6 @@ impl TlsVars {
         desc.check().map_err(data_error)?;
         Ok((desc, templates))
     }
-}
-
-/// `value` as the little-endian word at byte `at` of `bytes`.
-fn put_word(bytes: &mut [u8], at: usize, value: u64) {
-    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn data_error(error: DataError) -> RunError {
@@ -204,83 +202,94 @@ fn template_of(key: ItemKey, record: &DataRecord<Global>) -> Result<DataRecord<G
 /// The descriptor's `root` word: macOS `key * 8` (the key's TSD slot from `tpidrro_el0 & !7`,
 /// rule 45, pinned by blaze-emit's `the_direct_tsd_read_equals_pthread_getspecific`).
 #[cfg(target_os = "macos")]
-fn root_word(key: u64) -> Result<u64, PlaceError> {
+fn root_word(key: u64) -> Result<u64, u64> {
     match key.checked_mul(8) {
         Some(offset) if offset & index::ROOT_OWN == 0 => Ok(offset),
-        _ => Err(PlaceError::TlsRoot { offset: key }),
+        Some(offset) => Err(offset),
+        None => Err(key),
     }
 }
 
 /// The descriptor's `root` word: Linux AArch64 static `PT_TLS` hosted-run slot offset from
 /// `tpidr_el0` with `ROOT_OWN` set (shared with `blaze-launch-rt`).
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn root_word(_key: u64) -> Result<u64, PlaceError> {
-    blaze_launch_rt::run_mode::linux_aarch64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
+fn root_word(_key: u64) -> Result<u64, u64> {
+    blaze_launch_rt::run_mode::linux_aarch64_hosted_tls_root()
 }
 
 /// The descriptor's `root` word: Linux x86-64 static `PT_TLS` hosted-run slot offset from
 /// `fs:[0]` (negative: the static TLS block is below the thread pointer) with `ROOT_OWN` set
 /// (shared with `blaze-launch-rt`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn root_word(_key: u64) -> Result<u64, PlaceError> {
-    blaze_launch_rt::run_mode::linux_x86_64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
-}
-
-/// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
-#[cfg(all(unix, not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))))]
-fn root_word(_key: u64) -> Result<u64, PlaceError> {
-    Err(PlaceError::NotThisMachine)
+fn root_word(_key: u64) -> Result<u64, u64> {
+    blaze_launch_rt::run_mode::linux_x86_64_hosted_tls_root()
 }
 
 /// Creates the run's thread-local key in the descriptor static at `desc` (its `key` word), with
 /// the function at `ender` (the ender's slot thunk) as the key's destructor, then writes the
 /// descriptor's `root`. Called once on the control thread after placement and before the
 /// entry runs, so no thread of the program reads the descriptor yet.
-#[cfg(unix)]
-pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
+///
+/// # Safety
+/// Except for the rejected zero ender, supply a live `extern "C" fn(*mut c_void)`
+/// that accepts the run's thread tables and remains callable until pthread can no
+/// longer invoke it. Supply exclusive, initialized, writable, 8-aligned `TlsDesc`
+/// storage of `index::DESC_BYTES` bytes. Publish only after success and keep it live
+/// without conflicting accesses throughout the run and all thread destructors.
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+pub unsafe fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     let Ok(ender) = usize::try_from(ender) else { return Err(PlaceError::NoEnder) };
-    if ender == 0 || desc == 0 || desc % 8 != 0 {
+    if ender == 0 {
         return Err(PlaceError::NoEnder);
+    }
+    let desc = usize::try_from(desc).map_err(|_| PlaceError::NoDescriptor)?;
+    if desc == 0 || desc % 8 != 0 || desc.checked_add(index::DESC_BYTES).is_none() {
+        return Err(PlaceError::NoDescriptor);
     }
     type PthreadDtor = unsafe extern "C" fn(*mut core::ffi::c_void);
     const {
         assert!(size_of::<PthreadDtor>() == size_of::<usize>(), "pthread destructor is one address");
         assert!(align_of::<PthreadDtor>() == align_of::<usize>(), "pthread destructor has pointer alignment");
     }
-    // SAFETY: `ender` is the entry thunk of the ender's slot, declared by `place` before this
-    // call: the C function `fn(t: *mut Table)` blaze-build's `tls::index::ender` built. One
-    // pointer argument, no result: the ABI of pthread's destructor type.
+    // SAFETY: the caller guarantees a nonzero ender is a live C destructor.
+    // The assertions above establish the size and alignment of the read.
     let destructor: PthreadDtor = unsafe { core::ptr::read((&raw const ender).cast::<PthreadDtor>()) };
-    let key_at = (desc + index::DESC_KEY as u64) as *mut blaze_sys::posix::thread::pthread_key_t;
-    let key = {
-        // SAFETY: the runtime caller must supply a valid, writable, 8-byte-aligned
-        // 40-byte descriptor before starting threads and keep the `ender` thunk
-        // live while pthread can call it. The 8-byte key word fits pthread_key_t.
-        let errno = unsafe { blaze_sys::posix::thread::pthread_key_create(key_at, Some(destructor)) };
-        if errno != 0 {
-            return Err(PlaceError::TlsKey { errno });
-        }
-        // SAFETY: written just above by `pthread_key_create`.
-        unsafe { key_at.read() }
-    };
+    let mut key: blaze_sys::posix::thread::pthread_key_t = 0;
+    // SAFETY: pthread writes one native key to this local and retains only
+    // the destructor, which the caller keeps live for every invocation.
+    let errno = unsafe { blaze_sys::posix::thread::pthread_key_create(&mut key, Some(destructor)) };
+    if errno != 0 {
+        return Err(PlaceError::TlsKey { errno });
+    }
     let root = match root_word(u64::from(key)) {
         Ok(root) => root,
-        Err(error) => {
+        Err(offset) => {
             // SAFETY: the key was created above and no thread has a value under it yet.
-            unsafe { blaze_sys::posix::thread::pthread_key_delete(key) };
-            return Err(error);
+            let errno = unsafe { blaze_sys::posix::thread::pthread_key_delete(key) };
+            if errno != 0 {
+                return Err(PlaceError::TlsRootCleanup { offset, errno });
+            }
+            return Err(PlaceError::TlsRoot { offset });
         }
     };
-    // SAFETY: the descriptor's `root` word, 8-aligned inside the 40-byte descriptor; no other
-    // thread reads it before the entry runs (threads the program starts later are ordered after
-    // this write by `pthread_create`).
-    unsafe { ((desc + index::DESC_ROOT as u64) as *mut u64).write(root) };
+    // SAFETY: the caller owns this entire initialized descriptor exclusively
+    // until publication. The checked address range fits in one host pointer.
+    let bytes = unsafe { &mut *(desc as *mut [u8; index::DESC_BYTES]) };
+    // Linux pthread_key_t is only 32 bits. Initialize the whole word on both hosts.
+    let key_at = index::DESC_KEY as usize;
+    let root_at = index::DESC_ROOT as usize;
+    bytes[key_at..key_at + 8].copy_from_slice(&u64::from(key).to_le_bytes());
+    bytes[root_at..root_at + 8].copy_from_slice(&root.to_le_bytes());
     Ok(())
 }
 
-/// Non-Unix targets: indexed TLS descriptors require the Unix pthread/TP sequence.
-#[cfg(not(unix))]
-pub fn create_key(_desc: u64, _ender: u64) -> Result<(), PlaceError> {
+/// Targets without the indexed TLS pthread/TP sequence refuse placement.
+///
+/// # Safety
+/// As on supported hosts, pass exclusive, initialized, writable, 8-aligned
+/// `TlsDesc` storage and a C thread-table destructor live through thread exit.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
+pub unsafe fn create_key(_desc: u64, _ender: u64) -> Result<(), PlaceError> {
     Err(PlaceError::NotThisMachine)
 }
 

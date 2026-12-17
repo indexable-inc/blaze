@@ -224,7 +224,14 @@ using alloc: Alloc<'_> {
 /// distinct nodes `top` reaches; at most [`NAME_MOST_NODES`] of them and [`NAME_MOST_BYTES`].
 fn encode_forest(top: &[PTy], ground: PTys<'_>, out: &mut CapVec<u8>) -> Result<(), SymbolError>
 using alloc: Alloc<'_> {
-    out.extend_from_slice(&(top.len() as u32).to_le_bytes());
+    // Nonempty forests have two count words and one reference per root,
+    // including repeated roots which cost no additional node bytes.
+    let overhead = top.len().saturating_mul(REF).saturating_add(8);
+    if overhead > NAME_MOST_BYTES {
+        return Err(SymbolError::TooLarge { nodes: 0, bytes: overhead });
+    }
+    let roots = u32::try_from(top.len()).map_err(|_| SymbolError::TableFull)?;
+    out.extend_from_slice(&roots.to_le_bytes());
     if top.is_empty() {
         return Ok(());
     }
@@ -237,6 +244,10 @@ using alloc: Alloc<'_> {
         refs.0.push(forest.node_of(t, ground, out, base)?);
     }
     let count = forest.spans.len() as u32;
+    let bytes = overhead + (out.len() - base);
+    if bytes > NAME_MOST_BYTES {
+        return Err(SymbolError::TooLarge { nodes: count, bytes });
+    }
     out.as_mut_slice()[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
     for r in refs.0.iter() {
         out.extend_from_slice(&r.to_le_bytes());
@@ -401,8 +412,11 @@ impl<'s> Forest<'s> {
         let kids_at = self.kids.len();
         ground.children_of(node, &mut ExtendScratch(&mut self.kids, alloc))
             .map_err(|_| SymbolError::NotGround { what: "a type's list past the ground table" })?;
-        let kids_len = self.kids.len() - kids_at;
-        self.frames.push(Frame { ty: t, node, kids_at: kids_at as u32, kids_len: kids_len as u32, done_at: self.done.len() as u32 });
+        // Stack offsets span every open ancestor, not just one ground list.
+        let kids_len = u32::try_from(self.kids.len() - kids_at).map_err(|_| SymbolError::TableFull)?;
+        let kids_at = u32::try_from(kids_at).map_err(|_| SymbolError::TableFull)?;
+        let done_at = u32::try_from(self.done.len()).map_err(|_| SymbolError::TableFull)?;
+        self.frames.push(Frame { ty: t, node, kids_at, kids_len, done_at });
         Ok(())
     }
 

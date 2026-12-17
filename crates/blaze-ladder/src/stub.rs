@@ -15,6 +15,7 @@
 #![blaze::host_glue]
 
 use core::cell::UnsafeCell;
+#[cfg(target_arch = "aarch64")]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// The bytes of one stub.
@@ -158,6 +159,7 @@ pub const OTHER_THREAD_STATUS: i32 = 101;
 pub struct Stops {
     jump: UnsafeCell<Jump>,
     /// The thread [`Stops::run`] is on (`pthread_self`, as an integer); 0 before a run.
+    #[cfg(target_arch = "aarch64")]
     thread: AtomicUsize,
     /// By stub number: the refusal, for the one case that cannot go back to the runner.
     said: Box<[Box<str>]>,
@@ -165,7 +167,12 @@ pub struct Stops {
 
 impl Stops {
     pub fn new(said: Box<[Box<str>]>) -> Stops {
-        Stops { jump: UnsafeCell::new(Jump([0; 21])), thread: AtomicUsize::new(0), said }
+        Stops {
+            jump: UnsafeCell::new(Jump([0; 21])),
+            #[cfg(target_arch = "aarch64")]
+            thread: AtomicUsize::new(0),
+            said,
+        }
     }
 
     /// The buffer [`leave`] returns through: crate::trap's handler resumes a trapped run's
@@ -208,7 +215,12 @@ impl Stops {
 /// thread the program is left and [`Stops::run`] returns the stub's number. On any other
 /// thread of the program the entry's thread cannot be stopped from here, so the process
 /// ends, after the refusal is written to standard error by name.
-pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
+///
+/// # Safety
+/// `stops` must point to the live, unmoved `Stops` of the current run. On
+/// the entry thread its jump buffer must belong to the active `enter`,
+/// and leaving must not skip any Rust frames requiring drop.
+pub unsafe extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     // SAFETY: `stops` is the first literal word of a stub, which placement filled with the
     // address of the `Stops` the placed program owns (place.rs `Placed`), alive as long as
     // its code is mapped; only its `Sync` parts are read from another thread.
@@ -261,6 +273,7 @@ pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     blaze_sys::windows::threading::exit_process(OTHER_THREAD_STATUS.cast_unsigned());
 }
 
+#[cfg(target_arch = "aarch64")]
 fn thread_token() -> usize {
     #[cfg(target_os = "macos")]
     { blaze_sys::posix::thread::pthread_self() as usize }
@@ -272,6 +285,7 @@ fn thread_token() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "aarch64")]
     use core::ffi::c_void;
 
     use super::*;
@@ -299,14 +313,16 @@ mod tests {
         extern "C" fn returns(_: *const c_void) -> i32 {
             7
         }
-        extern "C" fn stops_at_41(stops: *const c_void) -> i32 {
-            stopped(stops.cast::<Stops>(), 41)
+        unsafe extern "C" fn stops_at_41(stops: *const c_void) -> i32 {
+            // SAFETY: the run below passes its own live Stops as the first
+            // argument and this entry holds no values requiring drop.
+            unsafe { stopped(stops.cast::<Stops>(), 41) }
         }
         let stops = Stops::new(Box::from([]));
         // SAFETY: both are C-convention functions of one pointer argument (the second word is
         // not read); `stops_at_41` is given this `Stops`, which it passes to `stopped` under
         // this `run`.
-        let (plain, stub) = unsafe { (stops.run(returns as usize, 0, 0), stops.run(stops_at_41 as usize, (&raw const stops) as usize, 0)) };
+        let (plain, stub) = unsafe { (stops.run(returns as *const () as usize, 0, 0), stops.run(stops_at_41 as *const () as usize, (&raw const stops) as usize, 0)) };
         let (plain, stub) = (plain.expect("an AArch64 host"), stub.expect("an AArch64 host"));
         assert_eq!((plain.value as i32, plain.stopped), (7, 0));
         assert_eq!((stub.value, stub.stopped), (41, 1));
@@ -325,7 +341,7 @@ mod tests {
         }
         let stops = Stops::new(Box::from([]));
         // SAFETY: a C-convention function of two integer-class parameters that calls no stub.
-        let left = unsafe { stops.run(tens_and_ones as usize, 4, 2) }.expect("an AArch64 host");
+        let left = unsafe { stops.run(tens_and_ones as *const () as usize, 4, 2) }.expect("an AArch64 host");
         assert_eq!((left.value as i32, left.stopped), (42, 0));
         println!("TWO WORDS: 4 and 2 reached the entry in order: 42");
     }

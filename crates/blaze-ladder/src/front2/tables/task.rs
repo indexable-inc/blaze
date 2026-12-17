@@ -48,7 +48,7 @@ use super::super::Front2;
 use super::super::borrows::{BorrowRefused, BorrowVerdict, KeptAt};
 use super::super::buckets::impl_tables_name;
 use super::super::index::{Index, LangTwice};
-use super::super::keys::{Keys, MemberKind};
+use super::super::keys::{Keys, MemberKind, member_kind};
 use super::super::project::{BodyRef, BodyVerdict, ProjectWorld};
 use super::super::project::every_body::Reached;
 use super::super::project_records::Listed;
@@ -489,8 +489,8 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
     fn traits_in_scope<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, blaze_scope::names::PathError> {
         Err::<&'static [ItemKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
-    fn traits_exported<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, blaze_scope::names::PathError> {
-        Err::<&'static [ItemKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, _alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, blaze_scope::names::PathError> {
+        Err(blaze_scope::names::PathError { module: caller, at: 0, why: blaze_scope::names::Why::NotRead { module: target, layer: blaze_scope::names::Unheld::Step } })
     }
     fn variants(self, _owner: ItemKey) -> Option<super::super::source::VariantRows<'n>> { None }
     fn variant_of(self, _variant: ItemKey) -> Option<(ItemKey, u32)> { None }
@@ -2453,16 +2453,20 @@ fn body_of<'n>(view: Tables<'_, 'n>, name: Name) -> Result<BodyRef<'n>, TaskErro
                 kind = Some(m.kind);
             }
         });
-        let kind = match kind {
-            Some(ItemKind::Function) => MemberKind::Fn,
-            Some(ItemKind::Const) => MemberKind::Const,
-            _ => return Err(TaskError::NotABody { name }),
+        let kind = match kind.and_then(member_kind) {
+            Some(MemberKind::Fn) => MemberKind::Fn,
+            Some(MemberKind::Const) => MemberKind::Const,
+            Some(MemberKind::Type | MemberKind::Ctor | MemberKind::Anon) | None => return Err(TaskError::NotABody { name }),
         };
         return Ok(BodyRef::Member { container: owner, is_trait, kind, name: member });
     }
     match view.kind_of_item(key).ok_or(TaskError::NotABody { name })? {
         ItemKind::Function | ItemKind::Const | ItemKind::Static => Ok(BodyRef::Free(key)),
-        _ => Err(TaskError::NotABody { name }),
+        ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Impl
+        | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+        | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+        | ItemKind::TraitAlias | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error
+        | ItemKind::Unhandled => Err(TaskError::NotABody { name }),
     }
 }
 
@@ -4081,11 +4085,9 @@ pub mod inner {
         );
     }
 
-    /// Rule 11 & Rule 16: `Locals::keep` allocates per-body tables, slices, and copied strings in
-    /// `BODY_SCRATCH` (detached back to zero-capacity shells in `heads_alloc` on `end_body_reuse`),
-    /// so checking bodies with local items (`use`, `fn`, `const`, `static`, macro-written local
-    /// `fn`) grows the stretch `body_frame` by 0 bytes past body #1 and matches fresh uncached
-    /// checks byte for byte.
+    /// Per-body maps detach from `BODY_SCRATCH` on `end_body_reuse`. Copies that
+    /// can escape a store borrow live in the command frame. These four bodies
+    /// fit in one page and must match fresh uncached checks byte for byte.
     #[test]
     fn locals_keep_does_not_grow_stretch_frame_past_first_body() {
         use blaze_drive::key::Key;
@@ -4194,7 +4196,7 @@ pub fn body_4(x: u8) -> u8 {
                 assert_eq!(
                     body_frame.used(),
                     after_first,
-                    "stretch body_frame must grow by 0 bytes past body #1 on {label} (Locals::keep must allocate in BODY_SCRATCH)"
+                    "stretch body_frame must grow by 0 bytes past body #1 on {label} (local copies fit in one page)"
                 );
             }
         }

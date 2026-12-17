@@ -23,7 +23,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Arc};
 use blaze_typeck as tc;
 use blaze_typeck::borrow_air::{
-    AdtFacts, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, RegionFacts, Requirement, ShapeRefusal, SigLife,
+    AdtFacts, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, RegionFacts, ShapeRefusal, SigLife,
 };
 use core::alloc::Allocator;
 use core::fmt::Write as _;
@@ -4623,11 +4623,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         // The control (FactsPlant::NoClosureRequirements): no externals, so no requirement is
         // mapped and each outlives result stays the refusal.
         let externals = if of.is_nested(&view) && plant != FactsPlant::NoClosureRequirements { externals.as_deref() } else { None };
-        let need = |req| match of {
-            FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => requirements.add(e, req),
-            FlowOf::Owner | FlowOf::ConstBlock(_) => unreachable!("only nested flows propagate requirements"),
-        };
-        if file_flow(&flow, &params, of, &view, externals, &forbid_env_escape, need, &mut verdict, alloc) {
+        if file_flow(&flow, &params, of, &view, externals, &forbid_env_escape, &mut requirements, &mut verdict, alloc) {
             break;
         }
     }
@@ -4659,7 +4655,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
 
 
 /// Checks one lowered flow `of` and files what it found into `verdict`: its findings, a
-/// nested flow's outlives result as a closure requirement passed to `need` (when `externals`
+/// nested flow's outlives result as a closure requirement in `requirements` (when `externals`
 /// is a closure's and blaze-borrow `requirement` maps it) or else a `NestedOutlives`
 /// refusal. `true`: the body's check stops here (`verdict.refused` is set, `within` with it).
 #[expect(clippy::too_many_arguments, reason = "the flow, its parameters, which flow, the body's view, the closure's externals and env-escape list, the two outputs and the allocator")]
@@ -4670,7 +4666,7 @@ fn file_flow<'a>(
     view: &tc::BodyView<'_>,
     externals: Option<&[(blaze_flow::Origin, blaze_typeck::borrow_air::External)]>,
     forbid_env_escape: &[blaze_flow::Origin],
-    mut need: impl FnMut(Requirement),
+    requirements: &mut Requirements<'_>,
     verdict: &mut BorrowVerdict<'a>,
     alloc: Alloc<'a>,
 ) -> bool {
@@ -4702,8 +4698,8 @@ fn file_flow<'a>(
             // An `Invalidated` finding's parts: its row of `loan_parts`, sorted by `(at, loan)`
             // as the findings are; a finding with no row says so (`KeptAt::Unfound`).
             let mut parts: Option<Option<blaze_flow::LoanParts>> = None;
-            let (span, (code, text)) = match *b {
-                BorrowFinding::Invalidated { at, loan, span, returned } => {
+            let (span, (code, text)) = match (*b, of) {
+                (BorrowFinding::Invalidated { at, loan, span, returned }, _) => {
                     parts = Some(record.loan_parts.binary_search_by_key(&(at, loan), |p| (p.at, p.loan)).ok().map(|i| record.loan_parts[i]));
                     (span, invalidated_words(flow, at, loan, returned))
                 }
@@ -4712,9 +4708,9 @@ fn file_flow<'a>(
                 // non-local upper/lower bound in `flow.known`), is a requirement its maker's flow
                 // emits; a region the call chooses escaping into one the closure keeps is E0521;
                 // any other is refused (never dropped).
-                BorrowFinding::UnprovenOutlives { span, from, into, .. } if of.is_nested(view) => {
+                (BorrowFinding::UnprovenOutlives { span, from, into, .. }, FlowOf::Closure(e) | FlowOf::AsyncBlock(e)) if of.is_nested(view) => {
                     if let Some(req) = externals.and_then(|ext| propagate_nested_requirement(ext, &flow.known, from, into, alloc)) {
-                        need(req);
+                        requirements.add(e, req);
                         continue;
                     }
                     // A region the expecting clause's `for<..>` binds, known to outlive no region
@@ -4735,7 +4731,7 @@ fn file_flow<'a>(
                 // From a placeholder of the body's type parameter (blaze-borrow
                 // param_outlives.rs): E0310 when every bound on it was read; else not checked,
                 // by name (as the nested arm above: findings already made are kept).
-                BorrowFinding::UnprovenOutlives { span, from, .. } => match Map::get(&by_origin, &from).map(|&i| &params[i]) {
+                (BorrowFinding::UnprovenOutlives { span, from, .. }, _) => match Map::get(&by_origin, &from).map(|&i| &params[i]) {
                     Some(p) if p.certain => {
                         (span, ("E0310", "the parameter type may not live long enough: the callee needs a bound the caller does not declare"))
                     }

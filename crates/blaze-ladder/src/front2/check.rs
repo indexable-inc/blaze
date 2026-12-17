@@ -2613,7 +2613,15 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
         match ground.view().node(t).map_err(|error| CheckFail::Check { owner, error })? {
             tc::PNode::Param(_) | tc::PNode::Alias { .. } => return Ok(Target::AtInstance(item)),
             tc::PNode::Dynamic(_) => return Ok(Target::AtObject(item)),
-            _ => {}
+            tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(..) | tc::PNode::Uint(..)
+            | tc::PNode::Float(..) | tc::PNode::Str | tc::PNode::Never | tc::PNode::Tuple(..)
+            | tc::PNode::Record(..) | tc::PNode::Union(..) | tc::PNode::Ref(..) | tc::PNode::OutRef(..)
+            | tc::PNode::Ptr(..) | tc::PNode::Array(..) | tc::PNode::Slice(..) | tc::PNode::Pat(..)
+            | tc::PNode::Adt(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
+            | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Opaque(..)
+            | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
+            | tc::PNode::ConstParam(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+            | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..) => {}
         }
     }
     // A trait's fn at arguments that hold a type parameter below the top (`Clone::clone` on
@@ -2638,7 +2646,14 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
             | tc::PNode::FnDef(..)
             | tc::PNode::FnPtr(..) => true,
             tc::PNode::Adt(adt, _) => r.store.auto_pub_flags(r.names, r.keys, adt).has(super::heads::AutoPubFlags::COPY_CLONE),
-            _ => false,
+            tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(..) | tc::PNode::Uint(..)
+            | tc::PNode::Float(..) | tc::PNode::Str | tc::PNode::Never | tc::PNode::Ref(..)
+            | tc::PNode::OutRef(..) | tc::PNode::Ptr(..) | tc::PNode::Array(..) | tc::PNode::Slice(..)
+            | tc::PNode::Pat(..) | tc::PNode::Future(..) | tc::PNode::Coroutine { .. }
+            | tc::PNode::Param(..) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer
+            | tc::PNode::Error | tc::PNode::ConstValue { .. } | tc::PNode::ConstParam(..)
+            | tc::PNode::Dynamic(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+            | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..) => false,
         },
         None => false,
     };

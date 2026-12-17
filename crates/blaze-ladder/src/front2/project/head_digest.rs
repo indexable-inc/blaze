@@ -35,7 +35,7 @@ use crate::front2::by_origin;
 use crate::front2::fill::FillError;
 use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError, OpaqueOrigin};
 use crate::front2::heads::{HeadError, Store, Want};
-use crate::front2::keys::{Keys, MemberKind, Origin, checker_of, member_key_of};
+use crate::front2::keys::{Keys, MemberKind, Origin, checker_of, member_key_of, member_kind};
 use crate::front2::project_records::BodySource;
 use crate::front2::reads::{Fact, FactKind};
 use crate::front2::source::NamesSource;
@@ -321,10 +321,10 @@ fn register_owner<'n, N: NamesSource<'n>>(names: N, keys: &Keys, key: ItemKey, o
             let mut ambiguous = false;
             names.each_member(lib, &mut |m| {
                 let Some(name) = m.name else { return };
-                let kind = match m.kind {
-                    ItemKind::Function => MemberKind::Fn,
-                    ItemKind::Const if matches!(want, Want::Members(_)) => MemberKind::Const,
-                    _ => return,
+                let kind = match member_kind(m.kind) {
+                    Some(MemberKind::Fn) => MemberKind::Fn,
+                    Some(MemberKind::Const) if matches!(want, Want::Members(_)) => MemberKind::Const,
+                    Some(MemberKind::Const | MemberKind::Type | MemberKind::Ctor | MemberKind::Anon) | None => return,
                 };
                 if member_key_of(checker_of(lib), kind, name) == origin.owner {
                     ambiguous |= found.replace((kind, name)).is_some();
