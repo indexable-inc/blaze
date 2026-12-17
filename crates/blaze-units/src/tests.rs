@@ -58,13 +58,13 @@ fn round_trip(tape: &Tape, plant: impl Planted<UnitsPlant>) -> Result<(), Broken
     // A whole number of nanometres plus a drawn fraction, in millimetres.
     let whole = tape.int_in(-1_000_000_000_000i64..=1_000_000_000_000, "nm");
     let frac = tape.f64_in(0.0..=0.999, "fraction");
-    let x = (whole as f64 + frac) / 1e6;
+    let x = (crate::exact::from_grid(whole, 1) + frac) / 1e6;
     let l: Length = Length::mm_with(x, plant);
     // The exact distance |x * 10^6 - nm| is at most 1/2; x * 10^6 is computed with one rounding,
     // so allow one ulp of it.
     let scaled = x * 1e6;
     let slack = 0.5 + scaled.abs() * f64::EPSILON;
-    if (scaled - l.as_nm() as f64).abs() > slack {
+    if (scaled - crate::exact::from_grid(l.as_nm(), 1)).abs() > slack {
         return Err(Broken::Oracle(UnitsBroken::OffGrid { x, got_nm: l.as_nm() }));
     }
     Ok(())
@@ -180,7 +180,7 @@ fn large_grid_accessors_round_the_quotient_once() {
     let base = (1i64 << 52) * 1000;
     assert_eq!(Length::<crate::Plain>::nm(base + 500).as_um(), 4_503_599_627_370_496.0);
     assert_eq!(Length::<crate::Plain>::nm(base + 1500).as_um(), 4_503_599_627_370_498.0);
-    assert_eq!(Length::<crate::Plain>::nm(i64::MIN).as_um(), i64::MIN as f64 / 1000.0);
+    assert_eq!(Length::<crate::Plain>::nm(i64::MIN).as_um(), -9_223_372_036_854_775_808.0 / 1000.0);
 }
 
 #[test]

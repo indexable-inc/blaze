@@ -1121,14 +1121,14 @@ mod tests {
         let source = b.param(Ty::PTR);
         p.emit_return(&mut b, source, out);
         let leaf = b.finish_verified().unwrap();
-        assert!(!leaf.view().ops.contains(&(Op::Store as u8)));
+        assert!(!leaf.view().ops.contains(&Op::Store.to_byte()));
         only_cold_copies(leaf.view(), copies);
     }
 
     fn only_cold_copies(view: View<'_>, expected: usize) {
         let mut copies = 0;
         for index in 0..view.blocks() {
-            let block = blaze_lir::Block(index as u32);
+            let block = blaze_lir::Block(u32::try_from(index).unwrap());
             for i in view.block(block) {
                 if matches!(view.op(i), Op::Memcpy | Op::Memmove) {
                     assert_eq!(view.block_kind(block), BlockKind::Cold);
@@ -1170,7 +1170,7 @@ mod tests {
             };
             let result = g.adt(key, &[hot, error]);
             let p = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, result).unwrap();
-            assert_eq!(p.returns().len(), 1 + (size / 8 + u64::from(size % 8 != 0)) as usize);
+            assert_eq!(p.returns().len(), 1 + usize::try_from(size.div_ceil(8)).unwrap());
             assert_eq!(p.cold_size, 400);
             round_trip(&p, 1);
         }
@@ -1210,21 +1210,21 @@ mod tests {
             let slice = !cold && p.returns[1].ty == Ty::PTR;
             let pattern = |i: u32| {
                 if slice { u128::from(i == 8) }
-                else if arm.bits.is_none() && (payload.offset + i) as i32 == p.tag_offset { 1 }
-                else { u128::from(i as u8) }
+                else if arm.bits.is_none() && i32::try_from(payload.offset + i).unwrap() == p.tag_offset { 1 }
+                else { u128::from(i & 0xff) }
             };
             let sentinel = b.iconst(Ty::I8, 201);
-            let last = p.cold_size as i32 - 1;
+            let last = i32::try_from(p.cold_size).unwrap() - 1;
             b.store(Flags::NONE, sentinel, out, last, mem);
             let first_byte = if slice {
-                b.store(Flags::NONE, src, src, payload.offset as i32, mem);
+                b.store(Flags::NONE, src, src, i32::try_from(payload.offset).unwrap(), mem);
                 8
             } else {
                 0
             };
             for i in first_byte..payload.size {
                 let byte = b.iconst(Ty::I8, pattern(i));
-                b.store(Flags::NONE, byte, src, (payload.offset + i) as i32, mem);
+                b.store(Flags::NONE, byte, src, i32::try_from(payload.offset + i).unwrap(), mem);
             }
             b.store(Flags::NONE, tag, src, p.tag_offset, mem);
             let reference = b.reference(RefKind::Func, 0);
@@ -1232,7 +1232,7 @@ mod tests {
             let mut lanes = [reply; 3];
             if p.returns().len() > 1 {
                 for i in 0..p.returns().len() {
-                    lanes[i] = b.project(reply, i as u32);
+                    lanes[i] = b.project(reply, u32::try_from(i).unwrap());
                 }
             }
             p.reconstruct(&mut b, dst, out, &lanes[..p.returns().len()]);
@@ -1244,13 +1244,13 @@ mod tests {
             let wrong_arm = b.convert(Op::Zext, Flags::NONE, Ty::I8, wrong_arm);
             diff = b.binary(Op::Or, Flags::NONE, diff, wrong_arm);
             if slice {
-                let data = b.load(Ty::PTR, Flags::NONE, dst, payload.offset as i32, mem);
+                let data = b.load(Ty::PTR, Flags::NONE, dst, i32::try_from(payload.offset).unwrap(), mem);
                 let changed = b.icmp(IntCond::Ne, data, src);
                 let changed = b.convert(Op::Zext, Flags::NONE, Ty::I8, changed);
                 diff = b.binary(Op::Or, Flags::NONE, diff, changed);
             }
             for i in first_byte..payload.size {
-                let got = b.load(Ty::I8, Flags::NONE, dst, (payload.offset + i) as i32, mem);
+                let got = b.load(Ty::I8, Flags::NONE, dst, i32::try_from(payload.offset + i).unwrap(), mem);
                 let want = b.iconst(Ty::I8, pattern(i));
                 let delta = b.binary(Op::Xor, Flags::NONE, got, want);
                 diff = b.binary(Op::Or, Flags::NONE, diff, delta);
@@ -1391,7 +1391,7 @@ mod tests {
 
             // Exercise the real outline boundary as well as the planner.
             let entry = outline(&mut g);
-            let hot = 1 - cold as u32;
+            let hot = 1 - u32::try_from(cold).unwrap();
             let leaf = stage(&facts, &mut g, key, entry, false, false, hot);
             let owner = stage(&facts, &mut g, key, entry, true, false, hot);
             let callee = leaf.view();
@@ -1426,11 +1426,11 @@ mod tests {
             assert_eq!(original.params.len(), 1);
             assert!(original.rets.is_empty());
             only_cold_copies(callee, 0);
-            assert!(!callee.ops.contains(&(Op::Store as u8)));
+            assert!(!callee.ops.contains(&Op::Store.to_byte()));
             only_cold_copies(caller, 2);
             let call = if zst { Op::Call } else { Op::Invoke };
-            assert!(caller.ops.contains(&(call as u8)));
-            assert_eq!(caller.ops.contains(&(Op::Resume as u8)), !zst);
+            assert!(caller.ops.contains(&call.to_byte()));
+            assert_eq!(caller.ops.contains(&Op::Resume.to_byte()), !zst);
         }
     }
 }

@@ -100,7 +100,7 @@ fn grid_quotient(n: u128, exp: i32, negative: bool, divisor: f64) -> i64 {
 
 /// Divide by an integral unit with a single round to nearest, ties to even.
 #[blaze::pure]
-fn from_grid(count: i64, unit: i64) -> f64 {
+pub(super) fn from_grid(count: i64, unit: i64) -> f64 {
     let value = ratio(count.unsigned_abs(), unit.unsigned_abs());
     if (count < 0) != (unit < 0) { -value } else { value }
 }

@@ -1706,7 +1706,7 @@ mod digest_tests {
         let facts = SparseFacts { trait_: ItemKey(1), assoc: blaze_typeck::Name(1) };
 
         // Bounded bump arena strictly under 1 MiB (512 KiB); refuses if full, never falls back.
-        let arena = std::boxed::Box::new(blaze_own::Inline::<{ 512 << 10 }>::new());
+        let arena = alloc::boxed::Box::new(blaze_own::Inline::<{ 512 << 10 }>::new());
         let erased = blaze_own::Erased::new(&*arena);
         let scratch = erased.handle();
 
@@ -1743,7 +1743,7 @@ mod digest_tests {
         assert!(proj_tuple.0 >= 100_000);
 
         let facts = SparseFacts { trait_, assoc };
-        let arena = std::boxed::Box::new(blaze_own::Inline::<{ 512 << 10 }>::new());
+        let arena = alloc::boxed::Box::new(blaze_own::Inline::<{ 512 << 10 }>::new());
         let erased = blaze_own::Erased::new(&*arena);
         let scratch = erased.handle();
 
@@ -1783,7 +1783,7 @@ mod digest_tests {
         let mut g = PortableTys::new_in(alloc);
         let facts = SparseFacts { trait_: ItemKey(1), assoc: blaze_typeck::Name(1) };
 
-        let arena = std::boxed::Box::new(blaze_own::Inline::<{ 64 << 10 }>::new());
+        let arena = alloc::boxed::Box::new(blaze_own::Inline::<{ 64 << 10 }>::new());
         let erased = blaze_own::Erased::new(&*arena);
         let scratch = erased.handle();
 

@@ -43,7 +43,7 @@ impl Shelf for Memory {
         blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
-        Ok(self.0.get(name).map(|b| b.len() as u64))
+        Ok(self.0.get(name).map(|b| u64::try_from(b.len()).expect("fixture length")))
     }
     fn read(&mut self, name: &str, _size: u64) -> Result<StdVec<u8>, &'static str> {
         self.0.get(name).cloned().ok_or("gone")
@@ -174,10 +174,10 @@ fn graph(lock: &Lock<'static>, order: &[u32; 9]) -> &'static UnitGraph<'static> 
     // `order[i]` is the fixed unit listed at position i; ids are remapped to positions.
     let mut at = [0u32; 9];
     for (i, f) in order.iter().enumerate() {
-        at[*f as usize] = i as u32;
+        at[crate::index(*f)] = u32::try_from(i).expect("fixture position");
     }
     fixture_graph(order.iter().map(|f| {
-        let mut u = fixed[*f as usize].clone();
+        let mut u = fixed[crate::index(*f)].clone();
         for d in u.deps.iter_mut() {
             d.unit = UnitId(at[d.unit.index()]);
         }
@@ -402,10 +402,10 @@ fn the_inputs_hold_what_each_unit_is_given() {
     assert_eq!(w.crate_of_unit[2], None, "the proc macro's host-side helper is no crate");
     let (lib, test) = (w.crate_of_unit[5].expect("the library is a crate"), w.crate_of_unit[6].expect("a test target is a crate"));
     assert_ne!(lib, test);
-    let tested: StdVec<&str> = w.crates[test as usize].input.deps.iter().map(|(n, _)| *n).collect();
+    let tested: StdVec<&str> = w.crates[crate::index(test)].input.deps.iter().map(|(n, _)| *n).collect();
     assert!(tested.contains(&"app") && tested.contains(&"testkit"), "the test target reaches its library and its dev-dependency: {tested:?}");
 
-    let app = &w.crates[lib as usize];
+    let app = &w.crates[crate::index(lib)];
     let deps: StdVec<(&str, &str)> = app.input.deps.iter().map(|(n, i)| (*n, w.crates[*i].input.name)).collect();
     // The rename is the extern name; the dev-dependency is not there.
     assert_eq!(deps, [("derive_it", "derive_it"), ("u", "util")]);
@@ -416,8 +416,8 @@ fn the_inputs_hold_what_each_unit_is_given() {
 
     let blz = by_name(&w, "blz")[0];
     assert!(matches!(blz.input.implicit.std, StdIs::Bstd(_)), "a blaze-edition member's `std` is bstd");
-    assert_eq!(w.sysroot.bstd.map(|c| w.crates[c.0 as usize].input.name), Some("bstd"));
-    assert_eq!(w.sysroot.std.map(|c| w.crates[c.0 as usize].input.name), Some("std"));
+    assert_eq!(w.sysroot.bstd.map(|c| w.crates[c.index()].input.name), Some("bstd"));
+    assert_eq!(w.sysroot.std.map(|c| w.crates[c.index()].input.name), Some("std"));
 
     let pm = by_name(&w, "derive_it")[0];
     assert!(pm.proc_macro && pm.input.implicit.proc_macro);
@@ -506,7 +506,7 @@ fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
         dir,
         role,
         pack_kind: 3,
-        pack_len: library.len() as u64,
+        pack_len: u64::try_from(library.len()).expect("fixture length"),
         pack: digest,
     };
     let crates = [
@@ -900,7 +900,7 @@ version = "0.1.0"
         assert_eq!(cl.sysroot()[3], Some(pm_id.index()));
         let inputs = w.inputs(g());
         let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
-        let at = w.crate_of_unit[0].expect("pm2") as usize;
+        let at = crate::index(w.crate_of_unit[0].expect("pm2"));
         let errors: usize = names.krate(at).done.values().map(|r| r.scope.errors.len()).sum();
         let bound = names
             .lookup(names.root(at), blaze_surface::Namespace::Types, "TokenStream")
@@ -966,7 +966,7 @@ version = "0.1.0"
         m.insert("rust_sib/src/lib.rs", "pub fn ok() {}\n");
         let co: &'static Files = StdBox::leak(StdBox::new(Files(m)));
         let w = world(graph, lock, listed, &mut places, co, b()).unwrap_or_else(|e| panic!("{e}"));
-        let blz_at = w.crate_of_unit[0].expect("blz") as usize;
+        let blz_at = crate::index(w.crate_of_unit[0].expect("blz"));
         let blz_key = w.crates[blz_at].input.key;
         let imp_key = crate::implicit_key(&listed.toolchain, w.crates[blz_at].input.implicit).unwrap_or_else(|e| panic!("{e}"));
         let inputs = w.inputs(g());
@@ -1017,7 +1017,7 @@ fn implicit_identity_includes_entry_and_prelude() {
     let mut world = made(&IN_ORDER);
     let mut before = GuardedVec::new_in(g());
     world.write(&mut before);
-    let blz = world.crate_of_unit[7].expect("blz") as usize;
+    let blz = crate::index(world.crate_of_unit[7].expect("blz"));
     world.crates[blz].input.implicit.entry = true;
     let mut after = GuardedVec::new_in(g());
     world.write(&mut after);

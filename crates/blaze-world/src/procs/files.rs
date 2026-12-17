@@ -146,7 +146,7 @@ mod tests {
     fn git_record(files: &[(&str, &str)]) -> Vec<u8> {
         use blaze_fetch::pack::{Builder, Kind, Limits};
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-        let total: u64 = files.iter().map(|(_, text)| text.len() as u64).sum();
+        let total: u64 = files.iter().map(|(_, text)| u64::try_from(text.len()).expect("fixture length")).sum();
         let mut digest = [0u8; 32];
         digest[..20].copy_from_slice(&[0x95; 20]);
         let mut builder = Builder::new(Kind::Git, digest, limits, total, blaze_own::testing::heap().alloc()).expect("a builder");

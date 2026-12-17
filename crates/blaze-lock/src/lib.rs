@@ -38,6 +38,7 @@
 #[cfg(test)]
 extern crate std;
 
+use blaze_own::LinearGuard;
 use core::{
     any::type_name,
     fmt,
@@ -507,12 +508,6 @@ impl<'a> Waiting<'a> {
         let start_ns = Meta::now_ns(probe, slot);
         // A probe may notify the holder from wait_begin. Publish before
         // that callback and roll back if registration or the probe unwinds.
-        struct Starting<'a>(&'a Meta);
-        impl Drop for Starting<'_> {
-            fn drop(&mut self) {
-                self.0.end_wait();
-            }
-        }
         {
             let mut group = slot.group.lock();
             if meta.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1)) == Ok(0) {
@@ -520,7 +515,7 @@ impl<'a> Waiting<'a> {
                 *group = WaitGroup { since_ns: start_ns, held: None };
             }
         }
-        let starting = Starting(meta);
+        let starting = LinearGuard::new(meta, Meta::end_wait);
         let (span, token) = match probe {
             None => (0, None),
             Some(probe) => (probe.span(), Some(Span(probe, probe.wait_begin(Awaits::Lock(meta.name, mode))))),
@@ -538,9 +533,8 @@ impl<'a> Waiting<'a> {
                 site: Some(site),
             })
         });
-        core::mem::forget(starting);
         Waiting {
-            meta,
+            meta: LinearGuard::dismiss(starting),
             probe,
             site,
             mode,
@@ -593,13 +587,6 @@ impl<'a> Waiting<'a> {
     /// The caller holds the raw guard throughout. On a probe panic, clear
     /// the stamp here before that guard unlocks, without running release probes.
     fn taken(mut self) -> u64 {
-        struct Rollback<'a>(&'a Meta);
-        impl Drop for Rollback<'_> {
-            fn drop(&mut self) {
-                self.0.clear_owner();
-            }
-        }
-
         // Consume this group's holder before unregistering can end the group.
         let slot = self.meta.slot_or_make();
         let holder = slot.group.lock().held.take();
@@ -609,7 +596,7 @@ impl<'a> Waiting<'a> {
             Mode::Read => None,
             Mode::Lock | Mode::Write => {
                 self.meta.stamp();
-                Some(Rollback(self.meta))
+                Some(LinearGuard::new(self.meta, Meta::clear_owner))
             }
         };
         Span::finish(self.token.take());
@@ -628,7 +615,9 @@ impl<'a> Waiting<'a> {
                 holder,
             });
         }
-        core::mem::forget(rollback);
+        if let Some(rollback) = rollback {
+            let _ = LinearGuard::dismiss(rollback);
+        }
         // 0 means "took it without waiting" to a release.
         now.max(1)
     }
@@ -1053,7 +1042,7 @@ impl<T: ?Sized> Deref for ReadGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        &self.inner
+        self.inner.get()
     }
 }
 
@@ -1061,14 +1050,14 @@ impl<T: ?Sized> Deref for WriteGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        &self.inner
+        self.inner.get()
     }
 }
 
 impl<T: ?Sized> DerefMut for WriteGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.inner
+        self.inner.get_mut()
     }
 }
 
@@ -1077,7 +1066,7 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for ReadLock<T> {
         let mut it = f.debug_struct("ReadLock");
         it.field("name", &self.meta.name);
         match self.raw.try_read() {
-            Some(held) => it.field("value", &&*held),
+            Some(held) => it.field("value", &held.get()),
             None => it.field("value", &format_args!("<locked>")),
         };
         it.finish()

@@ -62,7 +62,7 @@ fn reduce_and_saturate() {
         let addr = b.slot_addr(slot);
         for (i, &lane) in lanes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(lane));
-            b.store(Flags::NONE, v, addr, i as i32, MemAttrs::aligned(0));
+            b.store(Flags::NONE, v, addr, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
         }
         addrs[k] = addr;
     }
@@ -103,7 +103,7 @@ fn reduce_and_saturate() {
     let made = legalize(&mut legal, &NoRoutines, alloc).expect("the vector operations legalize");
     assert!(made.scalarized >= 2, "the vector operations were made scalar: {made:?}");
     let legal_view = legal.view();
-    assert!((0..legal_view.len()).all(|i| !legal_view.ty(Value(i as u32)).is_vector()), "no vector value is left");
+    assert!((0..legal_view.len()).all(|i| !legal_view.ty(Value(u32::try_from(i).expect("value index"))).is_vector()), "no vector value is left");
 
     let got = match run_in(legal.view(), &[], 100_000, alloc).expect("the evaluator models it") {
         Outcome::Returned(v) => match v.first() {
@@ -143,7 +143,7 @@ fn wide_cast_and_reduce_sum() {
     let addr = b.slot_addr(slot);
     for i in 0..32u32 {
         let v = b.iconst(Ty::I16, u128::from(i + 1));
-        b.store(Flags::NONE, v, addr, (i * 2) as i32, MemAttrs::aligned(1));
+        b.store(Flags::NONE, v, addr, i32::try_from(i * 2).expect("lane offset"), MemAttrs::aligned(1));
     }
     let init = b.iconst(Ty::I32, 100);
     let sum = {

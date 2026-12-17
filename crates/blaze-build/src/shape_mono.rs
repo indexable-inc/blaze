@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(first, table.push_lowered(ARM, f.verified(), deps, original));
         assert_ne!(first, table.push_lowered(ARM, f.verified(), different, original));
         let mut other_abi = f.view().to_func_in(alloc);
-        other_abi.sigs[0].conv = Conv::PreserveMost as u8;
+        other_abi.sigs[0].conv = (0..=u8::MAX).find(|&tag| Conv::from_byte(tag) == Some(Conv::PreserveMost)).unwrap();
         let other_abi = blaze_lir::VerifiedFunc::new(other_abi).unwrap();
         assert_ne!(first, table.push_lowered(ARM, other_abi.verified(), deps, original));
         let mut changed = f.view().to_func_in(alloc);

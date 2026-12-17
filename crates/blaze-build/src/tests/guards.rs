@@ -53,7 +53,7 @@ fn bump(b: &mut BodyBuf, n: PatId) -> ExprId {
 /// `match <scrutinee> { <pat> if <guard> => <taken>, _ => 0 }`.
 fn guarded(b: &mut BodyBuf, scrutinee: ExprId, pat: PatId, guard: ExprId, taken: ExprId) -> ExprId {
     let (wild, zero) = (b.pat(Pat::Wild), b.int(0, None));
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat, guard: Some(guard), body: taken });
         b.arms.0.push(Arm { pat: wild, guard: None, body: zero });
@@ -196,7 +196,7 @@ fn seventy_flat_alternatives_reach_the_last_in_guarded_match_and_if_let() {
     w.func(1, "main", &[], U32);
     for if_let in [false, true] {
         let mut b = BodyBuf::new();
-        let alts: [PatId; 70] = core::array::from_fn(|n| b.pat_int(n as u128));
+        let alts: [PatId; 70] = core::array::from_fn(|n| b.pat_int(u128::try_from(n).expect("fixture index")));
         let pat = or(&mut b, &alts);
         let scrutinee = b.int(69, SU32);
         let taken = b.int(42, SU32);
@@ -255,7 +255,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         };
         let path_expr = g_lit(&mut b, 5);
         let err_path = b.path("ErrVal");
-        let fstart = b.field_inits.0.len() as u32;
+        let fstart = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of("path"), expr: path_expr });
             b.field_inits.0.push(FieldInit { name: Name::of("kind"), expr: kind_expr });
@@ -273,7 +273,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         let inner_wild = b.pat(Pat::Wild);
         let t_lit = b.e(Expr::Lit(Lit::Bool(true)));
         let f_lit = b.e(Expr::Lit(Lit::Bool(false)));
-        let inner_start = b.arms.0.len() as u32;
+        let inner_start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: nf_pat, guard: None, body: t_lit });
             b.arms.0.push(Arm { pat: inner_wild, guard: None, body: f_lit });
@@ -291,7 +291,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         let pat3 = b.pat(Pat::Path(ok_path));
         let body3 = b.int(30, SU32);
 
-        let outer_start = b.arms.0.len() as u32;
+        let outer_start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
             b.arms.0.push(Arm { pat: pat2, guard: None, body: body2 });
@@ -336,7 +336,8 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
             }
             fns.push((MAIN, None, &main));
             DROPPED.with(|d| d.borrow_mut().clear());
-            let out = run_native_with(&[(G_DROP, host_g_drop as usize as u64)], &fns) as u32;
+            let host = [(G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop))];
+            let out = u32::try_from(run_native_with(&host, &fns) & u64::from(u32::MAX)).expect("low word");
             let seen = DROPPED.with(|d| d.borrow().clone());
             return (out, seen);
         }

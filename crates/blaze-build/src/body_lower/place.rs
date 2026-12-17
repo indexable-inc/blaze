@@ -322,8 +322,8 @@ mod tests {
         let mut nodes = [PNode::Bool; 301];
         let mut fields = [PTy(0); 300];
         for (i, field) in fields.iter_mut().enumerate() {
-            *field = PTy(i as u32);
-            nodes[i + 1] = PNode::Tuple(blaze_typeck::List { start: i as u32, len: 1 });
+            *field = PTy(u32::try_from(i).unwrap());
+            nodes[i + 1] = PNode::Tuple(blaze_typeck::List { start: u32::try_from(i).unwrap(), len: 1 });
         }
         let root = PTy(300);
         let view = PTys::flat(&nodes, &fields);

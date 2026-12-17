@@ -9,10 +9,9 @@
 //! - [`Mounts::resolve`] maps spellings to a root and a canonical path, and refuses an escape.
 
 use core::fmt;
-use std::{string::String, vec::Vec as StdVec};
 
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::{
@@ -70,11 +69,11 @@ enum Kind {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum RootsBroken {
     /// An entry the model refuses was accepted.
-    Admitted { path: String },
+    Admitted { path: &'static str },
     /// An entry the model admits was refused, or refused for another reason or entry.
-    Refused { expected: Option<(String, &'static str)>, got: Option<(String, &'static str)> },
+    Refused { expected: Option<(&'static str, &'static str)>, got: (String<Alloc<'static>>, &'static str) },
     /// A path seen two ways was accepted.
-    MovedMissed { path: String },
+    MovedMissed { path: &'static str },
     /// The checked entries are not the model's sorted set.
     Entries,
     /// Two orders of one run's sights gave two digests.
@@ -120,27 +119,27 @@ fn seen_of(tape: &Tape) -> Seen {
     }
 }
 
+fn harness(error: impl fmt::Debug) -> Broken<RootsBroken> {
+    Broken::Harness(blaze_own::format_in!(heap(), "{error:?}").as_str().into())
+}
+
 fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broken<RootsBroken>> {
     let globs = [Glob::new("src/**").unwrap(), Glob::new("build.rs").unwrap(), Glob::new("abi/*.json").unwrap()];
-    let kinds = tape.vec(1..=3, "roots", |t| match t.int_in(0u8..=2, "kind") {
+    let mut kinds = tape.vec(1..=3, "roots", |t| match t.int_in(0u8..=2, "kind") {
         0 => Kind::Tree,
         1 => Kind::Package,
         _ => Kind::Output,
     });
     // At most one output: a second is a package.
     let mut seen_output = false;
-    let kinds: StdVec<Kind> = kinds
-        .into_iter()
-        .map(|kind| match kind {
-            Kind::Output if seen_output => Kind::Package,
-            Kind::Output => {
-                seen_output = true;
-                Kind::Output
-            }
-            other => other,
-        })
-        .collect();
-    let root_list: StdVec<Root<'_>> = kinds
+    for kind in &mut kinds {
+        match *kind {
+            Kind::Output if seen_output => *kind = Kind::Package,
+            Kind::Output => seen_output = true,
+            Kind::Tree | Kind::Package => {}
+        }
+    }
+    let root_list = kinds
         .iter()
         .map(|kind| Root {
             name: "drawn",
@@ -150,8 +149,8 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
                 Kind::Output => RootKind::Output,
             },
         })
-        .collect();
-    let roots = Roots::new(&root_list).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
+        .collect_in(heap());
+    let roots = Roots::new(root_list.as_slice()).map_err(harness)?;
     let reads = tape.vec(0..=8, "reads", |t| {
         let root = u16::from(t.int_in(0u8..=3, "root"));
         let path = PATHS[t.index(PATHS.len(), "path")];
@@ -181,30 +180,24 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
             }
         }
     };
-    let expected_refusal = reads.iter().find_map(|&(root, path, seen)| admits(root, path, seen).err().map(|why| (String::from(path), why)));
-    let mut set: StdVec<(u16, &str, Seen)> = reads.clone();
-    set.sort_by(|a, b| (a.0, a.1.as_bytes()).cmp(&(b.0, b.1.as_bytes())));
+    let expected_refusal = reads.iter().find_map(|&(root, path, seen)| admits(root, path, seen).err().map(|why| (path, why)));
+    let mut set = reads.iter().copied().collect_in(heap());
+    set.sort_unstable_by_key(|&(root, path, _)| (root, path.as_bytes()));
     // Two sights of one path agree when equal, or when one lists the directory the other saw.
     let agree = |a: Seen, b: Seen| a == b || matches!((a, b), (Seen::Listing { .. }, Seen::Dir) | (Seen::Dir, Seen::Listing { .. }));
     let moved = set
         .iter()
         .enumerate()
         .find(|&(at, a)| set[..at].iter().any(|b| b.0 == a.0 && b.1 == a.1 && !agree(a.2, b.2)))
-        .map(|(_, a)| String::from(a.1));
+        .map(|(_, a)| a.1);
     let mut list = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc: heap() });
     for &(root, path, seen) in &reads {
-        list.push(RootId(root), RelPath::new(path, 4096).unwrap(), seen).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
+        list.push(RootId(root), RelPath::new(path, 4096).unwrap(), seen).map_err(harness)?;
     }
     let got = list.under_planted(&roots, plant);
-    match (expected_refusal, &moved, got) {
-        (Some(expected), _, Err(refused)) => {
-            let got = (String::from(refused.entry().path.as_str()), why_name(refused.why()));
-            if got != expected {
-                return Err(Broken::Oracle(RootsBroken::Refused { expected: Some(expected), got: Some(got) }));
-            }
-        }
+    match (expected_refusal, moved, got) {
         (Some((path, _)), _, Ok(_)) => return Err(Broken::Oracle(RootsBroken::Admitted { path })),
-        (None, Some(path), Ok(_)) => return Err(Broken::Oracle(RootsBroken::MovedMissed { path: path.clone() })),
+        (None, Some(path), Ok(_)) => return Err(Broken::Oracle(RootsBroken::MovedMissed { path })),
         (None, Some(_), Err(refused)) if matches!(refused.why(), Outside::Moved { .. }) => {
             let returned = refused.into_list();
             for &(root, path, seen) in &reads {
@@ -215,26 +208,29 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
                 }
             }
         }
-        (None, _, Err(refused)) => {
-            let got = Some((String::from(refused.entry().path.as_str()), why_name(refused.why())));
-            return Err(Broken::Oracle(RootsBroken::Refused { expected: None, got }));
+        (expected, _, Err(refused)) => {
+            let path = refused.entry().path.as_str();
+            let why = why_name(refused.why());
+            if expected != Some((path, why)) {
+                let got = (String::from_str_in(path, heap()), why);
+                return Err(Broken::Oracle(RootsBroken::Refused { expected, got }));
+            }
         }
         (None, None, Ok(checked)) => {
             // A listing covers a sight of the same directory; then each path once.
-            let listed: StdVec<(u16, &str)> = set.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1)).collect();
+            let listed = set.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1)).collect_in(heap());
             set.retain(|e| e.2 != Seen::Dir || !listed.contains(&(e.0, e.1)));
             set.dedup();
-            let entries: StdVec<(u16, String, Seen)> = checked.entries().map(|e| (e.root.0, String::from(e.path.as_str()), e.seen)).collect();
-            let model: StdVec<(u16, String, Seen)> = set.iter().map(|&(r, p, s)| (r, String::from(p), s)).collect();
-            if entries != model {
+            let entries = checked.entries().map(|e| (e.root.0, e.path.as_str(), e.seen));
+            if !entries.eq(set.iter().copied()) {
                 return Err(Broken::Oracle(RootsBroken::Entries));
             }
             // The same sights pushed in reverse give the same digest.
             let mut again = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc: heap() });
             for &(root, path, seen) in reads.iter().rev() {
-                again.push(RootId(root), RelPath::new(path, 4096).unwrap(), seen).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
+                again.push(RootId(root), RelPath::new(path, 4096).unwrap(), seen).map_err(harness)?;
             }
-            let again = again.under(&roots).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
+            let again = again.under(&roots).map_err(harness)?;
             if again.digest() != checked.digest() {
                 return Err(Broken::Oracle(RootsBroken::Digest));
             }

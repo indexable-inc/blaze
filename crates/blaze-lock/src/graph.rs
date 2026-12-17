@@ -299,7 +299,8 @@ mod tests {
             let row = WaitRow {
                 thread: 1, span: 0, since_ns: 0, deadline_ns: None, on, holder: None, site: None,
             };
-            core::mem::forget(register_lock(&meta, row));
+            // Model an abandoned token. Only Meta::drop may retire this row.
+            let _abandoned = core::mem::ManuallyDrop::new(register_lock(&meta, row));
             for mark in [2, 0, 3, 1] {
                 meta.graph.publish(&meta, mark);
                 snapshot_into(&mut rows).unwrap();

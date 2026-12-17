@@ -2,7 +2,7 @@
 //! reference evaluator where it models the operations, and read back from the function where
 //! it does not (memory intrinsics, atomics, flags, data).
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::eval::{Outcome, Val, run_in};
@@ -512,14 +512,15 @@ fn caller_location_is_a_row_of_source_positions() {
     let relocs = view.data_relocs_of(DataId(1));
     assert_eq!(relocs.len(), 1, "the filename's address: {text}");
     let row = view.data_bytes_of(DataId(1));
-    let f_at = relocs[0].offset as usize;
+    let f_at = usize::try_from(relocs[0].offset).expect("filename offset");
     assert_eq!(&row[f_at + 8..f_at + 16], &11u64.to_le_bytes(), "the path's length after its address: {text}");
     let positions = view.data_positions_of(DataId(1));
-    let fields: std::vec::Vec<_> = positions.iter().map(|p| (p.item_key(), p.site, blaze_lir::PositionField::from_word(p.field))).collect();
+    let fields: alloc::vec::Vec<_> = positions.iter().map(|p| (p.item_key(), p.site, blaze_lir::PositionField::from_word(p.field))).collect();
     assert_eq!(fields.len(), 2, "{text}");
     assert!(fields.contains(&(9, 30, Some(blaze_lir::PositionField::Line))) && fields.contains(&(9, 30, Some(blaze_lir::PositionField::Col))), "{text}");
     for p in positions {
-        assert_eq!(&row[p.offset as usize..p.offset as usize + 4], &[0; 4], "no absolute line or column in the row: {text}");
+        let at = usize::try_from(p.offset).expect("position offset");
+        assert_eq!(&row[at..at + 4], &[0; 4], "no absolute line or column in the row: {text}");
     }
     let bad = env.w.strukt(0, &[F::Leaf(U32)], ReprAttrs::RUST);
     let bad_ty = env.g.adt(bad, &[]);
@@ -541,7 +542,7 @@ fn three_way_compare_orders_by_the_types_signedness() {
     let cases: &[(PNode, u128, u128, u128)] = &[
         (I32, 0xffff_ffff, 1, LESS),
         (U32, 0xffff_ffff, 1, 1),
-        (PNode::Char, 'a' as u128, 'a' as u128, 0),
+        (PNode::Char, u128::from(b'a'), u128::from(b'a'), 0),
         (I8, 0x80, 0x7f, LESS),
         (U8, 3, 3, 0),
         (U64, 2, 7, LESS),
@@ -697,7 +698,7 @@ fn float_to_int_unchecked_truncates_toward_zero() {
         (f64_, Ty::F64, d(-1.5), i64_, Ty::I64, u128::from(u64::MAX)),
         (f64_, Ty::F64, d(4_294_967_295.75), U32, Ty::I32, 0xffff_ffff),
         (f64_, Ty::F64, d(1e20), u128_, Ty::I128, 100_000_000_000_000_000_000),
-        (f64_, Ty::F64, d(-(2f64.powi(100))), i128_, Ty::I128, (-(1i128 << 100)) as u128),
+        (f64_, Ty::F64, d(-(2f64.powi(100))), i128_, Ty::I128, (-(1i128 << 100)).cast_unsigned()),
     ];
     for &(fl, fty, x, int, ity, want) in cases {
         let mut env = Env::new();
@@ -903,8 +904,8 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
         let fields = env.g.t.intern_list(&[i32_; 35]).unwrap();
         env.g.n(PNode::Record(schema, fields))
     };
-    let left_names = core::array::from_fn(|i| Name(((i * 19) % 35) as u64 + 1));
-    let mut right_names = core::array::from_fn(|i| Name(((i * 23) % 35) as u64 + 100));
+    let left_names = core::array::from_fn(|i| Name(u64::try_from((i * 19) % 35).expect("name index") + 1));
+    let mut right_names = core::array::from_fn(|i| Name(u64::try_from((i * 23) % 35).expect("name index") + 100));
     let left = wide(&mut env, &left_names);
     let right = wide(&mut env, &right_names);
     right_names[34] = left_names[29];

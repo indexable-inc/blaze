@@ -115,7 +115,7 @@ fn built(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Built<Global> {
 fn instance(built: &Built<Global>, view: &View<'_>, r: RefId, text: &str) -> Instance {
     let rec = view.reference(r);
     assert!(matches!(RefKind::from_word(rec.kind), Some(RefKind::Func)), "{r} is not a function reference:\n{text}");
-    *built.refs.get(rec.place as usize).unwrap_or_else(|| panic!("{r} names place {} past `Built::refs`:\n{text}", rec.place))
+    *built.refs.get(crate::u32_to_usize(rec.place)).unwrap_or_else(|| panic!("{r} names place {} past `Built::refs`:\n{text}", rec.place))
 }
 
 /// The item a function reference `r` names, through `Built::refs`.
@@ -165,7 +165,7 @@ fn edges(built: &Built<Global>) -> Edges {
     let mut normal_drops: Vec<u32, Global> = Vec::new_in(Global);
     let mut callees: Vec<ItemKey, Global> = Vec::new_in(Global);
     for n in 0..view.blocks() {
-        let block = Block(n as u32);
+        let block = Block(u32::try_from(n).expect("fixture index"));
         let kind = view.block_kind(block);
         for at in view.block(block) {
             let op = view.op(at);
@@ -242,7 +242,7 @@ fn edges(built: &Built<Global>) -> Edges {
         }
     }
     for n in 0..view.blocks() {
-        let block = Block(n as u32);
+        let block = Block(u32::try_from(n).expect("fixture index"));
         if view.block_kind(block) == BlockKind::Cleanup {
             let from = landings.iter().filter(|l| l.pad == block).count();
             assert_eq!(from, 1, "cleanup {block} is the landing block of {from} invokes, not one:\n{text}");
@@ -255,7 +255,7 @@ fn edges(built: &Built<Global>) -> Edges {
 fn lands(built: &Built<Global>) -> bool {
     let view = built.func.view();
     let invokes = (0..view.len()).any(|at| matches!(view.op(at), Op::Invoke | Op::InvokeIndirect));
-    let pads = (0..view.blocks()).any(|n| view.block_kind(Block(n as u32)).is_landing());
+    let pads = (0..view.blocks()).any(|n| view.block_kind(Block(u32::try_from(n).expect("fixture index"))).is_landing());
     invokes || pads
 }
 
@@ -435,7 +435,7 @@ fn k_lit(b: &mut BodyBuf, v: u128) -> ExprId {
 /// `name { fields.. }`, with `..base` when given.
 fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
     let path = b.path(name);
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
     for &(n, expr) in fields {
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of(n), expr });
@@ -445,7 +445,7 @@ fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Opti
         Some(x) => blaze_typeck::StructBase::Expr(x),
         None => blaze_typeck::StructBase::None,
     };
-    b.e(Expr::Struct { path, fields: List { start, len: fields.len() as u32 }, base })
+    b.e(Expr::Struct { path, fields: List { start, len: u32::try_from(fields.len()).expect("fixture index") }, base })
 }
 
 /// `main` from `root` in `w`, built and verified, with the ground table it built over.

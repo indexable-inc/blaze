@@ -534,7 +534,7 @@ mod tests {
             blaze_toolchain::shelf::ShelfAt::Elsewhere
         }
         fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
-            Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
+            Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| u64::try_from(b.as_ref().len()).expect("fixture length")))
         }
         fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
             self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
@@ -560,7 +560,7 @@ mod tests {
             dir: "",
             role,
             pack_kind: 3,
-            pack_len: pack.len() as u64,
+            pack_len: u64::try_from(pack.len()).expect("fixture length"),
             pack: pack_digest,
         };
         let crates = [

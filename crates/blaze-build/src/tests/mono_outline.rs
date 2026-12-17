@@ -65,7 +65,7 @@ fn tracked_generic_outline_forwards_the_inherited_location() {
             }
             let mut operands = view.operands(inst);
             let reference = view.reference(operands.reference());
-            if built.refs.get(reference.place as usize)?.item != callee {
+            if built.refs.get(crate::u32_to_usize(reference.place))?.item != callee {
                 return None;
             }
             let sig = view.sig(operands.sig());
@@ -78,7 +78,7 @@ fn tracked_generic_outline_forwards_the_inherited_location() {
             Some(operands.values().0)
         }).expect("direct call to the expected callee");
         assert_eq!(args.len(), 2);
-        assert_eq!(args[1], location as u32);
+        assert_eq!(args[1], u32::try_from(location).expect("fixture index"));
     }
 
     let heap = blaze_own::testing::heap().alloc();
@@ -354,7 +354,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
         let make_wrap = |mb: &mut BodyBuf, name: &str, v: u128| {
             let path = mb.path(name);
             let val = mb.int(v, None);
-            let start = mb.field_inits.0.len() as u32;
+            let start = u32::try_from(mb.field_inits.0.len()).expect("fixture index");
             with alloc = blaze_own::testing::heap().alloc() {
                 mb.field_inits.0.push(FieldInit { name: Name::of("v"), expr: val });
             }
@@ -414,11 +414,11 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
         let args_c = ground.intern_list(&[g_c]).unwrap();
 
         let host = [
-            (G_DROP, host_g_drop as *const () as usize as u64),
-            (WRAP_A_DROP, host_wrap_a_drop as *const () as usize as u64),
-            (WRAP_B_DROP, host_wrap_b_drop as *const () as usize as u64),
-            (WRAP_C_DROP, host_wrap_c_drop as *const () as usize as u64),
-            (EXTRACT_FN, host_extract_tag as *const () as usize as u64),
+            (G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop)),
+            (WRAP_A_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_wrap_a_drop)),
+            (WRAP_B_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_wrap_b_drop)),
+            (WRAP_C_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_wrap_c_drop)),
+            (EXTRACT_FN, crate::tests::host_address::<extern "C" fn(_) -> _>(host_extract_tag)),
         ];
         DROPPED.with(|d| d.borrow_mut().clear());
         let ret = run_native_with(
@@ -436,7 +436,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
                 (MAIN, None, &main_built),
             ],
         );
-        assert_eq!(ret as i32, 204, "outlined generic execution must return exact sum 47 + 68 + 89 = 204");
+        assert_eq!(blaze_own::blaze_int::Cast::<u64, i32>::truncate(ret), 204, "outlined generic execution must return exact sum 47 + 68 + 89 = 204");
         let drops = DROPPED.with(|d| d.borrow().clone());
         assert_eq!(
             drops.as_slice(),
@@ -528,7 +528,7 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
 
     // Hot path executes without touching cold path and returns `x = 77`.
     let res = super::one(&b1, &[blaze_lir::eval::Val::Int(77), blaze_lir::eval::Val::Int(2), blaze_lir::eval::Val::Int(10)]);
-    assert_eq!(res as i32, 77);
+    assert_eq!(blaze_own::blaze_int::Cast::<u128, i32>::truncate(res), 77);
 }
 
 /// Negative soundness tests:

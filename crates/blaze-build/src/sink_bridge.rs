@@ -866,7 +866,7 @@ mod tests {
                     region_alloc: false,
                 });
                 builder.places.push(Place {
-                    local: Local(index as u32),
+                    local: Local(u32::try_from(index).unwrap()),
                     ty,
                     parent: None,
                     projection: None,
@@ -1192,7 +1192,7 @@ mod tests {
         )
         .expect("emit rich XOR directly");
         assert_eq!(rich_cold.stats.lir_op_allocs, 0);
-        assert_eq!(rich_cold.stats.lir_ops_streamed as usize, rich.view().len());
+        assert_eq!(usize::try_from(rich_cold.stats.lir_ops_streamed).unwrap(), rich.view().len());
         let cold = seal(rich_cold.emitted).expect("seal direct XOR");
 
         let folded = aegraph_optimize(rich.view(), AegraphOpts::new(true), alloc)
@@ -1217,7 +1217,7 @@ mod tests {
 
         blaze_sim::controls(Config::cases(128), |tape: &Tape, plant: BridgePlant| {
             let input = tape.int_in(-1_000_000_i64..=1_000_000, "input");
-            let input_bits = u128::from(input as u64);
+            let input_bits = u128::from(input.cast_unsigned());
             let lir = run_in(optimized.view(), &[Val::Int(input_bits)], 64, alloc)
                 .expect("interpret optimized LIR");
             let LirOutcome::Returned(values) = lir else {
@@ -1226,7 +1226,7 @@ mod tests {
             let [Val::Int(bits)] = &values[..] else {
                 panic!("XOR fixture must return one integer")
             };
-            let mut hot_lir = *bits as u64 as i64;
+            let mut hot_lir = blaze_own::blaze_int::Cast::<u128, i64>::truncate(*bits);
             if plant.has(BridgePlant::CorruptHotResult) {
                 hot_lir ^= 1;
             }
@@ -1239,7 +1239,7 @@ mod tests {
             let [Val::Int(bits)] = &rich_values[..] else {
                 panic!("rich XOR fixture must return one integer");
             };
-            let rich_lir = *bits as u64 as i64;
+            let rich_lir = blaze_own::blaze_int::Cast::<u128, i64>::truncate(*bits);
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             let rich_native = (
                 call_rich_fixture(&rich_native.0, input),
@@ -1268,7 +1268,7 @@ mod tests {
         assert!(!code.is_x86_64);
         assert!(code.relocs.is_empty() && code.relro.is_empty() && code.traps.is_empty());
         assert!(code.position_slots.is_empty());
-        assert!(u64::from(code.frame) + 16 <= blaze_launch_rt::sys::page().unwrap() as u64);
+        assert!(u64::from(code.frame) + 16 <= u64::try_from(blaze_launch_rt::sys::page().unwrap()).unwrap());
         blaze_launch_rt::exec::Executable::new(&code.code, 0).expect("map XOR fixture")
     }
 

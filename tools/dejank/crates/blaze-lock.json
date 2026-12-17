@@ -1,6 +1,8 @@
 {
   "crate": "blaze-lock",
   "status": "clean",
+  "lane": "H463",
+  "edition_2026_11_ready": false,
   "wave": 6,
   "last_pr": 4126,
   "fixed": [
@@ -85,6 +87,18 @@
         "crates/blaze-lock/src/lib.rs",
         "crates/blaze-lock/src/stall.rs"
       ]
+    },
+    {
+      "lane": "H463",
+      "severity": "P2",
+      "summary": "Remove mem::forget and replace private raw reader and writer guard dereferencing with get and get_mut.",
+      "mechanism": "Use blaze_own::LinearGuard for the waiter count, exclusive owner stamp and raw reacquisition. Dismiss each guard only when the corresponding handoff succeeds. The graph test deliberately leaves a token in ManuallyDrop so Meta retirement alone removes the row.",
+      "files": [
+        "crates/blaze-lock/src/graph.rs",
+        "crates/blaze-lock/src/lib.rs",
+        "crates/blaze-lock/src/raw.rs",
+        "crates/blaze-lock/src/raw/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -104,6 +118,7 @@
     "H325 reviewed the six safety rules across five production files. Unsafe scopes remain confined to lock and page primitives. Stall output uses a total sort. No wire parsing, float calculations or remaining requested Stage-0 calls found. The PageVec test checks rejection before mapping or insertion. On clockless targets the timed wait test checks expiration under contention and immediate acquisition once released. No compilation or tests ran.",
     "H353 reviewed production source only. Migrated the wait graph walk path to a guarded cap::Vec in stall.rs. The returned stalls, deadlock cycles and caller-owned snapshot keep their public vector types. Replaced five pointer casts in lib.rs and pool.rs with from_ref and addr. No compilation or tests ran.",
     "H393 kept graph::snapshot_into, stall::analyze_in and Stall::Deadlock.cycle vector types for blaze-core/src/lock_tests.rs. No macros, allow attributes or blaze-std dependency. Static review only.",
-    "H425 source audit only. blaze-core lock_tests names the snapshot and stall result vector types. Preserved those APIs and the public deadlock cycle. The private walk uses cap::Vec. No macro_rules! or CompletionV1."
+    "H425 source audit only. blaze-core lock_tests names the snapshot and stall result vector types. Preserved those APIs and the public deadlock cycle. The private walk uses cap::Vec. No macro_rules! or CompletionV1.",
+    "H463 static audit. No numeric or pointer casts, macro_rules!, allow attributes or mem::forget remain. Scoped expect(unsafe_code) is recognized by blaze-lint. The four public guards still implement Deref and three implement DerefMut, including the Guard required by blaze_hash::shared::ShardLock. Hosted unwind builds need Rust std::thread::panicking and tests need Rust threads, synchronization, collections and catch_unwind. The manifest has only workspace dependencies and no std feature. No builds or tests ran."
   ]
 }

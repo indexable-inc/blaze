@@ -48,7 +48,7 @@ fn conditional_partial_move_flags_the_moved_field() {
     assert_eq!(switches.count(), 2, "one branch on cond and one on the drop flag");
     let drops = (0..view.len()).filter(|&at| {
         view.op(at) == Op::Call
-            && stage.refs[view.reference(view.operands(at).reference()).place as usize].item == DROP_IN_PLACE
+            && stage.refs[crate::u32_to_usize(view.reference(view.operands(at).reference()).place)].item == DROP_IN_PLACE
     });
     assert_eq!(drops.count(), 2, "guarded drop of pair.0 and unconditional drop of pair.1");
 }
@@ -75,7 +75,7 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
 
         let stage = compare(&world, &body, root);
         let view = stage.lir.view();
-        let cleanup = (0..view.blocks()).any(|n| view.block_kind(Block(n as u32)) == BlockKind::Cleanup);
+        let cleanup = (0..view.blocks()).any(|n| view.block_kind(Block(u32::try_from(n).expect("fixture fits u32"))) == BlockKind::Cleanup);
         assert_eq!(cleanup, panic == crate::Panic::Unwind);
         if cleanup {
             assert_cold_cleanup(&world, &body, root, view);
@@ -89,7 +89,7 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
                     return None;
                 }
                 let mut args = view.operands(at);
-                if stage.refs[view.reference(args.reference()).place as usize].item != DROP_IN_PLACE {
+                if stage.refs[crate::u32_to_usize(view.reference(args.reference()).place)].item != DROP_IN_PLACE {
                     return None;
                 }
                 let _sig = args.sig();

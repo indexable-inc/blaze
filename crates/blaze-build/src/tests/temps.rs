@@ -167,7 +167,7 @@ fn borrowed_temporaries_drop_at_their_statements_end_in_reverse() {
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
-            &[(G_DROP, host_g_drop as usize as u64), (PEEK, host_peek as usize as u64)],
+            &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop)), (PEEK, host_address::<extern "C" fn(_) -> _>(host_peek))],
             &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)],
         );
         let seen = DROPPED.with(|d| d.borrow().clone());
@@ -258,7 +258,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
     let arm0 = b.int(0, None);
     let wild = b.pat(Pat::Wild);
     let p10 = peek_of(&mut b, 10);
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: pat8, guard: Some(g9), body: arm0 });
         b.arms.0.push(Arm { pat: wild, guard: None, body: p10 });
@@ -321,7 +321,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
-            &[(G_DROP, host_g_drop as usize as u64), (PEEK, host_peek as usize as u64)],
+            &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop)), (PEEK, host_address::<extern "C" fn(_) -> _>(host_peek))],
             &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)],
         );
         let seen = DROPPED.with(|d| d.borrow().clone());

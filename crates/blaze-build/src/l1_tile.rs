@@ -166,7 +166,7 @@ mod tests {
     fn reset_reuses_the_entire_primary() {
         let mut tile = L1TileArena::new();
         let base = tile.primary.base;
-        assert_eq!(base.as_ptr() as usize % L1_TILE_ALIGN, 0);
+        assert_eq!(base.as_ptr().addr() % L1_TILE_ALIGN, 0);
         let full = Layout::from_size_align(L1_TILE_BYTES, L1_TILE_ALIGN).unwrap();
         for _ in 0..1024 {
             let block = tile.allocate(full).unwrap();
@@ -182,7 +182,7 @@ mod tests {
         let words = Bump::of(&tile).alloc_slice_copy(&[7u64, 13]);
         let big = Layout::from_size_align(L1_TILE_BYTES + 1, 4096).unwrap();
         let first = tile.allocate_zeroed(big).unwrap();
-        assert_eq!(first.cast::<u8>().as_ptr() as usize % 4096, 0);
+        assert_eq!(first.cast::<u8>().as_ptr().addr() % 4096, 0);
         // SAFETY: allocate_zeroed granted this whole block, initialized and exclusive.
         // Keep it borrowed through metadata growth, ending the borrow before reset.
         #[expect(unsafe_code, reason = "borrow the exclusive initialized allocation before arena reset")]
@@ -207,7 +207,7 @@ mod tests {
         let empty = Layout::from_size_align(0, 4096).unwrap();
         let block = tile.allocate(empty).unwrap();
         assert_eq!(block.len(), 0);
-        assert_eq!(block.cast::<u8>().as_ptr() as usize % 4096, 0);
+        assert_eq!(block.cast::<u8>().as_ptr().addr() % 4096, 0);
         assert_eq!(tile.primary.used.get(), 0);
         assert!(tile.overflow.borrow().is_empty());
     }

@@ -150,16 +150,18 @@ mod threads {
             for at in 0..EACH {
                 if at % 4 == 0 {
                     let mut held = shared.write();
-                    held.0 += 1;
-                    held.1 += 1;
+                    let pair = held.get_mut();
+                    pair.0 += 1;
+                    pair.1 += 1;
                 } else {
                     let held = shared.read();
-                    assert_eq!(held.0, held.1, "a read saw half a write");
+                    let pair = held.get();
+                    assert_eq!(pair.0, pair.1, "a read saw half a write");
                 }
             }
         });
         let held = pair.read();
-        assert_eq!(*held, (THREADS * EACH / 4, THREADS * EACH / 4));
+        assert_eq!(*held.get(), (THREADS * EACH / 4, THREADS * EACH / 4));
     }
 
     /// A waiter on the condition sees each value a notifier sets under the lock, in turn.

@@ -2,7 +2,7 @@ mod dense;
 mod scheduler;
 mod shards;
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_ids::ContentId;
 use blaze_sim::Config;
@@ -256,7 +256,7 @@ fn reopening_refuses_invalid_spans_and_dangling_targets_in_each_edge_column() {
         (emit.consts.as_bytes(), 0),
         (emit.air_deps.as_bytes(), 0),
     ] {
-        let offset = column.as_ptr() as usize - bytes.as_ptr() as usize + field;
+        let offset = column.as_ptr().addr() - bytes.as_ptr().addr() + field;
         let mut changed = bytes.to_vec_in(Global);
         changed[offset..offset + 4].fill(0xff);
         seal_frame(&mut changed, TAG).unwrap();

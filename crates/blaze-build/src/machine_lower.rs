@@ -510,7 +510,7 @@ mod tests {
                 (param, ty, LocalKind::Param(0)),
             ] {
                 let ty = body.tys.push(portable);
-                let local = Local(body.locals.len() as u32);
+                let local = Local(u32::try_from(body.locals.len()).unwrap());
                 body.locals.push(LocalDecl {
                     ty, kind, mutable: false, drop_context: None, region_alloc: false,
                 });
@@ -554,7 +554,7 @@ mod tests {
         let mut air = test_air(unit, receiver, PortableTy::RawMut(AirTy(0)), alloc);
         let body = &mut air.builder;
         with alloc = alloc {
-            let callee_id = CalleeId(body.callees.len() as u32);
+            let callee_id = CalleeId(u32::try_from(body.callees.len()).unwrap());
             body.callees.push(Callee::Method { item: ItemId(0), args: Range { start: 0, end: 0 } });
             body.operands.push(Operand::Copy(PlaceId(1)));
             append(

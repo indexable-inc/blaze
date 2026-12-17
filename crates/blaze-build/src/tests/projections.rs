@@ -79,7 +79,7 @@ fn a_projection_in_a_signature_a_local_and_a_field_is_normalized() {
     let x_e = b.local(x);
     let one_ = b.local(wp);
     let path = b.path("Holder");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("v"), expr: x_e });
         b.field_inits.0.push(FieldInit { name: Name::of("k"), expr: one_ });
@@ -98,7 +98,7 @@ fn a_projection_in_a_signature_a_local_and_a_field_is_normalized() {
     let mut m = BodyBuf::new();
     let path = m.path("Wrap");
     let n = m.int(1, Some(IntSuffix::Uint(UintTy::U8)));
-    let start = m.field_inits.0.len() as u32;
+    let start = u32::try_from(m.field_inits.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         m.field_inits.0.push(FieldInit { name: Name::of("n"), expr: n });
     }

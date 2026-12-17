@@ -1,4 +1,4 @@
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_ids::ContentId;
 use blaze_ids::extent::{ExtentManifestMode, ManifestHeader, ManifestRole, UnifiedExtentManifest};

@@ -5,8 +5,8 @@ use core::fmt::Write;
 
 use blaze_own::FixedString;
 use blaze_typeck::{
-    Adt, AdtKind, ExprId, FmtTrait, ItemKey, LangItem, Mutbl, Name, PTy, PTys, PatId,
-    PortableTys, RecordSchema,
+    Adt, AdtKind, AliasDef, BlazeEdition, ExprId, FmtTrait, ItemKey, LangItem, Mutbl, Name,
+    PNode, PTy, PTys, PatId, PortableTys, RecordSchema, comptime_types::ComptimeAlias,
 };
 
 use super::{ComptimeTypes, Entry};
@@ -20,6 +20,31 @@ use crate::{
     StateShape, StaticItem, UbChecks, UsingCapQuery, WitnessBuiltin, data, type_name,
     u32_to_usize, vtable,
 };
+
+impl ComptimeTypes<'_> {
+    /// Answer World::comptime_type_nominal after the world resolves its alias
+    /// to a published item. The portable root may use either known identity.
+    pub fn nominal_alias<'a>(
+        &'a self,
+        item: ItemKey,
+        edition: BlazeEdition,
+        ty: PTy,
+        types: PTys<'a>,
+    ) -> Option<ComptimeAlias<'a>> {
+        let entry = self.get(item)?;
+        let PNode::Adt(head, args) = types.get(ty)? else { return None };
+        if args.len != 0 || !core::ptr::eq(entry, self.get(*head)?) {
+            return None;
+        }
+        Some(ComptimeAlias {
+            table: &self.nominal,
+            key: entry.key,
+            edition: edition.rust(),
+            extensions: edition.default_extensions(),
+            definition: AliasDef { generics: 0, defaults: &[], ty, types },
+        })
+    }
+}
 
 impl Entry {
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {

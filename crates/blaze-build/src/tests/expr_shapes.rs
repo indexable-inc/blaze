@@ -159,7 +159,7 @@ fn a_slice_is_indexed_through_an_explicit_dereference() {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(MAIN, None, &built)]), 2005);
     }
     let _ = built;
@@ -251,7 +251,7 @@ fn an_overloaded_dereference_of_an_unsized_self_passes_the_wide_pointer() {
     assert!(built.refs.iter().any(|r| r.item == BYTES_DEREF), "`deref` is called: {:?}", built.refs);
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(BYTES_DEREF, None, &deref_built), (MAIN, None, &built)]), 31);
     }
     let _ = (built, deref_built);
@@ -336,7 +336,7 @@ fn a_volatile_store_and_load_of_an_aggregate_move_every_byte() {
     assert!(text.matches("volatile").count() >= 6, "three volatile stores and three volatile loads:\n{text}");
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(MAIN, None, &built)]), 7987, "{text}");
     }
     let _ = built;
@@ -366,7 +366,7 @@ fn switch_guarded(b: &mut BodyBuf, y: u128) -> ExprId {
     let taken = b.bin(BinOp::Mul, a_e, ten);
     let (zero1, zero2, n) = (b.pat_int(0), b.pat_int(0), plain(b, "n"));
     let (one_, n_e) = (b.int(1, None), b.local(n));
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: zero1, guard: Some(guard), body: taken });
         b.arms.0.push(Arm { pat: zero2, guard: None, body: one_ });
@@ -398,7 +398,7 @@ fn tested_chain(b: &mut BodyBuf, y: u128) -> ExprId {
     let (hundred, d_e) = (b.int(100, None), b.local(d));
     let taken = b.bin(BinOp::Add, hundred, d_e);
     let (wild, two_) = (b.pat(Pat::Wild), b.int(2, None));
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat, guard: Some(chain), body: taken });
         b.arms.0.push(Arm { pat: wild, guard: None, body: two_ });

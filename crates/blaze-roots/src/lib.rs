@@ -54,9 +54,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod glob;
 mod list;
 mod mounts;

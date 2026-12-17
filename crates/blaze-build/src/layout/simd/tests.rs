@@ -11,7 +11,7 @@
 //! vector, or classifies a vector as a C composite (or a `f32x4` as an HFA of four
 //! registers), fails the second. The size rule is rustc_abi's (layout/simd_rule.rs's doc).
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_own::Alloc;
 use blaze_typeck::{FloatTy, PNode, UintTy};

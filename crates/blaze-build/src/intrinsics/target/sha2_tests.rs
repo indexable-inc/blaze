@@ -10,7 +10,7 @@
 //! `sha256_of_abc_is_the_fips_vector` prints "SHA-256(\"abc\") = ba7816bf...";
 //! `sha512_of_abc_is_the_fips_vector` prints "SHA-512(\"abc\") = ddaf35a1...".
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::eval::{Outcome, Val, run_in};
@@ -44,7 +44,7 @@ fn eval(f: Sha2Fn, ops: &[[u8; 16]]) -> [u64; 2] {
         let addr = b.slot_addr(slot);
         for (i, &byte) in bytes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, v, addr, i as i32, MemAttrs::aligned(0));
+            b.store(Flags::NONE, v, addr, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
         }
         loaded[k] = b.load(f.shape().ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4));
     }
@@ -90,7 +90,7 @@ fn q32(f: Sha2Fn, ops: &[[u32; 4]]) -> [u32; 4] {
         bytes[k] = bytes32(v);
     }
     let [lo, hi] = eval(f, &bytes[..ops.len()]);
-    [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+    [lo, lo >> 32, hi, hi >> 32].map(|word| u32::try_from(word & u64::from(u32::MAX)).expect("low word"))
 }
 
 /// A SHA-512 intrinsic of `uint64x2_t` operands, evaluated.

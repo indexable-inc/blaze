@@ -1560,15 +1560,17 @@ mod tests {
     #[test]
     fn the_row_holds_the_sysroot_and_an_old_manifest_is_refused() {
         let bytes = manifest(ImplicitSysroot::Core);
-        let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("this form opens");
+        let bytes = bytes.as_ref();
+        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("this form opens");
         let row = view.units("aarch64-apple-darwin").expect("the target").next().expect("a unit");
         assert_eq!(row.sysroot, ImplicitSysroot::Core);
-        let mut old = crate::tests::Bytes::copy(&bytes);
+        let mut old = crate::tests::Bytes::copy(bytes);
+        let old = old.as_mut();
         old[..8].copy_from_slice(b"BLZTCH02");
         let body = old.len() - 32;
         let digest = blaze_pack::Blake3::of(&old[..body]).0;
         old[body..].copy_from_slice(&digest);
-        let refused = ToolchainView::open(&old, ToolchainView::id_of_bytes(&old)).err();
+        let refused = ToolchainView::open(old, ToolchainView::id_of_bytes(old)).err();
         assert_eq!(refused, Some(RecordRefused::OldForm { found: *b"BLZTCH02" }));
     }
 }

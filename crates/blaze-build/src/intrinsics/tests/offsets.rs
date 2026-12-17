@@ -13,7 +13,7 @@
 use blaze_lir::func::SlotKind;
 use blaze_lir::{Builder, Flags, Full, Ty};
 use blaze_typeck::{Mutbl, PNode, PTy};
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use super::{Env, ISIZE, U32, eval, func, scalar};
 use crate::intrinsics::{Arg, Call, GenericArg, Which};

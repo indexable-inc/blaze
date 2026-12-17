@@ -505,15 +505,15 @@ fn build_poll_entry<A: Allocator + Copy>(
         }
     }
     let args = cx.ground.intern_list(&[coroutine]).map_err(BuildError::Erasure)?;
-    let mut refs = std::vec::Vec::new_in(alloc);
+    let mut refs = alloc::vec::Vec::new_in(alloc);
     refs.push(Instance { item: items.resume, args });
     Ok(Built {
         func: builder.finish_verified().map_err(BuildError::Lir)?,
         refs,
-        statics: std::vec::Vec::new_in(alloc),
-        thread_locals: std::vec::Vec::new_in(alloc),
-        vtables: std::vec::Vec::new_in(alloc),
-        traps: std::vec::Vec::new_in(alloc),
+        statics: alloc::vec::Vec::new_in(alloc),
+        thread_locals: alloc::vec::Vec::new_in(alloc),
+        vtables: alloc::vec::Vec::new_in(alloc),
+        traps: alloc::vec::Vec::new_in(alloc),
         copy_insts: 0,
     })
 }

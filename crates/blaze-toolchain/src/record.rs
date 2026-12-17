@@ -740,7 +740,8 @@ mod tests {
         let bytes = Bytes::own(write(&[CORE], &[b, a], alloc).expect("two targets"));
         let ordered = Bytes::own(write(&[CORE], &[a, b], alloc).expect("ordered"));
         assert_eq!(bytes.as_ref(), ordered.as_ref());
-        let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("valid");
+        let bytes = bytes.as_ref();
+        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("valid");
         assert_eq!(view.units("a").expect("a").count(), 1);
         assert!(view.cfg("b").expect("b").eq([("unix", None)]));
         assert!(matches!(write(&[CORE], &[a, b, a], alloc).map(Bytes::own), Err(RecordRefused::Form { .. })));
@@ -766,6 +767,7 @@ mod tests {
     fn manifest_rejects_invalid_utf8_and_split_characters() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut bytes = Bytes::own(write(&[CORE], &[], alloc).expect("valid"));
+        let bytes = bytes.as_mut();
         let end = bytes.len() - FOOTER;
         let body = bytes.get_mut(..end).expect("body");
         let boundary = HEADER + CRATE + CORE.name.len();
@@ -780,7 +782,8 @@ mod tests {
     fn crate_index_cannot_address_another_table() {
         let alloc = blaze_own::testing::heap().alloc();
         let bytes = Bytes::own(write(&[CORE], &[], alloc).expect("valid"));
-        let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("valid");
+        let bytes = bytes.as_ref();
+        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("valid");
         assert_eq!(view.krate(0).name, CORE.name);
         for index in [view.crate_count(), u32::MAX] {
             let row = view.krate(index);
@@ -799,12 +802,13 @@ mod tests {
         let bytes = Bytes::own(write(&[CORE], &[t], alloc).expect("valid ranges"));
         let second = HEADER + CRATE + TARGET + UNIT;
         for (at, value) in [(second + 16, 0u32), (second + 20, u32::MAX), (second + 28, 0), (second + 8, 0)] {
-            let mut changed = Bytes::copy(&bytes);
+            let mut changed = Bytes::copy(bytes.as_ref());
+            let changed = changed.as_mut();
             changed[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            let id = ToolchainView::id_of_bytes(&changed);
+            let id = ToolchainView::id_of_bytes(changed);
             let footer = changed.len() - FOOTER;
             changed[footer..].copy_from_slice(&id.0);
-            assert!(matches!(ToolchainView::open(&changed, id), Err(RecordRefused::Form { .. })));
+            assert!(matches!(ToolchainView::open(changed, id), Err(RecordRefused::Form { .. })));
         }
     }
 }

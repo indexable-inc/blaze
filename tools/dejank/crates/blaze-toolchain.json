@@ -1,5 +1,6 @@
 {
   "crate": "blaze-toolchain",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4126,
@@ -88,6 +89,18 @@
         "crates/blaze-toolchain/src/implied.rs",
         "crates/blaze-toolchain/src/record.rs"
       ]
+    },
+    {
+      "lane": "H463",
+      "severity": "P2",
+      "summary": "Remove Deref and DerefMut from the test shelf's Bytes owner.",
+      "mechanism": "Borrow slices through AsRef and AsMut in all test modules. Coerce guard release functions by type and reject oversized shelf reads with usize::try_from.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs",
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/side.rs",
+        "crates/blaze-toolchain/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -107,6 +120,7 @@
     "H325 reviewed production source against all six safety guarantees. Checked manifest fields, rows, strings, role slots and pack footers, removed is_some_and and unchecked implied-cfg indexing, and matched finite variants explicitly. Module paths, discovery queues and the brace stack now propagate allocation failures. The diagnostic path is empty if allocating the root name itself fails. Hex uses TextHead<64>, PINNED is checked at compile time, and triple collection uses fallible allocation and deduplication. ToolchainView::krate returns an invalid row (index u32::MAX, pack kind zero) for an out-of-range index. The inline crate_index_cannot_address_another_table test checks a valid row and rejects the sentinel pack kind at crate_count and u32::MAX. No compilation or tests ran.",
     "H353 reviewed production source only. Exposed the existing Role and ImplicitSysroot record byte encoders for world keys and let the diagnostic guard coerce its release function. No legacy vectors or production numeric or pointer casts found. No compilation or tests ran.",
     "H393 found no external exhaustive matches on the extended errors, legacy containers or panicking public APIs. Macro and allow examples occur only in comments or fixture text. No blaze-std dependency. Added malformed UTF-8 and split-character coverage. Static review only.",
-    "H425 source audit only. Vectors use cap::Vec. The macro_rules! mentions in implied.rs are comments and parser fixtures. No CompletionV1."
+    "H425 source audit only. Vectors use cap::Vec. The macro_rules! mentions in implied.rs are comments and parser fixtures. No CompletionV1.",
+    "H463 static review. Already on blaze-2026.11. No remaining blockers found after removing the test deref implementations. Rust std imports and macro definitions in implied.rs are fixture text. The record retains the original edition spelling for #4295's proc-macro validation and toolchain unit hash in blaze-world. blaze-scope parses it into syntax and implicit imports."
   ]
 }

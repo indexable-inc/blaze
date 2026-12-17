@@ -11,7 +11,7 @@
 //! 17, 17, 17, 17, 17, 17, 17, 25]; ushl.v2i64 by -1 and 4 = 0x4000000000000000 0xff000; by 64 and
 //! -64 = 0 0; sshl.v2i64 by -1 and -100 = 0xc000000000000000 0xffffffffffffffff".
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::eval::{Outcome, Val, run_in};
@@ -44,9 +44,9 @@ fn call(name: &str) -> NeonCall {
 fn run_ops_imm(call: NeonCall, ops: &[[u8; 16]], imm: u32) -> [u8; 16] {
     let mut out = [0u8; 16];
     let shape = call.vec_shape().expect("vector NEON call");
-    let words = (shape.bytes() / 8) as usize;
+    let words = usize::try_from(shape.bytes() / 8).expect("word count");
     for word in 0..words {
-        let bits = word_of_ops(call, ops, imm, (word * 8) as i32);
+        let bits = word_of_ops(call, ops, imm, i32::try_from(word * 8).expect("word offset"));
         out[word * 8..word * 8 + 8].copy_from_slice(&bits.to_le_bytes());
     }
     out
@@ -79,7 +79,7 @@ fn word_of_ops(call: NeonCall, ops: &[[u8; 16]], imm: u32, at: i32) -> u64 {
         let addr = b.slot_addr(slot);
         for (i, &byte) in bytes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, v, addr, i as i32, MemAttrs::aligned(0));
+            b.store(Flags::NONE, v, addr, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
         }
         operands.push(b.load(shape.ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4)));
     }
@@ -186,10 +186,10 @@ fn every_neon_name_round_trips() {
 
 #[test]
 fn tbl3_tbl4_and_tbx2_to_tbx4_lookup_every_slice_and_boundary() {
-    let t0: [u8; 16] = core::array::from_fn(|i| 10 + i as u8);
-    let t1: [u8; 16] = core::array::from_fn(|i| 30 + i as u8);
-    let t2: [u8; 16] = core::array::from_fn(|i| 50 + i as u8);
-    let t3: [u8; 16] = core::array::from_fn(|i| 70 + i as u8);
+    let t0: [u8; 16] = core::array::from_fn(|i| 10 + u8::try_from(i).expect("lane index"));
+    let t1: [u8; 16] = core::array::from_fn(|i| 30 + u8::try_from(i).expect("lane index"));
+    let t2: [u8; 16] = core::array::from_fn(|i| 50 + u8::try_from(i).expect("lane index"));
+    let t3: [u8; 16] = core::array::from_fn(|i| 70 + u8::try_from(i).expect("lane index"));
     let def: [u8; 16] = [0xAA; 16];
     let idx: [u8; 16] = [0, 15, 16, 31, 32, 47, 48, 63, 64, 65, 128, 200, 240, 254, 255, 5];
 
@@ -219,7 +219,7 @@ fn tbl3_tbl4_and_tbx2_to_tbx4_lookup_every_slice_and_boundary() {
 /// amount gives 1 1); `sshl` by -100 fills with the sign.
 #[test]
 fn table_lookup_and_register_shifts() {
-    let table: [u8; 16] = core::array::from_fn(|i| 10 + i as u8);
+    let table: [u8; 16] = core::array::from_fn(|i| 10 + u8::try_from(i).expect("lane index"));
     let index: [u8; 16] = [0, 15, 16, 255, 3, 1, 2, 128, 7, 7, 7, 7, 7, 7, 7, 15];
     let looked = run(call("llvm.aarch64.neon.tbl1.v16i8"), table, index);
     assert_eq!(looked, [10, 25, 0, 0, 13, 11, 12, 0, 17, 17, 17, 17, 17, 17, 17, 25]);
@@ -231,11 +231,11 @@ fn table_lookup_and_register_shifts() {
     let ushl = call("llvm.aarch64.neon.ushl.v2i64");
     let by_low_byte = words(run(ushl, lanes64(0x8000_0000_0000_0001, 0xff00), lanes64(u64::MAX, 0x0104)));
     assert_eq!(by_low_byte, (0x4000_0000_0000_0000, 0xff000));
-    let past = words(run(ushl, lanes64(1, 1), lanes64(64, (-64i64) as u64)));
+    let past = words(run(ushl, lanes64(1, 1), lanes64(64, (-64i64).cast_unsigned())));
     assert_eq!(past, (0, 0));
 
     let sshl = call("llvm.aarch64.neon.sshl.v2i64");
-    let signed = words(run(sshl, lanes64(1 << 63, 1 << 63), lanes64(u64::MAX, (-100i64) as u64)));
+    let signed = words(run(sshl, lanes64(1 << 63, 1 << 63), lanes64(u64::MAX, (-100i64).cast_unsigned())));
     assert_eq!(signed, (0xc000_0000_0000_0000, u64::MAX));
 
     // Byte lanes: an amount of -128 is past the width (its negation wraps in an `i8`), 7 is not.
@@ -278,20 +278,21 @@ fn table_lookup_and_register_shifts() {
 #[test]
 fn pairwise_maximum_and_minimum() {
     let a: [u8; 16] = [0x80, 0x7f, 1, 2, 0xff, 0, 9, 9, 3, 200, 100, 50, 0x81, 0x01, 7, 8];
-    let x: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
+    let x: [u8; 16] = core::array::from_fn(|i| u8::try_from(i).expect("lane index").wrapping_mul(37));
     for (prefix, signed, max) in [("umaxp", false, true), ("uminp", false, false), ("smaxp", true, true), ("sminp", true, false)] {
         for shape in ["v16i8", "v8i8", "v8i16", "v4i32", "v2i32"] {
             let name = format!("llvm.aarch64.neon.{prefix}.{shape}");
             let c = call(&name);
             let shape_val = c.vec_shape().expect("vector");
-            let (width, lanes) = ((shape_val.width() / 8) as usize, shape_val.lanes() as usize);
+            let width = usize::try_from(shape_val.width() / 8).expect("lane width");
+            let lanes = usize::try_from(shape_val.lanes()).expect("lane count");
             let lane = |bytes: &[u8], k: usize| -> i128 {
-                let mut v = 0u128;
+                let mut v = 0i128;
                 for i in 0..width {
-                    v |= u128::from(bytes[k * width + i]) << (8 * i);
+                    v |= i128::from(bytes[k * width + i]) << (8 * i);
                 }
-                let bits = 8 * width as u32;
-                if signed && v >> (bits - 1) == 1 { v as i128 - (1i128 << bits) } else { v as i128 }
+                let bits = shape_val.width();
+                if signed && v >> (bits - 1) == 1 { v - (1i128 << bits) } else { v }
             };
             let concat = |k: usize| if k < lanes { lane(&a, k) } else { lane(&x, k - lanes) };
             let got = run(c, a, x);
@@ -313,9 +314,9 @@ fn pairwise_maximum_and_minimum() {
 /// `>= 32` -> 0).
 #[test]
 fn table_lookup_ext_and_two_register_table() {
-    let default: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
-    let table0: [u8; 16] = core::array::from_fn(|i| 10 + i as u8);
-    let table1: [u8; 16] = core::array::from_fn(|i| 50 + i as u8);
+    let default: [u8; 16] = core::array::from_fn(|i| 0xa0 + u8::try_from(i).expect("lane index"));
+    let table0: [u8; 16] = core::array::from_fn(|i| 10 + u8::try_from(i).expect("lane index"));
+    let table1: [u8; 16] = core::array::from_fn(|i| 50 + u8::try_from(i).expect("lane index"));
     let index: [u8; 16] = [0, 15, 16, 255, 3, 17, 31, 32, 128, 7, 20, 0, 16, 31, 32, 15];
 
     let tbx16 = run_ops(call("llvm.aarch64.neon.tbx1.v16i8"), &[default, table0, index]);
@@ -359,7 +360,7 @@ fn sqdmulh_and_sqrdmulh_match_arm_saturation_and_rounding() {
             let got = run(call(&name), a32_b, b32_b);
             for i in 0..lanes {
                 let g = i32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap());
-                let w = ref_op(i128::from(a32[i]), i128::from(b32[i]), 32, round) as i32;
+                let w = i32::try_from(ref_op(i128::from(a32[i]), i128::from(b32[i]), 32, round)).expect("saturated lane");
                 assert_eq!(g, w, "{name} lane {i}");
             }
         }
@@ -380,7 +381,7 @@ fn sqdmulh_and_sqrdmulh_match_arm_saturation_and_rounding() {
             let got = run(call(&name), a16_b, b16_b);
             for i in 0..lanes {
                 let g = i16::from_le_bytes(got[i * 2..i * 2 + 2].try_into().unwrap());
-                let w = ref_op(i128::from(a16[i]), i128::from(b16[i]), 16, round) as i16;
+                let w = i16::try_from(ref_op(i128::from(a16[i]), i128::from(b16[i]), 16, round)).expect("saturated lane");
                 assert_eq!(g, w, "{name} lane {i}");
             }
         }
@@ -422,7 +423,7 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
             OutKind::UnsignedSat => shifted.clamp(0, mask),
             OutKind::Wrap => shifted,
         };
-        (clamped & mask) as u64
+        u64::try_from(clamped & mask).expect("masked lane")
     };
 
     // Issue #1260 concrete repro: vqshrun_n_s32::<4>([100_000, -5, 70_000, 1 << 20]) == [6250, 0, 4375, 65535].
@@ -448,8 +449,8 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
 
     // v8i8 (8 lanes of i16/u16 -> i8/u8), shifts 1, 4, 7, 8.
     let v16_sets: [[u16; 8]; 2] = [
-        [i16::MIN as u16, i16::MAX as u16, u16::MAX, 0, 1, (-1i16) as u16, (-2i16) as u16, 127],
-        [128, (-128i16) as u16, (-129i16) as u16, 0xFF7F, 0xFF80, 0x7F80, 0x8001, 0x0101],
+        [i16::MIN.cast_unsigned(), i16::MAX.cast_unsigned(), u16::MAX, 0, 1, (-1i16).cast_unsigned(), (-2i16).cast_unsigned(), 127],
+        [128, (-128i16).cast_unsigned(), (-129i16).cast_unsigned(), 0xFF7F, 0xFF80, 0x7F80, 0x8001, 0x0101],
     ];
     for (prefix, signed_in, rounding, out_kind) in families {
         let c = call(&format!("llvm.aarch64.neon.{prefix}.v8i8"));
@@ -461,7 +462,7 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
             for shift in [1u32, 4, 7, 8] {
                 let got = run_ops_imm(c, &[bytes], shift);
                 for i in 0..8 {
-                    let want = oracle(u64::from(lanes[i]), 16, 8, signed_in, rounding, out_kind, shift) as u8;
+                    let want = u8::try_from(oracle(u64::from(lanes[i]), 16, 8, signed_in, rounding, out_kind, shift)).expect("narrow lane");
                     assert_eq!(got[i], want, "{prefix}.v8i8 shift={shift} lane={i} in={:#06x}", lanes[i]);
                 }
             }
@@ -470,9 +471,9 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
 
     // v4i16 (4 lanes of i32/u32 -> i16/u16), shifts 1, 4, 15, 16.
     let v32_sets: [[u32; 4]; 3] = [
-        [i32::MIN as u32, i32::MAX as u32, u32::MAX, 0],
-        [1, (-1i32) as u32, (-2i32) as u32, 0x7FFF_8000],
-        [0xFFFF_7FFF, 0xFFFF_8000, (-32768i32) as u32, (-32769i32) as u32],
+        [i32::MIN.cast_unsigned(), i32::MAX.cast_unsigned(), u32::MAX, 0],
+        [1, (-1i32).cast_unsigned(), (-2i32).cast_unsigned(), 0x7FFF_8000],
+        [0xFFFF_7FFF, 0xFFFF_8000, (-32768i32).cast_unsigned(), (-32769i32).cast_unsigned()],
     ];
     for (prefix, signed_in, rounding, out_kind) in families {
         let c = call(&format!("llvm.aarch64.neon.{prefix}.v4i16"));
@@ -485,7 +486,7 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
                 let got = run_ops_imm(c, &[bytes], shift);
                 for i in 0..4 {
                     let g = u16::from_le_bytes(got[i * 2..i * 2 + 2].try_into().unwrap());
-                    let want = oracle(u64::from(lanes[i]), 32, 16, signed_in, rounding, out_kind, shift) as u16;
+                    let want = u16::try_from(oracle(u64::from(lanes[i]), 32, 16, signed_in, rounding, out_kind, shift)).expect("narrow lane");
                     assert_eq!(g, want, "{prefix}.v4i16 shift={shift} lane={i} in={:#010x}", lanes[i]);
                 }
             }
@@ -494,9 +495,9 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
 
     // v2i32 (2 lanes of i64/u64 -> i32/u32), shifts 1, 16, 31, 32.
     let v64_sets: [[u64; 2]; 4] = [
-        [i64::MIN as u64, i64::MAX as u64],
+        [i64::MIN.cast_unsigned(), i64::MAX.cast_unsigned()],
         [u64::MAX, 0],
-        [(-1i64) as u64, (-2i64) as u64],
+        [(-1i64).cast_unsigned(), (-2i64).cast_unsigned()],
         [0xFFFF_FFFF_8000_0000, 0x7FFF_FFFF_8000_0000],
     ];
     for (prefix, signed_in, rounding, out_kind) in families {
@@ -507,7 +508,7 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
                 let got = run_ops_imm(c, &[bytes], shift);
                 for i in 0..2 {
                     let g = u32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap());
-                    let want = oracle(lanes[i], 64, 32, signed_in, rounding, out_kind, shift) as u32;
+                    let want = u32::try_from(oracle(lanes[i], 64, 32, signed_in, rounding, out_kind, shift)).expect("narrow lane");
                     assert_eq!(g, want, "{prefix}.v2i32 shift={shift} lane={i} in={:#018x}", lanes[i]);
                 }
             }
@@ -516,14 +517,14 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
 
     // Scalar `.i32` narrowing shifts (`vqshrnd_n_s64` / `vqshrnd_n_u64`).
     let scalar_inputs: [u64; 8] = [
-        i64::MIN as u64,
-        i64::MAX as u64,
+        i64::MIN.cast_unsigned(),
+        i64::MAX.cast_unsigned(),
         u64::MAX,
         0,
         1,
-        (-1i64) as u64,
+        (-1i64).cast_unsigned(),
         (1u64 << 48),
-        (-(1i64 << 48)) as u64,
+        (-(1i64 << 48)).cast_unsigned(),
     ];
     for (name, signed_in, out_kind) in [
         ("llvm.aarch64.neon.sqshrn.i32", true, OutKind::SignedSat),
@@ -533,7 +534,7 @@ fn narrowing_shifts_match_arm_saturation_and_rounding() {
         for &x in &scalar_inputs {
             for shift in [1u32, 16, 31, 32] {
                 let g = run_scalar_i32(c, x, shift);
-                let want = oracle(x, 64, 32, signed_in, false, out_kind, shift) as u32;
+                let want = u32::try_from(oracle(x, 64, 32, signed_in, false, out_kind, shift)).expect("narrow lane");
                 assert_eq!(g, want, "{name} shift={shift} in={x:#018x}");
             }
         }
@@ -555,7 +556,7 @@ fn narrowing_shift_immediate_validation() {
     let max16 = b.iconst(Ty::I32, 16);
     let zero = b.iconst(Ty::I32, 0);
     let too_big = b.iconst(Ty::I32, 17);
-    let neg = b.iconst(Ty::I32, (-1i32) as u32 as u128);
+    let neg = b.iconst(Ty::I32, u128::from(u32::MAX));
     let wide_i64 = b.iconst(Ty::I64, 4);
     let byte4 = b.iconst(Ty::I8, 4);
     let sext4 = b.convert(Op::Sext, Flags::NONE, Ty::I32, byte4);

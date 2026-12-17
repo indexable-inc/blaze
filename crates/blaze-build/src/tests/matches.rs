@@ -47,13 +47,13 @@ fn deref(b: &mut BodyBuf, p: PatId) -> ExprId {
 }
 
 fn arms(b: &mut BodyBuf, list: &[(PatId, Option<ExprId>, ExprId)]) -> List {
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
     for &(pat, guard, body) in list {
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat, guard, body });
         }
     }
-    List { start, len: list.len() as u32 }
+    List { start, len: u32::try_from(list.len()).expect("fixture index") }
 }
 
 /// The Reference, "Match expressions": "the first arm whose pattern matches (and whose guard,
@@ -213,7 +213,7 @@ fn tuples_refs_chars_ranges_slices_and_ors_match_in_order() {
     let root = b.block(&stmts, Some(sum));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 3_005_692);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 3_005_692);
     let _ = built;
 }
 
@@ -399,7 +399,7 @@ fn binding_ors_consts_floats_and_strings_match_by_value() {
     let root = b.block(&stmts, Some(sum));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 7_213_432);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 7_213_432);
     let _ = built;
 }
 
@@ -487,7 +487,7 @@ fn a_match_by_tests_moves_a_part_out_and_drops_the_rest_once() {
             let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
-            run_native_with(&[(G_DROP, host_g_drop as usize as u64)], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
+            run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
             let seen = DROPPED.with(|d| d.borrow().clone());
             assert_eq!(seen.as_slice(), want, "temp={temp} sel={sel}");
         }
@@ -564,14 +564,14 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let b_e = ub.local(pb);
     let scr = ub.tuple(&[a_e, b_e]);
     let x_pat = plain(&mut ub, "x");
-    let f0 = ub.field_pats.0.len() as u32;
+    let f0 = u32::try_from(ub.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         ub.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: x_pat });
     }
     let wp0 = ub.path("Wrapper");
     let wpat0 = ub.pat(Pat::Struct { path: wp0, fields: List { start: f0, len: 1 }, rest: false });
     let y_pat = plain(&mut ub, "y");
-    let f1 = ub.field_pats.0.len() as u32;
+    let f1 = u32::try_from(ub.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         ub.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: y_pat });
     }
@@ -591,7 +591,7 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let view = unwrap_pair.func.view();
     let text = blaze_lir::print(view);
     let ptr_loads = (0..view.ops.len())
-        .filter(|&i| view.op(i) == blaze_lir::Op::Load && view.ty(blaze_lir::Value(i as u32)) == Ty::PTR)
+        .filter(|&i| view.op(i) == blaze_lir::Op::Load && view.ty(blaze_lir::Value(u32::try_from(i).expect("fixture index"))) == Ty::PTR)
         .count();
     assert_eq!(ptr_loads, 0, "matching `&Wrapper` must keep the wide pointer without loading a thin pointer:\n{text}");
 
@@ -653,14 +653,14 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let sa_e2 = b.local(sa);
     let oa_init = b.call("transmute", &[sa_e2]);
     let inner_pat = plain(&mut b, "inner");
-    let fo = b.field_pats.0.len() as u32;
+    let fo = u32::try_from(b.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: inner_pat });
     }
     let op = b.path("Outer");
     let opat = b.pat(Pat::Struct { path: op, fields: List { start: fo, len: 1 }, rest: false });
     let s_pat = plain(&mut b, "s");
-    let fw = b.field_pats.0.len() as u32;
+    let fw = u32::try_from(b.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: s_pat });
     }
@@ -725,7 +725,7 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("main does not verify: {e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(UNWRAP_PAIR, None, &unwrap_pair), (MAIN, None, &built)]), 5_311_913);
     }
     let _ = (built, unwrap_pair);
@@ -791,7 +791,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     // 1. match p { Packet { tag, tail } => { let t: (*const u8, usize) = transmute(tail); *tag as usize * 1000 + t.1 * 100 + tail[0] as usize * 10 + tail[3] as usize } }
     let tag1 = plain(&mut b, "tag");
     let tail1 = plain(&mut b, "tail");
-    let f1 = b.field_pats.0.len() as u32;
+    let f1 = u32::try_from(b.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: tag1 });
         b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: tail1 });
@@ -836,7 +836,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
         sub: None,
         ty: None,
     });
-    let f2 = b.field_pats.0.len() as u32;
+    let f2 = u32::try_from(b.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: tag2 });
         b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: tail2 });
@@ -867,7 +867,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     // 3. let Packet { tag: ltag, tail: ltail } = p;
     let ltag = plain(&mut b, "ltag");
     let ltail = plain(&mut b, "ltail");
-    let f3 = b.field_pats.0.len() as u32;
+    let f3 = u32::try_from(b.field_pats.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: ltag });
         b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: ltail });
@@ -943,7 +943,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("main does not verify: {e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(MAIN, None, &built)]), 424_254_234_424_425);
     }
     let _ = built;

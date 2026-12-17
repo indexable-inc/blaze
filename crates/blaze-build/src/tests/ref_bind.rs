@@ -30,7 +30,7 @@ fn match_a_ref(b: &mut BodyBuf, scrutinee: ExprId, name: &str) -> ExprId {
     let b_path = b.path("B");
     let b_pat = b.pat(Pat::Path(b_path));
     let zero = b.int(0, None);
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: a_pat, guard: None, body: s_x });
         b.arms.0.push(Arm { pat: b_pat, guard: None, body: zero });
@@ -76,7 +76,7 @@ fn run_with_g_glues(
     }
     let _ = funcs.push((MAIN, None, main));
     DROPPED.with(|d| d.borrow_mut().clear());
-    let ret = run_native_with(&[(G_DROP, host_g_drop as usize as u64)], funcs.as_slice());
+    let ret = run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], funcs.as_slice());
     DROPPED.with(|d| assert_eq!(d.borrow().as_slice(), expected_dropped));
     ret
 }
@@ -181,7 +181,7 @@ fn match_on_deref_with_ref_binding() {
     let elems = ground.intern_list(&[g_ty, i32_ty]).expect("intern");
     let pair = PNode::Tuple(elems);
     let ret = run_with_g_glues(&w, &mut ground, &main, &[g, e_ty, pair], &[5, 4]);
-    assert_eq!(ret as u32, 4564);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(ret), 4564);
 }
 
 /// `let ref` and `let ref mut` over VALUE initializers (block expression as in Linux `std`'s

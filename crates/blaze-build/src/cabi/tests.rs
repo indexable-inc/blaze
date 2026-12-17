@@ -1,6 +1,6 @@
 //! Each test names the AAPCS64 rule (section 6.8, stage C; 6.9) or Apple arm64 rule it checks.
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_own::Alloc;
 use blaze_typeck::{AdtKind, FloatTy, IntTy, PNode, PTy, UintTy};

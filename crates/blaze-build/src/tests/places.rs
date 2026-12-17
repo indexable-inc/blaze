@@ -105,7 +105,7 @@ fn a_wide_pointer_reborrows_and_reads_back_whole() {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(MAIN, None, &built)]), 32307);
     }
     let _ = built;
@@ -234,7 +234,7 @@ fn a_struct_with_a_slice_tail_is_read_through_its_wide_pointer() {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(SUM4, None, &sum4), (MAIN, None, &built)]), 14437);
     }
     let _ = (built, sum4);

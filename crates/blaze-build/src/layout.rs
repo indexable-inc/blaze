@@ -898,7 +898,7 @@ fn transparent_calls_inherit_only_the_abi_fields_convention() {
     let receiver = g.r(object);
     let raw = g.n(PNode::Ptr(Mutbl::Not, u));
     let low = g.n(PNode::ConstValue { bits: 1, ty: u });
-    let high = g.n(PNode::ConstValue { bits: u64::MAX as u128, ty: u });
+    let high = g.n(PNode::ConstValue { bits: u128::from(u64::MAX), ty: u });
     let range = g.t.intern_list(&[low, high]).unwrap();
     let nonnull = g.n(PNode::Pat(raw, range));
     let nn = g.adt(wrapper, &[nonnull]);
@@ -953,7 +953,7 @@ fn niche_single_scalar_enum_over_plain_newtype_matches_underlying_scalar_rust_pa
     let u32_t = g.n(PNode::Uint(UintTy::U32));
     let unit = g.tuple(&[]);
     let nz_i32_lo = g.n(PNode::ConstValue { bits: 1, ty: u32_t });
-    let nz_i32_hi = g.n(PNode::ConstValue { bits: u32::MAX as u128, ty: u32_t });
+    let nz_i32_hi = g.n(PNode::ConstValue { bits: u128::from(u32::MAX), ty: u32_t });
     let nz_range = g.t.intern_list(&[nz_i32_lo, nz_i32_hi]).unwrap();
     let nz_i32_pat = g.n(PNode::Pat(i32_t, nz_range));
     let nz_u32_pat = g.n(PNode::Pat(u32_t, nz_range));
@@ -1096,7 +1096,7 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
     let u64_t = g.n(PNode::Uint(UintTy::U64));
     let unit = g.tuple(&[]);
     let nz_lo = g.n(PNode::ConstValue { bits: 1, ty: u32_t });
-    let nz_hi = g.n(PNode::ConstValue { bits: u32::MAX as u128, ty: u32_t });
+    let nz_hi = g.n(PNode::ConstValue { bits: u128::from(u32::MAX), ty: u32_t });
     let nz_range = g.t.intern_list(&[nz_lo, nz_hi]).unwrap();
     let nz_pat = g.n(PNode::Pat(i32_t, nz_range));
     let non_zero_i32 = g.adt(nz_wrapper, &[nz_pat]);

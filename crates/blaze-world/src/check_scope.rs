@@ -69,8 +69,6 @@
 //! own scope (blaze-cli body_types.rs `prepare`, every crate whose root reaches the file), and
 //! its read list names each owner's `CrateScope` by that key, so the side is in what it reads.
 
-use core::ops::{Deref, DerefMut};
-
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
@@ -89,18 +87,12 @@ impl<'a, T> ScopeVec<'a, T> {
         let values = Vec::try_with_capacity(count)?;
         Ok(Self(LinearGuard::new((values, alloc), release::<T>)))
     }
-}
 
-impl<T> Deref for ScopeVec<'_, T> {
-    type Target = Vec<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.0
+    fn as_slice(&self) -> &[T] {
+        self.0.0.as_slice()
     }
-}
 
-impl<T> DerefMut for ScopeVec<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+    fn values_mut(&mut self) -> &mut Vec<T> {
         &mut self.0.0
     }
 }
@@ -142,7 +134,7 @@ impl CheckScope<'_> {
     /// Each seen crate with how it is seen, in [`CheckScope::crates`]'s order.
     pub fn readers(&self) -> &[(usize, Seen)] {
         match &self.readers {
-            Readers::Owned(readers) => readers,
+            Readers::Owned(readers) => readers.as_slice(),
             Readers::Shared(readers) => readers,
         }
     }
@@ -322,39 +314,39 @@ fn walk<'n, 'a, G: CrateGraph<'n>>(graph: &G, owner: usize, no_core: bool) -> Re
     let mut seen = filled(n, None).map_err(memory)?;
     let mut order: ScopeVec<'a, usize> = ScopeVec::try_with_capacity(n).map_err(memory)?;
     let missing = |krate| ScopeError::NoSuchCrate { krate, crates: n };
-    *seen.get_mut(owner).ok_or_else(|| missing(owner))? = Some(Seen::Owner);
-    order.push(owner);
+    *seen.values_mut().get_mut(owner).ok_or_else(|| missing(owner))? = Some(Seen::Owner);
+    order.values_mut().push(owner);
     // The target side's sysroot, which the extern prelude adds (unless `#![no_core]`); the
     // macro side's toolchain crates are the owner's own dependencies in the list.
     if !no_core && side == Side::Target {
         for at in graph.sysroot().iter().flatten().copied() {
-            let mark = seen.get_mut(at).ok_or_else(|| missing(at))?;
+            let mark = seen.values_mut().get_mut(at).ok_or_else(|| missing(at))?;
             if mark.is_none() {
                 *mark = Some(seen_as(graph, owner, owner, at, side)?);
-                order.push(at);
+                order.values_mut().push(at);
             }
         }
     }
     let mut next = 0;
-    while let Some(&at) = order.get(next) {
+    while let Some(&at) = order.as_slice().get(next) {
         next += 1;
-        if seen.get(at).copied().ok_or_else(|| missing(at))? == Some(Seen::MacrosOnly) {
+        if seen.as_slice().get(at).copied().ok_or_else(|| missing(at))? == Some(Seen::MacrosOnly) {
             continue;
         }
         for dep in graph.deps(at) {
-            let mark = seen.get_mut(dep).ok_or_else(|| missing(dep))?;
+            let mark = seen.values_mut().get_mut(dep).ok_or_else(|| missing(dep))?;
             if mark.is_none() {
                 *mark = Some(seen_as(graph, owner, at, dep, side)?);
-                order.push(dep);
+                order.values_mut().push(dep);
             }
         }
     }
     // The owner at 0, then the rest by index: the same graph gives the same order.
-    order.get_mut(1..).ok_or_else(|| missing(owner))?.sort_unstable();
-    let mut readers: ScopeVec<'a, (usize, Seen)> = ScopeVec::try_with_capacity(order.len()).map_err(memory)?;
-    for at in order.iter().copied() {
-        let how = seen.get(at).copied().flatten().ok_or_else(|| missing(at))?;
-        readers.push((at, how));
+    order.values_mut().get_mut(1..).ok_or_else(|| missing(owner))?.sort_unstable();
+    let mut readers: ScopeVec<'a, (usize, Seen)> = ScopeVec::try_with_capacity(order.as_slice().len()).map_err(memory)?;
+    for at in order.as_slice().iter().copied() {
+        let how = seen.as_slice().get(at).copied().flatten().ok_or_else(|| missing(at))?;
+        readers.values_mut().push((at, how));
     }
     Ok(CheckScope { readers: Readers::Owned(readers), side, no_core })
 }
@@ -385,7 +377,7 @@ impl<'n, 'a> WorkspaceScopes<'n, 'a> {
             Err(krate) => {
                 // An invalid edge prevents computing a complete workspace closure.
                 let error = ScopeError::NoSuchCrate { krate, crates: count };
-                scopes.try_resize(count, [Err(error), Err(error)])?;
+                scopes.values_mut().try_resize(count, [Err(error), Err(error)])?;
                 return Ok(Self { readers, scopes, #[cfg(test)] closure_order: ScopeVec::try_with_capacity(0)? });
             }
         };
@@ -395,27 +387,27 @@ impl<'n, 'a> WorkspaceScopes<'n, 'a> {
             let side = match closure.reach_owner(graph, owner, &mut reached) {
                 Ok(side) => side,
                 Err(error) => {
-                    scopes.push([Err(error), Err(error)]);
+                    scopes.values_mut().push([Err(error), Err(error)]);
                     continue;
                 }
             };
-            let without = append_readers(graph, owner, side, true, &mut reached, &mut readers)?;
+            let without = append_readers(graph, owner, side, true, &mut reached, readers.values_mut())?;
             let mut changed = false;
             if side == Side::Target {
                 for root in sysroot.into_iter().flatten().filter(|&root| root != owner) {
                     let Some(added) = closure.extend(root, &mut reached) else {
-                        scopes.push([Err(ScopeError::NoSuchCrate { krate: root, crates: count }), without]);
+                        scopes.values_mut().push([Err(ScopeError::NoSuchCrate { krate: root, crates: count }), without]);
                         continue 'owners;
                     };
                     changed |= added;
                 }
             }
             let with = if changed || (side == Side::Target && without.is_err() && sysroot.iter().any(Option::is_some)) {
-                append_readers(graph, owner, side, false, &mut reached, &mut readers)?
+                append_readers(graph, owner, side, false, &mut reached, readers.values_mut())?
             } else {
                 without.clone()
             };
-            scopes.push([with, without]);
+            scopes.values_mut().push([with, without]);
         }
         Ok(Self {
             readers,
@@ -426,11 +418,11 @@ impl<'n, 'a> WorkspaceScopes<'n, 'a> {
     }
 
     pub fn get(&self, owner: usize, no_core: bool) -> Result<CheckScope<'_>, ScopeError<'n>> {
-        let missing = ScopeError::NoSuchCrate { krate: owner, crates: self.scopes.len() };
-        let [normal, bare] = self.scopes.get(owner).ok_or(missing)?;
+        let missing = ScopeError::NoSuchCrate { krate: owner, crates: self.scopes.as_slice().len() };
+        let [normal, bare] = self.scopes.as_slice().get(owner).ok_or(missing)?;
         let selected = if no_core { bare } else { normal };
         let (side, span) = selected.clone()?;
-        let readers = self.readers.get(span).ok_or(missing)?;
+        let readers = self.readers.as_slice().get(span).ok_or(missing)?;
         Ok(CheckScope { readers: Readers::Shared(readers), side, no_core })
     }
 }
@@ -445,9 +437,9 @@ fn append_readers<'n, G: CrateGraph<'n>>(
 ) -> Result<Result<(Side, ReaderSpan), ScopeError<'n>>, AllocFailure> using alloc: Alloc<'_> {
     let start = readers.len();
     readers.try_push((owner, Seen::Owner)).map_err(|refused| refused.why)?;
-    reached.touched.sort_unstable();
-    for &word in reached.touched.iter() {
-        let Some(mut bits) = reached.bits.get(word).copied() else {
+    reached.touched.values_mut().sort_unstable();
+    for &word in reached.touched.as_slice().iter() {
+        let Some(mut bits) = reached.bits.as_slice().get(word).copied() else {
             readers.truncate(start);
             return Ok(Err(ScopeError::NoSuchCrate { krate: word.saturating_mul(64), crates: graph.len() }));
         };
@@ -482,7 +474,7 @@ fn append_readers<'n, G: CrateGraph<'n>>(
 
 fn filled<'a, T: Copy>(count: usize, value: T) -> Result<ScopeVec<'a, T>, AllocFailure> using alloc: Alloc<'a> {
     let mut values = ScopeVec::try_with_capacity(count)?;
-    values.try_resize(count, value)?;
+    values.values_mut().try_resize(count, value)?;
     Ok(values)
 }
 
@@ -500,21 +492,21 @@ impl<'a> WordSet<'a> {
     }
 
     fn clear(&mut self) -> Option<()> {
-        for &word in self.touched.iter() {
-            *self.bits.get_mut(word)? = 0;
+        for &word in self.touched.as_slice().iter() {
+            *self.bits.values_mut().get_mut(word)? = 0;
         }
-        self.touched.clear();
+        self.touched.values_mut().clear();
         Some(())
     }
 
     fn add(&mut self, word: usize, bits: u64) -> Option<bool> using alloc: Alloc<'_> {
-        let slot = self.bits.get_mut(word)?;
+        let slot = self.bits.values_mut().get_mut(word)?;
         let old = *slot;
         if (old | bits) == old {
             return Some(false);
         }
         if old == 0 {
-            self.touched.push(word);
+            self.touched.values_mut().push(word);
         }
         *slot = old | bits;
         Some(true)
@@ -554,54 +546,54 @@ impl<'a> DependencyClosure<'a> {
         let mut edges = ScopeVec::try_with_capacity(0)?;
         let mut incoming = ScopeVec::try_with_capacity(0)?;
         let mut ends = ScopeVec::try_with_capacity(boundaries)?;
-        ends.push(0);
+        ends.values_mut().push(0);
         for from in 0..count {
             let terminal = graph.proc_macro(from);
             for to in graph.deps(from) {
                 if to >= count {
                     return Ok(Err(to));
                 }
-                edges.try_push(to).map_err(|refused| refused.why)?;
+                edges.values_mut().try_push(to).map_err(|refused| refused.why)?;
                 if !terminal {
-                    incoming.try_push((to, from)).map_err(|refused| refused.why)?;
+                    incoming.values_mut().try_push((to, from)).map_err(|refused| refused.why)?;
                 }
             }
-            ends.push(edges.len());
+            ends.values_mut().push(edges.as_slice().len());
         }
-        incoming.sort_unstable();
+        incoming.values_mut().sort_unstable();
         let mut back_ends = ScopeVec::try_with_capacity(boundaries)?;
-        back_ends.push(0);
+        back_ends.values_mut().push(0);
         let mut back = 0;
         for to in 0..count {
-            while matches!(incoming.get(back), Some(edge) if edge.0 == to) {
+            while matches!(incoming.as_slice().get(back), Some(edge) if edge.0 == to) {
                 back += 1;
             }
-            back_ends.push(back);
+            back_ends.values_mut().push(back);
         }
 
         // Kosaraju's first pass: iterative postorder, without recursion on long dependency chains.
         let mut seen = filled(count, false)?;
         let mut finish = ScopeVec::try_with_capacity(count)?;
         let mut stack = ScopeVec::try_with_capacity(count)?;
-        for (root, &start) in ends.iter().take(count).enumerate() {
-            let Some(mark) = seen.get_mut(root) else { return Ok(Err(root)) };
+        for (root, &start) in ends.as_slice().iter().take(count).enumerate() {
+            let Some(mark) = seen.values_mut().get_mut(root) else { return Ok(Err(root)) };
             if core::mem::replace(mark, true) {
                 continue;
             }
-            stack.push((root, start));
-            while let Some((at, next)) = stack.last_mut() {
-                let Some(&end) = ends.get(*at + 1) else { return Ok(Err(*at)) };
+            stack.values_mut().push((root, start));
+            while let Some((at, next)) = stack.values_mut().last_mut() {
+                let Some(&end) = ends.as_slice().get(*at + 1) else { return Ok(Err(*at)) };
                 if graph.proc_macro(*at) || *next == end {
-                    finish.push(*at);
-                    stack.pop();
+                    finish.values_mut().push(*at);
+                    stack.values_mut().pop();
                     continue;
                 }
-                let Some(&dep) = edges.get(*next) else { return Ok(Err(*at)) };
+                let Some(&dep) = edges.as_slice().get(*next) else { return Ok(Err(*at)) };
                 *next += 1;
-                let Some(mark) = seen.get_mut(dep) else { return Ok(Err(dep)) };
+                let Some(mark) = seen.values_mut().get_mut(dep) else { return Ok(Err(dep)) };
                 if !core::mem::replace(mark, true) {
-                    let Some(&start) = ends.get(dep) else { return Ok(Err(dep)) };
-                    stack.push((dep, start));
+                    let Some(&start) = ends.as_slice().get(dep) else { return Ok(Err(dep)) };
+                    stack.values_mut().push((dep, start));
                 }
             }
         }
@@ -611,75 +603,75 @@ impl<'a> DependencyClosure<'a> {
         let mut components = filled(count, usize::MAX)?;
         let mut members = ScopeVec::try_with_capacity(count)?;
         let mut component_ends = ScopeVec::try_with_capacity(boundaries)?;
-        component_ends.push(0);
-        for &root in finish.iter().rev() {
-            let Some(root_component) = components.get_mut(root) else { return Ok(Err(root)) };
+        component_ends.values_mut().push(0);
+        for &root in finish.as_slice().iter().rev() {
+            let Some(root_component) = components.values_mut().get_mut(root) else { return Ok(Err(root)) };
             if *root_component != usize::MAX {
                 continue;
             }
-            let component = component_ends.len() - 1;
-            let mut next = members.len();
+            let component = component_ends.as_slice().len() - 1;
+            let mut next = members.as_slice().len();
             *root_component = component;
-            members.push(root);
-            while let Some(&at) = members.get(next) {
+            members.values_mut().push(root);
+            while let Some(&at) = members.as_slice().get(next) {
                 next += 1;
-                let Some(parents) = segment(&incoming, &back_ends, at) else { return Ok(Err(at)) };
+                let Some(parents) = segment(incoming.as_slice(), back_ends.as_slice(), at) else { return Ok(Err(at)) };
                 for &(_, from) in parents {
-                    let Some(found) = components.get_mut(from) else { return Ok(Err(from)) };
+                    let Some(found) = components.values_mut().get_mut(from) else { return Ok(Err(from)) };
                     if *found == usize::MAX {
                         *found = component;
-                        members.push(from);
+                        members.values_mut().push(from);
                     }
                 }
             }
-            component_ends.push(members.len());
+            component_ends.values_mut().push(members.as_slice().len());
         }
-        let components_count = component_ends.len() - 1;
+        let components_count = component_ends.as_slice().len() - 1;
         let mut bits = ScopeVec::try_with_capacity(0)?;
         let mut rows = filled(components_count, (0usize, 0usize))?;
         let mut row = WordSet::new(count)?;
         #[cfg(test)]
         let mut order = ScopeVec::try_with_capacity(count)?;
         for component in (0..components_count).rev() {
-            let Some(group) = segment(&members, &component_ends, component) else { return Ok(Err(component)) };
+            let Some(group) = segment(members.as_slice(), component_ends.as_slice(), component) else { return Ok(Err(component)) };
             if row.clear().is_none() {
                 return Ok(Err(component));
             }
             for &at in group {
                 #[cfg(test)]
-                order.push(at);
+                order.values_mut().push(at);
                 if row.add(at / 64, 1 << (at % 64)).is_none() {
                     return Ok(Err(at));
                 }
                 if graph.proc_macro(at) {
                     continue;
                 }
-                let Some(deps) = segment(&edges, &ends, at) else { return Ok(Err(at)) };
+                let Some(deps) = segment(edges.as_slice(), ends.as_slice(), at) else { return Ok(Err(at)) };
                 for &dep in deps {
-                    let Some(&other) = components.get(dep) else { return Ok(Err(dep)) };
+                    let Some(&other) = components.as_slice().get(dep) else { return Ok(Err(dep)) };
                     if component != other {
-                        let Some(&(start, end)) = rows.get(other) else { return Ok(Err(dep)) };
-                        let Some(words) = bits.get(start..end) else { return Ok(Err(dep)) };
+                        let Some(&(start, end)) = rows.as_slice().get(other) else { return Ok(Err(dep)) };
+                        let Some(words) = bits.as_slice().get(start..end) else { return Ok(Err(dep)) };
                         if row.union(words).is_none() {
                             return Ok(Err(dep));
                         }
                     }
                 }
             }
-            let start = bits.len();
-            for &word in row.touched.iter() {
-                let Some(&value) = row.bits.get(word) else { return Ok(Err(component)) };
-                bits.try_push((word, value)).map_err(|refused| refused.why)?;
+            let start = bits.as_slice().len();
+            for &word in row.touched.as_slice().iter() {
+                let Some(&value) = row.bits.as_slice().get(word) else { return Ok(Err(component)) };
+                bits.values_mut().try_push((word, value)).map_err(|refused| refused.why)?;
             }
-            let Some(span) = rows.get_mut(component) else { return Ok(Err(component)) };
-            *span = (start, bits.len());
+            let Some(span) = rows.values_mut().get_mut(component) else { return Ok(Err(component)) };
+            *span = (start, bits.as_slice().len());
         }
         Ok(Ok(Self { edges, ends, components, bits, rows, #[cfg(test)] order }))
     }
 
     fn reach_owner<'n, G: CrateGraph<'n>>(&self, graph: &G, owner: usize, reached: &mut WordSet<'_>) -> Result<Side, ScopeError<'n>> using alloc: Alloc<'_> {
-        let missing = |krate| ScopeError::NoSuchCrate { krate, crates: self.components.len() };
-        let deps = segment(&self.edges, &self.ends, owner).ok_or_else(|| missing(owner))?;
+        let missing = |krate| ScopeError::NoSuchCrate { krate, crates: self.components.as_slice().len() };
+        let deps = segment(self.edges.as_slice(), self.ends.as_slice(), owner).ok_or_else(|| missing(owner))?;
         let side = check_side_with(graph, owner, || deps.iter().copied())?;
         reached.clear().ok_or_else(|| missing(owner))?;
         // A proc macro is terminal for other owners. Expand its own direct edges only here.
@@ -694,9 +686,9 @@ impl<'a> DependencyClosure<'a> {
     }
 
     fn extend(&self, at: usize, reached: &mut WordSet<'_>) -> Option<bool> using alloc: Alloc<'_> {
-        let component = *self.components.get(at)?;
-        let &(start, end) = self.rows.get(component)?;
-        reached.union(self.bits.get(start..end)?)
+        let component = *self.components.as_slice().get(at)?;
+        let &(start, end) = self.rows.as_slice().get(component)?;
+        reached.union(self.bits.as_slice().get(start..end)?)
     }
 }
 
@@ -754,7 +746,7 @@ mod tests {
         let graph = Sparse;
         let closure = (with alloc = alloc { DependencyClosure::new(&graph) }).expect("memory").expect("closure");
         // 255 singleton components plus one cycle spanning three words.
-        assert_eq!(closure.bits.len(), 258);
+        assert_eq!(closure.bits.as_slice().len(), 258);
         let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace");
         assert!(workspace.get(0, false).expect("scope").crates().eq([0, 64, 128, 256]));
         assert!(workspace.get(64, true).expect("scope").crates().eq([64, 0, 256]));
@@ -780,8 +772,8 @@ mod tests {
         // even without the implicit core edge.
         assert!(workspace.get(0, false).expect("scope").lang_places().eq([0, 1, 2, 3, 4]));
         assert!(workspace.get(0, true).expect("no_core scope").lang_places().eq([0, 1, 2, 3]));
-        assert_eq!(workspace.closure_order.len(), graph.len());
-        let position = |at| workspace.closure_order.iter().position(|&one| one == at).expect("DP row");
+        assert_eq!(workspace.closure_order.as_slice().len(), graph.len());
+        let position = |at| workspace.closure_order.as_slice().iter().position(|&one| one == at).expect("DP row");
         for (owner, dep) in [(0, 1), (0, 2), (1, 3), (2, 3), (4, 3)] {
             assert!(position(dep) < position(owner));
         }

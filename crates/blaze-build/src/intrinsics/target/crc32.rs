@@ -129,7 +129,7 @@ mod tests {
     fn ref_crc(mut crc: u32, data: u64, bits: u32, poly: u32) -> u32 {
         let mut d = data;
         for _ in 0..bits {
-            let bit = (crc ^ (d as u32)) & 1;
+            let bit = (u64::from(crc) ^ d) & 1;
             crc >>= 1;
             if bit != 0 {
                 crc ^= poly;
@@ -145,11 +145,11 @@ mod tests {
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let crc_bits = if f.crc_ty() == Ty::I64 { crc } else { u64::from(crc as u32) };
+        let crc_bits = if f.crc_ty() == Ty::I64 { crc } else { crc & u64::from(u32::MAX) };
         let data_bits = match f.data_ty() {
-            Ty::I8 => u64::from(data as u8),
-            Ty::I16 => u64::from(data as u16),
-            Ty::I32 => u64::from(data as u32),
+            Ty::I8 => data & u64::from(u8::MAX),
+            Ty::I16 => data & u64::from(u16::MAX),
+            Ty::I32 => data & u64::from(u32::MAX),
             _ => data,
         };
         let v_crc = b.iconst(f.crc_ty(), u128::from(crc_bits));
@@ -188,20 +188,23 @@ mod tests {
             assert_eq!(Target::Crc32(f).link_name(), name);
             for (crc, data) in [(0u64, 0u64), (0x1234_5678_ffff_ffff, 0x0123_4567_89ab_cdef), (0xabcd_0000_dead_beef, 0xfedc_ba98_7654_3210)] {
                 let got = run_lir(f, crc, data);
-                let want = u64::from(ref_crc(crc as u32, data, bits, poly));
+                let crc32 = u32::try_from(crc & u64::from(u32::MAX)).expect("low CRC word");
+                let want = u64::from(ref_crc(crc32, data, bits, poly));
                 assert_eq!(got, want, "{name}({crc:#x}, {data:#x})");
                 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
                 #[expect(unsafe_code, reason = "compare with hardware CRC intrinsics on CRC-enabled AArch64")]
                 unsafe {
-                    let crc32 = crc as u32;
+                    let byte = u8::try_from(data & u64::from(u8::MAX)).expect("low byte");
+                    let half = u16::try_from(data & u64::from(u16::MAX)).expect("low halfword");
+                    let word = u32::try_from(data & u64::from(u32::MAX)).expect("low word");
                     let hw = match f {
-                        Crc32Fn::Crc32b => u64::from(core::arch::aarch64::__crc32b(crc32, data as u8)),
-                        Crc32Fn::Crc32h => u64::from(core::arch::aarch64::__crc32h(crc32, data as u16)),
-                        Crc32Fn::Crc32w => u64::from(core::arch::aarch64::__crc32w(crc32, data as u32)),
+                        Crc32Fn::Crc32b => u64::from(core::arch::aarch64::__crc32b(crc32, byte)),
+                        Crc32Fn::Crc32h => u64::from(core::arch::aarch64::__crc32h(crc32, half)),
+                        Crc32Fn::Crc32w => u64::from(core::arch::aarch64::__crc32w(crc32, word)),
                         Crc32Fn::Crc32x => u64::from(core::arch::aarch64::__crc32d(crc32, data)),
-                        Crc32Fn::Crc32cb | Crc32Fn::X86Crc32_32_8 => u64::from(core::arch::aarch64::__crc32cb(crc32, data as u8)),
-                        Crc32Fn::Crc32ch | Crc32Fn::X86Crc32_32_16 => u64::from(core::arch::aarch64::__crc32ch(crc32, data as u16)),
-                        Crc32Fn::Crc32cw | Crc32Fn::X86Crc32_32_32 => u64::from(core::arch::aarch64::__crc32cw(crc32, data as u32)),
+                        Crc32Fn::Crc32cb | Crc32Fn::X86Crc32_32_8 => u64::from(core::arch::aarch64::__crc32cb(crc32, byte)),
+                        Crc32Fn::Crc32ch | Crc32Fn::X86Crc32_32_16 => u64::from(core::arch::aarch64::__crc32ch(crc32, half)),
+                        Crc32Fn::Crc32cw | Crc32Fn::X86Crc32_32_32 => u64::from(core::arch::aarch64::__crc32cw(crc32, word)),
                         Crc32Fn::Crc32cx | Crc32Fn::X86Crc32_64_64 => u64::from(core::arch::aarch64::__crc32cd(crc32, data)),
                     };
                     assert_eq!(got, hw, "hw mismatch {name}({crc:#x}, {data:#x})");

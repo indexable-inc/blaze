@@ -280,13 +280,16 @@ mod shuffle_tests {
     // binary native shuffles so a wide or scalar operation cannot pass.
     fn check<const N: usize>(indices: [u32; N], expected: usize) {
         let chunk = ShuffleChunk::plan(&indices).expect("native shuffle tree");
-        let inputs: [[u32; N]; 4] = chunk.sources.map(|s| core::array::from_fn(|i| s * N as u32 + i as u32));
+        let lanes = u32::try_from(N).expect("lane count");
+        let inputs: [[u32; N]; 4] = chunk.sources.map(|s| {
+            core::array::from_fn(|i| s * lanes + u32::try_from(i).expect("lane index"))
+        });
         let mut shuffles = 0;
         let result = chunk.emit(inputs, |left, right, mask| {
             shuffles += 1;
             assert_eq!(mask.len(), N);
             core::array::from_fn(|i| {
-                let j = mask[i] as usize;
+                let j = usize::try_from(mask[i]).expect("shuffle index");
                 if j < N { left[j] } else { right[j - N] }
             })
         });

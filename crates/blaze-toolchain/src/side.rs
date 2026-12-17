@@ -275,11 +275,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let darwin = manifest("aarch64-apple-darwin", "macos");
         let wasi = manifest(MACRO_TRIPLE, "wasi");
-        let darwin_id: ToolchainId = ToolchainView::id_of_bytes(&darwin);
-        let wasi_id = ToolchainView::id_of_bytes(&wasi);
+        let darwin_id: ToolchainId = ToolchainView::id_of_bytes(darwin.as_ref());
+        let wasi_id = ToolchainView::id_of_bytes(wasi.as_ref());
         assert_ne!(darwin_id, wasi_id, "two targets' cuts under one key");
         // Control: one input, one key (rule 25).
-        assert_eq!(ToolchainView::id_of_bytes(&manifest("aarch64-apple-darwin", "macos")), darwin_id);
+        assert_eq!(ToolchainView::id_of_bytes(manifest("aarch64-apple-darwin", "macos").as_ref()), darwin_id);
         // The triples asked are sorted, each once, so the order asked does not move the key.
         let one = cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc).expect("both recorded");
         let one = LinearGuard::new(one, move |v| v.drop_with(alloc));
@@ -320,7 +320,8 @@ mod tests {
     #[test]
     fn a_side_is_read_from_its_own_triple_only() {
         let bytes = manifest("aarch64-apple-darwin", "macos");
-        let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("its own id");
+        let bytes = bytes.as_ref();
+        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("its own id");
         assert_eq!(side_sysroot::<MacroSide>(&view, SideTriple::macros()), Err(SideError::NoTarget { side: SideName::Macro, triple: MACRO_TRIPLE }));
         assert_eq!(
             side_sysroot::<TargetSide>(&view, SideTriple::target("aarch64-apple-darwin")),

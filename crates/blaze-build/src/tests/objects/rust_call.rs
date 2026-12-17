@@ -15,8 +15,8 @@
 //! impl Call2 for u64 { extern "rust-call" fn c(&self, t: (u64, u64)) -> u64 { *self * 100 + t.0 * 10 + t.1 } }
 //! ```
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
@@ -49,7 +49,7 @@ fn world_call2() -> (World, ItemKey, ItemKey, ItemKey) {
     let f = fx.impl_fn(i, "c", true, &[r_u64, pair], u64_);
     fx.set_header(f, rust_call);
     fx.finish();
-    w.traits.push((call2, StdVec::new(), std::vec![ObjectMethod { item: c, dispatch: MethodDispatch::Direct }]));
+    w.traits.push((call2, StdVec::new(), alloc::vec![ObjectMethod { item: c, dispatch: MethodDispatch::Direct }]));
     w.rust_call.extend([c, f]);
     (w, call2, c, f)
 }

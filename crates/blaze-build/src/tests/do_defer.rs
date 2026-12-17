@@ -191,15 +191,15 @@ fn defer_runs_in_lifo_order_on_break_from_labeled_block() {
     let d3 = defer_push_digit(&mut b, log, 3);
     let write_4 = push_digit_stmt(&mut b, log, 4);
     let brk = b.e(Expr::Break { value: None, target: labeled });
-    let start = b.stmt_lists.0.len() as u32;
+    let start = u32::try_from(b.stmt_lists.0.len()).expect("fixture fits u32");
     for s in [d2, d3, write_4, Stmt::Expr { expr: brk, semi: true }] {
-        let id = blaze_typeck::StmtId(b.stmts.0.len() as u32);
+        let id = blaze_typeck::StmtId(u32::try_from(b.stmts.0.len()).expect("fixture fits u32"));
         with alloc = blaze_own::testing::heap().alloc() {
             b.stmts.0.push(s);
             b.stmt_lists.0.push(id);
         }
     }
-    let stmts = blaze_typeck::List { start, len: b.stmt_lists.0.len() as u32 - start };
+    let stmts = blaze_typeck::List { start, len: u32::try_from(b.stmt_lists.0.len()).expect("fixture fits u32") - start };
     b.set(labeled, Expr::Block { stmts, tail: None, scope: blaze_typeck::ScopeId(0) });
 
     let write_5 = push_digit_stmt(&mut b, log, 5);

@@ -465,7 +465,7 @@ mod tests;
 #[cfg(test)]
 #[test]
 fn a_tag_cannot_select_an_uninhabited_zst_payload() {
-    use std::alloc::Global;
+    use alloc::alloc::Global;
     use blaze_own::Alloc;
     use blaze_typeck::AdtKind;
     use crate::layout::{IntRepr, ReprAttrs, tests::{F, G, World}};

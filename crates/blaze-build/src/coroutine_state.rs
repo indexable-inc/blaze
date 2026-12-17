@@ -542,7 +542,7 @@ mod overlap_tests {
         let last = lay_state((u64::from(u32::MAX) - 1, 0), &[], &[], 0, a, a).expect("last legal tag");
         assert_eq!(last.state.shape.size, u32::MAX);
         assert!(lay_state_with_upvar_flags((0, 0), &[], &[], usize::MAX, 0, a, a).is_err());
-        assert!(lay_state_with_upvar_flags((1, 0), &[], &[], u32::MAX as usize - 1, 0, a, a).is_err());
+        assert!(lay_state_with_upvar_flags((1, 0), &[], &[], crate::u32_to_usize(u32::MAX) - 1, 0, a, a).is_err());
     }
 
     #[test]
@@ -576,7 +576,7 @@ mod overlap_tests {
         assert_eq!(laid.field[0], laid.field[1], "disjoint sequential sub-futures must share the same offset");
         assert!(laid.field[2] >= laid.field[0] + 1024 || laid.field[2] + 16 <= laid.field[0], "conflicting local must not overlap sub-futures");
         // Drop flags must be strictly past the saved fields and distinct.
-        let max_field_end = (0..3).map(|i| laid.field[i] + saved[i].0 as u32).max().unwrap_or(0);
+        let max_field_end = (0..3).map(|i| laid.field[i] + u32::try_from(saved[i].0).unwrap()).max().unwrap_or(0);
         let f0 = laid.flag[0].expect("flag 0");
         let f1 = laid.flag[1].expect("flag 1");
         let f2 = laid.flag[2].expect("flag 2");

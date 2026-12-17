@@ -1,5 +1,6 @@
 {
   "crate": "blaze-roots",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 6,
   "last_pr": 4126,
@@ -77,6 +78,16 @@
         "crates/blaze-roots/src/path.rs",
         "crates/blaze-roots/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H463",
+      "severity": "P2",
+      "summary": "Remove the Rust std import from the read-list simulation.",
+      "mechanism": "Use the test heap for model buffers and diagnostics. Borrow drawn paths and compare the checked entries directly with the model iterator.",
+      "files": [
+        "crates/blaze-roots/src/lib.rs",
+        "crates/blaze-roots/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -96,6 +107,7 @@
     "H325 reviewed production source through #4160 against all six safety rules. Replaced ten is_some_and calls with map_or(false, ...), checked mount and read-list lookups, and kept the refused row alongside the full list. The unsafe_code forbid remains intact. No requested Stage-0 calls remain. No compilation or tests ran.",
     "H353 reviewed production source only. Removed the private vector type requirement from push_segments in path.rs and adapted mounts.rs. Both public APIs still write directly into caller-owned buffers. No private vector allocation or numeric or pointer cast required migration. No compilation or tests ran.",
     "H393 kept normalize_into and Mounts::resolve vector signatures for blaze-std and blaze-proc-macro. blaze-std also matches SbplError::OutOfMemory exhaustively. No macros, allow attributes or blaze-std dependency. Static review only.",
-    "H425 source audit only. Legacy vectors serve normalize_into and Mounts::resolve and their tests. Preserved the buffers used by blaze-std hermetic reporting and blaze-proc-macro native C tasks. No macro_rules! or CompletionV1."
+    "H425 source audit only. Legacy vectors serve normalize_into and Mounts::resolve and their tests. Preserved the buffers used by blaze-std hermetic reporting and blaze-proc-macro native C tasks. No macro_rules! or CompletionV1.",
+    "H463 static audit. Removed the test-only std binding and paths. No numeric or pointer casts, macro definitions or manifest blockers found. SbplProfile still implements Deref because blaze-std procs/hermetic/seatbelt.rs returns impl Deref<Target = [u8]> and blaze-proc-macro comptime_script.rs and confined_worker.rs call strip_suffix on the rendered profile. Port all three callers together before flipping the edition."
   ]
 }

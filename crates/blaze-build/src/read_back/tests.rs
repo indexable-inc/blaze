@@ -1,7 +1,7 @@
 //! The read-back harness on hand-made records written at the layout's offsets: the leaves the
 //! emitted code loads are the values written, in declaration order.
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_own::Alloc;
 use blaze_typeck::{AdtKind, ItemKey, List, PNode, UintTy};
@@ -20,7 +20,8 @@ fn record(allocs: Vec<(Vec<u8>, u8, Vec<DataReloc>)>) -> DataRecord<Global> {
 }
 
 fn put(bytes: &mut [u8], at: u64, value: u64, size: usize) {
-    bytes[at as usize..at as usize + size].copy_from_slice(&value.to_le_bytes()[..size]);
+    let at = usize::try_from(at).unwrap();
+    bytes[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
 }
 
 /// `struct Mixed { a: u8, b: u64, c: u16, d: bool }`: repr(Rust) reorders the fields; the leaves
@@ -38,9 +39,9 @@ fn a_reordered_struct_reads_back_by_declaration() {
     let t = g.adt(mixed, &[]);
     let mut ls = Layouts::new_in(Global);
     let id = lay(&w, &mut g, &mut ls, t).unwrap();
-    let mut bytes = vec![0u8; ls.get(id).size as usize];
+    let mut bytes = vec![0u8; usize::try_from(ls.get(id).size).unwrap()];
     for (i, (v, size)) in [(1u64, 1), (0x0102_0304_0506_0708, 8), (0xbeef, 2), (1, 1)].into_iter().enumerate() {
-        put(&mut bytes, ls.field_offset(id, i as u32).unwrap(), v, size);
+        put(&mut bytes, ls.field_offset(id, u32::try_from(i).unwrap()).unwrap(), v, size);
     }
     assert_ne!(ls.field_offset(id, 1), Some(8), "the u64 is moved ahead of the u8 by repr(Rust)");
     let rec = record(vec![(bytes, ls.get(id).align, vec![])]);
@@ -64,10 +65,10 @@ fn an_array_of_a_tagged_enum_reads_tags_and_payloads() {
     let eid = lay(&w, &mut g, &mut ls, et).unwrap();
     let aid = lay(&w, &mut g, &mut ls, at).unwrap();
     let stride = ls.get(eid).size;
-    let mut bytes = vec![0u8; ls.get(aid).size as usize];
+    let mut bytes = vec![0u8; usize::try_from(ls.get(aid).size).unwrap()];
     for (i, v) in [0u32, 1, 2].into_iter().enumerate() {
         let tw = ls.tag_write(eid, v).unwrap();
-        put(&mut bytes, i as u64 * stride + tw.offset, tw.value as u64, tw.scalar.prim.size() as usize);
+        put(&mut bytes, u64::try_from(i).unwrap() * stride + tw.offset, u64::try_from(tw.value).unwrap(), usize::try_from(tw.scalar.prim.size()).unwrap());
     }
     let payload = ls.field_offset(ls.variant(eid, 1).unwrap(), 0).unwrap();
     put(&mut bytes, stride + payload, 7, 4);
@@ -87,7 +88,7 @@ fn high_tag_word_selects_the_payload() {
     let ty = g.adt(e, &[]);
     let mut ls = Layouts::new_in(Global);
     let id = lay(&w, &mut g, &mut ls, ty).unwrap();
-    let mut bytes = vec![0u8; ls.get(id).size as usize];
+    let mut bytes = vec![0u8; usize::try_from(ls.get(id).size).unwrap()];
     bytes[..16].copy_from_slice(&i128::MIN.to_le_bytes());
     let payload = ls.field_offset(ls.variant(id, 1).unwrap(), 0).unwrap();
     put(&mut bytes, payload, 7, 1);
@@ -109,13 +110,13 @@ fn references_and_a_slice_are_followed() {
     let t = g.r(tup);
     let mut ls = Layouts::new_in(Global);
     let tid = lay(&w, &mut g, &mut ls, tup).unwrap();
-    let mut tb = vec![0u8; ls.get(tid).size as usize];
+    let mut tb = vec![0u8; usize::try_from(ls.get(tid).size).unwrap()];
     put(&mut tb, ls.field_offset(tid, 0).unwrap(), 5, 2);
     let wide = ls.field_offset(tid, 1).unwrap();
     put(&mut tb, wide + 8, 3, 8);
     let rec = record(vec![
         (vec![0; 8], 3, vec![DataReloc { offset: 0, target: DataTarget::Local(1) }]),
-        (tb, ls.get(tid).align, vec![DataReloc { offset: wide as u32, target: DataTarget::Local(2) }]),
+        (tb, ls.get(tid).align, vec![DataReloc { offset: u32::try_from(wide).unwrap(), target: DataTarget::Local(2) }]),
         (vec![1, 2, 3], 0, vec![]),
     ]);
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
@@ -198,7 +199,7 @@ fn a_wide_array_must_leave_budget_for_its_pending_sibling() {
     let pair = g.tuple(&[array, byte]);
     let mut ls = Layouts::new_in(Global);
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
-    let rec = record(vec![(vec![0; super::MAX_READ_PARTS as usize], 0, vec![])]);
+    let rec = record(vec![(vec![0; usize::try_from(super::MAX_READ_PARTS).unwrap()], 0, vec![])]);
     assert!(matches!(read_back(pair, &rec, &mut ls, &mut cx),
         Err(super::ReadBackError::Refused { ty, .. }) if ty == array));
 }

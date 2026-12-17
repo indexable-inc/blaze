@@ -39,7 +39,7 @@ const U16: PNode = PNode::Uint(UintTy::U16);
 const U32: PNode = PNode::Uint(UintTy::U32);
 const U64: PNode = PNode::Uint(UintTy::U64);
 const USIZE: PNode = PNode::Uint(UintTy::Usize);
-const MAX64: u128 = u64::MAX as u128;
+const MAX64: u128 = (1u128 << 64) - 1;
 const HIGH: u128 = 1 << 63;
 
 /// The test world with `rustc_layout_scalar_valid_range_*` bounds on some of its structs.

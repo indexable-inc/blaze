@@ -163,8 +163,8 @@ fn a_registry_proc_macro_has_no_scope_and_every_other_crate_has_one() {
         let w = derive_world(false, macro_side);
         assert!(w.refused.is_empty(), "nothing is refused: {:?}", w.refused);
         assert!(w.crates.iter().all(|c| c.side == Side::Target), "no member proc macro, no macro side");
-        let derive = w.crate_of_unit[2].expect("derive is a crate") as usize;
-        let app = w.crate_of_unit[3].expect("app is a crate") as usize;
+        let derive = crate::index(w.crate_of_unit[2].expect("derive is a crate"));
+        let app = crate::index(w.crate_of_unit[3].expect("app is a crate"));
         let pm = named(&w, "proc_macro", Side::Target).expect("the target toolchain's proc_macro");
         assert!(w.crates[derive].proc_macro, "derive is a proc macro");
         assert_eq!(w.crates[derive].input.deps, &[("proc_macro", pm)][..], "the list keeps a dependency's proc macro with the target's `proc_macro` alone (list.rs `world`)");
@@ -190,8 +190,8 @@ fn a_registry_proc_macro_has_no_scope_and_every_other_crate_has_one() {
 fn a_member_proc_macro_and_every_other_crate_have_their_scope() {
     let w = derive_world(true, true);
     assert!(w.refused.is_empty(), "with the cut nothing is refused: {:?}", w.refused);
-    let derive = w.crate_of_unit[2].expect("derive is a crate") as usize;
-    let app = w.crate_of_unit[3].expect("app is a crate") as usize;
+    let derive = crate::index(w.crate_of_unit[2].expect("derive is a crate"));
+    let app = crate::index(w.crate_of_unit[3].expect("app is a crate"));
     assert_eq!(w.crates[derive].side, Side::Macro, "a member proc macro is built on the macro side");
     let (scoped, without) = every_scope(&w, "member derive");
     assert!(without.is_empty(), "every crate has its scope: none for {:?}", &without[..]);
@@ -214,7 +214,7 @@ fn a_member_proc_macro_and_every_other_crate_have_their_scope() {
 
     // Without the cut: derive refused by the list, and so without a scope; the rest scoped.
     let w = derive_world(true, false);
-    let derive = w.crate_of_unit[2].expect("derive is still a crate") as usize;
+    let derive = crate::index(w.crate_of_unit[2].expect("derive is still a crate"));
     assert!(w.refusal(derive).is_some(), "derive is refused for want of the macro side");
     assert!(!has_check_scope(&w, derive));
     assert_eq!(check_scope_in(&w, derive, false, a()).err(), Some(ScopeError::Refused { krate: "derive" }));
@@ -230,7 +230,7 @@ fn a_member_proc_macro_and_every_other_crate_have_their_scope() {
 #[test]
 fn a_member_proc_macro_given_the_target_proc_macro_is_refused() {
     let mut w = derive_world(true, true);
-    let derive = w.crate_of_unit[2].expect("derive is a crate") as usize;
+    let derive = crate::index(w.crate_of_unit[2].expect("derive is a crate"));
     assert!(check_scope_in(&w, derive, false, a()).is_ok(), "CONTROL: derive's scope as made");
     let target_pm = named(&w, "proc_macro", Side::Target).expect("the target toolchain's proc_macro");
     let old = w.crates[derive].input.deps;
@@ -258,7 +258,7 @@ fn a_member_proc_macro_given_the_target_proc_macro_is_refused() {
 #[test]
 fn a_registry_proc_macro_asked_as_macro_side_is_the_real_refusal() {
     let mut w = derive_world(false, false);
-    let derive = w.crate_of_unit[2].expect("derive is a crate") as usize;
+    let derive = crate::index(w.crate_of_unit[2].expect("derive is a crate"));
     assert_eq!(check_scope_in(&w, derive, false, a()).err(), Some(ScopeError::MacrosOnly { krate: "derive" }), "CONTROL: as made, no scope, by name");
     w.crates[derive].side = Side::Macro;
     assert!(has_check_scope(&w, derive), "a macro-side proc macro has a scope to make");

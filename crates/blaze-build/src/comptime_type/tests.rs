@@ -206,6 +206,13 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
         let result = resolver.0.eval_key_of("Empty", edition.default_extensions()).expect("KeyOf");
         let checked = guard(ResolvedComptimeType::KeyOfEnum(result), alloc);
         let def = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::Rust, variants: &[] });
+        let mut stale = result;
+        stale.variant_count = 1;
+        let stale = guard(ResolvedComptimeType::KeyOfEnum(stale), alloc);
+        assert_eq!(
+            types.0.intern_resolved(&mut resolver.0, Some(edition), &stale.0, args, def, |_| None),
+            Err(Error::WrongArena),
+        );
         let wrong_args = args.map(|byte| !byte);
         let function = resolver.0.arena.get_synthesized_enum_by_ty(result.ty)
             .expect("checked enum").comptime_fn_key;
@@ -225,11 +232,39 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
             Err(Error::WrongArena),
         );
         assert!(types.0.get(result.item_key).is_none());
+        let key = ComptimeTypeKey { def_id: ContentId(function.0), comptime_args_digest: args };
+        assert!(matches!(
+            types.0.intern_resolved(
+                &mut resolver.0, Some(edition), &checked.0, args, structure(SynthRepr::C), |_| None,
+            ),
+            Err(Error::Synth(SynthTypeError::ConflictingDefinition { .. }))
+        ));
+        assert_eq!(types.0.nominal.lookup(key), None);
         let reg = types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, args, def, |_| None)
             .expect("lower checked enum");
         assert_ne!(reg.item, result.item_key);
         let canonical = types.0.get(reg.item).expect("AIR identity");
         let imported = types.0.get(result.item_key).expect("checked identity");
         assert!(core::ptr::eq(canonical, imported));
+        let mut portable = G::new();
+        let head = portable.adt(reg.item, &[]);
+        let unrelated = portable.n(PNode::Bool);
+        let view = portable.t.view();
+        assert!(types.0.nominal_alias(result.item_key, edition, unrelated, view).is_none());
+        let alias = types.0.nominal_alias(result.item_key, edition, head, view)
+            .expect("checked identity names the AIR definition");
+        assert_eq!(alias.key, key);
+        assert_eq!(alias.definition.ty, head);
+        assert_eq!(alias.table.lookup(key), Some(reg.id));
+        assert_eq!(alias.table.digest(reg.id), Some(reg.digest));
+        // A distinct arena digest with the same low 128 bits must not replay.
+        let mut collision = result.enum_key.0;
+        collision[31] ^= 1;
+        assert_eq!(
+            types.0.materialize(key, def, Some(ContentId(collision)), |_| None),
+            Err(Error::WrongArena),
+        );
+        assert!(types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, args, def, |_| None)
+            .expect("original checked identity").cache_hit);
     }
 }

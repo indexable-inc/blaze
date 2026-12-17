@@ -1,7 +1,7 @@
 //! Layout's rules, each test naming the rule it checks (the module doc), the layouts Rust
 //! guarantees by name, and one property test over random types.
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -52,7 +52,7 @@ impl LayoutFacts for World {
         if self.missing.get() == Some(key) || self.unmade.get() == Some(key) {
             return Err(super::Missing { item: key });
         }
-        Ok(self.defs.iter().find(|d| d.key == key).and_then(|d| d.discrs.get(variant as usize).copied().flatten()))
+        Ok(self.defs.iter().find(|d| d.key == key).and_then(|d| d.discrs.get(crate::u32_to_usize(variant)).copied().flatten()))
     }
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, super::Missing> {
         if self.unmade.get() == Some(key) {
@@ -105,12 +105,12 @@ pub(crate) enum F {
 impl World {
     /// Defines an ADT: `variants` lists each variant's field types.
     pub(crate) fn def(&mut self, kind: AdtKind, generics: u32, variants: &[&[F]], repr: ReprAttrs) -> ItemKey {
-        let key = ItemKey(0x1000 + self.defs.len() as u128);
+        let key = ItemKey(0x1000 + u128::try_from(self.defs.len()).unwrap());
         let mut types = PortableTys::new_in(Alloc::global());
         let mut vs = Vec::new();
         let mut fields = Vec::new();
         for (vi, fs) in variants.iter().enumerate() {
-            let start = fields.len() as u32;
+            let start = u32::try_from(fields.len()).unwrap();
             for (fi, f) in fs.iter().enumerate() {
                 let ty = match *f {
                     F::P(i) => types.intern(PNode::Param(i)).unwrap(),
@@ -126,14 +126,14 @@ impl World {
                     }
                     F::Adt0(k) => types.intern(PNode::Adt(k, List::EMPTY)).unwrap(),
                 };
-                fields.push(Field { name: Name(fi as u64), ty });
+                fields.push(Field { name: Name(u64::try_from(fi).unwrap()), ty });
             }
             vs.push(Variant {
-                key: ItemKey(key.0 * 64 + vi as u128),
-                name: Name(vi as u64),
+                key: ItemKey(key.0 * 64 + u128::try_from(vi).unwrap()),
+                name: Name(u64::try_from(vi).unwrap()),
                 ctor: CtorKind::Tuple,
                 is_cold: false,
-                fields: List { start, len: fs.len() as u32 },
+                fields: List { start, len: u32::try_from(fs.len()).unwrap() },
             });
         }
         let discrs = vec![None; variants.len()];
@@ -1032,13 +1032,13 @@ fn random_types(tape: &Tape) -> Result<(), Broke> {
             let adt = w.adt(k).unwrap();
             match l.variants {
                 Variants::Multiple { count, .. } => {
-                    (0..count).map(|v| (ls.variant(id, v).unwrap(), adt.variants[v as usize].fields.range().collect())).collect()
+                    (0..count).map(|v| (ls.variant(id, v).unwrap(), adt.variants[crate::u32_to_usize(v)].fields.range().collect())).collect()
                 }
                 Variants::Single { index } => {
                     if adt.variants.is_empty() {
                         continue;
                     }
-                    vec![(id, adt.variants[index as usize].fields.range().collect())]
+                    vec![(id, adt.variants[crate::u32_to_usize(index)].fields.range().collect())]
                 }
             }
         } else {
@@ -1053,7 +1053,7 @@ fn random_types(tape: &Tape) -> Result<(), Broke> {
             for (i, &f) in fields.iter().enumerate() {
                 let fid = lay(&w, &mut g, &mut ls, parts[f]).unwrap();
                 let fl = *ls.get(fid);
-                let off = ls.field_offset(row, i as u32).ok_or_else(|| oracle(format!("type {t:?}: no offset for field {i}")))?;
+                let off = ls.field_offset(row, u32::try_from(i).unwrap()).ok_or_else(|| oracle(format!("type {t:?}: no offset for field {i}")))?;
                 let want = packed.map_or(fl.align, |p| fl.align.min(p));
                 if off % (1u64 << want) != 0 {
                     return Err(oracle(format!("type {t:?}: field {i} at {off} breaks its alignment {}", 1u64 << want)));
@@ -1128,12 +1128,12 @@ fn unsigned_discriminants_cross_the_sign_bit_and_round_trip() {
     let mut ls = Layouts::new_in(Global);
     let id = lay(&w, &mut g, &mut ls, ty).unwrap();
     let (_, tag) = ls.read_tag(id).unwrap();
-    let low = i128::MAX as u128;
+    let low = i128::MAX.cast_unsigned();
     assert_eq!(tag.prim, Prim::Int { bytes: 16, signed: false });
     assert_eq!(tag.valid, super::WrappingRange { start: low, end: u128::MAX });
     for (v, bits) in [(0, low), (1, low + 1), (2, u128::MAX)] {
-        assert!(super::fits(IntRepr::Unsigned(UintTy::U128), 64, bits as i128));
-        assert_eq!(ls.discriminant(id, v), Some(bits as i128));
+        assert!(super::fits(IntRepr::Unsigned(UintTy::U128), 64, bits.cast_signed()));
+        assert_eq!(ls.discriminant(id, v), Some(bits.cast_signed()));
         let write = ls.tag_write(id, v).unwrap();
         assert_eq!(write.value, bits);
         assert_eq!(ls.variant_of_tag(id, write.value), Some(v));
@@ -1146,8 +1146,8 @@ fn discriminants_use_declared_bits_even_in_sixteen_byte_storage() {
     let u65 = IntRepr::Unsigned(UintTy::bits(65).unwrap());
     let i65 = IntRepr::Signed(IntTy::bits(65).unwrap());
     for (int, value, accepted) in [
-        (u65, ((1u128 << 65) - 1) as i128, true),
-        (u65, (1u128 << 65) as i128, false),
+        (u65, (1i128 << 65) - 1, true),
+        (u65, 1i128 << 65, false),
         (i65, -(1i128 << 64), true),
         (i65, -(1i128 << 64) - 1, false),
         (i65, (1i128 << 64) - 1, true),

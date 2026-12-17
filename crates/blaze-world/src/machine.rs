@@ -425,7 +425,9 @@ mod tests {
             let ro = handler.root().narrow_read_only();
 
             // 1. Existing non-empty file reads back exact bytes into caller-owned DmaBuf.
-            let buf = DmaBuf::with_capacity_in(ByteLen((expected.len() + 32) as u32), alloc);
+            let expected_len = u32::try_from(expected.len()).expect("fixture length");
+            let capacity = expected_len.checked_add(32).expect("fixture capacity");
+            let buf = DmaBuf::with_capacity_in(ByteLen(capacity), alloc);
             let filled = match drive(
                 &mut handler,
                 &mut (),
@@ -445,7 +447,7 @@ mod tests {
                 }
                 Err(other) => panic!("present file fetch driver failed: {other:?}"),
             };
-            assert_eq!(filled.filled, ByteLen(expected.len() as u32));
+            assert_eq!(filled.filled, ByteLen(expected_len));
             assert_eq!(filled.buf.as_slice(), expected);
             filled.buf.release();
 

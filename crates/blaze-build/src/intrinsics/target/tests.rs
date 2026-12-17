@@ -7,7 +7,7 @@
 //! target intrinsic blaze knows"; `a_barrier_builds_and_the_evaluator_gives_it_no_effect`
 //! prints "isb #15 built, evaluated: Returned([Int(7)])".
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::eval::{Outcome, Val, run_in};

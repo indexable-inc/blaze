@@ -87,7 +87,7 @@ fn drops(form: Form) -> Result<Vec<i32, Global>, String> {
             let s = b.bind("s");
             let s_path = b.path("S");
             let (g1, g2) = (g_lit(&mut b, 1), g_lit(&mut b, 2));
-            let start = b.field_inits.0.len() as u32;
+            let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_inits.0.push(FieldInit { name: Name::of("p"), expr: g1 });
                 b.field_inits.0.push(FieldInit { name: Name::of("q"), expr: g2 });
@@ -95,7 +95,7 @@ fn drops(form: Form) -> Result<Vec<i32, Global>, String> {
             let value = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
             stmts.push(let_stmt(s, value));
             let (p, w0) = (b.bind("p"), b.pat(Pat::Wild));
-            let fstart = b.field_pats.0.len() as u32;
+            let fstart = u32::try_from(b.field_pats.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_pats.0.push(FieldPat { name: Name::of("p"), pat: p });
                 b.field_pats.0.push(FieldPat { name: Name::of("q"), pat: w0 });
@@ -286,7 +286,7 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
         fns.push((F, None, &f));
         fns.push((MAIN, None, &main));
         DROPPED.with(|d| d.borrow_mut().clear());
-        run_native_with(&[(G_DROP, host_g_drop as usize as u64)], &fns);
+        run_native_with(&[(G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop))], &fns);
         let seen = DROPPED.with(|d| d.borrow().clone());
         if std::env::var_os("BLAZE_TEST_PRINT").is_some() {
             println!("{param:?}: {seen:?}\n{}", blaze_lir::print(f.func.view()));
@@ -394,7 +394,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             match order {
                 Order::MatchTuple => {
                     let body = b.block(&[], None);
-                    let start = b.arms.0.len() as u32;
+                    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
                     with alloc = blaze_own::testing::heap().alloc() {
                         b.arms.0.push(Arm { pat, guard: None, body });
                     }
@@ -413,7 +413,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
         Order::MatchStructOutOfOrder => {
             let path = b.path("Trio");
             let (g1, g2, g3) = (g_lit(&mut b, 1), g_lit(&mut b, 2), g_lit(&mut b, 3));
-            let start = b.field_inits.0.len() as u32;
+            let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: g1 });
                 b.field_inits.0.push(FieldInit { name: Name::of("y"), expr: g2 });
@@ -421,7 +421,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             }
             let value = b.e(Expr::Struct { path, fields: List { start, len: 3 }, base: blaze_typeck::StructBase::None });
             let (z, x, y) = (b.bind("z"), b.bind("x"), b.bind("y"));
-            let fstart = b.field_pats.0.len() as u32;
+            let fstart = u32::try_from(b.field_pats.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_pats.0.push(FieldPat { name: Name::of("z"), pat: z });
                 b.field_pats.0.push(FieldPat { name: Name::of("x"), pat: x });
@@ -430,7 +430,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             let pat_path = b.path("Trio");
             let pat = b.pat(Pat::Struct { path: pat_path, fields: List { start: fstart, len: 3 }, rest: false });
             let body = b.block(&[], None);
-            let astart = b.arms.0.len() as u32;
+            let astart = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.arms.0.push(Arm { pat, guard: None, body });
             }

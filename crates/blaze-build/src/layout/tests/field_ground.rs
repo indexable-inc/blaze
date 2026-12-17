@@ -8,8 +8,8 @@
 //! grounding its type: ..`. A wrong change (the field's index not carried, or the old unnamed
 //! `Refusal::Ground`) fails the `matches!`.
 
-use std::alloc::Global;
-use std::format;
+use alloc::alloc::Global;
+use alloc::format;
 
 use blaze_typeck::{ItemKey, List, Name, PNode, UintTy};
 

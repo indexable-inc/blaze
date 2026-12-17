@@ -58,7 +58,7 @@ fn pin_macro_value_lives_past_its_block() {
     // `{ super let v = G { x: 1 }; &v }`
     let v_init = g_lit(&mut b, 1);
     let v_ref = ref_local(&mut b, v);
-    let super_v = StmtId(b.stmts.0.len() as u32);
+    let super_v = StmtId(u32::try_from(b.stmts.0.len()).expect("fixture index"));
     let p_init = b.block(&[Stmt::Let { pat: v, ty: None, init: Some(v_init), else_: None }], Some(v_ref));
     // `mark(p)`
     let p_use = b.local(p);
@@ -66,7 +66,7 @@ fn pin_macro_value_lives_past_its_block() {
     // `mark({ super let w = G { x: 3 }; &w })`
     let w_init = g_lit(&mut b, 3);
     let w_ref = ref_local(&mut b, wb);
-    let super_w = StmtId(b.stmts.0.len() as u32);
+    let super_w = StmtId(u32::try_from(b.stmts.0.len()).expect("fixture index"));
     let w_block = b.block(&[Stmt::Let { pat: wb, ty: None, init: Some(w_init), else_: None }], Some(w_ref));
     let mark_w = b.call("mark", &[w_block]);
     let a_init = g_lit(&mut b, 2);
@@ -119,7 +119,7 @@ fn pin_macro_value_lives_past_its_block() {
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
-            &[(G_DROP, host_g_drop as usize as u64), (MARK, host_mark as usize as u64)],
+            &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop)), (MARK, host_address::<extern "C" fn(_) -> _>(host_mark))],
             &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)],
         );
         let seen = DROPPED.with(|d| d.borrow().clone());

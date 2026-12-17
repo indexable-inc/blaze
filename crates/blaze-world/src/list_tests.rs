@@ -55,7 +55,7 @@ impl Shelf for Memory {
         blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
-        Ok(self.0.get(name).map(|b| b.len() as u64))
+        Ok(self.0.get(name).map(|b| u64::try_from(b.len()).expect("fixture length")))
     }
     fn read(&mut self, name: &str, _size: u64) -> Result<StdVec<u8>, &'static str> {
         self.0.get(name).cloned().ok_or("gone")
@@ -170,9 +170,9 @@ pub(crate) fn made(macro_side: bool) -> World<'static> {
 fn a_member_proc_macro_has_its_dependency_on_the_macro_side() {
     let w = made(true);
     assert!(w.refused.is_empty(), "with the cut, nothing is refused: {:?}", w.refused);
-    let pm = w.crate_of_unit[2].expect("pm is a crate") as usize;
-    let app = w.crate_of_unit[3].expect("app is a crate") as usize;
-    let target_dep = w.crate_of_unit[0].expect("the target's dep is a crate") as usize;
+    let pm = crate::index(w.crate_of_unit[2].expect("pm is a crate"));
+    let app = crate::index(w.crate_of_unit[3].expect("app is a crate"));
+    let target_dep = crate::index(w.crate_of_unit[0].expect("the target's dep is a crate"));
     let dep_of = |krate: usize, name: &str| w.crates[krate].input.deps.iter().find(|(n, _)| *n == name).map(|(_, at)| *at);
     let side_dep = dep_of(pm, "dep").expect("pm names `dep`");
     assert_eq!(w.crates[side_dep].input.name, "dep");
@@ -193,7 +193,7 @@ fn a_member_proc_macro_has_its_dependency_on_the_macro_side() {
 #[test]
 fn without_the_macro_cut_the_world_carries_the_refusal() {
     let w = made(false);
-    let pm = w.crate_of_unit[2].expect("pm is still a crate") as usize;
+    let pm = crate::index(w.crate_of_unit[2].expect("pm is still a crate"));
     assert_eq!(w.refused.len(), 1, "{:?}", w.refused);
     assert_eq!(w.refusal(pm), Some(&UnitsError::NoMacroToolchain { krate: "pm", target: MACRO }), "pm's refusal names it");
     assert!(w.crates[pm].input.deps.is_empty(), "the refused proc macro is given no crate of another side: {:?}", w.crates[pm].input.deps);
@@ -276,8 +276,8 @@ fn std_is_opened_iff_a_crate_of_the_closure_names_it() {
 fn an_owner_sees_one_side() {
     use crate::check_scope::{Seen, check_scope};
     let w = made(true);
-    let pm = w.crate_of_unit[2].expect("pm is a crate") as usize;
-    let app = w.crate_of_unit[3].expect("app is a crate") as usize;
+    let pm = crate::index(w.crate_of_unit[2].expect("pm is a crate"));
+    let app = crate::index(w.crate_of_unit[3].expect("app is a crate"));
     let cores_of = |owner: usize| -> StdVec<usize> {
         let scope = check_scope(&w, owner, false, a()).unwrap_or_else(|e| panic!("{e}"));
         let readers = scope.readers();
@@ -291,12 +291,12 @@ fn an_owner_sees_one_side() {
     assert_eq!(pm_scope.side(), Side::Macro, "a proc macro's bodies are checked on the macro side");
     assert!(pm_scope.crates().skip(1).all(|at| w.crates[at].side == Side::Macro), "pm sees the macro side alone: {:?}", pm_scope.readers());
     let (app_cores, pm_cores) = (cores_of(app), cores_of(pm));
-    assert_eq!(app_cores, [w.sysroot.core.expect("the target's core").0 as usize], "app's one core is the target's");
+    assert_eq!(app_cores, [w.sysroot.core.expect("the target's core").index()], "app's one core is the target's");
     assert_eq!(pm_cores.len(), 1, "pm has one core: {pm_cores:?}");
     assert_eq!(w.crates[pm_cores[0]].side, Side::Macro, "pm's core is the macro side's");
     // CONTROL: the rule before crate-list-one-home-3 and this, for `pm`.
     let mut old: StdVec<usize> = StdVec::from([pm]);
-    old.extend(w.sysroot.all().into_iter().flatten().map(|id| id.0 as usize).filter(|at| *at != pm));
+    old.extend(w.sysroot.all().into_iter().flatten().map(|id| id.index()).filter(|at| *at != pm));
     let mut next = 0;
     while next < old.len() {
         let at = old[next];
@@ -416,7 +416,7 @@ fn every_owner_is_checked_on_the_side_it_is_built_for() {
     use crate::check_scope::{Seen, check_scope, check_side};
     let w = sides_world();
     assert!(w.refused.is_empty(), "{:?}", w.refused);
-    let at = |unit: u32| w.crate_of_unit[unit as usize].unwrap_or_else(|| panic!("unit {unit} is a target-side crate")) as usize;
+    let at = |unit: u32| crate::index(w.crate_of_unit[crate::index(unit)].unwrap_or_else(|| panic!("unit {unit} is a target-side crate")));
     let (helper, pm, harness, app) = (at(2), at(4), at(5), at(6));
     // Every owner: a scope whose crates are all its check side's, a proc macro aside; one core.
     let mut sides_of_helper: StdVec<Side> = StdVec::new();
@@ -493,7 +493,7 @@ fn every_owner_is_checked_on_the_side_it_is_built_for() {
 fn an_edge_across_sides_is_refused_naming_it() {
     use crate::check_scope::{ScopeError, check_scope};
     let mut w = sides_world();
-    let app = w.crate_of_unit[6].expect("app is a crate") as usize;
+    let app = crate::index(w.crate_of_unit[6].expect("app is a crate"));
     assert!(check_scope(&w, app, false, a()).is_ok(), "CONTROL: app's scope as made");
     let side_helper = (0..w.crates.len()).find(|c| w.crates[*c].input.name == "helper" && w.crates[*c].side == Side::Macro).expect("the macro side's helper");
     let mut deps: StdVec<(&'static str, usize)> = w.crates[app].input.deps.to_vec();
@@ -584,7 +584,7 @@ fn the_tree_table_names_each_trees_pack() {
             PackOrigin::Source { .. } => fetched += 1,
         }
     }
-    let dep = w.crate_of_unit[0].expect("the target's dep is a crate") as usize;
+    let dep = crate::index(w.crate_of_unit[0].expect("the target's dep is a crate"));
     let shown = w.crates[dep].input.shown_from;
     let k: usize = shown.trim_start_matches('/').split('/').next().and_then(|n| n.parse().ok()).expect("dep's shown_from names a tree");
     let lock = lock();
@@ -996,7 +996,7 @@ fn path_and_member_at_same_directory_are_distinct_crates() {
         let (id, mut shelf) = shelf(false);
         let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).expect("list");
         let w = world(graph, lock, StdBox::leak(StdBox::new(listed)), &mut places, &NoFiles, b()).expect("world");
-        [0usize, 1].map(|i| w.crates[w.crate_of_unit[i].expect("crate") as usize].input.key)
+        [0usize, 1].map(|i| w.crates[crate::index(w.crate_of_unit[i].expect("crate"))].input.key)
     };
     let member = keys(true);
     let external = keys(false);
@@ -1089,14 +1089,14 @@ fn binary_world(bin: &str) -> Result<World<'static>, WorldError<'static>> {
 fn tests_and_bench_share_sorted_distinct_target_binaries() {
     let w = binary_world("a").expect("world");
     for i in [1usize, 2, 3] {
-        let at = w.crate_of_unit[i].expect("test or bench") as usize;
+        let at = crate::index(w.crate_of_unit[i].expect("test or bench"));
         let env = blaze_scope::resolve::SourceTexts::crate_env(&w.texts, at).expect("crate environment");
         assert_eq!(env.facts().bin_exes.joined(), "a\nz");
         assert_eq!(env.get("CARGO_BIN_EXE_a"), Ok(Some("/target/debug/bin/app/a")));
         assert_eq!(env.get("CARGO_BIN_EXE_z"), Ok(Some("/target/debug/bin/app/z")));
         assert_eq!(env.get("CARGO_BIN_EXE_host"), Ok(None));
     }
-    let at = w.crate_of_unit[0].expect("library") as usize;
+    let at = crate::index(w.crate_of_unit[0].expect("library"));
     let lib = blaze_scope::resolve::SourceTexts::crate_env(&w.texts, at).expect("crate environment");
     assert_eq!(lib.get("CARGO_BIN_EXE_a"), Ok(None));
 }
@@ -1113,7 +1113,7 @@ fn malformed_package_binaries_name_the_reader() {
 fn integration_test_keys_cover_their_packages_binary_environment() {
     let keys = |bin: &str| {
         let w = binary_world(bin).expect("world");
-        [0usize, 1, 2, 3].map(|i| w.crates[w.crate_of_unit[i].expect("crate") as usize].input.key)
+        [0usize, 1, 2, 3].map(|i| w.crates[crate::index(w.crate_of_unit[i].expect("crate"))].input.key)
     };
     let before = keys("first");
     let after = keys("second");
