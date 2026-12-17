@@ -137,6 +137,10 @@
     "H241 found no workspace signature mismatch in static review. The blaze-kit probing changes preserve the Dict API used by all three dictionary encoders.",
     "H278 source review, 16 files. Allocator, dictionary, LEB128 and deflate interfaces match. No Stage-0 changes needed.",
     "H317 source-only sign-off across all six rules. Fixed-array and validated ranges retain their bounds proofs. Infallible batch access, tree construction and text insertion retain their index, size and allocation preconditions.",
-    "H368 source review. Text and offset growth now distinguish capacity overflow from allocator refusal within the existing ColumnError type."
+    "H368 source review. Text and offset growth now distinguish capacity overflow from allocator refusal within the existing ColumnError type.",
+    "H407 migrated FactoredTree, FactoredCursor, ExprColumns, ColumnSlot, FactoredColumns and FactoredField to allocator-free types with cap::Vec buffers and cap::Box children. Shape::add_child, push_scalar, from_reflected, consuming encode_reflected and shrink_to_fit propagate errors. LinearGuard and DropWith release partial trees and test fixtures. Compaction copies only buffers with spare capacity. Added counter overflow and every-allocation-failure cases.",
+    "H407 made Column::repeat, Column::nulls and empty return allocation errors, Column::texts_of and opt_texts_of return ColumnError, and Batch::field return Option. Added source tests for overflow, nulls, text and field bounds. The blaze-std columns glob remains valid and no external callers of the changed signatures were found.",
+    "H407 retained stored Vec and String contracts in Name, Texts, Values, Native, Column and Batch for blaze-arrow-ipc, blaze-parquet and blaze-causal. Existing callers also require infallible Texts construction and push, slice and value constructors and Batch::column. Parquet passes stored vectors to enc::bits::pack. Source review only.",
+    "H407 review corrected the benchmark's wide skip byte count by measuring both stored slices and asserting that the breakdown sums to the payload."
   ]
 }

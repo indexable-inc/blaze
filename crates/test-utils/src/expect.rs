@@ -148,8 +148,9 @@ impl ExpectFile {
     /// `UPDATE_EXPECT` writes `actual` to the file.
     #[track_caller]
     pub fn assert_eq(&self, actual: &str) {
-        let path = self.abs_path();
-        let original = Self::read_snapshot(&path);
+        let path = self.abs_path().unwrap_or_else(|error| panic!("{}: {error}", self.position));
+        let original = read_existing(&path)
+            .unwrap_or_else(|error| panic!("can't read {}: {error}", path.display()));
         let expected = original.as_deref().map(|text| text.replace("\r\n", "\n"));
         let normalized = actual.replace("\r\n", "\n");
         if expected.as_deref() == Some(normalized.as_str()) {
@@ -176,31 +177,27 @@ impl ExpectFile {
 
     /// The file's text with `\r\n` read as `\n`; a file that is not there reads as empty, so a
     /// new snapshot is made by an update.
-    pub fn data(&self) -> String {
-        Self::read_snapshot(&self.abs_path()).unwrap_or_default().replace("\r\n", "\n")
+    pub fn data(&self) -> io::Result<String> {
+        Ok(read_existing(&self.abs_path()?)?.unwrap_or_default().replace("\r\n", "\n"))
     }
 
-    fn read_snapshot(path: &Path) -> Option<String> {
-        read_existing(path).unwrap_or_else(|error| panic!("can't read {}: {error}", path.display()))
-    }
-
-    fn abs_path(&self) -> PathBuf {
+    fn abs_path(&self) -> io::Result<PathBuf> {
         if self.path.is_absolute() {
-            return self.path.clone();
+            return Ok(self.path.clone());
         }
         let Some(dir) = Path::new(self.position).parent() else {
-            panic!("`expect_file!` in {} has no directory to read from", self.position)
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "snapshot source has no directory"));
         };
         to_abs_ws_path(&dir.join(&self.path))
     }
 }
 
 /// Relative `file!()` paths start at the workspace root.
-fn to_abs_ws_path(path: &Path) -> PathBuf {
+fn to_abs_ws_path(path: &Path) -> io::Result<PathBuf> {
     if path.is_absolute() {
-        return path.to_owned();
+        return Ok(path.to_owned());
     }
-    crate::repo_root().join(path)
+    Ok(crate::repo_root()?.join(path))
 }
 
 fn read_existing(path: &Path) -> io::Result<Option<String>> {
@@ -262,7 +259,8 @@ struct FileRuntime {
 fn update_inline(expect: &Expect, actual: &str) {
     let mut files = FILES.lock();
     let file = files.entry(expect.position.file).or_insert_with(|| {
-        let path = to_abs_ws_path(Path::new(expect.position.file));
+        let path = to_abs_ws_path(Path::new(expect.position.file))
+            .unwrap_or_else(|error| panic!("{}: {error}", expect.position));
         let original_text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => panic!("can't read {} to update it: {error}", path.display()),
@@ -270,7 +268,8 @@ fn update_inline(expect: &Expect, actual: &str) {
         let patchwork = Patchwork::new(original_text.clone());
         FileRuntime { path, original_text, patchwork }
     });
-    let loc = locate(&file.original_text, expect.position);
+    let loc = locate(&file.original_text, expect.position)
+        .unwrap_or_else(|error| panic!("{error} at {}", expect.position));
     if actual.contains('\n') && trim_indent(&format!("\n{actual}")) != actual {
         panic!("inline snapshot at {} would lose common indentation; use expect_file!", expect.position);
     }
@@ -279,8 +278,10 @@ fn update_inline(expect: &Expect, actual: &str) {
         text: file.patchwork.text.clone(),
         indels: file.patchwork.indels.clone(),
     };
-    next.patch(loc.literal_range, &patch);
-    publish(&file.path, &next.text, Some(&file.patchwork.text));
+    next.patch(loc.literal_range.clone(), &patch).unwrap_or_else(|error| {
+        panic!("cannot patch {:?} at {}: {error:?}", loc.literal_range, expect.position)
+    });
+    publish(&file.path, next.as_str(), Some(file.patchwork.as_str()));
     file.patchwork = next;
 }
 
@@ -323,8 +324,8 @@ pub struct Location {
 }
 
 /// The literal of the `expect!` at `position` in `file`, the text `position.file` had when the
-/// test was compiled. Panics when there is no `expect!` there.
-pub fn locate(file: &str, position: Position) -> Location {
+/// test was compiled. Returns a diagnostic if the source no longer matches.
+pub fn locate(file: &str, position: Position) -> Result<Location, &'static str> {
     let mut target = None;
     let mut line_start = 0;
     for (i, line) in file.split_inclusive('\n').enumerate() {
@@ -332,31 +333,31 @@ pub fn locate(file: &str, position: Position) -> Location {
             // `column` is the first character of the call: past it, the `!`, blanks and the
             // macro's delimiter is the argument.
             let Ok(column) = usize::try_from(position.column) else {
-                panic!("invalid column at {position}")
+                return Err("invalid column")
             };
             let start = column.checked_sub(1).and_then(|index| line.char_indices().nth(index));
             let Some((offset, _)) = start else {
-                panic!("invalid column at {position}")
+                return Err("invalid column")
             };
             let Some(call) = file.get(line_start + offset..) else {
-                panic!("invalid column at {position}")
+                return Err("invalid column")
             };
             let Some((name, rest)) = call.split_once('!') else {
-                panic!("no `expect!` call at {position}")
+                return Err("no `expect!` call")
             };
             let name = name.trim_end();
             let rest = rest.trim_start();
             if !(name == "expect" || name.ends_with("::expect"))
                 || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
             {
-                panic!("no expect macro at {position}")
+                return Err("no expect macro")
             }
             let mut argument = rest.chars();
             let closing = match argument.next() {
                 Some('[') => ']',
                 Some('(') => ')',
                 Some('{') => '}',
-                Some(_) | None => panic!("missing expect delimiter at {position}"),
+                Some(_) | None => return Err("missing expect delimiter"),
             };
             let indent = line.chars().take_while(|&it| it == ' ').count();
             target = Some((argument.as_str().trim_start(), indent, closing));
@@ -365,19 +366,19 @@ pub fn locate(file: &str, position: Position) -> Location {
         line_start += line.len();
     }
     let Some((lit_to_eof_trimmed, line_indent, closing)) = target else {
-        panic!("{position} is past the end of the file")
+        return Err("position past the end of the file")
     };
     let literal_start = file.len() - lit_to_eof_trimmed.len();
     let Some(literal_len) = locate_end(lit_to_eof_trimmed) else {
-        panic!("no closing delimiter for the `expect!` at {position}")
+        return Err("no closing delimiter for the `expect!`")
     };
     let Some(rest) = lit_to_eof_trimmed.get(literal_len..) else {
-        panic!("invalid literal length at {position}")
+        return Err("invalid literal length")
     };
     if !rest.trim_start().starts_with(closing) {
-        panic!("wrong closing delimiter for the `expect!` at {position}")
+        return Err("wrong closing delimiter for the `expect!`")
     }
-    Location { line_indent, literal_range: literal_start..file.len() - rest.len() }
+    Ok(Location { line_indent, literal_range: literal_start..file.len() - rest.len() })
 }
 
 /// The length of the argument starting `arg_start_to_eof`: `[` literal `]`, a literal, or none.
@@ -441,10 +442,18 @@ fn find_str_lit_len(text: &str) -> Option<usize> {
     Some(text.len() - s.as_str().len())
 }
 
+/// A rejected edit leaves the text and the recorded offsets unchanged.
+#[derive(Debug)]
+pub enum PatchError {
+    InvalidRange,
+    Overlap,
+    Reserve(std::collections::TryReserveError),
+}
+
 /// Edits to a text given by ranges of its original, made one at a time in any order.
 #[derive(Debug)]
 pub struct Patchwork {
-    pub text: String,
+    text: String,
     /// Sorted by original start. Each entry maps an original range to the end
     /// of its replacement in the current text.
     indels: Vec<(Range<usize>, usize)>,
@@ -455,42 +464,46 @@ impl Patchwork {
         Patchwork { text, indels: Vec::new() }
     }
 
+    /// Only edits through `patch` may move the offsets recorded for later updates.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
     /// Replaces `range` of the original text, which no earlier edit overlapped, by `patch`.
-    pub fn patch(&mut self, mut range: Range<usize>, patch: &str) {
-        assert!(range.start <= range.end, "reversed snapshot range {range:?}");
+    pub fn patch(&mut self, range: Range<usize>, patch: &str) -> Result<(), PatchError> {
+        if range.start > range.end {
+            return Err(PatchError::InvalidRange);
+        }
         let at = self.indels.partition_point(|(delete, _)| delete.start < range.start);
         let previous = at.checked_sub(1).and_then(|index| self.indels.get(index));
-        assert!(
-            !previous.is_some_and(|(prev, _)| prev.end > range.start)
-                && !self.indels.get(at).is_some_and(|(next, _)| {
-                    next.start == range.start || next.start < range.end
-                }),
-            "overlapping snapshot update at {range:?}"
-        );
-        let original = range.clone();
+        if previous.is_some_and(|(prev, _)| prev.end > range.start)
+            || self.indels.get(at).is_some_and(|(next, _)| {
+                next.start == range.start || next.start < range.end
+            })
+        {
+            return Err(PatchError::Overlap);
+        }
         // Between edits the gap is unchanged. Avoid rescanning all earlier
         // edits on every append when snapshots are updated in source order.
         let (old_end, new_end) = previous.map_or((0, 0), |(deleted, end)| (deleted.end, *end));
         let shift = |pos: usize| pos.checked_sub(old_end)?.checked_add(new_end);
         let (Some(start), Some(end)) = (shift(range.start), shift(range.end)) else {
-            panic!("invalid snapshot byte range {original:?}")
+            return Err(PatchError::InvalidRange);
         };
-        range = start..end;
-        assert!(self.text.get(range.clone()).is_some(), "invalid snapshot byte range {original:?}");
-        if let Err(error) = self.text.try_reserve(patch.len().saturating_sub(range.len())) {
-            panic!("can't resize snapshot at {original:?}: {error}")
+        if self.text.get(start..end).is_none() {
+            return Err(PatchError::InvalidRange);
         }
-        if let Err(error) = self.indels.try_reserve(1) {
-            panic!("can't record snapshot edit at {original:?}: {error}")
-        }
-        let removed = range.len();
-        self.text.replace_range(range, patch);
+        let removed = end - start;
+        self.text.try_reserve(patch.len().saturating_sub(removed)).map_err(PatchError::Reserve)?;
+        self.indels.try_reserve(1).map_err(PatchError::Reserve)?;
+        self.text.replace_range(start..end, patch);
         // Every later end includes the removed bytes and its shifted value
         // fits in the resized string.
         for (_, end) in self.indels.iter_mut().skip(at) {
             *end = *end - removed + patch.len();
         }
-        self.indels.insert(at, (original, start + patch.len()));
+        self.indels.insert(at, (range, start + patch.len()));
+        Ok(())
     }
 }
 
@@ -666,19 +679,25 @@ mod tests {
     }
 
     #[test]
-    fn earlier_edits_shift_later_replacement_ends() {
+    fn earlier_edits_shift_later_replacement_ends() -> Result<(), super::PatchError> {
         let mut work = Patchwork::new("abcdefg".to_owned());
-        work.patch(3..4, "λλ");
-        work.patch(0..2, "");
-        work.patch(2..2, "!");
-        work.patch(5..6, "🦀");
+        work.patch(3..4, "λλ")?;
+        work.patch(0..2, "")?;
+        work.patch(2..2, "!")?;
+        work.patch(5..6, "🦀")?;
         assert_eq!(work.text, "!cλλe🦀g");
+        Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "invalid snapshot byte range")]
-    fn snapshot_patch_rejects_split_scalar() {
-        Patchwork::new("λ".to_owned()).patch(1..2, "x");
+    fn rejected_edits_preserve_text_and_offsets() -> Result<(), super::PatchError> {
+        let mut work = Patchwork::new("λx".to_owned());
+        assert!(matches!(work.patch(1..2, "x"), Err(super::PatchError::InvalidRange)));
+        work.patch(0..2, "y")?;
+        assert!(matches!(work.patch(0..3, "z"), Err(super::PatchError::Overlap)));
+        work.patch(2..3, "!")?;
+        assert_eq!(work.text, "y!");
+        Ok(())
     }
 
     #[test]
@@ -690,9 +709,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "wrong closing delimiter")]
     fn stale_snapshot_with_mismatched_delimiters_is_rejected() {
-        locate("expect![[\"old\"])", Position { file: "t.rs", line: 1, column: 1 });
+        let pos = Position { file: "t.rs", line: 1, column: 1 };
+        assert_eq!(locate("expect![[\"old\"])", pos), Err("wrong closing delimiter for the `expect!`"));
     }
 
     #[test]
@@ -775,21 +794,23 @@ mod tests {
     /// Two `expect!`s in one file, the first growing by lines: the second is found by its line
     /// in the original text and patched where it is now.
     #[test]
-    fn two_updates_in_one_file_patch_both_literals() {
+    fn two_updates_in_one_file_patch_both_literals() -> Result<(), String> {
         let file = "fn t() {\n    expect![[r#\"\n        old\n    \"#]].assert_eq(&a);\n    expect![\"x\"].assert_eq(&b);\n}\n";
         let first = Position { file: "t.rs", line: 2, column: 5 };
         let second = Position { file: "t.rs", line: 5, column: 5 };
         let mut patchwork = Patchwork::new(file.to_owned());
         for (position, actual) in [(first, "one\n\"#two\n"), (second, "y")] {
-            let loc = locate(file, position);
-            patchwork.patch(loc.literal_range, &format_patch(Some(loc.line_indent), actual));
+            let loc = locate(file, position)?;
+            patchwork.patch(loc.literal_range, &format_patch(Some(loc.line_indent), actual))
+                .map_err(|error| format!("{error:?}"))?;
         }
         assert_eq!(
             patchwork.text,
             "fn t() {\n    expect![[r##\"\n        one\n        \"#two\n    \"##]].assert_eq(&a);\n    expect![\"y\"].assert_eq(&b);\n}\n"
         );
-        let again = locate(&patchwork.text, first);
-        let literal = &patchwork.text[again.literal_range];
+        let again = locate(patchwork.as_str(), first)?;
+        let literal = patchwork.as_str().get(again.literal_range).ok_or("invalid literal range")?;
         assert_eq!(literal_text(literal).map(trimmed).as_deref(), Some("one\n\"#two\n"));
+        Ok(())
     }
 }

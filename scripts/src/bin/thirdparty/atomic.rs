@@ -22,7 +22,19 @@ impl Drop for Pending<'_> {
 }
 
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, |file| file.write_all(bytes))
+}
+
+/// Stream a generated file without buffering the entire output in memory.
+/// A producer error leaves the destination untouched and triggers staging cleanup.
+pub(crate) fn write_with(
+    path: &Path,
+    emit: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if path.file_name().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing destination name"));
+    }
     let permissions = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => Some(meta.permissions()),
         Ok(_) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "expected a writable regular file")),
@@ -56,7 +68,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     let mut pending = Pending(Some(&tmp));
     let publish = || -> io::Result<()> {
-        file.write_all(bytes)?;
+        emit(&mut file)?;
         if let Some(mode) = permissions {
             file.set_permissions(mode)?;
         }

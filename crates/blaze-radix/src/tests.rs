@@ -101,7 +101,7 @@ fn pairs_sort_as_the_standard_stable_sort() {
         for shape in 0..SHAPES {
             let pairs = pairs_of(&keys(&mut rng, n, shape));
             let mut got = pairs.clone();
-            sort_pairs(&mut got);
+            sort_pairs(&mut got).expect("radix sort");
             assert_eq!(got, stable(&pairs), "n {n}, shape {shape}");
         }
     }
@@ -126,7 +126,7 @@ fn keys_of_every_width_sort_as_the_standard_sort() {
         let mut got: Vec<T> = wide.iter().copied().map(convert).collect();
         let mut want = got.clone();
         want.sort_unstable();
-        sort(&mut got);
+        sort(&mut got).expect("radix sort");
         assert_eq!(got, want, "{} n {}, shape {shape}", core::any::type_name::<T>(), wide.len());
     }
 
@@ -200,11 +200,11 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
                 [&Pretend(2) as &dyn Workers, &Pretend(7), &Pretend(64), &Threads(3), &Threads(8)]
             {
                 let mut got = pairs.clone();
-                on(workers).sort_pairs(&mut got);
+                on(workers).sort_pairs(&mut got).expect("radix sort");
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
             }
             let mut got: Vec<u64> = pairs.iter().map(|it| it.0).collect();
-            on(&Threads(4)).sort(&mut got);
+            on(&Threads(4)).sort(&mut got).expect("radix sort");
             assert!(
                 got.iter().copied().eq(want.iter().map(|it| it.0)),
                 "keys, n {n}, shape {shape}"
@@ -212,7 +212,7 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
         }
     }
     let mut got = vec![7u32; PARALLEL];
-    on(&Threads(4)).sort(&mut got);
+    on(&Threads(4)).sort(&mut got).expect("radix sort");
     assert!(got.iter().all(|&it| it == 7));
 }
 
@@ -221,7 +221,7 @@ fn one_thread_takes_the_serial_path_from_parallel_sizes() {
     let mut rng = Rng::new(6);
     let pairs = pairs_of(&keys(&mut rng, PARALLEL + 1, 0));
     let mut got = pairs.clone();
-    on(&Serial).sort_pairs(&mut got);
+    on(&Serial).sort_pairs(&mut got).expect("radix sort");
     assert_eq!(got, stable(&pairs));
 }
 
@@ -256,7 +256,7 @@ fn a_key_with_seventeen_varying_bytes_orders_the_high_byte_last() {
     let mut keys = [Wide(0, u128::MAX); SMALL + 2];
     keys[0] = Wide(1, 0);
     keys[1] = Wide::ZERO;
-    Radix::SERIAL.sort(&mut keys);
+    Radix::SERIAL.sort(&mut keys).expect("radix sort");
     assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(keys[0], Wide::ZERO);
     assert_eq!(keys[SMALL + 1], Wide(1, 0));
@@ -330,18 +330,19 @@ fn a_pool_that_catches_panics_cannot_publish_partial_scratch() {
         let calls = AtomicUsize::new(0);
         let mut items = vec![MaybeUninit::<u32>::uninit(); PARALLEL];
         let mut scratch = Vec::new();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            on(&Catching).sort_copy_by_key_in(
-                &mut items,
-                |_| {
-                    let call = calls.fetch_add(1, Ordering::Relaxed);
-                    assert_ne!(call, fail);
-                    call & 1
-                },
-                &mut scratch,
-            );
-        }));
-        assert!(result.is_err());
+        let result = on(&Catching).sort_copy_by_key_in(
+            &mut items,
+            |_| {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                assert_ne!(call, fail);
+                call & 1
+            },
+            &mut scratch,
+        );
+        assert!(matches!(
+            result,
+            Err(RadixError::IncompleteSurvey | RadixError::IncompleteCount | RadixError::IncompleteScatter)
+        ));
         assert!(scratch.is_empty());
     }
 }
@@ -360,11 +361,11 @@ fn a_large_sort_runs_on_the_ambient_workers() {
     set_ambient(three_threads);
     let pairs = pairs_of(&keys(&mut Rng::new(8), PARALLEL + 5, 0));
     let mut got = pairs.clone();
-    sort_pairs(&mut got);
+    sort_pairs(&mut got).expect("radix sort");
     assert_eq!(got, stable(&pairs));
     assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     let mut small = pairs[..PARALLEL - 1].to_vec();
-    sort_pairs(&mut small);
+    sort_pairs(&mut small).expect("radix sort");
     assert_eq!(small, stable(&pairs[..PARALLEL - 1]));
     assert_eq!(ASKED.load(Ordering::Relaxed), 1, "below PARALLEL no hook is asked");
 }
@@ -428,7 +429,7 @@ fn a_reused_scratch_sorts_the_same_on_workers() {
             let want = stable(&pairs);
             for workers in [&Serial as &dyn Workers, &Pretend(5), &Threads(4)] {
                 let mut got = pairs.clone();
-                on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch);
+                on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch).expect("radix sort");
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
             }
         }
@@ -478,21 +479,20 @@ fn order_helpers_keep_order() {
     }
 }
 
-/// A key that changes as it is read is a caller's bug: the sort panics or leaves some
-/// permutation of the items, never anything else.
+/// A key that changes as it is read can fail a scatter. Even then the input
+/// must remain a permutation.
 #[test]
-fn a_key_that_changes_between_reads_panics_or_permutes() {
+fn a_key_that_changes_between_reads_preserves_the_permutation() {
     for (n, workers) in
         [(5000, &Serial as &dyn Workers), (PARALLEL + 1, &Serial), (PARALLEL + 1, &Pretend(4))]
     {
         let items: Vec<u64> = (0..n as u64).rev().collect();
         let calls = AtomicU64::new(0);
         let mut got = items.clone();
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            on(workers).sort_copy_by_key(&mut got, |it| {
-                *it ^ (calls.fetch_add(1, Ordering::Relaxed) & 0x0F0F)
-            });
-        }));
+        let result = on(workers).sort_copy_by_key(&mut got, |it| {
+            *it ^ (calls.fetch_add(1, Ordering::Relaxed) & 0x0F0F)
+        });
+        assert!(matches!(result, Ok(()) | Err(RadixError::IncompleteScatter)));
         got.sort_unstable();
         let mut want = items;
         want.sort_unstable();

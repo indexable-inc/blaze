@@ -12,15 +12,15 @@ use super::{
 };
 
 /// Own only an exclusively created staging file beside its destination.
-pub(super) struct StagingFile(pub(super) PathBuf);
+struct StagingFile(PathBuf);
 
 impl StagingFile {
-    pub(super) fn create(dest: &Path) -> Result<(Self, std::fs::File), String> {
+    fn create(dest: &Path) -> Result<(Self, std::fs::File), String> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if dest.file_name().is_none() {
             return Err(format!("missing destination name: {}", dest.display()));
         }
-        loop {
+        for _ in 0..128 {
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = dest.with_extension(format!("part.{}.{n}", std::process::id()));
             if path == dest {
@@ -32,9 +32,10 @@ impl StagingFile {
                 Err(e) => return Err(format!("create staging file {}: {e}", path.display())),
             }
         }
+        Err(format!("no free staging name after 128 attempts for {}", dest.display()))
     }
 
-    pub(super) fn commit(mut self, dest: &Path) -> Result<(), String> {
+    fn commit(mut self, dest: &Path) -> Result<(), String> {
         std::fs::rename(&self.0, dest)
             .map_err(|e| format!("rename {} -> {}: {e}", self.0.display(), dest.display()))?;
         self.0.clear();

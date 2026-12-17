@@ -100,6 +100,8 @@
     "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads.",
     "H278 source review, 5 files. Allocation, spin waits and model atomics match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules in production code. Remaining allocation and capacity guards protect the queue contracts.",
-    "H368 source review. No production numeric or pointer casts found. Array allocation errors retain the capacity or layout in AllocFailure."
+    "H368 source review. No production numeric or pointer casts found. Array allocation errors retain the capacity or layout in AllocFailure.",
+    "H407 removed ArrayQueue::new_in, migrated the global constructor and all test callers to try_new_in and iterated slots directly in the rollover case. ArrayQueue::new remains for blaze-core. tools/mblaze pins try_new_in to AllocFailure, which has no invalid-capacity variant, so zero remains a documented panic.",
+    "H407 retained SegQueue constructors and push for blaze-core, blaze-cas and blaze-launch-rt. The private ring Box<[Slot<T>], A> requires unsized slice ownership and segment boxes need raw publication and reclamation. cap::Box is sized and has no raw ownership transfer API."
   ]
 }

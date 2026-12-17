@@ -870,18 +870,13 @@ impl CorpusLedger {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create ledger dir {}: {e}", parent.display()))?;
         }
-        let (stage, mut file) = super::mirror::StagingFile::create(path)?;
-        let tmp_path = &stage.0;
-        {
+        super::atomic::write_with(path, |file| {
             for entry in self.entries.values() {
-                writeln!(file, "{}", entry.to_json_line())
-                    .map_err(|e| format!("write temp ledger {}: {e}", tmp_path.display()))?;
+                writeln!(file, "{}", entry.to_json_line())?;
             }
-            file.sync_all()
-                .map_err(|e| format!("sync temp ledger {}: {e}", tmp_path.display()))?;
-        }
-        drop(file);
-        stage.commit(path)
+            Ok(())
+        })
+        .map_err(|e| format!("publish ledger {}: {e}", path.display()))
     }
 
     /// Computes which crates to run vs skip for the requested iteration mode.

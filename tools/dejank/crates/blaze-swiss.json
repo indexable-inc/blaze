@@ -81,6 +81,8 @@
     "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps.",
     "H278 source review, 2 files. Integer, allocator and simulation APIs match. Replaced one raw pointer addr call in the cache-line assertion.",
     "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed probe and publication bounds, infallible insertion contracts and the synchronization hang guard.",
-    "H368 source review. Restored .addr() in the cache-line alignment assertion after Stage-0 gained pointer address support in #4188."
+    "H368 source review. Restored .addr() in the cache-line alignment assertion after Stage-0 gained pointer address support in #4188.",
+    "H407 source review. Grow::try_build returns AllocFailure. Table::try_new_in reserves both blocks before initializing either. A FailAt regression covers both refusals, storage cleanup, growth retry and retained keys. Vacancy carries a checked log entry to fill. The live group slice bounds doubling before layout checks.",
+    "H407 kept At::index, find_or_vacant and vacant for blaze-hash, Index::vacancy, Grow::build, Built::publish and Backoff::snooze for blaze-ids, and Index::insert for the unowned index_cost example. blaze-mem re-exports this crate. No public stored-allocator container signatures. The private group and log slices still use Vec into Box<[T], A> because cap::Box requires Sized and a scoped BrandedVec cannot escape into published levels of the allocator-generic Rust 2024 Index."
   ]
 }

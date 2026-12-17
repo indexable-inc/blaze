@@ -43,7 +43,7 @@ use core::alloc::{Allocator, Layout};
 use core::fmt;
 
 use blaze_int::Int;
-use blaze_own::{Box, Vec};
+use blaze_own::{AllocFailure, Box, Vec, alloc_ref::Describe};
 
 // The atomics are `core`'s, or under `cfg(blaze_check)` the model checker's
 // (docs/plan/design/model-checker.md "The switch"), as is the once-cell.
@@ -326,17 +326,6 @@ struct Group {
 #[cfg(not(blaze_check))]
 const _: () = assert!(size_of::<Group>() == 32 && align_of::<Group>() == 32);
 
-/// A table of `len` empty groups in `alloc`: growth, one table per doubling of the values,
-/// over the inserts that filled the last.
-fn new_table<A: Allocator>(len: usize, alloc: A) -> Box<[Group], A> {
-    let mut groups = Vec::with_capacity_in(len, alloc);
-    groups.resize_with(len, || Group {
-        ctrl: AtomicU64::new(0),
-        values: core::array::from_fn(|_| AtomicU32::new(0)),
-    });
-    groups.into_boxed_slice()
-}
-
 /// One level of an [`Index`]: its groups, and the log of the values inserted into them while
 /// the next level is built from them outside the writer's lock ([`Grow`]).
 struct Table<A: Allocator> {
@@ -347,11 +336,17 @@ struct Table<A: Allocator> {
 }
 
 impl<A: Allocator + Clone> Table<A> {
-    fn new_in(groups: usize, alloc: A) -> Table<A> {
-        // clone: the allocator's handle, once per level.
-        let mut log = Vec::with_capacity_in(groups, alloc.clone());
-        log.resize_with(groups, || AtomicU32::new(0));
-        Table { groups: new_table(groups, alloc), log: log.into_boxed_slice() }
+    fn try_new_in(len: usize, alloc: A) -> Result<Table<A>, AllocFailure> {
+        // Reserve both blocks before initializing either. Refusal of the second
+        // releases the first without constructing a level's worth of atomics.
+        let mut log = Vec::try_with_capacity_in(len, alloc.clone())?;
+        let mut groups = Vec::try_with_capacity_in(len, alloc)?;
+        log.resize_with(len, || AtomicU32::new(0));
+        groups.resize_with(len, || Group {
+            ctrl: AtomicU64::new(0),
+            values: core::array::from_fn(|_| AtomicU32::new(0)),
+        });
+        Ok(Table { groups: groups.into_boxed_slice(), log: log.into_boxed_slice() })
     }
 }
 
@@ -434,8 +429,8 @@ pub struct Vacancy<'a, A: Allocator + Clone> {
     index: &'a Index<A>,
     table: &'a Table<A>,
     level: usize,
-    /// The log entry to write too, while a [`Grow`] of the level is out.
-    log: Option<usize>,
+    /// The reserved entry and its position while a [`Grow`] of the level is out.
+    log: Option<(&'a AtomicU32, usize)>,
     /// The growth this insert starts, handed to its writer.
     grow: Option<Grow<'a, A>>,
 }
@@ -452,7 +447,7 @@ impl<A: Allocator + Clone> fmt::Debug for Vacancy<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Vacancy")
             .field("level", &self.level)
-            .field("log", &self.log)
+            .field("log", &self.log.map(|(_, position)| position))
             .field("grows", &self.grow.is_some())
             .finish()
     }
@@ -526,6 +521,14 @@ impl<A: Allocator + Clone> Index<A> {
             growing: AtomicBool::new(false),
             logged: AtomicUsize::new(0),
             alloc,
+        }
+    }
+
+    #[cold]
+    fn table_failure(&self, error: AllocFailure) -> ! {
+        match self.alloc.refusal() {
+            Some(full) => panic!("allocating index table: {error}: {full}"),
+            None => panic!("allocating index table: {error}"),
         }
     }
 
@@ -636,7 +639,10 @@ impl<A: Allocator + Clone> Index<A> {
         if level == 0 {
             assert_eq!(len, 0, "nonzero length for an empty index");
             // clone: the allocator's handle, once per index.
-            let table = self.tables[0].get_or_init(|| Table::new_in(1, self.alloc.clone()));
+            let table = self.tables[0].get_or_init(|| match Table::try_new_in(1, self.alloc.clone()) {
+                Ok(table) => table,
+                Err(error) => self.table_failure(error),
+            });
             // Release: a reader that loads the level sees the table's empty groups.
             assert!(
                 self.level.compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed).is_ok(),
@@ -653,8 +659,10 @@ impl<A: Allocator + Clone> Index<A> {
         if self.growing.load(Ordering::Acquire) {
             // Relaxed: only the one writer stores `logged` while a growth is out.
             let logged = self.logged.load(Ordering::Relaxed);
-            if below_full(len, groups) && logged < table.log.len() {
-                return Ok(Vacancy { index: self, table, level, log: Some(logged), grow: None });
+            if below_full(len, groups) {
+                if let Some(entry) = table.log.get(logged) {
+                    return Ok(Vacancy { index: self, table, level, log: Some((entry, logged)), grow: None });
+                }
             }
             return Err(Full { level, grow: None });
         }
@@ -662,9 +670,8 @@ impl<A: Allocator + Clone> Index<A> {
         if room && below_growth(len, groups) {
             return Ok(Vacancy { index: self, table, level, log: None, grow: None });
         }
-        let Some(next_groups) = groups.checked_mul(2) else {
-            panic!("index capacity exhausted at level {level}");
-        };
+        // An existing group slice fits in isize::MAX bytes, so twice its length fits usize.
+        let next_groups = groups * 2;
         if level >= LEVELS
             || Layout::array::<Group>(next_groups).is_err()
             || Layout::array::<AtomicU32>(next_groups).is_err()
@@ -706,11 +713,10 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
         let index = self.index;
         let table = self.table;
         put(&table.groups, hash, tag(hash), value, Ordering::Release);
-        if let Some(entry) = self.log {
-            // vacancy checked entry < table.log.len() on this same immutable table.
-            table.log[entry].store(value, Ordering::Relaxed);
+        if let Some((entry, position)) = self.log {
+            entry.store(value, Ordering::Relaxed);
             // Release: a grower that loads the count sees the entries below it.
-            index.logged.store(entry + 1, Ordering::Release);
+            index.logged.store(position + 1, Ordering::Release);
         }
         self.grow
     }
@@ -720,11 +726,22 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
     /// The next level, built outside the writer's lock from the level in use and the log so
     /// far: expected O(n) with well-distributed hashes. Replaying concurrent inserts
     /// still searches for duplicates and can take a linear probe per log entry.
+    /// Panics on allocation failure. Use [`Self::try_build`] to handle refusal.
     pub fn build(self, hash_of: impl Fn(u32) -> u64) -> Built<'a, A> {
+        let index = self.growing.index;
+        match self.try_build(hash_of) {
+            Ok(built) => built,
+            Err(error) => index.table_failure(error),
+        }
+    }
+
+    /// Builds the next level. On allocation failure the published level keeps
+    /// every insertion and the growth claim is released for the next writer.
+    pub fn try_build(self, hash_of: impl Fn(u32) -> u64) -> Result<Built<'a, A>, AllocFailure> {
         let index = self.growing.index;
         let level = self.level;
         let from = self.growing.from;
-        let table = Table::new_in(self.next_groups, index.alloc.clone());
+        let table = Table::try_new_in(self.next_groups, index.alloc.clone())?;
         // Every value in `from` when the growth began: its writer handed us the growth, and
         // its lock ordered what came before.
         for group in &*from.groups {
@@ -772,7 +789,7 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
         // Acquire: pairs with each logging writer's release of the count.
         let copied = index.logged.load(Ordering::Acquire);
         copy_log(&table, from.log.iter().take(copied), &hash_of);
-        Built { growing: self.growing, level, table, copied }
+        Ok(Built { growing: self.growing, level, table, copied })
     }
 }
 
@@ -1266,6 +1283,34 @@ mod tests {
                 let at = std::ptr::from_ref(group).addr();
                 assert_eq!(at / 64, (at + size_of::<Group>() - 1) / 64, "a group in one line");
             }
+        }
+    }
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn refused_growth_releases_both_storage_and_claim() {
+        use blaze_own::testing::{Counting, FailAt};
+
+        for refused in 0..2 {
+            let alloc = FailAt::never(Counting::new(heap().shared()));
+            let index = Index::new_in(&alloc);
+            for value in 0u32..4 {
+                index.insert(value.widen_to::<usize>(), u64::from(value), value, u64::from);
+            }
+            let grow = index.vacancy(4).expect("fifth slot").fill(4, 4).expect("growth");
+            let live = alloc.inner().live();
+            alloc.fail_at(alloc.seen() + refused);
+            assert!(matches!(grow.try_build(u64::from), Err(AllocFailure::Refused { .. })));
+            assert_eq!(alloc.inner().live(), live);
+            assert_eq!(index.level(), 1);
+            let full = index.vacancy(5).expect_err("full first level");
+            let retry = full.grow.expect("claim released");
+            retry.try_build(u64::from).expect("retry").publish(u64::from);
+            for value in 0u32..5 {
+                assert_eq!(index.find(u64::from(value), |v| v == value), Some(value));
+            }
+            drop(index);
+            assert_eq!(alloc.inner().live(), 0);
         }
     }
 

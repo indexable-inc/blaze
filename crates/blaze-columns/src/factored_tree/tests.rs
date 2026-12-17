@@ -1,24 +1,62 @@
 use super::*;
 use blaze_int::Int;
-use blaze_own::{Box, testing::TestHeap};
+use blaze_own::testing::heap;
 use blaze_sim::{Config, Tape};
 use core::hint::black_box;
 use std::time::Instant;
 
 #[blaze::reflect]
-#[derive(Debug, PartialEq)]
 enum Expr {
     Lit(i64),
     Name(u32),
-    Neg(Box<Expr, TestHeap>),
-    Add { left: Box<Expr, TestHeap>, right: Box<Expr, TestHeap> },
+    Neg(Box<Expr>),
+    Add { left: Box<Expr>, right: Box<Expr> },
 }
 
-type Tree = FactoredTree<Expr, ExprColumns<TestHeap>, TestHeap, 2>;
-type Cursor<'a> = FactoredCursor<'a, Expr, ExprColumns<TestHeap>, TestHeap, 2>;
+type Tree = FactoredTree<Expr, ExprColumns, 2>;
+type Cursor<'a> = FactoredCursor<'a, Expr, ExprColumns, 2>;
 
-fn boxed(value: Expr) -> Box<Expr, TestHeap> {
-    Box::new_in(value, TestHeap)
+fn boxed(value: Expr) -> Box<Expr> {
+    with alloc = heap().alloc() { Box::new(value) }
+}
+
+fn release_child(#[blaze::consumes] child: Box<Expr>, cx: Alloc<'_>) {
+    let expr = with alloc = cx { child.into_inner() };
+    expr.drop_with(cx);
+}
+
+impl<'a> DropWith<Alloc<'a>> for Expr {
+    fn drop_with(self, cx: Alloc<'a>) {
+        match self {
+            Expr::Lit(_) | Expr::Name(_) => {}
+            Expr::Neg(child) => release_child(child, cx),
+            Expr::Add { left, right } => {
+                release_child(left, cx);
+                release_child(right, cx);
+            }
+        }
+    }
+}
+
+fn guarded<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] value: T) -> LinearGuard<T, fn(T)> {
+    LinearGuard::new(value, |value| value.drop_with(heap().alloc()))
+}
+
+fn encoded(expr: &Expr) -> LinearGuard<Tree, fn(Tree)> {
+    guarded(with alloc = heap().alloc() { Tree::from_reflected(expr) }.unwrap())
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        match self {
+            Expr::Lit(a) => matches!(other, Expr::Lit(b) if a == b),
+            Expr::Name(a) => matches!(other, Expr::Name(b) if a == b),
+            Expr::Neg(a) => matches!(other, Expr::Neg(b) if **a == **b),
+            Expr::Add { left, right } => {
+                matches!(other, Expr::Add { left: a, right: b } if **left == **a && **right == **b)
+            }
+        }
+    }
 }
 
 fn decode(cursor: &mut Cursor<'_>) -> Expr {
@@ -150,26 +188,52 @@ fn transform(value: i64) -> i64 {
 }
 
 fn check_expr(expr: &Expr) {
-    let tree = Tree::from_reflected(expr, TestHeap);
+    let tree = encoded(expr);
     let mut cursor = tree.cursor();
-    assert_eq!(&decode(&mut cursor), expr);
+    assert!(&*guarded(decode(&mut cursor)) == expr);
     assert!(cursor.is_at_end());
     assert!(check_skips(expr, &tree));
     assert_eq!(column_fold(&tree), boxed_fold(expr));
-    let mut expected = Vec::new_in(TestHeap);
-    visit(expr, &mut |_, _| {}, &mut |value| expected.push(transform(value)));
-    let mut output = Vec::from_elem_in(0, expected.len(), TestHeap);
+    let mut expected = guarded(Vec::new());
+    visit(expr, &mut |_, _| {}, &mut |value| with alloc = heap().alloc() { expected.push(transform(value)) });
+    let mut output = guarded(with alloc = heap().alloc() { Vec::from_elem(0, expected.len()) });
     tree.map_leaves(output.as_mut_slice(), transform);
     assert_eq!(output.as_slice(), expected.as_slice());
 }
 
 #[test]
+fn factored_construction_and_append_release_partial_buffers() {
+    let value = guarded(Expr::Add { left: boxed(Expr::Lit(7)), right: boxed(Expr::Name(3)) });
+    let events = blaze_own::testing::every_failure(&heap().alloc(), |allocator| -> Result<(), TreeError> {
+        let erased = blaze_own::Erased::new(allocator);
+        let cx = erased.handle();
+        let tree = with alloc = cx {
+            Tree::from_reflected(&value)?.encode_reflected(&value)?
+        };
+        tree.drop_with(cx);
+        Ok(())
+    }).unwrap();
+    assert!(events >= 4);
+}
+
+#[test]
+fn factored_counts_reject_overflow_before_appending() {
+    let mut shape = Shape { children: u32::MAX, scalars: [u32::MAX, 0] };
+    assert_eq!(shape.add_child(), Err(TreeError::Children));
+    let mut tree = encoded(&Expr::Lit(1));
+    let result = with alloc = heap().alloc() { tree.push_scalar(&mut shape, 2i64) };
+    assert_eq!(result, Err(TreeError::Scalars { slot: 0 }));
+    assert_eq!(tree.values::<i64>(), &[1]);
+    assert_eq!(tree.positions, [1, 0]);
+}
+
+#[test]
 fn factored_reflected_expr() {
-    let value = Expr::Add {
-        left: Box::new_in(Expr::Name(7), TestHeap),
-        right: Box::new_in(Expr::Neg(Box::new_in(Expr::Lit(5), TestHeap)), TestHeap),
-    };
-    let tree = Tree::from_reflected(&value, TestHeap);
+    let value = guarded(Expr::Add {
+        left: boxed(Expr::Name(7)),
+        right: boxed(Expr::Neg(boxed(Expr::Lit(5)))),
+    });
+    let tree = encoded(&value);
     assert_eq!(variant_count::<Expr>(), 4);
     assert_eq!(variant_name::<Expr>(3), Some("Add"));
     assert_eq!(tree.tags(), &[3, 1, 2, 0]);
@@ -198,17 +262,18 @@ fn factored_sim_round_trip_and_skips() {
     }
     blaze_sim::check(Config::cases(256), |tape| {
         let depth = usize::try_from(tape.below(10, "maximum depth")).unwrap();
-        check_expr(&draw(tape, depth));
+        check_expr(&guarded(draw(tape, depth)));
     });
 
     let mut unary = Expr::Lit(0);
     for _ in 0..128 {
         unary = Expr::Neg(boxed(unary));
     }
+    let unary = guarded(unary);
     check_expr(&unary);
-    check_expr(&balanced(8, &mut 1));
+    check_expr(&guarded(balanced(8, &mut 1)));
 
-    let mut corrupt = Tree::from_reflected(&unary, TestHeap);
+    let mut corrupt = encoded(&unary);
     assert!(check_skips(&unary, &corrupt));
     corrupt.skips[0].nodes -= 1;
     assert!(!check_skips(&unary, &corrupt));
@@ -216,8 +281,8 @@ fn factored_sim_round_trip_and_skips() {
 
 #[test]
 fn factored_wide_skips_across_appended_roots() {
-    let value = balanced(18, &mut 1);
-    let mut tree = Tree::from_reflected(&value, TestHeap);
+    let value = guarded(balanced(18, &mut 1));
+    let tree = encoded(&value);
     let nodes = tree.node_count();
     assert!(nodes > usize::from(u16::MAX));
     assert!(!tree.wide_skips.is_empty());
@@ -225,8 +290,10 @@ fn factored_wide_skips_across_appended_roots() {
 
     let end = tree.positions;
     let branches = tree.skips.len();
-    tree.encode_reflected(&value);
-    tree.shrink_to_fit();
+    let mut tree = guarded(with alloc = heap().alloc() {
+        LinearGuard::dismiss(tree).encode_reflected(&value)
+    }.unwrap());
+    with alloc = heap().alloc() { tree.shrink_to_fit() }.unwrap();
     assert_eq!(tree.heap_bytes(), tree.payload_bytes());
     let mut cursor = tree.cursor();
     cursor.skip_subtree();
@@ -262,26 +329,34 @@ fn factored_reflected_boolean_tree() {
         And { left: RecursiveChild<'a, Predicate<'a>>, enabled: bool, right: RecursiveChild<'a, Predicate<'a>> },
     }
 
-    struct Flags(Vec<bool, TestHeap>);
+    struct Flags(Vec<bool>);
 
-    impl FactoredColumns<TestHeap, 1> for Flags {
-        fn new_in(alloc: TestHeap) -> Self { Self(Vec::new_in(alloc)) }
-        fn payload_bytes(&self) -> usize { self.0.len() }
-        fn heap_bytes(&self) -> usize { self.0.capacity() }
-        fn shrink_to_fit(&mut self) { self.0.shrink_to_fit(); }
+    impl<'a> DropWith<Alloc<'a>> for Flags {
+        fn drop_with(self, alloc: Alloc<'a>) { self.0.drop_with(alloc); }
     }
 
-    impl ColumnSlot<bool, TestHeap> for Flags {
+    impl FactoredColumns<1> for Flags {
+        fn new() -> Self { Self(Vec::new()) }
+        fn payload_bytes(&self) -> usize { self.0.len() }
+        fn heap_bytes(&self) -> usize { self.0.capacity() }
+        fn shrink_to_fit(&mut self) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+            compact(&mut self.0)
+        }
+    }
+
+    impl ColumnSlot<bool> for Flags {
         const SLOT: usize = 0;
-        fn column(&self) -> &Vec<bool, TestHeap> { &self.0 }
-        fn column_mut(&mut self) -> &mut Vec<bool, TestHeap> { &mut self.0 }
+        fn column(&self) -> &Vec<bool> { &self.0 }
+        fn column_mut(&mut self) -> &mut Vec<bool> { &mut self.0 }
     }
 
     let yes = Predicate::Const(true);
     let no = Predicate::Const(false);
     let not = Predicate::Not(RecursiveChild(&no));
     let and = Predicate::And { left: RecursiveChild(&yes), enabled: false, right: RecursiveChild(&not) };
-    let tree = FactoredTree::<_, Flags, _, 1>::from_reflected(&and, TestHeap);
+    let tree = guarded(with alloc = heap().alloc() {
+        FactoredTree::<_, Flags, 1>::from_reflected(&and)
+    }.unwrap());
     assert_eq!(tree.tags(), &[2, 0, 1, 0]);
     assert_eq!(tree.values::<bool>(), &[false, true, false]);
     assert_eq!(tree.cursor().payload::<bool>(), &[false]);
@@ -324,8 +399,8 @@ fn time_runs(mut boxed: impl FnMut(), mut factored: impl FnMut()) -> (f64, f64) 
 fn factored_tree_bench_vs_boxed() {
     let Some(path) = std::env::var_os("SOCAL_BENCH_OUT") else { return };
     let started = Instant::now();
-    let root = boxed(balanced(17, &mut 1));
-    let tree = Tree::from_reflected(&root, TestHeap);
+    let root = LinearGuard::new(boxed(balanced(17, &mut 1)), |root| release_child(root, heap().alloc()));
+    let tree = encoded(&root);
     let nodes = tree.node_count();
     assert!((50_000..=100_000).contains(&nodes), "benchmark built {nodes} nodes");
     let boxed_bytes = nodes * size_of::<Expr>();
@@ -333,9 +408,9 @@ fn factored_tree_bench_vs_boxed() {
     let payload_bytes = tree.payload_bytes();
     assert_eq!(boxed_fold(&root), column_fold(&tree));
 
-    let mut output = Vec::from_elem_in(0, tree.values::<i64>().len(), TestHeap);
-    let mut boxed_output = Vec::with_capacity_in(output.len(), TestHeap);
-    visit(&root, &mut |_, _| {}, &mut |value| boxed_output.push(transform(value)));
+    let mut output = guarded(with alloc = heap().alloc() { Vec::from_elem(0, tree.values::<i64>().len()) });
+    let mut boxed_output = guarded(with alloc = heap().alloc() { Vec::with_capacity(output.len()) });
+    visit(&root, &mut |_, _| {}, &mut |value| with alloc = heap().alloc() { boxed_output.push(transform(value)) });
     tree.map_leaves(output.as_mut_slice(), transform);
     assert_eq!(output.as_slice(), boxed_output.as_slice());
 
@@ -369,9 +444,10 @@ fn factored_tree_bench_vs_boxed() {
         / crate::rounded_f64(factored_bytes.widen_to::<u64>());
     let reduction = 100.0 * (1.0 - 1.0 / ratio);
     let branch_count = tree.skips.len();
-    let skip_bytes = branch_count * size_of::<Skip<u16, 2>>()
-        + tree.wide_skips.len() * size_of::<(usize, Skip<u32, 2>)>();
+    let skip_bytes = core::mem::size_of_val(tree.skips.as_slice())
+        + core::mem::size_of_val(tree.wide_skips.as_slice());
     let scalar_bytes = tree.columns.payload_bytes();
+    assert_eq!(payload_bytes, nodes + skip_bytes + scalar_bytes);
     let elapsed = started.elapsed().as_secs_f64();
     let report = std::format!(
         "{nodes} nodes, {branch_count} branches, 30 measured passes per operation after 3 warmups\n\

@@ -677,6 +677,7 @@ impl TopView {
     ) -> fmt::Result {
         let mut used = 0usize;
         let sep = if self.unicode { " · " } else { " | " };
+        let sep_width = crate::encode::columns(sep);
 
         used += write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.accent, Token::Running, true, "blaze top")
@@ -702,14 +703,14 @@ impl TopView {
         used += write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.text, Token::Code, false, clock_buf.as_str())
-        }, sep.chars().count() + clock_buf.as_str().len())?;
+        }, sep_width + clock_buf.as_str().len())?;
 
         let mut rate_buf = LineBuf::<22>::new();
         write!(rate_buf, "{}ms", self.interval_ms)?;
         used += write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.muted, Token::Dim, false, rate_buf.as_str())
-        }, sep.chars().count() + rate_buf.as_str().len())?;
+        }, sep_width + rate_buf.as_str().len())?;
 
         // Fleet summary totals
         let count = self.snapshot.proc_count();
@@ -728,7 +729,7 @@ impl TopView {
         write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.ok, Token::Success, false, summary.as_str())
-        }, sep.chars().count() + summary.as_str().len())?;
+        }, sep_width + summary.as_str().len())?;
 
         Ok(())
     }
@@ -1118,11 +1119,10 @@ impl TopView {
         detail.write_char(' ')?;
 
         let inner = cols.saturating_sub(2);
-        let clip_w = crate::encode::columns(detail.as_str()).min(inner);
 
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, bl)?;
         let styled = theme.write_fg(out, terminal, theme.text, Token::Code, false)?;
-        truncate_display(out, detail.as_str(), inner)?;
+        let clip_w = truncate_display(out, detail.as_str(), inner)?;
         if styled {
             out.write_str("\x1b[0m")?;
         }
@@ -1307,7 +1307,7 @@ fn render_section_border(
         (_, false) => ("+", "+", "-"),
     };
     let inner = cols.saturating_sub(2);
-    let title_w = title.chars().count();
+    let title_w = crate::encode::columns(title);
     theme.write_styled(out, terminal, theme.border, Token::Dim, false, l)?;
     if inner > title_w + 2 {
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, h)?;
@@ -1380,8 +1380,7 @@ fn render_empty_fleet_row(
     let inner = cols.saturating_sub(2);
     let msg = "No active Blaze processes — run `blaze check|build|run|test` to monitor live";
     let mut clipped = LineBuf::<96>::new();
-    truncate_display(&mut clipped, msg, inner)?;
-    let w = clipped.as_str().chars().count();
+    let w = truncate_display(&mut clipped, msg, inner)?;
     let left_pad = inner.saturating_sub(w) / 2;
     let right_pad = inner.saturating_sub(left_pad + w);
 
@@ -1461,28 +1460,32 @@ impl TableCells<'_> {
 }
 
 fn write_padded(out: &mut dyn fmt::Write, text: &str, width: usize, right_align: bool) -> fmt::Result {
-    let len = crate::encode::columns(text).min(width);
-    let pad = width.saturating_sub(len);
     if right_align {
+        let pad = width.saturating_sub(crate::encode::columns(text));
         write_spaces(out, pad)?;
-        truncate_display(out, text, width)
+        if pad > 0 {
+            return crate::encode::fitting(out, text, width).map(drop);
+        }
+        truncate_display(out, text, width).map(drop)
     } else {
-        truncate_display(out, text, width)?;
-        write_spaces(out, pad)
+        let used = truncate_display(out, text, width)?;
+        write_spaces(out, width.saturating_sub(used))
     }
 }
 
-fn truncate_display(out: &mut dyn fmt::Write, text: &str, width: usize) -> fmt::Result {
+/// Return the columns actually emitted, including any padding and truncation marker.
+fn truncate_display(out: &mut dyn fmt::Write, text: &str, width: usize) -> Result<usize, fmt::Error> {
     if width == 0 {
-        return Ok(());
+        return Ok(0);
     }
     if crate::encode::columns(text) <= width {
-        return crate::encode::fitting(out, text, width).map(drop);
+        return crate::encode::fitting(out, text, width);
     }
     let used = crate::encode::fitting(out, text, width - 1)?;
     // A wide glyph may leave a spare cell before the truncation marker.
     write_spaces(out, width - 1 - used)?;
-    out.write_char('~')
+    out.write_char('~')?;
+    Ok(width)
 }
 
 fn write_spaces(out: &mut dyn fmt::Write, count: usize) -> fmt::Result {
@@ -1490,7 +1493,7 @@ fn write_spaces(out: &mut dyn fmt::Write, count: usize) -> fmt::Result {
     let mut rem = count;
     while rem > 0 {
         let take = rem.min(SPACES.len());
-        out.write_str(SPACES.get(..take).unwrap_or(" "))?;
+        out.write_str(SPACES.get(..take).ok_or(fmt::Error)?)?;
         rem -= take;
     }
     Ok(())
@@ -1549,6 +1552,16 @@ mod tests {
         Caps as ReportCaps,
         palette::{Depth, Ground},
     };
+
+    #[test]
+    fn clipped_width_matches_filtered_and_padded_output() -> fmt::Result {
+        let mut out = LineBuf::<32>::new();
+        assert_eq!(truncate_display(&mut out, "\x1b界", 4)?, 2);
+        assert_eq!(truncate_display(&mut out, "界界", 2)?, 2);
+        assert_eq!(truncate_display(&mut out, "x", 0)?, 0);
+        assert_eq!(out.as_str(), "界 ~");
+        Ok(())
+    }
 
     #[test]
     fn short_fields_report_insufficient_space() {

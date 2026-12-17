@@ -21,11 +21,11 @@
 //! value between threads (the allocator's, the launcher's runtime) has the same two.
 //!
 //! Memory: each queue is generic over its allocator `A` with no default (D170 C1), named at
-//! construction (`ArrayQueue::new_in(cap, alloc)`, `SegQueue::new_in(alloc)`); a queue shared
+//! construction (`ArrayQueue::try_new_in(cap, alloc)`, `SegQueue::new_in(alloc)`); a queue shared
 //! between threads takes an allocator that is `Send + Sync` (a `SharedAlloc`). The forms that
 //! took the global heap (`ArrayQueue::new`, `SegQueue::new`, `SegQueue::default`) stay for the
 //! callers of this wave only, on the `Global` instantiation, and are deprecated: their
-//! replacement is the `new_in` form. Their callers (2026-11-20): blaze-core chan.rs, cgroup.rs
+//! replacements take explicit allocators. Their callers (2026-11-20): blaze-core chan.rs, cgroup.rs
 //! and host.rs; blaze-graph par.rs, arena.rs and pump/table.rs; blaze-launch-rt table.rs.
 //!
 //! Under `--cfg blaze_check` the atomics are the model checker's and every slot's value is a
@@ -44,7 +44,7 @@
 #![deny(blaze::sans_io_core)]
 // Not yet `blaze::std_use`: `extern crate alloc` stays for the deprecated `Global` constructors
 // (`ArrayQueue::new`, `SegQueue::new`, `SegQueue::default`) while their callers across the
-// workspace (listed above) port to `new_in`.
+// workspace (listed above) port to explicit allocators.
 #![blaze::trust(
     unsafe,
     reason = "a slot's value is written by the one push its stamp or state gives the slot to and read by the one pop it then gives it to, and a block is freed by the one reader the slots' bits name last"

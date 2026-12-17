@@ -39,6 +39,7 @@
     "H241 matched Unix and Windows yield and clock calls, Darwin sleep and blaze-check schedule points against origin/main. No listed Stage-0 traps found.",
     "H278 source review, 1 file. System timing, yield and scheduling APIs match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules in production code. Backoff and shift counts are bounded. The wait and clock APIs retain their documented timeout and invalid clock guards.",
-    "H368 source review. No production numeric or pointer casts found in backoff, clock or platform yield paths."
+    "H368 source review. No production numeric or pointer casts found in backoff, clock or platform yield paths.",
+    "H407 changed SpinWait::within_on to return the observed Duration on timeout and removed its diagnostic label. Updated within and the ready case, and added deadline and overshoot cases. blaze-std re-exports SpinWait but no external within_on calls were found. Kept until for blaze-cli, within for blaze-core and busy for blaze-core and syntax-tree, including their panic contracts."
   ]
 }

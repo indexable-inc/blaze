@@ -95,20 +95,22 @@ pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
 
 /// Returns the repository root directory by walking upward from `CARGO_MANIFEST_DIR` to the
 /// workspace root marker (`Cargo.toml` + `crates/`).
-/// Fails the calling test if the workspace is missing.
-#[track_caller]
-pub fn repo_root() -> PathBuf {
+pub fn repo_root() -> std::io::Result<PathBuf> {
     let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let Some(root) = repo_root_from(start) else {
-        panic!("no workspace root above {}", start.display());
-    };
-    root
+    repo_root_from(start).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no workspace root above {}", start.display()),
+        )
+    })
 }
 
 /// Returns the path to the root directory of the workspace.
+#[track_caller]
 pub fn project_root() -> Utf8PathBuf {
     // Every ancestor is a component prefix of the UTF-8 manifest directory.
-    Utf8PathBuf::from(repo_root().to_string_lossy().as_ref())
+    let root = repo_root().unwrap_or_else(|error| panic!("{error}"));
+    Utf8PathBuf::from(root.to_string_lossy().as_ref())
 }
 
 pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
@@ -197,8 +199,8 @@ mod tests {
     }
 
     #[test]
-    fn repo_root_and_project_root_resolve_workspace_root() {
-        let root = repo_root();
+    fn repo_root_and_project_root_resolve_workspace_root() -> std::io::Result<()> {
+        let root = repo_root()?;
         assert!(root.join("Cargo.toml").is_file());
         assert!(root.join("crates").is_dir());
         assert_eq!(project_root().as_std_path(), root.as_path());
@@ -212,5 +214,6 @@ mod tests {
             let synthetic = root.join(sub);
             assert_eq!(repo_root_from(&synthetic).as_deref(), Some(root.as_path()));
         }
+        Ok(())
     }
 }
