@@ -203,8 +203,9 @@ pub(crate) fn compute_elided_proc_macros(
     if !patched.clone().any(|(_, unit)| is_elision_candidate(unit, lock)) {
         return elided;
     }
-    let mut reverse = blaze_own::Vec::with_capacity_in(graph.units.len(), scratch);
-    reverse.resize_with(graph.units.len(), || blaze_own::Vec::new_in(scratch));
+    use blaze_run::guarded::GuardedVec;
+    let mut reverse = GuardedVec::with_capacity_in(graph.units.len(), scratch);
+    reverse.extend((0..graph.units.len()).map(|_| GuardedVec::new_in(scratch)));
     for (at, unit) in graph.units.iter().enumerate() {
         for dep in unit.deps.iter() {
             // A missing dependency prevents proving coverage for any candidate.
@@ -212,10 +213,10 @@ pub(crate) fn compute_elided_proc_macros(
             consumers.push(at);
         }
     }
-    let mut declined = blaze_own::Vec::new_in(scratch);
-    let mut visited = blaze_own::Vec::with_capacity_in(graph.units.len(), scratch);
+    let mut declined = GuardedVec::new_in(scratch);
+    let mut visited = GuardedVec::with_capacity_in(graph.units.len(), scratch);
     visited.resize(graph.units.len(), false);
-    let mut pending = blaze_own::Vec::new_in(scratch);
+    let mut pending = GuardedVec::new_in(scratch);
     for (at, unit) in patched {
         let subject = subject(unit);
         if !is_elision_candidate(unit, lock) {

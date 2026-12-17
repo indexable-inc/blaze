@@ -72,7 +72,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
         }
         let pooled = |did: crate::scripts::Ran, checkout| crate::scripts::PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept: None };
         let Some((stage_plant, _)) = kept else {
-            let mut words = blaze_own::Vec::new_in(std::alloc::Global);
+            let mut words = std::vec::Vec::new();
             words.extend_from_slice(b"the double read the checkout on a path that keeps no reads");
             return pooled(crate::scripts::Ran::Failed { what: "a member's build script read a checkout file the drive cannot name yet", words, hole: true }, reads::ReadList::new_in(blaze_own::testing::heap().shared()));
         };
@@ -963,7 +963,7 @@ mod status_after {
                 .collect();
             let mut checkout = reads::cells_of(core::iter::empty(), plant).expect("no read has a cell");
             reads::collect_reads(recorded.into_iter(), plant, view, &mut checkout).expect("a status read has a cell");
-            let mut cells: blaze_own::Vec<(blaze_drive::Name, blaze_ids::ContentId), &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(checkout.len(), frame);
+            let mut cells = blaze_run::guarded::GuardedVec::with_capacity_in(checkout.len(), frame.arena().alloc());
             for read in checkout.iter() {
                 cells.push((read.name(), read.answer));
             }

@@ -96,7 +96,7 @@ pub(crate) struct Put<'r> {
     pub(crate) extras: Option<&'r Extras>,
     /// Non-expansion CAS sidecars owned by the task and pinned beside it via `index_beside`
     /// (work.rs `Record::sidecars`), accounted separately from macro expansions (`ExtraLine`).
-    pub(crate) sidecars: &'r [(ContentId, blaze_own::Vec<u8, std::alloc::Global>)],
+    pub(crate) sidecars: &'r [(ContentId, std::vec::Vec<u8>)],
 }
 
 pub(crate) enum PutHead<'r> {
@@ -151,14 +151,14 @@ impl<'r> Listing<'r> {
 pub(crate) fn children<A: core::alloc::Allocator + Copy>(
     cx: &Cx, store: &mut dyn Store<'_>, put: &Put<'_>, parts: &[&[u8]], stage: Stage,
     ledger: &mut Ledger, alloc: A,
-) -> Result<blaze_own::Vec<Key, A>, CliError> {
+) -> Result<std::vec::Vec<Key, A>, CliError> {
     // Strict bottom-up Merkle commit order: write every child expansion record and D189
     // sidecar BEFORE writing the parent record and its `beside` index, so an interrupted run
     // or a mid-loop `COMMIT_BYTES` flush can never commit a parent `CrateScope` record whose
     // child expansion or sidecar records are absent from the store.
     let extra_count = put.extras.map_or(0, |e| e.records.len());
     let sidecar_count = put.sidecars.len();
-    let mut beside = blaze_own::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
+    let mut beside = std::vec::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
     if extra_count > 0 || sidecar_count > 0 || put.extras.map_or(false, |e| e.calls > 0) {
         if let Some(extras) = put.extras {
             let (mut written, mut skipped) = (0u32, 0u32);

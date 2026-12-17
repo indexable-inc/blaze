@@ -104,7 +104,7 @@ impl<'m> Store<'m> for Empty {
 }
 
 fn tools() -> [Tool; blaze_drive::key::KINDS] {
-    core::array::from_fn(|at| Tool(ContentId([at as u8; 32])))
+    core::array::from_fn(|at| Tool(ContentId([u8::try_from(at).expect("fixture index"); 32])))
 }
 
 /// The one workspace body: `app`'s `main`.
@@ -272,17 +272,17 @@ fn synthetic_items_pass_runnable_gate_and_body_check() {
 /// Helper: returns `(dir_row_offset, shard_start_offset, shard_len)` for the first shard with
 /// `body_count > 0` of a bundled `BZRM` v6 table (`flags == 1`).
 fn bundled_first_body_shard(bytes: &[u8]) -> (usize, usize, usize) {
-    let n_crates = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    let n_today = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    let n_shards = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
-    let n_digests = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    let n_crates = bstd::int::idx(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]));
+    let n_today = bstd::int::idx(u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]));
+    let n_shards = bstd::int::idx(u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]));
+    let n_digests = bstd::int::idx(u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]));
     assert!(n_shards > 0, "expected at least one shard");
     let dir_base = HEADER + n_crates * CRATE_ROW + n_digests * CRATE_DIGEST_ROW;
     let mut shard_offset = dir_base + n_shards * SHARD_DIR_ROW + n_today * READ;
     for i in 0..n_shards {
         let dir_row = dir_base + i * SHARD_DIR_ROW;
         let body_count = u32::from_le_bytes([bytes[dir_row + 4], bytes[dir_row + 5], bytes[dir_row + 6], bytes[dir_row + 7]]);
-        let shard_len = u32::from_le_bytes([bytes[dir_row + 12], bytes[dir_row + 13], bytes[dir_row + 14], bytes[dir_row + 15]]) as usize;
+        let shard_len = bstd::int::idx(u32::from_le_bytes([bytes[dir_row + 12], bytes[dir_row + 13], bytes[dir_row + 14], bytes[dir_row + 15]]));
         if body_count > 0 {
             return (dir_row, shard_offset, shard_len);
         }
@@ -305,7 +305,7 @@ fn an_errors_row_with_no_error_is_refused() {
     let mut bytes = ids(ToolchainId([7; 32]), &table([1; 32])).write(heap.alloc()).to_vec();
     let (dir_start, shard_start, shard_len) = bundled_first_body_shard(&bytes);
     let row = shard_start + SHARD_HEADER;
-    bytes[row + 56] = VerdictTag::Errors as u8;
+    bytes[row + 56] = VerdictTag::Errors.wire_byte();
     bytes[row + 60..row + 64].copy_from_slice(&0u32.to_le_bytes());
     // Without resealing `dir.key`, digest verification catches the tamper immediately.
     assert!(matches!(RunIds::read(&bytes, blaze_own::testing::bump()), Err(TableError::ShardDigest { .. })), "tampered shard: digest refused");
@@ -700,8 +700,8 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
             Ok(blaze_keyed::store::Put::Written)
         }
         fn kept(&self) -> crate::store::StoreKept {
-            let bytes = self.records.iter().map(|(_, bytes)| bytes.len() as u64).sum();
-            crate::store::StoreKept { copies: self.records.len() as u64, copy_bytes: bytes, held_bytes: bytes, kept_arenas: 0 }
+            let bytes = self.records.iter().map(|(_, bytes)| bstd::int::Cast::<usize, u64>::widen(bytes.len())).sum();
+            crate::store::StoreKept { copies: bstd::int::Cast::<usize, u64>::widen(self.records.len()), copy_bytes: bytes, held_bytes: bytes, kept_arenas: 0 }
         }
     }
     let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
@@ -831,7 +831,7 @@ impl Answer for Held {
 /// key), here a hash of the check, its text and file, and today's `UnitGraph` and `Owners` outs.
 fn looked_key(tool: Tool, check: Name, text: ContentId, file: Name, graph: ContentId, owners: ContentId) -> ContentId {
     let mut h = Hasher::new("blaze-cli run ids tests looked key 1");
-    h.id(&tool.0).update(&[check.kind as u8]).id(&check.subject).id(&text).update(&[file.kind as u8]).id(&file.subject).id(&graph).id(&owners);
+    h.id(&tool.0).update(&[check.kind.wire_byte()]).id(&check.subject).id(&text).update(&[file.kind.wire_byte()]).id(&file.subject).id(&graph).id(&owners);
     h.finish()
 }
 
@@ -1235,7 +1235,7 @@ fn a_view_row_of_another_units_keys_is_refused() {
 
 /// The byte of member `at`'s crate key (and of its one body's check, text and file).
 fn member(at: usize) -> u8 {
-    0x80 + at as u8
+    0x80 + u8::try_from(at).expect("fixture index")
 }
 
 /// `n` workspace members, each a checkout crate with one body (`item(member(i), 1)`), beside
@@ -1312,12 +1312,12 @@ impl BodyReads for Counted {
             return Err(Unread::NoRow { check });
         }
         if self.each > most {
-            return Err(Unread::TooManyReads { check, count: self.each as usize, most });
+            return Err(Unread::TooManyReads { check, count: bstd::int::idx(self.each), most });
         }
         let mut fold = ProofFold::new(check);
         for k in 0..self.each {
-            let digest = ContentId([k as u8 ^ check.subject.0[0]; 32]);
-            fold.read(&[k as u8; 32], &digest, &digest);
+            let digest = ContentId([k.to_le_bytes()[0] ^ check.subject.0[0]; 32]);
+            fold.read(&[k.to_le_bytes()[0]; 32], &digest, &digest);
         }
         Ok(fold.finish())
     }
@@ -1808,9 +1808,10 @@ impl BigCrateAnswer {
         let lib_rs = Name::file(b"big/src/lib.rs");
         let mut checks = std::vec::Vec::with_capacity(n);
         for i in 0..n {
-            let chk = Name::new(Kind::BodyCheck, ContentId::of("big crate check", &(i as u64).to_le_bytes()));
-            let it = item(APP, (i as u64) + 1);
-            let key = ContentId::of("big crate key", &(i as u64).to_le_bytes());
+            let i = bstd::int::Cast::<usize, u64>::widen(i);
+            let chk = Name::new(Kind::BodyCheck, ContentId::of("big crate check", &i.to_le_bytes()));
+            let it = item(APP, i + 1);
+            let key = ContentId::of("big crate key", &i.to_le_bytes());
             checks.push((chk, it, key, Checked::Clean));
         }
         Self { pkg, lib_rs, checks, scope_out: Ok(Some(ContentId([0xaa; 32]))), body_reads: core::cell::Cell::new(0) }
@@ -1838,7 +1839,7 @@ impl BigCrateAnswer {
             .map(|(i, &(chk, it, _, _))| WorkspaceBody {
                 item: it,
                 check: chk,
-                text: ContentId::of("big crate text", &(i as u64).to_le_bytes()),
+                text: ContentId::of("big crate text", &bstd::int::Cast::<usize, u64>::widen(i).to_le_bytes()),
                 file: self.lib_rs,
             })
             .collect()
@@ -1893,7 +1894,7 @@ impl Answer for BigCrateAnswer {
         Ok(Some(BodyFacts {
             key,
             checked,
-            text: ContentId::of("big crate text", &(i as u64).to_le_bytes()),
+            text: ContentId::of("big crate text", &bstd::int::Cast::<usize, u64>::widen(i).to_le_bytes()),
             file: self.lib_rs,
         }))
     }

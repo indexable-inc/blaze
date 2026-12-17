@@ -192,7 +192,7 @@ fn word(head: &[u8; HEAD], at: usize) -> u64 {
 /// The payload of a crate's `CrateScope` record: the head, then `parts` (exports, inner, names,
 /// items, tests, expansions, links) each at a 16-aligned place. A function of its arguments only: the same crate
 /// gives the same bytes on any machine.
-pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec<u8, Global> {
+pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Box<[u8], Global> {
     let capacity = parts.iter().try_fold(HEAD, |end, part| {
         (end.checked_add(ALIGN - 1)? & !(ALIGN - 1)).checked_add(part.len())
     });
@@ -212,7 +212,7 @@ pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec
         payload.resize(at, 0);
         payload.extend_from_slice(part);
     }
-    payload
+    payload.into_boxed_slice()
 }
 
 /// The seven sections of a `CrateScope` payload, every place and length checked against the
@@ -271,20 +271,20 @@ pub(crate) fn cell_of(payload: &[u8], cell: blaze_drive::Cell) -> Result<blaze_d
 /// kept for the test to look at ([`watch`]). Set by the one test that reads it.
 #[cfg(test)]
 pub(crate) static WATCHED: blaze_core::lock::Lock<Watched> =
-    blaze_core::lock::Lock::new("names.watched (tests)", Watched { krate: "", payload: blaze_own::Vec::new_in(Global) });
+    blaze_core::lock::Lock::new("names.watched (tests)", Watched { krate: "", payload: std::vec::Vec::new() });
 
 /// The crate a test watches and its payload once read.
 #[cfg(test)]
 pub(crate) struct Watched {
     pub krate: &'static str,
-    pub payload: blaze_own::Vec<u8, Global>,
+    pub payload: std::vec::Vec<u8>,
 }
 
 /// Tests: the first payload WRITTEN with a non-empty tests section, kept for the test to look at
 /// ([`watch_tests`]). A test unit is no dependency of anything, so [`WATCHED`] never sees it.
 #[cfg(test)]
 pub(crate) static WATCHED_TESTS: blaze_core::lock::Lock<Watched> =
-    blaze_core::lock::Lock::new("names.watched_tests (tests)", Watched { krate: "", payload: blaze_own::Vec::new_in(Global) });
+    blaze_core::lock::Lock::new("names.watched_tests (tests)", Watched { krate: "", payload: std::vec::Vec::new() });
 
 /// A payload as the names step wrote it: kept when its crate is the one watched and its tests
 /// section is not empty (the crate's test unit, not its plain library).

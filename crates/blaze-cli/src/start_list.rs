@@ -461,7 +461,7 @@ pub(crate) struct Rows<'a> {
     rows: usize,
 }
 
-/// `(start, end)` of one part in its arena, as u32.
+/// `(start, end)` of one part in its arena, stored in 32-bit offsets.
 fn span(start: usize, end: usize) -> (u32, u32) {
     // The arenas hold at most MOST_ROWS rows' worth (`fits`, checked before each push): within
     // 32 bits.

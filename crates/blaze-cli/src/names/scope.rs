@@ -456,7 +456,7 @@ struct Seen {
     differences: u64,
     waits: u64,
     hops: u64,
-    examples: blaze_own::Vec<SeenDifference, blaze_own::SharedAlloc<'static>>,
+    examples: std::vec::Vec<SeenDifference, blaze_own::SharedAlloc<'static>>,
     links: SeenLinks,
 }
 
@@ -483,7 +483,7 @@ impl Par for FilePar<'_> {
 
     fn decided(&self, _krate: &str, check: &blaze_scope::DecideCheck<'_, &str>) {
         let kept = self.heap;
-        let mut examples = blaze_own::Vec::with_capacity_in(check.examples.len(), kept);
+        let mut examples = std::vec::Vec::with_capacity_in(check.examples.len(), kept);
         for d in check.examples.iter() {
             examples.push(SeenDifference { module: d.module, ns: d.ns, name: blaze_own::String::from_str_in(d.name, kept), layer: d.layer, whole: d.whole, decided: d.decided });
         }
@@ -630,12 +630,11 @@ impl Par for FilePar<'_> {
                     let scope = self.cx.scope();
                     scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
                     let helpers = par_workers.saturating_sub(1).min(miss_count.saturating_sub(1));
-                    let mut jobs = blaze_scope::GuardedVec::new_in(alloc);
-                    jobs.reserve(helpers);
+                    let mut jobs = with alloc = alloc { blaze_own::cap::Vec::with_capacity(helpers) };
                     for _ in 0..helpers {
-                        jobs.push(scope.may_overlap("names: outline module file", 64 << 10, move |_| {
-                            let mut local: blaze_own::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
-                                blaze_own::Vec::new_in(heap);
+                        let job = scope.may_overlap("names: outline module file", 64 << 10, move |_| {
+                            let mut local: std::vec::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
+                                std::vec::Vec::new_in(heap);
                             loop {
                                 let m = next_ref.fetch_add(1, Ordering::Relaxed);
                                 let Some(&(file_idx, _)) = misses_slice.get(m) else { break };
@@ -645,7 +644,8 @@ impl Par for FilePar<'_> {
                                 local.push((m, parsed));
                             }
                             Ok::<_, core::convert::Infallible>(local)
-                        }));
+                        });
+                        with alloc = alloc { jobs.push(job); }
                     }
                     let mut miss_slots = blaze_scope::GuardedVec::from_iter_in(
                         (0..miss_count).map(|_| None), heap.local(),
@@ -661,7 +661,8 @@ impl Par for FilePar<'_> {
                         }
                     }
                     let mut failed = None;
-                    for job in jobs {
+                    jobs.as_mut_slice().reverse();
+                    jobs.drop_with_fn(alloc, |job| {
                         match job.join(self.cx) {
                             Ok(local) => {
                                 for (m, parsed) in local {
@@ -674,7 +675,7 @@ impl Par for FilePar<'_> {
                                 failed.get_or_insert((krate, why));
                             }
                         }
-                    }
+                    });
                     let joined = scope.join(self.cx);
                     if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
                         let words = blaze_own::format_in!(self.heap, "{why}");
@@ -725,12 +726,11 @@ impl Par for FilePar<'_> {
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
         let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = blaze_scope::GuardedVec::new_in(alloc);
-        jobs.reserve(helpers);
+        let mut jobs = with alloc = alloc { blaze_own::cap::Vec::with_capacity(helpers) };
         for _ in 0..helpers {
-            jobs.push(scope.may_overlap("names: outline module file", 64 << 10, move |_| {
-                let mut local: blaze_own::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
-                    blaze_own::Vec::new_in(heap);
+            let job = scope.may_overlap("names: outline module file", 64 << 10, move |_| {
+                let mut local: std::vec::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
+                    std::vec::Vec::new_in(heap);
                 loop {
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                     let Some(&(path, text)) = files.get(idx) else {
@@ -741,7 +741,8 @@ impl Par for FilePar<'_> {
                     local.push((idx, parsed));
                 }
                 Ok::<_, core::convert::Infallible>(local)
-            }));
+            });
+            with alloc = alloc { jobs.push(job); }
         }
         // Caller participates immediately via atomic index stealing (zero per-file spawn wait).
         let mut slots = blaze_scope::GuardedVec::from_iter_in((0..n).map(|_| None), heap.local());
@@ -757,7 +758,8 @@ impl Par for FilePar<'_> {
             }
         }
         let mut failed = None;
-        for job in jobs {
+        jobs.as_mut_slice().reverse();
+        jobs.drop_with_fn(alloc, |job| {
             match job.join(self.cx) {
                 Ok(local) => {
                     for (idx, parsed) in local {
@@ -770,7 +772,7 @@ impl Par for FilePar<'_> {
                     failed.get_or_insert((krate, why));
                 }
             }
-        }
+        });
         let joined = scope.join(self.cx);
         if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
             let words = blaze_own::format_in!(self.heap, "{why}");
@@ -805,16 +807,16 @@ fn failed_scope(words: String, kept: blaze_own::SharedAlloc<'static>) -> Resolut
     Resolution::Made {
         resolved: Resolved {
             out: crate::work::failed_out(),
-            payload: sections::write(0, [&[][..]; sections::SECTIONS]),
+            payload: blaze_own::Box::into_vec(sections::write(0, [&[][..]; sections::SECTIONS])),
             files: std::vec::Vec::new(),
             absent: std::vec::Vec::new(),
             data: std::vec::Vec::new(),
-            findings: blaze_own::Vec::new_in(kept),
-            left_package: blaze_own::Vec::new_in(Global),
+            findings: std::vec::Vec::new_in(kept),
+            left_package: std::vec::Vec::new(),
             failed: Some(words),
-            failed_calls: blaze_own::Vec::new_in(Global),
-            module_missing: blaze_own::Vec::new_in(kept),
-            test_marks: blaze_own::Vec::new_in(Global),
+            failed_calls: std::vec::Vec::new(),
+            module_missing: std::vec::Vec::new_in(kept),
+            test_marks: std::vec::Vec::new(),
             expansions: crate::work::Extras::none(),
             used_dep_prefixes: None,
         },
@@ -1196,7 +1198,7 @@ fn resolve_single_pass(
     // its call, placed in the crate's own files (none when the crate failed or is external).
     let left_package = match (job.member, &done) {
         (true, Ok(done)) => crate::names::include_outside::findings(done.names, &texts.left.borrow(), job.input.shown_from),
-        (false, _) | (true, Err(_)) => blaze_own::Vec::new_in(Global),
+        (false, _) | (true, Err(_)) => std::vec::Vec::new(),
     };
     // The out of a resolved crate: its names record here, its files below ([`OUT_DOMAIN`]);
     // `None`: failed ([`crate::work::failed_out`]).
@@ -1204,14 +1206,14 @@ fn resolve_single_pass(
     // `::std::main` did not write among them): an error finding at the call with its reason.
     let failed_calls = match (job.member, &done) {
         (true, Ok(done)) => crate::names::failed_call::findings(done.names, bump),
-        (false, _) | (true, Err(_)) => blaze_own::Vec::new_in(Global),
+        (false, _) | (true, Err(_)) => std::vec::Vec::new(),
     };
     // Each `mod` of the crate's own code whose file is at neither place (or whose `#[path]`
     // names none): an error finding at the `mod` item (E0583; cfg decided by the walk). The
     // module is empty for the rest of the crate, which is still solved.
     let module_missing = match (job.member, &done) {
         (true, Ok(done)) => crate::names::module_missing::findings(done.names, job.kept),
-        (false, _) | (true, Err(_)) => blaze_own::Vec::new_in(job.kept),
+        (false, _) | (true, Err(_)) => std::vec::Vec::new_in(job.kept),
     };
     // The crate's failed dependencies (each handed as an error record, engine_names.rs): a path
     // that fails behind one (written into it, or through a glob or import that failed into it)
@@ -1228,9 +1230,7 @@ fn resolve_single_pass(
     let used_dep_prefixes = match (job.member, &done) {
         (true, Ok(done)) => {
             let prefixes = done.used_dep_prefixes(alloc);
-            let mut owned = blaze_own::Vec::with_capacity_in(prefixes.len(), Global);
-            owned.extend_from_slice(&prefixes);
-            Some(owned)
+            Some(prefixes.as_slice().to_vec())
         }
         (false, _) | (true, Err(_)) => None,
     };
@@ -1249,12 +1249,12 @@ fn resolve_single_pass(
             }
             Err(unwritten) => (
                 None,
-                sections::write(0, [&[][..]; sections::SECTIONS]),
-                blaze_own::Vec::new_in(job.kept),
+                blaze_own::Box::into_vec(sections::write(0, [&[][..]; sections::SECTIONS])),
+                std::vec::Vec::new_in(job.kept),
                 Some(std::format!("{unwritten}")),
                 true,
                 0,
-                blaze_own::Vec::new_in(Global),
+                std::vec::Vec::new(),
                 crate::work::Extras::none(),
             ),
         },
@@ -1264,12 +1264,12 @@ fn resolve_single_pass(
         // one of them moves and a reader of it fails `Waited` on it.
         Err(error) => (
             None,
-            sections::write(0, [&[][..]; sections::SECTIONS]),
-            blaze_own::Vec::new_in(job.kept),
+            blaze_own::Box::into_vec(sections::write(0, [&[][..]; sections::SECTIONS])),
+            std::vec::Vec::new_in(job.kept),
             Some(std::format!("crate `{crate_name}`: its names could not be resolved: {error:?}")),
             false,
             0,
-            blaze_own::Vec::new_in(Global),
+            std::vec::Vec::new(),
             crate::work::Extras::none(),
         ),
     };
@@ -1331,7 +1331,7 @@ fn resolve_single_pass(
 /// check kept naming the crate, the module by path, the namespace, the name and both answers,
 /// each found item by its path where `names` declares it (else its key).
 fn oracle_crate(krate: &str, seen: Seen, names: Option<&blaze_scope::resolve::CrateNames<'_>>, kept: blaze_own::SharedAlloc<'static>) -> OracleCrate {
-    let mut lines = blaze_own::Vec::with_capacity_in(seen.examples.len() + 1, kept);
+    let mut lines = std::vec::Vec::with_capacity_in(seen.examples.len() + 1, kept);
     for d in seen.examples.iter() {
         let module = Module { key: d.module, names };
         let whole = Answer { value: Some(d.whole), names };
@@ -1623,7 +1623,7 @@ mod tests {
         use std::alloc::Global;
         const FRAME: usize = 64 << 10;
         const LEN: usize = 1 << 20;
-        let bytes: std::vec::Vec<u8> = (0..LEN).map(|i| (i * 31 % 251) as u8).collect();
+        let bytes: std::vec::Vec<u8> = (0..LEN).map(|i| u8::try_from(i * 31 % 251).expect("remainder below 251")).collect();
         let payload = blaze_own::Vec::from_slice_in(&bytes, Global);
         let at = payload.as_ptr();
         let mut resolved = super::Resolved {
@@ -1632,12 +1632,12 @@ mod tests {
             files: std::vec::Vec::new(),
             absent: std::vec::Vec::new(),
             data: std::vec::Vec::new(),
-            findings: blaze_own::Vec::new_in(blaze_own::testing::heap().shared()),
-            left_package: blaze_own::Vec::new_in(Global),
+            findings: std::vec::Vec::new_in(blaze_own::testing::heap().shared()),
+            left_package: std::vec::Vec::new(),
             failed: None,
-            failed_calls: blaze_own::Vec::new_in(Global),
-            module_missing: blaze_own::Vec::new_in(blaze_own::testing::heap().shared()),
-            test_marks: blaze_own::Vec::new_in(Global),
+            failed_calls: std::vec::Vec::new(),
+            module_missing: std::vec::Vec::new_in(blaze_own::testing::heap().shared()),
+            test_marks: std::vec::Vec::new(),
             expansions: crate::work::Extras::none(),
             used_dep_prefixes: None,
         };

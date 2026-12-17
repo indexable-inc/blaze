@@ -910,7 +910,7 @@ pub(crate) fn module_interface_cell(own_prefix: [u8; 8], module: blaze_id::ItemK
 /// Deterministically sorts and merges duplicate `(CellId, Name, ModBloom)` edges by bitwise-ORing
 /// their 128-bit Bloom masks (Rule 25, Rule 30: one home shared by `Names`, `Heads`, and `Bodies`).
 pub(crate) fn union_reader_blooms<A: core::alloc::Allocator>(
-    blooms: &mut blaze_own::Vec<(CellId, Name, blaze_engine::ModBloom), A>,
+    blooms: &mut std::vec::Vec<(CellId, Name, blaze_engine::ModBloom), A>,
 ) {
     if blooms.len() <= 1 {
         return;

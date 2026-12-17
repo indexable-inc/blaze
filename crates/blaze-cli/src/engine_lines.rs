@@ -2943,9 +2943,10 @@ mod section_tests {
     /// its item's chain.
     fn place_of(text: &str, needle: &str, frame: &Frame) -> (parser::token_key::TokenPlace, u64) {
         let at = text.find(needle).expect("the needle is in the text");
-        let (item, _, chain) = crate::fix::item_of(text, at as u32, Some(EDITION), frame);
-        let item_text = &text[item as usize..];
-        let from = at - item as usize;
+        let (item, _, chain) = crate::fix::item_of(text, u32::try_from(at).expect("fixture byte offset fits u32"), Some(EDITION), frame);
+        let item = usize::try_from(item).expect("item byte offset fits usize");
+        let item_text = &text[item..];
+        let from = at - item;
         let place = parser::token_key::TokenPlace::from_bytes(item_text, PARSER_EDITION, from..from + needle.len()).expect("the needle is whole tokens");
         (place, chain)
     }
@@ -2987,7 +2988,7 @@ mod section_tests {
         let mut lines = Lines::new_in(alloc);
         for (n, (path, made_in, needle)) in [("a.rs", A_RS, "true"), ("b.rs", B_RS, "'c'")].into_iter().enumerate() {
             let (at, chain) = place_of(made_in, needle, frame);
-            lines.placed_tokens(Name::new(Kind::BodyCheck, ContentId([n as u8 + 1; 32])), crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
+            lines.placed_tokens(Name::new(Kind::BodyCheck, ContentId([u8::try_from(n).expect("fixture number fits u8") + 1; 32])), crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
         }
         let mut shown = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
         shown.output_only = true;
@@ -3368,7 +3369,7 @@ mod section_tests {
         // Build a valid BEFC Lines record whose uncompressed size exceeds 64 MiB (~65 MiB) using
         // repetitive UTF-8 note text so Level::Fast compresses and decompresses it in milliseconds.
         let mut lines = Lines::new_in(alloc);
-        let mut chunk = blaze_own::Vec::new_in(&frame);
+        let mut chunk = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         chunk.resize(1 << 20, b'a');
         for i in 0u32..65 {
             let name = Name::new(Kind::BodyCheck, ContentId::of("bzr1 65mib lines", &i.to_le_bytes()));

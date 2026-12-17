@@ -736,7 +736,7 @@ impl NamesParallelStats {
             self.names_avg_parallelism = 0.0;
             return;
         }
-        // Compute scaled integer hundredths (`busy * 100 / wall`) to avoid `u64 as f64`.
+        // Compute scaled integer hundredths (`busy * 100 / wall`) to avoid floating-point rounding.
         let scaled = u128::from(self.total_busy_ns)
             .saturating_mul(100)
             .checked_div(u128::from(wall_ns))

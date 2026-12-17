@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn every_waited_kind_round_trips_with_a_nonuniform_digest() {
         let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame");
-        let subject = ContentId(core::array::from_fn(|i| (i * 7) as u8));
+        let subject = ContentId(core::array::from_fn(|i| u8::try_from(i * 7).expect("digest byte")));
         for kind in Kind::ALL {
             let cause = Name::new(kind, subject);
             for (label, expected) in [(None, ""), (Some(("a", false)), "a"), (Some(("a", true)), "a (macro side)")] {

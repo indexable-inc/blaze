@@ -413,7 +413,7 @@ mod item_text_tests {
             let mut width = None;
             for (i, item) in outline.items().iter().enumerate() {
                 let chain = blaze_zir::item_chain(&outline, item, &text);
-                assert_eq!(crate::signature::stored_chain(view, ItemIndex(i as u32)), chain, "stored and live item identity at {i}");
+                assert_eq!(crate::signature::stored_chain(view, ItemIndex(u32::try_from(i).expect("fixture item index fits u32"))), chain, "stored and live item identity at {i}");
                 if item.name.is_some_and(|name| item.text(&text, name) == "r#width") {
                     let entry = file.entry_from_chain(chain);
                     let owner = file.entry(&outline, outline.item(item.parent.unwrap()), &text);

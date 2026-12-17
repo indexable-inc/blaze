@@ -103,7 +103,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
         if unkept.is_some() {
             checkout.clear();
         }
-        let mut cells: blaze_own::Vec<(blaze_drive::Name, blaze_ids::ContentId), &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(checkout.len(), frame);
+        let mut cells = blaze_run::guarded::GuardedVec::with_capacity_in(checkout.len(), frame.arena().alloc());
         for read in checkout.iter() {
             cells.push((read.name(), read.answer));
         }

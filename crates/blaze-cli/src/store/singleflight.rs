@@ -481,7 +481,7 @@ mod tests {
     /// 4. Planted-bug control: `SingleflightPlant::SkipRecheckAfterLock` violates invariant #2
     ///    (caught deterministically by `blaze_sim::control`).
     fn singleflight_dst_case(tape: &Tape, plant: SingleflightPlant) -> Result<(), Broke> {
-        let n_workers = 2 + (tape.below(5, "workers") as usize);
+        let n_workers = 2 + usize::try_from(tape.below(5, "workers")).expect("bounded draw");
         let crash_mode = tape.below(3, "crash_mode");
         let crash_leader_before_commit = crash_mode == 1;
         let crash_leader_after_commit = crash_mode == 2;
@@ -536,7 +536,7 @@ mod tests {
                 clock_ns = t;
                 continue;
             }
-            let pick = runnable[tape.below(runnable.len() as u64, "pick") as usize];
+            let pick = runnable[usize::try_from(tape.below(bstd::int::Cast::<usize, u64>::widen(runnable.len()), "pick")).expect("bounded draw")];
             let step = workers[pick].core.next_step();
             match step {
                 Step::CheckLocal => {

@@ -365,8 +365,8 @@ mod tests {
         metered.expand_part(ExpandPart::End, "m", 0);
         metered.stage(Stage::Solve);
         let bytes = metered.finish(Label::of(format_args!("core")));
-        let solve = bytes.slots[Stage::Solve as usize];
-        let rules = bytes.slots[STAGES + ExpandPart::RunRules as usize];
+        let solve = bytes.slots[Stage::ALL.iter().position(|stage| *stage == Stage::Solve).expect("Solve slot")];
+        let rules = bytes.slots[STAGES + ExpandPart::ALL.iter().position(|part| *part == ExpandPart::RunRules).expect("RunRules slot")];
         assert!(solve.grown >= 4096 && solve.grown < 4096 + 64, "Solve was charged {}", solve.grown);
         assert!(rules.grown >= 1024 && rules.grown < 1024 + 64, "RunRules was charged {}", rules.grown);
         assert_eq!(solve.entries, 2, "Solve was entered twice");

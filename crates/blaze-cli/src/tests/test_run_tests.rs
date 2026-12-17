@@ -24,6 +24,7 @@
 //! `test test_run::tests::on_linux_every_run_is_refused_for_want_of_a_sandbox ... ok`,
 //! `test test_run::tests::unbuilt_bodies_keep_the_not_run_line_per_test ... ok`.
 
+use bstd::int::Int as _;
 use blaze_own::cap::VecDeque;
 use blaze_own::Alloc;
 
@@ -62,7 +63,7 @@ fn draw_script(tape: &Tape) -> Script {
 fn id(i: usize) -> TestId {
     let mut bytes = [0u8; 32];
     bytes[0] = 0x40;
-    bytes[1] = i as u8;
+    bytes[1] = u8::try_from(i).expect("fixture id fits u8");
     TestId(bytes)
 }
 
@@ -79,19 +80,19 @@ fn tests_record(n: usize) -> &'static [u8] {
         let mut spans = crate::guarded::Scratch::new();
         for i in 0..n {
             let path = format!("m::t{i}");
-            spans.push((strings.len() as u32, path.len() as u32));
+            spans.push((u32::try_from(strings.len()).expect("fixture size fits u32"), u32::try_from(path.len()).expect("fixture size fits u32")));
             strings.extend_from_slice(path.as_bytes());
         }
         let mut out = crate::guarded::Scratch::new();
         out.extend_from_slice(b"BZTS");
         put32(&mut out, 1);
-        put32(&mut out, n as u32);
-        put32(&mut out, (64 + 64 * n) as u32);
-        put32(&mut out, strings.len() as u32);
+        put32(&mut out, u32::try_from(n).expect("fixture size fits u32"));
+        put32(&mut out, u32::try_from(64 + 64 * n).expect("fixture size fits u32"));
+        put32(&mut out, u32::try_from(strings.len()).expect("fixture size fits u32"));
         out.resize(32, 0);
         out.extend_from_slice(&[0x7e; 32]);
         for (i, (start, len)) in spans.iter().enumerate() {
-            out.extend_from_slice(&[0x50 + i as u8; 32]);
+            out.extend_from_slice(&[0x50 + u8::try_from(i).expect("fixture id fits u8"); 32]);
             for word in [*start, *len, 0, 0, 0, 0, 0, 0] {
                 put32(&mut out, word);
             }
@@ -265,7 +266,7 @@ impl<'t> SimZygote<'t> {
                 let status = match (killed, child.script) {
                     (true, _) | (false, Script::Hang) => Status::Signaled { number: 9 },
                     (false, Script::Pass | Script::Panic) => {
-                        let entered = [FnName([child.row as u8 + 1; 32])];
+                        let entered = [FnName([u8::try_from(child.row).expect("fixture id fits u8") + 1; 32])];
                         let outcome = match child.script {
                             Script::Panic => Outcome::Panicked { message: "boom", at: None },
                             _ => Outcome::Returned,
@@ -288,7 +289,7 @@ impl<'t> SimZygote<'t> {
                         let child = ChildId(self.next_child);
                         self.next_child += 1;
                         pool.forked(row, child, t).expect("the sim's fork by the pool's protocol");
-                        let script = self.scripts[row as usize];
+                        let script = self.scripts[bstd::int::idx(row)];
                         let ends = match script {
                             Script::Hang => None,
                             Script::Pass if self.stagger => Some(t.after(Nanos(BUDGET.0 * 3 / 4))),
@@ -351,7 +352,7 @@ impl Zygotes for SimZygote<'_> {
         if self.stagger && row == 1 {
             self.now = self.now.after(Nanos(BUDGET.0 * 3 / 4));
         }
-        self.asks[row as usize] += 1;
+        self.asks[bstd::int::idx(row)] += 1;
         // A dead zygote's socket buffer takes the ask; nothing reads it.
         if let Some(pool) = self.pool.as_mut() {
             pool.ask(row, test, budget).expect("the runner asks each row once");
@@ -549,7 +550,7 @@ fn drive<Z: Zygotes>(runner: &mut Runner<'static, Z>, width: u32, n: usize) -> R
 fn request(tape: &Tape, plant: RunPlant) -> Result<(), Broke> {
     let g = Alloc::global();
     let n = 1 + tape.index(MOST_TESTS, "tests");
-    let width = 1 + tape.index(4, "width") as u32;
+    let width = 1 + u32::try_from(tape.index(4, "width")).expect("fixture size fits u32");
     let mut scripts = with alloc = g { Scratch::new() };
     for _ in 0..n {
         with alloc = g { scripts.push(draw_script(tape)); }
@@ -585,17 +586,17 @@ fn request(tape: &Tape, plant: RunPlant) -> Result<(), Broke> {
             }
             let (f, p) = (failing.len(), n - failing.len());
             oracle(text.contains(&format!("ran {n}: {p} passed, {f} failed")), || format!("the summary's counts are not ran {n}: {p} passed, {f} failed:\n{text}"))?;
-            oracle(status.failed as usize == f, || format!("the status counts {} failures of {f}", status.failed))?;
+            oracle(bstd::int::idx(status.failed) == f, || format!("the status counts {} failures of {f}", status.failed))?;
             for row in failing.iter() {
                 oracle(text.contains(&format!("m::t{row}")), || format!("the failure of m::t{row} is not printed:\n{text}"))?;
             }
             oracle(!hangs || text.contains("killed past its deadline"), || format!("a hang is not reported killed past its deadline:\n{text}"))?;
             let per_test = BUDGET.0 + 3 * GRACE.0 + 50_000_000;
-            let bound = Nanos(n as u64 * per_test + 100_000_000);
+            let bound = Nanos(n.widen_to::<u64>() * per_test + 100_000_000);
             oracle(zygote.now <= bound, || format!("the request took until {} ns, past {} ns: a hang blocked other tests", zygote.now.0, bound.0))
         }
         (Some(after), Some(RunError::ZygoteDied { .. })) => {
-            let answered = runner.answered() as usize;
+            let answered = bstd::int::idx(runner.answered());
             let sent = zygote.sent;
             oracle(answered == sent, || format!("lost a result the zygote sent before it died: {answered} answered of {sent} sent (it died after {after})"))
         }
@@ -704,7 +705,7 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
             Ok(Start::Running)
         }
         fn ask(&mut self, row: u32, test: TestId, _budget: Nanos) -> Result<(), RunError> {
-            self.rows[row as usize] = Some(test);
+            self.rows[bstd::int::idx(row)] = Some(test);
             Ok(())
         }
         fn end(&mut self) -> Result<(), RunError> {

@@ -87,7 +87,7 @@ fn printed(kept: bool) -> (std::string::String, engine_lines::Tally) {
 fn the_tail_holds_one_file_and_one_line() {
     let (streamed, tally) = printed(false);
     let held = tally.tail.held;
-    assert_eq!(tally.listed as usize, FILES * FINDINGS, "every finding listed once");
+    assert_eq!(bstd::int::idx(tally.listed), FILES * FINDINGS, "every finding listed once");
     assert_eq!(streamed.matches("error[").count(), FILES * FINDINGS, "every finding drawn:\n{}", &streamed[..streamed.len().min(600)]);
     assert!(held.text > 0 && held.line > 0 && held.file >= held.text, "the floor is measured: {held:?}");
     assert!(held.peak <= held.floor(), "streamed, the frames hold at most one file's work and one line: {held:?}");

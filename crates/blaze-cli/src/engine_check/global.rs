@@ -16,7 +16,8 @@ use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::front2::tables::head::{FrozenHead, WANT_BYTES, want_bytes};
-use blaze_own::{Arc, BTreeMap, Bump, Heap, Share, SharedAlloc, Vec};
+use blaze_own::{Arc, BTreeMap, Bump, Heap, Share, SharedAlloc};
+use blaze_run::guarded::GuardedVec;
 use blaze_scope::public_api::PublicApiSlice;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -509,7 +510,7 @@ struct Mounted {
     backing: Backing,
     // Offsets, not references into our own fields. Cloning a worker view only shares the
     // immutable mapping and the already validated dense ranges.
-    rows: Vec<(Key, core::ops::Range<usize>), Shared>,
+    rows: std::vec::Vec<(Key, core::ops::Range<usize>), Shared>,
 }
 
 impl Mounted {
@@ -536,7 +537,7 @@ impl Mounted {
         if !matches!(&backing, Backing::Fresh(..)) && generation(unit.identity.store_id(), bytes) != key {
             return Err(invalid("the global shard does not match its closed dependency generation"));
         }
-        let mut rows = Vec::new_in(alloc);
+        let mut rows = std::vec::Vec::new_in(alloc);
         check_heads(bytes, Some((names, tool)), Some(&mut rows)).map_err(invalid)?;
         Ok(Arc::new_in(Self { key: physical, generation: key, backing, rows }, alloc))
     }
@@ -547,7 +548,7 @@ impl Mounted {
 // before publication. With a request, also bind each row to its record key.
 fn check_heads<'a>(
     bytes: &'a [u8], expected: Option<(Key, Tool)>,
-    mut index: Option<&mut Vec<(Key, core::ops::Range<usize>), Shared>>,
+    mut index: Option<&mut std::vec::Vec<(Key, core::ops::Range<usize>), Shared>>,
 ) -> Result<SealedShardView<'a, DependencyHeads>, &'static str> {
     SealedShardView::from_bytes_with(bytes, |row| {
         let raw = row.head();
@@ -561,7 +562,8 @@ fn check_heads<'a>(
                 return Err("a dependency head belongs to a different Names record or producer");
             }
             if let Some(rows) = index.as_mut() {
-                rows.try_push((record, row.payload_range())).map_err(|_| "cannot index dependency shard")?;
+                rows.try_reserve(1).map_err(|_| "cannot index dependency shard")?;
+                rows.push((record, row.payload_range()));
             }
         }
         Ok(())
@@ -780,16 +782,17 @@ impl Globals {
                 continue;
             }
             let len = raw.len().checked_add(32).ok_or_else(|| invalid("dependency payload length overflow"))?;
-            let mut payload = Vec::try_with_capacity_in(len, scratch)
+            let mut payload = GuardedVec::new_in(scratch);
+            payload.try_reserve(len)
                 .map_err(|_| invalid("cannot allocate dependency payload"))?;
             payload.extend_from_slice(&names.0.0);
             payload.extend_from_slice(raw);
-            batches.entry(names).or_insert_with(|| Vec::new_in(scratch)).push((key, payload));
+            batches.entry(names).or_insert_with(|| GuardedVec::new_in(scratch)).push((key, payload));
         }
         for (names, batch) in batches {
             let unit = Arc::make_mut(&mut self.units).get_mut(&names)
                 .ok_or_else(|| CliError::Text { what: "a dependency head was frozen before probing its closed crate" })?;
-            let mut items = Vec::new_in(scratch);
+            let mut items = GuardedVec::new_in(scratch);
             if let Some(previous) = &unit.mounted {
                 let bytes = previous.bytes()?;
                 for (key, range) in previous.rows.iter() {
@@ -1173,11 +1176,12 @@ fn names_shard_mount_survives_a_private_edit_and_rejects_corruption() {
     assert!(first.summary.priv_changed(&edited.summary));
     assert_eq!(first.api.as_bytes(), edited.api.as_bytes());
     let payload = first.api.view().item(0).expect("public row").payload;
+    let offset = first.api.as_bytes().iter().position(|byte| core::ptr::eq(byte, payload.as_ptr()))
+        .expect("the first API row borrows its payload from the shard");
     let mounted = {
         // Force an unaligned BZCS row and drop the fetched image before using the mount.
         let bytes = first.api.as_bytes();
-        let offset = payload.as_ptr() as usize - bytes.as_ptr() as usize;
-        let mut image = Vec::<u8, _>::with_capacity_in(bytes.len() + 1, Global);
+        let mut image = GuardedVec::<u8>::with_capacity_in(bytes.len() + 1, blaze_own::Alloc::global());
         if image.as_ptr().wrapping_add(offset).align_offset(16) == 0 {
             image.push(0);
         }
@@ -1201,7 +1205,6 @@ fn names_shard_mount_survives_a_private_edit_and_rejects_corruption() {
     let mut snap = lent.open_lazy_snapshot_in(Global).expect("API snapshot");
     let extent = snap.get_extent(blaze_cas::Key(key.0)).expect("API extent").expect("present");
     assert_eq!(extent.file_offset % 16384, 0);
-    let offset = payload.as_ptr() as usize - first.api.as_bytes().as_ptr() as usize;
     let expected = extent.bytes[offset..].as_ptr();
     let mut mounts = ShardMountSet::new_in(Global);
     let mount = mount_upstream_api_from_extent(first.summary, &extent, &mut mounts).expect("mount API");

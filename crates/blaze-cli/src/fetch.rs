@@ -2130,10 +2130,8 @@ mod net {
         ) -> Reserved {
             // Harmless: no body is kept for a local archive's reserve (blaze-fetch drive.rs
             // `Effect::Local`), whose `write` ignores this one and copies the archive's bytes.
-            let body = match self.io.kept.remove(&unit) {
-                Some(body) => body,
-                None => blaze_own::Vec::new_in(self.io.heap.shared()),
-            };
+            let kept = self.io.kept.remove(&unit);
+            let body = kept.as_ref().map_or(&[][..], |bytes| bytes.as_slice());
             let made = match &mut self.io.disk {
                 Some(disk) => Ok(disk),
                 None if self.io.sources.is_empty() => Err(()),
@@ -2146,11 +2144,11 @@ mod net {
                 }
             };
             let Ok(disk) = made else {
-                _ = write(&body, Err(StoreFailure::Io));
+                _ = write(body, Err(StoreFailure::Io));
                 return Reserved::Abandoned;
             };
             let Some(name) = FileName::new(&hex(key)) else {
-                _ = write(&body, Err(StoreFailure::Io));
+                _ = write(body, Err(StoreFailure::Io));
                 return Reserved::Abandoned;
             };
             let tag = Tag((u64::from(process::id()) << 32) | u64::from(unit));
@@ -2163,7 +2161,7 @@ mod net {
                     break Reserved::Unkept(StoreFailure::Io);
                 };
                 match reserve.answer(answer) {
-                    Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
+                    Ok(Next::Write(mut mapping)) => match write(body, Ok(mapping.bytes_mut())) {
                         Some(len) => match reserve.finish(mapping, len) {
                             Ok(effect) => done = ask_disk(disk, effect),
                             Err(_) => break Reserved::Unkept(StoreFailure::Io),
@@ -2192,7 +2190,7 @@ mod net {
                 _ = ask_disk(disk, effect);
             }
             if notify_write_err {
-                _ = write(&body, Err(StoreFailure::Io));
+                _ = write(body, Err(StoreFailure::Io));
             }
             outcome
         }

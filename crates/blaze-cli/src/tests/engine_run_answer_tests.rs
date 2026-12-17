@@ -305,7 +305,7 @@ fn a_second_command_reads_the_stored_answers_reads_in_place_by_need() {
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
         let units = crate::run_ids::unit_roots(&list, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
-        let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([at as u8; 32])));
+        let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([u8::try_from(at).expect("fixture id fits u8"); 32])));
         let mut answer = EngineAnswer::new(&rows, &stored, store);
         let walk = workspace_of(cx, &mut answer, TOOL, &units, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
         let item_of = |check: Name| walk.bodies.iter().find(|body| body.check == check).map(|body| body.item).expect("the body is walked");
@@ -351,7 +351,7 @@ fn the_stored_rows_refuse_past_the_reads_cap_by_name() {
     asked(&io, |_, _, kept| {
         let proof = kept.answer.proof(good, Most::USUAL.reads).unwrap_or_else(|e| panic!("control: {e}"));
         match kept.answer.proof(good, 0) {
-            Err(Unread::TooManyReads { check, count, most }) => assert_eq!((check, count, most), (good, proof.reads as usize, 0), "names the check, its count and the cap"),
+            Err(Unread::TooManyReads { check, count, most }) => assert_eq!((check, count, most), (good, usize::try_from(proof.reads).expect("fixture index fits usize"), 0), "names the check, its count and the cap"),
             other => panic!("past the cap: {other:?}"),
         }
         let nowhere = Name::new(Kind::BodyCheck, ContentId([0xee; 32]));

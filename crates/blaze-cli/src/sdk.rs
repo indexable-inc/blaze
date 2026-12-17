@@ -59,8 +59,6 @@ use core::fmt;
 use blaze_apple_sdk::{SETTINGS, SYSTEM_VERSION, Sdk, SdkRefused, Unread, XcrunFailed};
 use blaze_ids::ContentId;
 use blaze_build_script::guarded::GuardedVec;
-#[cfg(test)]
-use blaze_own::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsError, HomeError, ReadWrite, SizedError};
@@ -1207,32 +1205,23 @@ impl<'f> ResolvedLinuxHost<'f> {
     /// Copies this resolved Linux host sysroot record into `frame` so shared worker state can
     /// revalidate it before committing native build-script outputs.
     pub(crate) fn within<'g>(&self, frame: &'g Frame) -> ResolvedLinuxHost<'g> {
-        let mut sys_rpaths = blaze_own::Vec::with_capacity_in(self.sysroot.rpaths.len(), frame);
-        for r in self.sysroot.rpaths {
-            sys_rpaths.push(crate::work::held_str(r, frame));
-        }
-        let mut rpaths = blaze_own::Vec::with_capacity_in(self.sdk_rpaths.len(), frame);
-        for r in self.sdk_rpaths {
-            rpaths.push(crate::work::held_str(r, frame));
-        }
-        let mut extra_reads = blaze_own::Vec::with_capacity_in(self.sdk_extra_reads.len(), frame);
-        for p in self.sdk_extra_reads {
-            extra_reads.push(crate::work::held_str(p, frame));
-        }
+        let paths = |items: &[&str]| {
+            frame.alloc_slice_from_iter(items.iter().map(|path| crate::work::held_str(path, frame)))
+        };
         ResolvedLinuxHost {
             sysroot: LinuxHostSysroot {
                 dir: crate::work::held_str(self.sysroot.dir, frame),
                 lib_dir: self.sysroot.lib_dir.map(|s| crate::work::held_str(s, frame)),
                 dynamic_linker: self.sysroot.dynamic_linker.map(|s| crate::work::held_str(s, frame)),
-                rpaths: sys_rpaths.into_bump_slice(),
+                rpaths: paths(self.sysroot.rpaths),
             },
             canonical_sdk: crate::work::held_str(self.canonical_sdk, frame),
             sdk_extra: self.sdk_extra.map(|s| crate::work::held_str(s, frame)),
             sdk_lib: self.sdk_lib.map(|s| crate::work::held_str(s, frame)),
             sdk_gcc_lib: self.sdk_gcc_lib.map(|s| crate::work::held_str(s, frame)),
             sdk_dynamic_linker: self.sdk_dynamic_linker.map(|s| crate::work::held_str(s, frame)),
-            sdk_rpaths: rpaths.into_bump_slice(),
-            sdk_extra_reads: extra_reads.into_bump_slice(),
+            sdk_rpaths: paths(self.sdk_rpaths),
+            sdk_extra_reads: paths(self.sdk_extra_reads),
             sdk_version: crate::work::held_str(self.sdk_version, frame),
             id: self.id,
         }
@@ -1289,16 +1278,8 @@ pub(crate) fn linux_host_with_id<'f>(
     let sdk_lib = keyed.sdk_lib.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
     let sdk_gcc_lib = keyed.sdk_gcc_lib.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
     let sdk_dynamic_linker = keyed.sdk_dynamic_linker.as_ref().map(|s| crate::work::held_str(s.as_str(), frame));
-    let mut rpaths_vec = blaze_own::Vec::with_capacity_in(keyed.sdk_rpaths.len(), frame);
-    for rpath in keyed.sdk_rpaths.iter() {
-        rpaths_vec.push(crate::work::held_str(rpath.as_str(), frame));
-    }
-    let sdk_rpaths: &'f [&'f str] = rpaths_vec.into_bump_slice();
-    let mut reads_vec = blaze_own::Vec::with_capacity_in(keyed.sdk_extra_reads.len(), frame);
-    for path in keyed.sdk_extra_reads.iter() {
-        reads_vec.push(crate::work::held_str(path.as_str(), frame));
-    }
-    let sdk_extra_reads: &'f [&'f str] = reads_vec.into_bump_slice();
+    let sdk_rpaths = frame.alloc_slice_from_iter(keyed.sdk_rpaths.iter().map(|path| crate::work::held_str(path.as_str(), frame)));
+    let sdk_extra_reads = frame.alloc_slice_from_iter(keyed.sdk_extra_reads.iter().map(|path| crate::work::held_str(path.as_str(), frame)));
     let sdk_version = crate::work::held_str(keyed.sdk_version.as_str(), frame);
     Ok(Some(ResolvedLinuxHost {
         sysroot,
@@ -1701,7 +1682,7 @@ const ASYNC_SDK_WAIT_BUDGET: core::time::Duration = core::time::Duration::from_s
 /// Concrete heap-allocated string/byte buffers in `SharedAlloc<'static>` (no new `<A: Allocator>`
 /// stored-allocator ADTs).
 type SharedString = blaze_own::String<blaze_own::SharedAlloc<'static>>;
-type SharedBytes = blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>;
+type SharedBytes = std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>;
 
 /// Background-thread machine seam (no `&Cx`, `Send + 'static` so the worker thread can run
 /// overlapped with `locate`/`Units`/`Outlines`/`fetch` and tests can inject deterministic fakes).
@@ -1996,7 +1977,7 @@ fn run_background_probe<M: BgMachine>(
         None => (None, Kept::NoPlace),
         Some(key) => match build_record_bytes(&adapter, env, NoPlant, key, (wall_before, pre.map(|_| ()), &before[..]), trimmed, &bg_frame) {
             Ok(rec) => {
-                let mut copied = blaze_own::Vec::with_capacity_in(rec.len(), shared);
+                let mut copied = SharedBytes::with_capacity_in(rec.len(), shared);
                 copied.extend_from_slice(&rec);
                 (Some((key, copied)), Kept::Kept)
             }
@@ -2402,21 +2383,21 @@ mod linux_sysroot_tests {
     use bstd::mem::Frame;
 
     struct FakeLinuxFs<'a> {
-        files: Vec<(&'static str, &'static str), &'a Frame>,
-        links: Vec<(&'static str, &'static str), &'a Frame>,
-        stat_errors: Vec<(&'static str, u16), &'a Frame>,
-        readlink_errors: Vec<(&'static str, u16), &'a Frame>,
-        read_errors: Vec<(&'static str, &'static str), &'a Frame>,
+        files: GuardedVec<'a, (&'static str, &'static str)>,
+        links: GuardedVec<'a, (&'static str, &'static str)>,
+        stat_errors: GuardedVec<'a, (&'static str, u16)>,
+        readlink_errors: GuardedVec<'a, (&'static str, u16)>,
+        read_errors: GuardedVec<'a, (&'static str, &'static str)>,
     }
 
     impl<'a> FakeLinuxFs<'a> {
         fn new(frame: &'a Frame) -> Self {
             Self {
-                files: Vec::new_in(frame),
-                links: Vec::new_in(frame),
-                stat_errors: Vec::new_in(frame),
-                readlink_errors: Vec::new_in(frame),
-                read_errors: Vec::new_in(frame),
+                files: GuardedVec::new_in(frame.arena().alloc()),
+                links: GuardedVec::new_in(frame.arena().alloc()),
+                stat_errors: GuardedVec::new_in(frame.arena().alloc()),
+                readlink_errors: GuardedVec::new_in(frame.arena().alloc()),
+                read_errors: GuardedVec::new_in(frame.arena().alloc()),
             }
         }
 

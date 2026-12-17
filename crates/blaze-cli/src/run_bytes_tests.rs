@@ -58,14 +58,14 @@ fn inline(out: &[u8]) -> Result<Inline, std::string::String> {
                 if id != record.0 || want != total {
                     return Err(std::format!("a part of record {} (total {total}) while record {} (total {want}) is open", short(&record.0), short(&id)));
                 }
-                if from != got.len() as u64 {
+                if from != bstd::int::Cast::<usize, u64>::widen(got.len()) {
                     return Err(std::format!("record {}: a part at {from} after {} bytes", short(&id), got.len()));
                 }
                 got.extend_from_slice(part);
-                if got.len() as u64 > want {
+                if bstd::int::Cast::<usize, u64>::widen(got.len()) > want {
                     return Err(std::format!("record {}: {} bytes, past its total {want}", short(&id), got.len()));
                 }
-                if got.len() as u64 == want {
+                if bstd::int::Cast::<usize, u64>::widen(got.len()) == want {
                     if blaze_blake3::hash(&got) != id {
                         return Err(std::format!("record {}: its bytes are not its digest's", short(&id)));
                     }

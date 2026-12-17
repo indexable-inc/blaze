@@ -686,7 +686,7 @@ mod tests {
             "--",
             "poly_canon",
         ]);
-        let mut pkgs = blaze_own::Vec::new_in(&frame);
+        let mut pkgs = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         let parsed = match crate::parse_flags_in(&a, &frame, |p| pkgs.push(p)) {
             Ok(p) => p,
             Err(e) => panic!("test target flags: {e}"),

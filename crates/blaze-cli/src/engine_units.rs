@@ -61,6 +61,7 @@ use core::fmt;
 use blaze_drive::{Condition, Input, Key, Kind, Locate, Name, Part, Task, TaskFailure};
 use blaze_engine::{Row, SMap, Stage};
 use blaze_ids::ContentId;
+use blaze_run::guarded::GuardedVec;
 use blaze_own::Vec;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
@@ -127,8 +128,8 @@ impl<'b, 'a> Back<'b, 'a> {
 
     /// The stored answer's `Fetch` names, sorted (so the first fetch that moved is the same on
     /// every machine, rule 25). Names only: no row is read.
-    fn fetches<'f>(&self, frame: &'f Frame) -> Vec<Name, &'f Frame> {
-        let mut fetches = Vec::new_in(frame);
+    fn fetches<'f>(&self, frame: &'f Frame) -> GuardedVec<'f, Name> {
+        let mut fetches = GuardedVec::new_in(frame.arena().alloc());
         fetches.extend(self.stored.names().iter().copied().filter(|name| name.kind == Kind::Fetch));
         fetches.sort_unstable();
         fetches
@@ -241,9 +242,9 @@ fn sealed<'b>(list: &'b [u8], frame: &'b Frame) -> &'b [u8] {
     let PlanPlant::SealsFlipped { flag } = PLAN_PLANT.with(Cell::get) else { return list };
     let opened = CrateList::open(list).expect("SealsFlipped: the list written opens");
     let row = (0..CrateGraph::len(&opened)).find(|r| opened.member(*r)).expect("SealsFlipped: the world has a member row to plant in");
-    let mut planted = Vec::from_slice_in(list, frame);
+    let planted = frame.alloc_slice_copy(list);
     planted[HEADER_LEN + row * ROW + FLAGS_AT] ^= flag;
-    planted.into_bump_slice()
+    planted
 }
 
 /// The plan's reads of the stored answer, the profile's `plan:` line: the units stage's rows read
@@ -648,9 +649,9 @@ fn held_stands<'f>(
 /// reads) and record key, and each stored fetch that stands with its out.
 struct Standing<'f> {
     graph_out: ContentId,
-    graph_reads: Vec<(Name, ContentId), &'f Frame>,
+    graph_reads: GuardedVec<'f, (Name, ContentId)>,
     graph_record: Key,
-    fetches: Vec<(Name, ContentId), &'f Frame>,
+    fetches: GuardedVec<'f, (Name, ContentId)>,
 }
 
 /// `Ok` when, under the sweep's `proof`, the stored graph stands with every input no sweep row
@@ -687,10 +688,10 @@ fn stood<'f>(
         None => return Ok(Err(UnitsCause::GraphMoved)),
     };
     let Some(graph_record) = back.record(name)? else { return Ok(Err(UnitsCause::Refused(BackRefused::NoKey))) };
-    let mut graph_reads = Vec::with_capacity_in(row.reads.len(), frame);
+    let mut graph_reads = GuardedVec::with_capacity_in(row.reads.len(), frame.arena().alloc());
     graph_reads.extend(row.reads.iter().map(|(id, out)| (id.of, *out)));
     let stored_fetches = back.fetches(frame);
-    let mut fetches = Vec::with_capacity_in(stored_fetches.len(), frame);
+    let mut fetches = GuardedVec::with_capacity_in(stored_fetches.len(), frame.arena().alloc());
     for fetch in stored_fetches.iter() {
         let Some(row) = back.row(*fetch)? else {
             return Err(crate::engine_check::EngineCheckError::MissingIndexedRow { name: *fetch }.into());
@@ -745,9 +746,8 @@ fn read_back<'f>(
     // discovered in full (D160).
     let names = {
         let _cx = cx.span("names: the crate list read back");
-        let mut held = Vec::with_capacity_in(sections.list.len(), env.heap.alloc());
-        held.extend_from_slice(sections.list);
-        let held: &'static [u8] = held.leak_static();
+        let held = blaze_own::Box::from_slice_in(sections.list, env.heap.alloc());
+        let held: &'static [u8] = blaze_own::Box::leak_static(held);
         let maker = crate::names::Maker::new(key, view.out, lockfile.lock, graph.member_dirs(), frame);
         crate::names::Names::of_list(held, Some(maker), env.heap.alloc())
     };
@@ -823,12 +823,12 @@ fn pre_adopt_crates_parallel<'f>(
     env: &FetchEnv<'_>,
     workers: core::num::NonZeroU32,
     frame: &'f Frame,
-) -> Result<Vec<PreAdopt, &'f Frame>, CliError> {
+) -> Result<GuardedVec<'f, PreAdopt>, CliError> {
     use bstd::fs::{Content, Durable, FsKind};
     use bstd::mem::Bytes;
     use bstd::path::Path;
 
-    let mut out = Vec::with_capacity_in(pending.len(), frame);
+    let mut out = GuardedVec::with_capacity_in(pending.len(), frame.arena().alloc());
     out.resize(pending.len(), PreAdopt::Fallback);
     if pending.len() < 2 || workers.get() <= 1 {
         return Ok(out);
@@ -1305,7 +1305,7 @@ pub(crate) fn stored_graph_at<'m>(cx: &Cx, store: &mut dyn crate::store::Store<'
 /// from the stored unit graph: what `blaze why` outlines a member's file under (engine_why.rs),
 /// never an edition chosen for it.
 pub(crate) struct Editions<'f> {
-    roots: Vec<(&'f str, blaze_surface::Edition), &'f Frame>,
+    roots: GuardedVec<'f, (&'f str, blaze_surface::Edition)>,
 }
 
 impl Editions<'_> {
@@ -1331,7 +1331,7 @@ pub(crate) fn stored_editions<'f>(cx: &Cx, store: &mut dyn crate::store::Store<'
         Ok(decoded) => decoded,
         Err(why) => return Ok(Err(BackRefused::Graph { key, why })),
     };
-    let mut roots: Vec<(&'f str, blaze_surface::Edition), &'f Frame> = Vec::new_in(frame);
+    let mut roots: GuardedVec<'f, (&'f str, blaze_surface::Edition)> = GuardedVec::new_in(frame.arena().alloc());
     let list = match sections.crates() {
         Ok(Some(list)) => list,
         Ok(None) => return Ok(Ok(Editions { roots })),

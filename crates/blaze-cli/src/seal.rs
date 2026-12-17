@@ -20,7 +20,7 @@ use core::fmt;
 
 use blaze_ids::ContentId;
 use bstd::mem::Frame;
-use blaze_own::Vec;
+use blaze_run::guarded::GuardedVec;
 
 use crate::CliError;
 
@@ -71,14 +71,14 @@ fn check(len: u32, body: &[u8]) -> [u8; 16] {
 }
 
 /// The sealed bytes of `last` and `leaves`.
-pub(crate) fn seal<'f>(last: &[u8], leaves: &[u8], frame: &'f Frame) -> Result<Vec<u8, &'f Frame>, CliError> {
+pub(crate) fn seal<'f>(last: &[u8], leaves: &[u8], frame: &'f Frame) -> Result<GuardedVec<'f, u8>, CliError> {
     let too_big = |_| CliError::Text { what: "the checkout's pointer file past 4 GiB" };
     let last_len = u32::try_from(last.len()).map_err(too_big)?;
     let overflow = CliError::Text { what: "the checkout's pointer file past 4 GiB" };
     let body_len = last.len().checked_add(leaves.len()).and_then(|n| n.checked_add(4)).ok_or(overflow)?;
     let len = u32::try_from(body_len).map_err(too_big)?;
     let size = HEADER.checked_add(body_len).ok_or(CliError::Text { what: "pointer file size overflow" })?;
-    let mut bytes = Vec::with_capacity_in(size, frame);
+    let mut bytes = GuardedVec::with_capacity_in(size, frame.arena().alloc());
     bytes.extend_from_slice(SEAL_MAGIC);
     bytes.extend_from_slice(&len.to_le_bytes());
     bytes.extend_from_slice(&[0; 16]);

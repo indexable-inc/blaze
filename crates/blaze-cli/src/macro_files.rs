@@ -645,11 +645,11 @@ mod tests {
         let wire_oracle = |entries: &[(&str, &[u8])]| -> String {
             let mut sorted = entries.to_vec();
             sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            let mut wire = blaze_own::Vec::new_in(h.alloc());
+            let mut wire = GuardedVec::new_in(h.alloc());
             for (p, b) in sorted {
                 wire.extend_from_slice(p.as_bytes());
                 wire.push(0);
-                wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(b.len()).expect("file length").to_le_bytes());
                 wire.extend_from_slice(b);
             }
             blaze_proc_macro::module::sha256_hex(wire.as_slice())
@@ -717,7 +717,7 @@ mod tests {
         let mut io_scratch = Frame::new(bstd::mem::Tag::Other).expect("io_scratch");
         let root_ro = root_rw.read_only();
         let h = blaze_own::testing::heap();
-        let mut digests = blaze_own::Vec::new_in(h.alloc());
+        let mut digests = GuardedVec::new_in(h.alloc());
         for i in 0..8usize {
             let dir = std::format!("pkg{i}");
             let hex = package_files_digest_in_dir(&cx, &root_ro, &dir, &out_frame, &io_scratch).expect("digest");

@@ -2985,7 +2985,7 @@ mod tests {
             files[0].1 = root.into();
             started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
                 let located = locate(cx, fs, &Checkout::Here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-                let laid = with_layout(cx, &fs.root(), "", cx.frame(), |units, _| Ok(units.manifests[units.root.0 as usize].as_str() == MANIFEST)).expect("the layout");
+                let laid = with_layout(cx, &fs.root(), "", cx.frame(), |units, _| Ok(units.manifests[bstd::int::idx(units.root.0)].as_str() == MANIFEST)).expect("the layout");
                 assert!(laid, "the oracle: the layout's root is the start folder's manifest");
                 assert_eq!((located.at, located.member), ("", ""));
             });

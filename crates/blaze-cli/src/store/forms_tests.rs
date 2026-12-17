@@ -136,7 +136,7 @@ fn said_once_and_kept(seed: u64, files: &[(&str, &[u8])], verbatim: &str) {
 fn a_legacy_store_is_said_once_by_size_and_kept_byte_for_byte() {
     let mut files = LEGACY.to_vec();
     files.push((TAG, blaze_cas::plain::CACHEDIR_SIGNATURE));
-    let size: u64 = LEGACY.iter().map(|(_, it)| it.len() as u64).sum();
+    let size: u64 = LEGACY.iter().map(|(_, it)| bstd::int::Cast::<usize, u64>::widen(it.len())).sum();
     let human = blaze_report::ui::fmt_bytes(size);
     let verbatim = format!("~/{}  format <=4 · 4 files · {human}", blaze_paths::home::STORE);
     said_once_and_kept(21, &files, &verbatim);
@@ -144,7 +144,7 @@ fn a_legacy_store_is_said_once_by_size_and_kept_byte_for_byte() {
 
 #[test]
 fn a_newer_blazes_folder_is_said_once_and_kept() {
-    let size: u64 = NEWER.iter().map(|(_, it)| it.len() as u64).sum();
+    let size: u64 = NEWER.iter().map(|(_, it)| bstd::int::Cast::<usize, u64>::widen(it.len())).sum();
     let human = blaze_report::ui::fmt_bytes(size);
     let verbatim = format!("~/{}/f6s2  other version · 2 files · {human}", blaze_paths::home::STORE);
     said_once_and_kept(22, &NEWER, &verbatim);

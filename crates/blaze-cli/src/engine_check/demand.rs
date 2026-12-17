@@ -417,7 +417,7 @@ fn is_path_prefix(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
 /// `Self` type or trait generic arguments into `header_types`.
 pub(super) fn parse_impl_header<'a>(
     sig: &'a str,
-    header_types: &mut blaze_own::Vec<&'a str, &Frame>,
+    header_types: &mut GuardedVec<'_, &'a str>,
     frame: &Frame,
 ) -> ParsedImplHeader<'a> {
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
@@ -765,7 +765,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     let mut impl_infos: GuardedVec<'f, ImplInfo> = GuardedVec::with_capacity_in(impl_nodes.len(), alloc);
     let mut impls_by_type: HashMap<&'a str, GuardedVec<'f, usize>, &'f Frame> = HashMap::new_in(frame);
     let mut impls_by_trait: GuardedVec<'f, (&'a str, usize)> = GuardedVec::with_capacity_in(impl_nodes.len(), alloc);
-    let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut header_types: GuardedVec<'f, &'a str> = GuardedVec::new_in(frame.arena().alloc());
     let mut alias_stack: GuardedVec<'f, &'a str> = GuardedVec::with_capacity_in(use_aliases.len() + 1, alloc);
     let mut alias_seen = blaze_own::BTreeSet::new_in(frame);
     for &node_id in impl_nodes.iter() {
@@ -1034,7 +1034,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 #[test]
 fn impl_paths_distinguish_trait_qualification_from_nested_types() {
     let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
-    let mut types = blaze_own::Vec::new_in(&frame);
+    let mut types = GuardedVec::new_in(frame.arena().alloc());
     for (sig, foreign) in [
         ("impl ::dep::Callback for &Local", true),
         ("impl dep::Callback for [Local]", true),
@@ -1058,7 +1058,7 @@ fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
     let mut aliases = GuardedVec::new_in(frame.arena().alloc());
     extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases, &frame, |_| {});
     aliases.sort_unstable();
-    let mut called = blaze_own::Vec::new_in(&frame);
+    let mut called = GuardedVec::new_in(frame.arena().alloc());
     scan_idents_in_slice("r#type(); invoke();", &mut |ident| {
         for &(_, original) in range_in_sorted_by_key(aliases.as_slice(), ident) {
             called.push(original);
@@ -1066,13 +1066,13 @@ fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
     });
     assert_eq!(called.as_slice(), &["as", "match"]);
 
-    let mut types = blaze_own::Vec::new_in(&frame);
+    let mut types = GuardedVec::new_in(frame.arena().alloc());
     let parsed = parse_impl_header("impl<r#const> r#trait for r#struct<r#const>", &mut types, &frame);
     assert_eq!(parsed.trait_name, Some("trait"));
     assert!(!parsed.uncertain);
     assert_eq!(types.as_slice(), &["struct"]);
 
-    let mut captures = blaze_own::Vec::new_in(&frame);
+    let mut captures = GuardedVec::new_in(frame.arena().alloc());
     scan_format_captures("{type:match$.loop$}", &mut |name| captures.push(name));
     assert_eq!(captures.as_slice(), &["type", "match", "loop"]);
 }

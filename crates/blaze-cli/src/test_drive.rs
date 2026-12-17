@@ -2072,7 +2072,7 @@ mod pool_tests {
         for at in 0..2 {
             let Some(Heard::Ended(end)) = pool.heard(at) else { panic!("a child's result") };
             assert_eq!(end.output.tail, &end.row.to_le_bytes());
-            assert_eq!(end.test, TestId([end.row as u8; 32]));
+            assert_eq!(end.test, TestId([u8::try_from(end.row).expect("fixture index"); 32]));
         }
     }
 
@@ -3606,9 +3606,6 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let line = head.line;
         let entry = bstd::mem::format_in!(frame, "{line}");
         // 3. Environment.
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::with_capacity_in(self.env.len() + self.place.vars.len() + 16, frame);
-        vars.push(("TMPDIR", temp.as_str()));
-        vars.extend_from_slice(self.place.vars);
         let package = self.place.vars;
         // Borrow `self.bins` strictly synchronously here to materialize per-row read-only stubs
         // (`owner=<suite>:<row>` inside the read-only sidecar — zero extra guest env vars!) and
@@ -3650,6 +3647,17 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 _row_stubs = Some(prepared.guard);
             }
         }
+        // Keep the backing strings alive through the launch environment's drop.
+        let provider_val;
+        let lazy_native = self.native.filter(|_| !eager_native).map(|send| bstd::mem::format_in!(frame, "lazy:{}", send.hex));
+        let protocol = CompletionProtocol::ACTIVE;
+        #[cfg(target_os = "macos")]
+        let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
+        #[cfg(target_os = "macos")]
+        let launch_target = unwound_full.as_ref().map(|path| protocol.launch_target(path.as_str(), frame));
+        let mut vars = GuardedVec::with_capacity_in(self.env.len() + self.place.vars.len() + 16, alloc);
+        vars.push(("TMPDIR", temp.as_str()));
+        vars.extend_from_slice(self.place.vars);
         vars.extend_from_slice(bin_env_pairs.as_slice());
         let effective_grants = self.grants_wire.or_else(|| {
             self.place
@@ -3676,7 +3684,6 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // D177: give every harnessed test a deterministic provider seed derived solely from its
         // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
         // `RandomState` stays deterministic and cacheable without masking wall-clock reads.
-        let provider_val;
         if self.tests.harnessed() {
             provider_val = with alloc = alloc { format_test_provider(test) };
             vars.push(("__BLAZE_PROVIDER", provider_val.as_str()));
@@ -3684,7 +3691,6 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         if let Some(wire) = effective_grants {
             vars.push((crate::grant_spec::VAR, wire));
         }
-        let lazy_native = self.native.filter(|_| !eager_native).map(|send| bstd::mem::format_in!(frame, "lazy:{}", send.hex));
         if let Some(send) = self.native {
             let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
             vars.push(("BLAZE_LAUNCH_NATIVE", value));
@@ -3696,11 +3702,6 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // the launcher serves `/workspace` from this checkout, so a path built from it opens the
         // package's file and no key holds the machine's path.
         vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
-        let protocol = CompletionProtocol::ACTIVE;
-        #[cfg(target_os = "macos")]
-        let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
-        #[cfg(target_os = "macos")]
-        let launch_target = unwound_full.as_ref().map(|path| protocol.launch_target(path.as_str(), frame));
         #[cfg(target_os = "macos")]
         if let Some(target) = launch_target.as_ref() {
             vars.push((sandbox::VAR_UNWOUND_FILE, target.as_str()));
@@ -6417,7 +6418,7 @@ mod native_tests {
         let signals = Signals::default();
         let started = Duration::from_secs(10);
         let allowance = Duration::from_secs(60);
-        signals.stalled.set(Duration::from_secs(5).as_nanos() as u64);
+        signals.stalled.set(5_000_000_000u64);
         // Simulate a 190 s compile inside `needs.serve` on the current turn before `sweep` rolls
         // `host_nanos` into `stalled`.
         signals.add_host_nanos(Duration::from_secs(190));
@@ -7681,12 +7682,12 @@ mod zero_spawn_tests {
             run: blaze_run::CheckoutKey([9; 32]),
             suites: 1,
         };
-        let mut asked = with alloc = heap { Scratch::with_capacity(TOTAL as usize) };
-        let mut owners = with alloc = heap { Scratch::with_capacity(TOTAL as usize) };
+        let mut asked = with alloc = heap { Scratch::with_capacity(bstd::int::idx(TOTAL)) };
+        let mut owners = with alloc = heap { Scratch::with_capacity(bstd::int::idx(TOTAL)) };
         for i in 0..TOTAL {
             with alloc = heap {
                 asked.push(Asked {
-                    test: TestId([i as u8 + 1; 32]),
+                    test: TestId([u8::try_from(i).expect("fixture index") + 1; 32]),
                     path: "t",
                     ignore: None,
                     bench: false,

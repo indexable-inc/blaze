@@ -245,7 +245,7 @@ impl World {
     /// requests of four.
     fn step(self, r: u32) -> World {
         let mut next = self;
-        let k = (r as usize * 5) % ITEMS;
+        let k = (bstd::int::idx(r) * 5) % ITEMS;
         match r % 3 {
             0 => next.sig[k] ^= 1,
             1 => next.body[k] = 100 + r,
@@ -621,7 +621,7 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
         let r = n32(r);
         let world = *world;
         // Whether the request that wrote the answers compared now ran every task.
-        let ran_all = r > 0 && !worlds[r as usize - 1].partial;
+        let ran_all = r > 0 && !worlds[bstd::int::idx(r) - 1].partial;
         let last_memory = &memory;
         let ran = with_store(io, |cx, store, opts, lent| {
             let names = root_names(opts.place.checkout, &tools(), &world.tree(), cx.frame());

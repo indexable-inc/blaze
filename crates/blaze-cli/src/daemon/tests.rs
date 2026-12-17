@@ -539,7 +539,7 @@ fn dirty_batch_needs_the_persisted_answers_exact_starting_cursor() {
     let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("cursor frame");
     let cursor = |event| Cursor::FsEvents { event, volume: [8; 16] };
     let mut bytes = blaze_own::Vec::new_in(&frame);
-    Stored::encode_units(core::iter::once((Where::Checkout as u8, "", cursor(10))), None, &mut bytes);
+    Stored::encode_units(core::iter::once((Where::Checkout.byte(), "", cursor(10))), None, &mut bytes);
     let stored = Stored::of(bytes.as_slice()).expect("stored place");
     let mut batch = super::watch::Batch {
         root: "/workspace".into(),
@@ -549,7 +549,7 @@ fn dirty_batch_needs_the_persisted_answers_exact_starting_cursor() {
     assert!(batch.covers(stored));
     assert!(!batch.covers(Stored::NONE));
     let mut duplicate = blaze_own::Vec::new_in(&frame);
-    Stored::encode_units([9, 10].into_iter().map(|event| (Where::Checkout as u8, "", cursor(event))), None, &mut duplicate);
+    Stored::encode_units([9, 10].into_iter().map(|event| (Where::Checkout.byte(), "", cursor(event))), None, &mut duplicate);
     assert!(!batch.covers(Stored::of(duplicate.as_slice()).expect("two checkout places")));
     batch.cursors = (Cursor::None, cursor(12));
     assert!(!batch.covers(stored));

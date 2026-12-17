@@ -439,7 +439,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         // 1. Small (< 4 KiB) record stays untouched Raw (zero overhead, zero copy on decode).
-        let mut small = blaze_own::Vec::with_capacity_in(2048, alloc);
+        let mut small = blaze_run::guarded::GuardedVec::with_capacity_in(2048, alloc);
         small.extend_from_slice(b"BZCHKD07");
         for i in 0..2040usize {
             small.push(u8::try_from(i % 17).unwrap_or(0));
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(dec_small.as_slice(), small.as_slice());
 
         // 2. Large structured record (32 KiB, realistic TypedBody-like column layout) compresses > 50%.
-        let mut structured = blaze_own::Vec::with_capacity_in(32768, alloc);
+        let mut structured = blaze_run::guarded::GuardedVec::with_capacity_in(32768, alloc);
         structured.extend_from_slice(b"BZCHKD07");
         for i in 0..8190u32 {
             let tag = i % 12;
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(dec_struct.as_slice(), structured.as_slice());
 
         // 3. Large incompressible random-like payload (16 KiB BLAKE3 stream) stays raw (<85% gate).
-        let mut incomp = blaze_own::Vec::with_capacity_in(16384, alloc);
+        let mut incomp = blaze_run::guarded::GuardedVec::with_capacity_in(16384, alloc);
         incomp.extend_from_slice(b"BZCHKD07");
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         while incomp.len() < 16384 {
@@ -498,7 +498,7 @@ mod tests {
         blaze_sim::check(Config::cases(128), |tape| {
             let kind = tape.below(4, "payload kind");
             let len = usize::try_from(tape.int_in(0..=16_384, "payload len")).unwrap_or(0);
-            let mut raw = blaze_own::Vec::with_capacity_in(len, alloc);
+            let mut raw = blaze_run::guarded::GuardedVec::with_capacity_in(len, alloc);
             let mut x = tape.next_u64("seed") | 1;
             match kind {
                 0 => {
@@ -589,7 +589,7 @@ mod tests {
         for magic in [&b"BZFZ"[..], &b"BLZLSTJ\x01"[..], &b"BLZLSTP\x01"[..]] {
             assert_ne!(&magic[..4], MAGIC.as_slice(), "inner magic must be disjoint from BZR1");
             // Small payload stays raw and borrows zero-copy on decode.
-            let mut small = blaze_own::Vec::with_capacity_in(128, alloc);
+            let mut small = blaze_run::guarded::GuardedVec::with_capacity_in(128, alloc);
             small.extend_from_slice(magic);
             small.resize(128, 0x2a);
             let enc_small = encode_selective_in(small.as_slice(), DEFAULT_MAX_DECODED_BYTES, alloc).expect("encode small");
@@ -599,7 +599,7 @@ mod tests {
             assert_eq!(dec_small.as_slice(), small.as_slice());
 
             // Large structured payload compresses into BZR1 and round-trips byte-identical.
-            let mut large = blaze_own::Vec::with_capacity_in(16 << 10, alloc);
+            let mut large = blaze_run::guarded::GuardedVec::with_capacity_in(16 << 10, alloc);
             large.extend_from_slice(magic);
             while large.len() < (16 << 10) {
                 large.extend_from_slice(b"struct_item_row_payload_entry\0\0\0");
@@ -624,7 +624,7 @@ mod tests {
         let big_len: usize = 65 << 20;
         let high_cap: usize = 512 << 20;
 
-        let mut big = blaze_own::Vec::with_capacity_in(big_len, alloc);
+        let mut big = blaze_run::guarded::GuardedVec::with_capacity_in(big_len, alloc);
         big.extend_from_slice(b"BEFC");
         big.resize(big_len, 0x3cu8);
         // Touch the tail so length and end-of-stream integrity are verified end-to-end.

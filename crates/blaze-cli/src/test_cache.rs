@@ -4077,7 +4077,7 @@ mod tests {
         use blaze_code::a64::{self as arm, Reg};
         use blaze_code::record::Word;
         use blaze_sys::posix::thread::{_SC_NPROCESSORS_ONLN, _SC_PAGESIZE};
-        use blaze_tier::record::{Emitted, Reloc, encode, seal};
+        use blaze_tier::record::{Emitted, Reloc, encoded, seal};
         use RelocKind::{Abs64, Branch26, GotPage21, GotPageOff12};
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -4095,10 +4095,9 @@ mod tests {
                 rec.words.push(Word { at: 0, target, addend: 0 });
             }
             let sealed = seal(rec).expect("valid synthetic libc call");
-            let mut bytes = blaze_own::Vec::new_in(alloc);
-            encode(&sealed, &mut bytes);
+            let bytes = encoded(&sealed, alloc);
             let expected = if pure { Ok(()) } else { Err((NotKept::Foreign, PurityDetail::Symbol(name))) };
-            assert_eq!(check_record_purity_with_grant(&bytes, StdPurityGrant::None), expected, "{name} {code:x?}");
+            assert_eq!(check_record_purity_with_grant(bytes.as_slice(), StdPurityGrant::None), expected, "{name} {code:x?}");
         };
         let x0 = Reg::new(0);
         let x9 = Reg::new(9);
@@ -4141,9 +4140,8 @@ mod tests {
             for (at, kind, target) in [(8, Branch26, query), (12, GotPage21, other), (16, GotPageOff12, other)] {
                 rec.relocs.push(Reloc { at, kind, target, in_relro: false, addend: 0 });
             }
-            let mut bytes = blaze_own::Vec::new_in(alloc);
-            encode(&seal(rec).expect("valid mixed import record"), &mut bytes);
-            assert_eq!(check_record_purity_detail(&bytes), Err((NotKept::Foreign, PurityDetail::Symbol("sysconf"))));
+            let bytes = encoded(&seal(rec).expect("valid mixed import record"), alloc);
+            assert_eq!(check_record_purity_detail(bytes.as_slice()), Err((NotKept::Foreign, PurityDetail::Symbol("sysconf"))));
         }
         // ORR SP, XZR, #0xffffffff changes the base of the apparent reload.
         verify("sysconf", &[page, 0xf900_07e0, 0xb240_7fff, 0xf940_07e0, bl], &[(16, Branch26)], false, false);
@@ -4182,17 +4180,15 @@ mod tests {
                 let _ = rec.outside(name);
             }
             let sealed = blaze_tier::record::seal(rec).expect("seal synthetic bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
 
         // Pure `ret` (0xd65f03c0) + 3 trailing rodata bytes (non-4-aligned total length).
         let pure_with_rodata = [0xc0, 0x03, 0x5f, 0xd6, b'a', b'b', b'c'];
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, None)), Ok(()));
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("blaze_poll_page"))), Ok(()));
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("clock_gettime"))), Err(NotKept::Clock));
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("open"))), Err(NotKept::Foreign));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, None).as_slice()), Ok(()));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, Some("blaze_poll_page")).as_slice()), Ok(()));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, Some("clock_gettime")).as_slice()), Err(NotKept::Clock));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, Some("open")).as_slice()), Err(NotKept::Foreign));
 
         // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
         let mut tls_code = with alloc = alloc { Scratch::new() };
@@ -4201,14 +4197,14 @@ mod tests {
             tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
             tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         }
-        assert_eq!(check_record_purity(&build_record(tls_code.as_slice(), None)), Ok(()));
+        assert_eq!(check_record_purity(build_record(tls_code.as_slice(), None).as_slice()), Ok(()));
 
         // `mrs x0, cntvct_el0` -> Clock
-        assert_eq!(check_record_purity(&build_record(&0xD53B_E040u32.to_le_bytes(), None)), Err(NotKept::Clock));
+        assert_eq!(check_record_purity(build_record(&0xD53B_E040u32.to_le_bytes(), None).as_slice()), Err(NotKept::Clock));
         // `mrs x0, rndr` -> Foreign
-        assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+        assert_eq!(check_record_purity(build_record(&0xD53B_2400u32.to_le_bytes(), None).as_slice()), Err(NotKept::Foreign));
         // `svc #0x80` -> Foreign
-        assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+        assert_eq!(check_record_purity(build_record(&0xD400_1001u32.to_le_bytes(), None).as_slice()), Err(NotKept::Foreign));
     }
 
     #[test]
@@ -4258,8 +4254,8 @@ mod tests {
                 let mut datum = Datum::new_in(Place::ReadOnly, 8, alloc);
                 datum.bytes.extend_from_slice(&[0; 8]);
                 let _ = datum.weak_outside(name);
-                let mut data = blaze_own::Vec::new_in(alloc);
-                datum.seal().expect("seal unreferenced weak target").encode(&mut data);
+                let mut data = Scratch::new();
+                datum.seal().expect("seal unreferenced weak target").encode(&mut (&mut *data, alloc));
                 assert_eq!(check_datum_purity_detail(&data), Err(expected));
             }
         }
@@ -4274,18 +4270,14 @@ mod tests {
             rec.code.extend_from_slice(&ret);
             let _ = rec.outside(outside);
             let sealed = blaze_tier::record::seal(rec).expect("seal bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
         let build_weak_record = |outside: &str| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.weak_outside(outside);
             let sealed = blaze_tier::record::seal(rec).expect("seal weak bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
 
         // 1. Pure memory/allocator/sync primitives are ALWAYS allowed without any grant.
@@ -4307,7 +4299,7 @@ mod tests {
         ] {
             let rec = build_record(sym);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::None),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::None),
                 Ok(()),
                 "pure runtime primitive `{sym}` must stay cacheable"
             );
@@ -4330,26 +4322,26 @@ mod tests {
         ] {
             let rec = build_record(sym);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::None),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::None),
                 Err((NotKept::Foreign, PurityDetail::Symbol(sym))),
                 "user/ungranted call to `{sym}` must be refused by exact symbol name"
             );
         }
         assert_eq!(
-            check_record_purity_detail(&build_record("clock_gettime")),
+            check_record_purity_detail(build_record("clock_gettime").as_slice()),
             Err((NotKept::Clock, PurityDetail::Symbol("clock_gettime"))),
         );
         assert_eq!(
-            check_record_purity_detail(&build_record("socket")),
+            check_record_purity_detail(build_record("socket").as_slice()),
             Err((NotKept::Network, PurityDetail::Symbol("socket"))),
         );
         assert_eq!(
-            check_record_purity_detail(&build_record("pthread_create")),
+            check_record_purity_detail(build_record("pthread_create").as_slice()),
             Err((NotKept::Threads, PurityDetail::Symbol("pthread_create"))),
         );
         let weak_rec = build_weak_record("getrandom");
         assert_eq!(
-            check_record_purity_detail(&weak_rec),
+            check_record_purity_detail(weak_rec.as_slice()),
             Err((NotKept::Untraced, PurityDetail::WeakOutside("getrandom"))),
         );
         assert_eq!(
@@ -4358,24 +4350,24 @@ mod tests {
         );
 
         // 3. `StdPurityGrant::StdEnvEnviron` permits ONLY `_NSGetEnviron`/`environ`, never `getenv`/`open`/`pcre2_compile_8`/`write`.
-        assert_eq!(check_record_purity_with_grant(&build_record("_NSGetEnviron"), StdPurityGrant::StdEnvEnviron), Ok(()));
-        assert_eq!(check_record_purity_with_grant(&build_record("environ"), StdPurityGrant::StdEnvEnviron), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("_NSGetEnviron").as_slice(), StdPurityGrant::StdEnvEnviron), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("environ").as_slice(), StdPurityGrant::StdEnvEnviron), Ok(()));
         for refused in ["getenv", "CCRandomGenerateBytes", "write", "open", "pcre2_compile_8"] {
             let rec = build_record(refused);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdEnvEnviron),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdEnvEnviron),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
                 "StdEnvEnviron must never permit `{refused}`"
             );
         }
 
         // 4. `StdPurityGrant::StdFdWrite` permits ONLY `write`/`writev`, never `open`/`read`/`_NSGetEnviron`/`pcre2_compile_8`.
-        assert_eq!(check_record_purity_with_grant(&build_record("write"), StdPurityGrant::StdFdWrite), Ok(()));
-        assert_eq!(check_record_purity_with_grant(&build_record("writev"), StdPurityGrant::StdFdWrite), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("write").as_slice(), StdPurityGrant::StdFdWrite), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("writev").as_slice(), StdPurityGrant::StdFdWrite), Ok(()));
         for refused in ["open", "openat", "read", "_NSGetEnviron", "pcre2_compile_8"] {
             let rec = build_record(refused);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdFdWrite),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdFdWrite),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
                 "StdFdWrite must never permit `{refused}`"
             );
@@ -4386,13 +4378,13 @@ mod tests {
         //    reject weak extern `__cxa_thread_atexit_impl`.
         let weak_tls_dtor = build_weak_record("__cxa_thread_atexit_impl");
         assert_eq!(
-            check_record_purity_with_grant(&weak_tls_dtor, StdPurityGrant::StdLinuxTlsDtor),
+            check_record_purity_with_grant(weak_tls_dtor.as_slice(), StdPurityGrant::StdLinuxTlsDtor),
             Ok(()),
             "StdLinuxTlsDtor must permit weak extern `__cxa_thread_atexit_impl`"
         );
         for other_grant in [StdPurityGrant::None, StdPurityGrant::StdEnvEnviron, StdPurityGrant::StdFdWrite] {
             assert_eq!(
-                check_record_purity_with_grant(&weak_tls_dtor, other_grant),
+                check_record_purity_with_grant(weak_tls_dtor.as_slice(), other_grant),
                 Err((NotKept::Untraced, PurityDetail::WeakOutside("__cxa_thread_atexit_impl"))),
                 "{other_grant:?} must still reject weak extern `__cxa_thread_atexit_impl`"
             );
@@ -4400,7 +4392,7 @@ mod tests {
         for refused_weak in ["getrandom", "memcpy", "blaze_poll_page", "__blaze_environ_walked"] {
             let rec = build_weak_record(refused_weak);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdLinuxTlsDtor),
                 Err((NotKept::Untraced, PurityDetail::WeakOutside(refused_weak))),
                 "StdLinuxTlsDtor must never permit unrelated weak extern `{refused_weak}`"
             );
@@ -4408,7 +4400,7 @@ mod tests {
         for refused_strong in ["write", "environ", "open", "getenv", "pcre2_compile_8"] {
             let rec = build_record(refused_strong);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdLinuxTlsDtor),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused_strong))),
                 "StdLinuxTlsDtor must never permit strong foreign symbol `{refused_strong}`"
             );
@@ -4582,8 +4574,8 @@ mod tests {
                 d.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
             }
             let sealed = d.seal().expect("seal synthetic Datum");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            let mut out = Scratch::new();
+            sealed.encode(&mut (&mut *out, alloc));
             out
         };
 
@@ -4607,9 +4599,7 @@ mod tests {
                 let _ = rec.outside(name);
             }
             let sealed = blaze_tier::record::seal(rec).expect("seal synthetic bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
         let build_datum = |name: &str, weak: bool| with alloc = alloc {
             let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
@@ -4617,8 +4607,8 @@ mod tests {
             let target = if weak { d.weak_outside(name) } else { d.outside(name) };
             d.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
             let sealed = d.seal().expect("seal synthetic Datum");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            let mut out = Scratch::new();
+            sealed.encode(&mut (&mut *out, alloc));
             out
         };
 
@@ -4626,12 +4616,12 @@ mod tests {
         // but MUST be rejected as unkeyed (`NotKept::Untraced`) under `Space::WeakOutside`.
         for name in ["memcpy", "blaze_poll_page", "__cxa_thread_atexit_impl"] {
             assert_eq!(
-                check_record_purity(&build_record(name, false)),
+                check_record_purity(build_record(name, false).as_slice()),
                 Ok(()),
                 "control: strong allowlisted symbol {name} must stay cacheable in CodeRecord",
             );
             assert_eq!(
-                check_record_purity(&build_record(name, true)),
+                check_record_purity(build_record(name, true).as_slice()),
                 Err(NotKept::Untraced),
                 "weak allowlisted symbol {name} must be rejected as unkeyed in CodeRecord",
             );
@@ -4651,12 +4641,12 @@ mod tests {
         // across all Linux/macOS test runs (used via `extern_weak` in Linux `std` TLS destructors),
         // so both strong and weak references stay cacheable.
         assert_eq!(
-            check_record_purity(&build_record("__dso_handle", false)),
+            check_record_purity(build_record("__dso_handle", false).as_slice()),
             Ok(()),
             "strong __dso_handle must be cacheable in CodeRecord",
         );
         assert_eq!(
-            check_record_purity(&build_record("__dso_handle", true)),
+            check_record_purity(build_record("__dso_handle", true).as_slice()),
             Ok(()),
             "weak __dso_handle must be cacheable in CodeRecord",
         );
@@ -4766,7 +4756,7 @@ mod tests {
             };
             let code_key = |tag: &'static str, n: u32| CodeKey(ContentId::of(tag, &n.to_le_bytes()));
             let payload = |n: u32| -> std::vec::Vec<u8> {
-                (0..1024).map(|i| ((n as usize).wrapping_mul(131).wrapping_add(i) & 0xff) as u8).collect()
+                (0..1024).map(|i| n.wrapping_mul(131).wrapping_add(i).to_le_bytes()[0]).collect()
             };
             let content_key = |bytes: &[u8]| CodeKey(ContentId::of("test gc code content", bytes));
 
@@ -5286,7 +5276,7 @@ mod tests {
         )
         .expect("open_with v2");
         assert_eq!(moved2.as_slice(), &[Ask::Read(r_file)], "only edited fixture file ask must move");
-        let mut affected = blaze_own::Vec::new_in(alloc);
+        let mut affected = blaze_run::guarded::GuardedVec::new_in(alloc);
         postings2[0].tests_of(Ask::Read(r_file), &mut affected);
         assert_eq!(affected.as_slice(), &[test_reader], "only reading test is affected by fixture edit");
         assert!(!bstd::test::expect_ok(cache2.look(SuiteId(0), test_reader)), "edited fixture misses BZTR cache");

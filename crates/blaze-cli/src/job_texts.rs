@@ -747,8 +747,7 @@ pub(crate) fn proc_exports_in<'n>(
     if exports.is_empty() {
         return &[];
     }
-    let mut out = blaze_own::Vec::with_capacity_in(exports.len(), frame);
-    for export in exports {
+    frame.alloc_slice_from_iter(exports.iter().map(|export| {
         let helpers: &'n str = match export.helpers.as_slice() {
             [] => "",
             [one] => one.as_str(),
@@ -768,13 +767,12 @@ pub(crate) fn proc_exports_in<'n>(
                 joined.into_bump_str()
             }
         };
-        out.push(blaze_scope::resolve::ProcExport {
+        blaze_scope::resolve::ProcExport {
             kind: export.kind,
             name: export.name.as_str(),
             helpers,
-        });
-    }
-    out.into_bump_slice()
+        }
+    }))
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 //! segment, and read back through the one reader `blaze check` reads through.
 
 
+use bstd::int::Int as _;
 use blaze_cas::plain::{Lent, NotInPlace, Settings as StoreSettings};
 use blaze_core::FileName;
 use blaze_core::sim::{Faults, Sim};
@@ -237,7 +238,7 @@ fn the_runs_reader_reads_each_crates_sections_in_place() {
         let mapped = held.bytes.as_ptr_range();
         assert!(mapped.contains(&records.names.as_ptr()), "the names section is not borrowed from the segment's mapping");
         assert!(mapped.contains(&records.items.as_ptr()), "the items section is not borrowed from the segment's mapping");
-        sections_read += (one.names.len() + one.items.len() + one.expansions.len()) as u64;
+        sections_read += (one.names.len() + one.items.len() + one.expansions.len()).widen_to::<u64>();
     }
     let first = read.counts();
     assert_eq!(first.records, 3, "each crate's record opened once: {first:?}");
@@ -337,7 +338,7 @@ fn a_misaligned_section_is_refused_by_name() {
 fn pack(k: usize) -> PackView<'static> {
     let alloc = blaze_own::testing::heap().alloc();
     let limits = PackLimits { most_files: 16, most_bytes: 1 << 16, most_path: 128 };
-    let mut builder = Builder::new(PackKind::Crate, [k as u8; 32], limits, 0, alloc).expect("a builder");
+    let mut builder = Builder::new(PackKind::Crate, [u8::try_from(k).expect("fixture id fits u8"); 32], limits, 0, alloc).expect("a builder");
     let text: &'static str = std::boxed::Box::leak(std::format!("pub fn tree_{k}() {{}}\n").into_boxed_str());
     builder.file("src/lib.rs", Mode::File, text.as_bytes()).expect("a file");
     let bytes: &'static [u8] = std::boxed::Box::leak(builder.finish().expect("a pack").to_vec().into_boxed_slice());

@@ -120,7 +120,7 @@ impl World {
     }
 
     fn total_bytes(&self) -> u64 {
-        self.records.public.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+        self.records.public.iter().map(|(_, bytes)| bstd::int::Cast::<usize, u64>::widen(bytes.len())).sum()
     }
 }
 
@@ -177,13 +177,13 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         assert_eq!((taken.how, taken.records, taken.already, taken.bytes, taken.generation, taken.head_reads), (How::Took, N, 0, total, 1, 0));
         // Fresh home fetches the prefix directly in 1 RTT (its leading HEAD_LEN bytes hold the
         // head), then each segment whole in one read (each under 8 MiB).
-        assert_eq!(taken.reads as usize, 1 + segments, "reads of the origin");
+        assert_eq!(bstd::int::idx(taken.reads), 1 + segments, "reads of the origin");
         let line = taken.to_string();
         assert!(line.starts_with("published: set "), "{line}");
         assert!(line.contains(&format!(" generation 1: {N} records, {total} bytes taken in ")), "{line}");
         assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here; peer: off (not tried: a folder origin, a simulated command or no network)"), "{line}");
         assert_eq!(taken.peer, super::PeerUse::NotTried, "a folder origin asks no peer");
-        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)), "the root names the set whole");
+        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(bstd::int::idx(N))), "the root names the set whole");
         for (key, _) in &world.records.private {
             assert!(lent.get(&CasKey(*key)).expect("a get").is_none(), "a private record reached B");
         }
@@ -195,7 +195,7 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         let taken = world.take(&cx, &lent, TakePlant::NONE).expect("the next command");
         assert!(matches!(taken.how, How::Fresh { .. }), "{taken:?}");
         assert_eq!((taken.reads, taken.head_reads, taken.records, taken.already), (0, 0, 0, 0), "the next command read the origin");
-        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)));
+        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(bstd::int::idx(N))));
     }
     // 3. Past the window: the head asked once, nothing else; then the window starts again.
     let clock = world.io.need_clock().expect("a clock");
@@ -242,15 +242,16 @@ fn said<E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> std::
 fn forge_wire_with_flipped_payload(raw_segment: &[u8], value: &[u8], byte_idx: usize) -> Result<blaze_own::Vec<u8, super::StoreAlloc>, Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     let orig = blaze_cas::plain::check_segment(raw_segment).map_err(|e| harness("check original segment", e))?;
-    let count = orig.count as usize;
-    let index_at = orig.index_at as usize;
-    let mut records: blaze_own::Vec<(blaze_keyed::exec::RecordRef, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::with_capacity_in(count, alloc);
+    let count = bstd::int::idx(orig.count);
+    let index_at = usize::try_from(orig.index_at).expect("fixture offset");
+    use blaze_run::guarded::GuardedVec;
+    let mut records = GuardedVec::with_capacity_in(count, alloc);
     let mut flipped_one = false;
     for i in 0..count {
         let off = index_at + i * blaze_cas::plain::ENTRY;
         let entry = blaze_cas::plain::Entry::decode(&raw_segment[off..off + blaze_cas::plain::ENTRY]).map_err(|e| Broke::Harness(e.into()))?;
-        let mut payload = blaze_own::Vec::new_in(alloc);
-        payload.extend_from_slice(&raw_segment[entry.at as usize..entry.at as usize + entry.len as usize]);
+        let start = usize::try_from(entry.at).expect("record offset");
+        let mut payload = GuardedVec::from_slice_in(&raw_segment[start..start + bstd::int::idx(entry.len)], alloc);
         if !flipped_one && payload.as_slice() == value {
             payload.as_mut_slice()[byte_idx] ^= 0x40;
             flipped_one = true;
@@ -260,7 +261,7 @@ fn forge_wire_with_flipped_payload(raw_segment: &[u8], value: &[u8], byte_idx: u
     if !flipped_one {
         return Err(Broke::Harness("target record not found in segment".into()));
     }
-    let mut refs: blaze_own::Vec<(blaze_keyed::exec::RecordRef, &[u8]), _> = blaze_own::Vec::with_capacity_in(records.len(), alloc);
+    let mut refs = GuardedVec::with_capacity_in(records.len(), alloc);
     for (r, b) in records.as_slice() {
         refs.push((*r, b.as_slice()));
     }
@@ -278,12 +279,12 @@ fn forge_wire_with_flipped_payload(raw_segment: &[u8], value: &[u8], byte_idx: u
 fn flipped(tape: &Tape, unverified: bool) -> Result<(), Broke> {
     let world = world(tape.below(1 << 32, "sim seed"));
     let cx = world.cx();
-    let i = tape.below(u64::from(N), "the record flipped") as usize;
+    let i = usize::try_from(tape.below(u64::from(N), "the record flipped")).expect("bounded draw");
     let (_, value) = &world.records.public[i];
     let (seg_name, segment) = world.objects.iter().find(|(name, bytes)| name.starts_with("seg-") && contains(bytes, value)).ok_or(Broke::Harness("the record in no segment".into()))?;
     let wire_name = format!("segz-{}", seg_name.strip_prefix("seg-").expect("seg- prefix"));
     let orig_wire_len = world.objects.iter().find(|(n, _)| *n == wire_name).ok_or(Broke::Harness("no wire object for segment".into()))?.1.len();
-    let byte_idx = tape.below(value.len() as u64, "the byte flipped") as usize;
+    let byte_idx = usize::try_from(tape.below(bstd::int::Cast::<usize, u64>::widen(value.len()), "the byte flipped")).expect("bounded draw");
     let mut forged_wire = forge_wire_with_flipped_payload(segment, value, byte_idx)?;
     // If re-encoding changed compressed length slightly, only use forged_wire when it matches the
     // manifest's declared `wire_len` (else flip a byte directly in the original `segz-` file so
@@ -401,7 +402,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
     let stop = if tape.one_in(3, "no mid-take stop") {
         None
     } else {
-        Some(tape.below(u64::from(N) + 1, "records put before the crash") as u32)
+        Some(u32::try_from(tape.below(u64::from(N) + 1, "records put before the crash")).expect("bounded draw"))
     };
     let fail_syncs = tape.one_in(3, "the home's syncs fail");
 
@@ -496,7 +497,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
         // drops (blaze-cas D200: a root reaching a record the power cut took) cannot hide a half
         // root here, where nothing was lost.
         match named_by_root(&lent, &world.records)? {
-            Some(n) if n != N as usize => return Err(Broke::Oracle(format!("half a root: before the crash the toolchain's root names {n} of the set's {N} records"))),
+            Some(n) if n != bstd::int::idx(N) => return Err(Broke::Oracle(format!("half a root: before the crash the toolchain's root names {n} of the set's {N} records"))),
             _ => {}
         }
     }
@@ -506,7 +507,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
     let cx = world.cx();
     let (_b, lent) = developer_home(&world.io, &cx, "/b", 7);
     match named_by_root(&lent, &world.records)? {
-        Some(n) if n != N as usize => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
+        Some(n) if n != bstd::int::idx(N) => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
         _ => {}
     }
     let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| {
@@ -514,7 +515,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
         bstd::error::ignored(why, TestIgnore::InOracleText);
         Broke::Oracle(finding)
     })?;
-    if named_by_root(&lent, &world.records)? != Some(N as usize) {
+    if named_by_root(&lent, &world.records)? != Some(bstd::int::idx(N)) {
         return Err(Broke::Oracle("after the next command the set is not whole".into()));
     }
     if taken.how == How::Took && taken.records + taken.already != N {
@@ -691,11 +692,11 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
     let pack2_name = pack2_obj.object.name();
     dir.publish_synced(&cx, &path(pack2_name.as_str()), Content::bytes(&pack2_obj.bytes)).expect("write pack2");
 
-    let unique_segs = plan
+    let unique_segs = u32::try_from(plan
         .objects
         .iter()
         .filter(|o| matches!(o.object, blaze_remote::read::Object::Segment(_)))
-        .count() as u32;
+        .count()).expect("fixture segment count");
     assert!(unique_segs >= 2, "expected multiple segments for pack test, got {unique_segs}");
 
     // 2. Dense fetch of BOTH overlapping packs into fresh developer home `/dev1`:

@@ -51,7 +51,8 @@ use blaze_drive::{Kind, Locate, Name};
 use blaze_engine::{CellId, Task, View};
 use blaze_hash::HashSet;
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use std::vec::Vec;
+use blaze_run::guarded::GuardedVec;
 use blaze_scope::names_cells::{NameCell, Section};
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
@@ -199,12 +200,12 @@ pub(crate) enum Decision {
 /// Every member unit's word on the files and bodies it reaches: what each body's
 /// decision is made from. Built once a Bodies phase (engine_bodies.rs `groups`).
 pub(crate) struct Holders<'f> {
-    units: Vec<Unit, Global>,
-    by_name: Vec<(Name, usize), Global>,
+    units: Vec<Unit>,
+    by_name: Vec<(Name, usize)>,
     /// Sorted by (file, unit), one a (file, unit).
-    files: Vec<FileClaim<'f>, Global>,
+    files: Vec<FileClaim<'f>>,
     /// Sorted by (name, unit), one a (name, unit).
-    bodies: Vec<BodyClaim, Global>,
+    bodies: Vec<BodyClaim>,
 }
 
 /// The two not-held proof cells for one unit: `files` (`NameCell::Files`, moving only when the
@@ -229,14 +230,13 @@ fn unit_at(index: &[(Name, usize)], name: Name) -> Option<u32> {
 
 impl<'f> Holders<'f> {
     /// Reach ranks rows. Claims are queried by unit index, independent of rank.
-    pub(crate) fn new(units: Vec<Unit, Global>, mut files: Vec<FileClaim<'f>, Global>, bodies: impl Iterator<Item = BodyClaim>) -> Holders<'f> {
-        let mut by_name = Vec::with_capacity_in(units.len(), Global);
+    pub(crate) fn new(units: Vec<Unit>, mut files: Vec<FileClaim<'f>>, bodies: impl Iterator<Item = BodyClaim>) -> Holders<'f> {
+        let mut by_name = Vec::with_capacity(units.len());
         by_name.extend(unit_index(units.iter().map(|one| one.name)));
         by_name.sort_unstable();
         files.sort_by_key(|one| (one.file, one.unit));
         files.dedup_by_key(|one| (one.file, one.unit));
-        let mut claims: Vec<BodyClaim, Global> = Vec::new_in(Global);
-        claims.extend(bodies);
+        let mut claims: Vec<BodyClaim> = bodies.collect();
         claims.sort_by_key(|one| (one.name, one.unit));
         claims.dedup_by_key(|one| (one.name, one.unit));
         Holders { units, by_name, files, bodies: claims }
@@ -264,7 +264,7 @@ impl<'f> Holders<'f> {
     /// claims alone: no other unit's word decides it. `passed` gets the unit when the row is not
     /// its body (its not-held cell, [`Holders::cells`], is what the row reads: the unit that
     /// comes to hold it moves it), and `reads` the cells of its refusal.
-    pub(crate) fn decide(&self, name: Name, file: Name, unit: u32, passed: &mut Vec<u32, Global>, reads: &mut Vec<CellId, Global>) -> Decision {
+    pub(crate) fn decide(&self, name: Name, file: Name, unit: u32, passed: &mut Vec<u32>, reads: &mut Vec<CellId>) -> Decision {
         passed.clear();
         reads.clear();
         let claims = self.file_claims(file);
@@ -347,7 +347,7 @@ impl<'f> Holders<'f> {
     pub(crate) fn cells<'a>(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], frame: &'a Frame) -> &'a [CellId] {
         let file_only = matches!(decided, Decision::NotHeld);
         let extra = if file_only { passed.len() } else { passed.len().saturating_mul(2) };
-        let mut ids = Vec::with_capacity_in(extra + reads.len(), frame);
+        let mut ids = blaze_own::Vec::with_capacity_in(extra + reads.len(), frame);
         for &unit in passed.iter() {
             if let Some(&pair) = usize::try_from(unit).ok().and_then(|i| unit_cells.get(i)) {
                 ids.push(pair.files);
@@ -1225,7 +1225,7 @@ pub(crate) enum OutsideIs {
 /// The bodies of this request no unit holds, by name: said once a file, counted.
 pub(crate) struct Outside {
     /// (name, file name, why), sorted by name after [`Outside::finish`].
-    bodies: Vec<(Name, Name, OutsideIs), Global>,
+    bodies: Vec<(Name, Name, OutsideIs)>,
     /// The entered rows whose unit keeps them only because plan time could not decide their
     /// entry's cfg under its `test` ([`Reach::undecided`]): the profile's "undecided at plan
     /// time: N".
@@ -1245,7 +1245,7 @@ pub(crate) struct RowsByView {
 
 impl Outside {
     pub(crate) fn new() -> Outside {
-        Outside { bodies: Vec::new_in(Global), undecided: 0 }
+        Outside { bodies: Vec::new(), undecided: 0 }
     }
 
     pub(crate) fn push(&mut self, name: Name, file: Name, is: OutsideIs) {
@@ -1264,8 +1264,8 @@ impl Outside {
     }
 
     /// The outlines no unit holds this request, by stable file name, sorted, each once.
-    fn not_held<'f>(&self, frame: &'f Frame) -> Vec<Name, &'f Frame> {
-        let mut files: Vec<Name, &'f Frame> = Vec::new_in(frame);
+    fn not_held<'f>(&self, frame: &'f Frame) -> GuardedVec<'f, Name> {
+        let mut files: GuardedVec<'f, Name> = GuardedVec::new_in(frame.arena().alloc());
         files.extend(self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld).map(|one| one.1));
         files.sort_unstable();
         files.dedup();
@@ -1276,9 +1276,9 @@ impl Outside {
     /// unit's when every outline of it ([`by_file`]: one a name it is planned by,
     /// [`outline_at_path`]) is. A file one crate holds by one name and another crate cuts by
     /// another is checked, by the first, and never noted (D191). In `frame`.
-    fn files<'f>(&self, outlined: &[Outlined<'_>], frame: &'f Frame) -> Vec<u32, &'f Frame> {
+    fn files<'f>(&self, outlined: &[Outlined<'_>], frame: &'f Frame) -> GuardedVec<'f, u32> {
         let not_held = self.not_held(frame);
-        let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
+        let mut files: GuardedVec<'f, u32> = GuardedVec::new_in(frame.arena().alloc());
         for file in crate::adjacent_runs(&by_file(outlined, frame), |a, b| a.0 == b.0) {
             let outside = file.iter().all(|one| outlined.get(idx(one.1)).is_some_and(|row| not_held.binary_search(&row.name).is_ok()));
             if let Some(first) = file.first().filter(|_| outside) {
@@ -1310,14 +1310,14 @@ impl Outside {
                 lines.keep(*name, block);
             }
         }
-        let mut entered_files: Vec<Name, &Frame> = Vec::new_in(frame);
+        let mut entered_files: GuardedVec<'_, Name> = GuardedVec::new_in(frame.arena().alloc());
         entered_files.extend(entered);
         entered_files.sort_unstable();
         entered_files.dedup();
         let not_held = self.not_held(frame);
         // One pass per path. A held entered outline clears the note. If no
         // entered outline holds it, keep the previous block unless all are known.
-        let mut decided: Vec<(u32, bool), &Frame> = Vec::new_in(frame);
+        let mut decided: GuardedVec<'_, (u32, bool)> = GuardedVec::new_in(frame.arena().alloc());
         for file in crate::adjacent_runs(&by_file(outlined, frame), |a, b| a.0 == b.0) {
             let mut any = false;
             let mut all_outside = true;
@@ -1401,8 +1401,8 @@ fn bodies_of(outlined: &[Outlined<'_>], file: u32) -> usize {
 
 /// The outlines with bodies, each with its path, sorted by (path, index): a run of one path is
 /// one file's outlines, one a name it is planned by ([`outline_at_path`]).
-fn by_file<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(&'o [u8], u32), &'f Frame> {
-    let mut files: Vec<(&'o [u8], u32), &'f Frame> = Vec::with_capacity_in(outlined.len(), frame);
+fn by_file<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> GuardedVec<'f, (&'o [u8], u32)> {
+    let mut files: GuardedVec<'f, (&'o [u8], u32)> = GuardedVec::with_capacity_in(outlined.len(), frame.arena().alloc());
     for (at, one) in outlined.iter().enumerate() {
         let at = u32::try_from(at).unwrap_or(u32::MAX);
         if bodies_of(outlined, at) > 0 {
@@ -1415,8 +1415,8 @@ fn by_file<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(&'o [
 
 /// For each child path, the first outline of each parent path that names it.
 /// Multiple editions can name a path, so deduplicate by path, not file name.
-fn parent_paths<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(&'o [u8], usize), &'f Frame> {
-    let mut parents = Vec::new_in(frame);
+fn parent_paths<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> GuardedVec<'f, (&'o [u8], usize)> {
+    let mut parents = GuardedVec::new_in(frame.arena().alloc());
     let mut seen = HashSet::new_in(frame);
     for (at, one) in outlined.iter().enumerate() {
         let Ok(record) = &one.made else { continue };
@@ -1813,9 +1813,9 @@ mod tests {
                 let slot = Name::file(path.as_bytes());
                 all_files.push(slot);
                 if i % 2 == 0 {
-                    h0.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([i as u8; 32]) });
+                    h0.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).expect("test file fits u8"); 32]) });
                 }
-                h1.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([i as u8; 32]) });
+                h1.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).expect("test file fits u8"); 32]) });
             }
             let extra = Name::file(b"crate/src/only_u0_not_held.rs");
             all_files.push(extra);
@@ -2016,7 +2016,7 @@ mod tests {
 
         // 1. Ready partial outline: `swarm/main.rs` + `swarm/ui.rs` are loaded; standing sibling
         //    `docs.rs` was intentionally deferred and is absent from `outlined`.
-        let mut partial: Vec<Outlined<'static>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        let mut partial: GuardedVec<'static, Outlined<'static>> = GuardedVec::new_in(g);
         partial.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
         partial.push(make_outlined(swarm_ui, b"scripts/src/bin/swarm/ui.rs", &[]));
         partial.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -2044,7 +2044,7 @@ mod tests {
 
         // Rule-3 control: if `swarm/main.rs` IS in `outlined` (edited root) but its child `ui.rs`
         // was NOT loaded, `PartialReady` MUST still fail with `Unoutlined { file: swarm_ui, root: swarm_root }`.
-        let mut incomplete_child: Vec<Outlined<'static>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        let mut incomplete_child: GuardedVec<'static, Outlined<'static>> = GuardedVec::new_in(g);
         incomplete_child.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
         assert_eq!(
             reached_in_mode(&incomplete_child, swarm_root, OutlineReachMode::PartialReady, g),

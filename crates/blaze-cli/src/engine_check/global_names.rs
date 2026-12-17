@@ -11,6 +11,7 @@ use blaze_build::compiled_world::{
 use blaze_drive::{Key, Name, record::Stored};
 use blaze_engine::Task;
 use blaze_ids::ContentId;
+use blaze_run::guarded::GuardedVec;
 use blaze_own::{SharedAlloc, Vec};
 use blaze_scope::expansion_records::Directory;
 use bstd::Cx;
@@ -39,8 +40,8 @@ fn scope(bytes: &[u8], name: Name, source: ContentId) -> Result<(ContentId, &[u8
     Ok((record.out, record.payload, directory))
 }
 
-fn children(directory: &Directory<'_>, alloc: SharedAlloc<'static>) -> Result<Vec<ContentId, SharedAlloc<'static>>, CliError> {
-    let mut keys = Vec::with_capacity_in(directory.len(), alloc);
+fn children(directory: &Directory<'_>, alloc: SharedAlloc<'static>) -> Result<GuardedVec<'static, ContentId>, CliError> {
+    let mut keys = GuardedVec::with_capacity_in(directory.len(), alloc.local());
     for at in 0..directory.len() {
         let child = directory.entry_at(at).map_err(|_| CliError::Text { what: "invalid global Names expansion entry" })?;
         keys.push(child.record);
@@ -83,7 +84,7 @@ pub(crate) fn probe(
         }
         extras.records.push((child, Vec::from_slice_in(bytes, Global)));
     }
-    Ok(Some(crate::names::resolved_from_host_sysroot(Vec::from_slice_in(payload, Global), out, extras, kept)))
+    Ok(Some(crate::names::resolved_from_host_sysroot(blaze_own::Box::from_slice_in(payload, Global), out, extras, kept)))
 }
 
 /// A fresh global scope is mounted before its dependents are released. The
@@ -99,12 +100,12 @@ impl Fresh {
     ) -> Result<Self, CliError> {
         let len = head.len().checked_add(payload.len()).filter(|&n| isize::try_from(n).is_ok())
             .ok_or(CliError::Text { what: "global Names record exceeds the address space" })?;
-        let mut record = Vec::with_capacity_in(len, Global);
+        let mut record = GuardedVec::with_capacity_in(len, blaze_own::Alloc::global());
         record.extend_from_slice(head);
         record.extend_from_slice(payload);
         let count = extras.records.len().checked_add(1)
             .ok_or(CliError::Text { what: "global Names record count overflow" })?;
-        let mut rows = Vec::with_capacity_in(count, Global);
+        let mut rows = GuardedVec::with_capacity_in(count, blaze_own::Alloc::global());
         rows.push(item(key.0, &record));
         for (id, bytes) in extras.records.iter() {
             rows.push(item(*id, bytes));

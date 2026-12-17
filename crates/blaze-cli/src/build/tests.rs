@@ -485,7 +485,7 @@ fn export_keep_program_roots_non_toolchain_code_across_gc_and_control_sweeps_it(
         };
         let code_key = |tag: &'static str, n: u32| CodeKey(ContentId::of(tag, &n.to_le_bytes()));
         let payload = |n: u32| -> std::vec::Vec<u8> {
-            (0..4096).map(|i| ((n as usize).wrapping_mul(131).wrapping_add(i) & 0xff) as u8).collect()
+            (0..4096).map(|i| n.wrapping_mul(131).wrapping_add(i).to_le_bytes()[0]).collect()
         };
         let content_key = |bytes: &[u8]| CodeKey(ContentId::of("export gc test content", bytes));
 
@@ -1732,7 +1732,7 @@ fn pre_export_checkpoint_survives_linker_failure_and_gc_and_control_loses_it() {
         };
         let code_key = |tag: &'static str, n: u32| CodeKey(ContentId::of(tag, &n.to_le_bytes()));
         let payload = |n: u32| -> std::vec::Vec<u8> {
-            (0..1024).map(|i| ((n as usize).wrapping_mul(97).wrapping_add(i) & 0xff) as u8).collect()
+            (0..1024).map(|i| n.wrapping_mul(97).wrapping_add(i).to_le_bytes()[0]).collect()
         };
         let content_key = |bytes: &[u8]| CodeKey(ContentId::of("pre-export checkpoint content", bytes));
 
@@ -1830,7 +1830,8 @@ fn pre_export_checkpoint_survives_linker_failure_and_gc_and_control_loses_it() {
         }
         let mut typed_hits = 0usize;
         for (idx, cas_key) in dep_typed_keys.iter().enumerate() {
-            if verify.get(cas_key).expect("read typed").is_some_and(|l| l.bytes == payload(200 + idx as u32).as_slice()) {
+            let index = u32::try_from(idx).expect("typed key index fits u32");
+            if verify.get(cas_key).expect("read typed").is_some_and(|l| l.bytes == payload(200 + index).as_slice()) {
                 typed_hits += 1;
             }
         }
@@ -2119,7 +2120,7 @@ fn run_lir_stub_write_before_publish_dst() using alloc: Alloc<'static> {
         out.extend_from_slice(b"BLZLIR02");
         out.extend_from_slice(&seed.to_le_bytes());
         out.extend_from_slice(&id.to_le_bytes());
-        out.extend_from_iter((0..24u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(19)));
+        out.extend_from_iter((0..24u8).map(|k| k.wrapping_add(id.to_le_bytes()[0]).wrapping_mul(19)));
         out
     };
     let inst_key_for = |seed: u64, id: u32| -> CodeKey {
@@ -2917,7 +2918,7 @@ fn run_export_walk_concurrent_gc_dst() using alloc: Alloc<'static> {
         let mut out = crate::guarded::Scratch::with_capacity(64);
         out.extend_from_slice(b"BLZLIR02");
         out.extend_from_slice(&id.to_le_bytes());
-        out.extend_from_iter((0..32u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(13)));
+        out.extend_from_iter((0..32u8).map(|k| k.wrapping_add(id.to_le_bytes()[0]).wrapping_mul(13)));
         out
     };
     let inst_key_for = |id: u32| -> CodeKey {
@@ -3398,14 +3399,14 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                     blaze_export::IncrementalLayoutConfig::PADDED, 4,
                     phases.now(), blaze_api::LinkMode::Incremental, &phases, &blaze_screen::Unwatched, &frame, heap,
                 ).expect("link and publish AOT executable");
-                assert_eq!(linked.link_times.aot_full_relink_count, (step == 0) as u64);
+                assert_eq!(linked.link_times.aot_full_relink_count, u64::from(step == 0));
                 if step == 0 {
                     assert!(linked.link_times.aot_parallel_mmap_atoms > 0);
                     assert!(matches!(linked.delta_report, DeltaLinkReport::FullLink { reason: DeltaSkipNote::NoBaseline }));
                 } else {
-                    let patched = (step >= 2) as usize;
-                    let relocated = (step == 3) as usize;
-                    assert_eq!(linked.link_times.aot_in_place_patched_atoms, patched as u64);
+                    let patched = usize::from(step >= 2);
+                    let relocated = usize::from(step == 3);
+                    assert_eq!(linked.link_times.aot_in_place_patched_atoms, u64::from(step >= 2));
                     assert!(matches!(
                         linked.delta_report,
                         DeltaLinkReport::Patched { patched_fns, relocated_fns, .. }
@@ -3430,9 +3431,10 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                 let slots = load_slots();
                 assert_eq!(slots.platform(), platform);
                 assert_eq!(slots.commit_state(), PatchCommitState::Clean);
-                assert_eq!(slots.image_len(), image.len() as u64);
+                assert_eq!(slots.image_len(), u64::try_from(image.len()).expect("image length fits u64"));
                 let slot = slots.slot_of(helper).expect("helper slot");
-                let first_instruction = u32::from_le_bytes(image[slot.at as usize..][..4].try_into().expect("instruction"));
+                let start = usize::try_from(slot.at).expect("slot offset fits usize");
+                let first_instruction = u32::from_le_bytes(image[start..][..4].try_into().expect("instruction"));
                 let value = [1, 1, 2, 3][step];
                 assert_eq!(first_instruction, 0x5280_0000 | (value << 5));
 
@@ -3440,21 +3442,22 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                     baseline = Some((*slot, slots.generation()));
                 }
                 let (original, generation) = baseline.expect("cold baseline");
-                assert_eq!(slots.generation(), generation + step.saturating_sub(1) as u64);
+                let edits = u64::try_from(step.saturating_sub(1)).expect("edit count fits u64");
+                assert_eq!(slots.generation(), generation + edits);
                 assert_eq!(slot.home_at, original.home_at);
                 if step < 3 {
                     assert_eq!(slot.at, original.at);
                 } else {
                     assert!(slot.code_len > original.slot_cap);
                     assert!(slots.overflow_range().contains(&slot.at));
-                    let home = &image[slot.home_at as usize..];
+                    let home = &image[usize::try_from(slot.home_at).expect("home offset fits usize")..];
                     let adrp = u32::from_le_bytes(home[..4].try_into().expect("adrp"));
                     let ldr = u32::from_le_bytes(home[4..8].try_into().expect("ldr"));
                     assert_eq!(adrp & 0x9F00_001F, 0x9000_0010);
                     assert_eq!(ldr & 0xFFC0_03FF, 0xF940_0210);
                     assert_eq!(home[8..12], 0xD61F_0200u32.to_le_bytes()); // br x16
                     let imm = ((adrp >> 5) & 0x7_FFFF) << 2 | ((adrp >> 29) & 3);
-                    let pages = i64::from(((imm << 11) as i32) >> 11);
+                    let pages = i64::from(i32::from_le_bytes((imm << 11).to_le_bytes()) >> 11);
                     let delta = pages * 4096 + i64::from((ldr >> 10) & 0xFFF) * 8;
                     assert_eq!((slot.home_at & !4095).checked_add_signed(delta), Some(slot.got_at));
                     let (at, mask) = if platform.is_linux() {
@@ -3462,7 +3465,8 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                     } else {
                         (slot.got_at, 0x000F_FFFF_FFFF)
                     };
-                    let target = u64::from_le_bytes(image[at as usize..][..8].try_into().expect("GOT target"));
+                    let offset = usize::try_from(at).expect("GOT offset fits usize");
+                    let target = u64::from_le_bytes(image[offset..][..8].try_into().expect("GOT target"));
                     assert_eq!(target & mask, slot.at);
                 }
             }

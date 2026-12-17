@@ -383,8 +383,7 @@ mod window_tests {
     use blaze_ladder::code_records::{EntryView, content_key, make_getter_entry};
 
     fn completed(row: usize, bytes: &[u8]) -> WalkCompletion {
-        let mut entry = blaze_own::Vec::new_in(blaze_own::testing::heap().shared());
-        entry.extend_from_slice(bytes);
+        let entry = blaze_own::Vec::from_slice_in(bytes, blaze_own::testing::heap().shared());
         super::emitted_row(row, content_key(bytes).0.0, CompileSuccess::Made(entry))
     }
 

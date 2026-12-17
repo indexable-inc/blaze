@@ -139,7 +139,7 @@ fn visible(
         if decoded.records.get(&task) != Some(&record) {
             return Err(oracle("visible row lost its record key"));
         }
-        let page = root.pages[pages::content_page_of(task, root.bits) as usize];
+        let page = root.pages[bstd::int::idx(pages::content_page_of(task, root.bits))];
         let index = blaze_cas::plain::beside_key(blaze_cas::Key(page.0));
         if !lists(reach, index) {
             return Err(oracle("reach root lost a page index"));

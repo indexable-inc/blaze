@@ -99,13 +99,14 @@ fn the_cap_refuses_row_8193_by_name() {
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let mut kept = Rows::new_in(alloc);
-    for n in 0..MOST_ROWS as u32 {
+    let limit = u32::try_from(MOST_ROWS).expect("row limit");
+    for n in 0..limit {
         kept.push(row(n)).expect("under the cap");
     }
     assert!(kept.is_full());
-    let past = row(MOST_ROWS as u32);
+    let past = row(limit);
     assert_eq!(kept.push(past), Err(CapError::Full { symbol: past.symbol }), "row 8,193 was taken or refused without its name");
-    let mut over = rows(MOST_ROWS as u32);
+    let mut over = rows(limit);
     over.push(past);
     let mut bytes = with alloc = alloc { Scratch::new() };
     let refused = with alloc = alloc { encode_lines(&TODAY, ENTRY, &over, &mut bytes) };
@@ -155,8 +156,9 @@ fn truncated_or_oversized_input_is_a_typed_error() {
     older[8..12].copy_from_slice(&(VERSION - 1).to_le_bytes());
     assert_eq!(read(&older, alloc).map(|_| ()), Err(ReadError::Old { found: VERSION - 1 }), "the previous version's list was read, or refused as something else");
     let mut count = std::vec::Vec::from(whole);
-    count[12..16].copy_from_slice(&(MOST_ROWS as u32 + 1).to_le_bytes());
-    assert_eq!(read(&count, alloc).map(|_| ()), Err(ReadError::TooMany { rows: MOST_ROWS as u32 + 1 }));
+    let too_many = u32::try_from(MOST_ROWS + 1).expect("oversized row count");
+    count[12..16].copy_from_slice(&too_many.to_le_bytes());
+    assert_eq!(read(&count, alloc).map(|_| ()), Err(ReadError::TooMany { rows: too_many }));
     // The first word no launcher form has, derived from the one table of forms (`word_form`),
     // never a literal: a form added later moves it.
     let unknown = (0u32..).find(|&word| word_form(word).is_none()).expect("a word no form has");

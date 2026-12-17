@@ -2927,7 +2927,7 @@ mod dst_tests {
             if upper <= 1 {
                 return 0;
             }
-            usize::try_from(self.next_u64() % (upper as u64)).unwrap_or(0)
+            usize::try_from(self.next_u64() % bstd::int::Cast::<usize, u64>::widen(upper)).unwrap_or(0)
         }
     }
 
@@ -3904,13 +3904,13 @@ mod dst_tests {
         patch_stub_slot(fake.as_mut_slice(), off, payload).expect("patch 1");
         assert_eq!(&fake[off..off + 16], STUB_SLOT_MAGIC);
         assert_eq!(&fake[off + 16..off + 32], STUB_SLOT_PATCHED);
-        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(payload.len() as u32));
+        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(u32::try_from(payload.len()).expect("fixture length")));
         assert_eq!(&fake[off + STUB_SLOT_HEADER..off + STUB_SLOT_HEADER + payload.len()], payload);
 
         // Re-patching with a shorter payload zeroes trailing stale bytes from the first payload.
         let shorter = b"mode=run\n";
         patch_stub_slot(fake.as_mut_slice(), off, shorter).expect("patch 2");
-        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(shorter.len() as u32));
+        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(u32::try_from(shorter.len()).expect("fixture length")));
         assert!(fake[off + STUB_SLOT_HEADER + shorter.len()..off + STUB_SLOT_SIZE].iter().all(|&b| b == 0));
     }
 
@@ -3935,7 +3935,7 @@ mod dst_tests {
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 15].copy_from_slice(b"__TEXT\0");
-        macho[c + 48..c + 56].copy_from_slice(&(text_len as u64).to_le_bytes());
+        macho[c + 48..c + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(text_len).to_le_bytes());
         c += 72;
 
         // LC_SEGMENT_64 __LINKEDIT at offset 104 (72 bytes).
@@ -3943,24 +3943,24 @@ mod dst_tests {
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 19].copy_from_slice(b"__LINKEDIT\0");
-        macho[c + 40..c + 48].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+        macho[c + 40..c + 48].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(linkedit_off).to_le_bytes());
         c += 72;
 
         // LC_CODE_SIGNATURE at offset 176 (16 bytes).
         let sig_cmd = c;
         macho[c..c + 4].copy_from_slice(&0x1Du32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&16u32.to_le_bytes());
-        macho[c + 8..c + 12].copy_from_slice(&(sig_off as u32).to_le_bytes());
+        macho[c + 8..c + 12].copy_from_slice(&u32::try_from(sig_off).expect("fixture length").to_le_bytes());
 
         // Put an unpatched slot at `slot_off`, then sign with `blaze_export::sign::sign`.
         macho[slot_off..slot_off + 16].copy_from_slice(STUB_SLOT_MAGIC);
         macho[slot_off + 16..slot_off + 32].copy_from_slice(STUB_SLOT_UNPATCHED);
-        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", sig_off as u64)).expect("len");
-        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(init_sig_len as u32).to_le_bytes());
-        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
+        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", bstd::int::Cast::<usize, u64>::widen(sig_off))).expect("len");
+        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&u32::try_from(init_sig_len).expect("fixture length").to_le_bytes());
+        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(init_sig_len).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&blaze_mem::align::align_up_u64(init_sig_len as u64, 16 * 1024).to_le_bytes());
-        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true)); }
+            .copy_from_slice(&blaze_mem::align::align_up_u64(bstd::int::Cast::<usize, u64>::widen(init_sig_len), 16 * 1024).to_le_bytes());
+        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", bstd::int::Cast::<usize, u64>::widen(text_len), true)); }
 
         let verify_all_pages = |buf: &[u8]| {
             let sig_sz = usize::try_from(read_le32(buf, sig_cmd + 12).expect("sig_sz")).expect("usize");
@@ -3991,10 +3991,10 @@ mod dst_tests {
         let cms_sig_len = init_sig_len + 256;
         with alloc = alloc { macho.resize(sig_off + cms_sig_len, 0xCC); }
         macho[sig_off + 8..sig_off + 12].copy_from_slice(&2u32.to_be_bytes());
-        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(cms_sig_len as u32).to_le_bytes());
-        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(cms_sig_len as u64).to_le_bytes());
+        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&u32::try_from(cms_sig_len).expect("fixture length").to_le_bytes());
+        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(cms_sig_len).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&blaze_mem::align::align_up_u64(cms_sig_len as u64, 16 * 1024).to_le_bytes());
+            .copy_from_slice(&blaze_mem::align::align_up_u64(bstd::int::Cast::<usize, u64>::widen(cms_sig_len), 16 * 1024).to_le_bytes());
         patch_stub_slot(macho.as_mut_slice(), slot_off, b"mode=run\nowner=9:11\n").expect("patch general");
         with alloc = alloc { resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE) }.expect("general resign");
         verify_all_pages(macho.as_slice());
@@ -4181,7 +4181,7 @@ mod dst_tests {
                 let mut hs = with alloc = alloc { Scratch::new() };
                 with alloc = alloc {
                     encode_handshake(0, Some((0, peer_num)), &mut hs);
-                    hs.push((peer_num & 0xff) as u8);
+                    hs.push(peer_num.to_le_bytes()[0]);
                 }
                 proto
                     .feed_bytes(idx, hs.as_slice(), &mut backend)
@@ -4211,7 +4211,7 @@ mod dst_tests {
             if let Some((worker, tag)) = inflight.pop() {
                 backend.now += 1;
                 let mut bytes = SVec::new_in(shared);
-                bytes.extend_from_slice(&[tag as u8; 8]);
+                bytes.extend_from_slice(&[tag.to_le_bytes()[0]; 8]);
                 backend.relay.made(Time(backend.now), worker, bytes).expect("worker made");
                 while let Some((w, _, t)) = backend.relay.job() {
                     with alloc = alloc {
@@ -4259,7 +4259,7 @@ mod dst_tests {
         while let Some((worker, tag)) = inflight.pop() {
             backend.now += 1;
             let mut bytes = SVec::new_in(shared);
-            bytes.extend_from_slice(&[tag as u8; 8]);
+            bytes.extend_from_slice(&[tag.to_le_bytes()[0]; 8]);
             backend.relay.made(Time(backend.now), worker, bytes).expect("final drain made");
             while let Some((w, _, t)) = backend.relay.job() {
                 with alloc = alloc {
@@ -4322,26 +4322,26 @@ mod dst_tests {
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 15].copy_from_slice(b"__TEXT\0");
-        macho[c + 48..c + 56].copy_from_slice(&(text_len as u64).to_le_bytes());
+        macho[c + 48..c + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(text_len).to_le_bytes());
         c += 72;
         let linkedit_cmd = c;
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 19].copy_from_slice(b"__LINKEDIT\0");
-        macho[c + 40..c + 48].copy_from_slice(&(sig_off as u64).to_le_bytes());
+        macho[c + 40..c + 48].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(sig_off).to_le_bytes());
         c += 72;
         let sig_cmd = c;
         macho[c..c + 4].copy_from_slice(&0x1Du32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&16u32.to_le_bytes());
-        macho[c + 8..c + 12].copy_from_slice(&(sig_off as u32).to_le_bytes());
+        macho[c + 8..c + 12].copy_from_slice(&u32::try_from(sig_off).expect("fixture length").to_le_bytes());
         macho[slot_off..slot_off + 16].copy_from_slice(STUB_SLOT_MAGIC);
         macho[slot_off + 16..slot_off + 32].copy_from_slice(STUB_SLOT_UNPATCHED);
-        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", sig_off as u64)).expect("len");
-        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(init_sig_len as u32).to_le_bytes());
-        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
+        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", bstd::int::Cast::<usize, u64>::widen(sig_off))).expect("len");
+        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&u32::try_from(init_sig_len).expect("fixture length").to_le_bytes());
+        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(init_sig_len).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&blaze_mem::align::align_up_u64(init_sig_len as u64, 16 * 1024).to_le_bytes());
-        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true)); }
+            .copy_from_slice(&blaze_mem::align::align_up_u64(bstd::int::Cast::<usize, u64>::widen(init_sig_len), 16 * 1024).to_le_bytes());
+        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", bstd::int::Cast::<usize, u64>::widen(text_len), true)); }
 
         let mut nonce_bytes = [0u8; 8];
         bstd::test::expect_ok(blaze_sys::posix::io::getentropy(&mut nonce_bytes));
@@ -4579,9 +4579,9 @@ mod dst_tests {
         alloc: Alloc<'a>,
         callee: [u8; 32],
         load_static: Option<[u8; 32]>,
-    ) -> impl core::ops::Deref<Target = [u8]> + 'a {
+    ) -> blaze_tier::record::RecordBytes<'a> {
         use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
-        use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+        use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encoded, seal};
         let mut rec = Emitted::new_in(alloc);
         let insts: [u32; 8] = [
             0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
@@ -4607,9 +4607,7 @@ mod dst_tests {
             }
             bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
         }
-        let mut out = blaze_own::Vec::new_in(alloc);
-        encode(&bstd::test::expect_ok(seal(rec)), &mut out);
-        out
+        encoded(&bstd::test::expect_ok(seal(rec)), alloc)
     }
 
     fn ok_boot<T>(r: Result<T, crate::boot_image::BootImageError>, what: &str) -> T {
@@ -4640,15 +4638,15 @@ mod dst_tests {
         let warm_bytes = make_test_bin_fn(alloc, cold_callee, None);
         let mut d = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
         with alloc = alloc { d.bytes.extend_from_slice(&99u64.to_le_bytes()); }
-        let mut datum_bytes = blaze_own::Vec::new_in(alloc);
-        bstd::test::expect_ok(d.seal()).encode(&mut datum_bytes);
+        let mut datum_bytes = with alloc = alloc { Scratch::new() };
+        bstd::test::expect_ok(d.seal()).encode(&mut (&mut *datum_bytes, alloc));
 
         let datums = [DatumInput { symbol: static_sym, bytes: datum_bytes.as_slice() }];
         let groups = [
             GroupInput {
                 symbol: entry_sym,
-                record_id: blaze_blake3::hash(&entry_bytes),
-                code_bytes: &entry_bytes,
+                record_id: blaze_blake3::hash(entry_bytes.as_slice()),
+                code_bytes: entry_bytes.as_slice(),
                 proof: None,
                 values: &[],
                 datums: &datums,
@@ -4657,8 +4655,8 @@ mod dst_tests {
             },
             GroupInput {
                 symbol: warm_callee,
-                record_id: blaze_blake3::hash(&warm_bytes),
-                code_bytes: &warm_bytes,
+                record_id: blaze_blake3::hash(warm_bytes.as_slice()),
+                code_bytes: warm_bytes.as_slice(),
                 proof: None,
                 values: &[],
                 datums: &[],

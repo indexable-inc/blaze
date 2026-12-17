@@ -2169,7 +2169,7 @@ mod tests {
                 cx,
                 &scope,
                 pool_clock,
-                tier_up_want as usize,
+                bstd::int::idx(tier_up_want),
                 &tier_arena,
                 Some(&cache),
                 machine,
@@ -2177,7 +2177,7 @@ mod tests {
                 heap,
             )
             .expect("start cached lir pool");
-            assert_eq!(cached.workers(), tier_up_want as usize);
+            assert_eq!(cached.workers(), bstd::int::idx(tier_up_want));
 
             // Out-of-range Tier-1 worker MUST error loudly instead of silently wrapping with `%`.
             let bad_tier = cached.dispatch(
@@ -2193,7 +2193,7 @@ mod tests {
                 matches!(
                     bad_tier,
                     Err(TieredJitError::InvalidTierUpWorker { worker, spawned })
-                        if worker == tier_up_want && spawned == tier_up_want as usize
+                        if worker == tier_up_want && spawned == bstd::int::idx(tier_up_want)
                 ),
                 "expected InvalidTierUpWorker, got {bad_tier:?}"
             );
@@ -2221,7 +2221,7 @@ mod tests {
             .expect("start tiered jit pool");
             assert_eq!(
                 pool.compile_workers(),
-                sched_cfg.compile_workers as usize,
+                bstd::int::idx(sched_cfg.compile_workers),
                 "Tier-0 worker count must match JitScheduler exactly even after CachedLirTierPool started"
             );
 
@@ -2243,7 +2243,7 @@ mod tests {
                 matches!(
                     bad_compile,
                     Err(TieredJitError::InvalidCompileWorker { worker, spawned })
-                        if worker == compile_want && spawned == compile_want as usize
+                        if worker == compile_want && spawned == bstd::int::idx(compile_want)
                 ),
                 "expected InvalidCompileWorker, got {bad_compile:?}"
             );

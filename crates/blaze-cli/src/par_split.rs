@@ -379,7 +379,7 @@ mod tests {
             .expect("for_each_range");
             assert_eq!(sum.load(Ordering::Relaxed), len * (len + 1) / 2);
 
-            let mut slots = blaze_own::Vec::with_capacity_in(len, heap.alloc());
+            let mut slots = blaze_run::guarded::GuardedVec::with_capacity_in(len, heap.alloc());
             slots.resize(len, 0usize);
             for_each_mut::<usize, TaskError, _>(&cx, w, slots.as_mut_slice(), grain, "par_split mut test", 64 << 10, |_wcx, base, slice| {
                 for (offset, slot) in slice.iter_mut().enumerate() {

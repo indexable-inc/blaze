@@ -350,7 +350,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
                         out.push(' ');
                     }
                     let text = stream.text_at(i);
-                    let split = text.len().saturating_sub(suffix_len as usize);
+                    let split = text.len().saturating_sub(usize::try_from(suffix_len).expect("fixture index fits usize"));
                     let (inside, suffix) = text.split_at(split);
                     match kind {
                         LitKind::Str => {

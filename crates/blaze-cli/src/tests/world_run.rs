@@ -595,7 +595,10 @@ fn exit_of<A: Allocator>(outcome: Outcome<A>) -> Exit {
     match outcome {
         Outcome::Returned(values) => match values[..] {
             [] => Exit::Code(0),
-            [Val::Int(bits)] => Exit::Code(bits as u32 as i32),
+            [Val::Int(bits)] => {
+                let [a, b, c, d, ..] = bits.to_le_bytes();
+                Exit::Code(i32::from_le_bytes([a, b, c, d]))
+            }
             _ => Exit::NotAStatus { values: values.len() },
         },
         Outcome::Trapped(trap) => Exit::Trapped(trap),

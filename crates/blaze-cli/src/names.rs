@@ -926,26 +926,26 @@ pub(crate) struct Resolved {
     findings: PathFindings,
     /// Each include of the crate's own code read outside its package, inside the workspace
     /// (D111): its record's warning finding ([`include_outside::findings`]).
-    left_package: blaze_own::Vec<Unresolved, Global>,
+    left_package: std::vec::Vec<Unresolved>,
     /// The crate's failure, filed as the record's [`crate::work::TASK_FAILED`] error: its
     /// names could not be resolved or a section written (the out is then
     /// [`crate::work::failed_out`]), or its tests section is empty though it is a test unit.
     failed: Option<std::string::String>,
     /// Each failed macro call of the crate's own code, as its record's error finding
     /// ([`failed_call::findings`]).
-    failed_calls: blaze_own::Vec<Unresolved, Global>,
+    failed_calls: std::vec::Vec<Unresolved>,
     /// Each `mod` of the crate's own code whose file the walk did not find, as its record's
     /// error finding at the `mod` item ([`module_missing::findings`], E0583).
-    module_missing: blaze_own::Vec<module_missing::ModuleMissing, blaze_own::SharedAlloc<'static>>,
+    module_missing: std::vec::Vec<module_missing::ModuleMissing, blaze_own::SharedAlloc<'static>>,
     /// What the tests record says about single functions of the crate's own code, each with
     /// its rule ([`test_marks::findings`]).
-    test_marks: blaze_own::Vec<(u16, Unresolved), Global>,
+    test_marks: std::vec::Vec<(u16, Unresolved)>,
     /// The crate's expansion records, which its payload's directory names: put after its
     /// record ([`crate::work::Record::extras`]).
     expansions: crate::work::Extras,
     /// For workspace member crates whose solve succeeded, sorted deduplicated foreign crate
     /// prefixes (`[u8; 8]`) semantically resolved during `CrateScope` (persisted as `BSD1`).
-    used_dep_prefixes: Option<blaze_own::Vec<[u8; 8], Global>>,
+    used_dep_prefixes: Option<std::vec::Vec<[u8; 8]>>,
 }
 
 impl Resolved {
@@ -973,23 +973,23 @@ impl Resolved {
 /// Constructs a clean [`Resolved`] for a host toolchain crate reused from
 /// `crate::native_sysroot` (zero checkout reads, zero workspace-member findings).
 pub(crate) fn resolved_from_host_sysroot(
-    payload: blaze_own::Vec<u8, Global>,
+    payload: blaze_own::Box<[u8], Global>,
     out: ContentId,
     expansions: crate::work::Extras,
     kept: blaze_own::SharedAlloc<'static>,
 ) -> Resolved {
     Resolved {
-        payload,
+        payload: blaze_own::Box::into_vec(payload),
         out,
         files: std::vec::Vec::new(),
         absent: std::vec::Vec::new(),
         data: std::vec::Vec::new(),
         findings: PathFindings::new_in(kept),
-        left_package: blaze_own::Vec::new_in(Global),
+        left_package: std::vec::Vec::new(),
         failed: None,
-        failed_calls: blaze_own::Vec::new_in(Global),
-        module_missing: blaze_own::Vec::new_in(kept),
-        test_marks: blaze_own::Vec::new_in(Global),
+        failed_calls: std::vec::Vec::new(),
+        module_missing: std::vec::Vec::new_in(kept),
+        test_marks: std::vec::Vec::new(),
         expansions,
         used_dep_prefixes: None,
     }
@@ -1003,7 +1003,7 @@ struct ScopeRecord {
     /// Why the tests section is empty though the unit is a test unit.
     tests_refused: Option<std::string::String>,
     /// What the tests record says about single functions ([`test_marks::findings`]).
-    test_marks: blaze_own::Vec<(u16, Unresolved), Global>,
+    test_marks: std::vec::Vec<(u16, Unresolved)>,
     /// Each distinct expansion record the payload's directory names, copied out of the task's
     /// frame into `Global` with the payload.
     expansions: crate::work::Extras,
@@ -1016,8 +1016,8 @@ struct ScopeRecord {
     items_out: ContentId,
 }
 
-fn copy_to_kept(src: &[u8], kept: blaze_own::SharedAlloc<'static>) -> blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>> {
-    let mut out = blaze_own::Vec::with_capacity_in(src.len(), kept);
+fn copy_to_kept(src: &[u8], kept: blaze_own::SharedAlloc<'static>) -> std::vec::Vec<u8, blaze_own::SharedAlloc<'static>> {
+    let mut out = std::vec::Vec::with_capacity_in(src.len(), kept);
     out.extend_from_slice(src);
     out
 }
@@ -1057,7 +1057,7 @@ fn encode_expansions_section<'a>(
     crate_name: &str,
     metered: &metered::Metered<'_>,
     kept: blaze_own::SharedAlloc<'static>,
-) -> Result<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> {
+) -> Result<(std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> {
     metered.with_scratch(|scratch| {
         with alloc = scratch.alloc() {
             encode_expansions_in(cx, workers, names, crate_name, kept)
@@ -1071,7 +1071,7 @@ fn encode_expansions_in(
     names: &blaze_scope::resolve::CrateNames<'_>,
     crate_name: &str,
     kept: blaze_own::SharedAlloc<'static>,
-) -> Result<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> using alloc: Alloc<'_> {
+) -> Result<(std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> using alloc: Alloc<'_> {
     let unwritten = |why: &str| Unwritten { crate_name: crate_name.into(), section: "expansions", why: why.into() };
     let g = Global;
     let prepared = blaze_scope::expansion_records::prepare(names, alloc)
@@ -1106,21 +1106,21 @@ fn encode_expansions_in(
         let mut first_err: Option<Unwritten> = None;
         {
             let chunks = unique.chunks(chunk_size);
-            let mut jobs = crate::guarded::Scratch::with_capacity(chunks.len());
-            // Pop the handles in input order so the compressed rows stay ordered.
+            let mut jobs = blaze_own::cap::Vec::with_capacity(chunks.len());
+            // drop_with_fn drains in reverse, so spawn in reverse to merge in input order.
             for chunk in chunks.rev() {
                 let job = scope.may_overlap("names: compress expansion chunk", 256 << 10, move |_| {
                     Ok::<_, core::convert::Infallible>(compress_chunk(chunk))
                 });
                 jobs.push(job);
             }
-            while let Some(job) = jobs.pop() {
+            jobs.drop_with_fn(alloc, |job| {
                 match job.join(cx) {
                     Ok(Ok(part)) => flat.extend(part),
                     Ok(Err(err)) => { first_err.get_or_insert(err); }
                     Err(why) => { first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str())); }
                 }
-            }
+            });
         }
         if let Err(why) = scope.join(cx) {
             first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str()));
@@ -1163,9 +1163,9 @@ fn encode_expansions_in(
 }
 
 struct TestsSection {
-    bytes: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
+    bytes: std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>,
     refused: Option<blaze_own::String<blaze_own::SharedAlloc<'static>>>,
-    marks: blaze_own::Vec<(u16, Unresolved), Global>,
+    marks: std::vec::Vec<(u16, Unresolved)>,
 }
 
 fn encode_tests_section<'a>(
@@ -1192,7 +1192,7 @@ fn encode_tests_section<'a>(
     };
     let test_marks = match (member, &tests_record) {
         (true, Some(section)) => test_marks::findings(names, section),
-        (false, _) | (true, None) => blaze_own::Vec::new_in(Global),
+        (false, _) | (true, None) => std::vec::Vec::new(),
     };
     let bytes = tests_record.as_ref().map_or(&[][..], |section| &section.bytes[..]);
     TestsSection { bytes: copy_to_kept(bytes, kept), refused: tests_refused, marks: test_marks }
@@ -1245,7 +1245,7 @@ impl<'a> NamesPool<'a> {
     pub(crate) fn map<T: Send>(
         self,
         len: usize,
-        items: impl FnOnce() -> blaze_own::Vec<ChunkItem, Global>,
+        items: impl FnOnce() -> std::vec::Vec<ChunkItem>,
         resolve: impl Fn(core::ops::Range<usize>) -> T + Sync,
         mut merge: impl FnMut(T),
     ) -> Result<(), bstd::task::TaskError> {
@@ -1273,7 +1273,7 @@ impl<'a> NamesPool<'a> {
         let rows = u32::try_from(items.len()).map_err(|_| invalid("too many names rows"))?;
         let limit = (1 + (rows - 1) / lanes).max(8);
         let chunks = split_top_level_chunks(&items, target, limit, Global);
-        let mut slots = blaze_own::Vec::with_capacity_in(chunks.len(), Global);
+        let mut slots = std::vec::Vec::with_capacity(chunks.len());
         for chunk in chunks {
             let first = bstd::int::idx(chunk.first_item_idx);
             let start = items.get(first).ok_or_else(|| invalid("invalid names chunk start"))?.item_id.widen_to::<usize>();
@@ -1647,17 +1647,17 @@ pub(crate) fn warning(rule: u16) -> bool {
 /// A placed include, failed call or test mark. Its message starts with [`place_pieces`].
 struct Unresolved {
     at: (u32, u32),
-    message: blaze_own::Vec<u8, Global>,
+    message: std::vec::Vec<u8>,
 }
 
 /// Each path's report rule and its item-relative finding, kept until the crate's record is written.
-type PathFindings = blaze_own::Vec<(u16, PathFinding), blaze_own::SharedAlloc<'static>>;
+type PathFindings = std::vec::Vec<(u16, PathFinding), blaze_own::SharedAlloc<'static>>;
 
 /// The failing segment's range from the item's start. The message holds the file, item chain,
 /// edition and [`unresolved_args`], separated by 0x1F for [`place_pieces`].
 struct PathFinding {
     at: (u32, u32),
-    message: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
+    message: std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>,
 }
 
 /// The pieces before the arguments in a [`placed`] finding's message.
@@ -1709,7 +1709,7 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
                 elsewhere += 1;
                 continue;
             }
-            let mut message = blaze_own::Vec::new_in(*own.allocator());
+            let mut message = std::vec::Vec::new_in(*own.allocator());
             let mut at = (0u32, 0u32);
             let file = loc.and_then(|loc| c.files.get(bstd::int::idx(loc.file)).map(|file| (loc, *file)));
             match file.and_then(|(loc, file)| Some((loc, file, crate::work::item_holding(&file.outline, loc.offset)?))) {
@@ -1744,7 +1744,7 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
 }
 
 /// Append the arguments of the reason's wording row, separated by the record's 0x1F.
-fn unresolved_args(message: &mut blaze_own::Vec<u8, impl core::alloc::Allocator>, why: blaze_surface::Unresolved, kind: blaze_surface::PathKind, segments: &[&str], segment: usize) {
+fn unresolved_args(message: &mut std::vec::Vec<u8, impl core::alloc::Allocator>, why: blaze_surface::Unresolved, kind: blaze_surface::PathKind, segments: &[&str], segment: usize) {
     use blaze_surface::{PathKind, Unresolved as Reason};
     let through = &segments[..segment.saturating_add(1).min(segments.len())];
     match why {
@@ -1777,7 +1777,7 @@ fn unresolved_args(message: &mut blaze_own::Vec<u8, impl core::alloc::Allocator>
     }
 }
 
-fn path_arg(message: &mut blaze_own::Vec<u8, impl core::alloc::Allocator>, kind: blaze_surface::PathKind, segments: &[&str]) {
+fn path_arg(message: &mut std::vec::Vec<u8, impl core::alloc::Allocator>, kind: blaze_surface::PathKind, segments: &[&str]) {
     use blaze_surface::PathKind;
     let (root, count) = match kind {
         PathKind::Plain => ("", 0),
@@ -1857,7 +1857,7 @@ pub struct Names<'f> {
     /// graph stood or was made. Set once by the request's setup ([`Names::keep_script_closures`])
     /// and folded into each lookup's source ([`Names::script_module_source`]), never into the
     /// crate list: the list holds only what the graph's key covers (rule 21).
-    script_closures: core::cell::OnceCell<blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>>,
+    script_closures: core::cell::OnceCell<blaze_run::guarded::GuardedVec<'static, (ContentId, ContentId)>>,
     /// The world, once a task needed it ([`Names::made_or_make`]); made with the list when the
     /// graph was made this request ([`world`]).
     world: core::cell::OnceCell<NamesWorld<'f>>,
@@ -1900,11 +1900,12 @@ pub(crate) struct Maker<'f> {
 impl<'f> Maker<'f> {
     /// The maker of the graph record at `record` (out `out`), `members` copied into `frame`.
     pub(crate) fn new(record: blaze_drive::Key, out: ContentId, lock: &'f Lock<'static>, members: &[crate::graph::CheckoutDir], frame: &'f Frame) -> Maker<'f> {
-        let mut held = blaze_own::Vec::with_capacity_in(members.len(), frame);
-        for entry in members.iter() {
-            held.push(blaze_world::CheckoutPath { id: entry.id, dir: crate::work::held_str(entry.dir.as_str(), frame), kind: entry.kind });
-        }
-        Maker { record, out, lock, members: held.into_bump_slice() }
+        let members = frame.alloc_slice_from_iter(members.iter().map(|entry| blaze_world::CheckoutPath {
+            id: entry.id,
+            dir: crate::work::held_str(entry.dir.as_str(), frame),
+            kind: entry.kind,
+        }));
+        Maker { record, out, lock, members }
     }
 }
 
@@ -1932,7 +1933,7 @@ pub(crate) struct NamesWorld<'f> {
     graph: &'static blaze_unit_graph::UnitGraph<'static>,
     /// Where the world placed each locked package (proc_callers.rs): populated on the eager
     /// discovery path (`make_world`), empty on the lazy standing-list path (`make_world_from_list`).
-    placed: blaze_own::Vec<(LockId, blaze_world::Place<'static>), Alloc<'static>>,
+    placed: blaze_run::guarded::GuardedVec<'static, (LockId, blaze_world::Place<'static>)>,
     /// On-demand pack opener when the world was made lazily from a standing `CrateList`
     /// (`make_world_from_list`); `None` when packs were opened eagerly into `world.texts.packs()`.
     lazy_trees: Option<&'static crate::body_types::SyncLazyTrees<'static>>,
@@ -1999,11 +2000,10 @@ impl<'f> NamesWorld<'f> {
 
     /// Where the world placed each locked package (proc_callers.rs).
     #[cfg(feature = "sandbox")]
-    pub(crate) fn proc_places(&self, heap: blaze_own::SharedAlloc<'static>) -> blaze_own::Vec<(LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>> {
+    pub(crate) fn proc_places(&self, heap: blaze_own::SharedAlloc<'static>) -> impl ExactSizeIterator<Item = (LockId, blaze_world::Place<'static>)> + '_ {
         use blaze_world::Place;
-        let keep = |dir: &str| &*blaze_own::Box::leak_static(blaze_own::String::from_str_in(dir, heap).into_boxed_str());
-        let mut places = blaze_own::Vec::with_capacity_in(self.placed.len(), heap);
-        places.extend(self.placed.iter().map(|&(id, place)| {
+        let keep = move |dir: &str| &*blaze_own::Box::leak_static(blaze_own::String::from_str_in(dir, heap).into_boxed_str());
+        self.placed.iter().map(move |&(id, place)| {
             // Pack views borrow the command's mapped source records. Only their directory and
             // the checkout/path directories can point into the Names frame.
             let place = match place {
@@ -2012,8 +2012,7 @@ impl<'f> NamesWorld<'f> {
                 Place::Pack { view, dir } => Place::Pack { view, dir: keep(dir) },
             };
             (id, place)
-        }));
-        places
+        })
     }
 
     /// Each build-script run the world's crates read — plus every transitive `links_closure`
@@ -2477,7 +2476,7 @@ impl Names<'_> {
 
     /// Keeps the lock-closure digests of the build-script modules (`(subject, digest)`, sorted
     /// by subject), once a request: a second keep is a typed refusal, never a replace.
-    pub(crate) fn keep_script_closures(&self, digests: blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>) -> Result<(), ScriptClosure> {
+    pub(crate) fn keep_script_closures(&self, digests: blaze_run::guarded::GuardedVec<'static, (ContentId, ContentId)>) -> Result<(), ScriptClosure> {
         self.script_closures.set(digests).map_err(|_| ScriptClosure::KeptTwice)
     }
 
@@ -2779,7 +2778,7 @@ fn make_world<'f>(
         let _cx = cx.span("names: the toolchain's shelf opened");
         crate::toolchain::HomeShelf::open_ensured(cx, env, home_root, frame).map_err(NamesError::Shelf)?
     };
-    let mut by_dir: blaze_own::Vec<(&str, &str), Global> = blaze_own::Vec::with_capacity_in(members.len(), Global);
+    let mut by_dir = blaze_run::guarded::GuardedVec::with_capacity_in(members.len(), heap);
     for entry in members.iter() {
         let package = lock.packages.get(entry.id.index()).ok_or_else(|| NamesError::World(
             std::format!("member package {} is outside the lockfile", entry.id.index())
@@ -2805,8 +2804,7 @@ fn make_world<'f>(
             std::format!("member package {} is outside the lockfile", entry.id.index())
         ))?.1.get_or_insert(entry);
     }
-    let mut paths: blaze_own::Vec<blaze_world::CheckoutPath<'static>, &Frame> =
-        blaze_own::Vec::with_capacity_in(members.len(), frame);
+    let mut paths = std::vec::Vec::with_capacity_in(members.len(), frame);
     for (at, (package, &(active, member))) in lock.packages.iter().zip(packages.iter()).enumerate() {
         let id = LockId(u32::try_from(at).map_err(|_| NamesError::World(
             std::format!("lockfile package index {at} exceeds u32")
@@ -2825,7 +2823,7 @@ fn make_world<'f>(
         let held: &'static str = frame.alloc_str(entry.dir);
         paths.push(blaze_world::CheckoutPath { id, dir: held, kind: entry.kind });
     }
-    let paths: &'f [blaze_world::CheckoutPath<'static>] = paths.into_bump_slice();
+    let paths: &'f [blaze_world::CheckoutPath<'static>] = paths.leak();
     let checkout: &'f ReadTree = frame.alloc(ReadTree(reader));
     let bump: blaze_own::Bump<'static> = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let world_err = |e: WorldError<'_>| -> NamesError {
@@ -2853,7 +2851,7 @@ fn make_world<'f>(
             blaze_world::world_from_list(graph, lock, listed, &stored, &mut packages, checkout, bump).map_err(&world_err)?
         };
         let lazy_trees = crate::body_types::SyncLazyTrees::new_in_heap(Some(home_root), env.heap, stored).map_err(|why| NamesError::World(String::from(why)))?;
-        (world, blaze_own::Vec::new_in(heap), Some(lazy_trees))
+        (world, blaze_run::guarded::GuardedVec::new_in(heap), Some(lazy_trees))
     } else {
         let mut sources = {
             let _cx = cx.span("names: the lock's fetch plan and the sources store opened");
@@ -3268,7 +3266,7 @@ mod unresolved_tests {
 
     fn expect(why: Unresolved, kind: PathKind, segments: &[&str], segment: usize, expected_code: &str, expected: &str) {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut message = blaze_own::Vec::new_in(alloc);
+        let mut message = std::vec::Vec::new_in(alloc);
         super::unresolved_args(&mut message, why, kind, segments, segment);
         let args: std::vec::Vec<_> = core::str::from_utf8(&message).expect("diagnostic text").split('\x1f').collect();
         let mut headline = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
@@ -3343,7 +3341,7 @@ mod unresolved_tests {
             Unresolved::DeriveAfterAttrMacro,
         ];
         let rules = REASONS.map(super::rule_of);
-        let mut message = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        let mut message = std::vec::Vec::new_in(blaze_own::testing::heap().alloc());
         for (i, why) in REASONS.into_iter().enumerate() {
             let rule = rules[i];
             assert!(!rules[..i].contains(&rule), "{why:?} repeats rule {rule}");

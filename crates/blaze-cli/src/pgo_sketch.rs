@@ -372,7 +372,7 @@ mod tests {
     ) -> Result<(), Broken<SketchBroken>> {
         let total: u64 = truth.iter().sum();
         assert_eq!(sketch.total_observations(), total);
-        let budget = total / CAP as u64;
+        let budget = total / bstd::int::Cast::<usize, u64>::widen(CAP);
         assert!(sketch.min_count() <= budget);
         for (rank, &actual) in truth.iter().enumerate() {
             if let Some(entry) = sketch.get(&key(rank)) {
@@ -408,7 +408,7 @@ mod tests {
             let mut cdf = [0; KEYS];
             let mut mass = 0;
             for (i, end) in cdf.iter_mut().enumerate() {
-                let rank = i as u64 + 1;
+                let rank = bstd::int::Cast::<usize, u64>::widen(i) + 1;
                 mass += (100 - square_share) * 1024 / rank + square_share * 1024 / (rank * rank);
                 *end = mass;
             }
@@ -417,20 +417,20 @@ mod tests {
             let mut bodies = FnCallsiteSketch::new();
             let mut contexts = ContextSketch::new();
             let body_key =
-                |rank: usize| FnCallsiteKey::new([(rank / 2) as u8; 32], (rank % 2) as u64);
+                |rank: usize| FnCallsiteKey::new([u8::try_from(rank / 2).expect("callsite index"); 32], bstd::int::Cast::<usize, u64>::widen(rank % 2));
             // Seed every rank so every case exceeds all three capacities. Then draw the skew.
             for rank in (0..KEYS).rev().chain((0..2048).map(|_| {
                 let draw = tape.below(mass, "Zipfian inverse CDF");
                 cdf.partition_point(|&end| end <= draw)
             })) {
                 truth[rank] += 1;
-                tiny.observe_one([rank as u8; 32]);
+                tiny.observe_one([u8::try_from(rank).expect("key index"); 32]);
                 bodies.observe_one(body_key(rank));
-                contexts.observe_one(context(rank as u8));
+                contexts.observe_one(context(u8::try_from(rank).expect("key index")));
             }
-            check_frequencies(&tiny, &truth, |i| [i as u8; 32])?;
+            check_frequencies(&tiny, &truth, |i| [u8::try_from(i).expect("key index"); 32])?;
             check_frequencies(&bodies, &truth, body_key)?;
-            check_frequencies(&contexts, &truth, |i| context(i as u8))
+            check_frequencies(&contexts, &truth, |i| context(u8::try_from(i).expect("key index")))
         });
     }
 
@@ -442,7 +442,7 @@ mod tests {
             sketch.observe([rank + core; 32], 1 + tape.below(5, "distinct warmup count"));
         }
         for _ in 0..12 {
-            let rank = 4 + tape.below(8, "overlapping core key") as u8;
+            let rank = 4 + u8::try_from(tape.below(8, "overlapping core key")).expect("core key");
             sketch.observe([rank; 32], 1 + tape.below(5, "observation weight"));
         }
         for rank in 0..2 {
@@ -471,8 +471,8 @@ mod tests {
     }
 
     fn check_joins(tape: &Tape, plant: SketchPlant) -> Result<(), Broken<SketchBroken>> {
-        let n = 4 + tape.below(3, "number of cores") as usize;
-        let cores: [TinySketch; 6] = core::array::from_fn(|i| draw_core(tape, i as u8));
+        let n = 4 + tape.index(3, "number of cores");
+        let cores: [TinySketch; 6] = core::array::from_fn(|i| draw_core(tape, u8::try_from(i).expect("key index")));
         let [a, b, c, ..] = &cores;
         let mut ab = *a;
         merge_with_plant(&mut ab, b, plant);
@@ -500,7 +500,7 @@ mod tests {
         let baseline = TinySketch::merge_all(&cores[..n]);
         let mut order = [0, 1, 2, 3, 4, 5];
         for i in (1..n).rev() {
-            let j = tape.below(i as u64 + 1, "permutation swap") as usize;
+            let j = tape.index(i + 1, "permutation swap");
             order.swap(i, j);
         }
         let mut permuted = TinySketch::new();
@@ -547,12 +547,12 @@ mod tests {
     }
 
     fn check_eviction_control(tape: &Tape, plant: SketchPlant) -> Result<(), Broken<SketchBroken>> {
-        let base = tape.below(254, "first key") as u8;
+        let base = u8::try_from(tape.below(254, "first key")).expect("first key");
         let mut sketch = SpaceSavingSketch::<[u8; 32], 2>::new();
         for rank in [0, 1, 2, 1] {
             observe_with_plant(&mut sketch, [base + rank; 32], plant);
         }
-        check_frequencies(&sketch, &[1, 2, 1], |rank| [base + rank as u8; 32])
+        check_frequencies(&sketch, &[1, 2, 1], |rank| [base + u8::try_from(rank).expect("key index"); 32])
     }
 
     #[test]

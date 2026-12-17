@@ -555,29 +555,29 @@ mod tests {
         requests[i + 1..]
             .iter()
             .position(|&future| future == requests[i])
-            .map_or(0, |distance| u64::MAX - (i + 1 + distance) as u64)
+            .map_or(0, |distance| u64::MAX - bstd::int::Cast::<usize, u64>::widen(i + 1 + distance))
     }
 
     fn accurate_stream(tape: &Tape) -> [u16; 256] {
         core::array::from_fn(|i| {
             if i % 16 == 15 {
-                16 + (i / 16) as u16
+                16 + u16::try_from(i / 16).expect("request key")
             } else {
-                let a = tape.below((CAP - 1) as u64, "hot choice");
-                let b = tape.below((CAP - 1) as u64, "hot skew");
-                a.min(b) as u16
+                let a = tape.index(CAP - 1, "hot choice");
+                let b = tape.index(CAP - 1, "hot skew");
+                u16::try_from(a.min(b)).expect("request key")
             }
         })
     }
 
     fn poisoned_stream(tape: &Tape) -> [u16; PROBES * ROUND] {
-        let rotation = tape.below((CAP - 1) as u64, "hot cycle rotation") as usize;
+        let rotation = tape.index(CAP - 1, "hot cycle rotation");
         core::array::from_fn(|i| {
             let within = i % ROUND;
             if within == 0 {
-                COLD + (i / ROUND) as u16
+                COLD + u16::try_from(i / ROUND).expect("request key")
             } else {
-                32 + ((within - 1 + rotation) % (CAP - 1)) as u16
+                32 + u16::try_from((within - 1 + rotation) % (CAP - 1)).expect("request key")
             }
         })
     }
@@ -617,7 +617,7 @@ mod tests {
         let stats = guard.stats();
         assert!(blind_misses > 12 * opt);
         if actual_misses * RATIO_SCALE
-            > stats.guard_competitive_ratio_bound * opt + 2 * CAP as u64 * RATIO_SCALE
+            > stats.guard_competitive_ratio_bound * opt + 2 * bstd::int::Cast::<usize, u64>::widen(CAP) * RATIO_SCALE
         {
             return Err(Broken::Oracle(GuardBroken::CompetitiveRatioExceeded {
                 actual: actual_misses,
@@ -655,11 +655,11 @@ mod tests {
         // advice misses once per CAP accesses after warmup. Marking can match
         // that rate on favorable draws, so recovery here is a seeded regression.
         let repaired: [u16; PROBES + 1024] = core::array::from_fn(|i| {
-            if i < PROBES { COLD + i as u16 } else { 128 + ((i - PROBES) % (CAP + 1)) as u16 }
+            if i < PROBES { COLD + u16::try_from(i).expect("request key") } else { 128 + u16::try_from((i - PROBES) % (CAP + 1)).expect("request key") }
         });
         accurate(&mut guard, &repaired);
         assert_eq!(guard.mode(), GuardMode::Advice);
-        let stable: [u16; 64] = core::array::from_fn(|i| 128 + (i % CAP) as u16);
+        let stable: [u16; 64] = core::array::from_fn(|i| 128 + u16::try_from(i % CAP).expect("request key"));
         assert!(accurate(&mut guard, &stable) <= belady_opt_misses(&stable));
         assert_eq!(guard.mode(), GuardMode::Advice);
         Ok(())

@@ -676,7 +676,7 @@ impl<'f> Scripts<'f> {
             names.script_runs(frame.arena().alloc())
         };
         let graph = Self::decode_graph(cx, graph_record, frame)?;
-        Self::finish_open(cx, env, graph, None, by_subject, graph_record, lock, members, frame)
+        Self::finish_open(cx, env, graph, None, by_subject, graph_record, lock, members.map(|dirs| Self::checkout_paths(dirs, frame)), frame)
     }
 
     /// Lightweight scripts setup when no `Names` task has built the full world yet: decodes the
@@ -694,12 +694,7 @@ impl<'f> Scripts<'f> {
     ) -> Result<Scripts<'f>, SetupError<'f>> {
         let home_root = env.home_root().ok_or(SetupError::NoHome)?;
         let lock_ref: &'f Lock<'f> = lock.ok_or(SetupError::NoLock)?;
-        let listed_members = members.ok_or(SetupError::NoMembers)?;
-        let mut held_members = blaze_own::Vec::with_capacity_in(listed_members.len(), frame);
-        for entry in listed_members.iter() {
-            held_members.push(blaze_world::CheckoutPath { id: entry.id, dir: crate::work::held_str(entry.dir.as_str(), frame), kind: entry.kind });
-        }
-        let member_slice: &'f [blaze_world::CheckoutPath<'f>] = held_members.into_bump_slice();
+        let member_slice = Self::checkout_paths(members.ok_or(SetupError::NoMembers)?, frame);
         let bump: blaze_own::Bump<'f> = frame.alloc(Erased::new(frame)).bump();
         let graph = Self::decode_graph(cx, graph_record, frame)?;
         let mut shelf = {
@@ -719,7 +714,13 @@ impl<'f> Scripts<'f> {
         };
         let sw: &'f blaze_world::ScriptWorld<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(sw, frame));
         let by_subject = names.script_runs(frame.arena().alloc());
-        Self::finish_open(cx, env, graph, Some(sw), by_subject, graph_record, lock, members, frame)
+        Self::finish_open(cx, env, graph, Some(sw), by_subject, graph_record, lock, Some(member_slice), frame)
+    }
+
+    fn checkout_paths(listed: &[crate::graph::CheckoutDir], frame: &'f Frame) -> &'f [blaze_world::CheckoutPath<'f>] {
+        frame.alloc_slice_from_iter(listed.iter().map(|entry| blaze_world::CheckoutPath {
+            id: entry.id, dir: crate::work::held_str(entry.dir.as_str(), frame), kind: entry.kind,
+        }))
     }
 
     fn decode_graph(cx: &Cx, graph_record: &[u8], frame: &'f Frame) -> Result<&'f UnitGraph<'f>, SetupError<'f>> {
@@ -741,19 +742,14 @@ impl<'f> Scripts<'f> {
         by_subject: crate::guarded::Scratch<'f, (ContentId, UnitId, Side)>,
         graph_record: &'f [u8],
         lock: Option<&'f Lock<'static>>,
-        members: Option<&[crate::graph::CheckoutDir]>,
+        members: Option<&'f [blaze_world::CheckoutPath<'f>]>,
         frame: &'f Frame,
     ) -> Result<Scripts<'f>, SetupError<'f>> {
         if env.home_root().is_none() {
             return Err(SetupError::NoHome);
         }
         let lock: &'f Lock<'f> = lock.ok_or(SetupError::NoLock)?;
-        let listed = members.ok_or(SetupError::NoMembers)?;
-        let mut held = blaze_own::Vec::with_capacity_in(listed.len(), frame);
-        for entry in listed.iter() {
-            held.push(blaze_world::CheckoutPath { id: entry.id, dir: crate::work::held_str(entry.dir.as_str(), frame), kind: entry.kind });
-        }
-        let members: &'f [blaze_world::CheckoutPath<'f>] = held.into_bump_slice();
+        let members = members.ok_or(SetupError::NoMembers)?;
         let alloc: Alloc<'f> = env.heap.alloc();
         let _cx = cx.span("scripts: the fetched sources");
         let folder = crate::fetch::sources_native(env, frame).ok_or(SetupError::NoHome)?;
@@ -2182,6 +2178,7 @@ pub(crate) enum CheckoutReads {
 
 /// A script whose run a reading script is served of: a direct `links` input (its metadata is
 /// the reader's `DEP_<LINKS>_*`) or one upstream of those (its files serve a forwarded path).
+#[derive(Clone, Copy)]
 struct Producer<'j> {
     script: UnitId,
     /// The `links` of the unit it serves.
@@ -2402,13 +2399,12 @@ pub(crate) fn job<'f: 'j, 'j>(
             }
         }
     };
-    let mut cfg: blaze_own::Vec<(&'j str, Option<&'j str>), &'j Frame> = blaze_own::Vec::new_in(jobs);
-    if let Some(raw_cfg) = raw_cfg {
-        cfg.reserve(raw_cfg.len());
-        for (name, value) in raw_cfg.iter() {
-            cfg.push((crate::work::held_str(name, jobs), value.map(|value| crate::work::held_str(value, jobs))));
-        }
+    let cfg: &'j [(&'j str, Option<&'j str>)] = if let Some(raw_cfg) = raw_cfg {
+        jobs.alloc_slice_from_iter(raw_cfg.iter().map(|(name, value)| {
+            (crate::work::held_str(name, jobs), value.map(|v| crate::work::held_str(v, jobs)))
+        }))
     } else if let Some(serves) = script_unit::served(scripts.graph, script).and_then(|u| scripts.graph.units.get(u.index())) {
+        let mut cfg = blaze_run::guarded::GuardedVec::new_in(env.heap.alloc());
         // A transitive `links_closure` producer run with no direct crate row on `side`
         // (Issue #2894): derive its `CARGO_CFG_*` from `side`'s base cfg (if macro side) plus
         // the served unit's features, or from the served unit's graph cfg on target side.
@@ -2425,21 +2421,19 @@ pub(crate) fn job<'f: 'j, 'j>(
             for feat in serves.features.iter() {
                 cfg.push(("feature", Some(crate::work::held_str(feat.as_str(), jobs))));
             }
-            cfg.sort_unstable();
-            cfg.dedup();
         } else {
             for atom in serves.cfg.iter() {
                 let name = atom.name.as_str();
                 let value = atom.value.as_ref().map(|v| v.as_str());
                 cfg.push((crate::work::held_str(name, jobs), value.map(|v| crate::work::held_str(v, jobs))));
             }
-            cfg.sort_unstable();
-            cfg.dedup();
         }
+        cfg.sort_unstable();
+        cfg.dedup();
+        jobs.alloc_slice_copy(cfg.as_slice())
     } else {
         return Ok(Prepared::Said { what: "a `Script` part that no crate of the world reads", words: "a `Script` part names a run that no crate of this command's world reads", hole: false });
-    }
-    let cfg: &'j [(&'j str, Option<&'j str>)] = cfg.into_bump_slice();
+    };
     // Copied out of `scripts`, which the sources' lookup below borrows mutably.
     let (graph, members, lock) = (scripts.graph, scripts.members, scripts.lock);
     let unit = graph.units.get(script.index()).ok_or(CliError::Text { what: "build script outside the unit graph" })?;
@@ -2457,7 +2451,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     if !task.inputs.iter().any(|input: &Input| input.name == module) {
         wants.push(Want { name: module, home: Name::unit_graph() });
     }
-    let mut producers: blaze_own::Vec<Producer<'j>, &'j Frame> = blaze_own::Vec::with_capacity_in(closure.len(), jobs);
+    let mut producers = blaze_run::guarded::GuardedVec::with_capacity_in(closure.len(), env.heap.alloc());
     for (input, links, direct) in closure.iter() {
         // A producer of a reader on one side is that side's run (its `links` crate is a crate
         // of the same side's list).
@@ -2545,7 +2539,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(folded) => folded,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    Ok(Prepared::Ready(ScriptJob { name: task.name, native_table: None, shared, probes, workers, script, side, cfg, files, fetched_pin, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
+    Ok(Prepared::Ready(ScriptJob { name: task.name, native_table: None, shared, probes, workers, script, side, cfg, files, fetched_pin, producers: jobs.alloc_slice_copy(producers.as_slice()), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
 }
 
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
@@ -2594,7 +2588,7 @@ pub(crate) enum Ran {
     NeedsModule,
     FastPath(Record<Global>),
     Made(Record<Global>),
-    Failed { what: &'static str, words: blaze_own::Vec<u8, Global>, hole: bool },
+    Failed { what: &'static str, words: std::vec::Vec<u8>, hole: bool },
 }
 
 impl Ran {
@@ -2644,14 +2638,11 @@ pub(crate) fn pooled(cx: &Cx, job: &ScriptJob<'_>, clock: &bstd::clock::Clock) -
 /// A run's failure with its words; `hole` when its cause is outside its key and its reads (it is
 /// asked again next command). Also a test's runner's (engine_scripts.rs `ScriptRunner`).
 pub(crate) fn failed(what: &'static str, words: core::fmt::Arguments<'_>, hole: bool) -> Ran {
-    let text = std::fmt::format(words);
-    failed_text(what, &text, hole)
+    Ran::Failed { what, words: std::fmt::format(words).into_bytes(), hole }
 }
 
 fn failed_text(what: &'static str, text: &str, hole: bool) -> Ran {
-    let mut held = blaze_own::Vec::new_in(Global);
-    held.extend_from_slice(text.as_bytes());
-    Ran::Failed { what, words: held, hole }
+    Ran::Failed { what, words: text.as_bytes().to_vec(), hole }
 }
 
 /// The run on the worker; a kept member run's reads of the checkout onto `checkout`, or why its
@@ -3999,7 +3990,7 @@ mod shared_command_probes_dst {
         crate::sweep::record_dep_probes(&mut ptr_rows, hex_b.to_content_id());
         let root_name = crate::engine_answer::root_name("/pinned-checkout", frame);
         let leaves = crate::sweep::Leaves::bytes_in(&ptr_rows, frame).expect("leaves");
-        let mut ptr_bytes: blaze_own::Vec<u8, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+        let mut ptr_bytes = blaze_own::Vec::new_in(frame);
         ptr_bytes.extend_from_slice(crate::engine_answer::POINTER_MAGIC);
         ptr_bytes.extend_from_slice(&enc.root.0.0);
         ptr_bytes.extend_from_slice(&[0x99u8; 32]);

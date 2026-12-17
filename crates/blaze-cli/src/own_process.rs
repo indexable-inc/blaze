@@ -570,6 +570,7 @@ pub enum OwnError {
     /// The persisted `BPG1` PGO profile could not be read or failed integrity verification (Rule 3).
     Pgo(crate::pgo_store::PgoStoreError),
     FleetJumpStart(&'static str),
+    FleetRead(crate::store::ReadVerifiedError),
     WarmPlan(&'static str),
     OptStore(LentError),
     WorkerStore(LentError),
@@ -599,6 +600,7 @@ impl fmt::Display for OwnError {
         let rule = "could not start the program";
         match self {
             OwnError::FleetJumpStart(error) => f.write_str(error),
+            OwnError::FleetRead(error) => fmt::Display::fmt(error, f),
             OwnError::WarmPlan(error) => write!(f, "{rule}: could not prepare the cached program: {error}"),
             OwnError::OptStore(error) => write!(f, "{rule}: optimized code or scan epoch in the store: {error}"),
             OwnError::WorkerStore(error) => write!(f, "blaze run: persisting a worker body record failed: {error}"),
@@ -1617,7 +1619,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 let origin = slot.borrow();
                 let Some(origin) = origin.as_ref() else { return Ok(false); };
                 let mut pull = |features| {
-                    let key = fleet_snapshot_key(program, builder.isa, features, crate::producers::lto_producer_id(&fleet_builder)?);
+                    let key = fleet_snapshot_key(
+                        program,
+                        builder.isa,
+                        features,
+                        crate::producers::lto_producer_id(&fleet_builder).map_err(crate::store::ReadVerifiedError::Message)?,
+                    );
                     origin.read_verified(cx, launch.clock, key, alloc, |tag, bytes| {
                         if tag != ReservedTag::Drive.tag() {
                             return Err("fleet snapshot has the wrong record tag");
@@ -1636,11 +1643,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 Ok(true) => fleet_hydrated = true,
                 Ok(false) => {}
                 // The CLI reports the refusal after clearing the remote status row.
-                Err(why) if overrides.is_remote => return Err(OwnError::FleetJumpStart(why)),
+                Err(why) if overrides.is_remote => return Err(OwnError::FleetRead(why)),
                 Err(why) => {
                     fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
                     err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
-                    return Err(OwnError::FleetJumpStart(why));
+                    return Err(OwnError::FleetRead(why));
                 }
             }
         }
@@ -2346,7 +2353,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     // 4. Its environment: the command's own, then the run mode's, then `__BLAZE_GRANTS`.
     let mut granted = [0u8; MOST_BYTES];
-    let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
+    // The environment guard must drop before the strings its entries borrow.
+    let boot_image_path;
+    let boot_image_digest;
+    let telem_path;
+    let mut vars = GuardedVec::new_in(Alloc::of(frame));
     start_env(env.each(), store.as_str(), entry.as_str(), line.form, launch.grants, &mut granted, frame, &mut vars)?;
     apply_blaze_grants(&mut vars, grants_wire);
     // Compiler-enforced capability sandbox (`blaze-cap`): encode canonical `BLZCAP01` `.blzcap`
@@ -2381,7 +2392,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
     }
-    let boot_image_path = if let Some(record) = boot_image_record {
+    boot_image_path = if let Some(record) = boot_image_record {
         let name_buf = crate::boot_image::record_file_name(record);
         let name = core::str::from_utf8(&name_buf).map_err(|_| OwnError::WarmPlan("boot image filename is not UTF-8"))?;
         let rel = bstd::mem::format_in!(frame, "{}/{name}", blaze_paths::home::EXTENTS);
@@ -2389,7 +2400,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     } else {
         None
     };
-    let boot_image_digest = boot_image_record.map(|record| {
+    boot_image_digest = boot_image_record.map(|record| {
         bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&record.0.0))
     });
     if let (Some(path), Some(digest)) = (boot_image_path.as_ref(), boot_image_digest.as_ref()) {
@@ -2412,7 +2423,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     } else {
         None
     };
-    let telem_path = run_stem.as_ref().map(|stem| {
+    telem_path = run_stem.as_ref().map(|stem| {
         let rel = bstd::mem::format_in!(frame, "{}/{}.telem", blaze_paths::home::RUN, stem.as_str());
         home_root.format_subpath(rel.as_str(), frame)
     });
@@ -3063,7 +3074,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             walked.extend_from_slice(batch.hit_program.as_slice());
             toolchain_made.extend_from_slice(batch.hit_toolchain.as_slice());
             for put in batch.puts {
-                root_worker_put(lent, CasKey(put.key.0), put.class, put.bytes.as_slice(), &mut walked, &mut toolchain_made)?;
+                root_worker_put(lent, CasKey(put.key.0), put.class, &put.bytes, &mut walked, &mut toolchain_made)?;
             }
         }
         for put in pending_dep_air.drain(..) {
@@ -3449,7 +3460,7 @@ enum Telemetry<'a> {
 fn explore_env<'e>(
     open: blaze_run::viewer::OpenExplore,
     telemetry: Telemetry<'e>,
-    vars: &mut Vec<(&'e str, &'e str), &Frame>,
+    vars: &mut GuardedVec<'_, (&'e str, &'e str)>,
 ) -> Result<(), OwnError> {
     match (open, telemetry) {
         (_, Telemetry::On(path)) => {
@@ -3495,7 +3506,7 @@ fn start_env<'e>(
     grants: &'e [(&'e str, &'e str)],
     granted: &'e mut [u8; MOST_BYTES],
     frame: &Frame,
-    out: &mut Vec<(&'e str, &'e str), &Frame>,
+    out: &mut GuardedVec<'_, (&'e str, &'e str)>,
 ) -> Result<(), OwnError> {
     let value = match form {
         EntryForm::Hosted => {
@@ -3524,7 +3535,7 @@ fn start_env<'e>(
 /// `Some`, stripping any inherited `__BLAZE_GRANTS` first so ambient environment values can
 /// never override explicit `--grant`/`--grants` flags or remote-checkout fail-closed `"1:"`.
 fn apply_blaze_grants<'e>(
-    vars: &mut Vec<(&'e str, &'e str), &Frame>,
+    vars: &mut GuardedVec<'_, (&'e str, &'e str)>,
     grants_wire: Option<&'e str>,
 ) {
     let Some(wire) = grants_wire else {
@@ -5043,7 +5054,7 @@ fn append_tier_up_ready(
     alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
 ) -> Result<(), LoopError> {
-    let mut buf = Vec::new_in(alloc);
+    let mut buf: Scratch<'_, u8> = with alloc = alloc { Scratch::new() };
     let msg = TierUpDown::Ready(TierUpReady {
         slot,
         symbol: WireSymbol(symbol),
@@ -5052,7 +5063,7 @@ fn append_tier_up_ready(
         values: prom.values,
         inlined: List::of(prom.inlined),
     });
-    msg.encode(*seq, &mut buf).map_err(ParentError::Wire).map_err(LoopError::Parent)?;
+    msg.encode_into(*seq, &mut (&mut *buf, alloc)).map_err(ParentError::Wire).map_err(LoopError::Parent)?;
     *seq = seq.wrapping_add(1);
     out.extend_from_slice(buf.as_slice());
     Ok(())
@@ -5065,9 +5076,9 @@ fn append_tier_up_skip(
     alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
 ) -> Result<(), LoopError> {
-    let mut buf = Vec::new_in(alloc);
+    let mut buf: Scratch<'_, u8> = with alloc = alloc { Scratch::new() };
     let msg = TierUpDown::Skip { slot, symbol: WireSymbol(symbol) };
-    msg.encode(*seq, &mut buf).map_err(ParentError::Wire).map_err(LoopError::Parent)?;
+    msg.encode_into(*seq, &mut (&mut *buf, alloc)).map_err(ParentError::Wire).map_err(LoopError::Parent)?;
     *seq = seq.wrapping_add(1);
     out.extend_from_slice(buf.as_slice());
     Ok(())
@@ -6169,7 +6180,7 @@ fn request_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver>(
     out_flush: &mut OutFlush,
     out: &mut WireOut<Alloc<'a>>,
     tier_up_seq: &mut u64,
-    out_effects: &mut Vec<JitEffect, Alloc<'a>>,
+    out_effects: &mut GuardedVec<'a, JitEffect>,
     alloc: Alloc<'a>,
 ) -> Result<(), LoopError>
 where
@@ -6316,7 +6327,7 @@ fn enqueue_speculative(
     pending: &mut PendingCompiles<'_>,
     sched: &mut JitScheduler<'_>,
     now: Nanos,
-    effects: &mut Vec<JitEffect, Alloc<'_>>,
+    effects: &mut GuardedVec<'_, JitEffect>,
     shared: SharedAlloc<'static>,
 ) -> Result<(), LoopError> {
     let run = TIERED_RUN_ID;
@@ -6378,7 +6389,7 @@ impl DemandTarget {
         symbol: RunSymbol,
         waiter: Option<Waiter>,
         now: Nanos,
-        effects: &mut Vec<JitEffect, Alloc<'_>>,
+        effects: &mut GuardedVec<'_, JitEffect>,
         shared: SharedAlloc<'static>,
     ) -> Result<(), LoopError> {
         let run = TIERED_RUN_ID;
@@ -6416,13 +6427,36 @@ fn begin_dock_worker<F: Front, R: run_parent::Folder>(
     dock.begin_worker(u16::try_from(worker).unwrap_or(0), tier, name, at_ms);
 }
 
+struct TieredState<'a, 't> {
+    sched: JitScheduler<'a>,
+    open: bool,
+    served: u64,
+    out_flush: OutFlush,
+    tier_up_seq: u64,
+    wave: Option<ReachableWave<'a>>,
+    replay: Option<run_parent::DemandReplay<'a>>,
+    pending_compile_jobs: PendingCompiles<'a>,
+    pending_tier_up_jobs: ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
+    pending_osr_ready: ByHash<([u8; 32], u32), PendingOsrReady<'a>, Alloc<'a>>,
+    settle_blocked: ByHash<[u8; 32], [u8; 32], Alloc<'a>>,
+    effects: GuardedVec<'a, JitEffect>,
+    follow_effects: GuardedVec<'a, JitEffect>,
+    new_spec_jobs: Covariant<'a, CapVec<(run_parent::PooledJob, u64)>>,
+    new_cached_ready: Covariant<'a, CapVec<[u8; 32]>>,
+}
+
+enum Turn {
+    Drain(Nanos),
+    Refill,
+}
+
 /// Processes all queued `JitScheduler` effects (including cascading follow-on effects from
 /// `ResumeBlockedDemand`, newly discovered static dependencies, cached pass-through publishes,
-/// and newly discovered callees). Extracted from `drive_tiered_with_live` so the 5 loop drain points share
-/// one code path instead of expanding a 450-line macro five times.
+/// and newly discovered callees).
 #[expect(clippy::too_many_arguments, reason = "shared effect-drain helper for drive_tiered_with_live")]
 fn drain_tiered_effects<'r, 'a, 'm, 't, 'id, C, F, StoreD, P, D>(
-    now_ns: blaze_run::Nanos,
+    turn: Turn,
+    state: &mut TieredState<'a, 't>,
     run_start: Duration,
     child: &mut C,
     bounds: &Bounds,
@@ -6440,20 +6474,6 @@ fn drain_tiered_effects<'r, 'a, 'm, 't, 'id, C, F, StoreD, P, D>(
     brand_alloc: &BrandedAlloc<'id, Alloc<'_>>,
     opt_cas_keys: &mut Covariant<'a, CapVec<(CasKey, CasKey)>>,
     blzlir_cas_keys: &mut Covariant<'a, CapVec<CasKey>>,
-    sched: &mut JitScheduler<'a>,
-    open: &mut bool,
-    served: &mut u64,
-    out_flush: &mut OutFlush,
-    tier_up_seq: &mut u64,
-    wave: &mut Option<ReachableWave<'a>>,
-    pending_compile_jobs: &mut PendingCompiles<'a>,
-    pending_tier_up_jobs: &mut ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
-    pending_osr_ready: &mut ByHash<([u8; 32], u32), PendingOsrReady<'a>, Alloc<'a>>,
-    settle_blocked: &mut ByHash<[u8; 32], [u8; 32], Alloc<'a>>,
-    effects: &mut Vec<JitEffect, Alloc<'a>>,
-    follow_effects: &mut Vec<JitEffect, Alloc<'a>>,
-    new_spec_jobs: &mut Covariant<'a, CapVec<(run_parent::PooledJob, u64)>>,
-    new_cached_ready: &mut Covariant<'a, CapVec<[u8; 32]>>,
     alloc: Alloc<'a>,
 ) -> Result<(), LoopError>
 where
@@ -6464,6 +6484,63 @@ where
     P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
     D: JitDock,
 {
+    let now_ns = match turn {
+        Turn::Drain(now) => now,
+        Turn::Refill => {
+            if !state.open {
+                return Ok(());
+            }
+            let Some(frontier) = state.wave.as_mut() else { return Ok(()) };
+            let limit = frontier.limit(jit_config);
+            for _ in 0..jit_config.compile_workers {
+                // Each parent may spend the last permit. Keep the rest
+                // queued until demand or confirmed execution earns more.
+                if !lazy.can_prefetch_wave(limit) {
+                    break;
+                }
+                let cached_start = state.new_cached_ready.len();
+                let front = pool.shared_front();
+                let depth = if let Some(job) = state.replay.as_mut().and_then(|prior| {
+                    prior.next(lazy, needs, limit, shared, &mut state.new_cached_ready)
+                }) {
+                    with alloc = alloc { state.new_spec_jobs.push((job, 0)) };
+                    1
+                } else if state.new_cached_ready.len() != cached_start {
+                    1
+                } else {
+                    let Some((parent, depth)) = frontier.next_parent(limit) else { break };
+                    lazy.prefetch_wave(
+                        parent, depth, &*tier_table, limit, shared, front, frontier,
+                        &mut state.new_spec_jobs, &mut state.new_cached_ready,
+                    );
+                    depth
+                };
+                for &sym in &state.new_cached_ready.as_slice()[cached_start..] {
+                    frontier.ready(sym, depth);
+                }
+                let world = pool.world_image();
+                while let Some((job, _)) = state.new_spec_jobs.pop() {
+                    // Only a blocked probe's resume may release its waiters.
+                    if state.sched.is_compile_active(TIERED_RUN_ID, RunSymbol(job.symbol)) {
+                        lazy.abandon_pooled_symbol(job.symbol).map_err(LoopError::Parent)?;
+                    } else if frontier.enqueue(job.symbol, depth, Locality::of(&job, world.as_ref(), front)) {
+                        state.pending_compile_jobs.insert(job.symbol, job);
+                    } else if !state.pending_compile_jobs.contains_key(&job.symbol) {
+                        lazy.abandon_pooled_symbol(job.symbol).map_err(LoopError::Parent)?;
+                    }
+                }
+            }
+            let refill_now = nanos_of(child.now());
+            frontier.dispatch(jit_config, &mut state.sched, TIERED_RUN_ID, refill_now, &mut state.effects)
+                .map_err(|(sym, why)| jit_sched_error(sym, why, shared))?;
+            refill_now
+        }
+    };
+    let TieredState {
+        sched, open, served, out_flush, tier_up_seq, wave, pending_compile_jobs,
+        pending_tier_up_jobs, pending_osr_ready, settle_blocked, effects, follow_effects,
+        new_spec_jobs, new_cached_ready, ..
+    } = state;
     let elapsed_ms_of = |at: Duration| u64::try_from(at.saturating_sub(run_start).as_millis()).unwrap_or(u64::MAX);
     loop {
         while !effects.is_empty() {
@@ -6820,7 +6897,7 @@ fn drive_tiered_with_live<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D>(
     dock: &mut D,
     shared: SharedAlloc<'static>,
     startup_spec_jobs: &mut Covariant<'a, CapVec<(run_parent::PooledJob, u64)>>,
-    mut wave: Option<ReachableWave<'a>>,
+    wave: Option<ReachableWave<'a>>,
     tier_table: &mut SymbolTierTable<'id, 't>,
     brand_alloc: &BrandedAlloc<'id, Alloc<'_>>,
     opt_cas_keys: &mut Covariant<'a, CapVec<(CasKey, CasKey)>>,
@@ -6837,142 +6914,75 @@ where
     P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
     D: JitDock,
 {
-    let mut sched = JitScheduler::new(jit_config, alloc).map_err(|_| LoopError::Parent(ParentError::NothingAsked))?;
+    let sched = JitScheduler::new(jit_config, alloc).map_err(|_| LoopError::Parent(ParentError::NothingAsked))?;
     let run_start = child.now();
     let elapsed_ms_of = |at: Duration| u64::try_from(at.saturating_sub(run_start).as_millis()).unwrap_or(u64::MAX);
     let total_workers = u16::try_from(jit_config.compile_workers.saturating_add(jit_config.tier_up_workers))
         .unwrap_or(u16::MAX);
     dock.set_total_workers(total_workers);
-    let mut open = true;
-    let mut served = 0u64;
     let mut torn = None;
     let mut relay = Relay::new(bounds.grace);
-    let mut out_flush = OutFlush::new();
-    let mut tier_up_seq = 1u64;
 
-    let mut pending_compile_jobs: PendingCompiles<'a> = ByHash::new_in(alloc);
-    let mut pending_tier_up_jobs: ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>> = ByHash::new_in(alloc);
-    let mut pending_osr_ready: ByHash<([u8; 32], u32), PendingOsrReady<'a>, Alloc<'a>> = ByHash::new_in(alloc);
-    let mut settle_blocked: ByHash<[u8; 32], [u8; 32], Alloc<'a>> = ByHash::new_in(alloc);
-    // JitScheduler writes directly into its allocator-backed effect buffers.
-    let mut effects = Vec::new_in(alloc);
-    let mut follow_effects = Vec::new_in(alloc);
-    let mut new_spec_jobs = Covariant::new(CapVec::new(), alloc);
-    let mut new_cached_ready = Covariant::new(CapVec::new(), alloc);
-    let mut replay = needs.replay.take();
+    let mut state = TieredState {
+        sched,
+        open: true,
+        served: 0,
+        out_flush: OutFlush::new(),
+        tier_up_seq: 1,
+        wave,
+        replay: needs.replay.take(),
+        pending_compile_jobs: ByHash::new_in(alloc),
+        pending_tier_up_jobs: ByHash::new_in(alloc),
+        pending_osr_ready: ByHash::new_in(alloc),
+        settle_blocked: ByHash::new_in(alloc),
+        effects: GuardedVec::new_in(alloc),
+        follow_effects: GuardedVec::new_in(alloc),
+        new_spec_jobs: Covariant::new(CapVec::new(), alloc),
+        new_cached_ready: Covariant::new(CapVec::new(), alloc),
+    };
 
-    out_flush.queue_ahead(ahead, out)?;
+    state.out_flush.queue_ahead(ahead, out)?;
 
-    macro_rules! drain_effects {
-        ($now_ns:expr) => {
-            drain_tiered_effects(
-                $now_ns,
-                run_start,
-                &mut child,
-                bounds,
-                needs,
-                lazy,
-                out,
-                lent,
-                isa,
-                machine,
-                jit_config,
-                pool,
-                dock,
-                shared,
-                tier_table,
-                brand_alloc,
-                opt_cas_keys,
-                blzlir_cas_keys,
-                &mut sched,
-                &mut open,
-                &mut served,
-                &mut out_flush,
-                &mut tier_up_seq,
-                &mut wave,
-                &mut pending_compile_jobs,
-                &mut pending_tier_up_jobs,
-                &mut pending_osr_ready,
-                &mut settle_blocked,
-                &mut effects,
-                &mut follow_effects,
-                &mut new_spec_jobs,
-                &mut new_cached_ready,
-                alloc,
-            )?;
-        };
-    }
-
-    // Run before the first guest poll for an already placed entry, and
-    // after processing each batch of traps so demand always gets first pick.
-    macro_rules! refill_wave {
-        () => {
-            if let Some(frontier) = wave.as_mut().filter(|_| open) {
-                let limit = frontier.limit(jit_config);
-                for _ in 0..jit_config.compile_workers {
-                    // Each parent may spend the last permit. Keep the rest
-                    // queued until demand or confirmed execution earns more.
-                    if !lazy.can_prefetch_wave(limit) {
-                        break;
-                    }
-                    let cached_start = new_cached_ready.len();
-                    let front = pool.shared_front();
-                    let depth = if let Some(job) = replay.as_mut().and_then(|prior| {
-                        prior.next(lazy, needs, limit, shared, &mut new_cached_ready)
-                    }) {
-                        with alloc = alloc { new_spec_jobs.push((job, 0)) };
-                        1
-                    } else if new_cached_ready.len() != cached_start {
-                        1
-                    } else {
-                        let Some((parent, depth)) = frontier.next_parent(limit) else { break };
-                        lazy.prefetch_wave(
-                            parent, depth, &*tier_table, limit, shared, front, frontier,
-                            &mut new_spec_jobs, &mut new_cached_ready,
-                        );
-                        depth
-                    };
-                    for &sym in &new_cached_ready.as_slice()[cached_start..] {
-                        frontier.ready(sym, depth);
-                    }
-                    let world = pool.world_image();
-                    while let Some((job, _)) = new_spec_jobs.pop() {
-                        // Only a blocked probe's resume may release its waiters.
-                        if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(job.symbol)) {
-                            lazy.abandon_pooled_symbol(job.symbol).map_err(LoopError::Parent)?;
-                        } else if frontier.enqueue(job.symbol, depth, Locality::of(&job, world.as_ref(), front)) {
-                            pending_compile_jobs.insert(job.symbol, job);
-                        } else if !pending_compile_jobs.contains_key(&job.symbol) {
-                            lazy.abandon_pooled_symbol(job.symbol).map_err(LoopError::Parent)?;
-                        }
-                    }
-                }
-                let refill_now = nanos_of(child.now());
-                frontier.dispatch(jit_config, &mut sched, TIERED_RUN_ID, refill_now, &mut effects)
-                    .map_err(|(sym, why)| jit_sched_error(sym, why, shared))?;
-                drain_effects!(refill_now);
-            }
-        };
-    }
+    // Refill before the first guest poll for an already placed entry, then
+    // after each batch of traps so demand always gets first pick.
+    let advance = |turn: Turn, state: &mut TieredState<'a, 't>, child: &mut C,
+                   needs: &mut Needs<'a>,
+                   lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+                   out: &mut WireOut<Alloc<'a>>, pool: &mut P, dock: &mut D,
+                   tier_table: &mut SymbolTierTable<'id, 't>,
+                   opt_cas_keys: &mut Covariant<'a, CapVec<(CasKey, CasKey)>>,
+                   blzlir_cas_keys: &mut Covariant<'a, CapVec<CasKey>>| -> Result<(), LoopError> {
+        drain_tiered_effects(
+            turn, state, run_start, child, bounds, needs, lazy, out, lent, isa, machine,
+            jit_config, pool, dock, shared, tier_table, brand_alloc, opt_cas_keys,
+            blzlir_cas_keys, alloc,
+        )
+    };
 
     let mut recheck_guest = false;
     // Keep each owned job in the same pending table as demand. A trap on
     // a queued row upgrades Lazy's flight and consumes this exact job.
     let boot_now = nanos_of(child.now());
-    if let Some(frontier) = wave.as_mut() {
+    if let Some(frontier) = state.wave.as_mut() {
         // Main is the sole bootstrap job, dispatched before any speculation.
         while let Some((job, _)) = startup_spec_jobs.pop() {
             let locality = Locality::of(&job, pool.world_image().as_ref(), pool.shared_front());
             if frontier.enqueue(job.symbol, 0, locality) {
-                pending_compile_jobs.insert(job.symbol, job);
+                state.pending_compile_jobs.insert(job.symbol, job);
             }
         }
-        frontier.dispatch(jit_config, &mut sched, TIERED_RUN_ID, boot_now, &mut effects)
+        frontier.dispatch(jit_config, &mut state.sched, TIERED_RUN_ID, boot_now, &mut state.effects)
             .map_err(|(sym, why)| jit_sched_error(sym, why, shared))?;
-        drain_effects!(boot_now);
-        refill_wave!();
+        advance(
+            Turn::Drain(boot_now), &mut state, &mut child, needs, lazy, out, pool,
+            dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+        )?;
+        advance(
+            Turn::Refill, &mut state, &mut child, needs, lazy, out, pool,
+            dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+        )?;
     } else {
-        enqueue_speculative(startup_spec_jobs, &mut pending_compile_jobs, &mut sched, boot_now, &mut effects, shared)?;
+        enqueue_speculative(startup_spec_jobs, &mut state.pending_compile_jobs, &mut state.sched, boot_now, &mut state.effects, shared)?;
     }
 
     // A verified Today image already accounts for all other slots. Recheck
@@ -6984,8 +6994,8 @@ where
             request_tier_up(
                 sym, TierUpTrigger::Overlay(&mut accepted), boot_now, needs, lazy, pool.blzlir_cache(), shared,
                 tier_table, brand_alloc, opt_cas_keys, blzlir_cas_keys,
-                &mut pending_tier_up_jobs, &mut sched, &mut out_flush, out,
-                &mut tier_up_seq, &mut effects, alloc,
+                &mut state.pending_tier_up_jobs, &mut state.sched, &mut state.out_flush, out,
+                &mut state.tier_up_seq, &mut state.effects, alloc,
             )?;
         }
         tier_table.overlay = Some(accepted);
@@ -7011,12 +7021,15 @@ where
                 cand.symbol, TierUpTrigger::Proactive(cand.weight), boot_now,
                 needs, lazy, pool.blzlir_cache(), shared,
                 tier_table, brand_alloc, opt_cas_keys, blzlir_cas_keys,
-                &mut pending_tier_up_jobs, &mut sched, &mut out_flush, out,
-                &mut tier_up_seq, &mut effects, alloc,
+                &mut state.pending_tier_up_jobs, &mut state.sched, &mut state.out_flush, out,
+                &mut state.tier_up_seq, &mut state.effects, alloc,
             )?;
         }
     }
-    drain_effects!(boot_now);
+    advance(
+        Turn::Drain(boot_now), &mut state, &mut child, needs, lazy, out, pool,
+        dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+    )?;
 
     loop {
         // 1. Relay any pending proc-macro runner requests from Tier-0 / Tier-1 worker threads.
@@ -7027,8 +7040,8 @@ where
 
         // Bound a cold turn even if producers continuously refill the channel.
         // Completion installs all declared edges before we walk them below.
-        let prefetch_limit = if wave.is_some() { 0 } else { jit_config.max_speculative_queued };
-        let mut remaining = if wave.is_some() { jit_config.compile_workers } else { u32::MAX };
+        let prefetch_limit = if state.wave.is_some() { 0 } else { jit_config.max_speculative_queued };
+        let mut remaining = if state.wave.is_some() { jit_config.compile_workers } else { u32::MAX };
         while remaining > 0 {
             let Some(done) = pool.try_recv_compile()? else { break };
             remaining -= 1;
@@ -7045,12 +7058,12 @@ where
                             tier_table.weights(),
                             prefetch_limit,
                             shared,
-                            &mut new_spec_jobs,
-                            &mut new_cached_ready,
+                            &mut state.new_spec_jobs,
+                            &mut state.new_cached_ready,
                         )
                         .map_err(LoopError::Parent)?;
                     if finished {
-                        if let (Some(frontier), Some(calls)) = (wave.as_mut(), made.wave_calls) {
+                        if let (Some(frontier), Some(calls)) = (state.wave.as_mut(), made.wave_calls) {
                             frontier.record_calls(done.symbol, calls);
                         }
                         tier_table.record_fast_compiled(brand_alloc, done.symbol);
@@ -7066,8 +7079,8 @@ where
                             tier_table.weights(),
                             prefetch_limit,
                             shared,
-                            &mut new_spec_jobs,
-                            &mut new_cached_ready,
+                            &mut state.new_spec_jobs,
+                            &mut state.new_cached_ready,
                         )
                         .map_err(LoopError::Parent)?
                 }
@@ -7078,11 +7091,11 @@ where
                     false
                 }
             };
-            if let Some(frontier) = wave.as_mut() {
+            if let Some(frontier) = state.wave.as_mut() {
                 frontier.finished(done.worker, done.symbol, ok);
             }
             dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Jit, ok, elapsed_ms_of(now));
-            let sched_err = sched
+            let sched_err = state.sched
                 .step(
                     JitEvent::CompileFinished {
                         worker: done.worker,
@@ -7091,7 +7104,7 @@ where
                         ok,
                         now: now_ns,
                     },
-                    &mut effects,
+                    &mut state.effects,
                 )
                 .err();
             if let Some(err) = fatal_demand {
@@ -7100,7 +7113,10 @@ where
             if let Some(err) = sched_err {
                 return Err(jit_sched_error(done.symbol, err, shared));
             }
-            drain_effects!(now_ns);
+            advance(
+                Turn::Drain(now_ns), &mut state, &mut child, needs, lazy, out, pool,
+                dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+            )?;
         }
 
         // 3. Drain ALL completed Tier-1 opt optimizations non-blockingly and persist to CAS.
@@ -7109,7 +7125,7 @@ where
                 done, needs, lazy, pool.blzlir_cache(), tier_table, brand_alloc, opt_cas_keys,
             );
             dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Opt, ok, elapsed_ms_of(now));
-            sched
+            state.sched
                 .step(
                     JitEvent::TierUpFinished {
                         worker: done.worker,
@@ -7118,25 +7134,31 @@ where
                         ok,
                         now: now_ns,
                     },
-                    &mut effects,
+                    &mut state.effects,
                 )
                 .map_err(|err| jit_sched_error(done.symbol, err, shared))?;
-            drain_effects!(now_ns);
+            advance(
+                Turn::Drain(now_ns), &mut state, &mut child, needs, lazy, out, pool,
+                dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+            )?;
         }
 
         // 4. Advance `JitScheduler` deadline clock (Rule 18 bounded demand wait) and poll live
         //    hot-reload file watcher (`blaze run --live` / `--hot`).
-        sched
-            .step(JitEvent::Tick { now: now_ns }, &mut effects)
+        state.sched
+            .step(JitEvent::Tick { now: now_ns }, &mut state.effects)
             .map_err(|err| jit_sched_error([0; 32], err, shared))?;
-        drain_effects!(now_ns);
+        advance(
+            Turn::Drain(now_ns), &mut state, &mut child, needs, lazy, out, pool,
+            dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+        )?;
         if let Some(driver) = live_reload.as_mut() {
             let live = &mut *driver.session;
             let live_cx = driver.cx;
             let live_err = driver.err;
-            if open {
-                out_flush.compact(out);
-                live.sync_published_slots(needs, out, &mut tier_up_seq)
+            if state.open {
+                state.out_flush.compact(out);
+                live.sync_published_slots(needs, out, &mut state.tier_up_seq)
                     .map_err(|why| tiered_jit_error([0; 32], why, shared))?;
             } else {
                 live.defer_pending();
@@ -7145,7 +7167,7 @@ where
                 Ok(Some(batch)) if !batch.paths.is_empty() => {
                     match live.inspect_batch_changes(&batch) {
                         Ok(edit) if edit.changed_fns.is_empty() => live.commit_unchanged(edit),
-                        Ok(edit) if !open => live.defer_edit(edit),
+                        Ok(edit) if !state.open => live.defer_edit(edit),
                         Ok(edit) => {
                             use crate::hot_reload::DiffOutcome;
                             let candidates = if let Some((path, name, _)) = edit.changed_fns.iter().find(|f| f.2) {
@@ -7175,7 +7197,7 @@ where
                                         }
                                     }
                                     match live.diff_and_emit_patch(
-                                        edit, &candidates, out, &mut tier_up_seq, now_ns.0, alloc,
+                                        edit, &candidates, out, &mut state.tier_up_seq, now_ns.0, alloc,
                                     ).map_err(|why| tiered_jit_error([0; 32], why, shared))? {
                                         DiffOutcome::Unchanged => {}
                                         DiffOutcome::Deferred => {
@@ -7190,7 +7212,7 @@ where
                                                     delivery.note_patch_record(candidate.record_id);
                                                 }
                                             }
-                                            if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, false)? {
+                                            if let FlushAct::Deadline(at) = state.out_flush.flush(&mut child, out, bounds, &mut state.open, false)? {
                                                 let killed = child.kill().map_err(LoopError::Child)?;
                                                 return Err(LoopError::Deadline { at, killed: killed.exit });
                                             }
@@ -7223,7 +7245,7 @@ where
             let _reaped = child.kill().map_err(LoopError::Child)?;
             return Ok(Ran {
                 status: 128u8.saturating_add(by.number()),
-                served,
+                served: state.served,
                 torn,
                 terminated: true,
             });
@@ -7237,14 +7259,14 @@ where
             RelayAct::Nothing => {}
             RelayAct::Kill => {
                 let killed = child.kill().map_err(LoopError::Child)?;
-                return Ok(Ran { status: status_of(killed.exit), served, torn, terminated: true });
+                return Ok(Ran { status: status_of(killed.exit), served: state.served, torn, terminated: true });
             }
             RelayAct::Forward => child.terminate().map_err(LoopError::Child)?,
         }
         let grace_end = relay.bound();
 
         // 6. Flush pending wire bytes through shared `run_loop::OutFlush` (Rule 30).
-        if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, true)? {
+        if let FlushAct::Deadline(at) = state.out_flush.flush(&mut child, out, bounds, &mut state.open, true)? {
             let killed = child.kill().map_err(LoopError::Child)?;
             return Err(LoopError::Deadline { at, killed: killed.exit });
         }
@@ -7252,22 +7274,22 @@ where
         // Disarm before poll. A consumed wake or a partial drain obliges
         // another turn, but always give a readable guest and exit a turn too.
         let woken = pool.wake_pipe().map_or(false, WakePipe::clear_if_armed);
-        if woken && wave.is_none() {
+        if woken && state.wave.is_none() {
             continue;
         }
         let immediate = woken || recheck_guest || remaining == 0
-            || wave.as_ref().map_or(false, |frontier| {
+            || state.wave.as_ref().map_or(false, |frontier| {
                 let available = lazy.can_prefetch_wave(frontier.limit(jit_config));
-                frontier.can_refill(jit_config, &sched, available)
-                    || (open && available && replay.as_ref().map_or(false, |prior| prior.pending(lazy)))
+                frontier.can_refill(jit_config, &state.sched, available)
+                    || (state.open && available && state.replay.as_ref().map_or(false, |prior| prior.pending(lazy)))
             });
         recheck_guest = false;
 
-        let write_bound = out_flush.write_bound(bounds.write);
+        let write_bound = state.out_flush.write_bound(bounds.write);
         let has_wake_pipe = pool.wake_pipe().is_some();
         let poll_tick = if live_reload.is_some() {
             bounds.tick.min(Duration::from_millis(25))
-        } else if sched.has_inflight() && !has_wake_pipe {
+        } else if state.sched.has_inflight() && !has_wake_pipe {
             bounds.tick.min(ACTIVE_POLL_TICK)
         } else {
             bounds.tick
@@ -7279,7 +7301,7 @@ where
                 let cur_ns = nanos_of(now);
                 Deadline::after(now, Duration::from_nanos(dl_ns.saturating_sub(cur_ns.0)))
             });
-        let demand_dl = sched.next_deadline().map_or(Deadline::NEVER, |dl| {
+        let demand_dl = state.sched.next_deadline().map_or(Deadline::NEVER, |dl| {
             let cur_ns = nanos_of(now);
             Deadline::after(now, Duration::from_nanos(dl.0.saturating_sub(cur_ns.0)))
         });
@@ -7292,16 +7314,16 @@ where
             .min(dock_dl)
             .min(live_dl);
 
-        if open {
+        if state.open {
             let mut try_recv = true;
             // Unix readiness skips poll entirely on an expired deadline.
             // recv_message tries a nonblocking read before checking it.
             let mut recv_deadline = if immediate { Deadline::PASSED } else { tick };
             let wake = pool.wake_pipe();
             let pty_fd = dock.pty_master_fd();
-            if !immediate && (wake.is_some() || pty_fd.is_some() || out_flush.has_pending(out)) {
+            if !immediate && (wake.is_some() || pty_fd.is_some() || state.out_flush.has_pending(out)) {
                 let polled = child
-                    .wait_ready_or_wake_fd(true, out_flush.has_pending(out), wake, pty_fd, tick)
+                    .wait_ready_or_wake_fd(true, state.out_flush.has_pending(out), wake, pty_fd, tick)
                     .map_err(LoopError::Child)?;
                 // A producer can write its byte after clear_if_armed drained
                 // the pipe and reset the flag. Re-arm a readable pipe so the
@@ -7323,7 +7345,7 @@ where
             if try_recv {
                 match child.recv_message(inbox, LONGEST_FRAME, recv_deadline) {
                     Ok(Message::Whole { .. }) => {
-                        out_flush.compact(out);
+                        state.out_flush.compact(out);
                         let msg_now_ns = nanos_of(child.now());
                         // Non-blocking FULL-inbox drain per turn: decode every whole frame in
                         // `inbox` with zero head-of-line blocking across child threads and zero
@@ -7342,14 +7364,14 @@ where
                                     if promoted {
                                         lazy.note_executed_speculative();
                                     }
-                                    if let Some(frontier) = wave.as_mut() {
+                                    if let Some(frontier) = state.wave.as_mut() {
                                         if needs.is_executed(&symbol.0) {
                                             frontier.ready(symbol.0, 0);
                                         }
                                     } else if promoted {
                                         lazy.prefetch_executed_symbol(
                                             symbol.0, table.weights(), jit_config.max_speculative_queued,
-                                            shared, &mut new_spec_jobs, &mut new_cached_ready,
+                                            shared, &mut state.new_spec_jobs, &mut state.new_cached_ready,
                                         );
                                     }
                                     Ok::<(), LoopError>(())
@@ -7374,15 +7396,15 @@ where
                                             sym, TierUpTrigger::Runtime(req.slot, pool.runtime_lowering()), msg_now_ns,
                                             needs, lazy, pool.blzlir_cache(), shared,
                                             tier_table, brand_alloc, opt_cas_keys, blzlir_cas_keys,
-                                            &mut pending_tier_up_jobs, &mut sched, &mut out_flush, out,
-                                            &mut tier_up_seq, &mut effects, alloc,
+                                            &mut state.pending_tier_up_jobs, &mut state.sched, &mut state.out_flush, out,
+                                            &mut state.tier_up_seq, &mut state.effects, alloc,
                                         )?;
                                     }
                                     TierUpUp::OsrRequest { slot, symbol, header, loop_depth, urgency: _ } => {
                                         let sym = symbol.0;
                                         mark_executed(symbol, needs, tier_table)?;
                                         tier_table.record_heat(brand_alloc, sym, TIER_UP_CALL_THRESHOLD);
-                                        sched
+                                        state.sched
                                             .step(
                                                 JitEvent::RequestOsr {
                                                     run: TIERED_RUN_ID,
@@ -7392,12 +7414,12 @@ where
                                                     loop_depth,
                                                     now: msg_now_ns,
                                                 },
-                                                &mut effects,
+                                                &mut state.effects,
                                             )
                                             .map_err(|err| jit_sched_error(sym, err, shared))?;
                                     }
                                 }
-                                served = served.saturating_add(1);
+                                state.served = state.served.saturating_add(1);
                             } else if blaze_launch::wire::run::is_hot_patch_frame(item) {
                                 let (_, reply) = blaze_launch::wire::run::HotPatchUp::decode(item)
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
@@ -7406,7 +7428,7 @@ where
                                     driver.err.line(driver.cx, format_args!("[blaze live] {status_line}"))
                                         .map_err(|why| tiered_jit_error([0; 32], why, shared))?;
                                 }
-                                served = served.saturating_add(1);
+                                state.served = state.served.saturating_add(1);
                             } else {
                                 let (_, up) = Up::decode(item)
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
@@ -7422,18 +7444,18 @@ where
                                         needs.observe_demand(sym);
                                         if needs.try_answer_settled(need, out).map_err(LoopError::Parent)? {
                                             lazy.note_need_rpc();
-                                            out_flush.flush(&mut child, out, bounds, &mut open, false)?;
-                                            if let Some(frontier) = wave.as_mut() {
+                                            state.out_flush.flush(&mut child, out, bounds, &mut state.open, false)?;
+                                            if let Some(frontier) = state.wave.as_mut() {
                                                 if needs.is_executed(&sym.0) {
                                                     frontier.ready(sym.0, 0);
                                                 }
                                             } else {
                                                 lazy.prefetch_executed_symbol(
                                                     sym.0, tier_table.weights(), jit_config.max_speculative_queued,
-                                                    shared, &mut new_spec_jobs, &mut new_cached_ready,
+                                                    shared, &mut state.new_spec_jobs, &mut state.new_cached_ready,
                                                 );
                                             }
-                                            served = served.saturating_add(1);
+                                            state.served = state.served.saturating_add(1);
                                             dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
                                             if !dock.handles_jit_ui() {
                                                 lazy.watch().see(Step::Answers);
@@ -7449,33 +7471,33 @@ where
                                                 slot,
                                                 asked_at: msg_now_ns,
                                             };
-                                            if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym.0)) {
+                                            if state.sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym.0)) {
                                                 lazy.upgrade_in_flight_to_demand(sym.0);
-                                                if let Some(frontier) = wave.as_mut() {
+                                                if let Some(frontier) = state.wave.as_mut() {
                                                     // A second waiter can join a blocked probe
                                                     // before its symbol has a compile of its own.
                                                     if lazy.has_in_flight(sym.0) {
                                                         frontier.promote(sym.0);
                                                     }
                                                 }
-                                                sched
+                                                state.sched
                                                     .step(
                                                         JitEvent::DemandTrap {
                                                             run: TIERED_RUN_ID,
                                                             symbol: RunSymbol(sym.0),
                                                             waiter,
                                                         },
-                                                        &mut effects,
+                                                        &mut state.effects,
                                                     )
                                                     .map_err(|err| jit_sched_error(sym.0, err, shared))?;
                                             } else {
                                                 let lookup = lazy.begin_pooled_demand(&sym, shared)
                                                     .map_err(LoopError::Parent)?;
                                                 if let Some(target) = DemandTarget::stage(
-                                                    sym.0, lookup, &mut pending_compile_jobs, wave.as_mut(),
+                                                    sym.0, lookup, &mut state.pending_compile_jobs, state.wave.as_mut(),
                                                 ) {
                                                     target.schedule(
-                                                        &mut sched, RunSymbol(sym.0), Some(waiter), msg_now_ns, &mut effects, shared,
+                                                        &mut state.sched, RunSymbol(sym.0), Some(waiter), msg_now_ns, &mut state.effects, shared,
                                                     )?;
                                                 } else {
                                                     let clock = lazy.clock();
@@ -7494,18 +7516,18 @@ where
                                                     }
                                                     if answered {
                                                         lazy.note_need_rpc();
-                                                        out_flush.flush(&mut child, out, bounds, &mut open, false)?;
-                                                        if let Some(frontier) = wave.as_mut() {
+                                                        state.out_flush.flush(&mut child, out, bounds, &mut state.open, false)?;
+                                                        if let Some(frontier) = state.wave.as_mut() {
                                                             if needs.is_executed(&sym.0) {
                                                                 frontier.ready(sym.0, 0);
                                                             }
                                                         } else {
                                                             lazy.prefetch_last_served(
                                                                 tier_table.weights(), jit_config.max_speculative_queued,
-                                                                shared, &mut new_spec_jobs, &mut new_cached_ready,
+                                                                shared, &mut state.new_spec_jobs, &mut state.new_cached_ready,
                                                             );
                                                         }
-                                                        served = served.saturating_add(1);
+                                                        state.served = state.served.saturating_add(1);
                                                         if !lazy.image_sources().0.is_opt_served_on_first_need(&sym.0) {
                                                             tier_table.record_fast_compiled(brand_alloc, sym.0);
                                                         }
@@ -7525,18 +7547,21 @@ where
                                 }
                             }
                             taken = taken.saturating_add(len);
-                            drain_effects!(msg_now_ns);
+                            advance(
+                                Turn::Drain(msg_now_ns), &mut state, &mut child, needs, lazy, out, pool,
+                                dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+                            )?;
                         }
                         if taken > 0 {
                             let left = inbox.len().saturating_sub(taken);
                             inbox.copy_within(taken.., 0);
                             inbox.truncate(left);
                         }
-                        if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, false)? {
+                        if let FlushAct::Deadline(at) = state.out_flush.flush(&mut child, out, bounds, &mut state.open, false)? {
                             let killed = child.kill().map_err(LoopError::Child)?;
                             return Err(LoopError::Deadline { at, killed: killed.exit });
                         }
-                        if wave.is_none() {
+                        if state.wave.is_none() {
                             continue;
                         }
                         // A transport may return just one complete frame per
@@ -7544,20 +7569,20 @@ where
                         recheck_guest = true;
                     }
                     Ok(Message::Deadline) => {}
-                    Ok(Message::Closed) => open = false,
+                    Ok(Message::Closed) => state.open = false,
                     Err(RunError { fault: RunFault::Channel(ChannelError::Torn { have, want }), .. }) => {
                         torn = Some((have, want));
                         inbox.clear();
-                        open = false;
+                        state.open = false;
                     }
                     Err(error) => return Err(LoopError::Child(error)),
                 }
             }
-            if out_flush.has_pending(out) && wave.is_none() {
+            if state.out_flush.has_pending(out) && state.wave.is_none() {
                 continue;
             }
         }
-        let look = match open {
+        let look = match state.open {
             true => Deadline::PASSED,
             false => {
                 let wait_step = if dock.pty_master_fd().is_some() {
@@ -7574,11 +7599,11 @@ where
         child = match child.wait(look).map_err(LoopError::Child)? {
             Waited::Ended(ended) => {
                 // Wake parked workers before dropping any queued job payloads.
-                if let Some(frontier) = wave.as_mut() {
+                if let Some(frontier) = state.wave.as_mut() {
                     pool.request_stop();
                     frontier.cancel();
                 }
-                return Ok(Ran { status: status_of(ended.exit), served, torn, terminated: relay.forwarded() });
+                return Ok(Ran { status: status_of(ended.exit), served: state.served, torn, terminated: relay.forwarded() });
             }
             Waited::Running(running) => running,
         };
@@ -7588,7 +7613,10 @@ where
         }
         // All readable demands have claimed their slots and the guest is
         // still running. Only now may another speculative batch be handed off.
-        refill_wave!();
+        advance(
+            Turn::Refill, &mut state, &mut child, needs, lazy, out, pool,
+            dock, tier_table, opt_cas_keys, blzlir_cas_keys,
+        )?;
     }
 }
 
@@ -7743,10 +7771,10 @@ mod tests {
         buf
     }
 
-    fn encode_tier_up<'a>(slot: Slot, sym: [u8; 32], id: u64, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-        let mut buf = Vec::new_in(alloc);
+    fn encode_tier_up<'a>(slot: Slot, sym: [u8; 32], id: u64, alloc: Alloc<'a>) -> Scratch<'a, u8> {
+        let mut buf: Scratch<'_, u8> = with alloc = alloc { Scratch::new() };
         TierUpUp::Request(TierUpRequest { slot, symbol: WireSymbol(sym) })
-            .encode(id, &mut buf)
+            .encode_into(id, &mut (&mut *buf, alloc))
             .expect("encode TierUpUp::Request");
         buf
     }
@@ -7767,7 +7795,7 @@ mod tests {
         else {
             panic!("expected Today");
         };
-        let mut groups = Vec::new_in(alloc);
+        let mut groups = GuardedVec::new_in(alloc);
         groups.extend(today.groups());
         if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
             panic!("place_ahead: {err:?}");
@@ -7843,7 +7871,7 @@ mod tests {
         let var = |vars: &[(&str, &str)], name: &str| vars.iter().filter(|(n, _)| *n == name).map(|(_, v)| std::string::String::from(*v)).collect::<std::vec::Vec<_>>();
 
         let mut granted = [0u8; MOST_BYTES];
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &[], &mut granted, &frame, &mut vars).expect("a hosted start");
         for name in ["BLAZE_LAUNCH_WORKSPACE", blaze_launch::telemetry::VAR, "BLAZE_LAUNCH_EXPLORE"] {
             assert!(var(&vars, name).is_empty(), "inherited {name}");
@@ -7852,18 +7880,18 @@ mod tests {
         assert_eq!(var(&vars, "BLAZE_LAUNCH_ENTRY"), ["hosted:00"], "the command's own entry variable was kept");
 
         let mut granted = [0u8; MOST_BYTES];
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
         let given = [("out", "whole")];
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &given, &mut granted, &frame, &mut vars).expect("a hosted start");
         assert_eq!(var(&vars, grants::VAR).len(), 1);
         assert!(var(&vars, grants::VAR)[0].contains("out"), "the grant's name is not in the value: {:?}", var(&vars, grants::VAR));
 
         let mut granted = [0u8; MOST_BYTES];
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &[], &mut granted, &frame, &mut vars).expect("a c-main start");
         assert!(var(&vars, grants::VAR).is_empty(), "a c-main program was given a grants variable");
         let mut granted = [0u8; MOST_BYTES];
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         match start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, &frame, &mut vars) {
             Err(OwnError::GrantsNotHosted { count: 1, form: EntryForm::CMain }) => {}
             Err(other) => panic!("a grant for a c-main program was refused otherwise: {other:?}"),
@@ -7910,8 +7938,8 @@ mod tests {
     fn explore_opens_only_when_requested_and_refuses_without_telemetry() {
         use blaze_run::viewer::OpenExplore;
         let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
-        fn var<'a, 'f>(vars: &[(&str, &'a str)], name: &str, frame: &'f Frame) -> Vec<&'a str, &'f Frame> {
-            let mut out = Vec::new_in(frame);
+        fn var<'a, 'f>(vars: &[(&str, &'a str)], name: &str, frame: &'f Frame) -> GuardedVec<'f, &'a str> {
+            let mut out = GuardedVec::new_in(Alloc::of(frame));
             for &(n, v) in vars {
                 if n == name {
                     out.push(v);
@@ -7921,17 +7949,17 @@ mod tests {
         }
 
         let sample = bstd::mem::format_in!(&frame, "/h/{}/app.telem", blaze_paths::home::RUN);
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         explore_env(OpenExplore::No, Telemetry::On(sample.as_str()), &mut vars).expect("default run");
         assert_eq!(var(&vars, blaze_launch::telemetry::VAR, &frame).as_slice(), [sample.as_str()]);
         assert!(var(&vars, "BLAZE_LAUNCH_EXPLORE", &frame).is_empty(), "default `blaze run` must not set BLAZE_LAUNCH_EXPLORE");
 
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         explore_env(OpenExplore::Open, Telemetry::On(sample.as_str()), &mut vars).expect("--open run");
         assert_eq!(var(&vars, blaze_launch::telemetry::VAR, &frame).as_slice(), [sample.as_str()]);
         assert_eq!(var(&vars, "BLAZE_LAUNCH_EXPLORE", &frame).as_slice(), ["1"]);
 
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         explore_env(OpenExplore::No, Telemetry::Restricted, &mut vars).expect("sandboxed run");
         assert!(vars.is_empty());
         let refusal = explore_env(OpenExplore::Open, Telemetry::Restricted, &mut vars).expect_err("sandboxed --open");
@@ -8217,7 +8245,7 @@ mod tests {
         let command = [("PATH", "/bin"), (crate::grant_spec::VAR, "1:all")];
         let cap_grants = [("fs", "ro:."), ("net", "example.com:443")];
         let mut granted = [0u8; MOST_BYTES];
-        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         // Capability grants must NOT be rejected by `start_env` on `EntryForm::Unit`.
         start_env(
             command.iter().copied(),
@@ -8739,7 +8767,7 @@ mod tests {
             let mut received = 0u64;
             let mut sum = 0u64;
             while received < JOBS {
-                while sent < JOBS && sent.saturating_sub(received) < (WORKERS as u64) * 2 {
+                while sent < JOBS && sent.saturating_sub(received) < u64::try_from(WORKERS).expect("worker count fits u64") * 2 {
                     let by = cx.until(pool_clock.deadline_after(crate::code_pool::INTERACTIVE_HAND_WAIT));
                     let handing = by.span("test: hand rapid compile job");
                     inbox.send(&handing, sent).expect("bounded OwnedChan::send must never drop a job");
@@ -8787,7 +8815,7 @@ mod tests {
         impl Origin for Publication<'_> {
             fn read(&mut self, object: &Object, at: u64, into: &mut [u8], _: u64) -> Result<usize, OriginError> {
                 let entry = self.0.iter().find(|entry| &entry.object == object).ok_or(OriginError::Missing)?;
-                let start = (at as usize).min(entry.bytes.len());
+                let start = usize::try_from(at).unwrap_or(usize::MAX).min(entry.bytes.len());
                 let end = start + into.len().min(entry.bytes.len() - start);
                 into[..end - start].copy_from_slice(&entry.bytes[start..end]);
                 Ok(end - start)
@@ -8899,15 +8927,15 @@ mod tests {
         let code = fleet_test_code_record(alloc);
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let code_address = CasKey(ContentId::of(OPT_CODE_REC_DOMAIN, code.as_slice()));
-        let mut snapshot = Vec::new_in(alloc);
+        let mut snapshot = GuardedVec::new_in(alloc);
         snapshot.extend_from_slice(b"BZFLPG02");
-        snapshot.extend_from_slice(&(pgo.len() as u32).to_le_bytes());
+        snapshot.extend_from_slice(&u32::try_from(pgo.len()).expect("PGO length fits u32").to_le_bytes());
         snapshot.extend_from_slice(&1u32.to_le_bytes());
         snapshot.extend_from_slice(&profile.0.0);
         snapshot.extend_from_slice(pgo);
         snapshot.extend_from_slice(&ptr.0.0);
         snapshot.extend_from_slice(&code_address.0.0);
-        snapshot.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        snapshot.extend_from_slice(&u32::try_from(code.len()).expect("code length fits u32").to_le_bytes());
         snapshot.extend_from_slice(code.as_slice());
 
         let mut stats = FleetJumpStartStats::default();
@@ -9078,7 +9106,7 @@ mod tests {
 
         const C_MAIN: u128 = 0x7100;
         const C_D1_BASE: u128 = 0x7200; // Keep the wide sibling range disjoint from descendants.
-        const C_D1_COUNT: usize = 61;
+        const C_D1_COUNT: u32 = 61;
         const C_GIANT: u128 = 0x7120; // larger than the old size gate
         const C_CACHED: u128 = 0x7130; // pre-cached in HomeCodeStore
         const C_BEHIND_0: u128 = 0x7131; // uncached callee behind C_CACHED
@@ -9106,7 +9134,7 @@ mod tests {
                 match parent {
                     C_MAIN => {
                         for i in 0..C_D1_COUNT {
-                            let id = C_D1_BASE + (i as u128);
+                            let id = C_D1_BASE + u128::from(i);
                             out.push(ItemKey(id), &name_of(id));
                         }
                         out.push(ItemKey(C_GIANT), &name_of(C_GIANT));
@@ -9170,7 +9198,7 @@ mod tests {
                 _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, SimFront, StoreD>, Chosen<'r, 'a>>,
             ) -> Result<(), LoopError> {
                 *self.compile_counts.entry(job.symbol).or_insert(0) += 1;
-                let delay = (((self.seed.wrapping_mul(13) ^ u64::from(job.symbol[0]) ^ u64::from(worker.0)) % 3) + 2) as u8;
+                let delay = u8::try_from(((self.seed.wrapping_mul(13) ^ u64::from(job.symbol[0]) ^ u64::from(worker.0)) % 3) + 2).expect("delay is 2..=4");
                 with alloc = self.in_flight.get().1 { self.in_flight.push((worker, job, delay)); }
                 if self.in_flight.len() > self.peak_in_flight {
                     self.peak_in_flight = self.in_flight.len();
@@ -9324,7 +9352,7 @@ mod tests {
             if replay_cold {
                 needs.replay = Some(run_parent::DemandReplay::new(&[sym_of(C_COLD)], alloc));
             }
-            let first_wave = C_D1_COUNT as u32 + 16 + u32::from(replay_cold);
+            let first_wave = C_D1_COUNT + 16 + u32::from(replay_cold);
             let stop = [Act::Await { answers: first_wave }, Act::Exit { after: ms(5), status: 0 }];
             let next = encode_need(sym_of(C_D2_0), 1, 2);
             let wrapper = encode_need(sym_of(C_CACHED), 1, 3);
@@ -9589,9 +9617,9 @@ mod tests {
                     table.record_promoted(
                         alloc,
                         sym,
-                        [i as u8; 32],
+                        [u8::try_from(i).expect("symbol index below 128"); 32],
                         if i % 12 == 0 { code_a } else { code_b },
-                        &[[i as u8; 32], sym],
+                        &[[u8::try_from(i).expect("symbol index below 128"); 32], sym],
                     );
                 }
             }
@@ -10212,7 +10240,7 @@ mod tests {
             }
             assert!(image_matches_opt(&view, &candidates, alloc, |_| unreachable!()).expect("ignore absent caller"));
             // A producer can seal a stale summary over otherwise valid slots.
-            let mut stale = Vec::new_in(alloc);
+            let mut stale = GuardedVec::new_in(alloc);
             stale.extend_from_slice(view.raw());
             let digest = view.header.opt_digest;
             let at = stale[..crate::boot_image::TABLE_START].windows(digest.len())
@@ -10330,11 +10358,12 @@ mod tests {
         needs.observe_demand(WireSymbol(sym_of(1)));
         needs.observe_demand(WireSymbol(sym_of(1)));
         assert_eq!(needs.confirmed_demand().as_slice(), &[sym_of(1)]);
-        let full = Vec::from_iter_in((0..run_parent::DEMAND_LIMIT).map(|i| sym_of(i as u128)), alloc);
+        let mut full = GuardedVec::with_capacity_in(run_parent::DEMAND_LIMIT, alloc);
+        full.extend((0..run_parent::DEMAND_LIMIT).map(|i| sym_of(u128::try_from(i).expect("demand index fits u128"))));
         hint.save(&lent, full.as_slice()).expect("save");
         let rows = hint.load(&lent).expect("load");
         assert_eq!(rows.len(), run_parent::DEMAND_LIMIT);
-        assert!(rows.iter().enumerate().all(|(i, s)| *s == sym_of(i as u128)));
+        assert!(rows.iter().enumerate().all(|(i, s)| *s == sym_of(u128::try_from(i).expect("demand index fits u128"))));
         assert!(DemandHint::target(ContentId([4; 32]), isa).load(&lent).is_none());
         assert!(DemandHint::target(shape, Isa { os: Os::Linux, ..isa }).load(&lent).is_none());
         assert!(DemandHint::target(shape, Isa { arch: blaze_emit::Arch::X86_64, ..isa }).load(&lent).is_none());
@@ -10390,7 +10419,7 @@ mod tests {
         // suffices because dispatch only hands tickets to idle workers.
         let config = JitConfig { max_speculative_queued: 1, ..JitConfig::new(4, 0, DEMAND_BOUND) };
         let mut sched = JitScheduler::new(config, alloc).expect("scheduler");
-        let mut effects = Vec::new_in(alloc);
+        let mut effects = GuardedVec::new_in(alloc);
         let mut pending = ByHash::new_in(alloc);
         for id in [6, 4, 3, 1, 5] {
             if id == 4 {

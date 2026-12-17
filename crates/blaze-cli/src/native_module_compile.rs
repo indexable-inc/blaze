@@ -9850,7 +9850,7 @@ mod tests {
             let is_spike = idx % 8 <= 1;
             let words = if is_spike { ROW_SPIKE_WORDS } else { WORDS_PER_ITEM };
             let res: Result<(usize, usize), (usize, usize)> = with_item_frame(&mut row_frame, |rf| {
-                let buf = rf.alloc_slice_fill_with(words, |j| (idx + j) as u64);
+                let buf = rf.alloc_slice_fill_with(words, |j| bstd::int::Cast::<usize, u64>::widen(idx + j));
                 let stats = (rf.used(), rf.committed());
                 if idx % 2 == 1 {
                     // Simulate early `?` / error return — guard must still reset & trim.
@@ -9911,7 +9911,7 @@ mod tests {
             let words = if is_spike { WORKER_SPIKE_WORDS } else { WORDS_PER_ITEM };
             let res: Result<(), ()> = with_worker_frame_batch(worker_frame.as_mut(), |wf| {
                 let wf = wf.expect("worker frame present");
-                let _ = wf.alloc_slice_fill_with(words, |j| (batch + j) as u64);
+                let _ = wf.alloc_slice_fill_with(words, |j| bstd::int::Cast::<usize, u64>::widen(batch + j));
                 if is_spike {
                     assert!(
                         wf.committed() > NATIVE_ASSEMBLE_WORKER_KEEP,

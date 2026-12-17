@@ -96,7 +96,7 @@ fn snapshot(moved: bool, view: View, previous: Option<&Snapshot>) -> Snapshot {
     lines.finding(manifest, crate::units::TOOLCHAIN_NAMED, 0, 4, Some(b"Cargo.toml"), b"core");
     lines.note(manifest, Class::Borrows, b"cannot check this borrow");
     for (i, head) in ["a::one", "a::two", "a::one"].into_iter().enumerate() {
-        let name = Name::new(Kind::Signature, ContentId([i as u8; 32]));
+        let name = Name::new(Kind::Signature, ContentId([u8::try_from(i).expect("fixture id fits u8"); 32]));
         lines.note(name, Class::Head, crate::engine_head_notes::seed_words(head, "missing type", frame).as_bytes());
     }
     let mut fresh = shown(view, frame);
@@ -199,7 +199,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut staged = committed.clone();
     let mut writers = [edited.publication.iter().peekable(), first.publication.iter().peekable()];
     while writers.iter_mut().any(|w| w.peek().is_some()) {
-        let preferred = tape.below(2, "next writer") as usize;
+        let preferred = tape.index(2, "next writer");
         let at = if writers[preferred].peek().is_some() { preferred } else { 1 - preferred };
         staged.apply(writers[at].next().unwrap());
         if tape.coin("commit prefix") {
@@ -230,7 +230,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let io = Io::simulated(SimWorld::new(18, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).unwrap();
     let mut restored = shown(view, cx.frame());
-    let mut writer = ShortWriter { bytes: Bytes::new(), limit: 1 + tape.below(13, "accepted prefix") as usize };
+    let mut writer = ShortWriter { bytes: Bytes::new(), limit: 1 + tape.index(13, "accepted prefix") };
     let mut bulk_calls = 0;
     let tally = stored.replay(&mut restored, cx.frame(), |bytes| {
         bulk_calls += 1;

@@ -596,12 +596,12 @@ pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_
 /// one of those names is left out: the parent's word is the run's). `grants` is
 /// `BLAZE_LAUNCH_GRANTS`'s value (blaze-launch grants.rs `format`), set for a HOSTED entry
 /// alone, even when empty; `None` for any other form, so the variable is not set.
-pub(crate) fn launch_env<'e, A: Allocator>(
+pub(crate) fn launch_env<'e>(
     env: impl Iterator<Item = (&'e str, &'e str)>,
     store: &'e str,
     entry: &'e str,
     grants: Option<&'e str>,
-    out: &mut Vec<(&'e str, &'e str), A>,
+    out: &mut blaze_run::guarded::GuardedVec<'_, (&'e str, &'e str)>,
 ) {
     // BLAZE_LAUNCH_NATIVE, BLAZE_LAUNCH_IMAGE, BLAZE_LAUNCH_IMAGE_DIGEST and BLAZE_LAUNCH_TELEMETRY
     // are the parent's word alone: one of the command's own is never passed on.
@@ -5657,11 +5657,15 @@ impl<'a> Needs<'a> {
     /// Traps arrive before workers finish. Filter failed probes at exit and
     /// fill any remaining space with inherited startup rows in list order.
     /// A large closed prefix must never crowd out this run's actual demands.
-    pub(crate) fn confirmed_demand(&self) -> Vec<[u8; 32], Alloc<'a>> {
+    pub(crate) fn confirmed_demand(&self) -> CapScratch<'a, [u8; 32]> {
         let executed = self.demand_order.iter().filter(|s| self.is_executed(s)).copied();
         let inherited = self.first.groups().take(self.placed).map(|g| g.code.symbol.0)
             .filter(|s| !self.demand_seen.contains_key(s));
-        Vec::from_iter_in(executed.chain(inherited).take(DEMAND_LIMIT), self.alloc)
+        with alloc = self.alloc {
+            let mut order = CapScratch::new();
+            order.extend_from_iter(executed.chain(inherited).take(DEMAND_LIMIT));
+            order
+        }
     }
 
     pub(crate) fn new(alloc: Alloc<'a>) -> Needs<'a> {
@@ -6757,7 +6761,7 @@ fn demand_frontier_caps_unique_traps_in_arrival_order() {
     let mut needs = Needs::new(blaze_own::testing::heap().alloc());
     let symbol = |id: usize| {
         let mut bytes = [0; 32];
-        bytes[..8].copy_from_slice(&(id as u64).to_le_bytes());
+        bytes[..8].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(id).to_le_bytes());
         Symbol(bytes)
     };
     for id in (0..=DEMAND_LIMIT).rev() {
@@ -6774,7 +6778,7 @@ fn demand_frontier_caps_unique_traps_in_arrival_order() {
 fn opt_publication_requires_walk_rows_for_every_function_target() {
     use blaze_code::record::{Target, Word};
     use blaze_ladder::symbols::fn_symbol_of_name;
-    use blaze_tier::record::{DeclaredKind, DeclaredRow, Emitted, encode, seal};
+    use blaze_tier::record::{DeclaredKind, DeclaredRow, Emitted, encoded, seal};
 
     let frame = bstd::mem::Frame::with_reserve(1 << 17, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
@@ -6803,12 +6807,11 @@ fn opt_publication_requires_walk_rows_for_every_function_target() {
             record.text.extend_from_slice(name);
         }
     }
-    let mut bytes = Vec::new_in(alloc);
-    encode(&seal(record).expect("both function targets have declared instance metadata"), &mut bytes);
+    let bytes = encoded(&seal(record).expect("both function targets have declared instance metadata"), alloc);
 
     let mut walk = Walk::new_in(alloc);
     walk.root::<RunError>((ItemKey(1), &names[0]), MOST_WALKED).expect("root the first target");
-    let proof = blaze_tier::record::read(&bytes).expect("sealed record").verified_bytes();
+    let proof = blaze_tier::record::read(bytes.as_slice()).expect("sealed record").verified_bytes();
     assert!(walk.row_of(&targets[0]).is_some());
     assert!(walk.row_of(&targets[1]).is_none());
     assert!(
@@ -6921,7 +6924,7 @@ mod bytes_tests;
 fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_certificate() {
     use blaze_code::record::{PositionField, PositionPart, PositionRow};
     use blaze_ladder::seam::PositionGap;
-    use blaze_tier::record::{Emitted, RecordView, encode, read as read_record, seal};
+    use blaze_tier::record::{Emitted, RecordView, encoded, read as read_record, seal};
 
     const FUNCTION: Symbol = Symbol([1; 32]);
     const STATIC: Symbol = Symbol([2; 32]);
@@ -6937,9 +6940,8 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
         record.position_slots.push(line);
         record.position_slots.push(PositionRow { at: 4, field: PositionField::Col, ..line });
     }
-    let mut bytes = Vec::new_in(alloc);
-    encode(&seal(record).expect("two four-byte slots"), &mut bytes);
-    let view = read_record(&bytes).expect("sealed record");
+    let bytes = encoded(&seal(record).expect("two four-byte slots"), alloc);
+    let view = read_record(bytes.as_slice()).expect("sealed record");
 
     struct FromSource<'r> {
         view: RecordView<'r>,
@@ -6983,7 +6985,7 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
         }
         found
     };
-    let positioned_record = RecordId(blaze_blake3::hash(&bytes));
+    let positioned_record = RecordId(blaze_blake3::hash(bytes.as_slice()));
     let other_row = Row { symbol: OTHER, key: CodeKey(blaze_ids::ContentId(OTHER.0)), record: RecordId(OTHER.0) };
     let function_row = Row { symbol: FUNCTION, key: CodeKey(blaze_ids::ContentId(FUNCTION.0)), record: positioned_record };
     use start_list::Line;

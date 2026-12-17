@@ -622,7 +622,7 @@ pub(crate) struct NamesStage<'f> {
     /// Pending `BSD1` semantic dependency-prefix CAS puts for entered member `CrateScope` tasks,
     /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
     /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
-    semantic_deps_pending: Vec<(Key, Vec<u8, Global>), Global>,
+    semantic_deps_pending: std::vec::Vec<(Key, std::vec::Vec<u8>)>,
     sidecars: NamesSidecars<'f>,
 }
 
@@ -751,7 +751,7 @@ pub(crate) struct OracleCrate {
     pub(crate) links: OracleLinks,
     /// Each disagreement kept (decide.rs keeps a crate's first 8 cells; agree.rs stops at its
     /// first), as a line naming the crate, module, namespace, name and both answers.
-    pub(crate) lines: blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    pub(crate) lines: std::vec::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>,
     /// `--block-scopes=bodies` (D189): the crate's block-scopes differential, summed; `None`
     /// without the flag.
     pub(crate) blocks: Option<blaze_scope::body_scope::BlocksTally>,
@@ -862,7 +862,7 @@ impl<'f> NamesStage<'f> {
                 }
             }
         }
-        NamesStage { names: Some(names), crate_names, dispatch_ranks: Vec::new_in(Global), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), live, closed, global_pending: Vec::new_in(Global), target: None, failed_out: work::failed_out(), made: Vec::new_in(frame), results: blaze_build_script::guarded::GuardedVec::new_in(frame.arena().alloc()), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), sidecars: NamesSidecars { pending: BTreeMap::new_in(Global), keys: Vec::new_in(frame) } }
+        NamesStage { names: Some(names), crate_names, dispatch_ranks: Vec::new_in(Global), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), live, closed, global_pending: Vec::new_in(Global), target: None, failed_out: work::failed_out(), made: Vec::new_in(frame), results: blaze_build_script::guarded::GuardedVec::new_in(frame.arena().alloc()), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: std::vec::Vec::new(), sidecars: NamesSidecars { pending: BTreeMap::new_in(Global), keys: Vec::new_in(frame) } }
     }
 
     pub(crate) fn set_target(&mut self, triple: &str) {
@@ -1299,7 +1299,7 @@ impl<'f> NamesStage<'f> {
                         .map(|(k, _)| k);
                     let prev_snap = prev_scope_key.and_then(|_| phase_snap.as_ref().map(Share::share));
                     let worker_checkout = checkout.clone();
-                    running.push((i, scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx: &Cx| {
+                    let worker = scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx: &Cx| {
                         let _notice = notice;
                         let _checkout = worker_checkout.enter();
                         let began = clock.now();
@@ -1349,7 +1349,9 @@ impl<'f> NamesStage<'f> {
                         });
                         shown.end(board.now(clock));
                         Ok::<_, Infallible>((result, crate::engine_times::ns(began.since_start()), crate::engine_times::ns(clock.now().since_start()), cx.frame().committed().widen_to::<u64>()))
-                    }), at, script, macro_module, {
+                    });
+                    let handle = blaze_own::LinearGuard::new(worker, |worker| drop(worker.join(&cx)));
+                    running.push((i, handle, at, script, macro_module, {
                         #[cfg(test)] { end_tick }
                         #[cfg(not(test))] { () }
                     }));
@@ -1371,7 +1373,7 @@ impl<'f> NamesStage<'f> {
             for (i, handle, at, script, macro_module, _end_tick) in running {
                 let task = &tasks[i];
                 let name = task.planned.name;
-                match handle.join(&cx) {
+                match blaze_own::LinearGuard::dismiss(handle).join(&cx) {
                     Ok((result, start, end, committed)) => {
                         times.interval(name, start, end);
                         kahn.complete(i, start, end);
@@ -1914,12 +1916,12 @@ impl blaze_scope::task::Par for BodiesPar {
 pub(crate) struct D189Sidecar {
     pub(crate) held_bodies_key: ContentId,
     pub(crate) held_bodies_digest: ContentId,
-    pub(crate) held_bodies_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) held_bodies_bytes: std::vec::Vec<u8>,
     pub(crate) tree_record_key: ContentId,
     pub(crate) tree_record_digest: ContentId,
-    pub(crate) tree_record_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) tree_record_bytes: std::vec::Vec<u8>,
     pub(crate) effect_items_key: ContentId,
-    pub(crate) effect_items_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) effect_items_bytes: std::vec::Vec<u8>,
     pub(crate) held_count: u32,
 }
 
@@ -1953,12 +1955,9 @@ pub(crate) fn encode_d189_sidecar<'a>(
     let tree_record_digest = body_section_digest(BodySection::Tree, tree_slice);
     let effect_items_key = ContentId::of(EFFECT_ITEMS_DOMAIN, &items_rec);
 
-    let mut held_bodies_bytes = Vec::with_capacity_in(held_rec.len(), std::alloc::Global);
-    held_bodies_bytes.extend_from_slice(&held_rec);
-    let mut tree_record_bytes = Vec::with_capacity_in(tree_slice.len(), std::alloc::Global);
-    tree_record_bytes.extend_from_slice(tree_slice);
-    let mut effect_items_bytes = Vec::with_capacity_in(items_rec.len(), std::alloc::Global);
-    effect_items_bytes.extend_from_slice(&items_rec);
+    let held_bodies_bytes = held_rec.to_vec();
+    let tree_record_bytes = tree_slice.to_vec();
+    let effect_items_bytes = items_rec.to_vec();
 
     Some(D189Sidecar {
         held_bodies_key,
@@ -3124,11 +3123,11 @@ struct Finished<R> {
     /// D189 CAS sidecar blobs (`HeldBodiesRecord` `BZHB` v2, `TreeRecord` `BZMT` v5, and
     /// `MacroEffect`-enriched `ItemsRecord`) merged into `made.extras.records` so `engine_store`
     /// persists and `index_beside`-pins them atomically alongside `CrateScope`.
-    d189_extras: Vec<(ContentId, Vec<u8, std::alloc::Global>), std::alloc::Global>,
+    d189_extras: std::vec::Vec<(ContentId, std::vec::Vec<u8>)>,
     /// Member `CrateScope` `BSD1` semantic dependency-prefix record, written via `store.put` in
     /// [`NamesStage::put_semantic_deps`] (kept out of `d189_extras` so `CrateScope`'s
     /// `index_beside` remains a pure function of the record's bytes).
-    semantic_deps: Option<(Key, Vec<u8, std::alloc::Global>)>,
+    semantic_deps: Option<(Key, std::vec::Vec<u8>)>,
     /// Non-structural 128-bit Bloom masks for moved `ModNames`/`ModExports` cells (fed into
     /// `Buffer::cell_masks` in `NamesStage::file`).
     cell_masks: SVec<'static, (CellId, u128)>,
@@ -3156,7 +3155,7 @@ impl<'a> WorkerAnswer<'a> {
                     made.sidecars.sort_unstable_by_key(|(id, _)| *id);
                     made.sidecars.dedup_by_key(|(id, _)| *id);
                 }
-                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, split, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks, global })
+                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, split, head, oracle, found, d189_extras: std::vec::Vec::new(), semantic_deps, cell_masks, global })
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
@@ -3588,9 +3587,9 @@ struct NeedFile<'p> {
 /// module file a macro wrote (`cfg_if!`'s `mod unix;`, `mod $n;`), a data file of a computed
 /// path. At most `cap` ([`crate::engine_check::FOUND_CAP`], rule 18): past it
 /// [`EngineCheckError::FoundTooMany`] names the crate, the count and the first and last file.
-fn unoutlined<'p>(task: Name, krate: &str, resolved: &'p Resolved, outlined: &[Outlined<'_>], cap: usize, heap: SharedAlloc<'static>) -> Result<blaze_own::Vec<NeedFile<'p>, SharedAlloc<'static>>, EngineCheckError> {
+fn unoutlined<'p>(task: Name, krate: &str, resolved: &'p Resolved, outlined: &[Outlined<'_>], cap: usize, heap: SharedAlloc<'static>) -> Result<blaze_run::guarded::GuardedVec<'static, NeedFile<'p>>, EngineCheckError> {
     let (files, _, data) = resolved.checkout_reads();
-    let mut needed: blaze_own::Vec<NeedFile<'p>, SharedAlloc<'static>> = blaze_own::Vec::new_in(heap.clone());
+    let mut needed: blaze_run::guarded::GuardedVec<'static, NeedFile<'p>> = blaze_run::guarded::GuardedVec::new_in(heap.local());
     let mut count = 0u32;
     let mut last = None;
     let modules = files.iter().map(|path| (Name::new(Kind::Surface, Name::file(path.as_bytes()).subject), path.as_str()));
@@ -3864,7 +3863,7 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
         name, &record, parts.exports, parts.cells, parts.names, parts.items, d189.as_ref(),
         split.as_ref().map(|s| s.summary.api_digest), alloc, bump,
     )?;
-    let mut d189_extras = Vec::new_in(std::alloc::Global);
+    let mut d189_extras = std::vec::Vec::new();
     if let Some(sidecar) = d189 {
         d189_extras.reserve(3);
         d189_extras.push((sidecar.held_bodies_key, sidecar.held_bodies_bytes));
@@ -4224,7 +4223,7 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
     let mut direct_expr = with alloc = alloc { crate::guarded::Scratch::new() };
     pool.map(
         names.modules().len(),
-        || Vec::from_iter_in(names.modules().zip(0u32..).map(|(module, item_id)| {
+        || names.modules().zip(0u32..).map(|(module, item_id)| {
             // NamesRecord stores a u32 module count and at most u16::MAX
             // 32-byte keys in each encoded ancestor list.
             let byte_len = u32::try_from(core::mem::size_of_val(names.chain(module).unwrap_or(&[]))).unwrap_or(u32::MAX);
@@ -4232,7 +4231,7 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
                 item_id,
                 byte_start: 0, byte_len, weight: u64::from(byte_len).max(1),
             }
-        }), Global),
+        }).collect::<std::vec::Vec<_>>(),
         |range| {
             let (mut shadowed_test, mut expr_all) = initial;
             let mut direct_expr = Vec::new_in(Global);
@@ -4554,7 +4553,7 @@ fn record_shadowed_definition_reads<A: core::alloc::Allocator>(
     let sig_file = crate::signature::SignatureFile::new(file_path);
     pool.map(
         view.len(),
-        || Vec::from_iter_in(view.children(None).map(|(index, entry)| {
+        || view.children(None).map(|(index, entry)| {
             let span = entry.item.range;
             ChunkItem {
                 item_id: index.0,
@@ -4562,7 +4561,7 @@ fn record_shadowed_definition_reads<A: core::alloc::Allocator>(
                 byte_len: span.len(),
                 weight: u64::from(span.len()).max(1),
             }
-        }), Global),
+        }).collect::<std::vec::Vec<_>>(),
         |range| {
             let mut matched = Vec::new_in(Global);
             // FileItemsView verifies the u32 row count before exposing the iterator.

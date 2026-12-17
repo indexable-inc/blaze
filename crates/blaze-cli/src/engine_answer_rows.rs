@@ -903,10 +903,10 @@ mod dictionary_tests {
         let tasks = [name(9), file, name(1), name(2), name(3), name(8)];
         let cells = [name(9), name(1), name(2), name(3), name(8)];
         for (i, task) in tasks.iter().enumerate() {
-            assert_eq!(opened.task(task), Some(TaskId(i as u32)), "existing task numbers persist and new tasks follow stable name order");
+            assert_eq!(opened.task(task), Some(TaskId(u32::try_from(i).expect("test row fits u32"))), "existing task numbers persist and new tasks follow stable name order");
         }
         for (i, of) in cells.iter().enumerate() {
-            assert_eq!(opened.cell(of, &selector), Some(CellNo(i as u32)), "existing cell numbers persist and new cells follow stable key order");
+            assert_eq!(opened.cell(of, &selector), Some(CellNo(u32::try_from(i).expect("test row fits u32"))), "existing cell numbers persist and new cells follow stable key order");
         }
         Ok(())
     }

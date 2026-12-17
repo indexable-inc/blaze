@@ -266,7 +266,9 @@ pub(crate) fn signature_name_before(file: ContentId, outline: &Outline<'_>, item
     let mut at = Some(item);
     while let Some(entry) = at {
         let name = entry.name.map_or("", |range| entry.text(text, range));
-        h.update(&[entry.kind() as u8]).update(&(name.len() as u32).to_le_bytes()).update(name.as_bytes()).update(&entry.disambiguator.to_le_bytes());
+        h.update(&[entry.kind().byte()]);
+        hash_count(&mut h, name.len());
+        h.update(name.as_bytes()).update(&entry.disambiguator.to_le_bytes());
         at = entry.parent.map(|up| outline.item(up));
     }
     Name::new(Kind::Signature, h.finish())

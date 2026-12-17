@@ -847,7 +847,7 @@ mod tests {
         let record = RecordRef { key: ContentId([5; 32]), tag: plain::Tag(1) };
         let mut segment = std::vec::Vec::new_in(&frame);
         let description = plain::seal_segment(plain::Namespace(2), &[(record, b"record")], &mut segment).expect("seal fixture");
-        let id = plain::Segment::of(&description, segment.len() as u64).id;
+        let id = plain::Segment::of(&description, bstd::int::Cast::<usize, u64>::widen(segment.len())).id;
         let mut before = Verification::default();
         verify_segment(&segment, id, &mut before);
         assert_eq!(before.good_segments, 1);

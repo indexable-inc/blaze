@@ -33,9 +33,9 @@ const B_RS: &str = "/// The one.\npub fn only() -> u8 {\n    'c'\n}\n";
 /// as a body check makes it (engine_bodies.rs `FoundAt::Tokens`), and the item's chain.
 fn place_of(text: &str, needle: &str, frame: &Frame) -> (TokenPlace, u64) {
     let at = text.find(needle).expect("the needle is in the text");
-    let (item, end, chain) = crate::fix::item_of(text, at as u32, Some(EDITION), frame);
-    let item_text = &text[item as usize..end as usize];
-    let from = at - item as usize;
+    let (item, end, chain) = crate::fix::item_of(text, u32::try_from(at).expect("fixture size fits u32"), Some(EDITION), frame);
+    let item_text = &text[bstd::int::idx(item)..bstd::int::idx(end)];
+    let from = at - bstd::int::idx(item);
     let place = TokenPlace::from_bytes(item_text, PARSER_EDITION, from..from + needle.len()).expect("the needle is whole tokens");
     (place, chain)
 }
@@ -63,7 +63,7 @@ fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> Result<(std
     let mut lines = Lines::new_in(alloc);
     for (n, (path, made_in, needle)) in findings.iter().enumerate() {
         let (at, chain) = place_of(made_in, needle, frame);
-        let name = Name::new(Kind::BodyCheck, ContentId([n as u8 + 1; 32]));
+        let name = Name::new(Kind::BodyCheck, ContentId([u8::try_from(n).expect("fixture id fits u8") + 1; 32]));
         lines.placed_tokens(name, crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
     }
     let mut shown = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
@@ -202,7 +202,7 @@ fn printed_rows(units: &[ViewUnit<'_>], rows: &[(u32, bool)], viewed: bool, fold
     let base = Name::new(Kind::BodyCheck, ContentId([1; 32]));
     let mut lines = Lines::new_in(alloc);
     for (at, holds) in rows.iter().copied() {
-        let name = if at == 0 { base } else { Name::new(Kind::BodyCheck, ContentId([at as u8 + 1; 32])) };
+        let name = if at == 0 { base } else { Name::new(Kind::BodyCheck, ContentId([u8::try_from(at).expect("fixture id fits u8") + 1; 32])) };
         if !holds {
             continue;
         }
