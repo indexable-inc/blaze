@@ -68,6 +68,9 @@ pub const OSC_CODE: u32 = 7770;
 /// Maximum byte length of a symbol slug name.
 pub const MAX_SYMBOL_NAME_BYTES: usize = 96;
 
+// Limit eager allocation only. Larger attribute sets can still grow as needed.
+const ATTR_RESERVE_LIMIT: usize = 4096;
+
 /// Category of an entity tracked by the terminal registry.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum EntityKind {
@@ -283,7 +286,7 @@ impl EntityMeta {
 
     /// Deep-clone this entity metadata into `alloc`.
     pub fn clone_in(&self) -> EntityMeta using alloc: Alloc<'_> {
-        let mut attrs = Vec::with_capacity(self.attrs.len());
+        let mut attrs = Vec::with_capacity(self.attrs.len().min(ATTR_RESERVE_LIMIT));
         for (k, v) in self.attrs.iter() {
             attrs.push((
                 String::from_str(k.as_str()),
@@ -537,7 +540,7 @@ pub fn format_hex_color(rgba: [u8; 4]) -> String using alloc: Alloc<'_> {
 
 /// Wrap a JSON payload in an OSC 7770 ST-terminated escape sequence: `\x1b]7770;<json>\x1b\\`.
 pub fn encode_osc_7770_json(json: &str) -> String using alloc: Alloc<'_> {
-    let mut out = String::with_capacity(json.len().saturating_add(12));
+    let mut out = String::with_capacity(json.len().saturating_add(12).min(MAX_MESSAGE_BYTES));
     out.push_str("\x1b]7770;");
     // Keep the body ASCII so even a byte-oriented terminal cannot see a
     // UTF-8 continuation byte as an 8-bit ST. JSON escapes use UTF-16 units.

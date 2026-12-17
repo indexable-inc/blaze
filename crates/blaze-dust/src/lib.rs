@@ -22,6 +22,9 @@ extern crate std;
 use blaze_own::cap::{BTreeSet, String, Vec};
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
 
+// Enough for an extended Windows path in UTF-8, even with three bytes per UTF-16 unit.
+const MAX_PATH_BYTES: usize = 128usize.saturating_mul(1024);
+
 /// Explicit traversal bounds so scanning a huge or recursive mount always terminates cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DustLimits {
@@ -126,6 +129,7 @@ impl<'a> DropWith<Alloc<'a>> for DustMachine {
 
 impl DustMachine {
     /// Start a scan rooted at `root_path`. Use the same allocator for all steps.
+    /// Paths longer than 128 KiB are skipped and mark the result capped.
     /// Dropping the guard also releases any unread paths after cancellation.
     pub fn new_in<'a>(
         root_path: &str,
@@ -140,6 +144,11 @@ impl DustMachine {
             progress: DustProgress::default(),
         };
         let mut scan = LinearGuard::new(machine, move |m| m.drop_with(alloc));
+        if root_path.len() > MAX_PATH_BYTES {
+            scan.progress.capped = true;
+            scan.progress.done = true;
+            return scan;
+        }
         let Ok(path) = String::try_from_str(root_path) else {
             scan.progress.capped = true;
             scan.progress.done = true;
@@ -236,7 +245,7 @@ impl DustMachine {
                 let separator = !cur.path.as_str().is_empty() && !cur.path.as_str().ends_with('/');
                 // Both lengths are at most isize::MAX, so their sum plus one fits usize.
                 let len = cur.path.len() + usize::from(separator) + entry.name.len();
-                if len > isize::MAX as usize {
+                if len > MAX_PATH_BYTES {
                     self.progress.capped = true;
                     return true;
                 }
@@ -301,12 +310,18 @@ pub const fn size_tier(bytes: u64) -> SizeTier {
 ///
 /// Exact on powers of two and accurate to `< 1e-4` across `[1, 2^64]`, matching IEC binary
 /// orders of magnitude (`+10` = `1 KiB`, `+20` = `1 MiB`, `+30` = `1 GiB`).
-fn log2_pos(x: f64) -> f64 {
-    if x <= 1.0 {
+fn log2_pos(value: u64) -> f64 {
+    if value <= 1 {
         return 0.0;
     }
+    // Convert both halves exactly, rounding only once when adding them.
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let x = f64::from(hi) * 4_294_967_296.0 + f64::from(lo);
     let bits = x.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let [top, next, ..] = bits.to_be_bytes();
+    let exp = f64::from(u16::from_be_bytes([top, next]) >> 4) - 1023.0;
     // Normalized mantissa `m` in `[1.0, 2.0)`.
     let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     // Minimax / Padé approximation of `log2(m)` on `[1, 2)` via `t = (m - 1) / (m + 1)`.
@@ -314,7 +329,17 @@ fn log2_pos(x: f64) -> f64 {
     let t2 = t * t;
     // `ln(m) = 2 * t * (1 + t^2/3 + t^4/5 + t^6/7)`, scaled by `1 / ln(2)`.
     let ln_m = 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0))));
-    exp as f64 + ln_m * core::f64::consts::LOG2_E
+    exp + ln_m * core::f64::consts::LOG2_E
+}
+
+fn unit_fraction(value: f64) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else if value >= 1.0 {
+        1.0
+    } else {
+        value as f32
+    }
 }
 
 /// Compute a mathematically sound $\log_2$-scale `dust` bar fraction (`0.0..=1.0`):
@@ -332,12 +357,12 @@ pub fn bar_fraction(bytes: u64, max_bytes: u64) -> f32 {
     if bytes >= max_bytes {
         return 1.0;
     }
-    let num = log2_pos(bytes.saturating_add(1) as f64);
-    let den = log2_pos(max_bytes.saturating_add(1) as f64);
+    let num = log2_pos(bytes.saturating_add(1));
+    let den = log2_pos(max_bytes.saturating_add(1));
     if den <= 0.0 {
         return 0.0;
     }
-    (num / den).clamp(0.0, 1.0) as f32
+    unit_fraction(num / den)
 }
 
 /// Pure `#![no_std]` $\log_2$-scale recency heat (`1.0` = just modified / red-hot, `0.0` = `>= 1 year` / cold).
@@ -345,14 +370,13 @@ pub fn bar_fraction(bytes: u64, max_bytes: u64) -> f32 {
 /// Maps `age_secs` smoothly across orders of magnitude (`seconds -> minutes -> hours -> days ->
 /// weeks -> months -> year`) so `5h ago` and `3d ago` stand out clearly from `13d ago` and `6mo ago`.
 pub fn recency_heat(age_secs: u64) -> f32 {
-    const FLOOR_SECS: f64 = 60.0; // 1 minute anchor
-    const MAX_SECS: f64 = 365.0 * 86_400.0; // 1 year cold floor
-    let a = (age_secs as f64).min(MAX_SECS);
+    const FLOOR_SECS: u64 = 60; // 1 minute anchor
+    const MAX_SECS: u64 = 365 * 86_400; // 1 year cold floor
+    let a = age_secs.min(MAX_SECS);
     let lo = log2_pos(FLOOR_SECS);
     let hi = log2_pos(MAX_SECS + FLOOR_SECS);
     let cur = log2_pos(a + FLOOR_SECS);
-    let t = ((cur - lo) / (hi - lo)).clamp(0.0, 1.0);
-    (1.0 - t) as f32
+    unit_fraction(1.0 - (cur - lo) / (hi - lo))
 }
 
 /// Format `bytes` in IEC binary units (`8 B`, `44.9 KiB`, `43.9 MiB`, `2.1 GiB`, `1.4 TiB`) into `alloc`.
@@ -378,7 +402,8 @@ pub fn format_iec_bytes_in<'a>(
     } else {
         (TIB, "TiB")
     };
-    let tenths = ((bytes as u128 * 10 + (unit as u128 / 2)) / unit as u128) as u64;
+    let unit = u128::from(unit);
+    let tenths = (u128::from(bytes) * 10 + unit / 2) / unit;
     let whole = tenths / 10;
     let frac = tenths % 10;
     let written = if unit == 1 || (frac == 0 && whole >= 100) {

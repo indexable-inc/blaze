@@ -149,43 +149,46 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
         }
         let blocks = keys.chunks(B).len();
         // Layer sizes bottom up, above the leaves: each a 17th of the one below, to one node.
+        let too_large = || overflow("blaze_kit::StaticSearch", keys.len(), 0);
         let mut sizes = [0usize; LAYERS];
         let mut depth = 0;
         let mut below = blocks;
         while below > 1 {
             below = (below - 1) / FAN + 1;
-            sizes[depth] = below;
+            *sizes.get_mut(depth).ok_or_else(too_large)? = below;
             depth += 1;
         }
-        let inner: usize = sizes[..depth].iter().sum();
+        let sizes = sizes.get(..depth).ok_or_else(too_large)?;
+        let inner: usize = sizes.iter().sum();
         let mut nodes = Vec::try_with_capacity_in(inner + blocks, alloc)?;
         nodes.resize(inner + blocks, Node([K::MAX; B]));
         // Top first: the layer `depth - 1` (bottom-up numbering) is at 0.
         let mut starts = [0usize; LAYERS];
-        let mut at = 0;
-        for top in 0..depth {
-            starts[top] = at;
-            at += sizes[depth - 1 - top];
+        let mut leaves = 0;
+        for (start, &size) in starts.iter_mut().zip(sizes.iter().rev()) {
+            *start = leaves;
+            leaves += size;
         }
-        let leaves = at;
-        for (k, chunk) in keys.chunks(B).enumerate() {
-            nodes[leaves + k].0[..chunk.len()].copy_from_slice(chunk);
+        for (node, chunk) in nodes.iter_mut().skip(leaves).zip(keys.chunks(B)) {
+            for (slot, &key) in node.0.iter_mut().zip(chunk) {
+                *slot = key;
+            }
         }
-        // Inner layer `l` (1 is just above the leaves) spans `17^l` leaf blocks a node and
-        // `17^(l-1)` a child; a child's least key is the first of its first leaf block.
-        let mut span = 1usize;
-        for l in 1..=depth {
-            let child_span = span;
-            span = span.saturating_mul(FAN);
-            let start = starts[depth - l];
-            for k in 0..sizes[l - 1] {
-                for j in 0..B {
+        // Walk up from the leaves. Each child spans 17 times as many blocks
+        // as one in the preceding layer.
+        let mut child_span = 1usize;
+        for (&start, &size) in starts.iter().take(depth).rev().zip(sizes) {
+            let layer = nodes.get_mut(start..start + size).ok_or_else(too_large)?;
+            for (k, node) in layer.iter_mut().enumerate() {
+                for (j, slot) in node.0.iter_mut().enumerate() {
                     let block = (k * FAN + j + 1).saturating_mul(child_span);
-                    if block < blocks {
-                        nodes[start + k].0[j] = keys[block * B];
+                    if block >= blocks {
+                        break;
                     }
+                    *slot = *keys.get(block * B).ok_or_else(too_large)?;
                 }
             }
+            child_span = child_span.saturating_mul(FAN);
         }
         Ok(StaticSearch { nodes, starts, depth, leaves, len: keys.len() })
     }
@@ -201,8 +204,8 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
 
     /// The key of rank `i < len`.
     #[inline(always)]
-    fn key(&self, i: usize) -> K {
-        self.nodes[self.leaves + i / B].0[i % B]
+    fn key(&self, i: usize) -> Option<K> {
+        self.nodes.get(self.leaves + i / B)?.0.get(i % B).copied()
     }
 
     /// The rank of the least key at or above `x`: its index in the sorted keys, [`len`] when
@@ -217,9 +220,9 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
         }
         let left = plant::on(Plant::SearchChildLeft);
         let mut k = 0usize;
-        for top in 0..self.depth {
+        for &start in self.starts.iter().take(self.depth) {
             // A caller-defined MAX or order may send the descent into padding.
-            let Some(node) = self.nodes.get(self.starts[top] + k) else { return self.len };
+            let Some(node) = self.nodes.get(start + k) else { return self.len };
             let i = node.below(x);
             k = k * FAN + if left && i > 0 { i - 1 } else { i };
         }
@@ -240,9 +243,9 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
             return k;
         }
         let left = plant::on(Plant::SearchChildLeft);
-        for top in 0..self.depth {
-            let next = if top + 1 < self.depth { self.starts[top + 1] } else { self.leaves };
-            let start = self.starts[top];
+        let starts = self.starts.iter().take(self.depth);
+        let children = starts.clone().skip(1).chain(core::iter::once(&self.leaves));
+        for (&start, &next) in starts.zip(children) {
             for (block, &x) in k.iter_mut().zip(xs) {
                 if let Some(node) = self.nodes.get(start + *block) {
                     let i = node.below(x);
@@ -272,7 +275,7 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
     #[inline]
     pub fn rank(&self, x: K) -> Option<usize> {
         let at = self.lower_bound(x);
-        (at < self.len && self.key(at) == x).then_some(at)
+        (at < self.len && self.key(at) == Some(x)).then_some(at)
     }
 
     /// The bytes it holds (for a cost check).

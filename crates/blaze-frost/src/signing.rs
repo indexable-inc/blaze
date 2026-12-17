@@ -117,7 +117,7 @@ impl<'a> SigningPackage<'a> {
     /// Sorted slice of Round 1 commitments.
     #[must_use]
     pub fn commitments(&self) -> &[SigningCommitments] {
-        &self.commitments[..self.len]
+        self.commitments.get(..self.len).unwrap_or_default()
     }
 
     /// Message being signed.
@@ -165,7 +165,8 @@ pub fn commit(
     key_package: &KeyPackage,
     entropy: &[u8; 64],
 ) -> Result<(SigningNonces, SigningCommitments), FrostError> {
-    let (hiding_bytes, binding_bytes) = entropy.split_at(32);
+    let hiding_bytes = entropy.get(..32).ok_or(FrostError::InvalidEntropy)?;
+    let binding_bytes = entropy.get(32..).ok_or(FrostError::InvalidEntropy)?;
     let rand_d: &[u8; 32] = hiding_bytes.try_into().map_err(|_| FrostError::InvalidEntropy)?;
     let rand_e: &[u8; 32] = binding_bytes.try_into().map_err(|_| FrostError::InvalidEntropy)?;
     if ct_bytes_eq(rand_d, rand_e) {
@@ -204,9 +205,12 @@ pub fn compute_binding_factors(
 ) -> [Scalar; MAX_PARTICIPANTS] {
     let commitments = signing_package.commitments();
     let mut prefix = [0u8; 160];
-    prefix[..32].copy_from_slice(group_public_key.as_bytes());
-    prefix[32..96].copy_from_slice(&h4_message(signing_package.message()));
-    prefix[96..160].copy_from_slice(&h5_commitments(commitments));
+    let bytes = group_public_key.as_bytes().iter().copied()
+        .chain(h4_message(signing_package.message()))
+        .chain(h5_commitments(commitments));
+    for (dst, byte) in prefix.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
 
     let mut factors = [Scalar::ZERO; MAX_PARTICIPANTS];
     for (dst, item) in factors.iter_mut().zip(commitments) {
@@ -405,8 +409,10 @@ pub fn aggregate(
     }
 
     let mut signature = [0u8; SIGNATURE_LEN];
-    signature[..32].copy_from_slice(group_commitment.as_bytes());
-    signature[32..].copy_from_slice(&z_sum.to_bytes());
+    let bytes = group_commitment.as_bytes().iter().copied().chain(z_sum.to_bytes());
+    for (dst, byte) in signature.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
 
     // RFC 9591 §6.1 checks [8][z]B = [8]R + [8][c]PK. Here B, R and PK all have
     // prime order L, so multiplication by 8 is invertible and the strict Ed25519

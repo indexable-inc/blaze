@@ -277,6 +277,7 @@ pub fn compile_source_to_js(
 
     let js = scoped(emit_js::emit_js(&cst, &module, limits)?);
     let dts = scoped(emit_dts::emit_dts(&cst, &module, limits)?);
+    cst.check_reads()?;
 
     let digest = compute_output_digest(js.as_str(), dts.as_str());
 

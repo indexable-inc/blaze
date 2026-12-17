@@ -143,13 +143,14 @@ impl VerifiableSecretSharingCommitment {
     /// Active slice of `t` polynomial commitments `[C_0, ..., C_{t-1}]`.
     #[must_use]
     pub fn as_slice(&self) -> &[GroupElement] {
-        &self.commitments[..self.len]
+        self.commitments.get(..self.len).unwrap_or_default()
     }
 
     /// Constant-term commitment `C_0 = [a_0]G`.
     #[must_use]
     pub const fn group_public_key(&self) -> GroupElement {
-        self.commitments[0]
+        let [constant, ..] = &self.commitments;
+        *constant
     }
 
     /// Evaluates `sum_{k=0}^{t-1} [id^k] C_k` using Horner's method on Edwards points.
@@ -334,7 +335,7 @@ impl PublicKeyPackage {
     /// Sorted slice of all `(ParticipantId, VerifyingShare)` entries.
     #[must_use]
     pub fn verifying_shares(&self) -> &[VerifyingShareEntry] {
-        &self.verifying_shares[..self.len]
+        self.verifying_shares.get(..self.len).unwrap_or_default()
     }
 
     /// Looks up the public verifying share `Y_i` for `id`.

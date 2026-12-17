@@ -38,7 +38,7 @@ use crate::{
     error::{fail, overflow},
     id::Id,
     plant::{self, Plant},
-    table::MOST,
+    table::{MOST, out_of_range},
 };
 
 /// An empty slot.
@@ -107,9 +107,10 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// The value of `code`; a code of another dictionary past this one's end panics.
     #[track_caller]
     pub fn value(&self, code: C) -> &K {
-        match self.values.get(code.index()) {
+        let at = code.index();
+        match self.values.get(at) {
             Some(value) => value,
-            None => panic!("blaze_kit: code {} is not one of `{}`, which has {}", code.to_u32(), type_name::<Self>(), self.values.len()),
+            None => out_of_range(type_name::<Self>(), at, self.values.len()),
         }
     }
 
@@ -128,7 +129,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         K: core::borrow::Borrow<Q>,
     {
         for at in probes(hash, self.slots.len()) {
-            let slot = self.slots[at];
+            let Some(&slot) = self.slots.get(at) else { return Err(None) };
             if slot == EMPTY {
                 return Err(Some(at));
             }
@@ -153,9 +154,9 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         for &slot in self.slots.iter().filter(|&&slot| slot != EMPTY) {
             let hash = (slot >> 32).truncate_to::<u32>();
             let at = probes(hash, slots)
-                .find(|&at| table[at] == EMPTY)
+                .find(|&at| table.get(at) == Some(&EMPTY))
                 .ok_or_else(|| overflow(type_name::<Self>(), slots, 1))?;
-            table[at] = slot;
+            *table.get_mut(at).ok_or_else(|| overflow(type_name::<Self>(), at, 1))? = slot;
         }
         self.slots = table;
         Ok(())
@@ -197,7 +198,10 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         };
         let raw = if plant::on(Plant::DictReusesCode) && raw > 0 { raw - 1 } else { raw };
         let code = C::from_u32(raw);
-        self.slots[at] = (u64::from(hash) << 32) | u64::from(raw);
+        let Some(slot) = self.slots.get_mut(at) else {
+            return Err(Refused { value, why: overflow(type_name::<Self>(), at, 1) });
+        };
+        *slot = (u64::from(hash) << 32) | u64::from(raw);
         if blaze_int::idx(raw) == len {
             self.values.push(value);
         }
@@ -208,7 +212,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// Pushes a row of the value `key` names, made by `own` only when it is new: a text
     /// column's `&str` against `String` values, with nothing made for a row already seen. `K`'s
     /// hash and equality are `Q`'s (what `Borrow` promises). Refused with nothing changed.
-    /// Panics if `own` returns a different key.
+    /// If `own` returns a different key, the row uses that value and its own hash.
     pub fn try_push_by<Q: Hash + Eq + ?Sized>(
         &mut self,
         key: &Q,
@@ -233,10 +237,9 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
             self.try_rehash()?;
         }
         let value = own(key)?;
-        assert!(
-            <K as core::borrow::Borrow<Q>>::borrow(&value) == key,
-            "Dict::try_push_by constructed a different key"
-        );
+        if <K as core::borrow::Borrow<Q>>::borrow(&value) != key {
+            return self.try_push(value).map_err(|refused| refused.why);
+        }
         let code = C::from_u32(raw);
         let at = match self.find(hash, key) {
             Err(Some(at)) => at,
@@ -246,7 +249,8 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
                 return Ok(existing);
             }
         };
-        self.slots[at] = (u64::from(hash) << 32) | u64::from(raw);
+        let slot = self.slots.get_mut(at).ok_or_else(|| overflow(type_name::<Self>(), at, 1))?;
+        *slot = (u64::from(hash) << 32) | u64::from(raw);
         self.values.push(value);
         self.codes.push(code);
         Ok(code)

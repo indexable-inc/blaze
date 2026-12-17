@@ -144,8 +144,11 @@ pub struct Row<'t, 'a> {
 impl<'t> Row<'t, '_> {
     /// Every program of every group, sorted (each is once: the reader refuses a second).
     pub fn programs(&self) -> Vec<&'t str> using alloc: Alloc<'_> {
-        let count = self.groups.iter().map(|group| group.programs.len()).sum();
-        let mut out = guard(Vec::<&str>::with_capacity(count), alloc);
+        // Public rows can be constructed without the reader's program limit.
+        let capacity = self.groups.iter().fold(0usize, |count, group| {
+            count.saturating_add(group.programs.len()).min(MOST_PROGRAMS)
+        });
+        let mut out = guard(Vec::<&str>::with_capacity(capacity), alloc);
         for group in self.groups.iter() {
             out.extend_from_slice(group.programs.as_slice());
         }

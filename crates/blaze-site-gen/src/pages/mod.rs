@@ -37,11 +37,9 @@ fn push_text_file<'a>(
     is_gen_meta: bool,
     alloc: Alloc<'a>,
 ) {
-    let mut bytes = OwnVec::with_capacity_in(content.len(), alloc);
-    bytes.extend_from_slice(content.as_bytes());
     files.push(GeneratedFile {
         rel_path: OwnString::from_str_in(rel_path, alloc),
-        bytes,
+        bytes: content.into_bytes(),
         is_gen_meta,
     });
 }
@@ -260,7 +258,8 @@ fn append_search_entries<'a>(
     }
     *count += 1;
     out.push_str("{\"u\":");
-    let mut full_url = OwnString::with_capacity_in(base.len().saturating_add(url.len()), alloc);
+    let capacity = base.len().saturating_add(url.len()).min(crate::MAX_INITIAL_BYTES);
+    let mut full_url = OwnString::with_capacity_in(capacity, alloc);
     full_url.push_str(base);
     full_url.push_str(url);
     push_json_str(out, crate::href::safe_href(full_url.as_str()));

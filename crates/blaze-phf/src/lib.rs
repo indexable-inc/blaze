@@ -61,7 +61,8 @@ pub const fn buckets(keys: usize) -> usize {
 #[inline(always)]
 const fn fold(a: u64, b: u64) -> u64 {
     let wide = (a as u128) * (b as u128);
-    (wide as u64) ^ ((wide >> 64) as u64)
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = wide.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h]) ^ u64::from_le_bytes([i, j, k, l, m, n, o, p])
 }
 
 /// [`name_hash`]'s multiplier.
@@ -138,13 +139,30 @@ pub const fn hash(bytes: &[u8], seed: u64) -> u64 {
 }
 
 #[inline(always)]
+const fn low_word(hash: u64) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    let word = usize::from_le_bytes(hash.to_le_bytes());
+    #[cfg(target_pointer_width = "32")]
+    let word = {
+        let [a, b, c, d, ..] = hash.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d])
+    };
+    #[cfg(target_pointer_width = "16")]
+    let word = {
+        let [a, b, ..] = hash.to_le_bytes();
+        usize::from_le_bytes([a, b])
+    };
+    word
+}
+
+#[inline(always)]
 const fn bucket(h: u64, buckets: usize) -> usize {
-    (((h >> 32) * buckets as u64) >> 32) as usize
+    low_word(((h >> 32) * buckets as u64) >> 32)
 }
 
 #[inline(always)]
 const fn slot(h: u64, pilot: u16, slots: usize) -> usize {
-    fold(h ^ pilot as u64, K2) as usize & (slots - 1)
+    low_word(fold(h ^ pilot as u64, K2)) & (slots - 1)
 }
 
 /// Checked element lookup for const contexts where slice::get is unavailable.
@@ -152,6 +170,15 @@ const fn slot(h: u64, pilot: u16, slots: usize) -> usize {
 const fn element<T>(items: &[T], index: usize) -> Option<&T> {
     if index < items.len() {
         Some(&items[index])
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+const fn element_mut<T>(items: &mut [T], index: usize) -> Option<&mut T> {
+    if index < items.len() {
+        Some(&mut items[index])
     } else {
         None
     }
@@ -214,36 +241,49 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         assert!(keys.len() < EMPTY as usize, "fewer than 65535 keys");
         assert!(BUCKETS > 0 && BUCKETS <= u16::MAX as usize, "between 1 and 65535 buckets");
         let mut seed = 0;
-        while seed < SEEDS {
+        loop {
+            assert!(seed < SEEDS, "no perfect hash of these keys in 64 seeds");
             if let Some(table) = Self::with_seed(keys, seed) {
                 return table;
             }
             seed += 1;
         }
-        panic!("no perfect hash of these keys in 64 seeds")
     }
 
     const fn with_seed(keys: &'static [&'static str], seed: u64) -> Option<Self> {
+        // Const evaluation cannot use `?` to propagate a failed lookup.
+        macro_rules! read {
+            ($items:expr, $index:expr) => {
+                match element($items, $index) {
+                    Some(&value) => value,
+                    None => return None,
+                }
+            };
+        }
         let n = keys.len();
         let mut hashes = [0u64; SLOTS];
         let mut sizes = [0u16; BUCKETS];
         let mut i = 0;
         while i < n {
-            let h = Self::key_hash(keys[i].as_bytes(), seed);
-            hashes[i] = h;
-            sizes[bucket(h, BUCKETS)] += 1;
+            let h = Self::key_hash(read!(keys, i).as_bytes(), seed);
+            let Some(hash) = element_mut(&mut hashes, i) else { return None };
+            *hash = h;
+            let Some(size) = element_mut(&mut sizes, bucket(h, BUCKETS)) else { return None };
+            *size += 1;
             i += 1;
         }
-        // The keys of bucket `b` are `members[starts[b]..starts[b] + sizes[b]]`.
+        // Each bucket occupies a contiguous run of members starting at its prefix sum.
         let mut starts = [0u16; BUCKETS];
         let mut largest = 0;
         let mut b = 0;
         let mut at = 0u16;
         while b < BUCKETS {
-            starts[b] = at;
-            at += sizes[b];
-            if sizes[b] as usize > largest {
-                largest = sizes[b] as usize;
+            let Some(start) = element_mut(&mut starts, b) else { return None };
+            *start = at;
+            let size = read!(&sizes, b);
+            at += size;
+            if size as usize > largest {
+                largest = size as usize;
             }
             b += 1;
         }
@@ -252,30 +292,35 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         }
         let mut members = [0u16; SLOTS];
         let mut filled = [0u16; BUCKETS];
-        i = 0;
-        while i < n {
-            let b = bucket(hashes[i], BUCKETS);
-            members[(starts[b] + filled[b]) as usize] = i as u16;
-            filled[b] += 1;
-            i += 1;
+        let mut index = 0u16;
+        while (index as usize) < n {
+            let b = bucket(read!(&hashes, index as usize), BUCKETS);
+            let Some(count) = element_mut(&mut filled, b) else { return None };
+            let offset = read!(&starts, b) + *count;
+            let Some(member) = element_mut(&mut members, offset as usize) else { return None };
+            *member = index;
+            *count += 1;
+            index += 1;
         }
         // Two keys of one hash are in one bucket, and no pilot parts them.
         b = 0;
         while b < BUCKETS {
-            let (start, size) = (starts[b] as usize, sizes[b] as usize);
+            let start = read!(&starts, b) as usize;
+            let size = read!(&sizes, b) as usize;
             let mut x = 0;
             while x < size {
+                let p = read!(&members, start + x) as usize;
                 let mut y = x + 1;
                 while y < size {
-                    let (p, q) = (members[start + x] as usize, members[start + y] as usize);
-                    if hashes[p] == hashes[q] {
-                        if bytes_eq(keys[p].as_bytes(), keys[q].as_bytes()) {
-                            panic!("a key of the perfect hash is named twice");
-                        }
-                        if BY_NAME && name_hash(keys[p].as_bytes()) == name_hash(keys[q].as_bytes())
-                        {
-                            panic!("distinct keys of the perfect hash have the same name_hash");
-                        }
+                    let q = read!(&members, start + y) as usize;
+                    if read!(&hashes, p) == read!(&hashes, q) {
+                        let left = read!(keys, p).as_bytes();
+                        let right = read!(keys, q).as_bytes();
+                        assert!(!bytes_eq(left, right), "a key of the perfect hash is named twice");
+                        assert!(
+                            !BY_NAME || name_hash(left) != name_hash(right),
+                            "distinct keys of the perfect hash have the same name_hash"
+                        );
                         return None;
                     }
                     y += 1;
@@ -290,8 +335,8 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         while size > 0 {
             b = 0;
             while b < BUCKETS {
-                if sizes[b] as usize == size {
-                    let start = starts[b] as usize;
+                if read!(&sizes, b) as usize == size {
+                    let start = read!(&starts, b) as usize;
                     let mut pilot = 0u16;
                     let mut placed = false;
                     while !placed {
@@ -302,23 +347,28 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
                         let mut free = true;
                         let mut x = 0;
                         while free && x < size {
-                            let s = slot(hashes[members[start + x] as usize], pilot, SLOTS);
-                            free = slots[s] == EMPTY;
+                            let member = read!(&members, start + x) as usize;
+                            let s = slot(read!(&hashes, member), pilot, SLOTS);
+                            free = read!(&slots, s) == EMPTY;
                             let mut y = 0;
                             while free && y < x {
-                                free = taken[y] != s;
+                                free = read!(&taken, y) != s;
                                 y += 1;
                             }
-                            taken[x] = s;
+                            let Some(target) = element_mut(&mut taken, x) else { return None };
+                            *target = s;
                             x += 1;
                         }
                         if free {
                             x = 0;
                             while x < size {
-                                slots[taken[x]] = members[start + x];
+                                let s = read!(&taken, x);
+                                let Some(target) = element_mut(&mut slots, s) else { return None };
+                                *target = read!(&members, start + x);
                                 x += 1;
                             }
-                            pilots[b] = pilot;
+                            let Some(target) = element_mut(&mut pilots, b) else { return None };
+                            *target = pilot;
                             placed = true;
                         } else {
                             pilot += 1;

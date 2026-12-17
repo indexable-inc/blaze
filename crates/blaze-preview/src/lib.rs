@@ -184,7 +184,7 @@ pub fn build_preview(
         };
     }
 
-    let truncated = (bytes.len() as u64) < total_file_size;
+    let truncated = u64::try_from(bytes.len()).is_ok_and(|len| len < total_file_size);
     let decoded = core::str::from_utf8(bytes).or_else(|error| {
         // The reader may have stopped in the middle of a scalar.
         if truncated && error.error_len().is_none() {
@@ -431,7 +431,7 @@ fn delimited_field(text: &str, sep: u8) -> Option<(&str, &str, bool, bool)> {
             .unwrap_or(text.len());
         (text.get(..end)?.trim(), text.get(end..)?)
     };
-    if let Some(next) = tail.strip_prefix(sep as char) {
+    if let Some(next) = tail.strip_prefix(char::from(sep)) {
         return Some((cell, next, false, quoted));
     }
     let next = if tail.is_empty() {
@@ -541,11 +541,15 @@ fn format_toml_item(item: blaze_toml::Item<'_, '_, '_>, max_chars: usize) -> Str
     use blaze_toml::Kind;
 
     let mut value = match item.kind() {
-        Kind::String => return display_cell(item.as_str().expect("string item"), max_chars),
-        Kind::Integer => formatted(|out| write!(out, "{}", item.as_integer().expect("integer item"))),
-        Kind::Float => formatted(|out| write!(out, "{}", item.as_float().expect("float item"))),
-        Kind::Bool => String::from_str(if item.as_bool().expect("boolean item") { "true" } else { "false" }),
-        Kind::Datetime => formatted(|out| write!(out, "{}", item.as_datetime().expect("datetime item"))),
+        Kind::String => return display_cell(item.as_str().unwrap_or("<invalid TOML string>"), max_chars),
+        Kind::Integer => formatted(|out| write!(out, "{}", item.as_integer().ok_or(fmt::Error)?)),
+        Kind::Float => formatted(|out| write!(out, "{}", item.as_float().ok_or(fmt::Error)?)),
+        Kind::Bool => String::from_str(match item.as_bool() {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "<invalid TOML boolean>",
+        }),
+        Kind::Datetime => formatted(|out| write!(out, "{}", item.as_datetime().ok_or(fmt::Error)?)),
         Kind::Array => formatted(|out| write!(out, "[{} items]", item.len())),
         Kind::Table => {
             // TOML datetimes have the same textual representation as lowered data values.

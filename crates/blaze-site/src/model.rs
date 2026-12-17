@@ -317,7 +317,7 @@ impl<A: Allocator + Copy> PageModel<A> {
             Active,
             Done,
         }
-        let mut visits = OwnVec::try_with_capacity_in(arena.len(), alloc)?;
+        let mut visits = OwnVec::try_with_capacity_in(arena.len().min(crate::MAX_INITIAL_CAPACITY), alloc)?;
         for _ in arena {
             visits.try_push(Visit::New).map_err(|r| SiteError::Alloc(r.why))?;
         }
@@ -530,7 +530,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
         let dom_owned = OwnString::try_from_str_in(domain_str.unwrap_or(""), storage)?;
         let _ = world.set_singleton(SiteMeta { domain: dom_owned })?;
 
-        let mut link_entities = OwnVec::try_with_capacity_in(self.links.len(), storage)?;
+        let mut link_entities = OwnVec::try_with_capacity_in(self.links.len().min(crate::MAX_INITIAL_CAPACITY), storage)?;
         for i in 0..self.links.len() {
             let e = world.spawn()?;
             world.set_copy(e, SiteNodeKind::Link(u32::try_from(i).unwrap_or(0)))?;

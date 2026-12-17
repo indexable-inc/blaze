@@ -533,13 +533,7 @@ fn access_latency_ps(m: &ProbeMeasurement, access_bytes: u64) -> u64 {
         .saturating_mul(u128::from(access_bytes.max(1)))
         .saturating_mul(1_000);
     let ps = num / u128::from(m.bytes_moved);
-    if ps == 0 {
-        1
-    } else if ps > u128::from(u64::MAX) {
-        u64::MAX
-    } else {
-        ps as u64
-    }
+    u64::try_from(ps.max(1)).unwrap_or(u64::MAX)
 }
 
 // Bytes or FLOPs per nanosecond equal GB/s or GFLOP/s. Round positive rates to at least one.
@@ -548,12 +542,12 @@ fn measured_giga_rate(units: u64, elapsed_ns: u64) -> u32 {
         return 0;
     }
     let num = u128::from(units) + u128::from(elapsed_ns) / 2;
-    (num / u128::from(elapsed_ns)).clamp(1, u128::from(u32::MAX)) as u32
+    u32::try_from((num / u128::from(elapsed_ns)).max(1)).unwrap_or(u32::MAX)
 }
 
 fn ps_to_ns_u32(ps: u64) -> u32 {
     let ns = (u128::from(ps).saturating_add(500) / 1_000).max(1);
-    if ns > u128::from(u32::MAX) { u32::MAX } else { ns as u32 }
+    u32::try_from(ns).unwrap_or(u32::MAX)
 }
 
 fn median_ps(slice: &[(u64, u64)]) -> u64 {

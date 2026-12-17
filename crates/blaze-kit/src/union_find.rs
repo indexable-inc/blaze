@@ -19,8 +19,8 @@
 //! [`UnionFind::snapshot`] opens one; snapshots nest and close in reverse order of opening,
 //! each by [`UnionFind::rollback_to`] (undo everything since, newest first, keys made since
 //! included) or [`UnionFind::commit`] (keep it; the outermost commit drops the log). A
-//! [`Snapshot`] is not `Copy` and is used up by either. Closing a foreign or out-of-order
-//! snapshot panics before changing the table.
+//! [`Snapshot`] is not `Copy` and is used up by either. Closing a foreign, inert or
+//! out-of-order snapshot violates the caller's contract and panics before mutation.
 //!
 //! # Measured (`examples/union_find.rs`, release, one Mac run, 2026-11-15)
 //!
@@ -40,7 +40,7 @@ use crate::{
     error::{fail, overflow, refused},
     id::Id,
     plant::{self, Plant},
-    table::MOST,
+    table::{MOST, out_of_range},
 };
 
 /// One key: its parent (itself at a root), its rank (an upper bound on its tree's height, read
@@ -97,6 +97,9 @@ impl<K: Id, V, A: Allocator + Clone> UnionFind<K, V, A> {
 
     /// An empty table with room for `keys` keys.
     pub fn try_with_capacity_in(keys: usize, alloc: A) -> Result<UnionFind<K, V, A>, AllocFailure> {
+        if keys > blaze_int::idx(MOST) {
+            return Err(overflow(type_name::<Self>(), 0, keys));
+        }
         Ok(UnionFind {
             nodes: Vec::try_with_capacity_in(keys, alloc.clone())?,
             log: Vec::new_in(alloc),
@@ -166,9 +169,10 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     #[inline]
     #[track_caller]
     pub fn find_root(&self, key: K) -> K {
-        match self.root(key.to_u32()) {
+        let raw = key.to_u32();
+        match self.root(raw) {
             Some(root) => K::from_u32(root),
-            None => panic!("blaze_kit: invalid key or parent chain for key {}", key.to_u32()),
+            None => out_of_range(type_name::<Self>(), blaze_int::idx(raw), self.nodes.len()),
         }
     }
 
@@ -189,10 +193,14 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
         self.try_root(key.to_u32()).map(K::from_u32)
     }
 
+    fn invalid_key() -> AllocFailure {
+        refused("UnionFind key outside table", core::alloc::Layout::new::<Node<V>>())
+    }
+
     // Keep root indices internal for writes. A user-defined Id round trip cannot
     // redirect a parent link to a descendant and create a cycle.
     fn try_root(&mut self, start: u32) -> Result<u32, AllocFailure> {
-        let invalid = || refused("UnionFind key outside table", core::alloc::Layout::new::<Node<V>>());
+        let invalid = Self::invalid_key;
         if self.open > 0 {
             // Room for one record per step first, so the halving below cannot fail half way.
             let mut steps = 0usize;
@@ -219,10 +227,11 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
             }
             let grand = self.nodes.get(blaze_int::idx(parent)).ok_or_else(invalid)?.parent;
             if grand != parent {
+                let node = self.nodes.get_mut(blaze_int::idx(at)).ok_or_else(invalid)?;
                 if logged {
                     self.log.push(Undo::Parent { at, was: parent });
                 }
-                self.nodes[blaze_int::idx(at)].parent = grand;
+                node.parent = grand;
             }
             at = grand;
         }
@@ -245,9 +254,10 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     /// The value of `key`'s set, with no writes. Requires a live key in this table.
     #[track_caller]
     pub fn value_of(&self, key: K) -> &V {
-        match self.root(key.to_u32()).and_then(|raw| self.nodes.get(blaze_int::idx(raw))) {
+        let raw = key.to_u32();
+        match self.root(raw).and_then(|root| self.nodes.get(blaze_int::idx(root))) {
             Some(node) => &node.value,
-            None => panic!("blaze_kit: key {} is not a key of `{}`, which has {}", key.to_u32(), type_name::<Self>(), self.nodes.len()),
+            None => out_of_range(type_name::<Self>(), blaze_int::idx(raw), self.nodes.len()),
         }
     }
 
@@ -267,7 +277,10 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
                 return Err(Refused { value, why });
             }
         }
-        let was = core::mem::replace(&mut self.nodes[blaze_int::idx(root)].value, value);
+        let Some(node) = self.nodes.get_mut(blaze_int::idx(root)) else {
+            return Err(Refused { value, why: Self::invalid_key() });
+        };
+        let was = core::mem::replace(&mut node.value, value);
         if self.open > 0 {
             self.log.push(Undo::Value { at: root, was });
         }
@@ -313,25 +326,30 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
             // A parent, a rank and a value at most.
             self.log.try_reserve(3)?;
         }
-        let merged = match merge(&self.nodes[blaze_int::idx(ra)].value, &self.nodes[blaze_int::idx(rb)].value) {
+        let node_a = self.nodes.get(blaze_int::idx(ra)).ok_or_else(Self::invalid_key)?;
+        let node_b = self.nodes.get(blaze_int::idx(rb)).ok_or_else(Self::invalid_key)?;
+        let merged = match merge(&node_a.value, &node_b.value) {
             Ok(merged) => merged,
             Err(refused) => return Ok(Err(refused)),
         };
-        let (rank_a, rank_b) = (self.nodes[blaze_int::idx(ra)].rank, self.nodes[blaze_int::idx(rb)].rank);
+        let (rank_a, rank_b) = (node_a.rank, node_b.rank);
         // The lower tree goes under the higher; on a tie `b`'s under `a`'s, whose rank rises.
         let (root, child) = if rank_a < rank_b { (rb, ra) } else { (ra, rb) };
         let logged = self.open > 0;
+        let child_node = self.nodes.get_mut(blaze_int::idx(child)).ok_or_else(Self::invalid_key)?;
         if logged {
             self.log.push(Undo::Parent { at: child, was: child });
         }
-        self.nodes[blaze_int::idx(child)].parent = root;
+        child_node.parent = root;
+        // Both roots were checked above and the node vector has not changed length.
+        let root_node = self.nodes.get_mut(blaze_int::idx(root)).ok_or_else(Self::invalid_key)?;
         if rank_a == rank_b {
             if logged {
                 self.log.push(Undo::Rank { at: root, was: rank_a });
             }
-            self.nodes[blaze_int::idx(root)].rank = rank_a.saturating_add(1);
+            root_node.rank = rank_a.saturating_add(1);
         }
-        let was = core::mem::replace(&mut self.nodes[blaze_int::idx(root)].value, merged);
+        let was = core::mem::replace(&mut root_node.value, merged);
         if logged {
             self.log.push(Undo::Value { at: root, was });
         }
@@ -371,6 +389,7 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     }
 
     /// Undoes everything since `snapshot` was opened, newest first, and closes it.
+    /// Panics unless this is the table's newest open snapshot.
     #[track_caller]
     pub fn rollback_to(&mut self, snapshot: Snapshot) {
         self.close(&snapshot);
@@ -398,6 +417,7 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     }
 
     /// Keeps everything since `snapshot` and closes it; the outermost commit drops the log.
+    /// Panics unless this is the table's newest open snapshot.
     #[track_caller]
     pub fn commit(&mut self, snapshot: Snapshot) {
         self.close(&snapshot);

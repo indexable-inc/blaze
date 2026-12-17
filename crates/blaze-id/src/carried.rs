@@ -92,6 +92,7 @@ impl<'a, K: Portable, V, A: Allocator + Clone> IntoIterator for &'a Carried<K, V
 
 impl<K: Portable + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Carried<K, V, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.map, f)
+        // Bucket order depends on insertion history and keys need not implement Ord.
+        f.debug_struct("Carried").field("len", &self.map.len()).finish_non_exhaustive()
     }
 }

@@ -182,7 +182,7 @@ pub fn compute_shell_delta<'a>(
     }
 
     // Verified locks have sorted unique keys. Overlay repo values once.
-    let repo = opts.active_repo_lock.map_or(&[][..], |v| v.lock().vars.as_slice());
+    let repo = opts.active_repo_lock.map(|v| v.lock().vars.as_slice()).unwrap_or(&[]);
     let mut desired_vars = with alloc = arena.alloc() { ArenaGuard::try_from_slice(repo) }?;
     if let Some(global) = opts.global_lock {
         for &var in global.lock().vars.as_slice() {

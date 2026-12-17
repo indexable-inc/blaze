@@ -48,6 +48,7 @@ use blaze_own::{AllocFailure, Refused};
 use crate::{
     error::{fail, overflow, refused},
     plant::{self, Plant},
+    table::out_of_range,
 };
 
 /// The storage: `N` inline slots, or a heap block's pointer and the count of values in it.
@@ -93,13 +94,6 @@ impl<A: Allocator> Drop for FreeBlock<'_, A> {
         // was allocated with; the vector is being dropped, so nothing frees it again.
         unsafe { self.alloc.deallocate(self.block, self.layout) }
     }
-}
-
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn out_of_bounds(what: &'static str, index: usize, len: usize) -> ! {
-    panic!("blaze_kit: index {index} is out of bounds of a `{what}` of {len} values")
 }
 
 impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
@@ -432,9 +426,6 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     /// Panics if `index` exceeds the length or the vector cannot grow.
     #[track_caller]
     pub fn insert(&mut self, index: usize, value: T) {
-        if index > self.len() {
-            out_of_bounds(type_name::<Self>(), index, self.len());
-        }
         if let Err(refused) = self.try_insert(index, value) {
             fail(refused.why);
         }
@@ -445,7 +436,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     pub fn remove(&mut self, index: usize) -> T {
         let len = self.len();
         if index >= len {
-            out_of_bounds(type_name::<Self>(), index, len);
+            out_of_range(type_name::<Self>(), index, len);
         }
         let (first, count) = self.parts_mut();
         // SAFETY: `index < len`: the value is read once, and the values after it move left over
@@ -466,7 +457,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     pub fn swap_remove(&mut self, index: usize) -> T {
         let len = self.len();
         if index >= len {
-            out_of_bounds(type_name::<Self>(), index, len);
+            out_of_range(type_name::<Self>(), index, len);
         }
         let (first, count) = self.parts_mut();
         // SAFETY: `index < len`: the value is read once, then the last value (perhaps the same
@@ -497,14 +488,14 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         self.truncate(0);
     }
 
-    /// Drops the values in `range` and shifts the rest left. Invalid ranges panic.
+    /// Drops the values in `range` and shifts the rest left. Reversed ranges and
+    /// ranges extending past the end leave the vector unchanged.
     /// The tail is restored even if a drop panics.
     #[track_caller]
     pub fn remove_range(&mut self, range: Range<usize>) {
         let len = self.len();
-        assert!(range.start <= range.end, "blaze_kit: reversed removal range");
-        if range.end > len {
-            out_of_bounds(type_name::<Self>(), range.end, len);
+        if range.start >= range.end || range.end > len {
+            return;
         }
         let (first, count) = self.parts_mut();
         *count = range.start;

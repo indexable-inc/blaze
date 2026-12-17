@@ -227,7 +227,7 @@ fn measure_boxes<A: Allocator + Copy>(
     words: &[Word<A>],
     alloc: A,
 ) -> Result<OwnVec<WordBox, A>, SiteError> {
-    let mut out = OwnVec::try_with_capacity_in(words.len(), alloc)?;
+    let mut out = OwnVec::try_with_capacity_in(words.len().min(crate::MAX_INITIAL_CAPACITY), alloc)?;
     for (i, w) in words.iter().enumerate() {
         let size = ctx.size(w.role);
         let prev = if i > 0 { words.get(i - 1) } else { None };
@@ -379,7 +379,7 @@ struct LayoutOut<'a, A: Allocator + Copy> {
 
 impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
     fn new(ctx: LayoutCtx<'a, A>, link_count: usize, alloc: A) -> Result<Self, SiteError> {
-        let mut links = OwnVec::try_with_capacity_in(link_count, alloc)?;
+        let mut links = OwnVec::try_with_capacity_in(link_count.min(crate::MAX_INITIAL_CAPACITY), alloc)?;
         for _ in 0..link_count {
             links.try_push(OwnVec::new_in(alloc)).map_err(|r| SiteError::Alloc(r.why))?;
         }

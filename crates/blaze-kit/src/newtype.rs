@@ -26,6 +26,9 @@ use core::num::NonZeroUsize;
 /// Declare explicit, zero-cost (`#[repr(transparent)]`) newtypes with sound algebra or
 /// Kotlin-style selective method delegation.
 ///
+/// Arithmetic operators saturate at the result type's bounds. Use the checked
+/// methods when overflow must be reported.
+///
 /// # Forms
 ///
 /// 1. **Affine point + displacement + span** (`Point + Delta -> Point`, `Point - Point -> Delta`,
@@ -113,24 +116,37 @@ macro_rules! newtype {
                 usize::try_from(self.0).ok()
             }
 
-            // Compare distances before narrowing. Subtracting ordered endpoints
-            // modulo 2^128 gives their exact distance even across signed zero.
+            // Const conversions for mixed-width arithmetic. Zero-extend unsigned
+            // distances, or take the low bytes of an already range-checked result.
+            #[inline(always)]
+            const fn resize_le<const N: usize>(mut src: &[u8]) -> [u8; N] {
+                let mut bytes = [0; N];
+                let mut dst: &mut [u8] = &mut bytes;
+                while let (
+                    ::core::option::Option::Some((byte, rest)),
+                    ::core::option::Option::Some((slot, tail)),
+                ) = (src.split_first(), dst.split_first_mut()) {
+                    *slot = *byte;
+                    src = rest;
+                    dst = tail;
+                }
+                bytes
+            }
+
             #[inline(always)]
             const fn shifted(self, len: $delta, subtract: bool) -> ::core::option::Option<Self> {
-                let negative = (<$dty>::MIN as i128) < 0 && (len.0 as i128) < 0;
-                let amount = if negative { (len.0 as u128).wrapping_neg() } else { len.0 as u128 };
-                let base = self.0 as u128;
-                if negative != subtract {
-                    if amount > base.wrapping_sub(<$pty>::MIN as u128) {
-                        return ::core::option::Option::None;
-                    }
-                    ::core::option::Option::Some(Self(base.wrapping_sub(amount) as $pty))
-                } else {
-                    if amount > (<$pty>::MAX as u128).wrapping_sub(base) {
-                        return ::core::option::Option::None;
-                    }
-                    ::core::option::Option::Some(Self(base.wrapping_add(amount) as $pty))
+                let amount = u128::from_le_bytes(Self::resize_le(&len.0.abs_diff(0).to_le_bytes()));
+                let down = (len.0 < $delta::ZERO.0) != subtract;
+                let bound = if down { <$pty>::MIN } else { <$pty>::MAX };
+                let room = u128::from_le_bytes(Self::resize_le(&self.0.abs_diff(bound).to_le_bytes()));
+                if amount > room {
+                    return ::core::option::Option::None;
                 }
+                // Only the low point-width bits matter for two's-complement addition.
+                let base = u128::from_le_bytes(Self::resize_le(&self.0.to_le_bytes()));
+                let bits = if down { base.wrapping_sub(amount) } else { base.wrapping_add(amount) };
+                let bytes = Self::resize_le(&bits.to_le_bytes());
+                ::core::option::Option::Some(Self(<$pty>::from_le_bytes(bytes)))
             }
 
             #[inline(always)]
@@ -142,7 +158,7 @@ macro_rules! newtype {
             pub const fn saturating_add(self, len: $delta) -> Self {
                 match self.checked_add(len) {
                     ::core::option::Option::Some(v) => v,
-                    ::core::option::Option::None if (<$dty>::MIN as i128) < 0 && (len.0 as i128) < 0 => Self(<$pty>::MIN),
+                    ::core::option::Option::None if len.0 < $delta::ZERO.0 => Self(<$pty>::MIN),
                     ::core::option::Option::None => Self(<$pty>::MAX),
                 }
             }
@@ -154,15 +170,17 @@ macro_rules! newtype {
 
             #[inline(always)]
             pub const fn checked_diff(self, earlier: Self) -> ::core::option::Option<$delta> {
-                let diff = (self.0 as u128).wrapping_sub(earlier.0 as u128);
-                if self.0 < earlier.0 {
-                    if diff.wrapping_neg() > (<$dty>::MIN as u128).wrapping_neg() {
-                        return ::core::option::Option::None;
-                    }
-                } else if diff > <$dty>::MAX as u128 {
+                let negative = self.0 < earlier.0;
+                let bound = if negative { <$dty>::MIN } else { <$dty>::MAX };
+                let room = u128::from_le_bytes(Self::resize_le(&bound.abs_diff(0).to_le_bytes()));
+                let distance = self.0.abs_diff(earlier.0);
+                let amount = u128::from_le_bytes(Self::resize_le(&distance.to_le_bytes()));
+                if amount > room {
                     return ::core::option::Option::None;
                 }
-                ::core::option::Option::Some($delta(diff as $dty))
+                let bits = if negative { amount.wrapping_neg() } else { amount };
+                let bytes = Self::resize_le(&bits.to_le_bytes());
+                ::core::option::Option::Some($delta(<$dty>::from_le_bytes(bytes)))
             }
 
             #[inline(always)]
@@ -235,10 +253,7 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn add(self, rhs: $delta) -> $point {
-                match self.checked_add(rhs) {
-                    ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($point), " + ", ::core::stringify!($delta), " overflowed")),
-                }
+                self.saturating_add(rhs)
             }
         }
 
@@ -257,7 +272,8 @@ macro_rules! newtype {
             fn sub(self, rhs: $delta) -> $point {
                 match self.checked_sub(rhs) {
                     ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($point), " - ", ::core::stringify!($delta), " underflowed")),
+                    ::core::option::Option::None if rhs < $delta::ZERO => Self(<$pty>::MAX),
+                    ::core::option::Option::None => Self(<$pty>::MIN),
                 }
             }
         }
@@ -277,7 +293,8 @@ macro_rules! newtype {
             fn sub(self, earlier: $point) -> $delta {
                 match self.checked_diff(earlier) {
                     ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($point), " - ", ::core::stringify!($point), " underflowed")),
+                    ::core::option::Option::None if self < earlier => $delta(<$dty>::MIN),
+                    ::core::option::Option::None => $delta(<$dty>::MAX),
                 }
             }
         }
@@ -287,10 +304,7 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn add(self, rhs: $delta) -> $delta {
-                match self.checked_add(rhs) {
-                    ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($delta), " + ", ::core::stringify!($delta), " overflowed")),
-                }
+                self.saturating_add(rhs)
             }
         }
 
@@ -307,10 +321,7 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn sub(self, rhs: $delta) -> $delta {
-                match self.checked_sub(rhs) {
-                    ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($delta), " - ", ::core::stringify!($delta), " underflowed")),
-                }
+                self.saturating_sub(rhs)
             }
         }
 
@@ -475,10 +486,7 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn add(self, rhs: Self) -> Self {
-                match self.checked_add(rhs) {
-                    ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($name), " addition overflowed")),
-                }
+                self.saturating_add(rhs)
             }
         }
 
@@ -495,10 +503,7 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn sub(self, rhs: Self) -> Self {
-                match self.checked_sub(rhs) {
-                    ::core::option::Option::Some(value) => value,
-                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($name), " subtraction underflowed")),
-                }
+                self.saturating_sub(rhs)
             }
         }
 
@@ -724,13 +729,13 @@ impl Alignment {
     /// True if `offset` is a multiple of this alignment.
     #[inline(always)]
     pub const fn is_aligned(self, offset: ByteOffset) -> bool {
-        (offset.get() & (self.0.get() as u64 - 1)) == 0
+        (offset.get() & (blaze_int::Cast::<usize, u64>::widen(self.0.get()) - 1)) == 0
     }
 
     /// Round `offset` up to the next multiple of this alignment, or `None` on overflow.
     #[inline(always)]
     pub const fn align_up(self, offset: ByteOffset) -> Option<ByteOffset> {
-        let mask = self.0.get() as u64 - 1;
+        let mask = blaze_int::Cast::<usize, u64>::widen(self.0.get()) - 1;
         match offset.get().checked_add(mask) {
             Some(v) => Some(ByteOffset::new(v & !mask)),
             None => None,

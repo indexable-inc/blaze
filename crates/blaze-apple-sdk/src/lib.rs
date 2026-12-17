@@ -294,9 +294,10 @@ impl SdkId {
     /// bytes padded with zeros. Fixed width, so no two identities give one key.
     pub fn key(&self) -> [u8; SdkId::KEY_LEN] {
         let mut out = [0; SdkId::KEY_LEN];
-        out[..4].copy_from_slice(&self.version.key());
-        out[4] = self.build.len;
-        out[5..].copy_from_slice(&self.build.bytes);
+        let bytes = self.version.key().into_iter().chain(core::iter::once(self.build.len)).chain(self.build.bytes);
+        for (slot, byte) in out.iter_mut().zip(bytes) {
+            *slot = byte;
+        }
         out
     }
 }

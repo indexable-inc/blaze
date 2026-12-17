@@ -1883,12 +1883,13 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         let sel_fill = color_vec(theme.selection, 1.0);
         let (radii, fillets) = outline_rows(sel_rows.as_slice(), 4.0 * page_scale, self.alloc)?;
         for (ri, &row) in sel_rows.as_slice().iter().enumerate() {
-            let rad = radii.get(ri).copied().unwrap_or([0.0; 4]);
+            let [tl, tr, br, bl] = radii.get(ri).copied().unwrap_or([0.0; 4]);
+            let corners = vec4(tl, tr, br, bl);
             let w = row.right - row.left;
             let h = row.bottom - row.top;
             self.push_inst(SiteInst {
                 rect: vec4(row.left, row.top, w, h),
-                a: vec4(rad[0], rad[1], rad[2], rad[3]),
+                a: corners,
                 color: sel_fill,
                 fx: vec4(site_kind::PLATE, 1.0, 0.0, 0.0),
                 band_tf: ZERO_V4,
@@ -1899,7 +1900,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                 let lit = gpu::math::sin(PI * pulse.phase).max(0.0) * SWEEP_ALPHA * enter;
                 self.push_inst(SiteInst {
                     rect: vec4(row.left, row.top, w, h),
-                    a: vec4(rad[0], rad[1], rad[2], rad[3]),
+                    a: corners,
                     color: vec4(1.0, 1.0, 1.0, lit),
                     fx: vec4(site_kind::LIGHT, 1.0, pulse.phase, 0.0),
                     band_tf: ZERO_V4,
@@ -1908,9 +1909,10 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             }
         }
         for &f in fillets.as_slice() {
+            let [tx, ty] = f.towards;
             self.push_inst(SiteInst {
                 rect: vec4(f.x, f.y, f.r, f.r),
-                a: vec4(f.towards[0], f.towards[1], 0.0, 0.0),
+                a: vec4(tx, ty, 0.0, 0.0),
                 color: sel_fill,
                 fx: vec4(site_kind::FILLET, 1.0, 0.0, 0.0),
                 band_tf: ZERO_V4,
@@ -2099,11 +2101,12 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         } else {
             0.0
         };
+        let [red, green, blue, _] = theme.ink_1.0;
         let dark_flag = if theme.dark { 1.0 } else { 0.0 };
         self.uniform = SiteUniform {
             view_origin: vec4(vp_w_dev, vp_h_dev, 0.0, 0.0),
             pulse: vec4(pulse.cx, pulse.cy, pulse.scale, glow),
-            pulse_ink: vec4(theme.ink_1.0[0], theme.ink_1.0[1], theme.ink_1.0[2], dark_flag),
+            pulse_ink: vec4(red, green, blue, dark_flag),
             // `den` Slug tuning: [embolden_em, gamma_dark, gamma_light, embolden_max_px]
             slug: vec4(0.008, 0.88, 1.12, 0.22),
         };
@@ -2197,8 +2200,10 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         p2d_x: &impl Fn(f32) -> f32,
         p2d_y: &impl Fn(f32) -> f32,
     ) -> Result<(), SiteError> {
-        let uv = self.svg_uvs.get(p.image.index()).copied().unwrap_or([0.0; 4]);
-        if uv[2] <= 0.0 || uv[3] <= 0.0 {
+        let Some(&[u, v, width, height]) = self.svg_uvs.get(p.image.index()) else {
+            return Ok(());
+        };
+        if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
         let is_mask = p.image.is_mask();
@@ -2214,7 +2219,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                 gpu::math::round(p.rect.w * scale).max(1.0),
                 gpu::math::round(p.rect.h * scale).max(1.0),
             ),
-            a: vec4(uv[0], uv[1], uv[2], uv[3]),
+            a: vec4(u, v, width, height),
             color: col,
             fx: vec4(site_kind::IMAGE, 0.0, if is_mask { 1.0 } else { 0.0 }, 0.0),
             band_tf: ZERO_V4,
@@ -2254,15 +2259,17 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                 h = (h ^ (h >> 15)).wrapping_mul(2_246_822_519);
 
                 let own_meta = self.table.glyphs.get(usize::try_from(g.glyph).unwrap_or(usize::MAX));
-                let own_w = own_meta.map_or(0.5, |m| m.bbox[2] - m.bbox[0]);
-                let own_mid = own_meta.map_or(0.25, |m| (m.bbox[0] + m.bbox[2]) * 0.5);
+                let [left, _, right, _] = own_meta.map_or([0.0, 0.0, 0.5, 0.0], |m| m.bbox);
+                let own_w = right - left;
+                let own_mid = (left + right) * 0.5;
                 let tol = (0.12 * own_w).max(0.05);
 
                 // Count similar-width glyphs in pool without allocating
                 let mut like_count = 0usize;
                 for &cand in pool {
                     if let Some(cm) = self.table.glyphs.get(usize::try_from(cand).unwrap_or(usize::MAX)) {
-                        if ((cm.bbox[2] - cm.bbox[0]) - own_w).abs() <= tol {
+                        let [left, _, right, _] = cm.bbox;
+                        if ((right - left) - own_w).abs() <= tol {
                             like_count += 1;
                         }
                     }
@@ -2272,7 +2279,8 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                     let mut seen = 0usize;
                     for &cand in pool {
                         if let Some(cm) = self.table.glyphs.get(usize::try_from(cand).unwrap_or(usize::MAX)) {
-                            if ((cm.bbox[2] - cm.bbox[0]) - own_w).abs() <= tol {
+                            let [left, _, right, _] = cm.bbox;
+                            if ((right - left) - own_w).abs() <= tol {
                                 if seen == target {
                                     drawn = cand;
                                     break;
@@ -2288,7 +2296,8 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                     }
                 }
                 if let Some(dm) = self.table.glyphs.get(usize::try_from(drawn).unwrap_or(usize::MAX)) {
-                    let d_mid = (dm.bbox[0] + dm.bbox[2]) * 0.5;
+                    let [left, _, right, _] = dm.bbox;
+                    let d_mid = (left + right) * 0.5;
                     shift = (own_mid - d_mid) * g.size;
                 }
             }
@@ -2303,10 +2312,11 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
 
         let ppe = (g.size * scale).max(1.0);
         let pad_em = 1.0 / ppe;
-        let x0 = meta.bbox[0] - pad_em;
-        let y0 = meta.bbox[1] - pad_em;
-        let x1 = meta.bbox[2] + pad_em;
-        let y1 = meta.bbox[3] + pad_em;
+        let [left, bottom, right, top] = meta.bbox;
+        let x0 = left - pad_em;
+        let y0 = bottom - pad_em;
+        let x1 = right + pad_em;
+        let y1 = top + pad_em;
         let ox = p2d_x(g.x + shift + dx);
         let oy = gpu::math::round(p2d_y(g.y + dy));
 
@@ -2321,14 +2331,16 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         let eff_alpha = if is_scrambled { alpha * SCRAMBLE_ALPHA } else { alpha };
         let mine = if is_copied { 1.0 } else { 0.0 };
 
+        let [scale_x, scale_y, offset_x, offset_y] = meta.band_tf;
+        let [header, vertical, horizontal, reserved] = meta.gdata;
         self.last_glyph_count = self.last_glyph_count.saturating_add(1);
         self.push_inst(SiteInst {
             rect: vec4(ox + x0 * ppe, oy - y1 * ppe, (x1 - x0) * ppe, (y1 - y0) * ppe),
             a: vec4(x0, y1, x1 - x0, y0 - y1),
             color: color_vec(theme.color(ink_tok), eff_alpha),
             fx: vec4(site_kind::SLUG_GLYPH, mine, 0.0, mine),
-            band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
-            gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
+            band_tf: vec4(scale_x, scale_y, offset_x, offset_y),
+            gdata: uvec4(header, vertical, horizontal, reserved),
         })?;
         Ok(is_scrambled)
     }
@@ -2373,26 +2385,29 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                 .or_else(|| fallback_inst.as_ref().and_then(|fi| self.table.lookup_glyph(fi, ch)));
             if let Some(gid) = gid_opt {
                 if let Some(meta) = self.table.glyphs.get(usize::try_from(gid).unwrap_or(usize::MAX)).copied() {
+                    let [left, bottom, right, top] = meta.bbox;
                     if meta.drawable {
-                        let x0 = meta.bbox[0] - pad_em;
-                        let y0 = meta.bbox[1] - pad_em;
-                        let x1 = meta.bbox[2] + pad_em;
-                        let y1 = meta.bbox[3] + pad_em;
+                        let x0 = left - pad_em;
+                        let y0 = bottom - pad_em;
+                        let x1 = right + pad_em;
+                        let y1 = top + pad_em;
                         let ox = cx * dpr;
+                        let [scale_x, scale_y, offset_x, offset_y] = meta.band_tf;
+                        let [header, vertical, horizontal, reserved] = meta.gdata;
                         self.last_glyph_count = self.last_glyph_count.saturating_add(1);
                         self.push_inst(SiteInst {
                             rect: vec4(ox + x0 * ppe, oy - y1 * ppe, (x1 - x0) * ppe, (y1 - y0) * ppe),
                             a: vec4(x0, y1, x1 - x0, y0 - y1),
                             color,
                             fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
-                            band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
-                            gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
+                            band_tf: vec4(scale_x, scale_y, offset_x, offset_y),
+                            gdata: uvec4(header, vertical, horizontal, reserved),
                         })?;
                     }
                     let adv = if family == 1 {
                         0.60
                     } else {
-                        (meta.bbox[2].max(0.32) + 0.075).clamp(0.26, 0.92)
+                        (right.max(0.32) + 0.075).clamp(0.26, 0.92)
                     };
                     cx += adv * size_css;
                     continue;
@@ -2790,7 +2805,8 @@ fn ease_out(t: f32) -> f32 {
 
 #[inline]
 fn color_vec(c: Rgba, alpha_mul: f32) -> Vec4 {
-    vec4(c.0[0], c.0[1], c.0[2], c.0[3] * alpha_mul)
+    let [red, green, blue, alpha] = c.0;
+    vec4(red, green, blue, alpha * alpha_mul)
 }
 
 fn usize_to_f32(v: usize) -> f32 {

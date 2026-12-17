@@ -54,41 +54,36 @@ impl Quad {
     }
 
     #[inline]
-    fn coord(p: [f32; 2], axis: usize) -> f32 {
-        if axis == 0 { p[0] } else { p[1] }
+    fn coord([x, y]: [f32; 2], axis: usize) -> f32 {
+        if axis == 0 { x } else { y }
     }
 
     #[inline]
     pub fn span(&self, axis: usize) -> (f32, f32) {
-        let a = Self::coord(self.0[0], axis);
-        let b = Self::coord(self.0[1], axis);
-        let c = Self::coord(self.0[2], axis);
+        let [a, b, c] = self.0.map(|p| Self::coord(p, axis));
         (a.min(b).min(c), a.max(b).max(c))
     }
 
     #[inline]
     pub fn flat(&self, axis: usize) -> bool {
-        let a = Self::coord(self.0[0], axis);
-        let b = Self::coord(self.0[1], axis);
-        let c = Self::coord(self.0[2], axis);
+        let [a, b, c] = self.0.map(|p| Self::coord(p, axis));
         a == b && b == c
     }
 
     #[inline]
     pub fn at(&self, t: f32) -> [f32; 2] {
         let s = 1.0 - t;
+        let [[ax, ay], [bx, by], [cx, cy]] = self.0;
         [
-            s * s * self.0[0][0] + 2.0 * s * t * self.0[1][0] + t * t * self.0[2][0],
-            s * s * self.0[0][1] + 2.0 * s * t * self.0[1][1] + t * t * self.0[2][1],
+            s * s * ax + 2.0 * s * t * bx + t * t * cx,
+            s * s * ay + 2.0 * s * t * by + t * t * cy,
         ]
     }
 
     /// Exact curve bounding box `[x0, y0, x1, y1]`.
     pub fn bounds(&self) -> [f32; 4] {
         let axis_bounds = |axis: usize| -> (f32, f32) {
-            let a = Self::coord(self.0[0], axis);
-            let b = Self::coord(self.0[1], axis);
-            let c = Self::coord(self.0[2], axis);
+            let [a, b, c] = self.0.map(|p| Self::coord(p, axis));
             let mut lo = a.min(c);
             let mut hi = a.max(c);
             let denom = a - 2.0 * b + c;
@@ -109,12 +104,14 @@ impl Quad {
 
     #[inline]
     fn is_point(&self) -> bool {
-        self.0[0] == self.0[1] && self.0[1] == self.0[2]
+        let [a, b, c] = self.0;
+        a == b && b == c
     }
 
     #[inline]
     fn reversed(&self) -> Self {
-        Self([self.0[2], self.0[1], self.0[0]])
+        let [a, b, c] = self.0;
+        Self([c, b, a])
     }
 }
 
@@ -122,12 +119,10 @@ impl Quad {
 pub fn signed_area(contour: &[Quad]) -> f64 {
     let mut sum = 0.0f64;
     for q in contour {
-        let c01 = f64::from(q.0[0][0]) * f64::from(q.0[1][1])
-            - f64::from(q.0[0][1]) * f64::from(q.0[1][0]);
-        let c12 = f64::from(q.0[1][0]) * f64::from(q.0[2][1])
-            - f64::from(q.0[1][1]) * f64::from(q.0[2][0]);
-        let c02 = f64::from(q.0[0][0]) * f64::from(q.0[2][1])
-            - f64::from(q.0[0][1]) * f64::from(q.0[2][0]);
+        let [[ax, ay], [bx, by], [cx, cy]] = q.0.map(|p| p.map(f64::from));
+        let c01 = ax * by - ay * bx;
+        let c12 = bx * cy - by * cx;
+        let c02 = ax * cy - ay * cx;
         sum += (2.0 / 3.0) * (c01 + c12) + c02 / 3.0;
     }
     sum * 0.5
@@ -142,8 +137,9 @@ pub fn cubic_quads<A: Allocator + Copy>(
     if !tol.is_finite() || tol <= 0.0 || !c.iter().flatten().all(|v| v.abs() <= f64::from(MAX_GPU_VALUE)) {
         return Err(UiError::InvalidGlyphTable);
     }
-    let dx = c[3][0] - 3.0 * c[2][0] + 3.0 * c[1][0] - c[0][0];
-    let dy = c[3][1] - 3.0 * c[2][1] + 3.0 * c[1][1] - c[0][1];
+    let [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = c;
+    let dx = x3 - 3.0 * x2 + 3.0 * x1 - x0;
+    let dy = y3 - 3.0 * y2 + 3.0 * y1 - y0;
     // Squared worst-case deviation is |d|² / (432 n⁶). Avoid narrowing
     // the norm to f32, and refuse a tolerance beyond the subdivision budget.
     // Normalize before squaring so tiny curves cannot underflow alongside
@@ -164,14 +160,17 @@ pub fn cubic_quads<A: Allocator + Copy>(
     }
 
     let split = |p: [[f64; 2]; 4], t: f64| -> ([[f64; 2]; 4], [[f64; 2]; 4]) {
-        let lerp = |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        let ab = lerp(p[0], p[1]);
-        let bc = lerp(p[1], p[2]);
-        let cd = lerp(p[2], p[3]);
+        let [a, b, c, d] = p;
+        let lerp = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| {
+            [ax + (bx - ax) * t, ay + (by - ay) * t]
+        };
+        let ab = lerp(a, b);
+        let bc = lerp(b, c);
+        let cd = lerp(c, d);
         let abc = lerp(ab, bc);
         let bcd = lerp(bc, cd);
         let mid = lerp(abc, bcd);
-        ([p[0], ab, abc, mid], [mid, bcd, cd, p[3]])
+        ([a, ab, abc, mid], [mid, bcd, cd, d])
     };
 
     let mut out: OwnVec<[[f64; 2]; 3], A> = OwnVec::try_with_capacity_in(n, alloc)?;
@@ -181,13 +180,11 @@ pub fn cubic_quads<A: Allocator + Copy>(
         let t = 1.0 / (nf - f64::from(u32::try_from(i).unwrap_or(0)));
         let (piece, next_rest) = if i + 1 == n { (rest, rest) } else { split(rest, t) };
         rest = next_rest;
-        let qx = (3.0 * (piece[1][0] + piece[2][0]) - (piece[0][0] + piece[3][0])) * 0.25;
-        let qy = (3.0 * (piece[1][1] + piece[2][1]) - (piece[0][1] + piece[3][1])) * 0.25;
-        let mut p0 = piece[0];
-        if let Some(prev) = out.last() {
-            p0 = prev[2];
-        }
-        out.try_push([p0, [qx, qy], piece[3]]).map_err(|r| UiError::Alloc(r.why))?;
+        let [[ax, ay], [bx, by], [cx, cy], [dx, dy]] = piece;
+        let qx = (3.0 * (bx + cx) - (ax + dx)) * 0.25;
+        let qy = (3.0 * (by + cy) - (ay + dy)) * 0.25;
+        let p0 = out.last().map_or([ax, ay], |&[_, _, end]| end);
+        out.try_push([p0, [qx, qy], [dx, dy]]).map_err(|r| UiError::Alloc(r.why))?;
     }
     Ok(out)
 }
@@ -196,7 +193,7 @@ fn narrow_pt(p: [f64; 2]) -> Result<[f32; 2], UiError> {
     if !p.iter().all(|v| v.abs() <= f64::from(MAX_GPU_VALUE)) {
         return Err(UiError::InvalidGlyphTable);
     }
-    Ok([f64_to_f32(p[0]), f64_to_f32(p[1])])
+    Ok(p.map(f64_to_f32))
 }
 
 /// Path builder converting `move/line/quad/cubic/close` into closed contours of [`Quad`]s.
@@ -247,9 +244,9 @@ impl<A: Allocator + Copy> PathBuilder<A> {
 
     pub fn cubic_to(&mut self, c1: [f64; 2], c2: [f64; 2], p: [f64; 2]) -> Result<(), UiError> {
         let quads = cubic_quads([self.at, c1, c2, p], TOLERANCE, self.alloc)?;
-        for q in quads.as_slice() {
+        for &[a, b, c] in quads.as_slice() {
             self.cur
-                .try_push(Quad([narrow_pt(q[0])?, narrow_pt(q[1])?, narrow_pt(q[2])?]))
+                .try_push(Quad([narrow_pt(a)?, narrow_pt(b)?, narrow_pt(c)?]))
                 .map_err(|r| UiError::Alloc(r.why))?;
         }
         self.at = p;
@@ -300,23 +297,24 @@ impl<A: Allocator + Copy> Outline<A> {
             }
         }
         let mut curves = OwnVec::new_in(alloc);
-        let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let [mut x0, mut y0, mut x1, mut y1] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for c in contours.as_slice() {
             for &q in c.as_slice() {
                 if q.is_point() {
                     continue;
                 }
-                let b = q.bounds();
-                bbox[0] = bbox[0].min(b[0]);
-                bbox[1] = bbox[1].min(b[1]);
-                bbox[2] = bbox[2].max(b[2]);
-                bbox[3] = bbox[3].max(b[3]);
+                let [left, bottom, right, top] = q.bounds();
+                x0 = x0.min(left);
+                y0 = y0.min(bottom);
+                x1 = x1.max(right);
+                y1 = y1.max(top);
                 curves.try_push(q).map_err(|r| UiError::Alloc(r.why))?;
             }
         }
-        if curves.is_empty() || !(bbox[2] > bbox[0] && bbox[3] > bbox[1]) {
+        if curves.is_empty() || !(x1 > x0 && y1 > y0) {
             return Ok(None);
         }
+        let bbox = [x0, y0, x1, y1];
         Ok(Some(Self { curves, bbox }))
     }
 }
@@ -367,11 +365,12 @@ pub fn pack_outline_into<A: Allocator + Copy>(
     curves_out.try_reserve(idx(slots))?;
     bands_out.try_reserve(idx(words))?;
     for q in outline.curves.as_slice() {
+        let [[ax, ay], [bx, by], [cx, cy]] = q.0;
         curves_out
-            .try_push([q.0[0][0], q.0[0][1], q.0[1][0], q.0[1][1]])
+            .try_push([ax, ay, bx, by])
             .map_err(|r| UiError::Alloc(r.why))?;
         curves_out
-            .try_push([q.0[2][0], q.0[2][1], 0.0, 0.0])
+            .try_push([cx, cy, 0.0, 0.0])
             .map_err(|r| UiError::Alloc(r.why))?;
     }
     let mut cursor = header;
@@ -530,7 +529,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         let cp = u32::from(ch);
         let slice = self.cmap.as_slice().get(idx(inst.map_start)..)?.get(..idx(inst.map_count))?;
         let Ok(index) = slice.binary_search_by_key(&cp, |&(key, _)| key) else { return None };
-        let glyph = slice[index].1;
+        let glyph = slice.get(index)?.1;
         (glyph != BZG1_NO_OUTLINE).then_some(glyph)
     }
 
@@ -792,32 +791,26 @@ pub fn slug_root_code_cpu(y1: f32, y2: f32, y3: f32) -> u32 {
 
 #[inline]
 pub fn slug_solve_horiz_cpu(p12: [f32; 4], p3: [f32; 2]) -> [f32; 2] {
-    let ax = p12[0] - p12[2] * 2.0 + p3[0];
-    let ay = p12[1] - p12[3] * 2.0 + p3[1];
-    let bx = p12[0] - p12[2];
-    let by = p12[1] - p12[3];
+    let [x1, y1, x2, y2] = p12;
+    let [x3, y3] = p3;
+    let ax = x1 - x2 * 2.0 + x3;
+    let ay = y1 - y2 * 2.0 + y3;
+    let bx = x1 - x2;
+    let by = y1 - y2;
     let lin = ay.abs() < 1.0 / 65536.0;
     let ra = 1.0 / if lin { 1.0 } else { ay };
     let rb = 0.5 / if by == 0.0 { 1.0 } else { by };
-    let d = gpu::math::sqrt((by * by - ay * p12[1]).max(0.0));
-    let t1 = if lin { p12[1] * rb } else { (by - d) * ra };
+    let d = gpu::math::sqrt((by * by - ay * y1).max(0.0));
+    let t1 = if lin { y1 * rb } else { (by - d) * ra };
     let t2 = if lin { t1 } else { (by + d) * ra };
-    [(ax * t1 - bx * 2.0) * t1 + p12[0], (ax * t2 - bx * 2.0) * t2 + p12[0]]
+    [(ax * t1 - bx * 2.0) * t1 + x1, (ax * t2 - bx * 2.0) * t2 + x1]
 }
 
 #[inline]
 pub fn slug_solve_vert_cpu(p12: [f32; 4], p3: [f32; 2]) -> [f32; 2] {
-    let ax = p12[0] - p12[2] * 2.0 + p3[0];
-    let ay = p12[1] - p12[3] * 2.0 + p3[1];
-    let bx = p12[0] - p12[2];
-    let by = p12[1] - p12[3];
-    let lin = ax.abs() < 1.0 / 65536.0;
-    let ra = 1.0 / if lin { 1.0 } else { ax };
-    let rb = 0.5 / if bx == 0.0 { 1.0 } else { bx };
-    let d = gpu::math::sqrt((bx * bx - ax * p12[0]).max(0.0));
-    let t1 = if lin { p12[0] * rb } else { (bx - d) * ra };
-    let t2 = if lin { t1 } else { (bx + d) * ra };
-    [(ay * t1 - by * 2.0) * t1 + p12[1], (ay * t2 - by * 2.0) * t2 + p12[1]]
+    let [x1, y1, x2, y2] = p12;
+    let [x3, y3] = p3;
+    slug_solve_horiz_cpu([y1, x1, y2, x2], [y3, x3])
 }
 
 /// CPU reference implementation of `gpu::slug` rendering — evaluates exact coverage in `[0, 1]`.
@@ -831,10 +824,12 @@ pub fn slug_render_cpu(
     ppem: [f32; 2],
     embolden: f32,
 ) -> f32 {
-    let max_v = gdata[1];
-    let max_h = gdata[2];
-    let x = render[0] * band_tf[0] + band_tf[2];
-    let y = render[1] * band_tf[1] + band_tf[3];
+    let [base, max_v, max_h, _] = gdata;
+    let [px, py] = render;
+    let [sx, sy, ox, oy] = band_tf;
+    let [ppem_x, ppem_y] = ppem;
+    let x = px * sx + ox;
+    let y = py * sy + oy;
     if idx(max_v) >= MAX_BANDS || idx(max_h) >= MAX_BANDS || !x.is_finite() || !y.is_finite()
         || !embolden.is_finite() || !ppem.iter().all(|v| v.is_finite() && *v > 0.0)
         || !render.iter().all(|v| v.abs() <= MAX_GPU_VALUE)
@@ -846,7 +841,7 @@ pub fn slug_render_cpu(
     let bx = f32_to_u32_small(bx_f);
     let by = f32_to_u32_small(by_f);
     let band = |index: u32| -> Option<&[u32]> {
-        let table = bands.get(idx(gdata[0])..)?;
+        let table = bands.get(idx(base)..)?;
         let header = table.get(idx(index).checked_mul(2)?..)?;
         let count = idx(*header.first()?);
         let offset = idx(*header.get(1)?);
@@ -854,30 +849,32 @@ pub fn slug_render_cpu(
     };
     let Some(vertical) = max_h.checked_add(1).and_then(|n| n.checked_add(bx)) else { return 0.0 };
     let (Some(hlist), Some(vlist)) = (band(by), band(vertical)) else { return 0.0 };
-    let curve = |slot: u32| -> Option<([f32; 4], [f32; 4])> {
+    let curve = |slot: u32| -> Option<([f32; 4], [f32; 2])> {
         let pair = curves.get(idx(slot)..)?;
         let a = *pair.first()?;
         let b = *pair.get(1)?;
         if !a.iter().chain(b.iter()).all(|v| v.abs() <= MAX_GPU_VALUE) {
             return None;
         }
-        Some((a, b))
+        let [x1, y1, x2, y2] = a;
+        let [x3, y3, _, _] = b;
+        Some(([x1 - px, y1 - py, x2 - px, y2 - py], [x3 - px, y3 - py]))
     };
 
     let mut xcov = 0.0f32;
     let mut xwgt = 0.0f32;
     for &slot in hlist {
-        let Some((c0, c1)) = curve(slot) else { return 0.0 };
-        let p12 = [c0[0] - render[0], c0[1] - render[1], c0[2] - render[0], c0[3] - render[1]];
-        let p3 = [c1[0] - render[0], c1[1] - render[1]];
-        if p12[0].max(p12[2]).max(p3[0]) * ppem[0] < -0.5 - embolden {
+        let Some((p12, p3)) = curve(slot) else { return 0.0 };
+        let [x1, y1, x2, y2] = p12;
+        let [x3, y3] = p3;
+        if x1.max(x2).max(x3) * ppem_x < -0.5 - embolden {
             break;
         }
-        let code = slug_root_code_cpu(p12[1], p12[3], p3[1]);
+        let code = slug_root_code_cpu(y1, y2, y3);
         if code != 0 {
-            let r = slug_solve_horiz_cpu(p12, p3);
-            let rx = r[0] * ppem[0];
-            let ry = r[1] * ppem[0];
+            let [r1, r2] = slug_solve_horiz_cpu(p12, p3);
+            let rx = r1 * ppem_x;
+            let ry = r2 * ppem_x;
             if (code & 1) != 0 {
                 let x = rx - embolden;
                 xcov += (x + 0.5).clamp(0.0, 1.0);
@@ -894,17 +891,17 @@ pub fn slug_render_cpu(
     let mut ycov = 0.0f32;
     let mut ywgt = 0.0f32;
     for &slot in vlist {
-        let Some((c0, c1)) = curve(slot) else { return 0.0 };
-        let p12 = [c0[0] - render[0], c0[1] - render[1], c0[2] - render[0], c0[3] - render[1]];
-        let p3 = [c1[0] - render[0], c1[1] - render[1]];
-        if p12[1].max(p12[3]).max(p3[1]) * ppem[1] < -0.5 - embolden {
+        let Some((p12, p3)) = curve(slot) else { return 0.0 };
+        let [x1, y1, x2, y2] = p12;
+        let [x3, y3] = p3;
+        if y1.max(y2).max(y3) * ppem_y < -0.5 - embolden {
             break;
         }
-        let code = slug_root_code_cpu(p12[0], p12[2], p3[0]);
+        let code = slug_root_code_cpu(x1, x2, x3);
         if code != 0 {
-            let r = slug_solve_vert_cpu(p12, p3);
-            let rx = r[0] * ppem[1];
-            let ry = r[1] * ppem[1];
+            let [r1, r2] = slug_solve_vert_cpu(p12, p3);
+            let rx = r1 * ppem_y;
+            let ry = r2 * ppem_y;
             if (code & 1) != 0 {
                 let y = rx + embolden;
                 ycov -= (y + 0.5).clamp(0.0, 1.0);

@@ -131,13 +131,10 @@ pub fn highlight_code(
 ) -> Vec<CodeLine> using alloc: Alloc<'_> {
     let style = lang_style(lang);
     let mut out = Vec::new();
-    for (idx, raw_line) in src.lines().take(max_lines.min(u32::MAX as usize)).enumerate() {
+    for (line_no, raw_line) in (1..=u32::MAX).zip(src.lines().take(max_lines)) {
         let mut spans = Vec::new();
         tokenize_line(raw_line, lang, style, &mut spans);
-        out.push(CodeLine {
-            line_no: u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
-            spans,
-        });
+        out.push(CodeLine { line_no, spans });
     }
     out
 }

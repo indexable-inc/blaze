@@ -281,7 +281,8 @@ pub fn part1(
         SecretScalar::new(derive_nonzero_scalar(b"dkg-pok", seed, None, identifier.get(), 0));
     let pok_r = GroupElement::mul_base(pok_nonce.as_scalar())?;
     let pok_c = h_dkg_challenge(identifier, &commitment.group_public_key(), &pok_r);
-    let pok_z = pok_nonce.as_scalar().add(&coefficients.0[0].mul(&pok_c));
+    let [constant, ..] = &coefficients.0;
+    let pok_z = pok_nonce.as_scalar().add(&constant.mul(&pok_c));
     let proof_of_knowledge = ProofOfKnowledge { r: pok_r, z: pok_z };
 
     let round1_pkg =

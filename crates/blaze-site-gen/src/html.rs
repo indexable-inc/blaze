@@ -105,7 +105,7 @@ pub struct HtmlDoc<'a> {
 
 impl<'a> HtmlDoc<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
-        let mut buf = OwnString::with_capacity_in(cap, alloc);
+        let mut buf = OwnString::with_capacity_in(cap.min(crate::MAX_INITIAL_BYTES), alloc);
         buf.push_str("<!doctype html>\n");
         Self { buf }
     }

@@ -229,7 +229,8 @@ using alloc: Alloc<'a> {
     }
 
     scratch.advance_ratio = draw.advance_ratio;
-    scratch.begin_frame(draw.viewport.size[0], draw.viewport.size[1], draw.viewport.dpr, time)?;
+    let [width, height] = draw.viewport.size;
+    scratch.begin_frame(width, height, draw.viewport.dpr, time)?;
     let mut num_buf = OwnString::new_in(*draw.rects.allocator());
     if !cr.rect.is_empty() {
         // Retained clip IDs refer to the live frame. Lend its table in O(1)
@@ -321,7 +322,8 @@ using alloc: Alloc<'a> {
     let mut ink = style.text;
 
     if is_dis {
-        bg = bg.with_alpha(bg.0[3] * 0.5);
+        let [.., alpha] = bg.0;
+        bg = bg.with_alpha(alpha * 0.5);
         ink = theme.ink4;
     }
 
@@ -543,32 +545,27 @@ using alloc: Alloc<'a> {
         WidgetKind::Canvas => {
             if let Some(batch) = world.get::<CanvasBatch<A>>(entity)? {
                 let inner_clip = cr.child_clip_id;
-                let ox = if batch.local_space { cr.content_rect.x } else { 0.0 };
-                let oy = if batch.local_space { cr.content_rect.y } else { 0.0 };
+                let place = |rect: &mut [f32; 4], clip_info: &mut [u32; 4]| {
+                    if batch.local_space {
+                        let [x0, y0, x1, y1] = rect;
+                        *x0 += cr.content_rect.x;
+                        *y0 += cr.content_rect.y;
+                        *x1 += cr.content_rect.x;
+                        *y1 += cr.content_rect.y;
+                    }
+                    let [clip_id, ..] = clip_info;
+                    if *clip_id == 0 {
+                        *clip_id = inner_clip;
+                    }
+                };
                 for &r in batch.rects.as_slice() {
                     let mut inst = r;
-                    if batch.local_space {
-                        inst.rect[0] += ox;
-                        inst.rect[1] += oy;
-                        inst.rect[2] += ox;
-                        inst.rect[3] += oy;
-                    }
-                    if inst.clip_info[0] == 0 {
-                        inst.clip_info[0] = inner_clip;
-                    }
+                    place(&mut inst.rect, &mut inst.clip_info);
                     draw.push_rect_inst(inst)?;
                 }
                 for &g in batch.glyphs.as_slice() {
                     let mut inst = g;
-                    if batch.local_space {
-                        inst.rect[0] += ox;
-                        inst.rect[1] += oy;
-                        inst.rect[2] += ox;
-                        inst.rect[3] += oy;
-                    }
-                    if inst.clip_info[0] == 0 {
-                        inst.clip_info[0] = inner_clip;
-                    }
+                    place(&mut inst.rect, &mut inst.clip_info);
                     draw.push_glyph_inst(inst)?;
                 }
             }

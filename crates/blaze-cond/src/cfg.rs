@@ -579,29 +579,26 @@ pub fn lower<'a>(
     bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
     absent: &mut CompactVec<VarKey>,
 ) -> Result<Cond, CondError> using alloc: Alloc<'_> {
-    // The stack never holds more than the ops: sized once, it never grows.
+    // Long postfix expressions can have a small stack. Grow only as operands accumulate.
     let mut stack = LinearGuard::new(
-        CompactVec::<Cond>::try_with_capacity(expr.ops.len())?,
+        CompactVec::<Cond>::try_with_capacity(expr.ops.len().min(256))?,
         move |v: CompactVec<Cond>| v.drop_with(alloc),
     );
     for (at, op) in expr.ops.iter().enumerate() {
-        match *op {
-            Op::True => stack.push(Cond::TRUE),
-            Op::False => stack.push(Cond::FALSE),
+        let value = match *op {
+            Op::True => Cond::TRUE,
+            Op::False => Cond::FALSE,
             Op::Atom(atom) => match space.atom(package, atom) {
-                Some(var) => {
-                    let c = bdd.var(arena, var)?;
-                    stack.push(c);
-                }
+                Some(var) => bdd.var(arena, var)?,
                 None => {
                     let key = absent_key(package, atom);
                     absent.try_push(key).map_err(|r| CondError::Alloc(r.why))?;
-                    stack.push(Cond::FALSE);
+                    Cond::FALSE
                 }
             },
             Op::Not => {
                 let Some(c) = stack.pop() else { return Err(CondError::MalformedExpr { at }) };
-                stack.push(c.not());
+                c.not()
             }
             Op::All(n) | Op::Any(n) => {
                 let all = matches!(op, Op::All(_));
@@ -617,9 +614,10 @@ pub fn lower<'a>(
                     let Some(c) = stack.pop() else { return Err(CondError::MalformedExpr { at }) };
                     acc = if all { bdd.and(arena, acc, c)? } else { bdd.or(arena, acc, c)? };
                 }
-                stack.push(acc);
+                acc
             }
-        }
+        };
+        stack.try_push(value).map_err(|r| CondError::Alloc(r.why))?;
     }
     match (stack.pop(), stack.is_empty()) {
         (Some(c), true) => Ok(c),

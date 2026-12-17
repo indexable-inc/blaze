@@ -66,24 +66,23 @@ impl Rgba {
 
     #[inline]
     pub const fn with_alpha(self, a: f32) -> Self {
-        Self([self.0[0], self.0[1], self.0[2], a])
+        let [r, g, b, _] = self.0;
+        Self([r, g, b, a])
     }
 
     #[inline]
     pub fn is_transparent(self) -> bool {
-        self.0[3] <= 0.001
+        let [.., alpha] = self.0;
+        alpha <= 0.001
     }
 
     #[inline]
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let k = t.clamp(0.0, 1.0);
         let inv = 1.0 - k;
-        Self([
-            self.0[0] * inv + other.0[0] * k,
-            self.0[1] * inv + other.0[1] * k,
-            self.0[2] * inv + other.0[2] * k,
-            self.0[3] * inv + other.0[3] * k,
-        ])
+        let [r, g, b, a] = self.0;
+        let [r2, g2, b2, a2] = other.0;
+        Self([r * inv + r2 * k, g * inv + g2 * k, b * inv + b2 * k, a * inv + a2 * k])
     }
 }
 
