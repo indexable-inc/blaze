@@ -4,10 +4,11 @@
 
 use core::fmt;
 
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::model::{ActorKind, EventKind};
 
-use crate::format::OutputFormat;
+use crate::format::{Output, OutputFormat};
 use crate::signals::parse_event_kind;
 
 /// Parsed, validated CLI invocation options.
@@ -188,29 +189,37 @@ OPTIONS:
 ";
 
 pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcome<'a>, CliError<'a>> {
+    BrandedAlloc::scope(alloc, |cx| parse_with_scratch(args, cx))
+}
+
+fn parse_with_scratch<'a>(
+    args: &[&str],
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
+) -> Result<CliOutcome<'a>, CliError<'a>> {
+    let alloc = *cx.alloc();
     // Subcommand dispatch for persistent BSG1 Navboost voting & behavioral signals,
     // while keeping normal `bfind "<query>" [ROOT]` 100% unchanged!
     if let Some((&first, rest)) = args.split_first() {
         if first == "vote" && is_vote_subcommand(rest) {
-            return parse_vote_args(rest, alloc);
+            return parse_vote_args(rest, cx);
         }
         if first == "touch" && is_touch_subcommand(rest) {
-            return parse_touch_args(rest, alloc);
+            return parse_signal_common("touch", Some("open"), rest, cx);
         }
         if first == "signal" && is_signal_subcommand(rest) {
-            return parse_signal_args(rest, alloc);
+            return parse_signal_common("signal", None, rest, cx);
         }
     }
 
     let mut parsed = default_cli_args(alloc);
 
-    let mut positionals: OwnVec<&str, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut positionals = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
     let mut after_double_dash = false;
     let mut i = 0usize;
 
     while let Some(&arg) = args.get(i) {
         if after_double_dash {
-            positionals.try_push(arg).map_err(|_| cli_alloc_err(alloc))?;
+            positionals.try_push(cx, arg).map_err(|e| cli_err(alloc, "arguments", e.why))?;
             i += 1;
             continue;
         }
@@ -232,22 +241,22 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
         match flag {
             "-n" | "--limit" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.limit = parse_usize(v, flag, alloc)?;
+                parsed.limit = parse_count::<usize>(v, flag, alloc)?;
                 if parsed.limit == 0 {
                     return Err(cli_err(alloc, flag, "must be >= 1"));
                 }
             }
             "--dirs" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_top_dirs = parse_usize(v, flag, alloc)?;
+                parsed.max_top_dirs = parse_count::<usize>(v, flag, alloc)?;
             }
             "--per-project" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_per_project = parse_u32(v, flag, alloc)?.max(1);
+                parsed.max_per_project = parse_count::<u32>(v, flag, alloc)?.max(1);
             }
             "--per-stem" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_per_prefix_stem = parse_u32(v, flag, alloc)?.max(1);
+                parsed.max_per_prefix_stem = parse_count::<u32>(v, flag, alloc)?.max(1);
             }
             "-f" | "--format" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -259,17 +268,15 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
                 for part in v.split(',') {
                     let p = part.trim().trim_start_matches('.');
                     if !p.is_empty() {
-                        let ext = crate::tokenize::to_ascii_lowercase_in(p, alloc);
-                        if ext.len() != p.len() {
-                            return Err(cli_alloc_err(alloc));
-                        }
-                        parsed.extra_exts.try_push(ext).map_err(|_| cli_alloc_err(alloc))?;
+                        let mut ext = copy_arg(p, alloc)?;
+                        ext.as_mut_str().make_ascii_lowercase();
+                        parsed.extra_exts.try_push(ext).map_err(|e| cli_err(alloc, "arguments", e.why))?;
                     }
                 }
             }
             "-d" | "--max-depth" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_depth = parse_u32(v, flag, alloc)?;
+                parsed.max_depth = parse_count::<u32>(v, flag, alloc)?;
             }
             "-o" | "--out" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -277,23 +284,23 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
             }
             "--max-file-size" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_file_size = parse_u64(v, flag, alloc)?;
+                parsed.max_file_size = parse_count::<u64>(v, flag, alloc)?;
             }
             "--max-files" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_files = parse_u64(v, flag, alloc)?;
+                parsed.max_files = parse_count::<u64>(v, flag, alloc)?;
             }
             "--max-dirs" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_dirs = parse_u64(v, flag, alloc)?;
+                parsed.max_dirs = parse_count::<u64>(v, flag, alloc)?;
             }
             "--timeout-ms" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.timeout_ms = parse_u64(v, flag, alloc)?;
+                parsed.timeout_ms = parse_count::<u64>(v, flag, alloc)?;
             }
             "-j" | "--threads" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.threads = parse_usize(v, flag, alloc)?;
+                parsed.threads = parse_count::<usize>(v, flag, alloc)?;
             }
             "--index-path" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -341,13 +348,13 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
                 // Allow `-term` query exclusions after a query positional has already been seen,
                 // or reject unknown `--long` flags loudly (rule 3: no silent ignore!).
                 if !other.starts_with("--") && !positionals.is_empty() {
-                    positionals.try_push(other).map_err(|_| cli_alloc_err(alloc))?;
+                    positionals.try_push(cx, other).map_err(|e| cli_err(alloc, "arguments", e.why))?;
                 } else {
                     return Err(cli_err(alloc, other, "unknown option (run `bfind --help`)"));
                 }
             }
             pos => {
-                positionals.try_push(pos).map_err(|_| cli_alloc_err(alloc))?;
+                positionals.try_push(cx, pos).map_err(|e| cli_err(alloc, "arguments", e.why))?;
             }
         }
         i += 1;
@@ -398,9 +405,9 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
     };
     for (idx, p) in words.iter().enumerate() {
         if idx > 0 {
-            parsed.query.try_push(' ').map_err(|_| cli_alloc_err(alloc))?;
+            parsed.query.try_push(' ').map_err(|e| cli_err(alloc, "arguments", e))?;
         }
-        parsed.query.try_push_str(p).map_err(|_| cli_alloc_err(alloc))?;
+        parsed.query.try_push_str(p).map_err(|e| cli_err(alloc, "arguments", e))?;
     }
 
     Ok(CliOutcome::Run(parsed))
@@ -482,11 +489,15 @@ fn is_signal_subcommand(rest: &[&str]) -> bool {
         || parse_event_kind(next, None).is_some()
 }
 
-fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcome<'a>, CliError<'a>> {
+fn parse_vote_args<'a>(
+    args: &[&str],
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
+) -> Result<CliOutcome<'a>, CliError<'a>> {
+    let alloc = *cx.alloc();
     let mut actor = ActorKind::Human;
     let mut format = OutputFormat::Pretty;
     let mut signals_path: Option<OwnString<SharedAlloc<'a>>> = None;
-    let mut positionals: OwnVec<&str, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut positionals = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
     let mut i = 0usize;
 
     while let Some(&arg) = args.get(i) {
@@ -494,7 +505,7 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
             return Ok(CliOutcome::Help(copy_arg(HELP_TEXT, alloc)?));
         }
         if arg == "+1" || arg == "-1" {
-            positionals.try_push(arg).map_err(|_| cli_alloc_err(alloc))?;
+            positionals.try_push(cx, arg).map_err(|e| cli_err(alloc, "arguments", e.why))?;
             i += 1;
             continue;
         }
@@ -518,7 +529,7 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
                 return Err(cli_err(alloc, other, "unknown option for `bfind vote`"));
             }
             pos => {
-                positionals.try_push(pos).map_err(|_| cli_alloc_err(alloc))?;
+                positionals.try_push(cx, pos).map_err(|e| cli_err(alloc, "arguments", e.why))?;
             }
         }
         i += 1;
@@ -547,26 +558,19 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
     Ok(CliOutcome::Vote(VoteArgs { up, query, path, actor, format, signals_path }))
 }
 
-fn parse_touch_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcome<'a>, CliError<'a>> {
-    parse_signal_common("touch", Some("open"), args, alloc)
-}
-
-fn parse_signal_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcome<'a>, CliError<'a>> {
-    parse_signal_common("signal", None, args, alloc)
-}
-
 fn parse_signal_common<'a>(
     action: &'static str,
     fixed_kind: Option<&str>,
     args: &[&str],
-    alloc: SharedAlloc<'a>,
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
 ) -> Result<CliOutcome<'a>, CliError<'a>> {
+    let alloc = *cx.alloc();
     let mut actor = ActorKind::Human;
     let mut format = OutputFormat::Pretty;
     let mut signals_path: Option<OwnString<SharedAlloc<'a>>> = None;
     let mut query: Option<OwnString<SharedAlloc<'a>>> = None;
     let mut dwell_ms: Option<u32> = None;
-    let mut positionals: OwnVec<&str, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut positionals = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
     let mut i = 0usize;
 
     while let Some(&arg) = args.get(i) {
@@ -595,13 +599,13 @@ fn parse_signal_common<'a>(
             }
             "--dwell-ms" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                dwell_ms = Some(parse_u32(v, flag, alloc)?);
+                dwell_ms = Some(parse_count::<u32>(v, flag, alloc)?);
             }
             other if other.starts_with("--") => {
                 return Err(cli_err(alloc, other, "unknown option for signal subcommand"));
             }
             pos => {
-                positionals.try_push(pos).map_err(|_| cli_alloc_err(alloc))?;
+                positionals.try_push(cx, pos).map_err(|e| cli_err(alloc, "arguments", e.why))?;
             }
         }
         i += 1;
@@ -671,32 +675,24 @@ fn next_val<'s, 'a>(
     Ok(value)
 }
 
-fn parse_usize<'a>(v: &str, flag: &str, alloc: SharedAlloc<'a>) -> Result<usize, CliError<'a>> {
-    v.parse::<usize>().map_err(|_| cli_err(alloc, flag, "expected non-negative integer"))
-}
-
-fn parse_u32<'a>(v: &str, flag: &str, alloc: SharedAlloc<'a>) -> Result<u32, CliError<'a>> {
-    v.parse::<u32>().map_err(|_| cli_err(alloc, flag, "expected non-negative integer"))
-}
-
-fn parse_u64<'a>(v: &str, flag: &str, alloc: SharedAlloc<'a>) -> Result<u64, CliError<'a>> {
-    v.parse::<u64>().map_err(|_| cli_err(alloc, flag, "expected non-negative integer"))
-}
-
-fn cli_alloc_err<'a>(alloc: SharedAlloc<'a>) -> CliError<'a> {
-    cli_err(alloc, "arguments", "insufficient memory")
+fn parse_count<'a, T: core::str::FromStr<Err = core::num::ParseIntError>>(
+    v: &str,
+    flag: &str,
+    alloc: SharedAlloc<'a>,
+) -> Result<T, CliError<'a>> {
+    v.parse::<T>().map_err(|e| cli_err(alloc, flag, format_args!("expected non-negative integer: {e}")))
 }
 
 fn copy_arg<'a>(value: &str, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, CliError<'a>> {
-    OwnString::try_from_str_in(value, alloc).map_err(|_| cli_alloc_err(alloc))
+    OwnString::try_from_str_in(value, alloc).map_err(|e| cli_err(alloc, "arguments", e))
 }
 
-fn cli_err<'a>(alloc: SharedAlloc<'a>, subject: &str, detail: &str) -> CliError<'a> {
-    let mut message = OwnString::new_in(alloc);
-    for part in [subject, ": ", detail] {
-        if message.try_push_str(part).is_err() {
-            return CliError { message: OwnString::new_in(alloc) };
-        }
+fn cli_err<'a>(alloc: SharedAlloc<'a>, subject: &str, detail: impl fmt::Display) -> CliError<'a> {
+    // OwnString's fmt::Write grows infallibly. A diagnostic must work even on OOM.
+    let mut out = Output(OwnString::new_in(alloc));
+    if out.write_fmt(format_args!("{subject}: {detail}")).is_err() {
+        // CliError::fmt uses a static OOM message when even the diagnostic cannot fit.
+        return CliError { message: OwnString::new_in(alloc) };
     }
-    CliError { message }
+    CliError { message: out.0 }
 }

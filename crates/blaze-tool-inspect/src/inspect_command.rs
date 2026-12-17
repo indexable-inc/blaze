@@ -9,13 +9,16 @@
 //! `std::path::Path`), and all output allocations live in the request's `Frame` or the caller's
 //! `Heap`.
 
-use blaze_hash::HashSet;
+use blaze_hash::cap::Set;
 use blaze_ladder::front2::inspect::BLAZE_EDITION;
 use blaze_ladder::front2::inspect_view::{
     ContextFile, InspectTarget, LineRange, ViewOpts, collect_import_hints, inspect_file_view,
     render_llm_json, render_llm_view,
 };
-use blaze_own::{Box as OwnBox, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, Box as OwnBox};
+use blaze_tool_rt::cli_util::format_usage_text;
+use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 use blaze_tool_rt::checkout::checked_path;
 use bstd::args::Args;
 use bstd::cli::ParseOutcome;
@@ -42,7 +45,7 @@ const INITIAL_PATH_BYTES: usize = 4096;
 fn read_source(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, out: &mut Bytes<'_>) -> Result<(), CliError> {
     let before = dir.look(cx, path)?;
     if before.look.kind != EntryKind::File {
-        return Err(CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+        return Err(CliError::UsageText(format_usage_text(
             &format_args!("expected regular inspect source `{}`, found {:?}", path.as_str(), before.look.kind),
         )));
     }
@@ -127,23 +130,22 @@ fn read_absolute<'f>(
     cx: &Cx,
     fs: &Fs,
     raw: &str,
-    frame: &'f Frame,
     out: &mut Bytes<'_>,
-) -> Result<OwnString<&'f Frame>, CliError> {
+) -> Result<Guarded<'f, String>, CliError> using alloc: Alloc<'f> {
     let trimmed = raw.trim_end_matches('/');
     let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
         return Err(CliError::Text { what: "inspect target path has no folder" });
     };
     if edition::is_source_path(leaf) {
         let dir = fs.home(cx, "/", &checked_path(folder.trim_start_matches('/'))?)
-            .map_err(|e| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&e)))?;
+            .map_err(|e| CliError::UsageText(format_usage_text(&e)))?;
         read_source(cx, &dir, &checked_path(leaf)?, out)?;
-        Ok(OwnString::from_str_in(trimmed, frame))
+        Ok(guard(String::from_str(trimmed), alloc))
     } else {
         let dir = fs.home(cx, "/", &checked_path(trimmed.trim_start_matches('/'))?)
-            .map_err(|e| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&e)))?;
+            .map_err(|e| CliError::UsageText(format_usage_text(&e)))?;
         let entry = read_dir_entry(cx, &dir, out)?;
-        Ok(join_rel(trimmed, entry, frame))
+        Ok(join_rel(trimmed, entry))
     }
 }
 
@@ -153,48 +155,40 @@ fn read_target_source<'f>(
     cx: &Cx,
     fs: &Fs,
     path_arg: Option<&str>,
-    frame: &'f Frame,
     out: &mut Bytes<'_>,
-) -> Result<(OwnString<&'f Frame>, bool), CliError> {
+) -> Result<(Guarded<'f, String>, bool), CliError> using alloc: Alloc<'f> {
     let Some(raw) = path_arg else {
         let root = fs.root();
         let entry = read_dir_entry(cx, &root, out)?;
-        return Ok((OwnString::from_str_in(entry, frame), true));
+        return Ok((guard(String::from_str(entry), alloc), true));
     };
     if raw.starts_with('/') {
-        let display = read_absolute(cx, fs, raw, frame, out)?;
+        let display = read_absolute(cx, fs, raw, out)?;
         return Ok((display, false));
     }
-    let mut clean = OwnString::with_capacity_in(raw.len().min(INITIAL_PATH_BYTES), frame);
+    let mut clean = guard(String::with_capacity(raw.len().min(INITIAL_PATH_BYTES)), alloc);
     for part in raw.split('/').filter(|p| !p.is_empty() && *p != ".") {
         if !clean.is_empty() {
-            clean.push('/');
+            clean.0.push('/');
         }
-        clean.push_str(part);
+        clean.0.push_str(part);
     }
     if clean.is_empty() {
         let root = fs.root();
         let entry = read_dir_entry(cx, &root, out)?;
-        return Ok((OwnString::from_str_in(entry, frame), true));
+        return Ok((guard(String::from_str(entry), alloc), true));
     }
     let rel_path = checked_path(clean.as_str())?;
     let root = fs.root();
     if root.look(cx, &rel_path)?.look.kind == EntryKind::Dir {
         let sub = root.subdir(&rel_path);
         let entry = read_dir_entry(cx, &sub, out)?;
-        clean.push('/');
-        clean.push_str(entry);
+        clean.0.push('/');
+        clean.0.push_str(entry);
         return Ok((clean, true));
     }
     read_source(cx, &root, &rel_path, out)?;
     Ok((clean, true))
-}
-
-/// Owned context file bytes kept in the request's `Frame`.
-struct LoadedContext<'f> {
-    path: OwnString<&'f Frame>,
-    crate_name: OwnString<&'f Frame>,
-    text: OwnString<&'f Frame>,
 }
 
 /// Loads referenced sibling modules and workspace crate source files through `bstd::fs::Dir`
@@ -207,10 +201,14 @@ fn load_workspace_context<'f>(
     source: &str,
     edition: edition::PackageEdition,
     frame: &'f Frame,
-) -> Result<OwnVec<LoadedContext<'f>, &'f Frame>, CliError> {
-    let mut loaded: OwnVec<LoadedContext<'f>, &'f Frame> = OwnVec::new_in(frame);
-    let mut seen: HashSet<OwnString<&'f Frame>, &'f Frame> = HashSet::new_in(frame);
-    seen.insert(OwnString::from_str_in(target_rel, frame));
+) -> Result<Scratch<'f, ContextFile<'f>>, CliError> using alloc: Alloc<'f> {
+    let mut loaded = Scratch::new();
+    let mut seen = guard(Set::<&str>::new(), alloc);
+    // Deduplication and the view share each immutable path in the request frame.
+    let keep = |text: &str| frame.arena().try_put_str(text)
+        .map_err(|err| CliError::UsageText(format_usage_text(&err)));
+    seen.0.try_insert(keep(target_rel)?)
+        .map_err(|err| CliError::UsageText(format_usage_text(&err.why)))?;
 
     let root = fs.root();
     let hints = collect_import_hints(source, edition, frame);
@@ -224,19 +222,22 @@ fn load_workspace_context<'f>(
         if loaded.len() >= MAX_CONTEXT_FILES || total_bytes >= MAX_CONTEXT_BYTES {
             return Ok(());
         }
-        let cleaned = clean_rel_path(rel, frame);
+        let cleaned = clean_rel_path(rel);
         // An import can expand to many paths with the same missing prefix.
         // Cache misses and over-budget files too, before performing any I/O.
-        if cleaned.is_empty() || !seen.insert(OwnString::from_str_in(cleaned.as_str(), frame)) {
+        if cleaned.is_empty() || seen.0.contains(cleaned.as_str()) {
             return Ok(());
         }
-        let path = checked_path(cleaned.as_str())?;
+        let relative = keep(cleaned.as_str())?;
+        seen.0.try_insert(relative)
+            .map_err(|err| CliError::UsageText(format_usage_text(&err.why)))?;
+        let path = checked_path(relative)?;
         let stamp = match root.look(cx, &path) {
             Ok(stamp) => match stamp.look.kind {
                 EntryKind::File => stamp,
                 EntryKind::Dir | EntryKind::Gone => return Ok(()),
                 EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
-                    return Err(CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+                    return Err(CliError::UsageText(format_usage_text(
                         &format_args!("expected regular inspect context `{}`", path.as_str()),
                     )));
                 }
@@ -267,11 +268,11 @@ fn load_workspace_context<'f>(
             return Err(CliError::Text { what: "inspect context file changed during read" });
         }
         total_bytes += len;
-        loaded.push(LoadedContext {
-            path: cleaned,
-            crate_name: OwnString::from_str_in(crate_name, frame),
-            text: OwnString::from_str_in(text_str, frame),
-        });
+        loaded.try_push(ContextFile {
+            path: relative,
+            crate_name: keep(crate_name)?,
+            text: keep(text_str)?,
+        }).map_err(|err| CliError::UsageText(format_usage_text(&err.why)))?;
         Ok(())
     };
 
@@ -285,9 +286,9 @@ fn load_workspace_context<'f>(
         || matches!(target_leaf, "build.rs" | "build.bl") && crate_src_dir.is_none()
         || edition::is_root_file_name(target_leaf) || edition::is_mod_file_name(target_leaf)
     {
-        OwnString::from_str_in(target_dir, frame)
+        guard(String::from_str(target_dir), alloc)
     } else {
-        join_rel(target_dir, target_stem, frame)
+        join_rel(target_dir, target_stem)
     };
     // Missing candidates also consume path storage and filesystem probes.
     for (mod_name, explicit_path) in hints.mods.iter().take(MAX_CONTEXT_HINTS) {
@@ -295,18 +296,18 @@ fn load_workspace_context<'f>(
             if explicit.as_str().starts_with('/') {
                 continue;
             }
-            let joined = join_rel(target_dir, explicit.as_str(), frame);
+            let joined = join_rel(target_dir, explicit.as_str());
             try_load(joined.as_str(), "crate")?;
             continue;
         }
         for ext in edition::SOURCE_EXTENSIONS {
-            let mut c1 = join_rel(child_dir.as_str(), mod_name.as_str(), frame);
-            c1.push_str(ext);
+            let mut c1 = join_rel(child_dir.as_str(), mod_name.as_str());
+            c1.0.push_str(ext);
             try_load(c1.as_str(), "crate")?;
 
-            let mut c2 = join_rel(child_dir.as_str(), mod_name.as_str(), frame);
-            c2.push_str("/mod");
-            c2.push_str(ext);
+            let mut c2 = join_rel(child_dir.as_str(), mod_name.as_str());
+            c2.0.push_str("/mod");
+            c2.0.push_str(ext);
             try_load(c2.as_str(), "crate")?;
         }
     }
@@ -314,35 +315,35 @@ fn load_workspace_context<'f>(
     // 2. Expanded `use` paths (`crate::...`, `super::...`, and workspace crates `crates/<kebab>/src/...`).
     let mut saw_crate_or_super = false;
     for path_segs in hints.use_paths.iter().take(MAX_CONTEXT_HINTS) {
-        let Some(first) = path_segs.first().map(OwnString::as_str) else { continue };
-        let second = path_segs.get(1).map(OwnString::as_str);
-        let third = path_segs.get(2).map(OwnString::as_str);
+        let Some(first) = path_segs.first().map(|segment| segment.as_str()) else { continue };
+        let second = path_segs.get(1).map(|segment| segment.as_str());
+        let third = path_segs.get(2).map(|segment| segment.as_str());
 
         if first == "crate" {
             saw_crate_or_super = true;
             if let Some(src_dir) = crate_src_dir {
                 if let Some(s) = second {
                     for ext in edition::SOURCE_EXTENSIONS {
-                        let mut p1 = join_rel(src_dir, s, frame);
-                        p1.push_str(ext);
+                        let mut p1 = join_rel(src_dir, s);
+                        p1.0.push_str(ext);
                         try_load(p1.as_str(), "crate")?;
 
-                        let mut p2 = join_rel(src_dir, s, frame);
-                        p2.push_str("/mod");
-                        p2.push_str(ext);
+                        let mut p2 = join_rel(src_dir, s);
+                        p2.0.push_str("/mod");
+                        p2.0.push_str(ext);
                         try_load(p2.as_str(), "crate")?;
 
                         if let Some(t) = third {
-                            let mut p3 = join_rel(src_dir, s, frame);
-                            p3.push('/');
-                            p3.push_str(t);
-                            p3.push_str(ext);
+                            let mut p3 = join_rel(src_dir, s);
+                            p3.0.push('/');
+                            p3.0.push_str(t);
+                            p3.0.push_str(ext);
                             try_load(p3.as_str(), "crate")?;
                         }
                     }
                 }
                 for root_name in ["lib.bl", "lib.rs"] {
-                    let root_lib = join_rel(src_dir, root_name, frame);
+                    let root_lib = join_rel(src_dir, root_name);
                     try_load(root_lib.as_str(), "crate")?;
                 }
             }
@@ -351,56 +352,56 @@ fn load_workspace_context<'f>(
             let parent_dir = target_dir.rsplit_once('/').map_or("", |(p, _)| p);
             if let Some(s) = second {
                 for ext in edition::SOURCE_EXTENSIONS {
-                    let mut p1 = join_rel(parent_dir, s, frame);
-                    p1.push_str(ext);
+                    let mut p1 = join_rel(parent_dir, s);
+                    p1.0.push_str(ext);
                     try_load(p1.as_str(), "crate")?;
 
-                    let mut p2 = join_rel(target_dir, s, frame);
-                    p2.push_str(ext);
+                    let mut p2 = join_rel(target_dir, s);
+                    p2.0.push_str(ext);
                     try_load(p2.as_str(), "crate")?;
                 }
             }
             if !target_dir.is_empty() {
                 for ext in edition::SOURCE_EXTENSIONS {
-                    let mut parent_file = OwnString::from_str_in(target_dir, frame);
-                    parent_file.push_str(ext);
+                    let mut parent_file = guard(String::from_str(target_dir), alloc);
+                    parent_file.0.push_str(ext);
                     try_load(parent_file.as_str(), "crate")?;
                 }
                 for mod_name in ["mod.bl", "mod.rs"] {
-                    let parent_mod = join_rel(target_dir, mod_name, frame);
+                    let parent_mod = join_rel(target_dir, mod_name);
                     try_load(parent_mod.as_str(), "crate")?;
                 }
             }
         } else if !matches!(first, "core" | "alloc" | "std" | "self") {
             // Map Rust crate ident (`blaze_core`, `bstd`) to workspace crate folder (`crates/blaze-core`, `crates/blaze-std`).
-            let folder_name = workspace_crate_folder(first, frame);
-            let mut ws_src = OwnString::with_capacity_in(7 + folder_name.len().min(INITIAL_PATH_BYTES) + 4, frame);
-            ws_src.push_str("crates/");
-            ws_src.push_str(folder_name.as_str());
-            ws_src.push_str("/src");
+            let folder_name = workspace_crate_folder(first);
+            let mut ws_src = guard(String::with_capacity(7 + folder_name.0.len().min(INITIAL_PATH_BYTES) + 4), alloc);
+            ws_src.0.push_str("crates/");
+            ws_src.0.push_str(folder_name.as_str());
+            ws_src.0.push_str("/src");
 
             if let Some(s) = second {
                 for ext in edition::SOURCE_EXTENSIONS {
-                    let mut m1 = join_rel(ws_src.as_str(), s, frame);
-                    m1.push_str(ext);
+                    let mut m1 = join_rel(ws_src.as_str(), s);
+                    m1.0.push_str(ext);
                     try_load(m1.as_str(), first)?;
 
-                    let mut m2 = join_rel(ws_src.as_str(), s, frame);
-                    m2.push_str("/mod");
-                    m2.push_str(ext);
+                    let mut m2 = join_rel(ws_src.as_str(), s);
+                    m2.0.push_str("/mod");
+                    m2.0.push_str(ext);
                     try_load(m2.as_str(), first)?;
 
                     if let Some(t) = third {
-                        let mut m3 = join_rel(ws_src.as_str(), s, frame);
-                        m3.push('/');
-                        m3.push_str(t);
-                        m3.push_str(ext);
+                        let mut m3 = join_rel(ws_src.as_str(), s);
+                        m3.0.push('/');
+                        m3.0.push_str(t);
+                        m3.0.push_str(ext);
                         try_load(m3.as_str(), first)?;
                     }
                 }
             }
             for root_name in ["lib.bl", "lib.rs"] {
-                let ws_lib = join_rel(ws_src.as_str(), root_name, frame);
+                let ws_lib = join_rel(ws_src.as_str(), root_name);
                 try_load(ws_lib.as_str(), first)?;
             }
         }
@@ -409,7 +410,7 @@ fn load_workspace_context<'f>(
     // If the file is inside a crate and didn't already load its crate root, load `lib.{bl,rs}` once.
     if let Some(src_dir) = crate_src_dir.filter(|_| !saw_crate_or_super) {
         for root_name in ["lib.bl", "lib.rs"] {
-            let root_lib = join_rel(src_dir, root_name, frame);
+            let root_lib = join_rel(src_dir, root_name);
             try_load(root_lib.as_str(), "crate")?;
         }
     }
@@ -421,9 +422,9 @@ fn context_text(bytes: &[u8], stated_len: usize) -> Result<&str, CliError> {
     if bytes.len() != stated_len {
         return Err(CliError::Text { what: "inspect context file changed length during read" });
     }
-    core::str::from_utf8(bytes).map_err(|_| CliError::Text {
-        what: "inspect context file is not valid UTF-8",
-    })
+    core::str::from_utf8(bytes).map_err(|err| CliError::UsageText(format_usage_text(
+        &format_args!("inspect context file is not valid UTF-8: {err}"),
+    )))
 }
 
 fn find_crate_src_dir(rel: &str) -> Option<&str> {
@@ -436,43 +437,43 @@ fn find_crate_src_dir(rel: &str) -> Option<&str> {
     None
 }
 
-fn workspace_crate_folder<'f>(ident: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+fn workspace_crate_folder<'f>(ident: &str) -> Guarded<'f, String> using alloc: Alloc<'f> {
     if ident == "bstd" {
-        return OwnString::from_str_in("blaze-std", frame);
+        return guard(String::from_str("blaze-std"), alloc);
     }
-    let mut out = OwnString::with_capacity_in(ident.len().min(INITIAL_PATH_BYTES), frame);
+    let mut out = guard(String::with_capacity(ident.len().min(INITIAL_PATH_BYTES)), alloc);
     for ch in ident.chars() {
-        out.push(if ch == '_' { '-' } else { ch });
+        out.0.push(if ch == '_' { '-' } else { ch });
     }
     out
 }
 
-fn join_rel<'f>(dir: &str, leaf: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+fn join_rel<'f>(dir: &str, leaf: &str) -> Guarded<'f, String> using alloc: Alloc<'f> {
     if dir.is_empty() {
-        return OwnString::from_str_in(leaf, frame);
+        return guard(String::from_str(leaf), alloc);
     }
     let capacity = dir.len().saturating_add(leaf.len()).min(INITIAL_PATH_BYTES) + 1;
-    let mut out = OwnString::with_capacity_in(capacity, frame);
-    out.push_str(dir);
-    out.push('/');
-    out.push_str(leaf);
+    let mut out = guard(String::with_capacity(capacity), alloc);
+    out.0.push_str(dir);
+    out.0.push('/');
+    out.0.push_str(leaf);
     out
 }
 
-fn clean_rel_path<'f>(raw: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+fn clean_rel_path<'f>(raw: &str) -> Guarded<'f, String> using alloc: Alloc<'f> {
     // Source-provided paths must never redirect a probe through a parent.
     if raw.starts_with('/') || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
-        return OwnString::new_in(frame);
+        return guard(String::new(), alloc);
     }
-    let mut out = OwnString::with_capacity_in(raw.len().min(INITIAL_PATH_BYTES), frame);
+    let mut out = guard(String::with_capacity(raw.len().min(INITIAL_PATH_BYTES)), alloc);
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if !out.is_empty() {
-            out.push('/');
+            out.0.push('/');
         }
-        out.push_str(seg);
+        out.0.push_str(seg);
     }
     out
 }
@@ -503,9 +504,9 @@ pub(crate) fn run(
         "`blaze inspect --lines` expects a 1-based range like `10-80`, `10..=80`, or `42`",
     ))).transpose()?;
     let edition = match parsed.opt("edition") {
-        Some(val) => edition::PackageEdition::of_manifest(val).map_err(|_| CliError::Usage(
-            "`blaze inspect --edition` must be 2015, 2018, 2021, 2024, or blaze-2026.11",
-        ))?,
+        Some(val) => edition::PackageEdition::of_manifest(val).map_err(|err| CliError::UsageText(format_usage_text(
+            &format_args!("blaze inspect --edition: {err} (expected 2015, 2018, 2021, 2024, or blaze-2026.11)"),
+        )))?,
         None => BLAZE_EDITION,
     };
     let mut opts = ViewOpts::default();
@@ -527,25 +528,20 @@ pub(crate) fn run(
     };
 
     let mut raw_bytes = Bytes::new_in(frame, "inspect source");
-    let (display_path, is_workspace_rel) = read_target_source(cx, fs, path_arg, frame, &mut raw_bytes)?;
-    let source = core::str::from_utf8(raw_bytes.as_slice()).map_err(|_| CliError::Text {
-        what: "inspect target file is not valid UTF-8",
-    })?;
-
-    let loaded_ctx = if opts.show_docs && is_workspace_rel {
-        load_workspace_context(cx, fs, display_path.as_str(), source, edition, frame)?
-    } else {
-        OwnVec::new_in(frame)
+    let (display_path, is_workspace_rel) = with alloc = frame.arena().alloc() {
+        read_target_source(cx, fs, path_arg, &mut raw_bytes)?
     };
-    let mut ctx_refs: OwnVec<ContextFile<'_>, &Frame> =
-        OwnVec::with_capacity_in(loaded_ctx.len().min(MAX_CONTEXT_FILES), frame);
-    for c in loaded_ctx.iter() {
-        ctx_refs.push(ContextFile {
-            path: c.path.as_str(),
-            crate_name: c.crate_name.as_str(),
-            text: c.text.as_str(),
-        });
-    }
+    let source = core::str::from_utf8(raw_bytes.as_slice()).map_err(|err| CliError::UsageText(format_usage_text(
+        &format_args!("inspect target file is not valid UTF-8: {err}"),
+    )))?;
+
+    let ctx_refs = with alloc = frame.arena().alloc() {
+        if opts.show_docs && is_workspace_rel {
+            load_workspace_context(cx, fs, display_path.as_str(), source, edition, frame)?
+        } else {
+            Scratch::new()
+        }
+    };
 
     let store_alloc = heap.alloc();
     let view = inspect_file_view(
@@ -576,10 +572,12 @@ mod tests {
     #[test]
     fn context_paths_reject_parent_and_root_components() {
         let frame = bstd::mem::Frame::with_reserve(64 << 10, bstd::mem::Tag::Other).expect("frame");
-        for path in ["/absolute.rs", "../escape.rs", "src/../sibling.rs", r"src\..\escape.rs"] {
-            assert!(clean_rel_path(path, &frame).is_empty());
+        with alloc = frame.arena().alloc() {
+            for path in ["/absolute.rs", "../escape.rs", "src/../sibling.rs", r"src\..\escape.rs"] {
+                assert!(clean_rel_path(path).is_empty());
+            }
+            assert_eq!(clean_rel_path("src/./a//é.rs").as_str(), "src/a/é.rs");
         }
-        assert_eq!(clean_rel_path("src/./a//é.rs", &frame).as_str(), "src/a/é.rs");
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::sibling::{SiblingTool, normalize_tool_argv};
 pub enum CliError<E = Infallible> {
     Usage(&'static str),
     UsageText(FixedString<160>),
+    Context(FixedString<160>),
     Text { what: &'static str },
     Missing(Missing),
     Path(PathError),
@@ -34,11 +35,18 @@ pub enum CliError<E = Infallible> {
     Tool(E),
 }
 
+impl<E> CliError<E> {
+    /// A bounded runtime diagnostic for a cause without a dedicated CLI variant.
+    pub fn context(what: &'static str, error: impl fmt::Debug) -> Self {
+        Self::Context(format_usage_text(&format_args!("{what}: {error:?}")))
+    }
+}
+
 impl<E: fmt::Display> fmt::Display for CliError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(what) | Self::Text { what } => f.write_str(what),
-            Self::UsageText(what) => f.write_str(what.as_str()),
+            Self::UsageText(what) | Self::Context(what) => f.write_str(what.as_str()),
             Self::Missing(err) => write!(f, "{err}"),
             Self::Path(err) => write!(f, "{err}"),
             Self::Fs(err) => write!(f, "{err}"),
@@ -92,7 +100,7 @@ pub fn render_help<'a>(cx: &'a Cx, sub: Option<&str>, color: bool) -> Result<bla
     } else {
         bstd::cli::format_help_with_path_into(&blaze_cli_spec::blaze_app::BLAZE_APP, &["blaze"], color, &mut buf)
     };
-    res.map_err(|_| "cannot render CLI help text")?;
+    res.map_err(|fmt::Error| "cannot render CLI help text")?;
     Ok(buf)
 }
 

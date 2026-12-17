@@ -7,7 +7,7 @@
 //!   `DeploySnapshot`, `DeployProtocol`, `v1` binary/control codecs, formatters): zero sockets, zero files,
 //!   zero clocks, zero ambient environment reads.
 //! - **Thin driver** (`command`, `read_target`, `drive_deploy`): parses CLI args through
-//!   `bstd::cli::parse_in(&BLAZE_APP, ...)`, reads `BLAZE_DEPLOY_URL`/`IX_HOST` and
+//!   `blaze_tool_rt::entry::parse`, reads `BLAZE_DEPLOY_URL`/`IX_HOST` and
 //!   `BLAZE_DEPLOY_TOKEN`/`IX_TOKEN` only from the explicit `env: Option<&bstd::env::Env>` capability,
 //!   walks the project via bounded `checkout::walk_confined`, and drives either the 3-step source sync
 //!   protocol (`/_deploy/negotiate` -> optional `/_deploy/upload` -> `/_deploy/build`) or the `/v1/*`
@@ -18,17 +18,18 @@
 use core::fmt;
 use core::time::Duration;
 
-use blaze_cli_spec::blaze_app::BLAZE_APP;
 #[cfg(feature = "fetch")]
 use blaze_http::driver::Fetched;
 #[cfg(feature = "fetch")]
 use blaze_http::{Kind, Request, mailbox};
 use blaze_own::fixed::FixedString;
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString};
+#[cfg(feature = "fetch")]
+use blaze_own::Vec as OwnVec;
 use blaze_own::cap::String as CapString;
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use bstd::args::Args;
-use bstd::cli::{ParseOutcome, parse_in};
+use bstd::cli::ParseOutcome;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::data::Value;
@@ -322,9 +323,9 @@ impl<'a> ServerUrl<'a> {
                 why: "expected an ASCII base URL without query, fragment or encoded components",
             });
         }
-        let parsed = Url::parse(trimmed).map_err(|_| DeployError::InvalidServerUrl {
+        let parsed = Url::parse(trimmed).map_err(|err| DeployError::InvalidServerUrl {
             url: owned_heap("<redacted>"),
-            why: "not a valid URL (expected `http://host[:port]` or `https://host[:port]`)",
+            why: err.why.says(),
         })?;
         let Some(origin) = parsed.origin() else {
             return Err(DeployError::InvalidServerUrl {
@@ -451,7 +452,7 @@ pub enum DeployError {
     InvalidDomain { raw: std::string::String, err: DomainError },
     InvalidServerUrl { url: std::string::String, why: &'static str },
     InvalidToken { why: &'static str },
-    InvalidPort { raw: std::string::String },
+    InvalidPort { raw: std::string::String, err: core::num::ParseIntError },
     MissingEntry { project: std::string::String },
     InvalidManifestToml { why: std::string::String },
     MissingPackageName,
@@ -495,8 +496,8 @@ impl fmt::Display for DeployError {
                 f.write_str("blaze deploy: invalid auth token: ")?;
                 f.write_str(why)
             }
-            DeployError::InvalidPort { raw } => {
-                write!(f, "blaze deploy: invalid port `{raw}`: expected an integer in 0..=65535")
+            DeployError::InvalidPort { raw, err } => {
+                write!(f, "blaze deploy: invalid port `{raw}`: expected an integer in 0..=65535 ({err})")
             }
             DeployError::MissingEntry { project } => {
                 write!(f, "blaze deploy: `{project}` needs Cargo.toml, src/main.rs, src/main.bl, or a .ixa64 binary")
@@ -553,11 +554,11 @@ impl fmt::Display for DeployError {
 
 impl core::error::Error for DeployError {}
 
-fn box_err(err: DeployError, heap: &'static blaze_own::Heap) -> CliError {
+fn cli_error(err: DeployError) -> CliError {
     if let DeployError::Interrupted(by) = err {
         return CliError::Interrupted(by);
     }
-    CliError::Tool(blaze_own::Box::new_in(err, heap.alloc()))
+    CliError::Tool(err)
 }
 
 // ===========================================================================
@@ -726,8 +727,8 @@ pub(crate) fn parse_package_name_from_cargo_toml<'a>(
     toml_bytes: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<Guarded<'a, CapString>, DeployError> {
-    let text = core::str::from_utf8(toml_bytes).map_err(|_| DeployError::InvalidManifestToml {
-        why: owned_heap("Cargo.toml is not valid UTF-8"),
+    let text = core::str::from_utf8(toml_bytes).map_err(|err| DeployError::InvalidManifestToml {
+        why: std::format!("Cargo.toml is not valid UTF-8: {err}"),
     })?;
     let parsed = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
         doc.root()
@@ -794,7 +795,7 @@ pub(crate) fn parse_port_opt(raw: Option<&str>) -> Result<u16, DeployError> {
         return Ok(0);
     };
     let trimmed = s.trim();
-    trimmed.parse::<u16>().map_err(|_| DeployError::InvalidPort { raw: owned_heap(s) })
+    trimmed.parse::<u16>().map_err(|err| DeployError::InvalidPort { raw: owned_heap(s), err })
 }
 
 // ===========================================================================
@@ -818,15 +819,25 @@ pub(crate) fn plan_upload_delta<'a, 's, 'data>(
     alloc: Alloc<'a>,
 ) -> Result<UploadPlan<'a, 's, 'data>, DeployError> {
     // One ordered index tracks both requested digests and which ones we found.
-    let mut requested = blaze_own::BTreeMap::new_in(alloc);
-    for &digest in missing {
-        requested.insert(digest, false);
+    let mut requested = guard(blaze_own::cap::BTreeMap::new(), alloc);
+    with alloc = alloc {
+        for &digest in missing {
+            // Duplicate requests replace the same initial false flag before scanning.
+            let _previous = requested.0.try_insert(digest, false).map_err(|refused| {
+                DeployError::Protocol {
+                    endpoint: DeployEndpoint::Negotiate,
+                    detail: std::format!("cannot index missing digest: {}", refused.why),
+                }
+            })?;
+        }
     }
-    let mut unique_blobs = with alloc = alloc { Scratch::with_capacity(requested.len().min(snapshot.files.len())) };
+    let mut unique_blobs = with alloc = alloc {
+        Scratch::with_capacity(requested.0.len().min(snapshot.files.len()))
+    };
     let mut synced_files = 0;
     let mut synced_bytes = 0u64;
     for file in snapshot.files.iter() {
-        if let Some(found) = requested.get_mut(&file.digest) {
+        if let Some(found) = requested.0.get_mut(&file.digest) {
             synced_files += 1;
             if !*found {
                 *found = true;
@@ -835,7 +846,7 @@ pub(crate) fn plan_upload_delta<'a, 's, 'data>(
             }
         }
     }
-    for (digest, found) in requested.iter() {
+    for (digest, found) in requested.0.iter() {
         if !*found {
             return Err(DeployError::Protocol {
                 endpoint: DeployEndpoint::Negotiate,
@@ -1023,9 +1034,9 @@ fn response_string<'a>(
         });
     }
     if matches!(key, "url" | "direct_url") {
-        let url = Url::parse(text).map_err(|_| DeployError::Protocol {
+        let url = Url::parse(text).map_err(|err| DeployError::Protocol {
             endpoint,
-            detail: std::format!("invalid response URL `{key}`"),
+            detail: std::format!("invalid response URL `{key}`: {err}"),
         })?;
         if url.origin().is_none() || !matches!(url.scheme().as_str(), "http" | "https") {
             return Err(DeployError::Protocol {
@@ -1834,14 +1845,17 @@ fn read_file_bounded<'a>(
         });
     }
     // Bound the driver request too, even if the file grows between stat and open.
-    let probe = usize::try_from(before.look.len + 1)
-        .map_err(|_| DeployError::Usage("file limit exceeds address space"))?;
+    let probe = usize::try_from(before.look.len + 1).map_err(|err| DeployError::WalkLimit {
+        why: std::format!("file limit for `{}` exceeds address space: {err}", rel.as_str()),
+    })?;
     let scratch = Frame::with_reserve(probe.max(4096), Tag::Other).map_err(|err| DeployError::WalkLimit {
         why: std::format!("cannot reserve file buffer: {err}"),
     })?;
     let mut bytes = Bytes::new_in(&scratch, "deploy source file");
     let read = dir.read_range_confined(cx, rel, 0, probe, &mut bytes).map_err(DeployError::Fs)?;
-    let size = u64::try_from(read).map_err(|_| DeployError::Usage("file size exceeds u64"))?;
+    let size = u64::try_from(read).map_err(|err| DeployError::WalkLimit {
+        why: std::format!("size of `{}` exceeds u64: {err}", rel.as_str()),
+    })?;
     if size > MAX_DEPLOY_FILE_BYTES {
         return Err(DeployError::FileTooLarge {
             path: owned_heap(rel.as_str()),
@@ -2176,9 +2190,9 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
         match self {
             DeployTransport::BstdHttp { cx, http, server, token } => {
                 let url_str = server.path_url_in(path_and_query, alloc);
-                let url = Url::parse(url_str.0.as_str()).map_err(|_| DeployError::InvalidServerUrl {
+                let url = Url::parse(url_str.0.as_str()).map_err(|err| DeployError::InvalidServerUrl {
                     url: owned_heap("<redacted>"),
-                    why: "could not form endpoint URL",
+                    why: err.why.says(),
                 })?;
                 let accept = HttpHeader::new("accept", "application/json").map_err(|err| {
                     DeployError::Protocol {
@@ -2197,10 +2211,10 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
                 };
                 let bearer_val = token.map(|t| t.bearer_header_value_in(alloc));
                 let auth_header = match bearer_val.as_ref() {
-                    Some(val) => Some(HttpHeader::new("authorization", val.0.as_str()).map_err(|_| {
+                    Some(val) => Some(HttpHeader::new("authorization", val.0.as_str()).map_err(|err| {
                         DeployError::Protocol {
                             endpoint,
-                            detail: owned_heap("invalid authorization header"),
+                            detail: std::format!("invalid authorization header: {err}"),
                         }
                     })?),
                     None => None,
@@ -2401,30 +2415,23 @@ pub(crate) fn command(
     // Snapshot + encoded uploads exceed TASK_FRAME even for valid projects.
     let alloc = heap.alloc();
 
-    let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len().min(64), frame);
-    argv.extend(args.each());
-    let spec = BLAZE_APP;
-    let parsed = match parse_in(&spec, argv.as_slice().get(1..).unwrap_or(&[]), alloc) {
-        Ok(ParseOutcome::Matched(parsed)) => parsed,
-        Ok(ParseOutcome::Help { .. }) => {
+    let parsed = match blaze_tool_rt::entry::parse(args, alloc)? {
+        ParseOutcome::Matched(parsed) => parsed,
+        ParseOutcome::Help { .. } => {
             let help = blaze_tool_rt::entry::render_help(cx, Some("deploy"), out.is_terminal())
-                .map_err(|why| box_err(DeployError::Usage(why), heap))?;
+                .map_err(|why| cli_error(DeployError::Usage(why)))?;
             out.line(cx, help.as_str().trim_end_matches('\n'))?;
             return Ok(Status::OK);
         }
-        Ok(ParseOutcome::Version { name, version }) => {
+        ParseOutcome::Version { name, version } => {
             out.line(cx, format_args!("{name} {version}"))?;
             return Ok(Status::OK);
         }
-        Err(error) => return Err(crate::parse_error_to_cli(error)),
     };
 
     let positionals = parsed.positionals();
     if positionals.len() > 1 {
-        return Err(box_err(
-            DeployError::Usage("takes at most one project path positional (`blaze deploy [PATH] ...`)"),
-            heap,
-        ));
+        return Err(cli_error(DeployError::Usage("takes at most one project path positional (`blaze deploy [PATH] ...`)")));
     }
     let path_arg = positionals.first().copied();
     let app_flag = parsed.opt("app");
@@ -2438,16 +2445,10 @@ pub(crate) fn command(
     let no_supervisor = parsed.flag("no-supervisor");
 
     if rollback && status {
-        return Err(box_err(
-            DeployError::Usage("cannot combine `--rollback` and `--status`"),
-            heap,
-        ));
+        return Err(cli_error(DeployError::Usage("cannot combine `--rollback` and `--status`")));
     }
     if dry_run && (rollback || status) {
-        return Err(box_err(
-            DeployError::Usage("cannot combine `--dry-run` with `--rollback` or `--status`"),
-            heap,
-        ));
+        return Err(cli_error(DeployError::Usage("cannot combine `--dry-run` with `--rollback` or `--status`")));
     }
     if (rollback || status) && (port_flag.is_some() || no_supervisor || domain_flag.is_some()) {
         return Err(CliError::Usage(
@@ -2457,19 +2458,19 @@ pub(crate) fn command(
     if status && path_arg.is_some() {
         return Err(CliError::Usage("blaze deploy --status does not accept a path. Filter services with --app"));
     }
-    let port = parse_port_opt(port_flag).map_err(|e| box_err(e, heap))?;
+    let port = parse_port_opt(port_flag).map_err(cli_error)?;
 
     // Read `BLAZE_DEPLOY_URL`/`IX_HOST` and `BLAZE_DEPLOY_TOKEN`/`IX_TOKEN` strictly from
     // explicit `env` capability (rule 75, never `std::env::var`, and never log/print the token).
     let env_server = crate::env_var(env, BLAZE_DEPLOY_URL)?;
     let env_ix_host = crate::env_var(env, IX_HOST)?;
     let raw_server = resolve_server_url_raw(server_flag, env_server, env_ix_host);
-    let server = ServerUrl::parse_in(raw_server, alloc).map_err(|e| box_err(e, heap))?;
+    let server = ServerUrl::parse_in(raw_server, alloc).map_err(cli_error)?;
 
     let env_token = crate::env_var(env, BLAZE_DEPLOY_TOKEN)?;
     let env_ix_token = crate::env_var(env, IX_TOKEN)?;
     let token = resolve_deploy_token_in(token_flag, env_token, env_ix_token, alloc)
-        .map_err(|e| box_err(e, heap))?;
+        .map_err(cli_error)?;
 
     // Server diagnostics and display fields may echo the Authorization header,
     // including through JSON escapes. Redact only after decoding the response.
@@ -2485,7 +2486,7 @@ pub(crate) fn command(
                 *reason = owned_heap("<redacted server diagnostic>");
             }
         }
-        box_err(err, heap)
+        cli_error(err)
     };
     let write_reply = |line: &str| -> Result<(), CliError> {
         if let Some(secret) = token.as_ref() {
@@ -2502,7 +2503,7 @@ pub(crate) fn command(
     if status {
         let filter = match app_flag {
             Some(raw) => Some(AppName::parse_normalized(raw).map_err(|err| {
-                box_err(DeployError::InvalidAppName { raw: owned_heap(raw), err }, heap)
+                cli_error(DeployError::InvalidAppName { raw: owned_heap(raw), err })
             })?),
             None => None,
         };
@@ -2533,7 +2534,7 @@ pub(crate) fn command(
     if rollback {
         let app = match app_flag {
             Some(raw) => AppName::parse_normalized(raw).map_err(|err| {
-                box_err(DeployError::InvalidAppName { raw: owned_heap(raw), err }, heap)
+                cli_error(DeployError::InvalidAppName { raw: owned_heap(raw), err })
             })?,
             None => infer_rollback_app(cx, fs, path_arg, frame, alloc).map_err(remote_error)?,
         };
@@ -2569,7 +2570,7 @@ pub(crate) fn command(
             }
             let raw_app = app_flag.unwrap_or(fallback_name);
             let app = AppName::parse_normalized(raw_app).map_err(|err| {
-                box_err(DeployError::InvalidAppName { raw: owned_heap(raw_app), err }, heap)
+                cli_error(DeployError::InvalidAppName { raw: owned_heap(raw_app), err })
             })?;
             let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             let supervisor = !no_supervisor;
@@ -2606,10 +2607,10 @@ pub(crate) fn command(
             // Compare every digit returned, including for uppercase replies.
             let reported = deployed.code_hash.as_bytes();
             if !digest.to_hex_array().get(..reported.len()).is_some_and(|hex| hex.eq_ignore_ascii_case(reported)) {
-                return Err(box_err(DeployError::Protocol {
+                return Err(cli_error(DeployError::Protocol {
                     endpoint: DeployEndpoint::V1Deploy,
                     detail: owned_heap("server code hash differs from uploaded binary"),
-                }, heap));
+                }));
             }
             let summary = format_binary_deploy_summary_in(&deployed, size_bytes, alloc);
             let written = write_reply(summary.as_str());
@@ -2623,7 +2624,7 @@ pub(crate) fn command(
             }
             let raw_domain = domain_flag.unwrap_or(DEFAULT_DOMAIN);
             let domain = DeployDomain::parse(raw_domain).map_err(|err| {
-                box_err(DeployError::InvalidDomain { raw: owned_heap(raw_domain), err }, heap)
+                cli_error(DeployError::InvalidDomain { raw: owned_heap(raw_domain), err })
             })?;
             let package = match (app_flag, snapshot.root_cargo_toml()) {
                 (None, Some(toml)) => Some(
@@ -2635,11 +2636,11 @@ pub(crate) fn command(
                 .or_else(|| package.as_ref().map(|name| name.0.as_str()))
                 .unwrap_or(fallback_name);
             let app = AppName::parse_normalized(raw_app).map_err(|err| {
-                box_err(DeployError::InvalidAppName { raw: owned_heap(raw_app), err }, heap)
+                cli_error(DeployError::InvalidAppName { raw: owned_heap(raw_app), err })
             })?;
 
             if app.as_str().len() + 1 + domain.as_str().len() > DOMAIN_MAX_LEN {
-                return Err(box_err(DeployError::Usage("combined app and domain exceed DNS length limit"), heap));
+                return Err(cli_error(DeployError::Usage("combined app and domain exceed DNS length limit")));
             }
             if dry_run {
                 let line = format_dry_run_in(&app, &domain, &server, &snapshot, alloc);
@@ -2672,7 +2673,6 @@ pub(crate) fn command(
 
 #[cfg(test)]
 mod tests {
-    use core::fmt::Write as _;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -2696,7 +2696,10 @@ mod tests {
 
     impl OutSink for CaptureSink {
         fn write_chunk(&self, _cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
-            let mut g = self.buf.lock().map_err(|_| "lock poisoned")?;
+            // OutSink admits only static errors. Poisoning is the sole lock failure.
+            let Ok(mut g) = self.buf.lock() else {
+                return Err("mock deploy output lock poisoned");
+            };
             g.extend_from_slice(bytes);
             Ok(())
         }
@@ -3032,8 +3035,7 @@ mod tests {
                 panic!("invalid token must be refused");
             };
             assert!(matches!(err, DeployError::InvalidToken { .. }));
-            let mut rendered = OwnString::new_in(alloc);
-            write!(rendered, "{err}").expect("mock deploy I/O");
+            let rendered = format_scratch(alloc, format_args!("{err}"));
             assert!(!rendered.as_str().contains("Injected") && !rendered.as_str().contains("secret-val"), "{}", rendered.as_str());
         }
     }
@@ -3173,7 +3175,7 @@ mod tests {
     #[test]
     fn interrupt_reaches_the_sibling_exit_handler() {
         let by = bstd::procs::By::Interrupt;
-        let err = box_err(DeployError::Interrupted(by), blaze_own::testing::heap());
+        let err = cli_error(DeployError::Interrupted(by));
         assert!(matches!(err, CliError::Interrupted(signal) if signal == by));
     }
 
@@ -3314,10 +3316,8 @@ mod tests {
         generation: u64,
         seen_paths: std::vec::Vec<std::string::String>,
         required_bearer: Option<&'static str>,
-        seen_auth_headers: OwnVec<
-            (OwnString<blaze_own::SharedAlloc<'static>>, Option<OwnString<blaze_own::SharedAlloc<'static>>>),
-            blaze_own::SharedAlloc<'static>,
-        >,
+        // Record the authenticated sequence without retaining any bearer tokens.
+        authenticated: [Option<DeployEndpoint>; MAX_PROTOCOL_STEPS],
     }
 
     fn handle_mock_connection(mut stream: TcpStream, state: &Arc<Mutex<MockServerState>>) {
@@ -3326,14 +3326,11 @@ mod tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let shared = heap.shared();
-
         // Read HTTP/1.1 request head + exact Content-Length body.
         let mut raw = std::vec::Vec::new();
         let mut chunk = [0u8; 4096];
         let mut header_end = None;
         let mut content_len = 0usize;
-        let mut auth_header: Option<OwnString<blaze_own::SharedAlloc<'static>>> = None;
 
         while header_end.is_none() {
             assert!(raw.len() < 16 * 1024, "oversized mock headers");
@@ -3348,8 +3345,6 @@ mod tests {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             content_len = v.trim().parse().expect("valid Content-Length");
-                        } else if k.trim().eq_ignore_ascii_case("authorization") {
-                            auth_header = Some(OwnString::from_str_in(v.trim(), shared));
                         }
                     }
                 }
@@ -3371,13 +3366,24 @@ mod tests {
 
         let unauthorized = {
             let mut st = state.lock().unwrap();
-            let got = auth_header.as_ref().map(OwnString::as_str);
-            let bad = match st.required_bearer {
-                Some(expected) => got != Some(expected),
-                None => false,
-            };
-            st.seen_auth_headers.push((OwnString::from_str_in(path, shared), auth_header));
-            bad
+            if let Some(expected) = st.required_bearer {
+                let mut headers = head.lines().skip(1).filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim().eq_ignore_ascii_case("authorization").then(|| value.trim())
+                });
+                if headers.next() != Some(expected) || headers.next().is_some() {
+                    true
+                } else {
+                    let slot = st.authenticated.iter_mut().find(|slot| slot.is_none())
+                        .expect("too many authenticated requests");
+                    *slot = Some([DeployEndpoint::Negotiate, DeployEndpoint::Upload, DeployEndpoint::Build]
+                        .into_iter().find(|endpoint| endpoint.path() == path)
+                        .expect("unexpected authenticated path"));
+                    false
+                }
+            } else {
+                false
+            }
         };
 
         let (status_line, resp_body) = if unauthorized {
@@ -3526,7 +3532,7 @@ mod tests {
             generation: 0,
             seen_paths: std::vec::Vec::new(),
             required_bearer: None,
-            seen_auth_headers: OwnVec::new_in(heap.shared()),
+            authenticated: [None; MAX_PROTOCOL_STEPS],
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let srv_state = Arc::clone(&state);
@@ -3677,7 +3683,6 @@ mod tests {
         {
             let mut st = state.lock().unwrap();
             st.required_bearer = Some(MOCK_DEPLOY_BEARER);
-            st.seen_auth_headers.clear();
         }
         publish_fixture(&proj_dir, "src/main.rs", b"fn main() { println!(\"v3-auth\"); }\n");
 
@@ -3691,33 +3696,26 @@ mod tests {
         assert!(err6.contains("HTTP 401") && !err6.contains(wrong), "{err6}");
 
         // 7. Valid `--token` -> sends `Authorization: Bearer <secret>` on negotiate, upload, AND build.
-        state.lock().unwrap().seen_auth_headers.clear();
         let out7 = run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN], None).expect("deploy with valid --token must succeed");
         assert!(out7.contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.contains(MOCK_DEPLOY_TOKEN), "{out7}");
         {
             let st = state.lock().unwrap();
-            assert!(st.seen_auth_headers.len() == 3, "expected negotiate + upload + build");
-            assert!(st.seen_auth_headers[0].0.as_str() == "/_deploy/negotiate");
-            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
-            assert!(st.seen_auth_headers[1].0.as_str() == "/_deploy/upload");
-            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
-            assert!(st.seen_auth_headers[2].0.as_str() == "/_deploy/build");
-            assert!(st.seen_auth_headers[2].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
+            assert_eq!(st.authenticated, [
+                Some(DeployEndpoint::Negotiate), Some(DeployEndpoint::Upload), Some(DeployEndpoint::Build),
+            ]);
         }
 
         // 8. Valid explicit `BLAZE_DEPLOY_TOKEN` via `Env` (zero ambient env) -> sends Bearer on negotiate & build.
-        state.lock().unwrap().seen_auth_headers.clear();
+        state.lock().unwrap().authenticated.fill(None);
         let vars = bstd::env::Vars::from_pairs_in(&[(BLAZE_DEPLOY_TOKEN, MOCK_DEPLOY_TOKEN)], heap.shared());
         let env = Env::from_vars(vars);
         let out8 = run_deploy_with(&[], Some(&env)).expect("deploy with explicit BLAZE_DEPLOY_TOKEN must succeed");
         assert!(out8.contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.contains(MOCK_DEPLOY_TOKEN), "{out8}");
         {
             let st = state.lock().unwrap();
-            assert!(st.seen_auth_headers.len() == 2, "expected negotiate + build (0 missing blobs)");
-            assert!(st.seen_auth_headers[0].0.as_str() == "/_deploy/negotiate");
-            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
-            assert!(st.seen_auth_headers[1].0.as_str() == "/_deploy/build");
-            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
+            assert_eq!(st.authenticated, [
+                Some(DeployEndpoint::Negotiate), Some(DeployEndpoint::Build), None,
+            ]);
         }
 
         // 9. `--dry-run` with `--token` succeeds without network and NEVER prints the secret.

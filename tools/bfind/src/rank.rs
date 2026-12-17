@@ -5,8 +5,8 @@
 //! 100% deterministic output: identical tie-breaking independent of parallel walk order.
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
-use blaze_search::graph::{EntityGraph, authority_boost};
+use blaze_own::{AllocFailure, FixedVec, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_search::graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
 use blaze_search::model::{DocId, Edge, EdgeKind};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 use blaze_search::signals::{
@@ -558,7 +558,7 @@ pub fn rank_and_diversify<'a>(
     query: &Query<'_>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     rank_and_diversify_with_signals(candidates, stats, query, &RankSignals::default(), cfg, alloc)
 }
 
@@ -575,7 +575,7 @@ pub fn rank_and_diversify_with_signals<'a>(
     signals: &RankSignals<'_>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     let total_docs = u64_to_f32(stats.total_files_scanned.saturating_add(stats.total_dirs_scanned).max(1));
     let avg_dl = if stats.total_files_read > 0 {
         (u64_to_f32(stats.total_doc_len_sum) / u64_to_f32(stats.total_files_read)).max(20.0)
@@ -605,8 +605,7 @@ pub fn rank_and_diversify_with_signals<'a>(
 
     let has_ledger = signals.ledger.is_some_and(|l| !l.is_empty());
 
-    let mut scored = OwnVec::new_in(alloc);
-    let _ = scored.try_reserve(candidates.len().min(4096));
+    let mut scored = OwnVec::with_capacity_in(candidates.len().min(4096), alloc);
 
     for cand in candidates.into_iter() {
         let mut score_res =
@@ -644,9 +643,7 @@ pub fn rank_and_diversify_with_signals<'a>(
         let project_bucket = if !cand.project_bucket.is_empty() {
             cand.project_bucket
         } else {
-            let mut pb = OwnString::new_in(alloc);
-            let _ = pb.try_push_str(default_project_bucket(cand.rel_path.as_str()));
-            pb
+            OwnString::from_str_in(default_project_bucket(cand.rel_path.as_str()), alloc)
         };
 
         let mut snippets = cand.meta_snippets;
@@ -655,7 +652,7 @@ pub fn rank_and_diversify_with_signals<'a>(
                 if snippets.len() >= 3 {
                     break;
                 }
-                let _ = snippets.try_push(snip);
+                snippets.push(snip);
             }
         }
 
@@ -701,7 +698,7 @@ pub fn fuse_branches_rrf<'a>(
     signals: &RankSignals<'_>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     let k = if rrf_k.is_finite() && rrf_k > 0.0 { rrf_k } else { 60.0 };
     let now_ms = if signals.now_ms > 0 {
         signals.now_ms
@@ -709,9 +706,9 @@ pub fn fuse_branches_rrf<'a>(
         cfg.now_secs.saturating_mul(1000)
     };
 
-    // Deduplicate hits across branches by `(kind_byte, rel_path)` preserving best metadata/snippets.
-    let mut index_by_key: Map<OwnString<SharedAlloc<'a>>, usize, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    // Deduplicate hits across branches by `(is_dir, rel_path)` preserving best metadata/snippets.
+    let mut index_by_key: Map<(bool, &str), usize, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     let mut fused: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
 
     for (branch_weight, outcome) in branch_results.iter() {
@@ -720,10 +717,7 @@ pub fn fuse_branches_rrf<'a>(
             let rank_one = usize_to_f32(rank_zero + 1);
             let rrf_contrib = (w / (k + rank_one)) * RRF_SCALE;
 
-            let mut key = OwnString::new_in(alloc);
-            let _ = key.try_push(if hit.kind == EntryKind::Dir { 'D' } else { 'F' });
-            let _ = key.try_push(':');
-            let _ = key.try_push_str(hit.rel_path.as_str());
+            let key = (hit.kind == EntryKind::Dir, hit.rel_path.as_str());
 
             if let Some(slot) = index_by_key.get(&key).and_then(|&idx| fused.as_mut_slice().get_mut(idx)) {
                 slot.breakdown.rrf += rrf_contrib;
@@ -740,23 +734,21 @@ pub fn fuse_branches_rrf<'a>(
                     }
                     let already = slot.snippets.iter().any(|s| s.line_no == snip.line_no);
                     if !already {
-                        let mut text = OwnString::new_in(alloc);
-                        let _ = text.try_push_str(snip.text.as_str());
-                        let _ = slot.snippets.try_push(Snippet {
+                        let text = OwnString::try_from_str_in(snip.text.as_str(), alloc)?;
+                        slot.snippets.try_push(Snippet {
                             line_no: snip.line_no,
                             text,
                             distinct_clauses: snip.distinct_clauses,
                             has_phrase: snip.has_phrase,
-                        });
+                        }).map_err(|e| e.why)?;
                     }
                 }
             } else {
                 let idx = fused.len();
-                let mut cloned = clone_hit(hit, alloc);
+                let mut cloned = clone_hit(hit, alloc)?;
                 cloned.breakdown.rrf = rrf_contrib;
-                if fused.try_push(cloned).is_ok() {
-                    let _ = index_by_key.insert(key, idx);
-                }
+                fused.try_push(cloned).map_err(|e| e.why)?;
+                index_by_key.try_get_or_insert_with(&key, |k| (*k, idx))?;
             }
         }
     }
@@ -856,24 +848,22 @@ fn apply_graph_authority<'a>(
     let mut graph = EntityGraph::new_in(alloc);
 
     // Map directory path -> node index, and DocId -> node index (for co-change edges).
-    let mut dir_to_idx: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
+    let mut dir_to_idx: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
     let mut doc_to_idx: Map<DocId, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n.min(512)) });
     // Track first representative per parent directory to form bounded hub cliques without O(N^2).
-    let mut parent_hub: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
+    let mut parent_hub: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
 
     let has_cochange = !signals.cochange_groups.is_empty();
     for (idx, hit) in (0u32..).zip(scored.iter().take(n)) {
         if hit.kind == EntryKind::Dir {
-            let mut k = OwnString::new_in(alloc);
-            let _ = k.try_push_str(hit.rel_path.as_str());
-            let _ = dir_to_idx.insert(k, idx);
+            *dir_to_idx.entry(hit.rel_path.as_str()).or_insert(idx) = idx;
         }
         if has_cochange {
             let doc_id = doc_id_for_rel_path(signals.root_prefix, hit.rel_path.as_str());
-            let _ = doc_to_idx.insert(doc_id, idx);
+            *doc_to_idx.entry(doc_id).or_insert(idx) = idx;
         }
     }
 
@@ -882,9 +872,7 @@ fn apply_graph_authority<'a>(
         let src = DocId(idx);
         let (parent, _) = split_path(hit.rel_path.as_str());
         if !parent.is_empty() {
-            let mut pk = OwnString::new_in(alloc);
-            let _ = pk.try_push_str(parent);
-            if let Some(&dir_idx) = dir_to_idx.get(&pk) {
+            if let Some(&dir_idx) = dir_to_idx.get(&parent) {
                 if dir_idx != idx {
                     graph.add_edge(Edge {
                         src,
@@ -894,7 +882,7 @@ fn apply_graph_authority<'a>(
                     });
                 }
             }
-            if let Some(&hub_idx) = parent_hub.get(&pk) {
+            if let Some(&hub_idx) = parent_hub.get(&parent) {
                 if hub_idx != idx {
                     graph.add_edge(Edge {
                         src,
@@ -910,13 +898,11 @@ fn apply_graph_authority<'a>(
                     });
                 }
             } else {
-                let _ = parent_hub.insert(pk, idx);
+                parent_hub.entry(parent).or_insert(idx);
             }
         }
         if !hit.project_bucket.is_empty() && hit.project_bucket.as_str() != "." {
-            let mut pb = OwnString::new_in(alloc);
-            let _ = pb.try_push_str(hit.project_bucket.as_str());
-            if let Some(&proj_idx) = dir_to_idx.get(&pb) {
+            if let Some(&proj_idx) = dir_to_idx.get(&hit.project_bucket.as_str()) {
                 if proj_idx != idx {
                     graph.add_edge(Edge {
                         src,
@@ -930,22 +916,22 @@ fn apply_graph_authority<'a>(
     }
 
     // 2. Git co-change edges (`EntityGraph::add_cochange_group`).
-    let mut local_group: OwnVec<DocId, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    // EntityGraph uses only the first MAX_COCHANGE_GROUP distinct nodes.
+    let mut local_group = FixedVec::<DocId, MAX_COCHANGE_GROUP>::new();
     for group in signals.cochange_groups.iter() {
         local_group.clear();
         for &doc_id in group.iter() {
             if let Some(&node_idx) = doc_to_idx.get(&doc_id) {
                 let local_id = DocId(node_idx);
-                if !local_group.as_slice().contains(&local_id) {
-                    let _ = local_group.try_push(local_id);
+                if !local_group.as_slice().contains(&local_id) && local_group.push(local_id).is_err() {
+                    break;
                 }
             }
         }
-        if local_group.len() >= 2 {
-            graph.add_cochange_group(local_group.as_slice(), 1.2);
-        }
+        graph.add_cochange_group(local_group.as_slice(), 1.2);
     }
 
+    drop((dir_to_idx, parent_hub, doc_to_idx));
     if graph.edge_count() == 0 {
         return;
     }
@@ -984,13 +970,14 @@ fn diversify_ranked_hits<'a>(
     mut scored: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     // Track distinct projects across all matches.
-    let mut all_projects: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut all_projects = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     for hit in scored.iter() {
-        increment_map(&mut all_projects, hit.project_bucket.as_str(), alloc);
+        all_projects.try_get_or_insert_with(&hit.project_bucket.as_str(), |key| *key)?;
     }
+    let total_projects = all_projects.len();
+    drop(all_projects);
 
     // 100% deterministic total order: score desc -> depth asc -> rel_path bytes asc!
     scored.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1002,9 +989,9 @@ fn diversify_ranked_hits<'a>(
 
     // 1. Select top matching directories (dedicated DIRS section) with stem & project diversity!
     let mut top_dirs = OwnVec::new_in(alloc);
-    let mut dir_stem_counts: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) });
-    let mut featured_dirs = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut dir_stem_counts: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) })?;
+    let mut featured_dirs = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })?;
     for hit in scored.iter() {
         if top_dirs.len() >= cfg.max_top_dirs {
             break;
@@ -1013,31 +1000,29 @@ fn diversify_ranked_hits<'a>(
             continue;
         }
         let stem_cap = if hit.tags.prefix_only { 1 } else { 2 };
-        let sc = dir_stem_counts.get(&hit.canonical_stem).copied().unwrap_or(0);
+        let sc = dir_stem_counts.get(&hit.canonical_stem.as_str()).copied().unwrap_or(0);
         if sc >= stem_cap {
             continue;
         }
-        let mut sk = OwnString::new_in(alloc);
-        let _ = sk.try_push_str(hit.canonical_stem.as_str());
-        let _ = dir_stem_counts.insert(sk, sc.saturating_add(1));
-        if top_dirs.try_push(clone_hit(hit, alloc)).is_ok() {
-            let _ = featured_dirs.insert(hit.rel_path.as_str());
-        }
+        top_dirs.try_push(clone_hit(hit, alloc)?).map_err(|e| e.why)?;
+        let stem = hit.canonical_stem.as_str();
+        *dir_stem_counts.try_get_or_insert_with(&stem, |key| (*key, 0))? = sc + 1;
+        featured_dirs.try_get_or_insert_with(&hit.rel_path.as_str(), |key| *key)?;
     }
 
     // 2. Select diversified top results (files + directories not already shown, or files primarily)
     //    using anti-spam stem folding + per-project cap!
     let mut top_results: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let mut stem_shown: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
+    let mut stem_shown: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut stem_omitted: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
+    let mut stem_omitted: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut proj_shown: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
+    let mut proj_shown: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut proj_omitted: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
+    let mut proj_omitted: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
     // Map stem -> index in `top_results` of its first representative so we can increment `folded_similar`.
-    let mut stem_first_idx: Map<OwnString<SharedAlloc<'a>>, usize, FixedState, SharedAlloc<'a>> =
+    let mut stem_first_idx: Map<&str, usize, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
 
     for hit in scored.iter() {
@@ -1046,18 +1031,18 @@ fn diversify_ranked_hits<'a>(
             continue;
         }
 
-        let sc = stem_shown.get(&hit.canonical_stem).copied().unwrap_or(0);
+        let sc = stem_shown.get(&hit.canonical_stem.as_str()).copied().unwrap_or(0);
         let stem_cap = if hit.tags.prefix_only {
             cfg.max_per_prefix_stem
         } else {
             cfg.max_per_exact_stem
         };
-        let pc = proj_shown.get(&hit.project_bucket).copied().unwrap_or(0);
+        let pc = proj_shown.get(&hit.project_bucket.as_str()).copied().unwrap_or(0);
 
         if top_results.len() < cfg.display_limit {
             if sc >= stem_cap {
-                increment_map(&mut stem_omitted, hit.canonical_stem.as_str(), alloc);
-                if let Some(&first_i) = stem_first_idx.get(&hit.canonical_stem) {
+                increment_map(&mut stem_omitted, hit.canonical_stem.as_str());
+                if let Some(&first_i) = stem_first_idx.get(&hit.canonical_stem.as_str()) {
                     if let Some(first) = top_results.as_mut_slice().get_mut(first_i) {
                         first.folded_similar = first.folded_similar.saturating_add(1);
                     }
@@ -1065,25 +1050,23 @@ fn diversify_ranked_hits<'a>(
                 continue;
             }
             if pc >= cfg.max_per_project {
-                increment_map(&mut proj_omitted, hit.project_bucket.as_str(), alloc);
+                increment_map(&mut proj_omitted, hit.project_bucket.as_str());
                 continue;
             }
 
             let pos = top_results.len();
-            let _ = top_results.try_push(clone_hit(hit, alloc));
-            increment_map(&mut stem_shown, hit.canonical_stem.as_str(), alloc);
-            increment_map(&mut proj_shown, hit.project_bucket.as_str(), alloc);
+            top_results.try_push(clone_hit(hit, alloc)?).map_err(|e| e.why)?;
+            increment_map(&mut stem_shown, hit.canonical_stem.as_str());
+            increment_map(&mut proj_shown, hit.project_bucket.as_str());
             if sc == 0 {
-                let mut sk = OwnString::new_in(alloc);
-                let _ = sk.try_push_str(hit.canonical_stem.as_str());
-                let _ = stem_first_idx.insert(sk, pos);
+                stem_first_idx.entry(hit.canonical_stem.as_str()).or_insert(pos);
             }
         } else {
             // Past display_limit: record cluster stats so the summary shows why items were folded.
             if sc >= stem_cap {
-                increment_map(&mut stem_omitted, hit.canonical_stem.as_str(), alloc);
+                increment_map(&mut stem_omitted, hit.canonical_stem.as_str());
             } else if pc >= cfg.max_per_project {
-                increment_map(&mut proj_omitted, hit.project_bucket.as_str(), alloc);
+                increment_map(&mut proj_omitted, hit.project_bucket.as_str());
             }
         }
     }
@@ -1095,9 +1078,8 @@ fn diversify_ranked_hits<'a>(
     for (stem, &omitted) in stem_omitted.iter() {
         if omitted > 0 {
             let shown = stem_shown.get(stem).copied().unwrap_or(0);
-            let mut label = OwnString::new_in(alloc);
-            let _ = label.try_push_str(stem.as_str());
-            let _ = folded_clusters.try_push(FoldedCluster {
+            let label = OwnString::from_str_in(stem, alloc);
+            folded_clusters.push(FoldedCluster {
                 label,
                 kind: ClusterKind::Stem,
                 omitted_count: omitted,
@@ -1108,9 +1090,8 @@ fn diversify_ranked_hits<'a>(
     for (proj, &omitted) in proj_omitted.iter() {
         if omitted > 0 {
             let shown = proj_shown.get(proj).copied().unwrap_or(0);
-            let mut label = OwnString::new_in(alloc);
-            let _ = label.try_push_str(proj.as_str());
-            let _ = folded_clusters.try_push(FoldedCluster {
+            let label = OwnString::from_str_in(proj, alloc);
+            folded_clusters.push(FoldedCluster {
                 label,
                 kind: ClusterKind::Project,
                 omitted_count: omitted,
@@ -1125,13 +1106,14 @@ fn diversify_ranked_hits<'a>(
             .then_with(|| (a.kind == ClusterKind::Project).cmp(&(b.kind == ClusterKind::Project)))
     });
 
-    SearchOutcome {
+    drop((dir_stem_counts, stem_shown, stem_omitted, proj_shown, proj_omitted, stem_first_idx));
+    Ok(SearchOutcome {
         top_dirs,
         top_results,
         all_ranked: scored,
         folded_clusters,
-        total_projects: all_projects.len(),
-    }
+        total_projects,
+    })
 }
 
 struct ScoreResult {
@@ -1355,39 +1337,29 @@ pub fn ln_f32(x: f32) -> f32 {
     f32::from(exp) * core::f32::consts::LN_2 + poly
 }
 
-fn increment_map<'a>(
-    map: &mut Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>>,
-    key: &str,
-    alloc: SharedAlloc<'a>,
+fn increment_map<'s>(
+    map: &mut Map<&'s str, u32, FixedState, SharedAlloc<'_>>,
+    key: &'s str,
 ) {
-    let mut probe = OwnString::new_in(alloc);
-    let _ = probe.try_push_str(key);
-    if let Some(v) = map.get_mut(&probe) {
-        *v = v.saturating_add(1);
-    } else {
-        let _ = map.insert(probe, 1);
-    }
+    let count = map.entry(key).or_insert(0);
+    *count = count.saturating_add(1);
 }
 
-fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> RankedHit<'a> {
-    let mut rel_path = OwnString::new_in(alloc);
-    let _ = rel_path.try_push_str(hit.rel_path.as_str());
-    let mut project_bucket = OwnString::new_in(alloc);
-    let _ = project_bucket.try_push_str(hit.project_bucket.as_str());
-    let mut canonical_stem = OwnString::new_in(alloc);
-    let _ = canonical_stem.try_push_str(hit.canonical_stem.as_str());
+fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> Result<RankedHit<'a>, AllocFailure> {
+    let rel_path = OwnString::try_from_str_in(hit.rel_path.as_str(), alloc)?;
+    let project_bucket = OwnString::try_from_str_in(hit.project_bucket.as_str(), alloc)?;
+    let canonical_stem = OwnString::try_from_str_in(hit.canonical_stem.as_str(), alloc)?;
     let mut snippets = OwnVec::new_in(alloc);
     for s in hit.snippets.iter() {
-        let mut t = OwnString::new_in(alloc);
-        let _ = t.try_push_str(s.text.as_str());
-        let _ = snippets.try_push(Snippet {
+        let t = OwnString::try_from_str_in(s.text.as_str(), alloc)?;
+        snippets.try_push(Snippet {
             line_no: s.line_no,
             text: t,
             distinct_clauses: s.distinct_clauses,
             has_phrase: s.has_phrase,
-        });
+        }).map_err(|e| e.why)?;
     }
-    RankedHit {
+    Ok(RankedHit {
         kind: hit.kind,
         rel_path,
         project_bucket,
@@ -1400,5 +1372,5 @@ fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> RankedHit<'a> {
         tags: hit.tags,
         snippets,
         folded_similar: hit.folded_similar,
-    }
+    })
 }

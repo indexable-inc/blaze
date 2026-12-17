@@ -10,7 +10,11 @@ use crate::range::{NumRange, RangeFilter};
 /// Renders a compact, deterministic, human- and LLM-readable explanation of `expr`.
 pub fn explain_ast<'a>(expr: &QueryExpr<'_>, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
     let mut out = OwnString::new_in(alloc);
-    let _ = write_explain_ast(expr, &mut out);
+    // The string sink always reports success. A formatter error must
+    // never expose a truncated explanation as a complete expression.
+    if write_explain_ast(expr, &mut out).is_err() {
+        out.truncate(0);
+    }
     out
 }
 

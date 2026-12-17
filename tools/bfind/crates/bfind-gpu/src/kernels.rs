@@ -87,7 +87,8 @@ pub fn cosine_similarity_64(t: Thread, query: &[Vec4; 16], docs: &[Vec4], scores
     } else {
         0.0
     };
-    let _ = out.try_write(&t, score);
+    // Nonparticipating rows of a padded dispatch intentionally write nothing.
+    out.try_write(&t, score);
 }
 
 /// Kernel 2: Batched 256-bit trigram Bloom signature screening over `N` documents (`&[UVec4]`,
@@ -130,7 +131,8 @@ pub fn trigram_bloom_filter(
         }
     }
 
-    let _ = out.try_write(&t, hit_mask);
+    // Nonparticipating rows of a padded dispatch intentionally write nothing.
+    out.try_write(&t, hit_mask);
 }
 
 /// Kernel 3: Batched Okapi BM25F scoring across `N` documents.
@@ -169,5 +171,6 @@ pub fn bm25_batch_score(t: Thread, params: &Vec4, doc_stats: &[Vec4], scores: &R
         score += (idf_prefix * (tf_prefix * k1_plus_1)) / prefix_den;
     }
 
-    let _ = out.try_write(&t, score);
+    // Nonparticipating rows of a padded dispatch intentionally write nothing.
+    out.try_write(&t, score);
 }

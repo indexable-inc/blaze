@@ -19,7 +19,7 @@ use crate::{std::mem::take};
 use core::ptr::null_mut;
 
 fn non_core(p: &std::path::Path) -> std::io::Result<std::time::Duration> {
-    let _ = std::env::var("HOME");
+    let _home = std::env::var("HOME").map_err(std::io::Error::other)?;
     let _ = std::fmt::format(format_args!("{}", p.display()));
     let _ = std::hash::DefaultHasher::new();
     let _s: std::hash::RandomState = std::hash::RandomState::new();

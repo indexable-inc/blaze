@@ -293,6 +293,9 @@ impl<'a> QueryExpr<'a> {
         items: OwnVec<Self, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
+        if !items.iter().any(|item| matches!(item, Self::And(_))) {
+            return Ok(Self::group(items, Self::And));
+        }
         let mut flat = OwnVec::new_in(alloc);
         for child in Self::flattened(items, Join::And) {
             flat.try_push(child).map_err(|err| err.why)?;
@@ -313,6 +316,9 @@ impl<'a> QueryExpr<'a> {
         items: OwnVec<Self, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
+        if !items.iter().any(|item| matches!(item, Self::Or(_))) {
+            return Ok(Self::group(items, Self::Or));
+        }
         let mut flat = OwnVec::new_in(alloc);
         for child in Self::flattened(items, Join::Or) {
             flat.try_push(child).map_err(|err| err.why)?;

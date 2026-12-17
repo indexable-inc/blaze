@@ -5,8 +5,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::String;
+use blaze_own::{AllocFailure, Erased, cap::String};
 use bstd::path::{Path, PathError, PathWhy};
+
+use crate::guarded::{Scratch, guard};
 
 /// What the checkout argument names.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,12 +31,15 @@ pub fn checkout<A: Allocator>(raw: Option<&str>, alloc: A) -> Result<Checkout, P
     if raw.starts_with('/') {
         return Err(refused(PathWhy::Rooted));
     }
-    let mut canonical = String::new_in(alloc);
-    for part in raw.split('/').filter(|part| !part.is_empty() && *part != ".") {
-        if !canonical.is_empty() {
-            canonical.push('/');
+    let erased = Erased::new(alloc);
+    let mut canonical = guard(String::new(), erased.handle());
+    with alloc = erased.handle() {
+        for part in raw.split('/').filter(|part| !part.is_empty() && *part != ".") {
+            if !canonical.is_empty() {
+                canonical.0.push('/');
+            }
+            canonical.0.push_str(part);
         }
-        canonical.push_str(part);
     }
     if canonical.is_empty() {
         return Ok(Checkout::Here);
@@ -84,7 +89,8 @@ pub fn walk_confined<E>(
 
     let mut folders = limits.folders.checked_sub(1).ok_or(Limit("checkout folder limit exceeded"))?;
     let mut remaining = limits.entries;
-    let mut pending = blaze_own::Vec::new_in(frame);
+    let erased = Erased::new(frame);
+    let mut pending = with alloc = erased.handle() { Scratch::new() };
     let base = dir.name().name().map(|base| checked_path(base.as_str()))
         .transpose().map_err(WalkFailure::Path)?;
     let start = start.map(|path| checked_path(path.as_str())).transpose().map_err(WalkFailure::Path)?;
@@ -102,7 +108,9 @@ pub fn walk_confined<E>(
             }
             (None, None) => dir.own_entries(cx).map_err(Fs)?,
         };
-        let count = entries.len().try_into().map_err(|_| Limit("checkout entry limit exceeded"))?;
+        let Ok(count) = u64::try_from(entries.len()) else {
+            return Err(Limit("checkout entry count exceeds u64"));
+        };
         remaining = remaining.checked_sub(count)
             .ok_or(Limit("checkout entry limit exceeded"))?;
         let below = pending.len();
@@ -120,8 +128,12 @@ pub fn walk_confined<E>(
                     return Err(Limit("checkout depth limit exceeded"));
                 }
                 folders = folders.checked_sub(1).ok_or(Limit("checkout folder limit exceeded"))?;
-                pending.try_push((Some(path), depth + 1))
-                    .map_err(|_| Limit("checkout walk exhausted its frame"))?;
+                with alloc = erased.handle() {
+                    pending.try_push((Some(path), depth + 1)).map_err(|error| match error.why {
+                        AllocFailure::CapacityOverflow { .. } => Limit("checkout pending folder count overflowed"),
+                        AllocFailure::Refused { .. } => Limit("checkout walk exhausted its frame"),
+                    })?;
+                }
             }
         }
         pending.as_mut_slice().get_mut(below..)

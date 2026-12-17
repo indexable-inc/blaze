@@ -165,8 +165,7 @@ pub struct Query<'a> {
 impl<'a> Query<'a> {
     /// Parses a free-form Google-style search query string into a normalized [`Query`].
     pub fn parse(input: &str, case_sensitive: bool, alloc: SharedAlloc<'a>) -> Self {
-        let mut raw = OwnString::new_in(alloc);
-        let _ = raw.try_push_str(input);
+        let raw = OwnString::from_str_in(input, alloc);
 
         let mut terms = OwnVec::new_in(alloc);
         let mut phrases = OwnVec::new_in(alloc);
@@ -188,7 +187,7 @@ impl<'a> Query<'a> {
                 let phrase_raw = phrase.trim();
                 if !phrase_raw.is_empty() {
                     let phrase_lower = to_ascii_lowercase_in(phrase_raw, alloc);
-                    let _ = phrases.try_push(phrase_lower);
+                    phrases.push(phrase_lower);
                     // Also add each non-empty word inside the phrase as a positive clause
                     // so BM25F + path matching also leverage the phrase's terms!
                     for span in TokenIter::new(phrase_raw.as_bytes()) {
@@ -216,7 +215,7 @@ impl<'a> Query<'a> {
                 for ext in rest.split(',') {
                     let ext = ext.trim().trim_start_matches('.');
                     if !ext.is_empty() {
-                        let _ = ext_filters.try_push(to_ascii_lowercase_in(ext, alloc));
+                        ext_filters.push(to_ascii_lowercase_in(ext, alloc));
                     }
                 }
                 continue;
@@ -226,16 +225,16 @@ impl<'a> Query<'a> {
             {
                 let p = rest.trim();
                 if !p.is_empty() {
-                    let _ = path_filters.try_push(to_ascii_lowercase_in(p, alloc));
+                    path_filters.push(to_ascii_lowercase_in(p, alloc));
                 }
                 continue;
             }
             if let Some(rest) = strip_prefix_ignore_ascii_case(tok, "type:") {
-                let v = to_ascii_lowercase_in(rest.trim(), alloc);
-                match v.as_str() {
-                    "d" | "dir" | "dirs" | "folder" => type_filter = TypeFilter::DirsOnly,
-                    "f" | "file" | "files" => type_filter = TypeFilter::FilesOnly,
-                    _ => {}
+                let value = rest.trim();
+                if ["d", "dir", "dirs", "folder"].iter().any(|s| value.eq_ignore_ascii_case(s)) {
+                    type_filter = TypeFilter::DirsOnly;
+                } else if ["f", "file", "files"].iter().any(|s| value.eq_ignore_ascii_case(s)) {
+                    type_filter = TypeFilter::FilesOnly;
                 }
                 continue;
             }
@@ -250,7 +249,7 @@ impl<'a> Query<'a> {
             if let Some(neg) = tok.strip_prefix('-') {
                 if !neg.is_empty() {
                     if let Some(qt) = QueryTerm::new(neg, 0, alloc) {
-                        let _ = excludes.try_push(qt);
+                        excludes.push(qt);
                     }
                     continue;
                 }

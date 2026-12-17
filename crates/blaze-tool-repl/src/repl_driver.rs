@@ -341,7 +341,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 let cat = match crate::repl_command::load_workspace_catalog(cx, &fs.root()) {
                     Ok(cat) => cat,
                     Err(err) => {
-                        let msg = bstd::mem::format_in!(cx.frame(), "loading REPL workspace: {err}");
+                        let msg = crate::guarded::format_scratch(alloc, format_args!("loading REPL workspace: {err}"));
                         return error_eval_response(self.turn(), msg.as_str(), "", "", 0);
                     }
                 };
@@ -448,7 +448,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let stage = match session_dir.lock_exclusive(cx, &bstd::path!(".stage.lock")) {
             Ok(lock) => lock,
             Err(err) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "locking REPL workspace: {err}");
+                let msg = crate::guarded::format_scratch(alloc, format_args!("locking REPL workspace: {err}"));
                 return error_eval_response(self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started));
             }
         };
@@ -476,7 +476,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             let staged = match candidate.stage(unit.as_str(), RenderOpts::default()) {
                 Ok(s) => s,
                 Err(err) => {
-                    let msg = bstd::mem::format_in!(cx.frame(), "{err}");
+                    let msg = crate::guarded::format_scratch(alloc, format_args!("{err}"));
                     err.free();
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
@@ -613,11 +613,10 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 retained_turns.binary_search(&var.defined_turn).is_err()
             }) {
                 cleanup_written_cells(cx, &session_dir, &written_cells);
-                let msg = bstd::mem::format_in!(
-                    cx.frame(),
+                let msg = crate::guarded::format_scratch(alloc, format_args!(
                     "type change would invalidate binding `{}`; reset the session first",
                     var.name.as_str(),
-                );
+                ));
                 return error_eval_response(
                     self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started),
                 );
@@ -640,9 +639,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             }
         }
 
-        let turn_marker = bstd::mem::format_in!(cx.frame(), "__BLAZE_TURN_{nonce:x}__");
-        let value_marker = bstd::mem::format_in!(cx.frame(), "__BLAZE_VALUE_{nonce:x}__");
-        let end_marker = bstd::mem::format_in!(cx.frame(), "__BLAZE_END_{nonce:x}__");
+        let turn_marker = crate::guarded::format_scratch(alloc, format_args!("__BLAZE_TURN_{nonce:x}__"));
+        let value_marker = crate::guarded::format_scratch(alloc, format_args!("__BLAZE_VALUE_{nonce:x}__"));
+        let end_marker = crate::guarded::format_scratch(alloc, format_args!("__BLAZE_END_{nonce:x}__"));
         let mut main_rs = render_session_main_rs(
             replay_turns.as_slice(),
             active_turns.as_slice(),
@@ -678,13 +677,13 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
         if let Err(err) = stage.unlock(cx) {
             cleanup_written_cells(cx, &session_dir, &written_cells);
-            let msg = bstd::mem::format_in!(cx.frame(), "unlocking REPL workspace: {err}");
+            let msg = crate::guarded::format_scratch(alloc, format_args!("unlocking REPL workspace: {err}"));
             return error_eval_response(self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started));
         }
         let run_res = run(self.session_rel.0.as_str(), phases);
         let wall_ms = elapsed_ms(phases, started);
         if let Err(err) = self.check_workspace(cx, fs) {
-            let msg = bstd::mem::format_in!(cx.frame(), "checking REPL workspace after execution: {err}");
+            let msg = crate::guarded::format_scratch(alloc, format_args!("checking REPL workspace after execution: {err}"));
             return error_eval_response(self.turn(), msg.as_str(), "", "", wall_ms);
         }
 
@@ -718,10 +717,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                         "REPL cell panicked at runtime (exit 101); session state rolled back",
                     )
                 } else if detail.is_empty() {
-                    let s = bstd::mem::format_in!(
-                        cx.frame(),
+                    let s = crate::guarded::format_scratch(alloc, format_args!(
                         "blaze run exited with code {exit_code}; session state rolled back"
-                    );
+                    ));
                     CompactString::from_str(s.as_str())
                 } else {
                     CompactString::from_str(detail)
@@ -797,7 +795,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let staged = match self.session.stage(cmd_text, RenderOpts::default()) {
             Ok(s) => s,
             Err(err) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "{err}");
+                let msg = crate::guarded::format_scratch(alloc, format_args!("{err}"));
                 err.free();
                 return error_eval_response(
                     self.turn(),
@@ -945,7 +943,7 @@ fn ensure_dirs<'a>(
         }
         prefix.0.push_str(seg);
         let seg_path = Path::new(prefix.0.as_str())
-            .map_err(|_| guard(String::from_str("invalid MCP directory path"), alloc))?;
+            .map_err(|err| crate::guarded::format_scratch(alloc, format_args!("invalid MCP directory path: {err}")))?;
         match root.make_dir_unsynced(cx, &seg_path, Unsynced::No) {
             Ok(_) => {}
             Err(e) if e.kind == FsKind::Exists => {
@@ -959,8 +957,7 @@ fn ensure_dirs<'a>(
                 }
             }
             Err(e) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "failed to create MCP dir `{}`: {e}", prefix.0.as_str());
-                return Err(guard(String::from_str(msg.as_str()), alloc));
+                return Err(crate::guarded::format_scratch(alloc, format_args!("failed to create MCP dir `{}`: {e}", prefix.0.as_str())));
             }
         }
     }
@@ -974,10 +971,9 @@ fn write_file<'a>(
     content: &str,
 ) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
     let path = Path::new(rel)
-        .map_err(|_| guard(String::from_str("invalid REPL session file path"), alloc))?;
+        .map_err(|err| crate::guarded::format_scratch(alloc, format_args!("invalid REPL session file path: {err}")))?;
     if let Err(error) = stage.publish_unsynced(cx, &path, content.as_bytes()) {
-        let msg = bstd::mem::format_in!(cx.frame(), "failed writing `{rel}`: {error}");
-        return Err(guard(String::from_str(msg.as_str()), alloc));
+        return Err(crate::guarded::format_scratch(alloc, format_args!("failed writing `{rel}`: {error}")));
     }
     Ok(())
 }

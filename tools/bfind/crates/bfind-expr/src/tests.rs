@@ -12,7 +12,7 @@
 //! - Recursion depth-limit refusal (`ParseError::TooDeep`) & exact byte-offset error reporting
 //! - Sans-IO `eval_bool_expr` evaluation & `extract_positive_terms` (De Morgan polarity, trigrams, bounded DNF)
 
-use blaze_own::{SharedAlloc, String as OwnString, testing};
+use blaze_own::{FixedString, SharedAlloc, testing};
 
 use crate::{
     BoostWeights, DEFAULT_FUZZY_DIST, FieldKind, FileKind, LeafPred, MAX_DNF_CLAUSES,
@@ -451,24 +451,24 @@ fn depth_limit_and_byte_offset_errors() {
     let alloc = test_alloc();
 
     // Exactly MAX_PARSE_DEPTH nested parens succeeds; MAX_PARSE_DEPTH + 1 fails with TooDeep!
-    let mut ok_input = OwnString::new_in(alloc);
+    let mut ok_input = FixedString::<{ 2 * (MAX_PARSE_DEPTH + 1) + 5 }>::new();
     for _ in 0..MAX_PARSE_DEPTH {
-        let _ = ok_input.try_push('(');
+        assert!(ok_input.try_push('(').is_ok());
     }
-    let _ = ok_input.try_push_str("story");
+    assert!(ok_input.try_push_str("story").is_ok());
     for _ in 0..MAX_PARSE_DEPTH {
-        let _ = ok_input.try_push(')');
+        assert!(ok_input.try_push(')').is_ok());
     }
     let ok_expr = parse_query_str(ok_input.as_str(), alloc).expect("depth == MAX_PARSE_DEPTH");
     assert_eq!(explain_ast(&ok_expr, alloc).as_str(), "story");
 
-    let mut deep_input = OwnString::new_in(alloc);
+    let mut deep_input = FixedString::<{ 2 * (MAX_PARSE_DEPTH + 1) + 5 }>::new();
     for _ in 0..=MAX_PARSE_DEPTH {
-        let _ = deep_input.try_push('(');
+        assert!(deep_input.try_push('(').is_ok());
     }
-    let _ = deep_input.try_push_str("story");
+    assert!(deep_input.try_push_str("story").is_ok());
     for _ in 0..=MAX_PARSE_DEPTH {
-        let _ = deep_input.try_push(')');
+        assert!(deep_input.try_push(')').is_ok());
     }
     let err = parse_query_str(deep_input.as_str(), alloc).unwrap_err();
     assert_eq!(
@@ -477,11 +477,11 @@ fn depth_limit_and_byte_offset_errors() {
     );
 
     // Unary negation recursion also respects MAX_PARSE_DEPTH
-    let mut deep_not = OwnString::new_in(alloc);
+    let mut deep_not = FixedString::<{ 2 * (MAX_PARSE_DEPTH + 1) + 5 }>::new();
     for _ in 0..=MAX_PARSE_DEPTH {
-        let _ = deep_not.try_push('!');
+        assert!(deep_not.try_push('!').is_ok());
     }
-    let _ = deep_not.try_push_str("x");
+    assert!(deep_not.try_push_str("x").is_ok());
     assert!(matches!(
         parse_query_str(deep_not.as_str(), alloc),
         Err(ParseError::TooDeep { max_depth: MAX_PARSE_DEPTH, .. })
@@ -823,4 +823,26 @@ fn positive_extraction_demorgan_and_field_dedup() {
     let walk = ext2.literals.iter().find(|l| l.lower.as_str() == "walk").unwrap();
     assert_eq!(walk.field, Some(FieldKind::Fn));
     assert!(walk.required);
+}
+
+#[test]
+fn escaped_literal_and_schema_clause_preserve_allocation_refusals() {
+    use blaze_own::{AllocFailure, Erased, testing::FailAt};
+
+    let scratch = Erased::new(FailAt::at(test_alloc(), 0));
+    assert!(matches!(
+        parse_query_str(r#"  "a\"b""#, scratch.shared()),
+        Err(ParseError::AllocationFailed { offset: 2, source: AllocFailure::Refused { .. } })
+    ));
+
+    // Decode the value independently so the refusal hits clause storage,
+    // not JSON decoding or cursor traversal.
+    let alloc = test_alloc();
+    let value = blaze_json::read_in(br#"{"size":">1kb"}"#, blaze_json::Limits::SHIPPED, alloc)
+        .expect("valid range query");
+    let clauses = Erased::new(FailAt::at(alloc, 0));
+    assert!(matches!(
+        crate::schema::parse_query_value_in(&value, alloc, clauses.shared()),
+        Err(SchemaError::Allocation(AllocFailure::Refused { .. }))
+    ));
 }

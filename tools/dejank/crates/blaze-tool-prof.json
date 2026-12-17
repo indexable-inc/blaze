@@ -2,7 +2,7 @@
   "crate": "blaze-tool-prof",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -35,6 +35,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Bound profiler inputs and validate live socket paths.",
@@ -55,6 +56,8 @@
     "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit closed arithmetic/slicing and finite-enum wildcard issues (#4048).",
     "H216 covered live profiling and saved profile inputs. No P0 or P1 findings remain.",
-    "H252 reviewed child frame leases, profile reads, RPC variants and JIT telemetry. No signature or listed Stage-0 issues found by inspection."
+    "H252 reviewed child frame leases, profile reads, RPC variants and JIT telemetry. No signature or listed Stage-0 issues found by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 7 to zero. No local compilation.",
+    "H360 P2 (src/prof.rs). Remove temporary profile path and rendering owners. Bound generated names, borrow selectors and preserve path, size, UTF-8 and formatting causes."
   ]
 }

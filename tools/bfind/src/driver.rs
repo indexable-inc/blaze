@@ -32,7 +32,8 @@ use bfind_extract::{
     CodeLang, DEFAULT_MAX_SYMBOLS, PdfLimits, extract_code_symbols, extract_image_metadata,
     extract_pdf, extract_video_metadata, format_timestamp_ms, parse_subtitles,
 };
-use blaze_own::{Heap, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_sys::posix::io::{
     CWD, LockOp, OpenFlags, OwnedFd, close, flock, openat, pread, pwrite,
 };
@@ -329,65 +330,66 @@ pub fn parallel_walk(
         hit_limit_reason: Mutex::new(None),
     };
 
-    let worker_results: Mutex<Vec<(OwnVec<Candidate<'static>, SharedAlloc<'static>>, CorpusStats)>> =
-        Mutex::new(Vec::with_capacity(num_threads));
+    BrandedAlloc::scope(alloc, |cx| {
+        let worker_results = Mutex::new(Vec::with_capacity(num_threads));
 
-    std::thread::scope(|scope| {
-        for _ in 0..num_threads {
-            let shared_ref = &shared;
-            let results_ref = &worker_results;
-            std::thread::Builder::new().spawn_scoped(scope, move || {
-                let mut local_cands = OwnVec::new_in(alloc);
-                let mut local_stats = CorpusStats::default();
-                let mut scratch = WorkerScratch::new();
+        std::thread::scope(|scope| {
+            for _ in 0..num_threads {
+                let shared_ref = &shared;
+                let results_ref = &worker_results;
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut local_cands = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
+                    let mut local_stats = CorpusStats::default();
+                    let mut scratch = WorkerScratch::new();
 
-                loop {
-                    let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
+                    loop {
+                        let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
 
-                    let Some(task) = task else {
-                        break;
-                    };
+                        let Some(task) = task else {
+                            break;
+                        };
 
-                    scratch.child_batch.clear();
-                    process_directory(
-                        shared_ref,
-                        task,
-                        &mut scratch,
-                        &mut local_cands,
-                        &mut local_stats,
-                        alloc,
-                    );
+                        scratch.child_batch.clear();
+                        process_directory(
+                            shared_ref,
+                            task,
+                            &mut scratch,
+                            &mut local_cands,
+                            cx,
+                            &mut local_stats,
+                            alloc,
+                        );
 
-                    push_children(
-                        &shared_ref.queue,
-                        &shared_ref.cv,
-                        &shared_ref.stop,
-                        &mut scratch.child_batch,
-                    );
-                }
+                        push_children(
+                            &shared_ref.queue,
+                            &shared_ref.cv,
+                            &shared_ref.stop,
+                            &mut scratch.child_batch,
+                        );
+                    }
 
-                results_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((local_cands, local_stats));
-            }).map_err(|e| format!("cannot start walk worker: {e}"))?;
+                    results_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((local_cands, local_stats));
+                }).map_err(|e| format!("cannot start walk worker: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })?;
+
+        close(root_owned).map_err(|e| format!("{}: cannot close search root: {e}", root.display()))?;
+
+        let mut merged_cands = OwnVec::new_in(alloc);
+        let mut merged_stats = CorpusStats::default();
+        let batches = worker_results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total_cap: usize = batches.iter().map(|(v, _)| v.len()).sum();
+        merged_cands.try_reserve(total_cap).map_err(|e| format!("cannot allocate walk candidates: {e}"))?;
+        for (mut cands, stats) in batches {
+            merged_stats.merge(&stats);
+            merge_records(&mut merged_cands, &mut cands)
+                .map_err(|e| format!("cannot merge walk candidates: {e}"))?;
         }
-        Ok::<(), String>(())
-    })?;
+        merged_stats.hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let _ = close(root_owned);
-
-    let mut merged_cands = OwnVec::new_in(alloc);
-    let mut merged_stats = CorpusStats::default();
-    let batches = worker_results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let total_cap: usize = batches.iter().map(|(v, _)| v.len()).sum();
-    merged_cands.try_reserve(total_cap).map_err(|_| "cannot allocate walk candidates")?;
-    for (cands, stats) in batches {
-        merged_stats.merge(&stats);
-        for c in cands.into_iter() {
-            merged_cands.try_push(c).map_err(|_| "cannot merge walk candidates")?;
-        }
-    }
-    merged_stats.hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    Ok((merged_cands, merged_stats))
+        Ok((merged_cands, merged_stats))
+    })
 }
 
 /// Lazily extracts exact 1-based line numbers & snippets ONLY for the winning files after ranking!
@@ -434,7 +436,6 @@ pub fn populate_winner_snippets(
         }
     }
 
-    let _ = close(root_owned);
 }
 
 fn read_and_extract_snippets(
@@ -453,9 +454,22 @@ fn read_and_extract_snippets(
     let ext = file_extension(split_path(rel_path).1);
     if is_pdf_ext(ext) {
         let pdf = extract_pdf(data, PdfLimits::standard(), alloc);
-        return scan_content(pdf.text.as_bytes(), query, 2, alloc).map(|c| c.snippets);
+        return scan_with_snippets(rel_path, pdf.text.as_bytes(), query, alloc).map(|c| c.snippets);
     }
-    scan_content(data, query, 2, alloc).map(|c| c.snippets)
+    scan_with_snippets(rel_path, data, query, alloc).map(|c| c.snippets)
+}
+
+fn scan_with_snippets<'a>(
+    rel_path: &str,
+    bytes: &[u8],
+    query: &Query<'_>,
+    alloc: SharedAlloc<'a>,
+) -> Option<ContentScan<'a>> {
+    let scan = scan_content(bytes, query, 2, alloc)?;
+    if let Some(error) = scan.snippet_error {
+        crate::report(format_args!("warning: {rel_path}: incomplete match snippets: {error}"));
+    }
+    Some(scan)
 }
 
 /// Reserve one visit without wrapping or charging attempts beyond the limit.
@@ -465,11 +479,26 @@ fn claim_visit(visited: &AtomicU64, limit: u64) -> bool {
     }).is_ok()
 }
 
-fn process_directory(
+// Ranking and incremental indexing consume allocator-owning vectors. Drain
+// scoped worker buffers in insertion order without cloning the records.
+fn merge_records<T>(
+    target: &mut OwnVec<T, SharedAlloc<'static>>,
+    source: &mut BrandedVec<'_, T>,
+) -> Result<(), blaze_own::AllocFailure> {
+    target.try_reserve(source.len())?;
+    source.as_mut_slice().reverse();
+    while let Some(record) = source.pop() {
+        target.try_push(record).map_err(|e| e.why)?;
+    }
+    Ok(())
+}
+
+fn process_directory<'id>(
     shared: &SharedState<'_>,
     task: DirTask,
     scratch: &mut WorkerScratch,
-    local_cands: &mut OwnVec<Candidate<'static>, SharedAlloc<'static>>,
+    local_cands: &mut BrandedVec<'id, Candidate<'static>>,
+    cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
     local_stats: &mut CorpusStats,
     alloc: SharedAlloc<'static>,
 ) {
@@ -482,17 +511,12 @@ fn process_directory(
         return;
     }
 
-    let owned_dir_fd: Option<OwnedFd>;
-    let dir_fd = if task.rel_path.is_empty() {
-        owned_dir_fd = None;
-        shared.root_fd
+    // Hold the read-only directory through every use of its raw descriptor.
+    let owned_dir = if task.rel_path.is_empty() {
+        None
     } else {
         match open_dir_fd_bytes(shared.root_fd, &task.rel_path) {
-            Ok(fd) => {
-                let raw = fd.fd();
-                owned_dir_fd = Some(fd);
-                raw
-            }
+            Ok(fd) => Some(fd),
             Err(error) => {
                 if !skip_child_error(error, task.depth) {
                     shared.record_limit(error.name());
@@ -501,6 +525,7 @@ fn process_directory(
             }
         }
     };
+    let dir_fd = owned_dir.as_ref().map_or(shared.root_fd, OwnedFd::fd);
 
     local_stats.total_dirs_scanned += 1;
 
@@ -510,9 +535,6 @@ fn process_directory(
             Err(error) => {
                 if !skip_child_error(error, task.depth) {
                     shared.record_limit(error.name());
-                }
-                if let Some(fd) = owned_dir_fd {
-                    let _ = close(fd);
                 }
                 return;
             }
@@ -570,7 +592,7 @@ fn process_directory(
                     return;
                 };
                 let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
-                if local_cands.try_push(Candidate {
+                if local_cands.try_push(cx, Candidate {
                     kind: EntryKind::Dir,
                     rel_path: rp,
                     project_bucket: pb,
@@ -710,7 +732,7 @@ fn process_directory(
                 shared.record_limit("cannot allocate candidate paths");
                 break;
             };
-            if local_cands.try_push(Candidate {
+            if local_cands.try_push(cx, Candidate {
                 kind: EntryKind::File,
                 rel_path: rp,
                 project_bucket: pb,
@@ -729,10 +751,6 @@ fn process_directory(
                 break;
             }
         }
-    }
-
-    if let Some(fd) = owned_dir_fd {
-        let _ = close(fd);
     }
 }
 
@@ -784,7 +802,6 @@ fn read_small_file_at(dir_fd: Fd, sys_path: SysPath<'_>, cap: usize) -> Option<V
     let fd = openat(dir_fd, sys_path, flags, 0).ok()?;
     let mut out = Vec::new();
     let filled = read_regular_bytes(fd.fd(), ReadSize::Prefix(cap), &mut out);
-    let _ = close(fd);
     out.truncate(filled?);
     Some(out)
 }
@@ -793,9 +810,9 @@ fn candidate_paths<'a>(
     path: &str,
     project: &str,
     alloc: SharedAlloc<'a>,
-) -> Result<(OwnString<SharedAlloc<'a>>, OwnString<SharedAlloc<'a>>), &'static str> {
-    let path = OwnString::try_from_str_in(path, alloc).map_err(|_| "cannot allocate candidate path")?;
-    let project = OwnString::try_from_str_in(project, alloc).map_err(|_| "cannot allocate project path")?;
+) -> Result<(OwnString<SharedAlloc<'a>>, OwnString<SharedAlloc<'a>>), String> {
+    let path = OwnString::try_from_str_in(path, alloc).map_err(|e| format!("cannot allocate candidate path: {e}"))?;
+    let project = OwnString::try_from_str_in(project, alloc).map_err(|e| format!("cannot allocate project path: {e}"))?;
     Ok((path, project))
 }
 
@@ -1127,9 +1144,17 @@ fn open_dir_fd_bytes(parent: Fd, rel: &str) -> Result<OwnedFd, blaze_sys::Errno>
     open_beneath_no_symlinks(parent, rel, &mut stack_buf, OpenFlags::DIRECTORY)
 }
 
+fn worker_panic(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message
+    } else {
+        payload.downcast_ref::<&str>().copied().unwrap_or("non-string panic payload")
+    }
+}
+
 fn path_to_cstring(p: &Path) -> Result<CString, String> {
     CString::new(p.as_os_str().as_encoded_bytes())
-        .map_err(|_| format!("path contains NUL byte: {}", p.display()))
+        .map_err(|e| format!("path contains NUL byte: {}: {e}", p.display()))
 }
 
 // ============================================================================
@@ -1178,7 +1203,7 @@ pub fn map_index_storage(path: &Path) -> Result<IndexStorage, String> {
     let (mut file, meta) = open_regular_file(path)
         .map_err(|e| format!("{}: failed to open index: {e}", path.display()))?;
     let len = usize::try_from(meta.len())
-        .map_err(|_| format!("{}: index exceeds address space", path.display()))?;
+        .map_err(|e| format!("{}: index exceeds address space: {e}", path.display()))?;
     if len < HEADER_LEN {
         return Ok(IndexStorage(Err(IndexError::Truncated)));
     }
@@ -1194,7 +1219,7 @@ pub fn map_index_storage(path: &Path) -> Result<IndexStorage, String> {
         .map_err(|e| format!("{}: cannot allocate index snapshot: {e}", path.display()))?;
     bytes.extend_from_slice(&header);
     let remaining = u64::try_from(len - HEADER_LEN)
-        .map_err(|_| format!("{}: invalid index length", path.display()))?;
+        .map_err(|e| format!("{}: invalid index length: {e}", path.display()))?;
     (&mut file).take(remaining).read_to_end(&mut bytes)
         .map_err(|e| format!("{}: failed to read index: {e}", path.display()))?;
     let trailing = file.read(&mut [0u8; 1])
@@ -1265,7 +1290,10 @@ pub fn open_index_parallel<'buf>(
                                 return;
                             }
                         }
-                    }).map_err(|_| IndexError::AllocFailed)?;
+                    }).map_err(|e| {
+                        crate::report(format_args!("cannot start verification worker: {e}"));
+                        IndexError::AllocFailed
+                    })?;
                 }
                 Ok::<(), IndexError>(())
             })?;
@@ -1490,14 +1518,21 @@ pub fn release_refresh_lock_if_owned(lock_path: &Path, my_pid: u32, handoff_pid:
     let _guard = match refresh_directory_guard(lock_path) {
         Ok(dir) => dir,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "bfind: {e}");
+            crate::report(format_args!("{e}"));
             return;
         }
     };
-    if let Ok((Some(p), _)) = read_refresh_lock(lock_path) {
-        if p.pid == my_pid || (parent_pid > 1 && p.pid == parent_pid) || handoff_pid == Some(p.pid) {
-            let _ = fs::remove_file(lock_path);
+    match read_refresh_lock(lock_path) {
+        Ok((Some(p), _)) if p.pid == my_pid
+            || (parent_pid > 1 && p.pid == parent_pid)
+            || handoff_pid == Some(p.pid) => {
+            if let Err(e) = fs::remove_file(lock_path) {
+                crate::report(format_args!("{}: cannot remove refresh lock: {e}", lock_path.display()));
+            }
         }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::report(format_args!("{}: cannot read refresh lock: {e}", lock_path.display())),
     }
 }
 
@@ -1518,13 +1553,25 @@ pub fn spawn_detached_refresh(
     let lock_fd = match try_acquire_refresh_lock(&lock_path, my_pid, now_secs) {
         Ok(Some(fd)) => fd,
         Ok(None) => return BgRefreshOutcome::AlreadyRunning,
-        Err(_) => return BgRefreshOutcome::Failed,
+        Err(e) => {
+            crate::report(format_args!("{e}"));
+            return BgRefreshOutcome::Failed;
+        }
     };
 
-    let Ok(exe) = std::env::current_exe() else {
-        let _ = close(lock_fd);
-        let _ = fs::remove_file(&lock_path);
-        return BgRefreshOutcome::Failed;
+    let close_lock = |fd| {
+        if let Err(e) = close(fd) {
+            crate::report(format_args!("{}: cannot close refresh lock: {e}", lock_path.display()));
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            crate::report(format_args!("cannot locate refresh executable: {e}"));
+            close_lock(lock_fd);
+            release_refresh_lock_if_owned(&lock_path, my_pid, None);
+            return BgRefreshOutcome::Failed;
+        }
     };
 
     let mut cmd = Command::new(&exe);
@@ -1561,16 +1608,17 @@ pub fn spawn_detached_refresh(
         Ok(child) => {
             if let Err(e) = write_refresh_lock(lock_fd.fd(), child.id(), now_secs) {
                 // The child is running and also knows the original owner's PID.
-                let _ = writeln!(std::io::stderr(), "bfind: {}: {e}", lock_path.display());
+                crate::report(format_args!("{}: {e}", lock_path.display()));
             }
-            let _ = close(lock_fd);
+            close_lock(lock_fd);
             // Drop `Child` handle without waiting so foreground exits immediately!
             drop(child);
             BgRefreshOutcome::Spawned
         }
-        Err(_) => {
-            let _ = close(lock_fd);
-            let _ = fs::remove_file(&lock_path);
+        Err(e) => {
+            crate::report(format_args!("cannot spawn refresh process: {e}"));
+            close_lock(lock_fd);
+            release_refresh_lock_if_owned(&lock_path, my_pid, None);
             BgRefreshOutcome::Failed
         }
     }
@@ -1598,11 +1646,11 @@ struct WorkerFile {
     tri_len: usize,
 }
 
-struct BuildBatch {
+struct BuildBatch<'id> {
     dirs: Vec<WorkerDir>,
     files: Vec<WorkerFile>,
     trigrams: OwnVec<u16, SharedAlloc<'static>>,
-    cands: OwnVec<Candidate<'static>, SharedAlloc<'static>>,
+    cands: BrandedVec<'id, Candidate<'static>>,
     stats: CorpusStats,
     files_read: u64,
     bytes_read: u64,
@@ -1683,138 +1731,143 @@ pub fn parallel_walk_and_build_index(
         hit_limit_reason: Mutex::new(None),
     };
 
-    let batches_mu: Mutex<Vec<BuildBatch>> = Mutex::new(Vec::with_capacity(num_threads));
+    BrandedAlloc::scope(alloc, |cx| {
+        let batches_mu = Mutex::new(Vec::with_capacity(num_threads));
 
-    std::thread::scope(|scope| {
-        for _ in 0..num_threads {
-            let shared_ref = &shared;
-            let batches_ref = &batches_mu;
-            std::thread::Builder::new().spawn_scoped(scope, move || {
-                let mut batch = BuildBatch {
-                    dirs: Vec::with_capacity(1024),
-                    files: Vec::with_capacity(4096),
-                    trigrams: OwnVec::new_in(alloc),
-                    cands: OwnVec::new_in(alloc),
-                    stats: CorpusStats::default(),
-                    files_read: 0,
-                    bytes_read: 0,
-                };
-                let mut scratch = WorkerScratch::new();
-
-                loop {
-                    let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
-                    let Some(task) = task else {
-                        break;
+        std::thread::scope(|scope| {
+            for _ in 0..num_threads {
+                let shared_ref = &shared;
+                let batches_ref = &batches_mu;
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let batch = BuildBatch {
+                        dirs: Vec::with_capacity(1024),
+                        files: Vec::with_capacity(4096),
+                        trigrams: OwnVec::new_in(alloc),
+                        cands: BrandedVec::new(),
+                        stats: CorpusStats::default(),
+                        files_read: 0,
+                        bytes_read: 0,
                     };
-                    scratch.child_batch.clear();
-                    process_directory_for_build(shared_ref, task, &mut scratch, &mut batch, alloc);
-                    push_children(
-                        &shared_ref.queue,
-                        &shared_ref.cv,
-                        &shared_ref.stop,
-                        &mut scratch.child_batch,
-                    );
-                }
+                    let mut batch = LinearGuard::new(batch, move |batch| {
+                        batch.cands.free(cx);
+                    });
+                    let mut scratch = WorkerScratch::new();
 
-                batches_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(batch);
-            }).map_err(|e| format!("cannot start walk worker: {e}"))?;
+                    loop {
+                        let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
+                        let Some(task) = task else {
+                            break;
+                        };
+                        scratch.child_batch.clear();
+                        process_directory_for_build(shared_ref, task, &mut scratch, &mut batch, cx, alloc);
+                        push_children(
+                            &shared_ref.queue,
+                            &shared_ref.cv,
+                            &shared_ref.stop,
+                            &mut scratch.child_batch,
+                        );
+                    }
+
+                    batches_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(batch);
+                }).map_err(|e| format!("cannot start walk worker: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })?;
+
+        close(root_owned).map_err(|e| format!("{}: cannot close search root: {e}", root.display()))?;
+
+        let batches = batches_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total_dirs: usize = batches.iter().map(|b| b.dirs.len()).sum();
+        let total_files: usize = batches.iter().map(|b| b.files.len()).sum();
+        let total_tris: usize = batches.iter().map(|b| b.trigrams.len()).sum();
+        let total_cands: usize = batches.iter().map(|b| b.cands.len()).sum();
+
+        let idx_cfg = IndexConfig {
+            include_hidden: cfg.include_hidden,
+            no_ignore: cfg.no_ignore,
+            max_depth: cfg.max_depth,
+            max_file_size: cfg.max_file_size,
+        };
+        let mut builder = IndexBuilder::new(root_hash, idx_cfg, walk_started_secs, alloc);
+        builder.reserve_hint(total_dirs, total_files, total_tris);
+
+        let mut merged_cands = OwnVec::new_in(alloc);
+        merged_cands.try_reserve(total_cands).map_err(|e| format!("cannot allocate index candidates: {e}"))?;
+        let mut merged_stats = CorpusStats::default();
+        let mut total_files_read = 0u64;
+        let mut total_bytes_read = 0u64;
+
+        for mut batch in batches {
+            merged_stats.merge(&batch.stats);
+            total_files_read = total_files_read.saturating_add(batch.files_read);
+            total_bytes_read = total_bytes_read.saturating_add(batch.bytes_read);
+            merge_records(&mut merged_cands, &mut batch.cands)
+                .map_err(|e| format!("cannot merge index candidates: {e}"))?;
+            for d in &batch.dirs {
+                builder.add_dir(
+                    &d.rel_path,
+                    &d.project_bucket,
+                    d.depth,
+                    d.is_project_root,
+                    d.dir_mtime_secs,
+                );
+            }
+            let tri_slice = batch.trigrams.as_slice();
+            for f in &batch.files {
+                builder.add_file_with_trigrams(
+                    FileInput {
+                        rel_path: &f.rel_path,
+                        project_bucket: &f.project_bucket,
+                        depth: f.depth,
+                        size: f.size,
+                        mtime_secs: f.mtime_secs,
+                        file_class: f.file_class,
+                    },
+                    f.doc_len_approx,
+                    f.always_scan,
+                    f.content_indexed,
+                    tri_slice.get(f.tri_start..f.tri_start.checked_add(f.tri_len)
+                        .ok_or("worker trigram range overflow")?)
+                        .ok_or("worker trigram range outside batch")?,
+                );
+            }
         }
-        Ok::<(), String>(())
-    })?;
 
-    let _ = close(root_owned);
+        let hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        merged_stats.hit_limit = hit_limit;
 
-    let batches = batches_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let total_dirs: usize = batches.iter().map(|b| b.dirs.len()).sum();
-    let total_files: usize = batches.iter().map(|b| b.files.len()).sum();
-    let total_tris: usize = batches.iter().map(|b| b.trigrams.len()).sum();
-    let total_cands: usize = batches.iter().map(|b| b.cands.len()).sum();
-
-    let idx_cfg = IndexConfig {
-        include_hidden: cfg.include_hidden,
-        no_ignore: cfg.no_ignore,
-        max_depth: cfg.max_depth,
-        max_file_size: cfg.max_file_size,
-    };
-    let mut builder = IndexBuilder::new(root_hash, idx_cfg, walk_started_secs, alloc);
-    builder.reserve_hint(total_dirs, total_files, total_tris);
-
-    let mut merged_cands = OwnVec::new_in(alloc);
-    merged_cands.try_reserve(total_cands).map_err(|_| "cannot allocate index candidates")?;
-    let mut merged_stats = CorpusStats::default();
-    let mut total_files_read = 0u64;
-    let mut total_bytes_read = 0u64;
-
-    for batch in batches {
-        merged_stats.merge(&batch.stats);
-        total_files_read = total_files_read.saturating_add(batch.files_read);
-        total_bytes_read = total_bytes_read.saturating_add(batch.bytes_read);
-        for c in batch.cands.into_iter() {
-            merged_cands.try_push(c).map_err(|_| "cannot merge index candidates")?;
+        let (index_bytes, header) = builder
+            .finish_to_bytes()
+            .map_err(|e| format!("failed to serialize index: {e}"))?;
+        if hit_limit.is_none() {
+            write_index_atomic(index_path, index_bytes.as_slice())?;
         }
-        for d in batch.dirs {
-            builder.add_dir(
-                &d.rel_path,
-                &d.project_bucket,
-                d.depth,
-                d.is_project_root,
-                d.dir_mtime_secs,
-            );
-        }
-        let tri_slice = batch.trigrams.as_slice();
-        for f in batch.files {
-            builder.add_file_with_trigrams(
-                FileInput {
-                    rel_path: &f.rel_path,
-                    project_bucket: &f.project_bucket,
-                    depth: f.depth,
-                    size: f.size,
-                    mtime_secs: f.mtime_secs,
-                    file_class: f.file_class,
-                },
-                f.doc_len_approx,
-                f.always_scan,
-                f.content_indexed,
-                tri_slice.get(f.tri_start..f.tri_start.checked_add(f.tri_len)
-                    .ok_or("worker trigram range overflow")?)
-                    .ok_or("worker trigram range outside batch")?,
-            );
-        }
-    }
 
-    let hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    merged_stats.hit_limit = hit_limit;
+        let build_stats = IndexBuildStats {
+            dirs_indexed: u64::from(header.dir_count),
+            files_indexed: u64::from(header.file_count),
+            content_files_indexed: header.total_files_indexed,
+            always_scan_files: u64::from(header.always_scan_count),
+            trigrams_count: u64::from(header.trigram_count),
+            index_bytes: index_bytes.len(),
+            files_read: total_files_read,
+            bytes_read: total_bytes_read,
+            unchanged_reused: 0,
+            changed_reindexed: u64::from(header.file_count),
+            deleted_removed: 0,
+            hit_limit,
+        };
 
-    let (index_bytes, header) = builder
-        .finish_to_bytes()
-        .map_err(|e| format!("failed to serialize index: {e}"))?;
-    if hit_limit.is_none() {
-        write_index_atomic(index_path, index_bytes.as_slice())?;
-    }
-
-    let build_stats = IndexBuildStats {
-        dirs_indexed: u64::from(header.dir_count),
-        files_indexed: u64::from(header.file_count),
-        content_files_indexed: header.total_files_indexed,
-        always_scan_files: u64::from(header.always_scan_count),
-        trigrams_count: u64::from(header.trigram_count),
-        index_bytes: index_bytes.len(),
-        files_read: total_files_read,
-        bytes_read: total_bytes_read,
-        unchanged_reused: 0,
-        changed_reindexed: u64::from(header.file_count),
-        deleted_removed: 0,
-        hit_limit,
-    };
-
-    Ok((merged_cands, merged_stats, build_stats))
+        Ok((merged_cands, merged_stats, build_stats))
+    })
 }
 
-fn process_directory_for_build(
+fn process_directory_for_build<'id>(
     shared: &BuildShared<'_>,
     task: DirTask,
     scratch: &mut WorkerScratch,
-    batch: &mut BuildBatch,
+    batch: &mut BuildBatch<'id>,
+    cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
 ) {
     if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
@@ -1826,17 +1879,12 @@ fn process_directory_for_build(
         return;
     }
 
-    let owned_dir_fd: Option<OwnedFd>;
-    let dir_fd = if task.rel_path.is_empty() {
-        owned_dir_fd = None;
-        shared.root_fd
+    // Hold the read-only directory through every use of its raw descriptor.
+    let owned_dir = if task.rel_path.is_empty() {
+        None
     } else {
         match open_dir_fd_bytes(shared.root_fd, &task.rel_path) {
-            Ok(fd) => {
-                let raw = fd.fd();
-                owned_dir_fd = Some(fd);
-                raw
-            }
+            Ok(fd) => Some(fd),
             Err(error) => {
                 if !skip_child_error(error, task.depth) {
                     shared.record_limit(error.name());
@@ -1845,6 +1893,7 @@ fn process_directory_for_build(
             }
         }
     };
+    let dir_fd = owned_dir.as_ref().map_or(shared.root_fd, OwnedFd::fd);
 
     batch.stats.total_dirs_scanned += 1;
 
@@ -1854,9 +1903,6 @@ fn process_directory_for_build(
             Err(error) => {
                 if !skip_child_error(error, task.depth) {
                     shared.record_limit(error.name());
-                }
-                if let Some(fd) = owned_dir_fd {
-                    let _ = close(fd);
                 }
                 return;
             }
@@ -1927,7 +1973,7 @@ fn process_directory_for_build(
                         return;
                     };
                     let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
-                    if batch.cands.try_push(Candidate {
+                    if batch.cands.try_push(cx, Candidate {
                         kind: EntryKind::Dir,
                         rel_path: rp,
                         project_bucket: pb,
@@ -2164,7 +2210,7 @@ fn process_directory_for_build(
                         shared.record_limit("cannot allocate candidate paths");
                         break;
                     };
-                    if batch.cands.try_push(Candidate {
+                    if batch.cands.try_push(cx, Candidate {
                         kind: EntryKind::File,
                         rel_path: rp,
                         project_bucket: pb,
@@ -2186,16 +2232,12 @@ fn process_directory_for_build(
             }
         }
     }
-
-    if let Some(fd) = owned_dir_fd {
-        let _ = close(fd);
-    }
 }
 
-struct RefreshBatch {
-    dirs: OwnVec<DirInput<'static>, SharedAlloc<'static>>,
-    kept: OwnVec<KeptFileInput<'static>, SharedAlloc<'static>>,
-    changed: OwnVec<ChangedFileInput<'static>, SharedAlloc<'static>>,
+struct RefreshBatch<'id> {
+    dirs: BrandedVec<'id, DirInput<'static>>,
+    kept: BrandedVec<'id, KeptFileInput<'static>>,
+    changed: BrandedVec<'id, ChangedFileInput<'static>>,
     files_read: u64,
     bytes_read: u64,
 }
@@ -2269,79 +2311,85 @@ pub fn incremental_refresh_index(
         hit_limit_reason: Mutex::new(None),
     };
 
-    let batches_mu: Mutex<Vec<RefreshBatch>> = Mutex::new(Vec::with_capacity(num_threads));
+    let (all_dirs, all_kept, all_changed, files_read, bytes_read) = BrandedAlloc::scope(alloc, |cx| {
+        let batches_mu = Mutex::new(Vec::with_capacity(num_threads));
 
-    std::thread::scope(|scope| {
-        for _ in 0..num_threads {
-            let shared_ref = &shared;
-            let batches_ref = &batches_mu;
-            std::thread::Builder::new().spawn_scoped(scope, move || {
-                let mut batch = RefreshBatch {
-                    dirs: OwnVec::new_in(alloc),
-                    kept: OwnVec::new_in(alloc),
-                    changed: OwnVec::new_in(alloc),
-                    files_read: 0,
-                    bytes_read: 0,
-                };
-                let mut scratch = WorkerScratch::new();
-
-                loop {
-                    let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
-                    let Some(task) = task else {
-                        break;
+        std::thread::scope(|scope| {
+            for _ in 0..num_threads {
+                let shared_ref = &shared;
+                let batches_ref = &batches_mu;
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let batch = RefreshBatch {
+                        dirs: BrandedVec::new(),
+                        kept: BrandedVec::new(),
+                        changed: BrandedVec::new(),
+                        files_read: 0,
+                        bytes_read: 0,
                     };
-                    scratch.child_batch.clear();
-                    process_directory_for_refresh(shared_ref, task, &mut scratch, &mut batch, alloc);
-                    push_children(
-                        &shared_ref.queue,
-                        &shared_ref.cv,
-                        &shared_ref.stop,
-                        &mut scratch.child_batch,
-                    );
-                }
+                    let mut batch = LinearGuard::new(batch, move |batch| {
+                        batch.dirs.free(cx);
+                        batch.kept.free(cx);
+                        batch.changed.free(cx);
+                    });
+                    let mut scratch = WorkerScratch::new();
 
-                batches_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(batch);
-            }).map_err(|e| format!("cannot start refresh worker: {e}"))?;
+                    loop {
+                        let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
+                        let Some(task) = task else {
+                            break;
+                        };
+                        scratch.child_batch.clear();
+                        process_directory_for_refresh(shared_ref, task, &mut scratch, &mut batch, cx, alloc);
+                        push_children(
+                            &shared_ref.queue,
+                            &shared_ref.cv,
+                            &shared_ref.stop,
+                            &mut scratch.child_batch,
+                        );
+                    }
+
+                    batches_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(batch);
+                }).map_err(|e| format!("cannot start refresh worker: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })?;
+
+        close(root_owned).map_err(|e| format!("{}: cannot close search root: {e}", root.display()))?;
+
+        let batches = batches_mu.into_inner().map_err(|e| format!("refresh batch lock poisoned: {e}"))?;
+        let total_dirs: usize = batches.iter().map(|b| b.dirs.len()).sum();
+        let total_kept: usize = batches.iter().map(|b| b.kept.len()).sum();
+        let total_changed: usize = batches.iter().map(|b| b.changed.len()).sum();
+
+        let mut all_dirs = OwnVec::new_in(alloc);
+        all_dirs.try_reserve(total_dirs).map_err(|e| format!("cannot allocate refresh records: {e}"))?;
+        let mut all_kept = OwnVec::new_in(alloc);
+        all_kept.try_reserve(total_kept).map_err(|e| format!("cannot allocate refresh records: {e}"))?;
+        let mut all_changed = OwnVec::new_in(alloc);
+        all_changed.try_reserve(total_changed).map_err(|e| format!("cannot allocate refresh records: {e}"))?;
+
+        let mut files_read = 0u64;
+        let mut bytes_read = 0u64;
+
+        for mut batch in batches {
+            files_read = files_read.saturating_add(batch.files_read);
+            bytes_read = bytes_read.saturating_add(batch.bytes_read);
+            merge_records(&mut all_dirs, &mut batch.dirs)
+                .map_err(|e| format!("cannot merge refresh directory records: {e}"))?;
+            merge_records(&mut all_kept, &mut batch.kept)
+                .map_err(|e| format!("cannot merge reused records: {e}"))?;
+            merge_records(&mut all_changed, &mut batch.changed)
+                .map_err(|e| format!("cannot merge changed records: {e}"))?;
         }
-        Ok::<(), String>(())
+
+        Ok::<_, String>((all_dirs, all_kept, all_changed, files_read, bytes_read))
     })?;
-
-    let _ = close(root_owned);
-
-    let batches = batches_mu.into_inner().map_err(|_| "refresh batch lock poisoned")?;
-    let total_dirs: usize = batches.iter().map(|b| b.dirs.len()).sum();
-    let total_kept: usize = batches.iter().map(|b| b.kept.len()).sum();
-    let total_changed: usize = batches.iter().map(|b| b.changed.len()).sum();
-
-    let mut all_dirs = OwnVec::new_in(alloc);
-    all_dirs.try_reserve(total_dirs).map_err(|_| "cannot allocate refresh records")?;
-    let mut all_kept = OwnVec::new_in(alloc);
-    all_kept.try_reserve(total_kept).map_err(|_| "cannot allocate refresh records")?;
-    let mut all_changed = OwnVec::new_in(alloc);
-    all_changed.try_reserve(total_changed).map_err(|_| "cannot allocate refresh records")?;
-
-    let mut files_read = 0u64;
-    let mut bytes_read = 0u64;
-
-    for batch in batches {
-        files_read = files_read.saturating_add(batch.files_read);
-        bytes_read = bytes_read.saturating_add(batch.bytes_read);
-        for d in batch.dirs.into_iter() {
-            all_dirs.try_push(d).map_err(|_| "cannot allocate refresh records")?;
-        }
-        for k in batch.kept.into_iter() {
-            all_kept.try_push(k).map_err(|_| "cannot allocate refresh records")?;
-        }
-        for c in batch.changed.into_iter() {
-            all_changed.try_push(c).map_err(|_| "cannot allocate refresh records")?;
-        }
-    }
 
     let unchanged_reused = count_u64(all_kept.len());
     let changed_reindexed = count_u64(all_changed.len());
     let old_count = count_u64(old_view.file_count());
     let deleted_removed = old_count.saturating_sub(unchanged_reused);
-    let hit_limit = *shared.hit_limit_reason.lock().map_err(|_| "refresh limit lock poisoned")?;
+    let hit_limit = *shared.hit_limit_reason.lock().map_err(|e| format!("refresh limit lock poisoned: {e}"))?;
 
     if let Some(reason) = hit_limit {
         return Err(format!(
@@ -2380,11 +2428,12 @@ pub fn incremental_refresh_index(
     Ok((new_bytes, stats))
 }
 
-fn process_directory_for_refresh(
+fn process_directory_for_refresh<'id>(
     shared: &RefreshShared<'_>,
     task: DirTask,
     scratch: &mut WorkerScratch,
-    batch: &mut RefreshBatch,
+    batch: &mut RefreshBatch<'id>,
+    cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
 ) {
     if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
@@ -2396,17 +2445,12 @@ fn process_directory_for_refresh(
         return;
     }
 
-    let owned_dir_fd: Option<OwnedFd>;
-    let dir_fd = if task.rel_path.is_empty() {
-        owned_dir_fd = None;
-        shared.root_fd
+    // Hold the read-only directory through every use of its raw descriptor.
+    let owned_dir = if task.rel_path.is_empty() {
+        None
     } else {
         match open_dir_fd_bytes(shared.root_fd, &task.rel_path) {
-            Ok(fd) => {
-                let raw = fd.fd();
-                owned_dir_fd = Some(fd);
-                raw
-            }
+            Ok(fd) => Some(fd),
             Err(error) => {
                 if !skip_child_error(error, task.depth) {
                     shared.record_limit(error.name());
@@ -2415,6 +2459,7 @@ fn process_directory_for_refresh(
             }
         }
     };
+    let dir_fd = owned_dir.as_ref().map_or(shared.root_fd, OwnedFd::fd);
 
     let DirMarkers { has_project_marker, has_gitignore, has_dot_ignore } =
         match scratch.read_entries(dir_fd, shared.cfg.no_ignore) {
@@ -2422,9 +2467,6 @@ fn process_directory_for_refresh(
             Err(error) => {
                 if !skip_child_error(error, task.depth) {
                     shared.record_limit(error.name());
-                }
-                if let Some(fd) = owned_dir_fd {
-                    let _ = close(fd);
                 }
                 return;
             }
@@ -2447,7 +2489,7 @@ fn process_directory_for_refresh(
             shared.record_limit("cannot allocate refresh path");
             return;
         }
-        if batch.dirs.try_push(DirInput {
+        if batch.dirs.try_push(cx, DirInput {
             rel_path: rp,
             project_bucket: pb,
             depth: task.depth,
@@ -2551,7 +2593,7 @@ fn process_directory_for_refresh(
                     shared.record_limit("cannot allocate refresh path");
                     return;
                 }
-                if batch.kept.try_push(KeptFileInput {
+                if batch.kept.try_push(cx, KeptFileInput {
                     old_file_id: old_rec.file_id,
                     rel_path: rp,
                     project_bucket: pb,
@@ -2629,7 +2671,7 @@ fn process_directory_for_refresh(
             shared.record_limit("cannot allocate refresh path");
             return;
         }
-        if batch.changed.try_push(ChangedFileInput {
+        if batch.changed.try_push(cx, ChangedFileInput {
             rel_path: rp,
             project_bucket: pb,
             depth: next_depth,
@@ -2644,10 +2686,6 @@ fn process_directory_for_refresh(
             shared.record_limit("cannot allocate refresh record");
             return;
         }
-    }
-
-    if let Some(fd) = owned_dir_fd {
-        let _ = close(fd);
     }
 }
 
@@ -2701,213 +2739,214 @@ pub fn search_with_index(
 
     // 1. Score ALL directories & file paths directly from the flat verified index arena!
     struct PathChunkResult {
-        dir_cands: OwnVec<Candidate<'static>, SharedAlloc<'static>>,
         path_hits: Vec<(u32, PathMatchSummary)>,
         excluded_ids: Vec<u32>,
         extra_scan_ids: Vec<u32>,
         dir_stats: CorpusStats,
     }
 
-    let score_chunk = |d_start: usize, d_end: usize, f_start: usize, f_end: usize| -> Result<PathChunkResult, String> {
-        let mut dir_cands = OwnVec::new_in(alloc);
-        let mut path_hits = Vec::new();
-        let mut excluded_ids = Vec::new();
-        let mut extra_scan_ids = Vec::new();
-        let mut dir_stats = CorpusStats::default();
+    let (mut merged_cands, path_hits, excluded_ids, extra_scan_ids) = BrandedAlloc::scope(alloc, |cx| {
+        let score_chunk = |d_start: usize, d_end: usize, f_start: usize, f_end: usize| -> Result<_, String> {
+            let mut dir_cands = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
+            let mut path_hits = Vec::new();
+            let mut excluded_ids = Vec::new();
+            let mut extra_scan_ids = Vec::new();
+            let mut dir_stats = CorpusStats::default();
 
-        let term_count = query.terms.len().min(MAX_TERMS);
-        let want_dirs = query.type_filter != TypeFilter::FilesOnly && !cfg.content_only;
-        let want_files = query.type_filter != TypeFilter::DirsOnly;
+            let term_count = query.terms.len().min(MAX_TERMS);
+            let want_dirs = query.type_filter != TypeFilter::FilesOnly && !cfg.content_only;
+            let want_files = query.type_filter != TypeFilter::DirsOnly;
 
-        if want_dirs {
-            for di in d_start..d_end {
-                let Some(d) = view.dir(di) else {
-                    continue;
-                };
-                if u32::from(d.depth) > cfg.max_depth {
-                    continue;
-                }
-                let (d_parent, d_base) = split_path(d.rel_path);
-                if !compiled.passes_fast_meta(
-                    true,
-                    d.rel_path,
-                    d_base,
-                    None,
-                    u32::from(d.depth),
-                    0,
-                    d.dir_mtime_secs,
-                    now_secs,
-                    FileClass::OtherText,
-                ) {
-                    continue;
-                }
-                let pm = score_path_against_query(d.rel_path, query, false);
-                let dir_ok = if compiled.strict_boolean {
-                    let dctx = DocEvalContext {
-                        is_dir: true,
-                        rel_path: d.rel_path,
-                        basename: d_base,
-                        parent: d_parent,
-                        ext: None,
-                        depth: u32::from(d.depth),
-                        file_size: 0,
-                        mtime_secs: d.dir_mtime_secs,
+            if want_dirs {
+                for di in d_start..d_end {
+                    let Some(d) = view.dir(di) else {
+                        continue;
+                    };
+                    if u32::from(d.depth) > cfg.max_depth {
+                        continue;
+                    }
+                    let (d_parent, d_base) = split_path(d.rel_path);
+                    if !compiled.passes_fast_meta(
+                        true,
+                        d.rel_path,
+                        d_base,
+                        None,
+                        u32::from(d.depth),
+                        0,
+                        d.dir_mtime_secs,
                         now_secs,
-                        file_class: FileClass::OtherText,
-                        content_bytes: None,
-                        code_symbols: None,
-                        pdf: None,
-                        video: None,
-                        image: None,
-                        subtitle_text: None,
-                        case_sensitive: query.case_sensitive,
-                    };
-                    eval_query_on_doc(compiled, &dctx)
-                } else {
-                    pm.any_hit()
-                };
-                if dir_ok {
-                    record_path_df(&mut dir_stats, pm, term_count);
-                    let (rp, pb) = candidate_paths(d.rel_path, d.project_bucket, alloc)?;
-                    let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
-                    dir_cands.try_push(Candidate {
-                        kind: EntryKind::Dir,
-                        rel_path: rp,
-                        project_bucket: pb,
-                        depth: d.depth,
-                        is_project_root: d.is_project_root,
-                        mtime_secs: d.dir_mtime_secs,
-                        file_size: 0,
-                        file_class: FileClass::OtherText,
-                        path_match: pm,
-                        content: None,
-                        extra_score,
-                        extra_boost: 1.0,
-                        meta_snippets: OwnVec::new_in(alloc),
-                    }).map_err(|_| "cannot allocate directory candidate")?;
-                }
-            }
-        }
-
-        if want_files {
-            let need_full_rec = compiled.size_filter.is_some()
-                || compiled.mtime_filter.is_some()
-                || compiled.required_kinds_mask != 0
-                || needs_extra_file_pool;
-            for fi in f_start..f_end {
-                let fid = u32::try_from(fi).map_err(|_| "file ID exceeds the index format")?;
-                let (rel_path, depth, size, mtime_secs, file_class) = if need_full_rec {
-                    let Some(rec) = view.file(fid) else {
+                        FileClass::OtherText,
+                    ) {
                         continue;
-                    };
-                    (rec.rel_path, rec.depth, rec.size, rec.mtime_secs, rec.file_class)
-                } else {
-                    let Some((rp, d)) = view.file_rel_path_and_depth(fid) else {
-                        continue;
-                    };
-                    (rp, d, 0, 0, FileClass::OtherText)
-                };
-                if u32::from(depth) > cfg.max_depth {
-                    continue;
-                }
-                let (_, basename) = split_path(rel_path);
-                let ext = file_extension(basename);
-                if !compiled.passes_fast_meta(
-                    false,
-                    rel_path,
-                    basename,
-                    ext,
-                    u32::from(depth),
-                    size,
-                    mtime_secs,
-                    now_secs,
-                    file_class,
-                ) {
-                    continue;
-                }
-
-                if needs_extra_file_pool {
-                    let want_extra = query.terms.is_empty()
-                        || compiled.has_termless_branch
-                        || (compiled.needs_pdf && is_pdf_ext(ext))
-                        || (compiled.needs_video_meta && is_video_ext(ext))
-                        || (compiled.needs_image_meta && is_image_ext(ext))
-                        || (compiled.needs_subtitles && (is_video_ext(ext) || is_subtitle_ext(ext)));
-                    let extra_cap = if max_content_candidates == usize::MAX {
-                        usize::MAX
+                    }
+                    let pm = score_path_against_query(d.rel_path, query, false);
+                    let dir_ok = if compiled.strict_boolean {
+                        let dctx = DocEvalContext {
+                            is_dir: true,
+                            rel_path: d.rel_path,
+                            basename: d_base,
+                            parent: d_parent,
+                            ext: None,
+                            depth: u32::from(d.depth),
+                            file_size: 0,
+                            mtime_secs: d.dir_mtime_secs,
+                            now_secs,
+                            file_class: FileClass::OtherText,
+                            content_bytes: None,
+                            code_symbols: None,
+                            pdf: None,
+                            video: None,
+                            image: None,
+                            subtitle_text: None,
+                            case_sensitive: query.case_sensitive,
+                        };
+                        eval_query_on_doc(compiled, &dctx)
                     } else {
-                        max_content_candidates.min(2_500)
+                        pm.any_hit()
                     };
-                    if want_extra && extra_scan_ids.len() < extra_cap {
-                        extra_scan_ids.push(fid);
+                    if dir_ok {
+                        record_path_df(&mut dir_stats, pm, term_count);
+                        let (rp, pb) = candidate_paths(d.rel_path, d.project_bucket, alloc)?;
+                        let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
+                        dir_cands.try_push(cx, Candidate {
+                            kind: EntryKind::Dir,
+                            rel_path: rp,
+                            project_bucket: pb,
+                            depth: d.depth,
+                            is_project_root: d.is_project_root,
+                            mtime_secs: d.dir_mtime_secs,
+                            file_size: 0,
+                            file_class: FileClass::OtherText,
+                            path_match: pm,
+                            content: None,
+                            extra_score,
+                            extra_boost: 1.0,
+                            meta_snippets: OwnVec::new_in(alloc),
+                        }).map_err(|e| format!("cannot allocate directory candidate: {}", e.why))?;
                     }
                 }
+            }
 
-                if !query.terms.is_empty() {
-                    let pm = score_path_against_query(rel_path, query, false);
-                    if pm.excluded && !compiled.strict_boolean {
-                        excluded_ids.push(fid);
-                    } else if pm.any_hit() {
-                        path_hits.push((fid, pm));
+            if want_files {
+                let need_full_rec = compiled.size_filter.is_some()
+                    || compiled.mtime_filter.is_some()
+                    || compiled.required_kinds_mask != 0
+                    || needs_extra_file_pool;
+                for fi in f_start..f_end {
+                    let fid = u32::try_from(fi).map_err(|e| format!("file ID exceeds the index format: {e}"))?;
+                    let (rel_path, depth, size, mtime_secs, file_class) = if need_full_rec {
+                        let Some(rec) = view.file(fid) else {
+                            continue;
+                        };
+                        (rec.rel_path, rec.depth, rec.size, rec.mtime_secs, rec.file_class)
+                    } else {
+                        let Some((rp, d)) = view.file_rel_path_and_depth(fid) else {
+                            continue;
+                        };
+                        (rp, d, 0, 0, FileClass::OtherText)
+                    };
+                    if u32::from(depth) > cfg.max_depth {
+                        continue;
+                    }
+                    let (_, basename) = split_path(rel_path);
+                    let ext = file_extension(basename);
+                    if !compiled.passes_fast_meta(
+                        false,
+                        rel_path,
+                        basename,
+                        ext,
+                        u32::from(depth),
+                        size,
+                        mtime_secs,
+                        now_secs,
+                        file_class,
+                    ) {
+                        continue;
+                    }
+
+                    if needs_extra_file_pool {
+                        let want_extra = query.terms.is_empty()
+                            || compiled.has_termless_branch
+                            || (compiled.needs_pdf && is_pdf_ext(ext))
+                            || (compiled.needs_video_meta && is_video_ext(ext))
+                            || (compiled.needs_image_meta && is_image_ext(ext))
+                            || (compiled.needs_subtitles && (is_video_ext(ext) || is_subtitle_ext(ext)));
+                        let extra_cap = if max_content_candidates == usize::MAX {
+                            usize::MAX
+                        } else {
+                            max_content_candidates.min(2_500)
+                        };
+                        if want_extra && extra_scan_ids.len() < extra_cap {
+                            extra_scan_ids.push(fid);
+                        }
+                    }
+
+                    if !query.terms.is_empty() {
+                        let pm = score_path_against_query(rel_path, query, false);
+                        if pm.excluded && !compiled.strict_boolean {
+                            excluded_ids.push(fid);
+                        } else if pm.any_hit() {
+                            path_hits.push((fid, pm));
+                        }
                     }
                 }
             }
+
+            Ok((dir_cands, PathChunkResult {
+                path_hits,
+                excluded_ids,
+                extra_scan_ids,
+                dir_stats,
+            }))
+        };
+
+        let d_total = view.dir_count();
+        let f_total = view.file_count();
+        let path_chunks: Vec<_> = if f_total >= 16_000 && num_threads > 1 {
+            let chunks = num_threads;
+            let mut results: Vec<Option<_>> = (0..chunks).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunks);
+                for t in 0..chunks {
+                    // Divide before multiplying so even usize::MAX entries can be partitioned.
+                    let boundary = |total: usize, part: usize| {
+                        (total / chunks) * part + (total % chunks).min(part)
+                    };
+                    let ds = boundary(d_total, t);
+                    let de = boundary(d_total, t + 1);
+                    let fs = boundary(f_total, t);
+                    let fe = boundary(f_total, t + 1);
+                    let worker = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || score_chunk(ds, de, fs, fe))
+                        .map_err(|e| format!("cannot start scoring worker: {e}"))?;
+                    handles.push(worker);
+                }
+                for (slot, h) in results.iter_mut().zip(handles.into_iter()) {
+                    *slot = Some(h.join().map_err(|panic| format!("path scoring worker failed: {}", worker_panic(panic.as_ref())))??);
+                }
+                Ok::<(), String>(())
+            })?;
+            results.into_iter().flatten().collect()
+        } else {
+            vec![score_chunk(0, d_total, 0, f_total)?]
+        };
+
+        let mut merged_cands = OwnVec::new_in(alloc);
+        let mut path_hits: Vec<(u32, PathMatchSummary)> = Vec::new();
+        let mut excluded_ids: Vec<u32> = Vec::new();
+        let mut extra_scan_ids: Vec<u32> = Vec::new();
+
+        for (mut dir_cands, ch) in path_chunks {
+            merge_records(&mut merged_cands, &mut dir_cands)
+                .map_err(|e| format!("cannot merge directory candidates: {e}"))?;
+            path_hits.extend(ch.path_hits);
+            excluded_ids.extend(ch.excluded_ids);
+            extra_scan_ids.extend(ch.extra_scan_ids);
+            stats.merge(&ch.dir_stats);
         }
 
-        Ok(PathChunkResult {
-            dir_cands,
-            path_hits,
-            excluded_ids,
-            extra_scan_ids,
-            dir_stats,
-        })
-    };
-
-    let d_total = view.dir_count();
-    let f_total = view.file_count();
-    let path_chunks: Vec<PathChunkResult> = if f_total >= 16_000 && num_threads > 1 {
-        let chunks = num_threads;
-        let mut results: Vec<Option<PathChunkResult>> = (0..chunks).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunks);
-            for t in 0..chunks {
-                // Divide before multiplying so even usize::MAX entries can be partitioned.
-                let boundary = |total: usize, part: usize| {
-                    (total / chunks) * part + (total % chunks).min(part)
-                };
-                let ds = boundary(d_total, t);
-                let de = boundary(d_total, t + 1);
-                let fs = boundary(f_total, t);
-                let fe = boundary(f_total, t + 1);
-                let worker = std::thread::Builder::new()
-                    .spawn_scoped(scope, move || score_chunk(ds, de, fs, fe))
-                    .map_err(|e| format!("cannot start scoring worker: {e}"))?;
-                handles.push(worker);
-            }
-            for (slot, h) in results.iter_mut().zip(handles.into_iter()) {
-                *slot = Some(h.join().map_err(|_| "path scoring worker failed")??);
-            }
-            Ok::<(), String>(())
-        })?;
-        results.into_iter().flatten().collect()
-    } else {
-        vec![score_chunk(0, d_total, 0, f_total)?]
-    };
-
-    let mut merged_cands = OwnVec::new_in(alloc);
-    let mut path_hits: Vec<(u32, PathMatchSummary)> = Vec::new();
-    let mut excluded_ids: Vec<u32> = Vec::new();
-    let mut extra_scan_ids: Vec<u32> = Vec::new();
-
-    for ch in path_chunks {
-        for c in ch.dir_cands.into_iter() {
-            merged_cands.try_push(c).map_err(|_| "cannot merge directory candidates")?;
-        }
-        path_hits.extend(ch.path_hits);
-        excluded_ids.extend(ch.excluded_ids);
-        extra_scan_ids.extend(ch.extra_scan_ids);
-        stats.merge(&ch.dir_stats);
-    }
+        Ok::<_, String>((merged_cands, path_hits, excluded_ids, extra_scan_ids))
+    })?;
 
     // 2. Query trigram inverted index (with on-demand per-1-MiB-chunk Merkle verification!).
     timings.path_scan_us = elapsed_us(t_path);
@@ -2990,7 +3029,7 @@ pub fn search_with_index(
             truncated_by_budget = plan.truncated_by_budget;
             term_df_upper = plan.term_df_upper;
 
-            to_scan.try_reserve(plan.file_ids.len()).map_err(|_| "cannot allocate scan plan")?;
+            to_scan.try_reserve(plan.file_ids.len()).map_err(|e| format!("cannot allocate scan plan: {e}"))?;
             let mut ex_pos = 0usize;
             for &fid in plan.file_ids.iter() {
                 while excluded_ids.get(ex_pos).is_some_and(|id| *id < fid) {
@@ -3146,7 +3185,7 @@ pub fn search_with_index(
                         handles.push(worker);
                     }
                     for (slot, h) in outputs.iter_mut().zip(handles.into_iter()) {
-                        *slot = Some(h.join().map_err(|_| "candidate scan worker failed")?);
+                        *slot = Some(h.join().map_err(|panic| format!("candidate scan worker failed: {}", worker_panic(panic.as_ref())))?);
                     }
                     Ok::<(), String>(())
                 })?;
@@ -3183,7 +3222,7 @@ pub fn search_with_index(
             if parallel || cfg.gpu_filter {
                 rich_hits.sort_unstable_by_key(|&(fid, _)| fid);
             }
-            let _ = close(root_owned);
+            close(root_owned).map_err(|e| format!("{}: cannot close search root: {e}", root.display()))?;
         }
         timings.candidate_read_us = elapsed_us(t_read);
     }
@@ -3253,7 +3292,7 @@ pub fn search_with_index(
             extra_score,
             extra_boost,
             meta_snippets,
-        }).map_err(|_| "cannot allocate file candidate")?;
+        }).map_err(|e| format!("cannot allocate file candidate: {}", e.why))?;
     }
 
     // When large-corpus budget trimmed common single-clause terms, keep BM25F IDF corpus-accurate!
@@ -3419,9 +3458,7 @@ fn open_beneath_no_symlinks(
             SysPath::in_buffer(comp.as_bytes(), pbuf)
                 .and_then(|path| openat(parent_fd, path, flags | mode, 0))
         };
-        if let Some(prev) = cur_owned.take() {
-            let _ = close(prev);
-        }
+        // Replacing the read-only OwnedFd closes the previous directory via Drop.
         cur_owned = Some(next?);
     }
     cur_owned.ok_or(Errno::Inval)
@@ -3442,7 +3479,6 @@ fn read_file_at_fd_into(
 ) -> Option<usize> {
     let file_fd = open_beneath_no_symlinks(dir_fd, rel_or_leaf, pbuf, OpenFlags::NONBLOCK).ok()?;
     let filled = read_regular_bytes(file_fd.fd(), size, read_buf);
-    let _ = close(file_fd);
     filled
 }
 
@@ -3608,6 +3644,30 @@ fn evaluate_file_rich(
     )
 }
 
+// Rich evaluation returns Option. Reject incomplete text instead of searching or
+// publishing a truncated transcript or snippet, and report the original error.
+fn rich_output<T>(path: &str, result: Result<T, impl core::fmt::Display>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(e) => {
+            crate::report(format_args!("{path}: cannot assemble rich search text: {e}"));
+            None
+        }
+    }
+}
+
+fn append_cue<'id>(
+    path: &str,
+    transcript: &mut BrandedVec<'id, u8>,
+    cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
+    text: &str,
+) -> Option<()> {
+    if !transcript.is_empty() {
+        rich_output(path, transcript.try_push(cx, b'\n').map_err(|e| e.why))?;
+    }
+    rich_output(path, transcript.try_extend_from_slice(cx, text.as_bytes()))
+}
+
 fn evaluate_file_rich_with_bytes(
     _dir_fd: Fd,
     _open_rel: &str,
@@ -3650,21 +3710,7 @@ fn evaluate_file_rich_with_bytes(
         None
     };
 
-    // 3. Standalone `.srt` / `.vtt` subtitle parsing!
-    let mut sub_concat = OwnString::new_in(alloc);
-    if is_sub {
-        if let Some(bytes) = preloaded_bytes {
-            let cues = parse_subtitles(bytes, 2048, alloc);
-            for cue in cues.iter() {
-                if !sub_concat.is_empty() {
-                    let _ = sub_concat.try_push('\n');
-                }
-                let _ = sub_concat.try_push_str(cue.text.as_str());
-            }
-        }
-    }
-
-    // 4. Plain-text / PDF-text bytes for SIMD scanning + boolean eval!
+    // 3. Plain-text / PDF-text bytes for SIMD scanning + boolean eval!
     let text_bytes: Option<&[u8]> = if let Some(ref pdf) = pdf_doc {
         Some(pdf.text.as_bytes())
     } else if is_image {
@@ -3673,7 +3719,7 @@ fn evaluate_file_rich_with_bytes(
         preloaded_bytes.filter(|b| !b.is_empty() && !is_likely_binary(b))
     };
 
-    // 5. Code symbol extraction (`bfind-extract::extract_code_symbols`) when requested!
+    // 4. Code symbol extraction (`bfind-extract::extract_code_symbols`) when requested!
     let code_syms = if compiled.needs_code_symbols {
         if let (Some(bytes), Some(lang)) = (text_bytes, ext.and_then(CodeLang::from_extension)) {
             Some(extract_code_symbols(bytes, lang, DEFAULT_MAX_SYMBOLS, alloc))
@@ -3684,15 +3730,19 @@ fn evaluate_file_rich_with_bytes(
         None
     };
 
-    // 6. Standard SIMD content scan (max_snippets = 0 on fast text path; lazy winner snippets fill later!).
+    // 5. Standard SIMD content scan (max_snippets = 0 on fast text path; lazy winner snippets fill later!).
     let content_scan = match text_bytes {
         Some(bytes) if !bytes.is_empty() && !query.terms.is_empty() && !cfg.names_only => {
-            scan_content(bytes, query, if is_pdf { 2 } else { 0 }, alloc)
+            if is_pdf {
+                scan_with_snippets(rel_path, bytes, query, alloc)
+            } else {
+                scan_content(bytes, query, 0, alloc)
+            }
         }
         Some(_) | None => None,
     };
 
-    // 7. Fast path for simple Google-style queries (ZERO AST eval overhead!).
+    // 6. Fast path for simple Google-style queries (ZERO AST eval overhead!).
     if !compiled.strict_boolean && !compiled.needs_code_symbols && !is_pdf && !is_image {
         let matched = if cfg.content_only {
             content_scan.is_some()
@@ -3710,30 +3760,43 @@ fn evaluate_file_rich_with_bytes(
         });
     }
 
-    // 8. Strict boolean / multimodal / symbol evaluation via `bfind_expr::eval_bool_expr`!
-    let ctx = DocEvalContext {
-        is_dir: false,
-        rel_path,
-        basename,
-        parent,
-        ext,
-        depth,
-        file_size,
-        mtime_secs,
-        now_secs,
-        file_class,
-        content_bytes: text_bytes,
-        code_symbols: code_syms.as_ref().map(|v| v.as_slice()),
-        pdf: pdf_doc.as_ref(),
-        video: None,
-        image: image_meta.as_ref(),
-        subtitle_text: if !sub_concat.is_empty() { Some(sub_concat.as_str()) } else { None },
-        case_sensitive: query.case_sensitive,
-    };
+    // 7. Only boolean evaluation needs a joined subtitle transcript.
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut sub_concat = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
+        if is_sub {
+            if let Some(bytes) = preloaded_bytes {
+                let cues = parse_subtitles(bytes, 2048, alloc);
+                for cue in cues.iter() {
+                    append_cue(rel_path, &mut sub_concat, cx, cue.text.as_str())?;
+                }
+            }
+        }
+        let ctx = DocEvalContext {
+            is_dir: false,
+            rel_path,
+            basename,
+            parent,
+            ext,
+            depth,
+            file_size,
+            mtime_secs,
+            now_secs,
+            file_class,
+            content_bytes: text_bytes,
+            code_symbols: code_syms.as_ref().map(|v| v.as_slice()),
+            pdf: pdf_doc.as_ref(),
+            video: None,
+            image: image_meta.as_ref(),
+            subtitle_text: if sub_concat.is_empty() {
+                None
+            } else {
+                Some(rich_output(rel_path, core::str::from_utf8(sub_concat.as_slice()))?)
+            },
+            case_sensitive: query.case_sensitive,
+        };
 
-    if !eval_query_on_doc(compiled, &ctx) {
-        return None;
-    }
+        eval_query_on_doc(compiled, &ctx).then_some(())
+    })?;
 
     if cfg.content_only && content_scan.is_none() && code_syms.is_none() && pdf_doc.is_none() {
         return None;
@@ -3741,19 +3804,19 @@ fn evaluate_file_rich_with_bytes(
 
     // Emit exact 1-based code symbol definition lines when `fn:`/`struct:`/`sym:` matched!
     if let (Some(syms), Some(bytes)) = (code_syms.as_ref(), text_bytes) {
-        let matched_syms = find_matching_symbols(compiled, syms.as_slice(), 2, alloc);
+        let matched_syms = rich_output(rel_path, find_matching_symbols(compiled, syms.as_slice(), 2, alloc))?;
         if !matched_syms.is_empty() {
             extra_score += 45.0;
             extra_boost *= 1.6;
             for sym in matched_syms.iter() {
-                let line_text = extract_source_line(bytes, sym.line_no, alloc);
+                let line_text = rich_output(rel_path, extract_source_line(bytes, sym.line_no, alloc))?;
                 if !line_text.is_empty() {
-                    let _ = meta_snippets.try_push(Snippet {
+                    rich_output(rel_path, meta_snippets.try_push(Snippet {
                         line_no: sym.line_no,
                         text: line_text,
                         distinct_clauses: 2,
                         has_phrase: true,
-                    });
+                    }).map_err(|e| e.why))?;
                 }
             }
         }
@@ -3761,22 +3824,24 @@ fn evaluate_file_rich_with_bytes(
 
     // Emit crisp PDF metadata snippet!
     if let Some(ref pdf) = pdf_doc {
-        if meta_snippets.is_empty() && content_scan.as_ref().map_or(true, |c| c.snippets.is_empty()) {
+        if meta_snippets.is_empty()
+            && content_scan.as_ref().map_or(true, |c| c.snippets.is_empty() && c.snippet_error.is_none())
+        {
             let mut s = OwnString::new_in(alloc);
-            let _ = write!(s, "[pdf: {} pages", pdf.page_count);
+            rich_output(rel_path, write!(s, "[pdf: {} pages", pdf.page_count))?;
             if let Some(ref t) = pdf.title {
-                let _ = write!(s, " · \"{}\"", t.as_str());
+                rich_output(rel_path, write!(s, " · \"{}\"", t.as_str()))?;
             }
             if let Some(ref a) = pdf.author {
-                let _ = write!(s, " · {}", a.as_str());
+                rich_output(rel_path, write!(s, " · {}", a.as_str()))?;
             }
-            let _ = s.try_push(']');
-            let _ = meta_snippets.try_push(Snippet {
+            rich_output(rel_path, s.try_push(']'))?;
+            rich_output(rel_path, meta_snippets.try_push(Snippet {
                 line_no: 1,
                 text: s,
                 distinct_clauses: 1,
                 has_phrase: false,
-            });
+            }).map_err(|e| e.why))?;
         }
         if content_scan.is_none() && !path_match.any_hit() {
             extra_score += 18.0;
@@ -3786,13 +3851,13 @@ fn evaluate_file_rich_with_bytes(
     // Emit crisp Image metadata snippet!
     if let Some(ref img) = image_meta {
         let mut s = OwnString::new_in(alloc);
-        let _ = write!(s, "[image: {}x{}]", img.width, img.height);
-        let _ = meta_snippets.try_push(Snippet {
+        rich_output(rel_path, write!(s, "[image: {}x{}]", img.width, img.height))?;
+        rich_output(rel_path, meta_snippets.try_push(Snippet {
             line_no: 1,
             text: s,
             distinct_clauses: 1,
             has_phrase: false,
-        });
+        }).map_err(|e| e.why))?;
         if content_scan.is_none() && !path_match.any_hit() {
             extra_score += 18.0;
         }
@@ -3873,114 +3938,116 @@ fn evaluate_video_file(
                     }
                 }
             }
-            let _ = close(file_fd);
         }
     }
 
     // Check for sidecar `.srt` / `.vtt` / `.en.srt` / `.en.vtt` transcript next to the video!
-    let mut sub_concat = OwnString::new_in(alloc);
-    let mut matched_cue_snippet: Option<Snippet<'static>> = None;
-    if let Some((stem_path, _)) = open_rel.rsplit_once('.') {
-        let mut sidecar_path = String::new();
-        sidecar_path.try_reserve(stem_path.len().checked_add(8)?).ok()?;
-        for suffix in [".srt", ".vtt", ".en.srt", ".en.vtt"] {
-            sidecar_path.clear();
-            sidecar_path.push_str(stem_path);
-            sidecar_path.push_str(suffix);
-            if let Some(filled) = read_file_at_fd_into(dir_fd, &sidecar_path, ReadSize::Prefix(MAX_SUBTITLE_BYTES), read_buf, pbuf) {
-                let cues = parse_subtitles(read_buf.get(..filled)?, 2048, alloc);
-                for cue in cues.iter() {
+    let (matched_cue_snippet, content_scan) = BrandedAlloc::scope(alloc, |cx| {
+        let mut sub_concat = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
+        let mut matched_cue_snippet: Option<Snippet<'static>> = None;
+        if let Some((stem_path, _)) = open_rel.rsplit_once('.') {
+            let mut sidecar_path = String::new();
+            rich_output(rel_path, sidecar_path.try_reserve(stem_path.len().checked_add(8)?))?;
+            for suffix in [".srt", ".vtt", ".en.srt", ".en.vtt"] {
+                sidecar_path.clear();
+                sidecar_path.push_str(stem_path);
+                sidecar_path.push_str(suffix);
+                if let Some(filled) = read_file_at_fd_into(dir_fd, &sidecar_path, ReadSize::Prefix(MAX_SUBTITLE_BYTES), read_buf, pbuf) {
+                    let cues = parse_subtitles(read_buf.get(..filled)?, 2048, alloc);
+                    for cue in cues.iter() {
+                        append_cue(rel_path, &mut sub_concat, cx, cue.text.as_str())?;
+                        if matched_cue_snippet.is_none()
+                            && !compiled.legacy.terms.is_empty()
+                            && compiled.legacy.terms.iter().any(|t| {
+                                bfind::tokenize::contains_ignore_ascii_case(
+                                    cue.text.as_bytes(),
+                                    t.bytes_lower(),
+                                )
+                            })
+                        {
+                            let ts = rich_output(rel_path, format_timestamp_ms(cue.start_ms))?;
+                            let mut snip = OwnString::new_in(alloc);
+                            rich_output(rel_path, write!(snip, "[{}] {}", ts.as_str(), cue.text.as_str()))?;
+                            matched_cue_snippet = Some(Snippet {
+                                line_no: 1,
+                                text: snip,
+                                distinct_clauses: 1,
+                                has_phrase: false,
+                            });
+                        }
+                    }
                     if !sub_concat.is_empty() {
-                        let _ = sub_concat.try_push('\n');
+                        break;
                     }
-                    let _ = sub_concat.try_push_str(cue.text.as_str());
-                    if matched_cue_snippet.is_none()
-                        && !compiled.legacy.terms.is_empty()
-                        && compiled.legacy.terms.iter().any(|t| {
-                            bfind::tokenize::contains_ignore_ascii_case(
-                                cue.text.as_bytes(),
-                                t.bytes_lower(),
-                            )
-                        })
-                    {
-                        let mut ts = OwnString::new_in(alloc);
-                        format_timestamp_ms(cue.start_ms, &mut ts);
-                        let mut snip = OwnString::new_in(alloc);
-                        let _ = write!(snip, "[{}] {}", ts.as_str(), cue.text.as_str());
-                        matched_cue_snippet = Some(Snippet {
-                            line_no: 1,
-                            text: snip,
-                            distinct_clauses: 1,
-                            has_phrase: false,
-                        });
-                    }
-                }
-                if !sub_concat.is_empty() {
-                    break;
                 }
             }
         }
-    }
 
-    let (parent, _) = split_path(rel_path);
-    let ctx = DocEvalContext {
-        is_dir: false,
-        rel_path,
-        basename,
-        parent,
-        ext,
-        depth,
-        file_size,
-        mtime_secs,
-        now_secs,
-        file_class,
-        content_bytes: None,
-        code_symbols: None,
-        pdf: None,
-        video: video_meta.as_ref(),
-        image: None,
-        subtitle_text: if !sub_concat.is_empty() { Some(sub_concat.as_str()) } else { None },
-        case_sensitive: compiled.legacy.case_sensitive,
-    };
+        let (parent, _) = split_path(rel_path);
+        let ctx = DocEvalContext {
+            is_dir: false,
+            rel_path,
+            basename,
+            parent,
+            ext,
+            depth,
+            file_size,
+            mtime_secs,
+            now_secs,
+            file_class,
+            content_bytes: None,
+            code_symbols: None,
+            pdf: None,
+            video: video_meta.as_ref(),
+            image: None,
+            subtitle_text: if sub_concat.is_empty() {
+                None
+            } else {
+                Some(rich_output(rel_path, core::str::from_utf8(sub_concat.as_slice()))?)
+            },
+            case_sensitive: compiled.legacy.case_sensitive,
+        };
 
-    if !eval_query_on_doc(compiled, &ctx) {
-        return None;
-    }
+        if !eval_query_on_doc(compiled, &ctx) {
+            return None;
+        }
 
-    let content_scan = if !sub_concat.is_empty() && !compiled.legacy.terms.is_empty() && !cfg.names_only {
-        scan_content(sub_concat.as_bytes(), &compiled.legacy, 0, alloc)
-    } else {
-        None
-    };
+        let content_scan = if !sub_concat.is_empty() && !compiled.legacy.terms.is_empty() && !cfg.names_only {
+            scan_content(sub_concat.as_slice(), &compiled.legacy, 0, alloc)
+        } else {
+            None
+        };
+
+        Some((matched_cue_snippet, content_scan))
+    })?;
 
     let mut meta_snippets = OwnVec::new_in(alloc);
     if let Some(cue_snip) = matched_cue_snippet {
-        let _ = meta_snippets.try_push(cue_snip);
+        rich_output(rel_path, meta_snippets.try_push(cue_snip).map_err(|e| e.why))?;
     }
     if let Some(ref vm) = video_meta {
         let mut s = OwnString::new_in(alloc);
-        let _ = s.try_push_str("[video:");
+        rich_output(rel_path, s.try_push_str("[video:"))?;
         if let (Some(w), Some(h)) = (vm.width, vm.height) {
-            let _ = write!(s, " {w}x{h}");
+            rich_output(rel_path, write!(s, " {w}x{h}"))?;
         }
         if let Some(dur) = vm.duration_secs {
-            let mut ts = OwnString::new_in(alloc);
-            format_timestamp_ms(bfind::whole_units(dur * 1000.0), &mut ts);
-            let _ = write!(s, " · {}", ts.as_str());
+            let ts = rich_output(rel_path, format_timestamp_ms(bfind::whole_units(dur * 1000.0)))?;
+            rich_output(rel_path, write!(s, " · {}", ts.as_str()))?;
         }
         if let Some(vc) = vm.video_codec {
-            let _ = write!(s, " · {vc}");
+            rich_output(rel_path, write!(s, " · {vc}"))?;
         }
         if let Some(ac) = vm.audio_codec {
-            let _ = write!(s, "/{ac}");
+            rich_output(rel_path, write!(s, "/{ac}"))?;
         }
-        let _ = s.try_push(']');
-        let _ = meta_snippets.try_push(Snippet {
+        rich_output(rel_path, s.try_push(']'))?;
+        rich_output(rel_path, meta_snippets.try_push(Snippet {
             line_no: 1,
             text: s,
             distinct_clauses: 1,
             has_phrase: false,
-        });
+        }).map_err(|e| e.why))?;
     }
 
     Some(RichEvalResult {
@@ -4142,7 +4209,7 @@ pub fn search_similar_images(
             open_beneath_no_symlinks(root_fd, rel, &mut pbuf, OpenFlags::NONBLOCK)
         }.map_err(|e| format!("similar:{target_spec}: cannot open reference image: {e}"))?;
         let mut bytes = Vec::new();
-        let cap = usize::try_from(MAX_SIMILAR_IMAGE_BYTES).map_err(|_| "image limit exceeds address space")?;
+        let cap = usize::try_from(MAX_SIMILAR_IMAGE_BYTES).map_err(|e| format!("image limit exceeds address space: {e}"))?;
         let filled = read_regular_bytes(target.fd(), ReadSize::Prefix(cap + 1), &mut bytes)
             .ok_or_else(|| format!("similar:{target_spec}: failed to read regular reference image"))?;
         if filled > cap {
@@ -4198,7 +4265,7 @@ pub fn search_similar_images(
             ) {
                 continue;
             }
-            let want = usize::try_from(rec.size).map_err(|_| "image too large")?;
+            let want = usize::try_from(rec.size).map_err(|e| format!("image too large: {e}"))?;
             if let Some(filled) = read_file_at_fd_into(root_fd, rec.rel_path, ReadSize::Exact(want), &mut read_buf, &mut pbuf) {
                 stats.total_files_read = stats.total_files_read.saturating_add(1);
                 stats.total_bytes_read = stats.total_bytes_read.saturating_add(count_u64(filled));
@@ -4260,14 +4327,15 @@ pub fn search_similar_images(
         }
         let (rp, pb) = candidate_paths(&ent.rel_path, &ent.project_bucket, alloc)?;
         let mut snip_text = OwnString::new_in(alloc);
-        let _ = write!(snip_text, "[similar: {:.3} · bfind-gpu:cosine_similarity_64]", sim);
+        write!(snip_text, "[similar: {:.3} · bfind-gpu:cosine_similarity_64]", sim)
+            .map_err(|e| format!("cannot format similarity snippet: {e}"))?;
         let mut meta_snippets = OwnVec::new_in(alloc);
         meta_snippets.try_push(Snippet {
             line_no: 1,
             text: snip_text,
             distinct_clauses: 1,
             has_phrase: false,
-        }).map_err(|_| "cannot allocate image snippet")?;
+        }).map_err(|e| format!("cannot allocate image snippet: {}", e.why))?;
         cands.try_push(Candidate {
             kind: EntryKind::File,
             rel_path: rp,
@@ -4282,7 +4350,7 @@ pub fn search_similar_images(
             extra_score: sim * 100.0,
             extra_boost: 1.0,
             meta_snippets,
-        }).map_err(|_| "cannot allocate image candidate")?;
+        }).map_err(|e| format!("cannot allocate image candidate: {}", e.why))?;
     }
 
     Ok((cands, stats))
@@ -4310,7 +4378,7 @@ pub fn load_signal_ledger(
         Err(e) => return Err(format!("{}: failed to open BSG1 signal ledger: {e}", path.display())),
     };
     let len = usize::try_from(meta.len())
-        .map_err(|_| format!("{}: BSG1 file exceeds address space", path.display()))?;
+        .map_err(|e| format!("{}: BSG1 file exceeds address space: {e}", path.display()))?;
     // Preflight only the v1/v2 storage layout before allocating for a potentially
     // sparse file. The decoder below still verifies the header, checksum and records.
     let mut header = [0u8; 12];
@@ -4318,8 +4386,8 @@ pub fn load_signal_ledger(
         .map_err(|e| format!("{}: failed to read BSG1 header: {e}", path.display()))?;
     let invalid_length = || format!("{}: invalid BSG1 ledger length", path.display());
     let count_bytes = header.get(8..).ok_or_else(invalid_length)?;
-    let raw_count = u32::from_le_bytes(count_bytes.try_into().map_err(|_| invalid_length())?);
-    let count = usize::try_from(raw_count).map_err(|_| invalid_length())?;
+    let raw_count = u32::from_le_bytes(count_bytes.try_into().map_err(|e| format!("{}: {e}", invalid_length()))?);
+    let count = usize::try_from(raw_count).map_err(|e| format!("{}: {e}", invalid_length()))?;
     let expected = count.checked_mul(28)
         .and_then(|size| size.checked_add(header.len() + 32))
         .ok_or_else(invalid_length)?;
@@ -4327,13 +4395,13 @@ pub fn load_signal_ledger(
         return Err(invalid_length());
     }
     std::alloc::Layout::array::<bfind::signals::SignalEvent>(count)
-        .map_err(|_| format!("{}: BSG1 events exceed address space", path.display()))?;
+        .map_err(|e| format!("{}: BSG1 events exceed address space: {e}", path.display()))?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len.min(1 << 20))
         .map_err(|e| format!("{}: cannot allocate BSG1 buffer: {e}", path.display()))?;
     bytes.extend_from_slice(&header);
     let remaining = u64::try_from(len.checked_sub(header.len()).ok_or_else(invalid_length)?)
-        .map_err(|_| invalid_length())?;
+        .map_err(|e| format!("{}: {e}", invalid_length()))?;
     (&mut file).take(remaining).read_to_end(&mut bytes)
         .map_err(|e| format!("{}: failed to read BSG1 signal ledger: {e}", path.display()))?;
     let trailing = file.read(&mut [0u8; 1])
@@ -4395,7 +4463,6 @@ where
             Ok(()) => break,
             Err(e) if e == Errno::Again || e == Errno::Intr => {
                 if lock_started.elapsed() >= Duration::from_secs(10) {
-                    let _ = close(lock_fd);
                     return Err(format!(
                         "{}: timed out waiting for signal ledger lock",
                         lock_path.display()
@@ -4404,7 +4471,6 @@ where
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(e) => {
-                let _ = close(lock_fd);
                 return Err(format!("{}: flock failed: {e}", lock_path.display()));
             }
         }
@@ -4421,8 +4487,17 @@ where
         Ok(len)
     })();
 
-    let _ = flock(lock_fd.fd(), LockOp::UNLOCK);
-    let _ = close(lock_fd);
+    // A committed vote must not look retryable. Always close, even if unlocking failed.
+    let mut result = result;
+    for (action, cleanup) in [("unlock", flock(lock_fd.fd(), LockOp::UNLOCK)), ("close", close(lock_fd))] {
+        if let Err(e) = cleanup {
+            let detail = format!("{}: cannot {action} signal ledger lock: {e}", lock_path.display());
+            match &mut result {
+                Ok(_) => crate::report(format_args!("warning: signal ledger update committed; {detail}")),
+                Err(primary) => primary.push_str(&format!("; {detail}")),
+            }
+        }
+    }
     result
 }
 
@@ -4453,7 +4528,7 @@ pub fn inject_navboost_candidates(
             .iter()
             .any(|c| doc_id_for_rel_path(root_prefix, c.rel_path.as_str()) == doc_id);
         if !already {
-            missing.try_reserve(1).map_err(|_| "cannot allocate voted document IDs")?;
+            missing.try_reserve(1).map_err(|e| format!("cannot allocate voted document IDs: {e}"))?;
             missing.push(doc_id);
         }
     }
@@ -4593,7 +4668,7 @@ pub fn inject_navboost_candidates(
         }
         result.is_ok() && !missing.is_empty() && remaining != 0
     });
-    result.map_err(String::from)
+    result
 }
 
 fn push_navboost_candidate(
@@ -4607,7 +4682,7 @@ fn push_navboost_candidate(
     file_size: u64,
     file_class: FileClass,
     alloc: SharedAlloc<'static>,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     let (rp, pb) = candidate_paths(rel_path, project_bucket, alloc)?;
     candidates.try_push(Candidate {
         kind,
@@ -4623,7 +4698,7 @@ fn push_navboost_candidate(
         extra_score: 0.0,
         extra_boost: 1.0,
         meta_snippets: OwnVec::new_in(alloc),
-    }).map_err(|_| "cannot allocate voted candidate")
+    }).map_err(|e| format!("cannot allocate voted candidate: {}", e.why))
 }
 
 /// Extracts bounded recent git co-change groups for `EntityGraph::add_cochange_group` when
@@ -4681,6 +4756,21 @@ mod driver_tests {
     use bfind::signals::ActorKind;
 
     #[test]
+    fn worker_batches_preserve_record_order() {
+        let alloc = process_alloc();
+        BrandedAlloc::scope(alloc, |cx| {
+            let mut records = OwnVec::new_in(alloc);
+            let mut batch = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
+            for group in [[3, 1, 2].as_slice(), &[], &[5, 4]] {
+                batch.try_extend_from_slice(cx, group).expect("stage worker records");
+                merge_records(&mut records, &mut batch).expect("merge worker records");
+                assert!(batch.is_empty());
+            }
+            assert_eq!(records.as_slice(), &[3, 1, 2, 5, 4]);
+        });
+    }
+
+    #[test]
     fn visit_limit_cannot_wrap() {
         let count = AtomicU64::new(u64::MAX - 1);
         assert!(claim_visit(&count, u64::MAX));
@@ -4726,7 +4816,7 @@ mod driver_tests {
             .expect("load ledger")
             .expect("ledger exists");
         assert_eq!(final_ledger.len(), 24, "every concurrent vote must survive without lost updates");
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove test directory");
     }
 
     #[cfg(unix)]
@@ -4749,7 +4839,7 @@ mod driver_tests {
         let ok_fd = open_file_beneath_no_symlinks(root_owned.fd(), "real/ok.txt", &mut pbuf);
         assert!(ok_fd.is_some());
         if let Some(fd) = ok_fd {
-            let _ = close(fd);
+            close(fd).expect("close test descriptor");
         }
         let mut bytes = Vec::new();
         assert_eq!(
@@ -4775,9 +4865,9 @@ mod driver_tests {
         let dotdot = open_file_beneath_no_symlinks(root_owned.fd(), "../secret.txt", &mut pbuf);
         assert!(dotdot.is_none());
 
-        let _ = close(root_owned);
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
+        close(root_owned).expect("close test descriptor");
+        fs::remove_dir_all(&root).expect("remove test directory");
+        fs::remove_dir_all(&outside).expect("remove test directory");
     }
 
     #[test]
@@ -4912,7 +5002,7 @@ mod driver_tests {
             writer.join().unwrap();
         });
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove test directory");
     }
 
     #[test]
@@ -4976,7 +5066,7 @@ mod driver_tests {
             threads: 1,
             gpu_filter: false,
         };
-        let _ = parallel_walk_and_build_index(&corpus, root_hash, None, 64, full_cfg, &idx_path, alloc)
+        parallel_walk_and_build_index(&corpus, root_hash, None, 64, full_cfg, &idx_path, alloc)
             .expect("initial complete build");
         let before_bytes = fs::read(&idx_path).unwrap();
 
@@ -4990,7 +5080,7 @@ mod driver_tests {
         // Existing complete index on disk must remain byte-for-byte untouched!
         let after_bytes = fs::read(&idx_path).unwrap();
         assert_eq!(before_bytes, after_bytes);
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove test directory");
     }
 
     #[test]
@@ -5017,8 +5107,8 @@ mod driver_tests {
         let fd = openat(CWD, SysPath::new(cpath.as_c_str()), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
             .unwrap();
         let found = locate_aligned_mp4_moov(fd.fd(), data.len() as u64);
-        let _ = close(fd);
+        close(fd).expect("close test descriptor");
         assert_eq!(found, Some((expected_moov_off, 24)));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove test directory");
     }
 }

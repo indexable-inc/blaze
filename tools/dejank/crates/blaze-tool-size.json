@@ -2,7 +2,7 @@
   "crate": "blaze-tool-size",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -28,6 +28,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Bound binary analysis and baseline processing.",
@@ -39,6 +40,7 @@
       ]
     },
     {
+      "pr": 4119,
       "lane": "H252",
       "severity": "P1",
       "summary": "Replace six unsupported Stage-0 calls in binary decoding.",
@@ -48,6 +50,7 @@
       ]
     },
     {
+      "pr": 4192,
       "lane": "H331",
       "severity": "P2",
       "summary": "Remove primitive casts and bound report reservations.",
@@ -71,6 +74,8 @@
     "Wave-4 H176 production panic-free and Stage-0 audit closed formatting, UTF-8, and demangler conversion risks (#4048).",
     "H216 covered binary parsing, report growth and baseline IO. No P0 or P1 findings remain.",
     "H252 source audit found no cross-crate signature mismatches, including H216 baseline and file IO.",
-    "H331 static review covered all six production safety rules. No compilation was run."
+    "H331 static review covered all six production safety rules. No compilation was run.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
+    "H360 P2 (src/size_command.rs). Use a guarded buffer for JSON escaping. Report length, reservation, encoding and rendering failures and retain serializer-owned values."
   ]
 }

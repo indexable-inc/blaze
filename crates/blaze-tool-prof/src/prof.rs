@@ -17,7 +17,9 @@ use core::time::Duration;
 
 use blaze_launch_rt::jit_telemetry::JitTelemetryReport;
 use blaze_mem::{Child, ChildOpts, Share};
-use blaze_own::String;
+use blaze_own::Erased;
+use blaze_own::cap::String;
+use blaze_own::fixed::FixedString;
 use bstd::args::Args;
 use bstd::cli::ParseOutcome;
 use bstd::clock::Clock;
@@ -42,6 +44,7 @@ use bstd::telemetry::{
 
 use blaze_tool_rt::home::HomeRoot;
 use blaze_tool_rt::entry::check_cancelled;
+use blaze_tool_rt::guarded::guard;
 
 type CliError = blaze_tool_rt::entry::CliError<ProfError>;
 
@@ -82,8 +85,8 @@ impl bstd::error::Why for AfterReply {
     }
 }
 
-fn format_error(_: core::fmt::Error) -> CliError {
-    prof_err("blaze prof: cannot format output")
+fn format_error(err: core::fmt::Error) -> CliError {
+    CliError::context("blaze prof: cannot format output", err)
 }
 
 const RPC_WAIT: Duration = Duration::from_secs(2);
@@ -138,10 +141,11 @@ fn rpc_roundtrip<'f>(
     if expected_pid == 0 || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return Err(prof_err("blaze prof: expected a positive numeric PID"));
     }
-    let mut sock_name = String::new_in(frame);
+    // A decimal u32 and ".sock" fit in 15 bytes.
+    let mut sock_name = FixedString::<15>::new();
     write!(sock_name, "{expected_pid}.sock").map_err(format_error)?;
     let sock_path = Path::new(sock_name.as_str())
-        .map_err(|_| prof_err("blaze prof: invalid PID socket name"))?;
+        .map_err(|err| CliError::context("blaze prof: invalid PID socket name", err))?;
     let rpc_cx = cx.until(clock.after(wait));
     match live_dir.look(&rpc_cx, &sock_path)?.look.kind {
         EntryKind::Link => return Err(prof_err("blaze prof: refusing a symlinked process socket")),
@@ -216,11 +220,12 @@ pub(crate) fn save_snapshot_file<'f>(
     profiles_dir: &Dir<ReadWrite>,
     snap: &StoredSnapshot<&'f Frame>,
     frame: &'f Frame,
-) -> Result<String<&'f Frame>, CliError> {
+) -> Result<FixedString<36>, CliError> {
     let bytes = encode_snapshot_in(snap, frame);
-    let mut name = String::new_in(frame);
+    // At most 10 PID digits, a hyphen, 20 snapshot ID digits and ".cbor".
+    let mut name = FixedString::<36>::new();
     write!(name, "{}-{:06}.cbor", snap.meta.pid, snap.id).map_err(format_error)?;
-    let rel = Path::new(name.as_str()).map_err(|_| prof_err("blaze prof: invalid snapshot filename"))?;
+    let rel = Path::new(name.as_str()).map_err(|err| CliError::context("blaze prof: invalid snapshot filename", err))?;
     profiles_dir.publish_unsynced(cx, &rel, Content::bytes(bytes.as_slice()), Unsynced::No)?;
     Ok(name)
 }
@@ -243,7 +248,8 @@ fn read_profile<'f>(
     // For a missing or inaccessible path, let the confined read name the failure.
     let too_large = || prof_err("blaze prof: profile exceeds input budget");
     let size = if before.kind == EntryKind::File {
-        usize::try_from(before.len).map_err(|_| too_large())?
+        usize::try_from(before.len)
+            .map_err(|err| CliError::context("blaze prof: profile size exceeds address space", err))?
     } else {
         0
     };
@@ -266,24 +272,27 @@ fn load_snapshot_file<'f>(
     selector: &str,
     frame: &'f Frame,
 ) -> Result<StoredSnapshot<&'f Frame>, CliError> {
+    let entries;
+    let erased = Erased::new(frame);
+    let mut suffixed;
     let target_name = if selector.is_empty() || selector == "latest" {
         let no_snapshots = || prof_err("blaze prof: no saved `.cbor` snapshots in the profiles directory");
-        let entries = profile_entries(cx, profiles_dir)?.ok_or_else(no_snapshots)?;
+        entries = profile_entries(cx, profiles_dir)?.ok_or_else(no_snapshots)?;
         // Names start with the PID. Use the listing's mtime, breaking ties by sorted name.
         let latest = (0..entries.len())
             .filter(|&i| entries.kind(i) == EntryKind::File && entries.name(i).ends_with(".cbor"))
             .max_by_key(|&i| (entries.look(i).modified_ns, entries.name(i)))
             .ok_or_else(no_snapshots)?;
-        String::from_str_in(entries.name(latest), frame)
+        entries.name(latest)
     } else if selector.ends_with(".cbor") {
-        String::from_str_in(selector, frame)
+        selector
     } else {
-        let mut s = String::new_in(frame);
-        write!(s, "{selector}.cbor").map_err(format_error)?;
-        s
+        suffixed = guard(String::new(), erased.handle());
+        write!(suffixed, "{selector}.cbor").map_err(format_error)?;
+        suffixed.as_str()
     };
-    let rel = Path::new(target_name.as_str())
-        .map_err(|_| prof_err("blaze prof: invalid snapshot selector path"))?;
+    let rel = Path::new(target_name)
+        .map_err(|err| CliError::context("blaze prof: invalid snapshot selector path", err))?;
     let input = input_frame(frame, "prof snapshot", MAX_RPC_FRAME_BYTES + 1)?;
     let bytes = read_profile(cx, profiles_dir, &rel, &input, CliError::Fs)?;
     decode_snapshot_in(bytes.as_slice(), frame).map_err(prof_error)
@@ -430,13 +439,13 @@ fn run_jit_prof(
     // The sibling has no access to the profiled process's in-memory JIT counters.
     let name = selector.filter(|s| !s.is_empty() && *s != "latest").unwrap_or("jit-latest.tab");
     let rel = Path::new(name)
-        .map_err(|_| prof_err("blaze prof --jit: invalid JIT trace file path"))?;
+        .map_err(|err| CliError::context("blaze prof --jit: invalid JIT trace file path", err))?;
     let report = {
         // Leave room for the confined reader's component checks in cx.frame().
         let input = input_frame(frame, "prof JIT", frame.reserved() / 8 * 7)?;
         let bytes = read_profile(cx, profiles_dir, &rel, &input, |why| CliError::Tool(ProfError::Trace(why)))?;
         let text = core::str::from_utf8(bytes.as_slice())
-            .map_err(|_| prof_err("blaze prof --jit: JIT trace file is not valid UTF-8"))?;
+            .map_err(|err| CliError::context("blaze prof --jit: JIT trace file is not valid UTF-8", err))?;
         analyze_trace(text)?
     };
 
@@ -447,12 +456,13 @@ fn run_jit_prof(
         )?;
     }
 
-    let mut text = String::new_in(frame);
+    let erased = Erased::new(frame);
+    let mut text = guard(String::new(), erased.handle());
     if json {
         report.render_json(&mut text)
     } else {
         report.render_blaze_tab(&mut text)
-    }.map_err(|_| prof_err("blaze prof --jit: cannot format trace"))?;
+    }.map_err(|err| CliError::context("blaze prof --jit: cannot format trace", err))?;
     out.write_all(cx, text.as_bytes())?;
     Ok(Status::OK)
 }
@@ -481,6 +491,7 @@ pub(crate) fn run(
             frame,
         );
     }
+    let erased = Erased::new(frame);
     let live_dir = || home.open_subpath(cx, fs, blaze_paths::home::PROFILES_LIVE, frame).map_err(prof_error);
     let target_pid = || match (args.pid, args.rest) {
         (Some(pid), []) => Ok(pid),
@@ -560,9 +571,7 @@ pub(crate) fn run(
             let reply = rpc_roundtrip(cx, clock, &live_dir()?, pid, &RpcRequest::Status, RPC_WAIT, frame)?;
             match reply {
                 RpcResponse::Status(st) => {
-                    let mut buf = String::new_in(frame);
-                    writeln!(
-                        buf,
+                    out.line(cx, format_args!(
                         "pid={} program={} mode={} uptime_ms={} profiling={} level={} sampler={} gen={} custom_metrics={} snapshots={}",
                         st.meta.pid,
                         st.meta.program.as_str(),
@@ -574,8 +583,7 @@ pub(crate) fn run(
                         st.generation,
                         st.custom_metrics,
                         st.snapshots_kept,
-                    ).map_err(format_error)?;
-                    out.write_all(cx, buf.as_bytes())?;
+                    ))?;
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {
@@ -603,15 +611,12 @@ pub(crate) fn run(
             let reply = rpc_roundtrip(cx, clock, &live_dir()?, pid, &req, RPC_WAIT, frame)?;
             match reply {
                 RpcResponse::ProfilingSet { enabled, level, sampler, generation } => {
-                    let mut buf = String::new_in(frame);
-                    writeln!(
-                        buf,
+                    out.line(cx, format_args!(
                         "pid={pid} profiling={} level={} sampler={} gen={generation}",
                         if enabled { "on" } else { "off" },
                         level.name(),
                         if sampler { "on" } else { "off" },
-                    ).map_err(format_error)?;
-                    out.write_all(cx, buf.as_bytes())?;
+                    ))?;
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {
@@ -673,7 +678,7 @@ pub(crate) fn run(
                 let reply = rpc_roundtrip(cx, clock, &live_dir()?, pid, &req, RPC_WAIT, frame)?;
                 match reply {
                     RpcResponse::Analysis { advice, .. } => {
-                        let mut buf = String::new_in(frame);
+                        let mut buf = guard(String::new(), erased.handle());
                         format_advice_into(advice.as_slice(), &mut buf).map_err(format_error)?;
                         out.write_all(cx, buf.as_bytes())?;
                         return Ok(Status::OK);
@@ -692,7 +697,7 @@ pub(crate) fn run(
             }
             let selector = args.rest.first().copied().unwrap_or("latest");
             let snap = load_snapshot_file(cx, &profiles_dir, selector, frame)?;
-            let mut buf = String::new_in(frame);
+            let mut buf = guard(String::new(), erased.handle());
             if snap.advice.is_empty() {
                 let analyzed = bstd::telemetry::advise::analyze_in(&snap.summary, frame);
                 format_advice_into(analyzed.as_slice(), &mut buf).map_err(format_error)?;
@@ -713,7 +718,8 @@ pub(crate) fn run(
             };
             let (&tag, note_parts) = parts.split_first()
                 .ok_or_else(|| prof_err("blaze prof annotate: missing <tag>"))?;
-            let mut note = String::new_in(frame);
+            // RpcRequest owns both strings in the wire codec's allocator.
+            let mut note = blaze_own::String::new_in(frame);
             for (i, part) in note_parts.iter().enumerate() {
                 if i > 0 {
                     note.push(' ');
@@ -721,15 +727,13 @@ pub(crate) fn run(
                 note.push_str(part);
             }
             let req = RpcRequest::Annotate {
-                tag: String::from_str_in(tag, frame),
+                tag: blaze_own::String::from_str_in(tag, frame),
                 note,
             };
             let reply = rpc_roundtrip(cx, clock, &live_dir()?, pid, &req, RPC_WAIT, frame)?;
             match reply {
                 RpcResponse::Annotated { at_ns } => {
-                    let mut buf = String::new_in(frame);
-                    writeln!(buf, "annotated pid={pid} tag={tag} at_ms={}", at_ns / 1_000_000).map_err(format_error)?;
-                    out.write_all(cx, buf.as_bytes())?;
+                    out.line(cx, format_args!("annotated pid={pid} tag={tag} at_ms={}", at_ns / 1_000_000))?;
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {

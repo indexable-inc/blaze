@@ -2,7 +2,7 @@
   "crate": "blaze-tool-query",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -38,6 +38,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Validate branch components and top-level response fields.",
@@ -48,6 +49,7 @@
       ]
     },
     {
+      "pr": 4119,
       "lane": "H252",
       "severity": "P1",
       "summary": "Keep JSON header classification compatible with Stage-0.",
@@ -57,6 +59,7 @@
       ]
     },
     {
+      "pr": 4192,
       "lane": "H331",
       "severity": "P2",
       "summary": "Bound query string reservations.",
@@ -77,6 +80,8 @@
     "Contradictory response format header rejection closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit confirmed panic-free production code and exhaustive matches (#4048).",
     "H216 covered branch validation and JSON response handling. No P0 or P1 findings remain.",
-    "H252 found no signature mismatches in authentication, HTTP responses or top-level JSON handling by inspection."
+    "H252 found no signature mismatches in authentication, HTTP responses or top-level JSON handling by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 16 to zero. No local compilation.",
+    "H360 P2 (src/query_command.rs, src/tests/query_command_tests.rs). Retain query failure context without exposing credentials. Report JSON byte offsets, transport failure classes, input errors and invalid fuel. Keep HTTP and JSON wire buffers."
   ]
 }

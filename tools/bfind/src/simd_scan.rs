@@ -13,7 +13,7 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
 use blaze_memchr::{memchr, memrchr};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 
 use crate::query::{MAX_TERMS, Query, QueryTerm};
@@ -106,6 +106,8 @@ pub struct ContentScan<'a> {
     pub script: ScriptKind,
     /// Top 1–2 highest-signal snippet lines.
     pub snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    /// Allocation failure after the last complete snippet, independent of the match.
+    pub snippet_error: Option<AllocFailure>,
 }
 
 /// Anchor hit recorded during the fast SIMD scan for snippet/proximity analysis.
@@ -270,6 +272,7 @@ pub fn scan_content<'a>(
             doc_len_approx,
             script: doc_script,
             snippets,
+            snippet_error: None,
         });
     }
 
@@ -388,18 +391,31 @@ pub fn scan_content<'a>(
 
     // Compute exact 1-based line numbers for top snippets (using SIMD `memchr(b'\n', ...)`!).
     let take_n = max_snippets.min(line_cands_len);
+    let mut snippet_error = None;
     for lc in line_cands.iter().take(take_n) {
         let line_no = count_newlines_simd(bytes.get(..lc.line_start)?).saturating_add(1);
         if line_no < earliest_line {
             earliest_line = line_no;
         }
-        let text = format_snippet_in(bytes.get(lc.line_start..lc.line_end)?, lc.focus_offset.checked_sub(lc.line_start)?, alloc);
-        let _ = snippets.try_push(Snippet {
-            line_no,
-            text,
-            distinct_clauses: u16::try_from(lc.clause_mask.count_ones()).ok()?,
-            has_phrase: lc.has_phrase,
-        });
+        // Keep computing line numbers for ranking even if previews ran out of memory.
+        if snippet_error.is_none() {
+            let distinct_clauses = u16::try_from(lc.clause_mask.count_ones()).ok()?;
+            let text = format_snippet_in(
+                bytes.get(lc.line_start..lc.line_end)?,
+                lc.focus_offset.checked_sub(lc.line_start)?,
+                alloc,
+            );
+            if let Err(error) = text.and_then(|text| {
+                snippets.try_push(Snippet {
+                    line_no,
+                    text,
+                    distinct_clauses,
+                    has_phrase: lc.has_phrase,
+                }).map_err(|e| e.why)
+            }) {
+                snippet_error = Some(error);
+            }
+        }
     }
 
     // Also compute earliest_line if top snippet wasn't the earliest hit.
@@ -425,6 +441,7 @@ pub fn scan_content<'a>(
         doc_len_approx,
         script: doc_script,
         snippets,
+        snippet_error,
     })
 }
 
@@ -708,7 +725,11 @@ fn count_newlines_simd(mut slice: &[u8]) -> u32 {
 }
 
 /// Trims and safely slices a line around `focus_col` into valid UTF-8 (`<= MAX_SNIPPET_BYTES`).
-fn format_snippet_in<'a>(line: &[u8], focus_col: usize, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
+fn format_snippet_in<'a>(
+    line: &[u8],
+    focus_col: usize,
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnString<SharedAlloc<'a>>, AllocFailure> {
     // Strip leading/trailing ASCII whitespace.
     let mut trimmed = line;
     while let [b' ' | b'\t', rest @ ..] = trimmed {
@@ -729,33 +750,33 @@ fn format_snippet_in<'a>(line: &[u8], focus_col: usize, alloc: SharedAlloc<'a>) 
         (ws, we, ws > 0, we < trimmed.len())
     };
 
-    let mut out = OwnString::new_in(alloc);
-    let _ = out.try_reserve(MAX_SNIPPET_BYTES + 8);
+    let mut out = OwnString::try_with_capacity_in(MAX_SNIPPET_BYTES + 8, alloc)?;
     if prefix_dots {
-        let _ = out.try_push_str("...");
+        out.try_push_str("...")?;
     }
     let window = trimmed.get(win_start..win_end).unwrap_or_default();
     // Lossy-safe UTF-8 emission without `std`: emit valid UTF-8 chunks and replace control/invalid bytes.
     for part in window.utf8_chunks() {
-        push_sanitized_str(&mut out, part.valid());
+        push_sanitized_str(&mut out, part.valid())?;
         if !part.invalid().is_empty() {
-            let _ = out.try_push(' ');
+            out.try_push(' ')?;
         }
     }
     if suffix_dots {
-        let _ = out.try_push_str("...");
+        out.try_push_str("...")?;
     }
-    out
+    Ok(out)
 }
 
-fn push_sanitized_str(out: &mut OwnString<SharedAlloc<'_>>, s: &str) {
+fn push_sanitized_str(out: &mut OwnString<SharedAlloc<'_>>, s: &str) -> Result<(), AllocFailure> {
     for ch in s.chars() {
         if ch == '\t' {
-            let _ = out.try_push(' ');
+            out.try_push(' ')?;
         } else if ch.is_control() {
             // Skip raw ANSI escapes / control chars in snippets.
         } else {
-            let _ = out.try_push(ch);
+            out.try_push(ch)?;
         }
     }
+    Ok(())
 }

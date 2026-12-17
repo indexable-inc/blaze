@@ -43,6 +43,12 @@ impl<T: fmt::Debug> fmt::Debug for Guarded<'_, T> {
     }
 }
 
+impl<T: fmt::Display> fmt::Display for Guarded<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.inner.0, f)
+    }
+}
+
 impl<T: PartialEq> PartialEq for Guarded<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         self.inner.0 == other.inner.0

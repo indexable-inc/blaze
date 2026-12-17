@@ -2,7 +2,7 @@
   "crate": "blaze-tool-deploy",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -36,6 +36,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Confine deploy inputs and bound response parsing.",
@@ -45,6 +46,7 @@
       ]
     },
     {
+      "pr": 4119,
       "lane": "H252",
       "severity": "P1",
       "summary": "Remove two unused deploy methods.",
@@ -54,6 +56,7 @@
       ]
     },
     {
+      "pr": 4192,
       "lane": "H331",
       "severity": "P2",
       "summary": "Remove a byte cast and bound deployment reservations.",
@@ -74,6 +77,8 @@
     "Shared exit handling, cancellation propagation, and flag validation closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit closed unchecked indexing, UTF-8 expect calls, and request-key overflow (#4048).",
     "H216 covered source sync, rollback paths and response parsing. No P0 or P1 findings remain.",
-    "H252 reviewed confined walks, rollback probes, JSON limits and both HTTP transports. No signature or listed Stage-0 issues found by inspection."
+    "H252 reviewed confined walks, rollback probes, JSON limits and both HTTP transports. No signature or listed Stage-0 issues found by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 9 to zero. No local compilation.",
+    "H360 P2 (src/deploy.rs, src/main.rs). Share argument parsing and preserve deployment failure details. Use guarded storage for internal formatting, retain HTTP and JSON boundary types, and verify authenticated request order without recording tokens."
   ]
 }

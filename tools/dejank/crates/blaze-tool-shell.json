@@ -2,7 +2,7 @@
   "crate": "blaze-tool-shell",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -25,6 +25,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Confine completion paths and bound workspace suggestions.",
@@ -34,6 +35,7 @@
       ]
     },
     {
+      "pr": 4192,
       "lane": "H331",
       "severity": "P2",
       "summary": "Avoid reserving candidates for an entire response.",
@@ -55,6 +57,8 @@
     "Wave-4 H176 production panic-free and Stage-0 audit confirmed all four source files already clean with zero findings (#4048).",
     "H216 covered completion installation and workspace suggestions. No P0 or P1 findings remain.",
     "H252 reviewed all four Rust files against the CLI, filesystem, TOML, HTTP, package index and runtime APIs. No signature mismatches or Stage-0 incompatibilities found by inspection.",
-    "H331 static review covered all six production safety rules. No compilation was run."
+    "H331 static review covered all six production safety rules. No compilation was run.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 10 to zero. No local compilation.",
+    "H360 P2 (src/lib.rs). Use guarded shell completion scratch storage. Build paths and diagnostics in cap::String, collect temporary rows in Scratch and preserve completion errors."
   ]
 }

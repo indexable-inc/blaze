@@ -628,9 +628,8 @@ pub fn canonical_stem_into(basename: &str, out: &mut OwnString<SharedAlloc<'_>>)
         (Some(first), Some(_)) if first.len() >= 4 => stem.get(first.start..first.end).unwrap_or(stem),
         (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => stem,
     };
-    src.chars().for_each(|ch| {
-        let _ = out.try_push(ch.to_ascii_lowercase());
-    });
+    out.push_str(src);
+    out.as_mut_str().make_ascii_lowercase();
 }
 
 /// Returns the file extension (without the leading dot), if any.
@@ -800,9 +799,9 @@ pub fn collect_tokens_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnVec<OwnSt
     for span in TokenIter::new(text.as_bytes()) {
         let mut s = OwnString::new_in(alloc);
         for &b in span.slice(text.as_bytes()) {
-            let _ = s.try_push(char::from(fold_ascii(b)));
+            s.push(char::from(fold_ascii(b)));
         }
-        let _ = out.try_push(s);
+        out.push(s);
     }
     out
 }

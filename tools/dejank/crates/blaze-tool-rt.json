@@ -2,7 +2,7 @@
   "crate": "blaze-tool-rt",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -52,6 +52,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Centralize confined traversal, synced replacement and live slot handling.",
@@ -66,6 +67,7 @@
       ]
     },
     {
+      "pr": 4119,
       "lane": "H252",
       "severity": "P2",
       "summary": "Forward TF_BUILD to terminal capability detection.",
@@ -75,6 +77,7 @@
       ]
     },
     {
+      "pr": 4192,
       "lane": "H331",
       "severity": "P2",
       "summary": "Check the pending checkout range and bound scratch reservations.",
@@ -98,6 +101,8 @@
     "Wave-4 H176 production panic-free and Stage-0 audit hardened shared tool runtime helpers (#4048).",
     "H216 covered shared filesystem operations, credentials and monitoring. No P0 or P1 findings remain.",
     "H252 source audit found no signature mismatches or listed Stage-0 incompatibilities. The runtime public API is unchanged.",
-    "H331 static review covered all six production safety rules. No compilation was run."
+    "H331 static review covered all six production safety rules. No compilation was run.",
+    "H360 static review (2026-12-17 UTC) covered 8 changed source files. Wildcard error mappings went from 25 to zero. No local compilation.",
+    "H360 P2 (src/auth.rs, src/checkout.rs, src/cli_util.rs, src/entry.rs, src/env_files.rs, src/guarded.rs, src/home.rs, src/sibling.rs). Replace the sibling command macro with typed metadata. Use a const specification for all 20 commands, guard checkout scratch, and preserve bounded runtime, filesystem and redacted authentication details."
   ]
 }

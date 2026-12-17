@@ -363,7 +363,12 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
         let fail = |source| Error::WriteFixed { path: fixed.path.clone(), source };
         let index = files
             .binary_search_by(|file| file.path.cmp(&fixed.path))
-            .map_err(|_| fail(io::Error::new(io::ErrorKind::Other, "rewrite has no original in the corpus")))?;
+            .map_err(|position| {
+                fail(io::Error::other(format!(
+                    "rewrite has no original in the corpus (insertion index {position} of {})",
+                    files.len()
+                )))
+            })?;
         let original = files.get(index)
             .ok_or_else(|| fail(io::Error::new(io::ErrorKind::Other, "invalid original file index")))?;
         let meta = original.rewrite_metadata().map_err(fail)?;

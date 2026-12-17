@@ -185,7 +185,12 @@ pub fn extract_positive_terms<'a>(
 
     let mut trigrams = OwnVec::new_in(alloc);
     for tri in trigram_set.iter() {
-        let _ = trigrams.try_push(*tri);
+        // A partial list is not a valid prefilter. Disable it as a whole
+        // on exhaustion and retain the independently computed literals.
+        if trigrams.try_push(*tri).is_err() {
+            trigrams.clear();
+            break;
+        }
     }
     trigrams.sort_unstable();
 

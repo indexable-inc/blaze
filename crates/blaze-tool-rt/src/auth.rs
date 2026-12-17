@@ -29,13 +29,17 @@ pub struct RedactedToken(FixedString<MAX_OIDC_JWT_BYTES>);
 
 impl RedactedToken {
     pub fn parse(text: &str) -> Result<Self, AuthError> {
-        if text.is_empty() || text.len() > MAX_OIDC_JWT_BYTES
+        if text.len() > MAX_OIDC_JWT_BYTES {
+            return Err(AuthError::TokenCapacity { limit: MAX_OIDC_JWT_BYTES });
+        }
+        if text.is_empty()
             || text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         {
             return Err(AuthError::InvalidToken);
         }
         let mut token = FixedString::new();
-        token.try_push_str(text).map_err(|_| AuthError::InvalidToken)?;
+        // The refusal also contains the bearer token. Only retain its bound.
+        token.try_push_str(text).map_err(|full| AuthError::TokenCapacity { limit: full.cap })?;
         Ok(Self(token))
     }
 
@@ -87,14 +91,14 @@ impl OrgCodeDbAuth {
         if !url.starts_with("https://") {
             return Err(AuthError::InvalidEndpoint);
         }
-        let endpoint = RemoteCasEndpoint::parse(url).map_err(|_| AuthError::InvalidEndpoint)?;
+        let endpoint = RemoteCasEndpoint::parse(url).map_err(AuthError::Endpoint)?;
         let endpoint = if endpoint.mode.org_id_str().is_none() {
             let mut url = FixedString::<MAX_URL_BYTES>::new();
             url.str(endpoint.origin_str()).str("/orgs/").str(org);
             if url.is_refused() || endpoint.origin_str() != endpoint.base_url.as_str() {
                 return Err(AuthError::InvalidEndpoint);
             }
-            RemoteCasEndpoint::parse(url.as_str()).map_err(|_| AuthError::InvalidEndpoint)?
+            RemoteCasEndpoint::parse(url.as_str()).map_err(AuthError::Endpoint)?
         } else {
             endpoint
         };
@@ -155,7 +159,13 @@ pub enum AuthError {
     Endpoint(RemoteCasClientError),
     InvalidEndpoint,
     InvalidToken,
+    TokenCapacity { limit: usize },
     InvalidJson,
+    Json { at: usize, category: &'static str },
+    TooLarge { bytes: u64 },
+    Path(bstd::path::PathError),
+    Mode(bstd::fs::ModeError),
+    Fs(bstd::fs::FsError),
     OpenMode { mode: u32 },
     NotAFile,
     Read,
@@ -181,7 +191,13 @@ impl fmt::Display for AuthError {
             }
             Self::InvalidEndpoint => out.write_str("expected a Code DB URL and matching, valid organization slug"),
             Self::InvalidToken => out.write_str("invalid Code DB bearer token"),
+            Self::TokenCapacity { limit } => write!(out, "Code DB bearer token exceeds {limit} bytes"),
             Self::InvalidJson => out.write_str("invalid auth.json credentials"),
+            Self::Json { at, category } => write!(out, "invalid auth.json credentials at byte {at}: {category}"),
+            Self::TooLarge { bytes } => write!(out, "auth.json is {bytes} bytes, limit is {MAX_AUTH_JSON_BYTES}"),
+            Self::Path(error) => write!(out, "invalid auth.json path: {error}"),
+            Self::Mode(error) => write!(out, "invalid auth.json mode {:#o}", error.given),
+            Self::Fs(error) => write!(out, "auth.json: {error}"),
             Self::OpenMode { mode } => write!(out, "auth.json has mode {mode:#05o}; set its mode to 0600"),
             Self::NotAFile => out.write_str("auth.json must be a regular file"),
             Self::Read => out.write_str("cannot read auth.json"),
@@ -208,9 +224,38 @@ impl AuthModePolicy {
 }
 
 fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthError> {
+    // The JSON decoder requires its own output type only for escaped text.
+    // Borrow plain fields directly and freeze decoded fields in the frame.
+    fn decoded<'a>(text: bstd::json::Str<'a>, frame: &'a Frame) -> &'a str {
+        match text.as_plain() {
+            Some(plain) => plain,
+            None => text.to_string_in(frame).into_bump_str(),
+        }
+    }
+
+    // Parser errors may carry token bytes even when their display is redacted.
+    fn sanitized(error: bstd::json::Error) -> AuthError {
+        use bstd::json::What;
+        let category = match error.what {
+            What::Utf8 => "invalid UTF-8",
+            What::TooLarge { .. } => "size limit exceeded",
+            What::TooDeep { .. } => "nesting limit exceeded",
+            What::End { .. } => "unexpected end of input",
+            What::Unexpected { .. } => "unexpected character",
+            What::Control { .. } => "control character in string",
+            What::BadEscape { .. } => "invalid escape",
+            What::LoneSurrogate => "unpaired surrogate",
+            What::LeadingZero => "leading zero",
+            What::NumberTooLong { .. } => "number too long",
+            What::IntegerOutOfRange | What::FloatOutOfRange => "number out of range",
+            What::DuplicateKey => "duplicate key",
+        };
+        AuthError::Json { at: error.at, category }
+    }
+
     let limits = bstd::json::Limits { most_bytes: MAX_AUTH_JSON_BYTES, ..bstd::json::Limits::SMALLEST };
-    let mut reader = Reader::new_in(bytes, limits, frame).map_err(|_| AuthError::InvalidJson)?;
-    let mut next = || reader.next().map(|item| item.map(|item| item.event)).map_err(|_| AuthError::InvalidJson);
+    let mut reader = Reader::new_in(bytes, limits, frame).map_err(sanitized)?;
+    let mut next = || reader.next().map(|item| item.map(|item| item.event)).map_err(sanitized);
     if next()? != Some(Event::StartMap) {
         return Err(AuthError::InvalidJson);
     }
@@ -221,16 +266,16 @@ fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthErr
             break;
         }
         let Some(Event::Key(key)) = event else { return Err(AuthError::InvalidJson) };
-        let key = key.to_string_in(frame);
+        let key = decoded(key, frame);
         let value = next()?;
-        if key.as_str() == "version" {
+        if key == "version" {
             if version || !matches!(value, Some(Event::Int(n)) if n.as_u64() == Some(1)) {
                 return Err(AuthError::InvalidJson);
             }
             version = true;
             continue;
         }
-        let field = match key.as_str() {
+        let field = match key {
             "code_db_url" => &mut url,
             "org" => &mut org,
             "token" => &mut token,
@@ -240,16 +285,33 @@ fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthErr
         if field.is_some() {
             return Err(AuthError::InvalidJson);
         }
-        *field = Some(value.to_string_in(frame));
+        *field = Some(decoded(value, frame));
     }
     let (true, Some(url), Some(org), Some(token), None) = (version, url, org, token, next()?) else {
         return Err(AuthError::InvalidJson);
     };
-    OrgCodeDbAuth::new(url.as_str(), org.as_str(), token.as_str())
+    OrgCodeDbAuth::new(url, org, token)
 }
 
 fn auth_path() -> Result<Path, AuthError> {
-    Path::new(blaze_paths::home::names::AUTH_JSON).map_err(|_| AuthError::Write)
+    Path::new(blaze_paths::home::names::AUTH_JSON).map_err(AuthError::Path)
+}
+
+#[cfg(test)]
+#[test]
+fn auth_fields_decode_escapes_without_disclosing_bad_token_bytes() {
+    let io = bstd::Io::sim(43);
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+    let bytes = br#"{"version":1,"code_db_url":"https://example.org","org":"team","tok\u0065n":"a\u0062c"}"#;
+    let auth = parse_auth_json(bytes, cx.frame()).expect("escaped credential");
+    assert!(auth.token().appears_in("abc"));
+    let bad = br#"{"token":"secret\Q"}"#;
+    let error = parse_auth_json(bad, cx.frame()).expect_err("invalid escape");
+    assert!(matches!(&error, AuthError::Json { at: 17, category: "invalid escape" }));
+    let shown = crate::cli_util::format_usage_text(&error);
+    assert!(shown.as_str().contains("at byte"));
+    assert!(!shown.as_str().contains("secret"));
+    assert!(!shown.as_str().contains('Q'));
 }
 
 #[derive(Clone, Copy)]
@@ -290,8 +352,8 @@ pub fn save_auth_json(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !cx.is_simulated() && home.native_bulk_anchor().is_some() {
         crate::env_files::replace_synced(cx, home, &path, json.as_str().as_bytes())
-            .map_err(|_| AuthError::Write)?;
-        let stamp = home.look(cx, &path).map_err(|_| AuthError::Read)?;
+            .map_err(AuthError::Fs)?;
+        let stamp = home.look(cx, &path).map_err(AuthError::Fs)?;
         if stamp.look.kind != EntryKind::File {
             return Err(AuthError::NotAFile);
         }
@@ -303,13 +365,14 @@ pub fn save_auth_json(
         return Ok(());
     }
     let nonce = rng.next_u64();
-    let tmp_name = bstd::mem::format_in!(frame, ".auth.{nonce:016x}.tmp");
-    let tmp_path = Path::new(tmp_name.as_str()).map_err(|_| AuthError::Write)?;
-    let owner_only = FileMode::new(0o600).map_err(|_| AuthError::Write)?;
+    let erased = blaze_own::Erased::new(frame);
+    let tmp_name = crate::guarded::format_scratch(erased.handle(), format_args!(".auth.{nonce:016x}.tmp"));
+    let tmp_path = Path::new(tmp_name.as_str()).map_err(AuthError::Path)?;
+    let owner_only = FileMode::new(0o600).map_err(AuthError::Mode)?;
     // Reserve the name before changing permissions. Dir::create truncates an existing
     // entry, which may belong to another writer even in a private home.
     if !home.publish_if_absent(cx, &tmp_path, Content::bytes(&[]), Durable::No)
-        .map_err(|_| AuthError::Write)?
+        .map_err(AuthError::Fs)?
     {
         return Err(AuthError::Write);
     }
@@ -327,18 +390,18 @@ pub fn save_auth_json(
         file.close_synced(cx)?;
         home.rename_replacing_synced(cx, &tmp_path, &path)
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         if let Err(cleanup) = home.remove_unsynced(cx, &tmp_path, Unsynced::No) {
             bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
         }
-        return Err(AuthError::Write);
+        return Err(AuthError::Fs(error));
     }
     Ok(())
 }
 
 pub fn load_auth_json(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<Option<OrgCodeDbAuth>, AuthError> {
     let path = auth_path()?;
-    let stamp = home.look(cx, &path).map_err(|_| AuthError::Read)?;
+    let stamp = home.look(cx, &path).map_err(AuthError::Fs)?;
     match stamp.look.kind {
         EntryKind::Gone => return Ok(None),
         EntryKind::File => {}
@@ -349,31 +412,31 @@ pub fn load_auth_json(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<O
     if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 && mode != 0o600 {
         return Err(AuthError::OpenMode { mode });
     }
-    let len = usize::try_from(stamp.look.len).map_err(|_| AuthError::InvalidJson)?;
-    if len > MAX_AUTH_JSON_BYTES {
-        return Err(AuthError::InvalidJson);
-    }
+    let len = match usize::try_from(stamp.look.len) {
+        Ok(len) if len <= MAX_AUTH_JSON_BYTES => len,
+        Ok(_) | Err(_) => return Err(AuthError::TooLarge { bytes: stamp.look.len }),
+    };
     let mut bytes = Bytes::new_in(frame, "Code DB credentials");
     match home.read_range_confined(cx, &path, 0, len + 1, &mut bytes) {
         Ok(read) => {
-            if read != len || bytes.len() != len || home.look(cx, &path).map_err(|_| AuthError::Read)? != stamp {
+            if read != len || bytes.len() != len || home.look(cx, &path).map_err(AuthError::Fs)? != stamp {
                 return Err(AuthError::Read);
             }
             parse_auth_json(bytes.as_slice(), frame).map(Some)
         }
-        Err(_) => Err(AuthError::Read),
+        Err(error) => Err(AuthError::Fs(error)),
     }
 }
 
 pub fn clear_auth_json(cx: &Cx, home: &Dir<ReadWrite>) -> Result<bool, AuthError> {
     let path = auth_path()?;
-    match home.look(cx, &path).map_err(|_| AuthError::Read)?.look.kind {
+    match home.look(cx, &path).map_err(AuthError::Fs)?.look.kind {
         EntryKind::Gone => return Ok(false),
         EntryKind::File => {}
         EntryKind::Dir | EntryKind::Link | EntryKind::Other => return Err(AuthError::NotAFile),
         EntryKind::Unknown => return Err(AuthError::Read),
     }
-    home.remove_synced(cx, &path).map_err(|_| AuthError::Write)?;
+    home.remove_synced(cx, &path).map_err(AuthError::Fs)?;
     Ok(true)
 }
 

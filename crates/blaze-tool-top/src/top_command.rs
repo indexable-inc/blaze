@@ -13,7 +13,8 @@
 //!   `--format json`):** zero ANSI escapes, deterministic `bstd::tab` / `bstd::json` over one
 //!   canonical `bstd::data::Value`.
 
-use blaze_own::{Alloc, Erased, String, Vec};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, Erased};
 use blaze_report::terminal::{self, Color, Config, Terminal};
 use blaze_screen::{
     DEFAULT_TOP_INTERVAL_MS, HostSnapshot, MAX_TOP_INTERVAL_MS,
@@ -36,6 +37,7 @@ use bstd::mem::Frame;
 use bstd::out::Out;
 
 use blaze_tool_rt::entry::CliError;
+use blaze_tool_rt::guarded::guard;
 #[cfg(unix)]
 use blaze_tool_rt::entry::check_cancelled;
 use blaze_tool_rt::monitor::{LiveDirectory, load_user_theme};
@@ -117,11 +119,11 @@ impl FleetSampler {
         let tick_ms = {
             use blaze_sys::posix::io::{ClockId, clock_gettime};
             let t = clock_gettime(ClockId::Monotonic)
-                .map_err(|_| CliError::Text { what: "blaze top: cannot sample monotonic time" })?;
+                .map_err(|err| CliError::context("blaze top: cannot sample monotonic time", err))?;
             let sec = u64::try_from(t.sec)
-                .map_err(|_| CliError::Text { what: "blaze top: invalid monotonic seconds" })?;
+                .map_err(|err| CliError::context("blaze top: invalid monotonic seconds", err))?;
             let nsec = u64::try_from(t.nsec)
-                .map_err(|_| CliError::Text { what: "blaze top: invalid monotonic nanoseconds" })?;
+                .map_err(|err| CliError::context("blaze top: invalid monotonic nanoseconds", err))?;
             sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
         };
         #[cfg(not(unix))]
@@ -133,14 +135,15 @@ impl FleetSampler {
         snap.host = self.sample_host(now_ms)?;
 
         let mut next_pids = [None; MAX_TOP_PROCS];
-        let (slots, _reaped) = scan_and_reap_live_slots(cx, live_dir, frame)?;
+        let erased = Erased::new(frame);
+        let (slots, _reaped) = scan_and_reap_live_slots(cx, live_dir, frame, erased.handle())?;
         // Both generations are in numeric PID order. Merge once, checking
         // start time before using a baseline for a potentially recycled PID.
         let mut previous = self.prev_pids.iter().flatten().peekable();
         let mut destinations = next_pids.iter_mut();
         for mut slot in slots {
             let pid = i32::try_from(slot.pid)
-                .map_err(|_| CliError::Text { what: "blaze top: invalid PID" })?;
+                .map_err(|err| CliError::context("blaze top: invalid PID", err))?;
             let sample = blaze_sys::sample_proc_telemetry(pid);
             if !blaze_sys::process_identity_matches(slot.pid, slot.start_time_ns) {
                 continue; // Exited or reused during the sample.
@@ -188,7 +191,7 @@ impl FleetSampler {
 
         let mut curr_cores = [CoreTicks::ZERO; MAX_CORES];
         let n = blaze_sys::sample_per_core_ticks(&mut curr_cores)
-            .map_err(|_| CliError::Text { what: "blaze top: cannot sample CPU ticks" })?;
+            .map_err(|err| CliError::context("blaze top: cannot sample CPU ticks", err))?;
         let invalid_count = || CliError::Text { what: "blaze top: invalid CPU count" };
         let current = curr_cores.get(..n).filter(|ticks| !ticks.is_empty()).ok_or_else(invalid_count)?;
         let previous = self.prev_cores.get_mut(..n).ok_or_else(invalid_count)?;
@@ -206,7 +209,7 @@ impl FleetSampler {
         self.has_prev_cores = true;
 
         let mem = blaze_sys::sample_host_mem()
-            .map_err(|_| CliError::Text { what: "blaze top: cannot sample host memory" })?;
+            .map_err(|err| CliError::context("blaze top: cannot sample host memory", err))?;
         host.mem_total_bytes = mem.total_bytes;
         host.mem_used_bytes = mem.used_bytes;
         host.swap_used_bytes = mem.swap_used_bytes;
@@ -251,9 +254,11 @@ pub(crate) fn command(
 
     if opts.once || opts.format != TopFormat::Tui {
         let snap = sampler.sample(cx, &live_dir, frame)?;
-        let text = match opts.format {
-            TopFormat::Tab => render_snapshot_tab(&snap, opts.sort, frame)?,
-            TopFormat::Json => render_snapshot_json(&snap, opts.sort, frame)?,
+        let erased = Erased::new(frame);
+        let alloc = erased.handle();
+        match opts.format {
+            TopFormat::Tab => out.line(cx, render_snapshot_tab(&snap, opts.sort, alloc)?.as_str())?,
+            TopFormat::Json => out.line(cx, render_snapshot_json(&snap, opts.sort, alloc)?.as_str())?,
             TopFormat::Tui => {
                 // `--once --format tui`: render a single static TUI frame and exit cleanly.
                 let mut view = TopView::new(TopViewOpts {
@@ -270,14 +275,12 @@ pub(crate) fn command(
                 if let Some(err) = env_error.take() {
                     return Err(err.into());
                 }
-                let mut rendered = String::new_in(frame);
+                let mut rendered = guard(String::new(), alloc);
                 view.render(cols, rows, &terminal, &theme, &mut rendered)
-                    .map_err(|_| CliError::Text { what: "blaze top: cannot render terminal frame" })?;
-                rendered.push('\n');
-                rendered
+                    .map_err(|err| CliError::context("blaze top: cannot render terminal frame", err))?;
+                out.line(cx, rendered.as_str())?;
             }
         };
-        out.write_all(cx, text.as_bytes())?;
         out.flush(cx)?;
         return Ok(Status::OK);
     }
@@ -329,7 +332,9 @@ fn parse_top_opts<'a>(
         Some(raw) => {
             let ms = raw
                 .parse::<u64>()
-                .map_err(|_| CliError::Usage("`blaze top --interval-ms` expects a positive integer"))?;
+                .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+                    &format_args!("`blaze top --interval-ms` expects a positive integer: {err}"),
+                )))?;
             ms.clamp(MIN_TOP_INTERVAL_MS, MAX_TOP_INTERVAL_MS)
         }
         None => DEFAULT_TOP_INTERVAL_MS,
@@ -421,7 +426,9 @@ fn run_interactive_tui(
         let stdin_fd = Fd::new(0);
         let stdout_fd = Fd::new(1);
         let _raw_guard = TermiosGuard::enter_raw(stdin_fd, RawMode::PassThrough)
-            .map_err(|_| CliError::Usage("`blaze top` interactive mode requires a TTY on stdin; pass `--once`"))?;
+            .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+                &format_args!("`blaze top` interactive mode requires a TTY on stdin; pass `--once`: {err:?}"),
+            )))?;
         let _alt_guard = AltScreenGuard::enter(cx, out, stdout_fd)?;
 
         let mut view = TopView::new(TopViewOpts {
@@ -433,9 +440,11 @@ fn run_interactive_tui(
             unicode,
         });
 
-        let mut frame_buf = String::with_capacity_in(16 * 1024, cx.frame());
+        let erased = Erased::new(cx.frame());
+        let alloc = erased.handle();
+        let mut frame_buf = with alloc = alloc { guard(String::with_capacity(16 * 1024), alloc) };
         let mut scratch = Frame::with_reserve(256 * 1024, bstd::mem::Tag::Other)
-            .map_err(|_| CliError::Text { what: "blaze top: cannot allocate scratch frame" })?;
+            .map_err(|err| CliError::context("blaze top: cannot allocate scratch frame", err))?;
 
         // Initial sample + immediate draw
         let first = sampler.sample(cx, live_dir, &scratch)?;
@@ -448,9 +457,9 @@ fn run_interactive_tui(
             let (cols, rows) = query_terminal_size(out);
             terminal.caps.width = Some(cols);
             let active_theme = view.theme();
-            frame_buf.truncate(0);
+            frame_buf.0.truncate(0);
             view.render(cols, rows, &terminal, &active_theme, &mut frame_buf)
-                .map_err(|_| CliError::Text { what: "blaze top: cannot render terminal frame" })?;
+                .map_err(|err| CliError::context("blaze top: cannot render terminal frame", err))?;
             out.write_all(cx, frame_buf.as_bytes())?;
             out.flush(cx)?;
 
@@ -463,7 +472,7 @@ fn run_interactive_tui(
                         Ok(0) => return Err(CliError::Text { what: "blaze top: terminal disconnected" }),
                         Ok(n) => n,
                         Err(blaze_sys::Errno::Intr | blaze_sys::Errno::Again) => continue,
-                        Err(_) => return Err(CliError::Text { what: "blaze top: terminal read failed" }),
+                        Err(err) => return Err(CliError::context("blaze top: terminal read failed", err)),
                     };
                     let mut slice = input.get(..read_n)
                         .ok_or(CliError::Text { what: "blaze top: invalid terminal read length" })?;
@@ -492,7 +501,7 @@ fn run_interactive_tui(
                 Err(blaze_sys::Errno::Intr) => {
                     // Signal (e.g. SIGWINCH or SIGINT) — loop top checks cancellation & redraws!
                 }
-                Err(_) => return Err(CliError::Text { what: "blaze top: terminal poll failed" }),
+                Err(err) => return Err(CliError::context("blaze top: terminal poll failed", err)),
             }
         }
     }
@@ -504,6 +513,8 @@ pub(crate) fn build_snapshot_value<'a>(
     sort: TopSort,
     alloc: Alloc<'a>,
 ) -> Value<Alloc<'a>> {
+    // Map keys, text and lists must match the serializer's Value<Alloc> representation.
+    use blaze_own::{String, Vec};
     let sort_desc = !matches!(sort, TopSort::Pid);
     let mut view = TopView::new(TopViewOpts { sort, sort_desc, ..TopViewOpts::DEFAULT });
     view.update(*snap);
@@ -587,34 +598,22 @@ pub(crate) fn build_snapshot_value<'a>(
 pub(crate) fn render_snapshot_tab<'f>(
     snap: &TopSnapshot,
     sort: TopSort,
-    frame: &'f Frame,
-) -> Result<String<&'f Frame>, CliError> {
-    let erased = Erased::new(frame);
-    let alloc = erased.handle();
+    alloc: Alloc<'f>,
+) -> Result<blaze_own::String<Alloc<'f>>, CliError> {
     let value = build_snapshot_value(snap, sort, alloc);
-    let written = bstd::tab::write_pretty(&value, alloc)
-        .map_err(|_| CliError::Text { what: "blaze top: failed to encode blaze-tab snapshot" })?;
-    let mut out = String::with_capacity_in(written.len().saturating_add(1), frame);
-    out.push_str(written.as_str());
-    out.push('\n');
-    Ok(out)
+    bstd::tab::write_pretty(&value, alloc)
+        .map_err(|err| CliError::context("blaze top: failed to encode blaze-tab snapshot", err))
 }
 
 /// Serializes `snap` into deterministic RFC-8259 JSON (zero ANSI escapes).
 pub(crate) fn render_snapshot_json<'f>(
     snap: &TopSnapshot,
     sort: TopSort,
-    frame: &'f Frame,
-) -> Result<String<&'f Frame>, CliError> {
-    let erased = Erased::new(frame);
-    let alloc = erased.handle();
+    alloc: Alloc<'f>,
+) -> Result<blaze_own::String<Alloc<'f>>, CliError> {
     let value = build_snapshot_value(snap, sort, alloc);
-    let written = bstd::json::to_string_in(&value, bstd::json::WriteOptions::COMPACT, alloc)
-        .map_err(|_| CliError::Text { what: "blaze top: failed to encode JSON snapshot" })?;
-    let mut out = String::with_capacity_in(written.len().saturating_add(1), frame);
-    out.push_str(written.as_str());
-    out.push('\n');
-    Ok(out)
+    bstd::json::to_string_in(&value, bstd::json::WriteOptions::COMPACT, alloc)
+        .map_err(|err| CliError::context("blaze top: failed to encode JSON snapshot", err))
 }
 
 #[cfg(test)]
@@ -686,7 +685,7 @@ mod tests {
         let alloc = erased.handle();
         let snap = fixture_snapshot();
 
-        let tab_text = match render_snapshot_tab(&snap, TopSort::Cpu, &frame) {
+        let tab_text = match render_snapshot_tab(&snap, TopSort::Cpu, alloc) {
             Ok(text) => text,
             Err(err) => panic!("tab: {err}"),
         };
@@ -703,7 +702,7 @@ mod tests {
             panic!("expected root map in blaze-tab output");
         }
 
-        let json_text = match render_snapshot_json(&snap, TopSort::Cpu, &frame) {
+        let json_text = match render_snapshot_json(&snap, TopSort::Cpu, alloc) {
             Ok(text) => text,
             Err(err) => panic!("json: {err}"),
         };

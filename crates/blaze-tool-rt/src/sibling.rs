@@ -9,83 +9,193 @@ use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
 
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 
-// Each canonical command has one executable. Related executables can share a package.
-macro_rules! sibling_tools {
-    (@build $name:literal, $package:literal) => { concat!("blaze build -p blaze-tool-", $package) };
-    (@build $name:literal, $package:literal, multi) => {
-        concat!("blaze build -p blaze-tool-", $package, " --bin blaze-", $name)
-    };
-    ($($variant:ident => $name:literal $(| $alias:literal)*, $package:literal $(, $kind:ident)?;)*) => {
-        /// Optional commands dispatched to known workspace binaries.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum SiblingTool {
-            $($variant,)*
-        }
-
-        impl SiblingTool {
-            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
-
-            pub fn from_subcommand(subcommand: &str) -> Option<Self> {
-                match subcommand {
-                    $($name $(| $alias)* => Some(Self::$variant),)*
-                    _unknown => None,
-                }
-            }
-
-            pub const fn subcommand(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)*
-                }
-            }
-
-            pub const fn binary_name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => concat!("blaze-", $name),)*
-                }
-            }
-
-            pub const fn package_name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => concat!("blaze-tool-", $package),)*
-                }
-            }
-
-            pub const fn build_command(self) -> &'static str {
-                match self {
-                    $(Self::$variant => sibling_tools!(@build $name, $package $(, $kind)?),)*
-                }
-            }
-
-            pub const fn fix_label(self) -> &'static str {
-                match self {
-                    $(Self::$variant => concat!("Build the `blaze-", $name, "` sibling binary for `blaze ", $name, "`"),)*
-                }
-            }
-        }
-    };
+/// Optional commands dispatched to known workspace binaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiblingTool {
+    Prove,
+    Repl,
+    Mcp,
+    Codemod,
+    Deploy,
+    Replay,
+    Size,
+    Inspect,
+    Env,
+    Home,
+    Os,
+    Update,
+    Prof,
+    Top,
+    Query,
+    Login,
+    Logout,
+    Completions,
+    Man,
+    Complete,
 }
 
-sibling_tools! {
-    Prove => "prove", "prove";
-    Repl => "repl" | "eval", "repl";
-    Mcp => "mcp", "mcp";
-    Codemod => "codemod", "codemod";
-    Deploy => "deploy", "deploy";
-    Replay => "replay", "replay";
-    Size => "size", "size";
-    Inspect => "inspect", "inspect";
-    Env => "env", "env", multi;
-    Home => "home", "env", multi;
-    Os => "os", "env", multi;
-    Update => "update", "env", multi;
-    Prof => "prof", "prof";
-    Top => "top", "top";
-    Query => "query", "query", multi;
-    Login => "login", "query", multi;
-    Logout => "logout", "query", multi;
-    Completions => "completions", "shell", multi;
-    Man => "man", "shell", multi;
-    Complete => "__complete", "shell", multi;
+struct ToolSpec {
+    command: &'static str,
+    binary: &'static str,
+    package: &'static str,
+    build: &'static str,
+    fix: &'static str,
+}
+
+impl SiblingTool {
+    pub const ALL: &'static [Self] = &[
+        Self::Prove,
+        Self::Repl,
+        Self::Mcp,
+        Self::Codemod,
+        Self::Deploy,
+        Self::Replay,
+        Self::Size,
+        Self::Inspect,
+        Self::Env,
+        Self::Home,
+        Self::Os,
+        Self::Update,
+        Self::Prof,
+        Self::Top,
+        Self::Query,
+        Self::Login,
+        Self::Logout,
+        Self::Completions,
+        Self::Man,
+        Self::Complete,
+    ];
+
+    pub fn from_subcommand(subcommand: &str) -> Option<Self> {
+        let command = if subcommand == "eval" { "repl" } else { subcommand };
+        Self::ALL.iter().copied().find(|tool| tool.subcommand() == command)
+    }
+
+    // Keep the static strings together for callers that need const access.
+    const fn spec(self) -> ToolSpec {
+        match self {
+            Self::Prove => ToolSpec {
+                command: "prove", binary: "blaze-prove", package: "blaze-tool-prove",
+                build: "blaze build -p blaze-tool-prove",
+                fix: "Build the `blaze-prove` sibling binary for `blaze prove`",
+            },
+            Self::Repl => ToolSpec {
+                command: "repl", binary: "blaze-repl", package: "blaze-tool-repl",
+                build: "blaze build -p blaze-tool-repl",
+                fix: "Build the `blaze-repl` sibling binary for `blaze repl`",
+            },
+            Self::Mcp => ToolSpec {
+                command: "mcp", binary: "blaze-mcp", package: "blaze-tool-mcp",
+                build: "blaze build -p blaze-tool-mcp",
+                fix: "Build the `blaze-mcp` sibling binary for `blaze mcp`",
+            },
+            Self::Codemod => ToolSpec {
+                command: "codemod", binary: "blaze-codemod", package: "blaze-tool-codemod",
+                build: "blaze build -p blaze-tool-codemod",
+                fix: "Build the `blaze-codemod` sibling binary for `blaze codemod`",
+            },
+            Self::Deploy => ToolSpec {
+                command: "deploy", binary: "blaze-deploy", package: "blaze-tool-deploy",
+                build: "blaze build -p blaze-tool-deploy",
+                fix: "Build the `blaze-deploy` sibling binary for `blaze deploy`",
+            },
+            Self::Replay => ToolSpec {
+                command: "replay", binary: "blaze-replay", package: "blaze-tool-replay",
+                build: "blaze build -p blaze-tool-replay",
+                fix: "Build the `blaze-replay` sibling binary for `blaze replay`",
+            },
+            Self::Size => ToolSpec {
+                command: "size", binary: "blaze-size", package: "blaze-tool-size",
+                build: "blaze build -p blaze-tool-size",
+                fix: "Build the `blaze-size` sibling binary for `blaze size`",
+            },
+            Self::Inspect => ToolSpec {
+                command: "inspect", binary: "blaze-inspect", package: "blaze-tool-inspect",
+                build: "blaze build -p blaze-tool-inspect",
+                fix: "Build the `blaze-inspect` sibling binary for `blaze inspect`",
+            },
+            Self::Env => ToolSpec {
+                command: "env", binary: "blaze-env", package: "blaze-tool-env",
+                build: "blaze build -p blaze-tool-env --bin blaze-env",
+                fix: "Build the `blaze-env` sibling binary for `blaze env`",
+            },
+            Self::Home => ToolSpec {
+                command: "home", binary: "blaze-home", package: "blaze-tool-env",
+                build: "blaze build -p blaze-tool-env --bin blaze-home",
+                fix: "Build the `blaze-home` sibling binary for `blaze home`",
+            },
+            Self::Os => ToolSpec {
+                command: "os", binary: "blaze-os", package: "blaze-tool-env",
+                build: "blaze build -p blaze-tool-env --bin blaze-os",
+                fix: "Build the `blaze-os` sibling binary for `blaze os`",
+            },
+            Self::Update => ToolSpec {
+                command: "update", binary: "blaze-update", package: "blaze-tool-env",
+                build: "blaze build -p blaze-tool-env --bin blaze-update",
+                fix: "Build the `blaze-update` sibling binary for `blaze update`",
+            },
+            Self::Prof => ToolSpec {
+                command: "prof", binary: "blaze-prof", package: "blaze-tool-prof",
+                build: "blaze build -p blaze-tool-prof",
+                fix: "Build the `blaze-prof` sibling binary for `blaze prof`",
+            },
+            Self::Top => ToolSpec {
+                command: "top", binary: "blaze-top", package: "blaze-tool-top",
+                build: "blaze build -p blaze-tool-top",
+                fix: "Build the `blaze-top` sibling binary for `blaze top`",
+            },
+            Self::Query => ToolSpec {
+                command: "query", binary: "blaze-query", package: "blaze-tool-query",
+                build: "blaze build -p blaze-tool-query --bin blaze-query",
+                fix: "Build the `blaze-query` sibling binary for `blaze query`",
+            },
+            Self::Login => ToolSpec {
+                command: "login", binary: "blaze-login", package: "blaze-tool-query",
+                build: "blaze build -p blaze-tool-query --bin blaze-login",
+                fix: "Build the `blaze-login` sibling binary for `blaze login`",
+            },
+            Self::Logout => ToolSpec {
+                command: "logout", binary: "blaze-logout", package: "blaze-tool-query",
+                build: "blaze build -p blaze-tool-query --bin blaze-logout",
+                fix: "Build the `blaze-logout` sibling binary for `blaze logout`",
+            },
+            Self::Completions => ToolSpec {
+                command: "completions", binary: "blaze-completions", package: "blaze-tool-shell",
+                build: "blaze build -p blaze-tool-shell --bin blaze-completions",
+                fix: "Build the `blaze-completions` sibling binary for `blaze completions`",
+            },
+            Self::Man => ToolSpec {
+                command: "man", binary: "blaze-man", package: "blaze-tool-shell",
+                build: "blaze build -p blaze-tool-shell --bin blaze-man",
+                fix: "Build the `blaze-man` sibling binary for `blaze man`",
+            },
+            Self::Complete => ToolSpec {
+                command: "__complete", binary: "blaze-__complete", package: "blaze-tool-shell",
+                build: "blaze build -p blaze-tool-shell --bin blaze-__complete",
+                fix: "Build the `blaze-__complete` sibling binary for `blaze __complete`",
+            },
+        }
+    }
+
+    pub const fn subcommand(self) -> &'static str {
+        self.spec().command
+    }
+
+    pub const fn binary_name(self) -> &'static str {
+        self.spec().binary
+    }
+
+    pub const fn package_name(self) -> &'static str {
+        self.spec().package
+    }
+
+    pub const fn build_command(self) -> &'static str {
+        self.spec().build
+    }
+
+    pub const fn fix_label(self) -> &'static str {
+        self.spec().fix
+    }
 }
 
 /// An external command must be a single portable token, never a path or flag.
@@ -586,6 +696,8 @@ mod tests {
     #[test]
     fn all_registered_commands_round_trip_and_render_actionable_fixes() {
         let alloc = blaze_own::testing::heap().alloc();
+        assert_eq!(SiblingTool::from_subcommand("eval"), Some(SiblingTool::Repl));
+        assert_eq!(SiblingTool::from_subcommand("unknown"), None);
         for &tool in SiblingTool::ALL {
             assert_eq!(SiblingTool::from_subcommand(tool.subcommand()), Some(tool));
             assert_eq!(tool.binary_name().strip_prefix("blaze-"), Some(tool.subcommand()));

@@ -6,7 +6,7 @@
 use core::fmt;
 
 use blaze_data::ShapeError;
-use blaze_own::{SharedAlloc, String as OwnString};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 
 /// Typed error from [`crate::parse_query_str`], always carrying the exact byte offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub enum ParseError {
     /// Input contained only whitespace.
     EmptyQuery,
     /// The parser could not allocate storage for the expression.
-    AllocationFailed { offset: usize },
+    AllocationFailed { offset: usize, source: AllocFailure },
     /// Expression nesting exceeded [`crate::MAX_PARSE_DEPTH`].
     TooDeep { offset: usize, max_depth: usize },
     /// Opening `(` had no matching `)`.
@@ -61,7 +61,7 @@ impl ParseError {
     pub const fn offset(&self) -> usize {
         match *self {
             Self::EmptyQuery => 0,
-            Self::AllocationFailed { offset }
+            Self::AllocationFailed { offset, .. }
             | Self::TooDeep { offset, .. }
             | Self::UnexpectedCloseParen { offset }
             | Self::EmptyGroup { offset }
@@ -90,8 +90,8 @@ impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::EmptyQuery => f.write_str("query is empty"),
-            Self::AllocationFailed { offset } => {
-                write!(f, "at byte {offset}: failed to allocate query storage")
+            Self::AllocationFailed { offset, source } => {
+                write!(f, "at byte {offset}: failed to allocate query storage: {source}")
             }
             Self::TooDeep { offset, max_depth } => {
                 write!(f, "at byte {offset}: expression nesting exceeds maximum depth {max_depth}")
@@ -182,6 +182,8 @@ impl fmt::Display for TabSyntaxError<'_> {
 /// Typed error from [`crate::parse_query_tab`], [`crate::parse_query_json`], or [`crate::parse_query_value`].
 #[derive(Debug)]
 pub enum SchemaError<'a> {
+    /// Building the decoded expression failed.
+    Allocation(AllocFailure),
     /// Input was not valid `blaze-tab`.
     Tab(TabSyntaxError<'a>),
     /// Input was not valid RFC 8259 JSON.
@@ -197,6 +199,7 @@ pub enum SchemaError<'a> {
 impl fmt::Display for SchemaError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation(err) => write!(f, "query schema allocation failed: {err}"),
             Self::Tab(err) => write!(f, "blaze-tab syntax error: {err}"),
             Self::Json(err) => write!(f, "JSON syntax error: {err}"),
             Self::Shape(err) => write!(f, "query schema error: {err}"),

@@ -3,9 +3,7 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit allocators.
 
-use core::fmt::Write as _;
-
-use blaze_data::{Int, Map as DataMap, Value};
+use blaze_data::{Map as DataMap, Value};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 pub use blaze_search::model::{ActorKind, DocId, EventKind, SignalEvent};
@@ -14,7 +12,7 @@ pub use blaze_search::signals::{
     LedgerError, SignalLedger, query_signature,
 };
 
-use crate::format::OutputFormat;
+use crate::format::{Output, OutputFormat, RenderError, insert_text, insert_u64, render_value};
 
 /// Deterministic 32-bit [`DocId`] derived from BLAKE3(canonical_path) so `BSG1` ledgers
 /// stay 100% portable across restarts without maintaining an auxiliary path-ID table.
@@ -120,16 +118,15 @@ pub fn collect_positive_navboost_docs<'a>(
         let Some(sig) = ev.query_sig else {
             continue;
         };
-        if !query_sigs.contains(&sig) || seen.contains(&ev.doc_id) {
+        if !query_sigs.contains(&sig) || !seen.insert(ev.doc_id) {
             continue;
         }
-        let _ = seen.insert(ev.doc_id);
         let mut total = 0.0f32;
         for &qs in query_sigs {
             total += ledger.navboost_score(qs, ev.doc_id, now_ms, DEFAULT_NAVBOOST_HALF_LIFE_MS);
         }
         if total > 0.0 {
-            let _ = out.try_push(ev.doc_id);
+            out.push(ev.doc_id);
         }
     }
     out
@@ -151,15 +148,15 @@ pub struct SignalAckMeta<'a> {
 
 /// Renders structured (`tab` / `json`) or human (`pretty` / `paths`) confirmation output for a
 /// recorded behavioral signal.
-pub fn format_signal_ack<'a>(
+pub fn try_format_signal_ack<'a>(
     meta: SignalAckMeta<'_>,
     format: OutputFormat,
     alloc: SharedAlloc<'a>,
-) -> OwnString<SharedAlloc<'a>> {
+) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
     match format {
         OutputFormat::Pretty | OutputFormat::Paths => {
-            let mut out = OwnString::new_in(alloc);
-            let _ = write!(
+            let mut out = Output(OwnString::new_in(alloc));
+            write!(
                 out,
                 "bfind {}: recorded {} (actor={}) for {} [doc_id={:#010x}]",
                 meta.action,
@@ -167,77 +164,41 @@ pub fn format_signal_ack<'a>(
                 meta.actor.as_str(),
                 meta.path,
                 meta.doc_id.0,
-            );
+            )?;
             if let Some(q) = meta.query {
                 let sig = meta.query_sig.unwrap_or(0);
-                let _ = write!(out, " query={q:?} (sig={sig:#018x})");
+                write!(out, " query={q:?} (sig={sig:#018x})")?;
             }
             if let EventKind::DwellMs(ms) = meta.kind {
-                let _ = write!(out, " dwell_ms={ms}");
+                write!(out, " dwell_ms={ms}")?;
             }
-            let _ = writeln!(
+            writeln!(
                 out,
                 " -> {} ({} total events)",
                 meta.ledger_path, meta.total_events
-            );
-            out
+            )?;
+            Ok(out.0)
         }
         OutputFormat::Tab | OutputFormat::Json => {
             let mut root = DataMap::new_in(alloc);
-            insert_text(&mut root, "action", meta.action, alloc);
-            insert_text(&mut root, "event", event_kind_label(meta.kind), alloc);
-            insert_text(&mut root, "actor", meta.actor.as_str(), alloc);
-            insert_text(&mut root, "path", meta.path, alloc);
-            insert_u64(&mut root, "doc_id", u64::from(meta.doc_id.0), alloc);
+            insert_text(&mut root, "action", meta.action, alloc)?;
+            insert_text(&mut root, "event", event_kind_label(meta.kind), alloc)?;
+            insert_text(&mut root, "actor", meta.actor.as_str(), alloc)?;
+            insert_text(&mut root, "path", meta.path, alloc)?;
+            insert_u64(&mut root, "doc_id", u64::from(meta.doc_id.0), alloc)?;
             if let Some(q) = meta.query {
-                insert_text(&mut root, "query", q, alloc);
+                insert_text(&mut root, "query", q, alloc)?;
             }
             if let Some(sig) = meta.query_sig {
-                insert_u64(&mut root, "query_sig", sig, alloc);
+                insert_u64(&mut root, "query_sig", sig, alloc)?;
             }
             if let EventKind::DwellMs(ms) = meta.kind {
-                insert_u64(&mut root, "dwell_ms", u64::from(ms), alloc);
+                insert_u64(&mut root, "dwell_ms", u64::from(ms), alloc)?;
             }
-            insert_text(&mut root, "ledger_path", meta.ledger_path, alloc);
+            insert_text(&mut root, "ledger_path", meta.ledger_path, alloc)?;
             let events = u64::try_from(meta.total_events).unwrap_or(u64::MAX);
-            insert_u64(&mut root, "total_events", events, alloc);
-            let val = Value::Map(root);
-            let mut out = OwnString::new_in(alloc);
-            if format == OutputFormat::Tab {
-                if let Ok(s) = blaze_tab::write_pretty(&val, alloc.local()) {
-                    let _ = out.try_push_str(s.as_str());
-                    if !s.as_str().ends_with('\n') {
-                        let _ = out.try_push('\n');
-                    }
-                }
-            } else if let Ok(s) =
-                blaze_json::to_string_in(&val, blaze_json::WriteOptions::PRETTY, alloc)
-            {
-                let _ = out.try_push_str(s.as_str());
-                if !s.as_str().ends_with('\n') {
-                    let _ = out.try_push('\n');
-                }
-            }
-            out
+            insert_u64(&mut root, "total_events", events, alloc)?;
+            render_value(&Value::Map(root), format == OutputFormat::Tab, alloc)
         }
     }
-}
-
-fn insert_text<'a>(
-    map: &mut DataMap<SharedAlloc<'a>>,
-    key: &str,
-    text: &str,
-    alloc: SharedAlloc<'a>,
-) {
-    let mut k = OwnString::new_in(alloc);
-    let _ = k.try_push_str(key);
-    let mut v = OwnString::new_in(alloc);
-    let _ = v.try_push_str(text);
-    let _ = map.insert(k, Value::Text(v));
-}
-
-fn insert_u64<'a>(map: &mut DataMap<SharedAlloc<'a>>, key: &str, n: u64, alloc: SharedAlloc<'a>) {
-    let mut k = OwnString::new_in(alloc);
-    let _ = k.try_push_str(key);
-    let _ = map.insert(k, Value::Int(Int::from_u64(n)));
 }
