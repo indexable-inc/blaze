@@ -945,8 +945,9 @@ fn macro_tokens(text: &str) -> (bool, bool) using alloc: Alloc<'_> {
     }
     // Bytes outside a literal are copied whole and every byte inside one becomes an ASCII space,
     // so the output of a `&str` is UTF-8; the unmasked text is never answered in its place.
-    let masked = core::str::from_utf8(out.as_slice())
-        .expect("invariant mask_keeps_utf8: masking a str's literals byte-wise leaves UTF-8");
+    let Ok(masked) = core::str::from_utf8(out.as_slice()) else {
+        return (false, true);
+    };
     (contains_clock_macro(masked), contains_disallowed_probe_token(masked))
 }
 
@@ -977,7 +978,7 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
         }
         if let Some(newline @ (b'\r' | b'\n')) = bytes.get(end).copied() {
             i = end + 1;
-            if matches!(bytes.get(i), Some(b'\r' | b'\n')) && bytes[i] != newline {
+            if matches!(bytes.get(i).copied(), Some(next @ (b'\r' | b'\n')) if next != newline) {
                 i += 1;
             }
             if b != b'\\' {
@@ -1344,7 +1345,9 @@ pub fn resolve<'a, 'b>(
 ) -> Result<ResolvedProbe<'a>, GuardedString<'a>> {
     let message = |args: fmt::Arguments<'_>| {
         let mut msg = GuardedString::new_in(alloc);
-        fmt::write(&mut msg, args).expect("writing to a string cannot fail");
+        if fmt::write(&mut msg, args).is_err() {
+            return GuardedString::from_str_in("failed to format c-probe error", alloc);
+        }
         msg
     };
     let answerer_id = answerer.id(alloc)?;
@@ -1379,8 +1382,8 @@ pub fn resolve<'a, 'b>(
     }
     probe.key = ProbeKey(snapshot.finish());
     sources.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    if let Some(pair) = sources.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        return Err(message(format_args!("c-probe input has multiple spellings: OUT_DIR/{}", pair[0].0)));
+    if let Some((first, _)) = sources.iter().zip(sources.iter().skip(1)).find(|(a, b)| a.0 == b.0) {
+        return Err(message(format_args!("c-probe input has multiple spellings: OUT_DIR/{}", first.0)));
     }
     let canonical = match cache.get(&probe.key, alloc)? {
         Some(bytes) => {
@@ -1397,7 +1400,7 @@ pub fn resolve<'a, 'b>(
         }
         None => {
             let mut frozen = |rel: &str| match sources.binary_search_by(|entry| entry.0.as_str().cmp(rel)) {
-                Ok(i) => Some(sources[i].1),
+                Ok(i) => sources.get(i).map(|entry| entry.1),
                 Err(_) => None,
             };
             let ans = answerer.answer(&probe, &mut frozen, alloc)?;
@@ -1473,13 +1476,13 @@ impl<'a> Table<'a> {
                     while let Some(row) = (with alloc = alloc { parse.row() })? {
                         with alloc = alloc { rows.push(row); }
                     }
-                    // Sort indices so rows() retains source order and diagnostics
+                    // Sort references so rows() retains source order and diagnostics
                     // still identify the first repeated row in the input.
-                    let mut order = with alloc = alloc { GuardedVec::from_iter(0..rows.len()) };
-                    order.sort_unstable_by(|&i, &j| compare_keys(&rows[i], &rows[j]).then(i.cmp(&j)));
-                    if let Some(row) = order.windows(2)
-                        .filter(|pair| compare_keys(&rows[pair[0]], &rows[pair[1]]).is_eq())
-                        .map(|pair| pair[1])
+                    let mut order = with alloc = alloc { GuardedVec::from_iter(rows.iter().enumerate()) };
+                    order.sort_unstable_by(|a, b| compare_keys(a.1, b.1).then(a.0.cmp(&b.0)));
+                    if let Some(row) = order.iter().zip(order.iter().skip(1))
+                        .filter(|(a, b)| compare_keys(a.1, b.1).is_eq())
+                        .map(|(_, b)| b.0)
                         .min()
                     {
                         return Err(parse.error(TableWhy::TwoRows { row }));
@@ -1668,8 +1671,9 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
 fn extension(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     let Some(dot) = name.rfind('.') else { return "" };
-    if dot > 0 && dot + 1 < name.len() && name[dot + 1..].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-')) {
-        &name[dot..]
+    let Some(extension) = name.get(dot..) else { return "" };
+    if dot > 0 && extension.len() > 1 && extension.bytes().skip(1).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-')) {
+        extension
     } else {
         ""
     }
@@ -1771,24 +1775,24 @@ fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)]) -> GuardedString<'b> us
     let allow_eq = is_prefix_map_flag(text);
     let mut out = GuardedString::new();
     let bytes = text.as_bytes();
-    let mut at = 0;
-    'scan: while at < text.len() {
+    let mut rest = text;
+    'scan: loop {
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else { break };
+        let at = text.len() - rest.len();
         let prev = at.checked_sub(1).and_then(|i| bytes.get(i).copied());
         if is_root_start_boundary(prev) {
             for (root, spelling) in roots.iter().copied() {
-                if !root.is_empty()
-                    && text[at..].starts_with(root)
-                    && is_root_end_boundary(bytes.get(at + root.len()).copied(), allow_eq)
-                {
+                let Some(after) = rest.strip_prefix(root) else { continue };
+                if !root.is_empty() && is_root_end_boundary(after.as_bytes().first().copied(), allow_eq) {
                     out.push_str(spelling);
-                    at += root.len();
+                    rest = after;
                     continue 'scan;
                 }
             }
         }
-        let width = text[at..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&text[at..at + width]);
-        at += width;
+        out.push(ch);
+        rest = chars.as_str();
     }
     out
 }
@@ -1797,18 +1801,19 @@ fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)]) -> GuardedString<'b> us
 /// winning.
 fn replaced<'b>(text: &str, pairs: &[(&str, &str)]) -> GuardedString<'b> using alloc: Alloc<'b> {
     let mut out = GuardedString::new();
-    let mut at = 0;
-    'scan: while at < text.len() {
+    let mut rest = text;
+    'scan: loop {
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else { break };
         for (from, to) in pairs.iter().copied() {
-            if !from.is_empty() && text[at..].starts_with(from) {
+            if let Some(after) = rest.strip_prefix(from).filter(|_| !from.is_empty()) {
                 out.push_str(to);
-                at += from.len();
+                rest = after;
                 continue 'scan;
             }
         }
-        let width = text[at..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&text[at..at + width]);
-        at += width;
+        out.push(ch);
+        rest = chars.as_str();
     }
     out
 }
@@ -1928,7 +1933,7 @@ impl<'t, 'a> Parse<'t, 'a> {
             let event = self.next()?;
             if event == Event::EndMap {
                 pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                if pairs.iter().zip(pairs.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
                     return Err(self.error(TableWhy::TwoKeys));
                 }
                 return Ok(pairs);

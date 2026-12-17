@@ -24,7 +24,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if len > self.cfg.cap_bytes {
             return Err(StoreError::OverCap { request_bytes: len, cap_bytes: self.cfg.cap_bytes }.into());
         }
-        Ok(self.private_segment_file())
+        Ok(self.private_segment_file()?)
     }
 
     pub(in crate::plain) fn check_extent_write(

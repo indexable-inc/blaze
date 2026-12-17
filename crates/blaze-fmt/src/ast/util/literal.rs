@@ -2,7 +2,6 @@
 
 //! Code related to parsing literals.
 
-use core::fmt::Write as _;
 use core::{ascii, fmt, str};
 
 use crate::ast::ByteSymbol;
@@ -35,7 +34,9 @@ pub fn escape_string_symbol(symbol: Symbol) -> Symbol {
     };
 
     // At this point we know that we need to escape something in `suffix`
-    let (prefix, suffix) = s.split_at(position);
+    let Some((prefix, suffix)) = s.split_at_checked(position) else {
+        return symbol;
+    };
 
     // We set the capacity to the original size + 1, because the resulting string will be at least
     // one character larger than the original, because of escaping.
@@ -52,7 +53,7 @@ pub fn escape_string_symbol(symbol: Symbol) -> Symbol {
             '\'' => escaped.push_str("\\'"),
             '\"' => escaped.push_str("\\\""),
             '\x20'..='\x7e' => escaped.push(c),
-            c => write!(escaped, "\\u{{{:x}}}", c as u32).unwrap(),
+            c => escaped.extend(c.escape_unicode()),
         }
     }
     Symbol::intern(&escaped)
@@ -345,11 +346,14 @@ fn integer_lit(symbol: Symbol, suffix: Option<Symbol>) -> Result<LitKind, LitErr
     let symbol = strip_underscores(symbol);
     let s = symbol.as_str();
 
-    let base = match s.as_bytes() {
-        [b'0', b'x', ..] => 16,
-        [b'0', b'o', ..] => 8,
-        [b'0', b'b', ..] => 2,
-        _ => 10,
+    let (base, digits) = if let Some(digits) = s.strip_prefix("0x") {
+        (16, digits)
+    } else if let Some(digits) = s.strip_prefix("0o") {
+        (8, digits)
+    } else if let Some(digits) = s.strip_prefix("0b") {
+        (2, digits)
+    } else {
+        (10, s)
     };
 
     let ty = match suffix {
@@ -364,8 +368,7 @@ fn integer_lit(symbol: Symbol, suffix: Option<Symbol>) -> Result<LitKind, LitErr
         None => ast::LitIntType::Unsuffixed,
     };
 
-    let s = &s[if base != 10 { 2 } else { 0 }..];
-    u128::from_str_radix(s, base)
+    u128::from_str_radix(digits, base)
         .map(|i| LitKind::Int(i.into(), ty))
         .map_err(|_| LitError::IntTooLarge(base))
 }

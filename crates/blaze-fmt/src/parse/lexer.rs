@@ -41,7 +41,10 @@ pub(crate) fn lex_token_trees(
     }
     if strip_tokens == StripTokens::ShebangAndFrontmatter {
         if let Some(shebang_len) = rustc_lexer::strip_shebang(src) {
-            src = &src[shebang_len..];
+            src = src.get(shebang_len..).ok_or_else(|| LexError {
+                span: Span::with_root_ctxt(start_pos, start_pos),
+                message: "invalid shebang boundary".to_owned(),
+            })?;
             start_pos += BytePos::from_usize(shebang_len);
         }
     }
@@ -96,22 +99,30 @@ impl<'src> Lexer<'src> {
         (pos - self.start_pos).to_usize()
     }
 
-    fn str_from(&self, start: BytePos) -> &'src str {
+    fn str_from(&mut self, start: BytePos) -> &'src str {
         self.str_from_to(start, self.pos)
     }
 
-    fn str_from_to(&self, start: BytePos, end: BytePos) -> &'src str {
-        &self.src[self.src_index(start)..self.src_index(end)]
+    fn str_from_to(&mut self, start: BytePos, end: BytePos) -> &'src str {
+        match self.src.get(self.src_index(start)..self.src_index(end)) {
+            Some(text) => text,
+            None => {
+                // The outer lexer rejects the entire stream on the first error.
+                self.err(self.mk_sp(start, end), "invalid lexer token boundary");
+                ""
+            }
+        }
     }
 
-    fn symbol_from_to(&self, start: BytePos, end: BytePos) -> Symbol {
-        Symbol::intern(self.str_from_to(start, end))
+    fn rewind(&mut self, pos: BytePos) {
+        self.pos = pos;
+        let rest = self.str_from_to(pos, self.start_pos + BytePos::from_usize(self.src.len()));
+        self.cursor = Cursor::new(rest, FrontmatterAllowed::No);
     }
 
     fn next_token_from_cursor(&mut self) -> (Token, bool) {
         let mut preceded_by_whitespace = false;
         loop {
-            let str_before = self.cursor.as_str();
             let token = self.cursor.advance_token();
             let start = self.pos;
             self.pos += BytePos(token.len);
@@ -182,8 +193,7 @@ impl<'src> Lexer<'src> {
                 }
                 // Before 2021 `k#fn` is the identifier `k` followed by `#fn`.
                 rustc_lexer::TokenKind::ForcedKeywordIdent => {
-                    self.pos = start + BytePos(1);
-                    self.cursor = Cursor::new(&str_before[1..], FrontmatterAllowed::No);
+                    self.rewind(start + BytePos(1));
                     self.ident(start)
                 }
                 rustc_lexer::TokenKind::UnknownPrefix => {
@@ -229,9 +239,7 @@ impl<'src> Lexer<'src> {
                     };
                     self.legacy_scan_budget = remaining;
                     let prefix_len = if matches!(kind, LiteralKind::CStr { .. }) { 1 } else { 2 };
-                    self.pos = start + BytePos(prefix_len);
-                    self.cursor =
-                        Cursor::new(&str_before[prefix_len as usize..], FrontmatterAllowed::No);
+                    self.rewind(start + BytePos(prefix_len));
                     self.ident(start)
                 }
                 rustc_lexer::TokenKind::GuardedStrPrefix => {
@@ -243,8 +251,7 @@ impl<'src> Lexer<'src> {
                         token::Pound
                     } else {
                         // Before 2024 only the first `#` is taken.
-                        self.pos = start + BytePos(1);
-                        self.cursor = Cursor::new(&str_before[1..], FrontmatterAllowed::No);
+                        self.rewind(start + BytePos(1));
                         token::Pound
                     }
                 }
@@ -299,8 +306,7 @@ impl<'src> Lexer<'src> {
                         token::Lifetime(Symbol::intern(&format!("'{without_tick}")), IdentKind::Raw)
                     } else {
                         // Before 2021 `'r#a` is the lifetime `'r` followed by `#a`.
-                        self.pos = start + BytePos(2);
-                        self.cursor = Cursor::new(&str_before[2..], FrontmatterAllowed::No);
+                        self.rewind(start + BytePos(2));
                         token::Lifetime(Symbol::intern(self.str_from(start)), IdentKind::Normal)
                     }
                 }
@@ -347,7 +353,7 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    fn ident(&self, start: BytePos) -> TokenKind {
+    fn ident(&mut self, start: BytePos) -> TokenKind {
         token::Ident(Symbol::intern(self.str_from(start)), IdentKind::Normal)
     }
 
@@ -376,7 +382,13 @@ impl<'src> Lexer<'src> {
         kind: LiteralKind,
     ) -> (token::LitKind, Symbol) {
         let src: &'src str = self.src;
-        let rest = &src[self.src_index(start)..];
+        let Some(rest) = src.get(self.src_index(start)..) else {
+            self.err(self.mk_sp(start, end), "invalid literal boundary");
+            return (
+                token::Err(ErrorGuaranteed::unchecked_error_guaranteed()),
+                Symbol::intern(""),
+            );
+        };
         let (token_len, suffix_start) = ((self.pos - start).0, (end - start).0);
         let cooked = cook::cook_lexer_literal(rest, token_len, suffix_start, kind, |e| {
             self.cook_error(start, e)
@@ -387,7 +399,7 @@ impl<'src> Lexer<'src> {
                 self.cook_error(start, fatal);
                 (
                     token::Err(ErrorGuaranteed::unchecked_error_guaranteed()),
-                    self.symbol_from_to(start, end),
+                    Symbol::intern(self.str_from_to(start, end)),
                 )
             }
         }

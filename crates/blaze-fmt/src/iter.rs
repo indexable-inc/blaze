@@ -2,7 +2,7 @@
 //! (D172).
 
 use core::cell::Cell;
-use core::fmt::{self, Write as _};
+use core::fmt;
 use std::collections::VecDeque;
 
 /// The adaptors, on every iterator.
@@ -12,15 +12,7 @@ pub(crate) trait IterExt: Iterator {
     where
         Self::Item: fmt::Display,
     {
-        let mut out = String::new();
-        if let Some(first) = self.next() {
-            write!(out, "{first}").expect("a write to a String does not fail");
-            for item in self {
-                out.push_str(sep);
-                write!(out, "{item}").expect("a write to a String does not fail");
-            }
-        }
-        out
+        IterExt::format(self, sep).to_string()
     }
 
     /// Displays the items with `sep` between them, without collecting them. It can be
@@ -69,7 +61,9 @@ pub(crate) struct Format<'a, I> {
 
 impl<I: Iterator<Item: fmt::Display>> fmt::Display for Format<'_, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut iter = self.iter.take().expect("a `Format` is displayed once");
+        let Some(mut iter) = self.iter.take() else {
+            return Ok(());
+        };
         if let Some(first) = iter.next() {
             fmt::Display::fmt(&first, f)?;
             for item in iter {
@@ -93,7 +87,9 @@ where
     F: FnMut(I::Item, &mut dyn FnMut(&dyn fmt::Display) -> fmt::Result) -> fmt::Result,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (mut iter, mut with) = self.inner.take().expect("a `FormatWith` is displayed once");
+        let Some((mut iter, mut with)) = self.inner.take() else {
+            return Ok(());
+        };
         if let Some(first) = iter.next() {
             with(first, &mut |shown: &dyn fmt::Display| fmt::Display::fmt(shown, f))?;
             for item in iter {

@@ -156,7 +156,7 @@ const SHORT: &[(u8, Flag, bool)] = &[(b'F', Flag::Features, true), (b'q', Flag::
 
 /// The argument at `at`: its flag, its value (`""` for none) and how many words it took.
 fn read<'s>(args: &[&'s str], at: usize) -> Result<(Flag, &'s str, usize), Refused> {
-    let arg = args[at];
+    let arg = args.get(at).copied().ok_or(Refused { at, why: Why::NoValue })?;
     let valued = |flag: Flag, joined: Option<&'s str>| match joined {
         Some(value) => Ok((flag, value, 1)),
         None => args.get(at + 1).filter(|value| !value.starts_with('-')).map(|value| (flag, *value, 2)).ok_or(Refused { at, why: Why::NoValue }),
@@ -183,9 +183,12 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Flag, &'s str, usize), Refus
         return Err(Refused { at, why: Why::UnknownFlag });
     };
     match *takes {
-        true => valued(*flag, (arg.len() > 2).then(|| arg.strip_prefix("-F=").unwrap_or(&arg[2..]))),
+        true => {
+            let tail = arg.get(2..).ok_or(Refused { at, why: Why::UnknownFlag })?;
+            valued(*flag, (!tail.is_empty()).then(|| tail.strip_prefix('=').unwrap_or(tail)))
+        }
         // `-qv` and `-vv`: letters without values, each one of them.
-        false if bytes[1..].iter().all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) => Ok((*flag, "", 1)),
+        false if bytes.iter().skip(1).all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) => Ok((*flag, "", 1)),
         false => Err(Refused { at, why: Why::UnknownFlag }),
     }
 }

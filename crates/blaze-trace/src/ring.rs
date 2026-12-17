@@ -93,7 +93,7 @@ impl EmitterLimits {
 /// Entry `n`'s stamp.
 #[inline(always)]
 pub const fn stamp(n: u64) -> u64 {
-    (n + 1) << 1
+    n.wrapping_add(1) << 1
 }
 
 /// The frontier's word in a ring's head slot (the head is word 0, the plant's reader word 1).
@@ -137,7 +137,8 @@ pub enum Op {
 }
 
 /// The memory the rings are in, by word index. The real one is [`Lines`]; a simulation's runs
-/// every operation in an order it chooses.
+/// every operation in an order it chooses. Callers must supply valid word addresses
+/// in that allocation and atomic orderings appropriate for the operation.
 pub trait Cells {
     fn load(&self, at: usize, order: Ordering) -> u64;
     fn store(&self, at: usize, value: u64, order: Ordering);
@@ -234,12 +235,12 @@ impl<const W: usize> Ring<W> {
 
     /// A word only a plant uses: the reader's cursor, published.
     pub const fn reader(self) -> usize {
-        self.base + 1
+        self.base.saturating_add(1)
     }
 
     /// The word of the ring's frontier: every entry at or past it is untouched.
     pub const fn frontier(self) -> usize {
-        self.base + FRONTIER
+        self.base.saturating_add(FRONTIER)
     }
 
     /// The entries of a block: an eighth of the ring, 1 to [`MOST_BLOCK`], a power of two.
@@ -255,15 +256,26 @@ impl<const W: usize> Ring<W> {
         }
     }
 
-    /// Word `w` of entry `n`'s slot.
+    /// Word `w` of entry `n`'s slot. An unaddressable offset yields `usize::MAX`.
     #[inline(always)]
     pub const fn word(self, n: u64, w: usize) -> usize {
-        self.base + W * (1 + (n & (self.len - 1)) as usize) + w
+        if self.len == 0 || self.len > isize::MAX as u64 {
+            return usize::MAX;
+        }
+        let slot = 1 + (n & (self.len - 1)) as usize;
+        self.base.saturating_add(W.saturating_mul(slot)).saturating_add(w)
     }
 
-    /// The words a ring of `len` slots takes: its head and its slots, in whole lines.
+    /// The words a ring of `len` slots takes, including its head, rounded to
+    /// whole lines. Unrepresentable sizes yield `usize::MAX`.
     pub const fn words(len: u64) -> usize {
-        (W * (1 + len as usize)).next_multiple_of(LINE)
+        if len > isize::MAX as u64 {
+            return usize::MAX;
+        }
+        match W.saturating_mul(1 + len as usize).checked_next_multiple_of(LINE) {
+            Some(words) => words,
+            None => usize::MAX,
+        }
     }
 }
 
@@ -276,7 +288,8 @@ pub struct PushOps {
 
 /// The operations of pushing `payload` as entry `n` of `ring`, in order (the module's steps 1 to
 /// 4): `P + 5` of them whatever the ring holds, no loop, no wait. What a simulation interleaves;
-/// [`Producer::push`] does the same stores directly.
+/// [`Producer::push`] does the same stores directly. An empty ring or exhausted
+/// entry number yields no operations.
 pub fn push_ops<const W: usize, const P: usize>(
     ring: Ring<W>,
     n: u64,
@@ -284,9 +297,11 @@ pub fn push_ops<const W: usize, const P: usize>(
     plant: impl Planted<Plant>,
 ) -> PushOps {
     const { shape::<W, P>() };
-    assert!(n < u64::MAX, "ring entry number exhausted");
     // The fillers are fences, which order nothing more than the protocol's own operations do.
     let mut ops = [Op::Fence(Ordering::Release); MOST_PUSH_OPS];
+    if n == u64::MAX || ring.len == 0 {
+        return PushOps { ops, len: 0 };
+    }
     let block = ring.block();
     if n % block == 0 {
         ops[0] = Op::Store { at: ring.frontier(), value: n.saturating_add(block), order: Ordering::Relaxed };
@@ -402,7 +417,7 @@ impl<const W: usize, const P: usize, S: Planted<Plant>> Drain<W, P, S> {
         let ring = self.ring;
         match self.phase {
             Phase::Head => {
-                let head = cells.load(ring.head(), Ordering::Acquire);
+                let head = if ring.len == 0 { 0 } else { cells.load(ring.head(), Ordering::Acquire) };
                 if self.from > head {
                     return Err(DrainError::Ahead { from: self.from, head });
                 }
@@ -560,7 +575,11 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
         &self.cells
     }
 
+    /// An absent lane has an empty ring. Its cursor starts and ends at zero.
     pub fn ring(&self, lane: Lane) -> Ring<W> {
+        if lane.0 as usize >= self.lanes() {
+            return Ring { base: usize::MAX, len: 0 };
+        }
         Ring { base: lane.0 as usize * Ring::<W>::words(self.len), len: self.len }
     }
 
@@ -583,8 +602,10 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
         Err(EmitterError::Full { lanes: self.states.len() })
     }
 
+    /// Absent lanes have no producer or pending drain.
     pub fn state(&self, lane: Lane) -> LaneState {
-        match self.states[lane.0 as usize].load(Ordering::Acquire) {
+        let Some(state) = self.states.as_slice().get(lane.0 as usize) else { return LaneState::Free };
+        match state.load(Ordering::Acquire) {
             FREE => LaneState::Free,
             LIVE => LaneState::Live,
             _ => LaneState::Ended,
@@ -594,7 +615,7 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// Gives an ended lane back for another thread (the reader, after its drain reached the
     /// head it found).
     pub fn free(&self, lane: Lane) -> Result<(), EmitterError> {
-        self.states[lane.0 as usize]
+        self.states.as_slice().get(lane.0 as usize).ok_or(EmitterError::NotEnded { lane })?
             .compare_exchange(ENDED, FREE, Ordering::AcqRel, Ordering::Relaxed)
             .map(|_| ())
             .map_err(|_| EmitterError::NotEnded { lane })
@@ -615,7 +636,8 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 
     /// The lane's head: how many entries it has had.
     pub fn head(&self, lane: Lane) -> u64 {
-        self.cells.load(self.ring(lane).head(), Ordering::Acquire)
+        let ring = self.ring(lane);
+        if ring.len == 0 { 0 } else { self.cells.load(ring.head(), Ordering::Acquire) }
     }
 }
 
@@ -649,12 +671,16 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     }
 
     /// Pushes `payload` as the next entry and returns its number: [`push_ops`]' stores (and, a
-    /// block, its fence), done directly, never a wait.
+    /// block, its fence), done directly, never a wait. Returns `u64::MAX` without
+    /// writing if the successor would wrap and invalidate outstanding drains.
     #[inline(always)]
     pub fn push<const P: usize>(&mut self, payload: &[u64; P]) -> u64 {
         const { shape::<W, P>() };
         let n = self.next;
         if n == self.open {
+            if n == u64::MAX {
+                return n;
+            }
             self.open_block(n);
         }
         // Slot zero holds the head. shape guarantees whole slots per line and P + 1 == W.
@@ -675,9 +701,7 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     /// Steps 1 and 2: the frontier moves to the end of `n`'s block, then the fence.
     #[inline(never)]
     fn open_block(&mut self, n: u64) {
-        // The last partial block ends at MAX. Fail before touching a slot if we cannot
-        // represent its successor: a wrapped head would invalidate outstanding drains.
-        assert!(n < u64::MAX, "ring entry number exhausted");
+        // The last partial block ends at MAX.
         let end = (n | (self.block - 1)).saturating_add(1);
         self.lines[0].0[FRONTIER].store(end, Ordering::Relaxed);
         fence(Ordering::Release);

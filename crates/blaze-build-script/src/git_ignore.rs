@@ -92,7 +92,7 @@ impl<'a> Ignores<'a> {
         // The root's file, then each folder down to the path's own.
         let ends = core::iter::once(0).chain(parent.match_indices('/').map(|(at, _)| at)).chain((!parent.is_empty()).then_some(parent.len()));
         for end in ends {
-            let base = &parent[..end];
+            let base = parent.get(..end).ok_or(Refused::QuotedPath)?;
             if let Some(value) = self.folder_rule(work, base, path, directory, files)? {
                 answer = value;
             }
@@ -136,32 +136,28 @@ fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fn rule(line: &[u8]) -> Option<(bool, &[u8], bool)> {
     let mut line = line.strip_suffix(b"\r").unwrap_or(line);
-    while line.last() == Some(&b' ') {
-        let mut at = line.len() - 1;
-        while at > 0 && line[at - 1] == b'\\' {
-            at -= 1;
-        }
-        if (line.len() - 1 - at) % 2 == 1 {
+    while let Some(prefix) = line.strip_suffix(b" ") {
+        if prefix.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
             break;
         }
-        line = &line[..line.len() - 1];
+        line = prefix;
     }
-    if line.is_empty() || line[0] == b'#' {
+    if line.starts_with(b"#") {
         return None;
     }
     let mut negated = false;
-    if line[0] == b'!' {
+    if let Some(rest) = line.strip_prefix(b"!") {
         negated = true;
-        line = &line[1..];
+        line = rest;
     } else if line.starts_with(b"\\!") {
-        line = &line[1..];
+        line = line.strip_prefix(b"\\")?;
     }
     if line.is_empty() {
         return None;
     }
     let only_directory = line.ends_with(b"/");
     if only_directory {
-        line = &line[..line.len() - 1];
+        line = line.strip_suffix(b"/")?;
     }
     Some((negated, line, only_directory))
 }
@@ -205,8 +201,8 @@ impl Budget {
 fn segment<'a>(text: &'a [u8], budget: &mut Budget) -> Result<(&'a [u8], &'a [u8]), Refused> {
     let end = text.iter().position(|byte| *byte == b'/').unwrap_or(text.len());
     budget.spend(end + 1)?;
-    let rest = &text[end..];
-    Ok((&text[..end], rest.strip_prefix(b"/").unwrap_or(rest)))
+    let (part, rest) = text.split_at_checked(end).ok_or(Refused::IgnoreMatchLimit)?;
+    Ok((part, rest.strip_prefix(b"/").unwrap_or(rest)))
 }
 
 /// A middle ** consumes zero or more segments. A final ** requires
@@ -222,7 +218,7 @@ fn path_match(mut pattern: &[u8], mut path: &[u8], budget: &mut Budget) -> Resul
             // A separator consumes an unpaired escape. Paired backslashes
             // still match literal backslashes in the directory name.
             let part = if !after.is_empty() && part.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
-                &part[..part.len() - 1]
+                part.strip_suffix(b"\\").ok_or(Refused::IgnoreMatchLimit)?
             } else {
                 part
             };
@@ -274,7 +270,8 @@ fn segment_match(mut pattern: &[u8], mut path: &[u8], budget: &mut Budget) -> Re
             }
         }
         let Some((after, from)) = retry else { return Ok(false) };
-        path = &from[1..];
+        let Some((_, next)) = from.split_first() else { return Ok(false) };
+        path = next;
         retry = Some((after, path));
         pattern = after;
     }
@@ -285,14 +282,15 @@ fn segment_match(mut pattern: &[u8], mut path: &[u8], budget: &mut Budget) -> Re
 fn class<'a>(mut body: &'a [u8], byte: u8, budget: &mut Budget) -> Result<Option<&'a [u8]>, Refused> {
     let negated = matches!(body.first(), Some(b'!' | b'^'));
     if negated {
-        body = &body[1..];
+        let Some((_, rest)) = body.split_first() else { return Ok(None) };
+        body = rest;
     }
     let mut first = true;
     let mut found = false;
-    while !body.is_empty() {
+    while let Some((&head, tail)) = body.split_first() {
         budget.spend(1)?;
-        if !first && body[0] == b']' {
-            return Ok((found != negated).then_some(&body[1..]));
+        if !first && head == b']' {
+            return Ok((found != negated).then_some(tail));
         }
         first = false;
         if let Some(name) = body.strip_prefix(b"[:") {
@@ -301,7 +299,8 @@ fn class<'a>(mut body: &'a [u8], byte: u8, budget: &mut Budget) -> Result<Option
             if end == name.len() {
                 return Ok(None);
             }
-            found |= match &name[..end] {
+            let Some((class_name, rest)) = name.split_at_checked(end) else { return Ok(None) };
+            found |= match class_name {
                 b"alnum:" => byte.is_ascii_alphanumeric(),
                 b"alpha:" => byte.is_ascii_alphabetic(),
                 b"blank:" => matches!(byte, b' ' | b'\t'),
@@ -316,13 +315,14 @@ fn class<'a>(mut body: &'a [u8], byte: u8, budget: &mut Budget) -> Result<Option
                 b"xdigit:" => byte.is_ascii_hexdigit(),
                 _ => return Ok(None),
             };
-            body = &name[end + 1..];
+            let Some(next) = rest.strip_prefix(b"]") else { return Ok(None) };
+            body = next;
         } else {
             let Some((&low, after)) = body.strip_prefix(b"\\").unwrap_or(body).split_first() else {
                 return Ok(None);
             };
             if after.starts_with(b"-") && after.get(1) != Some(&b']') {
-                let high = &after[1..];
+                let Some(high) = after.strip_prefix(b"-") else { return Ok(None) };
                 let Some((&high, rest)) = high.strip_prefix(b"\\").unwrap_or(high).split_first() else {
                     return Ok(None);
                 };

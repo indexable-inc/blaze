@@ -763,7 +763,9 @@ fn count_recursive<D: BlockDriver, A: Allocator + Copy>(
     mut path: Path<'_>,
 ) -> Result<u64, DbError> {
     match read_node(pager, node_pba, &mut path)? {
-        DecodedNode::Leaf(leaf) => Ok(u64::try_from(leaf.entries.len()).unwrap_or(u64::MAX)),
+        DecodedNode::Leaf(leaf) => {
+            u64::try_from(leaf.entries.len()).map_err(|_| DbError::IntegerOverflow)
+        }
         DecodedNode::Internal(internal) => {
             let mut total = 0u64;
             for (index, &child) in internal.children.as_slice().iter().enumerate() {
@@ -1094,7 +1096,11 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                     reason: "excess internal separators",
                 });
             }
-            let leftmost = PageRef::decode(&raw[cursor..body_end])?;
+            let body = raw.get(cursor..body_end).ok_or(DbError::CorruptPage {
+                page: expected_pba,
+                reason: "missing internal page body",
+            })?;
+            let leftmost = PageRef::decode(body)?;
             let mut previous: Option<&[u8]> = None;
             // CoW can retain older children. Check every edge here, including
             // subtrees that a point lookup or path copy will never descend.
@@ -1117,7 +1123,11 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                     });
                 }
                 let klen = usize::from(read_u16_le(raw, cursor));
-                let child_pba = PageRef::decode(&raw[cursor + 2..body_end])?;
+                let child_bytes = raw.get(cursor + 2..body_end).ok_or(DbError::CorruptPage {
+                    page: expected_pba,
+                    reason: "truncated internal child reference",
+                })?;
+                let child_pba = PageRef::decode(child_bytes)?;
                 cursor += SEPARATOR_HEADER_LEN;
                 let Some(k_end) = cursor.checked_add(klen) else {
                     return Err(DbError::CorruptPage {
@@ -1157,7 +1167,11 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
         }
         _ => return Err(DbError::CorruptPage { page: expected_pba, reason: "unknown B+Tree node kind" }),
     };
-    if raw[cursor..body_end].iter().any(|&byte| byte != 0) {
+    let padding = raw.get(cursor..body_end).ok_or(DbError::CorruptPage {
+        page: expected_pba,
+        reason: "B+Tree cursor outside page body",
+    })?;
+    if padding.iter().any(|&byte| byte != 0) {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero B+Tree padding" });
     }
     Ok(node)

@@ -1413,9 +1413,9 @@ impl<'id> SharedCodeRegistry<'id> {
                 });
             };
             let idx = page_id.index();
-            if self.pages.column::<1>()[idx] != rec.payload_digest
-                || self.pages.column::<2>()[idx] != rec.def_hash
-                || self.pages.column::<3>()[idx].payload.len != rec.byte_len
+            if self.pages.column::<1>().get(idx) != Some(&rec.payload_digest)
+                || self.pages.column::<2>().get(idx) != Some(&rec.def_hash)
+                || self.pages.column::<3>().get(idx).map(|meta| meta.payload.len) != Some(rec.byte_len)
             {
                 return Err(ProfileError::WireRecordMetadataMismatch {
                     record_hash: rec.record_hash,
@@ -1471,8 +1471,9 @@ impl<'id> SharedCodeRegistry<'id> {
         let hashes = self.pages.column::<0>();
         let metas = self.pages.column::<3>();
         for idx in self.live.iter_ones() {
-            if metas[idx].app_ref_count == 0 {
-                return Err(ProfileError::WireOrphanPage { record_hash: hashes[idx] });
+            if metas.get(idx).ok_or(ProfileError::WireTruncated)?.app_ref_count == 0 {
+                let record_hash = *hashes.get(idx).ok_or(ProfileError::WireTruncated)?;
+                return Err(ProfileError::WireOrphanPage { record_hash });
             }
         }
         Ok(())

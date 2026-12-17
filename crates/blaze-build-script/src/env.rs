@@ -129,7 +129,7 @@ impl<'a> Env<'a> {
 impl Env<'_> {
     pub fn get(&self, name: &str) -> Option<&str> {
         let at = self.vars.binary_search_by(|(n, _)| n.as_str().cmp(name)).ok()?;
-        Some(self.vars[at].1.as_str())
+        Some(self.vars.get(at)?.1.as_str())
     }
 
     /// Appends the bytes the key hashes: a count, then each name and value length-prefixed.
@@ -173,7 +173,7 @@ pub struct RunEnv<'a> {
 impl RunEnv<'_> {
     pub fn get(&self, name: &str) -> Option<&str> {
         let at = self.vars.binary_search_by(|(n, _)| n.as_str().cmp(name)).ok()?;
-        Some(self.vars[at].1.as_str())
+        Some(self.vars.get(at)?.1.as_str())
     }
 }
 
@@ -244,8 +244,8 @@ fn config<'a>(given: &Given<'_, '_>, digits: &'a mut [u8; 16]) -> &'a str {
         hasher.part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|v| v.as_bytes()));
     }
     let id = hasher.finish();
-    let Some(first) = id.0.first_chunk::<8>() else { unreachable!("a content id is 32 bytes") };
-    blaze_hex::encode_array_str(first, digits)
+    let [a, b, c, d, e, f, g, h, ..] = id.0;
+    blaze_hex::encode_array_str(&[a, b, c, d, e, f, g, h], digits)
 }
 
 /// `major.minor.patch[-pre][+build]` split as Cargo's `CARGO_PKG_VERSION_*` give it.
@@ -292,13 +292,13 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
     // `CARGO_CFG_*`: atoms of one name joined; the atoms are sorted, so a name's are adjacent.
     let mut at = 0;
     let cfg = given.target_cfg;
-    while at < cfg.len() {
-        let cfg_name = cfg[at].name.as_str();
+    while let Some(first) = cfg.get(at) {
+        let cfg_name = first.name.as_str();
         let mut end = at;
         let mut separator = "";
         text.0.clear();
-        while end < cfg.len() && cfg[end].name.as_str() == cfg_name {
-            if let Some(value) = &cfg[end].value {
+        while let Some(atom) = cfg.get(end).filter(|atom| atom.name.as_str() == cfg_name) {
+            if let Some(value) = &atom.value {
                 // An empty string is a value too, including in the first position.
                 text.0.push_str(separator);
                 text.0.push_str(value);

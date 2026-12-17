@@ -159,7 +159,7 @@ enum SubModKind<'a, 'ast> {
     /// `mod foo;` with multiple sources.
     MultiExternal(Vec<(PathBuf, DirectoryOwnership, Module<'ast>)>),
     /// `mod foo {}`
-    Internal(&'a ast::Item),
+    Internal(symbol::Ident, &'a [ast::Attribute]),
 }
 
 impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
@@ -202,7 +202,12 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         // Skip visiting sub modules when the input is from stdin.
         if self.recursive {
             if let FileName::Real(path) = &root_filename {
-                debug_assert!(self.psess.is_file_parsed(path));
+                if !self.psess.is_file_parsed(path) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("missing parsed source for {}", path.display()),
+                    ));
+                }
                 match path.canonicalize() {
                     Ok(root) => {
                         self.visited.insert(root);
@@ -258,8 +263,9 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     }
 
     fn visit_owned_mod(&mut self, item: &ast::Item) -> Result<(), ModuleResolutionError> {
-        if let ast::ItemKind::Mod(_, _, kind) = &item.kind {
+        if let ast::ItemKind::Mod(_, ident, kind) = &item.kind {
             self.visit_sub_mod(
+                *ident,
                 item,
                 Module::new(
                     item.span,
@@ -306,9 +312,10 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 }
             }
 
-            if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = item.kind {
+            if let ast::ItemKind::Mod(_, ident, ref sub_mod_kind) = item.kind {
                 let span = item.span;
                 self.visit_sub_mod(
+                    ident,
                     item,
                     Module::new(
                         span,
@@ -324,13 +331,14 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
     fn visit_sub_mod(
         &mut self,
+        ident: symbol::Ident,
         item: &'c ast::Item,
         sub_mod: Module<'ast>,
     ) -> Result<(), ModuleResolutionError> {
         let old_directory = self.directory.clone();
         // blaze: a `mod` that does not resolve is recorded with where it is declared, and the
         // walk goes on to its siblings (keep-going); nothing under it can be visited anyway.
-        let sub_mod_kind = match self.peek_sub_mod(item, &sub_mod) {
+        let sub_mod_kind = match self.peek_sub_mod(ident, item, &sub_mod) {
             Ok(kind) => kind,
             Err(mut error) => {
                 error.declared_at = self.psess.span_to_debug_info(item.span);
@@ -349,6 +357,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     /// Inspect the given sub-module which we are about to visit and returns its kind.
     fn peek_sub_mod(
         &mut self,
+        ident: symbol::Ident,
         item: &'c ast::Item,
         sub_mod: &Module<'ast>,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
@@ -360,10 +369,10 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         if is_mod_decl(item) {
             // mod foo;
             // Look for an extern file.
-            self.find_external_module(item.kind.ident().unwrap(), &item.attrs, sub_mod, skipped)
+            self.find_external_module(ident, &item.attrs, sub_mod, skipped)
         } else {
             // An internal module (`mod foo { /* ... */ }`);
-            Ok(Some(SubModKind::Internal(item)))
+            Ok(Some(SubModKind::Internal(ident, &item.attrs)))
         }
     }
 
@@ -384,7 +393,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         .or_insert(sub_mod);
                 }
             }
-            SubModKind::Internal(_) => (),
+            SubModKind::Internal(..) => (),
         }
         Ok(())
     }
@@ -397,19 +406,19 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         match sub_mod_kind {
             SubModKind::External(mod_path, directory_ownership, sub_mod) => {
                 let directory = Directory {
-                    path: mod_path.parent().unwrap().to_path_buf(),
+                    path: mod_path.parent().unwrap_or(Path::new("")).to_path_buf(),
                     ownership: directory_ownership,
                 };
                 self.visit_sub_mod_after_directory_update(sub_mod, Some(directory))
             }
-            SubModKind::Internal(item) => {
-                self.push_inline_mod_directory(item.kind.ident().unwrap(), &item.attrs);
+            SubModKind::Internal(ident, attrs) => {
+                self.push_inline_mod_directory(ident, attrs);
                 self.visit_sub_mod_after_directory_update(sub_mod, None)
             }
             SubModKind::MultiExternal(mods) => {
                 for (mod_path, directory_ownership, sub_mod) in mods {
                     let directory = Directory {
-                        path: mod_path.parent().unwrap().to_path_buf(),
+                        path: mod_path.parent().unwrap_or(Path::new("")).to_path_buf(),
                         ownership: directory_ownership,
                     };
                     self.visit_sub_mod_after_directory_update(sub_mod, Some(directory))?;

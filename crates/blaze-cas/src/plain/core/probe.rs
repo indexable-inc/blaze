@@ -3,7 +3,7 @@
 //!
 //! The open reads the head and its manifest and maps NO segment. A segment is mapped at the
 //! first probe that reaches it ([`Plain::find`]): one `Effect::Map` for that one row, its proof
-//! made as the eager open made it (this boot's row, or a sealed row: no byte read), except an
+//! made as the eager open made it (this boot's row or a sealed row gets index bounds checks), except an
 //! unsealed segment of an earlier boot (the crash tail). That one is mapped and its length
 //! compared with its row, then PARKED: its index is searched before the proof, only to decide
 //! whether the one full check (`Verified::check`) is due, and the check runs whole at its FIRST
@@ -51,7 +51,7 @@ use blaze_keyed::{
 
 use super::super::format::{Entry, LostKind, Segment};
 use super::super::par::{Par, Serial};
-use super::super::verified::{ProofKind, Unverified};
+use super::super::verified::{ProofKind, Unverified, Verified};
 use super::{GRACE_NS, Got, Phase, Placed, Plain, Plant, Then};
 use crate::Key;
 use super::super::extent::{EXTENT_TAG, ExtentError, ExtentLoc};
@@ -94,7 +94,7 @@ pub struct Found {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum At {
     Held,
-    Mapped { map: usize, entry: Entry },
+    Mapped { map: usize, entry: Entry, digest: ContentId },
 }
 
 impl Found {
@@ -136,6 +136,9 @@ impl<A: Allocator + Clone> Plain<A> {
     /// generation names mapped at the open, an earlier boot's unsealed segment checked there,
     /// and every later generation mapped whole. The command's open is [`Plain::open`] (lazy).
     pub fn open_whole(&mut self, effects: &mut Vec<Effect>) {
+        if !matches!(self.phase, Phase::New) {
+            return;
+        }
         self.eager = true;
         self.open(effects);
     }
@@ -293,11 +296,11 @@ impl<A: Allocator + Clone> Plain<A> {
     /// A canonical lookup after a missing or torn directory has no proof of
     /// admission. Check the payload once before remembering the location.
     pub(in crate::plain) fn recover_extent(&mut self, found: Found) -> Result<Option<(usize, ExtentLoc)>, ExtentError> {
-        let At::Mapped { map, entry } = found.at else { return Ok(None) };
+        let At::Mapped { map, entry, .. } = found.at else { return Ok(None) };
         if entry.tag != EXTENT_TAG {
             return Ok(None);
         }
-        let verified = &self.maps[map];
+        let (verified, _, _) = self.found_payload(found).ok_or(ExtentError::Conflict)?;
         let loc = verified.extent_location(entry)?;
         if self.extents.row(&self.manifest, loc).is_none() || self.dropped.contains(&loc.segment) {
             return Ok(None);
@@ -318,7 +321,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let out = self.find(&reads, key, now_ns, effects);
         self.cfg.reads = reads;
         let out = out?;
-        if let Probe::Hit(Found { key, at: At::Mapped { map, entry }, .. }) = out {
+        if let Probe::Hit(Found { key, at: At::Mapped { map, entry, .. }, .. }) = out {
             self.note_relied_mapped(map, key.0, entry.tag);
         }
         Ok(out)
@@ -365,7 +368,8 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some((last_row, namespace, map)) = last {
                     tried_last = Some(last_row);
                     if let Some((map, entry)) = self.probe_counted(map, key) {
-                        return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace, at: At::Mapped { map, entry } }));
+                        let mapped = self.maps.get(map).ok_or(StoreError::Other { what: "last-hit mapping disappeared" })?;
+                        return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace, at: At::Mapped { map, entry, digest: mapped.seg().digest } }));
                     }
                 }
                 for i in 0..self.view.len() {
@@ -386,7 +390,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     };
                     if let Some((map, entry)) = self.probe_counted(map, key) {
                         self.last_hit = Some(row);
-                        return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
+                        return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry, digest: seg.digest } }));
                     }
                 }
             }
@@ -438,7 +442,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// parked run is a miss; a parked run that names it is checked whole now, its first hit).
     fn probe_row(&mut self, row: usize, key: &Key, now_ns: u64, effects: &mut Vec<Effect>) -> Result<Option<Probe>, StoreError> {
         let seg = self.manifest.segments[row];
-        let hit = |map: usize, entry: Entry| Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } });
+        let hit = |map: usize, entry: Entry| Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry, digest: seg.digest } });
         debug_assert!(!self.by_id.contains_key(&seg.id));
         if let Some(parked) = self.unchecked.get(&seg.id) {
             self.probes.probes += 1;
@@ -495,7 +499,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             if let Some(map) = self.checked_mapping(&seg)? {
                 if let Some((map, entry)) = self.probe_counted(map, key) {
-                    return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
+                    return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry, digest: seg.digest } }));
                 }
                 continue;
             }
@@ -517,35 +521,51 @@ impl<A: Allocator + Clone> Plain<A> {
             .find_map(|at| self.probe(at, key))
     }
 
-    /// The bytes of what [`Plain::find`] found, in place: no check (a mapped segment is
-    /// proved; a held record is this process's own).
+    /// A copied handle can come from another store. Bind its map slot to the
+    /// segment digest and check its range against this particular mapping.
+    fn found_payload(&self, found: Found) -> Option<(&Verified, Entry, &[u8])> {
+        let At::Mapped { map, entry, digest } = found.at else { return None };
+        let mapped = self.maps.get(map)?;
+        if mapped.seg().digest != digest || mapped.seg().namespace != found.namespace {
+            return None;
+        }
+        let Ok(start) = entry.at.narrow::<usize>() else { return None };
+        let bytes = mapped.bytes().get(start..)?.get(..entry.len.widen_to::<usize>())?;
+        Some((mapped, entry, bytes))
+    }
+
+    /// Reads a handle from this store in place. A missing record or an incompatible
+    /// mapping returns an empty slice with the original tag and namespace.
     pub fn got(&self, found: Found) -> Got<'_> {
-        let (map, entry) = match found.at {
-            At::Mapped { map, entry } => (map, entry),
-            At::Held => {
-                if let Some(got) = self.held_get(found.namespace, &found.key) {
-                    return got;
-                }
-                // Committed since it was found: a commit maps what it wrote (a commit needs a
-                // whole store, and a whole store maps every generation it adopts).
-                // A pointer's value is its newest row's.
-                let committed = if ReservedTag::Pointer.is(found.tag) { self.newest_mapped(found.namespace, &found.key) } else { self.find_in(core::slice::from_ref(&found.namespace), &found.key) };
-                committed.expect("a record found held is still held, or committed into a segment this process mapped after its flip")
+        let absent = || Got { tag: found.tag, namespace: found.namespace, bytes: &[] };
+        let resolved = if matches!(found.at, At::Held) {
+            if let Some(got) = self.held_get(found.namespace, &found.key) {
+                return got;
             }
+            // Committed since the lookup. A pointer follows the newest row.
+            let committed = if ReservedTag::Pointer.is(found.tag) {
+                self.newest_mapped(found.namespace, &found.key)
+            } else {
+                self.find_in(core::slice::from_ref(&found.namespace), &found.key)
+            };
+            let Some((map, entry)) = committed else { return absent() };
+            let Some(mapped) = self.maps.get(map) else { return absent() };
+            Found { at: At::Mapped { map, entry, digest: mapped.seg().digest }, tag: entry.tag, ..found }
+        } else {
+            found
         };
+        let Some((mapped, entry, bytes)) = self.found_payload(resolved) else { return absent() };
         let mut checks = self.checks.get();
-        checks.reads += 1;
+        checks.reads = checks.reads.saturating_add(1);
         self.checks.set(checks);
-        let mapped = &self.maps[map];
-        Got { tag: entry.tag, namespace: mapped.seg().namespace, bytes: mapped.payload(&entry) }
+        Got { tag: entry.tag, namespace: mapped.seg().namespace, bytes }
     }
 
     /// Where what [`Plain::find`] found lies, for a `pread` into the caller's buffer; `None`
-    /// for a record held uncommitted (read it with [`Plain::got`]).
+    /// for a record held uncommitted or an incompatible mapping.
     #[blaze::max_complexity(O(1))]
     pub fn placed(&self, found: Found) -> Option<Placed> {
-        let At::Mapped { map, entry } = found.at else { return None };
-        let mapped = &self.maps[map];
+        let (mapped, entry, _) = self.found_payload(found)?;
         Some(Placed { key: found.key, tag: entry.tag, namespace: mapped.seg().namespace, segment: mapped.seg().digest, file: mapped.file().share(), at: entry.at, len: entry.len })
     }
 

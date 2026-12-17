@@ -294,8 +294,8 @@ impl<'a> Iterator for Flags<'a> {
             return Some(Err(Malformed::Control));
         };
         let word = words.next()?;
-        let (flag, inline) = match word.get(..2) {
-            Some(flag @ ("-l" | "-L")) => (flag, &word[2..]),
+        let (flag, inline) = match word.split_at_checked(2) {
+            Some((flag @ ("-l" | "-L"), inline)) => (flag, inline),
             Some(_) | None => return Some(Err(Malformed::Flags)),
         };
         let value = match inline.is_empty() {

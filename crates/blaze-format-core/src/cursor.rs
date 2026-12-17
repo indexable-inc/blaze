@@ -337,13 +337,12 @@ impl<'a> Reader<'a> {
     /// The bytes up to the next NUL, moving past the NUL too.
     #[inline]
     pub fn cstr(&mut self) -> Result<&'a [u8], Error> {
-        match self.rest.iter().position(|&byte| byte == 0) {
-            Some(len) => {
-                let (taken, rest) = self.rest.split_at(len);
-                self.rest = rest.split_first().map_or(&[], |(_, tail)| tail);
-                Ok(taken)
-            }
-            None => Err(self.fail(Wanted::Nul { left: self.rest.len() })),
+        let mut fields = self.rest.splitn(2, |&byte| byte == 0);
+        if let (Some(taken), Some(rest)) = (fields.next(), fields.next()) {
+            self.rest = rest;
+            Ok(taken)
+        } else {
+            Err(self.fail(Wanted::Nul { left: self.rest.len() }))
         }
     }
 

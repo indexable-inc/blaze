@@ -333,7 +333,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
 
     /// Parallel twin of [`Driven::open`]: verifies large earlier-boot segments through `par`.
     pub fn open_with_par<P: Par>(root: &Path, settings: &Settings, alloc: A, par: &P) -> Result<Driven<Native, A>, StoreError> {
-        let dir = FileName::new("plain").expect("a relative name");
+        let dir = FileName::new("plain").ok_or(StoreError::Other { what: "invalid plain store directory name" })?;
         let at = root.join(dir.as_str());
         std::fs::create_dir_all(&at).map_err(|e| StoreError::Io {
             doing: "creating the plain store's directory",
@@ -387,8 +387,14 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         let seg_id = format::segment_id(&placed.segment);
         // A staged mapping can be renamed after open_files passed it.
         open_for_pread(&self.root, &mut self.files, seg_id, &placed.file)?;
-        let file = self.files.get(&placed.file).expect("inserted segment descriptor above");
-        out.resize(placed.len as usize, 0);
+        let file = self.files.get(&placed.file).ok_or(StoreError::Unfinished { what: "opening a mapped segment for pread" })?;
+        let len = placed.len as usize;
+        out.try_reserve_exact(len.saturating_sub(out.len())).map_err(|e| StoreError::Io {
+            doing: "allocating a record for pread",
+            file: StoreFile::Segment { id: seg_id },
+            error: format!("{len} bytes: {e}"),
+        })?;
+        out.resize(len, 0);
         file_read_exact_at(file, out, placed.at).map_err(|e| StoreError::Io {
             doing: "reading a proved record via pread",
             file: StoreFile::Segment { id: seg_id },
@@ -472,13 +478,6 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     fn bare(driver: D, root: &Path, mut core: Plain<A>) -> Driven<D, A> {
-        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-        // Several opens can share the process's PID and nonce. Reserve once
-        // per driver so no atomic access is needed per file or write.
-        static NEXT_OWNER: blaze_own::CachePadded<AtomicU32> = blaze_own::CachePadded::new(AtomicU32::new(0));
-        let owner = NEXT_OWNER.try_update(Relaxed, Relaxed, |n| n.checked_add(1))
-            .expect("private segment owner space exhausted") + 1;
-        core.set_stage_owner(owner);
         core.set_stream_commits(true);
         Driven {
             driver,
@@ -505,6 +504,13 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// The open (asked already) run to its end and its report handed.
     fn opened_par<P: Par>(mut self, par: &P) -> Result<Driven<D, A>, StoreError> {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        // Several opens can share the process's PID and nonce. Reserve once
+        // per driver before submitting the initial read and map requests.
+        static NEXT_OWNER: blaze_own::CachePadded<AtomicU32> = blaze_own::CachePadded::new(AtomicU32::new(0));
+        let previous = NEXT_OWNER.try_update(Relaxed, Relaxed, |n| n.checked_add(1))
+            .map_err(|_| StoreError::Other { what: "private segment owner space exhausted" })?;
+        self.core.set_stage_owner(previous + 1);
         let it = &mut self;
         it.run_par("opening the plain store", par)?;
         if !it.core.ready() {
@@ -1446,7 +1452,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             drop(missing);
             return Ok(Vec::new_in(alloc));
         }
-        let mut found: Vec<Option<Located>, &A> = Vec::with_capacity_in(missing.len(), &alloc);
+        let mut found: Vec<Option<Located>, &A> = Vec::new_in(&alloc);
+        found.try_reserve_exact(missing.len()).map_err(|e| StoreError::Io {
+            doing: "allocating fetch locations", file: StoreFile::Directory, error: format!("{} locations: {e}", missing.len()),
+        })?;
         found.resize(missing.len(), None);
         source.find(namespace, &missing, &mut found)?;
         let mut segments: BTreeMap<SegmentId, SegmentRef> = BTreeMap::new();
@@ -1464,7 +1473,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     pub fn pull(&mut self, source: &mut dyn Source, verifier: &dyn Verifier, namespace: Namespace, wanted: &[SegmentRef]) -> Result<Vec<u64, A>, StoreError> {
         // The adopted segments are mapped as their flip lands: a whole store.
         self.map_all_for_maintenance()?;
-        let mut adopted = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
+        let mut adopted = Vec::new_in(self.core.alloc().clone());
+        adopted.try_reserve_exact(wanted.len()).map_err(|e| StoreError::Io {
+            doing: "allocating fetched segment rows", file: StoreFile::Directory, error: format!("{} segments: {e}", wanted.len()),
+        })?;
         let mut ids = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
         let first = self.driver_tags() + 5;
         let write_tag = EffectTag(first);
@@ -1500,7 +1512,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             }
             let mut seg = Segment::of(&described, want.size());
             seg.temperature = format::temperature(&bytes);
-            let temp = self.core.fresh_pull_temp();
+            let temp = self.core.fresh_pull_temp()?;
             let write = Effect::WriteUnsynced { file: temp.share(), bytes, tag: write_tag };
             let barrier = Effect::Barrier { file: temp.share(), tag: barrier_tag };
             adopted.push((seg, Some(temp)));
@@ -1787,9 +1799,8 @@ fn boot() -> Result<Option<u64>, StoreError> {
         let mut buf = [0u8; 64];
         match blaze_sys::posix::thread::sysctl_bytes(c"kern.bootsessionuuid", &mut buf) {
             Ok(Some(len)) => {
-                let mut out = Vec::with_capacity_in(len, Global);
-                out.extend_from_slice(&buf[..len]);
-                Some(out)
+                let id = buf.get(..len).ok_or(StoreError::Other { what: "boot session UUID exceeds the sysctl buffer" })?;
+                Some(id.to_vec())
             }
             Ok(None) => None,
             Err(errno) => {

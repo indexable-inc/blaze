@@ -125,9 +125,10 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         let (starts, slots, len) = layout(keys.len(), width)?;
         let mut frame = begin(len)?;
         let prefix = frame.len();
+        let end = prefix.checked_add(len)?;
         frame.extend_from_slice(&starts.to_le_bytes());
         frame.push(BAND_TAG | width as u8);
-        frame.resize(prefix + len, 0);
+        frame.resize(end, 0);
         let bytes = &mut frame[prefix..];
         let mut pivots = match Vec::try_with_capacity_in(slots, alloc) {
             Ok(pivots) => pivots,
@@ -156,7 +157,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
                 continue;
             }
             for bit in 0..width {
-                let parity = parity(&bytes[HEADER..], width, slot, row >> 1 << 1, bit);
+                let parity = parity(&bytes[HEADER..], width, slot, row >> 1 << 1, bit)?;
                 let at = HEADER + (slot / 64 * width + bit) * 8 + slot % 64 / 8;
                 let mask = 1 << (slot % 8);
                 bytes[at] = (bytes[at] & !mask) | (parity as u8 * mask);
@@ -174,14 +175,14 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
     }
 }
 
-fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> u32 {
+fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Option<u32> {
     let shift = slot % 64;
     let mut at = (slot / 64 * width + bit) * 8;
     let mut mask = (row as u64) << shift;
     let mut rest = row >> (64 - shift);
     let mut matched = 0;
     loop {
-        let word = u64::from_le_bytes(planes[at..at + 8].try_into().expect("8 bytes"));
+        let word = u64::from_le_bytes(*planes.get(at..)?.first_chunk::<8>()?);
         matched ^= word & mask;
         if rest == 0 {
             break;
@@ -190,7 +191,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> u3
         rest >>= 64;
         at += width * 8;
     }
-    matched.count_ones() & 1
+    Some(matched.count_ones() & 1)
 }
 
 impl<'a> RibbonFilterRef<'a> {
@@ -218,7 +219,8 @@ impl<'a> RibbonFilterRef<'a> {
             return false;
         }
         let (slot, row) = band(key, self.starts);
-        (0..self.width).all(|bit| parity(self.planes, self.width, slot, row, bit) == 0)
+        // Only an observed odd parity can rule out the key.
+        (0..self.width).all(|bit| parity(self.planes, self.width, slot, row, bit) != Some(1))
     }
 }
 

@@ -126,7 +126,7 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         if full.is_empty() {
             return Err(fail(WriteWhy::Path(PathWhy::Empty)));
         }
-        if full[..] != *path.as_bytes() {
+        if full.as_slice() != path.as_bytes() {
             return Err(fail(WriteWhy::Path(PathWhy::NotNormal)));
         }
         if size != 0 && !matches!(make, Make::File { .. }) {
@@ -150,28 +150,6 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         let long_link = target.len() > 100;
         let big = size > OCTAL_MOST;
         let alloc = |e| fail(WriteWhy::Alloc(e));
-        if split.is_none() || long_link || big {
-            let mut records = Vec::new_in(out.allocator().clone());
-            if split.is_none() {
-                pax_record(b"path", &full, &mut records).map_err(fail)?;
-            }
-            if long_link {
-                pax_record(b"linkpath", target, &mut records).map_err(fail)?;
-            }
-            if big {
-                let mut digits = [0u8; 20];
-                let text = decimal(size, &mut digits);
-                pax_record(b"size", text, &mut records).map_err(fail)?;
-            }
-            let pax = header(b"", PAX_NAME, b'x', 0o644, records.len() as u64, b"");
-            // Reserve through the entry header before publishing a pax override.
-            out.try_reserve(3 * BLOCK + records.len()).map_err(alloc)?;
-            out.extend_from_slice(&pax);
-            out.extend_from_slice(&records);
-            pad(records.len() as u64, out);
-        } else {
-            out.try_reserve(BLOCK).map_err(alloc)?;
-        }
         // PAX supplies the complete names. A byte prefix might cut a UTF-8 scalar
         // or turn a component like `..file` into a parent step in the base header.
         let (prefix, name_part) = split.unwrap_or((&[], b"PaxEntry"));
@@ -186,7 +164,29 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             true => size - 1,
             false => size,
         };
-        let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), link);
+        let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), link).map_err(fail)?;
+        if split.is_none() || long_link || big {
+            let mut records = Vec::new_in(out.allocator().clone());
+            if split.is_none() {
+                pax_record(b"path", &full, &mut records).map_err(fail)?;
+            }
+            if long_link {
+                pax_record(b"linkpath", target, &mut records).map_err(fail)?;
+            }
+            if big {
+                let mut digits = [0u8; 20];
+                let text = decimal(size, &mut digits);
+                pax_record(b"size", text, &mut records).map_err(fail)?;
+            }
+            let pax = header(b"", PAX_NAME, b'x', 0o644, records.len() as u64, b"").map_err(fail)?;
+            // Reserve through the entry header before publishing a pax override.
+            out.try_reserve(3 * BLOCK + records.len()).map_err(alloc)?;
+            out.extend_from_slice(&pax);
+            out.extend_from_slice(&records);
+            pad(records.len() as u64, out);
+        } else {
+            out.try_reserve(BLOCK).map_err(alloc)?;
+        }
         out.extend_from_slice(&block);
         self.stage = Stage::Open { name, size, written: 0 };
         Ok(())
@@ -259,46 +259,57 @@ fn split(full: &[u8]) -> Option<(&[u8], &[u8])> {
     // trailing `/` stays with its name.
     let body = full.strip_suffix(b"/").unwrap_or(full);
     for (i, &b) in body.iter().enumerate() {
-        if b == b'/' && full.len() - i - 1 <= 100 {
-            return match i <= 155 && i > 0 {
-                true => Some((&full[..i], &full[i + 1..])),
-                false => None,
-            };
+        if b == b'/' {
+            let name = full.get(i..)?.strip_prefix(b"/")?;
+            if name.len() <= 100 {
+                return match i <= 155 && i > 0 {
+                    true => Some((full.get(..i)?, name)),
+                    false => None,
+                };
+            }
         }
     }
     None
 }
 
 /// One ustar header block.
-fn header(prefix: &[u8], name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> [u8; BLOCK] {
+fn header(prefix: &[u8], name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> Result<[u8; BLOCK], WriteWhy> {
+    fn put(field: &mut [u8], bytes: &[u8]) -> Result<(), PathWhy> {
+        let most = field.len() as u32;
+        let len = bytes.len().min(u32::MAX as usize) as u32;
+        field.get_mut(..bytes.len()).ok_or(PathWhy::TooLong { len, most })?.copy_from_slice(bytes);
+        Ok(())
+    }
     let mut h = [0u8; BLOCK];
-    h[..name.len()].copy_from_slice(name);
+    put(&mut h[..100], name).map_err(WriteWhy::Path)?;
     octal(&mut h[100..108], u64::from(mode));
     octal(&mut h[108..116], 0);
     octal(&mut h[116..124], 0);
     octal(&mut h[124..136], size);
     octal(&mut h[136..148], 0);
     h[156] = kind;
-    h[157..157 + link.len()].copy_from_slice(link);
+    put(&mut h[157..257], link).map_err(WriteWhy::Target)?;
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
     octal(&mut h[329..337], 0);
     octal(&mut h[337..345], 0);
-    h[345..345 + prefix.len()].copy_from_slice(prefix);
+    put(&mut h[345..500], prefix).map_err(WriteWhy::Path)?;
     h[148..156].fill(b' ');
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
     octal(&mut h[148..155], sum);
-    h
+    Ok(h)
 }
 
 /// `value` as zero-padded octal digits filling `field` but its last byte, which is NUL.
 fn octal(field: &mut [u8], mut value: u64) {
-    let digits = field.len() - 1;
-    for i in (0..digits).rev() {
-        field[i] = b'0' + (value & 7) as u8;
+    let mut bytes = field.iter_mut().rev();
+    if let Some(nul) = bytes.next() {
+        *nul = 0;
+    }
+    for byte in bytes {
+        *byte = b'0' + (value & 7) as u8;
         value >>= 3;
     }
-    field[digits] = 0;
 }
 
 fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {

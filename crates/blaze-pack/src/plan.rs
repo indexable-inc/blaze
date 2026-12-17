@@ -190,7 +190,7 @@ pub fn plan_with_registries<'l, 'a, 'id>(
         let name = package.name.as_str();
         let line = package.line;
         match &package.source {
-            LockSource::Path => paths += 1,
+            LockSource::Path => paths = paths.saturating_add(1),
             LockSource::Registry { url, sparse } => {
                 let registry_url = if package.source.is_crates_io() {
                     None
@@ -234,10 +234,10 @@ pub fn plan_with_registries<'l, 'a, 'id>(
                     units.push(Unit::Git { repo, commit, packages: 1 });
                     with alloc = registry_alloc { unit_registries.push(None); }
                 } else {
-                    let Unit::Git { packages, .. } = &mut units[index] else {
-                        unreachable!("only Git units are indexed by commit");
+                    let Some(Unit::Git { packages, .. }) = units.get_mut(index) else {
+                        return Err(PlanRefused::Commit { line, name });
                     };
-                    *packages += 1;
+                    *packages = packages.saturating_add(1);
                 }
             }
         }
@@ -292,17 +292,8 @@ fn commit_id(hex: &str) -> Option<Oid> {
 
 /// 64 lowercase hex digits as 32 bytes.
 pub fn hex32(hex: &[u8]) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
+    match blaze_hex::decode_lower_array::<32>(hex) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
     }
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; 32];
-    for (at, pair) in hex.chunks_exact(2).enumerate() {
-        out[at] = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(out)
 }

@@ -499,8 +499,9 @@ impl<'s> Lexer<'s> {
             lexer.pos = 3;
         }
         // Skip optional shebang (`#!...` at offset 0 that is not an inner attribute `#![...]`).
-        if lexer.bytes.get(lexer.pos..).is_some_and(|rest| rest.starts_with(b"#!"))
-            && !is_inner_attr_after_shebang_prefix(&lexer.bytes[lexer.pos + 2..])
+        if lexer.bytes.get(lexer.pos..)
+            .and_then(|rest| rest.strip_prefix(b"#!"))
+            .is_some_and(|after_bang| !is_inner_attr_after_shebang_prefix(after_bang))
         {
             lexer.skip_line_comment();
         }
@@ -596,7 +597,7 @@ impl<'s> Lexer<'s> {
 
     /// Consumes a double-quoted string whose opening `"` has already been consumed.
     /// Returns the raw slice between the opening and closing quotes.
-    fn scan_quoted_string_body(&mut self) -> &'s str {
+    fn scan_quoted_string_body(&mut self) -> Option<&'s str> {
         let start = self.pos;
         while let Some(ch) = self.bump_char() {
             match ch {
@@ -604,17 +605,17 @@ impl<'s> Lexer<'s> {
                     let _ = self.bump_char();
                 }
                 '"' => {
-                    return &self.src[start..self.pos - 1];
+                    return self.src.get(start..self.pos - 1);
                 }
                 _ => {}
             }
         }
-        &self.src[start..self.pos]
+        self.src.get(start..self.pos)
     }
 
     /// Consumes a raw string whose prefix (`r###"`) has already been consumed.
     /// Returns the slice between the opening and closing quotes.
-    fn scan_raw_string_body(&mut self, hashes: usize) -> &'s str {
+    fn scan_raw_string_body(&mut self, hashes: usize) -> Option<&'s str> {
         let start = self.pos;
         while let Some(ch) = self.bump_char() {
             if ch == '"' {
@@ -626,11 +627,11 @@ impl<'s> Lexer<'s> {
                     .is_some_and(|s| s.iter().all(|&b| b == b'#'))
                 {
                     self.bump_ascii(hashes);
-                    return &self.src[start..close_quote_end - 1];
+                    return self.src.get(start..close_quote_end - 1);
                 }
             }
         }
-        &self.src[start..self.pos]
+        self.src.get(start..self.pos)
     }
 
     /// Checks whether `bytes[from..]` begins with zero or more `#` followed by `"`.
@@ -658,7 +659,7 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    fn scan_ident_tail(&mut self, start: usize) -> &'s str {
+    fn scan_ident_tail(&mut self, start: usize) -> Option<&'s str> {
         while let Some(ch) = self.peek_char() {
             if is_ident_continue(ch) {
                 let _ = self.bump_char();
@@ -666,7 +667,7 @@ impl<'s> Lexer<'s> {
                 break;
             }
         }
-        &self.src[start..self.pos]
+        self.src.get(start..self.pos)
     }
 
     fn next_token(&mut self) -> Option<Token<'s>> {
@@ -680,7 +681,7 @@ impl<'s> Lexer<'s> {
             b'"' => {
                 self.bump_ascii(1);
                 let body = self.scan_quoted_string_body();
-                TokenKind::StringLit { is_rust_abi: body == "Rust" }
+                TokenKind::StringLit { is_rust_abi: body == Some("Rust") }
             }
             b'\'' => self.lex_quote(),
             b'b' => self.lex_b_prefix(),
@@ -730,7 +731,7 @@ impl<'s> Lexer<'s> {
                 let start = self.pos;
                 let ch = self.bump_char()?;
                 if is_ident_start(ch) {
-                    TokenKind::Ident(self.scan_ident_tail(start))
+                    self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::Ident)
                 } else {
                     TokenKind::Other
                 }
@@ -805,12 +806,12 @@ impl<'s> Lexer<'s> {
                 }
                 let start = self.pos;
                 self.bump_ascii(1);
-                TokenKind::Ident(self.scan_ident_tail(start))
+                self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::Ident)
             }
             Some(_) | None => {
                 let start = self.pos;
                 self.bump_ascii(1);
-                TokenKind::Ident(self.scan_ident_tail(start))
+                self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::Ident)
             }
         }
     }
@@ -830,12 +831,12 @@ impl<'s> Lexer<'s> {
                 }
                 let start = self.pos;
                 self.bump_ascii(1);
-                TokenKind::Ident(self.scan_ident_tail(start))
+                self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::Ident)
             }
             Some(_) | None => {
                 let start = self.pos;
                 self.bump_ascii(1);
-                TokenKind::Ident(self.scan_ident_tail(start))
+                self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::Ident)
             }
         }
     }
@@ -844,7 +845,7 @@ impl<'s> Lexer<'s> {
         if let Some(hashes) = self.raw_string_hashes_at(self.pos + 1) {
             self.bump_ascii(1 + hashes + 1);
             let body = self.scan_raw_string_body(hashes);
-            return TokenKind::StringLit { is_rust_abi: body == "Rust" };
+            return TokenKind::StringLit { is_rust_abi: body == Some("Rust") };
         }
         if self.peek_byte_at(1) == Some(b'#')
             && self.src.get(self.pos + 2..).and_then(|s| s.chars().next()).is_some_and(is_ident_start)
@@ -852,11 +853,11 @@ impl<'s> Lexer<'s> {
             self.bump_ascii(2); // `r#`
             let start = self.pos;
             let _ = self.bump_char();
-            return TokenKind::RawIdent(self.scan_ident_tail(start));
+            return self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::RawIdent);
         }
         let start = self.pos;
         self.bump_ascii(1);
-        TokenKind::Ident(self.scan_ident_tail(start))
+        self.scan_ident_tail(start).map_or(TokenKind::Other, TokenKind::Ident)
     }
 }
 

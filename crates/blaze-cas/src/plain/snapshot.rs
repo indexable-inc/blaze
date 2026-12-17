@@ -243,6 +243,9 @@ impl LazyOutcome {
         };
         let verified = match Verified::from_row(Unverified::new(*seg, file.share(), map), boot) {
             Ok(verified) => verified,
+            Err(it) if kind != ProofKind::Check && it.len() == seg.file_len() => {
+                return Err(it.length_error(kind));
+            }
             Err(it) => match kind {
                 ProofKind::Recorded => return Err(StoreError::Changed {
                     segment: seg.id,
@@ -374,8 +377,11 @@ impl Listed {
             generation: proof.generation().0,
             why: StoreError::Layout { segment: proof.segment(), what, at },
         };
-        let entry = Entry::decode(&run[row * ENTRY..(row + 1) * ENTRY])
-            .map_err(|what| invalid(what, self.seg.index_at + (row * ENTRY).widen_to::<u64>()))?;
+        let offset = row.checked_mul(ENTRY).ok_or_else(|| invalid("snapshot row offset overflow", self.seg.index_at))?;
+        let at = self.seg.index_at.checked_add(offset.widen_to::<u64>())
+            .ok_or_else(|| invalid("snapshot entry offset overflow", self.seg.index_at))?;
+        let bytes = run.get(offset..).ok_or_else(|| invalid("snapshot row outside index", at))?;
+        let entry = Entry::decode(bytes).map_err(|what| invalid(what, at))?;
         // A damaged place may still fit the mapping while naming framing or index bytes.
         let outside = || invalid("snapshot record outside its payload area", entry.at);
         let start = usize::try_from(entry.at).map_err(|_| outside())?;
@@ -500,7 +506,7 @@ impl<A: Allocator> Snapshot<A> {
             return Err(SnapshotError::NotWhole { generation });
         }
         let reads = plain.reads();
-        let segments: usize = reads.iter().map(|&space| in_space(plain, space).count()).sum();
+        let segments = reads.iter().fold(0usize, |n, &space| n.saturating_add(in_space(plain, space).count()));
         if segments > SNAPSHOT_SEGMENTS_MOST {
             return Err(SnapshotError::TooManySegments { generation, segments, most: SNAPSHOT_SEGMENTS_MOST });
         }
@@ -554,12 +560,12 @@ impl<A: Allocator> Snapshot<A> {
         };
         let mut segments: usize = 0;
         for &space in reads {
-            segments += plain.staged_rows_in(space).count();
+            segments = segments.saturating_add(plain.staged_rows_in(space).count());
             for (row, seg) in local_rows(space) {
                 if elapsed.is_some_and(|age| age > GRACE_NS) && plain.mapped_row(row).is_none() {
                     return Err(late_map(seg.id, generation));
                 }
-                segments += 1;
+                segments = segments.saturating_add(1);
             }
         }
         if segments > SNAPSHOT_SEGMENTS_MOST {

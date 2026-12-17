@@ -146,10 +146,13 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         return Err(Error::Model);
     }
     let starts = starts(&frequencies);
-    let mut states: [u32; LANES] = core::array::from_fn(|lane| {
-        let at = header - LANES * 4 + lane * 4;
-        u32::from_le_bytes(header_bytes[at..at + 4].try_into().expect("four state bytes"))
-    });
+    let mut states = [0u32; LANES];
+    let mut state_bytes = header_bytes.get(header - LANES * 4..).ok_or(Error::Length)?;
+    for state in &mut states {
+        let (word, rest) = state_bytes.split_first_chunk::<4>().ok_or(Error::Length)?;
+        *state = u32::from_le_bytes(*word);
+        state_bytes = rest;
+    }
     if states.iter().any(|state| !(LOWER..UPPER).contains(state)) {
         return Err(Error::State);
     }

@@ -225,11 +225,12 @@ pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 
             Ok(Line::Print { what, target })
         }
         Ask::Compile(mut compile) => {
+            let invalid_flag = || Refused { at: args.len(), why: Why::Line(probe_ask::Why::UnknownFlag) };
             let mut kept = 0;
             for read in 0..compile.flags.len() {
-                let flag = compile.flags[read];
+                let &flag = compile.flags.get(read).ok_or_else(invalid_flag)?;
                 if keep_flag(args, flag)? {
-                    compile.flags[kept] = flag;
+                    *compile.flags.get_mut(kept).ok_or_else(invalid_flag)? = flag;
                     kept += 1;
                 }
             }
@@ -267,8 +268,7 @@ fn keep_flag(args: &[&str], (letter, value): (u8, &str)) -> Result<bool, Refused
 fn print_words(args: &[&str]) -> Result<(), Refused> {
     const TAKES: &[&str] = &["--print", "--target", "--color", "--error-format", "--diagnostic-width"];
     let mut at = 0;
-    while at < args.len() {
-        let arg = args[at];
+    while let Some(&arg) = args.get(at) {
         let (name, joined) = match arg.split_once('=') {
             Some((name, _)) => (name, true),
             None => (arg, false),
@@ -384,9 +384,9 @@ fn valid_name(name: &str) -> bool {
 /// The file stem of `path`, as `Path::file_stem` makes it.
 fn stem(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
-    match file.rfind('.') {
-        None | Some(0) => file,
-        Some(at) => &file[..at],
+    match file.rsplit_once('.') {
+        None | Some(("", _)) => file,
+        Some((stem, _)) => stem,
     }
 }
 
@@ -398,11 +398,11 @@ pub fn needed_env_names<'a, 's>(source: &'s [u8]) -> Option<GuardedVec<'a, &'s s
     for (at, _) in source.iter().enumerate().filter(|(_, b)| **b == b'"') {
         let start = at + 1;
         let mut end = start;
-        while end < source.len() && (source[end] == b'_' || source[end].is_ascii_alphanumeric()) {
+        while source.get(end).is_some_and(|b| *b == b'_' || b.is_ascii_alphanumeric()) {
             end += 1;
         }
-        if end > start && source.get(end) == Some(&b'"') && !source[start].is_ascii_digit() {
-            let Ok(name) = core::str::from_utf8(&source[start..end]) else { return None };
+        if end > start && source.get(end) == Some(&b'"') && !source.get(start)?.is_ascii_digit() {
+            let Ok(name) = core::str::from_utf8(source.get(start..end)?) else { return None };
             if !names.contains(&name) {
                 if names.len() == MOST_NAMES {
                     return None;
@@ -437,7 +437,7 @@ pub fn probe<'a, 's>(line: Line<'a, 's>, args: &[&'s str], source: &'s [u8], chi
             return Err(Refused { at: at_of(args, out), why: Why::OutputRead });
         }
         // `--emit=kind=-` or `--emit kind=-`: the word holding the kinds.
-        let kinds = |at: usize, arg: &str| arg.starts_with("--emit=") || (at > 0 && args[at - 1] == "--emit");
+        let kinds = |at: usize, arg: &str| arg.starts_with("--emit=") || at.checked_sub(1).and_then(|i| args.get(i)) == Some(&"--emit");
         if let Some(at) = args.iter().enumerate().position(|(at, arg)| kinds(at, arg) && arg.split(',').any(|kind| kind.ends_with("=-"))) {
             return Err(Refused { at, why: Why::OutputRead });
         }
@@ -670,7 +670,7 @@ pub fn decode(bytes: &[u8]) -> Result<Stored<'_>, Malformed> {
         return Err(Malformed { at: 0 });
     }
     let len: [u8; 8] = rest.get(..8).ok_or(Malformed { at: 1 })?.try_into().map_err(|_| Malformed { at: 1 })?;
-    let text = &rest[8..];
+    let text = rest.get(8..).ok_or(Malformed { at: 1 })?;
     if text.len() as u64 != u64::from_le_bytes(len) {
         return Err(Malformed { at: 9 });
     }

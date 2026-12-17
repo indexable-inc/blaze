@@ -48,10 +48,7 @@ fn trivia(kind: TokenKind) -> bool {
 
 /// The longest UTF-8 prefix of `text`: what the lexer reads; the rest is drawn plain.
 fn valid(text: &[u8]) -> &str {
-    match core::str::from_utf8(text) {
-        Ok(text) => text,
-        Err(error) => core::str::from_utf8(&text[..error.valid_up_to()]).unwrap_or(""),
-    }
+    text.utf8_chunks().next().map_or("", |chunk| chunk.valid())
 }
 
 /// The classes of a file: sorted, disjoint `(start, end, class)` runs;
@@ -103,8 +100,8 @@ impl Highlighter for Toml {
         // A comma resumes the innermost container, even after a nested one or
         // a quoted bracket. Never rescan the whole array for each element.
         let mut containers: Vec<u8> = Vec::new();
-        while at < text.len() {
-            let byte = text[at];
+        while let Some(tail) = text.get(at..) {
+            let Some(&byte) = tail.first() else { break };
             let start = at as u32;
             let run = |runs: &mut Vec<(u32, u32, Class)>, end: usize, class: Class| {
                 runs.push((start, end as u32, class));
@@ -118,17 +115,19 @@ impl Highlighter for Toml {
                     at + 1
                 }
                 b'#' => {
-                    let end = text[at..].iter().position(|&b| b == b'\n').map_or(text.len(), |it| at + it);
+                    let end = tail.iter().position(|&b| b == b'\n').map_or(text.len(), |it| at + it);
                     run(runs, end, Class::Comment)
                 }
                 b'[' if key_side && containers.is_empty() && line_start(text, at) => {
                     // `[name]` or `[[name]]`: the brackets punctuation, the name a name.
                     header = true;
                     classes.headers.push((line as u32, Some(start)));
-                    let end = text[at..].iter().position(|&b| b == b'\n' || b == b'#').map_or(text.len(), |it| at + it);
-                    let close = text[at..end].iter().rposition(|&b| b == b']').map_or(end, |it| at + it + 1);
-                    let open = at + text[at..close].iter().take_while(|&&b| b == b'[').count();
-                    let shut = close - text[open..close].iter().rev().take_while(|&&b| b == b']').count();
+                    let Some(table) = tail.split(|&b| b == b'\n' || b == b'#').next() else { break };
+                    let len = table.iter().rposition(|&b| b == b']').map_or(table.len(), |it| it + 1);
+                    let Some(bracketed) = table.get(..len) else { break };
+                    let close = at + len;
+                    let open = at + bracketed.iter().take_while(|&&b| b == b'[').count();
+                    let shut = close - bracketed.iter().rev().take_while(|&&b| b == b']').count();
                     runs.push((start, open as u32, Class::Punct));
                     if shut > open {
                         runs.push((open as u32, shut as u32, Class::Type));
@@ -139,7 +138,7 @@ impl Highlighter for Toml {
                     close
                 }
                 b'"' | b'\'' => {
-                    let triple = text[at..].starts_with(if byte == b'"' { b"\"\"\"" } else { b"'''" });
+                    let triple = tail.starts_with(if byte == b'"' { b"\"\"\"" } else { b"'''" });
                     let end = string_end(text, at, byte, triple);
                     run(runs, end, if key_side && !header { Class::Function } else { Class::Str })
                 }
@@ -163,16 +162,16 @@ impl Highlighter for Toml {
                     run(runs, at + 1, Class::Punct)
                 }
                 _ if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'+' => {
-                    let end = text[at..]
+                    let end = tail
                         .iter()
                         .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b':') || (b == b'.' && !key_side)))
                         .map_or(text.len(), |it| at + it);
-                    let word = &text[at..end];
+                    let Some(word) = text.get(at..end) else { break };
                     let class = if key_side {
                         Class::Function
                     } else if word == b"true" || word == b"false" {
                         Class::Keyword
-                    } else if word[0].is_ascii_digit() || word[0] == b'+' || word[0] == b'-' || word == b"inf" || word == b"nan" {
+                    } else if byte.is_ascii_digit() || byte == b'+' || byte == b'-' || word == b"inf" || word == b"nan" {
                         Class::Number
                     } else {
                         Class::Plain
@@ -188,15 +187,17 @@ impl Highlighter for Toml {
 }
 
 fn line_start(text: &[u8], at: usize) -> bool {
-    text[..at].iter().rev().take_while(|&&b| b != b'\n').all(|&b| b == b' ' || b == b'\t')
+    text.get(..at).is_some_and(|prefix| {
+        prefix.iter().rev().take_while(|&&b| b != b'\n').all(|&b| b == b' ' || b == b'\t')
+    })
 }
 
 /// Past the string opening at `at` with `quote` (`"` with escapes, `'` literal).
 fn string_end(text: &[u8], at: usize, quote: u8, triple: bool) -> usize {
     let open = if triple { 3 } else { 1 };
     let mut i = at + open;
-    while i < text.len() {
-        let b = text[i];
+    while let Some(tail) = text.get(i..) {
+        let Some(&b) = tail.first() else { break };
         if quote == b'"' && b == b'\\' {
             i += 2;
             continue;
@@ -204,7 +205,7 @@ fn string_end(text: &[u8], at: usize, quote: u8, triple: bool) -> usize {
         if !triple && b == b'\n' {
             return i;
         }
-        if b == quote && (!triple || text[i..].starts_with(&[quote; 3])) {
+        if b == quote && (!triple || tail.starts_with(&[quote; 3])) {
             return i + open;
         }
         i += 1;
@@ -215,7 +216,7 @@ fn string_end(text: &[u8], at: usize, quote: u8, triple: bool) -> usize {
 impl Classes {
     pub(crate) fn of(kind: &dyn Highlighter, text: &[u8]) -> Classes using alloc: Alloc<'_> {
         let mut classes = Classes { runs: Vec::new(), headers: Vec::new() };
-        kind.index(&text[..text.len().min(u32::MAX as usize)], &mut classes);
+        kind.index(text.get(..u32::MAX as usize).unwrap_or(text), &mut classes);
         classes
     }
 
@@ -244,11 +245,13 @@ impl Highlighter for Rust {
         let mut tokens: Vec<(u32, u32, TokenKind)> = Vec::new();
         let mut at = 0u32;
         for token in tokenize(source, FrontmatterAllowed::Yes, Cpu::BASELINE) {
-            let end = at + token.len;
+            let Some(end) = at.checked_add(token.len) else { break };
             tokens.push((at, end, token.kind));
             at = end;
         }
-        let next_significant = |from: usize| (from..tokens.len()).find(|&it| !trivia(tokens[it].2));
+        let next_significant = |from: usize| {
+            tokens.iter().enumerate().skip(from).find_map(|(i, token)| (!trivia(token.2)).then_some((i, token.2)))
+        };
         let mut attribute: Option<u32> = None;
         let mut macro_bang = usize::MAX;
         let mut after_fn = false;
@@ -256,8 +259,7 @@ impl Highlighter for Rust {
         let mut header = None;
         let mut statement = None;
         let mut item = false;
-        for i in 0..tokens.len() {
-            let (start, end, kind) = tokens[i];
+        for (i, &(start, end, kind)) in tokens.iter().enumerate() {
             if let Some(depth) = attribute.as_mut() {
                 if kind == TokenKind::OpenBracket {
                     *depth += 1;
@@ -284,10 +286,10 @@ impl Highlighter for Rust {
                 Class::Lifetime
             } else if kind == TokenKind::Pound {
                 let mut next = next_significant(i + 1);
-                if let Some(bang) = next.filter(|&it| tokens[it].2 == TokenKind::Bang) {
+                if let Some((bang, TokenKind::Bang)) = next {
                     next = next_significant(bang + 1);
                 }
-                if next.is_some_and(|it| tokens[it].2 == TokenKind::OpenBracket) {
+                if matches!(next, Some((_, TokenKind::OpenBracket))) {
                     attribute = Some(0);
                     Class::Attribute
                 } else {
@@ -296,15 +298,15 @@ impl Highlighter for Rust {
             } else if kind == TokenKind::Bang && i == macro_bang {
                 Class::Macro
             } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
-                let word = &source[start as usize..end as usize];
+                let Some(word) = source.get(start as usize..end as usize) else { break };
                 item |= kind == TokenKind::Ident && ITEMS.contains(&word);
                 let next = next_significant(i + 1);
-                let next_kind = next.map(|it| tokens[it].2);
+                let next_kind = next.map(|(_, kind)| kind);
                 // `name!` but not `name != x`: the `!` with no `=` right after it.
                 let bang = next_kind == Some(TokenKind::Bang)
-                    && next.is_some_and(|it| tokens.get(it + 1).is_none_or(|after| after.2 != TokenKind::Eq));
+                    && next.is_some_and(|(it, _)| tokens.get(it + 1).is_none_or(|after| after.2 != TokenKind::Eq));
                 let class = if bang {
-                    macro_bang = next.unwrap_or(usize::MAX);
+                    macro_bang = next.map_or(usize::MAX, |(it, _)| it);
                     Class::Macro
                 } else if KEYWORDS.contains(&word) {
                     Class::Keyword

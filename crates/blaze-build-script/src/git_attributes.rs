@@ -105,7 +105,7 @@ pub(crate) fn checkout_text_auto(index: &Index<'_>, work: &str, common: &str, fi
                 return Err(Refused::WorktreeDepth);
             }
             if slash >= shared {
-                let relative = join(&path[..slash], ".gitattributes");
+                let relative = join(path.get(..slash).ok_or(Refused::QuotedPath)?, ".gitattributes");
                 worktree_rules(index, work, &relative.0, nested, files, &mut bytes)?;
             }
         }
@@ -154,11 +154,11 @@ pub(crate) fn sets_text_auto(text: &[u8], file: AttributesFile) -> Result<bool, 
             line
         };
         let start = line.iter().position(|b| !blank(*b)).unwrap_or(line.len());
-        let line = &line[start..];
-        if line.is_empty() || line[0] == b'#' {
+        let line = line.get(start..).ok_or(Refused::AttributeNotBuilt(Attribute::Malformed))?;
+        if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
-        let (pattern, rest) = if line[0] == b'"' {
+        let (pattern, rest) = if line.starts_with(b"\"") {
             // A C-quoted pattern: a backslash takes the byte after it.
             let mut at = 1;
             loop {
@@ -169,24 +169,24 @@ pub(crate) fn sets_text_auto(text: &[u8], file: AttributesFile) -> Result<bool, 
                     Some(_) => at += 1,
                 }
             }
-            (&line[..=at], &line[at + 1..])
+            line.split_at_checked(at + 1).ok_or(Refused::AttributeNotBuilt(Attribute::BadQuoting))?
         } else {
             let end = line.iter().position(|b| blank(*b)).unwrap_or(line.len());
-            if line[..end].starts_with(b"[attr]") {
+            let parts = line.split_at_checked(end).ok_or(Refused::AttributeNotBuilt(Attribute::Malformed))?;
+            if parts.0.starts_with(b"[attr]") {
                 return refuse(Attribute::MacroDefinition);
             }
-            (&line[..end], &line[end..])
+            parts
         };
         for token in rest.split(|b| blank(*b)).filter(|token| !token.is_empty()) {
-            let (sign, body) = match token[0] {
-                b'-' | b'!' => (Some(token[0]), &token[1..]),
+            let (sign, body) = match token {
+                [byte @ (b'-' | b'!'), tail @ ..] => (Some(*byte), tail),
                 _ => (None, token),
             };
-            let (name, value) = match body.iter().position(|b| *b == b'=') {
-                Some(eq) => (&body[..eq], Some(&body[eq + 1..])),
-                None => (body, None),
-            };
-            if name.is_empty() || name[0] == b'-' || !name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
+            let mut fields = body.splitn(2, |b| *b == b'=');
+            let name = fields.next().ok_or(Refused::AttributeNotBuilt(Attribute::Malformed))?;
+            let value = fields.next();
+            if name.is_empty() || name.starts_with(b"-") || !name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
                 return refuse(Attribute::Malformed);
             }
             match name {
@@ -239,8 +239,7 @@ impl TextStats {
 pub(crate) fn text_stats(bytes: &[u8]) -> TextStats {
     let mut stats = TextStats::default();
     let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         at += 1;
         match byte {
             b'\r' => {

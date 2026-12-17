@@ -375,22 +375,19 @@ fn word(bytes: &[u8]) -> Option<u32> {
 /// `..` or empty part), held twice, or past [`MOST_TREE_FILES`], refused.
 pub fn check_files<'f>(files: &'f mut [StoredFile<'_>]) -> Result<(), &'f str> {
     files.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-    let mut fault: Option<usize> = None;
-    for at in 0..files.len() {
-        let name = files[at].name.as_str();
+    let mut previous = None;
+    for (at, file) in files.iter().enumerate() {
+        let name = file.name.as_str();
         if !crate::outputs::valid_output_name(name)
             || u32::try_from(name.len()).is_err()
             || at >= MOST_TREE_FILES
-            || (at > 0 && files[at - 1].name.as_str() == name)
+            || previous == Some(name)
         {
-            fault = Some(at);
-            break;
+            return Err(name);
         }
+        previous = Some(name);
     }
-    match fault {
-        Some(at) => Err(files[at].name.as_str()),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// The last `most` lines of `text`, each line as text (a line that is not UTF-8 named so).

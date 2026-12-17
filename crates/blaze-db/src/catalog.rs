@@ -728,11 +728,14 @@ fn verify_catalog_page(expected_pba: u64, block: &Block4K) -> Result<(PageRef, &
             reason: "catalog chunk length out of bounds",
         });
     }
-    let chunk = raw.get(CAT_HEADER_LEN..CAT_HEADER_LEN + chunk_len).ok_or(DbError::CorruptPage {
-        page: expected_pba,
-        reason: "catalog chunk slice out of bounds",
-    })?;
-    if raw[CAT_HEADER_LEN + chunk_len..BLOCK_SIZE - CAT_TRAILER_LEN].iter().any(|&b| b != 0) {
+    let (chunk, padding) = raw
+        .get(CAT_HEADER_LEN..BLOCK_SIZE - CAT_TRAILER_LEN)
+        .and_then(|payload| payload.split_at_checked(chunk_len))
+        .ok_or(DbError::CorruptPage {
+            page: expected_pba,
+            reason: "catalog chunk slice out of bounds",
+        })?;
+    if padding.iter().any(|&b| b != 0) {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero catalog padding" });
     }
     Ok((next, chunk))

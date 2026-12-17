@@ -31,14 +31,21 @@ use crate::visitor::FmtVisitor;
 /// Returns a name imported by a `use` declaration.
 /// E.g., returns `Ordering` for `core::cmp::Ordering` and `self` for `core::cmp::self`.
 pub(crate) fn path_to_imported_ident(path: &ast::Path) -> symbol::Ident {
-    path.segments.last().unwrap().ident
+    // Like UseTree::ident, retain the source span for a missing name.
+    path.segments.last().map_or_else(
+        || symbol::Ident::new(symbol::Symbol::new_static(""), path.span),
+        |segment| segment.ident,
+    )
 }
 
 /// Returns all but the last portion of the module path, except in the case of
 /// top-level modules (length 1), which remain unchanged. Used for Module-level
 /// imports_granularity.
 fn module_prefix(path: &[UseSegment]) -> &[UseSegment] {
-    &path[..(path.len() - 1).max(1)]
+    match path.split_last() {
+        Some((_, prefix)) if !prefix.is_empty() => prefix,
+        Some(_) | None => path,
+    }
 }
 
 impl<'a> FmtVisitor<'a> {
@@ -65,7 +72,7 @@ impl<'a> FmtVisitor<'a> {
                 // We have an excessive newline from the removed import.
                 if self.buffer.ends_with('\n') {
                     self.buffer.pop();
-                    self.line_number -= 1;
+                    self.line_number = self.line_number.saturating_sub(1);
                 }
                 self.last_pos = source!(self, span).hi();
             }
@@ -211,10 +218,12 @@ pub(crate) fn normalize_use_trees_with_granularity(
     context: &RewriteContext<'_>,
     use_trees: Vec<UseTree>,
     import_granularity: ImportGranularity,
-) -> Vec<UseTree> {
+) -> Option<Vec<UseTree>> {
     let merge_by = match import_granularity {
-        ImportGranularity::Item => return flatten_use_trees(context, use_trees, import_granularity),
-        ImportGranularity::Preserve => return use_trees,
+        ImportGranularity::Item => {
+            return Some(flatten_use_trees(context, use_trees, import_granularity));
+        }
+        ImportGranularity::Preserve => return Some(use_trees),
         ImportGranularity::Crate => SharedPrefix::Crate,
         ImportGranularity::Module => SharedPrefix::Module,
         ImportGranularity::One => SharedPrefix::One,
@@ -232,19 +241,19 @@ pub(crate) fn normalize_use_trees_with_granularity(
 
         let visibility = use_tree.visibility.as_ref().map(|v| format_visibility(context, v));
         for flattened in use_tree.flatten(import_granularity) {
-            if flattened.path.is_empty() {
+            let Some(first) = flattened.path.first() else {
                 groups.push((flattened, Vec::new()));
                 continue;
-            }
+            };
             let prefix = match merge_by {
-                SharedPrefix::Crate => &flattened.path[..1],
+                SharedPrefix::Crate => core::slice::from_ref(first),
                 SharedPrefix::Module => module_prefix(&flattened.path),
                 SharedPrefix::One => &[],
             };
             let key = (visibility.clone(), prefix.to_vec());
             match index.entry(key) {
                 Entry::Occupied(entry) => {
-                    groups[*entry.get()].1.push(flattened);
+                    groups.get_mut(*entry.get())?.1.push(flattened);
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(groups.len());
@@ -261,9 +270,9 @@ pub(crate) fn normalize_use_trees_with_granularity(
                     first = first.nest_trailing_self();
                 }
             } else {
-                first.merge_group(rest);
+                first.merge_group(rest)?;
             }
-            first
+            Some(first)
         })
         .collect()
 }
@@ -388,9 +397,9 @@ impl UseTree {
                 let hi = self.span.lo();
                 let span = mk_sp(lo, hi);
 
-                let allow_extend = if attrs.len() == 1 {
+                let allow_extend = if let [attr] = attrs.as_slice() {
                     let line_len = attr_str.len() + 1 + use_str.len();
-                    !attrs.first().unwrap().is_doc_comment()
+                    !attr.is_doc_comment()
                         && context.config.inline_attribute_width() >= line_len
                 } else {
                     false
@@ -527,16 +536,17 @@ impl UseTree {
                 // bypass the call to path_to_imported_ident which would get only the ident and
                 // lose the path root, e.g., `that` in `::that`.
                 // The span of `a.prefix` contains the leading colons.
+                let imported = path_to_imported_ident(&a.prefix);
                 let name = if a.prefix.segments.len() == 2 && leading_modsep {
                     context.snippet(a.prefix.span).to_owned()
                 } else {
-                    rewrite_ident(context, path_to_imported_ident(&a.prefix)).to_owned()
+                    rewrite_ident(context, imported).to_owned()
                 };
                 let alias = rename.and_then(|ident| {
                     if ident.name == sym::underscore_imports {
                         // for impl-only-use
                         Some("_".to_owned())
-                    } else if ident == path_to_imported_ident(&a.prefix) {
+                    } else if ident == imported {
                         None
                     } else {
                         Some(rewrite_ident(context, ident).to_owned())
@@ -561,7 +571,9 @@ impl UseTree {
 
     // Do the adjustments that rustfmt does elsewhere to use paths.
     pub(crate) fn normalize(mut self) -> UseTree {
-        let mut last = self.path.pop().expect("Empty use tree?");
+        let Some(mut last) = self.path.pop() else {
+            return self;
+        };
         if self.attrs.is_none() && self.visibility.is_some() {
             if matches!(&last.kind, UseSegmentKind::List(list) if list.is_empty())
                 || (self.path.is_empty() && matches!(last.kind, UseSegmentKind::Slf(None)))
@@ -608,20 +620,22 @@ impl UseTree {
     }
 
     fn flatten(mut self, import_granularity: ImportGranularity) -> Vec<UseTree> {
-        if self.path.is_empty() || self.contains_comment() {
+        if self.contains_comment() {
             return vec![self];
         }
-        let last = self.path.pop().unwrap();
+        let Some(last) = self.path.pop() else {
+            return vec![self];
+        };
         match last.kind {
             UseSegmentKind::List(list) => {
-                if list.len() == 1 && list[0].path.len() == 1 {
-                    if let UseSegmentKind::Slf(..) = list[0].path[0].kind {
+                if let [only] = list.as_slice() {
+                    if matches!(only.path.as_slice(), [UseSegment { kind: UseSegmentKind::Slf(_), .. }]) {
                         self.path.push(UseSegment {
                             kind: UseSegmentKind::List(list),
                             style_edition: last.style_edition,
                         });
                         return vec![self];
-                    };
+                    }
                 }
                 let prefix = &self.path;
                 let mut result = vec![];
@@ -662,7 +676,7 @@ impl UseTree {
     // The caller has already partitioned by visibility and the requested prefix.
     // Insert each remaining path once. A terminal node can also have descendants
     // (e.g. `a::b` and `a::b::c`), so it must retain both bindings.
-    fn merge_group(&mut self, rest: Vec<UseTree>) {
+    fn merge_group(&mut self, rest: Vec<UseTree>) -> Option<()> {
         #[derive(Default)]
         struct Node {
             terminal: bool,
@@ -671,8 +685,7 @@ impl UseTree {
             suffix: Vec<UseSegment>,
         }
 
-        let Some(first) = self.path.first() else { return };
-        let style_edition = first.style_edition;
+        let style_edition = self.path.first()?.style_edition;
         let mut nodes = vec![Node::default()];
         let mut edges: HashMap<(usize, &UseSegment), usize> = HashMap::new();
         for tree in core::iter::once(&*self).chain(&rest) {
@@ -681,24 +694,31 @@ impl UseTree {
                 // flatten preserves a singleton `{self as alias}`. In a merged
                 // list it is a sibling, and a unary branch restores its braces.
                 let segment = match &segment.kind {
-                    UseSegmentKind::List(list) if list.len() == 1 && list[0].path.len() == 1 => {
-                        &list[0].path[0]
-                    }
+                    UseSegmentKind::List(list) => match list.as_slice() {
+                        [only] => match only.path.as_slice() {
+                            [single] => single,
+                            [] | [_, _, ..] => segment,
+                        },
+                        [] | [_, _, ..] => segment,
+                    },
                     UseSegmentKind::Ident(..)
                     | UseSegmentKind::Slf(_)
                     | UseSegmentKind::Super(_)
                     | UseSegmentKind::Crate(_)
-                    | UseSegmentKind::Glob
-                    | UseSegmentKind::List(_) => segment,
+                    | UseSegmentKind::Glob => segment,
                 };
-                parent = *edges.entry((parent, segment)).or_insert_with(|| {
-                    let child = nodes.len();
-                    nodes.push(Node::default());
-                    nodes[parent].children.push((segment.clone(), child));
-                    child
-                });
+                parent = match edges.entry((parent, segment)) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let child = nodes.len();
+                        nodes.get_mut(parent)?.children.push((segment.clone(), child));
+                        nodes.push(Node::default());
+                        entry.insert(child);
+                        child
+                    }
+                };
             }
-            nodes[parent].terminal = true;
+            nodes.get_mut(parent)?.terminal = true;
         }
         drop(edges);
         for tree in rest {
@@ -711,9 +731,11 @@ impl UseTree {
         // sibling list only after all its descendants are complete.
         for parent in (0..nodes.len()).rev() {
             let mut list = Vec::new();
-            for (segment, child) in core::mem::take(&mut nodes[parent].children) {
-                let mut path = core::mem::take(&mut nodes[child].suffix);
-                if nodes[child].terminal && !path.is_empty() {
+            let children = core::mem::take(&mut nodes.get_mut(parent)?.children);
+            for (segment, child) in children {
+                let node = nodes.get_mut(child)?;
+                let mut path = core::mem::take(&mut node.suffix);
+                if node.terminal && !path.is_empty() {
                     list.push(UseTree::from_path(vec![segment.clone()], DUMMY_SP));
                 }
                 path.push(segment);
@@ -728,7 +750,7 @@ impl UseTree {
                     [UseSegment { kind: UseSegmentKind::Slf(_), .. }]
                 );
                 if !bare_self || parent == 0 {
-                    nodes[parent].suffix = core::mem::take(&mut only.path);
+                    nodes.get_mut(parent)?.suffix = core::mem::take(&mut only.path);
                     continue;
                 }
             }
@@ -737,10 +759,14 @@ impl UseTree {
             }
             list.sort();
             list.dedup();
-            nodes[parent].suffix.push(UseSegment { kind: UseSegmentKind::List(list), style_edition });
+            nodes.get_mut(parent)?.suffix.push(UseSegment {
+                kind: UseSegmentKind::List(list),
+                style_edition,
+            });
         }
-        self.path = core::mem::take(&mut nodes[0].suffix);
+        self.path = core::mem::take(&mut nodes.first_mut()?.suffix);
         self.path.reverse();
+        Some(())
     }
 
     /// If this tree ends in `::self`, rewrite it to `::{self}`.
@@ -750,7 +776,9 @@ impl UseTree {
             ..
         }) = self.path.last()
         {
-            let self_segment = self.path.pop().unwrap();
+            let Some(self_segment) = self.path.pop() else {
+                return self;
+            };
             let style_edition = self_segment.style_edition;
             let kind = UseSegmentKind::List(vec![UseTree::from_path(vec![self_segment], DUMMY_SP)]);
             self.path.push(UseSegment {

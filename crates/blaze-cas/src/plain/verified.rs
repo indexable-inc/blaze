@@ -9,10 +9,11 @@
 //!   another wrote it in this boot (the page cache holds what a write handed it, and a process
 //!   crash loses none of it), or an open of this boot checked it in full and recorded the
 //!   boot by a flip, or a fetch of this boot checked its statement and digest before writing
-//!   it and adopted it with this boot. No byte is read for it.
+//!   it and adopted it with this boot. Only the index spans need checking.
 //! - [`ProofKind::Sealed`]: a segment of an earlier boot its row names sealed: a barrier
 //!   covered its file before the flip that said so (the exit tail, store-next.md), so the
-//!   generation that names it is proof its bytes reached the media first. No byte is read.
+//!   generation that names it is proof its bytes reached the media first. As with a
+//!   recorded segment, the index spans still have to fit the mapping.
 //! - [`Verified::check`]: a segment of an earlier boot not sealed, checked in full once (its length, its
 //!   layout, the BLAKE3 digest of every byte, the digest, namespace and count its row names),
 //!   consuming the [`Unverified`]. The open's next flip records the boot, so no later process
@@ -125,6 +126,13 @@ impl Unverified {
     }
 
     pub(crate) fn length_error(&self, kind: ProofKind) -> StoreError {
+        if self.len() == self.seg.file_len() {
+            return StoreError::Layout {
+                segment: SegmentId(self.seg.digest),
+                what: "invalid index or record placement in the mapped segment",
+                at: self.seg.index_at,
+            };
+        }
         let what = match kind {
             ProofKind::Sealed => "it is sealed, and its file's length is not the one its generation names",
             ProofKind::Recorded | ProofKind::Check => "its file's length is not the one its generation names",
@@ -186,10 +194,21 @@ impl Verified {
         Self { seg: it.seg, file: it.file, map: it.map, boot }
     }
 
-    /// The generation proves this file only if its length matches and the row
-    /// records a known current boot or a local seal. Otherwise return it unread.
+    /// The generation proves this file only if its length matches, index spans fit
+    /// the mapping and the row records a known current boot or a local seal.
     pub(crate) fn from_row(it: Unverified, boot: Boot) -> Result<Verified, Unverified> {
         if boot.proof(&it.seg) == ProofKind::Check || it.len() != it.seg.file_len() {
+            return Err(it);
+        }
+        // A same-length file can have a rotted offset. Reject framing and index
+        // bytes as payloads before lending the mapping. Scrub checks the CRC.
+        let bytes = it.map.bytes();
+        let run = it.seg.run(bytes);
+        if run.len() / ENTRY != it.seg.count.widen_to::<usize>() || run.chunks_exact(ENTRY).any(|row| {
+            let Ok(entry) = Entry::decode(row) else { return true };
+            // A 40-bit place in units of ALIGN plus a u32 length fits in u64.
+            entry.at < HEADER as u64 || entry.at + u64::from(entry.len) > it.seg.index_at
+        }) {
             return Err(it);
         }
         Ok(Self::from_proof(it, boot))
@@ -218,7 +237,7 @@ impl Verified {
             let why = it.length_error(ProofKind::Check);
             return Err((it.seg, it.file, why));
         }
-        checks.full += 1;
+        checks.full = checks.full.saturating_add(1);
         let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
             (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count
                 && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == it.seg.temperature)

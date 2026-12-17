@@ -1,7 +1,5 @@
 // Follows `src/tools/rustfmt/src/types.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use core::ops::Deref;
-
 use crate::ast::{self, FnRetTy, Mutability, Term};
 use crate::span::{BytePos, Pos, Span, symbol::kw};
 use blaze_trace::debug;
@@ -1114,7 +1112,7 @@ fn join_bounds_inner(
     need_indent: bool,
     force_newline: bool,
 ) -> RewriteResult {
-    debug_assert!(!items.is_empty());
+    let first = items.first().unknown_error()?;
 
     let generic_bounds_in_order = is_generic_bounds_in_order(items);
     let is_bound_extendable = |s: &str, b: &ast::GenericBound| match b {
@@ -1128,19 +1126,12 @@ fn join_bounds_inner(
     let is_item_with_multi_items_array = |item: &ast::GenericBound| match item {
         ast::GenericBound::Trait(poly_trait_ref, ..) => {
             let segments = &poly_trait_ref.trait_ref.path.segments;
-            if segments.len() > 1 {
-                true
-            } else {
-                if let Some(args_in) = &segments[0].args {
-                    matches!(
-                        args_in.deref(),
-                        ast::GenericArgs::AngleBracketed(bracket_args)
-                            if bracket_args.args.len() > 1
-                    )
-                } else {
-                    false
-                }
-            }
+            segments.len() > 1
+                || matches!(
+                    segments.first().and_then(|segment| segment.args.as_deref()),
+                    Some(ast::GenericArgs::AngleBracketed(bracket_args))
+                        if bracket_args.args.len() > 1
+                )
         }
         ast::GenericBound::Use(args, _) => args.len() > 1,
         ast::GenericBound::Outlives(..) => false,
@@ -1149,19 +1140,18 @@ fn join_bounds_inner(
     let result = items.iter().enumerate().try_fold(
         (String::new(), None, false),
         |(strs, prev_trailing_span, prev_extendable), (i, item)| {
-            let trailing_span = if i < items.len() - 1 {
+            let trailing_span = items.get(i + 1).map(|next| {
                 let hi = context
                     .snippet_provider
-                    .span_before(mk_sp(items[i + 1].span().lo(), item.span().hi()), "+");
+                    .span_before(mk_sp(next.span().lo(), item.span().hi()), "+");
 
-                Some(mk_sp(item.span().hi(), hi))
-            } else {
-                None
-            };
-            let (leading_span, has_leading_comment) = if i > 0 {
+                mk_sp(item.span().hi(), hi)
+            });
+            let previous = i.checked_sub(1).and_then(|index| items.get(index));
+            let (leading_span, has_leading_comment) = if let Some(previous) = previous {
                 let lo = context
                     .snippet_provider
-                    .span_after(mk_sp(items[i - 1].span().hi(), item.span().lo()), "+");
+                    .span_after(mk_sp(previous.span().hi(), item.span().lo()), "+");
 
                 let span = mk_sp(lo, item.span().lo());
 
@@ -1255,7 +1245,7 @@ fn join_bounds_inner(
         _ if (!result.0.contains('\n') && result.0.len() <= shape.width) => false,
         _ if items.len() > 1 => true,
         StyleEdition::Edition2024 | StyleEdition::Edition2027 => {
-            is_item_with_multi_items_array(&items[0])
+            is_item_with_multi_items_array(first)
         }
     };
 

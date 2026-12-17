@@ -125,16 +125,15 @@ impl OwnedPins<'_> {
 /// The `<string>` value after `<key>key</key>` in a plist's text.
 fn plist_string<'t>(plist: &'t str, key: &'static str) -> Result<&'t str, UserlandError<'t>> {
     let no_key = UserlandError::NoKey { key };
-    let mut at = 0usize;
+    let mut remaining = plist;
     loop {
-        let found = plist.get(at..).and_then(|rest| rest.find("<key>")).ok_or(no_key)? + at;
-        let rest = &plist[found + "<key>".len()..];
-        at = found + "<key>".len();
+        let (_, rest) = remaining.split_once("<key>").ok_or(no_key)?;
+        remaining = rest;
         let Some(name) = rest.strip_prefix(key) else { continue };
         let Some(after) = name.strip_prefix("</key>") else { continue };
         let value = after.trim_start().strip_prefix("<string>").ok_or(no_key)?;
-        let end = value.find("</string>").ok_or(no_key)?;
-        return Ok(&value[..end]);
+        let (text, _) = value.split_once("</string>").ok_or(no_key)?;
+        return Ok(text);
     }
 }
 

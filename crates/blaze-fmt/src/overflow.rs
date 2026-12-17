@@ -371,7 +371,7 @@ impl<'a> Context<'a> {
 
         // 1 = "(" or ")"
         let one_line_shape = shape
-            .offset_left_opt(last_line_width(ident, context.config.tab_spaces()) + 1)
+            .offset_left_opt(last_line_width(ident, context.config.tab_spaces()).saturating_add(1))
             .and_then(|shape| shape.sub_width_opt(1))
             .unwrap_or(Shape { width: 0, ..shape });
         let nested_shape = shape_from_indent_style(context, shape, used_width + 2, used_width + 1);
@@ -448,9 +448,7 @@ impl<'a> Context<'a> {
         };
 
         if let Some(rewrite) = rewrite {
-            // splitn(2, *).next().unwrap() is always safe.
-            let rewrite_first_line = Ok(rewrite.splitn(2, '\n').next().unwrap().to_owned());
-            last_list_item.item = rewrite_first_line;
+            last_list_item.item = Ok(rewrite.split('\n').next()?.to_owned());
             Some(rewrite)
         } else {
             None
@@ -466,12 +464,12 @@ impl<'a> Context<'a> {
         )
     }
 
-    fn try_overflow_last_item(&self, list_items: &mut Vec<ListItem>) -> DefinitiveListTactic {
+    fn try_overflow_last_item(&self, list_items: &mut [ListItem]) -> DefinitiveListTactic {
         // 1 = "("
-        let combine_arg_with_callee = self.items.len() == 1
-            && self.items[0].is_expr()
-            && !self.items[0].has_attrs()
-            && self.ident.len() < self.context.config.tab_spaces();
+        let combine_arg_with_callee = matches!(
+            self.items.as_slice(),
+            [item] if item.is_expr() && !item.has_attrs()
+        ) && self.ident.len() < self.context.config.tab_spaces();
         let overflow_last = combine_arg_with_callee || can_be_overflowed(self.context, &self.items);
 
         // Replace the last item with its first line to see if it fits with
@@ -512,10 +510,7 @@ impl<'a> Context<'a> {
                 self.item_max_width,
             )
             .and_then(|arg_shape| {
-                self.rewrite_last_item_with_overflow(
-                    &mut list_items[self.items.len() - 1],
-                    arg_shape,
-                )
+                self.rewrite_last_item_with_overflow(list_items.last_mut()?, arg_shape)
             });
             self.context.force_one_line_chain.replace(old_value);
             result
@@ -523,12 +518,10 @@ impl<'a> Context<'a> {
             None
         };
 
-        let mut tactic = definitive_tactic(
-            &*list_items,
-            ListTactic::LimitedHorizontalVertical(self.item_max_width),
-            Separator::Comma,
-            self.one_line_width,
-        );
+        let mut tactic = self.default_tactic(list_items);
+        let Some(last) = list_items.last_mut() else {
+            return tactic;
+        };
 
         // Replace the stub with the full overflowing last argument if the rewrite
         // succeeded and its first line fits with the other arguments.
@@ -549,16 +542,16 @@ impl<'a> Context<'a> {
                         .and_then(|last_item| last_item.rewrite(self.context, self.nested_shape));
                     let no_newline = rw.as_ref().map_or(false, |s| !s.contains('\n'));
                     if no_newline {
-                        list_items[self.items.len() - 1].item = rw.unknown_error();
+                        last.item = rw.unknown_error();
                     } else {
-                        list_items[self.items.len() - 1].item = Ok(overflowed.to_owned());
+                        last.item = Ok(overflowed.to_owned());
                     }
                 } else {
-                    list_items[self.items.len() - 1].item = Ok(overflowed.to_owned());
+                    last.item = Ok(overflowed.to_owned());
                 }
             }
             (true, DefinitiveListTactic::Horizontal, placeholder @ Some(..)) => {
-                list_items[self.items.len() - 1].item = placeholder.unknown_error();
+                last.item = placeholder.unknown_error();
             }
             (false, ..)
             | (true, _, None)
@@ -569,10 +562,7 @@ impl<'a> Context<'a> {
                 | DefinitiveListTactic::SpecialMacro(_),
                 Some(_),
             ) => {
-                if self.items.is_empty() {
-                    return tactic;
-                }
-                list_items[self.items.len() - 1].item = self
+                last.item = self
                     .items
                     .last()
                     .and_then(|last_item| last_item.rewrite(self.context, self.nested_shape))
@@ -583,9 +573,9 @@ impl<'a> Context<'a> {
                 // `self.one_line_width == 0` means vertical layout is forced.
                 if self.items.len() == 1
                     && self.one_line_width != 0
-                    && !list_items[0].has_comment()
-                    && !list_items[0].inner_as_ref().contains('\n')
-                    && crate::lists::total_item_width(&list_items[0]) <= self.one_line_width
+                    && !last.has_comment()
+                    && !last.inner_as_ref().contains('\n')
+                    && crate::lists::total_item_width(last) <= self.one_line_width
                 {
                     tactic = DefinitiveListTactic::Horizontal;
                 } else {
@@ -595,23 +585,19 @@ impl<'a> Context<'a> {
                         if let Some((all_simple, num_args_before)) =
                             maybe_get_args_offset(self.ident, &self.items, &self.context.config)
                         {
-                            let one_line = all_simple
-                                && definitive_tactic(
-                                    &list_items[..num_args_before],
+                            let fits = |items: &[ListItem]| {
+                                definitive_tactic(
+                                    items,
                                     ListTactic::HorizontalVertical,
                                     Separator::Comma,
                                     self.nested_shape.width,
                                 ) == DefinitiveListTactic::Horizontal
-                                && definitive_tactic(
-                                    &list_items[num_args_before + 1..],
-                                    ListTactic::HorizontalVertical,
-                                    Separator::Comma,
-                                    self.nested_shape.width,
-                                ) == DefinitiveListTactic::Horizontal;
-
-                            if one_line {
-                                tactic = DefinitiveListTactic::SpecialMacro(num_args_before);
                             };
+                            if all_simple && args_around_format(list_items, num_args_before)
+                                .is_some_and(|(before, after)| fits(before) && fits(after))
+                            {
+                                tactic = DefinitiveListTactic::SpecialMacro(num_args_before);
+                            }
                         } else if is_every_expr_simple(&self.items)
                             && no_long_items(
                                 list_items,
@@ -812,6 +798,12 @@ fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) 
         .all(|item| item.inner_as_ref().len() <= short_array_element_width_threshold)
 }
 
+fn args_around_format<T>(args: &[T], offset: usize) -> Option<(&[T], &[T])> {
+    let (before, rest) = args.split_at_checked(offset)?;
+    let (_, after) = rest.split_first()?;
+    Some((before, after))
+}
+
 /// In case special-case style is required, returns an offset from which we start horizontal layout.
 pub(crate) fn maybe_get_args_offset(
     callee_str: &str,
@@ -823,9 +815,8 @@ pub(crate) fn maybe_get_args_offset(
         .special_cases(config)
         .find(|&&(s, _)| s == callee_str)
     {
-        let all_simple = args.len() > num_args_before
-            && is_every_expr_simple(&args[0..num_args_before])
-            && is_every_expr_simple(&args[num_args_before + 1..]);
+        let all_simple = args_around_format(args, num_args_before)
+            .is_some_and(|(before, after)| is_every_expr_simple(before) && is_every_expr_simple(after));
 
         Some((all_simple, num_args_before))
     } else {

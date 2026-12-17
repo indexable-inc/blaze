@@ -41,7 +41,10 @@ fn names_files(args: &[String]) -> bool {
 
 /// Keep the separator at the start of the second slice when present.
 fn split_args(args: &[String]) -> (&[String], &[String]) {
-    args.split_at(args.iter().position(|word| word == "--").unwrap_or(args.len()))
+    args.iter()
+        .position(|word| word == "--")
+        .and_then(|at| args.split_at_checked(at))
+        .unwrap_or((args, &[]))
 }
 
 fn is_file(word: &str) -> bool {
@@ -136,13 +139,16 @@ impl Packages {
 
     /// The members of the workspace `manifest` is in, each workspace read once, in `alloc`.
     fn members(&mut self, manifest: &Path, alloc: Alloc<'_>) -> Result<&Members, FmtError> {
-        if let Some(root) = self.roots.get(manifest) {
-            return Ok(&self.read[root]);
-        }
         let workspace_error = |error| FmtError::Workspace {
             manifest: manifest.to_owned(),
             error,
         };
+        if let Some(root) = self.roots.get(manifest) {
+            return self.read.get(root).ok_or_else(|| workspace_error(workspace::WorkspaceError::Layout {
+                manifest: manifest.to_owned(),
+                message: format!("missing cached workspace at {}", root.display()),
+            }));
+        }
         let (root, packages) = workspace::read(manifest, alloc).map_err(workspace_error)?;
         let mut members = Members::default();
         let io_at = |path: PathBuf, error| workspace_error(workspace::WorkspaceError::Io { path, error });

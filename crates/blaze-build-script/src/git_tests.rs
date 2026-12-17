@@ -501,6 +501,10 @@ fn author_and_committer_dates_and_date_flag_formats() {
         ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Y%m%d"]).unwrap(),
         "20261202\n"
     );
+    assert_eq!(
+        ask(&mut mem, "", &["show", "--no-patch", "--format=é%ad!", "--date=format:年%Y月%m日"]).unwrap(),
+        "é年2026月12日!\n"
+    );
     // Reverse flag order and `HEAD` argument, plus `--date <val>` two-arg form.
     assert_eq!(
         ask(&mut mem, "", &["show", "--date=short", "--no-patch", "--format=%ad", "HEAD"]).unwrap(),

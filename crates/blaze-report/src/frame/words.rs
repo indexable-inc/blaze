@@ -860,33 +860,32 @@ pub fn say_into(
     Ok(wording.name)
 }
 
-fn argument(body: &str, count: usize) -> Option<usize> {
+fn argument(body: &str) -> Option<(usize, &str)> {
     let [digit @ b'0'..=b'9', b'}', ..] = body.as_bytes() else { return None };
     let index = usize::from(*digit - b'0');
-    (index < count).then_some(index)
+    Some((index, body.get(2..)?))
 }
 
 /// `template` with each `{n}` the `n`th of `args` as words and each `{code:n}` as code (set
 /// in backticks, which the frame draws as code); any other `{` is itself.
 pub fn fill(out: &mut impl Put, template: &str, args: &[&str]) {
     let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.str(&rest[..open]);
-        let after = &rest[open + 1..];
+    while let Some((before, after)) = rest.split_once('{') {
+        out.str(before);
         let (code, body) = match after.strip_prefix("code:") {
             Some(body) => (true, body),
             None => (false, after),
         };
-        match argument(body, args.len()) {
-            Some(index) => {
+        match argument(body).and_then(|(index, tail)| args.get(index).map(|&arg| (arg, tail))) {
+            Some((arg, tail)) => {
                 if code {
                     out.char('`');
                 }
-                out.str(args[index]);
+                out.str(arg);
                 if code {
                     out.char('`');
                 }
-                rest = &body[2..];
+                rest = tail;
             }
             None => {
                 out.char('{');
@@ -900,9 +899,11 @@ pub fn fill(out: &mut impl Put, template: &str, args: &[&str]) {
 /// [`fill`] over typed arguments into any writer: a [`Arg::Count`] is drawn in decimal, a
 /// `{code:n}` set in backticks. The one filler of a finding's words ([`crate::finding`]).
 pub fn fill_args(out: &mut dyn core::fmt::Write, template: &str, args: &[Arg<'_>]) -> core::fmt::Result {
-    fill_with(out, template, args.len(), &mut |n: usize, out: &mut dyn core::fmt::Write| match args[n] {
-        Arg::Text(text) => out.write_str(text),
-        Arg::Count(count) => write!(out, "{count}"),
+    fill_with(out, template, args.len(), &mut |n: usize, out: &mut dyn core::fmt::Write| {
+        match *args.get(n).ok_or(core::fmt::Error)? {
+            Arg::Text(text) => out.write_str(text),
+            Arg::Count(count) => write!(out, "{count}"),
+        }
     })
 }
 
@@ -916,15 +917,14 @@ pub fn fill_with(
     arg: &mut dyn FnMut(usize, &mut dyn core::fmt::Write) -> core::fmt::Result,
 ) -> core::fmt::Result {
     let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.write_str(&rest[..open])?;
-        let after = &rest[open + 1..];
+    while let Some((before, after)) = rest.split_once('{') {
+        out.write_str(before)?;
         let (code, body) = match after.strip_prefix("code:") {
             Some(body) => (true, body),
             None => (false, after),
         };
-        match argument(body, args) {
-            Some(index) => {
+        match argument(body).filter(|&(index, _)| index < args) {
+            Some((index, tail)) => {
                 if code {
                     out.write_char('`')?;
                 }
@@ -932,7 +932,7 @@ pub fn fill_with(
                 if code {
                     out.write_char('`')?;
                 }
-                rest = &body[2..];
+                rest = tail;
             }
             None => {
                 out.write_char('{')?;

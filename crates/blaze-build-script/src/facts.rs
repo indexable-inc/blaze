@@ -193,8 +193,7 @@ fn rustc_print_target_features_args<'s>(args: &[&'s str]) -> Option<Option<&'s s
     let mut saw_print = false;
     let mut target: Option<&'s str> = None;
     let mut i = 0;
-    while i < args.len() {
-        let arg = args[i];
+    while let Some(&arg) = args.get(i) {
         if arg == "--print=target-features" {
             if saw_print {
                 return None;

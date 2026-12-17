@@ -400,20 +400,13 @@ pub(crate) fn render_planted(
 fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant: Plant) using alloc: Alloc<'_> {
     // Source order: by file, then where the primary span starts, then as given.
     let mut order = Vec::with_capacity(input.findings.len());
-    for at in 0..input.findings.len() {
-        order.push(at as u32);
-    }
-    order.sort_unstable_by_key(|&at| {
-        let finding = &input.findings[at as usize];
-        (finding.file, finding.primary.start, finding.primary.end, at)
-    });
+    order.extend_from_iter(input.findings.iter().enumerate());
+    order.sort_unstable_by_key(|&(at, finding)| (finding.file, finding.primary.start, finding.primary.end, at));
     match caps.form {
         Form::Lines => {
             let mut file = None;
             let mut position = Position::START;
-            for &at in order.iter() {
-                let finding_idx = at as usize;
-                let finding = &input.findings[finding_idx];
+            for &(finding_idx, finding) in order.iter() {
                 if file != Some(finding.file) {
                     file = Some(finding.file);
                     position = Position::START;
@@ -447,7 +440,7 @@ fn check(input: &Input<'_>) -> Result<(), FrameError> {
         let ranges = core::iter::once((finding.primary.start, finding.primary.end))
             .chain(finding.secondary.iter().map(|it| (it.start, it.end)))
             .chain(finding.fix.iter().map(|it| (it.start, it.end)))
-            .chain(finding.fix.windows(2).map(|pair| (pair[0].end, pair[1].start)))
+            .chain(finding.fix.iter().zip(finding.fix.iter().skip(1)).map(|(prev, next)| (prev.end, next.start)))
             .chain(finding.item.map(|it| (it, it)));
         for (start, end) in ranges {
             if start > end || end as usize > len {
@@ -472,7 +465,7 @@ impl Position {
     fn advance(&mut self, text: &[u8], byte: u32) -> (u32, u32) {
         let end = (byte as usize).min(text.len());
         while self.at < end {
-            let first = text[self.at];
+            let Some(&first) = text.get(self.at) else { break };
             if first == b'\n' {
                 self.line = self.line.saturating_add(1);
                 self.col = 1;
@@ -500,7 +493,7 @@ pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
 
 /// `path:line:col: level[rule]: message`, every control a stand-in.
 fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>, position: &mut Position) {
-    let source = &input.sources[finding.file as usize];
+    let Some(source) = input.sources.get(finding.file as usize) else { return };
     let (line, col) = position.advance(source.text, finding.primary.start);
     let line = line.saturating_add(source.first_line);
     let mut pen = Pen::new(out, Caps::LINES);
@@ -701,8 +694,7 @@ fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: 
         pen.put(punctuation, ":", 1);
         return;
     }
-    while label.len() >= width {
-        let (line, rest) = label.split_at(width);
+    while let Some((line, rest)) = label.split_at_checked(width) {
         pen.put(style, line, width as u32);
         pen.end();
         label = rest;
@@ -785,24 +777,24 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
     if let Some(e) = fix {
         let bad = HelpError::NotOneLine { start: e.start, end: e.end, len: text.len() };
         let (s, x) = (e.start as usize, e.end as usize);
-        if s > x || x > text.len() || text[s..x].contains(&b'\n') {
+        if text.get(s..x).ok_or(bad)?.contains(&b'\n') {
             return Err(bad);
         }
-        let first = text[..s].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let last = text[x..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
-        let number = (text[..s].iter().filter(|&&b| b == b'\n').count() as u32).saturating_add(1);
-        let line = core::str::from_utf8(&text[first..last]).map_err(|_| HelpError::NotText { line: number })?;
-        let (before, after) = (s - first, x - first);
-        if !line.is_char_boundary(before) || !line.is_char_boundary(after) {
-            return Err(HelpError::NotText { line: number });
-        }
-        lines = Some((number, line, before, after, e.insert));
+        let prefix = text.get(..s).ok_or(bad)?;
+        let first = prefix.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let last = text.get(x..).ok_or(bad)?.iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
+        let number = (prefix.iter().filter(|&&b| b == b'\n').count() as u32).saturating_add(1);
+        let invalid = HelpError::NotText { line: number };
+        let line = core::str::from_utf8(text.get(first..last).ok_or(bad)?).map_err(|_| invalid)?;
+        let (before, rest) = line.split_at_checked(s - first).ok_or(invalid)?;
+        let (removed, after) = rest.split_at_checked(x - s).ok_or(invalid)?;
+        lines = Some((number, before, removed, after, e.insert));
     }
     let mut pen = Pen::new(out, caps);
     command_label(&mut pen, "help", Ink::Note, Style::PLAIN);
     pen.prose(words, Style::PLAIN, Style::BOLD, u32::from(pen.cols != 0));
     pen.end();
-    if let Some((number, line, before, after, insert)) = lines {
+    if let Some((number, before, removed, after, insert)) = lines {
         let mut digits = [0u8; 10];
         let mut n = number;
         let mut at = digits.len();
@@ -815,14 +807,14 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
             }
         }
         let number = core::str::from_utf8(&digits[at..]).unwrap_or("?");
-        for (sign, ink, middle) in [("-", Ink::Error, &line[before..after]), ("+", Ink::Note, insert)] {
+        for (sign, ink, middle) in [("-", Ink::Error, removed), ("+", Ink::Note, insert)] {
             pen.put(Style::DIM, number, number.len() as u32);
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, " ", 1);
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, sign, 1);
             pen.put(Style::PLAIN, " ", 1);
-            pen.safe(Style::PLAIN, &line[..before]);
+            pen.safe(Style::PLAIN, before);
             pen.safe(Style { fg: ink.colour(), ..Style::PLAIN }, middle);
-            pen.safe(Style::PLAIN, &line[after..]);
+            pen.safe(Style::PLAIN, after);
             pen.end();
         }
     }
@@ -1220,9 +1212,9 @@ pub(crate) fn fix_box_into(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Cap
                     pen.safe(Style::PLAIN, line);
                     pen.end();
                 }
-            } else if opt.code_lines.len() == 1 {
+            } else if let [line] = opt.code_lines {
                 pen.out.str(": ");
-                pen.safe(Style::PLAIN, opt.code_lines[0]);
+                pen.safe(Style::PLAIN, line);
                 pen.end();
             } else {
                 pen.out.str(":");

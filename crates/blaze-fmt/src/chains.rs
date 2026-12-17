@@ -84,7 +84,7 @@ pub(crate) fn rewrite_chain(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    let chain = Chain::from_ast(expr, context);
+    let chain = Chain::from_ast(expr, context).unknown_error()?;
     debug!("rewrite_chain {:?} {:?}", chain, shape);
 
     // If this is just an expression with some `?`s, then format it trivially and
@@ -202,7 +202,7 @@ impl<'a> ChainItemKind<'a> {
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
                         types,
-                        Cow::Borrowed(&call.args[..]),
+                        Cow::Borrowed(call.args.as_slice()),
                     );
                     (kind, Cow::Borrowed(&call.receiver), expr_span.hi())
                 }
@@ -373,7 +373,7 @@ struct Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
-    fn from_ast(expr: &'a ast::Expr, context: &RewriteContext<'_>) -> Chain<'a> {
+    fn from_ast(expr: &'a ast::Expr, context: &RewriteContext<'_>) -> Option<Chain<'a>> {
         // Un-parse the expression tree into ChainItems
         let mut rev_children = vec![];
         let mut sub_tries = 0;
@@ -423,17 +423,7 @@ impl<'a> Chain<'a> {
         }
 
         fn is_post_comment(s: &str) -> bool {
-            let comment_start_index = s.chars().position(|c| c == '/');
-            if comment_start_index.is_none() {
-                return false;
-            }
-
-            let newline_index = s.chars().position(|c| c == '\n');
-            if newline_index.is_none() {
-                return true;
-            }
-
-            comment_start_index.unwrap() < newline_index.unwrap()
+            s.split('\n').next().is_some_and(|line| line.contains('/'))
         }
 
         fn handle_post_comment<'a>(
@@ -461,7 +451,7 @@ impl<'a> Chain<'a> {
             }
         }
 
-        let parent = rev_children.pop().unwrap();
+        let parent = rev_children.pop()?;
         let mut children = vec![];
         let mut prev_span_end = parent.span.hi();
         let mut iter = rev_children.into_iter().rev().peekable();
@@ -502,12 +492,12 @@ impl<'a> Chain<'a> {
             children.push(chain_item);
 
             // Post-comment
-            if !handle_comment || iter.peek().is_none() {
+            if !handle_comment {
                 continue;
             }
 
-            let next_lo = iter.peek().unwrap().span.lo();
-            let post_comment_span = mk_sp(prev_span_end, next_lo);
+            let Some(next) = iter.peek() else { break };
+            let post_comment_span = mk_sp(prev_span_end, next.span.lo());
             let post_comment_snippet = context.snippet(post_comment_span);
             handle_post_comment(
                 post_comment_span,
@@ -517,7 +507,7 @@ impl<'a> Chain<'a> {
             );
         }
 
-        Chain { parent, children }
+        Some(Chain { parent, children })
     }
 
     fn convert_try(expr: Cow<'a, ast::Expr>, context: &RewriteContext<'_>) -> Cow<'a, ast::Expr> {
@@ -613,9 +603,8 @@ impl<'a> ChainFormatter<'a> {
     }
 
     fn pure_root(&mut self) -> Option<String> {
-        if self.children.is_empty() {
-            assert_eq!(self.rewrites.len(), 1);
-            Some(self.rewrites.pop().unwrap())
+        if self.children.is_empty() && self.rewrites.len() == 1 {
+            self.rewrites.pop()
         } else {
             None
         }
@@ -626,7 +615,8 @@ impl<'a> ChainFormatter<'a> {
         context: &RewriteContext<'_>,
         child_shape: Shape,
     ) -> Result<(), RewriteError> {
-        for item in &self.children[..self.children.len() - 1] {
+        let (_, preceding) = self.children.split_last().unknown_error()?;
+        for item in preceding {
             let rewrite = item.rewrite_result(context, child_shape)?;
             self.rewrites.push(rewrite);
         }
@@ -673,8 +663,9 @@ impl<'a> ChainFormatter<'a> {
         child_shape: Shape,
     ) -> Result<(), RewriteError> {
         let last = self.children.last().unknown_error()?;
-        let extendable = may_extend && last_line_extendable(&self.rewrites[0]);
-        let prev_last_line_width = last_line_width(&self.rewrites[0], context.config.tab_spaces());
+        let root = self.rewrites.first().unknown_error()?;
+        let extendable = may_extend && last_line_extendable(root);
+        let prev_last_line_width = last_line_width(root, context.config.tab_spaces());
 
         // Total of all items excluding the last.
         let almost_total = if extendable {
@@ -684,7 +675,8 @@ impl<'a> ChainFormatter<'a> {
                 .iter()
                 .map(|rw| utils::unicode_str_width(rw))
                 .sum()
-        } + last.tries;
+        }
+        .saturating_add(last.tries);
         let one_line_budget = if self.child_count == 1 {
             shape.width
         } else {
@@ -695,12 +687,13 @@ impl<'a> ChainFormatter<'a> {
         let all_in_one_line = !self.children.iter().any(ChainItem::is_comment)
             && self.rewrites.iter().all(|s| !s.contains('\n'))
             && one_line_budget > 0;
+        let overhead = shape.rhs_overhead(context.config).saturating_add(last.tries);
         let last_shape = if all_in_one_line {
             shape.sub_width(last.tries, last.span)?
         } else if extendable {
             child_shape.sub_width(last.tries, last.span)?
         } else {
-            child_shape.sub_width(shape.rhs_overhead(context.config) + last.tries, last.span)?
+            child_shape.sub_width(overhead, last.span)?
         };
 
         let mut last_subexpr_str = None;
@@ -730,10 +723,7 @@ impl<'a> ChainFormatter<'a> {
                         // layout, just by looking at the overflowed rewrite. Now we rewrite the
                         // last child on its own line, and compare two rewrites to choose which is
                         // better.
-                        let last_shape = child_shape.sub_width(
-                            shape.rhs_overhead(context.config) + last.tries,
-                            last.span,
-                        )?;
+                        let last_shape = child_shape.sub_width(overhead, last.span)?;
                         match last.rewrite_result(context, last_shape) {
                             Ok(new_rw) if !could_fit_single_line => {
                                 last_subexpr_str = Some(new_rw);
@@ -758,7 +748,7 @@ impl<'a> ChainFormatter<'a> {
         let last_shape = if context.use_block_indent() {
             last_shape
         } else {
-            child_shape.sub_width(shape.rhs_overhead(context.config) + last.tries, last.span)?
+            child_shape.sub_width(overhead, last.span)?
         };
 
         let last_subexpr_str =
@@ -783,7 +773,7 @@ impl<'a> ChainFormatter<'a> {
         };
 
         let mut rewrite_iter = self.rewrites.iter();
-        let mut result = rewrite_iter.next().unwrap().as_str().to_owned();
+        let mut result = rewrite_iter.next().unknown_error()?.as_str().to_owned();
         let children_iter = self.children.iter();
         let iter = rewrite_iter.zip(children_iter);
 
@@ -817,7 +807,7 @@ impl<'a> ChainFormatter<'a> {
         let tab_width = context.config.tab_spaces().saturating_sub(shape.offset);
 
         while root_rewrite.len() <= tab_width && !root_rewrite.contains('\n') {
-            let item = &self.children[0];
+            let Some((item, rest)) = self.children.split_first() else { break };
             if let ChainItemKind::Comment(..) = item.kind {
                 break;
             }
@@ -829,10 +819,7 @@ impl<'a> ChainFormatter<'a> {
 
             root_ends_with_block = last_line_extendable(&root_rewrite);
 
-            self.children = &self.children[1..];
-            if self.children.is_empty() {
-                break;
-            }
+            self.children = rest;
         }
         self.rewrites.push(root_rewrite);
         Ok(RootLayout::Block { ends_with_block: root_ends_with_block })
@@ -855,7 +842,7 @@ impl<'a> ChainFormatter<'a> {
         };
 
         if !multiline || parent.kind.is_block_like(context, &root_rewrite) {
-            let item = &self.children[0];
+            let (item, rest) = self.children.split_first().unknown_error()?;
             if let ChainItemKind::Comment(..) = item.kind {
                 self.rewrites.push(root_rewrite);
                 return Ok(RootLayout::Visual { offset });
@@ -879,7 +866,7 @@ impl<'a> ChainFormatter<'a> {
                 offset = 0;
             }
 
-            self.children = &self.children[1..];
+            self.children = rest;
         }
 
         self.rewrites.push(root_rewrite);

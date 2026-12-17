@@ -95,7 +95,9 @@ fn pin_field<'t>(text: &'t str, key: &str, from: usize) -> Result<Option<(&'t st
                     }
                 },
                 Event::Text(s) => start + s.as_plain().ok_or(())?.len() + 2,
-                Event::Int(_) if text.as_bytes()[start].is_ascii_digit() => start + text[start..].bytes().take_while(u8::is_ascii_digit).count(),
+                Event::Int(_) if text.as_bytes().get(start).is_some_and(u8::is_ascii_digit) => {
+                    start + text.get(start..).ok_or(())?.bytes().take_while(u8::is_ascii_digit).count()
+                }
                 Event::Null => start + 4,
                 Event::Int(_) | Event::Bool(_) | Event::Float(_) | Event::StartList | Event::EndList | Event::EndMap | Event::Key(_) => return Err(()),
             };
@@ -233,7 +235,7 @@ fn for_each_shell_token<'a>(flags: &'a str, mut each: impl FnMut(Option<&'a str>
                 quote = Some(ch);
             } else if ch.is_ascii_whitespace() {
                 if start < at {
-                    each(borrowed.then(|| unquote(&flags[start..at])));
+                    each(if borrowed { flags.get(start..at).map(unquote) } else { None });
                 }
                 start = at + 1;
                 borrowed = true;
@@ -241,7 +243,7 @@ fn for_each_shell_token<'a>(flags: &'a str, mut each: impl FnMut(Option<&'a str>
         }
     }
     if start < flags.len() {
-        each((borrowed && quote.is_none()).then(|| unquote(&flags[start..])));
+        each(if borrowed && quote.is_none() { flags.get(start..).map(unquote) } else { None });
     }
 }
 
@@ -1073,12 +1075,12 @@ fn join_output<'a>(parts: &[&str]) -> GuardedString<'a> using alloc: Alloc<'a> {
 /// read inside the script's own process (bindgen); those are covered by the SDK's version in
 /// the key.
 pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>, alloc: Alloc<'a>) {
-    let Some(colon) = text.match_indices(':').find_map(|(at, _)| {
-        text.as_bytes().get(at + 1).filter(|b| b.is_ascii_whitespace()).map(|_| at)
+    let Some(deps) = text.match_indices(':').find_map(|(at, _)| {
+        text.get(at + 1..).filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace))
     }) else { return };
     let mut word = GuardedString::new_in(alloc);
     with alloc = alloc {
-        let mut chars = text[colon + 1..].chars().peekable();
+        let mut chars = deps.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '$' if chars.next_if_eq(&'$').is_some() => word.push('$'),
@@ -1118,17 +1120,19 @@ pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>
 /// compiler's `-ffile-prefix-map` does for the objects.
 pub fn map_paths<'a>(text: &[u8], pairs: &[(&str, &str)], alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
     let mut out = GuardedVec::with_capacity_in(text.len(), alloc);
-    let mut at = 0;
-    'scan: while at < text.len() {
+    let mut remaining = text;
+    'scan: while let Some((&byte, tail)) = remaining.split_first() {
         for (real, shown) in pairs {
-            if !real.is_empty() && text[at..].starts_with(real.as_bytes()) {
-                out.extend_from_slice(shown.as_bytes());
-                at += real.len();
-                continue 'scan;
+            if !real.is_empty() {
+                if let Some(rest) = remaining.strip_prefix(real.as_bytes()) {
+                    out.extend_from_slice(shown.as_bytes());
+                    remaining = rest;
+                    continue 'scan;
+                }
             }
         }
-        out.push(text[at]);
-        at += 1;
+        out.push(byte);
+        remaining = tail;
     }
     out
 }

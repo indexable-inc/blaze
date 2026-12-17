@@ -16,20 +16,17 @@ where
 {
     write!(writer, r#"<file name="{}">"#, XmlEscaped(&filename.to_string()))?;
     for mismatch in diff {
-        let begin_line = mismatch.line_number;
-        let mut current_line;
-        let mut line_counter = 0;
+        let mut current_line = mismatch.line_number;
         for line in mismatch.lines {
             // Do nothing with `DiffLine::Context` and `DiffLine::Resulting`.
             if let DiffLine::Expected(message) = line {
-                current_line = begin_line + line_counter;
-                line_counter += 1;
                 write!(
                     writer,
                     r#"<error line="{}" severity="warning" message="Should be `{}`" />"#,
                     current_line,
                     XmlEscaped(&message)
                 )?;
+                current_line = current_line.saturating_add(1);
             }
         }
     }

@@ -274,7 +274,9 @@ impl Arena {
             self.runs.try_append(RunAt { start: self.entries(), len: AtomicU32::new(0) })
                 .map_err(reserve("runs past those reserved", 1))?;
         }
-        let run = self.runs.get(published).expect("the next run slot was reserved");
+        let run = self.runs.get(published).ok_or(LentError::ArenaReserve {
+            what: "the next reserved run slot", wanted: 1, why: None,
+        })?;
         let start = self.entries.writer().try_extend_with(count, |_| {
             sorted.next().expect("the run length is exact")
         }).map_err(reserve("record entries past those reserved", count))?;
@@ -289,13 +291,14 @@ impl Arena {
     pub(super) fn find(&self, upto: u32, key: &[u8; 32]) -> Option<RunEntry> {
         // The runs first: their entries were published before them.
         let visible = upto.min(self.runs()) as usize;
-        let runs = &self.runs.as_slice()[..visible];
+        let runs = self.runs.as_slice().get(..visible)?;
         let entries = self.entries.as_slice();
         for run in runs.iter().rev() {
             let len = run.len.load(Ordering::Relaxed);
-            let one = entries.get(run.start as usize..run.start as usize + len as usize)?;
+            let start = run.start as usize;
+            let one = entries.get(start..start.checked_add(len as usize)?)?;
             if let Ok(at) = one.binary_search_by(|entry| entry.key.cmp(key)) {
-                return Some(one[at]);
+                return one.get(at).copied();
             }
         }
         None

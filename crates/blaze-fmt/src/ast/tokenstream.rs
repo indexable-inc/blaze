@@ -273,7 +273,7 @@ impl TokenStream {
         }
         if let Some((pos, comma, sp)) = suggestion {
             let mut new_stream = Vec::with_capacity(self.0.len() + 1);
-            let parts = self.0.split_at(pos + 1);
+            let parts = self.0.split_at_checked(pos + 1)?;
             new_stream.extend_from_slice(parts.0);
             new_stream.push(comma);
             new_stream.extend_from_slice(parts.1);
@@ -339,12 +339,10 @@ impl TokenTreeCursor {
         }
     }
 
-    /// Gets the current token tree within this cursor. In a debug build it panics on a cursor that
-    /// hasn't been bumped; in a release build it will return `None`.
+    /// Gets the current token tree, or `None` before the first bump.
     #[inline]
     fn curr(&self) -> Option<&TokenTree> {
-        debug_assert!(self.next_idx > 0);
-        self.stream.get(self.next_idx - 1)
+        self.stream.get(self.next_idx.checked_sub(1)?)
     }
 
     /// Gets the next token tree without advancing.
@@ -353,12 +351,10 @@ impl TokenTreeCursor {
         self.stream.get(self.next_idx)
     }
 
-    /// Gets the token tree `n` ahead. `look_ahead(1)` is equivalent to `next()`. `look_ahead(0)`
-    /// isn't allowed and will panic.
+    /// Gets the token tree `n` ahead. `look_ahead(1)` is equivalent to `next()`.
     #[inline]
     fn look_ahead(&self, n: usize) -> Option<&TokenTree> {
-        assert_ne!(n, 0);
-        self.stream.get(self.next_idx + (n - 1))
+        self.stream.get(self.next_idx.checked_add(n.checked_sub(1)?)?)
     }
 
     /// Move the cursor to the next token tree.
@@ -408,24 +404,24 @@ impl TokenCursor {
     }
 
     /// An `n` of 1 is the next token tree in the current token stream; won't look outside the
-    /// current token stream. `look_ahead(0)` isn't allowed and will panic.
+    /// current token stream. `look_ahead(0)` returns `None`.
     #[inline]
     pub fn look_ahead(&self, n: usize) -> Option<&TokenTree> {
         self.curr.look_ahead(n)
     }
 
     /// Returns the first token tree (if there is one) past the close delimiter of the enclosing
-    /// delimited sequence. Panics if we are not within a delimited sequence.
+    /// delimited sequence, or `None` at top level.
     #[inline]
     pub fn look_ahead_past_close_delim(&self) -> Option<&TokenTree> {
-        self.stack.last().unwrap().next()
+        self.stack.last()?.next()
     }
 
-    /// Clones the `TokenTree::Delimited` that we are currently within. Panics if we are not within
-    /// a delimited sequence.
+    /// Clones the enclosing delimiter, or the outer stream's EOF marker at top level.
     #[inline]
     pub fn clone_enclosing_delim(&self) -> TokenTree {
-        self.stack.last().unwrap().curr().unwrap().clone()
+        self.stack.last().and_then(TokenTreeCursor::curr).cloned()
+            .unwrap_or_else(|| TokenTree::token_alone(token::Eof, DUMMY_SP))
     }
 
     /// For skipping to the end of the current sequence, in rare circumstances.
@@ -459,7 +455,6 @@ impl TokenCursor {
             if let Some(tree) = self.curr.next() {
                 match tree {
                     &TokenTree::Token(token, spacing) => {
-                        debug_assert!(!token.kind.is_delim());
                         let res = (token, spacing);
                         self.curr.bump();
                         return res;
@@ -480,7 +475,8 @@ impl TokenCursor {
             } else if let Some(parent) = self.stack.pop() {
                 // We have exhausted this token stream. Move back to its parent token stream.
                 let Some(&TokenTree::Delimited(span, spacing, delim, _)) = parent.curr() else {
-                    panic!("parent should be Delimited")
+                    self.curr = parent;
+                    return (Token::new(token::Eof, DUMMY_SP), Spacing::Alone);
                 };
                 self.curr = parent;
                 if !delim.skip() {

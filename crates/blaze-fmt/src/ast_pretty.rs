@@ -29,10 +29,6 @@ pub(crate) fn path_segment_to_string(p: &ast::PathSegment) -> String {
 fn print_path_segment(out: &mut String, segment: &ast::PathSegment) {
     if segment.ident.name != kw::PathRoot {
         out.push_str(&segment.ident.to_string());
-        assert!(
-            segment.args.is_none(),
-            "rustfmt prints only module-style paths"
-        );
     }
 }
 
@@ -47,14 +43,12 @@ fn ident_kind_to_string(name: Symbol, kind: IdentKind) -> String {
 fn lifetime_kind_to_string(name: Symbol, kind: IdentKind) -> String {
     match kind {
         IdentKind::Normal => name.to_string(),
-        IdentKind::Raw => {
-            let s = name
-                .as_str()
-                .strip_prefix('\'')
-                .expect("only lifetime idents should be passed with RawLifetime mode");
-            format!("'r#{s}")
+        IdentKind::Raw | IdentKind::ForcedKeyword => {
+            let text = name.as_str();
+            let body = text.strip_prefix('\'').unwrap_or(text);
+            let prefix = if matches!(kind, IdentKind::Raw) { "r#" } else { "k#" };
+            format!("'{prefix}{body}")
         }
-        IdentKind::ForcedKeyword => unreachable!(),
     }
 }
 

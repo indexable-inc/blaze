@@ -119,7 +119,7 @@ fn format_derive(
         .collect::<Vec<_>>();
 
     // Collect formatting parameters.
-    let prefix = attr_prefix(&derives[0]);
+    let prefix = attr_prefix(derives.first()?);
     let argument_shape = argument_shape(
         "[derive()]".len() + prefix.len(),
         ")]".len(),
@@ -171,11 +171,8 @@ fn format_derive(
     } else if let SeparatorTactic::Always = context.config.trailing_comma() {
         // Retain the trailing comma.
         result.push_str(&item_str);
-    } else if item_str.ends_with(',') {
-        // Remove the trailing comma.
-        result.push_str(&item_str[..item_str.len() - 1]);
     } else {
-        result.push_str(&item_str);
+        result.push_str(item_str.strip_suffix(',').unwrap_or(&item_str));
     }
     result.push_str(")]");
 
@@ -211,7 +208,7 @@ where
         }
     }
 
-    &attrs[..len]
+    attrs.get(..len).unwrap_or(attrs)
 }
 
 /// Rewrite the any doc comments which come before any other attributes.
@@ -255,10 +252,9 @@ impl Rewrite for ast::MetaItemInner {
 
 fn has_newlines_before_after_comment(comment: &str) -> (&str, &str) {
     // Look at before and after comment and see if there are any empty lines.
-    let comment_begin = comment.find('/');
-    let len = comment_begin.unwrap_or_else(|| comment.len());
-    let mlb = count_newlines(&comment[..len]) > 1;
-    let mla = if comment_begin.is_none() {
+    let split = comment.split_once('/');
+    let mlb = count_newlines(split.map_or(comment, |(before, _)| before)) > 1;
+    let mla = if split.is_none() {
         mlb
     } else {
         comment
@@ -393,21 +389,17 @@ impl Rewrite for [ast::Attribute] {
         // This is not just a simple map because we need to handle doc comments
         // (where we take as many doc comment attributes as possible) and possibly
         // merging derives into a single attribute.
-        loop {
-            if attrs.is_empty() {
-                return Ok(result);
-            }
-
+        while let Some((first, tail)) = attrs.split_first() {
             // Handle doc comments.
             let (doc_comment_len, doc_comment_str) =
                 rewrite_initial_doc_comments(context, attrs, shape)?;
             if doc_comment_len > 0 {
-                let doc_comment_str = doc_comment_str.expect("doc comments, but no result");
+                let doc_comment_str = doc_comment_str.unknown_error()?;
+                let (docs, rest) = attrs.split_at_checked(doc_comment_len).unknown_error()?;
+                let last = docs.last().unknown_error()?;
                 result.push_str(&doc_comment_str);
 
-                let missing_span = attrs
-                    .get(doc_comment_len)
-                    .map(|next| mk_sp(attrs[doc_comment_len - 1].span.hi(), next.span.lo()));
+                let missing_span = rest.first().map(|next| mk_sp(last.span.hi(), next.span.lo()));
                 if let Some(missing_span) = missing_span {
                     let snippet = context.snippet(missing_span);
                     let (mla, mlb) = has_newlines_before_after_comment(snippet);
@@ -426,20 +418,20 @@ impl Rewrite for [ast::Attribute] {
                     result.push_str(&shape.indent.to_string(context.config));
                 }
 
-                attrs = &attrs[doc_comment_len..];
+                attrs = rest;
 
                 continue;
             }
 
             // Handle derives if we will merge them.
-            if !skip_derives && context.config.merge_derives() && is_derive(&attrs[0]) {
+            if !skip_derives && context.config.merge_derives() && is_derive(first) {
                 let derives = take_while_with_pred(context, attrs, is_derive);
                 let derive_str = format_derive(derives, shape, context).unknown_error()?;
                 result.push_str(&derive_str);
 
-                let missing_span = attrs
-                    .get(derives.len())
-                    .map(|next| mk_sp(attrs[derives.len() - 1].span.hi(), next.span.lo()));
+                let last = derives.last().unknown_error()?;
+                let rest = attrs.get(derives.len()..).unknown_error()?;
+                let missing_span = rest.first().map(|next| mk_sp(last.span.hi(), next.span.lo()));
                 if let Some(missing_span) = missing_span {
                     let comment = crate::comment::recover_missing_comment_in_span(
                         missing_span,
@@ -448,7 +440,7 @@ impl Rewrite for [ast::Attribute] {
                         0,
                     )?;
                     result.push_str(&comment);
-                    if let Some(next) = attrs.get(derives.len()) {
+                    if let Some(next) = rest.first() {
                         if next.is_doc_comment() {
                             let snippet = context.snippet(missing_span);
                             let (_, mlb) = has_newlines_before_after_comment(snippet);
@@ -459,7 +451,7 @@ impl Rewrite for [ast::Attribute] {
                     result.push_str(&shape.indent.to_string(context.config));
                 }
 
-                attrs = &attrs[derives.len()..];
+                attrs = rest;
 
                 continue;
             }
@@ -467,12 +459,12 @@ impl Rewrite for [ast::Attribute] {
             // If we get here, then we have a regular attribute, just handle one
             // at a time.
 
-            let formatted_attr = attrs[0].rewrite_result(context, shape)?;
+            let formatted_attr = first.rewrite_result(context, shape)?;
             result.push_str(&formatted_attr);
 
             let missing_span = attrs
                 .get(1)
-                .map(|next| mk_sp(attrs[0].span.hi(), next.span.lo()));
+                .map(|next| mk_sp(first.span.hi(), next.span.lo()));
             if let Some(missing_span) = missing_span {
                 let comment = crate::comment::recover_missing_comment_in_span(
                     missing_span,
@@ -492,8 +484,9 @@ impl Rewrite for [ast::Attribute] {
                 result.push_str(&shape.indent.to_string(context.config));
             }
 
-            attrs = &attrs[1..];
+            attrs = tail;
         }
+        Ok(result)
     }
 }
 

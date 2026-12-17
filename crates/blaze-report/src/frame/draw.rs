@@ -64,7 +64,7 @@ impl Lines {
         self.starts.clear();
         self.starts.push(0);
         self.len = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        for (at, &byte) in text[..self.len as usize].iter().enumerate() {
+        for (at, &byte) in text.iter().take(self.len as usize).enumerate() {
             if byte == b'\n' {
                 self.starts.push(at as u32 + 1);
             }
@@ -76,15 +76,15 @@ impl Lines {
     }
 
     fn start(&self, line: u32) -> u32 {
-        self.starts[line as usize]
+        self.starts.get(line as usize).copied().unwrap_or(self.len)
     }
 
     /// Past the line's last byte: before its `\n`, and before a `\r` ahead of that.
     fn end(&self, line: u32, text: &[u8]) -> u32 {
-        match self.starts.get(line as usize + 1) {
+        match (line as usize).checked_add(1).and_then(|at| self.starts.get(at)) {
             Some(&next) => {
                 let end = next - 1;
-                if end > self.start(line) && text[end as usize - 1] == b'\r' { end - 1 } else { end }
+                if end > self.start(line) && text.get(end as usize - 1) == Some(&b'\r') { end - 1 } else { end }
             }
             None => self.len,
         }
@@ -92,7 +92,8 @@ impl Lines {
 
     /// Whether the line holds nothing but spaces and tabs.
     fn blank(&self, line: u32, text: &[u8]) -> bool {
-        text[self.start(line) as usize..self.end(line, text) as usize].iter().all(|&b| b == b' ' || b == b'\t')
+        text.get(self.start(line) as usize..self.end(line, text) as usize)
+            .is_some_and(|bytes| bytes.iter().all(|&b| b == b' ' || b == b'\t'))
     }
 }
 
@@ -177,7 +178,7 @@ struct Frame<'i> {
 pub(super) fn frames(
     out: &mut dyn Output<'_>,
     input: &Input<'_>,
-    order: &[u32],
+    order: &[(usize, &Finding<'_>)],
     caps: Caps,
     plant: Plant,
 ) using alloc: Alloc<'_> {
@@ -186,13 +187,15 @@ pub(super) fn frames(
     let mut at = 0;
     let mut lines = Lines { starts: Vec::new(), len: 0 };
     let mut shown_fixes = BTreeSet::new();
-    while at < order.len() {
-        let file = input.findings[order[at] as usize].file;
-        let source = &input.sources[file as usize];
+    while let Some(&(_, lead)) = order.get(at) {
+        let file = lead.file;
+        let Some(source) = input.sources.get(file as usize) else { break };
         lines.reset(source.text);
-        let classes = Classes::of(highlighter(source.shown), &source.text[..lines.len as usize]);
-        while at < order.len() && input.findings[order[at] as usize].file == file {
-            let first = &input.findings[order[at] as usize];
+        let classes = Classes::of(highlighter(source.shown), source.text.get(..lines.len as usize).unwrap_or(source.text));
+        while let Some(&(_, first)) = order.get(at) {
+            if first.file != file {
+                break;
+            }
             // A group: the findings whose primary lines (and one each side) touch the first's.
             let reach = |finding: &Finding<'_>| {
                 let first = lines.of_byte(finding.primary.start);
@@ -201,8 +204,7 @@ pub(super) fn frames(
             };
             let (_, mut high) = reach(first);
             let mut end = at + 1;
-            while let Some(&next) = order.get(end) {
-                let next = &input.findings[next as usize];
+            while let Some(&(_, next)) = order.get(end) {
                 let (low, next_high) = reach(next);
                 if next.file != first.file || low > high {
                     break;
@@ -213,12 +215,12 @@ pub(super) fn frames(
             if at > 0 {
                 pen.end();
             }
-            let slice = &order[at..end];
+            let slice = order.get(at..end).unwrap_or_default();
             group(&mut pen, input, slice, &lines, &classes, single_fix, plant);
             // Emit each rule's fix box once beneath the frame group it applies to.
             shown_fixes.clear();
-            for &idx in slice {
-                let rule = input.findings[idx as usize].rule;
+            for &(_, finding) in slice {
+                let rule = finding.rule;
                 if let Some(callout) = super::lint_fix_box(rule) {
                     if shown_fixes.insert(rule) {
                         fix_callout(pen.out, &callout, caps);
@@ -236,7 +238,7 @@ pub(super) fn frames(
 fn group(
     pen: &mut Pen<'_, '_>,
     input: &Input<'_>,
-    group: &[u32],
+    group: &[(usize, &Finding<'_>)],
     lines: &Lines,
     classes: &Classes,
     single_fix: bool,
@@ -244,7 +246,7 @@ fn group(
 ) using alloc: Alloc<'_> {
     let caps = pen.caps;
     let colour = caps.colour != Colour::None;
-    let edition_gate = colour && group.iter().any(|&at| super::edition_fix_box(input.findings[at as usize].rule).is_some());
+    let edition_gate = colour && group.iter().any(|&(_, finding)| super::edition_fix_box(finding.rule).is_some());
     let hide_ticks = edition_gate;
     let glyphs = if caps.unicode {
         &UNICODE
@@ -253,15 +255,14 @@ fn group(
     } else {
         &ASCII
     };
-    let lead = &input.findings[group[0] as usize];
-    let source = &input.sources[lead.file as usize];
+    let Some(&(_, lead)) = group.first() else { return };
+    let Some(source) = input.sources.get(lead.file as usize) else { return };
     let text = source.text;
     let first_line = source.first_line;
 
     // The spans, primary then secondary, each with its lines.
     let mut marks: Vec<Drawn<'_>> = Vec::new();
-    for &at in group {
-        let finding = &input.findings[at as usize];
+    for &(_, finding) in group {
         let label = if finding.primary.label.is_empty() && group.len() > 1 {
             finding.message
         } else {
@@ -282,9 +283,8 @@ fn group(
         shown.push(mark.first);
         shown.push(mark.last);
     }
-    let mut fixes: Vec<(u32, u32, u32)> = Vec::new();
-    for &at in group {
-        let finding = &input.findings[at as usize];
+    let mut fixes: Vec<(usize, u32, u32)> = Vec::new();
+    for &(at, finding) in group {
         if let (Some(first), Some(last)) = (finding.fix.first(), finding.fix.last()) {
             let from = lines.of_byte(first.start);
             let to = lines.of_byte(last.end.saturating_sub(1).max(last.start));
@@ -301,8 +301,7 @@ fn group(
             through = Some(to);
         }
     }
-    for &at in group {
-        let finding = &input.findings[at as usize];
+    for &(_, finding) in group {
         let line = lines.of_byte(finding.primary.start);
         if let Some(head) = classes.enclosing(finding.item, finding.primary.start) {
             let head = lines.of_byte(head);
@@ -314,11 +313,11 @@ fn group(
     shown.sort_unstable();
     // A gap of one line is that line, dim, unless it is blank; a longer gap is a `⋮`.
     let mut filled: Vec<u32> = Vec::new();
-    for (at, &line) in shown.iter().enumerate() {
-        if at > 0 && line == shown[at - 1] {
+    for &line in shown.iter() {
+        if filled.last() == Some(&line) {
             continue;
         }
-        if at > 0 && line - shown[at - 1] == 2 && !lines.blank(line - 1, text) {
+        if filled.last().is_some_and(|&previous| line - previous == 2) && !lines.blank(line - 1, text) {
             filled.push(line - 1);
         }
         filled.push(line);
@@ -339,8 +338,7 @@ fn group(
     // One headline for findings that say the same thing (the owner's two `?` on one line).
     {
         let mut said = BTreeSet::new();
-        for &at in group {
-            let finding = &input.findings[at as usize];
+        for &(_, finding) in group {
             if said.insert((finding.severity.label(), finding.message)) {
                 headline(pen, finding, hide_ticks);
             }
@@ -369,20 +367,26 @@ fn group(
     fixes.sort_unstable_by_key(|&(at, _, last)| (last, at));
     let mut next_fix = 0;
     let mut hung: Vec<Label<'_>> = Vec::new();
-    for (at, &line) in shown.iter().enumerate() {
-        if at > 0 && line - shown[at - 1] > 2 {
+    let mut previous = None;
+    for &line in shown.iter() {
+        if previous.is_some_and(|previous: u32| line - previous > 2) {
             pen.spaces(gutter + 1);
             pen.put(Style::DIM, glyphs.gap, 1);
             pen.end();
         }
+        previous = Some(line);
         let line_width = build(&mut cells, text, lines, classes, line, caps.unicode, plant);
         let line_end = lines.end(line, text);
         // Ink the cells of each span on this line; note the labels of those ending here.
         visible.clear();
-        while pending < events.len() && events[pending].0 == line && !events[pending].1 {
-            let index = events[pending].2;
+        while let Some(&(event_line, entering, index)) = events.get(pending) {
+            if event_line != line || entering {
+                break;
+            }
             active.remove(&index);
-            strength.remove(&(marks[index].ink, index));
+            if let Some(mark) = marks.get(index) {
+                strength.remove(&(mark.ink, index));
+            }
             visible.push(index);
             pending += 1;
         }
@@ -392,12 +396,14 @@ fn group(
                 visible.push(strongest);
             }
         }
-        while pending < events.len() && events[pending].0 == line {
-            let index = events[pending].2;
+        while let Some(&(event_line, _, index)) = events.get(pending) {
+            if event_line != line {
+                break;
+            }
             visible.push(index);
-            if marks[index].last > line {
+            if let Some(mark) = marks.get(index).filter(|mark| mark.last > line) {
                 active.insert(index);
-                strength.insert((marks[index].ink, index));
+                strength.insert((mark.ink, index));
             }
             pending += 1;
         }
@@ -406,8 +412,7 @@ fn group(
         let mut focus = None;
         hung.clear();
         edges.clear();
-        for &index in visible.iter() {
-            let mark = marks[index];
+        for (index, mark) in visible.iter().filter_map(|&index| marks.get(index).map(|mark| (index, mark))) {
             let from = if line == mark.first { mark.start.min(line_end) } else { first_text };
             let to = if line == mark.last { mark.end.min(line_end) } else { line_end };
             // All points at the end of a line share one synthetic cell.
@@ -418,8 +423,8 @@ fn group(
                 });
             }
             let begin = cells.partition_point(|cell| cell.byte <= from).saturating_sub(1);
-            let end = cells.partition_point(|cell| cell.byte < to).max(begin + 1);
-            focus = focus.or(Some(cells[begin].byte));
+            let end = cells.partition_point(|cell| cell.byte < to).max(begin + 1).min(cells.len());
+            focus = focus.or_else(|| cells.get(begin).map(|cell| cell.byte));
             let priority = (mark.ink, index);
             edges.push((begin, true, priority));
             edges.push((end, false, priority));
@@ -429,7 +434,7 @@ fn group(
         let mut cursor = 0;
         for &(edge, entering, priority) in edges.iter() {
             if let Some(&(ink, _)) = covering.last() {
-                for cell in &mut cells[cursor..edge] {
+                for cell in cells.get_mut(cursor..edge).unwrap_or_default() {
                     cell.ink = ink;
                 }
             }
@@ -445,8 +450,7 @@ fn group(
         // A stronger span may supply the ink without moving a weaker span's hook.
         let left = cells.partition_point(|cell| cell.col < window.offset);
         for &(begin, entering, (_, index)) in edges.iter() {
-            let mark = marks[index];
-            if entering && line == mark.last && !mark.label.is_empty() {
+            if let Some(mark) = marks.get(index).filter(|mark| entering && line == mark.last && !mark.label.is_empty()) {
                 let at = cells.get(begin.max(left))
                     .filter(|cell| begin >= left || cell.byte < mark.end)
                     .and_then(|cell| window.screen(cell, width))
@@ -461,21 +465,17 @@ fn group(
         // A label said once on a line: the leftmost of its marks carries it. Hung rightmost first.
         hung.sort_unstable_by_key(|label| label.at);
         let mut seen = BTreeSet::new();
-        let mut kept = 0;
-        for read in 0..hung.len() {
-            let label = hung[read];
-            if seen.insert((label.text, label.ink)) {
-                hung[kept] = label;
-                kept += 1;
-            }
-        }
+        hung.retain_mut(|label| seen.insert((label.text, label.ink)));
         seen.free();
-        hung.truncate(kept);
         hung.reverse();
         label_rows(pen, &frame, &hung, hide_ticks);
-        while next_fix < fixes.len() && fixes[next_fix].2 == line {
-            let at = fixes[next_fix].0;
-            fix(pen, &frame, &input.findings[at as usize], &mut cells);
+        while let Some(&(at, _, last)) = fixes.get(next_fix) {
+            if last != line {
+                break;
+            }
+            if let Some(finding) = input.findings.get(at) {
+                fix(pen, &frame, finding, &mut cells);
+            }
             next_fix += 1;
         }
     }
@@ -506,7 +506,7 @@ fn build<'t>(
     cells.clear();
     let start = lines.start(line);
     let end = lines.end(line, text);
-    let bytes = &text[start as usize..end as usize];
+    let bytes = text.get(start as usize..end as usize).unwrap_or_default();
     push_cells(cells, bytes, start, 0, &|byte| classes.at(byte), Diff::Same, unicode, plant)
 }
 
@@ -638,8 +638,8 @@ fn words<'t>(cells: &mut Vec<Cell<'t>>, text: &'t str, unicode: bool, hide_ticks
 /// before it (a word wider than a row, cut in pieces) with no space between.
 #[derive(Clone, Copy)]
 struct Word {
-    from: u32,
-    to: u32,
+    from: usize,
+    to: usize,
     width: u32,
     glued: bool,
 }
@@ -647,69 +647,66 @@ struct Word {
 /// `cells` (words between space cells) in rows of at most `first` columns, then `rest`: the
 /// words, and each row's range of them. The last row never holds one word alone when the row
 /// before it can give it a second: that word comes down with it.
-fn wrap(cells: &[Cell<'_>], first: u32, rest: u32) -> (Vec<Word>, Vec<(u32, u32)>) using alloc: Alloc<'_> {
+fn wrap(cells: &[Cell<'_>], first: u32, rest: u32) -> (Vec<Word>, Vec<(usize, usize)>) using alloc: Alloc<'_> {
     let piece = first.min(rest).max(1);
     let mut words: Vec<Word> = Vec::new();
     let mut at = 0;
-    while at < cells.len() {
-        if cells[at].is_space() {
+    while let Some(cell) = cells.get(at) {
+        if cell.is_space() {
             at += 1;
             continue;
         }
-        let end = (at..cells.len()).find(|&it| cells[it].is_space()).unwrap_or(cells.len());
         let (mut from, mut width, mut glued) = (at, 0u32, false);
-        for it in at..end {
-            if width > 0 && width.saturating_add(cells[it].width) > piece {
-                words.push(Word { from: from as u32, to: it as u32, width, glued });
-                (from, width, glued) = (it, 0, true);
+        while let Some(cell) = cells.get(at) {
+            if cell.is_space() {
+                break;
             }
-            width = width.saturating_add(cells[it].width);
+            if width > 0 && width.saturating_add(cell.width) > piece {
+                words.push(Word { from, to: at, width, glued });
+                (from, width, glued) = (at, 0, true);
+            }
+            width = width.saturating_add(cell.width);
+            at += 1;
         }
-        words.push(Word { from: from as u32, to: end as u32, width, glued });
-        at = end;
+        words.push(Word { from, to: at, width, glued });
     }
-    let mut rows: Vec<(u32, u32)> = Vec::new();
+    let mut rows: Vec<(usize, usize)> = Vec::new();
     let (mut col, mut row_from) = (0u32, 0);
     for (index, word) in words.iter().enumerate() {
         let room = if rows.is_empty() { first } else { rest };
         let need = if col == 0 || word.glued { word.width } else { word.width.saturating_add(1) };
         if col > 0 && col.saturating_add(need) > room {
-            rows.push((row_from, index as u32));
-            (row_from, col) = (index as u32, word.width);
+            rows.push((row_from, index));
+            (row_from, col) = (index, word.width);
         } else {
             col = col.saturating_add(need);
         }
     }
     if !words.is_empty() {
-        rows.push((row_from, words.len() as u32));
+        rows.push((row_from, words.len()));
     }
-    let count = rows.len();
-    if count >= 2 {
-        let (last_from, last_to) = rows[count - 1];
-        let (before_from, before_to) = rows[count - 2];
-        let moved = words[before_to as usize - 1];
-        let alone = words[last_from as usize];
-        if last_to - last_from == 1
-            && before_to - before_from >= 2
-            && !alone.glued
-            && !moved.glued
-            && moved.width.saturating_add(1).saturating_add(alone.width) <= rest
-        {
-            rows[count - 2].1 -= 1;
-            rows[count - 1].0 -= 1;
+    if let [.., before, last] = rows.as_mut_slice() {
+        if last.1 - last.0 == 1 && before.1 - before.0 >= 2 {
+            if let (Some(moved), Some(alone)) = (words.get(before.1 - 1), words.get(last.0)) {
+                if !alone.glued && !moved.glued && moved.width.saturating_add(1).saturating_add(alone.width) <= rest {
+                    before.1 -= 1;
+                    last.0 -= 1;
+                }
+            }
         }
     }
     (words, rows)
 }
 
 /// One row of wrapped words.
-fn wrapped_row(pen: &mut Pen<'_, '_>, cells: &[Cell<'_>], words: &[Word], (from, to): (u32, u32), style: &dyn Fn(Class) -> Style) {
-    for index in from..to {
-        let word = words[index as usize];
-        if index > from && !word.glued {
+fn wrapped_row(pen: &mut Pen<'_, '_>, cells: &[Cell<'_>], words: &[Word], (from, to): (usize, usize), style: &dyn Fn(Class) -> Style) {
+    let Some(row) = words.get(from..to) else { return };
+    for (index, word) in row.iter().enumerate() {
+        if index > 0 && !word.glued {
             pen.spaces(1);
         }
-        for cell in &cells[word.from as usize..word.to as usize] {
+        let Some(piece) = cells.get(word.from..word.to) else { return };
+        for cell in piece {
             // A single grapheme can be wider than an entire row.
             if cell.width > pen.caps.width().saturating_sub(pen.cols) {
                 pen.put(style(cell.class), "?", 1);
@@ -814,7 +811,7 @@ fn label_rows(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, labels: &[Label<'_>], hi
             let mut col = 0;
             // The hooks of the labels still to come, left of this row's drawing.
             let edge = if row == 0 { start } else { indent };
-            let mut later = &labels[index + 1..];
+            let mut later = labels.get(index + 1..).unwrap_or_default();
             while let Some(label) = later.last() {
                 if label.at >= edge {
                     break;
@@ -822,7 +819,7 @@ fn label_rows(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, labels: &[Label<'_>], hi
                 pen.spaces(label.at - col);
                 pen.put(Style::DIM, glyphs.bar, 1);
                 col = label.at + 1;
-                later = &later[..later.partition_point(|other| other.at > label.at)];
+                later = later.get(..later.partition_point(|other| other.at > label.at)).unwrap_or_default();
             }
             pen.spaces(edge - col);
             if row == 0 && matches!(shape, Hang::Right | Hang::Wrapped) {
@@ -879,10 +876,10 @@ fn headline(pen: &mut Pen<'_, '_>, finding: &Finding<'_>, hide_ticks: bool) usin
 /// the rest dim.
 fn location(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, lead: &Finding<'_>) {
     let caps = frame.caps;
-    let source = &input.sources[lead.file as usize];
+    let Some(source) = input.sources.get(lead.file as usize) else { return };
     let index = frame.lines.of_byte(lead.primary.start);
     let start = frame.lines.start(index);
-    let (_, col) = line_col(&frame.text[start as usize..], lead.primary.start - start);
+    let (_, col) = line_col(frame.text.get(start as usize..).unwrap_or_default(), lead.primary.start - start);
     let line = index.saturating_add(1).saturating_add(source.first_line);
     let path = safe_width(source.shown, caps.unicode);
     let place = 2 + digits(line) + digits(col);
@@ -915,7 +912,9 @@ fn location(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, lead: &
             from += cluster.len();
         }
         pen.put(Style::DIM, frame.glyphs.ellipsis, frame.glyphs.ellipsis_width);
-        pen.safe(Style::PLAIN, &source.shown[from..]);
+        if let Some(suffix) = source.shown.get(from..) {
+            pen.safe(Style::PLAIN, suffix);
+        }
     }
     pen.style(Style::DIM);
     pen.out.str(":").int(line);
@@ -936,7 +935,7 @@ fn location(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, lead: &
 /// could end the escape (a control, a space, anything not ASCII) percent-encoded.
 fn url(out: &mut dyn Output<'_>, template: &str, path: &str, line: u32, col: u32) {
     let mut rest = template.as_bytes();
-    while !rest.is_empty() {
+    while let Some((&byte, tail)) = rest.split_first() {
         if let Some(after) = rest.strip_prefix(b"{path}") {
             for &byte in path.as_bytes() {
                 encoded(byte, PATH_PUNCTUATION, |c| { out.char(c); });
@@ -949,8 +948,8 @@ fn url(out: &mut dyn Output<'_>, template: &str, path: &str, line: u32, col: u32
             out.int(col);
             rest = after;
         } else {
-            encoded(rest[0], b"/-._~:?#[]@!$&'()*+,;=%{}", |c| { out.char(c); });
-            rest = &rest[1..];
+            encoded(byte, b"/-._~:?#[]@!$&'()*+,;=%{}", |c| { out.char(c); });
+            rest = tail;
         }
     }
 }
@@ -1003,7 +1002,7 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
     let end = super::Edit { start: tail, end: tail, insert: "" };
     for edit in finding.fix.iter().chain(core::iter::once(&end)) {
         // The text kept before the edit, line by line.
-        let kept = &text[at as usize..edit.start as usize];
+        let Some(kept) = text.get(at as usize..edit.start as usize) else { return };
         let mut base = at;
         for (index, piece) in kept.split(|&b| b == b'\n').enumerate() {
             if index > 0 && flush(pen, cells, &mut col) {
@@ -1017,7 +1016,7 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
             if plain {
                 marker(cells, &mut col, "[-", Diff::Removed);
             }
-            let removed = &text[edit.start as usize..edit.end as usize];
+            let Some(removed) = text.get(edit.start as usize..edit.end as usize) else { return };
             col = push_cells(cells, removed, edit.start, col, &class_of, Diff::Removed, unicode, frame.plant);
             if plain {
                 marker(cells, &mut col, "-]", Diff::Removed);
@@ -1044,15 +1043,16 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
 
 /// `╰─ fix: blaze check --fix · blaze explain <rule>`, all of it dim, as far as it fits; where
 /// the command cannot apply fixes ([`Fixes::ByHand`]), `apply by hand` in place of the command.
-fn footer(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, group: &[u32], single_fix: bool) using alloc: Alloc<'_> {
+fn footer(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, group: &[(usize, &Finding<'_>)], single_fix: bool) using alloc: Alloc<'_> {
     let caps = frame.caps;
     pen.spaces(frame.gutter + 1);
     pen.put(Style::DIM, frame.glyphs.bottom, 2);
     let room = caps.width();
     let mut first = true;
-    let offered = group.iter().any(|&at| !input.findings[at as usize].fix.is_empty());
+    let first_fix = group.iter().find(|(_, finding)| !finding.fix.is_empty());
+    let offered = first_fix.is_some();
     // The fix's id where the caller gave ids (D70): the command that applies this one fix.
-    let id = group.iter().find(|&&at| !input.findings[at as usize].fix.is_empty()).and_then(|&at| input.ids.get(at as usize)).filter(|id| !id.is_empty());
+    let id = first_fix.and_then(|&(at, _)| input.ids.get(at)).filter(|id| !id.is_empty());
     let words = match (input.fixes, id, offered) {
         (Fixes::Command, Some(_), true) => Some("fix: blaze check --fix "),
         // One command fixes it only when it is the input's one fix.
@@ -1068,8 +1068,8 @@ fn footer(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, group: &[
         first = false;
     }
     let mut explained = BTreeSet::new();
-    for &at in group {
-        let rule = input.findings[at as usize].rule;
+    for &(_, finding) in group {
+        let rule = finding.rule;
         if rule.is_empty() || !explained.insert(rule) {
             continue;
         }
@@ -1189,11 +1189,11 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
     let mut body = String::new();
     let mut rows = Vec::new();
     let mut add = |lead: usize, text: &str| {
-        let room = super::text::word_room(text, max_inner - lead - pad, max_inner);
+        let room = super::text::word_room(text, max_inner.saturating_sub(lead + pad), max_inner);
         super::text::styled_rows(text, room, room, |line, cols| {
             let start = body.len();
             body.push_str(line);
-            let lead = lead.min(max_inner - cols);
+            let lead = lead.min(max_inner.saturating_sub(cols));
             rows.push((start..body.len(), lead, cols));
             inner = inner.max((lead + cols + pad).min(max_inner));
         });
@@ -1255,9 +1255,11 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
             pen.put(border, box_ch.v, 1);
         }
         pen.spaces(lead as u32);
-        pen.put(Style::PLAIN, &body[range], cols as u32);
+        if let Some(line) = body.get(range) {
+            pen.put(Style::PLAIN, line, cols as u32);
+        }
         if boxed {
-            pen.spaces((inner - lead - cols) as u32);
+            pen.spaces(inner.saturating_sub(lead + cols) as u32);
             pen.put(border, box_ch.v, 1);
         }
         pen.end();

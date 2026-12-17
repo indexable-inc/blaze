@@ -98,15 +98,7 @@ impl<T> DerefMut for Scratch<'_, T> {
 /// Keep the first of each equal run in an already sorted vector.
 #[cfg(feature = "runner")]
 pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
+    values.dedup();
 }
 
 /// An owned sequence. Only the slice is exposed, keeping storage paired with its grant.
@@ -176,9 +168,11 @@ impl<'a, T> GuardedVec<'a, T> {
     // Move survivors into the prefix in input order. Truncation drops each
     // discarded owner once, and a panicking predicate leaves all slots valid.
     fn compact(&mut self, mut keep: impl FnMut(&T, Option<&T>) -> bool) {
-        let mut kept = 0;
+        let mut kept = 0usize;
         for i in 0..self.len() {
-            if keep(&self[i], self[..kept].last()) {
+            let Some(value) = self.get(i) else { break };
+            let previous = kept.checked_sub(1).and_then(|at| self.get(at));
+            if keep(value, previous) {
                 if kept != i {
                     self.swap(kept, i);
                 }
@@ -308,8 +302,10 @@ impl<'a> GuardedString<'a> {
         with alloc = alloc { Self::with_capacity(capacity) }
     }
 
+    /// Keep at most `len` bytes, ending at the preceding UTF-8 boundary.
     pub fn truncate(&mut self, len: usize) {
-        self.0.0.truncate(len);
+        let end = self.as_str().floor_char_boundary(len);
+        self.0.0.truncate(end);
     }
 
     pub fn new() -> Self using alloc: Alloc<'a> {

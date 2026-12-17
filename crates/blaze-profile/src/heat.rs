@@ -111,14 +111,15 @@ fn direction(key: &[u8; 40], bit: u16) -> usize {
     usize::from((key[usize::from(bit / 8)] >> (7 - bit % 8)) & 1)
 }
 
-fn split_bit(a: &[u8; 40], b: &[u8; 40]) -> u16 {
-    for i in 0u16..40 {
-        let diff = a[usize::from(i)] ^ b[usize::from(i)];
+fn split_bit(a: &[u8; 40], b: &[u8; 40]) -> Result<u16, HeatError> {
+    for (i, (&left, &right)) in (0u16..).zip(a.iter().zip(b)) {
+        let diff = left ^ right;
         if diff != 0 {
-            return i * 8 + u16::try_from(diff.leading_zeros()).expect("byte prefix");
+            let prefix = u16::try_from(diff.leading_zeros()).map_err(|_| HeatError::TooManySymbols)?;
+            return Ok(i * 8 + prefix);
         }
     }
-    unreachable!("canonical symbols have distinct ranks")
+    Err(HeatError::NonCanonicalSymbols)
 }
 
 /// Reusable, allocator-branded scratch tree. Branch bits strictly increase
@@ -198,7 +199,8 @@ impl<'id> WeightedPatriciaTree<'id> {
         while let Some(b) = self.branch(node) {
             node = b.children[direction(&key, b.bit)];
         }
-        let bit = split_bit(&key, &self.leaf(node).rank());
+        let bit = split_bit(&key, &self.leaf(node).rank())?;
+        let link = u32::try_from(self.branches.len()).map_err(|_| HeatError::TooManySymbols)?;
 
         // Splice immediately above the first node beyond the differing bit.
         let mut parent = None;
@@ -217,7 +219,6 @@ impl<'id> WeightedPatriciaTree<'id> {
         let (weight, count) = self.totals(node);
         let mut children = [node; 2];
         children[direction(&key, bit)] = fresh;
-        let link = u32::try_from(self.branches.len()).expect("fewer branches than leaves");
         self.leaves.push(item);
         self.branches.push(Branch {
             bit,

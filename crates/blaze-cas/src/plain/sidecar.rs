@@ -290,9 +290,9 @@ impl SidecarRef {
     }
 
     fn parts(self, record: &[u8]) -> Option<SealedAccel<'_>> {
-        let (ribbon, body) = record.get(RECORD_HEADER..self.raw_len()?)?.split_at(self.ribbon_len);
-        let (hash, body) = body.split_at(self.ptrhash_len);
-        let (rows, learned) = body.split_at(self.rows_len()?);
+        let (ribbon, body) = record.get(RECORD_HEADER..self.raw_len()?)?.split_at_checked(self.ribbon_len)?;
+        let (hash, body) = body.split_at_checked(self.ptrhash_len)?;
+        let (rows, learned) = body.split_at_checked(self.rows_len()?)?;
         Some(SealedAccel {
             ribbon: RibbonFilterRef::from_bytes(ribbon)?,
             hash,
@@ -355,7 +355,7 @@ impl SidecarRef {
                 if !valid {
                     // Only the winner of STATE_VERIFYING reports this slot. Keep the
                     // notification on the mapping so old snapshots cannot taint a reload.
-                    let digest = ContentId(*record[8..].first_chunk::<32>().expect("parsed header"));
+                    let digest = ContentId(*record.get(8..)?.first_chunk::<32>()?);
                     shared.0.corrupt_slots.push((self.slot, digest));
                 }
                 valid.then_some(record)
@@ -579,7 +579,7 @@ impl SidecarDelta {
         for (key, &(added, removed)) in self.roots.iter() {
             let digest = self.pending.digest(index, &ContentId(*key));
             let old = index.filter_refs.get(&digest.0).copied().unwrap_or(0);
-            self.filters.insert(digest.0, old + added - removed);
+            self.filters.insert(digest.0, old.saturating_add(added).saturating_sub(removed));
         }
     }
 

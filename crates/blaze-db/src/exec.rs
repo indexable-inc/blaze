@@ -158,7 +158,8 @@ impl<A: Allocator + Copy> RowScope<A> {
                 .map_err(|_| DbError::AllocFailed)?;
         }
         let offset = self.total_cols;
-        self.total_cols += col_names.len();
+        // This bounds every later offset + column calculation for this table.
+        let total_cols = offset.checked_add(col_names.len()).ok_or(DbError::IntegerOverflow)?;
         let qual = alias.unwrap_or(table.name.as_str());
         self.tables
             .try_push(ScopeTable {
@@ -167,6 +168,7 @@ impl<A: Allocator + Copy> RowScope<A> {
                 offset,
             })
             .map_err(|_| DbError::AllocFailed)?;
+        self.total_cols = total_cols;
         Ok(())
     }
 
@@ -2616,17 +2618,16 @@ fn unescape_sql_text<A: Allocator + Copy>(raw: &str, alloc: A) -> Result<String<
 
 /// Decodes even-length hex digits from a `blaze-sql` `x'..'` blob literal.
 fn decode_hex_blob<A: Allocator + Copy>(hex: &str, alloc: A) -> Result<Vec<u8, A>, DbError> {
-    let bytes = hex.as_bytes();
+    let mut bytes = hex.as_bytes();
     if bytes.len() % 2 != 0 {
         return Err(DbError::CorruptRecord { reason: "odd-length hex blob literal" });
     }
     let mut out = Vec::try_with_capacity_in(bytes.len() / 2, alloc)?;
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
+    while let [high, low, rest @ ..] = bytes {
+        let hi = hex_nibble(*high)?;
+        let lo = hex_nibble(*low)?;
         out.try_push((hi << 4) | lo).map_err(|_| DbError::AllocFailed)?;
-        i += 2;
+        bytes = rest;
     }
     Ok(out)
 }
@@ -2718,7 +2719,8 @@ fn concat_rows<A: Allocator + Copy>(
     right: &[Value<A>],
     alloc: A,
 ) -> Result<Vec<Value<A>, A>, DbError> {
-    let mut out = Vec::try_with_capacity_in(left.len() + right.len(), alloc)?;
+    let width = left.len().checked_add(right.len()).ok_or(DbError::IntegerOverflow)?;
+    let mut out = Vec::try_with_capacity_in(width, alloc)?;
     for v in left {
         out.try_push(v.clone_in(alloc)).map_err(|_| DbError::AllocFailed)?;
     }
@@ -2733,7 +2735,8 @@ fn pad_null_row<A: Allocator + Copy>(
     nulls: usize,
     alloc: A,
 ) -> Result<Vec<Value<A>, A>, DbError> {
-    let mut out = Vec::try_with_capacity_in(left.len() + nulls, alloc)?;
+    let width = left.len().checked_add(nulls).ok_or(DbError::IntegerOverflow)?;
+    let mut out = Vec::try_with_capacity_in(width, alloc)?;
     for v in left {
         out.try_push(v.clone_in(alloc)).map_err(|_| DbError::AllocFailed)?;
     }

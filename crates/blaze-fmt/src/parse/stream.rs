@@ -277,20 +277,29 @@ impl<'a> Parser<'a> {
         top: TopEntryPoint,
         lower: impl FnOnce(&Lower<'_>, ra::Node<'_>) -> Option<T>,
     ) -> PResult<T> {
-        if self.pos >= self.tokens.len() || self.token.kind == TokenKind::Eof {
+        let Some(tokens) = self.tokens.get(self.pos..) else {
+            return Err(self.err("invalid fragment cursor"));
+        };
+        if tokens.is_empty() || self.token.kind == TokenKind::Eof {
             return Err(self.err("expected a fragment, found the end"));
         }
         let lo = self.token.span.lo();
         let edition = self.psess.edition();
         let ra_edition = edition.to_ra();
         let file = self.psess.span_to_file_contents(self.token.span);
-        let tokens = &self.tokens[self.pos..];
         // Lexing the whole remaining suffix for each argument is quadratic.
         // Grow at token boundaries until the parser has real lookahead past
         // the fragment or the window reaches the actual end of the stream.
         let mut width = tokens.len().min(16);
-        let (text, k) = loop {
-            let end = tokens[width - 1].span.hi();
+        let (text, k, prev_token) = loop {
+            let window = tokens
+                .get(..width)
+                .ok_or_else(|| self.err("invalid fragment window"))?;
+            let end = window
+                .last()
+                .ok_or_else(|| self.err("empty fragment window"))?
+                .span
+                .hi();
             let text = file.snippet(Span::with_root_ctxt(lo, end))
                 .map_err(|_| self.err("a macro argument outside its file"))?;
             let remaining = self.remaining_bytes.get().checked_sub(text.len())
@@ -327,11 +336,12 @@ impl<'a> Parser<'a> {
             }
             let frag_end = lexed.text_range(last).end;
             let end_pos = lo + BytePos(frag_end as u32);
-            let Some(k) = tokens[..width].iter().position(|t| t.span.hi() == end_pos) else {
+            let Some((k, token)) = window.iter().enumerate().find(|(_, t)| t.span.hi() == end_pos)
+            else {
                 return Err(self.err("a fragment ending inside a token"));
             };
             let fragment = text.get(..frag_end).ok_or_else(|| self.err("invalid fragment span"))?;
-            break (fragment, self.pos + k);
+            break (fragment, self.pos + k, *token);
         };
         let parse = parse_ra(text, ra_edition, top)
             .map_err(|_| self.err("a fragment rust-analyzer could not reparse"))?;
@@ -347,7 +357,7 @@ impl<'a> Parser<'a> {
         }
         let value = value.ok_or_else(|| self.err("a fragment of another kind"))?;
 
-        self.prev_token = self.tokens[k];
+        self.prev_token = prev_token;
         self.pos = k + 1;
         self.token = self.token_at(self.pos, self.prev_token.span);
         Ok(value)

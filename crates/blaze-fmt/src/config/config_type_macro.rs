@@ -40,14 +40,13 @@ macro_rules! config_type {
 
         impl ::core::fmt::Display for $name {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-                $(
-                    if matches!(self, $name::$variant { .. }) {
-                        return f.write_str($crate::config::config_type_macro::config_type_value!(
+                match self {
+                    $(
+                        $name::$variant { .. } => f.write_str($crate::config::config_type_macro::config_type_value!(
                             $variant; $([$($vattr)*])*
-                        ));
-                    }
-                )*
-                unreachable!()
+                        )),
+                    )*
+                }
             }
         }
 
@@ -68,14 +67,13 @@ macro_rules! config_type {
             }
 
             fn stable_variant(&self) -> bool {
-                $(
-                    if matches!(self, $name::$variant { .. }) {
-                        return !$crate::config::config_type_macro::config_type_unstable!(
+                match self {
+                    $(
+                        $name::$variant { .. } => !$crate::config::config_type_macro::config_type_unstable!(
                             $([$($vattr)*])*
-                        );
-                    }
-                )*
-                unreachable!()
+                        ),
+                    )*
+                }
             }
 
             fn from_toml(

@@ -95,7 +95,7 @@ impl Config {
                     ConfigError::Takes {
                         key: Buffer::from_str_in(key, alloc),
                         wants,
-                        found: Buffer::from_str_in(&text[value.span()], alloc),
+                        found: Buffer::from_str_in(text.get(value.span()).unwrap_or("<invalid TOML span>"), alloc),
                         line,
                         col,
                     }
@@ -439,7 +439,8 @@ impl Terminal {
     /// The sequence that shows `progress`, at the end of `out`; nothing where the terminal shows
     /// no bar. The caller limits how often (a few a second at most).
     pub fn progress_into(&self, out: &mut String, progress: Progress) {
-        write_osc_progress(out, progress, self.progress, self.tmux).expect("String writes are infallible");
+        // Formatting primitive percentages and literals into a String is infallible.
+        let _ = write_osc_progress(out, progress, self.progress, self.tmux);
     }
 
     /// Whether a command that ended (`failed`, after `took_secs`) says so as a notification.

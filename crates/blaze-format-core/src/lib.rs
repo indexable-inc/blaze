@@ -272,10 +272,10 @@ fn field_bytes<'a, F: Record>(
 ) -> Result<&'a [u8], FormatError> {
     let at = record.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64;
     let at = at.saturating_add(offset as u64);
-    let Some(end) = offset.checked_add(size_of::<F>()).filter(|&end| end <= record.len()) else {
-        return Err(FormatError::Invalid { at, what: "a field past the end of its record" });
-    };
-    let bytes = &record[offset..end];
+    let bytes = record
+        .get(offset..)
+        .and_then(|tail| tail.get(..size_of::<F>()))
+        .ok_or(FormatError::Invalid { at, what: "a field past the end of its record" })?;
     if !bytes.as_ptr().addr().is_multiple_of(align_of::<F>()) {
         return Err(FormatError::OutOfBounds { at });
     }
@@ -317,8 +317,8 @@ unsafe impl Record for bool {
     const SCHEMA: SchemaHash = schema("bool");
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         fits::<bool>(bytes, buffer)?;
-        match bytes[0] {
-            0 | 1 => Ok(()),
+        match bytes {
+            [0] | [1] => Ok(()),
             _ => Err(FormatError::Invalid {
                 at: bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64,
                 what: "a bool that is neither 0 nor 1",
@@ -388,10 +388,20 @@ fn position<F>(field: &F, buffer: &[u8]) -> Result<u64, FormatError> {
     }
 }
 
+/// The checked extent of a reference. Consumers never recompute its byte length.
+struct Destination<'a> {
+    at: u64,
+    start: usize,
+    count: usize,
+    bytes: &'a [u8],
+}
+
 /// Where `count` `T`s that a field at `field_at` points `offset` bytes away from start, from
 /// the buffer's start: after the header, before the field, aligned for `T`. What [`open`]'s
 /// walk checks of every reference it reaches, so a [`Verified`] reads them with no check.
-fn target<T>(field_at: u64, offset: i64, count: u64, buffer: &[u8]) -> Result<usize, FormatError> {
+fn target<T>(
+    field_at: u64, offset: i64, count: u64, buffer: &[u8],
+) -> Result<Destination<'_>, FormatError> {
     let bad = FormatError::OutOfBounds { at: field_at };
     let Some(target) = field_at.checked_add_signed(offset) else {
         return Err(bad);
@@ -406,12 +416,16 @@ fn target<T>(field_at: u64, offset: i64, count: u64, buffer: &[u8]) -> Result<us
         false => field_at,
         true => buffer.len() as u64,
     };
-    if target.checked_add(len).is_none_or(|end| end > bound) {
+    let Some(end) = target.checked_add(len).filter(|&end| end <= bound) else {
         return Err(bad);
-    }
-    let address = buffer.as_ptr().addr().wrapping_add(target as usize);
-    match address.is_multiple_of(align_of::<T>()) {
-        true => Ok(target as usize),
+    };
+    // The bound is at most buffer.len(), so both endpoints fit usize.
+    let start = target as usize;
+    let Some(bytes) = buffer.get(start..end as usize) else {
+        return Err(bad);
+    };
+    match bytes.as_ptr().addr().is_multiple_of(align_of::<T>()) {
+        true => Ok(Destination { at: field_at, start, count: count as usize, bytes }),
         false => Err(bad),
     }
 }
@@ -444,31 +458,29 @@ impl<T> Rel<T> {
 }
 
 impl<T: Record, O: Offset> Rel<T, O> {
-    /// The `T` this points at, `None` for [`Rel::NONE`]. Panics when `buffer` is not the
-    /// buffer this field is in, or the `T` is not a valid one there: a buffer from [`open`]
-    /// was checked whole, so this checks again only what a reference itself holds.
+    /// The `T` this points at, or `None` for [`Rel::NONE`] or an invalid reference.
+    /// Use [`Rel::follow`] to distinguish an invalid reference from an absent one.
     pub fn get<'a>(&'a self, buffer: &'a [u8]) -> Option<&'a T> {
-        self.follow(buffer).unwrap_or_else(|error| panic!("{error}"))
+        self.follow(buffer).unwrap_or(None)
     }
 
     /// The `T` this points at, checked where it is and by [`Record::check_shallow`]: the
     /// references in it are checked when they are followed in turn, so following each
     /// reference of a buffer once costs what [`open`] did, not that times the depth.
     pub fn follow<'a>(&'a self, buffer: &'a [u8]) -> Result<Option<&'a T>, FormatError> {
-        let Some((_, start)) = self.destination(buffer)? else {
+        let Some(dest) = self.destination(buffer)? else {
             return Ok(None);
         };
-        raw::view::<T, false>(&buffer[start..start + size_of::<T>()], buffer).map(Some)
+        raw::view::<T, false>(dest.bytes, buffer).map(Some)
     }
 
     /// Field and target offsets, with this edge checked even on a memo hit.
-    fn destination(&self, buffer: &[u8]) -> Result<Option<(u64, usize)>, FormatError> {
+    fn destination<'a>(&self, buffer: &'a [u8]) -> Result<Option<Destination<'a>>, FormatError> {
         if self.is_none() {
             return Ok(None);
         }
         let at = position(self, buffer)?;
-        let start = target::<T>(at, self.offset.distance(), 1, buffer)?;
-        Ok(Some((at, start)))
+        target::<T>(at, self.offset.distance(), 1, buffer).map(Some)
     }
 }
 
@@ -506,9 +518,10 @@ impl<T> Slice<T> {
 }
 
 impl<T: Record, O: Offset> Slice<T, O> {
-    /// The `T`s this points at. Panics as [`Rel::get`] does.
+    /// The `T`s this points at, or an empty slice on an invalid reference.
+    /// Use [`Slice::follow`] to distinguish an invalid reference from an empty slice.
     pub fn get<'a>(&'a self, buffer: &'a [u8]) -> &'a [T] {
-        self.follow(buffer).unwrap_or_else(|error| panic!("{error}"))
+        self.follow(buffer).unwrap_or(&[])
     }
 
     /// The `T`s this points at, checked as [`Rel::follow`] checks its `T`: in O(1) for a
@@ -518,22 +531,21 @@ impl<T: Record, O: Offset> Slice<T, O> {
     }
 
     /// Field offset, checked start and element count for a nonempty slice.
-    fn destination(&self, buffer: &[u8]) -> Result<Option<(u64, usize, usize)>, FormatError> {
+    fn destination<'a>(&self, buffer: &'a [u8]) -> Result<Option<Destination<'a>>, FormatError> {
         if self.is_empty() {
             return Ok(None);
         }
         let at = position(self, buffer)?;
         let count = O::count(self.len);
-        let start = target::<T>(at, self.offset.distance(), count, buffer)?;
-        Ok(Some((at, start, count as usize)))
+        target::<T>(at, self.offset.distance(), count, buffer).map(Some)
     }
 
     /// [`Slice::follow`], each `T` checked with all it reaches when `DEEP`: [`Record::check`].
     fn follow_as<'a, const DEEP: bool>(&'a self, buffer: &'a [u8]) -> Result<&'a [T], FormatError> {
-        let Some((_, start, len)) = self.destination(buffer)? else {
+        let Some(dest) = self.destination(buffer)? else {
             return Ok(&[]);
         };
-        raw::view_slice::<T, DEEP>(&buffer[start..start + size_of::<T>() * len], len, buffer)
+        raw::view_slice::<T, DEEP>(dest.bytes, dest.count, buffer)
     }
 }
 
@@ -570,17 +582,15 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
     const SHALLOW_PLAIN: bool = true;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         let rel = raw::in_place::<Self>(bytes, buffer)?;
-        let Some((at, start)) = rel.destination(buffer)? else {
+        let Some(dest) = rel.destination(buffer)? else {
             return Ok(());
         };
-        let validate = || {
-            raw::view::<T, true>(&buffer[start..start + size_of::<T>()], buffer).map(|_| ())
-        };
+        let validate = || raw::view::<T, true>(dest.bytes, buffer).map(|_| ());
         if T::PLAIN {
             return validate();
         }
-        let scope = check_ctx::enter(buffer, at)?;
-        scope.check::<T>(check_ctx::KIND_REL, at, start, 1, validate)
+        let scope = check_ctx::enter(buffer, dest.at)?;
+        scope.check::<T>(check_ctx::KIND_REL, dest.at, dest.start, 1, validate)
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         raw::in_place::<Rel<T, O>>(bytes, buffer).map(|_| ())
@@ -590,13 +600,13 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
         bytes: &[u8], buffer: &[u8], out: &mut W,
     ) -> Result<(), ColumnError> {
         let rel = raw::in_place::<Self>(bytes, buffer)?;
-        let Some((at, start)) = rel.destination(buffer)? else { return Ok(()) };
+        let Some(dest) = rel.destination(buffer)? else { return Ok(()) };
         if !T::COLUMNS || size_of::<T>() == 0 {
             return Ok(());
         }
-        let scope = check_ctx::enter(buffer, at)?;
-        scope.charge(at, 1)?;
-        T::columns(&buffer[start..start + size_of::<T>()], buffer, out)
+        let scope = check_ctx::enter(buffer, dest.at)?;
+        scope.charge(dest.at, 1)?;
+        T::columns(dest.bytes, buffer, out)
     }
 }
 
@@ -610,13 +620,12 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
         if size_of::<T>() == 0 || T::PLAIN {
             return slice.follow_as::<true>(buffer).map(|_| ());
         }
-        let Some((at, start, len)) = slice.destination(buffer)? else {
+        let Some(dest) = slice.destination(buffer)? else {
             return Ok(());
         };
-        let scope = check_ctx::enter(buffer, at)?;
-        scope.check::<T>(check_ctx::KIND_SLICE, at, start, len, || {
-            raw::view_slice::<T, true>(&buffer[start..start + size_of::<T>() * len], len, buffer)
-                .map(|_| ())
+        let scope = check_ctx::enter(buffer, dest.at)?;
+        scope.check::<T>(check_ctx::KIND_SLICE, dest.at, dest.start, dest.count, || {
+            raw::view_slice::<T, true>(dest.bytes, dest.count, buffer).map(|_| ())
         })
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -629,16 +638,16 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
         bytes: &[u8], buffer: &[u8], out: &mut W,
     ) -> Result<(), ColumnError> {
         let slice = raw::in_place::<Self>(bytes, buffer)?;
-        let Some((at, start, len)) = slice.destination(buffer)? else { return Ok(()) };
+        let Some(dest) = slice.destination(buffer)? else { return Ok(()) };
         if row_words::<T>() > 0 {
-            out.push_table(WordTable { at: start, rows: len, stride: row_words::<T>() })?;
+            out.push_table(WordTable { at: dest.start, rows: dest.count, stride: row_words::<T>() })?;
         }
         if !T::COLUMNS || size_of::<T>() == 0 {
             return Ok(());
         }
-        let scope = check_ctx::enter(buffer, at)?;
-        scope.charge(at, len)?;
-        buffer[start..start + size_of::<T>() * len]
+        let scope = check_ctx::enter(buffer, dest.at)?;
+        scope.charge(dest.at, dest.count)?;
+        dest.bytes
             .chunks_exact(size_of::<T>())
             .try_for_each(|item| T::columns(item, buffer, out))
     }
@@ -749,13 +758,14 @@ pub fn record_at<R: Record>(buffer: &[u8], at: u64) -> Result<&Verified<R>, Form
         return Err(bad());
     }
     let _scope = check_ctx::enter(buffer, at)?;
-    raw::view::<R, true>(&buffer[start..end], buffer)?;
+    let prefix = buffer.get(..end).ok_or_else(bad)?;
+    raw::view::<R, true>(prefix.get(start..).ok_or_else(bad)?, buffer)?;
     // SAFETY: `Verified`'s invariant, for the buffer's bytes up to the `R`'s end: they start at
     // the start of `buffer`, the `R` is their last `size_of::<R>()` bytes, aligned for it
     // (checked above), and `R::check` (the deep one, `view::<R, true>`) accepted it against
     // `buffer` with every reference it reaches, each target before its field and so inside
     // these bytes.
-    Ok(unsafe { Verified::assume(&buffer[..end]) })
+    Ok(unsafe { Verified::assume(prefix) })
 }
 
 /// The domain of a buffer's content ID ([`buffer_id`]).
@@ -1188,12 +1198,16 @@ mod check_ctx {
         }
     }
 
-    pub(super) fn check_utf8_range(start: usize, len: usize, buffer: &[u8]) -> Result<(), FormatError> {
+    pub(super) fn check_utf8_range(
+        dest: super::Destination<'_>, buffer: &[u8],
+    ) -> Result<(), FormatError> {
+        let start = dest.start;
         let guard = enter(buffer, start as u64)?;
-        let end = start + len;
+        let end = start.checked_add(dest.bytes.len())
+            .ok_or(FormatError::OutOfBounds { at: dest.at })?;
         let invalid = || FormatError::Invalid { at: start as u64, what: "text that is not UTF-8" };
         let Some(slot) = guard.slot else {
-            return core::str::from_utf8(&buffer[start..end]).map(|_| ()).map_err(|_| invalid());
+            return core::str::from_utf8(dest.bytes).map(|_| ()).map_err(|_| invalid());
         };
         let mut cursor = start;
         while cursor < end {
@@ -1212,7 +1226,8 @@ mod check_ctx {
                 Ok((a, b))
             })?;
             if cursor < a {
-                core::str::from_utf8(&buffer[cursor..a.min(end)]).map_err(|_| invalid())?;
+                let gap = buffer.get(cursor..a.min(end)).ok_or_else(invalid)?;
+                core::str::from_utf8(gap).map_err(|_| invalid())?;
                 if a >= end {
                     break;
                 }
@@ -1220,8 +1235,8 @@ mod check_ctx {
             // A subslice of valid UTF-8 is valid iff both cuts are character boundaries.
             let left = cursor.max(a);
             let right = b.min(end);
-            if (left > a && buffer[left] & 0xc0 == 0x80)
-                || (right < b && buffer[right] & 0xc0 == 0x80)
+            if (left > a && *buffer.get(left).ok_or_else(invalid)? & 0xc0 == 0x80)
+                || (right < b && *buffer.get(right).ok_or_else(invalid)? & 0xc0 == 0x80)
             {
                 return Err(invalid());
             }

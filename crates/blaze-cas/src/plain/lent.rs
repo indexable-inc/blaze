@@ -1087,7 +1087,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 inner.shared.push(arena);
                 inner.shared_lent.push(false);
                 inner.shared_pending.push(0);
-                inner.counts.chunks += 1;
+                inner.counts.chunks = inner.counts.chunks.saturating_add(1);
                 block
             } else if !fits {
                 return Err(LentError::ArenaReserve { what: "puts in a single shared slab", wanted: 1, why: None });
@@ -1096,7 +1096,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             };
             let slab = inner.shared.len() - 1;
             inner.shared_pending[slab] += 1;
-            inner.counts.arena_bytes += need as u64 * 16;
+            inner.counts.arena_bytes = inner.counts.arena_bytes.saturating_add(need as u64 * 16);
             inner.counts.held_bytes += need as u64 * 16;
             inner.counts.copied += 1;
             return Ok((Place::Shared { slab: slab as u32, crc }, block, len));
@@ -1132,7 +1132,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 inner.lent.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
                 inner.chunks.push(chunk);
                 inner.lent.push(false);
-                inner.counts.chunks += 1;
+                inner.counts.chunks = inner.counts.chunks.saturating_add(1);
             }
             inner.chunks.len() - 1
         };
@@ -1162,8 +1162,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if fill > 0 || total == 0 {
             chunk.push(one);
         }
-        inner.counts.arena_bytes += (need * 16) as u64;
-        inner.counts.held_bytes += (need * 16) as u64;
+        inner.counts.arena_bytes = inner.counts.arena_bytes.saturating_add(need as u64 * 16);
+        inner.counts.held_bytes += need as u64 * 16;
         inner.counts.copied += 1;
         Ok((Place::Chunk(index), block, len))
     }
@@ -1327,7 +1327,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             && (scope == CommitScope::PayloadsOnly || !inner.store.core().needs_commit())
         {
             let committed = inner.store.commit_scoped_par(scope, &[], &[], par).map_err(stopped("committing nothing"))?;
-            inner.counts.commits += 1;
+            inner.counts.commits = inner.counts.commits.saturating_add(1);
             return Ok(committed);
         }
         // The measure (rule 16): the calling thread's time in the commit, from its layout to its
@@ -1345,8 +1345,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let committed = self.commit_pending_par(inner, upto, scope, par)?;
         inner.committed = upto;
         inner.uncommitted_bytes = 0;
-        inner.counts.commits += 1;
-        inner.counts.commit_ns += inner.store.driver().wall_ns().saturating_sub(began);
+        inner.counts.commits = inner.counts.commits.saturating_add(1);
+        inner.counts.commit_ns = inner.counts.commit_ns.saturating_add(inner.store.driver().wall_ns().saturating_sub(began));
         // Every put is in a segment now and is read from its mapping from here on: EVERY key
         // leaves `puts`, so a later get reads the segment in place whichever chunk held the put.
         // (Until 2026-11-18 the keys of a chunk that lent stayed: one get of an own put before
@@ -1359,7 +1359,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         for (chunk, lent) in chunks.iter_mut().zip(lent.iter()) {
             if (!*lent || free_lent) && chunk.capacity() > 0 {
                 counts.held_bytes = counts.held_bytes.saturating_sub(chunk.len() as u64 * 16);
-                counts.freed_chunks += 1;
+                counts.freed_chunks = counts.freed_chunks.saturating_add(1);
                 // FreesLent simulates premature release in the counters only.
                 if !*lent {
                     *chunk = Vec::new_in(self.alloc.clone());
@@ -1377,7 +1377,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 kept_arenas.push(arena);
             } else {
                 counts.held_bytes = counts.held_bytes.saturating_sub(u64::from(arena.blocks()) * 16);
-                counts.freed_chunks += 1;
+                counts.freed_chunks = counts.freed_chunks.saturating_add(1);
             }
         }
         shared_pending.clear();

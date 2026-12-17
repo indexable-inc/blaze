@@ -105,10 +105,11 @@ impl PlaceName {
     }
 
     /// The name, in a const too (blaze-cli joins it to the store's root at compile time).
+    /// Non-UTF-8 form letters yield a sentinel rejected by `parse`.
     pub const fn as_str(&self) -> &str {
         match core::str::from_utf8(self.bytes.split_at(self.len as usize).0) {
             Ok(it) => it,
-            Err(_) => panic!("a place name is letters and digits"),
+            Err(_) => "invalid",
         }
     }
 
@@ -164,9 +165,9 @@ const MANIFEST_HEADER: usize = 40;
 /// One segment's row in a manifest.
 const SEGMENT_ROW: usize = 88;
 
-/// `at` rounded up to [`ALIGN`].
+/// `at` rounded up to [`ALIGN`], or `u64::MAX` if the aligned end cannot fit.
 pub const fn aligned(at: u64) -> u64 {
-    at.div_ceil(ALIGN) * ALIGN
+    at.div_ceil(ALIGN).saturating_mul(ALIGN)
 }
 
 /// The CRC-32C an entry holds: of its key, its tag (u16, little-endian) and its payload, so an
@@ -1158,7 +1159,7 @@ pub struct Segment {
     /// Its bytes are on the media, in order before the flip that set this (store-next.md, the
     /// exit tail): a barrier covered its file and completed before that flip was asked, or an
     /// open of a later boot read it whole from the disk. An open of a new boot proves it by
-    /// this row with no byte read ([`super::verified::Verified::from_row`]); one not sealed, the
+    /// this row without hashing payloads ([`super::verified::Verified::from_row`]); one not sealed, the
     /// tail of the boot before, is checked whole as before.
     pub sealed: bool,
     /// The newest generation whose commit set a root naming a record of it that the commit
@@ -1198,9 +1199,11 @@ impl Segment {
         self.len
     }
 
-    /// Its sorted run of entries, out of the file's bytes (`file`: the whole segment).
+    /// Its sorted run of entries, or an empty slice if the run does not fit the file.
     pub fn run<'a>(&self, file: &'a [u8]) -> &'a [u8] {
-        &file[self.index_at as usize..self.index_at as usize + self.count as usize * ENTRY]
+        let Ok(start) = self.index_at.narrow::<usize>() else { return &[] };
+        let Some(len) = self.count.widen_to::<usize>().checked_mul(ENTRY) else { return &[] };
+        file.get(start..).and_then(|tail| tail.get(..len)).unwrap_or_default()
     }
 }
 
@@ -1641,14 +1644,14 @@ impl Manifest {
             .roots
             .iter()
             .map(|root| (51usize.saturating_add(root.name.len())).next_multiple_of(8))
-            .sum();
+            .fold(0usize, usize::saturating_add);
         let exact_cap = MANIFEST_HEADER
-            .saturating_add(SEGMENT_ROW * self.segments.len())
-            .saturating_add(24 * self.retired.len())
-            .saturating_add(LEASE_ROW * self.leases.len())
-            .saturating_add(32 * self.root_ghosts.len())
+            .saturating_add(SEGMENT_ROW.saturating_mul(self.segments.len()))
+            .saturating_add(24usize.saturating_mul(self.retired.len()))
+            .saturating_add(LEASE_ROW.saturating_mul(self.leases.len()))
+            .saturating_add(32usize.saturating_mul(self.root_ghosts.len()))
             .saturating_add(roots_bytes);
-        if exact_cap > u32::MAX as usize {
+        if exact_cap > u32::MAX as usize || exact_cap > isize::MAX as usize {
             return Err(StoreError::Manifest { generation: self.generation, what: "manifest exceeds slot length", at: 0 });
         }
         Ok(exact_cap)
@@ -2043,7 +2046,8 @@ impl<K: Eq> Edits<K> {
     }
 
     fn encoded_len(&self, key_len: impl Fn(&K) -> usize) -> usize {
-        4 + 4 * self.inserted.len() + self.removed.iter().map(|(_, key)| 4 + key_len(key)).sum::<usize>()
+        self.removed.iter().fold(4usize.saturating_add(4usize.saturating_mul(self.inserted.len())),
+            |len, (_, key)| len.saturating_add(4).saturating_add(key_len(key)))
     }
 
     fn encode(&self, out: &mut Vec<u8>, put: impl Fn(&mut Vec<u8>, &K)) {
@@ -2130,12 +2134,16 @@ impl ManifestDelta {
     /// After the block, each table has a u32 removal count, indexed removal
     /// keys, then one u32 destination per added row. All integers little-endian.
     pub(crate) fn encode(&self, most: u64) -> Result<Vec<u8>, StoreError> {
-        let edits = self.segments.encoded_len(|_| 8)
-            + self.roots.encoded_len(|name| 2 + name.len())
-            + self.leases.encoded_len(|_| 8)
-            + self.retired.encoded_len(|_| 9)
-            + self.ghosts.encoded_len(|_| 32);
-        let mut bytes = Vec::with_capacity_in(DELTA_HEADER + self.added.uncompressed_len()? + edits, Global);
+        let capacity = DELTA_HEADER.saturating_add(self.added.uncompressed_len()?)
+            .saturating_add(self.segments.encoded_len(|_| 8))
+            .saturating_add(self.roots.encoded_len(|name| 2 + name.len()))
+            .saturating_add(self.leases.encoded_len(|_| 8))
+            .saturating_add(self.retired.encoded_len(|_| 9))
+            .saturating_add(self.ghosts.encoded_len(|_| 32));
+        if capacity > u32::MAX as usize || capacity > isize::MAX as usize {
+            return Err(StoreError::Manifest { generation: self.added.generation, what: "delta exceeds slot length", at: 0 });
+        }
+        let mut bytes = Vec::with_capacity_in(capacity, Global);
         bytes.extend_from_slice(&DELTA_MAGIC);
         bytes.extend_from_slice(&self.added.generation.to_le_bytes());
         bytes.extend_from_slice(&self.prev.generation.to_le_bytes());
@@ -2341,9 +2349,13 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// An unrepresentable offset sets the reserved bits so decoding rejects the entry.
     pub fn encode_array(&self) -> [u8; ENTRY] {
-        debug_assert!(self.at.is_multiple_of(ALIGN) && self.at < OFFSET_MOST);
-        let place = (self.at / ALIGN) | (u64::from(self.tag.0) << 40);
+        let place = if self.at.is_multiple_of(ALIGN) && self.at < OFFSET_MOST {
+            (self.at / ALIGN) | (u64::from(self.tag.0) << 40)
+        } else {
+            u64::MAX
+        };
         let mut out = [0u8; ENTRY];
         out[0..32].copy_from_slice(&self.key.0);
         out[32..40].copy_from_slice(&place.to_le_bytes());

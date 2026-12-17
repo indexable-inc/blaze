@@ -51,7 +51,7 @@ pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
     // A caller may strip an archive's top directory. Reject drive prefixes
     // at component boundaries, even after dots or a stripped directory.
     if raw.first() == Some(&b'/')
-        || raw.split(|&b| b == b'/').any(|p| p.get(1) == Some(&b':') && p[0].is_ascii_alphabetic())
+        || raw.split(|&b| b == b'/').any(|p| matches!(p, [drive, b':', ..] if drive.is_ascii_alphabetic()))
     {
         return Err(PathWhy::Absolute);
     }
@@ -119,8 +119,16 @@ impl<A: Allocator + Clone> Paths<A> {
         }
     }
 
+    fn node(&self, id: usize) -> Result<&Node, Why> {
+        self.nodes.get(id).ok_or(Why::PathConflict)
+    }
+
+    fn node_mut(&mut self, id: usize) -> Result<&mut Node, Why> {
+        self.nodes.get_mut(id).ok_or(Why::PathConflict)
+    }
+
     fn child(&mut self, parent: usize, name: &[u8]) -> Result<usize, Why> {
-        let folded_parent = self.nodes[parent].alias;
+        let folded_parent = self.node(parent)?.alias;
         let alias = self.intern(folded_parent, name, None)?;
         if parent == folded_parent && !name.iter().any(u8::is_ascii_uppercase) {
             return Ok(alias);
@@ -143,7 +151,9 @@ impl<A: Allocator + Clone> Paths<A> {
         let empty = Vec::new_in(self.edges.allocator().clone());
         let key = core::mem::replace(&mut self.key, (0, empty));
         let old = self.edges.try_insert(key, id).map_err(|e| Why::Alloc(e.why))?;
-        debug_assert!(old.is_none());
+        if old.is_some() {
+            return Err(Why::PathConflict);
+        }
         self.nodes.push(Node {
             parent,
             role: Role::Vacant,
@@ -154,8 +164,8 @@ impl<A: Allocator + Clone> Paths<A> {
     }
 
     fn directory(&mut self, id: usize, needed: Role, plant: impl Planted<TarPlant>) -> Result<(), Why> {
-        let alias = self.nodes[id].alias;
-        let folded = &mut self.nodes[alias].alias_role;
+        let alias = self.node(id)?.alias;
+        let folded = &mut self.node_mut(alias)?.alias_role;
         match *folded {
             AliasRole::Symlink if !plant.has(TarPlant::ThroughLinkUnchecked) => return Err(Why::ThroughLink),
             AliasRole::Vacant | AliasRole::Occupied => {
@@ -163,7 +173,7 @@ impl<A: Allocator + Clone> Paths<A> {
             }
             AliasRole::Symlink | AliasRole::TargetParent => {}
         }
-        let role = &mut self.nodes[id].role;
+        let role = &mut self.node_mut(id)?.role;
         match *role {
             Role::File => return Err(Why::PathConflict),
             Role::Vacant | Role::Parent => *role = needed,
@@ -178,8 +188,8 @@ impl<A: Allocator + Clone> Paths<A> {
             self.directory(id, Role::Parent, plant)?;
             id = self.child(id, part)?;
         }
-        let alias = self.nodes[id].alias;
-        if self.nodes[alias].alias_role == AliasRole::Symlink && !plant.has(TarPlant::ThroughLinkUnchecked) {
+        let alias = self.node(id)?.alias;
+        if self.node(alias)?.alias_role == AliasRole::Symlink && !plant.has(TarPlant::ThroughLinkUnchecked) {
             return Err(Why::ThroughLink);
         }
         Ok(id)
@@ -199,15 +209,16 @@ impl<A: Allocator + Clone> Paths<A> {
                 .map_err(|e| Why::Alloc(e.why))?;
         }
         let id = self.walk(path, plant)?;
-        match self.nodes[id].role {
+        let node = self.node(id)?;
+        match node.role {
             Role::Vacant => {}
             Role::Parent | Role::TargetParent if tag == Tag::Dir => {}
             Role::TargetParent if tag == Tag::Symlink => return Err(Why::UnderTarget),
             Role::Parent | Role::TargetParent => return Err(Why::PathConflict),
             Role::Directory | Role::File | Role::Symlink => return Err(Why::Duplicate),
         }
-        let alias = self.nodes[id].alias;
-        let folded = &mut self.nodes[alias].alias_role;
+        let alias = node.alias;
+        let folded = &mut self.node_mut(alias)?.alias_role;
         if tag == Tag::Symlink {
             match *folded {
                 AliasRole::Vacant => *folded = AliasRole::Symlink,
@@ -220,7 +231,7 @@ impl<A: Allocator + Clone> Paths<A> {
             *folded = AliasRole::Occupied;
         }
         // Record the link before walking its own target, so even self-traversal is checked.
-        self.nodes[id].role = match tag {
+        let role = match tag {
             Tag::Dir => Role::Directory,
             Tag::File => Role::File,
             Tag::Symlink => Role::Symlink,
@@ -233,14 +244,16 @@ impl<A: Allocator + Clone> Paths<A> {
                     return Err(Why::Target(PathWhy::NotNormal));
                 }
                 let source = self.walk(resolved, plant)?;
-                if self.nodes[source].role != Role::File {
+                if self.node(source)?.role != Role::File {
                     return Err(Why::HardLinkTarget);
                 }
                 Role::File
             }
         };
+        let node = self.node_mut(id)?;
+        node.role = role;
         if tag == Tag::Symlink {
-            let parent = self.nodes[id].parent;
+            let parent = node.parent;
             self.resolve(parent, path, target, most, resolved, plant)?;
         }
         Ok(())
@@ -268,7 +281,7 @@ impl<A: Allocator + Clone> Paths<A> {
         }))?;
         out.try_reserve(space).map_err(Why::Alloc)?;
         if let Some(slash) = link.iter().rposition(|&b| b == b'/') {
-            out.extend_from_slice(&link[..slash]);
+            out.extend_from_slice(link.get(..slash).ok_or(Why::TargetEscapes)?);
         }
         // As in pack::check_link, only the link's own ancestors can be popped.
         // A named step may alias a link under the destination's Unicode folding.
@@ -282,7 +295,7 @@ impl<A: Allocator + Clone> Paths<A> {
                     if named || id == 0 {
                         return Err(Why::TargetEscapes);
                     }
-                    id = self.nodes[id].parent;
+                    id = self.node(id)?.parent;
                     reached_root |= id == 0;
                     out.truncate(out.iter().rposition(|&b| b == b'/').unwrap_or(0));
                 }
@@ -305,7 +318,8 @@ impl<A: Allocator + Clone> Paths<A> {
         if reached_root {
             if let Some(slash) = link.iter().position(|&b| b == b'/') {
                 let end = out.iter().position(|&b| b == b'/').unwrap_or(out.len());
-                if link[..slash].eq_ignore_ascii_case(&out[..end]) {
+                let root = link.get(..slash).ok_or(Why::TargetEscapes)?;
+                if root.eq_ignore_ascii_case(out.get(..end).ok_or(Why::TargetEscapes)?) {
                     return Err(Why::TargetEscapes);
                 }
             }
