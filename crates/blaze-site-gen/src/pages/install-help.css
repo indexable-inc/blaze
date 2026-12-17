@@ -15,3 +15,10 @@
 .install-tip[hidden] { display:none }
 .install-tip b { color:#ffc663; font:400 13px/1.5 var(--pixel,monospace) }
 .install-tip div { display:grid; grid-template-columns:max-content 1fr; gap:10px; align-items:baseline }
+@media (prefers-color-scheme: light) {
+  .cmd-box .install-token { color:#125795 }
+  .cmd-box .install-token[data-ink="gold"] { color:#915000 }
+  .cmd-box .install-token[data-ink="cream"] { color:#494640 }
+  .cmd-box .install-token[data-ink="leaf"] { color:#386627 }
+  .cmd-box .install-token:focus-visible { outline-color:#915000 }
+}
