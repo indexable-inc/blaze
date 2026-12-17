@@ -228,15 +228,11 @@ impl OsWatcher {
     }
 
     // A cursor names the lower bound of the dirty set until take_dirty
-    // consumes it. A status poll must never advance that lower bound.
+    // consumes it.
     pub(super) fn checkpoint(&mut self, root: &Path) -> (Cursor, Cursor) {
         let Some(tree) = self.trees.get_mut(root) else { return (Cursor::None, Cursor::None) };
         let now = tree.native.cursor;
         (core::mem::replace(&mut tree.consumed, now), now)
-    }
-
-    pub(super) fn poll(&mut self, set: &mut DirtyWatchSet) {
-        self.trees.retain(|root, tree| poll_tree(set, root, &mut tree.native));
     }
 
     /// Moving an ancestor can replace the directory at this name without
@@ -367,7 +363,7 @@ impl Native {
                         self.caught_up = batch.caught_up;
                         #[cfg(target_os = "macos")]
                         {
-                            // Check every transition, including status polls. A dirty
+                            // Check every cursor transition. A dirty
                             // batch must advance the cursor. Otherwise a command that
                             // fails after draining it could leave a matching old answer.
                             if !matches!(batch.cursor, Cursor::FsEvents { .. })

@@ -175,6 +175,52 @@ pub struct HomeCodeStore<'m, D: Driver> {
 /// is refused by name, never dropped from the root.
 const REACHED_MOST: usize = INDEX_KEYS_MOST;
 
+const MANIFEST_KEY: CodeKey = CodeKey(ContentId([0; 32]));
+
+/// Reopen the store before rooting code when the held manifest cannot catch up.
+pub const STALE_MANIFEST: StoreError = StoreError::Failed {
+    key: MANIFEST_KEY,
+    what: "stale code store manifest after a concurrent commit; reopen the store before rooting code",
+};
+
+/// A full index is always sorted and distinct. On overflow, count only distinct new keys
+/// and leave the existing set intact if the whole batch cannot fit.
+fn extend_root_keys(
+    held: &mut GuardedVec<'_, CasKey>,
+    keys: &[CasKey],
+    key: CodeKey,
+    what: &'static str,
+) -> Result<(), StoreError> {
+    if held.len() == REACHED_MOST {
+        if keys.iter().any(|candidate| held.binary_search(candidate).is_err()) {
+            return Err(StoreError::Failed { key, what });
+        }
+        return Ok(());
+    }
+    if keys.len() <= REACHED_MOST.saturating_sub(held.len()) {
+        held.extend_from_slice(keys);
+        if held.len() == REACHED_MOST {
+            held.sort_unstable();
+            held.dedup();
+        }
+        return Ok(());
+    }
+    held.sort_unstable();
+    held.dedup();
+    let mut new = GuardedVec::from_slice_in(keys, held.alloc());
+    new.sort_unstable();
+    new.dedup();
+    new.retain(|candidate| held.binary_search(candidate).is_err());
+    if new.len() > REACHED_MOST.saturating_sub(held.len()) {
+        return Err(StoreError::Failed { key, what });
+    }
+    if !new.is_empty() {
+        held.extend_from_slice(new.as_slice());
+        held.sort_unstable();
+    }
+    Ok(())
+}
+
 impl<'m, D: Driver> HomeCodeStore<'m, D> {
     /// Copy only the immutable proof to parallel decoders. The pin index
     /// stays on the command thread and a cold entry is checked by its worker.
@@ -314,17 +360,20 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         {
             return Ok(0);
         }
-        let sentinel = CodeKey(ContentId([0; 32]));
-        if self.lent.generation() == self.opened_gen {
-            let disk_gen = self.lent.head_generation_on_disk().map_err(|error| refused(sentinel, error))?;
-            if disk_gen == self.opened_gen {
-                return Ok(0);
+        let disk_gen = self.lent.head_generation_on_disk().map_err(|error| refused(MANIFEST_KEY, error))?;
+        if self.lent.generation() != disk_gen {
+            // An empty commit does not adopt a concurrent manifest. Never probe pins
+            // against the old view if GC could have swept their segments.
+            if !self.lent.needs_commit() {
+                return Err(STALE_MANIFEST);
             }
-            if self.lent.needs_commit() {
-                self.commit_and_pin(sentinel)?;
+            self.lent.commit().map_err(|error| refused(MANIFEST_KEY, error))?;
+            let current = self.lent.head_generation_on_disk().map_err(|error| refused(MANIFEST_KEY, error))?;
+            if self.lent.generation() != current {
+                return Err(STALE_MANIFEST);
             }
-        }
-        if self.lent.generation() == self.opened_gen {
+            self.pin_pending()?;
+        } else if disk_gen == self.opened_gen {
             return Ok(0);
         }
         let alloc = *self.lent.alloc();
@@ -387,13 +436,10 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     fn wrote(&mut self, class: CodeClass, key: CodeKey, keys: &[CasKey]) -> Result<(), StoreError> {
         match class {
             CodeClass::Program => self.reach(key, keys),
-            CodeClass::Toolchain => {
-                if self.toolchain.len() + keys.len() > REACHED_MOST {
-                    return Err(StoreError::Failed { key, what: "this run made more toolchain records than one index of the toolchain's root holds (blaze-cas INDEX_KEYS_MOST)" });
-                }
-                self.toolchain.extend_from_slice(keys);
-                Ok(())
-            }
+            CodeClass::Toolchain => extend_root_keys(
+                &mut self.toolchain, keys, key,
+                "this run made more toolchain records than one index of the toolchain's root holds (blaze-cas INDEX_KEYS_MOST)",
+            ),
         }
     }
 
@@ -409,16 +455,10 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     /// `keys` recorded as reached by `key`'s ask; past [`REACHED_MOST`] (after folding
     /// repeats) refused, naming the key.
     fn reach(&self, key: CodeKey, keys: &[CasKey]) -> Result<(), StoreError> {
-        let mut reached = self.reached.borrow_mut();
-        if reached.len() + keys.len() > REACHED_MOST {
-            reached.sort_unstable();
-            reached.dedup();
-            if reached.len() + keys.len() > REACHED_MOST {
-                return Err(StoreError::Failed { key, what: "this run's code reached more records than one index of the program's root holds (blaze-cas INDEX_KEYS_MOST)" });
-            }
-        }
-        reached.extend_from_slice(keys);
-        Ok(())
+        extend_root_keys(
+            &mut self.reached.borrow_mut(), keys, key,
+            "this run's code reached more records than one index of the program's root holds (blaze-cas INDEX_KEYS_MOST)",
+        )
     }
 
     /// Persists a `BLZLIR02` pre-LTO payload under [`ReservedTag::Code`] (`Namespace::PUBLIC` iff

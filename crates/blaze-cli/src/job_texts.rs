@@ -497,6 +497,113 @@ impl<'n> JobTexts<'n> {
 }
 
 impl<'n> SourceTexts<'n> for JobTexts<'n> {
+    fn dir_modules(&self, _krate: usize, root: &str) -> Result<Option<&'n [&'n str]>, Unread<'n>> {
+        use blaze_fetch::pack::Mode;
+        use blaze_own::{Box, Vec, text::format};
+        use bstd::fs::EntryKind;
+        use crate::source_tree::{Lookup, active_source_tree};
+
+        let frame = self.frame;
+        let unread = |args: core::fmt::Arguments<'_>| {
+            let words: &'n str = format(frame, args).into_bump_str();
+            Unread { path: held_str(root, frame), why: Box::into_bump_ref(Box::new_in(words, frame)) }
+        };
+        let (tree, inner) = root.strip_prefix('/').and_then(|path| path.split_once('/'))
+            .filter(|(_, path)| blaze_expand::is_root_relative(path))
+            .ok_or_else(|| unread(format_args!("invalid crate root")))?;
+        let tree = tree.parse::<usize>().map_err(|error| unread(format_args!("source tree: {error}")))?;
+        let (parent, entry, prefix): (&str, &str, &str) = match inner.rsplit_once('/') {
+            Some((dir, name)) => (dir, name, format(frame, format_args!("{dir}/")).into_bump_str()),
+            None => ("", inner, ""),
+        };
+        let mut files: Vec<&'n str, &'n Frame> = Vec::new_in(frame);
+        // Discovery strips one layout prefix, including for a literal src/ child.
+        let mut add = |dir: &str, path: &str| {
+            if (!dir.is_empty() || path != entry) && path.ends_with(".rs") {
+                let sep = if dir.is_empty() { "" } else { "/" };
+                files.push(format(frame, format_args!("src/{dir}{sep}{path}")).into_bump_str());
+            }
+        };
+        if tree != 0 {
+            // A verified pack may hold many packages. Seek to the root's directory.
+            let view = self.packs.tree(self.cx, frame, tree)
+                .ok_or_else(|| unread(format_args!("source pack {tree} unavailable")))?;
+            let row = |at| view.try_entry(at).map_err(|error| unread(format_args!("pack entry {at}: {error:?}")));
+            let mut low = 0;
+            let mut high = view.len();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if row(mid)?.path < prefix {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            for at in low..view.len() {
+                let file = row(at)?;
+                let Some(path) = file.path.strip_prefix(prefix) else { break };
+                match file.mode {
+                    Mode::File | Mode::Exec => add("", path),
+                    Mode::Link | Mode::Submodule => {}
+                }
+            }
+        } else {
+            // Mirror checkout reads: a virtual listing is authoritative, even when
+            // empty. The manifest layout's filtered listings omit ordinary modules.
+            let source = active_source_tree();
+            let mut dirs: Vec<&'n str, &'n Frame> = Vec::new_in(frame);
+            dirs.push(held_str(parent, frame));
+            while let Some(dir) = dirs.pop() {
+                let listing = source.as_ref().map_or(Lookup::Miss, |tree| tree.list_dir(dir));
+                let tagged = dir.is_empty() && matches!(&listing, Lookup::Miss)
+                    && crate::sweep::cargo_target_tagged(self.cx, self.root, frame)
+                        .map_err(|error| unread(format_args!("{error}")))?;
+                let relative = if dir == parent { "" } else {
+                    dir.strip_prefix(prefix).ok_or_else(|| unread(format_args!("directory outside crate: {dir}")))?
+                };
+                let mut visit = |name: &str, directory: bool| {
+                    if dir.is_empty() && crate::sweep::not_the_checkouts(name, tagged) {
+                        return;
+                    }
+                    if directory {
+                        let sep = if dir.is_empty() { "" } else { "/" };
+                        dirs.push(format(frame, format_args!("{dir}{sep}{name}")).into_bump_str());
+                    } else {
+                        add(relative, name);
+                    }
+                };
+                let missing = || unread(format_args!("missing source directory `{dir}`"));
+                match listing {
+                    Lookup::Hit(entries) => {
+                        for (name, directory) in entries.ok_or_else(missing)? {
+                            visit(&name, directory);
+                        }
+                    }
+                    Lookup::Miss => {
+                        let entries = if dir.is_empty() {
+                            self.root.own_entries(self.cx).map_err(|error| unread(format_args!("{error}")))?
+                        } else {
+                            let path = Path::new(dir).map_err(|error| unread(format_args!("{dir}: {error}")))?;
+                            self.root.entries_confined(self.cx, &path)
+                                .map_err(|error| unread(format_args!("{error}")))?.ok_or_else(missing)?
+                        };
+                        for (name, kind) in entries.iter() {
+                            match kind {
+                                EntryKind::Dir => visit(name, true),
+                                EntryKind::File => visit(name, false),
+                                EntryKind::Link | EntryKind::Other => {}
+                                EntryKind::Unknown | EntryKind::Gone =>
+                                    return Err(unread(format_args!("cannot classify `{name}` in `{dir}`"))),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        files.sort_unstable();
+        Ok(Some(files.into_bump_slice()))
+    }
+
     fn read(&self, _krate: usize, path: &str) -> Option<&'n str> {
         let rest = path.strip_prefix('/')?;
         let (tree, inner) = rest.split_once('/')?;
@@ -787,6 +894,26 @@ mod tests {
 
     /// A maker's planted refusal: what the job's refusals must name.
     const WORDS: &str = "the proc-macro runner: planted refusal (job_texts.rs tests)";
+
+    #[test]
+    fn module_inventory_preserves_nested_src_and_omits_only_the_root_file() {
+        use bstd::fs::{Content, Durable};
+        use bstd::test::expect_ok;
+
+        let io = Io::simulated(SimWorld::new(94, Limits::USUAL));
+        let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
+        let fs = expect_ok(io.need_fs());
+        let root = fs.root();
+        for dir in ["pkg", "pkg/src", "other"] {
+            expect_ok(root.make_dir_synced(&cx, &expect_ok(Path::new(dir))));
+        }
+        for path in ["pkg/lib.rs", "pkg/helper.rs", "pkg/src/lib.rs", "pkg/data.txt", "other/lib.rs"] {
+            expect_ok(root.publish(&cx, &expect_ok(Path::new(path)), Content::bytes(b""), Durable::No));
+        }
+        let job = texts(&cx, &root, Procs::None);
+        let files = expect_ok(job.dir_modules(0, "/0/pkg/lib.rs"));
+        assert_eq!(files, Some(&["src/helper.rs", "src/src/lib.rs"][..]));
+    }
 
     /// A names job of the crate 0 (so its runner key is asked) with no files and `procs`.
     fn texts<'n>(cx: &'n Cx, root: &'n Dir<ReadWrite>, procs: Procs<'n>) -> JobTexts<'n> {

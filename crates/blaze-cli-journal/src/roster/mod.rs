@@ -34,7 +34,7 @@ use blaze_own::{Alloc, AllocFailure};
 use blaze_tool_rt::guarded::Scratch;
 use bstd::cx::Cx;
 use bstd::digest::blake3;
-use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, HomeError, HomeWhy, ReadWrite, SizedError};
+use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, ReadWrite, SizedError};
 use bstd::host::{BuildId, Host, build_id_in};
 use bstd::io::Missing;
 use bstd::mem::Bytes;
@@ -194,8 +194,6 @@ pub enum RosterError {
     Moved { entry: [u8; 16], error: SizedError },
     /// A binary's path could not be made a path beneath the filesystem's root.
     BadPath { entry: [u8; 16], error: PathError },
-    /// The filesystem's root could not be reached for a binary's folder.
-    Home { entry: [u8; 16], error: HomeError },
     Path(PathError),
     Fs(FsError),
     /// No memory for the listing's rows.
@@ -219,7 +217,6 @@ impl core::fmt::Display for RosterError {
             RosterError::TooMany { found } => write!(f, "{found} entries in {ROSTER}, past the cap of {MAX_ENTRIES}"),
             RosterError::Moved { entry, error } => write!(f, "entry {} changed while it was read: {error}", hex(entry)),
             RosterError::BadPath { entry, error } => write!(f, "entry {}'s binary path: {error:?}", hex(entry)),
-            RosterError::Home { entry, error } => write!(f, "entry {}'s binary folder: {error}", hex(entry)),
             RosterError::Path(error) => write!(f, "{error:?}"),
             RosterError::Fs(error) => write!(f, "{error}"),
             RosterError::OutOfMemory(why) => write!(f, "reserving the listing's rows: {why}"),
@@ -248,7 +245,9 @@ pub fn write_own(cx: &Cx, home: &Dir<ReadWrite>, host: &Host, today: u32) -> Res
 fn write_entry(cx: &Cx, home: &Dir<ReadWrite>, exe: &str, id: &BuildId, today: u32) -> Result<(), RosterError> {
     let name = entry_name(exe);
     let path = entry_path(&name)?;
-    if let Some(meta) = home.stat(cx, &path).map_err(RosterError::Fs)? {
+    if let Some(meta) = home.stat(cx, &path).map_err(RosterError::Fs)?
+        && meta.len <= bstd::int::Cast::<usize, u64>::widen(ENTRY_MAX)
+    {
         let mut held = Bytes::new_in(cx.frame(), "the roster's own entry");
         home.read_sized(cx, &path, meta.len, &mut held).map_err(|error| RosterError::Moved { entry: name, error })?;
         // An entry of this binary from today stands. Anything else (an older day, another
@@ -268,7 +267,8 @@ fn write_entry(cx: &Cx, home: &Dir<ReadWrite>, exe: &str, id: &BuildId, today: u
 }
 
 /// Every entry in the roster with its state on `today`, in `alloc`. A missing roster has none.
-/// `fs` reaches each binary's file, which is outside the home.
+/// `fs` must be rooted at the filesystem root `/` so each absolute binary path
+/// resolves to the same file regardless of the command's working directory.
 pub fn live<'a>(cx: &Cx, fs: &Fs, home: &Dir<ReadWrite>, today: u32, alloc: Alloc<'a>) -> Result<Live<'a>, RosterError> {
     live_with(cx, fs, home, today, alloc, RosterPlant::None)
 }
@@ -288,32 +288,37 @@ fn live_with<'a>(
     let Some(entries) = home.entries(cx, &folder).map_err(RosterError::Fs)? else {
         return Ok(out);
     };
-    if entries.len() > MAX_ENTRIES {
-        return Err(RosterError::TooMany { found: entries.len() });
+    // A temporary file becomes an entry only when its publisher renames it.
+    let published = (0..entries.len()).filter(|&i| {
+        let file = entries.name(i);
+        !(file.starts_with('.') && file.ends_with(PUBLISHING))
+    });
+    let found = published.clone().count();
+    if found > MAX_ENTRIES {
+        return Err(RosterError::TooMany { found });
     }
     with alloc = alloc {
-        out.rows.try_reserve(entries.len()).map_err(RosterError::OutOfMemory)?;
-        out.path_ends.try_reserve(entries.len()).map_err(RosterError::OutOfMemory)?;
+        out.rows.try_reserve(found).map_err(RosterError::OutOfMemory)?;
+        out.path_ends.try_reserve(found).map_err(RosterError::OutOfMemory)?;
     }
     let mut held = Bytes::new_in(cx.frame(), "a roster entry");
     let mut head = Bytes::new_in(cx.frame(), "a binary's first 64 KiB");
-    for i in 0..entries.len() {
+    for i in published {
         let file = entries.name(i);
         let kind = entries.kind(i);
-        if file.starts_with('.') && file.ends_with(PUBLISHING) {
-            // Another command's entry mid-publish (bstd's temporary name): its rename makes it
-            // an entry, which a later listing reads.
-            continue;
-        }
         let Some(name) = parse_name(file) else {
             return Err(RosterError::NotAnEntry { kind });
         };
         if kind != EntryKind::File {
             return Err(RosterError::NotAnEntry { kind });
         }
+        let len = entries.len_of(i);
+        if len > bstd::int::Cast::<usize, u64>::widen(ENTRY_MAX) {
+            return Err(RosterError::Form { entry: name, why: Form::Trailing });
+        }
         held.clear();
         let path = folder.join(&Path::new(file)?);
-        home.read_sized(cx, &path, entries.len_of(i), &mut held).map_err(|error| RosterError::Moved { entry: name, error })?;
+        home.read_sized(cx, &path, len, &mut held).map_err(|error| RosterError::Moved { entry: name, error })?;
         let entry = decode(held.as_slice()).map_err(|why| RosterError::Form { entry: name, why })?;
         let state = if today.saturating_sub(entry.day) > WINDOW_DAYS {
             State::Stale
@@ -343,19 +348,9 @@ fn live_with<'a>(
 /// The first [`EXE_HEAD`] bytes of the file at the absolute `exe`, added to `into`; `false`
 /// when no file is there.
 fn read_head(cx: &Cx, fs: &Fs, entry: [u8; 16], exe: &str, into: &mut Bytes<'_>) -> Result<bool, RosterError> {
-    // `decode` checked the path is absolute; a binary directly in `/` has no folder to open.
-    let (folder, leaf) = exe.strip_prefix('/').and_then(|rest| rest.rsplit_once('/')).ok_or(RosterError::Form { entry, why: Form::NotAPath })?;
-    let folder = Path::new(folder).map_err(|error| RosterError::BadPath { entry, error })?;
-    let leaf = Path::new(leaf).map_err(|error| RosterError::BadPath { entry, error })?;
-    // The filesystem's root as a second tree, the binary's folder beneath it (`Fs::home`; the
-    // simulation keeps it beneath its one root).
-    let dir = match fs.home(cx, "/", &folder) {
-        Ok(dir) => dir,
-        // A file where a folder of the path should be: no binary there.
-        Err(HomeError { why: HomeWhy::Fs(FsError { kind: FsKind::NotADirectory, .. }), .. }) => return Ok(false),
-        Err(error) => return Err(RosterError::Home { entry, error }),
-    };
-    let file = match dir.open_read(cx, &leaf) {
+    let relative = exe.strip_prefix('/').ok_or(RosterError::Form { entry, why: Form::NotAPath })?;
+    let path = Path::new(relative).map_err(|error| RosterError::BadPath { entry, error })?;
+    let file = match fs.root().open_read(cx, &path) {
         Ok(file) => file,
         Err(FsError { kind: FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory, .. }) => return Ok(false),
         Err(error) => return Err(RosterError::Fs(error)),

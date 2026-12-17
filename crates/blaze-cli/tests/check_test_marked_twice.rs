@@ -16,11 +16,11 @@
 //! exactly one warning, for `bare_after_prelude`. 2. CONTROL: `both` added, marked `#[test]`
 //! and `#[bench]`: one error naming `both`, and still no crate failure.
 //!
-//! Expected line: `TEST MARKED TWICE: twice <status> (<n> warning), both <not 0>`.
+//! Expected line: `TEST MARKED TWICE: twice 0 (<n> warning), both <not 0>`.
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
@@ -126,7 +126,7 @@ fn count(said: &str, words: &str) -> usize {
     said.lines().filter(|line| line.contains(words)).count()
 }
 
-/// Should print `TEST MARKED TWICE: twice <status> (<n> warning), both <not 0>`; on failure,
+/// Should print `TEST MARKED TWICE: twice 0 (<n> warning), both <not 0>`; on failure,
 /// the assertion and all `check` said.
 #[test]
 fn a_function_marked_twice_is_one_test_and_a_refused_one_fails_only_itself() {
@@ -138,6 +138,7 @@ fn a_function_marked_twice_is_one_test_and_a_refused_one_fails_only_itself() {
     let _ = std::fs::remove_dir_all(&base);
 
     let (status, said) = &twice;
+    support::assert_exited_ok(*status, said);
     assert!(!said.contains(UNWRITTEN), "twice: the crate's tests record failed, status {status:?}:\n{said}");
     assert!(said.contains("0 errors, 1 warning: blaze check"), "twice: status {status:?}:\n{said}");
     assert_eq!(count(said, WARNED), 1, "twice: one warning, at `bare_after_prelude`:\n{said}");

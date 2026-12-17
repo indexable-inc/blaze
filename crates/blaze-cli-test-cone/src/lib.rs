@@ -11,8 +11,8 @@
 //!    `ItemSigHash`, and `CodeRecord` identity) under a crate/workspace `ConfigDigest`.
 //! 2. **$O(|Affected|)$ reverse transitive closure (`compute_affected_tests`):** given changed
 //!    `ItemKey`s (or items whose digests moved), runs a single-visit reverse BFS over
-//!    `ReverseEdgeCsr` touching ONLY nodes reachable from the changed set, and marks ONLY tests
-//!    in the reverse cone as affected (skipping unaffected passing tests in microseconds).
+//!    `ReverseEdgeCsr` touching only nodes reachable from the changed set. Before skipping,
+//!    separately verify the full sorted dependency cone of each candidate pass.
 //! 3. **Soundness invariants:**
 //!    - Any test whose own body/sig/code digest changed is ALWAYS re-run.
 //!    - Any test whose transitive callee (1-hop, 2-hop, ..., k-hop) changed is ALWAYS re-run.
@@ -48,7 +48,7 @@ use blaze_own::{Alloc, Bump};
 use blaze_run::TestId;
 use blaze_run::plan::{Basis, Outcome};
 use blaze_run::postings::{self, Ask, Postings, PostingsError};
-use blaze_tool_rt::guarded::{Scratch, dedup_sorted};
+use blaze_tool_rt::guarded::{Scratch, dedup_sorted, dedup_sorted_by_key};
 use blaze_typeck::ItemKey;
 
 /// Magic header for canonical `TestReachabilityMap` CAS records (`BZAC`).
@@ -131,6 +131,12 @@ pub struct TestConeEntry {
     pub last_state: TestPassState,
 }
 
+impl TestConeEntry {
+    fn identity(&self) -> (u32, u32) {
+        (self.suite_idx, self.row_idx)
+    }
+}
+
 /// Compact Compressed Sparse Row (CSR) reverse adjacency graph: `callee_node -> sorted callers`.
 pub struct ReverseEdgeCsr<'a> {
     /// Length `node_count + 1`; callers of node `u` live at `callers[offsets[u]..offsets[u + 1]]`.
@@ -160,7 +166,7 @@ pub struct TestReachabilityMap<'a> {
     pub node_digests: Scratch<'a, ItemDigest>,
     /// Reverse CSR (`callee_node -> caller_nodes`) for $O(|Affected|)$ reverse transitive closure.
     pub reverse_csr: ReverseEdgeCsr<'a>,
-    /// Canonically sorted by `(suite_idx, row_idx, test_item)`.
+    /// Strictly sorted by `(suite_idx, row_idx)`.
     pub tests: Scratch<'a, TestConeEntry>,
 }
 
@@ -304,12 +310,18 @@ impl<'a> TestReachabilityMap<'a> {
 
         let mut callers = Scratch::with_capacity(edge_count);
         let node_count_u32 = u32::try_from(node_count).map_err(|_| ConeCodecError::LimitExceeded { what: "nodes" })?;
-        for _ in 0..edge_count {
-            let caller = cursor.take_u32()?;
-            if caller >= node_count_u32 {
-                return Err(ConeCodecError::CorruptCsr);
+        let mut start = 0;
+        for &end in offsets.iter().skip(1) {
+            let mut previous = None;
+            for _ in start..end {
+                let caller = cursor.take_u32()?;
+                if caller >= node_count_u32 || previous.is_some_and(|prev| caller <= prev) {
+                    return Err(ConeCodecError::CorruptCsr);
+                }
+                callers.push(caller);
+                previous = Some(caller);
             }
-            callers.push(caller);
+            start = end;
         }
 
         let mut tests = Scratch::with_capacity(test_count);
@@ -327,7 +339,17 @@ impl<'a> TestReachabilityMap<'a> {
                 3 => TestPassState::NotKept,
                 other => return Err(ConeCodecError::UnknownStateTag { tag: other }),
             };
-            tests.push(TestConeEntry { test_item, test_id, suite_idx, row_idx, last_state });
+            if tag != 1 && digest_bytes != [0; 32] {
+                return Err(ConeCodecError::NonzeroPadding);
+            }
+            if node_items.binary_search(&test_item).is_err() {
+                return Err(ConeCodecError::MissingTestNode);
+            }
+            let entry = TestConeEntry { test_item, test_id, suite_idx, row_idx, last_state };
+            if tests.last().is_some_and(|prev: &TestConeEntry| prev.identity() >= entry.identity()) {
+                return Err(ConeCodecError::UnsortedTests);
+            }
+            tests.push(entry);
         }
 
         if cursor.remaining() != 0 {
@@ -351,6 +373,9 @@ pub enum ConeCodecError {
     UnsupportedVersion { found: u32 },
     LimitExceeded { what: &'static str },
     UnsortedNodes,
+    UnsortedTests,
+    MissingTestNode,
+    NonzeroPadding,
     CorruptCsr,
     UnknownStateTag { tag: u8 },
     TrailingBytes { count: usize },
@@ -368,6 +393,9 @@ impl fmt::Display for ConeCodecError {
                 write!(f, "affected-test cone record exceeds bounded {what} cap")
             }
             ConeCodecError::UnsortedNodes => f.write_str("affected-test cone record nodes are not strictly sorted"),
+            ConeCodecError::UnsortedTests => f.write_str("affected-test identities are not strictly sorted"),
+            ConeCodecError::MissingTestNode => f.write_str("affected-test item is missing from the cone"),
+            ConeCodecError::NonzeroPadding => f.write_str("non-passing test has nonzero pass digest bytes"),
             ConeCodecError::CorruptCsr => f.write_str("affected-test cone record reverse CSR offsets or indices are corrupt"),
             ConeCodecError::UnknownStateTag { tag } => {
                 write!(f, "affected-test cone record has unknown pass-state tag {tag}")
@@ -514,37 +542,15 @@ impl<'a> TestConeBuilder<'a> {
             with alloc = alloc { offsets.push(u32::try_from(callers.len()).unwrap_or(u32::MAX)); }
         }
 
-        let pass_state_ord = |state: TestPassState| -> (u8, [u8; 32]) {
-            match state {
-                TestPassState::Unverified => (0, [0u8; 32]),
-                TestPassState::Passed { pass_digest } => (1, pass_digest.0),
-                TestPassState::Failed => (2, [0u8; 32]),
-                TestPassState::NotKept => (3, [0u8; 32]),
-            }
-        };
-        self.tests.sort_unstable_by(|a, b| {
-            a.suite_idx
-                .cmp(&b.suite_idx)
-                .then_with(|| a.row_idx.cmp(&b.row_idx))
-                .then_with(|| a.test_item.0.cmp(&b.test_item.0))
-                .then_with(|| a.test_id.0.cmp(&b.test_id.0))
-                .then_with(|| pass_state_ord(a.last_state).cmp(&pass_state_ord(b.last_state)))
-        });
-        // Keep the first (canonical) state for each test identity.
-        let mut kept = 0;
-        let mut previous = None;
-        for read in 0..self.tests.len() {
-            let entry = &self.tests[read];
-            let identity = (entry.suite_idx, entry.row_idx, entry.test_item);
-            if previous != Some(identity) {
-                if kept != read {
-                    self.tests[kept] = self.tests[read];
+        self.tests.sort_unstable_by_key(|entry| (entry.identity(), entry.test_item, entry.test_id.0));
+        for group in self.tests.as_mut_slice().chunk_by_mut(|a, b| a.identity() == b.identity()) {
+            if let Some((first, rest)) = group.split_first_mut() {
+                if rest.iter().any(|other| *other != *first) {
+                    first.last_state = TestPassState::Unverified;
                 }
-                kept += 1;
-                previous = Some(identity);
             }
         }
-        self.tests.truncate(kept);
+        dedup_sorted_by_key(&mut self.tests, TestConeEntry::identity);
 
         TestReachabilityMap {
             config_digest,
@@ -595,10 +601,10 @@ pub struct AffectedPlan<'a> {
 
 impl AffectedPlan<'_> {
     pub fn is_affected(&self, suite_idx: u32, row_idx: u32) -> bool {
-        self.decisions
-            .iter()
-            .find(|d| d.suite_idx == suite_idx && d.row_idx == row_idx)
-            .map_or(true, |d| d.run)
+        match self.decisions.binary_search_by_key(&(suite_idx, row_idx), |d| (d.suite_idx, d.row_idx)) {
+            Ok(at) => self.decisions.get(at).is_none_or(|d| d.run),
+            Err(_) => true,
+        }
     }
 
     #[cfg(test)]
@@ -645,8 +651,89 @@ fn bit_set(bits: &mut [u64], idx: usize) -> bool {
     }
 }
 
-/// Computes the exact set of affected tests in $O(|Affected|)$ time via reverse transitive BFS
-/// over `map.reverse_csr`.
+/// Transpose once for all pass checks. Each row end becomes its start as callees are inserted.
+struct ForwardCone<'a> {
+    offsets: Scratch<'a, usize>,
+    callees: Scratch<'a, usize>,
+    seen: Scratch<'a, usize>,
+    queue: Scratch<'a, usize>,
+    items: Scratch<'a, (ItemKey, ItemDigest)>,
+}
+
+impl<'a> ForwardCone<'a> {
+    fn new(map: &TestReachabilityMap<'_>) -> Option<Self> using alloc: Alloc<'a> {
+        let count = map.node_items.len();
+        let reverse = &map.reverse_csr;
+        if reverse.offsets.len() != count.checked_add(1)? || reverse.offsets.first() != Some(&0) {
+            return None;
+        }
+        let mut offsets = Scratch::new();
+        offsets.resize(count, 0usize);
+        for &caller in reverse.callers.iter() {
+            let Ok(idx) = usize::try_from(caller) else { return None };
+            *offsets.get_mut(idx)? += 1;
+        }
+        let mut end = 0;
+        for offset in offsets.iter_mut() {
+            end += *offset;
+            *offset = end;
+        }
+        offsets.push(end);
+        let mut callees = Scratch::new();
+        callees.resize(end, 0usize);
+        let mut start = 0;
+        for (callee, &limit) in reverse.offsets.iter().skip(1).enumerate() {
+            let Ok(limit) = usize::try_from(limit) else { return None };
+            for &caller in reverse.callers.get(start..limit)? {
+                let Ok(idx) = usize::try_from(caller) else { return None };
+                let slot = offsets.get_mut(idx)?;
+                *slot = slot.checked_sub(1)?;
+                *callees.get_mut(*slot)? = callee;
+            }
+            start = limit;
+        }
+        if start != end {
+            return None;
+        }
+        let mut seen = Scratch::new();
+        seen.resize(count, usize::MAX);
+        Some(Self { offsets, callees, seen, queue: Scratch::new(), items: Scratch::new() })
+    }
+
+    fn digest(
+        &mut self,
+        map: &TestReachabilityMap<'_>,
+        root: usize,
+        generation: usize,
+    ) -> Option<PassDigest> using alloc: Alloc<'a> {
+        self.queue.clear();
+        self.items.clear();
+        self.queue.push(root);
+        *self.seen.get_mut(root)? = generation;
+        let mut head = 0;
+        while let Some(&node) = self.queue.get(head) {
+            head += 1;
+            let digest = *map.node_digests.get(node)?;
+            if digest == ItemDigest::default() {
+                return None;
+            }
+            self.items.push((*map.node_items.get(node)?, digest));
+            let start = *self.offsets.get(node)?;
+            let end = *self.offsets.get(node + 1)?;
+            for &callee in self.callees.get(start..end)? {
+                let stamp = self.seen.get_mut(callee)?;
+                if *stamp != generation {
+                    *stamp = generation;
+                    self.queue.push(callee);
+                }
+            }
+        }
+        self.items.sort_unstable_by_key(|pair| pair.0);
+        Some(compute_test_pass_digest(*map.node_items.get(root)?, map.config_digest, self.items.as_slice()))
+    }
+}
+
+/// Mark changed cones by reverse BFS, then verify candidate passes against their dependencies.
 pub fn compute_affected_tests<'a>(
     map: &TestReachabilityMap<'_>,
     current_config: ConfigDigest,
@@ -799,8 +886,12 @@ fn compute_affected_tests_inner<'a>(
 
     let mut executed = 0u64;
     let mut skipped = 0u64;
-    for entry in map.tests.iter() {
+    // All differing current digests and config changes already force execution above.
+    // The remaining candidates therefore use the recorded digests as their current values.
+    let mut forward = with alloc = alloc { ForwardCone::new(map) };
+    for (generation, entry) in map.tests.iter().enumerate() {
         let (run, reason) = match map.node_of(entry.test_item) {
+            None if matches!(entry.last_state, TestPassState::Passed { .. }) => (true, AffectReason::PassDigestMismatch),
             None => (true, if unknown_changed { AffectReason::OwnBodyChanged } else { AffectReason::Unverified }),
             Some(node) => {
                 let idx = usize::try_from(node).unwrap_or(usize::MAX);
@@ -810,10 +901,16 @@ fn compute_affected_tests_inner<'a>(
                     (true, AffectReason::TransitiveCalleeChanged)
                 } else {
                     match entry.last_state {
-                        TestPassState::Passed { pass_digest } if pass_digest != PassDigest::default() => {
-                            (false, AffectReason::UnaffectedSkipped)
+                        TestPassState::Passed { pass_digest } => {
+                            let expected = forward.as_mut().and_then(|cone| {
+                                with alloc = alloc { cone.digest(map, idx, generation) }
+                            });
+                            if pass_digest != PassDigest::default() && expected == Some(pass_digest) {
+                                (false, AffectReason::UnaffectedSkipped)
+                            } else {
+                                (true, AffectReason::PassDigestMismatch)
+                            }
                         }
-                        TestPassState::Passed { .. } => (true, AffectReason::PassDigestMismatch),
                         #[cfg(any(test, feature = "test-support"))]
                         TestPassState::Failed if plant == AffectedPlant::SkipPreviouslyFailed => {
                             (false, AffectReason::UnaffectedSkipped)
@@ -989,7 +1086,7 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check as sim_check, control};
 
     use super::{
-        AffectedPlant, ConeCodecError, ConfigDigest, Hasher, ItemDigest, ItemKey, PassDigest,
+        AffectReason, AffectedPlant, ConeCodecError, ConfigDigest, Hasher, ItemDigest, ItemKey, PassDigest,
         TestConeBuilder, TestConeEntry, TestId, TestPassState, TestReachabilityMap,
         TestSelectionMode, compute_affected_tests_with_plant, compute_test_pass_digest,
     };
@@ -1013,7 +1110,7 @@ mod tests {
     /// Reference brute-force oracle: computes full forward reachability from every test across all
     /// edges and checks every soundness rule independently of the CSR reverse-BFS implementation.
     fn brute_force_oracle_should_run(
-        test_idx: usize,
+        map: &TestReachabilityMap<'_>,
         test_item: ItemKey,
         last_state: TestPassState,
         edges: &[(ItemKey, ItemKey)],
@@ -1022,15 +1119,10 @@ mod tests {
         new_config: ConfigDigest,
         mode: TestSelectionMode,
     ) -> bool {
-        let _ = test_idx;
         if mode == TestSelectionMode::ForceAll || old_config != new_config {
             return true;
         }
-        match last_state {
-            TestPassState::Failed | TestPassState::Unverified | TestPassState::NotKept => return true,
-            TestPassState::Passed { pass_digest } if pass_digest == PassDigest::default() => return true,
-            TestPassState::Passed { .. } => {}
-        }
+        let TestPassState::Passed { pass_digest } = last_state else { return true };
         // Forward transitive closure from `test_item`.
         let mut stack = alloc::vec::Vec::new();
         let mut seen = alloc::vec::Vec::new();
@@ -1047,7 +1139,60 @@ mod tests {
                 }
             }
         }
-        false
+        seen.sort_unstable();
+        let mut items = alloc::vec::Vec::new();
+        for item in seen {
+            let Some(digest) = map.node_of(item).and_then(|node| map.digest_of(node)) else { return true };
+            if digest == ItemDigest::default() {
+                return true;
+            }
+            items.push((item, digest));
+        }
+        pass_digest == PassDigest::default() || pass_digest != compute_test_pass_digest(test_item, new_config, &items)
+    }
+
+    #[test]
+    fn only_complete_matching_passes_survive_duplicate_rows_and_cycles() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = make_config(1);
+        let root = make_item(1);
+        let leaf = make_item(0);
+        let items = [(leaf, make_digest(0)), (root, make_digest(1))];
+        let pass_digest = compute_test_pass_digest(root, cfg, &items);
+        let entry = TestConeEntry {
+            test_item: root,
+            test_id: make_test_id(0),
+            suite_idx: 1,
+            row_idx: 0,
+            last_state: TestPassState::Passed { pass_digest },
+        };
+        let mut builder = TestConeBuilder::new(alloc);
+        for (item, digest) in items {
+            builder.add_item(item, digest);
+        }
+        builder.add_edge(root, leaf);
+        builder.add_edge(leaf, root);
+        builder.add_test(entry);
+        builder.add_test(entry);
+        builder.add_test(TestConeEntry { row_idx: 1, ..entry });
+        builder.add_test(TestConeEntry { row_idx: 1, last_state: TestPassState::Failed, ..entry });
+        builder.add_test(TestConeEntry {
+            row_idx: 2,
+            last_state: TestPassState::Passed { pass_digest: PassDigest([42; 32]) },
+            ..entry
+        });
+        let mut map = builder.build(cfg, alloc);
+        let plan = super::compute_affected_tests(&map, cfg, &[], &[], TestSelectionMode::SmartAffected, alloc);
+        assert_eq!(plan.decisions.len(), 3);
+        assert!(!plan.is_affected(1, 0));
+        assert!(plan.is_affected(1, 1));
+        assert!(plan.is_affected(1, 2));
+        assert!(plan.is_affected(1, 3));
+        assert_eq!(plan.decisions.get(1).map(|d| d.reason), Some(AffectReason::Unverified));
+        assert_eq!(plan.decisions.get(2).map(|d| d.reason), Some(AffectReason::PassDigestMismatch));
+        map.node_digests.truncate(1);
+        let plan = super::compute_affected_tests(&map, cfg, &[], &[], TestSelectionMode::SmartAffected, alloc);
+        assert_eq!(plan.decisions.first().map(|d| d.reason), Some(AffectReason::PassDigestMismatch));
     }
 
     /// Rule 26: persisted `BZAC` reachability map round-trips byte-for-byte and refuses corrupt inputs.
@@ -1064,7 +1209,8 @@ mod tests {
         builder.add_item(test_fn, make_digest(30));
         builder.add_edge(test_fn, mid);
         builder.add_edge(mid, leaf);
-        let pass = compute_test_pass_digest(test_fn, cfg, &[(leaf, make_digest(10)), (mid, make_digest(20))]);
+        builder.add_edge(test_fn, leaf);
+        let pass = compute_test_pass_digest(test_fn, cfg, &[(leaf, make_digest(10)), (mid, make_digest(20)), (test_fn, make_digest(30))]);
         builder.add_test(TestConeEntry {
             test_item: test_fn,
             test_id: make_test_id(0),
@@ -1072,7 +1218,7 @@ mod tests {
             row_idx: 0,
             last_state: TestPassState::Passed { pass_digest: pass },
         });
-        let map = builder.build(cfg, alloc);
+        let mut map = builder.build(cfg, alloc);
         let bytes1 = with alloc = alloc { map.encode() };
         let decoded = with alloc = alloc {
             TestReachabilityMap::decode(bytes1.as_slice())
@@ -1083,6 +1229,34 @@ mod tests {
 
         let decode_error = |bytes: &[u8]| with alloc = alloc { TestReachabilityMap::decode(bytes).err() };
         assert_eq!(decode_error(&[]), Some(ConeCodecError::Truncated));
+        let failed = TestConeEntry {
+            test_item: mid,
+            test_id: make_test_id(1),
+            suite_idx: 0,
+            row_idx: 1,
+            last_state: TestPassState::Failed,
+        };
+        with alloc = alloc { map.tests.push(failed); }
+        let mut padded = with alloc = alloc { map.encode() };
+        if let Some(byte) = padded.last_mut() {
+            *byte = 1;
+        }
+        assert_eq!(decode_error(padded.as_slice()), Some(ConeCodecError::NonzeroPadding));
+        let encoded_error = |map: &TestReachabilityMap<'_>| with alloc = alloc {
+            decode_error(map.encode().as_slice())
+        };
+        if let Some(row) = map.tests.last_mut() {
+            row.test_item = make_item(99);
+        }
+        assert_eq!(encoded_error(&map), Some(ConeCodecError::MissingTestNode));
+        if let Some(row) = map.tests.last_mut() {
+            *row = TestConeEntry { row_idx: 0, ..failed };
+        }
+        assert_eq!(encoded_error(&map), Some(ConeCodecError::UnsortedTests));
+        if let Some([first, second, ..]) = map.reverse_csr.callers.get_mut(..) {
+            *second = *first;
+        }
+        assert_eq!(encoded_error(&map), Some(ConeCodecError::CorruptCsr));
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
         let erased = blaze_own::Erased::new(&counting);
         let short = &bytes1[..bytes1.len() - 1];
@@ -1161,7 +1335,15 @@ mod tests {
             let last_state = if failed_indices.contains(&t) {
                 TestPassState::Failed
             } else {
-                let pass = compute_test_pass_digest(t_item, old_cfg, &[(t_item, make_digest(blaze_int::Cast::<usize, u64>::widen(t) + 1))]);
+                let group = blaze_int::Cast::<usize, u128>::widen(t / 2);
+                let mut items = alloc::vec::Vec::new();
+                for id in [t_item.0 - 1, MID_BASE + group, LEAF_BASE + group, SHARED_CORE] {
+                    if id != SHARED_CORE || t / 2 < shared_fanout {
+                        let seed = u64::try_from(id).map_err(|_| Broke::Oracle(alloc::format!("invalid fixture id {id}")))?;
+                        items.push((make_item(id), make_digest(seed + 1)));
+                    }
+                }
+                let pass = compute_test_pass_digest(t_item, old_cfg, &items);
                 TestPassState::Passed { pass_digest: pass }
             };
             let entry = TestConeEntry {
@@ -1201,7 +1383,7 @@ mod tests {
         // Compare every single one of the 200 tests against the brute-force run-all oracle.
         for (t, entry) in entries.iter().enumerate() {
             let expected_run = brute_force_oracle_should_run(
-                t,
+                &map,
                 entry.test_item,
                 entry.last_state,
                 edges.as_slice(),

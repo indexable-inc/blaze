@@ -24,7 +24,7 @@
 
 #![cfg(target_os = "macos")]
 
-mod support;
+pub mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -138,7 +138,7 @@ fn run_compiles_only_what_its_program_calls() {
         assert!(!bad.stdout.contains("bad ran past the call"), "{}", bad.evidence("nothing after the refused call ran"));
         let both = bad.both();
         assert!(both.contains("the program called fn") && both.contains("whose check today is Errors"), "{}", bad.evidence("the refusal names the called body and its check"));
-        assert_ne!(bad.code, Some(0), "{}", bad.evidence("a refused call fails the command"));
+        support::assert_exited_nonzero(bad.code, &bad.evidence("a refused call fails the command"));
     });
     // Control: `broken` fixed, `bad` runs past the call and exits 0: the refusal was the error's.
     let fixed = [("Cargo.toml", MANIFEST), ("src/lib.rs", FIXED), ("src/bin/ok.rs", OK), ("src/bin/bad.rs", BAD)];

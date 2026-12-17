@@ -86,6 +86,7 @@ pub struct DaemonStatus<A: Allocator + Copy> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolError {
+    Allocation(blaze_own::AllocFailure),
     BadMagic,
     OversizedFrame,
     UnexpectedEof,
@@ -96,6 +97,12 @@ pub enum ProtocolError {
     TrailingBytes,
     UnexpectedMessage,
     HandshakeMismatch,
+}
+
+impl From<blaze_own::AllocFailure> for ProtocolError {
+    fn from(error: blaze_own::AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
 }
 
 impl fmt::Display for ProtocolError {
@@ -121,14 +128,14 @@ pub fn handshake<A: Allocator + Copy>(
     } else {
         return Ok(ServerMsg::HelloAck {
             protocol_version: PROTOCOL_VERSION,
-            build_id: String::from_str_in(build_id, alloc),
-            store_id: String::from_str_in(store_id, alloc),
+            build_id: String::try_from_str_in(build_id, alloc)?,
+            store_id: String::try_from_str_in(store_id, alloc)?,
             pid,
         });
     };
     Ok(ServerMsg::HelloReject {
         reason,
-        daemon_build_id: String::from_str_in(build_id, alloc),
+        daemon_build_id: String::try_from_str_in(build_id, alloc)?,
         daemon_protocol_version: PROTOCOL_VERSION,
     })
 }
@@ -140,7 +147,7 @@ impl<A: Allocator> Writer<A> {
         if bytes.len() > HEADER + MAX_FRAME_BYTES - self.0.len() {
             return Err(ProtocolError::OversizedFrame);
         }
-        self.0.extend_from_slice(bytes);
+        self.0.try_extend_from_slice(bytes)?;
         Ok(())
     }
 
@@ -162,7 +169,8 @@ impl<A: Allocator> Writer<A> {
 
 pub fn encode_frame<A: Allocator + Copy>(frame: &Frame<A>, alloc: A) -> Result<Vec<u8, A>, ProtocolError> {
     use Frame::{Client, Server};
-    let mut w = Writer(Vec::from_array_in([0; HEADER + 1], alloc));
+    let mut w = Writer(Vec::new_in(alloc));
+    w.put(&[0; HEADER + 1])?;
     let tag = match frame {
         Client(ClientMsg::Hello { protocol_version, build_id, store_id }) => {
             w.put(&protocol_version.to_le_bytes())?;
@@ -288,7 +296,7 @@ impl<A: Allocator + Copy> Reader<'_, A> {
         let bytes = self.0.get(..n).ok_or(ProtocolError::UnexpectedEof)?;
         self.0 = self.0.get(n..).ok_or(ProtocolError::UnexpectedEof)?;
         let text = core::str::from_utf8(bytes).map_err(|_| ProtocolError::InvalidUtf8)?;
-        Ok(String::from_str_in(text, self.1))
+        Ok(String::try_from_str_in(text, self.1)?)
     }
 
     fn list<T>(&mut self, limit: usize, mut item: impl FnMut(&mut Self) -> Result<T, ProtocolError>) -> Result<Vec<T, A>, ProtocolError> {
@@ -298,13 +306,16 @@ impl<A: Allocator + Copy> Reader<'_, A> {
         }
         let mut values = Vec::new_in(self.1);
         for _ in 0..n {
-            values.push(item(self)?);
+            values.try_push(item(self)?).map_err(|error| error.why)?;
         }
         Ok(values)
     }
 
-    fn tail(&mut self) -> Vec<u8, A> {
-        Vec::from_slice_in(core::mem::take(&mut self.0), self.1)
+    fn tail(&mut self) -> Result<Vec<u8, A>, ProtocolError> {
+        let mut bytes = Vec::new_in(self.1);
+        bytes.try_extend_from_slice(self.0)?;
+        self.0 = &[];
+        Ok(bytes)
     }
 }
 
@@ -324,7 +335,7 @@ fn decode_body<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Frame<A>, 
             tty_cols: if r.flag()? { Some(u16::from_le_bytes(r.fixed()?)) } else { None },
             color: r.flag()?,
         }),
-        3 => Client(ClientMsg::StdinChunk { data: r.tail() }),
+        3 => Client(ClientMsg::StdinChunk { data: r.tail()? }),
         4 => Client(ClientMsg::StdinEof),
         5 => Client(ClientMsg::Status),
         6 => Client(ClientMsg::Shutdown),
@@ -350,7 +361,7 @@ fn decode_body<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Frame<A>, 
                 2 => OutputStream::Stderr,
                 tag => return Err(ProtocolError::InvalidTag(tag)),
             },
-            data: r.tail(),
+            data: r.tail()?,
         }),
         132 => Server(ServerMsg::Exit { code: i32::from_le_bytes(r.fixed()?) }),
         133 => Server(ServerMsg::StatusReply(DaemonStatus {
@@ -395,7 +406,7 @@ impl<A: Allocator + Copy> Decoder<A> {
         let mut used = 0;
         if self.body_len == 0 {
             used = self.remaining().min(bytes.len());
-            self.bytes.extend_from_slice(bytes.get(..used).ok_or(ProtocolError::UnexpectedEof)?);
+            self.bytes.try_extend_from_slice(bytes.get(..used).ok_or(ProtocolError::UnexpectedEof)?)?;
             if self.bytes.len() < HEADER {
                 return Ok((used, None));
             }
@@ -415,7 +426,7 @@ impl<A: Allocator + Copy> Decoder<A> {
         let tail = bytes.get(used..).ok_or(ProtocolError::UnexpectedEof)?;
         let take = self.remaining().min(tail.len());
         let end = used.checked_add(take).ok_or(ProtocolError::OversizedFrame)?;
-        self.bytes.extend_from_slice(tail.get(..take).ok_or(ProtocolError::UnexpectedEof)?);
+        self.bytes.try_extend_from_slice(tail.get(..take).ok_or(ProtocolError::UnexpectedEof)?)?;
         if self.remaining() != 0 {
             return Ok((end, None));
         }
@@ -442,44 +453,52 @@ mod tests {
         RejectReason, ServerMsg, encode_frame, handshake,
     };
 
-    fn text(value: &str) -> String<Global> {
-        String::from_str_in(value, Global)
+    fn text(value: &str) -> Result<String<Global>, ProtocolError> {
+        Ok(String::try_from_str_in(value, Global)?)
     }
 
-    fn hello() -> ClientMsg<Global> {
-        ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, build_id: text("build"), store_id: text("store") }
+    fn list<T, const N: usize>(items: [T; N]) -> Result<Vec<T, Global>, ProtocolError> {
+        let mut values = Vec::new_in(Global);
+        for item in items {
+            values.try_push(item).map_err(|error| error.why)?;
+        }
+        Ok(values)
+    }
+
+    fn hello() -> Result<ClientMsg<Global>, ProtocolError> {
+        Ok(ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, build_id: text("build")?, store_id: text("store")? })
     }
 
     #[test]
     fn every_message_survives_split_and_coalesced_reads() -> Result<(), ProtocolError> {
         let frames = [
-            Frame::Client(hello()),
+            Frame::Client(hello()?),
             Frame::Client(ClientMsg::RunRequest {
-                cwd: text("/δ"),
-                argv: Vec::from_array_in([text("blaze"), text("check"), text("--stats")], Global),
-                env_subset: Vec::from_array_in([(text("LANG"), text("C"))], Global),
+                cwd: text("/δ")?,
+                argv: list([text("blaze")?, text("check")?, text("--stats")?])?,
+                env_subset: list([(text("LANG")?, text("C")?)])?,
                 tty_cols: Some(132),
                 color: true,
             }),
-            Frame::Client(ClientMsg::StdinChunk { data: Vec::from_array_in([0, 255], Global) }),
+            Frame::Client(ClientMsg::StdinChunk { data: list([0, 255])? }),
             Frame::Client(ClientMsg::StdinChunk { data: Vec::new_in(Global) }),
             Frame::Client(ClientMsg::StdinEof),
             Frame::Client(ClientMsg::Status),
             Frame::Client(ClientMsg::Shutdown),
-            Frame::Server(ServerMsg::HelloAck { protocol_version: PROTOCOL_VERSION, build_id: text("build"), store_id: text("store"), pid: 91 }),
+            Frame::Server(ServerMsg::HelloAck { protocol_version: PROTOCOL_VERSION, build_id: text("build")?, store_id: text("store")?, pid: 91 }),
             Frame::Server(ServerMsg::HelloReject {
                 reason: RejectReason::ProtocolVersion,
-                daemon_build_id: text("older"),
+                daemon_build_id: text("older")?,
                 daemon_protocol_version: 0,
             }),
-            Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stdout, data: Vec::from_array_in([255, 0], Global) }),
-            Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: Vec::from_array_in([128], Global) }),
+            Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stdout, data: list([255, 0])? }),
+            Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: list([128])? }),
             Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stdout, data: Vec::new_in(Global) }),
             Frame::Server(ServerMsg::Exit { code: -2 }),
             Frame::Server(ServerMsg::StatusReply(DaemonStatus {
                 pid: 17,
-                build_id: text("build"),
-                store_id: text("store"),
+                build_id: text("build")?,
+                store_id: text("store")?,
                 uptime_ms: u64::MAX,
                 requests_served: 5,
                 watched_roots: 4,
@@ -488,11 +507,11 @@ mod tests {
                 idle_timeout_ms: 600_000,
             })),
             Frame::Server(ServerMsg::ShutdownAck),
-            Frame::Server(ServerMsg::Error { message: text("失敗") }),
+            Frame::Server(ServerMsg::Error { message: text("失敗")? }),
         ];
         let mut bytes = Vec::new_in(Global);
         for frame in &frames {
-            bytes.extend_from_slice(&encode_frame(frame, Global)?);
+            bytes.try_extend_from_slice(&encode_frame(frame, Global)?)?;
         }
         for width in [1, 7, bytes.len()] {
             let mut decoder = Decoder::new_in(Global);
@@ -515,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_checks_lengths_before_allocating_and_rejects_corruption() {
+    fn decoder_checks_lengths_before_allocating_and_rejects_corruption() -> Result<(), ProtocolError> {
         fn rejected(bytes: &[u8], expected: ProtocolError) {
             let mut decoder = Decoder::new_in(Global);
             let result = decoder.feed(bytes).and_then(|(used, _frame)| {
@@ -530,18 +549,18 @@ mod tests {
         rejected(b"BLZD\x05\0\0\0\x02\xff\xff\xff\xff", ProtocolError::StringTooLong);
         rejected(b"BLZD\x01\0\0\0\xff", ProtocolError::InvalidTag(255));
         rejected(b"BLZD\x02\0\0\0\x05\0", ProtocolError::TrailingBytes);
-        let mut bytes = encode_frame(&Frame::Client(hello()), Global).unwrap_or_else(|e| panic!("hello: {e:?}"));
+        let mut bytes = encode_frame(&Frame::Client(hello()?), Global)?;
         for end in [1, 7, 8, bytes.len() - 1] {
             rejected(&bytes[..end], ProtocolError::UnexpectedEof);
         }
-        *bytes.last_mut().unwrap_or_else(|| panic!("store id")) = 255;
+        *bytes.last_mut().ok_or(ProtocolError::UnexpectedEof)? = 255;
         rejected(&bytes, ProtocolError::InvalidUtf8);
 
         // RunRequest, empty cwd, then the argc and envc words. Each malicious count
         // fits in the header but has no corresponding elements on the wire.
         let mut request = encode_frame(&Frame::Client(ClientMsg::RunRequest {
             cwd: String::new_in(Global), argv: Vec::new_in(Global), env_subset: Vec::new_in(Global), tty_cols: None, color: false,
-        }), Global).unwrap_or_else(|e| panic!("empty vectors: {e:?}"));
+        }), Global)?;
         for start in [13, 17] {
             request[start..start + 4].fill(255);
             rejected(&request, ProtocolError::TooManyItems);
@@ -552,35 +571,37 @@ mod tests {
             rejected(&request, ProtocolError::InvalidTag(2));
             request[flag] = 0;
         }
+        Ok(())
     }
 
     #[test]
-    fn handshake_requires_all_three_identities() {
+    fn handshake_requires_all_three_identities() -> Result<(), ProtocolError> {
         assert!(matches!(
             handshake(&ClientMsg::Shutdown, "build", "store", 23, Global),
             Err(ProtocolError::UnexpectedMessage)
         ));
         let old = ClientMsg::Hello {
             protocol_version: 2,
-            build_id: text("build"),
-            store_id: text("store"),
+            build_id: text("build")?,
+            store_id: text("store")?,
         };
         for (request, build, store, reason) in [
             (old, "build", "store", RejectReason::ProtocolVersion),
-            (hello(), "new", "store", RejectReason::BuildId),
-            (hello(), "build", "other", RejectReason::StoreId),
+            (hello()?, "new", "store", RejectReason::BuildId),
+            (hello()?, "build", "other", RejectReason::StoreId),
         ] {
-            let answer = handshake(&request, build, store, 23, Global).unwrap_or_else(|e| panic!("hello: {e:?}"));
+            let answer = handshake(&request, build, store, 23, Global)?;
             assert!(matches!(&answer, ServerMsg::HelloReject {
                 reason: actual, daemon_build_id, daemon_protocol_version: PROTOCOL_VERSION,
             } if *actual == reason && daemon_build_id.as_str() == build));
             let rejection = Frame::Server(answer);
-            let encoded = encode_frame(&rejection, Global).unwrap_or_else(|e| panic!("rejection: {e:?}"));
-            let (used, decoded) = Decoder::new_in(Global).feed(&encoded).unwrap_or_else(|e| panic!("decode: {e:?}"));
+            let encoded = encode_frame(&rejection, Global)?;
+            let (used, decoded) = Decoder::new_in(Global).feed(&encoded)?;
             assert_eq!(used, encoded.len());
             assert!(matches!(decoded, Some(Frame::Server(ServerMsg::HelloReject {
                 reason: actual, daemon_build_id, daemon_protocol_version: PROTOCOL_VERSION,
             })) if actual == reason && daemon_build_id.as_str() == build));
         }
+        Ok(())
     }
 }

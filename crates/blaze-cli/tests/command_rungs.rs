@@ -50,7 +50,9 @@
 //!
 //! A clean check exits 0. An incomplete check is a refusal.
 
-mod support;
+#![cfg(unix)]
+
+pub mod support;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -258,14 +260,14 @@ fn run_blaze(blaze: &Path, word: Word, dir: &Path, home: &Path, path: &OsStr, lo
     let started = Instant::now();
     // Waiting for the child to exit. Never reap it concurrently with signalling its group.
     let status = loop {
-        if let Some(status) = child.try_wait().expect("waiting for blaze") {
+        if let Some(status) = child.try_wait().unwrap_or_else(|error| panic!("waiting for blaze: {error}")) {
             break status;
         }
         if started.elapsed() >= deadline {
             kill(-pid, SIGKILL).unwrap_or_else(|error| panic!("killing blaze group {pid}: {error:?}"));
             let killed = Instant::now();
             // Waiting for the killed child to be reaped.
-            while child.try_wait().expect("reaping blaze").is_none() {
+            while child.try_wait().unwrap_or_else(|error| panic!("reaping blaze: {error}")).is_none() {
                 assert!(killed.elapsed() < REAP, "`blaze {}` in {} not reaped within {REAP:?}", word.arg(), dir.display());
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -373,17 +375,17 @@ fn programs(cli: &Path) -> Vec<(String, PathBuf)> {
 /// `command rungs: N rungs: a PASS, b REFUSED, c WRONG, d HUNG, e CRASHED`.
 #[test]
 #[ignore = "requires BLAZE_RUNGS_BIN pointing to a prebuilt release blaze binary"]
-fn every_rung_through_the_command() {
+fn every_rung_through_the_command() -> std::io::Result<()> {
     let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The release blaze to run, never the debug `CARGO_BIN_EXE_blaze` in its place.
     let Some(blaze) = std::env::var_os(BIN_VAR) else {
         panic!("{BIN_VAR} is not set: name a prebuilt RELEASE blaze binary (a debug one passes the deadlines); nothing was run");
     };
-    let blaze = PathBuf::from(blaze);
+    let blaze = std::fs::canonicalize(blaze)?;
     assert!(blaze.is_file(), "{BIN_VAR}={}: no such file; nothing was run", blaze.display());
     // The scratch home's toolchain is the owner's shelf, hard-linked (read only) by
     // `fresh_home`; without one the command cannot build a blaze edition.
-    let path = std::env::var_os("PATH").expect("PATH, the one variable of this process's environment blaze is given");
+    let path = std::env::var_os("PATH").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "PATH is not set"))?;
     let base = fresh_home("command_rungs", true);
     let home = base.join("home");
     let shelf = home.join(blaze_paths::home::TOOLCHAIN);
@@ -423,7 +425,7 @@ fn every_rung_through_the_command() {
     println!("{summary}");
     let lines: Vec<String> = outcomes.iter().map(|outcome| outcome.verdict.line(&outcome.name())).collect();
     if let Some(list) = std::env::var_os("COMMAND_RUNGS_LIST") {
-        std::fs::write(&list, format!("COMMAND RUNGS:\n{}\n{summary}\n", lines.join("\n"))).expect("writing COMMAND_RUNGS_LIST");
+        std::fs::write(&list, format!("COMMAND RUNGS:\n{}\n{summary}\n", lines.join("\n")))?;
     }
 
     let mut failures = Vec::new();
@@ -448,4 +450,5 @@ fn every_rung_through_the_command() {
         failures.join("\n"),
         base.display()
     );
+    Ok(())
 }

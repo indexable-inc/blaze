@@ -27,14 +27,14 @@
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use support::fresh_home;
+use support::fresh_home_guard;
 
 /// How long one `engine-check` of the two small packages may take; a hang is a bug (rule 18).
 const DEADLINE: Duration = Duration::from_secs(200);
@@ -175,7 +175,8 @@ fn planted_once(ws: &Path, home: &Path, holes: Holes, what: &str) -> String {
 
 #[test]
 fn a_call_through_a_blocks_extern_crate_is_checked_on_the_engine() {
-    let base = fresh_home("engine_block_extern_crate", true);
+    let base_guard = fresh_home_guard("engine_block_extern_crate", true);
+    let base = base_guard.path();
     let (home, ws) = (base.join("home"), base.join("ws"));
     workspace(&ws, CLEAN);
     let clean = engine_check(&ws, &home, "clean");

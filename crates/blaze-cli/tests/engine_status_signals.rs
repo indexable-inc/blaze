@@ -13,7 +13,7 @@
 
 #![cfg(unix)]
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::io::Write as _;
@@ -22,7 +22,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use support::fresh_home;
+use support::fresh_home_guard;
 
 /// Until a line names the Bodies stage: the plan, the outlines and the names of 60,000 bodies.
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -61,28 +61,29 @@ fn create(path: &Path) -> File {
 }
 
 /// One crate, `MODULES` modules of `FNS` small bodies each.
-fn workspace(ws: &Path) {
+fn workspace(ws: &Path) -> std::io::Result<()> {
     let mut manifest = create(&ws.join("Cargo.toml"));
-    manifest.write_all(b"[package]\nname = \"big\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").expect("the manifest");
+    manifest.write_all(b"[package]\nname = \"big\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")?;
     let mut lock = create(&ws.join("Cargo.lock"));
-    lock.write_all(b"version = 4\n\n[[package]]\nname = \"big\"\nversion = \"0.1.0\"\n").expect("the lock");
+    lock.write_all(b"version = 4\n\n[[package]]\nname = \"big\"\nversion = \"0.1.0\"\n")?;
     let mut lib = create(&ws.join("src/lib.rs"));
     for m in 0..MODULES {
-        writeln!(lib, "pub mod m{m};").expect("lib.rs");
+        writeln!(lib, "pub mod m{m};")?;
         let mut name = blaze_own::FixedString::<32>::new();
         let _ = core::fmt::Write::write_fmt(&mut name, format_args!("src/m{m}.rs"));
         let mut module = create(&ws.join(name.as_str()));
         for f in 0..FNS {
-            writeln!(module, "pub fn f{f}(x: u32) -> u32 {{\n    let y = x.wrapping_mul({f});\n    if y > 7 {{ y - 1 }} else {{ y + 1 }}\n}}").expect("a module");
+            writeln!(module, "pub fn f{f}(x: u32) -> u32 {{\n    let y = x.wrapping_mul({f});\n    if y > 7 {{ y - 1 }} else {{ y + 1 }}\n}}")?;
         }
     }
+    Ok(())
 }
 
 /// Whether the last [`TAIL`] bytes of `file` hold `needle` (from its start, `head`).
 fn holds(file: &Path, needle: &str, head: bool) -> bool {
     let Ok(open) = File::open(file) else { return false };
     let len = open.metadata().map_or(0, |meta| meta.len());
-    let from = if head { 0 } else { len.saturating_sub(TAIL as u64) };
+    let from = if head { 0 } else { len.saturating_sub(u64::try_from(TAIL).unwrap_or_else(|error| panic!("stderr tail length: {error}"))) };
     let mut buffer = [0u8; TAIL];
     let read = open.read_at(&mut buffer, from).unwrap_or(0);
     let hay = &buffer[..read];
@@ -96,7 +97,7 @@ fn holds(file: &Path, needle: &str, head: bool) -> bool {
 fn signal(pid: u32, which: &str) {
     let mut id = blaze_own::FixedString::<16>::new();
     let _ = core::fmt::Write::write_fmt(&mut id, format_args!("{pid}"));
-    let sent = Command::new("kill").arg(which).arg(id.as_str()).status().expect("kill runs");
+    let sent = Command::new("kill").arg(which).arg(id.as_str()).status().unwrap_or_else(|error| panic!("kill {which} {pid}: {error}"));
     assert!(sent.success(), "kill {which} {pid}: {sent}");
 }
 
@@ -108,7 +109,7 @@ fn until(child: &mut Child, most: Duration, done: impl Fn() -> bool) -> bool {
         if done() {
             return true;
         }
-        if child.try_wait().ok().flatten().is_some() {
+        if child.try_wait().unwrap_or_else(|error| panic!("polling check: {error}")).is_some() {
             return done();
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -117,12 +118,16 @@ fn until(child: &mut Child, most: Duration, done: impl Fn() -> bool) -> bool {
 }
 
 #[test]
-fn a_running_check_answers_its_status_and_stops_on_sigterm() {
-    let base = fresh_home("engine_status_signals", true);
+fn a_running_check_answers_its_status_and_stops_on_sigterm() -> std::io::Result<()> {
+    let base_guard = fresh_home_guard("engine_status_signals", true);
+    let base = base_guard.path();
     let (home, ws) = (base.join("home"), base.join("ws"));
-    workspace(&ws);
+    workspace(&ws)?;
     let err = ws.with_extension("err");
     let said = create(&err);
+    // Include the diagnostic before the guard removes the file on unwind.
+    let stderr = || std::fs::read_to_string(&err)
+        .unwrap_or_else(|error| format!("reading {}: {error}", err.display()));
     let child = Command::new(env!("CARGO_BIN_EXE_blaze"))
         .args(["engine-check", "--workers", "1", "--status-every", "1"])
         .current_dir(&ws)
@@ -134,31 +139,31 @@ fn a_running_check_answers_its_status_and_stops_on_sigterm() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(said))
-        .spawn()
-        .expect("blaze starts");
+        .spawn()?;
     let mut child = Reaped(child);
     let pid = child.0.id();
     let began = Instant::now();
-    assert!(until(&mut child.0, DEADLINE, || holds(&err, " · Bodies ", false)), "no periodic line named the Bodies stage within {DEADLINE:?} (or the check ended first); stderr in {}", err.display());
+    assert!(until(&mut child.0, DEADLINE, || holds(&err, " · Bodies ", false)), "no periodic line named the Bodies stage within {DEADLINE:?} (or the check ended first)\n{}", stderr());
     signal(pid, STATUS.0);
     let asked = Instant::now();
-    assert!(until(&mut child.0, ASKED, || holds(&err, STATUS.1, false)), "no status after {} within {ASKED:?}; stderr in {}", STATUS.0, err.display());
+    assert!(until(&mut child.0, ASKED, || holds(&err, STATUS.1, false)), "no status after {} within {ASKED:?}\n{}", STATUS.0, stderr());
     let asked_ms = asked.elapsed().as_millis();
-    assert!(child.0.try_wait().ok().flatten().is_none(), "the status ended the check; stderr in {}", err.display());
+    assert!(child.0.try_wait()?.is_none(), "the status ended the check\n{}", stderr());
     signal(pid, "-TERM");
     let term = Instant::now();
     // Waiting for: the stopped check's exit, at most STOPPED.
     let ended = loop {
-        if let Some(status) = child.0.try_wait().expect("the check's state") {
+        if let Some(status) = child.0.try_wait()? {
             break status;
         }
-        assert!(term.elapsed() < STOPPED, "the check did not end within {STOPPED:?} of SIGTERM (rule 18); stderr in {}", err.display());
+        assert!(term.elapsed() < STOPPED, "the check did not end within {STOPPED:?} of SIGTERM (rule 18)\n{}", stderr());
         std::thread::sleep(Duration::from_millis(10));
     };
     let stopped_ms = term.elapsed().as_millis();
-    assert!(!holds(&err, "did not stop:", false), "the worker reached a scheduling point: no task named stuck; stderr in {}", err.display());
-    assert_eq!(ended.code(), Some(143), "the stop's status, 128 + SIGTERM; stderr in {}", err.display());
-    assert!(holds(&err, "by SIGTERM in stage Bodies", false), "the stop's first line on stderr; stderr in {}", err.display());
+    assert!(!holds(&err, "did not stop:", false), "the worker reached a scheduling point: no task named stuck\n{}", stderr());
+    assert_eq!(ended.code(), Some(143), "the stop's status, 128 + SIGTERM\n{}", stderr());
+    assert!(holds(&err, "by SIGTERM in stage Bodies", false), "the stop's first line on stderr\n{}", stderr());
     assert!(holds(&ws.join(blaze_paths::checkout::PROFILE), "stopped at ", true), "the profile is the stop's text, whole");
     println!("STATUS SIGNALS: status after {asked_ms} ms, stopped {stopped_ms} ms after SIGTERM, exit 143 ({} s in all)", began.elapsed().as_secs());
+    Ok(())
 }

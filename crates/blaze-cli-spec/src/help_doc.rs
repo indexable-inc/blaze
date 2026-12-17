@@ -745,15 +745,16 @@ pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Allo
 pub fn primary_flag_token(spec: &str) -> &str {
     for part in spec.split([',', '|']) {
         let tok = part.split_whitespace().next().unwrap_or("").trim();
-        let name = tok.split('=').next().unwrap_or(tok);
+        let name = crate::help_parser::split_inline_value(tok).0;
         if name.starts_with("--") && crate::literal_name(name) {
             return name;
         }
     }
-    let first = spec.split_whitespace()
+    let tok = spec.split_whitespace()
         .next()
         .unwrap_or(spec)
         .trim_end_matches(',');
+    let first = crate::help_parser::split_inline_value(tok).0;
     if first == "-?" || (first.starts_with('-') && crate::literal_name(first)) { first } else { "" }
 }
 
@@ -953,6 +954,8 @@ mod tests {
         assert_eq!(primary_flag_token("-p, --paginate"), "--paginate");
         assert_eq!(primary_flag_token("-f | --force"), "--force");
         assert_eq!(primary_flag_token("--color=<when>"), "--color");
+        assert_eq!(primary_flag_token("--color[=WHEN]"), "--color");
+        assert_eq!(primary_flag_token("-o<FILE>"), "-o");
         assert_eq!(primary_flag_token("-c, --config=<path>"), "--config");
         assert_eq!(primary_flag_token("-C <path>"), "-C");
         assert_eq!(primary_flag_token("-v,"), "-v");

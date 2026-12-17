@@ -53,7 +53,7 @@ use blaze_fetch::stream_exec::{
     BOOT_STREAM_MAGIC, BootStreamDecoder, BootStreamEvent, ByteRange, ChunkPriority, ChunkState,
     LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES,
     MonorepoIndex, PgoSlotWeight, PgoSpinePackSpec, PgoSpinePlanner, PgoStartupProfile, STREAM_CHUNK_SIZE, STREAM_MAGIC, SlotPayload, StreamAction,
-    StreamBinaryRef, StreamExecError, encode_boot_stream,
+    StreamBinaryKey, StreamBinaryRef, StreamExecError, VerifiedStreamHeader, encode_boot_stream,
     verify_stream_header,
 };
 use blaze_keyed::kind::ReservedTag;
@@ -107,6 +107,10 @@ pub const fn host_target_triple() -> &'static str {
         "aarch64-unknown-linux-gnu"
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64", target_env = "msvc")) {
+        "aarch64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")) {
+        "x86_64-pc-windows-msvc"
     } else {
         "unknown-unknown-unknown"
     }
@@ -755,18 +759,18 @@ pub fn resolve_for_run<D: Driver>(
         return Ok(LivePrebuiltDecision::LocalWorkspace);
     };
 
-    // Allow live HTTP probing whenever online and network capability is granted (or an explicit
-    // loopback origin override is configured for testing); simulated worlds without an explicit
-    // loopback origin stay offline and only probe `LocalCas`.
-    let allow_remote_http =
-        !offline && (effective_registry.is_some() || (net.is_some() && !cx.is_simulated()));
+    // An ix override does not override the GitHub release probe. Check each
+    // final destination separately, including the default release URL.
+    let allow_probe = |url: &str| {
+        !offline && (is_loopback_http(url) || (!cx.is_simulated() && net.is_some()))
+    };
     transport.offline = offline;
 
     resolve_spec_live(
         fetching,
         spec,
         policy,
-        allow_remote_http,
+        allow_probe,
         refresh,
         effective_origin,
         transport,
@@ -782,7 +786,7 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
     fetching: &dyn Fn(),
     spec: PrebuiltTargetSpec,
     policy: PrebuiltPolicy,
-    allow_remote_http: bool,
+    allow_probe: impl Fn(&str) -> bool,
     refresh: bool,
     origin_override: Option<&str>,
     transport: &mut T,
@@ -829,78 +833,79 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
                         }
                     }
                     PrebuiltSource::IxEdgeR2 | PrebuiltSource::GitHubRelease => {
-                        if !allow_remote_http {
-                            resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
-                        } else {
-                            fetching();
-                            let url_res = match source {
-                                PrebuiltSource::IxEdgeR2 => format_ix_attestation_url(&spec),
-                                PrebuiltSource::GitHubRelease => {
-                                    format_github_attestation_url(&spec, origin_override)
-                                }
-                                PrebuiltSource::LocalCas => Err(StreamDriverError::InvalidPeerUrl),
-                            };
-                            match url_res {
-                                Err(_) => resolver.on_fetch_outcome(
-                                    source,
-                                    FetchOutcome::TransportError(ProbeTransportError::Io),
-                                ),
-                                Ok(url) => match transport.fetch_bytes(
+                        let url_res = match source {
+                            PrebuiltSource::IxEdgeR2 => format_ix_attestation_url(&spec),
+                            PrebuiltSource::GitHubRelease => {
+                                format_github_attestation_url(&spec, origin_override)
+                            }
+                            PrebuiltSource::LocalCas => Err(StreamDriverError::InvalidPeerUrl),
+                        };
+                        match url_res {
+                            Err(_) => resolver.on_fetch_outcome(
+                                source,
+                                FetchOutcome::TransportError(ProbeTransportError::Io),
+                            ),
+                            Ok(url) if !allow_probe(url.as_str()) => {
+                                resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
+                            }
+                            Ok(url) => match {
+                                fetching();
+                                transport.fetch_bytes(
                                     url.as_str(),
                                     MAX_PREBUILT_ENVELOPE_BYTES,
                                     &mut wire,
                                     alloc,
-                                ) {
-                                    Ok(()) => match decode_prebuilt_envelope(wire.as_slice()) {
-                                        Ok((hdr, payload)) => {
-                                            decoded_for_hit = Some(hdr);
-                                            resolver.on_fetch_outcome(
-                                                source,
-                                                FetchOutcome::Attested {
-                                                    manifest: &hdr.manifest,
-                                                    attestation: &hdr.attestation,
-                                                    payload_bytes: payload,
-                                                },
-                                            )
-                                        }
-                                        Err(error) if wire.as_slice().starts_with(&PREBUILT_ENVELOPE_MAGIC) => {
-                                            return Err(PrebuiltRunError::Stream(error));
-                                        }
-                                        Err(_) => {
-                                            let reason = if source == PrebuiltSource::GitHubRelease {
-                                                UnattestedReason::ManualReleaseUpload
-                                            } else {
-                                                UnattestedReason::MissingAttestationBundle
-                                            };
-                                            resolver.on_fetch_outcome(
-                                                source,
-                                                FetchOutcome::Unattested { reason },
-                                            )
-                                        }
-                                    },
-                                    Err(StreamDriverError::HttpStatus { status: 404 | 410 }) => {
-                                        resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
+                                )
+                            } {
+                                Ok(()) => match decode_prebuilt_envelope(wire.as_slice()) {
+                                    Ok((hdr, payload)) => {
+                                        decoded_for_hit = Some(hdr);
+                                        resolver.on_fetch_outcome(
+                                            source,
+                                            FetchOutcome::Attested {
+                                                manifest: &hdr.manifest,
+                                                attestation: &hdr.attestation,
+                                                payload_bytes: payload,
+                                            },
+                                        )
                                     }
-                                    Err(StreamDriverError::TransportTimedOut) => resolver
-                                        .on_fetch_outcome(
+                                    Err(error) if wire.as_slice().starts_with(&PREBUILT_ENVELOPE_MAGIC) => {
+                                        return Err(PrebuiltRunError::Stream(error));
+                                    }
+                                    Err(_) => {
+                                        let reason = if source == PrebuiltSource::GitHubRelease {
+                                            UnattestedReason::ManualReleaseUpload
+                                        } else {
+                                            UnattestedReason::MissingAttestationBundle
+                                        };
+                                        resolver.on_fetch_outcome(
                                             source,
-                                            FetchOutcome::TransportError(
-                                                ProbeTransportError::Timeout,
-                                            ),
-                                        ),
-                                    Err(StreamDriverError::HttpStatus { status }) => resolver
-                                        .on_fetch_outcome(
-                                            source,
-                                            FetchOutcome::TransportError(
-                                                ProbeTransportError::HttpStatus(status),
-                                            ),
-                                        ),
-                                    Err(_) => resolver.on_fetch_outcome(
-                                        source,
-                                        FetchOutcome::TransportError(ProbeTransportError::Io),
-                                    ),
+                                            FetchOutcome::Unattested { reason },
+                                        )
+                                    }
                                 },
-                            }
+                                Err(StreamDriverError::HttpStatus { status: 404 | 410 }) => {
+                                    resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
+                                }
+                                Err(StreamDriverError::TransportTimedOut) => resolver
+                                    .on_fetch_outcome(
+                                        source,
+                                        FetchOutcome::TransportError(
+                                            ProbeTransportError::Timeout,
+                                        ),
+                                    ),
+                                Err(StreamDriverError::HttpStatus { status }) => resolver
+                                    .on_fetch_outcome(
+                                        source,
+                                        FetchOutcome::TransportError(
+                                            ProbeTransportError::HttpStatus(status),
+                                        ),
+                                    ),
+                                Err(_) => resolver.on_fetch_outcome(
+                                    source,
+                                    FetchOutcome::TransportError(ProbeTransportError::Io),
+                                ),
+                            },
                         }
                     }
                 };
@@ -1352,8 +1357,25 @@ fn format_peer_chunk_url(
     Ok(out)
 }
 
-/// Formats the speed-of-light single-flight `BZBT01` framed boot stream URL:
-/// `<base_url>/v1/stream/<owner>/<repo>/<bin>-<target>.bzst01.boot`.
+/// A tilde cannot occur in a StreamBinaryKey identifier. The short form
+/// identifies the package by its eponymous binary. Both bin and target may
+/// contain hyphens, so they occupy separate path components.
+fn bundle_name(key: &StreamBinaryKey, suffix: &str) -> Result<FixedString<320>, StreamDriverError> {
+    let mut name = FixedString::<320>::new();
+    if key.package != key.bin {
+        let _ = name.str(key.package.as_str()).str("~");
+    } else if key.bin.as_str() == "." {
+        return Err(StreamDriverError::InvalidPeerUrl);
+    }
+    let _ = name.str(key.bin.as_str()).str("/").str(key.target.as_str()).str(suffix);
+    if name.is_refused() {
+        return Err(StreamDriverError::BundleIoFailed);
+    }
+    Ok(name)
+}
+
+/// Formats the boot stream URL when the package and binary share a name.
+/// `<base_url>/v1/stream/<owner>/<repo>/<bin>/<target>.bzst01.boot`.
 #[cfg(any(test, feature = "fetch"))]
 pub fn format_boot_stream_url(
     base_url: &str,
@@ -1361,23 +1383,32 @@ pub fn format_boot_stream_url(
     bin: &str,
     target: &str,
 ) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverError> {
+    format_package_boot_stream_url(base_url, repo, bin, bin, target)
+}
+
+/// Formats the same package-qualified boot path that the bundle writer publishes.
+#[cfg(any(test, feature = "fetch"))]
+pub fn format_package_boot_stream_url(
+    base_url: &str,
+    repo: &str,
+    package: &str,
+    bin: &str,
+    target: &str,
+) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverError> {
     let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() || repo.is_empty() || bin.is_empty() || target.is_empty() {
+    if base.is_empty() || repo.is_empty() || repo.contains("..") {
         return Err(StreamDriverError::InvalidPeerUrl);
     }
-    if repo.contains("..") || bin.contains("..") || target.contains("..") {
-        return Err(StreamDriverError::InvalidPeerUrl);
-    }
+    let key = StreamBinaryKey::try_new(package, bin, target)
+        .map_err(|_| StreamDriverError::InvalidPeerUrl)?;
+    let name = bundle_name(&key, ".bzst01.boot")?;
     let mut out = FixedString::<MAX_URL_BYTES>::new();
     let _ = out
         .str(base)
         .str("/v1/stream/")
         .str(repo.trim_matches('/'))
         .str("/")
-        .str(bin)
-        .str("-")
-        .str(target)
-        .str(".bzst01.boot");
+        .str(name.as_str());
     if out.is_refused() {
         return Err(StreamDriverError::InvalidPeerUrl);
     }
@@ -2496,7 +2527,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StreamExecDri
 
 /// Incremental single-flight `BZBT01` boot-stream session (Rule 100: zero full-buffer barrier!).
 ///
-/// Feeds arbitrary HTTP/3 / TCP read slices from `GET /v1/stream/{owner}/{repo}/{bin}-{target}.bzst01.boot`
+/// Feeds arbitrary HTTP/3 / TCP read slices from `GET /v1/stream/{owner}/{repo}/{bin}/{target}.bzst01.boot`
 /// into [`BootStreamDecoder`], runs Rule-74 header + attestation verification once on arrival,
 /// pipes verified chunks into [`StreamExecDriver`] + [`StreamChunkStore`], and signals
 /// [`StreamLaunchReady`] the exact instant `StartupSpine` finishes while `HotCore` and `ColdTail`
@@ -2740,7 +2771,7 @@ fn open_or_create_bundle_dir(
 }
 
 /// Packs a built artifact + optional `.blzpgo` profile weights + canonical `.blzcap` digest into
-/// `BZST01` chunks (`<bin>-<target>.bzst01.hdr`, `<bin>-<target>.bzst01.bin`, `chunks/<hex>.blzchk`)
+/// `BZST01` header, payload, boot stream and content-addressed chunks (`chunks/<hex>.blzchk`)
 /// and updates/writes `monorepo-index.bzmi` inside `bundle_dir` (`blaze build --emit-stream-bundle`).
 #[expect(clippy::too_many_arguments, reason = "explicit capabilities and build metadata at command edge (rule 75)")]
 pub fn emit_stream_bundle_to_dir(
@@ -2758,13 +2789,6 @@ pub fn emit_stream_bundle_to_dir(
         return Err(StreamDriverError::BundleEmptyArtifact);
     }
     let out_dir = open_or_create_bundle_dir(cx, fs, bundle_dir)?;
-    let chunks_rel = Path::new("chunks")
-        .map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
-    match out_dir.make_dir(cx, &chunks_rel, Durable::No) {
-        Ok(_) => {}
-        Err(err) if err.kind == FsKind::Exists => {}
-        Err(_) => return Err(StreamDriverError::BundleIoFailed),
-    }
 
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
@@ -2852,15 +2876,10 @@ pub fn emit_stream_bundle_to_dir(
         );
         PgoSpinePlanner::verify_contiguous_offset_zero(&header).map_err(StreamDriverError::Stream)?;
 
-        let mut hdr_name = FixedString::<224>::new();
-        let _ = hdr_name.str(bin).str("-").str(target).str(".bzst01.hdr");
-        let mut bin_name = FixedString::<224>::new();
-        let _ = bin_name.str(bin).str("-").str(target).str(".bzst01.bin");
-        let mut boot_name = FixedString::<224>::new();
-        let _ = boot_name.str(bin).str("-").str(target).str(".bzst01.boot");
-        if hdr_name.is_refused() || bin_name.is_refused() || boot_name.is_refused() {
-            return Err(StreamDriverError::BundleIoFailed);
-        }
+        let key = StreamBinaryKey::try_new(package, bin, target).map_err(StreamDriverError::Stream)?;
+        let hdr_name = bundle_name(&key, ".bzst01.hdr")?;
+        let bin_name = bundle_name(&key, if package == bin { ".bzst01.bin" } else { ".bzst01.payload" })?;
+        let boot_name = bundle_name(&key, ".bzst01.boot")?;
 
         let hdr_path =
             Path::new(hdr_name.as_str()).map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
@@ -2868,6 +2887,16 @@ pub fn emit_stream_bundle_to_dir(
             Path::new(bin_name.as_str()).map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
         let boot_path =
             Path::new(boot_name.as_str()).map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
+        let binary_dir = hdr_path.parent_str().ok_or(StreamDriverError::BundleIoFailed)?;
+        for directory in ["chunks", binary_dir] {
+            let path = Path::new(directory)
+                .map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
+            match out_dir.make_dir(cx, &path, Durable::No) {
+                Ok(_) => {}
+                Err(err) if err.kind == FsKind::Exists => {}
+                Err(_) => return Err(StreamDriverError::BundleIoFailed),
+            }
+        }
         out_dir
             .publish(cx, &hdr_path, Content::bytes(bundle.header_bytes()), Durable::No)
             .map_err(|_: FsError| StreamDriverError::BundleIoFailed)?;
@@ -2875,7 +2904,7 @@ pub fn emit_stream_bundle_to_dir(
             .publish(cx, &bin_path, Content::bytes(bundle.payload_bytes()), Durable::No)
             .map_err(|_: FsError| StreamDriverError::BundleIoFailed)?;
 
-        // Also emit single-flight `BZBT01` framed boot stream (`<bin>-<target>.bzst01.boot`) for 0-RTT HTTP/3!
+        // Also emit single-flight `BZBT01` framed boot stream for 0-RTT HTTP/3.
         let boot_wire = LinearGuard::new(
             with alloc = alloc { encode_boot_stream(&bundle, &[]) }.map_err(StreamDriverError::Stream)?,
             |v| v.drop_with(alloc),
@@ -2912,17 +2941,29 @@ pub fn emit_stream_bundle_to_dir(
             Err(err) if err.kind == FsKind::NotFound => MonorepoIndex::new(),
             Err(_) => return Err(StreamDriverError::BundleIoFailed),
         };
-        let mut index = LinearGuard::new(raw_index, |m| m.free(ba));
+        let previous = LinearGuard::new(raw_index, |m| m.free(ba));
 
         let mut header_url = FixedString::<MAX_URL_BYTES>::new();
         let _ = header_url.str("cas://").str(hdr_name.as_str());
+        if header_url.is_refused() {
+            return Err(StreamDriverError::BundleIoFailed);
+        }
         let bin_ref = bundle
             .binary_ref(header_url.as_str())
             .map_err(StreamDriverError::Stream)?;
-        match index.register(package, bin, target, bin_ref, ba) {
-            Ok(()) | Err(StreamExecError::DuplicateMonorepoBinary) => {}
-            Err(err) => return Err(StreamDriverError::Stream(err)),
+        let mut index = LinearGuard::new(MonorepoIndex::new(), |m| m.free(ba));
+        for entry in previous.entries() {
+            if entry.key != key {
+                index.register(
+                    entry.key.package.as_str(),
+                    entry.key.bin.as_str(),
+                    entry.key.target.as_str(),
+                    entry.binary,
+                    ba,
+                ).map_err(StreamDriverError::Stream)?;
+            }
         }
+        index.register(package, bin, target, bin_ref, ba).map_err(StreamDriverError::Stream)?;
         let encoded_index = with alloc = alloc { encode_monorepo_index(&index)? };
         out_dir
             .publish(cx, &idx_path, Content::bytes(encoded_index.0.as_slice()), Durable::No)
@@ -3017,6 +3058,40 @@ impl Descriptor {
     }
 }
 
+/// The CLI slices an executable into dense, zero-based slots, one per chunk.
+/// PGO changes wire order only. Require a bijection before trusting this layout.
+fn reconstruct_binary(
+    header: &VerifiedStreamHeader<'_>,
+    store: &impl StreamChunkStore,
+    out: &mut CapVec<u8>,
+    alloc: Alloc<'_>,
+) -> Result<(), StreamDriverError> {
+    let invalid = StreamDriverError::Stream(StreamExecError::InvalidHeader);
+    let slots = header.slot_map();
+    if slots.len() != header.chunks().len() || slots.is_empty() {
+        return Err(invalid);
+    }
+    out.clear();
+    for (ordinal, slot) in slots.iter().enumerate() {
+        if usize::try_from(slot.slot_id) != Ok(ordinal)
+            || header.slots_for_chunk(slot.chunk_id) != [slot.slot_id]
+        {
+            return Err(invalid);
+        }
+        let desc = header.chunk(slot.chunk_id).ok_or(invalid)?;
+        let start = out.len();
+        if !store.get_chunk(&desc.digest, out, alloc)?
+            || out.len().checked_sub(start) != Some(usize::try_from(desc.byte_len).map_err(|_| invalid)?)
+        {
+            return Err(StreamDriverError::ChunkStoreFailed);
+        }
+    }
+    if u64::try_from(out.len()) != Ok(header.total_bytes()) {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
 /// Streams, Merkle-verifies, and reassembles a verified prebuilt executable using
 /// [`BootStreamSession`] (`BZBT01`), [`StreamExecDriver`] (`BZST01` + `--peer` P2P swarm),
 /// or direct `LocalCas` verified bytes, persisting every verified chunk into `chunk_store`.
@@ -3084,19 +3159,14 @@ pub fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTrans
             let Some(drv) = session.driver() else {
                 return Err(StreamDriverError::Stream(StreamExecError::InvalidHeader));
             };
-            let chunks = drv.scheduler().machine().header().chunks();
-            for desc in chunks {
-                let found = chunk_store.get_chunk(&desc.digest, out_binary, scratch)?;
-                if !found {
-                    return Err(StreamDriverError::ChunkStoreFailed);
-                }
-            }
+            let header = drv.scheduler().machine().header();
+            reconstruct_binary(header, chunk_store, out_binary, scratch)?;
             let launch_mode = launch_ready
                 .map(|r| r.launch_mode)
                 .unwrap_or_else(|| drv.initial_launch_mode());
             let bytes_downloaded = drv.scheduler().machine().bytes_downloaded();
             let bytes_from_local_store = drv.scheduler().machine().bytes_from_local_store();
-            let chunks_verified = u32::try_from(chunks.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+            let chunks_verified = header.chunk_count();
             let total_binary_bytes = u64::try_from(out_binary.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
             Ok((out_binary.as_slice(), StreamedPrebuiltReport {
                 launch_mode,
@@ -3160,14 +3230,9 @@ pub fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTrans
                 |_, _, _, _, _| Ok(()),
             )?;
 
-            let chunks = driver.scheduler().machine().header().chunks();
-            for desc in chunks {
-                let found = chunk_store.get_chunk(&desc.digest, out_binary, scratch)?;
-                if !found {
-                    return Err(StreamDriverError::ChunkStoreFailed);
-                }
-            }
-            let chunks_verified = u32::try_from(chunks.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+            let header = driver.scheduler().machine().header();
+            reconstruct_binary(header, chunk_store, out_binary, scratch)?;
+            let chunks_verified = header.chunk_count();
             let bytes_downloaded = driver.scheduler().machine().bytes_downloaded();
             let bytes_from_local_store = driver.scheduler().machine().bytes_from_local_store();
             let total_binary_bytes = u64::try_from(out_binary.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;

@@ -29,7 +29,6 @@ mod body_types;
 mod boot_image;
 mod code_pool;
 pub(crate) use blaze_cli_core::{item_name, single_flight, split_pane_driver, test_sandbox};
-pub(crate) use blaze_cli_pgo::{guard as pgo_guard, sketch as pgo_sketch};
 pub(crate) use blaze_cli_source::{launcher_stub, source_io, toolchain};
 pub(crate) use blaze_cli_ui::compile_stats;
 pub(crate) use blaze_tool_rt::checkout;
@@ -424,8 +423,7 @@ const _: () = assert!(core::mem::size_of::<CliError>() <= 512);
 // By hand: `ListDiffers` is 88 (count 8; first: crate 24, fact 1, two values of 24 each, 80);
 // every other variant <= 96, so the enum is 96 to 104.
 const _: () = assert!(core::mem::size_of::<names::NamesError>() <= 128);
-// `NamesWorld` (`WorldRefused`: `WorldWhy::Make`'s `NamesError` 104 + tags, 112 to 120) is no
-// longer the largest; the rest are <= 216.
+// Keep the checked-record diagnostic behind a box so its size does not inflate every check result.
 const _: () = assert!(core::mem::size_of::<engine_check::EngineCheckError>() <= 256);
 const _: () = assert!(core::mem::size_of::<Result<engine_check::Checked, CliError>>() <= core::mem::size_of::<engine_check::Checked>() + 512);
 

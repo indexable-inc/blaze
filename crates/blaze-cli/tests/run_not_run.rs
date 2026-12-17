@@ -20,12 +20,12 @@
 //!
 //! Expected (filter run_not_run): "test blaze-cli: exit 0; 1 passed, 0 failed".
 
-mod support;
+pub mod support;
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-use support::fresh_home;
+use support::{assert_exited_code, fresh_home_guard, run_with_deadline};
 
 /// blaze's status for "the program did not run" (crates/blaze-cli/src/program.rs `NOT_RUN`).
 const NOT_RUN: i32 = 125;
@@ -34,69 +34,30 @@ const NOT_RUN: i32 = 125;
 /// any body is built; a hang is a bug (rule 18), named, never waited out.
 const DEADLINE: Duration = Duration::from_secs(120);
 
-/// How long the child killed at [`DEADLINE`] may take to be reaped (the kill is SIGKILL).
-const REAP: Duration = Duration::from_secs(10);
-
 /// A binary target whose root file is not there.
 const MANIFEST: &str = "[package]\nname = \"absent-main\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"absent-main\"\npath = \"src/main.rs\"\n";
 
 /// `blaze run` on a package whose `src/main.rs` is missing exits [`NOT_RUN`], says why on
 /// standard error, and writes nothing on standard output.
-///
-/// The child cannot outlive this test: it is waited for in a loop bounded by [`DEADLINE`]; at
-/// the deadline it is killed and reaped within [`REAP`] before the test fails by name; every
-/// panic below the spawn comes after the child was reaped.
 #[test]
-fn run_not_run_a_missing_main_exits_125() {
-    let base = fresh_home("run_not_run", true);
+fn run_not_run_a_missing_main_exits_125() -> std::io::Result<()> {
+    let fixture = fresh_home_guard("run_not_run", true);
+    let base = fixture.path();
     let home = base.join("home");
     let dir = base.join("checkout");
-    std::fs::create_dir_all(&dir).expect("the checkout's folder");
-    std::fs::write(dir.join("Cargo.toml"), MANIFEST).expect("the manifest");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("Cargo.toml"), MANIFEST)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze"));
+    command
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
         .env_remove(blaze_paths::env_vars::BLAZE_HOME)
-        .env("CARGO_HOME", home.join(".cargo"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("blaze starts");
-    let started = Instant::now();
-    // Waiting for: the refused `blaze run`'s exit, at most DEADLINE.
-    let mut hung = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > DEADLINE => {
-                hung = true;
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("waiting for `blaze run` on a missing src/main.rs: {error}");
-            }
-        }
-    }
-    if hung {
-        let _ = child.kill();
-        let killed = Instant::now();
-        // Waiting for: the killed child's reaping, at most REAP.
-        while child.try_wait().ok().flatten().is_none() {
-            assert!(killed.elapsed() <= REAP, "`blaze run` on a missing src/main.rs: not reaped {REAP:?} after SIGKILL");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = std::fs::remove_dir_all(&base);
-        panic!("`blaze run` on a missing src/main.rs gave no answer in {DEADLINE:?}; it was killed");
-    }
-    let output = child.wait_with_output().expect("blaze's output");
-    let _ = std::fs::remove_dir_all(&base);
+        .env("CARGO_HOME", home.join(".cargo"));
+    let output = run_with_deadline(command, module_path!(), DEADLINE);
     let said = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(NOT_RUN), "status {:?}; standard error:\n{said}", output.status.code());
+    assert_exited_code(output.status.code(), NOT_RUN, &said);
     assert!(said.lines().any(|line| line.starts_with("error: ")), "an `error: ` line names why nothing ran:\n{said}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "", "standard output is the program's alone, and nothing ran");
+    Ok(())
 }

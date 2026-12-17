@@ -200,6 +200,7 @@ impl<'c, 'f> Shelf for HomeShelf<'c, 'f> {
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::{DropWith, LinearGuard};
     use blaze_toolchain::shelf::{self, Why};
     use blaze_toolchain::{ToolchainId, ToolchainView, record};
     use bstd::fs::{Content, Durable};
@@ -222,13 +223,15 @@ mod tests {
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
         let manifest = must_ok(record::write(&[], &[], alloc), "a record");
-        let id = ToolchainView::id_of_bytes(&manifest);
+        let manifest = LinearGuard::new(manifest, move |v| v.drop_with(alloc));
+        let manifest = manifest.as_slice();
+        let id = ToolchainView::id_of_bytes(manifest);
         // The simulation keeps the home beneath its one root (`Fs::home`).
         let path = must_ok(Path::new(&format!("u/me/{SHELF}/{id}")), "a path");
-        must_ok(fs.root().publish(&cx, &path, Content::bytes(&manifest), Durable::No), "write");
+        must_ok(fs.root().publish(&cx, &path, Content::bytes(manifest), Durable::No), "write");
         let mut home = must_ok(HomeShelf::open(&cx, &fs, "/u/me", frame), "the shelf");
         let opened = must_ok(shelf::open_manifest(&mut home, id), "the manifest");
-        assert_eq!(opened.as_ref(), &manifest[..]);
+        assert_eq!(opened.as_ref(), manifest);
         let other = ToolchainId([3; 32]);
         let error = must_err(shelf::open_manifest(&mut home, other), "not there");
         assert_eq!((error.why, error.shelf), (Why::Absent, shelf::ShelfAt::Home));

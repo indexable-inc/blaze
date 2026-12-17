@@ -1,10 +1,6 @@
-// Shared production one-shot environment, protocol & lifecycle runtime for
-// `NATIVE_PROC_MACRO_HARNESS`.
-// Included verbatim into `NATIVE_PROC_MACRO_HARNESS` via `include_str!` (guest binary) AND
-// compiled directly into `blaze-cli`'s unit tests via `include!` so the `blaze_check` DPOR
-// concurrency DST, early-initializer tests, cap tests, overwrite-ordering tests, and errno tests
-// exercise the exact production `OneShotEnvRuntime` + `EnvCore` code with zero duplication, zero
-// custom lock-free atomics, and zero `unsafe`.
+// Unwired template for the one-shot proc-macro environment and guest protocol.
+// The native compiler uses NATIVE_PROC_MACRO_SHIM in src/native_module_compile.rs.
+// Neither the shim nor the CLI tests include this template.
 
 const MAGIC: [u8; 4] = *b"BZPM";
 const PROTO_VERSION: u32 = 1;

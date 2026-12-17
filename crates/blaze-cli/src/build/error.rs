@@ -104,9 +104,12 @@ pub enum ExportCliError {
     },
     /// One or more reached functions emitted unbuilt stubs (stubs are always refused).
     UnbuiltStubs { count: usize },
-    /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
-    /// so the jobs queued to it would never finish: the export stops with its error.
+    /// An export worker could not construct its names records.
     WorkerNames { worker: usize, why: run_names::NamesInError },
+    /// Cancellation or deadline expiry interrupted parallel assembly.
+    AssembleStopped { worker: usize, stopped: bstd::Stopped },
+    /// The parallel assembly order or its results did not cover each input exactly once.
+    AssembleRow { row: usize, what: &'static str },
     /// Parallel code worker `worker`'s epoch frame could not be reserved: as `WorkerNames`.
     WorkerFrame { worker: usize, why: bstd::mem::MemError },
     /// Parallel code worker `worker`'s result for walk row `row` was not taken by the dispatcher
@@ -246,7 +249,9 @@ impl fmt::Display for ExportCliError {
                 policy.as_str()
             ),
             ExportCliError::UnbuiltStubs { count } => write!(f, "blaze build: refused {count} unbuilt stub(s)"),
-            ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
+            ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: export worker {worker} could not build names records: {why}"),
+            ExportCliError::AssembleStopped { worker, stopped } => write!(f, "blaze build: assembly worker {worker} stopped: {stopped}"),
+            ExportCliError::AssembleRow { row, what } => write!(f, "blaze build: parallel assembly: {what} at index {row}"),
             ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),
             ExportCliError::WorkerHand { worker, row, stopped } => write!(f, "blaze build: code worker {worker}'s result for walk row {row} was not taken by the dispatcher: {stopped} (engine_export.rs `run_export_worker_epoch`)"),
             ExportCliError::ProcsAnswer { worker, stopped } => write!(f, "blaze build: the proc-macro runner answer for code worker {worker} was not taken: {stopped} (engine_export.rs `walk_remaining_parallel`)"),

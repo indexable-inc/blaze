@@ -51,13 +51,14 @@ pub fn maybe_warn_outdated_blaze(
     if matches!(read_opt_env(env, BLAZE_NO_UPDATE_CHECK), Some("1" | "true" | "TRUE" | "yes")) {
         return;
     }
-    if args
-        .each()
-        .skip(2)
-        .take_while(|a| *a != "--")
-        .any(|a| matches!(a, "-q" | "--quiet" | "--view=json" | "--json"))
-    {
-        return;
+    let mut after_view = false;
+    for arg in args.each().skip(2).take_while(|a| *a != "--") {
+        if matches!(arg, "-q" | "--quiet" | "--view=json" | "--view=agent" | "--json")
+            || (after_view && matches!(arg, "json" | "agent"))
+        {
+            return;
+        }
+        after_view = arg == "--view";
     }
 
     let arena = cx.frame().arena();

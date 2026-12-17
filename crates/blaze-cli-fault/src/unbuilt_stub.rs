@@ -1,6 +1,6 @@
 //! The one home of the trap stub blaze puts in place of a function it could not build: a
-//! position-free record (AArch64 `CodeRecord` / `bzcode09`, or SysV AMD64 `TierRecord` /
-//! `bzcode10`) that writes its message to stderr (fd 2) and ends the process with
+//! position-free `bzcode10` record (AArch64 or SysV AMD64) that writes its message to
+//! stderr (fd 2) and ends the process with
 //! [`NOT_RUN`] (125). Both the native module walk (native_module_compile.rs) and the
 //! export walk (build/walk.rs) make it here, and [`reason`] reads the message back out of a
 //! stub's bytes.

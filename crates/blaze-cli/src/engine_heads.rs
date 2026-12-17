@@ -1117,7 +1117,7 @@ impl HeadsStage {
         self.clear_reentered_rows(tasks, at_phase);
         // The per-item head tasks first ([`HeadsStage::run_items`]), then the crates' tables.
         // Closed-dep impl tables (`!member` with no member in scope) depend only on earlier Names
-        // records and overlap directly with `HeadsSetup` and `HeadsSplit` on the same worker pool.
+        // records and overlap with `HeadsSetup` before `HeadsSplit` begins.
         let mut items: SVec<'p, Task> = SVec::new_in(at_phase);
         let mut table_tasks: SVec<'p, Task> = SVec::new_in(at_phase);
         for &task in tasks.iter() {
@@ -4575,7 +4575,7 @@ impl HeadsStage {
     /// setup once ([`crate_setup`]), its tasks cut into split jobs over every worker
     /// ([`split_count`]), merged in task order ([`in_split_order`]), each result its row in
     /// `buffer`. Overlaps any closed-dep `ImplBucket` jobs (`closed_jobs`) onto the same worker
-    /// scope so closed-dep impl tables execute concurrently with `HeadsSetup` and `HeadsSplit`.
+    /// scope as `HeadsSetup`, joining both before `HeadsSplit`.
     #[expect(clippy::too_many_arguments, reason = "a phase's edge: each argument one handle of it")]
     fn run_items<'a, 'p, 'r, 'l, 'h>(
         &mut self,
@@ -5222,8 +5222,7 @@ impl HeadsStage {
             listings.record_scope_key(records.key, input.at).map_err(|what| CliError::Text { what })?;
         }
         let board = handles.board;
-        // Each crate's setup, each split job, and any closed-dep `ImplBucket` jobs overlap inside
-        // one worker scope so idle cores during `HeadsSetup` and `HeadsSplit` build dep tables.
+        // Each crate's setup and any closed-dep `ImplBucket` jobs share one worker scope.
         let mut setups: SVec<'p, (Setup<'p>, u64)> = SVec::with_capacity_in(jobs.len(), at_phase);
         let mut closed_worked: SVec<'p, ClosedWorked<'p>> = SVec::with_capacity_in(closed_jobs.len(), at_phase);
         let splits: SVec<'p, HeadShard>;
@@ -5295,7 +5294,7 @@ impl HeadsStage {
             for (at, handle) in running_closed.into_iter() {
                 match handle.join(cx) {
                     Ok((made, ns, start)) => {
-                        times.job(crate::engine_times::Step::HeadsTables, start, start.saturating_add(ns));
+                        times.job(crate::engine_times::Step::HeadsSetupTables, start, start.saturating_add(ns));
                         closed_paired.push((at, ClosedWorked { made, ns, shelved: false }));
                     }
                     Err(error) => {

@@ -3299,47 +3299,26 @@ impl Job<'_, '_> {
                         let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) else {
                             return Err(blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} exports slice out of bounds", krate.input.name)));
                         };
-                        match lazy.verify(slice) {
-                            Ok((head, _digest)) => {
-                                // `StoreSnapshot::get` may return bytes at a different address
-                                // across snapshots (e.g. after a background flush/remap). When the
-                                // cached `CheckedHead`'s address no longer matches this snapshot's
-                                // slice, re-verify this exact slice header in O(1) instead of
-                                // failing every dependent crate.
-                                let rebound = match bitmap {
-                                    Some(bitmap) => head.rebind_with_bitmap(slice, bitmap),
-                                    None => head.rebind(slice),
-                                };
-                                match rebound {
-                                    Some(proof) => Ok(proof),
-                                    None => match CheckedHead::check_header(slice) {
-                                        Ok(fresh) => {
-                                            let bound = match bitmap {
-                                                Some(bitmap) => fresh.rebind_with_bitmap(slice, bitmap),
-                                                None => fresh.rebind(slice),
-                                            };
-                                            bound.ok_or_else(|| {
-                                                blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name))
-                                            })
-                                        }
-                                        Err(error) => Err(blaze_own::text::format(
-                                            alloc,
-                                            core::format_args!(
-                                                "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
-                                                krate.input.name
-                                            ),
-                                        )),
-                                    },
-                                }
-                            }
-                            Err(error) => Err(blaze_own::text::format(
-                                alloc,
-                                core::format_args!(
-                                    "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
-                                    krate.input.name
-                                ),
-                            )),
+                        let invalid = |error: &dyn core::fmt::Debug| blaze_own::text::format(
+                            alloc,
+                            core::format_args!(
+                                "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
+                                krate.input.name
+                            ),
+                        );
+                        let rebind = |head: CheckedHead| match bitmap {
+                            Some(bitmap) => head.try_rebind_with_bitmap(slice, bitmap),
+                            None => head.try_rebind(slice),
+                        };
+                        let (head, _) = lazy.verify(slice).map_err(|error| invalid(error))?;
+                        if let Some(proof) = rebind(head).map_err(|error| invalid(&error))? {
+                            return Ok(proof);
                         }
+                        // Only a changed slice identity (e.g. after a remap) needs a new header.
+                        let fresh = CheckedHead::check_header(slice).map_err(|error| invalid(&error))?;
+                        rebind(fresh).map_err(|error| invalid(&error))?.ok_or_else(|| {
+                            blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name))
+                        })
                     })();
                     match res {
                         Ok(proof) => verified_deps.push(Some(proof)),

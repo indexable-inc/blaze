@@ -1173,7 +1173,7 @@ mod tests {
     use blaze_fetch::pack::{Builder, Kind, Limits as PackLimits};
     use blaze_fetch::tree::{self, Entry as TreeEntry};
     use blaze_fetch::{Blake3, Mode};
-    use blaze_own::Erased;
+    use blaze_own::{DropWith, Erased, LinearGuard};
     use blaze_report::frame::Caps;
     use blaze_toolchain::record::{self, CrateIn, Role};
     use blaze_toolchain::{ToolchainId, ToolchainView};
@@ -1283,6 +1283,7 @@ mod tests {
             pack: pack_digest,
         }];
         let manifest_buf = must_ok(record::write(&crates, &[], alloc), "manifest record");
+        let manifest_buf = LinearGuard::new(manifest_buf, move |v| v.drop_with(alloc));
         let manifest = manifest_buf.as_slice().to_vec();
         let id = ToolchainView::id_of_bytes(&manifest);
 

@@ -17,7 +17,7 @@ use blaze_fetch::unpack::{self, Limits as UnpackLimits};
 use blaze_fetch::{Algo, Blake3, Digest, Mode, PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
@@ -85,7 +85,6 @@ impl core::error::Error for CutError {}
 
 enum CutIgnore {
     Utf8PackFile,
-    PackSourceRead,
     TomlPackageScan,
     IncludeScanRead,
 }
@@ -94,7 +93,6 @@ impl bstd::error::Why for CutIgnore {
     fn id(self) -> &'static str {
         match self {
             CutIgnore::Utf8PackFile => "non-UTF-8 file inside a source pack is ignored when reading Cargo.toml",
-            CutIgnore::PackSourceRead => "missing or unreadable optional module file inside a toolchain crate pack",
             CutIgnore::TomlPackageScan => "unparseable Cargo.toml outside the target package is skipped during path scan",
             CutIgnore::IncludeScanRead => "unresolvable or comment-derived include*!() literal skipped during tree scan",
         }
@@ -442,18 +440,20 @@ fn target_desc<'f>(
     let mut found: Option<(Vec<String>, String)> = None;
     for (path, data) in answers.entries() {
         if let Some(target) = data.get("targets").and_then(|t| t.get(triple)) {
-            let strs = |key: &str| -> Vec<String> {
-                target
-                    .get(key)
-                    .and_then(|v| v.as_list())
-                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
-                    .unwrap_or_default()
+            let strs = |key: &str| -> Result<Vec<String>, CutError> {
+                let value = target.get(key);
+                if key == "nightly_cfg" && value.is_none() {
+                    return Ok(Vec::new());
+                }
+                let invalid = || CutError::new(format!("{}: {triple} {key} must be a list of strings", path.display()));
+                let entries = value.and_then(|v| v.as_list()).ok_or_else(invalid)?;
+                entries.iter().map(|s| s.as_str().map(str::to_owned).ok_or_else(invalid)).collect()
             };
             let Some(panic) = target.get("panic").and_then(|p| p.as_str()) else {
                 return Err(CutError::new(format!("{}: `{triple}` has no `panic`", path.display())));
             };
-            let mut lines = strs("cfg");
-            lines.extend(strs("nightly_cfg"));
+            let mut lines = strs("cfg")?;
+            lines.extend(strs("nightly_cfg")?);
             found = Some((lines, panic.to_owned()));
             break;
         }
@@ -743,12 +743,17 @@ fn resolve_graph<'f>(
     };
     let mut members = Vec::new();
     for m in side.units.members.iter() {
-        let Some(id) = lock.named(&m.name).find(|id| matches!(lock.package(*id).source, LockSource::Path)) else {
+        let version = m.version.as_ref().map_or("0.0.0", |v| v.as_str());
+        let Some(id) = lock.named(&m.name).find(|id| {
+            let p = lock.package(*id);
+            matches!(p.source, LockSource::Path) && p.version.to_string() == version
+        }) else {
             continue;
         };
         if m.name.as_str() == root {
             ask.roots.push(id);
         }
+        let _prev = side.folders.insert(id, m.dir.as_str().to_owned());
         members.push((id, Package::from_member(m, alloc)));
     }
     if ask.roots.is_empty() {
@@ -865,6 +870,9 @@ fn covered_by_folder(path: &str, folders: &blaze_own::BTreeSet<String, Alloc<'_>
 }
 
 fn join_rel(here: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':']) || target.chars().any(char::is_control) {
+        return None;
+    }
     let mut parts: Vec<&str> = here.split('/').filter(|p| !p.is_empty()).collect();
     for part in target.split('/') {
         match part {
@@ -1069,13 +1077,13 @@ fn cut_target<'f>(
             let Some(kind) = kind_of(&u.kind) else { continue };
             let key = (*origin, u.package);
             let p = side.lock.package(u.package);
-            let member = side.units.members.iter().find(|m| m.name.as_str() == p.name.as_str());
             let dir = match (origin, &p.source) {
                 (Origin::Library, LockSource::Registry { .. }) => format!("vendor/{}-{}", p.name, p.version),
                 (Origin::Workspace, LockSource::Registry { .. }) => String::new(),
-                (Origin::Library | Origin::Workspace, LockSource::Path | LockSource::Git { .. }) => member
-                    .map(|m| m.dir.as_str().to_owned())
-                    .or_else(|| side.folders.get(&u.package).map(|s| s.as_str().to_owned()))
+                (Origin::Library | Origin::Workspace, LockSource::Path | LockSource::Git { .. }) => side
+                    .folders
+                    .get(&u.package)
+                    .cloned()
                     .ok_or_else(|| CutError::new(format!("{} {}: path package with no folder", p.name, p.version)))?,
             };
             if kind == UnitKind::Lib || kind == UnitKind::ProcMacro {
@@ -1179,7 +1187,8 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
     let triples =
         cut_triples(&asked, Some(SideTriple::macros()), &recorded, alloc).map_err(|e| CutError::new(format!("{e}")))?;
 
-    for triple in triples.iter().copied() {
+    let triples = LinearGuard::new(triples, move |v| v.drop_with(alloc));
+    for triple in triples.as_slice().iter().copied() {
         let (desc, atoms) = target_desc(&answers, triple, alloc)?;
         target_cfgs.push(atoms);
         let target: &TargetDesc<'_> = frame_ref.alloc(desc);
@@ -1302,22 +1311,38 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
                 let _prev = opened.insert(key, v);
                 v
             };
-            let path = if row.dir.is_empty() || u.root.starts_with(row.dir.as_str()) {
-                u.root.clone()
-            } else {
-                format!("{}/{}", row.dir, u.root)
-            };
+            let dir = row.dir.as_str();
+            let path = join_rel(dir, &u.root)
+                .filter(|path| {
+                    path != dir && (dir.is_empty() || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')))
+                })
+                .ok_or_else(|| CutError::new(format!(
+                    "{} {}: unit root {:?} is invalid or outside package {dir:?}", row.name, row.version, u.root
+                )))?;
             let mut cfg: Vec<(&str, Option<&str>)> =
                 atoms.iter().map(|(n, v)| (n.as_str(), v.as_deref())).collect();
             cfg.extend(u.features.iter().map(|f| ("feature", Some(f.as_str()))));
-            let file = |p: &str| match view.read_str_slice(p, frame_ref) {
-                Ok(text) => text,
-                Err(err) => {
-                    bstd::error::ignored(err, CutIgnore::PackSourceRead);
-                    None
+            // crate_facts accepts only optional text. Report the first pack refusal before any scan error.
+            let refused = core::cell::OnceCell::new();
+            let file = |p: &str| {
+                if refused.get().is_some() {
+                    return None;
+                }
+                match view.read_str_slice(p, frame_ref) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        refused.get_or_init(|| CutError::new(format!(
+                            "{triple}: {} {}: {p}: {}", row.name, row.version, blaze_text::Shown(&err)
+                        )));
+                        None
+                    }
                 }
             };
-            let read = crate_facts(&path, file, &cfg, alloc)
+            let read = crate_facts(&path, file, &cfg, alloc);
+            if let Some(err) = refused.into_inner() {
+                return Err(err);
+            }
+            let read = read
                 .map_err(|e| CutError::new(format!("{triple}: {} {} (root {path}): {e}", row.name, row.version)))?;
             u.sysroot = Some(read.sysroot);
             if u.kind == UnitKind::Lib && !u.for_host {
@@ -1387,6 +1412,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
         .collect();
 
     let manifest_buf = record::write(&crates, &targets, alloc).map_err(|e| CutError::new(format!("{e}")))?;
+    let manifest_buf = LinearGuard::new(manifest_buf, move |v| v.drop_with(alloc));
     let manifest_bytes = manifest_buf.as_slice().to_vec();
     let id = ToolchainView::id_of_bytes(&manifest_bytes);
     let _view = ToolchainView::open(&manifest_bytes, id)

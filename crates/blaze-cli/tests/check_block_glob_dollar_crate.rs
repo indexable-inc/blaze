@@ -22,12 +22,11 @@
 //! `BlockUse::range`) 1 printed "not checked because lowering refused (Head: Item
 //! Unsupported("a glob use in a block whose path does not resolve") ..): `main`".
 //!
-//! Expected line: `BLOCK GLOB DOLLAR CRATE: found 3, missing <not 0>` (3: the borrows' notes
-//! leave every check incomplete today, main.rs `BORROWS_ARE_ERRORS`).
+//! Expected line: `BLOCK GLOB DOLLAR CRATE: found 0, missing <not 0>`.
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
@@ -152,7 +151,7 @@ fn check(base: &Path, ws: &Path, what: &str) -> (Option<i32>, String) {
     (status.code(), text)
 }
 
-/// Should print `BLOCK GLOB DOLLAR CRATE: found 3, missing <not 0>`; on failure, the assertion
+/// Should print `BLOCK GLOB DOLLAR CRATE: found 0, missing <not 0>`; on failure, the assertion
 /// and all `check` said.
 #[test]
 fn a_block_glob_a_dependency_s_macro_writes_is_read_at_the_macro_s_crate() {
@@ -164,10 +163,9 @@ fn a_block_glob_a_dependency_s_macro_writes_is_read_at_the_macro_s_crate() {
     let _ = std::fs::remove_dir_all(&base);
 
     let (status, said) = &found;
+    support::assert_exited_ok(*status, said);
     assert!(!said.contains(REFUSED), "found: the glob `$crate::m::*` was read at the calling crate:\n{said}");
     assert!(!said.contains(NOT_CHECKED), "found: a body was not checked:\n{said}");
-    // The types are checked whole; the borrows' findings stay notes (main.rs
-    // `BORROWS_ARE_ERRORS`), so the status is the incomplete check's (3), never an error's.
     assert!(said.contains("0 errors: blaze check") && !said.contains("NOT checked: types"), "found: status {status:?}:\n{said}");
 
     let (status, said) = &missing;

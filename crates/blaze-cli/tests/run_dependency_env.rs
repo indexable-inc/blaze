@@ -41,7 +41,7 @@
 
 #![cfg(target_os = "macos")]
 
-mod support;
+pub mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -182,6 +182,6 @@ fn an_env_no_crate_holds_is_an_error_never_the_shells_value() {
         assert!(said.stdout.contains("NOT RUN"), "{}", said.evidence("`calls_missing` is NOT RUN"));
         assert!(!said.says("from the shell"), "{}", said.evidence("the shell's value is never the crate's"));
         assert!(said.stdout.contains("1 passed"), "{}", said.evidence("the other test still runs and passes"));
-        assert_ne!(said.code, Some(0), "{}", said.evidence("a suite with a test NOT RUN exits nonzero"));
+        support::assert_exited_nonzero(said.code, &said.evidence("a suite with a test NOT RUN exits nonzero"));
     });
 }

@@ -157,22 +157,27 @@ fn head_order<'h>(one: &Head<'h>) -> (Name, Cell, Name, [u8; WANT_BYTES], Cell, 
     (one.entry, one.cell, one.sig, want_bytes(one.want), one.item, one.file, one.body_holds_items, one.name, one.member, one.entry_name, one.by)
 }
 
-/// `rows` joined: sorted, deduped, indexed by head name and digested (the one join, of a
-/// crate made now and checked again at a join's open).
-pub fn join<'r, 'a>(mut rows: Rows<'r, 'a>, alloc: Alloc<'a>) -> Joined<'r, 'a> {
-    rows.heads.sort_unstable_by(|a, b| head_order(a).cmp(&head_order(b)));
-    dedup_sorted_by_key(&mut rows.heads, |one: &Head<'_>| (one.entry, one.cell, one.sig));
+/// Keep the least (entry, file, cell) for each signature.
+fn signature_index<'a>(heads: &[Head<'_>], alloc: Alloc<'a>) -> Scratch<'a, u32> {
     let mut by_sig = with alloc = alloc {
-        let mut indices = Scratch::with_capacity(rows.heads.len());
-        indices.extend_from_iter((0..rows.heads.len()).map(|at| u32::try_from(at).unwrap_or(u32::MAX)));
+        let mut indices = Scratch::with_capacity(heads.len());
+        indices.extend_from_iter((0..heads.len()).map(|at| u32::try_from(at).unwrap_or(u32::MAX)));
         indices
     };
-    let heads = &rows.heads;
     by_sig.sort_unstable_by_key(|at| {
         let one = &heads[bstd::int::idx(*at)];
         (one.sig, one.entry, one.file, one.cell)
     });
     dedup_sorted_by_key(&mut by_sig, |at| heads[bstd::int::idx(*at)].sig);
+    by_sig
+}
+
+/// `rows` joined: sorted, deduped, indexed by head name and digested (the one join, of a
+/// crate made now and checked again at a join's open).
+pub fn join<'r, 'a>(mut rows: Rows<'r, 'a>, alloc: Alloc<'a>) -> Joined<'r, 'a> {
+    rows.heads.sort_unstable_by(|a, b| head_order(a).cmp(&head_order(b)));
+    dedup_sorted_by_key(&mut rows.heads, |one: &Head<'_>| (one.entry, one.cell, one.sig));
+    let by_sig = signature_index(&rows.heads, alloc);
     rows.unlisted.sort_unstable();
     dedup_sorted_by_key(&mut rows.unlisted, |(sig, _)| *sig);
     rows.calls.sort_unstable();
@@ -521,6 +526,8 @@ pub enum ListingRefused {
     Order { what: &'static str, row: usize },
     /// A join's head-name index names head `index` of `heads`.
     Index { index: u32, heads: usize },
+    /// A signature is missing or represented by the wrong head.
+    SignatureIndex,
     /// A join whose rows do not hash to the digest it holds.
     Digest,
     /// Bytes left after the record's end.
@@ -538,6 +545,7 @@ impl fmt::Display for ListingRefused {
             ListingRefused::Tag { at, what, found } => write!(f, "a head listing record's {what} tag at byte {at} is {found}, which no form has (engine_listing_record.rs)"),
             ListingRefused::Order { what, row } => write!(f, "a crate's head listing holds its {what} out of order at row {row} (engine_listing_record.rs `join`)"),
             ListingRefused::Index { index, heads } => write!(f, "a crate's head listing indexes head {index} of {heads} (engine_listing_record.rs `join`)"),
+            ListingRefused::SignatureIndex => f.write_str("the listing index must point to the least head of every signature (engine_listing_record.rs)"),
             ListingRefused::Digest => write!(f, "a crate's head listing's rows do not hash to the digest it holds (engine_listing_record.rs `rows_digest`)"),
             ListingRefused::Trailing { at, left } => write!(f, "a head listing record has {left} bytes after its end at byte {at} (engine_listing_record.rs)"),
         }
@@ -698,7 +706,7 @@ pub fn open_part<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<Rows<'r, '
 /// read is redundant).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
-    /// Check header, bounds, tags, UTF-8, sort orders, index bounds, and `rows_digest`.
+    /// Check header, bounds, tags, UTF-8, sort orders, the canonical signature index, and `rows_digest`.
     Full,
     /// Local CAS bytes verified once by the store: check header, bounds, tags, UTF-8,
     /// sort orders, and index bounds; trust the stored `digest` without re-hashing rows.
@@ -734,8 +742,13 @@ pub fn open_join<'r, 'a>(bytes: &'r [u8], check: Check, alloc: Alloc<'a>) -> Res
     if let Some(row) = (1..rows.calls.len()).find(|at| rows.calls[at - 1] >= rows.calls[*at]) {
         return Err(ListingRefused::Order { what: "calls", row });
     }
-    if check == Check::Full && rows_digest(&rows) != digest {
-        return Err(ListingRefused::Digest);
+    if check == Check::Full {
+        if rows_digest(&rows) != digest {
+            return Err(ListingRefused::Digest);
+        }
+        if by_sig != signature_index(heads, alloc) {
+            return Err(ListingRefused::SignatureIndex);
+        }
     }
     Ok(Joined { rows, by_sig, digest })
 }
@@ -907,6 +920,24 @@ mod tests {
         let swapped_bytes = join_bytes(&swapped, heap.shared());
         assert!(matches!(open_join(&swapped_bytes, Check::Full, g), Err(ListingRefused::Order { what: "heads", row: 1 })), "heads out of order are refused");
         assert!(matches!(open_join(&swapped_bytes, Check::Store, g), Err(ListingRefused::Order { what: "heads", row: 1 })), "Check::Store still enforces sort order");
+    }
+
+    #[test]
+    fn full_open_requires_the_least_head_for_every_signature() {
+        let heap = blaze_own::testing::heap();
+        let g = heap.alloc();
+        let mut made = rows(g);
+        for head in made.heads.iter_mut() {
+            head.sig = name(Kind::Signature, 30);
+        }
+        let mut joined = join(made, g);
+        assert_eq!(joined.by_sig.as_slice(), &[0]);
+        joined.by_sig.truncate(0);
+        let missing = join_bytes(&joined, heap.shared());
+        assert_eq!(open_join(&missing, Check::Full, g), Err(ListingRefused::SignatureIndex));
+        with alloc = g { joined.by_sig.push(1); }
+        let wrong = join_bytes(&joined, heap.shared());
+        assert_eq!(open_join(&wrong, Check::Full, g), Err(ListingRefused::SignatureIndex));
     }
 
     fn facts(file: u32, entries: u8) -> FileFacts {

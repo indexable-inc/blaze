@@ -303,6 +303,29 @@ pub struct Writer<'w> {
 /// serial.
 const COUNT_AT: usize = 8 + 32 + 32 + 8;
 
+/// Writer offsets are payload-relative. Full verification uses absolute directory offsets.
+fn index_member(offsets: &mut Vec<MemberOffset>, m: &Member<'_>, span: (u32, u32)) using alloc: Alloc<'_> {
+    let (offset, len) = span;
+    let unit = MemberOffset { key: m.unit.name, at: m.at, offset, len };
+    offsets.push(unit);
+    let files: &[Held<'_>] = match &m.state {
+        MemberState::Held(held) => &held.held,
+        MemberState::CutScope(cut) => &cut.held,
+        MemberState::Refused(RefusedWhy::ScopeFailed | RefusedWhy::NoNamesTask | RefusedWhy::Unstood) => &[],
+    };
+    for file in files {
+        offsets.push(MemberOffset { key: file.slot, ..unit });
+    }
+    for &key in m.not_held.iter() {
+        offsets.push(MemberOffset { key, ..unit });
+    }
+}
+
+fn canonicalize_offsets(offsets: &mut Vec<MemberOffset>) {
+    offsets.sort_unstable_by_key(|entry| (entry.key, entry.at));
+    dedup_sorted_by_key(offsets, |entry| (entry.key, entry.at));
+}
+
 impl<'w> Writer<'w> {
     pub fn new(header: &Header, alloc: Alloc<'w>) -> Writer<'w> {
         with alloc = alloc {
@@ -393,31 +416,13 @@ impl<'w> Writer<'w> {
             let len = u32::try_from(rel_len).unwrap_or(u32::MAX);
             self.dir.push(DirEntry { at: m.at, rel_offset, len });
 
-            // Index the member's own unit name, every held file outline, and every reached file outline.
-            self.offsets.push(MemberOffset { key: m.unit.name, at: m.at, offset: rel_offset, len });
-            match &m.state {
-                MemberState::Held(held) => {
-                    for h in held.held.iter() {
-                        self.offsets.push(MemberOffset { key: h.slot, at: m.at, offset: rel_offset, len });
-                    }
-                }
-                MemberState::CutScope(cut) => {
-                    for h in cut.held.iter() {
-                        self.offsets.push(MemberOffset { key: h.slot, at: m.at, offset: rel_offset, len });
-                    }
-                }
-                MemberState::Refused(_) => {}
-            }
-            for &n in m.not_held.iter() {
-                self.offsets.push(MemberOffset { key: n, at: m.at, offset: rel_offset, len });
-            }
+            index_member(&mut self.offsets, m, (rel_offset, len));
         }
     }
 
     /// The record's canonical deterministic bytes (rule 25).
     pub fn finish(mut self) -> Scratch<'w, u8> {
-        self.offsets.sort_unstable_by(|a, b| (a.key, a.at).cmp(&(b.key, b.at)));
-        dedup_sorted_by_key(&mut self.offsets, |entry| (entry.key, entry.at));
+        canonicalize_offsets(&mut self.offsets);
 
         let dir_bytes = self.dir.len().saturating_mul(MEMBER_DIR_ENTRY);
         let index_bytes = self.offsets.len().saturating_mul(MEMBER_OFFSET_ENTRY);
@@ -900,7 +905,12 @@ impl<'r> View<'r> {
         let dir_bytes = indexed.dir_bytes();
         let index_bytes = indexed.index_bytes();
 
-        // 1. Validate member directory: strictly ascending `at`, contiguous spans covering
+        let mut members = with alloc = alloc {
+            Covariant::new(Vec::with_capacity(indexed.member_count), alloc)
+        };
+        let mut expected = with alloc = alloc { Scratch::new() };
+
+        // Validate and decode the member directory: strictly ascending `at`, contiguous spans covering
         //    `payload_start..bytes.len()`.
         let mut expected_off = indexed.payload_start;
         let mut last_at: Option<u32> = None;
@@ -922,53 +932,36 @@ impl<'r> View<'r> {
             if expected_off > bytes.len() {
                 return Err(MembersRefused::IndexBounds { at: entry_pos });
             }
+            let member = indexed.decode_slice(offset, len, at, alloc)?;
+            with alloc = alloc {
+                index_member(&mut expected, &member, (offset, len));
+                members.push(member);
+            }
         }
         if expected_off < bytes.len() {
             return Err(MembersRefused::Trailing { at: expected_off });
         }
 
-        // 2. Validate sorted `MemberOffset` header index: strictly ascending `(key, at)` and every
-        //    entry's `(at, offset, len)` matches its member directory entry exactly.
+        // Compare every key, member and span. A sorted index may still omit or invent keys.
+        canonicalize_offsets(&mut expected);
+        if expected.len() != indexed.index_count {
+            return Err(MembersRefused::IndexBounds { at: COUNT_AT + 4 });
+        }
         let mut prev_key: Option<(Name, u32)> = None;
-        for i in 0..indexed.index_count {
+        let mut mismatch = None;
+        for (i, wanted) in expected.iter().enumerate() {
             let entry_pos = indexed.index_start.saturating_add(i.saturating_mul(MEMBER_OFFSET_ENTRY));
-            let entry = decode_member_offset_entry(index_bytes, i, indexed.index_start)?;
-            if prev_key.map_or(false, |prev| prev >= (entry.key, entry.at)) {
+            let entry = indexed.member_offset_at(i)?;
+            if prev_key.is_some_and(|prev| prev >= (entry.key, entry.at)) {
                 return Err(MembersRefused::Order { at: entry_pos });
             }
             prev_key = Some((entry.key, entry.at));
-            // Verify `(entry.at, entry.offset, entry.len)` exists in the member directory.
-            let mut lo = 0usize;
-            let mut hi = indexed.member_count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let Some((mid_at, _, _)) = decode_dir_entry(dir_bytes, mid) else {
-                    return Err(MembersRefused::IndexBounds { at: entry_pos });
-                };
-                if mid_at < entry.at {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let Some((found_at, dir_off, dir_len)) = decode_dir_entry(dir_bytes, lo) else {
-                return Err(MembersRefused::IndexBounds { at: entry_pos });
-            };
-            if found_at != entry.at || dir_off != entry.offset || dir_len != entry.len {
-                return Err(MembersRefused::IndexBounds { at: entry_pos });
+            if entry != *wanted && mismatch.is_none() {
+                mismatch = Some(entry_pos);
             }
         }
-
-        // 3. Decode every member payload and verify exact slice agreement.
-        let mut members = with alloc = alloc {
-            Covariant::new(Vec::with_capacity(indexed.member_count), alloc)
-        };
-        for i in 0..indexed.member_count {
-            let entry_pos = HEADER_LEN.saturating_add(i.saturating_mul(MEMBER_DIR_ENTRY));
-            let Some((at, offset, len)) = decode_dir_entry(dir_bytes, i) else {
-                return Err(MembersRefused::IndexBounds { at: entry_pos });
-            };
-            with alloc = alloc { members.push(indexed.decode_slice(offset, len, at, alloc)?); }
+        if let Some(at) = mismatch {
+            return Err(MembersRefused::IndexBounds { at });
         }
         Ok(View {
             header: indexed.header,
@@ -1573,6 +1566,14 @@ mod tests {
         let off_field = a0 + NAME_LEN + 4;
         bad_off[off_field..off_field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(View::open(&bad_off, alloc), Err(MembersRefused::IndexBounds { .. })));
+
+        // An invented first key still sorts before its peers and points to a real member.
+        let mut invented = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { invented.extend_from_slice(&bytes); }
+        if let Some(subject) = invented.get_mut(a0 + 1..a0 + NAME_LEN) {
+            subject.fill(0);
+        }
+        assert_eq!(View::open(&invented, alloc).err(), Some(MembersRefused::IndexBounds { at: a0 }));
     }
 
     /// A members record carrying the previous `BLZMEMB\x03` magic is refused as

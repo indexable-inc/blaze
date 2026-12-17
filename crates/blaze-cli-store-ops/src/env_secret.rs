@@ -68,6 +68,8 @@ impl EnvSecret {
 #[derive(Debug)]
 pub enum EnvSecretError {
     Path(PathError),
+    Lock(FsError),
+    Unlock { error: FsError, prior: Option<Box<EnvSecretError>> },
     Read(FsError),
     Write(FsError),
     Mode(FsError),
@@ -81,6 +83,13 @@ impl fmt::Display for EnvSecretError {
         let name = blaze_paths::home::names::ENV_SECRET;
         match self {
             EnvSecretError::Path(err) => write!(f, "BLAZE_HOME/{name}: invalid path: {err}"),
+            EnvSecretError::Lock(err) => write!(f, "locking BLAZE_HOME/{name}.lock: {err}"),
+            EnvSecretError::Unlock { error, prior } => {
+                if let Some(err) = prior {
+                    write!(f, "{err}; ")?;
+                }
+                write!(f, "unlocking BLAZE_HOME/{name}.lock: {error}")
+            }
             EnvSecretError::Read(err) => write!(f, "reading BLAZE_HOME/{name}: {err}"),
             EnvSecretError::Write(err) => write!(f, "writing BLAZE_HOME/{name}: {err}"),
             EnvSecretError::Mode(err) => write!(f, "setting 0600 permissions on BLAZE_HOME/{name}: {err}"),
@@ -169,11 +178,27 @@ fn load_or_create_with_policy(
     policy: SecretModePolicy,
 ) -> Result<EnvSecret, EnvSecretError> {
     let path = Path::new(blaze_paths::home::names::ENV_SECRET).map_err(EnvSecretError::Path)?;
-    let looked = home.look(cx, &path).map_err(EnvSecretError::Read)?;
-    match looked.look.kind {
-        EntryKind::File => read_existing_with_policy(cx, home, &path, looked.mode, frame, policy),
-        EntryKind::Gone => create_secret_with_policy(cx, home, &path, rng, frame, policy),
-        EntryKind::Dir | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => Err(EnvSecretError::NotAFile),
+    let load = || {
+        let looked = home.look(cx, &path).map_err(EnvSecretError::Read)?;
+        match looked.look.kind {
+            EntryKind::File => read_existing_with_policy(cx, home, &path, looked.mode, frame, policy).map(Some),
+            EntryKind::Gone => Ok(None),
+            EntryKind::Dir | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => Err(EnvSecretError::NotAFile),
+        }
+    };
+    if let Some(secret) = load()? {
+        return Ok(secret);
+    }
+    // Lock a stable sibling across the rename. A competing creator may have won while we waited.
+    let lock_path = Path::new("env-secret.lock").map_err(EnvSecretError::Path)?;
+    let lock = home.lock_exclusive(cx, &lock_path).map_err(EnvSecretError::Lock)?;
+    let result = load().and_then(|found| match found {
+        Some(secret) => Ok(secret),
+        None => create_secret_with_policy(cx, home, &path, rng, frame, policy),
+    });
+    match lock.unlock(cx) {
+        Ok(()) => result,
+        Err(error) => Err(EnvSecretError::Unlock { error, prior: result.err().map(Box::new) }),
     }
 }
 

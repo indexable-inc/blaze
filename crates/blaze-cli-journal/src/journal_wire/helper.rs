@@ -54,7 +54,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::Vec;
+use blaze_own::{AllocFailure, Vec};
 use bstd::cbor;
 
 use super::Nanos;
@@ -431,13 +431,16 @@ impl Asking {
         if theirs.version != self.version {
             return self.end(AskNext::Replay { why: NotAsked::OtherVersion, start: true });
         }
-        let ours = |place: Place| place.instance == theirs.instance;
-        let answer = match answer {
-            AskAnswer::Vouched { since, place, .. } if !ours(since) || !ours(place) => {
-                return self.end(AskNext::Replay { why: NotAsked::Broken { at: AskStep::Answer }, start: false });
+        let issued = |place: Place| place.instance == theirs.instance && place.seq != 0;
+        let valid = match answer {
+            AskAnswer::Vouched { since, place, .. } => {
+                self.since == Some(since) && issued(since) && issued(place) && since.seq < place.seq
             }
-            answer => answer,
+            AskAnswer::CannotVouch { place, .. } => place.is_none_or(issued),
         };
+        if !valid {
+            return self.end(AskNext::Replay { why: NotAsked::Broken { at: AskStep::Answer }, start: false });
+        }
         self.end(AskNext::Answered(answer))
     }
 
@@ -465,6 +468,7 @@ impl Asking {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WireError {
     Cbor(cbor::Error),
+    OutOfMemory(AllocFailure),
     /// The frame's form is not `FORM`.
     Form(u64),
     /// Its kind is not the one expected here.
@@ -480,6 +484,7 @@ impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WireError::Cbor(error) => write!(f, "the journal helper's frame: {error}"),
+            WireError::OutOfMemory(error) => write!(f, "reserving the journal helper's frame or names: {error}"),
             WireError::Form(form) => write!(f, "the journal helper's frame is of form {form}, not {FORM}"),
             WireError::Kind(kind) => write!(f, "the journal helper's frame is of kind {kind}, not the one expected here"),
             WireError::Field(what) => write!(f, "the journal helper's frame: {what}"),
@@ -496,7 +501,14 @@ impl From<cbor::Error> for WireError {
 }
 
 /// The frame's length word, then its body, appended: `body` writes the CBOR array.
-fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)) -> Result<(), WireError> {
+fn framed<A: Allocator>(out: &mut Vec<u8, A>, names_len: usize, body: impl FnOnce(&mut Vec<u8, A>)) -> Result<(), WireError> {
+    // At most nine CBOR heads (array and eight fields) and two 32-byte strings
+    // outside the names. Each CBOR head occupies at most nine bytes.
+    const FIXED: usize = 4 + 9 * 9 + 2 * 32;
+    if names_len > MOST_FRAME {
+        return Err(WireError::Length(bstd::int::Cast::<usize, u64>::widen(names_len)));
+    }
+    out.try_reserve(FIXED + names_len).map_err(WireError::OutOfMemory)?;
     let at = out.len();
     out.extend_from_slice(&[0; 4]);
     let start = out.len();
@@ -539,7 +551,7 @@ fn version_of(reader: &mut cbor::Reader<'_>) -> Result<Version, WireError> {
 impl Hello {
     /// `[FORM, 0, version, instance, checkout]`, framed.
     pub fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
-        framed(out, |out| {
+        framed(out, 0, |out| {
             cbor::array(out, 5);
             cbor::uint(out, FORM);
             cbor::uint(out, HELLO);
@@ -565,7 +577,7 @@ impl Ask {
     /// `[FORM, 1, version, instance, seq]` (seq 0: no place), framed.
     pub fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
         let place = self.since.unwrap_or(Place { instance: 0, seq: 0 });
-        framed(out, |out| {
+        framed(out, 0, |out| {
             cbor::array(out, 5);
             cbor::uint(out, FORM);
             cbor::uint(out, ASK);
@@ -622,12 +634,34 @@ fn refusal_of(code: u64, a: u64, b: u64) -> Result<CannotVouch, WireError> {
     })
 }
 
+fn check_name(name: &str) -> Result<(), WireError> {
+    if name.len() > since::MOST_NAME {
+        return Err(WireError::Field("a name told exceeds the name length limit"));
+    }
+    // Journal events can name Unix files such as "file:part" that portable RelPath rejects.
+    let drive = matches!(name.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
+    if drive || name.contains(['\0', '\\']) || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(WireError::Field("a name told that is not a relative path"));
+    }
+    Ok(())
+}
+
 /// An answer, framed: `[FORM, 2, instance, since, place, journal, [name...]]` when vouched
 /// (each name once, sorted: the reader takes them as bstd `Changes::files` are; `journal` the
 /// place's [`Helper::journal`], its bytes), else `[FORM, 3, code, a, b, instance, place,
 /// journal]` (place 0: none issued, and `journal` empty).
 pub fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answer, journal: JournalAt, names: &[&'n str]) -> Result<(), WireError> {
-    framed(out, |out| match answer {
+    if names.len() > MOST_NAMES {
+        return Err(WireError::Field("too many names in an answer"));
+    }
+    let mut names_len = 0usize;
+    for name in names {
+        check_name(name)?;
+        let len = bstd::int::Cast::<usize, u64>::widen(name.len());
+        // MOST_NAMES * (MOST_NAME + 9) fits even on 32-bit targets.
+        names_len += cbor::head_len(len) + name.len();
+    }
+    framed(out, names_len, |out| match answer {
         Answer::Vouched { since, place } => {
             cbor::array(out, 7);
             cbor::uint(out, FORM);
@@ -676,15 +710,13 @@ pub fn decode_answer<'b>(body: &'b [u8], frame: &'b bstd::mem::Frame) -> Result<
             let place = reader.uint()?;
             let journal = JournalAt::of(reader.bytes(JournalAt::MOST, "a journal's place")?).ok_or(WireError::Field("a journal's place over 32 bytes"))?;
             let count = reader.array(MOST_NAMES, "an answer's names")?;
-            let slots = frame.alloc_slice_fill_with(count, |_| "");
-            for slot in slots.iter_mut() {
+            let mut slots = Vec::try_with_capacity_in(count, frame).map_err(WireError::OutOfMemory)?;
+            for _ in 0..count {
                 let name = reader.text(since::MOST_NAME, "a name told")?;
-                if name.is_empty() || name.starts_with('/') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-                    return Err(WireError::Field("a name told that is not a relative path"));
-                }
-                *slot = name;
+                check_name(name)?;
+                slots.push(name);
             }
-            names = slots;
+            names = slots.into_bump_slice();
             AskAnswer::Vouched { since: Place { instance, seq: since }, place: Place { instance, seq: place }, journal }
         }
         (REFUSED, 8) => {
@@ -692,6 +724,9 @@ pub fn decode_answer<'b>(body: &'b [u8], frame: &'b bstd::mem::Frame) -> Result<
             let instance = reader.uint()?;
             let seq = reader.uint()?;
             let journal = JournalAt::of(reader.bytes(JournalAt::MOST, "a journal's place")?).ok_or(WireError::Field("a journal's place over 32 bytes"))?;
+            if seq == 0 && (instance != 0 || !journal.as_bytes().is_empty()) {
+                return Err(WireError::Field("a refusal without a place carries an instance or journal"));
+            }
             AskAnswer::CannotVouch { why, place: (seq > 0).then_some(Place { instance, seq }), journal }
         }
         (kind, _) => return Err(WireError::Kind(kind)),
@@ -1409,11 +1444,53 @@ mod tests {
         control(Config::cases(6000), NONE, NO_DEADLINE, "past its deadline", |tape, plants| run(tape, plants));
     }
 
+    #[test]
+    fn answers_must_cover_the_requested_place_and_belong_to_the_helper() {
+        let ours = |seq| Place { instance: 1, seq };
+        let foreign = Place { instance: 2, seq: 3 };
+        let journal = at_of(7);
+        let vouched = |since, place| AskAnswer::Vouched { since, place, journal };
+        let refused = |place| AskAnswer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place), journal };
+        for (saved, answer) in [
+            (None, vouched(ours(1), ours(3))),
+            (Some(ours(2)), vouched(ours(1), ours(3))),
+            (Some(ours(0)), vouched(ours(0), ours(3))),
+            (Some(ours(2)), vouched(ours(2), ours(2))),
+            (Some(ours(2)), vouched(ours(2), ours(1))),
+            (Some(ours(2)), vouched(ours(2), foreign)),
+            (None, refused(foreign)),
+            (None, refused(ours(0))),
+        ] {
+            let (mut asking, _) = Asking::new(version(1), CHECKOUT, saved, Nanos(0));
+            assert_eq!(asking.connected(Ok(())), AskNext::Read);
+            let hello = Hello { version: version(1), instance: 1, checkout: CHECKOUT };
+            assert!(matches!(asking.hello(&hello), AskNext::Send(_)));
+            let why = NotAsked::Broken { at: helper::AskStep::Answer };
+            assert_eq!(asking.answered(answer), AskNext::Replay { why, start: false });
+        }
+    }
+
+    #[test]
+    fn invalid_names_leave_the_output_untouched() {
+        let heap = Heap::new();
+        let mut out = blaze_own::Vec::new_in(&heap);
+        let answer = Answer::Vouched { since: Place { instance: 1, seq: 1 }, place: Place { instance: 1, seq: 2 } };
+        for name in ["", "/a", "a/", "a//b", "./a", "a/..", "a\0b", "a\\b", "C:/a", "z:a"] {
+            assert!(matches!(helper::encode_answer(&mut out, answer, at_of(7), &["ok", name]), Err(helper::WireError::Field(_))));
+            assert!(out.is_empty());
+        }
+    }
+
     /// The frames round-trip, and a frame of another form is refused whole.
     #[test]
     fn the_frames_round_trip_and_another_form_is_refused() -> Result<(), helper::WireError> {
         let heap = Heap::new();
         let Ok(frame) = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) else { panic!("reserve frame") };
+        // A refusal with no place must omit both the instance and journal.
+        let malformed: [&[u8]; 2] = [&[0x88, 1, 3, 1, 0, 0, 9, 0, 0x40], &[0x88, 1, 3, 1, 0, 0, 0, 0, 0x41, 7]];
+        for body in malformed {
+            assert!(matches!(helper::decode_answer(body, &frame), Err(helper::WireError::Field(_))));
+        }
         let length = |bytes: &[u8]| {
             let Some(len) = helper::frame_len(bytes) else { panic!("missing frame length") };
             len

@@ -1,6 +1,14 @@
 //! Parallel executable linking, incremental patch-linking, and atomic output publishing for
 //! `blaze build`.
 
+// Keep this host boundary in sync with bstd::io::bulk::NativeSliceWriter.
+#[cfg(not(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+)))]
+compile_error!("blaze executable linking requires a macOS, Windows, or Linux (aarch64 or x86_64) host");
+
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
@@ -15,10 +23,16 @@ use blaze_own::{Alloc, SharedAlloc, String, Vec};
 use bstd::Cx;
 use bstd::int::Cast;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
-use bstd::io::bulk::{BulkError, NativeSliceWriter};
+use bstd::io::bulk::BulkError;
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+use bstd::io::bulk::NativeSliceWriter;
 #[cfg(any(target_os = "macos", windows))]
 use bstd::io::bulk::SliceWriter;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use bstd::io::bulk::{BulkWriter, FixedSlabPool, FixedSlabPoolOpts, SlabPolicy};
 use bstd::mem::Frame;
 use bstd::path::Path;
@@ -546,9 +560,11 @@ impl<'a> LockedOutput<'a> {
     }
 }
 
-#[cfg(windows)]
 struct OutputLock {
+    #[cfg(windows)]
     _file: std::fs::File,
+    #[cfg(unix)]
+    _fd: blaze_sys::posix::io::OwnedFd,
 }
 
 #[cfg(windows)]
@@ -560,11 +576,6 @@ impl OutputLock {
         file.lock().map_err(|error| windows_output_error("lock output", error))?;
         Ok(Self { _file: file })
     }
-}
-
-#[cfg(unix)]
-struct OutputLock {
-    _fd: blaze_sys::posix::io::OwnedFd,
 }
 
 #[cfg(unix)]
@@ -644,7 +655,10 @@ struct HostSliceOutputSink<'a> {
     stamp: FileStamp,
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 fn posix_slice_backend() -> BulkIoBackend {
     #[cfg(target_os = "linux")]
     return BulkIoBackend::LinuxIoUringFixed;
@@ -652,7 +666,10 @@ fn posix_slice_backend() -> BulkIoBackend {
     return BulkIoBackend::MacosParallelPwrite;
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 struct PosixNativeSliceWriter<'a> {
     fd: &'a blaze_sys::posix::io::OwnedFd,
     path: &'a str,
@@ -665,14 +682,14 @@ struct PosixNativeSliceWriter<'a> {
     writer: NativeSliceWriter<'static>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 struct LinuxSliceLane {
     // Drop the ring before the registered slab.
     writer: NativeSliceWriter<'static>,
     slab: FixedSlabPool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl LinuxSliceLane {
     const SLOT_BYTES: usize = 256 << 10;
 
@@ -689,7 +706,10 @@ impl LinuxSliceLane {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 impl<'a> PosixNativeSliceWriter<'a> {
     fn new(
         fd: &'a blaze_sys::posix::io::OwnedFd,
@@ -734,7 +754,10 @@ impl<'a> PosixNativeSliceWriter<'a> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
     type Error = OutputIoWorkerError;
 
@@ -770,7 +793,10 @@ impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 impl SliceOutputSink for HostSliceOutputSink<'_> {
     type Error = OutputIoWorkerError;
     type Writer<'w> = PosixNativeSliceWriter<'w> where Self: 'w;
@@ -950,7 +976,7 @@ pub(super) enum OutputIoWorkerError {
     SliceRange,
     #[cfg(windows)]
     WindowsExecutableIo { what: &'static str, error: std::io::Error },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     WriteRingStopped(bstd::Stopped),
 }
 
@@ -995,7 +1021,7 @@ impl OutputIoWorkerError {
                 what,
                 shown: super::error::ErrorText::format(format_args!("{error}"), heap.alloc()),
             },
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
             OutputIoWorkerError::WriteRingStopped(stopped) => ExportCliError::Decode {
                 symbol: [0; 32],
                 what: "export fixed write ring",
@@ -1409,7 +1435,10 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
     if !simulated {
         return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::HostCannotPatch });
     }
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     if !simulated {
         match executable_stamp(output_path, shared) {
             Ok(stamp) if stamp == prev_slots.file_stamp() && stamp.len == prev_slots.image_len() => {}
@@ -1526,7 +1555,10 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
         }
     } else {
         drop(mapped);
-        #[cfg(unix)]
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+        ))]
         {
             let expected = next_slots.file_stamp();
             let flush = |writer: &PosixNativeSliceWriter<'_>| match &patch {
@@ -1558,7 +1590,7 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
                     None => return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FileBusy }),
                 }
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             let stamp = match patch_in_place()? {
                 Some(stamp) => stamp,
                 None => return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FileBusy }),
@@ -1576,7 +1608,10 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
         }
     };
     link_times.aot_in_place_patched_atoms = Cast::<usize, u64>::widen(patched_fns);
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     if !simulated {
         link_times.aot_io_backend = posix_slice_backend();
     }
@@ -1639,7 +1674,10 @@ fn executable_io(path: &str, what: &'static str, errno: blaze_sys::Errno, shared
     OutputIoWorkerError::ExecutableIo { path: String::from_str_in(path, shared), what, errno }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 fn file_stamp(stat: blaze_sys::posix::proc::stat) -> FileStamp {
     FileStamp {
         #[cfg(target_os = "linux")]
@@ -1655,7 +1693,10 @@ fn file_stamp(stat: blaze_sys::posix::proc::stat) -> FileStamp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 fn executable_stamp(path: &str, shared: SharedAlloc<'static>) -> Result<FileStamp, OutputIoWorkerError> {
     use blaze_sys::posix::{io::CWD, proc::stat_at};
 
@@ -1665,7 +1706,10 @@ fn executable_stamp(path: &str, shared: SharedAlloc<'static>) -> Result<FileStam
         .map_err(|errno| executable_io(path, "stat executable", errno, shared))
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 fn open_executable_for_patch(
     path: &str,
     expected: Option<FileStamp>,
@@ -1692,7 +1736,10 @@ fn open_executable_for_patch(
     Ok(Some(fd))
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 fn patch_opened_executable(
     cx: &Cx,
     path: &str,
@@ -1995,7 +2042,10 @@ pub(super) fn emit_bzov01_overlay_for_program(
             }
         } else {
             drop(mapped);
-            #[cfg(unix)]
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+            ))]
             {
                 let expected = batch.updated_slots.file_stamp();
                 let flush = |writer: &PosixNativeSliceWriter<'_>| blaze_export::flush_patch_batch_to_writer(writer, &batch);
@@ -2023,7 +2073,7 @@ pub(super) fn emit_bzov01_overlay_for_program(
                                 .map_err(|e| e.into_cli_error(heap))?
                         }
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(target_os = "linux")]
                     {
                         let Some(fd) = open_executable_for_patch(target_bin, Some(expected), shared)
                             .map_err(|e| e.into_cli_error(heap))?

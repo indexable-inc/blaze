@@ -11,8 +11,6 @@ use blaze_sys::posix::{io as fd, net};
 pub(super) use blaze_cli_daemon_wire::{
     MAX_ARGS, MAX_ENV_ENTRIES, MAX_FRAME_BYTES, MAX_STR_LEN, OutputStream, PROTOCOL_VERSION, ProtocolError,
 };
-#[expect(unused_imports, reason = "the client treats all wire rejection reasons alike")]
-pub(super) use blaze_cli_daemon_wire::RejectReason;
 
 pub(super) type Frame = blaze_cli_daemon_wire::Frame<Global>;
 pub(super) type ClientMsg = blaze_cli_daemon_wire::ClientMsg<Global>;
@@ -28,24 +26,32 @@ pub(super) fn handshake(hello: &ClientMsg, build_id: &str, store_id: &str, pid: 
     blaze_cli_daemon_wire::handshake(hello, build_id, store_id, pid, Global)
 }
 
-pub(super) fn text(value: &str) -> blaze_own::String<Global> {
-    blaze_own::String::from_str_in(value, Global)
+fn allocation(error: blaze_own::AllocFailure) -> io::Error {
+    super::invalid(ProtocolError::Allocation(error))
 }
 
-pub(super) fn bytes(data: &[u8]) -> blaze_own::Vec<u8, Global> {
-    blaze_own::Vec::from_slice_in(data, Global)
+pub(super) fn text(value: &str) -> io::Result<blaze_own::String<Global>> {
+    blaze_own::String::try_from_str_in(value, Global).map_err(allocation)
+}
+
+pub(super) fn bytes(data: &[u8]) -> io::Result<blaze_own::Vec<u8, Global>> {
+    let mut bytes = blaze_own::Vec::new_in(Global);
+    bytes.try_extend_from_slice(data).map_err(allocation)?;
+    Ok(bytes)
 }
 
 pub(super) fn run_request(
     cwd: &str, argv: &[String], env_subset: &[(String, String)], tty_cols: Option<u16>, color: bool,
-) -> ClientMsg {
-    ClientMsg::RunRequest {
-        cwd: text(cwd),
-        argv: blaze_own::Vec::from_iter_in(argv.iter().map(|arg| text(arg)), Global),
-        env_subset: blaze_own::Vec::from_iter_in(env_subset.iter().map(|(k, v)| (text(k), text(v))), Global),
-        tty_cols,
-        color,
+) -> io::Result<ClientMsg> {
+    let mut args = blaze_own::Vec::try_with_capacity_in(argv.len(), Global).map_err(allocation)?;
+    for arg in argv {
+        args.try_push(text(arg)?).map_err(|error| allocation(error.why))?;
     }
+    let mut env = blaze_own::Vec::try_with_capacity_in(env_subset.len(), Global).map_err(allocation)?;
+    for (key, value) in env_subset {
+        env.try_push((text(key)?, text(value)?)).map_err(|error| allocation(error.why))?;
+    }
+    Ok(ClientMsg::RunRequest { cwd: text(cwd)?, argv: args, env_subset: env, tty_cols, color })
 }
 
 // The guest launcher inherits native descriptors. A single byte after the

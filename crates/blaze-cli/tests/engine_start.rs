@@ -33,7 +33,7 @@
 
 #![cfg(target_os = "macos")]
 
-mod support;
+pub mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -222,7 +222,7 @@ fn a_test_not_run_beside_a_passing_one_exits_nonzero() {
         let said = blaze(dir, home, "test", &["--", "--deadline", "20s"]);
         assert!(said.stdout.contains("ran 1: 1 passed, 0 failed, 1 not run"), "{}", said.evidence("`passes` ran, `calls` did not"));
         assert!(said.stdout.lines().any(|line| line.contains("NOT RUN calls")), "{}", said.evidence("`calls` is NOT RUN by name"));
-        assert_ne!(said.code, Some(0), "{}", said.evidence("a test NOT RUN fails the command"));
+        support::assert_exited_nonzero(said.code, &said.evidence("a test NOT RUN fails the command"));
     });
     // Control: the passing test alone exits 0, so the status above is the NOT RUN's.
     fixture("engine_start_one", &[("Cargo.toml", LIB), ("src/lib.rs", PASS)], |dir, home| {
@@ -287,7 +287,7 @@ fn an_error_no_test_calls_does_not_stop_the_tests() {
         // `calls` is NOT RUN, with the words of `broken`'s check.
         let not_run = said.stdout.lines().find(|line| line.contains("NOT RUN") && line.contains("calls")).unwrap_or_else(|| panic!("{}", said.evidence("`calls` is NOT RUN")));
         assert!(said.stdout.contains("whose check today is Errors") || not_run.contains("Errors"), "{}", said.evidence("`calls` names `broken`'s finding"));
-        assert_ne!(said.code, Some(0), "{}", said.evidence("a test NOT RUN fails the command"));
+        support::assert_exited_nonzero(said.code, &said.evidence("a test NOT RUN fails the command"));
     });
     // Control: `broken` fixed, both run and pass; the NOT RUN above was the error's.
     fixture("engine_start_gate_fixed", &[("Cargo.toml", LIB), ("src/lib.rs", FIXED)], |dir, home| {
@@ -513,7 +513,7 @@ fn a_constructor_of_an_adt_whose_head_has_an_error_is_not_run() {
             said.evidence("what stops `uses` names the ADT `Wrap` whose head did not freeze")
         );
         assert!(!said.stdout.lines().any(|line| line.contains("NOT RUN fine") || line.starts_with("FAILED fine")), "{}", said.evidence("`fine` ran"));
-        assert_ne!(said.code, Some(0), "{}", said.evidence("a test NOT RUN fails the command"));
+        support::assert_exited_nonzero(said.code, &said.evidence("a test NOT RUN fails the command"));
     });
 }
 
@@ -562,7 +562,7 @@ fn fixing_syntax_error_in_struct_invalidates_stale_failed_bodies() {
     };
     fixture("engine_start_fix_struct_syntax", &[("Cargo.toml", BLAZE_BIN), ("src/main.rs", &source("gen"))], |dir, home| {
         let broken = blaze(dir, home, "check", &[]);
-        assert_ne!(broken.code, Some(0), "{}", broken.evidence("syntax error in EntityRec fails check"));
+        support::assert_exited_nonzero(broken.code, &broken.evidence("syntax error in EntityRec fails check"));
         assert!(broken.stdout.contains("could not be frozen") || broken.stderr.contains("could not be frozen"), "{}", broken.evidence("bodies record head freeze failure"));
 
         // Warm repair: ONLY fix the struct field name; leave `use_rec`, `direct`, and `main` untouched.
@@ -575,7 +575,7 @@ fn fixing_syntax_error_in_struct_invalidates_stale_failed_bodies() {
         // Re-introduce the syntax error, check, repair again, remove checkout state while keeping `home` store, and run.
         write(dir, "src/main.rs", &source("gen"));
         let broken2 = blaze(dir, home, "check", &[]);
-        assert_ne!(broken2.code, Some(0), "{}", broken2.evidence("second broken check fails"));
+        support::assert_exited_nonzero(broken2.code, &broken2.evidence("second broken check fails"));
         write(dir, "src/main.rs", &source("generation"));
         let cleaned = blaze(dir, home, "clean", &[]);
         assert_eq!(cleaned.code, Some(0), "{}", cleaned.evidence("blaze clean removes checkout state"));

@@ -20,12 +20,12 @@
 //!
 //! Expected (`--test run_own_not_run`): "test blaze-cli: exit 0; 1 passed, 0 failed".
 
-mod support;
+pub mod support;
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-use support::fresh_home;
+use support::{assert_exited_code, fresh_home_guard, run_with_deadline};
 
 /// blaze's status for "the program did not run" (crates/blaze-cli/src/program.rs `NOT_RUN`).
 const NOT_RUN: i32 = 125;
@@ -35,9 +35,6 @@ const NOT_RUN: i32 = 125;
 /// never waited out.
 const DEADLINE: Duration = Duration::from_secs(300);
 
-/// How long the child killed at [`DEADLINE`] may take to be reaped (the kill is SIGKILL).
-const REAP: Duration = Duration::from_secs(10);
-
 /// A Rust-edition binary: its start is `lang_start` through the C entry shim.
 const MANIFEST: &str = "[package]\nname = \"own-not-run\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
 
@@ -46,75 +43,38 @@ const MAIN: &str = "fn main() {}\n";
 
 /// `blaze run` of a Rust-edition program whose records folder cannot be made exits [`NOT_RUN`],
 /// names the records folder on standard error, and writes nothing on standard output.
-///
-/// The child cannot outlive this test: it is waited for in a loop bounded by [`DEADLINE`]; at
-/// the deadline it is killed and reaped within [`REAP`] before the test fails by name.
 #[test]
-fn run_own_not_run_a_blocked_records_folder_exits_125() {
-    let base = fresh_home("run_own_not_run", true);
+fn run_own_not_run_a_blocked_records_folder_exits_125() -> std::io::Result<()> {
+    let fixture = fresh_home_guard("run_own_not_run", true);
+    let base = fixture.path();
     let home = base.join("home");
-    std::fs::create_dir_all(home.join(blaze_paths::home::ROOT)).expect("the temporary Blaze home");
+    std::fs::create_dir_all(home.join(blaze_paths::home::ROOT))?;
     // A file where the run's folder should be: `<home>/.blaze/run/records` cannot be made.
-    std::fs::write(home.join(blaze_paths::home::RUN), "not a folder").expect("the blocking file");
+    std::fs::write(home.join(blaze_paths::home::RUN), "not a folder")?;
     let dir = base.join("checkout");
-    std::fs::create_dir_all(dir.join("src")).expect("the checkout's folders");
-    std::fs::write(dir.join("Cargo.toml"), MANIFEST).expect("the manifest");
-    std::fs::write(dir.join("src/main.rs"), MAIN).expect("the program");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(dir.join("Cargo.toml"), MANIFEST)?;
+    std::fs::write(dir.join("src/main.rs"), MAIN)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze"));
+    command
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
         .env_remove(blaze_paths::env_vars::BLAZE_HOME)
-        .env("CARGO_HOME", home.join(".cargo"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("blaze starts");
-    let started = Instant::now();
-    // Waiting for: the refused `blaze run`'s exit, at most DEADLINE.
-    let mut hung = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > DEADLINE => {
-                hung = true;
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("waiting for `blaze run` with a blocked records folder: {error}");
-            }
-        }
-    }
-    if hung {
-        let _ = child.kill();
-        let killed = Instant::now();
-        // Waiting for: the killed child's reaping, at most REAP.
-        while child.try_wait().ok().flatten().is_none() {
-            assert!(killed.elapsed() <= REAP, "`blaze run` with a blocked records folder: not reaped {REAP:?} after SIGKILL");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = std::fs::remove_dir_all(&base);
-        panic!("`blaze run` with a blocked records folder gave no answer in {DEADLINE:?}; it was killed");
-    }
-    let output = child.wait_with_output().expect("blaze's output");
-    let _ = std::fs::remove_dir_all(&base);
+        .env("CARGO_HOME", home.join(".cargo"));
+    let output = run_with_deadline(command, module_path!(), DEADLINE);
     let said = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(NOT_RUN), "status {:?}; standard error:\n{said}", output.status.code());
+    assert_exited_code(output.status.code(), NOT_RUN, &said);
     assert!(
         // Either the run parent's own words (run_parent.rs `ParentError`: no native image handed
         // before launch) or the native image handoff's (`engine_native.rs` `NativeError::Send`:
         // on Linux where `std` links non-libc shared libraries, `send_of` opens the blocked
         // records folder first). Both exit 125 and name the records folder refusal.
         said.lines().any(|line| {
-            line.starts_with("error: ")
-                && (line.contains("`blaze run` did not start or serve the program (run.md piece 6, D124)")
-                    || line.contains("the records folder:"))
+            line.starts_with("error: ") && (line.contains("the records folder `") || line.contains("the records folder:"))
         }),
         "an `error: ` line says the run parent or native image handoff failed on the blocked records folder:\n{said}"
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "", "standard output is the program's alone, and nothing ran");
+    Ok(())
 }
