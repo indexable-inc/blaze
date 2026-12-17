@@ -173,6 +173,16 @@
         "crates/blaze-ctx/src/source.rs"
       ],
       "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
+    },
+    {
+      "lane": "H534",
+      "severity": "P2",
+      "summary": "Replace all 11 bstd::path! calls in the CLI.",
+      "mechanism": "Validate nine distinct literals in SafeRelPath::const_parse const items and pass them to Path::from_safe.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs"
+      ],
+      "verification": "Static review only. No builds or tests ran."
     }
   ],
   "open": [
@@ -210,6 +220,7 @@
     "H446 edition_2026_11_ready=true (static review only). Text reads the guarded string directly and uses its stored allocator for growth. Tests use borrowed iterators and arrays without std or alloc imports.",
     "H466 P1 (embed.rs, source.rs, tests.rs, tree.rs). Reject malformed v4 cache graphs and exclude fake inner documentation from source metadata. Stream CBOR before allocating the value tree. Validate node identities, edge order and endpoints, embedding dimensions and references. Use the source lexer to recognize inner docs outside literals and nested comments.",
     "H466 edition_2026_11_ready=true (static review only). Added unrun tests for hostile CBOR, invalid graph references and vector payloads, deep comments and multi-hash literals.",
-    "H504 Static review found no local macro definitions, value or fields macros, or unwrap or expect calls. The CLI still invokes bstd::path!, a declarative macro defined in blaze-std, so edition readiness remains unconfirmed."
+    "H504 Static review found no local macro definitions, value or fields macros, or unwrap or expect calls. The CLI still invokes bstd::path!, a declarative macro defined in blaze-std, so edition readiness remains unconfirmed.",
+    "H534 static review confirmed all 11 CLI path conversions preserve compile-time validation. Edition readiness remains unverified because blaze-ctx inherits edition 2024 from apps/Cargo.toml and no builds or tests ran."
   ]
 }

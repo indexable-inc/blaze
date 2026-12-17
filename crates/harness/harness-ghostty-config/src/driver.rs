@@ -16,7 +16,7 @@
 
 use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
-use bstd::env::Env;
+use bstd::env::{Env, EnvVar};
 
 use crate::OwnedVec;
 use crate::config::{Cadence, Config, Forced, Places, Sources};
@@ -34,28 +34,32 @@ pub enum Var {
 }
 
 impl Var {
+    const fn env_var(self) -> EnvVar<'static> {
+        const HOME: EnvVar<'static> = EnvVar::const_new("HOME");
+        const XDG_CONFIG_HOME: EnvVar<'static> = EnvVar::const_new("XDG_CONFIG_HOME");
+        const HARNESS_HOME: EnvVar<'static> = EnvVar::const_new("HARNESS_HOME");
+        const GHOSTTY_RESOURCES_DIR: EnvVar<'static> = EnvVar::const_new("GHOSTTY_RESOURCES_DIR");
+        const HARNESS_NATIVE_APPEARANCE: EnvVar<'static> = EnvVar::const_new("HARNESS_NATIVE_APPEARANCE");
+
+        match self {
+            Var::Home => HOME,
+            Var::XdgConfigHome => XDG_CONFIG_HOME,
+            Var::HarnessHome => HARNESS_HOME,
+            Var::GhosttyResourcesDir => GHOSTTY_RESOURCES_DIR,
+            Var::NativeAppearance => HARNESS_NATIVE_APPEARANCE,
+        }
+    }
+
     /// The variable's name in the environment.
     #[must_use]
     pub const fn name(self) -> &'static str {
-        match self {
-            Var::Home => "HOME",
-            Var::XdgConfigHome => "XDG_CONFIG_HOME",
-            Var::HarnessHome => "HARNESS_HOME",
-            Var::GhosttyResourcesDir => "GHOSTTY_RESOURCES_DIR",
-            Var::NativeAppearance => "HARNESS_NATIVE_APPEARANCE",
-        }
+        self.env_var().as_str()
     }
 
     /// Its value in `env` as the host spells it, `None` when unset; [`EnvError::NotAllowed`]
     /// when `env` was narrowed away from it.
     fn read(self, env: &Env) -> Result<Option<&[u8]>, EnvError> {
-        let name = match self {
-            Var::Home => bstd::var!("HOME"),
-            Var::XdgConfigHome => bstd::var!("XDG_CONFIG_HOME"),
-            Var::HarnessHome => bstd::var!("HARNESS_HOME"),
-            Var::GhosttyResourcesDir => bstd::var!("GHOSTTY_RESOURCES_DIR"),
-            Var::NativeAppearance => bstd::var!("HARNESS_NATIVE_APPEARANCE"),
-        };
+        let name = self.env_var().to_var_name();
         match env.get_os(&name) {
             Ok(value) => Ok(value.map(blaze_own::OsStr::as_bytes)),
             Err(_) => Err(EnvError::NotAllowed { var: self }),
@@ -140,12 +144,12 @@ pub struct EnvPlaces {
 impl EnvPlaces {
     /// `$HOME`, `$XDG_CONFIG_HOME` (when not empty), `$HARNESS_HOME`, `$GHOSTTY_RESOURCES_DIR`.
     pub fn read() -> Result<EnvPlaces, EnvError> {
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or(EnvError::NoHome)?;
+        let home = std::env::var_os(Var::Home.name()).filter(|h| !h.is_empty()).ok_or(EnvError::NoHome)?;
         Ok(EnvPlaces {
             home,
-            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()),
-            harness_home: std::env::var_os("HARNESS_HOME"),
-            ghostty_resources_dir: std::env::var_os("GHOSTTY_RESOURCES_DIR"),
+            xdg_config_home: std::env::var_os(Var::XdgConfigHome.name()).filter(|v| !v.is_empty()),
+            harness_home: std::env::var_os(Var::HarnessHome.name()),
+            ghostty_resources_dir: std::env::var_os(Var::GhosttyResourcesDir.name()),
         })
     }
 
@@ -395,7 +399,7 @@ impl Appearance {
     /// [`Appearance::from_grant`], which goes when its callers hand down their `Env` grant.
     #[must_use]
     pub fn from_env() -> Appearance {
-        let v = std::env::var_os("HARNESS_NATIVE_APPEARANCE");
+        let v = std::env::var_os(Var::NativeAppearance.name());
         Appearance::new(Forced::from_var(v.as_deref().map(std::ffi::OsStr::as_encoded_bytes)))
     }
 

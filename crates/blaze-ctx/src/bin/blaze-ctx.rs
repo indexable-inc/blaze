@@ -29,10 +29,19 @@ use bstd::{
     fs::{Content, Dir, Durable, EntryKind, FsError, Meta, ReadWrite, WalkError, WalkLimits},
     mem::{Bytes, Frame, Heap, Mem},
     out::{Out, OutError},
-    path::{Path, PathError},
+    path::{Path, PathError, SafeRelPath},
 };
 
-const INDEX_REL_PATH: &str = ".blaze/ctx-index.cbor";
+const INDEX_SAFE_PATH: SafeRelPath<'static> = SafeRelPath::const_parse(".blaze/ctx-index.cbor");
+const INDEX_REL_PATH: &str = INDEX_SAFE_PATH.as_str();
+const DOCS_DIR: SafeRelPath<'static> = SafeRelPath::const_parse("docs");
+const KB_FACTS: SafeRelPath<'static> = SafeRelPath::const_parse("agents/kb/facts.jsonl");
+const KB_DEAD_ENDS: SafeRelPath<'static> = SafeRelPath::const_parse("agents/kb/dead_ends.jsonl");
+const KB_BASELINES: SafeRelPath<'static> = SafeRelPath::const_parse("agents/kb/baselines.jsonl");
+const CRATES_DIR: SafeRelPath<'static> = SafeRelPath::const_parse("crates");
+const CARGO_TOML: SafeRelPath<'static> = SafeRelPath::const_parse("Cargo.toml");
+const LIB_RS: SafeRelPath<'static> = SafeRelPath::const_parse("src/lib.rs");
+const MAIN_RS: SafeRelPath<'static> = SafeRelPath::const_parse("src/main.rs");
 
 /// The most bytes of the repository's files (and of the cache read back) one run holds at
 /// once, in its own arena: every crate's manifest and entry file, every doc and agent note.
@@ -294,7 +303,7 @@ impl Run<'_> {
         let started = self.clock.now();
         let arena = self.arena()?;
         let frame = arena.alloc();
-        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
+        let cache_path = Path::from_safe(INDEX_SAFE_PATH);
 
         // Load the existing cache if present; report & rebuild cleanly on schema version
         // mismatch (Rule 26). Any other unreadable cache is an error naming it.
@@ -395,7 +404,7 @@ impl Run<'_> {
     }
 
     fn load_index(&self, frame: &Frame) -> Result<CtxIndex<'static>, CtxError<'static>> using alloc: Alloc<'static> {
-        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
+        let cache_path = Path::from_safe(INDEX_SAFE_PATH);
         if self.root.stat(self.cx, &cache_path).map_err(CtxError::Fs)?.is_none() {
             return Err(CtxError::NoIndex { path: INDEX_REL_PATH });
         }
@@ -530,12 +539,12 @@ impl Run<'_> {
         let crates = self.collect_crates(frame)?;
         // Skip the generated doc index `docs/README.md` (not a primary design doc; avoids noisy
         // edges).
-        let docs = self.collect_files(frame, &bstd::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
+        let docs = self.collect_files(frame, &Path::from_safe(DOCS_DIR), "md", &["upstream"], &["docs/README.md"])?;
 
         // Read native KB JSONL stores if present (replacing legacy `agents/howto/` & `agents/annoyances/`).
-        let kb_facts = self.read_optional_file(frame, bstd::path!("agents/kb/facts.jsonl"))?;
-        let kb_dead_ends = self.read_optional_file(frame, bstd::path!("agents/kb/dead_ends.jsonl"))?;
-        let kb_baselines = self.read_optional_file(frame, bstd::path!("agents/kb/baselines.jsonl"))?;
+        let kb_facts = self.read_optional_file(frame, Path::from_safe(KB_FACTS))?;
+        let kb_dead_ends = self.read_optional_file(frame, Path::from_safe(KB_DEAD_ENDS))?;
+        let kb_baselines = self.read_optional_file(frame, Path::from_safe(KB_BASELINES))?;
 
         // Scan anchored paths from `path_hashes` in `facts.jsonl` and `dead_ends.jsonl`, hashing
         // each unique existing file with SHA-256 for anchor freshness verification.
@@ -567,7 +576,7 @@ impl Run<'_> {
         using alloc: Alloc<'static>
     {
         let mut excluded = Scratch::new();
-        let root_toml = bstd::path!("Cargo.toml");
+        let root_toml = Path::from_safe(CARGO_TOML);
         if self.root.stat(self.cx, &root_toml).map_err(CtxError::Fs)?.is_none() {
             return Ok(excluded);
         }
@@ -594,11 +603,11 @@ impl Run<'_> {
         using alloc: Alloc<'static>
     {
         let mut out = Scratch::new();
-        let Some(entries) = self.root.entries(self.cx, &bstd::path!("crates")).map_err(CtxError::Fs)? else {
+        let Some(entries) = self.root.entries(self.cx, &Path::from_safe(CRATES_DIR)).map_err(CtxError::Fs)? else {
             return Ok(out);
         };
         let (cargo_leaf, lib_leaf, main_leaf) =
-            (bstd::path!("Cargo.toml"), bstd::path!("src/lib.rs"), bstd::path!("src/main.rs"));
+            (Path::from_safe(CARGO_TOML), Path::from_safe(LIB_RS), Path::from_safe(MAIN_RS));
         for i in 0..entries.len() {
             if entries.kind(i) != EntryKind::Dir {
                 continue;
