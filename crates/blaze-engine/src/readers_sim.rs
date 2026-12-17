@@ -510,8 +510,9 @@ fn scale_twenty_thousand_tasks_of_five_hundred_reads() -> Result<(), ReaderIndex
     // geometric series of pages, including at most one partial page per run.
     let log2 = u64::from(64 - columns.edges.leading_zeros());
     let page = crate::readers::EDGE_PAGE as u64;
-    let batches = (columns.edges / u64::from(PHASES)).div_ceil(page);
-    let budget = 4 + (batches + 2) * log2 + 3 * columns.edges.div_ceil(page);
+    let pages_for = |n: u64| n / page + u64::from(n % page != 0);
+    let batches = pages_for(columns.edges / u64::from(PHASES));
+    let budget = 4 + (batches + 2) * log2 + 3 * pages_for(columns.edges);
     assert!(columns.phase_allocations_max <= budget, "a phase made {} allocations, past {budget}", columns.phase_allocations_max);
     // Bytes an edge: the pair, its flag, and the tail's place, within 25% of the floor at the end
     // (the merged runs hold one entry an edge; the tail keeps a phase's capacity).

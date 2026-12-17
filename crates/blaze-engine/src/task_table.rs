@@ -34,7 +34,7 @@
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{KINDS, Key, Kind, Name, content_key};
-use blaze_hash::{DigestKey, DigestState, Map, MapOpts, fold_part};
+use blaze_hash::{DigestKey, DigestState, Map, MapOpts};
 use blaze_hash::hash_map::Entry;
 use blaze_id::ContentId;
 use blaze_own::{SharedAlloc, Vec};
@@ -133,10 +133,7 @@ struct CompactCellKey {
 impl DigestKey for CompactCellKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        let (chunks, _) = self.cell.0.as_chunks::<8>();
-        let c0 = chunks.first().copied().map_or(0, u64::from_le_bytes);
-        let c1 = chunks.get(1).copied().map_or(0, u64::from_le_bytes);
-        fold_part(fold_part(u64::from(self.of), c0), c1)
+        crate::cell_table::fold_words(u64::from(self.of), &self.cell.0)
     }
 }
 
@@ -615,7 +612,7 @@ struct EditBase<'a> {
 
 impl EditBase<'_> {
     fn save_tail(&mut self, index: usize, chunk: &TaskChunk<'_>) {
-        if index < self.chunks && self.tails.last().is_none_or(|tail| tail.index != index) {
+        if index < self.chunks && self.tails.last().map_or(true, |tail| tail.index != index) {
             self.tails.push(ChunkTail {
                 index,
                 names: chunk.count(),
@@ -645,7 +642,7 @@ fn append_task_slot<'a>(
     let need_next_chunk = *task_chunks_len == 0
         || chunks
             .get(task_chunks_len.saturating_sub(1))
-            .is_none_or(|c| c.names.len() >= TASK_CHUNK_SIZE);
+            .map_or(true, |c| c.names.len() >= TASK_CHUNK_SIZE);
     if need_next_chunk {
         let target_c = *task_chunks_len;
         TaskId::from_parts(target_c, 0)
@@ -686,7 +683,7 @@ fn append_cell_slot<'a>(
     let need_next_chunk = *cell_chunks_len == 0
         || chunks
             .get(cell_chunks_len.saturating_sub(1))
-            .is_none_or(|c| c.cells.len() >= CELL_CHUNK_SIZE);
+            .map_or(true, |c| c.cells.len() >= CELL_CHUNK_SIZE);
     if need_next_chunk {
         let target_c = *cell_chunks_len;
         CellNo::from_parts(target_c, 0)
@@ -988,7 +985,7 @@ impl<'a> TaskTable<'a> {
                 }
             }
             if strictly_ascending {
-                let need_chunks = names.len().div_ceil(TASK_CHUNK_SIZE);
+                let need_chunks = names.chunks(TASK_CHUNK_SIZE).len();
                 while self.chunks.len() < need_chunks {
                     let next_idx = u32::try_from(self.chunks.len())
                         .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
@@ -1029,7 +1026,7 @@ impl<'a> TaskTable<'a> {
         // Bulk replacement bypasses the tail journal and is safe only on fresh chunks.
         if let (0, true, Some(count_u32)) = (
             self.cell_chunks_len,
-            self.base.as_ref().is_none_or(|base| base.chunks == 0),
+            self.base.as_ref().map_or(true, |base| base.chunks == 0),
             crate::pages::bep7::opt_u32(cells.len()),
         ) {
             let mut strictly_ascending = true;
@@ -1047,7 +1044,7 @@ impl<'a> TaskTable<'a> {
                 if self.raw_name_of(last_of).is_none() {
                     return Err(PagesError::Count { page: ROOT_PAGE, count: last_of.0 });
                 }
-                let need_chunks = cells.len().div_ceil(CELL_CHUNK_SIZE);
+                let need_chunks = cells.chunks(CELL_CHUNK_SIZE).len();
                 while self.chunks.len() < need_chunks {
                     let next_idx = u32::try_from(self.chunks.len())
                         .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
@@ -1090,13 +1087,13 @@ impl<'a> TaskTable<'a> {
             return Ok(());
         }
         if self.cell_chunks_len == 0
-            && self.base.as_ref().is_none_or(|base| base.chunks == 0)
+            && self.base.as_ref().map_or(true, |base| base.chunks == 0)
             && self.sorted_tasks > 0
             && self.sorted_tasks_live == self.sorted_tasks
             && self.name_to_id.is_empty()
             && crate::pages::bep7::opt_u32(cell_ids.len()).is_some()
         {
-            let need_chunks = cell_ids.len().div_ceil(CELL_CHUNK_SIZE);
+            let need_chunks = cell_ids.chunks(CELL_CHUNK_SIZE).len();
             let sorted_tasks_usize = crate::pages::bep7::sat_usize(self.sorted_tasks);
             let mut offsets =
                 Vec::from_elem_in(0u32, sorted_tasks_usize.saturating_add(1), self.alloc);
@@ -1659,7 +1656,7 @@ impl<'a> TaskTable<'a> {
                     .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
                 // The exclusive prefix bound is u32. Keep ID u32::MAX in the delta.
                 if task_prefix_open && sorted_tasks < u32::MAX {
-                    if prev_name.is_none_or(|p| name > p) {
+                    if prev_name.map_or(true, |p| name > p) {
                         prev_name = Some(name);
                         sorted_tasks = sorted_tasks.saturating_add(1);
                         if !chunk.is_tombstoned(slot) {
@@ -1696,7 +1693,7 @@ impl<'a> TaskTable<'a> {
                     .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
                 if cell_prefix_open && sorted_cells < u32::MAX {
                     let pair = (of, cell);
-                    if prev_cell.is_none_or(|p| pair > p) {
+                    if prev_cell.map_or(true, |p| pair > p) {
                         prev_cell = Some(pair);
                         sorted_cells = sorted_cells.saturating_add(1);
                         max_sorted_cell_tid = of.0;

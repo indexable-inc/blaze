@@ -39,6 +39,18 @@
         "crates/blaze-drive/src/verified.rs",
         "crates/blaze-drive/src/view.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H246",
+      "severity": "P2",
+      "summary": "Make simulation hash arithmetic explicit and align test imports and fetch documentation with their definitions",
+      "mechanism": "Used wrapping_add for the condition model's hash input at u64::MAX, gated TableIndices on the same 64-bit target as its test, and corrected the Git key description to match SourceId::key, which hashes only the commit ID in the Git domain.",
+      "files": [
+        "crates/blaze-drive/src/condition.rs",
+        "crates/blaze-drive/src/fetch_task.rs",
+        "crates/blaze-drive/src/table.rs"
+      ]
     }
   ],
   "open": [],
@@ -50,6 +62,7 @@
   "conclusions": [
     "Condition::and is order-independent (#3879).",
     "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943).",
-    "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards."
+    "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards.",
+    "H246 static review found no dependency signature mismatches or listed Stage-0 traps. Table and session updates require exclusive access. No atomic publication or worker parking occurs in this crate. No builds or tests ran."
   ]
 }

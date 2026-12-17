@@ -227,9 +227,7 @@ impl SimLast {
     }
 
     fn touch(&self, task: u32) {
-        if let Ok(mut rows) = self.touched_rows.lock() {
-            rows.insert(task);
-        }
+        self.touched_rows.lock().expect("touched-row accounting poisoned").insert(task);
     }
 
     fn found_row(&self, task: u32) -> Option<&SimRow> {
@@ -465,7 +463,7 @@ impl LastAnswer for SimLast {
     }
 
     fn touched(&self) -> Touched {
-        let rows = self.touched_rows.lock().map_or(0, |rows| rows.len() as u64);
+        let rows = self.touched_rows.lock().expect("touched-row accounting poisoned").len() as u64;
         Touched { rows, reads: self.touched_reads.load(Ordering::Relaxed), readers: self.touched_readers.load(Ordering::Relaxed), bytes: 0 }
     }
 }

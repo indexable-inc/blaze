@@ -5,16 +5,22 @@ use blaze_own::SharedAlloc;
 
 use crate::engine::{CellId, SVec};
 
+/// Fold whole little-endian words of a subject or selector in wire order.
+#[inline(always)]
+pub(crate) fn fold_words(mut hash: u64, bytes: &[u8]) -> u64 {
+    for word in bytes.chunks(8) {
+        let part = u64::from_le_bytes(word.try_into().expect("whole digest word"));
+        hash = blaze_hash::fold_part(hash, part);
+    }
+    hash
+}
+
 // Selectors and item keys may share prefixes. Mix all remaining words before
 // XORing the first subject word so suffix-only differences reach the bucket.
 fn tag(id: &CellId) -> u64 {
-    let (subject, _) = id.of.subject.0.as_chunks::<8>();
-    let (selector, _) = id.cell.0.as_chunks::<8>();
-    let mut hash = 0;
-    for &word in subject[1..].iter().chain(selector) {
-        hash = blaze_hash::fold_part(hash, u64::from_le_bytes(word));
-    }
-    u64::from_le_bytes(subject[0]) ^ hash
+    let subject = &id.of.subject.0;
+    let hash = fold_words(0, &subject[8..]);
+    blaze_hash::digest_word(subject) ^ fold_words(hash, &id.cell.0)
 }
 
 // Equal tags, selectors and subject[8..] imply equal subject[0..8] by cancellation.
@@ -137,7 +143,7 @@ impl<'a, V> CellTable<'a, V> {
         // A cold answer is filled by the sorted fold. Keep its order as we append, so
         // encoding it needs no second sort. Unordered writes are sorted together at fold.
         if self.order.len() == row {
-            if self.order.last().is_none_or(|&last| self.rows[last].0 < id) {
+            if self.order.last().map_or(true, |&last| self.rows[last].0 < id) {
                 self.order.push(row);
             } else {
                 self.order.clear();

@@ -143,6 +143,33 @@
         "crates/blaze-engine/src/sim.rs",
         "crates/blaze-engine/src/task_table.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H246",
+      "severity": "P1",
+      "summary": "Fix Stage-0 compatibility, scheduling fairness, reader ID integrity and simulation guards",
+      "mechanism": "Replaced 41 unsupported calls (22 is_none_or, 11 div_ceil, 8 as_chunks) and the missing Cell::of constructor. Order demands and producer retries by FIFO ticket within each priority, with bounded bypass for worker affinity. Cover retry fairness and continuing higher-ID arrivals in simulations, assert AwaitProducer and clear the output buffer before each subsequent step. Consider later ready waves and bound worker counts even on empty graphs. Skip retired compact readers on untouched pages and reject unknown reader IDs. Reserve reverse maps before publishing dense IDs so allocation unwind cannot leave duplicate entries. Fail simulations on poisoned locks and unexpected full projection scans.",
+      "files": [
+        "crates/blaze-engine/src/action_sched.rs",
+        "crates/blaze-engine/src/cell_table.rs",
+        "crates/blaze-engine/src/code_pool.rs",
+        "crates/blaze-engine/src/code_pool_sim.rs",
+        "crates/blaze-engine/src/engine.rs",
+        "crates/blaze-engine/src/last_mem.rs",
+        "crates/blaze-engine/src/last_sim.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/plan_file_sim.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/readers_sim.rs",
+        "crates/blaze-engine/src/ready.rs",
+        "crates/blaze-engine/src/shell_sim.rs",
+        "crates/blaze-engine/src/sim.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
     }
   ],
   "open": [
@@ -169,6 +196,7 @@
     "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94), panicking ReaderIndex/ReaderEdits wrappers retired in #4035 (H164), and deep cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep completed in H204. Remaining open items are the blaze-cli migration off pages::encode_par (crates/blaze-cli/src/engine_answer.rs:4691) and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
+    "H246 reviewed workspace signatures and ARM64 publication and scheduling statically. Public signatures, including pages::encode_par, and atomic orderings are unchanged. No builds, compiler checks or tests ran.",
     "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (#3958), panicking ReaderIndex/ReaderEdits wrappers were retired in #4035 (H164), and H204 closed remaining incremental cache-key/refusal/concurrency/rollback/memory-retention defects plus all Stage-0 slice APIs and finite-enum wildcards.",
     "Remaining open work: migrate crates/blaze-cli/src/engine_answer.rs:4691 from pages::encode_par to pages::try_encode_par so the panicking wrapper can be retired, plus refresh crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
   ]

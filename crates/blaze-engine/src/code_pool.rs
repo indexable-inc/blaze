@@ -190,7 +190,7 @@ type Outcome = Result<ContentId, Cause>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Lookup,
-    Queued,
+    Queued(u64),
     Building(Worker),
     WaitingForProducer(Producer),
     /// A cancelled hint with a known miss and possibly a known missing producer.
@@ -207,7 +207,7 @@ impl State {
         match self {
             Self::Ready { record, .. } => Some(Ok(record)),
             Self::Refused(cause) => Some(Err(cause)),
-            Self::Lookup | Self::Queued | Self::Building(_) | Self::WaitingForProducer(_) | Self::Dormant(_) => None,
+            Self::Lookup | Self::Queued(_) | Self::Building(_) | Self::WaitingForProducer(_) | Self::Dormant(_) => None,
         }
     }
 }
@@ -262,8 +262,10 @@ pub struct CodePool<'a> {
     workers: SVec<'a, WorkerState>,
     worker_affinity: SVec<'a, [Option<Affinity>; WORKER_AFFINITY_SLOTS]>,
     idle: VecDeque<Worker, SharedAlloc<'a>>,
-    // false (demanded) sorts before true. Removal on promotion leaves one queue entry.
-    queue: SSet<'a, (bool, RowId)>,
+    // Demands sort before hints. Tickets order each priority by enqueue time,
+    // including retries and promotions, independently of row discovery order.
+    queue: SSet<'a, (bool, u64, RowId)>,
+    next_ticket: u64,
     frontier: SSet<'a, RowId>,
     background: usize,
     demands: usize,
@@ -290,7 +292,7 @@ impl<'a> CodePool<'a> {
             workers: SVec::from_elem_in(WorkerState::Unavailable { warm: false }, opts.workers, a),
             worker_affinity: SVec::from_elem_in([None; WORKER_AFFINITY_SLOTS], opts.workers, a),
             idle: VecDeque::new_in(a),
-            queue: SSet::new_in(a), frontier: SSet::new_in(a),
+            queue: SSet::new_in(a), next_ticket: 0, frontier: SSet::new_in(a),
             background: 0, demands: 0, spec_claims: 0,
             #[cfg(test)]
             plant: Plant::None,
@@ -312,7 +314,7 @@ impl<'a> CodePool<'a> {
         let key = row.key;
         Some(match row.state {
             State::Lookup => Wait::Lookup(key),
-            State::Queued => Wait::WorkerFor(key),
+            State::Queued(_) => Wait::WorkerFor(key),
             State::Building(worker) => Wait::Build { key, worker },
             State::WaitingForProducer(producer) => Wait::Producer { key, producer },
             State::Dormant(_) | State::Ready { .. } | State::Refused(_) => return None,
@@ -478,16 +480,16 @@ impl<'a> CodePool<'a> {
             if row.state.outcome().is_none() {
                 self.outstanding.insert(id);
             }
-            if row.state == State::Queued {
-                self.queue.remove(&(true, id));
-                self.queue.insert((false, id));
+            if let State::Queued(ticket) = row.state {
+                self.queue.remove(&(true, ticket, id));
+                self.queue_miss(id);
             }
         }
         #[cfg(test)]
-        if self.plant == Plant::DoubleOwner && matches!(row.state, State::Building(_)) {
-            self.queue.insert((false, id));
+        if self.plant == Plant::DoubleOwner && matches!(self.rows[id].state, State::Building(_)) {
+            self.queue_miss(id);
         }
-        if row.callers.insert(child) {
+        if self.rows[id].callers.insert(child) {
             self.resume(id, out);
             self.expand(id, child, out);
         }
@@ -554,7 +556,7 @@ impl<'a> CodePool<'a> {
         match self.rows[id].state {
             State::Dormant(Some(producer)) => self.await_producer(id, producer, out),
             State::Dormant(None) => self.queue_miss(id),
-            State::Lookup | State::Queued | State::Building(_) | State::WaitingForProducer(_) | State::Ready { .. } | State::Refused(_) => {}
+            State::Lookup | State::Queued(_) | State::Building(_) | State::WaitingForProducer(_) | State::Ready { .. } | State::Refused(_) => {}
         }
     }
 
@@ -566,8 +568,11 @@ impl<'a> CodePool<'a> {
     fn queue_miss(&mut self, id: RowId) {
         let row = &mut self.rows[id];
         if row.demanded || !row.sponsors.is_empty() {
-            row.state = State::Queued;
-            self.queue.insert((!row.demanded, id));
+            let ticket = self.next_ticket;
+            self.next_ticket = ticket.checked_add(1).expect("code pool enqueue ticket exhausted");
+            row.state = State::Queued(ticket);
+            row.affinity_skips = 0;
+            self.queue.insert((!row.demanded, ticket, id));
         } else {
             row.state = State::Dormant(None);
             self.frontier.remove(&id);
@@ -633,34 +638,37 @@ impl<'a> CodePool<'a> {
     }
 
     fn dispatch(&mut self, out: &mut SVec<'_, Action>) {
-        while let Some(&(speculative, head_id)) = self.queue.first() {
+        while let Some(&first) = self.queue.first() {
+            let (speculative, _, head_id) = first;
             if speculative && self.background >= self.opts.workers - 1 {
                 break;
             }
             if self.idle.is_empty() {
                 break;
             }
-            let mut id = head_id;
+            let mut selected = first;
             let head = &self.rows[head_id];
             if !speculative && head.affinity_skips < MAX_AFFINITY_SKIPS
                 && head.affinity.is_some_and(|aff| !self.idle.iter().any(|&w| self.worker_has_affinity(w, aff) || self.worker_is_cold(w)))
             {
                 // Bound the search too: all-cold suites otherwise rescan the entire tail
                 // on every dispatch, even when no head is ever bypassed.
-                for &(is_spec, cand_id) in self.queue.iter().skip(1).take(usize::from(MAX_AFFINITY_SKIPS)) {
+                for &candidate in self.queue.iter().skip(1).take(usize::from(MAX_AFFINITY_SKIPS)) {
+                    let (is_spec, _, cand_id) = candidate;
                     if is_spec {
                         break;
                     }
                     if self.rows[cand_id].affinity.is_some_and(|aff| self.idle.iter().any(|&w| self.worker_has_affinity(w, aff))) {
                         self.rows[head_id].affinity_skips += 1;
-                        id = cand_id;
+                        selected = candidate;
                         break;
                     }
                 }
             }
-            let affinity = self.rows.get(id).and_then(|r| r.affinity);
+            let (_, _, id) = selected;
+            let affinity = self.rows[id].affinity;
             let Some(worker) = self.pick_worker(affinity) else { break };
-            self.queue.remove(&(speculative, id));
+            self.queue.remove(&selected);
             self.workers[worker.0] = WorkerState::Busy { row: id, speculative };
             self.record_worker_affinity(worker, affinity);
             self.background += usize::from(speculative);
@@ -737,8 +745,8 @@ impl<'a> CodePool<'a> {
                 return true;
             }
             out.push(Action::Cancel(row.key));
-            if row.state == State::Queued {
-                self.queue.remove(&(true, id));
+            if let State::Queued(ticket) = row.state {
+                self.queue.remove(&(true, ticket, id));
                 row.state = State::Dormant(None);
                 return false;
             }

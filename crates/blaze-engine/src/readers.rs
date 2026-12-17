@@ -93,12 +93,7 @@ impl DigestKey for NameKey {
     fn digest_word(&self) -> u64 {
         // A crate prefix can be shared. Mix each word before the next XOR
         // so even identical adjacent words cannot cancel each other.
-        let (words, _) = self.0.subject.0.as_chunks::<8>();
-        let mut hash = u64::from(self.0.kind.wire_byte());
-        for &word in words {
-            hash = fold_part(hash, u64::from_le_bytes(word));
-        }
-        hash
+        crate::cell_table::fold_words(u64::from(self.0.kind.wire_byte()), &self.0.subject.0)
     }
 }
 
@@ -190,10 +185,8 @@ struct CompactCell {
 impl DigestKey for CompactCell {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        let (chunks, _) = self.cell.0.as_chunks::<8>();
         let owner = fold_part(0, u64::from(self.of));
-        let low = fold_part(owner, u64::from_le_bytes(chunks[0]));
-        fold_part(low, u64::from_le_bytes(chunks[1]))
+        crate::cell_table::fold_words(owner, &self.cell.0)
     }
 }
 
@@ -206,6 +199,10 @@ type CompactEdge = u64;
 /// crossings with small fixtures in the differential and retirement tests.
 pub(crate) const EDGE_PAGE: usize = if cfg!(test) { 1 << 14 } else { 1 << 22 };
 
+fn edge_pages(len: usize) -> usize {
+    len / EDGE_PAGE + usize::from(len % EDGE_PAGE != 0)
+}
+
 /// Sorted by pair, with a possibly short last page. Neither merging two
 /// runs nor publishing the final delta needs a graph-sized contiguous block.
 struct EdgeRun<'a> {
@@ -216,7 +213,7 @@ struct EdgeRun<'a> {
 
 impl<'a> EdgeRun<'a> {
     fn new(limit: usize, alloc: SharedAlloc<'a>) -> Self {
-        Self { pages: Vec::with_capacity_in(limit.div_ceil(EDGE_PAGE), alloc), len: 0, limit }
+        Self { pages: Vec::with_capacity_in(edge_pages(limit), alloc), len: 0, limit }
     }
 
     fn push(&mut self, edge: CompactEdge) {
@@ -266,7 +263,7 @@ impl<'a> EdgeRun<'a> {
     }
 
     fn truncate(&mut self, len: usize) {
-        self.pages.truncate(len.div_ceil(EDGE_PAGE));
+        self.pages.truncate(edge_pages(len));
         if let Some(last) = self.pages.last_mut() {
             last.truncate((len - 1) % EDGE_PAGE + 1);
         }
@@ -1093,11 +1090,16 @@ impl<'a> Paired<'a> {
             return Ok(id);
         }
         let id = name_index(self.names.len())?;
+        // Grow the reverse map before publishing a dense ID. A refused map
+        // allocation must not leave a duplicate name on the next insertion.
+        let had_map = self.name_map.capacity();
+        if self.name_map.len() == had_map {
+            self.name_map.reserve(1);
+        }
         let had_vec = self.names.capacity();
         self.names.push(name);
-        self.allocations += u64::from(self.names.capacity() != had_vec);
-        let had_map = self.name_map.capacity();
         self.name_map.insert(key, id);
+        self.allocations += u64::from(self.names.capacity() != had_vec);
         self.allocations += u64::from(self.name_map.capacity() != had_map);
         Ok(id)
     }
@@ -1107,11 +1109,14 @@ impl<'a> Paired<'a> {
             return Ok(cid);
         }
         let cid = cell_index(self.cells.len())?;
+        let had_map = self.cell_map.capacity();
+        if self.cell_map.len() == had_map {
+            self.cell_map.reserve(1);
+        }
         let had_vec = self.cells.capacity();
         self.cells.push(key);
-        self.allocations += u64::from(self.cells.capacity() != had_vec);
-        let had_map = self.cell_map.capacity();
         self.cell_map.insert(key, cid);
+        self.allocations += u64::from(self.cells.capacity() != had_vec);
         self.allocations += u64::from(self.cell_map.capacity() != had_map);
         Ok(cid)
     }
@@ -1576,11 +1581,12 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
     fn cost(&self) -> IndexCost {
         let cells = self.readers.len() as u64;
         let mut edges = 0u64;
-        let mut nodes = cells.div_ceil(NODE);
+        let nodes_for = |n: u64| n / NODE + u64::from(n % NODE != 0);
+        let mut nodes = nodes_for(cells);
         for delta in self.readers.values() {
             let n = delta.len() as u64;
             edges += n;
-            nodes += n.div_ceil(NODE).max(1);
+            nodes += nodes_for(n).max(1);
         }
         let bytes = edges * size_of::<(Name, bool)>() as u64 + cells * size_of::<(CellId, SMap<'a, Name, bool>)>() as u64;
         IndexCost { writes: self.writes, edges, bytes, allocations: nodes, phase_allocations_max: 0, runs: 0, seals: 0, exact: false }
@@ -1798,7 +1804,7 @@ mod compact_reader_edits_tests {
             assert_eq!(out.len(), readers.len());
             assert!(out.iter().all(|&(_, reads)| reads == (cell != cells[0])));
         }
-        assert_eq!(index.seals as usize, count.div_ceil(EDGE_PAGE) + 1);
+        assert_eq!(index.seals as usize, edge_pages(count) + 1);
         assert!(index.cost().bytes < 2 * 1024 * 1024);
         let mut finished = index.try_finish(alloc)?;
         let EditsRepr::Compact { edges, .. } = &finished.repr else { panic!("expected compact edits") };

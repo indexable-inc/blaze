@@ -295,10 +295,7 @@ impl<'a> Pool<'a> for ThreadPool {
             for _ in 0..self.threads {
                 scope.spawn(|| {
                     loop {
-                        let taken = match next.lock() {
-                            Ok(mut jobs) => jobs.next(),
-                            Err(_) => None,
-                        };
+                        let taken = next.lock().expect("shell simulation job queue poisoned").next();
                         let Some(job) = taken else { break };
                         let began = since(epoch);
                         if began.0 > until.0 {
@@ -729,19 +726,15 @@ impl Tally {
     }
 
     fn other(&self, variant: &'static str) {
-        if let Ok(mut other) = self.other.lock() {
-            *other.entry(variant).or_default() += 1;
-        }
+        let mut other = self.other.lock().expect("shell simulation tally poisoned");
+        *other.entry(variant).or_default() += 1;
     }
 
     fn report(&self) -> String {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let (cases, stretched, stretches) = (get(&self.cases), get(&self.stretched), get(&self.stretches));
         let mean = if cases == 0 { 0.0 } else { stretches as f64 / cases as f64 };
-        let other = match self.other.lock() {
-            Ok(other) => format!("{:?}", *other),
-            Err(_) => String::from("(the tally's lock was poisoned)"),
-        };
+        let other = format!("{:?}", *self.other.lock().expect("shell simulation tally poisoned"));
         format!(
             "the deadline chain (clean runs, replays and shrinks included):\n  \
              cases begun {cases}, failed {}\n  \

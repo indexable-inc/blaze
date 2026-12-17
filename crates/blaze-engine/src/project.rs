@@ -442,7 +442,7 @@ mod tests {
     use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
     use super::*;
-    use crate::engine::{Buffer, Cause, Done, Edit, Engine, Everything, Gen, Made, Phase, Planned, Plant, Stage, Task, Tools};
+    use crate::engine::{Buffer, Cause, Done, Edit, Engine, Everything, Made, Phase, Planned, Plant, Stage, Task, Tools};
     use crate::last_mem::{Ask, StoredPages};
     use crate::pages::{self, Kept, PagesError, Root, Sealed, VerifiedPage};
     use crate::task_table::TaskTable;
@@ -471,7 +471,7 @@ mod tests {
     }
 
     fn cell_tag(tag: u8) -> Cell {
-        Cell::of("project-test cell", &[tag])
+        Cell([tag; 16])
     }
 
     fn src(tag: u32) -> ContentId {
@@ -588,7 +588,7 @@ mod tests {
         }
 
         fn visit_rows(&self, _visit: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
-            Ok(())
+            panic!("projection and retirement must not scan every stored row")
         }
 
         fn refusal(&self) -> Option<PagesError> {
