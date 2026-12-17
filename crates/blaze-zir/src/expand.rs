@@ -299,7 +299,7 @@ fn rendered_word(word: u32, spelling: &str, edition: Edition) -> u32 {
     }
     // Decode through the parser so contextual literal kinds survive an edition change.
     let mut padded = [parser::Tokens::EOF_WORD; parser::Tokens::PAD + 1];
-    if let Some(first) = padded.first_mut() { *first = word; }
+    if let Some(first) = padded.get_mut(0) { *first = word; }
     parser::word(kind, parser::Tokens::new(&padded, false).contextual_kind(0), edition)
 }
 

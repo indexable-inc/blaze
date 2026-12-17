@@ -177,7 +177,7 @@ impl CopyNodes<'_> {
         for i in list.range() {
             self.out.type_list_ranges.try_push(self.source.type_list_ranges.get(i).copied().unwrap_or_default()).map_err(|r| table_alloc(r.why))?;
         }
-        append(&mut self.out.type_lists, types.iter().copied().map(Ok))
+        append(&mut self.out.type_lists, types.iter().copied().map(|ty| Ok(ty)))
     }
 
     fn segments(&mut self, list: List) -> Result<List, CheckError> using alloc: Alloc<'_> {
@@ -281,7 +281,11 @@ impl CopyNodes<'_> {
             | Expr::Cast { operand: x, .. } | Expr::AsyncBlock { body: x, .. } => *x = self.expr(*x)?,
             Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
                 *stmts = append(&mut self.out.stmt_lists, source.stmt_list(*stmts)?.iter()
-                    .filter_map(|&id| ids.stmt(id).transpose()))?;
+                    .filter_map(|&id| match ids.stmt(id) {
+                        Ok(Some(stmt)) => Some(Ok(stmt)),
+                        Ok(None) => None,
+                        Err(error) => Some(Err(error)),
+                    }))?;
                 *tail = tail.map(|id| self.expr(id)).transpose()?;
             }
             Expr::If { cond, then, else_ } => {
@@ -343,12 +347,12 @@ impl CopyNodes<'_> {
             }
             Expr::Closure { params, param_tys, body, .. } => {
                 *params = self.patterns(*params)?;
-                *param_tys = append(&mut self.out.opt_types, source.opt_type_list(*param_tys)?.iter().copied().map(Ok))?;
+                *param_tys = append(&mut self.out.opt_types, source.opt_type_list(*param_tys)?.iter().copied().map(|ty| Ok(ty)))?;
                 *body = self.expr(*body)?;
             }
             Expr::FormatArgs { args, uses } => {
                 *args = self.expressions(*args)?;
-                *uses = append(&mut self.out.fmt_uses, source.fmt_use_list(*uses)?.iter().copied().map(Ok))?;
+                *uses = append(&mut self.out.fmt_uses, source.fmt_use_list(*uses)?.iter().copied().map(|item| Ok(item)))?;
             }
             Expr::OffsetOf { fields, .. } => *fields = self.segments(*fields)?,
             Expr::Asm { pieces, operands, clobber_abis, .. } => self.assembly(pieces, operands, clobber_abis)?,

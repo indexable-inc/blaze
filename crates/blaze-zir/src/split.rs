@@ -94,7 +94,7 @@ fn digest_batch<C: Compress>(
         let Some(bytes) = text.get(range.to_usize()) else { return [ContentId([0; 32]); BATCH] };
         *input = bytes;
     }
-    let mut out = [[0; 32]; BATCH];
+    let mut out = [[0u8; 32]; BATCH];
     if let Some((inputs, slots)) = inputs.get(..len).zip(out.get_mut(..len)) {
         C::derive_many(PART.context_key(), inputs, slots);
     }

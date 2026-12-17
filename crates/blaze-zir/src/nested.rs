@@ -1111,7 +1111,7 @@ fn std_expr_call_shape(
         }
         if stage == 1 {
             let (delim, close) = opening_delimiter(kind)?;
-            *calls.first_mut()? = StdCallRec {
+            *calls.get_mut(0)? = StdCallRec {
                 macro_idx,
                 delim,
                 arg_count: 0,
@@ -1120,7 +1120,7 @@ fn std_expr_call_shape(
                 arg_brace_depth: 0,
             };
             call_count = 1;
-            *stack.first_mut()? = ArgFrame::Call { call_idx: 0, close };
+            *stack.get_mut(0)? = ArgFrame::Call { call_idx: 0, close };
             sp = 1;
             stage = 2;
             continue;

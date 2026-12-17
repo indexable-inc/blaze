@@ -259,7 +259,7 @@ fn run_events<'s>(
                 };
                 if real != out.words.words.len()
                     || !words.get(real..).is_some_and(|pad| pad.iter().all(|&word| word == Tokens::EOF_WORD))
-                    || !words.iter().take(real).copied().all(valid_word)
+                    || !words.iter().take(real).all(|&word| valid_word(word))
                 {
                     m.unexpanded(request, Why::ExpansionFailed);
                     continue;
@@ -619,7 +619,7 @@ impl<'z> ZirFeed<'z, '_> {
                 } else {
                     let scratch = m.scratch_allocator();
                     if kind != SyntaxKind::BLOCK_EXPR
-                        || !tokens.raw.iter().copied().all(valid_word)
+                        || !tokens.raw.iter().all(|&word| valid_word(word))
                         || parser::word_kind(*tokens.raw.first()?) != SyntaxKind::L_CURLY
                         || parser::word_kind(*tokens.raw.last()?) != SyntaxKind::R_CURLY
                     {
