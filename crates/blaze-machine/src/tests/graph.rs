@@ -104,6 +104,14 @@ fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
     );
     assert!(text.contains("| Writing"), "missing Writing constructor:\n{text}");
     assert!(text.contains("end DurableWrite"), "missing end namespace:\n{text}");
+
+    for name in ["Type", "Prop", "Sort"] {
+        let mut lean = FixedString::<4096>::new();
+        assert_eq!(emit_lean(&MachineGraph { name, ..graph }, &mut lean), Ok(()));
+        let text = lean.text().unwrap();
+        assert!(text.contains("namespace Machine_"));
+        assert!(text.contains("end Machine_"));
+    }
 }
 
 #[test]

@@ -20,10 +20,19 @@ use crate::{Handler, Perform, Request};
 
 static NEXT_RING_ID: AtomicU32 = AtomicU32::new(1);
 
-fn next_ring_id() -> u32 {
-    NEXT_RING_ID
+fn next_ring_id(counter: &AtomicU32) -> Result<u32, LeaseError> {
+    counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
-        .expect("BufferRing id counter exhausted")
+        .map_err(|_| LeaseError::RingIdExhausted)
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_ring_ids_never_wrap() {
+    let counter = AtomicU32::new(u32::MAX - 1);
+    assert_eq!(next_ring_id(&counter), Ok(u32::MAX - 1));
+    assert_eq!(next_ring_id(&counter), Err(LeaseError::RingIdExhausted));
+    assert_eq!(counter.load(Ordering::Relaxed), u32::MAX);
 }
 
 /// Default number of 64-bit bitset words in [`BufferRing`] (`8 * 64 = 512` Rx buffer slots).
@@ -143,11 +152,17 @@ pub enum LeaseError {
     AlreadyReturned { buf_id: RingBufId },
     /// Drain check found unreturned buffer leases still outstanding.
     LeakedLeases { outstanding: u16 },
+    /// Reusing a ring id could admit an old lease under the same brand.
+    RingIdExhausted,
+    /// The occupancy bitset and the outstanding count disagree.
+    InconsistentSlots,
 }
 
 impl fmt::Display for LeaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            LeaseError::RingIdExhausted => write!(f, "provided-buffer ring ids exhausted"),
+            LeaseError::InconsistentSlots => write!(f, "provided-buffer ring slot count mismatch"),
             LeaseError::CapacityExceeded { requested, max } => {
                 write!(
                     f,
@@ -225,7 +240,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             return Err(LeaseError::CapacityExceeded { requested: count, max });
         }
         Ok(Self {
-            ring_id: next_ring_id(),
+            ring_id: next_ring_id(&NEXT_RING_ID)?,
             group,
             count,
             outstanding: 0,
@@ -295,11 +310,13 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
                 let rem = total - base;
                 (1u64 << rem) - 1
             };
-            let slot = &mut self.in_flight_bits[w];
+            let slot = self.in_flight_bits.get_mut(w).ok_or(LeaseError::InconsistentSlots)?;
             let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
-                let bit = usize::try_from(free_mask.trailing_zeros()).expect("bit below 64");
-                let id = u16::try_from(base + bit).expect("slot below ring capacity");
+                let bit = usize::try_from(free_mask.trailing_zeros())
+                    .map_err(|_| LeaseError::InconsistentSlots)?;
+                let id = u16::try_from(base + bit)
+                    .map_err(|_| LeaseError::InconsistentSlots)?;
                 *slot |= 1u64 << bit;
                 self.outstanding += 1;
                 self.next_word = id / 64;
@@ -312,7 +329,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
                 });
             }
         }
-        unreachable!("provided-buffer count disagrees with occupied slots")
+        Err(LeaseError::InconsistentSlots)
     }
 
     /// Returns a leased Rx buffer to the ring, consuming the linear [`ReturnBuf`] request.
@@ -346,8 +363,8 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             }
             return Ok(());
         }
+        self.outstanding = self.outstanding.checked_sub(1).ok_or(LeaseError::InconsistentSlots)?;
         *slot &= !bit;
-        self.outstanding = self.outstanding.checked_sub(1).expect("occupied slot counted");
         // A nearly full ring can immediately reuse the returned slot without scanning.
         self.next_word = buf_id.0 / 64;
         Ok(())

@@ -24,7 +24,8 @@ The input is one JSON object:
                        `digest=<digest>` and `archive=<path>`
               sums     hash every `blaze-*.gz`, `blaze-launcher-*.gz`, `blaze-fact-shim-*.gz`,
                        `sysroot-*.bzex01` (and historical `blaze-*.tar.{gz,xz}`) in <dir>,
-                       merging uncompressed binary `.sha256` sidecars into <dir>/SHA256SUMS
+                       verifying uncompressed binary `.sha256` sidecars with gzip -dc
+                       before merging them into <dir>/SHA256SUMS
                        and writing <dir>/B3SUMS in sorted filename order
               check    verify library/DIGEST matches the BLAKE3 tree digest of library/
               digest   recompute and write library/DIGEST
@@ -35,14 +36,15 @@ The input is one JSON object:
 "#;
 
 use std::{
+    collections::BTreeMap,
     fs,
-    io::{self, Write},
-    os::unix::fs::PermissionsExt,
+    io::{self, BufRead, Read, Seek, Write},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use blaze_fetch::digest::Blake3;
+use blaze_fetch::digest::{Algo, Blake3, Hashed, Hashing};
 use blaze_script::{
     TempDir, fail,
     input::{self, Fields, Input, InputError},
@@ -76,10 +78,30 @@ fn blake3_hex(bytes: &[u8]) -> String {
     Blake3::of(bytes).hex().as_str().to_owned()
 }
 
-/// SHA-256 hex digest (64 lower-case hex chars) of raw bytes.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let raw = blaze_sha256::digest(bytes);
-    format!("{}", blaze_hex::Hex(&raw))
+/// Bind the stream to the regular file seen during the directory walk.
+fn open_regular(path: &Path, expected: &fs::Metadata) -> Result<fs::File, String> {
+    let file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let actual = file.metadata().map_err(|e| format!("stat open {}: {e}", path.display()))?;
+    if !actual.is_file() || (actual.dev(), actual.ino(), actual.len()) != (expected.dev(), expected.ino(), expected.len()) {
+        return Err(format!("{}: file changed before opening", path.display()));
+    }
+    Ok(file)
+}
+
+/// Stream large inputs once, hashing precisely the chunks sent to the writer.
+fn hash_stream(input: impl Read, mut out: impl Write, algo: Algo) -> io::Result<Hashed> {
+    let mut reader = io::BufReader::with_capacity(64 * 1024, input);
+    let mut hash = Hashing::new(algo);
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(hash.finish());
+        }
+        let len = chunk.len();
+        hash.update(chunk);
+        out.write_all(chunk)?;
+        reader.consume(len);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +134,15 @@ fn digest_of(root: &Path) -> Result<String, String> {
 }
 
 /// Hash the very same bytes we send to tar, even if files change during compression.
-fn process_tree(root: &Path, out: Option<&mut impl Write>, digest: &str) -> Result<String, String> {
+fn process_tree(root: &Path, mut out: Option<&mut impl Write>, digest: &str) -> Result<String, String> {
     let mut entries = Vec::new();
-    walk_tree(root, "", out, digest, &mut entries)?;
+    // Push children in reverse order to preserve sorted depth-first tar order
+    // without tying call stack usage to the depth of the input tree.
+    let mut pending = vec![(String::new(), root.to_owned())];
+    while let Some((prefix, dir)) = pending.pop() {
+        let children = walk_directory(&dir, &prefix, out.as_deref_mut(), digest, &mut entries)?;
+        pending.extend(children.into_iter().rev());
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut lines = String::new();
     for (rel, kind, hash) in entries {
@@ -144,8 +172,9 @@ fn write_octal(slot: &mut [u8], value: u64) -> Result<(), String> {
     if encoded.len() > width {
         return Err(format!("tar octal overflow: {value} does not fit in {width} octal digits"));
     }
-    slot[..width].copy_from_slice(encoded.as_bytes());
-    slot[width] = 0;
+    let (nul, digits) = slot.split_last_mut().ok_or("empty tar octal field")?;
+    digits.copy_from_slice(encoded.as_bytes());
+    *nul = 0;
     Ok(())
 }
 
@@ -179,14 +208,7 @@ fn write_tar_header(
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    (1..=max_bytes.min(s.len())).rev().find_map(|end| s.get(..end)).unwrap_or("")
 }
 
 fn write_raw_ustar_header(
@@ -198,8 +220,7 @@ fn write_raw_ustar_header(
     linkname: &str,
 ) -> Result<(), String> {
     let mut hdr = [0u8; 512];
-    let name_bytes = name.as_bytes();
-    hdr[..name_bytes.len().min(100)].copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+    hdr[..100].get_mut(..name.len()).ok_or("tar name too long")?.copy_from_slice(name.as_bytes());
     write_octal(&mut hdr[100..108], u64::from(mode))?;
     write_octal(&mut hdr[108..116], 0)?; // uid = 0
     write_octal(&mut hdr[116..124], 0)?; // gid = 0
@@ -207,8 +228,7 @@ fn write_raw_ustar_header(
     write_octal(&mut hdr[136..148], 0)?; // mtime = 0
     hdr[148..156].fill(b' '); // checksum placeholder
     hdr[156] = typeflag;
-    let link_bytes = linkname.as_bytes();
-    hdr[157..157 + link_bytes.len().min(100)].copy_from_slice(&link_bytes[..link_bytes.len().min(100)]);
+    hdr[157..257].get_mut(..linkname.len()).ok_or("tar link too long")?.copy_from_slice(linkname.as_bytes());
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
     write_octal(&mut hdr[329..337], 0)?; // devmajor = 0
@@ -222,22 +242,23 @@ fn write_raw_ustar_header(
 
 fn write_padded_payload(out: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     out.write_all(bytes).map_err(|e| format!("writing tar payload: {e}"))?;
-    let rem = bytes.len() % 512;
-    if rem != 0 {
-        let pad = [0u8; 512];
-        out.write_all(&pad[..512 - rem]).map_err(|e| format!("writing tar padding: {e}"))?;
-    }
-    Ok(())
+    write_padding(out, u64::try_from(bytes.len()).map_err(|_| "tar payload too large")?)
+}
+
+fn write_padding(out: &mut impl Write, size: u64) -> Result<(), String> {
+    let padding = usize::try_from((512 - size % 512) % 512).map_err(|_| "tar padding overflow")?;
+    let pad = [0u8; 512];
+    out.write_all(pad.get(..padding).ok_or("invalid tar padding")?).map_err(|e| format!("writing tar padding: {e}"))
 }
 
 /// Keep tar ordering independent of the filesystem's directory iteration order.
-fn walk_tree(
+fn walk_directory(
     dir: &Path,
     prefix: &str,
     mut out: Option<&mut impl Write>,
     digest: &str,
     manifest: &mut Vec<(String, &'static str, String)>,
-) -> Result<(), String> {
+) -> Result<Vec<(String, PathBuf)>, String> {
     require_directory(dir)?;
     if let Some(writer) = out.as_deref_mut() {
         let arc_dir = if prefix.is_empty() { "library".to_owned() } else { format!("library/{prefix}") };
@@ -301,23 +322,29 @@ fn walk_tree(
                 }
             }
             TreeEntryKind::File => {
-                let data = fs::read(&full).map_err(|e| format!("reading {}: {e}", full.display()))?;
+                let file = open_regular(&full, &meta)?;
+                let size = meta.len();
                 if let Some(writer) = out.as_deref_mut() {
                     let mode = if meta.permissions().mode() & 0o100 != 0 { 0o755 } else { 0o644 };
-                    let size = u64::try_from(data.len()).map_err(|_| format!("{arc_path}: too large"))?;
                     write_tar_header(writer, &arc_path, mode, size, b'0', "")?;
-                    write_padded_payload(writer, &data)?;
                 }
-                manifest.push((rel, "file", blake3_hex(&data)));
+                let hashed = match out.as_deref_mut() {
+                    Some(writer) => hash_stream(file, writer, Algo::Blake3),
+                    None => hash_stream(file, io::sink(), Algo::Blake3),
+                }.map_err(|e| format!("streaming {arc_path}: {e}"))?;
+                if hashed.len != size {
+                    return Err(format!("{arc_path}: size changed during read"));
+                }
+                if let Some(writer) = out.as_deref_mut() {
+                    write_padding(writer, size)?;
+                }
+                manifest.push((rel, "file", hashed.blake3.hex().as_str().to_owned()));
             }
         }
     }
 
     subdirs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    for (rel, full) in subdirs {
-        walk_tree(&full, &rel, out.as_deref_mut(), digest, manifest)?;
-    }
-    Ok(())
+    Ok(subdirs)
 }
 
 fn valid_digest(text: &str) -> bool {
@@ -331,7 +358,9 @@ fn read_digest(root: &Path) -> Result<String, String> {
     if !meta.is_file() || !(64..=65).contains(&meta.len()) {
         return Err(format!("{}: expected a regular file with 64 lowercase hex digits", path.display()));
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut text = String::new();
+    open_regular(&path, &meta)?.take(66).read_to_string(&mut text)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
     let digest = text.strip_suffix('\n').unwrap_or(&text);
     if !valid_digest(digest) {
         return Err(format!("{}: expected 64 lowercase hex digits", path.display()));
@@ -352,7 +381,7 @@ fn verify_digest(kept: &str, actual: &str) -> Result<(), String> {
 /// nor a symlink at the destination will be opened for writing.
 fn publish(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<(), String>) -> Result<(), String> {
     let part = path.with_extension(format!("{}.part", std::process::id()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part)
+    let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&part)
         .map_err(|e| format!("creating {}: {e}", part.display()))?;
     let result = write(&mut file).and_then(|()| {
         file.sync_all().map_err(|e| format!("syncing {}: {e}", part.display()))?;
@@ -371,6 +400,22 @@ fn publish_text(path: &Path, text: &str) -> Result<(), String> {
     publish(path, |file| {
         file.write_all(text.as_bytes()).map_err(|e| format!("writing {}: {e}", path.display()))
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+struct TarWriter<W>(W, Hashing);
+
+#[cfg(not(target_os = "macos"))]
+impl<W: Write> Write for TarWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write_all(bytes)?;
+        self.1.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 fn archive_tree(tree_root: &Path, out_dir: &Path) -> Result<(String, PathBuf), String> {
@@ -403,18 +448,50 @@ fn archive_tree(tree_root: &Path, out_dir: &Path) -> Result<(String, PathBuf), S
         let mut child = spawn_xz_writer(file.try_clone().map_err(|e| format!("duplicating archive file: {e}"))?)?;
         let written = (|| {
             let stdin = child.stdin.take().ok_or_else(|| "xz writer had no stdin pipe".to_owned())?;
+            #[cfg(not(target_os = "macos"))]
+            let stdin = TarWriter(stdin, Hashing::new(Algo::Blake3));
             let mut buf = io::BufWriter::with_capacity(256 * 1024, stdin);
             verify_digest(&digest, &process_tree(tree_root, Some(&mut buf), &digest)?)?;
-            buf.write_all(&[0u8; 1024]).and_then(|()| buf.flush()).map_err(|e| format!("flushing tar stream: {e}"))
+            buf.write_all(&[0u8; 1024]).and_then(|()| buf.flush()).map_err(|e| format!("flushing tar stream: {e}"))?;
+            #[cfg(not(target_os = "macos"))]
+            let expected = buf.into_inner().map_err(|e| format!("closing tar stream: {e}"))?.1.finish();
+            // Apple's bsdtar rewrites headers, so compare the canonical digest member.
+            #[cfg(target_os = "macos")]
+            let expected = Hashed::of(Algo::Blake3, format!("{digest}\n").as_bytes());
+            Ok::<_, String>(expected)
         })();
         let status = child.wait().map_err(|e| format!("waiting for xz compressor: {e}"))?;
         if !status.success() {
             return Err(match written {
-                Ok(()) => format!("xz compressor exited {status}"),
+                Ok(_) => format!("xz compressor exited {status}"),
                 Err(e) => format!("{e}; xz compressor exited {status}"),
             });
         }
-        written
+        let expected = written?;
+        // A successful child must actually have emitted an XZ stream.
+        let size = file.metadata().map_err(|e| format!("stat compressed archive: {e}"))?.len();
+        let footer = size.checked_sub(2).ok_or("empty or truncated xz output")?;
+        let mut magic = [0; 6];
+        let mut end = [0; 2];
+        file.read_exact_at(&mut magic, 0).and_then(|()| file.read_exact_at(&mut end, footer))
+            .map_err(|e| format!("checking xz output: {e}"))?;
+        if size <= 32 || size % 4 != 0 || &magic != b"\xfd7zXZ\0" || &end != b"YZ" {
+            return Err(format!("invalid xz output ({size} bytes)"));
+        }
+        file.rewind().map_err(|e| format!("rewinding xz output: {e}"))?;
+        #[cfg(target_os = "macos")]
+        let mut verifier = archive_command(Command::new("/usr/bin/tar"));
+        #[cfg(target_os = "macos")]
+        verifier.args(["-xJOf", "-", "--", "library/DIGEST"]);
+        #[cfg(not(target_os = "macos"))]
+        let mut verifier = archive_command(Command::new("xz"));
+        #[cfg(not(target_os = "macos"))]
+        verifier.args(["-dc", "--"]);
+        if decoded_hash(verifier, file.try_clone().map_err(|e| format!("duplicating xz output: {e}"))?,
+            Algo::Blake3, "xz output")? != expected {
+            return Err("xz output disagrees with library input".to_owned());
+        }
+        Ok(())
     })?;
     Ok((digest, out_path))
 }
@@ -457,14 +534,31 @@ fn is_release_hash_asset(name: &str) -> bool {
     name.starts_with("blaze-") && (name.ends_with(".gz") || name.ends_with(".tar.xz"))
 }
 
-fn is_uncompressed_bin_sha256(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".sha256") else {
-        return false;
-    };
-    if stem.ends_with(".gz") || stem.ends_with(".tar.xz") || stem.ends_with(".bzex01") {
-        return false;
+fn decoded_hash(mut decoder: Command, file: fs::File, algo: Algo, name: &str) -> Result<Hashed, String> {
+    let mut child = decoder
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawning decoder for {name}: {e}"))?;
+    let hash = child.stdout.take().ok_or_else(|| format!("decoder for {name}: missing stdout"))
+        .and_then(|stdout| hash_stream(stdout, io::sink(), algo)
+            .map_err(|e| format!("reading decompressed {name}: {e}")));
+    let status = child.wait().map_err(|e| format!("waiting for decoder for {name}: {e}"))?;
+    if !status.success() {
+        return Err(format!("decoder for {name} exited {status}"));
     }
-    stem.starts_with("blaze-")
+    hash
+}
+
+fn verify_raw_sha256(name: &str, mut file: fs::File, expected: &str) -> Result<(), String> {
+    file.rewind().map_err(|e| format!("rewinding {name}: {e}"))?;
+    let mut decoder = archive_command(Command::new("gzip"));
+    decoder.args(["-dc", "--"]);
+    let raw = decoded_hash(decoder, file, Algo::Sha256, name)?;
+    if raw.digest.hex().as_str() != expected {
+        return Err(format!("{name}: uncompressed SHA-256 does not match sidecar"));
+    }
+    Ok(())
 }
 
 /// Hash every release `.gz` binary, `.bzex01` sysroot bundle (and historical `.tar.{gz,xz}`
@@ -473,29 +567,32 @@ fn is_uncompressed_bin_sha256(name: &str) -> bool {
 fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
     require_directory(dir)?;
     let mut assets = Vec::new();
+    let mut sidecars = BTreeMap::new();
     let mut sha_entries: Vec<(String, String)> = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
         let entry = entry.map_err(|e| format!("reading entry in {}: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry_name(&entry)?;
-        if is_release_hash_asset(&name) || is_uncompressed_bin_sha256(&name) {
+        let sidecar = name.strip_suffix(".sha256")
+            .filter(|stem| stem.starts_with("blaze-") || is_release_hash_asset(stem));
+        if is_release_hash_asset(&name) || sidecar.is_some() {
             let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
             if !meta.is_file() || name.chars().any(char::is_whitespace) {
                 return Err(format!("{}: expected a regular release file without whitespace", path.display()));
             }
-        }
-        if is_release_hash_asset(&name) {
-            assets.push((name, path));
-        } else if is_uncompressed_bin_sha256(&name) {
-            let expected_stem = name.strip_suffix(".sha256").unwrap_or(&name);
-            let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-            let mut parts = text.split_whitespace();
-            let digest = parts.next().unwrap_or("");
-            let file = parts.next().unwrap_or("");
-            if !valid_digest(digest) || file != expected_stem || parts.next().is_some() {
-                return Err(format!("{}: invalid uncompressed binary sha256 sidecar", path.display()));
+            if let Some(stem) = sidecar {
+                let mut text = String::new();
+                open_regular(&path, &meta)?.take(1025).read_to_string(&mut text)
+                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                let line = text.strip_suffix('\n').unwrap_or(&text);
+                let (digest, file) = line.split_once("  ").unwrap_or(("", ""));
+                if text.len() > 1024 || !valid_digest(digest) || file != stem {
+                    return Err(format!("{}: invalid SHA-256 sidecar", path.display()));
+                }
+                sidecars.insert(stem.to_owned(), digest.to_owned());
+            } else {
+                assets.push((name, path, meta));
             }
-            sha_entries.push((expected_stem.to_owned(), digest.to_owned()));
         }
     }
     assets.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -504,10 +601,30 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
     }
 
     let mut b3_lines = String::new();
-    for (name, path) in &assets {
-        let data = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        sha_entries.push((name.clone(), sha256_hex(&data)));
-        b3_lines.push_str(&format!("{}  {name}\n", blake3_hex(&data)));
+    for (name, path, meta) in &assets {
+        let mut file = open_regular(path, meta)?;
+        let hashed = hash_stream(&mut file, io::sink(), Algo::Sha256)
+            .map_err(|e| format!("hashing {}: {e}", path.display()))?;
+        if hashed.len != meta.len() {
+            return Err(format!("{}: size changed during read", path.display()));
+        }
+        let digest = hashed.digest.hex().as_str().to_owned();
+        if let Some(expected) = sidecars.remove(name) {
+            if expected != digest {
+                return Err(format!("{name}: SHA-256 does not match sidecar"));
+            }
+        }
+        if let Some(stem) = name.strip_suffix(".gz") {
+            if let Some(expected) = sidecars.remove(stem) {
+                verify_raw_sha256(name, file, &expected)?;
+                sha_entries.push((stem.to_owned(), expected));
+            }
+        }
+        sha_entries.push((name.clone(), digest));
+        b3_lines.push_str(&format!("{}  {name}\n", hashed.blake3.hex().as_str()));
+    }
+    if let Some(name) = sidecars.keys().next() {
+        return Err(format!("{name}.sha256: no matching release asset"));
     }
     sha_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut sha_lines = String::new();
@@ -517,6 +634,15 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
 
     let sha_path = dir.join("SHA256SUMS");
     let b3_path = dir.join("B3SUMS");
+    // Both destinations must be usable before replacing either old manifest.
+    for path in [&sha_path, &b3_path] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => return Err(format!("{}: expected a regular checksum file", path.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat {}: {e}", path.display())),
+        }
+    }
     publish_text(&sha_path, &sha_lines)?;
     publish_text(&b3_path, &b3_lines)?;
     Ok((sha_path, b3_path, assets.len()))
@@ -526,10 +652,12 @@ fn run_archive(root: &Path, out: &str) -> Result<(), String> {
     if out.is_empty() {
         return Err("field `out` is required for `archive`".to_owned());
     }
+    if out.chars().any(char::is_control) {
+        return Err("field `out` contains control characters in the archive output line".to_owned());
+    }
     let (digest, out_path) = archive_tree(&root.join("library"), Path::new(out))?;
-    println!("digest={digest}");
-    println!("archive={}", out_path.display());
-    Ok(())
+    writeln!(io::stdout().lock(), "digest={digest}\narchive={}", out_path.display())
+        .map_err(|e| format!("writing archive details: {e}"))
 }
 
 fn run_check(root: &Path) -> Result<(), String> {
@@ -537,16 +665,16 @@ fn run_check(root: &Path) -> Result<(), String> {
     let kept = read_digest(&library_root)?;
     let actual = digest_of(&library_root)?;
     verify_digest(&kept, &actual)?;
-    println!("{SCRIPT}: library/DIGEST is the digest of library/ ({actual})");
-    Ok(())
+    writeln!(io::stdout().lock(), "{SCRIPT}: library/DIGEST is the digest of library/ ({actual})")
+        .map_err(|e| format!("writing digest verification: {e}"))
 }
 
 fn run_digest(root: &Path) -> Result<(), String> {
     let library_root = root.join("library");
     let actual = digest_of(&library_root)?;
     publish_text(&library_root.join("DIGEST"), &format!("{actual}\n"))?;
-    println!("library/DIGEST: {actual}");
-    Ok(())
+    writeln!(io::stdout().lock(), "library/DIGEST: {actual}")
+        .map_err(|e| format!("writing library digest: {e}"))
 }
 
 fn verify_selftest() -> Result<(), String> {
@@ -622,7 +750,9 @@ fn verify_selftest() -> Result<(), String> {
     // Verify `sums` produces exact SHA256SUMS (including uncompressed `.sha256` sidecar) and B3SUMS.
     let sums_dir = tmp.path().join("sums");
     fs::create_dir_all(&sums_dir).map_err(|e| e.to_string())?;
-    fs::write(sums_dir.join("blaze-v0.1-z.gz"), b"abc").map_err(|e| e.to_string())?;
+    // gzip -n of "abc".
+    let gzip = b"\x1f\x8b\x08\0\0\0\0\0\0\x03\x4b\x4c\x4a\x06\0\xc2\x41\x24\x35\x03\0\0\0";
+    fs::write(sums_dir.join("blaze-v0.1-z.gz"), gzip).map_err(|e| e.to_string())?;
     fs::write(
         sums_dir.join("blaze-v0.1-z.sha256"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  blaze-v0.1-z\n",
@@ -634,15 +764,15 @@ fn verify_selftest() -> Result<(), String> {
     if count != 2 {
         return Err(format!("expected 2 release assets hashed, got {count}"));
     }
-    let want_sha = concat!(
+    let want_sha = format!(concat!(
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  blaze-v0.1-z\n",
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  blaze-v0.1-z.gz\n",
+        "{}  blaze-v0.1-z.gz\n",
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  sysroot-v0.1-a.bzex01\n",
-    );
-    let want_b3 = concat!(
-        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85  blaze-v0.1-z.gz\n",
+    ), blaze_hex::Hex(&blaze_sha256::digest(gzip)));
+    let want_b3 = format!(concat!(
+        "{}  blaze-v0.1-z.gz\n",
         "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262  sysroot-v0.1-a.bzex01\n",
-    );
+    ), blake3_hex(gzip));
     let got_sha = fs::read_to_string(&sha_path).map_err(|e| e.to_string())?;
     let got_b3 = fs::read_to_string(&b3_path).map_err(|e| e.to_string())?;
     if got_sha != want_sha {
@@ -650,6 +780,11 @@ fn verify_selftest() -> Result<(), String> {
     }
     if got_b3 != want_b3 {
         return Err(format!("B3SUMS mismatch:\ngot:\n{got_b3}\nwant:\n{want_b3}"));
+    }
+    fs::write(sums_dir.join("blaze-v0.1-z.sha256"), format!("{}  blaze-v0.1-z\n", "0".repeat(64)))
+        .map_err(|e| e.to_string())?;
+    if !write_sums(&sums_dir).is_err_and(|e| e.contains("uncompressed SHA-256")) {
+        return Err("stale raw binary sidecar was not diagnosed".to_owned());
     }
 
     // Strict input parsing refuses unknown fields.
@@ -662,21 +797,25 @@ fn verify_selftest() -> Result<(), String> {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 1 {
-        eprint!("usage: {SCRIPT} '<json>' | selftest\n\n{DOC}");
-        std::process::exit(1);
-    }
-    let arg = args[0].to_str().unwrap_or_else(|| fail(SCRIPT, "expected UTF-8 input"));
+    let [arg] = args.as_slice() else {
+        fail(SCRIPT, &format!("usage: {SCRIPT} '<json>' | selftest\n\n{DOC}"));
+    };
+    let arg = arg.to_str().unwrap_or_else(|| fail(SCRIPT, "expected UTF-8 input"));
     if arg == "selftest" {
         if let Err(e) = verify_selftest() {
             fail(SCRIPT, &e);
         }
-        println!("{SCRIPT} selftest: ok");
+        if let Err(e) = writeln!(io::stdout().lock(), "{SCRIPT} selftest: ok") {
+            fail(SCRIPT, &format!("writing selftest result: {e}"));
+        }
         return;
     }
     let given: Args = input::read(arg)
         .and_then(|v| input::of(&v, ""))
         .unwrap_or_else(|e| fail(SCRIPT, &e.0));
+    if given.root.is_empty() {
+        fail(SCRIPT, "field `root` must not be empty");
+    }
     let root = Path::new(&given.root);
     let res = match given.command.as_str() {
         "archive" => run_archive(root, &given.out),
@@ -703,6 +842,23 @@ mod tests {
     #[test]
     fn library_archive_deterministic_archive_and_hashes() {
         verify_selftest().expect("library_archive selftest must pass");
+    }
+
+    #[test]
+    fn conflicting_b3_destination_preserves_previous_sha_sums() {
+        let tmp = TempDir::new("blaze-library-sums").expect("tempdir");
+        let dir = tmp.path();
+        let sha = dir.join("SHA256SUMS");
+        let b3 = dir.join("B3SUMS");
+        fs::write(dir.join("blaze-v0.1-z.gz"), b"asset").expect("asset");
+        fs::write(&sha, b"previous").expect("old sums");
+        fs::create_dir(&b3).expect("directory");
+        assert!(write_sums(dir).is_err_and(|e| e.contains("B3SUMS")));
+        assert_eq!(fs::read(&sha).expect("read"), b"previous");
+        fs::remove_dir(&b3).expect("remove directory");
+        std::os::unix::fs::symlink("SHA256SUMS", &b3).expect("symlink");
+        assert!(write_sums(dir).is_err_and(|e| e.contains("B3SUMS")));
+        assert_eq!(fs::read(&sha).expect("read"), b"previous");
     }
 
     #[test]

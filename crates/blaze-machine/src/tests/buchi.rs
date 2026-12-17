@@ -45,6 +45,15 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
     assert_eq!(lasso.cycle.as_slice(), &[WAITING]);
     assert!(lasso.verify(&graph, &unfair_spec));
 
+    // Raw edges alone are insufficient when a state is missing or ambiguous.
+    let missing = MachineGraph { states: &STATES[..1], ..graph };
+    assert!(!lasso.verify(&missing, &unfair_spec));
+    let duplicated = [STATES[0], STATES[1], STATES[1]];
+    let ambiguous = MachineGraph { states: &duplicated, ..graph };
+    assert!(!lasso.verify(&ambiguous, &unfair_spec));
+    let invalid_spec = LivenessSpec::new(&REQ, &[StateId(99)]);
+    assert!(!lasso.verify(&graph, &invalid_spec));
+
     // Planted-bug control: skipping Red DFS misses the starvation cycle!
     assert!(verify_buchi_liveness_with(&graph, &unfair_spec, BuchiPlant::SkipRedDfs).is_ok());
 

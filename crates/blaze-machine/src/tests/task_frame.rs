@@ -3,6 +3,23 @@
 use super::*;
 
 #[test]
+fn misrouted_dma_can_still_drain_the_owner() {
+    let mut owner = TaskFrame::new(1u8, 2u8);
+    let mut other = TaskFrame::new((), ());
+    let ticket = owner.start_dma().unwrap();
+    let peer = other.start_dma().unwrap();
+    assert_eq!(peer.id(), ticket.id());
+    let returned = other.try_complete_dma(ticket).unwrap_err();
+    assert_eq!(other.in_flight_dma(), 1);
+    assert_eq!(*owner.state(), 2);
+    assert_eq!(owner.try_parts().unwrap_err().in_flight_dma, 1);
+    assert_eq!(owner.try_parts_mut().unwrap_err().in_flight_dma, 1);
+    other.complete_dma(peer);
+    owner.try_complete_dma(returned).unwrap();
+    assert_eq!(owner.try_parts().unwrap(), (&1, &2));
+}
+
+#[test]
 fn task_frame_moves_across_threads_without_pin() {
     fn assert_send_and_unpin<T: Send + Unpin>(v: T) -> T {
         v

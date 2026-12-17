@@ -46,9 +46,17 @@ fn batch_refuses_the_first_unrepresentable_completion_index() {
     assert_eq!(batch.into_items().len(), 65536);
 }
 
-struct FanOutHandler;
+#[derive(Default)]
+struct FanOutHandler {
+    finishes: usize,
+}
 impl Handler<Batch<StatReq, 4>> for FanOutHandler {
     type Error = ();
+
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        self.finishes += 1;
+        Ok(())
+    }
 
     fn perform<Out>(
         &mut self,
@@ -95,14 +103,64 @@ impl Machine for StatBatchMachine {
 
 #[test]
 fn batch_fan_out_and_sub_machine_composition_work() {
-    let mut handler = FanOutHandler;
+    let mut handler = FanOutHandler::default();
     let total = run_sub(&mut handler, &mut (), StatBatchMachine::Start, DriveOpts { max_steps: 4 });
     assert_eq!(total, Ok(100));
+    assert_eq!(handler.finishes, 0);
+    let total = drive(&mut handler, &mut (), StatBatchMachine::Start, DriveOpts { max_steps: 4 });
+    assert_eq!(total, Ok(100));
+    assert_eq!(handler.finishes, 1);
 
     // Also verify `Race` request type plumbing cleanly compiles and matches both arms.
     let race = Race::new(StatReq(1), StatReq(2));
     let (a, b) = race.split();
     assert_eq!((a.0, b.0), (1, 2));
+}
+
+#[test]
+fn zero_time_cleanup_discards_pending_request_before_finalizing() {
+    struct StopHandler {
+        stop: Stopped,
+        discarded: Option<StatReq>,
+        finished: bool,
+    }
+    impl Handler<StatReq> for StopHandler {
+        type Error = ();
+
+        fn perform<Out>(
+            &mut self,
+            request: StatReq,
+            deliver: impl FnOnce(Perform<u64>) -> Out,
+        ) -> Result<Out, Self::Error> {
+            assert_eq!(request, StatReq(0));
+            Ok(deliver(Perform::Stopped(self.stop)))
+        }
+
+        fn discard(&mut self, request: StatReq) -> Result<(), Self::Error> {
+            assert_eq!(self.discarded.replace(request), None);
+            Ok(())
+        }
+
+        fn finish_run(&mut self) -> Result<(), Self::Error> {
+            assert_eq!(self.discarded, Some(StatReq(1)));
+            assert!(!self.finished);
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    let stop = Stopped::deadline(GraceBudget { max_ns: 0, ..GraceBudget::DEFAULT });
+    let mut handler = StopHandler { stop, discarded: None, finished: false };
+    let workflow: FnDoWorkflow<(), StatReq, (), (), _, _> = FnDoWorkflow::new(
+        (),
+        |_: &mut (), _: Option<u64>, _: &mut ()| DoStep::<StatReq, ()>::ask(StatReq(0), 0),
+        |_: &mut (), _: Stopped, _: &mut ()| {
+            CancelAction::Cleanup(DoStep::<StatReq, ()>::ask(StatReq(1), 1))
+        },
+    );
+    let result = drive_do(&mut handler, &mut (), workflow, DriveOpts { max_steps: 1 });
+    assert_eq!(result, Err(DriveError::Stopped(stop)));
+    assert!(handler.finished);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

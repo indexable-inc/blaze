@@ -589,7 +589,7 @@ pub fn emit_lean(graph: &MachineGraph<'_>, out: &mut impl fmt::Write) -> fmt::Re
 
     // Avoid keywords and the anonymous "_" namespace after sanitization.
     let prefix = match graph.name.as_bytes().first() {
-        Some(first) if first.is_ascii_uppercase() => "",
+        Some(first) if first.is_ascii_uppercase() && !matches!(graph.name, "Type" | "Prop" | "Sort") => "",
         Some(_) | None => "Machine_",
     };
     write!(out, "namespace {prefix}")?;
