@@ -2,7 +2,7 @@
 //! - `cap::Soa` (16 B single-slab layout, ZST, non-Copy `Drop`, panic-unwind drop
 //!   accounting, nested linear rows, `every_failure`, `blaze-sim` property test)
 //! - `soa! { unmanaged ... }` + allocator-free `indexed_soa` (`with_soa_branded`,
-//!   `with_soa_branded_mut`, `with_soa_cols!`, distinct `'alloc` vs `'len` brands)
+//!   `with_soa_branded_mut`, `BindCol`, distinct `'alloc` vs `'len` brands)
 //! - `cap::Buckets` (exact 1-allocation proof, `BucketCounts` two-pass scatter,
 //!   `BucketBuilder` arena-scratch 1-alloc scatter, underflow/abort drop accounting, `every_failure`,
 //!   `blaze-sim` property test)
@@ -24,10 +24,10 @@ use blaze_sim::{Broke, Tape};
 
 use super::{cases, same};
 use crate::{
-    AllocFailure, Arena, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, Inline,
-    cap, soa,
+    AllocFailure, Arena, BindCol, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased,
+    Inline, LenMismatch, cap, soa,
     testing::{Counting, CountingBump, TestHeap, every_failure},
-    with_soa_branded, with_soa_branded_mut, with_soa_cols,
+    with_shared_len, with_soa_branded, with_soa_branded_mut,
 };
 
 soa! {
@@ -279,29 +279,25 @@ fn branded_indexing_works_with_unmanaged_soa_and_bit_col() {
         let erased = Erased::new(&counting);
         let mut active = with alloc = erased.handle() { cap::BitCol::from_elem(false, 6) };
 
-        // `with_soa_cols!` binds `soa! { unmanaged ... }` and `cap::BitCol` under one `'len`
-        // brand completely separate from `'alloc`!
-        let sum = with_soa_cols!(
-            |len|
-            mut ns = &mut nodes,
-            mut act = &mut active
-            => {
-                let (mut ids, mut kinds, mut flags) = ns.columns_mut();
-                let mut acc = 0u64;
-                for i in len.iter() {
-                    let odd = (i.raw() & 1) == 1;
-                    act.set(i, odd);
-                    ids[i] += u64::from(i.raw());
-                    kinds[i] = u8::try_from(i.raw()).unwrap();
-                    if act.get(i) {
-                        flags[i] = 1;
-                        acc += ids[i];
-                    }
+        // The length brand shared by both columns is independent of the allocator brand.
+        let sum = with_shared_len(nodes.len(), |len| -> Result<_, LenMismatch> {
+            let mut ns = (&mut nodes).bind_to(len)?;
+            let mut act = (&mut active).bind_to(len)?;
+            let (mut ids, mut kinds, mut flags) = ns.columns_mut();
+            let mut acc = 0u64;
+            for (kind, i) in (0u8..).zip(len.iter()) {
+                let odd = (i.raw() & 1) == 1;
+                act.set(i, odd);
+                ids[i] += u64::from(i.raw());
+                kinds[i] = kind;
+                if act.get(i) {
+                    flags[i] = 1;
+                    acc += ids[i];
                 }
-                assert_eq!(act.count_ones(), 3);
-                acc
             }
-        );
+            assert_eq!(act.count_ones(), 3);
+            Ok(acc)
+        });
         // Active indices: 1 (11), 3 (13), 5 (15) => 39.
         assert_eq!(sum, Ok(39));
         assert_eq!(nodes.flags(), &[0, 1, 0, 1, 0, 1]);

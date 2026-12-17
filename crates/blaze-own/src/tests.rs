@@ -75,7 +75,7 @@ mod spec;
 mod shapes;
 // `Heap4` against a sorted vector, and its plant's typed control.
 mod heap4;
-// Arena placement, branded growth and drop accounting against std models.
+// Arena placement, newest-block extension and capability strings against std.
 mod arena;
 // Zero-stored-allocator data-oriented primitives (`cap::Soa`, `cap::Buckets`,
 // `cap::BitCol`, `cap::SmallTagCol`, branded indexing,

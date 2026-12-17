@@ -32,7 +32,7 @@
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
-//! | [`Arena`], [`FrameBytes`] | borrowed arena storage and byte output |
+//! | [`Arena`] | borrowed arena storage |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -132,7 +132,6 @@ mod macros;
 pub mod alloc_ref;
 pub mod arc;
 pub mod archetypal;
-#[macro_use]
 pub mod indexed_soa;
 pub mod arena_ptr;
 mod bit_col;
@@ -150,7 +149,6 @@ mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
-pub mod frame_bytes;
 pub mod indexed_vec;
 pub mod ghost;
 pub mod heap4;
@@ -216,7 +214,6 @@ pub use brand::{
     Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
     take_option, with_brand,
 };
-pub use frame_bytes::FrameBytes;
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
@@ -252,7 +249,7 @@ pub use pod::{
 pub use pow2_table::{FixedTable, Pow2Array, SlackSlice, low_u32, top_bits};
 pub use raw::RawBuf;
 pub use rc::Rc;
-pub use soa::Soa;
+pub use soa::{Soa, SoaSlab};
 pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, SpinMutexOpts, Stuck, Yield};
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};

@@ -714,7 +714,7 @@ pub fn checked_cast<A: NoUninit, B: CheckedBitPattern>(a: A) -> B {
 // -------------------------------------------------------------------------------------------------
 
 macro_rules! impl_primitive_pod {
-    ($($t:ty),* $(,)?) => {
+    ($($t:ty $(=> $nz:ty)?),* $(,)?) => {
         $(
             // SAFETY: zero encodes numeric zero or the sole unit value.
             unsafe impl Zeroable for $t {}
@@ -724,11 +724,40 @@ macro_rules! impl_primitive_pod {
             unsafe impl AnyBitPattern for $t {}
             // SAFETY: each primitive permits both reading and replacing all its bytes.
             unsafe impl Pod for $t {}
+
+            $(
+                // SAFETY: the nonzero type has the same fully initialized bytes as its integer.
+                unsafe impl NoUninit for $nz {}
+                // SAFETY: Option uses the reserved zero representation for None.
+                unsafe impl Zeroable for Option<$nz> {}
+                // SAFETY: the layout matches the integer and the check excludes its only invalid value.
+                unsafe impl CheckedBitPattern for $nz {
+                    type Bits = $t;
+                    #[inline]
+                    fn is_valid_bit_pattern(bits: &$t) -> bool {
+                        *bits != 0
+                    }
+                }
+            )?
         )*
     };
 }
 
-impl_primitive_pod!((), u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+impl_primitive_pod!(
+    (), f32, f64,
+    u8 => NonZeroU8,
+    u16 => NonZeroU16,
+    u32 => NonZeroU32,
+    u64 => NonZeroU64,
+    u128 => NonZeroU128,
+    usize => NonZeroUsize,
+    i8 => NonZeroI8,
+    i16 => NonZeroI16,
+    i32 => NonZeroI32,
+    i64 => NonZeroI64,
+    i128 => NonZeroI128,
+    isize => NonZeroIsize,
+);
 
 // SAFETY: zeroing the array gives each element a valid zero representation.
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
@@ -790,40 +819,6 @@ unsafe impl CheckedBitPattern for char {
         core::char::from_u32(*bits).is_some()
     }
 }
-
-macro_rules! impl_nonzero_checked {
-    ($($nz:ty => $raw:ty),* $(,)?) => {
-        $(
-            // SAFETY: the nonzero type has the same fully initialized bytes as its integer.
-            unsafe impl NoUninit for $nz {}
-            // SAFETY: Option uses the reserved zero representation for None.
-            unsafe impl Zeroable for Option<$nz> {}
-            // SAFETY: the layout matches the integer and the check excludes its only invalid value.
-            unsafe impl CheckedBitPattern for $nz {
-                type Bits = $raw;
-                #[inline]
-                fn is_valid_bit_pattern(bits: &$raw) -> bool {
-                    *bits != 0
-                }
-            }
-        )*
-    };
-}
-
-impl_nonzero_checked!(
-    NonZeroU8 => u8,
-    NonZeroU16 => u16,
-    NonZeroU32 => u32,
-    NonZeroU64 => u64,
-    NonZeroU128 => u128,
-    NonZeroUsize => usize,
-    NonZeroI8 => i8,
-    NonZeroI16 => i16,
-    NonZeroI32 => i32,
-    NonZeroI64 => i64,
-    NonZeroI128 => i128,
-    NonZeroIsize => isize,
-);
 
 // -------------------------------------------------------------------------------------------------
 // Compile-time field and layout checks for impl_pod!

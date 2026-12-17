@@ -315,8 +315,8 @@ impl<'a> Bump<'a> {
 }
 
 /// A one-word, `Copy` handle to a bump arena borrowed for `'a`. [`Arena::put`] returns a
-/// reference tied to that borrow. [`crate::FrameBytes::with_in`] uses the handle to grow
-/// a byte buffer during a write.
+/// reference tied to that borrow. [`crate::BucketBuilder`] uses the handle to grow
+/// its scratch buffer while staging items.
 ///
 /// # Why the brand is the borrow's lifetime
 ///
@@ -606,8 +606,7 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     }
 
     /// Stops with `failure`, naming this arena when it says why it was full
-    /// ([`crate::alloc_ref::Describe::refusal`]): the panic of every infallible arena method,
-    /// for arena containers outside this crate (blaze-hash's `FrameMap`).
+    /// ([`crate::alloc_ref::Describe::refusal`]).
     #[cold]
     #[inline(never)]
     #[track_caller]

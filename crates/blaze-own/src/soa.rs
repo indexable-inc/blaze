@@ -3,8 +3,8 @@
 //!
 //! [`Soa<C, A>`] is the vector over a tuple `C` of up to [`MOST_FIELDS`] field types; the
 //! [`soa!`] macro names it: a row struct, the vector, a row of references and one slice
-//! accessor per field, every one of them safe code over [`Soa`]. All the unsafe code is here,
-//! once, for every row type.
+//! accessor per field. Reflected rows can use [`SoaSlab`] directly with any number of
+//! [`Field`] descriptors in declaration order.
 //!
 //! ```ignore
 //! soa! {
@@ -25,8 +25,8 @@
 //! the columns one after another, ordered by alignment from most to least (ties in declaration
 //! order), so each column starts aligned with no padding anywhere (every size is a multiple of
 //! its alignment, and alignments are powers of two). A column's start is its prefix (the sizes
-//! of the fields before it in that order) times `n`; the starts are kept, recomputed only when
-//! the block moves. Fields sized 0 take no bytes; a row of only such fields never allocates.
+//! of the fields before it in that order) times `n`. Fields sized 0 take no bytes; a row of
+//! only such fields never allocates.
 //!
 //! Growth doubles: a new block, each column copied to its new start, the old block freed, so
 //! growing moves every column.
@@ -41,6 +41,7 @@
 //!
 //! Not here yet: `extend`, `drain`.
 
+pub use crate::raw_soa::SoaSlab;
 pub use core::alloc::Allocator;
 use core::{
     alloc::Layout,
@@ -60,7 +61,7 @@ use crate::{
     vec::{Refused, Vec, out_of_bounds},
 };
 
-/// The most fields a row may have.
+/// Maximum arity of the sealed tuple adapter. [`SoaSlab`] has no arity limit.
 pub const MOST_FIELDS: usize = 12;
 
 /// A field's size and alignment.
@@ -71,45 +72,70 @@ pub struct Field {
 }
 
 impl Field {
+    /// The element stride must be a multiple of its power-of-two alignment.
+    pub const fn new(size: usize, align: usize) -> Field {
+        Field { size, align }
+    }
+
     pub const fn of<T>() -> Field {
-        Field { size: size_of::<T>(), align: align_of::<T>() }
+        Field::new(size_of::<T>(), align_of::<T>())
     }
 }
 
-/// Each field's prefix: the sizes of the fields laid out before it (more aligned, or as aligned
-/// and declared earlier).
-const fn prefix_of(fields: &[Field]) -> [usize; MOST_FIELDS] {
-    assert!(fields.len() <= MOST_FIELDS, "a struct-of-arrays row has at most MOST_FIELDS fields");
-    let mut prefix = [0; MOST_FIELDS];
+/// Bytes per row before `field` in descending alignment order, breaking ties by
+/// declaration order. Requires `field < fields.len()`. Saturates on overflow.
+pub const fn col_prefix(fields: &[Field], field: usize) -> usize {
+    let align = fields[field].align;
+    let mut sum = 0usize;
     let mut i = 0;
     while i < fields.len() {
-        let mut sum = 0;
-        let mut j = 0;
-        while j < fields.len() {
-            let more = fields[j].align > fields[i].align;
-            let same_earlier = fields[j].align == fields[i].align && j < i;
-            if more || same_earlier {
-                sum += fields[j].size;
-            }
-            j += 1;
+        let f = fields[i];
+        if f.align > align || (f.align == align && i < field) {
+            sum = sum.saturating_add(f.size);
         }
-        prefix[i] = sum;
-        i += 1;
-    }
-    prefix
-}
-
-const fn row_size(fields: &[Field]) -> usize {
-    let mut sum = 0;
-    let mut i = 0;
-    while i < fields.len() {
-        sum += fields[i].size;
         i += 1;
     }
     sum
 }
 
-const fn row_align(fields: &[Field]) -> usize {
+/// Cache all prefixes at compile time for the fixed-arity tuple adapter.
+const fn prefix_of(fields: &[Field]) -> [usize; MOST_FIELDS] {
+    assert!(fields.len() <= MOST_FIELDS, "a struct-of-arrays row has at most MOST_FIELDS fields");
+    let mut prefix = [0; MOST_FIELDS];
+    let mut i = 0;
+    while i < fields.len() {
+        prefix[i] = col_prefix(fields, i);
+        i += 1;
+    }
+    prefix
+}
+
+/// Packed byte count, rejecting overflow, invalid alignments and unaligned strides.
+pub const fn checked_row_size(fields: &[Field]) -> Option<usize> {
+    let mut sum = 0usize;
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        if !f.align.is_power_of_two() || f.size % f.align != 0 {
+            return None;
+        }
+        let Some(next) = sum.checked_add(f.size) else { return None };
+        sum = next;
+        i += 1;
+    }
+    Some(sum)
+}
+
+/// Packed byte count per row, or `usize::MAX` for invalid or overflowing rows.
+pub const fn row_size(fields: &[Field]) -> usize {
+    match checked_row_size(fields) {
+        Some(bytes) => bytes,
+        None => usize::MAX,
+    }
+}
+
+/// Maximum alignment, including zero-sized fields. Empty rows have alignment one.
+pub const fn row_align(fields: &[Field]) -> usize {
     let mut most = 1;
     let mut i = 0;
     while i < fields.len() {
@@ -121,7 +147,8 @@ const fn row_align(fields: &[Field]) -> usize {
     most
 }
 
-const fn most_size(fields: &[Field]) -> usize {
+/// Largest field stride, or zero for an empty row.
+pub const fn most_size(fields: &[Field]) -> usize {
     let mut most = 0;
     let mut i = 0;
     while i < fields.len() {
@@ -162,6 +189,14 @@ pub struct Cols {
 }
 
 impl Cols {
+    #[inline]
+    fn start(&self, field: usize) -> *mut u8 {
+        let Some(&start) = self.starts.get(field) else {
+            out_of_bounds("Cols::start", field, MOST_FIELDS);
+        };
+        start
+    }
+
     /// Row `row` of column `field`, as a `T`.
     ///
     /// # Safety
@@ -171,12 +206,9 @@ impl Cols {
     /// sentinel permits a zero offset and an empty slice.
     #[inline]
     unsafe fn at<T>(self, field: usize, row: usize) -> *mut T {
-        let Some(&start) = self.starts.get(field) else {
-            out_of_bounds("Cols::at", field, MOST_FIELDS);
-        };
         // SAFETY: a nonzero byte offset stays within the slab or one past it.
         // Zero offsets, including every ZST offset, need no allocation.
-        unsafe { start.cast::<T>().add(row) }
+        unsafe { self.start(field).cast::<T>().add(row) }
     }
 }
 
@@ -363,34 +395,78 @@ unsafe fn permute_one<T>(column: *mut T, order: &[usize], scratch: *mut T) {
 ///
 /// # Safety
 ///
-/// Both ranges are below the capacity of the block `cols` is in; the source holds values, which
-/// the caller then counts at the destination.
+/// Both ranges fit in the exclusively held columns of `C`. Retire overwritten
+/// values and transfer ownership of initialized source rows to the destination.
 pub(crate) unsafe fn shift<C: Columns>(cols: Cols, from: usize, to: usize, rows: usize) {
+    // SAFETY: cached starts are in declaration order. Both ranges satisfy the
+    // caller's contract for every column.
+    unsafe { shift_columns(C::FIELDS, |field| cols.start(field), from, to, rows) };
+}
+
+/// # Safety
+/// For each nonzero field, `start` must yield its exclusive column base without
+/// unwinding. Both ranges must fit, with initialized source rows. Retire overwritten
+/// values and treat the source as moved to the destination.
+#[inline]
+pub(crate) unsafe fn shift_columns(
+    fields: &[Field],
+    start: impl Fn(usize) -> *mut u8,
+    from: usize,
+    to: usize,
+    rows: usize,
+) {
     if rows == 0 {
         return;
     }
-    for (info, &start) in C::FIELDS.iter().zip(cols.starts.iter()) {
+    for (field, info) in fields.iter().enumerate() {
         if info.size == 0 {
             continue;
         }
+        let start = start(field);
         // SAFETY: `rows > 0` and `info.size > 0`, so both ranges are in the live column (the
         // caller's promise); `copy` allows the overlap.
         unsafe { ptr::copy(start.add(from * info.size), start.add(to * info.size), rows * info.size) };
     }
 }
 
-/// Dangling non-null base pointer aligned to `C::ALIGN`, used for empty or ZST-only SoA slabs.
-#[inline(always)]
-pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
-    // The sealed tuple type is at least as aligned as each of its fields.
-    NonNull::<C>::dangling().cast()
+/// Aligned sentinel for empty slabs and zero-sized columns.
+pub const fn dangling_slab(fields: &[Field]) -> NonNull<u8> {
+    // SAFETY: row_align starts at one, even for empty or malformed descriptors.
+    unsafe { NonNull::new_unchecked(ptr::without_provenance_mut::<u8>(row_align(fields))) }
 }
 
-/// Single-slab [`Layout`] for `cap` rows of `C`, or `None` on size/layout overflow.
 #[inline(always)]
-pub(crate) fn layout_for<C: Columns>(cap: usize) -> Option<Layout> {
-    let size = C::ROW_SIZE.checked_mul(cap)?;
-    Layout::from_size_align(size, C::ALIGN).ok()
+pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
+    dangling_slab(C::FIELDS)
+}
+
+/// A valid zero-byte layout still defines column offsets, but needs no allocation.
+const fn checked_layout(fields: &[Field], capacity: usize) -> Option<Layout> {
+    let Some(size) = checked_row_size(fields) else { return None };
+    let Some(bytes) = size.checked_mul(capacity) else { return None };
+    match Layout::from_size_align(bytes, row_align(fields)) {
+        Ok(layout) => Some(layout),
+        Err(_) => None,
+    }
+}
+
+/// Single allocation for all columns, or `None` for no bytes, bad strides or overflow.
+pub const fn slab_layout(fields: &[Field], capacity: usize) -> Option<Layout> {
+    let Some(layout) = checked_layout(fields, capacity) else { return None };
+    if layout.size() == 0 { None } else { Some(layout) }
+}
+
+/// Physical byte offset, or `None` for an invalid column or unrepresentable layout.
+pub const fn col_offset(fields: &[Field], capacity: usize, field: usize) -> Option<usize> {
+    if field >= fields.len() || checked_layout(fields, capacity).is_none() {
+        return None;
+    }
+    col_prefix(fields, field).checked_mul(capacity)
+}
+
+#[inline(always)]
+pub(crate) const fn layout_for<C: Columns>(cap: usize) -> Option<Layout> {
+    slab_layout(C::FIELDS, cap)
 }
 
 /// A permutation moves one column at a time through this scratch allocation.
@@ -400,27 +476,49 @@ pub(crate) fn scratch_layout<C: Columns>(len: usize) -> Layout {
     Layout::from_size_align(bytes, C::ALIGN).unwrap_or_else(|_| fail(overflow))
 }
 
-/// Clamp speculative growth to the largest layout, keeping oversized requests
-/// intact for `layout_for` to reject. Growing by one near this limit copies every row per push.
+/// Double capacity with a four-row minimum. Clamp speculative growth to the byte
+/// limit while preserving oversized requests for [`slab_layout`] to reject.
+pub const fn growth_capacity_for(row_size: usize, current: usize, needed: usize) -> usize {
+    growth_capacity_aligned(row_size, 1, current, needed)
+}
+
+/// Layout also requires the size rounded up to slab alignment to fit in isize.
+pub(crate) const fn growth_capacity_aligned(
+    row_size: usize,
+    align: usize,
+    current: usize,
+    needed: usize,
+) -> usize {
+    let max_bytes = crate::error::MOST_COUNT & !(align - 1);
+    let max_rows = if row_size == 0 { usize::MAX } else { max_bytes / row_size };
+    let doubled = current.saturating_mul(2);
+    let target = if doubled < 4 { 4 } else { doubled };
+    let capped = if target > max_rows { max_rows } else { target };
+    if capped < needed { needed } else { capped }
+}
+
 #[inline]
 pub(crate) fn growth_capacity<C: Columns>(cap: usize, needed: usize) -> usize {
-    let max_bytes = crate::error::MOST_COUNT & !(C::ALIGN - 1);
-    let max_rows = if C::ROW_SIZE == 0 { usize::MAX } else { max_bytes / C::ROW_SIZE };
-    cap.saturating_mul(2).max(4).min(max_rows).max(needed)
+    growth_capacity_aligned(C::ROW_SIZE, C::ALIGN, cap, needed)
 }
 
 /// Start pointer of column `field` inside a slab at `base` of capacity `cap`.
 #[inline(always)]
 pub(crate) fn col_start_in<C: Columns>(base: NonNull<u8>, cap: usize, field: usize) -> *mut u8 {
+    let Some(&prefix) = C::PREFIX.get(field) else {
+        out_of_bounds("Soa::col_start_in", field, MOST_FIELDS);
+    };
+    column_start(base, cap, prefix)
+}
+
+#[inline(always)]
+pub(crate) fn column_start(base: NonNull<u8>, cap: usize, prefix: usize) -> *mut u8 {
     // Every preceding field has at least this alignment, so its size and hence
     // the entire prefix are multiples of this alignment. Offset the slab pointer
     // directly to preserve its provenance across all disjoint columns.
     // A row of fields sized 0 has every prefix 0, so its capacity of `usize::MAX` / `u32::MAX`
     // multiplies to 0; otherwise `prefix * cap <= row_size * cap`, the block's size.
-    let Some(&offset) = C::PREFIX.get(field) else {
-        out_of_bounds("Soa::col_start_in", field, MOST_FIELDS);
-    };
-    base.as_ptr().wrapping_add(offset.wrapping_mul(cap))
+    base.as_ptr().wrapping_add(prefix.wrapping_mul(cap))
 }
 
 /// Computes all column start pointers for a slab at `base` of capacity `cap`.
@@ -800,7 +898,11 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         let additional = new_cap - self.len;
         let overflow = AllocFailure::CapacityOverflow { what, len: self.len, additional };
         let layout = Soa::<C, A>::layout(new_cap).ok_or(overflow)?;
-        let old = Soa::<C, A>::layout(self.cap).ok_or(overflow)?;
+        let old = if self.cap == 0 {
+            None
+        } else {
+            Some(Soa::<C, A>::layout(self.cap).ok_or(overflow)?)
+        };
         let block = self.alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
         let base = block.cast::<u8>();
         if self.len != 0 {
@@ -825,10 +927,10 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
             }
         }
         // All rows now belong to the new block, even if freeing the old one unwinds.
-        let (old_base, old_cap) = (self.base, self.cap);
+        let old_base = self.base;
         self.base = base;
         self.cap = new_cap;
-        if old_cap != 0 {
+        if let Some(old) = old {
             // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
             unsafe { self.alloc.deallocate(old_base, old) };
             #[cfg(test)]
@@ -2371,6 +2473,101 @@ mod tests {
     use super::*;
     use crate::{Inline, testing::Counting};
 
+    #[test]
+    fn reflected_slab_packs_and_moves_more_than_twelve_columns() {
+        const BYTE: Field = Field::new(1, 1);
+        const FIELDS: &[Field] = &[
+            BYTE, Field::of::<u64>(), Field::of::<[u64; 0]>(), Field::of::<u16>(),
+            BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, Field::of::<u64>(),
+        ];
+        const EMPTY: SoaSlab = SoaSlab::new(FIELDS);
+        assert_eq!(size_of::<SoaSlab>(), size_of::<NonNull<u8>>() + 8);
+        assert_eq!(row_size(FIELDS), 27);
+        assert_eq!(row_align(FIELDS), align_of::<u64>());
+        assert_eq!(most_size(FIELDS), 8);
+        assert_eq!(col_prefix(FIELDS, 12), 8);
+        assert_eq!(col_prefix(FIELDS, 0), 18);
+        assert_eq!(col_offset(FIELDS, 3, 11), Some(78));
+        assert_eq!(col_offset(FIELDS, 3, 13), None);
+        assert_eq!(slab_layout(FIELDS, 3).map(|layout| layout.size()), Some(81));
+        assert_eq!(slab_layout(FIELDS, 0), None);
+        assert_eq!(slab_layout(FIELDS, usize::MAX), None);
+        assert_eq!(slab_layout(&[Field::new(usize::MAX, 1), BYTE], 1), None);
+
+        let counting = Counting::new(crate::testing::TestHeap);
+        let alloc = crate::testing::FailAt::never(&counting);
+        let mut slab = EMPTY;
+        assert!(slab.is_empty());
+        assert!(slab.needs_to_grow(3));
+        // SAFETY: the schema and allocator stay fixed. All fields accept zero bits
+        // and are Copy. Initialize the entire slab before publishing three rows.
+        unsafe {
+            assert_eq!(slab.try_grow_in(&alloc, FIELDS, 3, true), Ok(()));
+            assert_eq!(slab.capacity(), 3);
+            slab.base().as_ptr().write_bytes(0, row_size(FIELDS) * slab.capacity());
+            slab.set_len(3);
+            slab.col_slice_mut::<u8>(FIELDS, 0).copy_from_slice(&[1, 2, 3]);
+            slab.col_slice_mut::<u64>(FIELDS, 12).copy_from_slice(&[10, 20, 30]);
+            let old = slab.base();
+            alloc.fail_at(alloc.seen());
+            assert!(matches!(
+                slab.try_grow_in(&alloc, FIELDS, 1, false),
+                Err(AllocFailure::Refused { .. })
+            ));
+            assert_eq!(slab.base(), old);
+            assert_eq!(slab.capacity(), 3);
+            assert_eq!(slab.try_grow_in(&alloc, FIELDS, 1, false), Ok(()));
+            assert_eq!(slab.capacity(), growth_capacity_for(27, 3, 4));
+            slab.shift_all(FIELDS, 1, 0, 2);
+            slab.set_len(2);
+            alloc.fail_at(alloc.seen());
+            assert!(matches!(
+                slab.try_shrink_to_in(&alloc, FIELDS, 0),
+                Err(AllocFailure::Refused { .. })
+            ));
+            assert_eq!(slab.len(), 2);
+            assert_eq!(slab.try_shrink_to_in(&alloc, FIELDS, 0), Ok(()));
+            assert_eq!(slab.capacity(), 2);
+            assert_eq!(slab.col_slice::<u8>(FIELDS, 0), &[2, 3]);
+            assert_eq!(slab.col_slice::<u64>(FIELDS, 1), &[0, 0]);
+            assert_eq!(slab.col_slice::<u64>(FIELDS, 12), &[20, 30]);
+            assert_eq!(slab.col_slice::<[u64; 0]>(FIELDS, 2).len(), 2);
+            assert_eq!(counting.live(), 1);
+            slab.set_len(0);
+            slab.free_slab_in(&alloc, FIELDS);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn aligned_zst_slab_never_allocates() {
+        const FIELDS: &[Field] = &[Field::of::<[u64; 0]>()];
+        let counting = Counting::new(crate::testing::TestHeap);
+        let erased = crate::Erased::new(&counting);
+        let mut slab = SoaSlab::new(FIELDS);
+        assert_eq!(slab.base(), dangling_slab(FIELDS));
+        assert_eq!((slab.col_ptr(FIELDS, 0) as usize) % align_of::<[u64; 0]>(), 0);
+        assert_eq!(slab_layout(FIELDS, 4), None);
+        with alloc = erased.handle() {
+            // SAFETY: [u64; 0] is inhabited, needs no writes or drops, and every
+            // operation uses the same allocator and schema.
+            unsafe {
+                assert_eq!(slab.try_grow(FIELDS, 4, false), Ok(()));
+                slab.set_len(4);
+                assert_eq!(slab.col_slice::<[u64; 0]>(FIELDS, 0).len(), 4);
+                assert!(matches!(
+                    slab.try_grow(FIELDS, usize::MAX, true),
+                    Err(AllocFailure::CapacityOverflow { .. })
+                ));
+                slab.set_len(0);
+                assert_eq!(slab.try_shrink_to(FIELDS, 0), Ok(()));
+                slab.free_slab(FIELDS);
+            }
+        }
+        assert_eq!(counting.allocations(), 0);
+        counting.assert_empty();
+    }
+
     soa! {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct Entry, Entries, EntryRef {
@@ -2579,67 +2776,57 @@ mod tests {
     }
 
     #[test]
-    fn soa_macro_binds_directly_in_with_soa_cols_with_bit_col() {
+    fn named_tables_bind_directly_with_bit_col() {
+        use crate::indexed_soa::{BindCol, LenMismatch, with_shared_len};
         let inline = Inline::<2048>::new();
         let erased = crate::Erased::new(&inline);
         let arena = crate::Arena::of_frame(&erased);
         let mut entries = Entries::from_elem_in(Entry { big: 10, tag: 2, unit: () }, 5, &inline);
         let mut active = with alloc = arena.alloc() { crate::cap::BitCol::from_elem(false, 5) };
 
-        let updated = with_soa_cols!(
-            |len|
-            mut es = &mut entries,
-            mut act = &mut active
-            => {
-                let (mut bigs, mut tags, _units) = es.columns_mut();
-                for i in len.iter() {
-                    let is_odd = (i.raw() & 1) == 1;
-                    act.set(i, is_odd);
-                    if act.get(i) {
-                        bigs[i] += u64::from(i.raw());
-                        tags[i] = u8::try_from(i.raw()).unwrap_or(0);
-                    }
+        let updated: Result<usize, LenMismatch> = with_shared_len(entries.len(), |len| {
+            let mut es = (&mut entries).bind_to(len)?;
+            let mut act = (&mut active).bind_to(len)?;
+            let (mut bigs, mut tags, _units) = es.columns_mut();
+            for (tag, i) in (0u8..).zip(len.iter()) {
+                act.set(i, (i.raw() & 1) == 1);
+                if act.get(i) {
+                    bigs[i] += u64::from(i.raw());
+                    tags[i] = tag;
                 }
-                len.len()
             }
-        );
+            Ok(len.len())
+        });
         assert_eq!(updated, Ok(5));
         assert_eq!(entries.bigs(), &[10, 11, 10, 13, 10]);
         assert_eq!(entries.tags(), &[2, 1, 2, 3, 2]);
 
-        let active_sum = with_soa_cols!(
-            |len|
-            es = &entries,
-            act = &active
-            => {
-                let (bigs, tags, _units) = es.columns();
-                let mut sum = 0u64;
-                for i in act.iter_ones() {
-                    sum += bigs[i] + u64::from(tags[i]);
-                }
-                let _ = len;
-                sum
+        let active_sum: Result<u64, LenMismatch> = with_shared_len(entries.len(), |len| {
+            let es = (&entries).bind_to(len)?;
+            let act = (&active).bind_to(len)?;
+            let (bigs, tags, _units) = es.columns();
+            let mut sum = 0u64;
+            for i in act.iter_ones() {
+                sum += bigs[i] + u64::from(tags[i]);
             }
-        );
+            Ok(sum)
+        });
         // Active rows: 1 (11 + 1 = 12) and 3 (13 + 3 = 16) => 28.
         assert_eq!(active_sum, Ok(28));
         crate::DropWith::drop_with(active, arena);
 
-        // Lifetime-parameterized `soa!` also binds directly in `with_soa_cols!`.
+        // Lifetime-parameterized tables implement BindCol too.
         let mut named = Nameds::from_elem_in(Named { name: "x", weight: 5 }, 3, &inline);
-        let total_w = with_soa_cols!(
-            |len|
-            mut ns = &mut named
-            => {
-                let (_names, mut weights) = ns.columns_mut();
-                let mut acc = 0u32;
-                for i in len.iter() {
-                    weights[i] += i.raw();
-                    acc += weights[i];
-                }
-                acc
+        let total_w: Result<u32, LenMismatch> = with_shared_len(named.len(), |len| {
+            let mut ns = (&mut named).bind_to(len)?;
+            let (_names, mut weights) = ns.columns_mut();
+            let mut acc = 0u32;
+            for i in len.iter() {
+                weights[i] += i.raw();
+                acc += weights[i];
             }
-        );
+            Ok(acc)
+        });
         assert_eq!(total_w, Ok(5 + 6 + 7));
         assert_eq!(named.weights(), &[5, 6, 7]);
     }

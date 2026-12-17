@@ -689,7 +689,6 @@ impl<A: Allocator> Clone for ThinStr<A> {
 }
 
 impl_str_traits!(A, B: Allocator, ThinStr<A>, ThinStr<B>);
-impl_str_fmt!(A: Allocator, ThinStr<A>);
 
 #[cfg(test)]
 mod tests {

@@ -1299,7 +1299,6 @@ impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
 impl_container_drop!([T, I: LenIdx] VecIdx<T, I>);
 
 impl_vec_slice_traits!(LenIdx, VecIdx<T, I>, VecIdx<U, J>);
-impl_vec_index!(VecIdx<T, I>);
 
 /// The scoped counterpart of [`VecIdx`]. Its invariant brand binds every allocation,
 /// growth and release to one [`BrandedAlloc::scope`]. No allocator is stored.
@@ -1504,7 +1503,6 @@ impl<I: LenIdx> StringIdx<I> {
 
 impl_field_drop!([I: LenIdx] StringIdx<I>, bytes);
 impl_str_traits!(I, J: LenIdx, StringIdx<I>, StringIdx<J>);
-impl_str_fmt!(I: LenIdx, StringIdx<I>);
 
 impl<I: LenIdx> DerefMut for StringIdx<I> {
     #[inline]
@@ -2012,10 +2010,12 @@ impl_container_drop!([T] RawBuf<T>);
 // Soa<C> — zero-stored-allocator struct-of-arrays vector (16 B on 64-bit)
 // =================================================================================================
 
+pub use crate::soa::SoaSlab;
+
 /// Zero-stored-allocator capability-threaded struct-of-arrays vector (**16 B** on 64-bit,
 /// `Option<Soa<C>>` = **16 B**).
 ///
-/// `crate::raw_soa::RawSoa` owns the single-slab column layout, growth and teardown.
+/// The tuple owner handles element drops and delegates storage to [`SoaSlab`].
 #[blaze::linear]
 pub struct Soa<C: Columns> {
     pub(crate) raw: RawSoa<C>,
@@ -2065,14 +2065,15 @@ impl<C: Columns> Soa<C> {
     where
         C: Copy,
     {
-        let count = RawSoa::<C>::checked_len(len)?;
         let mut soa = Self::try_with_capacity(len)?;
         if len != 0 {
             let cols = soa.raw.cols();
             // SAFETY: each column has len vacant aligned slots. The sealed tuple
             // fill copies fields directly without invoking user Clone code.
-            unsafe { C::fill(row, cols, 0, len) };
-            soa.raw.len = count;
+            unsafe {
+                C::fill(row, cols, 0, len);
+                soa.raw.slab.set_len(len);
+            }
         }
         Ok(soa)
     }
@@ -2151,13 +2152,13 @@ impl<C: Columns> Soa<C> {
     /// Appends `row`, returning `Err(Refused { value, why })` if growing fails.
     #[inline]
     pub fn try_push(&mut self, row: C) -> Result<(), Refused<C>> using alloc: Alloc<'_> {
-        if self.raw.len == self.raw.cap {
+        if self.raw.needs_to_grow(1) {
             // SAFETY: `using alloc` matches `self`'s owning allocator.
             if let Err(why) = unsafe { self.raw.try_grow_in(&alloc, 1, false) } {
                 return Err(Refused { value: row, why });
             }
         }
-        // SAFETY: `self.raw.len < self.raw.cap`.
+        // SAFETY: the slab has a vacant row.
         unsafe { self.raw.push_unchecked(row) };
         Ok(())
     }
@@ -2179,7 +2180,7 @@ impl<C: Columns> Soa<C> {
         if index > self.raw.len() {
             out_of_bounds("cap::Soa::insert_shift", index, self.raw.len());
         }
-        if self.raw.len == self.raw.cap {
+        if self.raw.needs_to_grow(1) {
             // SAFETY: `using alloc` matches `self`'s owning allocator.
             if let Err(why) = unsafe { self.raw.try_grow_in(&alloc, 1, false) } {
                 return Err(Refused { value: row, why });

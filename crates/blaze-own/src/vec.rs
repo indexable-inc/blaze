@@ -933,26 +933,6 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
 
 impl_vec_slice_traits!(Allocator, Vec<T, I>, Vec<U, J>);
 
-impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
-    type Output = I::Output;
-
-    #[inline]
-    #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-    #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
-    fn index(&self, index: I) -> &I::Output {
-        Index::index(self.as_slice(), index)
-    }
-}
-
-impl<T, I: SliceIndex<[T]>, A: Allocator> IndexMut<I> for Vec<T, A> {
-    #[inline]
-    #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-    #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
-    fn index_mut(&mut self, index: I) -> &mut I::Output {
-        IndexMut::index_mut(self.as_mut_slice(), index)
-    }
-}
-
 impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
     /// Allocates from the collection's own allocator: prefer `clone_in`.
     fn clone(&self) -> Vec<T, A> {

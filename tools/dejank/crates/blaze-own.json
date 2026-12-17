@@ -129,6 +129,56 @@
   ],
   "open": [
     {
+      "severity": "P1",
+      "summary": "H500. Migrate 26 external blaze_own::soa! invocations in 15 files to bstd::soa::Soa<T> over blaze_own::soa::SoaSlab.",
+      "blocked_by": "Move reflected field access and element teardown to fields_of::<T>() and inline for in bstd. Preserve CapCopyRows and the unmanaged arm until their callers migrate. Remove soa! after both forms and the internal tests migrate.",
+      "external_callers": {
+        "plain": {
+          "crates/blaze-ladder/src/body_ids.rs": 1,
+          "crates/blaze-ladder/src/front2/program/lazy/mod.rs": 1,
+          "crates/blaze-std/src/tests/forms.rs": 1
+        },
+        "unmanaged": {
+          "crates/blaze-abi/src/abi.rs": 1,
+          "crates/blaze-cfg-layout/src/layout.rs": 2,
+          "crates/blaze-emit/src/opt/misel.rs": 4,
+          "crates/blaze-emit/src/opt/x86_64.rs": 2,
+          "crates/blaze-lir/src/simplify/sched.rs": 2,
+          "crates/blaze-lir/src/simplify/value_info.rs": 4,
+          "crates/blaze-ra/src/mra.rs": 3,
+          "crates/blaze-run/src/parent.rs": 1,
+          "crates/blaze-run/src/registry.rs": 1,
+          "crates/blaze-run/src/slots.rs": 1,
+          "crates/blaze-run/src/tier.rs": 1,
+          "crates/blaze-toml/src/doc.rs": 1
+        }
+      },
+      "count_basis": "Repository-wide rg of Rust invocations outside the defining crate, including tests and imported macros. Excludes comments, documentation and macro definitions. The first token inside soa! distinguishes 3 plain calls from 23 unmanaged calls."
+    },
+    {
+      "severity": "P2",
+      "summary": "H500. Remaining macro_rules! definitions in crates/blaze-own/src and the separate blaze-sim plants! migration.",
+      "exported": ["enum_from", "format_in", "format_into", "impl_pod", "soa", "vec_in"],
+      "internal": {
+        "btree.rs": ["btree_entries", "btree_lookup", "btree_projection", "btree_range", "btree_views", "copy_tree_handle"],
+        "byte_cursor.rs": ["endian_writers"],
+        "cap.rs": ["impl_container_drop", "impl_field_drop", "impl_shared_value_traits"],
+        "indexed_soa.rs": ["branded_tuple_columns", "impl_bind_col"],
+        "macros.rs": ["impl_owner_traits", "impl_str_traits", "impl_vec_ref_iter", "impl_vec_slice_traits", "utf8_buffer_methods"],
+        "packed.rs": ["pack_int"],
+        "pod.rs": ["impl_primitive_pod"],
+        "soa.rs": ["tuple_columns"],
+        "vec.rs": ["impl_vec_iter"]
+      },
+      "plants": {
+        "definition": "crates/blaze-sim/src/control.rs",
+        "external_invocations": 113,
+        "external_files": 75,
+        "blaze_own_invocations": {"crates/blaze-own/src/tests/heap4.rs": 1}
+      },
+      "blocked_by": "All six exports have external consumers. Internal generators emit repeated implementations, tuple arities or named methods. Migrate the 113 plants! calls outside blaze-sim together with its internal controls."
+    },
+    {
       "severity": "P0",
       "summary": "H434. Unbranded cap containers cannot prove storage liveness or allocator identity during growth and teardown.",
       "files": [
@@ -562,14 +612,6 @@
     },
     {
       "severity": "P2",
-      "summary": "H434. FrameBytes appears 4 times in 1 external file.",
-      "files": [
-        "crates/blaze-format/src/cursor/frame.rs"
-      ],
-      "blocked_by": "Preserve the cursor Bytes implementation."
-    },
-    {
-      "severity": "P2",
       "summary": "H434. ArchetypeHandle has 7 calls in 1 C harness.",
       "files": [
         "tools/mblaze/tests/stage1_live_harness.c"
@@ -695,6 +737,7 @@
     "H352. Deleted frame_deque.rs and its module, FrameDeque, FrameLists, FrameBitCol, FrameSmallTagCol, UnmanagedSmallTagCol, UnmanagedBuckets, UnmanagedBucketWriter, FrameBuckets, FrameBucketWriter, FrameSortedEntry, OccupiedFrameSortedEntry and VacantFrameSortedEntry. Removed the sorted map entry and try_entry methods. Removed cap::Box::{drop_with_alloc_inner, drop_with_inner}, cap::VecIdx::{drop_with_each_mut, free_with_each_mut, drop_in_bump_each, drop_in_bump_each_mut}, cap::Lists::free_elements_with and cap::Buckets::free_elements_with. BrandedBox retains drop_with_alloc_inner. BucketBuilder uses cap storage and finishes into cap::Buckets. Generated archetype columns use cap::Vec with const new, ambient allocation and guarded teardown. Static review only.",
     "H401. Removed archetypal!, __tag_index, __make_handle, __overflow_variant, impl_zeroable!, impl_transparent!, AArc, AThinArc and AThinStr. Kept the ArchetypeHandle C ABI and round-trip test. Removed UnmanagedLists::{try_open_row, open_row, clear_elements_with, free_elements_with, discard_unfinished_row} and UnmanagedOpenRow::{index, items, try_push, push, finish, Drop}. Appends retain rollback guards. Replaced write_varint! with a generic writer, shared reverse cursor refill checks, checked initialization and B-tree traversal, exercised all Color variants and converted Wrong explicitly. BrandedVec, BrandedVecIdx and BrandedBox remain supported. Static source audit only. No builds, tests or link checks.",
     "H434. Removed VecIdx::{free_with_each, drop_in_bump_fn}, UnmanagedLists and UnmanagedStringIdx. Renamed UnmanagedVecIdx to BrandedVecIdx, made FrameVecIdx internal and removed sorted frame vector conversions. Deleted indexed_string.rs, FrameStringIdx, FrameSink, UnmanagedSink and frame_format! after #4281 and #4283 removed their last external uses. Kept with_soa_cols! for internal tests after #4283 removed its last external use. Removed FrameTexts, frame_flat.rs and texts.rs after #4287, ADeque after #4291 and drop_in_bump_fn after #4296. Kept FrameSoa, FrameCopyRows and the frame arm of soa! for Points in blaze-std tests. Refreshed external callers through #4297 by static source review only.",
-    "H475. Audited cap::* unsafe code for ZSTs, OOM, alignment and panic unwinding. Guarded satisfied requests and ZSTs in RawParts::try_grow_in, RawParts::try_grow_in_bump and RawSoa::try_grow_in. Marked Retain::close unsafe fn and passed raw pointers to BucketWriter::drop_written to avoid overlapping borrows. Tightened SAFETY comments in cap.rs, indexed_vec.rs, raw_soa.rs, soa.rs, brand.rs and buckets.rs. Added tests/cap_soundness for ZSTs, over-aligned values, OOM via every_failure and unwind safety. Permanently deleted BBox, AThinArcSlice, FrameSoa, FrameCopyRows, soa! { frame ... }, UnmanagedBitCol and OnesIter after #4316, #4320 and #4326 removed their last callers. Deleted FrameBox, FrameSortedMap and FrameSortedSet after #4331 removed their last external callers. Static audit only. No local builds or tests ran."
+    "H475. Audited cap::* unsafe code for ZSTs, OOM, alignment and panic unwinding. Guarded satisfied requests and ZSTs in RawParts::try_grow_in, RawParts::try_grow_in_bump and RawSoa::try_grow_in. Marked Retain::close unsafe fn and passed raw pointers to BucketWriter::drop_written to avoid overlapping borrows. Tightened SAFETY comments in cap.rs, indexed_vec.rs, raw_soa.rs, soa.rs, brand.rs and buckets.rs. Added tests/cap_soundness for ZSTs, over-aligned values, OOM via every_failure and unwind safety. Permanently deleted BBox, AThinArcSlice, FrameSoa, FrameCopyRows, soa! { frame ... }, UnmanagedBitCol and OnesIter after #4316, #4320 and #4326 removed their last callers. Deleted FrameBox, FrameSortedMap and FrameSortedSet after #4331 removed their last external callers. Static audit only. No local builds or tests ran.",
+    "H500. After #4358 removed the last caller, deleted FrameBytes, FrameVecIdx, the owned iterator, retention guard and removal plant. BucketBuilder still needs private bump growth. Added macro-free const layout primitives for arbitrary field slices and SoaSlab for allocation, relocation, column access, compaction and teardown. RawSoa delegates storage to SoaSlab. Audited macro_rules! callers and deleted with_soa_cols!, impl_soa_view!, impl_bit_col_view!, impl_vec_index!, impl_str_fmt! and impl_nonzero_checked!. Six exported and 21 internal definitions remain. Kept BindCol, CapCopyRows and both soa! forms pending migration of 3 plain and 23 unmanaged calls. Static source review only, including #4347 and Stage-0 mblaze compatibility. No local builds or tests ran."
   ]
 }
