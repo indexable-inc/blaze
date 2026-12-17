@@ -78,12 +78,8 @@ pub fn write_list_with<A: Allocator, R: AsRef<[u8]>>(
 /// lookup of the same list filed would find.
 pub fn empty_list(base: &ContentId) -> [u8; HEAD] {
     let mut out = [0; HEAD];
-    if let Some((head, rest)) = out.split_first_chunk_mut::<8>() {
-        *head = LAYOUT.to_le_bytes();
-        if let Some((key, _)) = rest.split_first_chunk_mut::<32>() {
-            *key = base.0;
-        }
-    }
+    out[..8].copy_from_slice(&LAYOUT.to_le_bytes());
+    out[8..NOTE_LEN_AT].copy_from_slice(&base.0);
     out
 }
 
@@ -125,12 +121,20 @@ impl fmt::Display for ListError {
 }
 
 fn take(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), ListError> {
-    bytes.split_at_checked(len).ok_or(ListError::Short)
+    if len > bytes.len() {
+        return Err(ListError::Short);
+    }
+    Ok(bytes.split_at(len))
 }
 
 fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), ListError> {
-    let (word, rest) = bytes.split_first_chunk::<4>().ok_or(ListError::Short)?;
-    Ok((u32::from_le_bytes(*word), rest))
+    let (word, rest) = take(bytes, 4)?;
+    Ok((u32::from_le_bytes(word.try_into().map_err(|_| ListError::Short)?), rest))
+}
+
+fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), ListError> {
+    let (len, after) = take_u32(bytes)?;
+    take(after, usize::try_from(len).map_err(|_| ListError::Short)?)
 }
 
 /// A read-list, read in place.
@@ -138,15 +142,15 @@ fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), ListError> {
 pub struct ListRef<'a> {
     note: &'a [u8],
     reads: &'a [u8],
-    count: u32,
+    count: usize,
 }
 
 impl<'a> ListRef<'a> {
     /// The read-list in `bytes`, checked to be of this layout, of `base` and whole. Nothing
     /// is allocated.
     pub fn open(bytes: &'a [u8], base: &ContentId) -> Result<ListRef<'a>, ListError> {
-        let (word, rest) = bytes.split_first_chunk::<8>().ok_or(ListError::Short)?;
-        let word = u64::from_le_bytes(*word);
+        let (word, rest) = take(bytes, 8)?;
+        let word = u64::from_le_bytes(word.try_into().map_err(|_| ListError::Short)?);
         if word != LAYOUT {
             return Err(ListError::Layout(word));
         }
@@ -157,10 +161,13 @@ impl<'a> ListRef<'a> {
         let (note_len, rest) = take_u32(rest)?;
         let (count, rest) = take_u32(rest)?;
         let (note, reads) = take(rest, usize::try_from(note_len).map_err(|_| ListError::Short)?)?;
+        let count = usize::try_from(count).map_err(|_| ListError::Short)?;
+        if count > reads.len() / 4 {
+            return Err(ListError::Short);
+        }
         let mut rest = reads;
         for _ in 0..count {
-            let (len, after) = take_u32(rest)?;
-            (_, rest) = take(after, usize::try_from(len).map_err(|_| ListError::Short)?)?;
+            (_, rest) = take_name(rest)?;
         }
         if !rest.is_empty() {
             return Err(ListError::Trailing);
@@ -174,7 +181,7 @@ impl<'a> ListRef<'a> {
 
     /// How many reads the list names.
     pub fn len(self) -> usize {
-        usize::try_from(self.count).expect("u32 count fits usize")
+        self.count
     }
 
     pub fn is_empty(self) -> bool {
@@ -191,7 +198,7 @@ impl<'a> ListRef<'a> {
 #[derive(Clone, Debug)]
 pub struct Reads<'a> {
     rest: &'a [u8],
-    left: u32,
+    left: usize,
 }
 
 impl<'a> Iterator for Reads<'a> {
@@ -201,16 +208,15 @@ impl<'a> Iterator for Reads<'a> {
         if self.left == 0 {
             return None;
         }
-        let (len, after) = take_u32(self.rest).expect("ListRef validated the read length");
-        let len = usize::try_from(len).expect("ListRef validated the length fits usize");
-        let (name, rest) = take(after, len).expect("ListRef validated the read name");
+        // ListRef::open already checked every length against these immutable bytes.
+        let Ok((name, rest)) = take_name(self.rest) else { return None };
         self.left -= 1;
         self.rest = rest;
         Some(name)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (usize::try_from(self.left).expect("u32 count fits usize"), Some(usize::try_from(self.left).expect("u32 count fits usize")))
+        (self.left, Some(self.left))
     }
 }
 

@@ -91,6 +91,9 @@ impl<const N: usize> TabBuf<N> {
     pub(crate) fn push_quoted(&mut self, s: &str) {
         self.push_byte(b'"');
         for ch in s.chars() {
+            if self.truncated {
+                return;
+            }
             match ch {
                 '"' => self.push_str("\\\""),
                 '\\' => self.push_str("\\\\"),

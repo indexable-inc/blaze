@@ -405,7 +405,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         let r = s.cursor_r();
-        if s.pages.cell(r, x).wide() == Wide::SpacerTail {
+        if x > 0 && s.pages.cell(r, x).wide() == Wide::SpacerTail {
             s.clear_cells(r, x - 1, x + 1);
         }
         let rem = region.right - x + 1;
@@ -640,14 +640,16 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// HTS.
     pub(super) fn tab_set(&mut self) {
         let x = self.scr().cursor.x;
-        self.tabstops[x] = true;
+        let Some(stop) = self.tabstops.get_mut(x) else { return self.unsupported() };
+        *stop = true;
     }
 
     /// TBC 0: Tabstops.zig `unset` toggles the stop (`^=`), so clearing a column with no stop
     /// sets one: a quirk kept (Tabstops.zig:96).
     pub(super) fn tab_clear_current(&mut self) {
         let x = self.scr().cursor.x;
-        self.tabstops[x] = !self.tabstops[x];
+        let Some(stop) = self.tabstops.get_mut(x) else { return self.unsupported() };
+        *stop = !*stop;
     }
 
     pub(super) fn tab_clear_all(&mut self) {

@@ -65,7 +65,8 @@ pub const VEC_EL0_32_SERROR: u16 = 15;
 
 /// `HVC #imm16` (`1101_0100_000_imm16_00010`): hypervisor call trapping cleanly to EL2/host.
 pub const fn insn_hvc(imm16: u16) -> u32 {
-    let imm = u32::from_le_bytes([imm16.to_le_bytes()[0], imm16.to_le_bytes()[1], 0, 0]);
+    let [lo, hi] = imm16.to_le_bytes();
+    let imm = u32::from_le_bytes([lo, hi, 0, 0]);
     0xD400_0002 | (imm << 5)
 }
 
@@ -179,25 +180,79 @@ pub struct El1BootRegisters {
     pub spsr_el1: u64,
 }
 
+/// Invalid register handoff detected before starting a virtual processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum El1BootError {
+    StubPage,
+    TableRoot,
+    EntryPoint,
+    StackPointer,
+}
+
 impl El1BootRegisters {
-    /// Builds the boot register bundle that drops directly from EL1 trampoline to EL0 `_start`.
-    ///
-    /// The driver must provide a page-aligned 48-bit stub GPA.
+    /// Invalid handoffs yield a deliberately unaligned, out-of-range PC.
+    /// Execution drivers must use [`Self::try_for_el0_entry`] to report the cause.
     pub const fn for_el0_entry(
         stub_gpa: u64,
         ttbr0_el1: u64,
         el0_pc: u64,
         el0_sp: u64,
     ) -> El1BootRegisters {
-        assert!(stub_gpa & !PAGE_GPA_MASK == 0, "EL1 stub must fit one aligned 48-bit page");
-        assert!(ttbr0_el1 & !PAGE_GPA_MASK == 0, "TTBR0_EL1 table root must fit one aligned 48-bit page");
+        match Self::try_for_el0_entry(stub_gpa, ttbr0_el1, el0_pc, el0_sp) {
+            Ok(boot) => boot,
+            Err(_) => Self {
+                pc: u64::MAX,
+                vbar_el1: u64::MAX,
+                mair_el1: 0,
+                tcr_el1: 0,
+                ttbr0_el1: u64::MAX,
+                cpacr_el1: 0,
+                cntkctl_el1: CNTKCTL_EL1_TRAP_EL0_COUNTERS,
+                sctlr_el1: SCTLR_EL1_MMU_ON,
+                sp_el0: 0,
+                elr_el1: u64::MAX,
+                spsr_el1: SPSR_EL1_EL0T,
+            },
+        }
+    }
+
+    /// Validate the 48-bit handoff. The trampoline runs at its identity
+    /// address across the MMU switch and the stack grows down from SP.
+    pub const fn try_for_el0_entry(
+        stub_gpa: u64,
+        ttbr0_el1: u64,
+        el0_pc: u64,
+        el0_sp: u64,
+    ) -> Result<Self, El1BootError> {
+        if stub_gpa & !PAGE_GPA_MASK != 0 {
+            return Err(El1BootError::StubPage);
+        }
+        let Some(pc) = stub_gpa.checked_add(EL1_BOOT_TRAMPOLINE_OFFSET_U64) else {
+            return Err(El1BootError::StubPage);
+        };
+        if ttbr0_el1 & !PAGE_GPA_MASK != 0 || (ttbr0_el1 != 0 && ttbr0_el1 == stub_gpa) {
+            return Err(El1BootError::TableRoot);
+        }
+        if el0_pc >= crate::elf64::LINUX_USER_END || el0_pc & 3 != 0
+            || el0_pc & PAGE_GPA_MASK == stub_gpa
+        {
+            return Err(El1BootError::EntryPoint);
+        }
+        let Some(stack_byte) = el0_sp.checked_sub(1) else {
+            return Err(El1BootError::StackPointer);
+        };
+        if stack_byte >= crate::elf64::LINUX_USER_END || el0_sp & 15 != 0
+            || stack_byte & PAGE_GPA_MASK == stub_gpa
+        {
+            return Err(El1BootError::StackPointer);
+        }
         let sctlr_el1 = if ttbr0_el1 != 0 {
             SCTLR_EL1_MMU_ON
         } else {
             SCTLR_EL1_STAGE2_ONLY
         };
-        El1BootRegisters {
-            pc: stub_gpa + EL1_BOOT_TRAMPOLINE_OFFSET_U64,
+        Ok(El1BootRegisters {
+            pc,
             vbar_el1: stub_gpa,
             mair_el1: MAIR_EL1_DEFAULT,
             tcr_el1: TCR_EL1_4K_48BIT,
@@ -208,7 +263,7 @@ impl El1BootRegisters {
             sp_el0: el0_sp,
             elr_el1: el0_pc,
             spsr_el1: SPSR_EL1_EL0T,
-        }
+        })
     }
 }
 
@@ -217,24 +272,18 @@ pub fn build_el1_stub_page() -> [u8; EL1_STUB_PAGE_SIZE] {
     let mut page = [0u8; EL1_STUB_PAGE_SIZE];
 
     // 1. Populate all 16 vector entries (each 128 bytes): `HVC #slot; ERET; NOP...`
-    for slot in VEC_EL1T_SYNC..=VEC_EL0_32_SERROR {
-        let base = EL1_VECTOR_TABLE_OFFSET + usize::from(slot) * EL1_VECTOR_STRIDE;
-        let hvc = insn_hvc(slot).to_le_bytes();
-        let eret = INSN_ERET.to_le_bytes();
-        page[base..base + 4].copy_from_slice(&hvc);
-        page[base + 4..base + 8].copy_from_slice(&eret);
-        let nop = INSN_NOP.to_le_bytes();
-        let mut off = 8usize;
-        while off < EL1_VECTOR_STRIDE {
-            page[base + off..base + off + 4].copy_from_slice(&nop);
-            off += 4;
+    let slots = page.chunks_exact_mut(EL1_VECTOR_STRIDE);
+    for (slot, vector) in (VEC_EL1T_SYNC..=VEC_EL0_32_SERROR).zip(slots) {
+        let words = [insn_hvc(slot), INSN_ERET].into_iter().chain(core::iter::repeat(INSN_NOP));
+        for (dst, word) in vector.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
         }
     }
 
     // 2. Populate compact EL1 boot trampoline at offset 0x800.
-    for (idx, &word) in EL1_BOOT_TRAMPOLINE_WORDS.iter().enumerate() {
-        let off = EL1_BOOT_TRAMPOLINE_OFFSET + idx * 4;
-        page[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    let boot = page.chunks_exact_mut(4).skip(EL1_BOOT_TRAMPOLINE_OFFSET / 4);
+    for (dst, word) in boot.zip(EL1_BOOT_TRAMPOLINE_WORDS) {
+        dst.copy_from_slice(&word.to_le_bytes());
     }
 
     page
@@ -280,20 +329,20 @@ pub enum GuestTrapCause {
 /// Decodes an AArch64 `ESR_EL1` syndrome register and `FAR_EL1` into a typed [`GuestTrapCause`].
 pub const fn decode_esr_el1(esr_el1: u64, far_el1: u64) -> GuestTrapCause {
     let ec_u64 = (esr_el1 >> 26) & 0x3F;
-    let ec = ec_u64.to_le_bytes()[0];
-    let iss_bytes = (esr_el1 & 0x01FF_FFFF).to_le_bytes();
-    let iss = u32::from_le_bytes([iss_bytes[0], iss_bytes[1], iss_bytes[2], iss_bytes[3]]);
-    let imm16 = u16::from_le_bytes([iss_bytes[0], iss_bytes[1]]);
+    let [ec, ..] = ec_u64.to_le_bytes();
+    let [b0, b1, b2, b3, ..] = (esr_el1 & 0x01FF_FFFF).to_le_bytes();
+    let iss = u32::from_le_bytes([b0, b1, b2, b3]);
+    let imm16 = u16::from_le_bytes([b0, b1]);
 
     match ec {
         EC_SVC_AARCH64 => GuestTrapCause::Syscall { imm16 },
         EC_DATA_ABORT_LOWER_EL => {
             let is_write = ((iss >> 6) & 1) != 0;
-            let dfsc = iss_bytes[0] & 0x3F;
+            let dfsc = b0 & 0x3F;
             GuestTrapCause::DataAbort { far: far_el1, is_write, dfsc }
         }
         EC_INSN_ABORT_LOWER_EL => {
-            let ifsc = iss_bytes[0] & 0x3F;
+            let ifsc = b0 & 0x3F;
             GuestTrapCause::InstructionAbort { far: far_el1, ifsc }
         }
         EC_SYSREG_TRAP => GuestTrapCause::SysRegTrap { iss },

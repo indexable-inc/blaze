@@ -11,6 +11,54 @@ use crate::test_support::{
 };
 
 #[test]
+fn independently_grown_alternate_bounds_damage_and_preserves_lost_pins_on_restore() {
+    let mut t = term(4, 2);
+    let snap = t.snapshot_vt(crate::test_support::heap()).unwrap();
+    t.feed(b"\x1b[?47h");
+    let alt = t.screen_mut();
+    let pin = alt.track_pin(1, 1).unwrap();
+    alt.pages.grow().unwrap();
+    alt.pages.set_rows(3);
+    alt.pages.mark_all_dirty();
+    let mut dirty = StdVec::new();
+    t.take_damage(|y| dirty.push(y));
+    assert_eq!(dirty.as_slice(), &[0, 1]);
+    t.restore_vt_snapshot(&snap).unwrap();
+    assert_eq!(t.active(), Which::Primary);
+    let alt = t.alternate().unwrap();
+    assert_eq!(alt.pin(pin), Some((0, 0)));
+    t.feed(b"ok");
+    assert_eq!(text(&t), "ok");
+}
+
+#[test]
+fn invalid_cursor_refuses_feed_before_moving_or_printing() {
+    let mut t = term(4, 2);
+    t.screen_mut().cursor.x = usize::MAX;
+    assert!(t.snapshot_vt(crate::test_support::heap()).is_err());
+    t.feed(b"\x1bH\x1b[Cx");
+    assert_eq!(t.stats().0.unsupported, 1);
+    t.screen_mut().cursor.x = 0;
+    t.feed(b"ok");
+    assert_eq!(text(&t), "ok");
+}
+
+#[test]
+fn pwd_rejects_oversized_and_nul_paths_without_replacing_directory() {
+    let mut options = crate::test_support::opts(4, 2);
+    options.caps.pwd = 24;
+    let mut t = crate::terminal::Terminal::new_in(options, crate::test_support::heap())
+        .expect("the test heap");
+    t.set_pwd(b"/keep");
+    t.feed(b"\x1b]7;file://localhost/too-long\x07");
+    t.feed(b"\x1b]7;file://localhost/a%00b\x07");
+    t.set_pwd(&[b'x'; 25]);
+    assert_eq!(t.pwd(), b"/keep");
+    assert_eq!(t.stats().0.unsupported, 3);
+    assert!(t.take_effects().is_empty());
+}
+
+#[test]
 fn print_wrap_scroll_cases() {
     run_cases(&[
         Case {

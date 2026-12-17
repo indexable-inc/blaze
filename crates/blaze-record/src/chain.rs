@@ -56,6 +56,7 @@ pub trait Store {
 /// caller opens around it.
 ///
 /// Alone on its cache lines: every thread that looks up through the store adds to it.
+/// Each counter is independent and publishes no store data, so relaxed RMWs suffice.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub struct Tally {
@@ -126,10 +127,11 @@ pub struct Counts {
 impl Counts {
     /// `more` added to these: the counts of two tallies, or of two takes of one.
     pub fn add(&mut self, more: Counts) {
-        self.lookups += more.lookups;
-        self.hits += more.hits;
-        self.lists += more.lists;
-        self.reads += more.reads;
+        // Match the modulo arithmetic of Tally's atomic fetch_add.
+        self.lookups = self.lookups.wrapping_add(more.lookups);
+        self.hits = self.hits.wrapping_add(more.hits);
+        self.lists = self.lists.wrapping_add(more.lists);
+        self.reads = self.reads.wrapping_add(more.reads);
     }
 }
 
@@ -153,9 +155,11 @@ impl Bounds {
     /// so 4096 lists a base before [`Placed::Full`].
     pub const STANDARD: Bounds = Bounds::new(4, 1024);
 
+    /// Zero dimensions or more than u32::MAX slots yield a full, zero-capacity chain.
     pub const fn new(width: u32, generations: u32) -> Bounds {
-        assert!(width >= 1 && generations >= 1, "a chain has a slot and a generation");
-        assert!(width.checked_mul(generations).is_some(), "a chain's slots are counted in u32");
+        if width == 0 || generations == 0 || width.checked_mul(generations).is_none() {
+            return Bounds { width: 0, generations: 0 };
+        }
         Bounds { width, generations }
     }
 
@@ -355,6 +359,9 @@ where
     E: From<Error<S::Error>>,
     V: FnMut(Slot, &[u8], ListRef<'_>) -> Result<Option<T>, E>,
 {
+    if bounds.width == 0 {
+        return Ok(Walked::Passed { lists: 0, full: true });
+    }
     match search(store, bounds, base, 0, &mut visit, lists)? {
         Searched::Hit(found, at) => return Ok(Walked::Found { found, at }),
         Searched::Ended => return Ok(Walked::Passed { lists: *lists, full: false }),
@@ -503,6 +510,9 @@ impl<'a, A: Allocator> Filing<'a, A> {
         store: &S,
         list: &'a [u8],
     ) -> Result<Placed, Error<S::Error>> {
+        if self.bounds.width == 0 {
+            return Ok(Placed::Full);
+        }
         if let Some(placed) = self.place_in(store, 0, list, true)? {
             return Ok(placed);
         }

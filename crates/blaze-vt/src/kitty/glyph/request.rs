@@ -27,6 +27,7 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(max_bytes: usize, alloc: Alloc<'a>) -> Parser<'a> {
+        let max_bytes = max_bytes.min(crate::kitty::apc::Protocol::Glyph.default_max_bytes().0);
         Parser { data: Payload::new(alloc), max_bytes }
     }
 

@@ -209,7 +209,7 @@ impl Incomplete {
     }
 
     fn append(&mut self, other: &Incomplete) -> bool {
-        let col = self.col.expect("a run's start has a column");
+        let Some(col) = self.col else { return false };
         let fits = self.image_id_low == other.image_id_low
             && self.placement_id == other.placement_id
             && other.row.is_none_or(|r| Some(r) == self.row)

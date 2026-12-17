@@ -9,7 +9,9 @@
 use blaze_own::Alloc;
 
 use super::Payload;
-use super::command::{Command, Control, CursorMovement, Display, Message, Quiet, Response};
+use super::command::{
+    Command, Control, CursorMovement, Display, Message, Quiet, Response, Transmission,
+};
 use super::image::{
     DecodePng, FileRead, ImageError, Init, IoFailed, LoadingImage, Media, NeedsIo, Resolved,
 };
@@ -212,7 +214,7 @@ impl<'a> KittyGraphics<'a> {
         self.primary.set_limit(limit, primary, &mut self.generations)?;
         self.alternate.set_limit(limit, alternate, &mut self.generations)?;
         if limit.0 == 0 && self.pending.take().is_some() {
-            self.stats.superseded += 1;
+            self.stats.superseded = self.stats.superseded.saturating_add(1);
         }
         Ok(())
     }
@@ -223,7 +225,7 @@ impl<'a> KittyGraphics<'a> {
         self.alternate.media = media;
         if self.pending.as_ref().is_some_and(|p| !media.allows(p.loading.medium())) {
             self.pending = None;
-            self.stats.superseded += 1;
+            self.stats.superseded = self.stats.superseded.saturating_add(1);
         }
     }
 
@@ -266,7 +268,7 @@ impl<'a> KittyGraphics<'a> {
     fn drop_pending_for(&mut self, which: ScreenKey) {
         if self.pending.as_ref().is_some_and(|p| p.screen == which) {
             self.pending = None;
-            self.stats.superseded += 1;
+            self.stats.superseded = self.stats.superseded.saturating_add(1);
         }
     }
 
@@ -278,17 +280,17 @@ impl<'a> KittyGraphics<'a> {
         screen: &mut impl GraphicsScreen,
     ) -> Outcome {
         if self.pending.take().is_some() {
-            self.stats.superseded += 1;
+            self.stats.superseded = self.stats.superseded.saturating_add(1);
         }
         if !self.storage(which).enabled() {
-            self.stats.disabled += 1;
+            self.stats.disabled = self.stats.disabled.saturating_add(1);
             return Outcome::default();
         }
         let mut quiet = cmd.quiet;
         let mut out = Outcome::default();
         let control = cmd.control;
         let resp = match control {
-            Control::Query(_) => self.query(cmd, which, &mut out),
+            Control::Query(t) => self.query(cmd, t, which, &mut out),
             Control::Display(d) => self.display(d, which, screen, &mut out),
             Control::Delete(d) => {
                 let gens = &mut self.generations;
@@ -299,14 +301,14 @@ impl<'a> KittyGraphics<'a> {
                 s.delete(d, screen, gens);
                 Some(Response::default())
             }
-            Control::Transmit(_) | Control::TransmitAndDisplay(..) => {
+            Control::Transmit(t) | Control::TransmitAndDisplay(t, _) => {
                 if let Some(loading) = self.storage_mut(which).loading.as_mut() {
                     match cmd.quiet {
                         Quiet::No => quiet = loading.quiet,
                         Quiet::Ok | Quiet::Failures => loading.quiet = cmd.quiet,
                     }
                 }
-                self.transmit(cmd, quiet, which, screen, &mut out)
+                self.transmit(cmd, t, quiet, which, screen, &mut out)
             }
             Control::TransmitAnimationFrame(_)
             | Control::ControlAnimation(_)
@@ -385,9 +387,9 @@ impl<'a> KittyGraphics<'a> {
         if send {
             out.reply = Some(resp);
         } else if !resp.empty() {
-            self.stats.quieted += 1;
+            self.stats.quieted = self.stats.quieted.saturating_add(1);
         } else if !resp.ok() {
-            self.stats.idless_errors += 1;
+            self.stats.idless_errors = self.stats.idless_errors.saturating_add(1);
         }
         out
     }
@@ -395,10 +397,10 @@ impl<'a> KittyGraphics<'a> {
     fn query(
         &mut self,
         cmd: Command<'a>,
+        t: Transmission,
         which: ScreenKey,
         out: &mut Outcome,
     ) -> Option<Response> {
-        let Some(t) = cmd.transmission() else { unreachable!("a query has a transmission") };
         if t.image_id == 0 {
             return Some(Response::message(Message::ImageIdRequired));
         }
@@ -437,12 +439,12 @@ impl<'a> KittyGraphics<'a> {
     fn transmit(
         &mut self,
         cmd: Command<'a>,
+        t: Transmission,
         quiet: Quiet,
         which: ScreenKey,
         screen: &mut impl GraphicsScreen,
         out: &mut Outcome,
     ) -> Option<Response> {
-        let Some(t) = cmd.transmission() else { unreachable!("a transmit has a transmission") };
         let mut result = Response {
             id: t.image_id,
             image_number: t.image_number,
@@ -460,7 +462,7 @@ impl<'a> KittyGraphics<'a> {
             result.image_number = image.number;
             result.placement_id = loading.placement_id;
         }
-        match self.load_and_add(&cmd, which, screen) {
+        match self.load_and_add(&cmd, t, which, screen) {
             Load::Done(loaded) => self.transmit_tail(loaded, result, which, screen, out),
             Load::Waits(loading, io) => {
                 let pending = Pending {
@@ -510,20 +512,21 @@ impl<'a> KittyGraphics<'a> {
     fn load_and_add(
         &mut self,
         cmd: &Command<'a>,
+        t: Transmission,
         which: ScreenKey,
         screen: &mut impl GraphicsScreen,
     ) -> Load<'a> {
-        let Some(t) = cmd.transmission() else { unreachable!("a transmit has a transmission") };
         let storage = self.storage_mut(which);
-        if let Some(loading) = storage.loading.as_mut() {
+        if let Some(mut loading) = storage.loading.take() {
             // A failed chunk leaves the load in place, as ghostty does.
             if let Err(e) = loading.add_data(&cmd.data) {
+                storage.loading = Some(loading);
                 return Load::Done(Err(e));
             }
             if t.more_chunks {
+                storage.loading = Some(loading);
                 return Load::Done(Ok(Loaded::More));
             }
-            let loading = storage.loading.take().expect("checked above");
             return Load::Done(self.after_init(loading, false, which, screen));
         }
         let media = storage.media;

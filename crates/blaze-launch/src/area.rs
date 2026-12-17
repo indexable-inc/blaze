@@ -114,12 +114,21 @@ impl<A: Allocator> Area<A> {
     /// OS. A page the end is still in is not named; it is when a later range in it is freed
     /// (a page the end then leaves through alignment alone, with no later range in it, stays
     /// committed: one page, and only when the end was within an alignment of the page's end).
+    /// Empty or out-of-bounds ranges and ranges touching an empty page leave all counts intact.
     pub fn free(&mut self, range: Range, mut gone: impl FnMut(Range)) {
+        let Some(end) = range.at.checked_add(range.len) else { return };
+        if range.len == 0 || end > self.end {
+            return;
+        }
         let first = range.at / self.page;
-        let last = (range.end() - 1) / self.page;
+        let last = (end - 1) / self.page;
+        // The reservation fits usize by construction. Check every page before freeing any.
+        let Some(counts) = self.live.get_mut(first as usize..=last as usize) else { return };
+        if counts.contains(&0) {
+            return;
+        }
         let mut run: Option<u64> = None;
-        for page in first..=last {
-            let count = &mut self.live[page as usize];
+        for (page, count) in (first..=last).zip(counts.iter_mut()) {
             *count -= 1;
             let empty = *count == 0 && (page + 1) * self.page <= self.end;
             match (empty, run) {

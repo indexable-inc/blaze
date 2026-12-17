@@ -32,67 +32,37 @@ pub fn parse(value: &[u8]) -> Result<Rgb, InvalidFormat> {
         return Err(InvalidFormat);
     }
 
-    if input[0] == b'#' {
-        let channels = |w: usize| -> Result<Rgb, InvalidFormat> {
-            Ok(Rgb {
-                r: from_hex(&input[1..1 + w])?,
-                g: from_hex(&input[1 + w..1 + 2 * w])?,
-                b: from_hex(&input[1 + 2 * w..1 + 3 * w])?,
-            })
-        };
-        return match input.len() {
-            4 => channels(1),
-            7 => channels(2),
-            10 => channels(3),
-            13 => channels(4),
-            _ => Err(InvalidFormat),
-        };
-    }
-
-    if let Some(rgb) = x11(input) {
-        return Ok(rgb);
-    }
-
-    match input.len() {
-        3 => {
-            return Ok(Rgb {
-                r: from_hex(&input[0..1])?,
-                g: from_hex(&input[1..2])?,
-                b: from_hex(&input[2..3])?,
-            });
+    let (digits, hash) = match input.strip_prefix(b"#") {
+        Some(digits) => (digits, true),
+        None => {
+            if let Some(rgb) = x11(input) {
+                return Ok(rgb);
+            }
+            (input, false)
         }
-        6 => {
-            return Ok(Rgb {
-                r: from_hex(&input[0..2])?,
-                g: from_hex(&input[2..4])?,
-                b: from_hex(&input[4..6])?,
-            });
+    };
+    if hash || matches!(digits.len(), 3 | 6) {
+        if !matches!(digits.len(), 3 | 6 | 9 | 12) {
+            return Err(InvalidFormat);
         }
-        _ => {}
+        let mut channels = digits.chunks_exact(digits.len() / 3);
+        return Ok(Rgb {
+            r: from_hex(channels.next().ok_or(InvalidFormat)?)?,
+            g: from_hex(channels.next().ok_or(InvalidFormat)?)?,
+            b: from_hex(channels.next().ok_or(InvalidFormat)?)?,
+        });
     }
 
-    if input.len() < b"rgb:a/a/a".len() || &input[0..3] != b"rgb" {
-        return Err(InvalidFormat);
-    }
-    let mut i = 3;
-    let intensity = input[i] == b'i';
-    if intensity {
-        i += 1;
-    }
-    if input[i] != b':' {
-        return Err(InvalidFormat);
-    }
-    i += 1;
-    let channel = |s: &[u8]| if intensity { from_intensity(s) } else { from_hex(s) };
-
-    let end = position(input, i, b'/').ok_or(InvalidFormat)?;
-    let r = channel(&input[i..end])?;
-    i = end + 1;
-    let end = position(input, i, b'/').ok_or(InvalidFormat)?;
-    let g = channel(&input[i..end])?;
-    i = end + 1;
-    let b = channel(&input[i..])?;
-    Ok(Rgb { r, g, b })
+    let (body, intensity) = match input.strip_prefix(b"rgbi:") {
+        Some(body) => (body, true),
+        None => (input.strip_prefix(b"rgb:").ok_or(InvalidFormat)?, false),
+    };
+    let mut parts = body.splitn(3, |&c| c == b'/');
+    let mut channel = || {
+        let s = parts.next().ok_or(InvalidFormat)?;
+        if intensity { from_intensity(s) } else { from_hex(s) }
+    };
+    Ok(Rgb { r: channel()?, g: channel()?, b: channel()? })
 }
 
 /// 1–4 hex digits, scaled from 4, 8, 12 or 16 bits to 8 (color.zig:613 `fromHex`).
@@ -122,10 +92,6 @@ fn from_intensity(value: &[u8]) -> Result<u8, InvalidFormat> {
     Ok((i * 255.0) as u8)
 }
 
-fn position(s: &[u8], from: usize, b: u8) -> Option<usize> {
-    s.get(from..)?.iter().position(|&c| c == b).map(|p| p + from)
-}
-
 /// `std.mem.trim`: strip any of `set` from both ends.
 pub(crate) fn trim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
     let start = s.iter().position(|c| !set.contains(c)).unwrap_or(s.len());
@@ -137,7 +103,7 @@ pub(crate) fn trim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
 /// between digits ignored (not first or last), `None` for an empty string, a bad digit or
 /// overflow.
 pub(crate) fn zig_parse_unsigned(buf: &[u8], base: u32, max: u64) -> Option<u64> {
-    if buf.is_empty() || buf[0] == b'_' || buf[buf.len() - 1] == b'_' {
+    if !(2..=36).contains(&base) || *buf.first()? == b'_' || *buf.last()? == b'_' {
         return None;
     }
     let mut acc: u64 = 0;
@@ -1547,6 +1513,7 @@ mod tests {
         assert_eq!(zig_parse_int(b"+", 0, 9), None);
         assert_eq!(zig_parse_unsigned(b"65_535", 10, 65535), Some(65535));
         assert_eq!(zig_parse_unsigned(b"65536", 10, 65535), None);
+        assert_eq!(zig_parse_unsigned(b"1", 37, 9), None);
         assert_eq!(zig_parse_unsigned(b"+0", 10, 9), None);
     }
 

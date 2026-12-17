@@ -43,7 +43,11 @@ pub struct AnswerKey {
 impl AnswerKey {
     pub fn new(list: &[u8]) -> AnswerKey {
         let mut hasher = Hasher::new(ANSWER_DOMAIN);
-        hasher.update(&u64::try_from(list.len()).expect("list length fits u64").to_le_bytes()).update(list);
+        // Zero-extend the native length into the eight-byte key field.
+        let native = list.len().to_le_bytes();
+        let mut len = [0; 8];
+        len[..native.len()].copy_from_slice(&native);
+        hasher.update(&len).update(list);
         AnswerKey { hasher, values: 0 }
     }
 
@@ -53,7 +57,7 @@ impl AnswerKey {
             Digest::Nothing => self.hasher.update(&[0]),
             Digest::Is(id) => self.hasher.update(&[1]).id(&id),
         };
-        self.values += 1;
+        self.values = self.values.wrapping_add(1);
     }
 
     pub fn finish(mut self) -> ContentId {

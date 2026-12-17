@@ -46,6 +46,20 @@ fn keys(cmd: Option<DcsCommand<'_>>) -> StdVec<StdVec<u8>> {
 // --- dcs.zig ---
 
 #[test]
+fn oversized_dcs_limit_and_refusal_counters_are_bounded() {
+    let mut h = DcsHandler::new_in(
+        DcsOpts { max_bytes: usize::MAX, ..OPTS },
+        testing::heap().alloc(),
+    );
+    assert_eq!(h.opts.max_bytes, DcsOpts::MAX_BYTES);
+    h.stats = DcsStats { over_cap: u64::MAX, alloc_refused: u64::MAX };
+    let full = h.stats();
+    h.refused(Refusal::OverCap { max_bytes: DcsOpts::MAX_BYTES });
+    h.refused(Refusal::Alloc);
+    assert_eq!(h.stats(), full);
+}
+
+#[test]
 fn unknown_dcs_command() {
     // dcs.zig:298 "unknown DCS command"
     let mut h = handler();

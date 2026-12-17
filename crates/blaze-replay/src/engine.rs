@@ -620,10 +620,12 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             return Err(ReplayError::SeqOutOfBounds { requested: count_u64 - 1, total_events: total });
         }
         let end_seq = EventSeq(count_u64 - 1);
-        self.bisect_divergence_with(end_seq, |seq| {
-            // Every probe is bounded by end_seq, derived from this slice's length.
-            let idx = usize::try_from(seq.0).expect("digest probe must fit the source slice");
-            expected_digests[idx]
+        self.try_bisect_divergence(end_seq, |seq| {
+            let idx = usize::try_from(seq.0).map_err(|_| ReplayError::SequenceOverflow)?;
+            expected_digests.get(idx).copied().ok_or(ReplayError::SeqOutOfBounds {
+                requested: seq.0,
+                total_events: count_u64,
+            })
         })
     }
 
@@ -639,6 +641,17 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
     where
         F: FnMut(EventSeq) -> [u8; 32],
     {
+        self.try_bisect_divergence(end_seq, |seq| Ok(expected_at(seq)))
+    }
+
+    fn try_bisect_divergence<F>(
+        &mut self,
+        end_seq: EventSeq,
+        mut expected_at: F,
+    ) -> Result<Option<DivergenceReport>, ReplayError>
+    where
+        F: FnMut(EventSeq) -> Result<[u8; 32], ReplayError>,
+    {
         let total = self.log.event_count();
         if end_seq.0 >= total {
             return Err(ReplayError::SeqOutOfBounds { requested: end_seq.0, total_events: total });
@@ -650,7 +663,7 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         let _ = self.goto_seq(end_seq)?;
         probes = probes.saturating_add(1);
         let mut actual_at_hi = self.state.state_digest();
-        let mut expected_at_hi = expected_at(end_seq);
+        let mut expected_at_hi = expected_at(end_seq)?;
         if actual_at_hi == expected_at_hi {
             return Ok(None);
         }
@@ -667,7 +680,7 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         let _ = self.goto_seq(EventSeq::ZERO)?;
         probes = probes.saturating_add(1);
         let actual_at_zero = self.state.state_digest();
-        let expected_at_zero = expected_at(EventSeq::ZERO);
+        let expected_at_zero = expected_at(EventSeq::ZERO)?;
         if actual_at_zero != expected_at_zero {
             return Ok(Some(DivergenceReport {
                 seq: EventSeq::ZERO,
@@ -686,7 +699,7 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             let _ = self.goto_seq(mid_seq)?;
             probes = probes.saturating_add(1);
             let actual = self.state.state_digest();
-            let expected = expected_at(mid_seq);
+            let expected = expected_at(mid_seq)?;
             if actual == expected {
                 lo = mid;
             } else {

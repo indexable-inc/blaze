@@ -124,39 +124,29 @@ impl<'a> Reader<'a> {
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], WireError> {
         let bytes = self.input()?;
-        let end = self.at.checked_add(len).filter(|end| *end <= bytes.len());
-        match end {
-            Some(end) => {
-                let taken = &bytes[self.at..end];
-                self.at = end;
-                Ok(taken)
-            }
-            None => Err(WireError::Short { at: bytes.len() }),
-        }
+        let short = WireError::Short { at: bytes.len() };
+        let end = self.at.checked_add(len).ok_or(short)?;
+        let taken = bytes.get(self.at..end).ok_or(short)?;
+        self.at = end;
+        Ok(taken)
+    }
+
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let at = self.at;
+        self.take(N)?.try_into().map_err(|_| WireError::Short { at })
     }
 
     /// The next head: its major type and its value, which must be in its shortest form.
     fn head(&mut self) -> Result<(u8, u64), WireError> {
         let start = self.at;
-        let first = self.take(1)?[0];
+        let first = u8::from_be_bytes(self.take_array()?);
         let (major, info) = (first >> 5, first & 0x1f);
         let (value, least) = match info {
             0..=23 => (u64::from(info), 0),
-            24 => (u64::from(self.take(1)?[0]), 24),
-            25 => {
-                let it = self.take(2)?;
-                (u64::from(u16::from_be_bytes([it[0], it[1]])), 0x100)
-            }
-            26 => {
-                let it = self.take(4)?;
-                (u64::from(u32::from_be_bytes([it[0], it[1], it[2], it[3]])), 0x1_0000)
-            }
-            27 => {
-                let it = self.take(8)?;
-                let value =
-                    u64::from_be_bytes([it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7]]);
-                (value, 0x1_0000_0000)
-            }
+            24 => (u64::from(u8::from_be_bytes(self.take_array()?)), 24),
+            25 => (u64::from(u16::from_be_bytes(self.take_array()?)), 0x100),
+            26 => (u64::from(u32::from_be_bytes(self.take_array()?)), 0x1_0000),
+            27 => (u64::from_be_bytes(self.take_array()?), 0x1_0000_0000),
             _ => return Err(WireError::Type { at: start, want: "a definite length" }),
         };
         if value < least {
@@ -165,7 +155,7 @@ impl<'a> Reader<'a> {
         Ok((major, value))
     }
 
-    fn expect(&mut self, major: u8, want: &'static str) -> Result<u64, WireError> {
+    fn read_major(&mut self, major: u8, want: &'static str) -> Result<u64, WireError> {
         let start = self.at;
         match self.head()? {
             (found, value) if found == major => Ok(value),
@@ -174,7 +164,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn uint(&mut self) -> Result<u64, WireError> {
-        self.expect(UNSIGNED, "an unsigned integer")
+        self.read_major(UNSIGNED, "an unsigned integer")
     }
 
     /// An unsigned integer that fits a `u32`; `what` names the field for the refusal.
@@ -185,14 +175,14 @@ impl<'a> Reader<'a> {
 
     pub fn bytes(&mut self) -> Result<&'a [u8], WireError> {
         let start = self.at;
-        let len = self.expect(BYTES, "a byte string")?;
+        let len = self.read_major(BYTES, "a byte string")?;
         let len = usize::try_from(len).map_err(|_| WireError::Short { at: start })?;
         self.take(len)
     }
 
     pub fn text(&mut self) -> Result<&'a str, WireError> {
         let start = self.at;
-        let len = self.expect(TEXT, "text")?;
+        let len = self.read_major(TEXT, "text")?;
         let len = usize::try_from(len).map_err(|_| WireError::Short { at: start })?;
         core::str::from_utf8(self.take(len)?).map_err(|_| WireError::Utf8 { at: start })
     }
@@ -201,7 +191,7 @@ impl<'a> Reader<'a> {
     /// here, so no count is believed past what the frame can hold.
     pub fn array(&mut self) -> Result<usize, WireError> {
         let start = self.at;
-        let items = self.expect(ARRAY, "an array")?;
+        let items = self.read_major(ARRAY, "an array")?;
         self.item_count(start, items)
     }
 
@@ -220,7 +210,7 @@ impl<'a> Reader<'a> {
 
     pub(super) fn map_len(&mut self, want: &'static str) -> Result<u64, WireError> {
         let start = self.at;
-        let pairs = self.expect(MAP, want)?;
+        let pairs = self.read_major(MAP, want)?;
         self.map_items(start, pairs)?;
         Ok(pairs)
     }
@@ -247,7 +237,7 @@ impl<'a> Reader<'a> {
 
     pub fn bool(&mut self) -> Result<bool, WireError> {
         let start = self.at;
-        match self.take(1)?[0] {
+        match u8::from_be_bytes(self.take_array()?) {
             TRUE => Ok(true),
             FALSE => Ok(false),
             _ => Err(WireError::Type { at: start, want: "true or false" }),
@@ -263,8 +253,9 @@ impl<'a> Reader<'a> {
         is
     }
 
-    /// Passes over one item of any shape this encoding has, nested at most `depth` deep.
+    /// Passes over one item, limited by both the caller's depth and the wire schema.
     pub fn skip(&mut self, depth: u32) -> Result<(), WireError> {
+        let depth = depth.min(super::DEPTH);
         let start = self.at;
         if self.input()?.get(start).is_some_and(|it| matches!(*it, FALSE | TRUE | NULL)) {
             self.at += 1;

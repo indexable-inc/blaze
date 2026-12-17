@@ -252,15 +252,20 @@ pub fn validate_target_triple(target: &str) -> bool {
             return false;
         }
     }
-    saw_dash && bytes[0] != b'-' && bytes[bytes.len() - 1] != b'-'
+    saw_dash && bytes.first() != Some(&b'-') && bytes.last() != Some(&b'-')
+}
+
+/// Round a byte length up to the next eight-byte boundary without wrapping.
+pub(crate) fn padded_len(len: usize) -> Option<usize> {
+    len.checked_add(7).map(|n| n & !7)
 }
 
 fn push_zero_pad(out: &mut impl Bytes, start: usize) -> Result<(), BundleArchiveError> {
     let len = out.as_mut_slice().len().checked_sub(start).ok_or(BundleArchiveError::SizeBounds)?;
-    let padded = len.checked_next_multiple_of(8).ok_or(BundleArchiveError::SizeBounds)?;
+    let padded = padded_len(len).ok_or(BundleArchiveError::SizeBounds)?;
     let pad = padded.checked_sub(len).ok_or(BundleArchiveError::SizeBounds)?;
     if pad != 0 {
-        out.extend_from_slice(&[0u8; 8][..pad]);
+        out.extend_from_slice([0u8; 8].get(..pad).ok_or(BundleArchiveError::SizeBounds)?);
     }
     Ok(())
 }
@@ -328,26 +333,19 @@ pub fn encode_into(
             .checked_add(entry.name.len())
             .and_then(|n| n.checked_add(entry.target.len()))
             .ok_or(BundleArchiveError::SectionLayout { what: "strings_len overflow" })?;
-        let padded_payload = entry
-            .payload
-            .len()
-            .checked_next_multiple_of(8)
+        let padded_payload = padded_len(entry.payload.len())
             .ok_or(BundleArchiveError::SectionLayout { what: "payload padding overflow" })?;
         total_payload_padded = total_payload_padded
             .checked_add(padded_payload)
             .ok_or(BundleArchiveError::SizeBounds)?;
     }
 
-    let boot_padded = boot_image
-        .len()
-        .checked_next_multiple_of(8)
-        .ok_or(BundleArchiveError::BootImageBounds)?;
+    let boot_padded = padded_len(boot_image.len()).ok_or(BundleArchiveError::BootImageBounds)?;
     let entries_bytes = natives
         .len()
         .checked_mul(NATIVE_ROW_LEN)
         .ok_or(BundleArchiveError::SectionLayout { what: "entries size overflow" })?;
-    let strings_padded = strings_len
-        .checked_next_multiple_of(8)
+    let strings_padded = padded_len(strings_len)
         .ok_or(BundleArchiveError::SectionLayout { what: "strings padding overflow" })?;
     let words_bytes = total_words
         .checked_mul(32)
@@ -421,7 +419,7 @@ pub fn encode_into(
             let payload_len = to_u64(entry.payload.len(), "payload_len")?;
             payload_cursor = payload_cursor
                 .checked_add(entry.payload.len())
-                .and_then(|end| end.checked_next_multiple_of(8))
+                .and_then(padded_len)
                 .ok_or(BundleArchiveError::SizeBounds)?;
             let flags = if entry.eager { NATIVE_FLAG_EAGER } else { 0 };
 
@@ -567,7 +565,7 @@ impl<'a> BundleArchiveView<'a> {
         if bytes.len() < HEADER_LEN || bytes.len() > MOST_ARCHIVE_BYTES {
             return Err(BundleArchiveError::SizeBounds);
         }
-        if bytes[..8] != MAGIC {
+        if !bytes.starts_with(&MAGIC) {
             return Err(BundleArchiveError::BadMagic);
         }
         let version = read_u32(bytes, 8)?;
@@ -612,7 +610,7 @@ impl<'a> BundleArchiveView<'a> {
 
         let take_padded = |start: usize, len: usize, what: &'static str| -> Result<(&'a [u8], usize), BundleArchiveError> {
             let end = start.checked_add(len).ok_or(BundleArchiveError::SectionLayout { what })?;
-            let padded = end.checked_next_multiple_of(8).ok_or(BundleArchiveError::SectionLayout { what })?;
+            let padded = padded_len(end).ok_or(BundleArchiveError::SectionLayout { what })?;
             let slice = bytes.get(start..end).ok_or(BundleArchiveError::SectionLayout { what })?;
             let pad = bytes.get(end..padded).ok_or(BundleArchiveError::SectionLayout { what })?;
             if pad.iter().any(|&b| b != 0) {
@@ -770,10 +768,8 @@ impl<'a> BundleArchiveView<'a> {
             return None;
         }
         let row = self.entries.chunks_exact(NATIVE_ROW_LEN).nth(index)?;
-        let mut record_id = [0u8; 32];
-        record_id.copy_from_slice(&row[0..32]);
-        let mut content_digest = [0u8; 32];
-        content_digest.copy_from_slice(&row[32..64]);
+        let record_id = row.get(..32)?.try_into().ok()?;
+        let content_digest = row.get(32..64)?.try_into().ok()?;
         let kind = NativeArtifactKind::from_u32(read_u32(row, 64).ok()?)?;
         let flags = read_u32(row, 68).ok()?;
         let name_off = usize::try_from(read_u32(row, 72).ok()?).ok()?;

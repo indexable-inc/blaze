@@ -206,35 +206,40 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         self.funcs.is_empty()
     }
 
+    // Undeclared slots have the same state as freshly declared ones.
+    fn func(&self, slot: Slot) -> &Func {
+        self.funcs.get(slot.0 as usize).unwrap_or(&Func::EMPTY)
+    }
+
     /// What `slot`'s word names now.
     pub fn word(&self, slot: Slot) -> Slotword {
-        self.funcs[slot.0 as usize].word
+        self.func(slot).word
     }
 
     /// The effective plain body address of `slot`, or `None` before its first publish.
     pub fn body(&self, slot: Slot) -> Option<Addr> {
-        self.funcs[slot.0 as usize].active
+        self.func(slot).active
     }
 
     /// The fast-tier body address of `slot`, if published.
     pub fn fast_body(&self, slot: Slot) -> Option<Addr> {
-        self.funcs[slot.0 as usize].fast
+        self.func(slot).fast
     }
 
     /// The optimized-tier body address of `slot`, if promoted.
     pub fn optimized_body(&self, slot: Slot) -> Option<Addr> {
-        self.funcs[slot.0 as usize].optimized
+        self.func(slot).optimized
     }
 
     /// Whether `slot` is currently retreated to its fast body due to an observed inlined callee.
     pub fn is_deoptimized(&self, slot: Slot) -> bool {
-        let func = &self.funcs[slot.0 as usize];
+        let func = self.func(slot);
         func.optimized.is_some() && func.deopt_refs > 0
     }
 
     /// Whether `slot` shows an observe stub, and of which kind.
     pub fn observed(&self, slot: Slot) -> Option<Kind> {
-        match self.funcs[slot.0 as usize].word {
+        match self.word(slot) {
             Slotword::Stub { kind, .. } => Some(kind),
             Slotword::Lazy | Slotword::Body(_) => None,
         }
@@ -264,7 +269,9 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// plain, so a slot under observation keeps its stub (which reads the new body word).
     /// Also clears any superseded optimized body for `slot`.
     pub fn publish<O: Items<ObserveWrite>>(&mut self, slot: Slot, body: Addr, out: &mut O) {
-        self.ensure_slots(slot.0.saturating_add(1));
+        // Slot u32::MAX cannot be represented by a u32 slot count.
+        let Some(count) = slot.0.checked_add(1) else { return };
+        self.ensure_slots(count);
         {
             let func = &mut self.funcs[slot.0 as usize];
             func.fast = Some(body);
@@ -290,9 +297,13 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         inlined_callees: &[Slot],
         out: &mut O,
     ) {
-        self.ensure_slots(slot.0.saturating_add(1));
-        if self.funcs[slot.0 as usize].fast.is_none() {
+        if self.fast_body(slot).is_none() {
             return;
+        }
+        // Reject the entire promotion before appending any callee if its table cannot fit.
+        if let Some(last) = inlined_callees.iter().map(|callee| callee.0).max() {
+            let Some(slots) = last.checked_add(1) else { return };
+            self.ensure_slots(slots);
         }
         // Append deduplicated inlined callee slots (ignoring self-recursion: observing `slot`
         // itself still goes through `slot`'s own stub at entry).
@@ -306,7 +317,6 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             if self.inlined[start..].contains(&callee) {
                 continue;
             }
-            self.ensure_slots(callee.0.saturating_add(1));
             self.inlined.push(callee);
             count += 1;
             if self.funcs[callee.0 as usize].is_observed() {
@@ -446,7 +456,8 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         gate_entry: Addr,
         out: &mut O,
     ) {
-        self.ensure_slots(slot.0.saturating_add(1));
+        let Some(count) = slot.0.checked_add(1) else { return };
+        self.ensure_slots(count);
         self.switch_active(slot, gate_entry, out);
     }
 
@@ -495,6 +506,30 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
 mod invalidate_tests {
     use super::*;
     use blaze_own::{Alloc, Vec};
+
+    #[test]
+    fn undeclared_reads_are_lazy_and_unrepresentable_writes_do_nothing() {
+        let alloc = Alloc::global();
+        let mut obs = Observe::new(1, alloc);
+        let mut writes: Vec<ObserveWrite, Alloc<'static>> = Vec::new_in(alloc);
+        let invalid = Slot(u32::MAX);
+        assert_eq!(obs.word(Slot(1)), Slotword::Lazy);
+        assert_eq!(obs.body(invalid), None);
+        assert_eq!(obs.fast_body(invalid), None);
+        assert_eq!(obs.optimized_body(invalid), None);
+        assert_eq!(obs.observed(invalid), None);
+        assert!(!obs.is_deoptimized(invalid));
+        obs.publish(Slot(0), 0x1000, &mut writes);
+        writes.clear();
+        obs.publish(invalid, 0x2000, &mut writes);
+        obs.route_via_gate(invalid, 0x3000, &mut writes);
+        obs.publish_optimized(invalid, 0x4000, &[], &mut writes);
+        obs.publish_optimized(Slot(0), 0x5000, &[Slot(1), invalid], &mut writes);
+        assert!(writes.is_empty());
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs.body(Slot(0)), Some(0x1000));
+        assert_eq!(obs.optimized_body(Slot(0)), None);
+    }
 
     #[test]
     fn invalidate_inliners_retreats_only_callers_that_inlined_edited_callee() {

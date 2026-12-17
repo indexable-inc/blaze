@@ -185,12 +185,13 @@ impl<'a> TestCompletion<'a> {
         if marker == b"1" {
             return Ok(Self::Panicked(None));
         }
-        let (head, bytes) = marker.split_first_chunk::<MARKER_HEADER>()
-            .ok_or(WireError::Short { at: marker.len() })?;
-        if !head.starts_with(COMPLETION_MAGIC) {
+        let [_, _, _, tag, hi, lo, bytes @ ..] = marker else {
+            return Err(WireError::Short { at: marker.len() });
+        };
+        if !marker.starts_with(COMPLETION_MAGIC) {
             return Err(WireError::Type { at: 0, want: "a v1 test completion marker" });
         }
-        let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
         if len > PANIC_PAYLOAD_MAX {
             return Err(WireError::Range { at: 4, what: "panic message exceeds its byte budget" });
         }
@@ -200,7 +201,7 @@ impl<'a> TestCompletion<'a> {
         if bytes.len() > len {
             return Err(WireError::Left { at: MARKER_HEADER + len });
         }
-        let truncated = match head[3] {
+        let truncated = match *tag {
             0 if len == 0 => return Ok(Self::NormalReturn),
             1 => false,
             // A UTF-8 scalar occupies at most four bytes.

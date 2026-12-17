@@ -35,6 +35,7 @@ const STDIN_CHUNK_BYTES: usize = 65_536;
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn next_staging_nonce() -> u64 {
+    // Only the sequence number is shared. It publishes no staging data.
     let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = u64::from(std::process::id());
     let nanos = SystemTime::now()
@@ -190,10 +191,27 @@ fn verify_existing_release_matches(src_dir: &Path, dst_dir: &Path) -> Result<(),
         action: "reading staged release manifest for comparison",
         detail,
     })?;
-    let dst_manifest = fs::read(&dst_manifest_path).map_err(|detail| DriverError::Io {
-        action: "reading existing release manifest for comparison",
+    // Read at most one byte past the staged manifest, even if the existing file grows.
+    let expected_len = u64::try_from(src_manifest.len()).map_err(|_| {
+        DriverError::ExistingReleaseMismatch { action: "representing staged manifest length" }
+    })?;
+    if dst_manifest_meta.len() != expected_len {
+        return Err(DriverError::ExistingReleaseMismatch {
+            action: "checking existing release manifest length",
+        });
+    }
+    let existing = File::open(&dst_manifest_path).map_err(|detail| DriverError::Io {
+        action: "opening existing release manifest for comparison",
         detail,
     })?;
+    let mut dst_manifest = std::vec::Vec::new();
+    existing
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut dst_manifest)
+        .map_err(|detail| DriverError::Io {
+            action: "reading existing release manifest for comparison",
+            detail,
+        })?;
     if src_manifest != dst_manifest {
         return Err(DriverError::ExistingReleaseMismatch {
             action: "verifying existing immutable release directory",
@@ -555,7 +573,14 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Err(err) = unpacker.feed(&buf[..n], &local_store, &mut effects) {
+                let Some(chunk) = buf.get(..n) else {
+                    cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                    return Err(DriverError::Io {
+                        action: "reading BZEX01 stream from stdin",
+                        detail: io::Error::new(io::ErrorKind::InvalidData, "read exceeded buffer size"),
+                    });
+                };
+                if let Err(err) = unpacker.feed(chunk, &local_store, &mut effects) {
                     cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
                     return Err(DriverError::Core(err));
                 }

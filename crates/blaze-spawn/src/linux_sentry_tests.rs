@@ -56,9 +56,10 @@ fn build_test_elf64<'a>(
     let interp_bytes = interp.map(|s| s.as_bytes());
     let interp_off = ELF64_EHDR_SIZE + usize::from(phnum) * ELF64_PHDR_SIZE;
     let interp_len = interp_bytes.map_or(0, |b| b.len().checked_add(1).expect("ELF interpreter length"));
+    let page_mask = usize::try_from(LINUX_PAGE_SIZE - 1).expect("page mask");
     let code_off = interp_off.checked_add(interp_len)
-        .and_then(|n| n.checked_add(15))
-        .expect("aligned ELF code offset") & !15usize;
+        .and_then(|n| n.checked_add(page_mask))
+        .expect("aligned ELF code offset") & !page_mask;
     let code = INSN_SVC_0.to_le_bytes();
     let total_len = code_off.checked_add(code.len()).expect("ELF fixture length");
 
@@ -76,8 +77,8 @@ fn build_test_elf64<'a>(
     out[54..56].copy_from_slice(&u16::try_from(ELF64_PHDR_SIZE).unwrap_or(56).to_le_bytes());
     out[56..58].copy_from_slice(&phnum.to_le_bytes());
 
-    // PHDR 0: PT_LOAD covering code.
-    let p0 = ELF64_EHDR_SIZE;
+    // PT_LOAD covering code follows any PT_INTERP.
+    let p0 = interp_off - ELF64_PHDR_SIZE;
     let code_off_u64 = u64::try_from(code_off).unwrap_or(0);
     out[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
     out[p0 + 4..p0 + 8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
@@ -88,9 +89,9 @@ fn build_test_elf64<'a>(
     out[p0 + 40..p0 + 48].copy_from_slice(&4096u64.to_le_bytes());
     out[p0 + 48..p0 + 56].copy_from_slice(&LINUX_PAGE_SIZE.to_le_bytes());
 
-    // Optional PHDR 1: PT_INTERP.
+    // Optional first PHDR: PT_INTERP.
     if let Some(ib) = interp_bytes {
-        let p1 = ELF64_EHDR_SIZE + ELF64_PHDR_SIZE;
+        let p1 = ELF64_EHDR_SIZE;
         let ioff = u64::try_from(interp_off).unwrap_or(0);
         let ilen = u64::try_from(interp_len).unwrap_or(0);
         out[p1..p1 + 4].copy_from_slice(&PT_INTERP.to_le_bytes());
@@ -129,6 +130,16 @@ fn aarch64_syscall_table_roundtrips_without_duplicates() {
             assert_ne!(nr, other.nr(), "duplicate AArch64 syscall nr");
         }
     }
+}
+
+#[test]
+fn elf64_refuses_incongruent_load_even_at_page_boundary() {
+    use crate::elf64::{ElfError, load_elf64};
+    let mut elf = with alloc = heap() { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let off = ELF64_EHDR_SIZE + 8;
+    elf[off..off + 8].copy_from_slice(&(LINUX_PAGE_SIZE - 4).to_le_bytes());
+    let result = with alloc = heap() { load_elf64(elf.as_slice(), 0, LINUX_PAGE_SIZE) };
+    assert_eq!(result.expect_err("misaligned file offset"), ElfError::BadPhdrTable);
 }
 
 #[test]
@@ -203,6 +214,17 @@ fn el1_stub_page_and_esr_decoding_match_armv8_isa() {
     assert_eq!(boot.pc, EL1_STUB_GPA + u64::try_from(EL1_BOOT_TRAMPOLINE_OFFSET).expect("off"));
     assert_eq!(boot.elr_el1, 0x40_1000);
     assert_eq!(boot.sp_el0, 0x7FFF_FFF0);
+    use crate::el1_stub::El1BootError;
+    for (stub, root, pc, sp, error) in [
+        (u64::MAX, 0, boot.elr_el1, boot.sp_el0, El1BootError::StubPage),
+        (EL1_STUB_GPA, EL1_STUB_GPA, boot.elr_el1, boot.sp_el0, El1BootError::TableRoot),
+        (EL1_STUB_GPA, 1 << 48, boot.elr_el1, boot.sp_el0, El1BootError::TableRoot),
+        (EL1_STUB_GPA, 0, EL1_STUB_GPA, boot.sp_el0, El1BootError::EntryPoint),
+        (EL1_STUB_GPA, 0, boot.elr_el1, 1, El1BootError::StackPointer),
+    ] {
+        assert_eq!(El1BootRegisters::try_for_el0_entry(stub, root, pc, sp), Err(error));
+        assert_eq!(El1BootRegisters::for_el0_entry(stub, root, pc, sp).pc, u64::MAX);
+    }
 
     // Decode EL0 SVC #0 (EC=0x15) and EL0 Data Abort write fault (EC=0x24, WnR=1).
     let svc_esr = 0x15u64 << 26;
@@ -419,6 +441,10 @@ fn cow_fork_execve_wait4_futex_and_epoll_pipe_eventfd_timerfd() {
     let _ = guest.syscall(SYS_CLONE, [CLONE_VM | CLONE_THREAD | CLONE_SETTLS, buf + 7000, 0, 0xCAFE_0000, 0, 0]);
     let worker_tid = guest.ret_i64();
     assert_eq!(worker_tid, 1002);
+    for query in [crate::linux_abi::SYS_GETPGID, crate::linux_abi::SYS_GETSID] {
+        let _ = guest.syscall(query, [1002, 0, 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 1000);
+    }
     guest.sentry.active_address_space_mut().expect("sp").write_u32(buf + 4000, 1).expect("futex word");
     // Main thread parks on FUTEX_WAIT(addr, 1) -> switches to worker TID 1002!
     let futex_wait = guest.syscall(SYS_FUTEX, [buf + 4000, u64::from(FUTEX_WAIT), 1, 0, 0, 0]);
@@ -968,6 +994,36 @@ fn unix_shutdown_reports_half_and_full_hangup_while_peer_is_open() {
 }
 
 #[test]
+fn pipe_copyout_rolls_back_and_dup3_cloexec_is_descriptor_local() {
+    use crate::linux_abi::{EBADF, EFAULT, FD_CLOEXEC, F_GETFD, F_GETFL, O_CLOEXEC, O_NONBLOCK, SYS_DUP3, SYS_FCNTL};
+    let (mut guest, buf, target, last) = unix_stream_pair(0);
+    let _ = guest.syscall(SYS_PIPE2, [0; 6]);
+    assert_eq!(guest.ret_i64(), -i64::from(EFAULT));
+    let _ = guest.syscall(SYS_PIPE2, [buf, u64::from(O_NONBLOCK), 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let space = guest.sentry.active_address_space().expect("space");
+    let reader = u64::from(space.read_u32(buf).expect("reader"));
+    let writer = u64::from(space.read_u32(buf + 4).expect("writer"));
+    assert_eq!((reader, writer), (last + 1, last + 2));
+
+    let _ = guest.syscall(SYS_DUP3, [reader, target, u64::from(O_CLOEXEC), 0, 0, 0]);
+    assert_eq!(guest.regs.x[0], target);
+    for (fd, flags) in [(reader, 0), (target, FD_CLOEXEC)] {
+        let _ = guest.syscall(SYS_FCNTL, [fd, u64::from(F_GETFD), 0, 0, 0, 0]);
+        assert_eq!(guest.regs.x[0], u64::from(flags));
+        let _ = guest.syscall(SYS_FCNTL, [fd, u64::from(F_GETFL), 0, 0, 0, 0]);
+        assert_eq!(guest.regs.x[0], u64::from(O_RDONLY | O_NONBLOCK));
+    }
+    write_str(&mut guest, buf, "/bin/app");
+    let _ = guest.syscall(SYS_EXECVE, [buf, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.regs.pc, 0x40_1000);
+    let _ = guest.syscall(SYS_FCNTL, [target, u64::from(F_GETFD), 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(EBADF));
+    let _ = guest.syscall(SYS_FCNTL, [reader, u64::from(F_GETFL), 0, 0, 0, 0]);
+    assert_eq!(guest.regs.x[0], u64::from(O_RDONLY | O_NONBLOCK));
+}
+
+#[test]
 fn failed_pipe_read_preserves_bytes_and_close_range_can_defer_close() {
     let alloc = heap();
     let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
@@ -1016,7 +1072,8 @@ fn child_exit_closes_pipe_before_wait_status_retry() {
     // Page zero is unmapped. The failed status copy must leave the child waitable.
     let wait = guest.syscall(SYS_WAIT4, [child, 4, 0, 0, 0, 0]);
     assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
-    let exit = guest.syscall(SYS_EXIT_GROUP, [23, 0, 0, 0, 0, 0]);
+    // Only the low byte (23) survives exit and the subsequent wait retry.
+    let exit = guest.syscall(SYS_EXIT_GROUP, [0x117, 0, 0, 0, 0, 0]);
     assert!(matches!(exit, SentryEffect::SwitchThread { to_tid: 1000, .. }));
     assert_eq!(guest.ret_i64(), -i64::from(crate::linux_abi::EFAULT));
 
@@ -1069,7 +1126,36 @@ fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
     let _ = net_guest.complete_net(1000, NetReply::Ok);
     let sfd = u64::try_from(net_guest.ret_i64()).expect("sfd");
 
+    // A proxy may create a peer before returning an invalid address.
+    let mut listener = SimGuest::new(net_guest.sentry.fork_snapshot());
+    let listen = listener.syscall(crate::linux_abi::SYS_LISTEN, [sfd, 1, 0, 0, 0, 0]);
+    assert!(matches!(listen, SentryEffect::Net { op: NetOp::Listen { .. }, .. }));
+    assert!(matches!(listener.complete_net(1000, NetReply::Ok), SentryEffect::Resume { .. }));
+    let accept = listener.syscall(crate::linux_abi::SYS_ACCEPT4, [sfd, 0, 0, 0, 0, 0]);
+    assert!(matches!(accept, SentryEffect::Net { op: NetOp::Accept { .. }, .. }));
+    let cleanup = listener.complete_net(1000, NetReply::Accepted {
+        peer_sock_id: SocketId(2),
+        peer_addr: GuardedVec::from_slice_in(&[0; 129], alloc),
+    });
+    assert!(matches!(cleanup, SentryEffect::Net { op: NetOp::Close { sock_id: SocketId(2) }, .. }));
+    assert!(matches!(listener.complete_net(1000, NetReply::Ok), SentryEffect::Resume { .. }));
+    assert_eq!(listener.ret_i64(), -i64::from(crate::linux_abi::EIO));
+
     let fake_addr = [2u8, 0, 0x01, 0xBB, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    // Only the actual address must fit. Proxy IDs are independent of arrival order.
+    for peer in [SocketId(10), SocketId(3)] {
+        listener.sentry.active_address_space_mut().expect("space")
+            .write_u32(buf, 128).expect("capacity");
+        let accept = listener.syscall(crate::linux_abi::SYS_ACCEPT4, [sfd, buf + 4080, buf, 0, 0, 0]);
+        assert!(matches!(accept, SentryEffect::Net { op: NetOp::Accept { .. }, .. }));
+        let effect = listener.complete_net(1000, NetReply::Accepted {
+            peer_sock_id: peer,
+            peer_addr: GuardedVec::from_slice_in(&fake_addr, alloc),
+        });
+        assert!(matches!(effect, SentryEffect::Resume { .. }));
+        assert!(listener.ret_i64() >= 0);
+        assert_eq!(listener.sentry.active_address_space().expect("space").read_u32(buf), Ok(16));
+    }
     net_guest.sentry.active_address_space_mut().expect("sp").write_bytes(buf, &fake_addr, true).expect("addr");
     let eff = net_guest.syscall(SYS_CONNECT, [sfd, buf, 16, 0, 0, 0]);
     assert!(matches!(eff, SentryEffect::Net { tid: 1000, op: NetOp::Connect { sock_id: SocketId(1), .. } }));
@@ -1104,16 +1190,38 @@ fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
         let _ = net_guest.complete_net(1000, NetReply::Ok);
         assert!(net_guest.ret_i64() >= 0);
     }
-    let _ = net_guest.syscall(SYS_CLOSE, [sfd, 0, 0, 0, 0, 0]);
+    let first_close = net_guest.syscall(SYS_CLOSE, [sfd, 0, 0, 0, 0, 0]);
+    assert!(matches!(first_close, SentryEffect::Resume { .. }));
     let _ = net_guest.syscall(SYS_SOCKET, socket);
     assert_eq!(net_guest.ret_i64(), -i64::from(crate::linux_abi::EMFILE));
-    let _ = net_guest.syscall(SYS_CLOSE, [alias, 0, 0, 0, 0, 0]);
+    let last_close = net_guest.syscall(SYS_CLOSE, [alias, 0, 0, 0, 0, 0]);
+    assert!(matches!(last_close, SentryEffect::Net { tid: 1000, op: NetOp::Close { sock_id: SocketId(1) } }));
+    let mut copy = net_guest.sentry.fork_snapshot();
+    assert!(matches!(copy.complete_net_op(1000, NetReply::Errno(EPERM)), SentryEffect::Fault { .. }));
+    assert!(matches!(net_guest.syscall(SYS_GETPID, [0; 6]), SentryEffect::Fault { .. }));
+    assert!(matches!(net_guest.complete_net(1000, NetReply::Ok), SentryEffect::Resume { .. }));
     for reply in [NetReply::Errno(EPERM), NetReply::Ok] {
         let request = net_guest.syscall(SYS_SOCKET, socket);
         assert!(matches!(request, SentryEffect::Net { op: NetOp::Socket { .. }, .. }));
-        let _ = net_guest.complete_net(1000, reply);
+        assert!(matches!(net_guest.complete_net(1000, reply), SentryEffect::Resume { .. }));
     }
     assert_eq!(net_guest.regs.x[0], sfd);
+
+    // Guest teardown must drain every confirmed socket even after removing the task.
+    let mut exit = net_guest.syscall(SYS_EXIT_GROUP, [0; 6]);
+    let mut failed = net_guest.sentry.fork_snapshot();
+    for i in 0..crate::linux_vm::MAX_SOCKETS {
+        assert!(matches!(exit, SentryEffect::Net { tid: 1000, op: NetOp::Close { .. } }));
+        exit = net_guest.complete_net(1000, NetReply::Ok);
+        let reply = if i == 0 { NetReply::Errno(EPERM) } else { NetReply::Ok };
+        let next = failed.complete_net_op(1000, reply);
+        if i + 1 == crate::linux_vm::MAX_SOCKETS {
+            assert!(matches!(next, SentryEffect::Fault { .. }));
+        } else {
+            assert!(matches!(next, SentryEffect::Net { op: NetOp::Close { .. }, .. }));
+        }
+    }
+    assert!(matches!(exit, SentryEffect::Exited { exit_code: 0, .. }));
 }
 
 #[test]
@@ -1169,4 +1277,47 @@ fn cow_snapshot_restore_and_warm_fork_determinism_dst() {
         assert_eq!(trap_eff.regs().expect("regs").x[0], 1000);
         let _ = EAGAIN;
     });
+}
+
+#[test]
+fn sparse_mremap_preserves_protected_pages_and_rejects_invalid_moves_atomically() {
+    use crate::linux_abi::{EINVAL, ENOMEM, MAP_FIXED_NOREPLACE, SYS_MREMAP};
+
+    let (mut guest, _, _, _) = unix_stream_pair(0);
+    let base = 1u64 << 36;
+    let len = 1u64 << 33;
+    let grown = len + LINUX_PAGE_SIZE;
+    let offset = len - LINUX_PAGE_SIZE;
+    let flags = u64::from(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE);
+    let pages = guest.sentry.active_address_space().expect("space").resident_pages();
+    // Keep a guard immediately above the reservation to force a move on growth.
+    for (start, size) in [(base, len), (base + len, LINUX_PAGE_SIZE)] {
+        let _ = guest.syscall(SYS_MMAP, [start, size, u64::from(PROT_NONE), flags, u64::MAX, 0]);
+        assert_eq!(guest.regs.x[0], start);
+    }
+    let marker = 0x1234_5678u32;
+    guest.sentry.active_address_space_mut().expect("space")
+        .write_bytes(base + offset, &marker.to_le_bytes(), false).expect("seed protected page");
+    for (mode, errno) in [(2, EINVAL), (0, ENOMEM)] {
+        let _ = guest.syscall(SYS_MREMAP, [base, len, grown, mode, 0, 0]);
+        assert_eq!(guest.ret_i64(), -i64::from(errno));
+        let space = guest.sentry.active_address_space().expect("space");
+        assert_eq!(space.find_vma(base).expect("reservation").end, base + len);
+        assert_eq!(space.find_vma(base + len).expect("guard").start, base + len);
+        assert_eq!(space.resident_pages(), pages + 1);
+    }
+    let _ = guest.syscall(SYS_MREMAP, [base, len, grown, 1, 0, 0]); // MREMAP_MAYMOVE
+    let moved = u64::try_from(guest.ret_i64()).expect("relocate");
+    let space = guest.sentry.active_address_space().expect("space");
+    assert!(space.find_vma(base).is_none());
+    assert_eq!(space.find_vma(base + len).expect("guard").start, base + len);
+    let vma = space.find_vma(moved).expect("new reservation");
+    assert_eq!(vma.prot, PROT_NONE);
+    assert_eq!(vma.end, moved + grown);
+    let _ = guest.syscall(SYS_MPROTECT, [moved, grown, u64::from(PROT_READ), 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let space = guest.sentry.active_address_space().expect("space");
+    assert_eq!(space.read_u32(moved + offset), Ok(marker));
+    assert_eq!(space.read_u32(moved + len), Ok(0));
+    assert_eq!(space.resident_pages(), pages + 1);
 }

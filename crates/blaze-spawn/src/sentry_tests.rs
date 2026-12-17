@@ -40,7 +40,7 @@ fn tool_rpc_releases_partial_and_complete_frames() {
     args.push(astr("-c"));
     args.push(astr("/package/main.c"));
     let mut frame = GuardedVec::new_in(heap());
-    GuestRpcMsg::SpawnTool(SpawnToolRpc {
+    let mut msg = GuestRpcMsg::SpawnTool(SpawnToolRpc {
         call_id: RpcCallId(1),
         step_key: cid(2),
         program: astr("/tools/bin/cc"),
@@ -48,8 +48,8 @@ fn tool_rpc_releases_partial_and_complete_frames() {
         args,
         cwd: astr("/package"),
         stdin: GuardedVec::from_slice_in(b"input", heap()),
-    })
-    .encode(&mut frame);
+    });
+    msg.encode(&mut frame);
 
     let counting = blaze_own::testing::Counting::new(heap());
     let erased = blaze_own::Erased::new(&counting);
@@ -65,6 +65,20 @@ fn tool_rpc_releases_partial_and_complete_frames() {
         // Trailing bytes reject a fully constructed message.
         frame.push(0);
         assert!(matches!(GuestRpcMsg::decode(frame.as_slice()), Err(crate::Malformed::Trailing(1))));
+        counting.assert_empty();
+
+        // Empty strings fit the byte budget even when the argument count is excessive.
+        if let GuestRpcMsg::SpawnTool(req) = &mut msg {
+            while req.args.len() <= crate::linux_sentry::MAX_EXEC_ARGS {
+                req.args.push(astr(""));
+            }
+        }
+        frame.clear();
+        msg.encode(&mut frame);
+        assert!(matches!(
+            GuestRpcMsg::decode(frame.as_slice()),
+            Err(crate::Malformed::NotCanonical { field: "args" })
+        ));
         counting.assert_empty();
     }
 }
@@ -574,6 +588,17 @@ fn hypervisor_memory_policy_enforces_sptm_and_kvm_invariants() {
     };
 
     let mac_proof = macos.verify_region(ok_req).expect("anonymous private RW backing is allowed");
+    let backend = HypervisorBackendKind::LinuxKvm;
+    let tiny = crate::Machine { page: 1, ..MACHINE_V1 };
+    assert_eq!(
+        HypervisorMemoryPolicy::new(backend, tiny).verify_region(ok_req),
+        Err(MemoryPolicyError::InvalidPageSize { page_size: 1 }),
+    );
+    let partial = crate::Machine { memory: MACHINE_V1.memory - 1, ..MACHINE_V1 };
+    assert_eq!(
+        HypervisorMemoryPolicy::new(backend, partial).verify_region(ok_req),
+        Err(MemoryPolicyError::InvalidMachine),
+    );
     assert_eq!(mac_proof.backing(), GuestRamBacking::AnonymousPrivate);
     assert_eq!(mac_proof.backend(), HypervisorBackendKind::MacOsHypervisorFramework);
     assert_eq!(

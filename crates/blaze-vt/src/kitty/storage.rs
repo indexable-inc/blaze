@@ -312,7 +312,7 @@ impl<'a> ImageStorage<'a> {
             loading: None,
             media,
             total_bytes: 0,
-            total_limit: limit,
+            total_limit: StorageLimit(limit.0.min(super::image::MAX_SIZE)),
             alloc,
         }
     }
@@ -377,6 +377,7 @@ impl<'a> ImageStorage<'a> {
         screen: &mut impl GraphicsScreen,
         gens: &mut Generations,
     ) -> Result<(), OutOfMemory> {
+        let limit = StorageLimit(limit.0.min(super::image::MAX_SIZE));
         if limit.0 == 0 {
             self.reset(screen);
             self.mark_mutated(gens);
@@ -659,7 +660,7 @@ impl<'a> ImageStorage<'a> {
                 break;
             }
             remove_image_placements(&mut self.placements, c.id, screen, |_| true);
-            let img = self.images.remove(&c.id).expect("distinct candidate in storage");
+            let img = self.images.remove(&c.id).ok_or(OutOfMemory)?;
             retained -= img.data.len();
         }
         self.total_bytes = retained + len;

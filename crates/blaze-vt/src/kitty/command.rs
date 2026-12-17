@@ -96,7 +96,7 @@ impl<'a> Parser<'a> {
             temp_len: 0,
             current: 0,
             data: Payload::new(alloc),
-            max_bytes,
+            max_bytes: MaxBytes(max_bytes.0.min(super::image::MAX_SIZE)),
             state: State::Initial,
         }
     }

@@ -176,11 +176,11 @@ impl DropWith<Alloc<'_>> for AnswerError {
 }
 
 fn strictly_sorted_written(written: &[Written]) -> bool {
-    written.windows(2).all(|pair| pair[0].path < pair[1].path)
+    written.iter().zip(written.iter().skip(1)).all(|(a, b)| a.path < b.path)
 }
 
 fn strictly_sorted_seen(seen: &[Seen]) -> bool {
-    seen.windows(2).all(|pair| pair[0].order(&pair[1]) == Ordering::Less)
+    seen.iter().zip(seen.iter().skip(1)).all(|(a, b)| a.order(b) == Ordering::Less)
 }
 
 impl SpawnAnswer {
@@ -199,36 +199,30 @@ impl SpawnAnswer {
             |value| value.drop_with(alloc),
         );
         let written = &mut answer.written;
-        if let Some(at) = written.iter().position(|file| !guest_path_ok(&file.path)) {
-            let path = blaze_own::replace_linear(&mut written[at].path, String::new());
+        if let Some(file) = written.iter_mut().find(|file| !guest_path_ok(&file.path)) {
+            let path = blaze_own::replace_linear(&mut file.path, String::new());
             return Err(AnswerError::Path { path });
         }
         written.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        if let Some(twice) = written.windows(2).position(|pair| pair[0].path == pair[1].path) {
-            let path = blaze_own::replace_linear(&mut written[twice + 1].path, String::new());
-            return Err(AnswerError::WrittenTwice { path });
+        let mut files = written.iter_mut().peekable();
+        while let Some(file) = files.next() {
+            if files.peek().is_some_and(|next| file.path == next.path) {
+                let path = blaze_own::replace_linear(&mut file.path, String::new());
+                return Err(AnswerError::WrittenTwice { path });
+            }
         }
         let seen = &mut answer.seen;
         seen.sort_unstable_by(|a, b| a.order(b));
-        // Compact in one pass, keeping duplicate paths owned until explicit teardown.
-        let mut kept = 0usize;
-        for i in 0..seen.len() {
-            if kept > 0 && seen[kept - 1].order(&seen[i]) == Ordering::Equal {
-                if seen[kept - 1] != seen[i] {
-                    let path = match seen.remove_shift(i) {
-                        Seen::Read { path, .. } | Seen::Miss { path } | Seen::List { path, .. } => path,
-                    };
-                    return Err(AnswerError::SeenTwice { path });
-                }
-            } else {
-                if kept != i {
-                    seen.swap(kept, i);
-                }
-                kept += 1;
+        // Equal keys are adjacent. After removing exact repeats, any tie is a conflict.
+        seen.dedup_with(|row| row.drop_with(alloc));
+        let mut rows = seen.iter_mut().peekable();
+        while let Some(row) = rows.next() {
+            if rows.peek().is_some_and(|next| row.order(next) == Ordering::Equal) {
+                let path = match row {
+                    Seen::Read { path, .. } | Seen::Miss { path } | Seen::List { path, .. } => path,
+                };
+                return Err(AnswerError::SeenTwice { path: blaze_own::replace_linear(path, String::new()) });
             }
-        }
-        while seen.len() > kept {
-            seen.pop().expect("duplicate row past the retained prefix").drop_with(alloc);
         }
         Ok(LinearGuard::dismiss(answer))
     }
@@ -239,40 +233,41 @@ impl SpawnAnswer {
     }
 
     pub(crate) fn write_record(&self, out: &mut impl RecordBytes) {
-        let mut put = Put { out };
-        put.u64(LAYOUT);
-        match self.status {
-            Status::Code(code) => {
-                put.u8(1);
-                put.i32(code);
-            }
-            Status::Signal(signal) => {
-                put.u8(2);
-                put.u8(signal);
-            }
-        }
-        put.bytes(&self.stdout, "stdout");
-        put.bytes(&self.stderr, "stderr");
-        put.count(self.written.len(), "written");
-        for file in self.written.iter() {
-            put.str(&file.path, "written");
-            match &file.bytes {
-                None => put.u8(0),
-                Some(bytes) => {
+        Put::record(out, |put| {
+            put.u64(LAYOUT);
+            match self.status {
+                Status::Code(code) => {
                     put.u8(1);
-                    put.bytes(bytes, "written");
+                    put.i32(code);
+                }
+                Status::Signal(signal) => {
+                    put.u8(2);
+                    put.u8(signal);
                 }
             }
-        }
-        put.count(self.seen.len(), "seen");
-        for row in self.seen.iter() {
-            put.u8(row.kind());
-            put.str(row.path(), "seen");
-            match row {
-                Seen::Read { digest, .. } | Seen::List { digest, .. } => put.id(digest),
-                Seen::Miss { .. } => {}
+            put.bytes(&self.stdout, "stdout");
+            put.bytes(&self.stderr, "stderr");
+            put.count(self.written.len(), "written");
+            for file in self.written.iter() {
+                put.str(&file.path, "written");
+                match &file.bytes {
+                    None => put.u8(0),
+                    Some(bytes) => {
+                        put.u8(1);
+                        put.bytes(bytes, "written");
+                    }
+                }
             }
-        }
+            put.count(self.seen.len(), "seen");
+            for row in self.seen.iter() {
+                put.u8(row.kind());
+                put.str(row.path(), "seen");
+                match row {
+                    Seen::Read { digest, .. } | Seen::List { digest, .. } => put.id(digest),
+                    Seen::Miss { .. } => {}
+                }
+            }
+        });
     }
 
     /// The answer in `bytes`, refused unless canonical.

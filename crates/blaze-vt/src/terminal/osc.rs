@@ -79,7 +79,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         });
         if !fits {
             self.replies.truncate(start);
-            self.stats.replies_dropped += 1;
+            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
         }
         if fx.palette {
             self.effect(Effect::PaletteChanged);
@@ -103,7 +103,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if most > caps.effect_bytes.min(u32::MAX as usize).saturating_sub(mark)
             || bytes.try_reserve(most).is_err()
         {
-            self.stats.effects_dropped += 1;
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             return;
         }
         bytes.resize(mark + most, 0);
@@ -118,14 +118,17 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let contents = super::Span { start: mark as u32, len: n as u32 };
         if !self.effects.push(Effect::ClipboardWrite { clipboard, contents }, caps.effects) {
             self.effects.bytes.truncate(mark);
-            self.stats.effects_dropped += 1;
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
         }
     }
 
     /// OSC 7 (termio `reportPwd`): empty clears the directory; otherwise a `file://` or
     /// `kitty-shell-cwd://` URL naming this host gives its path, percent-decoded for `file`.
     fn report_pwd(&mut self, url: &[u8]) {
-        let url = &url[..url.len().min(self.opts.caps.pwd)];
+        // Truncation can turn a remote authority into a local one or change the path.
+        if url.len() > self.opts.caps.pwd {
+            return self.unsupported();
+        }
         if url.is_empty() {
             self.pwd.clear();
             return self.effect(Effect::PwdChanged);
@@ -142,6 +145,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if raw {
             self.pwd.extend_from_slice(path);
         } else if osc::url_percent_decode(path, &mut |b| self.pwd.push(b)).is_err() {
+            self.pwd.truncate(start);
+            return self.unsupported();
+        }
+        if self.pwd.iter().skip(start).any(|&b| b == 0) {
             self.pwd.truncate(start);
             return self.unsupported();
         }

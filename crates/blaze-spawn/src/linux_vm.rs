@@ -13,8 +13,10 @@ use blaze_own::{ABTreeMap, ADeque, ARc, Alloc, DropWith, LinearGuard};
 use crate::elf64::{LINUX_PAGE_SIZE, LINUX_USER_END, page_align_down, page_align_up};
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::linux_abi::{
-    EACCES, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY,
-    EROFS, LinuxTermios, LinuxWinsize, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE,
+    EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC,
+    ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EROFS, LinuxTermios, LinuxWinsize, MAP_ANONYMOUS,
+    MAP_DENYWRITE, MAP_EXECUTABLE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PRIVATE,
+    MAP_SHARED, MAP_STACK,
     O_ACCMODE, O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, S_IFDIR, S_IFLNK, S_IFREG,
 };
 
@@ -149,8 +151,23 @@ impl<'a> GuestAddressSpace<'a> {
         flags: u32,
         label: &str,
     ) -> Result<u64, u16> {
-        if len == 0 {
+        if len == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
             return Err(EINVAL);
+        }
+        // This address space implements private COW pages only. Never silently
+        // turn a shared mapping into a private copy, even for anonymous memory.
+        if flags & MAP_SHARED != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        // Linux ignores these legacy loader flags, including on private file mappings.
+        let flags = flags & !(MAP_DENYWRITE | MAP_EXECUTABLE);
+        let supported = MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_ANONYMOUS
+            | MAP_NORESERVE | MAP_STACK;
+        if flags & MAP_PRIVATE == 0 || flags & !supported != 0 {
+            return Err(EINVAL);
+        }
+        if label.len() >= MAX_PATH_LEN {
+            return Err(ENAMETOOLONG);
         }
         let aligned_len = page_align_up(len, LINUX_PAGE_SIZE).ok_or(ENOMEM)?;
         let addr = if (flags & MAP_FIXED) != 0 || (flags & MAP_FIXED_NOREPLACE) != 0 {
@@ -248,7 +265,9 @@ impl<'a> GuestAddressSpace<'a> {
 
     /// Changes protections on `[start..start+len)`, splitting boundary VMAs (V8 JIT W^X!).
     pub fn protect_region(&mut self, start: u64, len: u64, new_prot: u32) -> Result<(), u16> {
-        if (start & (LINUX_PAGE_SIZE - 1)) != 0 {
+        if (start & (LINUX_PAGE_SIZE - 1)) != 0
+            || new_prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+        {
             return Err(EINVAL);
         }
         if len == 0 {
@@ -260,7 +279,8 @@ impl<'a> GuestAddressSpace<'a> {
             return Err(ENOMEM);
         }
 
-        let mut next_vmas = GuardedVec::with_capacity_in(self.vmas.len() + 2, self.alloc);
+        let capacity = self.vmas.len().checked_add(2).ok_or(ENOMEM)?.min(MAX_VMAS);
+        let mut next_vmas = GuardedVec::with_capacity_in(capacity, self.alloc);
         for vma in self.vmas.iter() {
             if vma.end <= start || vma.start >= end || vma.prot == new_prot {
                 next_vmas.push(vma.clone());
@@ -315,7 +335,7 @@ impl<'a> GuestAddressSpace<'a> {
         }
         let mut cursor = start;
         let idx = self.vmas.as_slice().partition_point(|v| v.end <= start);
-        for vma in &self.vmas[idx..] {
+        for vma in self.vmas.iter().skip(idx) {
             if vma.start > cursor || (vma.prot & required) != required {
                 return false;
             }
@@ -335,7 +355,7 @@ impl<'a> GuestAddressSpace<'a> {
             return;
         }
         let p_start = start >> PAGE_SHIFT;
-        let p_end = ((end - 1) >> PAGE_SHIFT) + 1;
+        let p_end = end.div_ceil(LINUX_PAGE_SIZE);
         self.pages.retain(|&page_no, _| page_no < p_start || page_no >= p_end);
     }
 
@@ -431,10 +451,10 @@ impl<'a> GuestAddressSpace<'a> {
         }
         // One frame at most per touched page. Only count holes when the budget is tight.
         let first = va >> PAGE_SHIFT;
-        let last = (end - 1) >> PAGE_SHIFT;
+        let past_last = end.div_ceil(LINUX_PAGE_SIZE);
         let mut available = self.max_resident_pages.saturating_sub(self.pages.len());
-        if u64::try_from(available).map_err(|_| ENOMEM)? < last - first + 1 {
-            for page in first..=last {
+        if u64::try_from(available).map_err(|_| ENOMEM)? < past_last.checked_sub(first).ok_or(EFAULT)? {
+            for page in first..past_last {
                 if !self.pages.contains_key(&page) {
                     available = available.checked_sub(1).ok_or(ENOMEM)?;
                 }
@@ -445,7 +465,8 @@ impl<'a> GuestAddressSpace<'a> {
         while !rem.is_empty() {
             let page_no = cursor >> PAGE_SHIFT;
             let page_off = usize::try_from(cursor & (LINUX_PAGE_SIZE - 1)).map_err(|_| EFAULT)?;
-            let take = rem.len().min(PAGE_SIZE_USIZE - page_off);
+            let take = rem.len().min(PAGE_SIZE_USIZE.checked_sub(page_off).ok_or(EFAULT)?);
+            let page_end = page_off.checked_add(take).ok_or(EFAULT)?;
 
             let frame_mut = if let Some(existing) = self.pages.get_mut(&page_no) {
                 if ARc::strong_count(existing) > 1 {
@@ -464,9 +485,10 @@ impl<'a> GuestAddressSpace<'a> {
                 ARc::make_mut(entry)
             };
 
-            frame_mut.bytes[page_off..page_off + take].copy_from_slice(&rem[..take]);
+            frame_mut.bytes.get_mut(page_off..page_end).ok_or(EFAULT)?
+                .copy_from_slice(rem.get(..take).ok_or(EFAULT)?);
             cursor = cursor.checked_add(u64::try_from(take).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
-            rem = &rem[take..];
+            rem = rem.get(take..).ok_or(EFAULT)?;
         }
         Ok(())
     }
@@ -486,14 +508,16 @@ impl<'a> GuestAddressSpace<'a> {
         while !out.is_empty() {
             let page_no = cursor >> PAGE_SHIFT;
             let page_off = usize::try_from(cursor & (LINUX_PAGE_SIZE - 1)).map_err(|_| EFAULT)?;
-            let take = out.len().min(PAGE_SIZE_USIZE - page_off);
+            let take = out.len().min(PAGE_SIZE_USIZE.checked_sub(page_off).ok_or(EFAULT)?);
+            let page_end = page_off.checked_add(take).ok_or(EFAULT)?;
+            let chunk = out.get_mut(..take).ok_or(EFAULT)?;
             if let Some(frame) = self.pages.get(&page_no) {
-                out[..take].copy_from_slice(&frame.bytes[page_off..page_off + take]);
+                chunk.copy_from_slice(frame.bytes.get(page_off..page_end).ok_or(EFAULT)?);
             } else {
-                out[..take].fill(0);
+                chunk.fill(0);
             }
             cursor = cursor.checked_add(u64::try_from(take).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
-            out = &mut out[take..];
+            out = out.get_mut(take..).ok_or(EFAULT)?;
         }
         Ok(())
     }
@@ -518,7 +542,7 @@ impl<'a> GuestAddressSpace<'a> {
         self.write_bytes(va, &value.to_le_bytes(), true)
     }
 
-    /// Reads a NUL-terminated UTF-8 guest string up to `max_len` bytes.
+    /// Reads a NUL-terminated UTF-8 guest string within both `max_len` and `MAX_PATH_LEN`.
     pub fn read_cstr(&self, va: u64, max_len: usize) -> Result<GuardedString<'a>, u16> {
         if va == 0 {
             return Err(EFAULT);
@@ -526,17 +550,18 @@ impl<'a> GuestAddressSpace<'a> {
         let alloc = self.alloc;
         let mut bytes = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
         let mut cursor = va;
-        for _ in 0..max_len {
+        for _ in 0..max_len.min(MAX_PATH_LEN) {
             let mut b = [0u8; 1];
             self.read_bytes(cursor, &mut b)?;
-            if b[0] == 0 {
+            let [byte] = b;
+            if byte == 0 {
                 let s = core::str::from_utf8(bytes.as_slice()).map_err(|_| EINVAL)?;
                 return Ok(GuardedString::from_str_in(s, self.alloc));
             }
-            with alloc = alloc { bytes.push(b[0]); }
+            with alloc = alloc { bytes.push(byte); }
             cursor = cursor.checked_add(1).ok_or(EFAULT)?;
         }
-        Err(EINVAL)
+        Err(ENAMETOOLONG)
     }
 
     /// Formats `/proc/self/maps` deterministically.
@@ -577,14 +602,14 @@ impl<'a> GuestAddressSpace<'a> {
         // Visit each gap once. An overlap moves the upper bound to the VMA's start,
         // which can be above the previous trial start.
         let idx = self.vmas.as_slice().partition_point(|v| v.start < candidate);
-        for vma in self.vmas[..idx].iter().rev() {
+        for vma in self.vmas.iter().take(idx).rev() {
             if vma.end <= candidate.checked_sub(aligned_len).ok_or(ENOMEM)? {
                 break;
             }
             candidate = vma.start;
         }
         let start = candidate.checked_sub(aligned_len).ok_or(ENOMEM)?;
-        if start < self.brk_base.saturating_add(64 * 1024 * 1024) {
+        if start < self.brk_base.checked_add(64 * 1024 * 1024).ok_or(ENOMEM)? {
             return Err(ENOMEM);
         }
         self.mmap_cursor = start;
@@ -738,8 +763,8 @@ impl<'a> CowVfs<'a> {
 
     fn ensure_base_parents(&mut self, norm: &str, readonly: bool) {
         let mut cursor = norm;
-        while let Some(slash) = cursor.rfind('/') {
-            let parent = if slash == 0 { "/" } else { &cursor[..slash] };
+        while let Some((prefix, _)) = cursor.rsplit_once('/') {
+            let parent = if prefix.is_empty() { "/" } else { prefix };
             if !self.base.contains_key(parent) {
                 let ino = self.alloc_inode();
                 let map = ARc::make_mut(&mut self.base);
@@ -748,7 +773,7 @@ impl<'a> CowVfs<'a> {
                     with alloc = self.alloc { VfsEntry::dir(ino, 0o755, 0, readonly) },
                 );
             }
-            if slash == 0 {
+            if prefix.is_empty() {
                 break;
             }
             cursor = parent;
@@ -781,7 +806,6 @@ impl<'a> CowVfs<'a> {
         follow_last_symlink: bool,
     ) -> Result<GuardedString<'a>, u16> {
         use blaze_own::cap::String;
-        use crate::linux_abi::ENAMETOOLONG;
 
         if raw_path.is_empty() {
             return Err(ENOENT);
@@ -821,7 +845,9 @@ impl<'a> CowVfs<'a> {
                 continue;
             }
             let parent_len = current.len();
-            if parent_len + 1 + part.len() >= MAX_PATH_LEN {
+            let next_len = parent_len.checked_add(1)
+                .and_then(|n| n.checked_add(part.len())).ok_or(ENAMETOOLONG)?;
+            if next_len >= MAX_PATH_LEN {
                 return Err(ENAMETOOLONG);
             }
             with alloc = alloc {
@@ -862,7 +888,11 @@ impl<'a> CowVfs<'a> {
     }
 
     // Overlay files are dense. Bound growth, including holes, before allocating a copy.
-    const MAX_FILE_BYTES: usize = MAX_RESIDENT_PAGES * PAGE_SIZE_USIZE;
+    pub(crate) const MAX_FILE_BYTES: usize = MAX_RESIDENT_PAGES * PAGE_SIZE_USIZE;
+
+    fn check_overlay_size(len: usize) -> Result<(), u16> {
+        if len > Self::MAX_FILE_BYTES { Err(EFBIG) } else { Ok(()) }
+    }
 
     fn writable_file(entry: &VfsEntry<'_>) -> Result<(), u16> {
         match entry.kind {
@@ -874,6 +904,14 @@ impl<'a> CowVfs<'a> {
     }
 
     fn writable_parent(&self, canonical: &str) -> Result<(), u16> {
+        if canonical.len() >= MAX_PATH_LEN {
+            return Err(ENAMETOOLONG);
+        }
+        if !canonical.starts_with('/') || canonical.contains('\0')
+            || canonical.split('/').skip(1).any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(EINVAL);
+        }
         let parent = self.lookup_raw(parent_dir(canonical)).ok_or(ENOENT)?;
         if parent.kind != VfsEntryKind::Dir {
             return Err(ENOTDIR);
@@ -894,9 +932,7 @@ impl<'a> CowVfs<'a> {
     ) -> Result<u64, u16> {
         if let Some(existing) = self.lookup_raw(canonical) {
             Self::writable_file(existing)?;
-            if data.len() > existing.bytes.len() && data.len() > Self::MAX_FILE_BYTES {
-                return Err(crate::linux_abi::EFBIG);
-            }
+            Self::check_overlay_size(data.len())?;
             let ino = existing.inode;
             let keep_mode = existing.mode;
             self.overlay.insert(
@@ -909,9 +945,7 @@ impl<'a> CowVfs<'a> {
         }
 
         self.writable_parent(canonical)?;
-        if data.len() > Self::MAX_FILE_BYTES {
-            return Err(crate::linux_abi::EFBIG);
-        }
+        Self::check_overlay_size(data.len())?;
 
         let ino = self.alloc_inode();
         self.overlay.insert(
@@ -937,15 +971,13 @@ impl<'a> CowVfs<'a> {
             return Ok(0);
         }
         let end = offset.checked_add(data.len()).ok_or(ENOSPC)?;
-        if end > existing.bytes.len() && end > Self::MAX_FILE_BYTES {
-            return Err(crate::linux_abi::EFBIG);
-        }
+        Self::check_overlay_size(end.max(existing.bytes.len()))?;
         let (inode, mode) = (existing.inode, existing.mode);
         let mut bytes = existing.bytes.clone();
         if end > bytes.len() {
             bytes.resize(end, 0);
         }
-        bytes.as_mut_slice()[offset..end].copy_from_slice(data);
+        bytes.as_mut_slice().get_mut(offset..end).ok_or(ENOSPC)?.copy_from_slice(data);
         self.overlay.insert(
             GuardedString::from_str_in(canonical, self.alloc),
             OverlaySlot::Present(with alloc = self.alloc {
@@ -958,12 +990,11 @@ impl<'a> CowVfs<'a> {
     pub fn truncate_file(&mut self, canonical: &str, new_len: usize, mtime_ns: u64) -> Result<(), u16> {
         let existing = self.lookup_raw(canonical).ok_or(ENOENT)?;
         Self::writable_file(existing)?;
-        if new_len > existing.bytes.len() && new_len > Self::MAX_FILE_BYTES {
-            return Err(crate::linux_abi::EFBIG);
-        }
+        Self::check_overlay_size(new_len)?;
         let (inode, mode) = (existing.inode, existing.mode);
         let keep = new_len.min(existing.bytes.len());
-        let mut bytes = GuardedVec::from_slice_in(&existing.bytes[..keep], self.alloc);
+        let prefix = existing.bytes.as_slice().get(..keep).ok_or(ENOSPC)?;
+        let mut bytes = GuardedVec::from_slice_in(prefix, self.alloc);
         bytes.resize(new_len, 0);
         self.overlay.insert(
             GuardedString::from_str_in(canonical, self.alloc),
@@ -992,7 +1023,7 @@ impl<'a> CowVfs<'a> {
             return Err(ENOENT);
         }
         if target.len() >= MAX_PATH_LEN {
-            return Err(crate::linux_abi::ENAMETOOLONG);
+            return Err(ENAMETOOLONG);
         }
         if target.contains('\0') {
             return Err(EINVAL);
@@ -1071,6 +1102,7 @@ impl<'a> CowVfs<'a> {
         if moving_dir && !self.list_dir(old_path).is_empty() {
             return Err(crate::linux_abi::EOPNOTSUPP);
         }
+        Self::check_overlay_size(entry.bytes.len())?;
         let mut entry = entry.clone();
         entry.mtime_ns = mtime_ns;
         self.overlay
@@ -1080,12 +1112,12 @@ impl<'a> CowVfs<'a> {
     }
 
     pub fn chmod(&mut self, canonical: &str, mode: u32) -> Result<(), u16> {
-        let Some(mut entry) = self.lookup_raw(canonical).cloned() else {
-            return Err(ENOENT);
-        };
+        let entry = self.lookup_raw(canonical).ok_or(ENOENT)?;
         if entry.readonly {
             return Err(EROFS);
         }
+        Self::check_overlay_size(entry.bytes.len())?;
+        let mut entry = entry.clone();
         entry.mode = (entry.mode & 0o170000) | (mode & 0o7777);
         self.overlay
             .insert(GuardedString::from_str_in(canonical, self.alloc), OverlaySlot::Present(entry));
@@ -1123,6 +1155,9 @@ impl<'a> CowVfs<'a> {
     /// Validates whether `flags` are permitted against `entry`.
     pub fn check_access(&self, canonical: &str, open_flags: u32) -> Result<(), u16> {
         let acc = open_flags & O_ACCMODE;
+        if acc == O_ACCMODE && (open_flags & crate::linux_abi::O_PATH) == 0 {
+            return Err(EINVAL);
+        }
         let wants_write = (open_flags & crate::linux_abi::O_PATH) == 0
             && (acc == O_WRONLY || acc == crate::linux_abi::O_RDWR
                 || (open_flags & crate::linux_abi::O_TRUNC) != 0);
@@ -1168,9 +1203,9 @@ pub fn parent_dir(canonical: &str) -> &str {
     if canonical == "/" {
         return "/";
     }
-    match canonical.rfind('/') {
-        Some(0) | None => "/",
-        Some(idx) => &canonical[..idx],
+    match canonical.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((parent, _)) => parent,
     }
 }
 

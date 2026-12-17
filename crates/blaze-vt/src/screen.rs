@@ -27,7 +27,7 @@ pub enum Refused {
     Alloc(AllocFailure),
     /// 65535 distinct styles are live: a cell's style id is 16 bits.
     Styles,
-    /// [`MAX_EXT`] cells hold graphemes or hyperlinks.
+    /// The extension table, grapheme arena or hyperlink payload budget is full.
     Ext,
 }
 
@@ -51,13 +51,13 @@ impl ScreenStats {
     pub fn note(&mut self, why: Refused) {
         match why {
             Refused::Alloc(f) => {
-                self.alloc_failed += 1;
+                self.alloc_failed = self.alloc_failed.saturating_add(1);
                 if self.first_failure.is_none() {
                     self.first_failure = Some(f);
                 }
             }
-            Refused::Styles => self.styles_refused += 1,
-            Refused::Ext => self.ext_refused += 1,
+            Refused::Styles => self.styles_refused = self.styles_refused.saturating_add(1),
+            Refused::Ext => self.ext_refused = self.ext_refused.saturating_add(1),
         }
     }
 }
@@ -98,12 +98,15 @@ impl<'a> StyleSet<'a> {
     }
 
     pub fn get(&self, id: u16) -> &Style {
-        if id == 0 { &Cursor::HOME.style } else { &self.entries[usize::from(id)].style }
+        match self.entries.get(usize::from(id)) {
+            Some(e) if e.refs > 0 => &e.style,
+            Some(_) | None => &Cursor::HOME.style,
+        }
     }
 
     /// References held on `id`, capped at u32::MAX for the public counter.
     pub fn refs(&self, id: u16) -> u32 {
-        if id == 0 { 0 } else { self.entries[usize::from(id)].refs.min(u64::from(u32::MAX)) as u32 }
+        self.entries.get(usize::from(id)).map_or(0, |e| e.refs.min(u64::from(u32::MAX)) as u32)
     }
 
     fn mask(&self) -> usize {
@@ -161,7 +164,8 @@ impl<'a> StyleSet<'a> {
             self.entries.push(StyleEntry { style: Style::default(), refs: 0 });
         }
         if let Some(id) = self.find(style) {
-            self.entries[usize::from(id)].refs += u64::from(n);
+            let entry = &mut self.entries[usize::from(id)];
+            entry.refs = entry.refs.checked_add(u64::from(n)).ok_or(Refused::Styles)?;
             return Ok(id);
         }
         if (self.live + 1) * 2 > self.table.len() {
@@ -189,8 +193,10 @@ impl<'a> StyleSet<'a> {
 
     /// `n` more references on `id`.
     pub fn add(&mut self, id: u16, n: u32) {
-        if id != 0 {
-            self.entries[usize::from(id)].refs += u64::from(n);
+        if let Some(e) = self.entries.get_mut(usize::from(id)) {
+            if e.refs > 0 {
+                e.refs = e.refs.saturating_add(u64::from(n));
+            }
         }
     }
 
@@ -199,9 +205,11 @@ impl<'a> StyleSet<'a> {
         if id == 0 || n == 0 {
             return;
         }
-        let e = &mut self.entries[usize::from(id)];
+        let Some(e) = self.entries.get_mut(usize::from(id)) else { return };
         let n = u64::from(n);
-        assert!(e.refs >= n, "style {id} released {n} times with {} references", e.refs);
+        if n > e.refs {
+            return;
+        }
         e.refs -= n;
         if e.refs > 0 {
             return;
@@ -235,6 +243,7 @@ impl<'a> StyleSet<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct Ext {
+    occupied: bool,
     /// The hyperlink id, 0 for none.
     link: u32,
     /// The grapheme codepoints after the cell's first, in `cps`.
@@ -242,6 +251,11 @@ struct Ext {
     len: u16,
     cap: u16,
 }
+
+// A cell count alone permits gigabytes of combining marks or OSC 8 payloads.
+// Budget each pool independently, in addition to the packed cell ID limit.
+const MAX_GRAPHEME_SLOTS: usize = (16 << 20) / size_of::<u32>();
+const MAX_LINK_BYTES: usize = 16 << 20;
 
 /// Cells' out-of-line entries: the codepoints of a grapheme after its first, and a hyperlink
 /// id. Each entry is owned by exactly one cell.
@@ -281,39 +295,42 @@ impl<'a> ExtTable<'a> {
                 (self.entries.len() - 1) as u32
             }
         };
-        self.entries[id as usize] = Ext::default();
+        self.entries[id as usize] = Ext { occupied: true, ..Ext::default() };
         self.live += 1;
         Ok(id)
     }
 
     fn give(&mut self, id: u32) {
-        let e = self.entries[id as usize];
+        let Some(e) = self.entries.get_mut(id as usize) else { return };
+        if !e.occupied {
+            return;
+        }
         self.dead += usize::from(e.cap);
-        self.entries[id as usize] = Ext::default();
+        *e = Ext::default();
         self.free.push(id);
         self.live -= 1;
     }
 
     pub fn graphemes(&self, id: u32) -> &[u32] {
-        if id == 0 {
-            return &[];
-        }
-        let e = self.entries[id as usize];
+        let Some(e) = self.entries.get(id as usize) else { return &[] };
         &self.cps[e.start..e.start + usize::from(e.len)]
     }
 
     pub fn link(&self, id: u32) -> u32 {
-        if id == 0 { 0 } else { self.entries[id as usize].link }
+        self.entries.get(id as usize).map_or(0, |e| e.link)
     }
 
     fn push_cp(&mut self, id: u32, cp: u32) -> Result<(), Refused> {
-        let e = self.entries[id as usize];
-        if e.len == u16::MAX {
+        let e = *self.entries.get(id as usize).ok_or(Refused::Ext)?;
+        if !e.occupied || e.len == u16::MAX {
             return Err(Refused::Ext);
         }
         if e.len == e.cap {
             let cap = (e.cap.max(1)).saturating_mul(2);
             let start = self.cps.len();
+            if start + usize::from(cap) > MAX_GRAPHEME_SLOTS {
+                return Err(Refused::Ext);
+            }
             self.cps.try_reserve(usize::from(cap))?;
             for i in 0..usize::from(e.len) {
                 let v = self.cps[e.start + i];
@@ -331,7 +348,7 @@ impl<'a> ExtTable<'a> {
     }
 
     fn clear_graphemes(&mut self, id: u32) {
-        let e = &mut self.entries[id as usize];
+        let Some(e) = self.entries.get_mut(id as usize) else { return };
         self.dead += usize::from(e.cap);
         e.start = 0;
         e.len = 0;
@@ -381,12 +398,13 @@ pub struct LinkTable<'a> {
     links: Vec<Option<Link<'a>>, Alloc<'a>>,
     free: Vec<u32, Alloc<'a>>,
     next_implicit: u32,
+    payload_bytes: usize,
 }
 
 impl<'a> LinkTable<'a> {
     pub fn new(alloc: Alloc<'a>) -> LinkTable<'a> {
         let links = Vec::new_in(alloc);
-        LinkTable { alloc, links, free: Vec::new_in(alloc), next_implicit: 0 }
+        LinkTable { alloc, links, free: Vec::new_in(alloc), next_implicit: 0, payload_bytes: 0 }
     }
 
     /// Live hyperlinks.
@@ -418,11 +436,17 @@ impl<'a> LinkTable<'a> {
                         && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want)
                     {
                         let index = u32::try_from(i).map_err(|_| Refused::Ext)?;
-                        l.refs += 1;
+                        l.refs = l.refs.checked_add(1).ok_or(Refused::Ext)?;
                         return Ok(index);
                     }
                 }
             }
+        }
+        let bytes = uri.len().saturating_add(id.map_or(0, |v| v.len()));
+        if bytes > MAX_LINK_BYTES - self.payload_bytes
+            || (self.free.is_empty() && self.links.len() > MAX_EXT as usize + 1)
+        {
+            return Err(Refused::Ext);
         }
         let mut u = Vec::try_with_capacity_in(uri.len(), self.alloc)?;
         u.extend_from_slice(uri);
@@ -438,24 +462,26 @@ impl<'a> LinkTable<'a> {
             self.next_implicit = self.next_implicit.checked_add(1).ok_or(Refused::Ext)?;
         }
         let link = Link { uri: u, explicit, implicit: self.next_implicit, refs: 1 };
-        match self.free.pop() {
+        let index = match self.free.pop() {
             Some(i) => {
                 self.links[i as usize] = Some(link);
-                Ok(i)
+                i
             }
             None => {
                 let index = u32::try_from(self.links.len()).map_err(|_| Refused::Ext)?;
                 self.free.try_reserve(self.links.len())?;
                 self.links.try_reserve(1)?;
                 self.links.push(Some(link));
-                Ok(index)
+                index
             }
-        }
+        };
+        self.payload_bytes += bytes;
+        Ok(index)
     }
 
     pub fn add(&mut self, id: u32) {
         if let Some(Some(l)) = self.links.get_mut(id as usize) {
-            l.refs += 1;
+            l.refs = l.refs.saturating_add(1);
         }
     }
 
@@ -463,10 +489,11 @@ impl<'a> LinkTable<'a> {
         if id == 0 {
             return;
         }
-        let slot = &mut self.links[id as usize];
-        let l = slot.as_mut().expect("a hyperlink released after it was freed");
+        let Some(slot) = self.links.get_mut(id as usize) else { return };
+        let Some(l) = slot.as_mut() else { return };
         l.refs -= 1;
         if l.refs == 0 {
+            self.payload_bytes -= l.uri.len() + l.explicit.as_ref().map_or(0, |v| v.len());
             *slot = None;
             self.free.push(id);
         }
@@ -798,9 +825,18 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Tracks the cell at page-list row `r`, column `x` (ghostty's `trackPin`): the id names it
     /// until [`untrack_pin`](Self::untrack_pin).
     pub fn track_pin(&mut self, r: usize, x: usize) -> Result<u64, AllocFailure> {
-        self.pins.try_reserve(1)?;
         let id = self.next_pin;
-        self.next_pin += 1;
+        let overflow = AllocFailure::CapacityOverflow {
+            what: "blaze_vt::screen::Screen::track_pin",
+            len: self.pins.len(),
+            additional: 1,
+        };
+        if self.pins.len() >= MAX_EXT as usize {
+            return Err(overflow);
+        }
+        let next = id.checked_add(1).ok_or(overflow)?;
+        self.pins.try_reserve(1)?;
+        self.next_pin = next;
         self.pins.push(TrackedPin { id, r, x });
         Ok(id)
     }
@@ -870,7 +906,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// The page-list row of active row `y`.
     pub fn r(&self, y: usize) -> usize {
-        self.pages.active_top() + y
+        self.pages.active_top().saturating_add(y)
     }
 
     /// The page-list row the cursor is on.
@@ -946,6 +982,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Clears cells `x0..x1` of row `r` to the blank cell (ghostty's `clearCells`).
     pub fn clear_cells(&mut self, r: usize, x0: usize, x1: usize) {
+        let x1 = x1.min(self.pages.cells(r).len());
         if x0 >= x1 {
             return;
         }
@@ -973,6 +1010,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Clears the unprotected cells of `x0..x1` (ghostty's `clearUnprotectedCells`).
     pub fn clear_unprotected_cells(&mut self, r: usize, x0: usize, x1: usize) {
+        let x1 = x1.min(self.pages.cells(r).len());
         let mut a = x0;
         while a < x1 {
             while a < x1 && self.pages.cell(r, a).protected() {
@@ -994,7 +1032,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// the rows' flags, or every cell with the flags reset.
     pub fn clear_rows(&mut self, y0: usize, y1: usize, protected: bool) {
         let cols = self.cols();
-        for y in y0..=y1 {
+        for y in y0..=y1.min(self.rows() - 1) {
             let r = self.r(y);
             if protected {
                 self.clear_unprotected_cells(r, 0, cols);
@@ -1010,6 +1048,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// cursor's row (ghostty's `splitCellBoundary`, Screen.zig:1732).
     pub fn split_cell_boundary(&mut self, x: usize) {
         let cols = self.cols();
+        if x > cols {
+            return;
+        }
         let r = self.cursor_r();
         if x == cols {
             if !self.pages.row(r).wrap {
@@ -1073,6 +1114,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Writes `cp` (before the charset) at the cursor as a `wide` cell (ghostty's `printCell`,
     /// Terminal.zig:1242).
     pub fn print_cell(&mut self, cp: u32, wide: Wide) {
+        if self.cursor.x >= self.cols() || self.cursor.y >= self.rows() {
+            return;
+        }
         let key = self.charset.single_shift.take().unwrap_or(self.charset.gl);
         let c = map_charset(self.charset.sets[key as usize], cp);
         let cols = self.cols();
@@ -1149,6 +1193,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Appends `cp` to the grapheme of cell `x` of row `r` (ghostty's `appendGrapheme`).
     pub fn append_grapheme(&mut self, r: usize, x: usize, cp: u32) {
+        if x >= self.pages.cells(r).len() {
+            return;
+        }
         let mut cell = self.pages.cell(r, x);
         if cell.ext() == 0 {
             match self.ext.take() {
@@ -1195,12 +1242,21 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Moves the grapheme codepoints (not the first) of cell `(r0, x0)` to cell `(r1, x1)`,
     /// replacing any marks at the destination and retaining both hyperlinks.
     pub fn move_graphemes(&mut self, r0: usize, x0: usize, r1: usize, x1: usize) {
+        if x1 >= self.pages.cells(r1).len() {
+            return;
+        }
         let mut from = self.pages.cell(r0, x0);
         if !from.has_grapheme() || (r0 == r1 && x0 == x1) {
             return;
         }
         let mut to = self.pages.cell(r1, x1);
         let id = from.ext();
+        if !self.ext.entries.get(id as usize).is_some_and(|e| e.occupied)
+            || (to.ext() != 0 && (to.ext() == id
+                || !self.ext.entries.get(to.ext() as usize).is_some_and(|e| e.occupied)))
+        {
+            return self.note(Refused::Ext);
+        }
         self.pages.row_mut(r0).dirty = true;
         self.pages.row_mut(r1).dirty = true;
         if from.has_hyperlink() {
@@ -1218,7 +1274,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 to.ext()
             };
             let span = self.ext.entries[id as usize];
-            self.ext.entries[id as usize] = Ext { link: span.link, ..Ext::default() };
+            self.ext.entries[id as usize] = Ext { occupied: true, link: span.link, ..Ext::default() };
             let link = self.ext.link(dest);
             self.ext.entries[dest as usize] = Ext { link, ..span };
             from.set_grapheme(false);
@@ -1317,6 +1373,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Scrolls active rows `cursor.y - limit ..= cursor.y` up one (ghostty's
     /// `cursorScrollRegionUp`): the top row is cleared and becomes the cursor's.
     pub fn cursor_scroll_region_up(&mut self, limit: usize) {
+        if self.cursor.y >= self.rows() {
+            return;
+        }
         let cols = self.cols();
         let bottom = self.cursor_r();
         let top = bottom - limit.min(self.cursor.y);
@@ -1477,6 +1536,17 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             self.note(Refused::Alloc(f));
             return;
         }
+        // A tall narrow screen resized to a short wide one (or vice versa)
+        // may pass both endpoint checks yet require an enormous draft.
+        let (cols, rows) = if opts.reflow && opts.cols < self.cols() {
+            (self.cols(), opts.rows)
+        } else {
+            (opts.cols, self.rows())
+        };
+        if let Err(f) = PageList::<P>::validate_size(cols, rows, self.pages.page_rows()) {
+            self.note(Refused::Alloc(f));
+            return;
+        }
         // The cursor, the saved cursor, then the tracked pins.
         let mut pins: Vec<Pin, Alloc<'a>> = Vec::new_in(self.alloc);
         if let Err(f) = pins.try_reserve(2 + self.pins.len()) {
@@ -1631,10 +1701,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             let mut trimmed = 0;
             let want = old_rows - rows;
             while trimmed < want {
-                let r = self.pages.total() - 1;
                 if self.pages.total() <= 1 {
                     break;
                 }
+                let r = self.pages.total() - 1;
                 if self.pages.cells(r).iter().any(|c| c.has_text()) {
                     break;
                 }
@@ -1729,7 +1799,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             } else {
                 0
             };
-            (rows.saturating_sub(cursor_y + 1), wrapped)
+            (rows.saturating_sub(cursor_y.saturating_add(1)), wrapped)
         };
         let old_cols = self.cols();
         let total = self.pages.total();
@@ -1767,7 +1837,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 }
             }
             if pins[0].r == r && !pins[0].moved {
-                cols_len = cols_len.max(pins[0].x + 1);
+                cols_len = cols_len.max(pins[0].x.min(old_cols - 1) + 1);
             }
             if cols_len == 0 {
                 // Even an erased continuation can end a logical line.
@@ -1855,7 +1925,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             let current = rows.saturating_sub(c.r - top + 1);
             let remaining = remaining.saturating_sub(wrapped_after.saturating_sub(wrapped_before));
             for _ in 0..remaining.saturating_sub(current) {
-                dst.list.grow_unpruned()?;
+                // The draft can already be at the hard page limit. Recycle
+                // history and shift pins just as for a wrapped text row.
+                dst.scroll(&mut pins[..], &mut discard)?;
             }
         }
         self.pages = dst.list;

@@ -121,22 +121,28 @@ impl Shape {
 
 fn shape(rows: &[Row]) -> Result<Shape, UnwindInfoError> {
     let mut s = Shape { personalities: [0; MOST_PERSONALITIES as usize], count: 0, entries: 0, lsdas: 0, end: 0 };
-    let mut prev: Option<(u64, u64)> = None;
+    let mut prev: Option<u64> = None;
     for row in rows {
-        if let Some((start, end)) = prev {
-            if row.start <= start || row.start < end {
-                return Err(UnwindInfoError::Unsorted { at: row.start });
-            }
-            if row.start > end {
-                s.entries += 1;
-            }
+        let start = off32(row.start)?;
+        if prev.is_some_and(|last| row.start <= last) || start < s.end {
+            return Err(UnwindInfoError::Unsorted { at: row.start });
         }
-        let end = row.start.checked_add(u64::from(row.length)).ok_or(UnwindInfoError::Unsorted { at: row.start })?;
-        off32(row.start)?;
-        off32(end)?;
+        prev = Some(row.start);
+        // A regular page derives each end from the next start. An empty row
+        // would duplicate the following gap's start or the final sentinel.
+        let personality = row.personality.map(off32).transpose()?;
+        if let Some(lsda) = row.lsda {
+            off32(lsda)?;
+        }
+        if row.length == 0 {
+            continue;
+        }
+        if s.entries != 0 && start > s.end {
+            s.entries += 1;
+        }
+        s.end = off32(u64::from(start) + u64::from(row.length))?;
         s.entries += 1;
-        if let Some(cell) = row.personality {
-            let cell = off32(cell)?;
+        if let Some(cell) = personality {
             if s.personality(cell) == 0 {
                 if s.count == MOST_PERSONALITIES {
                     return Err(UnwindInfoError::TooManyPersonalities { most: MOST_PERSONALITIES });
@@ -145,20 +151,14 @@ fn shape(rows: &[Row]) -> Result<Shape, UnwindInfoError> {
                 s.count += 1;
             }
         }
-        if let Some(lsda) = row.lsda {
-            off32(lsda)?;
+        if row.lsda.is_some() {
             s.lsdas += 1;
         }
-        prev = Some((row.start, end));
     }
-    s.end = match prev {
-        Some((_, end)) => off32(end)?,
-        None => 0,
-    };
     Ok(s)
 }
 
-/// The entries of the second-level pages: every row, and an entry of encoding 0 at a row's end
+/// The entries of the second-level pages: every nonempty row, and an entry of encoding 0 at a row's end
 /// when the next row starts later. Run only over rows `shape` accepted.
 struct Entries<'r> {
     rows: &'r [Row],
@@ -170,6 +170,9 @@ impl Iterator for Entries<'_> {
     type Item = (u32, Option<Row>);
 
     fn next(&mut self) -> Option<(u32, Option<Row>)> {
+        while self.rows.get(self.next)?.length == 0 {
+            self.next += 1;
+        }
         let row = *self.rows.get(self.next)?;
         if let Some(end) = self.prev_end.filter(|&end| row.start > end) {
             self.prev_end = None;
@@ -234,7 +237,7 @@ pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(),
     put32(0);
     put32((lsda_base + LSDA_ENTRY_LEN * s.lsdas) as u32);
     // The LSDA index, in function order.
-    for row in rows {
+    for row in rows.iter().filter(|row| row.length != 0) {
         if let Some(lsda) = row.lsda {
             put32(row.start as u32);
             put32(lsda as u32);
@@ -288,7 +291,9 @@ fn bad(eh_frame_at: u64, at: usize) -> UnwindInfoError {
 
 fn read32(b: &[u8], at: usize) -> Option<u32> {
     let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let mut w = [0u8; 4];
+    w.copy_from_slice(s);
+    Some(u32::from_le_bytes(w))
 }
 
 fn read64(b: &[u8], at: usize) -> Option<u64> {
@@ -308,21 +313,31 @@ fn pointer_size(enc: u8) -> Option<usize> {
     }
 }
 
-/// Skips a DWARF-encoded pointer (such as CIE augmentation `P`) inside `b`.
-fn skip_encoded_pointer(b: &[u8], at: &mut usize, enc: u8, error: UnwindInfoError) -> Result<(), UnwindInfoError> {
-    if enc == DW_EH_PE_OMIT {
-        return Ok(());
-    }
+/// Validate the format in the CIE even when no FDE supplies an LSDA.
+#[derive(Clone, Copy)]
+enum Pointer {
+    Fixed(usize),
+    UnsignedLeb,
+    SignedLeb,
+}
+
+fn pointer(enc: u8, error: UnwindInfoError) -> Result<Pointer, UnwindInfoError> {
     if (enc & 0x70) > DW_EH_PE_FUNCREL {
         return Err(error);
     }
-    let width = match enc & 0x0f {
-        DW_EH_PE_ULEB128 => return blaze_leb128::read_u64(b, at).map(|_| ()).map_err(|_| error),
-        DW_EH_PE_SLEB128 => return blaze_leb128::read_i64(b, at).map(|_| ()).map_err(|_| error),
-        DW_EH_PE_UDATA2 | DW_EH_PE_SDATA2 => 2,
-        DW_EH_PE_UDATA4 | DW_EH_PE_SDATA4 => 4,
-        DW_EH_PE_ABSPTR | DW_EH_PE_UDATA8 | DW_EH_PE_SDATA8 => 8,
-        _ => return Err(error),
+    match enc & 0x0f {
+        DW_EH_PE_ULEB128 => Ok(Pointer::UnsignedLeb),
+        DW_EH_PE_SLEB128 => Ok(Pointer::SignedLeb),
+        DW_EH_PE_UDATA2 | DW_EH_PE_SDATA2 => Ok(Pointer::Fixed(2)),
+        _ => pointer_size(enc).map(Pointer::Fixed).ok_or(error),
+    }
+}
+
+fn skip_encoded_pointer(b: &[u8], at: &mut usize, format: Pointer, error: UnwindInfoError) -> Result<(), UnwindInfoError> {
+    let width = match format {
+        Pointer::UnsignedLeb => return blaze_leb128::read_u64(b, at).map(|_| ()).map_err(|_| error),
+        Pointer::SignedLeb => return blaze_leb128::read_i64(b, at).map(|_| ()).map_err(|_| error),
+        Pointer::Fixed(width) => width,
     };
     let next = at.checked_add(width).ok_or(error)?;
     b.get(*at..next).ok_or(error)?;
@@ -333,8 +348,8 @@ fn skip_encoded_pointer(b: &[u8], at: &mut usize, enc: u8, error: UnwindInfoErro
 #[derive(Clone, Copy)]
 struct Cie {
     encoding: u8,
-    // None means no z augmentation. OMIT means z without an LSDA.
-    augmentation: Option<u8>,
+    // Outer None means no z augmentation. Inner None means no LSDA.
+    augmentation: Option<Option<Pointer>>,
 }
 
 /// The FDE pointer encoding (augmentation `R`) of the CIE at `cie` (LSB 5.0, "The Common
@@ -389,7 +404,7 @@ fn read_cie(b: &[u8], cie: usize, error: UnwindInfoError) -> Result<Cie, UnwindI
     let limit = at.checked_add(len).ok_or(error)?;
     let b = b.get(..limit).ok_or(error)?;
     let mut encoding = DW_EH_PE_ABSPTR;
-    let mut lsda = DW_EH_PE_OMIT;
+    let mut lsda = None;
     let mut i = 1;
     while i < aug.len() {
         if aug[..i].contains(&aug[i]) {
@@ -403,13 +418,13 @@ fn read_cie(b: &[u8], cie: usize, error: UnwindInfoError) -> Result<Cie, UnwindI
             b'P' => {
                 let enc = *b.get(at).ok_or(error)?;
                 at += 1;
-                if enc == DW_EH_PE_OMIT {
-                    return Err(error);
-                }
-                skip_encoded_pointer(b, &mut at, enc, error)?;
+                skip_encoded_pointer(b, &mut at, pointer(enc, error)?, error)?;
             }
             b'L' => {
-                lsda = *b.get(at).ok_or(error)?;
+                let enc = *b.get(at).ok_or(error)?;
+                if enc != DW_EH_PE_OMIT {
+                    lsda = Some(pointer(enc, error)?);
+                }
                 at += 1;
             }
             b'S' | b'B' | b'G' | b'N' => {}
@@ -523,7 +538,7 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
                 let limit = pos.checked_add(len).ok_or(error)?;
                 if len > 0 {
                     let data = record.get(..limit).ok_or(error)?;
-                    skip_encoded_pointer(data, &mut pos, lsda, error)?;
+                    skip_encoded_pointer(data, &mut pos, lsda.ok_or(error)?, error)?;
                 }
                 if pos != limit {
                     return Err(error);
@@ -567,6 +582,7 @@ pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Ve
     if available < HDR_LEN as u64 {
         return Err(bad(hdr_at, 0));
     }
+    out.try_reserve(HDR_LEN).map_err(|_| bad(hdr_at, 0))?;
     out.extend_from_slice(&[1, DW_EH_PE_PCREL | DW_EH_PE_SDATA4, DW_EH_PE_UDATA4, DW_EH_PE_DATAREL | DW_EH_PE_SDATA4]);
     out.extend_from_slice(&ptr.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // the count, set below
@@ -578,6 +594,7 @@ pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Ve
             return Err(bad(hdr_at, 0));
         }
         hdr_at.checked_add(header_size(count)).ok_or(bad(hdr_at, 0))?;
+        out.try_reserve(8).map_err(|_| bad(hdr_at, 0))?;
         out.extend_from_slice(&rel(initial, fde_at)?.to_le_bytes());
         out.extend_from_slice(&rel(fde_at, fde_at)?.to_le_bytes());
         Ok(())
@@ -619,6 +636,7 @@ mod tests {
         let mut bytes = 0;
         assert_eq!(write_unwind_info(&rows, |_| bytes += 4), Ok(()));
         assert_eq!(unwind_info_len(&rows), Ok(bytes));
+        assert_eq!(unwind_info_len(&[ROW]), Ok(bytes));
 
         let limit = 1u64 << 32;
         assert!(unwind_info_len(&[Row { start: limit - 3, ..ROW }]).is_ok());
@@ -637,6 +655,19 @@ mod tests {
             assert_eq!(unwind_info_len(&[Row { start: 2, ..ROW }, Row { start, ..ROW }]),
                 Err(UnwindInfoError::Unsorted { at: start }));
         }
+    }
+
+    #[test]
+    fn empty_row_does_not_duplicate_a_gap_or_emit_an_lsda() {
+        let empty = Row { start: 3, length: 0, lsda: Some(24), personality: Some(8), ..ROW };
+        let last = Row { start: 5, ..ROW };
+        let mut words = [0u32; 21];
+        let mut at = 0;
+        let rows = [ROW, empty, last];
+        assert_eq!(write_unwind_info(&rows, |w| { words[at] = w; at += 1; }), Ok(()));
+        assert_eq!(at, words.len());
+        assert_eq!(&words[15..], &[0, 0, 2, 0, 5, 0]);
+        assert_eq!(unwind_info_len(&rows), Ok(words.len() * 4));
     }
 
     #[test]
@@ -725,6 +756,9 @@ mod tests {
             17, 0, 0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert_eq!(eh_frame_hdr_len(&zplr, 0), Ok(20));
+        let mut invalid_lsda = zplr;
+        invalid_lsda[21] = 0x17; // Reserved format even with no LSDA payload.
+        assert_eq!(eh_frame_hdr_len(&invalid_lsda, 0), Err(UnwindInfoError::BadFde { at: 23 }));
         zplr[39] = 4;
         assert_eq!(eh_frame_hdr_len(&zplr, 0), Ok(20));
         zplr[39] = 3;

@@ -947,16 +947,8 @@ pub const EINPROGRESS: u16 = 115;
 
 /// Encodes a positive Linux errno as the AArch64 kernel syscall return register value `-errno`.
 pub const fn neg_errno(errno: u16) -> u64 {
-    let wide = u64::from_le_bytes([
-        errno.to_le_bytes()[0],
-        errno.to_le_bytes()[1],
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ]);
+    let [lo, hi] = errno.to_le_bytes();
+    let wide = u64::from_le_bytes([lo, hi, 0, 0, 0, 0, 0, 0]);
     wide.wrapping_neg()
 }
 
@@ -1078,6 +1070,8 @@ pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_DENYWRITE: u32 = 0x0800;
+pub const MAP_EXECUTABLE: u32 = 0x1000;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_STACK: u32 = 0x20000;
 pub const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
@@ -1338,28 +1332,28 @@ impl LinuxStat {
         buf[48..56].copy_from_slice(&blocks.to_le_bytes());
         // attributes_mask [56..64] = 0
         // STATX_BASIC_STATS excludes birth time. Leave [80..96] zero.
-        write_statx_ts(&mut buf[64..80], self.st_atime, self.st_atime_nsec);
-        write_statx_ts(&mut buf[96..112], self.st_ctime, self.st_ctime_nsec);
-        write_statx_ts(&mut buf[112..128], self.st_mtime, self.st_mtime_nsec);
-        write_statx_device(&mut buf[128..136], self.st_rdev);
-        write_statx_device(&mut buf[136..144], self.st_dev);
+        buf[64..80].copy_from_slice(&statx_ts(self.st_atime, self.st_atime_nsec));
+        buf[96..112].copy_from_slice(&statx_ts(self.st_ctime, self.st_ctime_nsec));
+        buf[112..128].copy_from_slice(&statx_ts(self.st_mtime, self.st_mtime_nsec));
+        buf[128..136].copy_from_slice(&statx_device(self.st_rdev));
+        buf[136..144].copy_from_slice(&statx_device(self.st_dev));
         buf
     }
 }
 
-fn write_statx_device(dst: &mut [u8], dev: u64) {
+fn statx_device(dev: u64) -> [u8; 8] {
     // Linux dev_t packs major[0..12] between minor[0..8] and minor[8..32].
     let major = (low_u32(dev >> 8) & 0xfff) | (low_u32(dev >> 32) & 0xffff_f000);
     let minor = (low_u32(dev) & 0xff) | (low_u32(dev >> 12) & 0xffff_ff00);
-    dst[..4].copy_from_slice(&major.to_le_bytes());
-    dst[4..].copy_from_slice(&minor.to_le_bytes());
+    (u64::from(major) | (u64::from(minor) << 32)).to_le_bytes()
 }
 
-fn write_statx_ts(dst: &mut [u8], sec: i64, nsec: i64) {
+fn statx_ts(sec: i64, nsec: i64) -> [u8; 16] {
+    let mut dst = [0u8; 16];
     dst[0..8].copy_from_slice(&sec.to_le_bytes());
     let nsec_u32 = u32::try_from(nsec).unwrap_or(0);
     dst[8..12].copy_from_slice(&nsec_u32.to_le_bytes());
-    dst[12..16].copy_from_slice(&0i32.to_le_bytes());
+    dst
 }
 
 /// Linux AArch64 `struct epoll_event` (`include/uapi/linux/eventpoll.h`): 16 bytes!
@@ -1455,9 +1449,9 @@ impl LinuxUtsname {
 
 fn copy_uts_field(s: &str) -> [u8; 65] {
     let mut out = [0u8; 65];
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(64);
-    out[..len].copy_from_slice(&bytes[..len]);
+    for (byte, value) in out.iter_mut().take(64).zip(s.bytes()) {
+        *byte = value;
+    }
     out
 }
 
@@ -1549,15 +1543,16 @@ impl LinuxTimespec {
         if self.tv_sec < 0 || self.tv_nsec < 0 || self.tv_nsec >= 1_000_000_000 {
             return None;
         }
-        let sec = u64::try_from(self.tv_sec).ok()?;
-        let nsec = u64::try_from(self.tv_nsec).ok()?;
+        let sec = i64_to_u64(self.tv_sec);
+        let nsec = i64_to_u64(self.tv_nsec);
         sec.checked_mul(1_000_000_000)?.checked_add(nsec)
     }
 
     pub fn from_total_ns(ns: u64) -> LinuxTimespec {
+        // Both quotient and remainder fit in i64 even at u64::MAX.
         LinuxTimespec {
-            tv_sec: i64::try_from(ns / 1_000_000_000).unwrap_or(i64::MAX),
-            tv_nsec: i64::try_from(ns % 1_000_000_000).unwrap_or(0),
+            tv_sec: u64_to_i64(ns / 1_000_000_000),
+            tv_nsec: u64_to_i64(ns % 1_000_000_000),
         }
     }
 }
@@ -1693,27 +1688,28 @@ impl LinuxCloneArgs {
         // bytes beyond the last known field to be zero.
         let mut bytes = [0u8; size_of::<LinuxCloneArgs>()];
         let len = src.len().min(bytes.len());
-        if src[len..].iter().any(|&byte| byte != 0) {
+        if src.get(len..)?.iter().any(|&byte| byte != 0) {
             return None;
         }
-        bytes[..len].copy_from_slice(&src[..len]);
-        let read_u64 = |off: usize| -> u64 {
+        bytes.get_mut(..len)?.copy_from_slice(src.get(..len)?);
+        let mut words = bytes.chunks_exact(8);
+        let mut read_u64 = || -> Option<u64> {
             let mut word = [0u8; 8];
-            word.copy_from_slice(&bytes[off..off + 8]);
-            u64::from_le_bytes(word)
+            word.copy_from_slice(words.next()?);
+            Some(u64::from_le_bytes(word))
         };
         Some(LinuxCloneArgs {
-            flags: read_u64(0),
-            pidfd: read_u64(8),
-            child_tid: read_u64(16),
-            parent_tid: read_u64(24),
-            exit_signal: read_u64(32),
-            stack: read_u64(40),
-            stack_size: read_u64(48),
-            tls: read_u64(56),
-            set_tid: read_u64(64),
-            set_tid_size: read_u64(72),
-            cgroup: read_u64(80),
+            flags: read_u64()?,
+            pidfd: read_u64()?,
+            child_tid: read_u64()?,
+            parent_tid: read_u64()?,
+            exit_signal: read_u64()?,
+            stack: read_u64()?,
+            stack_size: read_u64()?,
+            tls: read_u64()?,
+            set_tid: read_u64()?,
+            set_tid_size: read_u64()?,
+            cgroup: read_u64()?,
         })
     }
 }

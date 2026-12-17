@@ -502,12 +502,18 @@ fn snapshot_restore_refuses_dimension_mismatch() {
 fn snapshot_rejects_incomplete_and_destructive_replay_before_reset() {
     let mut t = term(8, 2);
     let mut snap = t.snapshot_vt(heap()).unwrap();
+    t.feed(b"\x1b7");
+    t.screen_mut().saved.as_mut().unwrap().x = 8;
+    assert!(t.snapshot_vt(heap()).is_err());
+    t.screen_mut().saved = None;
     t.feed(b"keep");
     let malformed: &[&[u8]] = &[
         b"\x1b[?40h\x1b[?3h", b"\x1b[?47h", b"\x1b]2;partial", b"\x1b[",
         b"\x1b]2;\xff\x1b\\", b"\x1b[?+7h", b"\x1b[65536C", b"\x1b[1;2;3H",
         b"\x1b[38;2;256;1;2m", b"\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1m",
         b"\x1b[=32;1u", b"\x1b[>32u", b"\x1b[1;2 q", b"\x1b7\x1b7",
+        b"\x1b[3;1H", b"\x1b[1;9H", b"\x1b[1;3r", b"\x1b[2;1r",
+        b"\x1b[?69h\x1b[1;9s", b"\x1b[9C", b"\x1b[9G", b"\x1b[9X",
     ];
     for &bytes in malformed {
         snap.primary_vt.clear();
@@ -581,6 +587,10 @@ fn snapshot_keeps_prompt_redraw_policy_and_rejects_stray_bits() {
 
 #[test]
 fn snapshot_pwd_expansion_respects_osc_limits() {
+    let mut oversized = term(8, 2);
+    oversized.set_pwd(&[b'/'; crate::osc::MAX_BUF]);
+    assert!(oversized.snapshot_vt(heap()).is_err());
+
     let mut source = term(8, 2);
     let path = alloc::format!("/{}", "漢 ".repeat(300));
     source.feed(alloc::format!("\x1b]7;file://localhost{path}\x1b\\").as_bytes());

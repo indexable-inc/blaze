@@ -38,6 +38,18 @@
         "crates/blaze-launcher/src/main.rs",
         "crates/blaze-launcher/src/unix.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Reject unsupported sandbox settings, reap the Explore opener and check bootstrap and launcher reads.",
+      "mechanism": "Reject Linux-only sandbox variables on macOS and helper directories without Linux sandbox setup. Skip helper dispatch on patched stubs, reap the opener on a separate thread without blocking guest startup, and poll viewer startup status. Bound existing manifest reads by staged size, validate segment indices and read counts, check frame and path ranges, and remove infallible CString assumptions.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap.rs",
+        "crates/blaze-launcher/src/bootstrap_stream.rs",
+        "crates/blaze-launcher/src/comptime.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
     }
   ],
   "open": [],
@@ -50,6 +62,7 @@
     "Exclusive store publication, FD 4 O_CLOEXEC, EINTR-safe framing, and checked bundle bounds were hardened in H39 (#3920).",
     "Additive completion-v1 NormalReturn/PanicPayload signaling and pre-opened O_NOFOLLOW marker files are ready for blaze-cli opt-in without breaking legacy callers (#3966).",
     "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt found zero remaining framing, FD, version, or signal mismatches (#3966).",
-    "Miri-grade line-by-line unsafe audit verified all 32 launcher sites (2 eliminated, 1 split for null-environ safety, 0 remaining findings) with explicit // SAFETY: invariants (#3987)."
+    "Miri-grade line-by-line unsafe audit verified all 32 launcher sites (2 eliminated, 1 split for null-environ safety, 0 remaining findings) with explicit // SAFETY: invariants (#3987).",
+    "H218 statically reviewed descriptor ownership and close-on-exec, process handling and sandbox setup. The relaxed nonce counter publishes no payload. No build or test execution."
   ]
 }

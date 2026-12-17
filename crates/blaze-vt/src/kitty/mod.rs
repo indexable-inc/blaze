@@ -75,11 +75,14 @@ impl Wire {
         Wire { buf: [0; Wire::CAP], len: 0 }
     }
 
-    /// Append bytes. Every reply is built from bounded parts, so overflow is a bug.
+    /// Oversized replies stay invalid (empty), even after later appends.
     pub fn put(&mut self, bytes: &[u8]) {
-        let end = self.len + bytes.len();
-        assert!(end <= Wire::CAP, "reply longer than Wire::CAP");
-        self.buf[self.len..end].copy_from_slice(bytes);
+        let end = self.len.saturating_add(bytes.len());
+        let Some(dst) = self.buf.get_mut(self.len..end) else {
+            self.len = Wire::CAP + 1;
+            return;
+        };
+        dst.copy_from_slice(bytes);
         self.len = end;
     }
 
@@ -99,11 +102,11 @@ impl Wire {
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or_default()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.as_bytes().is_empty()
     }
 }
 
@@ -117,4 +120,16 @@ impl core::fmt::Debug for Wire {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Wire(\"{}\")", self.as_bytes().escape_ascii())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_reply_never_emits_a_partial_frame() {
+    let mut wire = Wire::new();
+    wire.put(&[b'x'; Wire::CAP]);
+    assert_eq!(wire.as_bytes().len(), Wire::CAP);
+    wire.put(b"!");
+    assert!(wire.is_empty());
+    wire.put(b"tail");
+    assert!(wire.as_bytes().is_empty());
 }

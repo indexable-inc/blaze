@@ -19,6 +19,9 @@ pub const MAX_DIMENSION: u32 = 10_000;
 /// The most bytes an image may have, compressed, read or decoded, from kitty (400 MiB).
 pub const MAX_SIZE: usize = 400 * 1024 * 1024;
 
+// Bound both command names and the resolved path copied into a pending read.
+const MAX_PATH_BYTES: usize = 4096;
+
 /// Which media beyond direct a terminal accepts (ghostty's `LoadingImage.Limits`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Media {
@@ -243,7 +246,10 @@ impl<'a> LoadingImage<'a> {
             return Err(ImageError::UnsupportedMedium);
         }
         // realpath asserts on an interior NUL, so ghostty refuses it first.
-        if cmd.data.contains(&0) {
+        if cmd.data.len() > MAX_PATH_BYTES {
+            return Err(ImageError::FilePathTooLong);
+        }
+        if cmd.data.is_empty() || cmd.data.contains(&0) {
             return Err(ImageError::InvalidData);
         }
         Ok(Init::Waits(loading, io))
@@ -257,7 +263,11 @@ impl<'a> LoadingImage<'a> {
     /// The checks `readFile` makes on the resolved path before opening it, and the read to do.
     pub fn resolved(&self, at: Resolved<'_>) -> Result<FileRead, ImageError> {
         let path = at.real;
-        if path.starts_with(b"/proc/")
+        if path.len() > MAX_PATH_BYTES {
+            return Err(ImageError::FilePathTooLong);
+        }
+        if path.is_empty() || path.contains(&0)
+            || path.starts_with(b"/proc/")
             || path.starts_with(b"/sys/")
             || (path.starts_with(b"/dev/") && !path.starts_with(b"/dev/shm/"))
         {
@@ -713,10 +723,13 @@ mod tests {
     fn file_checks_refuse_special_paths_and_full_reads() {
         let cmd = temp_path_cmd(b'f', b"x");
         let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
-        for p in [&b"/proc/self/mem"[..], b"/sys/x", b"/dev/zero"] {
+        for p in [&b"/proc/self/mem"[..], b"/sys/x", b"/dev/zero", b"", b"/tmp/x\0y"] {
             let at = Resolved { real: p, temp_dir: None, temp_dir_real: None };
             assert_eq!(loading.resolved(at), Err(ImageError::InvalidData));
         }
+        let long = [b'x'; MAX_PATH_BYTES + 1];
+        let at = Resolved { real: &long, temp_dir: None, temp_dir_real: None };
+        assert_eq!(loading.resolved(at), Err(ImageError::FilePathTooLong));
         let at = Resolved { real: b"/dev/shm/x", temp_dir: None, temp_dir_real: None };
         let read = loading.resolved(at).unwrap();
         // A read that fills the limit is refused (the Zig 0.15 reader's StreamTooLong).

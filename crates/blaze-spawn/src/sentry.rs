@@ -31,6 +31,8 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use crate::answer::{Seen, Status, Written};
 use crate::digest::{dir_digest, env_digest, file_digest};
 use crate::guarded::{GuardedString, GuardedVec};
+use crate::linux_sentry::MAX_EXEC_ARGS;
+use crate::linux_vm::{CowVfs, MAX_PATH_LEN};
 use crate::request::{MACHINE_V1, Machine, Personality, SpawnRequest, fixed_env};
 use crate::{Malformed, Put, Take};
 
@@ -111,8 +113,8 @@ pub const WHV_MAP_GPA_RANGE_FLAG_EXECUTE: u32 = 1 << 2;
 /// the 4 entries of [`fixed_env`] (`LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, `TZ=UTC0`)
 /// plus `ZERO_AR_DATE=1`.
 pub fn sentry_fixed_env() -> [(&'static str, &'static str); SENTRY_FIXED_ENV_COUNT] {
-    let base = fixed_env();
-    [base[0], base[1], base[2], base[3], ZERO_AR_DATE_ENV]
+    let [lang, locale, source_epoch, tz] = fixed_env();
+    [lang, locale, source_epoch, tz, ZERO_AR_DATE_ENV]
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +335,7 @@ pub enum MemoryPolicyError {
     HostJitForbidden,
     ZeroSize,
     InvalidPageSize { page_size: u32 },
+    InvalidMachine,
     UnalignedAddress { addr: u64, page_size: u32 },
     UnalignedSize { size: u64, page_size: u32 },
     UnalignedBackingOffset { offset: u64, page_size: u32 },
@@ -393,6 +396,21 @@ pub struct HypervisorMemoryPolicy {
     machine: Machine,
 }
 
+// Supported stage-2 granules. Constructing the mask here keeps the page
+// conversion const-compatible and validates the arena before any range math.
+const fn guest_page_mask(machine: Machine) -> Result<u64, MemoryPolicyError> {
+    let mask = match machine.page {
+        4096 => 4095u64,
+        16384 => 16383,
+        65536 => 65535,
+        page_size => return Err(MemoryPolicyError::InvalidPageSize { page_size }),
+    };
+    if !machine.is_valid() || machine.memory & mask != 0 {
+        return Err(MemoryPolicyError::InvalidMachine);
+    }
+    Ok(mask)
+}
+
 impl HypervisorMemoryPolicy {
     /// Creates a policy for `backend` bounded by `machine` (use [`MACHINE_V1`] by default).
     pub const fn new(backend: HypervisorBackendKind, machine: Machine) -> HypervisorMemoryPolicy {
@@ -450,24 +468,23 @@ impl HypervisorMemoryPolicy {
             return Err(MemoryPolicyError::ZeroSize);
         }
         let page = self.machine.page;
-        if page == 0 || !page.is_power_of_two() {
-            return Err(MemoryPolicyError::InvalidPageSize { page_size: page });
-        }
-        let b = page.to_le_bytes();
-        let page_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
-        if req.guest_phys_addr & (page_u64 - 1) != 0 {
+        let mask = match guest_page_mask(self.machine) {
+            Ok(mask) => mask,
+            Err(error) => return Err(error),
+        };
+        if req.guest_phys_addr & mask != 0 {
             return Err(MemoryPolicyError::UnalignedAddress {
                 addr: req.guest_phys_addr,
                 page_size: page,
             });
         }
-        if req.size_bytes & (page_u64 - 1) != 0 {
+        if req.size_bytes & mask != 0 {
             return Err(MemoryPolicyError::UnalignedSize {
                 size: req.size_bytes,
                 page_size: page,
             });
         }
-        if req.backing_offset & (page_u64 - 1) != 0 {
+        if req.backing_offset & mask != 0 {
             return Err(MemoryPolicyError::UnalignedBackingOffset {
                 offset: req.backing_offset,
                 page_size: page,
@@ -682,6 +699,9 @@ fn resolve_guest_path<'a>(
     if raw_path.is_empty() {
         return Err(SentryErrno::ENOENT);
     }
+    if raw_path.len() >= MAX_PATH_LEN {
+        return Err(SentryErrno::ENAMETOOLONG);
+    }
     if raw_path.bytes().any(|b| b == 0) {
         return Err(SentryErrno::EINVAL);
     }
@@ -695,10 +715,7 @@ fn resolve_guest_path<'a>(
             if part.is_empty() || part == "." {
                 continue;
             }
-            if depth >= MAX_PATH_COMPONENTS {
-                return Err(SentryErrno::ENAMETOOLONG);
-            }
-            stack[depth] = part;
+            *stack.get_mut(depth).ok_or(SentryErrno::ENAMETOOLONG)? = part;
             depth += 1;
         }
     }
@@ -709,16 +726,10 @@ fn resolve_guest_path<'a>(
         }
         if part == ".." {
             saw_dotdot = true;
-            if depth == 0 {
-                return Err(SentryErrno::EACCES);
-            }
-            depth -= 1;
+            depth = depth.checked_sub(1).ok_or(SentryErrno::EACCES)?;
             continue;
         }
-        if depth >= MAX_PATH_COMPONENTS {
-            return Err(SentryErrno::ENAMETOOLONG);
-        }
-        stack[depth] = part;
+        *stack.get_mut(depth).ok_or(SentryErrno::ENAMETOOLONG)? = part;
         depth += 1;
     }
 
@@ -727,9 +738,12 @@ fn resolve_guest_path<'a>(
     }
 
     let mut canonical = GuardedString::new();
-    for idx in 0..depth {
+    for part in stack.iter().take(depth) {
+        if canonical.as_str().len() + 1 + part.len() >= MAX_PATH_LEN {
+            return Err(SentryErrno::ENAMETOOLONG);
+        }
         canonical.push('/');
-        canonical.push_str(stack[idx]);
+        canonical.push_str(part);
     }
 
     let Some(mount) = MountRoot::from_canonical_path(canonical.as_str()) else {
@@ -784,18 +798,30 @@ impl<'a> ReadLog<'a> {
     }
 
     pub fn record_read(&mut self, path: &str, digest: ContentId) -> Result<(), SentryErrno> {
+        if path.len() >= MAX_PATH_LEN {
+            return Err(SentryErrno::ENAMETOOLONG);
+        }
         self.push_bounded(Seen::Read { path: with alloc = self.alloc { String::from_str(path) }, digest })
     }
 
     pub fn record_miss(&mut self, path: &str) -> Result<(), SentryErrno> {
+        if path.len() >= MAX_PATH_LEN {
+            return Err(SentryErrno::ENAMETOOLONG);
+        }
         self.push_bounded(Seen::Miss { path: with alloc = self.alloc { String::from_str(path) } })
     }
 
     pub fn record_list(&mut self, path: &str, digest: ContentId) -> Result<(), SentryErrno> {
+        if path.len() >= MAX_PATH_LEN {
+            return Err(SentryErrno::ENAMETOOLONG);
+        }
         self.push_bounded(Seen::List { path: with alloc = self.alloc { String::from_str(path) }, digest })
     }
 
     pub fn record_env_read(&mut self, name: &str, value: Option<&str>) -> Result<(), SentryErrno> {
+        if name.len() >= MAX_PATH_LEN || !crate::request::valid_env_entry(name, "") {
+            return Err(SentryErrno::EINVAL);
+        }
         let key = with alloc = self.alloc {
             let mut key = String::from_str("env:");
             key.push_str(name);
@@ -1056,7 +1082,10 @@ pub enum GuestRpcMsg<'a> {
 impl<'a> GuestRpcMsg<'a> {
     /// Encodes `self` into a canonical little-endian binary frame reusing [`Put`].
     pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
-        let mut put = Put { out };
+        Put::record(out, |put| self.write_fields(put));
+    }
+
+    fn write_fields(&self, put: &mut Put<'_, impl crate::RecordBytes>) {
         put.u32(RPC_WIRE_MAGIC);
         put.u16(RPC_PROTOCOL_VERSION);
         match self {
@@ -1138,6 +1167,9 @@ impl<'a> GuestRpcMsg<'a> {
 
     /// Decodes a canonical [`GuestRpcMsg`] frame reusing [`Take`].
     pub fn decode<'b>(bytes: &[u8]) -> Result<GuestRpcMsg<'b>, Malformed> using alloc: Alloc<'b> {
+        if bytes.len() > MAX_RPC_FRAME_BYTES {
+            return Err(Malformed::NotCanonical { field: "rpc_frame" });
+        }
         let mut take = Take::new(bytes);
         let magic = take.u32()?;
         if magic != RPC_WIRE_MAGIC {
@@ -1169,7 +1201,11 @@ impl<'a> GuestRpcMsg<'a> {
                 let step_key = take.id()?;
                 let program = GuardedString::from_str(take.str("program")?);
                 let program_digest = take.array::<32>()?;
-                let arg_count = take.count()?;
+                let arg_count = usize::try_from(take.count()?)
+                    .map_err(|_| Malformed::NotCanonical { field: "args" })?;
+                if arg_count > MAX_EXEC_ARGS {
+                    return Err(Malformed::NotCanonical { field: "args" });
+                }
                 let mut args = GuardedVec::new();
                 for _ in 0..arg_count {
                     args.push(GuardedString::from_str(take.str("args")?));
@@ -1288,9 +1324,10 @@ impl<'b> RpcRing<'b> {
         if needed > available {
             return Err(RpcRingError::Full { needed, available });
         }
-        self.write_wrap(&len_u32.to_le_bytes());
-        self.write_wrap(frame);
-        self.used = self.used.saturating_add(needed);
+        let used = self.used.checked_add(needed).ok_or(RpcRingError::CorruptHeader)?;
+        let payload = self.write_wrap(self.tail, &len_u32.to_le_bytes())?;
+        self.tail = self.write_wrap(payload, frame)?;
+        self.used = used;
         Ok(())
     }
 
@@ -1303,69 +1340,57 @@ impl<'b> RpcRing<'b> {
             return Err(RpcRingError::CorruptHeader);
         }
         let mut hdr = [0u8; 4];
-        self.peek_wrap(0, &mut hdr);
+        let payload = self.peek_wrap(self.head, &mut hdr)?;
         let Ok(frame_len) = usize::try_from(u32::from_le_bytes(hdr)) else {
             return Err(RpcRingError::CorruptHeader);
         };
         let Some(total) = frame_len.checked_add(4) else {
             return Err(RpcRingError::CorruptHeader);
         };
-        if total > self.used {
+        if frame_len > MAX_RPC_FRAME_BYTES {
             return Err(RpcRingError::CorruptHeader);
         }
-        if frame_len > out.len() {
+        let remaining = self.used.checked_sub(total).ok_or(RpcRingError::CorruptHeader)?;
+        let capacity = out.len();
+        let Some(dst) = out.get_mut(..frame_len) else {
             return Err(RpcRingError::OutputBufferTooSmall {
                 needed: frame_len,
-                capacity: out.len(),
+                capacity,
             });
-        }
-        self.advance_head(4);
-        self.read_wrap(&mut out[..frame_len]);
-        self.used = self.used.saturating_sub(total);
+        };
+        self.head = self.peek_wrap(payload, dst)?;
+        self.used = remaining;
         self.frames_processed = self.frames_processed.saturating_add(1);
         Ok(Some(frame_len))
     }
 
-    fn write_wrap(&mut self, src: &[u8]) {
+    // The ring can wrap at most once per transfer. Return the first segment's
+    // end, the wrapped length and the cursor to commit after both copies.
+    fn segments(&self, start: usize, len: usize) -> Result<(usize, usize, usize), RpcRingError> {
         let cap = self.buf.len();
-        if cap == 0 || src.is_empty() {
-            return;
+        if start >= cap || len > cap {
+            return Err(RpcRingError::CorruptHeader);
         }
-        let first = (cap - self.tail).min(src.len());
-        self.buf[self.tail..self.tail + first].copy_from_slice(&src[..first]);
-        let rest = src.len() - first;
-        if rest > 0 {
-            self.buf[..rest].copy_from_slice(&src[first..]);
-            self.tail = rest;
-        } else {
-            self.tail = (self.tail + first) % cap;
-        }
+        let first = (cap - start).min(len);
+        let end = start + first;
+        let rest = len - first;
+        Ok((end, rest, if end == cap { rest } else { end }))
     }
 
-    fn peek_wrap(&self, offset: usize, dst: &mut [u8]) {
-        let cap = self.buf.len();
-        if cap == 0 || dst.is_empty() {
-            return;
-        }
-        let start = (self.head + offset) % cap;
-        let first = (cap - start).min(dst.len());
-        dst[..first].copy_from_slice(&self.buf[start..start + first]);
-        let rest = dst.len() - first;
-        if rest > 0 {
-            dst[first..].copy_from_slice(&self.buf[..rest]);
-        }
+    fn write_wrap(&mut self, start: usize, src: &[u8]) -> Result<usize, RpcRingError> {
+        let (end, rest, next) = self.segments(start, src.len())?;
+        let (first, wrapped) = src.split_at(end - start);
+        self.buf.get_mut(start..end).ok_or(RpcRingError::CorruptHeader)?.copy_from_slice(first);
+        self.buf.get_mut(..rest).ok_or(RpcRingError::CorruptHeader)?.copy_from_slice(wrapped);
+        Ok(next)
     }
 
-    fn advance_head(&mut self, n: usize) {
-        let cap = self.buf.len();
-        if cap > 0 {
-            self.head = (self.head + n) % cap;
-        }
-    }
-
-    fn read_wrap(&mut self, dst: &mut [u8]) {
-        self.peek_wrap(0, dst);
-        self.advance_head(dst.len());
+    fn peek_wrap(&self, start: usize, dst: &mut [u8]) -> Result<usize, RpcRingError> {
+        let (end, rest, next) = self.segments(start, dst.len())?;
+        let (first, wrapped) = dst.split_at_mut(end - start);
+        first.copy_from_slice(self.buf.get(start..end).ok_or(RpcRingError::CorruptHeader)?);
+        wrapped.copy_from_slice(self.buf.get(..rest).ok_or(RpcRingError::CorruptHeader)?);
+        Ok(next)
     }
 }
 
@@ -1388,6 +1413,10 @@ pub struct SentryOpts<'o, 'a> {
 /// Typed initialization failure for [`DeterministicSentry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SentryInitError {
+    InvalidMachine,
+    InvalidRequest { field: &'static str },
+    InvalidEnvironment,
+    MountFileTooLarge,
     InvalidCwd,
     InvalidMountPath,
     DuplicateMountPath,
@@ -1461,12 +1490,24 @@ impl<'a> DeterministicSentry<'a> {
     }
 
     fn initialize(opts: SentryOpts<'_, 'a>) -> Result<Self, SentryInitError> using alloc: Alloc<'a> {
+        guest_page_mask(opts.machine).map_err(|_| SentryInitError::InvalidMachine)?;
+        if !crate::guest_path_ok(opts.cwd) {
+            return Err(SentryInitError::InvalidCwd);
+        }
+        if opts.env.len() > MAX_EXEC_ARGS {
+            return Err(SentryInitError::InvalidEnvironment);
+        }
         let resolved_cwd =
             resolve_guest_path("/", opts.cwd).map_err(|_| SentryInitError::InvalidCwd)?;
 
         // Merge caller env with the 5 enforced fixed env entries, refusing overrides.
         let mut env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::new();
         for &(name, val) in opts.env {
+            if name.len() >= MAX_PATH_LEN || val.len() >= MAX_PATH_LEN
+                || !crate::request::valid_env_entry(name, val)
+            {
+                return Err(SentryInitError::InvalidEnvironment);
+            }
             for &(fixed_name, fixed_val) in sentry_fixed_env().iter() {
                 if name == fixed_name && val != fixed_val {
                     return Err(SentryInitError::FixedEnvOverride { name: fixed_name });
@@ -1474,18 +1515,15 @@ impl<'a> DeterministicSentry<'a> {
             }
             env.push((GuardedString::from_str(name), GuardedString::from_str(val)));
         }
-        // Resolve duplicate keys deterministically even when the host order varies.
-        env.as_mut_slice().sort_unstable_by(|a, b| {
-            a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.as_str().cmp(b.1.as_str()))
-        });
+        env.as_mut_slice().sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let supplied = env.len();
         env.dedup_by(|a, b| a.0.as_str() == b.0.as_str());
+        if env.len() != supplied {
+            return Err(SentryInitError::InvalidEnvironment);
+        }
         for (fixed_name, fixed_val) in sentry_fixed_env() {
             match env.as_slice().binary_search_by(|(k, _)| k.as_str().cmp(fixed_name)) {
-                Ok(at) => {
-                    if env[at].1.as_str() != fixed_val {
-                        return Err(SentryInitError::FixedEnvOverride { name: fixed_name });
-                    }
-                }
+                Ok(_) => {} // All supplied fixed values were checked before insertion.
                 Err(at) => {
                     env.insert_shift(
                         at,
@@ -1498,16 +1536,28 @@ impl<'a> DeterministicSentry<'a> {
             }
         }
 
+        if env.len() > MAX_EXEC_ARGS {
+            return Err(SentryInitError::InvalidEnvironment);
+        }
         // Ingest mounted entries while discarding ALL host metadata & host ordering.
         let mut ro_raw = GuardedVec::new();
         let mut out_raw = GuardedVec::new();
         let mut tmp_raw = GuardedVec::new();
 
         for entry in opts.host_mounts {
+            if entry.kind == VirtualNodeKind::Dir && !entry.bytes.is_empty() {
+                return Err(SentryInitError::InvalidMountPath);
+            }
+            if entry.bytes.len() > CowVfs::MAX_FILE_BYTES {
+                return Err(SentryInitError::MountFileTooLarge);
+            }
             let resolved = resolve_guest_path("/", entry.guest_path)
                 .map_err(|_| SentryInitError::InvalidMountPath)?;
             // Skip explicit mount root itself (handled by MountRoot::root_inode).
             if resolved.canonical.as_str() == resolved.mount.prefix() {
+                if entry.kind != VirtualNodeKind::Dir {
+                    return Err(SentryInitError::InvalidMountPath);
+                }
                 continue;
             }
             let target = match resolved.mount {
@@ -1531,9 +1581,22 @@ impl<'a> DeterministicSentry<'a> {
         // deterministic synthetic inodes `5..=N` strictly from sorted order.
         let (ro_nodes, next_after_ro) = finalize_mount_nodes(ro_raw, 5)?;
         let (out_baseline, next_after_out) = finalize_mount_nodes(out_raw, next_after_ro)?;
-        let out_nodes = clone_vfs_nodes(out_baseline.as_slice());
         let (tmp_nodes, next_after_tmp) = finalize_mount_nodes(tmp_raw, next_after_out)?;
 
+        let cwd = resolved_cwd.canonical.as_str();
+        if cwd != resolved_cwd.mount.prefix() {
+            let nodes = match resolved_cwd.mount {
+                MountRoot::Out => &out_baseline,
+                MountRoot::Tmp => &tmp_nodes,
+                MountRoot::Package | MountRoot::Workspace => &ro_nodes,
+            };
+            let at = nodes.as_slice().binary_search_by(|node| node.path.as_str().cmp(cwd))
+                .map_err(|_| SentryInitError::InvalidCwd)?;
+            if nodes.get(at).map(|node| node.kind) != Some(VirtualNodeKind::Dir) {
+                return Err(SentryInitError::InvalidCwd);
+            }
+        }
+        let out_nodes = clone_vfs_nodes(out_baseline.as_slice());
         Ok(DeterministicSentry {
             alloc,
             step_key: opts.step_key,
@@ -1563,6 +1626,28 @@ impl<'a> DeterministicSentry<'a> {
         request: &SpawnRequest,
         host_mounts: &[HostMountEntry<'_>],
     ) -> Result<DeterministicSentry<'a>, SentryInitError> using alloc: Alloc<'a> {
+        if request.env.len() > MAX_EXEC_ARGS {
+            return Err(SentryInitError::InvalidEnvironment);
+        }
+        if let Some((field, _)) = request.ill_formed_path() {
+            return Err(SentryInitError::InvalidRequest { field });
+        }
+        if !crate::request::valid_tool_name(request.program.name.as_str())
+            || request.program.guest_path.as_str().len() >= MAX_PATH_LEN
+        {
+            return Err(SentryInitError::InvalidRequest { field: "program" });
+        }
+        if request.tools.iter().any(|tool| {
+            !crate::request::valid_tool_name(tool.name.as_str())
+                || tool.guest_path.as_str().len() >= MAX_PATH_LEN
+        }) {
+            return Err(SentryInitError::InvalidRequest { field: "tools" });
+        }
+        if request.args.len() > MAX_EXEC_ARGS
+            || request.args.iter().any(|arg| arg.as_str().contains('\0'))
+        {
+            return Err(SentryInitError::InvalidRequest { field: "args" });
+        }
         let grant = alloc;
         let mut env_pairs = LinearGuard::new(
             Vec::<(&str, &str)>::with_capacity(request.env.len()),
@@ -1673,7 +1758,10 @@ impl<'a> DeterministicSentry<'a> {
                 let cntvct = tick.saturating_mul(VIRTUAL_COUNTER_TICKS_PER_STEP);
                 TrapReply::Counter { cntvct, cntfrq: VIRTUAL_COUNTER_FREQ_HZ }
             }
-            TrapEvent::GetRandom { len } => self.handle_get_random(len),
+            TrapEvent::GetRandom { len } => match self.handle_get_random(len) {
+                Ok(bytes) => TrapReply::Random(bytes),
+                Err(errno) => TrapReply::Errno(errno),
+            },
             TrapEvent::OpenAt { path, mode } => self.handle_open_at(path, mode),
             TrapEvent::WriteFile { path, data } => self.handle_write_file(path, data),
             TrapEvent::WriteFd { fd, data } => self.handle_write_fd(fd, data),
@@ -1732,8 +1820,9 @@ impl<'a> DeterministicSentry<'a> {
                 let _ = self.dispatch_trap(TrapEvent::ClockGettime {
                     clock_id: VirtualClockId::Monotonic,
                 });
-                let TrapReply::Random(rand_bytes) = self.handle_get_random(16) else {
-                    unreachable!("the fixed 16-byte macro draw fits MAX_GETRANDOM_LEN");
+                let rand_bytes = match self.handle_get_random(16) {
+                    Ok(bytes) => bytes,
+                    Err(errno) => return GuestRpcMsg::Error { call_id: req.call_id, errno },
                 };
                 let mut h = Hasher::new(MACRO_EXPAND_DOMAIN);
                 h.id(&req.step_key);
@@ -1762,11 +1851,18 @@ impl<'a> DeterministicSentry<'a> {
             GuestRpcMsg::SpawnTool(req) => {
                 self.reset_ephemeral_state(req.step_key);
                 // Validate tool cwd and program path strictly inside guest mount rules.
+                if !crate::guest_path_ok(req.cwd.as_str())
+                    || req.args.len() > MAX_EXEC_ARGS
+                    || req.args.iter().any(|arg| arg.as_str().contains('\0'))
+                {
+                    self.refusal_count = self.refusal_count.saturating_add(1);
+                    return GuestRpcMsg::Error { call_id: req.call_id, errno: SentryErrno::EINVAL };
+                }
                 if let Err(errno) = resolve_guest_path("/", req.cwd.as_str()) {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                     return GuestRpcMsg::Error { call_id: req.call_id, errno };
                 }
-                if !crate::guest_path_ok(req.program.as_str()) {
+                if !crate::guest_path_ok(req.program.as_str()) || req.program.as_str().len() >= MAX_PATH_LEN {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                     return GuestRpcMsg::Error { call_id: req.call_id, errno: SentryErrno::EACCES };
                 }
@@ -1851,22 +1947,22 @@ impl<'a> DeterministicSentry<'a> {
 
     // --- Internal Trap Implementations -------------------------------------
 
-    fn handle_get_random(&mut self, len: u16) -> TrapReply<'a> using alloc: Alloc<'a> {
+    fn handle_get_random(&mut self, len: u16) -> Result<GuardedVec<'a, u8>, SentryErrno> using alloc: Alloc<'a> {
         if len > MAX_GETRANDOM_LEN {
             self.refusal_count = self.refusal_count.saturating_add(1);
-            return TrapReply::Errno(SentryErrno::EINVAL);
+            return Err(SentryErrno::EINVAL);
         }
         let target = usize::from(len);
         let mut out = GuardedVec::with_capacity(target);
         while out.len() < target {
             let ctr = self.prng_counter;
-            self.prng_counter = self.prng_counter.saturating_add(1);
+            self.prng_counter = ctr.checked_add(1).ok_or(SentryErrno::ENOSPC)?;
             let block = ContentId::keyed_of(&self.step_key.0, PRNG_DOMAIN, &ctr.to_le_bytes());
             let need = target - out.len();
             let take = need.min(block.0.len());
-            out.extend_from_slice(&block.0[..take]);
+            out.extend_from_slice(block.0.get(..take).ok_or(SentryErrno::EINVAL)?);
         }
-        TrapReply::Random(out)
+        Ok(out)
     }
 
     fn handle_open_at(&mut self, raw_path: &str, mode: OpenMode) -> TrapReply<'a> using alloc: Alloc<'a> {
@@ -2001,15 +2097,23 @@ impl<'a> DeterministicSentry<'a> {
         let Ok(at) = nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(entry.path.as_str())) else {
             return TrapReply::Errno(SentryErrno::ENOENT);
         };
-        let node = &mut nodes[at];
+        let Some(node) = nodes.as_mut_slice().get_mut(at) else {
+            return TrapReply::Errno(SentryErrno::ENOENT);
+        };
         let Some(end) = start.checked_add(data.len()) else {
             return TrapReply::Errno(SentryErrno::ENOSPC);
         };
+        if end > CowVfs::MAX_FILE_BYTES {
+            return TrapReply::Errno(SentryErrno::ENOSPC);
+        }
         if !data.is_empty() {
             if end > node.bytes.len() {
                 node.bytes.resize(end, 0);
             }
-            node.bytes.as_mut_slice()[start..end].copy_from_slice(data);
+            let Some(dst) = node.bytes.as_mut_slice().get_mut(start..end) else {
+                return TrapReply::Errno(SentryErrno::ENOSPC);
+            };
+            dst.copy_from_slice(data);
             entry.write_offset = Some(end);
         }
         TrapReply::WrittenBytes {
@@ -2106,7 +2210,7 @@ impl<'a> DeterministicSentry<'a> {
             let nodes = self.nodes_for_mount(resolved.mount);
             match nodes.binary_search_by(|n| n.path.as_str().cmp(dir_path)) {
                 Ok(at) => {
-                    if nodes[at].kind != VirtualNodeKind::Dir {
+                    if nodes.get(at).map(|node| node.kind) != Some(VirtualNodeKind::Dir) {
                         return TrapReply::Errno(SentryErrno::ENOTDIR);
                     }
                 }
@@ -2159,15 +2263,19 @@ impl<'a> DeterministicSentry<'a> {
             }
         };
 
+        if host_entries.len() > MAX_VFS_ENTRIES {
+            return TrapReply::Errno(SentryErrno::ENOSPC);
+        }
         let mut normalized: GuardedVec<'a, VirtualDirEntry<'a>> = GuardedVec::new();
         for entry in host_entries {
-            if entry.name.is_empty()
-                || entry.name == "."
-                || entry.name == ".."
-                || entry.name.contains('/')
-                || entry.name.bytes().any(|b| b == 0)
-            {
+            if entry.name == "." || entry.name == ".." {
                 continue;
+            }
+            if entry.name.len() >= MAX_PATH_LEN {
+                return TrapReply::Errno(SentryErrno::ENAMETOOLONG);
+            }
+            if entry.name.is_empty() || entry.name.contains('/') || entry.name.contains('\0') {
+                return TrapReply::Errno(SentryErrno::EINVAL);
             }
             normalized.push(VirtualDirEntry {
                 name: GuardedString::from_str(entry.name),
@@ -2200,11 +2308,10 @@ impl<'a> DeterministicSentry<'a> {
                 return TrapReply::EnvValue(Some(GuardedString::from_str(fixed_val)));
             }
         }
-        let found = self
-            .env.as_slice()
-            .binary_search_by(|(k, _)| k.as_str().cmp(name))
-            .ok()
-            .map(|at| self.env[at].1.as_str());
+        let found = match self.env.as_slice().binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+            Ok(at) => self.env.get(at).map(|(_, value)| value.as_str()),
+            Err(_) => None,
+        };
         if let Err(e) = self.read_log.record_env_read(name, found) {
             return TrapReply::Errno(e);
         }
@@ -2241,8 +2348,10 @@ impl<'a> DeterministicSentry<'a> {
         canonical: &str,
     ) -> Option<(VirtualInode, VirtualNodeKind, GuardedVec<'a, u8>)> using alloc: Alloc<'a> {
         let nodes = self.nodes_for_mount(mount);
-        let at = nodes.binary_search_by(|n| n.path.as_str().cmp(canonical)).ok()?;
-        let node = &nodes[at];
+        let Ok(at) = nodes.binary_search_by(|n| n.path.as_str().cmp(canonical)) else {
+            return None;
+        };
+        let node = nodes.get(at)?;
         Some((node.inode, node.kind, GuardedVec::from_slice(node.bytes.as_slice())))
     }
 
@@ -2253,6 +2362,9 @@ impl<'a> DeterministicSentry<'a> {
         data: &[u8],
         overwrite: bool,
     ) -> Result<(VirtualInode, u64), SentryErrno> using alloc: Alloc<'a> {
+        if data.len() > CowVfs::MAX_FILE_BYTES {
+            return Err(SentryErrno::ENOSPC);
+        }
         let nodes = match mount {
             MountRoot::Out => &mut self.out_nodes,
             MountRoot::Tmp => &mut self.tmp_nodes,
@@ -2267,7 +2379,7 @@ impl<'a> DeterministicSentry<'a> {
         while cursor != mount.prefix() {
             match nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(cursor)) {
                 Ok(at) => {
-                    let node = &mut nodes[at];
+                    let node = nodes.as_mut_slice().get_mut(at).ok_or(SentryErrno::ENOENT)?;
                     if missing == 0 {
                         if node.kind == VirtualNodeKind::Dir {
                             return Err(SentryErrno::EISDIR);
@@ -2284,7 +2396,7 @@ impl<'a> DeterministicSentry<'a> {
                     break;
                 }
                 Err(at) => {
-                    pending[missing] = (cursor, at);
+                    *pending.get_mut(missing).ok_or(SentryErrno::ENAMETOOLONG)? = (cursor, at);
                     missing += 1;
                 }
             }
@@ -2306,7 +2418,7 @@ impl<'a> DeterministicSentry<'a> {
         self.next_ephemeral_inode = base.checked_add(count).ok_or(SentryErrno::ENOSPC)?;
         let inode = VirtualInode(self.next_ephemeral_inode - 1);
         let mut next_dir = base;
-        for &(path, at) in &pending[..missing] {
+        for &(path, at) in pending.iter().take(missing) {
             let (kind, ino, bytes) = if path == canonical {
                 (VirtualNodeKind::File, inode, GuardedVec::from_slice(data))
             } else {
@@ -2330,8 +2442,7 @@ fn push_parent_dirs<'a>(
     out: &mut GuardedVec<'a, (GuardedString<'a>, VirtualNodeKind, GuardedVec<'a, u8>)>,
 ) -> Result<(), SentryInitError> using alloc: Alloc<'a> {
     let mut cursor = canonical;
-    while let Some(slash) = cursor.rfind('/') {
-        let parent = &cursor[..slash];
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
         if parent.len() <= mount_prefix.len() {
             break;
         }

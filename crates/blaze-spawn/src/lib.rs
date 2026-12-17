@@ -140,50 +140,85 @@ impl RecordBytes for (&mut Vec<u8>, Alloc<'_>) {
 /// The writer half of the one encoding: numbers little-endian, a string or byte list as a `u32`
 /// length then its bytes, a list as a `u32` count then its items, a content id as its 32 bytes.
 pub(crate) struct Put<'o, O: RecordBytes> {
-    pub(crate) out: &'o mut O,
+    target: RecordTarget<'o, O>,
+}
+
+enum RecordTarget<'o, O> {
+    Preflight(Option<&'static str>),
+    Canonical(&'o mut O),
+    Oversized(&'o mut Hasher),
 }
 
 impl<O: RecordBytes> Put<'_, O> {
+    /// All callers replay immutable fields. Check widths before emitting a header.
+    /// Public encode/key methods are infallible and callers can mutate fields after
+    /// construction. An oversized record gets an invalid layout and a fingerprint
+    /// so it can neither decode nor alias another request by truncating a length.
+    pub(crate) fn record(out: &mut O, write: impl Fn(&mut Put<'_, O>)) {
+        let mut check = Put { target: RecordTarget::Preflight(None) };
+        write(&mut check);
+        if let RecordTarget::Preflight(Some(field)) = check.target {
+            let mut hash = Hasher::new("blaze oversized spawn record 1");
+            write(&mut Put { target: RecordTarget::Oversized(&mut hash) });
+            out.append_bytes(b"bzspbad1");
+            out.append_bytes(&hash.finish().0);
+            out.append_bytes(field.as_bytes());
+        } else {
+            write(&mut Put { target: RecordTarget::Canonical(out) });
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        match &mut self.target {
+            RecordTarget::Preflight(_) => {}
+            RecordTarget::Canonical(out) => out.append_bytes(bytes),
+            RecordTarget::Oversized(hash) => hash.append_bytes(bytes),
+        }
+    }
+
     pub(crate) fn u8(&mut self, value: u8) {
-        self.out.append_bytes(&[value]);
+        self.append(&[value]);
     }
 
     pub(crate) fn u16(&mut self, value: u16) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn i32(&mut self, value: i32) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn id(&mut self, id: &ContentId) {
-        self.out.append_bytes(&id.0);
+        self.append(&id.0);
     }
 
     pub(crate) fn raw32(&mut self, bytes: &[u8; 32]) {
-        self.out.append_bytes(bytes);
+        self.append(bytes);
     }
 
-    /// A list's count. A record with more than `u32::MAX` items in one list is not a request any
-    /// step makes; it stops here naming the field rather than writing a wrong count.
+    /// Oversized records use wide lengths only in their rejection fingerprint.
     pub(crate) fn count(&mut self, len: usize, field: &'static str) {
-        let Ok(n) = u32::try_from(len) else {
-            panic!("blaze-spawn: the record's `{field}` has {len} items, more than a u32 counts");
-        };
-        self.u32(n);
+        if let RecordTarget::Oversized(hash) = &mut self.target {
+            hash.append_bytes(&len.to_le_bytes());
+            return;
+        }
+        match u32::try_from(len) {
+            Ok(n) => self.u32(n),
+            Err(_) => self.target = RecordTarget::Preflight(Some(field)),
+        }
     }
 
     pub(crate) fn bytes(&mut self, bytes: &[u8], field: &'static str) {
         self.count(bytes.len(), field);
-        self.out.append_bytes(bytes);
+        self.append(bytes);
     }
 
     pub(crate) fn str(&mut self, text: &str, field: &'static str) {
@@ -224,7 +259,8 @@ impl<'b> Take<'b> {
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, Malformed> {
-        Ok(self.array::<1>()?[0])
+        let [byte] = self.array::<1>()?;
+        Ok(byte)
     }
 
     pub(crate) fn u16(&mut self) -> Result<u16, Malformed> {
@@ -247,11 +283,16 @@ impl<'b> Take<'b> {
         Ok(ContentId(self.array()?))
     }
 
-    /// A list's count. Every item of every list takes at least four bytes, so a hostile count
-    /// ends in `EndsAt` after at most a quarter of the remaining bytes' items: nothing is
-    /// reserved by the count itself.
+    /// Every list item includes at least a four-byte length. Reject impossible
+    /// counts before copying even the first item.
     pub(crate) fn count(&mut self) -> Result<u32, Malformed> {
-        self.u32()
+        let start = self.at;
+        let count = self.u32()?;
+        let remaining = self.bytes.len().checked_sub(self.at).ok_or(Malformed::EndsAt(start))?;
+        if usize::try_from(count).map_err(|_| Malformed::EndsAt(start))? > remaining / 4 {
+            return Err(Malformed::EndsAt(start));
+        }
+        Ok(count)
     }
 
     /// Decode directly into the externally owned record field. Never reserve an
@@ -280,7 +321,7 @@ impl<'b> Take<'b> {
 
     /// The end: anything after the last field is refused.
     pub(crate) fn end(&self) -> Result<(), Malformed> {
-        let left = self.bytes.len() - self.at;
+        let left = self.bytes.len().checked_sub(self.at).ok_or(Malformed::EndsAt(self.at))?;
         if left != 0 {
             return Err(Malformed::Trailing(left));
         }
@@ -291,4 +332,24 @@ impl<'b> Take<'b> {
 /// A guest path as every record holds it: absolute, no `..` component, no NUL.
 pub(crate) fn guest_path_ok(path: &str) -> bool {
     path.starts_with('/') && !path.contains('\0') && !path.split('/').any(|part| part == "..")
+}
+
+#[cfg(test)]
+#[test]
+fn list_count_must_fit_the_remaining_record() {
+    assert_eq!(Take::new(&[1, 0, 0, 0, 0, 0, 0, 0]).count(), Ok(1));
+    assert_eq!(Take::new(&[1, 0, 0, 0, 0, 0, 0]).count(), Err(Malformed::EndsAt(0)));
+    assert_eq!(Take::new(&u32::MAX.to_le_bytes()).count(), Err(Malformed::EndsAt(0)));
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn oversized_counts_cannot_alias_or_decode_as_canonical_records() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut first = GuardedVec::new_in(alloc);
+    let mut second = GuardedVec::new_in(alloc);
+    Put::record(&mut first, |put| put.count(usize::MAX, "args"));
+    Put::record(&mut second, |put| put.count(usize::MAX - 1, "args"));
+    assert!(first.as_slice().starts_with(b"bzspbad1"));
+    assert_ne!(first, second);
 }
