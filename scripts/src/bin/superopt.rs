@@ -80,6 +80,14 @@ const DEFAULT_SMT_RLIMIT: u32 = 500_000;
 const DEFAULT_MAX_HEARTBEATS: u32 = 200_000;
 const DEFAULT_MAX_FILES: u16 = 256;
 
+// Formatting into a String only fails if a formatter reports an error.
+// Never emit partial rules or proof obligations in that case.
+fn check_format(result: std::fmt::Result) {
+    if let Err(error) = result {
+        fail(SCRIPT, &format!("rendering superopt output failed: {error}"));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Run,
@@ -196,23 +204,23 @@ impl Input for Args {
         let target = ir::TargetIsa::parse(&target_str)
             .ok_or_else(|| InputError(format!("unknown target `{target_str}`")))?;
         let fuel = u64::try_from(f.int("fuel", Some(i64::from(DEFAULT_FUEL)))?)
-            .map_err(|_| InputError("fuel must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("fuel must be non-negative: {e}")))?;
         let seed = match f.get("seed") {
             Some(value) => value.as_u64().ok_or_else(|| InputError("seed must be a u64".to_owned()))?,
             None => DEFAULT_SEED,
         };
         let sat_conflicts = u64::try_from(f.int("sat_conflicts", Some(i64::from(DEFAULT_SAT_CONFLICTS)))?)
-            .map_err(|_| InputError("sat_conflicts must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("sat_conflicts must be non-negative: {e}")))?;
         let sat_props = u64::try_from(f.int("sat_props", Some(i64::from(DEFAULT_SAT_PROPS)))?)
-            .map_err(|_| InputError("sat_props must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("sat_props must be non-negative: {e}")))?;
         let smt_rlimit = u64::try_from(f.int("smt_rlimit", Some(i64::from(DEFAULT_SMT_RLIMIT)))?)
-            .map_err(|_| InputError("smt_rlimit must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("smt_rlimit must be non-negative: {e}")))?;
         let max_heartbeats = u64::try_from(f.int("max_heartbeats", Some(i64::from(DEFAULT_MAX_HEARTBEATS)))?)
-            .map_err(|_| InputError("max_heartbeats must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("max_heartbeats must be non-negative: {e}")))?;
         let epochs = usize::try_from(f.int("epochs", Some(25))?)
-            .map_err(|_| InputError("epochs must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("epochs must fit usize: {e}")))?;
         let max_files = usize::try_from(f.int("max_files", Some(i64::from(DEFAULT_MAX_FILES)))?)
-            .map_err(|_| InputError("max_files must be non-negative".to_owned()))?;
+            .map_err(|e| InputError(format!("max_files must fit usize: {e}")))?;
 
         Ok(Self {
             command,
@@ -273,30 +281,30 @@ fn parse_cli_args(raw: &[String]) -> Result<Args, String> {
             }
             "--fuel" => {
                 let s = next_val(&mut i, flag)?;
-                args.fuel = s.parse::<u64>().map_err(|_| format!("invalid --fuel `{s}`"))?;
+                args.fuel = s.parse::<u64>().map_err(|e| format!("invalid --fuel `{s}`: {e}"))?;
             }
             "--seed" => {
                 let s = next_val(&mut i, flag)?;
-                args.seed = s.parse::<u64>().map_err(|_| format!("invalid --seed `{s}`"))?;
+                args.seed = s.parse::<u64>().map_err(|e| format!("invalid --seed `{s}`: {e}"))?;
             }
             "--sat-conflicts" => {
                 let s = next_val(&mut i, flag)?;
-                args.sat_conflicts = s.parse::<u64>().map_err(|_| format!("invalid --sat-conflicts `{s}`"))?;
+                args.sat_conflicts = s.parse::<u64>().map_err(|e| format!("invalid --sat-conflicts `{s}`: {e}"))?;
             }
             "--sat-props" => {
                 let s = next_val(&mut i, flag)?;
-                args.sat_props = s.parse::<u64>().map_err(|_| format!("invalid --sat-props `{s}`"))?;
+                args.sat_props = s.parse::<u64>().map_err(|e| format!("invalid --sat-props `{s}`: {e}"))?;
             }
             "--smt-cmd" => args.smt_cmd = Some(next_val(&mut i, flag)?),
             "--smt-rlimit" => {
                 let s = next_val(&mut i, flag)?;
-                args.smt_rlimit = s.parse::<u64>().map_err(|_| format!("invalid --smt-rlimit `{s}`"))?;
+                args.smt_rlimit = s.parse::<u64>().map_err(|e| format!("invalid --smt-rlimit `{s}`: {e}"))?;
             }
             "--max-heartbeats" => {
                 let s = next_val(&mut i, flag)?;
                 args.max_heartbeats = s
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid --max-heartbeats `{s}`"))?;
+                    .map_err(|e| format!("invalid --max-heartbeats `{s}`: {e}"))?;
             }
             "--rules-path" => args.rules_path = PathBuf::from(next_val(&mut i, flag)?),
             "--lean-path" => args.lean_path = PathBuf::from(next_val(&mut i, flag)?),
@@ -308,12 +316,12 @@ fn parse_cli_args(raw: &[String]) -> Result<Args, String> {
             "--nnue-weights" => args.nnue_weights = Some(PathBuf::from(next_val(&mut i, flag)?)),
             "--epochs" => {
                 let s = next_val(&mut i, flag)?;
-                args.epochs = s.parse::<usize>().map_err(|_| format!("invalid --epochs `{s}`"))?;
+                args.epochs = s.parse::<usize>().map_err(|e| format!("invalid --epochs `{s}`: {e}"))?;
             }
             "--out" => args.out = Some(PathBuf::from(next_val(&mut i, flag)?)),
             "--max-files" => {
                 let s = next_val(&mut i, flag)?;
-                args.max_files = s.parse::<usize>().map_err(|_| format!("invalid --max-files `{s}`"))?;
+                args.max_files = s.parse::<usize>().map_err(|e| format!("invalid --max-files `{s}`: {e}"))?;
             }
             other => return Err(format!("unknown flag `{other}`\n\n{DOC}")),
         }

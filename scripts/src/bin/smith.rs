@@ -162,7 +162,7 @@ impl CliArgs {
                 .map_err(|e| format!("resolve {}: {e}", self.blaze))?
                 .into_os_string()
                 .into_string()
-                .map_err(|_| "resolved Blaze executable path is not UTF-8".to_owned())?;
+                .map_err(|path| format!("resolved Blaze executable path is not UTF-8: {path:?}"))?;
         }
         if self.jobs == 0 || self.blaze_workers == 0 || self.timeout_secs == 0 {
             return Err("jobs, blaze workers and timeout seconds must be positive".to_owned());
@@ -271,11 +271,11 @@ impl Input for CliArgs {
             args.seed = seed.as_u64().ok_or_else(|| InputError("seed must be a u64".to_owned()))?;
         }
         let count_i = f.int("count", Some(i64::try_from(args.count).unwrap_or(32)))?;
-        args.count =
-            usize::try_from(count_i).map_err(|_| InputError("count must be >= 0".to_owned()))?;
+        args.count = usize::try_from(count_i)
+            .map_err(|e| InputError(format!("count must be >= 0, got {count_i}: {e}")))?;
         let jobs_i = f.int("jobs", Some(i64::try_from(args.jobs).unwrap_or(8)))?;
-        args.jobs =
-            usize::try_from(jobs_i).map_err(|_| InputError("jobs must be >= 1".to_owned()))?;
+        args.jobs = usize::try_from(jobs_i)
+            .map_err(|e| InputError(format!("jobs must be >= 1, got {jobs_i}: {e}")))?;
         let ed_str = f.one_of("edition", &["2024", "blaze-2026.11"], Some("2024"))?;
         args.edition = EditionMode::parse(&ed_str)
             .ok_or_else(|| InputError(format!("invalid edition `{ed_str}`")))?;
@@ -291,10 +291,10 @@ impl Input for CliArgs {
         args.blaze = f.str("blaze", Some("blaze"))?;
         let bw_i = f.int("blaze_workers", Some(i64::try_from(DEFAULT_BLAZE_WORKERS).unwrap_or(2)))?;
         args.blaze_workers = usize::try_from(bw_i)
-            .map_err(|_| InputError("blaze_workers must be >= 1".to_owned()))?;
+            .map_err(|e| InputError(format!("blaze_workers must be >= 1, got {bw_i}: {e}")))?;
         let timeout_i = f.int("timeout_secs", Some(i64::try_from(DEFAULT_TIMEOUT_SECS).unwrap_or(45)))?;
         args.timeout_secs = u64::try_from(timeout_i)
-            .map_err(|_| InputError("timeout_secs must be >= 1".to_owned()))?;
+            .map_err(|e| InputError(format!("timeout_secs must be >= 1, got {timeout_i}: {e}")))?;
         args.offline = f.bool("offline", Some(false))?;
         args.enable_become = f.bool("enable_become", Some(false))?;
         args.shrink = f.bool("shrink", Some(false))?;
@@ -308,17 +308,17 @@ impl Input for CliArgs {
         args.target_item = f.str_or_null("target_item")?;
         args.signature = f.str_or_null("signature")?;
         let md_i = f.int("max_depth", Some(1))?;
-        args.max_depth =
-            u8::try_from(md_i).map_err(|_| InputError("max_depth must be 0 or 1".to_owned()))?;
+        args.max_depth = u8::try_from(md_i)
+            .map_err(|e| InputError(format!("max_depth must be 0 or 1, got {md_i}: {e}")))?;
         let min_l = f.int("min_lines", Some(6))?;
-        args.min_lines =
-            usize::try_from(min_l).map_err(|_| InputError("min_lines must be >= 1".to_owned()))?;
+        args.min_lines = usize::try_from(min_l)
+            .map_err(|e| InputError(format!("min_lines must be >= 1, got {min_l}: {e}")))?;
         let max_l = f.int("max_lines", Some(120))?;
-        args.max_lines =
-            usize::try_from(max_l).map_err(|_| InputError("max_lines must be >= 0".to_owned()))?;
+        args.max_lines = usize::try_from(max_l)
+            .map_err(|e| InputError(format!("max_lines must be >= 0, got {max_l}: {e}")))?;
         let lim_i = f.int("limit", Some(0))?;
-        args.limit =
-            usize::try_from(lim_i).map_err(|_| InputError("limit must be >= 0".to_owned()))?;
+        args.limit = usize::try_from(lim_i)
+            .map_err(|e| InputError(format!("limit must be >= 0, got {lim_i}: {e}")))?;
         args.include_stubs = f.bool("include_stubs", Some(false))?;
         args.include_tests = f.bool("include_tests", Some(false))?;
         args.run_slices = f.bool("run", Some(false))?;
@@ -346,6 +346,13 @@ fn parse_modes_slice(raw: &[String]) -> Result<Vec<RunMode>, String> {
         return Err("at least one mode must be specified".to_owned());
     }
     Ok(out)
+}
+
+fn parse_number<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+    flag: &str,
+    value: &str,
+) -> Result<T, String> {
+    value.parse().map_err(|e| format!("invalid {flag} `{value}`: {e}"))
 }
 
 fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
@@ -377,18 +384,9 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
                 write_stdout(DOC);
                 exit(0);
             }
-            "--seed" => {
-                let v = next_val("--seed")?;
-                args.seed = v.parse::<u64>().map_err(|_| format!("invalid --seed `{v}`"))?;
-            }
-            "--count" => {
-                let v = next_val("--count")?;
-                args.count = v.parse::<usize>().map_err(|_| format!("invalid --count `{v}`"))?;
-            }
-            "--jobs" => {
-                let v = next_val("--jobs")?;
-                args.jobs = v.parse::<usize>().map_err(|_| format!("invalid --jobs `{v}`"))?;
-            }
+            "--seed" => args.seed = parse_number(flag, &next_val(flag)?)?,
+            "--count" => args.count = parse_number(flag, &next_val(flag)?)?,
+            "--jobs" => args.jobs = parse_number(flag, &next_val(flag)?)?,
             "--edition" => {
                 let v = next_val("--edition")?;
                 args.edition = EditionMode::parse(&v)
@@ -401,16 +399,8 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
             "--blaze" => {
                 args.blaze = next_val("--blaze")?;
             }
-            "--blaze-workers" => {
-                let v = next_val("--blaze-workers")?;
-                args.blaze_workers =
-                    v.parse::<usize>().map_err(|_| format!("invalid --blaze-workers `{v}`"))?;
-            }
-            "--timeout-secs" => {
-                let v = next_val("--timeout-secs")?;
-                args.timeout_secs =
-                    v.parse::<u64>().map_err(|_| format!("invalid --timeout-secs `{v}`"))?;
-            }
+            "--blaze-workers" => args.blaze_workers = parse_number(flag, &next_val(flag)?)?,
+            "--timeout-secs" => args.timeout_secs = parse_number(flag, &next_val(flag)?)?,
             "--offline" => args.offline = true,
             "--become" => args.enable_become = true,
             "--shrink" => args.shrink = true,
@@ -425,24 +415,10 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
             "--out" => args.out_file = Some(PathBuf::from(next_val("--out")?)),
             "--target-item" => args.target_item = Some(next_val("--target-item")?),
             "--signature" => args.signature = Some(next_val("--signature")?),
-            "--max-depth" => {
-                let v = next_val("--max-depth")?;
-                args.max_depth = v.parse::<u8>().map_err(|_| format!("invalid --max-depth `{v}`"))?;
-            }
-            "--min-lines" => {
-                let v = next_val("--min-lines")?;
-                args.min_lines =
-                    v.parse::<usize>().map_err(|_| format!("invalid --min-lines `{v}`"))?;
-            }
-            "--max-lines" => {
-                let v = next_val("--max-lines")?;
-                args.max_lines =
-                    v.parse::<usize>().map_err(|_| format!("invalid --max-lines `{v}`"))?;
-            }
-            "--limit" => {
-                let v = next_val("--limit")?;
-                args.limit = v.parse::<usize>().map_err(|_| format!("invalid --limit `{v}`"))?;
-            }
+            "--max-depth" => args.max_depth = parse_number(flag, &next_val(flag)?)?,
+            "--min-lines" => args.min_lines = parse_number(flag, &next_val(flag)?)?,
+            "--max-lines" => args.max_lines = parse_number(flag, &next_val(flag)?)?,
+            "--limit" => args.limit = parse_number(flag, &next_val(flag)?)?,
             "--include-stubs" => args.include_stubs = true,
             "--include-tests" => args.include_tests = true,
             "--run" => args.run_slices = true,
@@ -530,7 +506,7 @@ fn run_fuzz(args: &CliArgs, alloc: Alloc<'_>) {
         write_campaign_json("seeds_run", report.seeds_run, report.passed, report.failed, &report.clusterer);
     } else {
         let mut out = String::new();
-        drop(writeln!(
+        writeln!(
             out,
             "BlazeSmith fuzz ({}): {}/{} passed, {} failed ({} distinct root bugs)",
             args.edition.as_str(),
@@ -538,28 +514,32 @@ fn run_fuzz(args: &CliArgs, alloc: Alloc<'_>) {
             report.seeds_run,
             report.failed,
             report.clusterer.distinct_count(),
-        ));
+        )
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         for (idx, c) in report.clusterer.ranked().into_iter().enumerate() {
-            drop(writeln!(
+            writeln!(
                 out,
                 "  #{:02} [{} hits] {} (first: {})",
                 idx + 1,
                 c.hits,
                 c.signature,
                 c.first_example,
-            ));
+            )
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         }
         for (cid, path) in &report.minimized_repros {
-            drop(writeln!(out, "  minimized repro [{cid}]: {}", path.display()));
+            writeln!(out, "  minimized repro [{cid}]: {}", path.display())
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         }
         if let Some(canary_path) = args.add_canary.as_ref().filter(|_| !report.canary_snippets.is_empty())
         {
-            drop(writeln!(
+            writeln!(
                 out,
                 "  exported {} canary test(s) to {}",
                 report.canary_snippets.len(),
                 canary_path.display()
-            ));
+            )
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         }
         write_stdout(&out);
     }
@@ -614,7 +594,7 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
             return;
         }
         let mut out = String::new();
-        drop(writeln!(
+        writeln!(
             out,
             "Extracted {} standalone slices from {} ({} files): {} leaf (depth=0), {} 1-hop (depth=1)",
             slices.len(),
@@ -622,14 +602,15 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
             files.len(),
             leaf_count,
             hop1_count,
-        ));
+        )
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         for slice in slices.iter().take(20) {
             let stub_note = if slice.stubbed_types.is_empty() {
                 String::new()
             } else {
                 format!(" stubs=[{}]", slice.stubbed_types.join(", "))
             };
-            drop(writeln!(
+            writeln!(
                 out,
                 "  [d={} {}L] {}::{} (items: {}){stub_note}",
                 slice.depth,
@@ -637,10 +618,12 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
                 slice.source_file,
                 slice.target_fn,
                 slice.included_items.join(", "),
-            ));
+            )
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         }
         if slices.len() > 20 {
-            drop(writeln!(out, "  ... ({} more; pass --out-dir or --run)", slices.len() - 20));
+            writeln!(out, "  ... ({} more; pass --out-dir or --run)", slices.len() - 20)
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         }
         write_stdout(&out);
         return;
@@ -653,7 +636,7 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
         write_campaign_json("total_slices", batch.total_slices, batch.passed, batch.failed, &batch.clusterer);
     } else {
         let mut out = String::new();
-        drop(writeln!(
+        writeln!(
             out,
             "Slice sweep ({}): {}/{} passed, {} failed -> {} distinct root bugs",
             root_path.display(),
@@ -661,16 +644,18 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
             batch.total_slices,
             batch.failed,
             batch.clusterer.distinct_count(),
-        ));
+        )
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         for (idx, c) in batch.clusterer.ranked().into_iter().enumerate() {
-            drop(writeln!(
+            writeln!(
                 out,
                 "  #{:02} [{} hits] {} (first: {})",
                 idx + 1,
                 c.hits,
                 c.signature,
                 c.first_example,
-            ));
+            )
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
         }
         write_stdout(&out);
     }
@@ -737,7 +722,7 @@ fn run_minimize(args: &CliArgs, alloc: Alloc<'_>) {
     }
 
     let mut summary = String::new();
-    drop(writeln!(
+    writeln!(
         summary,
         "Minimized {} ({}): {} -> {} lines, {} -> {} bytes ({} -> {} ZIR items, {}% reduction, {} oracle calls, {} syntax rejected, pass0_1hop={}, pass3c_edits={})",
         file_path.display(),
@@ -753,13 +738,15 @@ fn run_minimize(args: &CliArgs, alloc: Alloc<'_>) {
         report.syntax_rejected,
         report.pass0_sliced,
         report.pass3c_reductions,
-    ));
-    drop(writeln!(
+    )
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
+    writeln!(
         summary,
         "reproduced={} cluster={} signature: {signature}\n",
         report.reproduced_originally,
         report.final_cluster_id.as_deref().unwrap_or(&report.cluster_id),
-    ));
+    )
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting Smith report: {e}")));
     if args.out_file.is_none() {
         summary.push_str(&report.source);
         if !summary.ends_with('\n') {

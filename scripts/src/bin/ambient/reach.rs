@@ -89,7 +89,14 @@ type ReachRow = [usize; 6];
 
 impl Column {
     const fn at(self) -> usize {
-        self as usize
+        match self {
+            Self::Clock => 0,
+            Self::Env => 1,
+            Self::Random => 2,
+            Self::Exit => 3,
+            Self::World => 4,
+            Self::TestRoot => 5,
+        }
     }
 
     const fn name(self) -> &'static str {

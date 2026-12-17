@@ -965,14 +965,12 @@ mod tests {
     const CASES: u32 = if cfg!(miri) { 16 } else { Config::DEFAULT.cases };
 
     /// A bound that is `small` under Miri.
-    macro_rules! sized {
-        ($full:expr, $small:expr) => {
-            if cfg!(miri) { $small } else { $full }
-        };
+    const fn sized<T: Copy>(full: T, small: T) -> T {
+        if cfg!(miri) { small } else { full }
     }
 
     fn probes_agree(tape: &Tape) {
-        let log_groups: u32 = tape.int_in(0..=sized!(5u32, 2), "log groups");
+        let log_groups: u32 = tape.int_in(0..=sized(5u32, 2), "log groups");
         let fill: u64 = tape.int_in(3..=7u64, "fill eighths");
         let hash: u64 = tape.int("hash");
         const SLOTS: usize = 7;
@@ -1128,8 +1126,8 @@ mod tests {
     #[cfg(not(blaze_check))]
     #[test]
     fn index_agrees_with_a_map() {
-        let (steps, distinct) = sized!((40_000, 9_000), (600, 150));
-        for seed in 0..sized!(4u64, 1) {
+        let (steps, distinct) = sized((40_000, 9_000), (600, 150));
+        for seed in 0..sized(4u64, 1) {
             let mut index = Index::new_in(heap().shared());
             assert_eq!(index.capacity(), 0);
             let mut keys: Vec<u64> = Vec::new();
@@ -1168,7 +1166,7 @@ mod tests {
         blaze_sim::check(Config::cases(CASES), |tape: &Tape| {
             let index = Index::new_in(heap().shared());
             let mut keys: Vec<u64> = Vec::new();
-            let held = tape.below(sized!(400, 60), "held");
+            let held = tape.below(sized(400, 60), "held");
             for _ in 0..held {
                 let key = tape.below(500, "key");
                 if index.find(hash_of(key), |value| keys[value as usize] == key).is_none() {
@@ -1207,8 +1205,8 @@ mod tests {
     fn readers_race_a_growing_index() {
         use std::sync::{Mutex, atomic::AtomicU64 as Key};
 
-        const KEYS: usize = sized!(20_000, 400);
-        const EARLY: u64 = sized!(100, 20);
+        const KEYS: usize = sized(20_000, 400);
+        const EARLY: u64 = sized(100, 20);
         let index = Index::new_in(heap().shared());
         let column: Box<[Key]> = (0..KEYS).map(|_| Key::new(u64::MAX)).collect();
         let len = Mutex::new(0usize);
@@ -1231,7 +1229,7 @@ mod tests {
         };
         let early: Vec<u32> = (0..EARLY).map(intern).collect();
         std::thread::scope(|scope| {
-            for worker in 0..sized!(8u64, 3) {
+            for worker in 0..sized(8u64, 3) {
                 let (intern, early, column, index) = (&intern, &early, &column, &index);
                 scope.spawn(move || {
                     for n in 0..KEYS as u64 / 2 {
@@ -1257,7 +1255,7 @@ mod tests {
     fn index_groups_never_straddle_a_line() {
         let index = Index::new_in(heap().shared());
         // Under Miri, enough for six levels: the sixth (32 groups) is made at the 73rd value.
-        let keys: Vec<u64> = (0..sized!(5_000, 200)).collect();
+        let keys: Vec<u64> = (0..sized(5_000, 200)).collect();
         for (len, &key) in keys.iter().enumerate() {
             index.insert(len, hash_of(key), len as u32, |value| hash_of(keys[value as usize]));
         }
@@ -1265,7 +1263,7 @@ mod tests {
         assert!(levels > 5);
         for table in index.tables[..levels].iter().filter_map(Once::get) {
             for group in table.groups.iter() {
-                let at = group as *const Group as usize;
+                let at = std::ptr::from_ref(group).addr();
                 assert_eq!(at / 64, (at + size_of::<Group>() - 1) / 64, "a group in one line");
             }
         }
@@ -1275,7 +1273,7 @@ mod tests {
     #[test]
     fn an_index_allocates_only_to_grow() {
         let index = blaze_alloc_count::assert_at_most(0, "a new index", || Index::new_in(heap().shared()));
-        let keys: Vec<u64> = (0..sized!(1_000, 100)).collect();
+        let keys: Vec<u64> = (0..sized(1_000, 100)).collect();
         for (len, &key) in keys.iter().enumerate() {
             index.insert(len, hash_of(key), len as u32, |value| hash_of(keys[value as usize]));
         }

@@ -154,7 +154,7 @@ impl HarnessOptions {
         let parse_u64 = |value: String| {
             value
                 .parse::<u64>()
-                .map_err(|_| format!("{flag} must be an unsigned integer, got {value:?}"))
+                .map_err(|e| format!("{flag} must be an unsigned integer, got {value:?}: {e}"))
         };
         let iteration = match flag {
             "--frontier" | "--failed-only" => Some(IterationMode::Frontier),
@@ -877,7 +877,8 @@ pub(crate) fn run_dag_iteration(
         stats,
         &clusters,
         total_wall_ms,
-    );
+    )
+    .unwrap_or_else(|e| super::fail(SCRIPT, &format!("format blast-radius report: {e}")));
     if let Some(path) = &args.report {
         write_report(path, &md);
     }
@@ -1153,14 +1154,14 @@ fn render_blast_radius_markdown(
     stats: scheduler::ScheduleStats,
     clusters: &[BlastRadiusCluster],
     total_wall_ms: u64,
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "# Blaze 5K Corpus Blast-Radius Report\n");
-    let _ = writeln!(out, "- **Blaze:** `{blaze_version}`");
-    let _ = writeln!(out, "- **Iteration Mode:** `{mode:?}` · **Target Layer:** `{}`", target_layer.as_str());
-    let _ = writeln!(
-        out,
-        "- **Schedule:** selected={} · skipped_passing={} · executed={} · passed={} · direct_failed={} · blocked_short_circuited={} · wall={} ms\n",
+) -> Result<String, std::fmt::Error> {
+    let mut out = format!(
+        "# Blaze 5K Corpus Blast-Radius Report\n\n\
+         - **Blaze:** `{blaze_version}`\n\
+         - **Iteration Mode:** `{mode:?}` · **Target Layer:** `{}`\n\
+         - **Schedule:** selected={} · skipped_passing={} · executed={} · passed={} · \
+         direct_failed={} · blocked_short_circuited={} · wall={} ms\n\n",
+        target_layer.as_str(),
         stats.total_selected,
         stats.prior_passed_skipped,
         stats.executed,
@@ -1170,16 +1171,15 @@ fn render_blast_radius_markdown(
         total_wall_ms,
     );
     if clusters.is_empty() {
-        let _ = writeln!(out, "_Zero failures or perf/RSS anomalies._");
-        return out;
+        out.push_str("_Zero failures or perf/RSS anomalies._\n");
+        return Ok(out);
     }
-    let _ = writeln!(
-        out,
-        "| Rank | Cluster ID | Layer | Kind | Blast Radius | Direct | Blocked | Example | Repro | Signature |"
+    out.push_str(
+        "| Rank | Cluster ID | Layer | Kind | Blast Radius | Direct | Blocked | Example | Repro | Signature |\n\
+         |---:|---|---|---|---:|---:|---:|---|---|---|\n",
     );
-    let _ = writeln!(out, "|---:|---|---|---|---:|---:|---:|---|---|---|");
     for c in clusters {
-        let _ = writeln!(
+        writeln!(
             out,
             "| {} | `{}` | `{}` | `{}` | **{}** | {} | {} | `{}` | {} | `{}` |",
             c.rank,
@@ -1192,9 +1192,9 @@ fn render_blast_radius_markdown(
             escape_md_cell(&c.fastest_example),
             c.repro_path.as_deref().map(escape_md_cell).unwrap_or_else(|| "-".to_owned()),
             escape_md_cell(&c.signature),
-        );
+        )?;
     }
-    out
+    Ok(out)
 }
 
 fn render_blast_radius_json(

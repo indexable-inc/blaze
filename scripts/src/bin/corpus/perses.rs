@@ -21,7 +21,6 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -1220,25 +1219,22 @@ fn compact_lines(source: &str) -> String {
 
 /// Formats a standalone minimized `.rs` repro file with a provenance & shrink-ratio header.
 pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHeaderMeta) -> String {
-    let mut out = String::new();
-    drop(writeln!(out, "//! Minimized corpus regression repro"));
-    drop(writeln!(out, "//! original_crate: {}", meta.original_crate));
-    drop(writeln!(
-        out,
-        "//! cluster_id: {} (final: {})",
+    let mut out = format!(
+        "//! Minimized corpus regression repro\n\
+         //! original_crate: {}\n\
+         //! cluster_id: {} (final: {})\n\
+         //! fail_layer: {}\n\
+         //! fail_kind: {}\n\
+         //! blast_radius: {} (direct={}, blocked={})\n\
+         //! shrink_ratio: {} -> {} lines, {} -> {} bytes ({} -> {} ZIR items, {}% reduction, {} oracle calls, {} syntax rejected, pass0_1hop={}, pass3c_edits={}, last={}ms/{}fuel/{}KiB)\n\n",
+        meta.original_crate,
         meta.cluster_id,
         report.final_cluster_id.as_deref().unwrap_or(&report.cluster_id),
-    ));
-    drop(writeln!(out, "//! fail_layer: {}", meta.fail_layer));
-    drop(writeln!(out, "//! fail_kind: {}", meta.fail_kind_tag));
-    drop(writeln!(
-        out,
-        "//! blast_radius: {} (direct={}, blocked={})",
-        meta.blast_radius, meta.direct_failures, meta.transitive_blocked
-    ));
-    drop(writeln!(
-        out,
-        "//! shrink_ratio: {} -> {} lines, {} -> {} bytes ({} -> {} ZIR items, {}% reduction, {} oracle calls, {} syntax rejected, pass0_1hop={}, pass3c_edits={}, last={}ms/{}fuel/{}KiB)",
+        meta.fail_layer,
+        meta.fail_kind_tag,
+        meta.blast_radius,
+        meta.direct_failures,
+        meta.transitive_blocked,
         report.original_lines,
         report.minimized_lines,
         report.original_bytes,
@@ -1253,8 +1249,7 @@ pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHe
         report.last_elapsed_ms,
         report.last_fuel_used,
         report.last_peak_rss_kb,
-    ));
-    out.push('\n');
+    );
     out.push_str(report.source.trim_start_matches('\n'));
     if !out.ends_with('\n') {
         out.push('\n');

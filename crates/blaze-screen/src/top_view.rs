@@ -683,7 +683,7 @@ impl TopView {
         }, 9)?;
 
         let mut theme_badge = LineBuf::<32>::new();
-        let _ = write!(theme_badge, "[{}]", self.preset.name());
+        write!(theme_badge, "[{}]", self.preset.name())?;
         used += write_clipped(out, cols, used, |w| {
             w.write_str(" ")?;
             theme.write_styled(w, terminal, theme.accent_alt, Token::Warning, false, theme_badge.as_str())
@@ -698,7 +698,7 @@ impl TopView {
 
         let (hh, mm, ss) = self.snapshot.host.clock_hms;
         let mut clock_buf = LineBuf::<32>::new();
-        let _ = write!(clock_buf, "{hh:02}:{mm:02}:{ss:02}");
+        write!(clock_buf, "{hh:02}:{mm:02}:{ss:02}")?;
         used += write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.text, Token::Code, false, clock_buf.as_str())
@@ -716,16 +716,16 @@ impl TopView {
         let total_cpu_x10 = self.snapshot.total_cpu_pct_x10();
         let total_fp = self.snapshot.total_footprint_bytes();
         let mut summary = LineBuf::<64>::new();
-        let _ = write!(
+        write!(
             summary,
             "{count} proc{}  CPU {}.{}%  MEM ",
             if count == 1 { "" } else { "s" },
             total_cpu_x10 / 10,
             total_cpu_x10 % 10
-        );
-        format_bytes_short(total_fp, &mut summary);
+        )?;
+        format_bytes_short(total_fp, &mut summary)?;
 
-        let _ = write_clipped(out, cols, used, |w| {
+        write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.ok, Token::Success, false, summary.as_str())
         }, sep.chars().count() + summary.as_str().len())?;
@@ -771,7 +771,7 @@ impl TopView {
 
         let cpu_pct = self.snapshot.host.cpu_total_pct;
         let mut pct_str = LineBuf::<16>::new();
-        let _ = write!(pct_str, " CPU {cpu_pct:>3}% ");
+        write!(pct_str, " CPU {cpu_pct:>3}% ")?;
         used += write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.thermal_color(cpu_pct), Theme::thermal_token(cpu_pct), true, pct_str.as_str())
         }, pct_str.as_str().len())?;
@@ -855,11 +855,11 @@ impl TopView {
                 for (offset, &pct) in chunk.iter().enumerate() {
                     let core_id = row_idx * cells_per_row + offset;
                     let mut lbl = LineBuf::<8>::new();
-                    let _ = write!(lbl, "C{core_id:02} ");
+                    write!(lbl, "C{core_id:02} ")?;
                     theme.write_styled(out, terminal, theme.muted, Token::Dim, false, lbl.as_str())?;
                     write_load_glyph(out, terminal, theme, pct, uni)?;
                     let mut num = LineBuf::<8>::new();
-                    let _ = write!(num, "{pct:>3}% ");
+                    write!(num, "{pct:>3}% ")?;
                     theme.write_styled(out, terminal, theme.text, Token::Code, false, num.as_str())?;
                     used += CELL_W;
                 }
@@ -874,7 +874,7 @@ impl TopView {
         // Compact single-row thermal bar strip for narrow terminals or high core counts.
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
         let mut prefix = LineBuf::<24>::new();
-        let _ = write!(prefix, " CORES({}) ", cores.len());
+        write!(prefix, " CORES({}) ", cores.len())?;
         let mut used = 0usize;
         used += write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.muted, Token::Dim, false, prefix.as_str())
@@ -911,7 +911,7 @@ impl TopView {
 
         let mem_pct = self.snapshot.host.mem_used_pct();
         let mut lbl = LineBuf::<16>::new();
-        let _ = write!(lbl, " MEM {mem_pct:>3}% ");
+        write!(lbl, " MEM {mem_pct:>3}% ")?;
         used += write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.thermal_color(mem_pct), Theme::thermal_token(mem_pct), true, lbl.as_str())
         }, lbl.as_str().len())?;
@@ -924,14 +924,14 @@ impl TopView {
 
         // Four 14-byte sizes plus separators and the swap label.
         let mut mem_text = LineBuf::<69>::new();
-        format_bytes_short(self.snapshot.host.mem_used_bytes, &mut mem_text);
-        let _ = mem_text.write_str(" / ");
-        format_bytes_short(self.snapshot.host.mem_total_bytes, &mut mem_text);
+        format_bytes_short(self.snapshot.host.mem_used_bytes, &mut mem_text)?;
+        mem_text.write_str(" / ")?;
+        format_bytes_short(self.snapshot.host.mem_total_bytes, &mut mem_text)?;
         if self.snapshot.host.swap_total_bytes > 0 && inner >= 65 {
-            let _ = mem_text.write_str("  SWAP ");
-            format_bytes_short(self.snapshot.host.swap_used_bytes, &mut mem_text);
-            let _ = mem_text.write_str(" / ");
-            format_bytes_short(self.snapshot.host.swap_total_bytes, &mut mem_text);
+            mem_text.write_str("  SWAP ")?;
+            format_bytes_short(self.snapshot.host.swap_used_bytes, &mut mem_text)?;
+            mem_text.write_str(" / ")?;
+            format_bytes_short(self.snapshot.host.swap_total_bytes, &mut mem_text)?;
         }
         used += write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.text, Token::Code, false, mem_text.as_str())
@@ -963,9 +963,9 @@ impl TopView {
         let mut write_col = |width, name: &str, active, right_align| {
             let mut buf = LineBuf::<32>::new();
             if active {
-                let _ = write!(buf, "{name}{arrow}");
+                write!(buf, "{name}{arrow}")?;
             } else {
-                let _ = buf.write_str(name);
+                buf.write_str(name)?;
             }
             let color = if active { theme.accent } else { theme.muted };
             let token = if active { Token::Running } else { Token::Dim };
@@ -1011,7 +1011,7 @@ impl TopView {
         let mut cells = TableCells { out, terminal, theme, remaining: cols.saturating_sub(4), selected };
 
         let mut pid_s = LineBuf::<16>::new();
-        let _ = write!(pid_s, "{}", row.slot.pid);
+        write!(pid_s, "{}", row.slot.pid)?;
         cells.cell(layout.pid_w, pid_s.as_str(), true, theme.muted, Token::Dim, false)?;
 
         let kind_rgb = kind_color(row.slot.kind, theme);
@@ -1024,7 +1024,7 @@ impl TopView {
         cells.cell(layout.phase_w, phase, false, theme.accent_alt, Token::Warning, false)?;
 
         let mut cpu_s = LineBuf::<16>::new();
-        let _ = write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10);
+        write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10)?;
         let cpu_heat = u8::try_from((row.slot.cpu_pct_x10 / 10).min(100)).map_err(|_| fmt::Error)?;
         cells.cell(
             layout.cpu_w,
@@ -1036,7 +1036,7 @@ impl TopView {
         )?;
 
         let mut mem_s = LineBuf::<16>::new();
-        format_bytes_short(row.slot.footprint_bytes, &mut mem_s);
+        format_bytes_short(row.slot.footprint_bytes, &mut mem_s)?;
         let mem_heat = footprint_heat_pct(row.slot.footprint_bytes);
         cells.cell(
             layout.mem_w,
@@ -1048,7 +1048,7 @@ impl TopView {
         )?;
 
         let mut io_s = LineBuf::<29>::new();
-        format_io_pair(row.io_read_bps, row.io_write_bps, &mut io_s);
+        format_io_pair(row.io_read_bps, row.io_write_bps, &mut io_s)?;
         let io_heat = io_bps_to_pct(row.io_total_bps());
         cells.cell(
             layout.io_w,
@@ -1060,11 +1060,11 @@ impl TopView {
         )?;
 
         let mut tasks_s = LineBuf::<24>::new();
-        format_tasks(row.slot.tasks_done, row.slot.tasks_total, &mut tasks_s);
+        format_tasks(row.slot.tasks_done, row.slot.tasks_total, &mut tasks_s)?;
         cells.cell(layout.tasks_w, tasks_s.as_str(), true, theme.text, Token::Code, false)?;
 
         let mut up_s = LineBuf::<17>::new();
-        format_uptime_short(row.uptime_ms, &mut up_s);
+        format_uptime_short(row.uptime_ms, &mut up_s)?;
         cells.cell(layout.uptime_w, up_s.as_str(), true, theme.muted, Token::Dim, false)?;
 
         let ws = if row.slot.workspace_str().is_empty() { "-" } else { row.slot.workspace_str() };
@@ -1096,22 +1096,22 @@ impl TopView {
         };
 
         let mut detail = LineBuf::<{ crate::live_slot::SLOT_WORKSPACE_BYTES + 128 }>::new();
-        let _ = write!(detail, " pid={} ppid={} thr={}", row.slot.pid, row.slot.ppid, row.slot.threads);
+        write!(detail, " pid={} ppid={} thr={}", row.slot.pid, row.slot.ppid, row.slot.threads)?;
         if (row.slot.flags & LIVE_FLAG_JIT) != 0 {
-            let _ = detail.write_str(" [jit]");
+            detail.write_str(" [jit]")?;
         }
         if (row.slot.flags & LIVE_FLAG_AOT) != 0 {
-            let _ = detail.write_str(" [aot]");
+            detail.write_str(" [aot]")?;
         }
         if (row.slot.flags & LIVE_FLAG_LIVE_RELOAD) != 0 {
-            let _ = detail.write_str(" [live]");
+            detail.write_str(" [live]")?;
         }
-        let _ = detail.write_str(" rss=");
-        format_bytes_short(row.slot.rss_bytes, &mut detail);
-        let _ = detail.write_str(" R=");
-        format_bytes_short(row.slot.read_bytes, &mut detail);
-        let _ = detail.write_str(" W=");
-        format_bytes_short(row.slot.write_bytes, &mut detail);
+        detail.write_str(" rss=")?;
+        format_bytes_short(row.slot.rss_bytes, &mut detail)?;
+        detail.write_str(" R=")?;
+        format_bytes_short(row.slot.read_bytes, &mut detail)?;
+        detail.write_str(" W=")?;
+        format_bytes_short(row.slot.write_bytes, &mut detail)?;
         if !row.slot.workspace_str().is_empty() {
             write!(detail, " ws={}", row.slot.workspace)?;
         }
@@ -1148,7 +1148,7 @@ impl TopView {
         out: &mut dyn fmt::Write,
     ) -> fmt::Result {
         let mut line = LineBuf::<160>::new();
-        let _ = write!(
+        write!(
             line,
             "[q] quit  [j/k] select  [s] sort:{}  [r] {}  [t] theme:{}  [+/-] {}ms  [p] {}",
             self.sort.name(),
@@ -1156,7 +1156,7 @@ impl TopView {
             self.preset.name(),
             self.interval_ms,
             if self.paused { "resume" } else { "pause" },
-        );
+        )?;
         let styled = theme.write_fg(out, terminal, theme.muted, Token::Dim, false)?;
         truncate_display(out, line.as_str(), cols)?;
         if styled {
@@ -1497,49 +1497,48 @@ fn write_spaces(out: &mut dyn fmt::Write, count: usize) -> fmt::Result {
 }
 
 /// Formats byte sizes concisely (`0B`, `512K`, `68.4M`, `18.4G`).
-pub fn format_bytes_short(bytes: u64, out: &mut dyn fmt::Write) {
+pub fn format_bytes_short(bytes: u64, out: &mut dyn fmt::Write) -> fmt::Result {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
     if bytes >= GIB {
         let tenths = (u128::from(bytes) * 10 + u128::from(GIB / 2)) / u128::from(GIB);
-        let _ = write!(out, "{}.{}G", tenths / 10, tenths % 10);
+        write!(out, "{}.{}G", tenths / 10, tenths % 10)
     } else if bytes >= MIB {
         let tenths = (bytes.saturating_mul(10) + MIB / 2) / MIB;
-        let _ = write!(out, "{}.{}M", tenths / 10, tenths % 10);
+        write!(out, "{}.{}M", tenths / 10, tenths % 10)
     } else if bytes >= KIB {
         let k = (bytes + KIB / 2) / KIB;
-        let _ = write!(out, "{k}K");
+        write!(out, "{k}K")
     } else {
-        let _ = write!(out, "{bytes}B");
+        write!(out, "{bytes}B")
     }
 }
 
-fn format_io_pair(read_bps: u64, write_bps: u64, out: &mut dyn fmt::Write) {
+fn format_io_pair(read_bps: u64, write_bps: u64, out: &mut dyn fmt::Write) -> fmt::Result {
     if read_bps == 0 && write_bps == 0 {
-        let _ = out.write_str("-");
-        return;
+        return out.write_str("-");
     }
-    format_bytes_short(read_bps, out);
-    let _ = out.write_char('/');
-    format_bytes_short(write_bps, out);
+    format_bytes_short(read_bps, out)?;
+    out.write_char('/')?;
+    format_bytes_short(write_bps, out)
 }
 
-fn format_tasks(done: u32, total: u32, out: &mut dyn fmt::Write) {
+fn format_tasks(done: u32, total: u32, out: &mut dyn fmt::Write) -> fmt::Result {
     if total == 0 && done == 0 {
-        let _ = out.write_str("-");
+        out.write_str("-")
     } else if total > 0 {
-        let _ = write!(out, "{done}/{total}");
+        write!(out, "{done}/{total}")
     } else {
-        let _ = write!(out, "{done}");
+        write!(out, "{done}")
     }
 }
 
-fn format_uptime_short(uptime_ms: u64, out: &mut dyn fmt::Write) {
+fn format_uptime_short(uptime_ms: u64, out: &mut dyn fmt::Write) -> fmt::Result {
     if uptime_ms < 3_600_000 {
-        let _ = crate::encode::write_timer(out, uptime_ms);
+        crate::encode::write_timer(out, uptime_ms)
     } else {
-        let _ = write!(out, "{}h{:02}m", uptime_ms / 3_600_000, uptime_ms % 3_600_000 / 60_000);
+        write!(out, "{}h{:02}m", uptime_ms / 3_600_000, uptime_ms % 3_600_000 / 60_000)
     }
 }
 
@@ -1550,6 +1549,16 @@ mod tests {
         Caps as ReportCaps,
         palette::{Depth, Ground},
     };
+
+    #[test]
+    fn short_fields_report_insufficient_space() {
+        for bytes in [0, 1024, 1 << 20, u64::MAX] {
+            assert!(format_bytes_short(bytes, &mut LineBuf::<1>::new()).is_err());
+        }
+        assert!(format_io_pair(1, 2, &mut LineBuf::<2>::new()).is_err());
+        assert!(format_tasks(1, 2, &mut LineBuf::<2>::new()).is_err());
+        assert!(format_uptime_short(3_600_000, &mut LineBuf::<2>::new()).is_err());
+    }
 
     fn truecolor_term() -> Terminal {
         Terminal {

@@ -42,7 +42,7 @@ impl fmt::Debug for Symbol {
 
 const _: () = assert!(size_of::<Symbol>() == size_of::<u32>());
 const _: () = assert!(size_of::<Option<Symbol>>() == size_of::<u32>());
-const _: () = assert!(symbols::STATIC < u32::MAX as usize);
+const _: () = assert!(symbols::STATIC < usize::MAX >> (usize::BITS - u32::BITS));
 
 /// The process's symbol table, every value of which is text. Only this module reaches it, so
 /// every value in it is a compiled-in `&str` or a copy of a `&str` interned: reading one as a
@@ -64,7 +64,7 @@ mod text {
             statics: u32::try_from(symbols::STATIC)
                 .unwrap_or_else(|error| crate::space::capacity_exhausted(error)),
             static_bytes: |id| {
-                let text = id.checked_sub(1).and_then(|i| symbols::TEXTS.get(i as usize));
+                let text = id.checked_sub(1).and_then(|i| symbols::TEXTS.get(crate::space::index(i)));
                 match text {
                     Some(text) => text.str.as_bytes(),
                     None => crate::space::capacity_exhausted(format_args!("invalid static ID {id}")),
@@ -121,7 +121,8 @@ impl Symbol {
     pub(crate) const fn from_index(index: usize) -> Symbol {
         if index < symbols::STATIC {
             // STATIC fits in u32 and index is zero-based.
-            Symbol { id: NonZeroU32::MIN.saturating_add(index as u32) }
+            let [a, b, c, d, ..] = index.to_le_bytes();
+            Symbol { id: NonZeroU32::MIN.saturating_add(u32::from_le_bytes([a, b, c, d])) }
         } else {
             panic!("invalid compiled-in symbol index")
         }
@@ -207,7 +208,7 @@ impl Symbol {
     #[inline]
     pub fn from_id(id: u32) -> Option<Symbol> {
         let id = NonZeroU32::new(id)?;
-        let known = id.get() as usize <= symbols::STATIC || text::names(id.get());
+        let known = crate::space::index(id.get()) <= symbols::STATIC || text::names(id.get());
         known.then_some(Symbol { id })
     }
 
@@ -261,7 +262,7 @@ impl Symbol {
     /// has its index too.
     #[inline]
     pub fn declared_index(&self) -> Option<u16> {
-        let index = self.id() as usize - 1;
+        let index = crate::space::index(self.id()) - 1;
         if index >= symbols::DECLARED {
             return None;
         }
@@ -271,13 +272,13 @@ impl Symbol {
     /// The symbol's index in [`symbols::TEXTS`] when it is compiled in.
     #[inline]
     pub(crate) fn static_index(&self) -> Option<usize> {
-        let index = self.id() as usize - 1;
+        let index = crate::space::index(self.id()) - 1;
         (index < symbols::STATIC).then_some(index)
     }
 
     #[inline]
     fn text(&self) -> Option<&'static Text> {
-        symbols::TEXTS.get(self.id() as usize - 1)
+        symbols::TEXTS.get(crate::space::index(self.id()) - 1)
     }
 }
 
@@ -301,13 +302,14 @@ impl KnownNames {
     /// The set whose member `i` is `members[i]`. A symbol named twice is the first member
     /// that names it.
     pub const fn new(members: &[symbols::Declared]) -> KnownNames {
-        assert!(members.len() < KnownNames::NONE as usize, "fewer than 65535 members");
+        assert!(members.len() < 65_535, "fewer than 65535 members");
         let mut by_declared = [KnownNames::NONE; symbols::DECLARED];
         // Declared is dense from zero and generated together with DECLARED.
         // The length guard keeps every position below the sentinel.
         let mut remaining = members;
         while let [prefix @ .., last] = remaining {
-            by_declared[*last as usize] = prefix.len() as u16;
+            let [lo, hi, ..] = prefix.len().to_le_bytes();
+            by_declared[last.ordinal()] = u16::from_le_bytes([lo, hi]);
             remaining = prefix;
         }
         KnownNames { by_declared }
@@ -322,7 +324,7 @@ impl KnownNames {
 
     /// The index in the set of the declared symbol `declared`, if it is a member.
     pub const fn get_declared(&self, declared: symbols::Declared) -> Option<u16> {
-        match self.by_declared[declared as usize] {
+        match self.by_declared[declared.ordinal()] {
             KnownNames::NONE => None,
             at => Some(at),
         }

@@ -82,10 +82,6 @@
     unsafe,
     reason = "the radix scatters write each key at its digit's next slot unchecked (sound by `RadixKey`'s promise that the image is pure); the merge and the permutation move values through raw pointers with a guard that refills the gap; plain keys are read as bytes or lanes (`PlainKey`'s promise of no padding and byte equality); each block names what it relies on"
 )]
-#![expect(
-    blaze::as_cast,
-    reason = "key images fit the selected word, signed images preserve their bits, and compact indices are bounded by a checked slice length"
-)]
 
 #[cfg(test)]
 extern crate std;

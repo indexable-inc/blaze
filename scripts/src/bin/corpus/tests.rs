@@ -69,6 +69,7 @@ enum DagBroken {
     FixDidNotUnblock {
         still_blocked: usize,
     },
+    LedgerDecode(String),
     LedgerRoundTripMismatch,
 }
 
@@ -98,6 +99,7 @@ impl fmt::Display for DagBroken {
             DagBroken::FixDidNotUnblock { still_blocked } => {
                 write!(f, "fixing Cluster #1 left {still_blocked} dependents un-unblocked")
             }
+            DagBroken::LedgerDecode(e) => write!(f, "ledger JSONL decode failed: {e}"),
             DagBroken::LedgerRoundTripMismatch => write!(f, "ledger JSONL round-trip mismatch"),
         }
     }
@@ -388,7 +390,7 @@ fn dag_sim_case(tape: &Tape, plant: SchedulerPlant) -> Result<(), Broken<DagBrok
     for entry in ledger.entries().values() {
         let line = entry.to_json_line();
         let decoded = LedgerEntry::from_json_line(&line)
-            .map_err(|_| Broken::Oracle(DagBroken::LedgerRoundTripMismatch))?;
+            .map_err(|e| Broken::Oracle(DagBroken::LedgerDecode(e)))?;
         if &decoded != entry {
             return Err(Broken::Oracle(DagBroken::LedgerRoundTripMismatch));
         }
@@ -609,48 +611,34 @@ impl ShrinkOracle for SyntheticBugOracle {
 }
 
 fn generate_50_item_noisy_rust(tape: &Tape) -> String {
-    let trigger_pos_a = usize::try_from(tape.below(48, "trigger_struct_pos")).unwrap_or(5);
-    let trigger_pos_b =
-        (trigger_pos_a + 1 + usize::try_from(tape.below(48 - trigger_pos_a as u64, "trigger_fn_gap")).unwrap_or(1))
-            .min(49);
+    let trigger_pos_a = tape.below(48, "trigger_struct_pos");
+    let trigger_pos_b = trigger_pos_a + 1 + tape.below(48 - trigger_pos_a, "trigger_fn_gap");
 
     let mut out = String::new();
-    for i in 0..50usize {
+    for i in 0..50 {
         if i == trigger_pos_a {
-            let _ = writeln!(out, "/// Doc comment on trigger seed");
-            let _ = writeln!(out, "#[derive(Clone, Copy)]");
-            let _ = writeln!(out, "pub struct TriggerSeed {{ pub v: u32 }}\n");
+            out.push_str(
+                "/// Doc comment on trigger seed\n#[derive(Clone, Copy)]\npub struct TriggerSeed { pub v: u32 }\n\n",
+            );
         } else if i == trigger_pos_b {
-            let _ = writeln!(out, "/// Doc comment on trigger fn");
-            let _ = writeln!(out, "pub fn trigger_bug(s: TriggerSeed) -> u32 {{");
-            let _ = writeln!(out, "    let a = s.v + 1;");
-            let _ = writeln!(out, "    let b = a * 2;");
-            let _ = writeln!(out, "    let c = b + 3;");
-            let _ = writeln!(out, "    c");
-            let _ = writeln!(out, "}}\n");
+            out.push_str(
+                "/// Doc comment on trigger fn\npub fn trigger_bug(s: TriggerSeed) -> u32 {\n    let a = s.v + 1;\n    let b = a * 2;\n    let c = b + 3;\n    c\n}\n\n",
+            );
         } else {
             match i % 5 {
-                0 => {
-                    let _ = writeln!(out, "/// Noise helper {i}");
-                    let _ = writeln!(out, "pub fn noise_fn_{i}(x: u32) -> u32 {{");
-                    let _ = writeln!(out, "    let y = x.wrapping_add({i});");
-                    let _ = writeln!(out, "    y.wrapping_mul(3)");
-                    let _ = writeln!(out, "}}\n");
-                }
-                1 => {
-                    let _ = writeln!(out, "#[derive(Debug)]");
-                    let _ = writeln!(out, "pub struct NoiseStruct{i} {{ pub field: usize }}\n");
-                }
-                2 => {
-                    let _ = writeln!(out, "pub enum NoiseEnum{i} {{ A, B(u8) }}\n");
-                }
-                3 => {
-                    let _ = writeln!(out, "pub const NOISE_CONST_{i}: u64 = {};\n", i * 7);
-                }
-                _ => {
-                    let _ = writeln!(out, "pub type NoiseAlias{i} = (u32, u64);\n");
-                }
+                0 => writeln!(
+                    out,
+                    "/// Noise helper {i}\npub fn noise_fn_{i}(x: u32) -> u32 {{\n    let y = x.wrapping_add({i});\n    y.wrapping_mul(3)\n}}\n",
+                ),
+                1 => writeln!(
+                    out,
+                    "#[derive(Debug)]\npub struct NoiseStruct{i} {{ pub field: usize }}\n",
+                ),
+                2 => writeln!(out, "pub enum NoiseEnum{i} {{ A, B(u8) }}\n"),
+                3 => writeln!(out, "pub const NOISE_CONST_{i}: u64 = {};\n", i * 7),
+                _ => writeln!(out, "pub type NoiseAlias{i} = (u32, u64);\n"),
             }
+            .expect("format synthetic item");
         }
     }
     out
@@ -846,11 +834,11 @@ meter        accounted of the process's totals: instr 10 of 10 (100%) · most re
     let alloc = blaze_own::testing::heap().alloc();
     let mut slow_src = String::new();
     for i in 0..49usize {
-        let _ = writeln!(slow_src, "pub fn benign_{i}(x: u64) -> u64 {{ x + {i} }}\n");
+        writeln!(slow_src, "pub fn benign_{i}(x: u64) -> u64 {{ x + {i} }}\n")
+            .expect("format benign item");
     }
-    let _ = writeln!(
-        slow_src,
-        "pub fn slow_entry() -> usize {{\n    let harmless = 1;\n    let trigger = exponential_trait_blowup();\n    harmless + trigger\n}}\n"
+    slow_src.push_str(
+        "pub fn slow_entry() -> usize {\n    let harmless = 1;\n    let trigger = exponential_trait_blowup();\n    harmless + trigger\n}\n\n",
     );
     let expected_fk = FailKind::PerfAnomaly {
         slowest_phase: "typeck".to_owned(),

@@ -444,7 +444,7 @@ impl Input for Args {
                 return Err(InputError(format!("{} must be >= 1, not {raw}", f.at("limit"))));
             }
             let n = usize::try_from(raw)
-                .map_err(|_| InputError(format!("{} out of range: {raw}", f.at("limit"))))?;
+                .map_err(|e| InputError(format!("{} out of range: {raw}: {e}", f.at("limit"))))?;
             Some(n)
         };
 
@@ -626,7 +626,7 @@ fn parse_bounded_usize(
     let default_i64 = i64::try_from(default).unwrap_or(1);
     let raw = f.int(name, Some(default_i64))?;
     let val = usize::try_from(raw)
-        .map_err(|_| InputError(format!("{} must be in {min}..={max}, not {raw}", f.at(name))))?;
+        .map_err(|e| InputError(format!("{} must be in {min}..={max}, not {raw}: {e}", f.at(name))))?;
     if !(min..=max).contains(&val) {
         return Err(InputError(format!("{} must be in {min}..={max}, not {val}", f.at(name))));
     }
@@ -643,11 +643,24 @@ fn parse_bounded_u64(
     let default_i64 = i64::try_from(default).unwrap_or(1);
     let raw = f.int(name, Some(default_i64))?;
     let val = u64::try_from(raw)
-        .map_err(|_| InputError(format!("{} must be in {min}..={max}, not {raw}", f.at(name))))?;
+        .map_err(|e| InputError(format!("{} must be in {min}..={max}, not {raw}: {e}", f.at(name))))?;
     if !(min..=max).contains(&val) {
         return Err(InputError(format!("{} must be in {min}..={max}, not {val}", f.at(name))));
     }
     Ok(val)
+}
+
+fn positive_flag<T>(flag: &str, value: &str, max: T) -> Result<T, String>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + std::fmt::Display + Ord + From<u8>,
+{
+    let n = value
+        .parse::<T>()
+        .map_err(|e| format!("{flag} must be an integer in 1..={max}, got {value:?}: {e}"))?;
+    if n < T::from(1) || n > max {
+        return Err(format!("{flag} must be in 1..={max}, got {n}"));
+    }
+    Ok(n)
 }
 
 /// Thin CLI flag adapter decoding directly into the canonical [`Args`] struct.
@@ -681,11 +694,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             }
             "--only" => args.only.push(validate_selector(next_val(&mut i, flag)?)?),
             "--fuel" => {
-                args.fuel_limit = next_val(&mut i, flag)?
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|fuel| (1..=MAX_FUEL_LIMIT).contains(fuel))
-                    .ok_or_else(|| format!("{flag} must be an integer in 1..={MAX_FUEL_LIMIT}"))?;
+                args.fuel_limit = positive_flag(flag, &next_val(&mut i, flag)?, MAX_FUEL_LIMIT)?;
             }
             "--source" => {
                 let v = next_val(&mut i, "--source")?;
@@ -695,14 +704,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                 source_set = true;
             }
             "--limit" => {
-                let v = next_val(&mut i, "--limit")?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| format!("--limit must be a positive integer, not {v:?}"))?;
-                if n == 0 {
-                    return Err("--limit must be >= 1".to_owned());
-                }
-                args.limit = Some(n);
+                args.limit = Some(positive_flag(flag, &next_val(&mut i, flag)?, usize::MAX)?);
             }
             "--list" => {
                 let v = next_val(&mut i, "--list")?;
@@ -742,67 +744,24 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                 args.root = validate_tmpfs_root(Path::new(&v))?;
             }
             "--jobs" => {
-                let v = next_val(&mut i, "--jobs")?;
-                let n: usize = v.parse().map_err(|_| {
-                    format!("--jobs must be an integer in 1..={MAX_JOBS}, not {v:?}")
-                })?;
-                if !(1..=MAX_JOBS).contains(&n) {
-                    return Err(format!("--jobs must be in 1..={MAX_JOBS}, not {n}"));
-                }
-                args.jobs = n;
+                args.jobs = positive_flag(flag, &next_val(&mut i, flag)?, MAX_JOBS)?;
                 jobs_set = true;
             }
             "--blaze-workers" => {
-                let v = next_val(&mut i, "--blaze-workers")?;
-                let n: usize = v.parse().map_err(|_| {
-                    format!(
-                        "--blaze-workers must be an integer in 1..={MAX_BLAZE_WORKERS}, not {v:?}"
-                    )
-                })?;
-                if !(1..=MAX_BLAZE_WORKERS).contains(&n) {
-                    return Err(format!(
-                        "--blaze-workers must be in 1..={MAX_BLAZE_WORKERS}, not {n}"
-                    ));
-                }
-                args.blaze_workers = n;
+                args.blaze_workers =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_BLAZE_WORKERS)?;
             }
             "--store-shards" => {
-                let v = next_val(&mut i, "--store-shards")?;
-                let n: usize = v.parse().map_err(|_| {
-                    format!(
-                        "--store-shards must be an integer in 1..={MAX_STORE_SHARDS}, not {v:?}"
-                    )
-                })?;
-                if !(1..=MAX_STORE_SHARDS).contains(&n) {
-                    return Err(format!(
-                        "--store-shards must be in 1..={MAX_STORE_SHARDS}, not {n}"
-                    ));
-                }
-                args.store_shards = n;
+                args.store_shards =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_STORE_SHARDS)?;
             }
             "--timeout-secs" => {
-                let v = next_val(&mut i, "--timeout-secs")?;
-                let n: u64 = v.parse().map_err(|_| {
-                    format!(
-                        "--timeout-secs must be an integer in 1..={MAX_TIMEOUT_SECS}, not {v:?}"
-                    )
-                })?;
-                if !(1..=MAX_TIMEOUT_SECS).contains(&n) {
-                    return Err(format!(
-                        "--timeout-secs must be in 1..={MAX_TIMEOUT_SECS}, not {n}"
-                    ));
-                }
-                args.timeout_secs = n;
+                args.timeout_secs =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_TIMEOUT_SECS)?;
             }
             "--max-tmpfs-gib" => {
-                let v = next_val(&mut i, "--max-tmpfs-gib")?;
-                let n: u64 = v.parse().map_err(|_| {
-                    format!("--max-tmpfs-gib must be an integer in 1..={MAX_TMPFS_GIB}, not {v:?}")
-                })?;
-                if !(1..=MAX_TMPFS_GIB).contains(&n) {
-                    return Err(format!("--max-tmpfs-gib must be in 1..={MAX_TMPFS_GIB}, not {n}"));
-                }
-                args.max_tmpfs_gib = n;
+                args.max_tmpfs_gib =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_TMPFS_GIB)?;
             }
             "--checkpoint" => {
                 let v = next_val(&mut i, "--checkpoint")?;
@@ -1151,7 +1110,7 @@ impl CrateResult {
             .and_then(Value::as_i64)
             .ok_or_else(|| "missing or non-int field `exit_code`".to_owned())?;
         let exit_code = i32::try_from(exit_code_i64)
-            .map_err(|_| format!("exit_code out of range: {exit_code_i64}"))?;
+            .map_err(|e| format!("exit_code out of range: {exit_code_i64}: {e}"))?;
         let wall_ms = obj
             .get("wall_ms")
             .and_then(Value::as_u64)
@@ -1385,9 +1344,9 @@ fn validate_relative_symlink_within(
             target.display()
         ));
     }
-    let rel_link = link_path.strip_prefix(src_root).map_err(|_| {
+    let rel_link = link_path.strip_prefix(src_root).map_err(|e| {
         format!(
-            "symlink {} is outside source root {}",
+            "symlink {} is outside source root {}: {e}",
             link_path.display(),
             src_root.display()
         )
@@ -1706,7 +1665,7 @@ fn parse_curl_http_response(raw: &str) -> Result<(&str, u16), String> {
     };
     let code = code_str
         .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status trailer from curl: {code_str:?}"))?;
+        .map_err(|e| format!("invalid HTTP status trailer from curl: {code_str:?}: {e}"))?;
     Ok((body, code))
 }
 

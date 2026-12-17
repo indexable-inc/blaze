@@ -16,7 +16,7 @@
 
 use core::ptr;
 
-use blaze_own::{Alloc, AllocFailure, RawBuf};
+use blaze_own::{Alloc, AllocFailure};
 
 /// Runs this long are sorted by insertion before the merges.
 pub(crate) const RUN: usize = 20;
@@ -49,29 +49,30 @@ pub(crate) fn sort<T>(
         // A zero-sized type has one value: every order of it is the same bytes.
         return Ok(());
     }
-    let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(n / 2, alloc)?;
-    for run in v.chunks_mut(RUN) {
-        insertion(run, is_less);
-    }
-    let mut width = RUN;
-    while width < n {
-        let mut start = 0;
-        // width is positive and start <= n. The guard gives 0 < mid < n,
-        // and the clamped end keeps both complete and short final runs inside v.
-        while width < n - start {
-            let mid = start + width;
-            let end = (mid + width).min(n);
-            if is_less(&v[mid], &v[mid - 1]) {
-                // SAFETY: `scratch` holds `n / 2` values, at least the shorter run's length
-                // (`min(width, end - mid) <= (end - start) / 2 <= n / 2`), and is apart from
-                // `v`. Both runs are nonempty and the ZST path returned above.
-                unsafe { merge(&mut v[start..end], width, scratch.ptr(), is_less) };
-            }
-            start = end;
+    crate::sort::with_scratch::<T>(alloc, n / 2, |scratch| {
+        for run in v.chunks_mut(RUN) {
+            insertion(run, is_less);
         }
-        width = width.saturating_mul(2);
-    }
-    Ok(())
+        let mut width = RUN;
+        while width < n {
+            let mut start = 0;
+            // width is positive and start <= n. The guard gives 0 < mid < n,
+            // and the clamped end keeps both complete and short final runs inside v.
+            while width < n - start {
+                let mid = start + width;
+                let end = (mid + width).min(n);
+                if is_less(&v[mid], &v[mid - 1]) {
+                    // SAFETY: `scratch` holds `n / 2` values, at least the shorter run's length
+                    // (`min(width, end - mid) <= (end - start) / 2 <= n / 2`), and is apart from
+                    // `v`. Both runs are nonempty and the ZST path returned above.
+                    unsafe { merge(&mut v[start..end], width, scratch.as_mut_ptr(), is_less) };
+                }
+                start = end;
+            }
+            width = width.saturating_mul(2);
+        }
+        Ok(())
+    })
 }
 
 /// The values of `[start, end)` of the scratch, owed to the slots from `dest` on: the gap a

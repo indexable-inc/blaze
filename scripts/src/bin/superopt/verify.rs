@@ -765,9 +765,9 @@ fn bitblast_pat(
                     let Some(PatExpr::Lit(k)) = args.get(1) else {
                         return Err("variable-amount shift requires SMT/Lean".to_owned());
                     };
-                    let modulus = u64::try_from(width).map_err(|_| "invalid shift width")?;
+                    let modulus = u64::try_from(width).map_err(|e| format!("invalid shift width {width}: {e}"))?;
                     let amount = k.checked_rem(modulus).ok_or("zero shift width")?;
-                    let sh = usize::try_from(amount).map_err(|_| "shift does not fit usize")?;
+                    let sh = usize::try_from(amount).map_err(|e| format!("invalid shift amount {amount}: {e}"))?;
                     if *op == SliceOp::Shl {
                         Ok(std::iter::repeat(cnf.lit_false).take(sh)
                             .chain(a.iter().copied()).take(width).collect())
@@ -1119,47 +1119,47 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
 /// Emits a complete, deterministic SMT-LIB2 (`QF_BV`) refutation query using `(set-option :rlimit <N>)`.
 pub(crate) fn emit_smtlib2(rule: &RuleEntry, width: u32, rlimit: u64) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "; Blaze superopt QF_BV search-time filter for rule `{}`", rule.name);
-    let _ = writeln!(out, "(set-logic QF_BV)");
-    let _ = writeln!(out, "(set-option :rlimit {rlimit})");
+    super::check_format(writeln!(out, "; Blaze superopt QF_BV search-time filter for rule `{}`", rule.name));
+    out.push_str("(set-logic QF_BV)\n");
+    super::check_format(writeln!(out, "(set-option :rlimit {rlimit})"));
     let num_vars = rule.lhs.max_var_slot().map_or(0, |v| usize::from(v) + 1);
     let num_consts = rule.lhs.max_const_slot().map_or(0, |c| usize::from(c) + 1);
     let mut const_preds = [ConstPred::Any; MAX_SLICE_VARS];
     rule.lhs.const_preds(&mut const_preds);
 
     for v in 0..num_vars {
-        let _ = writeln!(out, "(declare-const v{v} (_ BitVec {width}))");
+        super::check_format(writeln!(out, "(declare-const v{v} (_ BitVec {width}))"));
     }
     for (c, &pred) in const_preds.iter().take(num_consts).enumerate() {
-        let _ = writeln!(out, "(declare-const c{c} (_ BitVec {width}))");
+        super::check_format(writeln!(out, "(declare-const c{c} (_ BitVec {width}))"));
         match pred {
             ConstPred::Any => {}
             ConstPred::NonZero => {
-                let _ = writeln!(out, "(assert (distinct c{c} (_ bv0 {width})))");
+                super::check_format(writeln!(out, "(assert (distinct c{c} (_ bv0 {width})))"));
             }
             ConstPred::IsPowerOfTwo => {
-                let _ = writeln!(
+                super::check_format(writeln!(
                     out,
                     "(assert (and (distinct c{c} (_ bv0 {width})) (= (bvand c{c} (bvsub c{c} (_ bv1 {width}))) (_ bv0 {width}))))"
-                );
+                ));
             }
             ConstPred::Mask => {
-                let _ = writeln!(
+                super::check_format(writeln!(
                     out,
                     "(assert (and (distinct c{c} (_ bv0 {width})) (= (bvand c{c} (bvadd c{c} (_ bv1 {width}))) (_ bv0 {width}))))"
-                );
+                ));
             }
             ConstPred::BitWidth => {
-                let _ = writeln!(out, "(assert (= c{c} (_ bv{width} {width})))");
+                super::check_format(writeln!(out, "(assert (= c{c} (_ bv{width} {width})))"));
             }
             ConstPred::LessThanWidth => {
-                let _ = writeln!(out, "(assert (bvult c{c} (_ bv{width} {width})))");
+                super::check_format(writeln!(out, "(assert (bvult c{c} (_ bv{width} {width})))"));
             }
             ConstPred::AllOnes => {
-                let _ = writeln!(out, "(assert (= c{c} (bvnot (_ bv0 {width}))))");
+                super::check_format(writeln!(out, "(assert (= c{c} (bvnot (_ bv0 {width}))))"));
             }
             ConstPred::Exact(val) => {
-                let _ = writeln!(out, "(assert (= c{c} (_ bv{val} {width})))");
+                super::check_format(writeln!(out, "(assert (= c{c} (_ bv{val} {width})))"));
             }
         }
     }
@@ -1167,10 +1167,10 @@ pub(crate) fn emit_smtlib2(rule: &RuleEntry, width: u32, rlimit: u64) -> String 
     for cond in &rule.conds {
         match *cond {
             SideCond::NonZero(v) => {
-                let _ = writeln!(out, "(assert (distinct v{v} (_ bv0 {width})))");
+                super::check_format(writeln!(out, "(assert (distinct v{v} (_ bv0 {width})))"));
             }
             SideCond::NonNegative(v) => {
-                let _ = writeln!(out, "(assert (bvsge v{v} (_ bv0 {width})))");
+                super::check_format(writeln!(out, "(assert (bvsge v{v} (_ bv0 {width})))"));
             }
             SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
             | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
@@ -1180,8 +1180,8 @@ pub(crate) fn emit_smtlib2(rule: &RuleEntry, width: u32, rlimit: u64) -> String 
 
     let lhs_s = pat_to_smt(&rule.lhs, width);
     let rhs_s = pat_to_smt(&rule.rhs, width);
-    let _ = writeln!(out, "(assert (distinct {lhs_s} {rhs_s}))");
-    let _ = writeln!(out, "(check-sat)");
+    super::check_format(writeln!(out, "(assert (distinct {lhs_s} {rhs_s}))"));
+    out.push_str("(check-sat)\n");
     out
 }
 
@@ -1310,41 +1310,41 @@ pub(crate) fn emit_lean4_obligation(rule: &RuleEntry, max_heartbeats: u64) -> St
     let lhs_poly = pat_to_lean(&rule.lhs, None);
     let rhs_poly = pat_to_lean(&rule.rhs, None);
 
-    let _ = writeln!(
+    super::check_format(writeln!(
         out,
         "/-- Auto-emitted zero-TCB fixed-width proof obligation for `{}` (`{} => {}`). -/",
         thm_name,
         rule.lhs.format_sexpr(),
         rule.rhs.format_sexpr()
-    );
-    let _ = writeln!(out, "set_option maxHeartbeats {max_heartbeats} in");
-    let _ = writeln!(
+    ));
+    super::check_format(writeln!(out, "set_option maxHeartbeats {max_heartbeats} in"));
+    super::check_format(writeln!(
         out,
         "theorem {thm_name}_bv64 {} :",
         params64.join(" ")
-    );
-    let _ = writeln!(
+    ));
+    super::check_format(writeln!(
         out,
         "    BlazeLir.Refines (BlazeLir.Outcome.ok ({lhs64})) (BlazeLir.Outcome.ok ({rhs64})) := by"
-    );
-    let _ = writeln!(out, "  intro _");
-    let _ = writeln!(out, "  congr 1");
-    let _ = writeln!(out, "  bv_decide\n");
+    ));
+    out.push_str("  intro _\n");
+    out.push_str("  congr 1\n");
+    out.push_str("  bv_decide\n\n");
 
-    let _ = writeln!(
+    super::check_format(writeln!(
         out,
         "/-- Width-polymorphic obligation for LLM-assisted promotion into `BlazeLir.BlazeAirRules`:"
-    );
-    let _ = writeln!(
+    ));
+    super::check_format(writeln!(
         out,
         "    theorem {thm_name} {{w : Nat}} {} :",
         params_poly.join(" ")
-    );
-    let _ = writeln!(
+    ));
+    super::check_format(writeln!(
         out,
         "      BlazeLir.Refines (BlazeLir.Outcome.ok ({lhs_poly})) (BlazeLir.Outcome.ok ({rhs_poly}))"
-    );
-    let _ = writeln!(out, "-/");
+    ));
+    out.push_str("-/\n");
     out
 }
 

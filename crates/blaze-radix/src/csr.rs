@@ -11,6 +11,8 @@
 
 use core::{alloc::Allocator, fmt};
 
+use super::Count;
+
 #[cfg(test)]
 mod tests;
 
@@ -145,7 +147,7 @@ impl<T, A: Allocator> Csr<T, A> {
     fn row_range(&self, row: usize) -> Option<core::ops::Range<usize>> {
         let [start, end, ..] = self.starts.get(row..)? else { return None };
         // Monotone boundaries end at items.len(), so both fit usize.
-        Some(*start as usize..*end as usize)
+        Some(start.get()..end.get())
     }
 
     /// The starts and the items, as [`Csr::from_parts`] takes them back.
@@ -171,8 +173,8 @@ impl<T, A: Allocator> Csr<T, A> {
             while compact.read < end {
                 // write <= read < end <= items.len(). After the first item
                 // of this row there is always a retained predecessor.
-                let read = compact.read as usize;
-                let write = compact.write as usize;
+                let read = compact.read.get();
+                let write = compact.write.get();
                 if compact.read == start || items[read] != items[write - 1] {
                     items.swap(write, read);
                     compact.write += 1;
@@ -202,8 +204,8 @@ impl<T, A: Allocator> Drop for Compact<'_, T, A> {
             *boundary -= removed;
         }
         let items = &mut self.csr.items;
-        let removed = removed as usize;
-        for at in self.read as usize..items.len() {
+        let removed = removed.get();
+        for at in self.read.get()..items.len() {
             items.swap(at - removed, at);
         }
         items.truncate(items.len() - removed);
@@ -248,7 +250,7 @@ impl<A: Allocator> Csr<u32, A> {
         );
         let by_target = &*by_target;
         let sources = targets(nodes).flat_map(move |target| {
-            by_target.row(target as usize).iter().map(move |&source| (source, target))
+            by_target.row(target.get()).iter().map(move |&source| (source, target))
         });
         self.rebuild(nodes, sources, cursors);
     }
@@ -316,7 +318,7 @@ pub fn group_into<T, I, S, V, B>(
         if at >= pending.starts[row + 1] {
             changed();
         }
-        let Some(slot) = room.get_mut(at as usize) else { changed() };
+        let Some(slot) = room.get_mut(at.get()) else { changed() };
         slot.write(item);
         *cursor = at + 1;
         placed += 1;
@@ -345,7 +347,7 @@ impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
             // Drain before dropping values so even a panicking destructor leaves no rows.
             for (start, &end) in self.starts.drain(..).zip(self.cursors.iter()) {
                 // Only successful writes advance end, so start <= end <= room.len().
-                for slot in &mut room[start as usize..end as usize] {
+                for slot in &mut room[start.get()..end.get()] {
                     // SAFETY: each cursor advances only after a write. Row ranges are disjoint
                     // and the vector's length is still zero, so this is the only drop.
                     unsafe { slot.assume_init_drop() };

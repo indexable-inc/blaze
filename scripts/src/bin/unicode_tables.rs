@@ -55,11 +55,11 @@ enum TableError {
     /// A data file could not be read.
     Read { path: String, why: String },
     /// The version is not `<major>.<minor>.<update>`.
-    Version { given: String },
+    Version { given: String, cause: Option<std::num::ParseIntError> },
     /// A data file's first line does not name the version asked for.
     OtherVersion { path: String, first: String },
     /// A line that is not `<code points> ; <fields>`.
-    Line { path: String, line: usize, text: String },
+    Line { path: String, line: usize, text: String, why: Option<String> },
     Decomposition { cp: u32 },
     /// The table could not be written.
     Write { path: String, why: String },
@@ -69,9 +69,17 @@ impl fmt::Display for TableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TableError::Read { path, why } => write!(f, "{path}: cannot be read: {why}"),
-            TableError::Version { given } => write!(f, "version {given:?} is not <major>.<minor>.<update>"),
+            TableError::Version { given, cause } => {
+                write!(f, "version {given:?} is not <major>.<minor>.<update>")?;
+                if let Some(e) = cause { write!(f, ": {e}")?; }
+                Ok(())
+            }
             TableError::OtherVersion { path, first } => write!(f, "{path}: its first line {first:?} names another version"),
-            TableError::Line { path, line, text } => write!(f, "{path}:{line}: not a data line: {text:?}"),
+            TableError::Line { path, line, text, why } => {
+                write!(f, "{path}:{line}: not a data line: {text:?}")?;
+                if let Some(e) = why { write!(f, ": {e}")?; }
+                Ok(())
+            }
             TableError::Decomposition { cp } => write!(f, "UnicodeData.txt: cyclic or oversized decomposition at U+{cp:04X}"),
             TableError::Write { path, why } => write!(f, "{path}: cannot be written: {why}"),
         }
@@ -104,11 +112,12 @@ fn rows(path: &str, text: &str) -> Result<Vec<Row>, TableError> {
         if data.is_empty() {
             continue;
         }
-        let bad = || TableError::Line { path: path.to_owned(), line: at + 1, text: line.to_owned() };
+        let invalid = |why| TableError::Line { path: path.to_owned(), line: at + 1, text: line.to_owned(), why };
+        let bad = || invalid(None);
         let mut parts = data.split(';').map(str::trim);
         let points = parts.next().ok_or_else(bad)?;
         let hex = |it: &str| {
-            let cp = u32::from_str_radix(it, 16).map_err(|_| bad())?;
+            let cp = u32::from_str_radix(it, 16).map_err(|e| invalid(Some(format!("code point {it:?}: {e}"))))?;
             if cp < MAX { Ok(cp) } else { Err(bad()) }
         };
         let (points, last) = match points.split_once("..") {
@@ -266,13 +275,14 @@ impl Emit {
 
 /// The version as `(major, minor, update)`.
 fn version_of(given: &str) -> Result<(u8, u8, u8), TableError> {
-    let bad = || TableError::Version { given: given.to_owned() };
+    let invalid = |cause| TableError::Version { given: given.to_owned(), cause };
     let mut parts = given.split('.');
-    let major = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-    let minor = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-    let update = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    let mut component = || {
+        parts.next().ok_or_else(|| invalid(None))?.parse::<u8>().map_err(|e| invalid(Some(e)))
+    };
+    let (major, minor, update) = (component()?, component()?, component()?);
     if parts.next().is_some() {
-        return Err(bad());
+        return Err(invalid(None));
     }
     Ok((major, minor, update))
 }
@@ -311,15 +321,17 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
     let mut canonical: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (at, line) in text.lines().enumerate() {
         let fields: Vec<&str> = line.split(';').collect();
-        let bad = || TableError::Line { path: name.to_owned(), line: at + 1, text: line.to_owned() };
+        let invalid = |why| TableError::Line { path: name.to_owned(), line: at + 1, text: line.to_owned(), why };
+        let bad = || invalid(None);
         let [code, _, _, ccc, _, decomposition, ..] = fields.as_slice() else { return Err(bad()) };
-        let cp = u32::from_str_radix(code, 16).map_err(|_| bad())?;
-        *class.get_mut(usize::try_from(cp).map_err(|_| bad())?).ok_or_else(bad)? = ccc.parse().map_err(|_| bad())?;
+        let cp = u32::from_str_radix(code, 16).map_err(|e| invalid(Some(format!("code point {code:?}: {e}"))))?;
+        let index = usize::try_from(cp).map_err(|e| invalid(Some(format!("index {cp}: {e}"))))?;
+        *class.get_mut(index).ok_or_else(bad)? = ccc.parse().map_err(|e| invalid(Some(format!("combining class {ccc:?}: {e}"))))?;
         if !decomposition.is_empty() && !decomposition.starts_with('<') {
             let parts = decomposition.split_whitespace()
                 .map(|it| u32::from_str_radix(it, 16))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| bad())?;
+                .map_err(|e| invalid(Some(format!("decomposition {decomposition:?}: {e}"))))?;
             if !is_scalar(cp) || parts.is_empty() || !parts.iter().all(|it| is_scalar(*it)) || canonical.insert(cp, parts).is_some() {
                 return Err(bad());
             }

@@ -3,6 +3,8 @@
 
 use std::fmt::{self, Write as _};
 
+use blaze_own::Int;
+
 /// Instruction promise flags matching `blaze_lir::Flags`.
 pub(crate) const FLAG_NSW: u8 = 1 << 0;
 pub(crate) const FLAG_NUW: u8 = 1 << 1;
@@ -78,6 +80,39 @@ pub(crate) enum SliceOp {
 }
 
 impl SliceOp {
+    /// Stable v1 slice hash byte and NNUE feature index, independent of declaration order.
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Add => 0,
+            Self::Sub => 1,
+            Self::Mul => 2,
+            Self::Udiv => 3,
+            Self::Sdiv => 4,
+            Self::Urem => 5,
+            Self::Srem => 6,
+            Self::And => 7,
+            Self::Or => 8,
+            Self::Xor => 9,
+            Self::Shl => 10,
+            Self::Lshr => 11,
+            Self::Ashr => 12,
+            Self::Rotl => 13,
+            Self::Rotr => 14,
+            Self::Umin => 15,
+            Self::Umax => 16,
+            Self::Smin => 17,
+            Self::Smax => 18,
+            Self::Neg => 19,
+            Self::Not => 20,
+            Self::Clz => 21,
+            Self::Ctz => 22,
+            Self::Popcnt => 23,
+            Self::Bswap => 24,
+            Self::Bitrev => 25,
+            Self::Select => 26,
+        }
+    }
+
     pub(crate) const fn arity(self) -> usize {
         match self {
             Self::Neg | Self::Not | Self::Clz | Self::Ctz | Self::Popcnt | Self::Bswap | Self::Bitrev => 1,
@@ -339,7 +374,7 @@ impl AirSlice {
                 Ok(count) => buf.push(count),
                 Err(_) => {
                     buf.push(0);
-                    buf.extend_from_slice(&(len as u128).to_le_bytes());
+                    buf.extend_from_slice(&len.widen_to::<u128>().to_le_bytes());
                 }
             }
         }
@@ -363,7 +398,7 @@ impl AirSlice {
                 }
                 SliceNode::Op { op, args, flags } => {
                     buf.push(3);
-                    buf.push(*op as u8);
+                    buf.push(op.code());
                     buf.push(*flags);
                     put_count(&mut buf, args.len());
                     buf.extend_from_slice(args);
@@ -381,14 +416,15 @@ impl AirSlice {
             };
             match node {
                 SliceNode::Var(v) => {
-                    let _ = write!(out, "?{v}");
+                    super::check_format(write!(out, "?{v}"));
                 }
                 SliceNode::Const(c) => {
-                    let _ = write!(out, "{c}");
+                    super::check_format(write!(out, "{c}"));
                 }
                 SliceNode::AllOnes => out.push_str("-1"),
                 SliceNode::Op { op, args, .. } => {
-                    let _ = write!(out, "({}", op.as_str());
+                    out.push('(');
+                    out.push_str(op.as_str());
                     for &a in args {
                         out.push(' ');
                         if usize::from(a) < idx {
@@ -458,10 +494,10 @@ pub(crate) const fn sign_extend(bits: u128, width: u32) -> i128 {
         return 0;
     }
     if width >= 128 {
-        return bits as i128;
+        return bits.cast_signed();
     }
     let shift = 128 - width;
-    ((bits << shift) as i128) >> shift
+    (bits << shift).cast_signed() >> shift
 }
 
 #[inline]
@@ -551,7 +587,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_EXACT) != 0 && (sa % sb) != 0 {
                 return EvalOutcome::Ub;
             }
-            EvalOutcome::Ok(((sa / sb) as u128) & m)
+            EvalOutcome::Ok((sa / sb).cast_unsigned() & m)
         }
         SliceOp::Urem => {
             if ub == 0 {
@@ -566,7 +602,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if sa == smin && sb == -1 {
                 return if (flags & FLAG_NSW) != 0 { EvalOutcome::Ub } else { EvalOutcome::Trap };
             }
-            EvalOutcome::Ok(((sa % sb) as u128) & m)
+            EvalOutcome::Ok((sa % sb).cast_unsigned() & m)
         }
         SliceOp::And => EvalOutcome::Ok((ua & ub) & m),
         SliceOp::Or => {
@@ -603,7 +639,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
                 return EvalOutcome::Ub;
             }
             let sh = ub % u128::from(width);
-            let res = (sa >> sh) as u128 & m;
+            let res = (sa >> sh).cast_unsigned() & m;
             if (flags & FLAG_EXACT) != 0 && ((res << sh) & m) != ua {
                 return EvalOutcome::Ub;
             }
@@ -627,8 +663,8 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
         }
         SliceOp::Umin => EvalOutcome::Ok(ua.min(ub)),
         SliceOp::Umax => EvalOutcome::Ok(ua.max(ub)),
-        SliceOp::Smin => EvalOutcome::Ok((sa.min(sb) as u128) & m),
-        SliceOp::Smax => EvalOutcome::Ok((sa.max(sb) as u128) & m),
+        SliceOp::Smin => EvalOutcome::Ok(sa.min(sb).cast_unsigned() & m),
+        SliceOp::Smax => EvalOutcome::Ok(sa.max(sb).cast_unsigned() & m),
         SliceOp::Neg => {
             if (flags & FLAG_NSW) != 0 && sa == smin {
                 return EvalOutcome::Ub;
@@ -863,10 +899,10 @@ impl PatExpr {
     fn write_sexpr(&self, out: &mut String) {
         match self {
             Self::Var(v) => {
-                let _ = write!(out, "?{v}");
+                super::check_format(write!(out, "?{v}"));
             }
             Self::Const { slot, pred } => {
-                let _ = write!(out, "#{slot}");
+                super::check_format(write!(out, "#{slot}"));
                 match pred {
                     ConstPred::Any => {}
                     ConstPred::IsPowerOfTwo => out.push_str(":pow2"),
@@ -876,16 +912,17 @@ impl PatExpr {
                     ConstPred::LessThanWidth => out.push_str(":ltw"),
                     ConstPred::AllOnes => out.push_str(":allones"),
                     ConstPred::Exact(v) => {
-                        let _ = write!(out, ":exact={v}");
+                        super::check_format(write!(out, ":exact={v}"));
                     }
                 }
             }
             Self::Lit(v) => {
-                let _ = write!(out, "{v}");
+                super::check_format(write!(out, "{v}"));
             }
             Self::LitAllOnes => out.push_str("-1"),
             Self::Op { op, args } => {
-                let _ = write!(out, "({}", op.as_str());
+                out.push('(');
+                out.push_str(op.as_str());
                 for a in args {
                     out.push(' ');
                     a.write_sexpr(out);
@@ -894,9 +931,9 @@ impl PatExpr {
             }
             Self::ConstFold { op, lhs_slot, rhs_slot } => {
                 if op.is_unary() {
-                    let _ = write!(out, "(@{} #{lhs_slot})", op.as_str());
+                    super::check_format(write!(out, "(@{} #{lhs_slot})", op.as_str()));
                 } else {
-                    let _ = write!(out, "(@{} #{lhs_slot} #{rhs_slot})", op.as_str());
+                    super::check_format(write!(out, "(@{} #{lhs_slot} #{rhs_slot})", op.as_str()));
                 }
             }
         }
@@ -1062,11 +1099,11 @@ impl SideCond {
                 if let Some(w) = s.strip_prefix("width<=") {
                     w.parse::<u8>()
                         .map(Self::WidthAtMost)
-                        .map_err(|_| format!("invalid width<= cond: {s}"))
+                        .map_err(|e| format!("invalid width<= cond: {s}: {e}"))
                 } else if let Some(w) = s.strip_prefix("width>=") {
                     w.parse::<u8>()
                         .map(Self::WidthAtLeast)
-                        .map_err(|_| format!("invalid width>= cond: {s}"))
+                        .map_err(|e| format!("invalid width>= cond: {s}: {e}"))
                 } else if let Some(isa) = s.strip_prefix("isa=") {
                     TargetIsa::parse(isa)
                         .map(Self::TargetIsa)
@@ -1075,12 +1112,12 @@ impl SideCond {
                     inner
                         .parse::<u8>()
                         .map(Self::NonZero)
-                        .map_err(|_| format!("invalid nonzero cond: {s}"))
+                        .map_err(|e| format!("invalid nonzero cond: {s}: {e}"))
                 } else if let Some(inner) = s.strip_prefix("nonneg(?").and_then(|x| x.strip_suffix(')')) {
                     inner
                         .parse::<u8>()
                         .map(Self::NonNegative)
-                        .map_err(|_| format!("invalid nonneg cond: {s}"))
+                        .map_err(|e| format!("invalid nonneg cond: {s}: {e}"))
                 } else {
                     Err(format!("unknown side condition: {s}"))
                 }
@@ -1122,13 +1159,13 @@ impl ProofTag {
             }
             Ok(Self::LeanVerified { theorem: thm.to_owned() })
         } else if let Some(w) = s.strip_prefix("exhaustive:") {
-            let bits = w.parse::<u8>().map_err(|_| format!("bad exhaustive width: {s}"))?;
+            let bits = w.parse::<u8>().map_err(|e| format!("bad exhaustive width: {s}: {e}"))?;
             Ok(Self::ExhaustiveWidth(bits))
         } else if let Some(h) = s.strip_prefix("smt:") {
-            let hash = u64::from_str_radix(h, 16).map_err(|_| format!("bad smt hash: {s}"))?;
+            let hash = u64::from_str_radix(h, 16).map_err(|e| format!("bad smt hash: {s}: {e}"))?;
             Ok(Self::SmtVerified { solver_hash: hash })
         } else if let Some(c) = s.strip_prefix("fuzz:") {
-            let cases = c.parse::<u32>().map_err(|_| format!("bad fuzz count: {s}"))?;
+            let cases = c.parse::<u32>().map_err(|e| format!("bad fuzz count: {s}: {e}"))?;
             Ok(Self::DifferentialFuzz { cases })
         } else {
             Err(format!("unknown proof tag: {s}"))
@@ -1231,7 +1268,7 @@ fn parse_const_atom(atom: &str) -> Result<(u8, ConstPred), String> {
                 "allones" => ConstPred::AllOnes,
                 _ => {
                     if let Some(v) = pb.strip_prefix("exact=") {
-                        ConstPred::Exact(v.parse::<u64>().map_err(|_| format!("bad exact pred `{pb}`"))?)
+                        ConstPred::Exact(v.parse::<u64>().map_err(|e| format!("bad exact pred `{pb}`: {e}"))?)
                     } else {
                         return Err(format!("unknown const pred `{pb}`"));
                     }
@@ -1240,7 +1277,7 @@ fn parse_const_atom(atom: &str) -> Result<(u8, ConstPred), String> {
             (sb, p)
         }
     };
-    let slot = slot_s.parse::<u8>().map_err(|_| format!("bad const slot `{atom}`"))?;
+    let slot = slot_s.parse::<u8>().map_err(|e| format!("bad const slot `{atom}`: {e}"))?;
     if usize::from(slot) >= MAX_SLICE_VARS {
         return Err(format!("const slot out of range `{atom}`"));
     }
@@ -1294,7 +1331,7 @@ fn parse_pat_node(bytes: &[u8], pos: usize, depth: usize) -> Result<(PatExpr, us
 
     let (atom, next) = read_atom(bytes, pos)?;
     if let Some(vs) = atom.strip_prefix('?') {
-        let slot = vs.parse::<u8>().map_err(|_| format!("bad var `{atom}`"))?;
+        let slot = vs.parse::<u8>().map_err(|e| format!("bad var `{atom}`: {e}"))?;
         if usize::from(slot) >= MAX_SLICE_VARS {
             return Err(format!("var slot out of range `{atom}`"));
         }
@@ -1366,12 +1403,12 @@ pub(crate) fn parse_blzrules(src: &str) -> Result<Vec<RuleEntry>, String> {
             .strip_prefix("delta=")
             .ok_or_else(|| format!("line {line_no}: missing `delta=`"))?
             .parse::<i32>()
-            .map_err(|_| format!("line {line_no}: invalid delta"))?;
+            .map_err(|e| format!("line {line_no}: invalid delta: {e}"))?;
         let corpus_hits = hits
             .strip_prefix("hits=")
             .ok_or_else(|| format!("line {line_no}: missing `hits=`"))?
             .parse::<u32>()
-            .map_err(|_| format!("line {line_no}: invalid hits"))?;
+            .map_err(|e| format!("line {line_no}: invalid hits: {e}"))?;
         let proof_raw = proof_field
             .strip_prefix("proof=")
             .ok_or_else(|| format!("line {line_no}: missing `proof=`"))?;
@@ -1424,24 +1461,23 @@ impl SplitMix64 {
         if bound <= 1 {
             0
         } else {
-            // Reduce in the wider domain before converting on 32-bit hosts.
-            let sample = u128::from(self.next_u64()) % (bound as u128);
-            usize::try_from(sample).unwrap_or(0)
+            // The remainder is below the usize bound even on 32-bit hosts.
+            (self.next_u64() % bound.widen_to::<u64>()).truncate_to::<usize>()
         }
     }
 
     pub(crate) fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        // The high 53 random bits fit exactly in the f64 significand.
+        let sample = self.next_u64() >> 11;
+        let high = (sample >> 32).truncate_to::<u32>();
+        let low = sample.truncate_to::<u32>();
+        (f64::from(high) * 4_294_967_296.0 + f64::from(low)) / 9_007_199_254_740_992.0
     }
 }
 
 /// Formats a 32-byte BLAKE3 digest as lowercase hex using `blaze_hex`.
 pub(crate) fn hex_hash(hash: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in hash {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    blaze_hex::Hex(hash).to_string()
 }
 
 impl fmt::Display for TargetIsa {

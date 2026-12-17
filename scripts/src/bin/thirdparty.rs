@@ -313,7 +313,7 @@ impl Tree for Disk {
         match self.path(path).and_then(|file| std::fs::read(file)) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(|text| Some(universal_newlines(text)))
-                .map_err(|_| DepsError::Unreadable { path: path.to_owned(), why: "it is not UTF-8".to_owned() }),
+                .map_err(|e| DepsError::Unreadable { path: path.to_owned(), why: format!("it is not UTF-8: {e}") }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(DepsError::Unreadable { path: path.to_owned(), why: e.to_string() }),
         }

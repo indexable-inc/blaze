@@ -624,7 +624,7 @@ fn render_lean_obligations_module(
     out.push_str("promote the rule's proof tag to `proof=lean:BlazeLir.BlazeAirRules.<name>` in\n");
     out.push_str("`crates/blaze-lir/src/simplify/rules/rules.blzrules` (zero SMT TCB).\n");
     out.push_str("-/\n\n");
-    let _ = writeln!(out, "set_option maxHeartbeats {max_heartbeats}\n");
+    super::check_format(writeln!(out, "set_option maxHeartbeats {max_heartbeats}\n"));
     out.push_str("namespace BlazeLir.BlazeAirRules.Candidates\n\n");
     if pending.is_empty() {
         out.push_str("-- No new proof obligations pending.\n");
@@ -645,7 +645,7 @@ fn render_regression_tests(
     let mut out = String::new();
     out.push_str("// Auto-generated superopt regression test stubs\n");
     for r in admitted.iter().chain(pending.iter().map(|(r, _)| r)) {
-        let _ = writeln!(
+        super::check_format(writeln!(
             out,
             "// rule `{}`: {} => {} (delta={}mcyc, hits={}, proof={})",
             r.name,
@@ -654,7 +654,7 @@ fn render_regression_tests(
             r.cost_delta_milli,
             r.corpus_hits,
             r.proof.format()
-        );
+        ));
     }
     out
 }
@@ -726,7 +726,7 @@ pub(crate) fn render_markdown_report(
 ) -> String {
     let mut md = String::new();
     md.push_str("# Blaze Superopt Closed-Loop Report\n\n");
-    let _ = writeln!(
+    super::check_format(writeln!(
         md,
         "- **Target ISA:** `{target_isa}`\n- **Deterministic Budget:** `fuel={fuel}`, `seed={seed}`\n- **Shipped Zero-TCB Rules:** {}\n- **Newly Admitted (Zero-TCB):** {}\n- **Pending Lean 4 Certification (`bv_decide` / `∀ w`):** {}\n- **Pruned as Redundant by E-Graph:** {}\n- **Rejected Unsound:** {}\n- **Unproven (Not Admitted):** {}\n",
         report.merged_rules.len(),
@@ -735,14 +735,14 @@ pub(crate) fn render_markdown_report(
         report.pruned_redundant.len(),
         report.rejected_unsound.len(),
         report.unproven_candidates.len(),
-    );
+    ));
 
     if !report.pending_lean_certification.is_empty() {
         md.push_str("\n## Candidates Verified by Search Filter (Pending Zero-TCB Lean 4 Certification)\n\n");
         md.push_str("| Rule | Rewrite | Delta (mcyc) | Hits | Proof Status |\n");
         md.push_str("|---|---|---:|---:|---|\n");
         for (r, _) in &report.pending_lean_certification {
-            let _ = writeln!(
+            super::check_format(writeln!(
                 md,
                 "| `{}` | `{} => {}` | {} | {} | `{}` |",
                 r.name,
@@ -751,7 +751,7 @@ pub(crate) fn render_markdown_report(
                 r.cost_delta_milli,
                 r.corpus_hits,
                 r.proof.format()
-            );
+            ));
         }
     }
 
@@ -760,7 +760,7 @@ pub(crate) fn render_markdown_report(
         md.push_str("| Rank | ID | Category | Impact | Suggested IR Layer |\n");
         md.push_str("|---:|---|---|---:|---|\n");
         for (idx, p) in proposals.iter().enumerate() {
-            let _ = writeln!(
+            super::check_format(writeln!(
                 md,
                 "| {} | `{}` | `{}` | {} | {} |",
                 idx + 1,
@@ -768,7 +768,7 @@ pub(crate) fn render_markdown_report(
                 p.category,
                 p.impact_score,
                 p.suggested_ir_layer
-            );
+            ));
         }
     }
 

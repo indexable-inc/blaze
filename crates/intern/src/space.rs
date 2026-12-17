@@ -51,6 +51,12 @@ pub(crate) fn capacity_exhausted(cause: impl core::fmt::Display) -> ! {
     panic!("intern: {cause}")
 }
 
+/// A record length or column index fits in a word on both 32- and 64-bit hosts.
+#[inline]
+pub(crate) fn index(value: u32) -> usize {
+    usize::try_from(value).unwrap_or_else(|error| capacity_exhausted(error))
+}
+
 /// Every claim starts and ends on a 128-byte cache-line pair (Apple Silicon L1 line and x86
 /// spatial prefetcher pair), so two shards' chunks or tables never false-share a cache line.
 pub(crate) const LINE: usize = 128;
@@ -103,7 +109,7 @@ fn space() -> &'static Space {
 #[track_caller]
 pub(crate) fn claim_offset(layout: Layout) -> usize {
     let space = space();
-    let base = space.region.base().as_ptr() as usize;
+    let base = space.region.base().as_ptr().addr();
     let Some((at, end)) = space.cursor.try_claim(base, layout) else {
         capacity_exhausted(format_args!("{layout:?} exceeds remaining space in {RESERVED} bytes"));
     };
@@ -234,7 +240,7 @@ const SLOT: usize = size_of::<AtomicPtr<()>>();
 
 /// The slots a column reserves: one for every `u32` index.
 #[cfg(all(not(blaze_check), target_pointer_width = "64"))]
-const SLOTS: usize = u32::MAX as usize;
+const SLOTS: usize = (1usize << u32::BITS) - 1;
 
 /// On a 32-bit target, where every `u32` index would be 16 GiB taken whole: 2^22 (16 MiB) a
 /// column, a budget; an index past it stops [`Slots::ensure`] before byte offset arithmetic.
@@ -298,7 +304,7 @@ impl<T> Slots<T> {
 
     fn level(index: usize) -> Option<(usize, usize)> {
         let one_based = index.checked_add(1)?;
-        let level = one_based.ilog2() as usize;
+        let level = self::index(one_based.ilog2());
         Some((level, one_based - (1 << level)))
     }
 
@@ -371,7 +377,7 @@ mod tests {
                                 let size = (n * 37 + worker) % 5_000;
                                 let align = 1 << ((n + worker) % 13);
                                 let at = claim(Layout::from_size_align(size, align).unwrap());
-                                assert_eq!(at.as_ptr() as usize % align.max(LINE), 0);
+                                assert_eq!(at.as_ptr().addr() % align.max(LINE), 0);
                                 // SAFETY: This claim owns size.max(1) initialized zero bytes
                                 // exclusively, even for a zero-sized layout.
                                 let bytes = unsafe {
@@ -379,7 +385,7 @@ mod tests {
                                 };
                                 assert!(bytes.iter().all(|&byte| byte == 0), "fresh space is zero");
                                 bytes.fill(0xa5);
-                                (at.as_ptr() as usize, size.max(1))
+                                (at.as_ptr().addr(), size.max(1))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -398,8 +404,8 @@ mod tests {
     #[test]
     fn offsets_are_addresses() {
         let offset = claim_offset(Layout::from_size_align(300, 8).unwrap());
-        let base = at(offset).as_ptr() as usize;
-        assert_eq!(at(offset + 17).as_ptr() as usize, base + 17);
+        let base = at(offset).as_ptr().addr();
+        assert_eq!(at(offset + 17).as_ptr().addr(), base + 17);
         assert_eq!(base % LINE, 0);
     }
 

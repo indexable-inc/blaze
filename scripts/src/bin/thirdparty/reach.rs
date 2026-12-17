@@ -134,6 +134,7 @@ pub(super) enum ReachError {
     Binary { path: String, found: usize },
     /// A line of a list is not of its form.
     Line { file: &'static str, line: usize, text: String, what: &'static str },
+    Count { line: usize, text: String, cause: std::num::ParseIntError },
     /// A manifest or config did not read.
     Deps(DepsError),
 }
@@ -150,6 +151,7 @@ impl fmt::Display for ReachError {
             ReachError::Binary { path, found } => {
                 write!(f, "the metadata {path}: {found} packages have a bin target `{BINARY}`, not one (blaze-cli's)")
             }
+            ReachError::Count { line, text, cause } => write!(f, "{RATCHET}:{line}: invalid count in {text:?}: {cause}"),
             ReachError::Line { file, line, text, what } => write!(f, "{file}:{line}: {text:?} is {what}"),
             ReachError::Deps(e) => write!(f, "{e}"),
         }
@@ -413,7 +415,7 @@ pub(super) fn parse_held(text: &str) -> Result<Held, ReachError> {
     for (line, raw, fields) in rows(text) {
         let [first, second] = fields.as_slice() else { return Err(bad(line, raw, "not two fields split by a tab")) };
         if first.starts_with('(') {
-            let n: usize = second.parse().map_err(|_| bad(line, raw, "a count line whose count is no whole number"))?;
+            let n: usize = second.parse().map_err(|cause| ReachError::Count { line, text: raw.to_owned(), cause })?;
             let slot = match *first {
                 REACHED => &mut reached,
                 WITH_TESTS => &mut with_tests,

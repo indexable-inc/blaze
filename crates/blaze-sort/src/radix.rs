@@ -12,6 +12,8 @@
 use core::ops::{BitAnd, BitOr, BitXor};
 use core::ptr;
 
+use blaze_own::Int;
+
 use crate::key::RadixKey;
 use crate::plant::{self, Plant};
 
@@ -31,7 +33,7 @@ pub(crate) trait Word:
 }
 
 macro_rules! word {
-    ($($t:ty),*) => {$(
+    ($($t:ty => $convert:path),* $(,)?) => {$(
         impl Word for $t {
             const BYTES: usize = size_of::<$t>();
             const ZERO: $t = 0;
@@ -39,7 +41,7 @@ macro_rules! word {
             #[inline(always)]
             fn of(image: u128) -> $t {
                 // Dispatch selects a word at least as wide as the entire RadixKey image.
-                image as $t
+                $convert(image)
             }
             #[inline(always)]
             fn digit(self, at: usize) -> usize {
@@ -53,7 +55,11 @@ macro_rules! word {
     )*};
 }
 
-word!(u32, u64, u128);
+word!(
+    u32 => u128::truncate_to::<u32>,
+    u64 => u128::truncate_to::<u64>,
+    u128 => core::convert::identity,
+);
 
 /// A key's image in the word `W`.
 #[inline(always)]

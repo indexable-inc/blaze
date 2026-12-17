@@ -89,7 +89,7 @@ impl<T: SliceInternable> Eq for InternedSlice<T> {}
 impl<T: SliceInternable> Hash for InternedSlice<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.ptr.as_ptr().hash(state)
+        state.write_usize(self.ptr.addr())
     }
 }
 
@@ -161,7 +161,7 @@ impl<T: SliceInternable> Copy for InternedSliceRef<'_, T> {}
 impl<T: SliceInternable> Hash for InternedSliceRef<'_, T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.ptr.as_ptr().hash(state);
+        state.write_usize(self.ptr.addr());
     }
 }
 
@@ -293,7 +293,7 @@ mod tests {
         for len in 0..64u128 {
             let slice: Vec<u128> = (0..len).collect();
             let interned = InternedSlice::<Wide>::from_header_and_slice(len as u8, &slice);
-            assert_eq!(interned.slice.as_ptr() as usize % align_of::<u128>(), 0);
+            assert_eq!(interned.slice.as_ptr().addr() % align_of::<u128>(), 0);
             assert_eq!(interned.slice, slice[..]);
             assert_eq!(interned.header.header, len as u8);
         }

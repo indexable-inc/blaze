@@ -80,6 +80,7 @@
     "H214 (#4071) audited ARM64 weak-memory ordering, bulk rehash complexity, and Stage-0 compatibility.",
     "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps.",
     "H278 source review, 2 files. Integer, allocator and simulation APIs match. Replaced one raw pointer addr call in the cache-line assertion.",
-    "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed probe and publication bounds, infallible insertion contracts and the synchronization hang guard."
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed probe and publication bounds, infallible insertion contracts and the synchronization hang guard.",
+    "H368 source review. Restored .addr() in the cache-line alignment assertion after Stage-0 gained pointer address support in #4188."
   ]
 }

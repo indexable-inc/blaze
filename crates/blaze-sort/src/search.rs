@@ -4,7 +4,7 @@
 
 #![blaze::sans_io]
 
-use core::simd::{Simd, cmp::SimdPartialEq};
+use core::simd::{Mask, Simd, SimdElement, cmp::SimdPartialEq};
 
 use blaze_hash::PlainKey;
 
@@ -95,31 +95,40 @@ impl<T: PartialEq> Find for T {
 impl<T: PlainKey> Find for T {
     #[inline]
     fn find(v: &[T], needle: &T) -> Option<usize> {
-        macro_rules! lanes {
-            ($u:ty, $find:ident) => {{
-                // SAFETY: `T` is `size_of::<$u>()` bytes aligned to as many (the branch's
-                // condition), so the slice's memory is a slice of `$u` of the same length;
-                // a `PlainKey`'s bytes are all initialized (no padding), so each is a `$u`;
-                // and two `T`s are equal exactly when their bytes are, so when the `$u`s are.
-                let lanes = unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<$u>(), v.len()) };
-                // SAFETY: the same, for the needle.
-                let needle = unsafe { *(needle as *const T).cast::<$u>() };
-                $find(lanes, needle)
-            }};
-        }
         let (size, align) = (size_of::<T>(), align_of::<T>());
         if size == 1 {
-            lanes!(u8, find_u8)
+            // SAFETY: the layout above matches u8, which accepts every bit pattern.
+            unsafe { lanes(v, needle, find_u8) }
         } else if size == 2 && align == 2 {
-            lanes!(u16, find_u16)
+            // SAFETY: the layout above matches u16, which accepts every bit pattern.
+            unsafe { lanes(v, needle, find_lanes::<u16, 8>) }
         } else if size == 4 && align == 4 {
-            lanes!(u32, find_u32)
+            // SAFETY: the layout above matches u32, which accepts every bit pattern.
+            unsafe { lanes(v, needle, find_lanes::<u32, 4>) }
         } else if size == 8 && align == 8 {
-            lanes!(u64, find_u64)
+            // SAFETY: the layout above matches u64, which accepts every bit pattern.
+            unsafe { lanes(v, needle, find_lanes::<u64, 2>) }
         } else {
             v.iter().position(|x| x == needle)
         }
     }
+}
+
+/// # Safety
+///
+/// `U` accepts every bit pattern and has the same size as `T`, with no stricter alignment.
+#[inline]
+unsafe fn lanes<T: PlainKey, U: Copy>(
+    v: &[T],
+    needle: &T,
+    find: impl FnOnce(&[U], U) -> Option<usize>,
+) -> Option<usize> {
+    // SAFETY: PlainKey has initialized bytes and byte equality. The caller guarantees
+    // that each element can be read as a U, with the same stride and alignment.
+    let hay = unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<U>(), v.len()) };
+    // SAFETY: the same layout and validity guarantees apply to the needle.
+    let needle = unsafe { *core::ptr::from_ref(needle).cast::<U>() };
+    find(hay, needle)
 }
 
 #[inline]
@@ -130,51 +139,46 @@ fn find_u8(hay: &[u8], needle: u8) -> Option<usize> {
 /// The vector search over lanes of one width: four vectors (64 bytes) a step while they last,
 /// then one at a time, then the rest one by one. Each has a scalar twin, [`scalar`], which
 /// the tests hold it to at every length and alignment.
-macro_rules! find_lanes {
-    ($name:ident, $t:ty, $lanes:literal) => {
-        pub(crate) fn $name(hay: &[$t], needle: $t) -> Option<usize> {
-            type V = Simd<$t, $lanes>;
-            let splat = V::splat(needle);
-            let blocks = hay.chunks_exact(4 * $lanes);
-            let rest = blocks.remainder();
-            for (b, block) in blocks.enumerate() {
-                // chunks_exact guarantees four complete vectors. Both search
-                // orders below are permutations of their four valid indices.
-                let hits = [
-                    V::from_slice(block).simd_eq(splat),
-                    V::from_slice(&block[$lanes..]).simd_eq(splat),
-                    V::from_slice(&block[2 * $lanes..]).simd_eq(splat),
-                    V::from_slice(&block[3 * $lanes..]).simd_eq(splat),
-                ];
-                if (hits[0] | hits[1] | hits[2] | hits[3]).any() {
-                    let order: [usize; 4] =
-                        if plant::on(Plant::FindSecondVectorFirst) { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
-                    for k in order {
-                        let bits = hits[k].to_bitmask();
-                        if bits != 0 {
-                            return Some(b * 4 * $lanes + k * $lanes + bits.trailing_zeros() as usize);
-                        }
-                    }
+pub(crate) fn find_lanes<T: SimdElement + PartialEq, const N: usize>(
+    hay: &[T],
+    needle: T,
+) -> Option<usize>
+where
+    Simd<T, N>: SimdPartialEq<Mask = Mask<T::Mask, N>>,
+{
+    let splat = Simd::<T, N>::splat(needle);
+    let blocks = hay.chunks_exact(4 * N);
+    let rest = blocks.remainder();
+    for (b, block) in blocks.enumerate() {
+        // chunks_exact guarantees four complete vectors. Both search
+        // orders below are permutations of their four valid indices.
+        let hits = [
+            Simd::<T, N>::from_slice(block).simd_eq(splat),
+            Simd::<T, N>::from_slice(&block[N..]).simd_eq(splat),
+            Simd::<T, N>::from_slice(&block[2 * N..]).simd_eq(splat),
+            Simd::<T, N>::from_slice(&block[3 * N..]).simd_eq(splat),
+        ];
+        if (hits[0] | hits[1] | hits[2] | hits[3]).any() {
+            let order: [usize; 4] =
+                if plant::on(Plant::FindSecondVectorFirst) { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
+            for k in order {
+                if let Some(lane) = hits[k].first_set() {
+                    return Some(b * 4 * N + k * N + lane);
                 }
             }
-            let done = hay.len() - rest.len();
-            let vectors = rest.chunks_exact($lanes);
-            let tail = vectors.remainder();
-            for (k, vector) in vectors.enumerate() {
-                let bits = V::from_slice(vector).simd_eq(splat).to_bitmask();
-                if bits != 0 {
-                    return Some(done + k * $lanes + bits.trailing_zeros() as usize);
-                }
-            }
-            let done = hay.len() - tail.len();
-            tail.iter().position(|&x| x == needle).map(|at| done + at)
         }
-    };
+    }
+    let done = hay.len() - rest.len();
+    let vectors = rest.chunks_exact(N);
+    let tail = vectors.remainder();
+    for (k, vector) in vectors.enumerate() {
+        if let Some(lane) = Simd::<T, N>::from_slice(vector).simd_eq(splat).first_set() {
+            return Some(done + k * N + lane);
+        }
+    }
+    let done = hay.len() - tail.len();
+    tail.iter().position(|&x| x == needle).map(|at| done + at)
 }
-
-find_lanes!(find_u16, u16, 8);
-find_lanes!(find_u32, u32, 4);
-find_lanes!(find_u64, u64, 2);
 
 /// The scalar twins of the vector searches.
 #[cfg(test)]

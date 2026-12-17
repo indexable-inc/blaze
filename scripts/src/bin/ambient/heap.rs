@@ -246,6 +246,7 @@ pub(super) fn render_table<T, const N: usize>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TableListError {
     NotARow { list: &'static str, columns: &'static [ColumnSpec], line: usize, text: String },
+    Count { list: &'static str, line: usize, column: &'static str, value: String, cause: std::num::ParseIntError },
     TwoRows { list: &'static str, line: usize, krate: String },
 }
 
@@ -259,6 +260,7 @@ impl fmt::Display for TableListError {
                 }
                 write!(f, "`")
             }
+            TableListError::Count { list, line, column, value, cause } => write!(f, "{list}:{line}: invalid {column} count {value:?}: {cause}"),
             TableListError::TwoRows { list, line, krate } => write!(f, "{list}:{line}: a second row for `{krate}`"),
         }
     }
@@ -281,8 +283,10 @@ pub(super) fn parse_table_rows<const N: usize>(
             return Err(bad());
         }
         let mut row = [0; N];
-        for (cell, it) in row.iter_mut().zip(rest) {
-            *cell = it.parse().map_err(|_| bad())?;
+        for ((cell, it), column) in row.iter_mut().zip(rest).zip(&policy.columns) {
+            *cell = it.parse().map_err(|cause| TableListError::Count {
+                list: policy.list, line: at + 1, column: column.name, value: (*it).to_owned(), cause,
+            })?;
         }
         if rows.insert((*krate).to_owned(), row).is_some() {
             return Err(TableListError::TwoRows { list: policy.list, line: at + 1, krate: (*krate).to_owned() });

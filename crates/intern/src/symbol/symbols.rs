@@ -23,38 +23,25 @@ impl Integer {
     }
 }
 
-/// The sum of the first `lists_before` of `lens`. No binding here may be a symbol's name: each
-/// symbol is a constant of this module, so the binding would be a pattern matching it.
-const fn sum_before(lens: &[usize], lists_before: usize) -> usize {
-    assert!(lists_before <= lens.len(), "missing compiled-in list length");
-    let mut sum = 0;
-    let mut at = 0;
-    while at < lists_before {
-        sum += lens[at];
-        at += 1;
-    }
-    sum
-}
-
 macro_rules! define_symbols {
+    // Lists occupy consecutive ranges of TEXTS after the declared symbols.
+    (@bases $base:expr;) => {};
+    (@bases $base:expr; $first:ident, $($rest:ident,)*) => {
+        impl $first {
+            const BASE: usize = $base;
+        }
+        define_symbols!(@bases $first::BASE + $first::LEN; $($rest,)*);
+    };
     (
         @LISTS: $($list_type_name:ident = $list_prefix:literal + [ $($list_idx:literal,)+ ],)*
         @WITH_NAME: $($alias:ident = $value:literal,)*
         @PLAIN: $($name:ident,)*
     ) => {
-        /// The lists, in the order their texts follow the declared ones in [`TEXTS`].
-        enum Lists {
-            $( $list_type_name, )*
-        }
-
-        /// How many texts each list has, in the order of [`Lists`].
-        const LIST_LENS: &[usize] = &[ $( [ $($list_idx,)+ ].len(), )* ];
+        define_symbols!(@bases DECLARED; $($list_type_name,)*);
 
         $(
             pub enum $list_type_name {}
             impl $list_type_name {
-                /// Where the list's first text is in [`TEXTS`].
-                const BASE: usize = DECLARED + sum_before(LIST_LENS, Lists::$list_type_name as usize);
                 const LEN: usize = [ $($list_idx,)+ ].len();
 
                 #[cold]
@@ -85,11 +72,18 @@ macro_rules! define_symbols {
             $( $alias, )*
         }
 
+        impl Declared {
+            /// The generated variants are dense and start at zero, just like TEXTS.
+            pub(super) const fn ordinal(self) -> usize {
+                self as usize
+            }
+        }
+
         /// How many symbols [`Declared`] has.
         pub const DECLARED: usize = [$( Declared::$name, )* $( Declared::$alias, )*].len();
 
         /// How many symbols are compiled in: the declared ones, then each list's.
-        pub const STATIC: usize = DECLARED + sum_before(LIST_LENS, LIST_LENS.len());
+        pub const STATIC: usize = DECLARED $( + $list_type_name::LEN )*;
 
         /// Every compiled-in text: symbol ID `n`'s is at `n - 1`. The declared ones in
         /// declaration order, then each list's, so every compiled-in symbol is a constant ID
@@ -115,10 +109,10 @@ macro_rules! define_symbols {
             pub(crate) static COMPILED = &NAMES;
         }
         $(
-            pub const $name: Symbol = Symbol::from_index(Declared::$name as usize);
+            pub const $name: Symbol = Symbol::from_index(Declared::$name.ordinal());
         )*
         $(
-            pub const $alias: Symbol = Symbol::from_index(Declared::$alias as usize);
+            pub const $alias: Symbol = Symbol::from_index(Declared::$alias.ordinal());
         )*
     };
 }

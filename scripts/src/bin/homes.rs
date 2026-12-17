@@ -180,7 +180,7 @@ fn read_file(root: &Path, path: &str) -> Result<Option<String>, ReadError> {
     match std::fs::read(root.join(path)) {
         Ok(bytes) => String::from_utf8(bytes)
             .map(|text| Some(universal_newlines(text)))
-            .map_err(|_| ReadError::Unreadable { path: path.to_owned(), why: "it is not UTF-8".to_owned() }),
+            .map_err(|e| ReadError::Unreadable { path: path.to_owned(), why: format!("it is not UTF-8: {e}") }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ReadError::Unreadable { path: path.to_owned(), why: e.to_string() }),
     }

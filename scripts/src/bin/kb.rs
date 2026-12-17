@@ -885,7 +885,7 @@ impl Input for QueryArgs {
             )));
         }
         let budget_tokens = usize::try_from(budget_raw)
-            .map_err(|_| InputError(format!("{} out of range: {budget_raw}", f.at("budget_tokens"))))?;
+            .map_err(|e| InputError(format!("{} out of range: {budget_raw}: {e}", f.at("budget_tokens"))))?;
         let limit_raw = f.int("limit", Some(DEFAULT_QUERY_LIMIT))?;
         if !(1..=MAX_QUERY_LIMIT).contains(&limit_raw) {
             return Err(InputError(format!(
@@ -894,7 +894,7 @@ impl Input for QueryArgs {
             )));
         }
         let limit = usize::try_from(limit_raw)
-            .map_err(|_| InputError(format!("{} out of range: {limit_raw}", f.at("limit"))))?;
+            .map_err(|e| InputError(format!("{} out of range: {limit_raw}: {e}", f.at("limit"))))?;
         let format_str = f.one_of("format", &QUERY_FORMATS, Some("tab"))?;
         let format = match format_str.as_str() {
             "tab" => QueryFormat::Tab,

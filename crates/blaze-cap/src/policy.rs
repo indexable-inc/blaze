@@ -116,6 +116,26 @@ impl Show for CapError {
     }
 }
 
+/// Denials keep the longest prefix of whole characters that fits. Stop at the
+/// first refusal even if a later, shorter character would fit.
+fn denial_prefix<const N: usize>(raw: &str) -> FixedString<N> {
+    let mut prefix = FixedString::<N>::new();
+    for ch in raw.chars() {
+        if prefix.try_push(ch).is_err() {
+            break;
+        }
+    }
+    prefix
+}
+
+#[cfg(test)]
+#[test]
+fn denial_prefix_stops_before_a_split_character() {
+    assert_eq!(denial_prefix::<3>("a€b").as_str(), "a");
+    assert_eq!(denial_prefix::<4>("a€b").as_str(), "a€");
+    assert_eq!(denial_prefix::<5>("a€b").as_str(), "a€b");
+}
+
 /// Canonical absolute POSIX path stored inline with zero heap allocation (up to 256 bytes).
 ///
 /// Guaranteed invariants (verified once at construction, Rule 74):
@@ -141,15 +161,7 @@ impl FixedPath {
     /// error reporting in [`crate::CapDenied`]. Truncates cleanly at a UTF-8 boundary if longer
     /// than [`MAX_PATH_LEN`].
     pub(crate) fn for_denial_display(raw: &str) -> Self {
-        let mut inner = FixedString::<MAX_PATH_LEN>::new();
-        let mut kept = raw.len().min(MAX_PATH_LEN);
-        while kept > 0 && !raw.is_char_boundary(kept) {
-            kept -= 1;
-        }
-        if let Some(prefix) = raw.get(..kept) {
-            let _ = inner.try_push_str(prefix);
-        }
-        Self { inner }
+        Self { inner: denial_prefix(raw) }
     }
 
     /// Returns the path as a `&str`.
@@ -315,15 +327,7 @@ impl FixedHost {
 
     /// Best-effort bounded display copy for denial diagnostics.
     pub(crate) fn for_denial_display(raw: &str) -> Self {
-        let mut inner = FixedString::<MAX_HOST_LEN>::new();
-        let mut kept = raw.len().min(MAX_HOST_LEN);
-        while kept > 0 && !raw.is_char_boundary(kept) {
-            kept -= 1;
-        }
-        if let Some(prefix) = raw.get(..kept) {
-            let _ = inner.try_push_str(prefix);
-        }
-        Self { inner }
+        Self { inner: denial_prefix(raw) }
     }
 
     /// Returns the canonical lowercase host string.
@@ -405,15 +409,7 @@ impl FixedName {
 
     /// Best-effort bounded display copy for denial diagnostics.
     pub(crate) fn for_denial_display(raw: &str) -> Self {
-        let mut inner = FixedString::<MAX_NAME_LEN>::new();
-        let mut kept = raw.len().min(MAX_NAME_LEN);
-        while kept > 0 && !raw.is_char_boundary(kept) {
-            kept -= 1;
-        }
-        if let Some(prefix) = raw.get(..kept) {
-            let _ = inner.try_push_str(prefix);
-        }
-        Self { inner }
+        Self { inner: denial_prefix(raw) }
     }
 
     /// Returns the name as `&str`.

@@ -282,8 +282,8 @@ impl Runner {
         let effective_cores = workers.map_or(self.logical_cores, |w| w.min(self.logical_cores).max(1));
         Ok(parse_profile_summary(
             &profile_text,
-            (measured.wall_ns as f64) / 1_000_000.0,
-            (measured.cpu_ns as f64) / 1_000_000.0,
+            stats::u64_to_f64(measured.wall_ns) / 1_000_000.0,
+            stats::u64_to_f64(measured.cpu_ns) / 1_000_000.0,
             measured.rss_bytes,
             effective_cores,
         ))
@@ -298,7 +298,7 @@ impl Runner {
         mode: BuildMode,
         workers: Option<u32>,
         tag: &str,
-        edit_gen: u64,
+        edit_gen: usize,
     ) -> Result<ProfileSummary, String> {
         let proj_dir = run_root.join(format!("proj-{tag}"));
         let store_dir = run_root.join(format!("home-{tag}"));
@@ -403,6 +403,13 @@ fn record_kpi(opts: &CommonOpts, row: KpiRow) -> Result<(), String> {
     record_kpis_to_file(&root.join(DEFAULT_KPIS_REL), &[row])
 }
 
+// String writes only fail when a formatter returns an error. Reject partial output.
+fn check_format(result: std::fmt::Result) {
+    if let Err(error) = result {
+        blaze_script::fail("perfladder", &format!("formatting output failed: {error}"));
+    }
+}
+
 fn main() -> ExitCode {
     let args = env::args_os().skip(1)
         .map(|arg| arg.into_string().map_err(|bad| format!("argument is not UTF-8: {bad:?}")))
@@ -411,6 +418,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
+            // A broken stderr leaves no diagnostic channel. Preserve the failure exit.
             drop(writeln!(io::stderr().lock(), "perfladder: {error}"));
             ExitCode::FAILURE
         }
@@ -515,7 +523,7 @@ fn parse_common_flag<'a>(
         }
         "--workers" => {
             let raw = next_flag(iter, arg)?;
-            let parsed: u32 = raw.parse().map_err(|_| format!("invalid --workers {raw:?}"))?;
+            let parsed: u32 = raw.parse().map_err(|err| format!("invalid --workers {raw:?}: {err}"))?;
             if parsed == 0 {
                 return Err("--workers must be >= 1".to_owned());
             }
@@ -524,7 +532,7 @@ fn parse_common_flag<'a>(
         }
         "--timeout" => {
             let raw = next_flag(iter, arg)?;
-            let parsed: u64 = raw.parse().map_err(|_| format!("invalid --timeout {raw:?}"))?;
+            let parsed: u64 = raw.parse().map_err(|err| format!("invalid --timeout {raw:?}: {err}"))?;
             if parsed == 0 {
                 return Err("--timeout must be >= 1 second".to_owned());
             }
@@ -567,7 +575,7 @@ fn parse_csv_usize(raw: &str, flag: &str) -> Result<Vec<usize>, String> {
         }
         let val: usize = trimmed
             .parse()
-            .map_err(|_| format!("invalid integer {trimmed:?} in {flag}"))?;
+            .map_err(|err| format!("invalid integer {trimmed:?} in {flag}: {err}"))?;
         if val == 0 {
             return Err(format!("{flag} values must be >= 1"));
         }
@@ -588,7 +596,7 @@ fn parse_csv_u32(raw: &str, flag: &str) -> Result<Vec<u32>, String> {
         }
         let val: u32 = trimmed
             .parse()
-            .map_err(|_| format!("invalid integer {trimmed:?} in {flag}"))?;
+            .map_err(|err| format!("invalid integer {trimmed:?} in {flag}: {err}"))?;
         if val == 0 {
             return Err(format!("{flag} values must be >= 1"));
         }
@@ -786,7 +794,7 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
             }
             "--repeats" => {
                 let raw = next_flag(&mut args, arg)?;
-                repeats = raw.parse().map_err(|_| format!("invalid --repeats {raw:?}"))?;
+                repeats = raw.parse().map_err(|err| format!("invalid --repeats {raw:?}: {err}"))?;
                 if repeats == 0 {
                     return Err("--repeats must be >= 1".to_owned());
                 }
@@ -839,9 +847,9 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
                 opts.mode,
                 opts.workers,
                 &tag,
-                (rep as u64) + 2,
+                rep + 2,
             )?;
-            points.push(ScalingPoint { n: n as f64, wall_ms: prof.wall_ms.max(0.001) });
+            points.push(ScalingPoint { n: stats::count_f64(n), wall_ms: prof.wall_ms.max(0.001) });
             measurements.push((n, prof));
         }
     }
@@ -895,7 +903,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
             }
             "--size" => {
                 let raw = next_flag(&mut args, arg)?;
-                let parsed: usize = raw.parse().map_err(|_| format!("invalid --size {raw:?}"))?;
+                let parsed: usize = raw.parse().map_err(|err| format!("invalid --size {raw:?}: {err}"))?;
                 if parsed == 0 {
                     return Err("--size must be >= 1".to_owned());
                 }
@@ -941,7 +949,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
             opts.mode,
             Some(p),
             &tag,
-            (idx as u64) + 2,
+            idx + 2,
         )?;
         points.push(CorePoint { cores: p, wall_ms: prof.wall_ms.max(0.001) });
         measurements.push((p, prof));
@@ -1000,7 +1008,7 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
             "--stressor" => stressor = Some(Stressor::parse(next_flag(&mut args, arg)?)?),
             "--size" => {
                 let raw = next_flag(&mut args, arg)?;
-                let parsed: usize = raw.parse().map_err(|_| format!("invalid --size {raw:?}"))?;
+                let parsed: usize = raw.parse().map_err(|err| format!("invalid --size {raw:?}: {err}"))?;
                 if parsed == 0 {
                     return Err("--size must be >= 1".to_owned());
                 }
@@ -1008,21 +1016,21 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
             }
             "--max-pairs" => {
                 let raw = next_flag(&mut args, arg)?;
-                max_pairs = raw.parse().map_err(|_| format!("invalid --max-pairs {raw:?}"))?;
+                max_pairs = raw.parse().map_err(|err| format!("invalid --max-pairs {raw:?}: {err}"))?;
                 if max_pairs == 0 || max_pairs > MAX_QUADRATIC_SAMPLES {
                     return Err(format!("--max-pairs must be in 1..={MAX_QUADRATIC_SAMPLES}"));
                 }
             }
             "--min-pairs" => {
                 let raw = next_flag(&mut args, arg)?;
-                min_pairs = raw.parse().map_err(|_| format!("invalid --min-pairs {raw:?}"))?;
+                min_pairs = raw.parse().map_err(|err| format!("invalid --min-pairs {raw:?}: {err}"))?;
                 if min_pairs == 0 {
                     return Err("--min-pairs must be >= 1".to_owned());
                 }
             }
             "--seed" => {
                 let raw = next_flag(&mut args, arg)?;
-                seed = raw.parse().map_err(|_| format!("invalid --seed {raw:?}"))?;
+                seed = raw.parse().map_err(|err| format!("invalid --seed {raw:?}: {err}"))?;
             }
             other => {
                 if !parse_common_flag(other, &mut args, &mut opts)? {
@@ -1050,7 +1058,7 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
     let mut last_cand_prof: Option<ProfileSummary> = None;
 
     for (idx, &order_ab) in schedule.iter().enumerate() {
-        let edit_gen = (idx as u64) + 2;
+        let edit_gen = idx + 2;
         let (a_prof, b_prof) = if order_ab {
             let a = runner.measure_stressor(
                 &baseline,

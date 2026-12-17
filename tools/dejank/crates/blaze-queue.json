@@ -99,6 +99,7 @@
     "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean.",
     "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads.",
     "H278 source review, 5 files. Allocation, spin waits and model atomics match. No Stage-0 changes needed.",
-    "H317 source-only sign-off for all six safe-by-default rules in production code. Remaining allocation and capacity guards protect the queue contracts."
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Remaining allocation and capacity guards protect the queue contracts.",
+    "H368 source review. No production numeric or pointer casts found. Array allocation errors retain the capacity or layout in AllocFailure."
   ]
 }

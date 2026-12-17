@@ -108,29 +108,44 @@ fn pairs_sort_as_the_standard_stable_sort() {
 }
 
 #[test]
+fn digits_zero_extend_and_keep_the_low_word_after_shifting() {
+    assert_eq!(u8::MAX.digit(0, usize::MAX), 255);
+    assert_eq!(u128::MAX.digit(0, usize::MAX), usize::MAX);
+    assert_eq!((1u128 << usize::BITS).digit(0, usize::MAX), 0);
+    assert_eq!((1u128 << usize::BITS).digit(1, usize::MAX), 1usize << (usize::BITS - 1));
+    assert_eq!(0x1234_5678u32.digit(8, 0xF0F), 0x406);
+}
+
+#[test]
 fn keys_of_every_width_sort_as_the_standard_sort() {
+    fn check<T: Key + core::fmt::Debug>(
+        wide: &[u64],
+        shape: u64,
+        convert: impl Fn(u64) -> T,
+    ) {
+        let mut got: Vec<T> = wide.iter().copied().map(convert).collect();
+        let mut want = got.clone();
+        want.sort_unstable();
+        sort(&mut got);
+        assert_eq!(got, want, "{} n {}, shape {shape}", core::any::type_name::<T>(), wide.len());
+    }
+
     let mut rng = Rng::new(2);
     for n in sizes() {
         for shape in 0..SHAPES {
             let wide = keys(&mut rng, n, shape);
-            macro_rules! check {
-                ($($t:ty),*) => {$({
-                    let mut got: Vec<$t> = wide.iter().map(|&it| it as $t).collect();
-                    let mut want = got.clone();
-                    want.sort_unstable();
-                    sort(&mut got);
-                    assert_eq!(got, want, "{} n {n}, shape {shape}", stringify!($t));
-                })*};
-            }
-            check!(u8, u16, u32, u64, usize);
-            let mut got: Vec<u128> = wide
-                .iter()
-                .map(|&it| u128::from(it) << 64 | u128::from(it.rotate_left(17)))
-                .collect();
-            let mut want = got.clone();
-            want.sort_unstable();
-            sort(&mut got);
-            assert_eq!(got, want, "u128 n {n}, shape {shape}");
+            check(&wide, shape, |x| x.to_le_bytes()[0]);
+            check(&wide, shape, |x| {
+                let [a, b, ..] = x.to_le_bytes();
+                u16::from_le_bytes([a, b])
+            });
+            check(&wide, shape, |x| {
+                let [a, b, c, d, ..] = x.to_le_bytes();
+                u32::from_le_bytes([a, b, c, d])
+            });
+            check(&wide, shape, |x| x);
+            check(&wide, shape, |x| low_word(x.to_le_bytes()));
+            check(&wide, shape, |x| u128::from(x) << 64 | u128::from(x.rotate_left(17)));
         }
     }
 }

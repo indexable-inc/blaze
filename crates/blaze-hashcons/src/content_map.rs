@@ -21,7 +21,7 @@ use core::{any::type_name, fmt};
 
 use blaze_hash::{BuildKeyHasher, Map, MapOpts, hash_map::Entry};
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use blaze_own::{BrandedAlloc, LinearGuard, cap::BrandedVec};
 
 use crate::{Consed, content_of};
 
@@ -139,17 +139,19 @@ impl<V: fmt::Debug, A: Allocator> fmt::Debug for ContentMap<V, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Sorted by id, so that what is printed does not depend on the table's layout: the
         // order is made in the map's own allocator. Only the writer may return fmt::Error.
-        let mut held: Vec<(&ContentId, &V), &A> =
-            match Vec::try_with_capacity_in(self.held.len(), self.held.allocator()) {
-                Ok(held) => held,
+        BrandedAlloc::scope(self.held.allocator(), |cx| {
+            let storage = match BrandedVec::<(&ContentId, &V)>::try_with_capacity_in(cx, self.len()) {
+                Ok(storage) => storage,
                 Err(error) => return write!(f, "ContentMap({} entries, sort allocation failed: {error:?})", self.len()),
             };
-        for it in self.held.iter() {
-            held.push(it);
-        }
-        // IDs are unique, so an in-place sort gives a total order without global scratch.
-        held.sort_unstable_by_key(|it| it.0);
-        f.debug_map().entries(held).finish()
+            let mut held = LinearGuard::new(storage, |v| v.free(cx));
+            for entry in self.held.iter() {
+                held.push(cx, entry);
+            }
+            // IDs are unique, so an in-place sort gives a total order without global scratch.
+            held.as_mut_slice().sort_unstable_by_key(|it| it.0);
+            f.debug_map().entries(held.as_slice().iter().copied()).finish()
+        })
     }
 }
 
@@ -197,7 +199,7 @@ mod tests {
     fn blob(rng: &mut Rng) -> Blob {
         // Few distinct blobs, so that most inserts meet one that is held.
         let n = rng.below(12);
-        Blob((0..n).map(|it| (it * 7 + n) as u8).collect()) // alloc: a test's value
+        Blob((0..n).map(|it| (it * 7 + n).to_le_bytes()[0]).collect()) // alloc: a test's value
     }
 
     /// Invariant: after any inserts and removes the map holds each distinct value once,

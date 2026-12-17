@@ -96,6 +96,7 @@
     "H214 (#4071) audited worst-case policy/manifest complexity, overflow edge cases, and Stage-0 compatibility.",
     "H241 static review found no signature drift in blaze-own, blaze-text, blaze-blake3 or blaze-sim calls and no listed Stage-0 traps.",
     "H278 source review, 7 files. Ownership, text, BLAKE3 and simulation APIs match. CIDR addr is a field. No Stage-0 changes needed.",
-    "H317 source-only sign-off. All six safe-by-default rules reviewed across six production files. No remaining violations found."
+    "H317 source-only sign-off. All six safe-by-default rules reviewed across six production files. No remaining violations found.",
+    "H368 source review. Path, host and name denial diagnostics stop at the first character that exceeds the fixed UTF-8 buffer."
   ]
 }
