@@ -223,6 +223,26 @@ fn path(raw: &str) -> Path {
 }
 
 #[test]
+fn atomic_write_rejects_non_leaves_and_preserves_nested_state() {
+    use crate::fs::write_atomic;
+
+    for raw in ["", "/", ".", "..", "dir/", "dir/.", "dir/..", "dir//file"] {
+        assert!(Path::new(raw).is_err(), "{raw:?}");
+    }
+    let io = world(334, Plant::None);
+    let cx = root(&io);
+    let dir = io.need_fs().expect("fs").root();
+    let nested = dir.subdir(&path("new/parent"));
+    let leaf = path("state");
+    write_atomic(&cx, &nested, &leaf, b"keep").expect("create missing parents");
+    assert!(write_atomic(&cx, &dir, &path("new/parent"), b"replace directory").is_err());
+    assert!(io.crash());
+    let mut read = cx.bytes();
+    nested.read_all(&cx, &leaf, &mut read).expect("child survives crash");
+    assert_eq!(read.as_slice(), b"keep");
+}
+
+#[test]
 fn atomic_write_survives_crash_after_create_replace_and_truncate() {
     let io = world(333, Plant::None);
     let cx = root(&io);
@@ -256,6 +276,14 @@ fn atomic_write_replaces_the_name_and_cleans_up_failed_rename() {
     let cx = root(&io);
     let dir = io.need_fs().expect("fs").root();
     let target = path("state");
+    let limited = dir.quota(3);
+    let cancel = cx.cancel_token().child();
+    let stopped = cx.with_cancel_token(&cancel.token());
+    cancel.cancel();
+    let err = write_atomic(&stopped, &limited, &target, b"new").expect_err("already cancelled");
+    assert!(matches!(err.kind, crate::fs::FsKind::Stopped(_)));
+    assert_eq!(limited.quota_left(), Some(3));
+    assert!(!disk.join("state").exists());
     write_atomic(&cx, &dir, &target, b"old").expect("create");
     // A truncate in place would also change this second name for the old inode.
     std::fs::hard_link(disk.join("state"), disk.join("before")).expect("link old state");
@@ -274,5 +302,10 @@ fn atomic_write_replaces_the_name_and_cleans_up_failed_rename() {
     assert_eq!(nested.len(), 1);
     std::os::unix::fs::symlink("nested", disk.join("alias")).expect("plant directory link");
     assert!(write_atomic(&cx, &dir, &path("alias/empty"), b"redirected").is_err());
+    assert!(write_atomic(&cx, &dir.subdir(&path("alias")), &path("empty"), b"redirected").is_err());
+    write_atomic(&cx, &dir, &path("alias"), b"leaf").expect("replace the link itself");
+    let mut read = cx.bytes();
+    dir.read_all(&cx, &path("alias"), &mut read).expect("read replacement");
+    assert_eq!(read.as_slice(), b"leaf");
     assert!(std::fs::read(disk.join("nested/empty")).expect("unchanged target").is_empty());
 }

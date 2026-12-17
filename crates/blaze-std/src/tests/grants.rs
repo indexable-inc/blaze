@@ -64,13 +64,17 @@ fn with_fixture(seed: u64) -> Io {
     io
 }
 
-/// The manifest `#[bstd::main]` makes, for a test's program: `$name: $ty`, after `cx`.
-macro_rules! manifest {
-    ($($name:ident : $ty:ty),*) => {{
-        static MANIFEST: Manifest = Manifest::new(&[$(Param::new(stringify!($name), <$ty as Grant>::KIND)),*]);
-        &MANIFEST
-    }};
-}
+/// The manifests `#[bstd::main]` would make for the programs below.
+static CAT: Manifest = Manifest::new(&[Param::of::<Out>("out"), Param::of::<Dir<ReadOnly>>("data")]);
+static STREAMS: Manifest = Manifest::new(&[
+    Param::of::<Out>("out"), Param::of::<Out>("err"), Param::of::<Args>("args"), Param::of::<Clock>("clock"),
+]);
+static OWN_SPEC: Manifest = Manifest::new(&[Param::of::<Out>("out"), Param::of::<Spec>("spec")]);
+static WRITES: Manifest = Manifest::new(&[
+    Param::of::<Out>("out"), Param::of::<Dir<ReadWrite>>("cache"), Param::of::<Net>("api"),
+]);
+static HELLO: Manifest = Manifest::new(&[Param::of::<Out>("out")]);
+static BOXES: Manifest = Manifest::new(&[Param::of::<crate::mem::Heap>("heap")]);
 
 // The programs, each a `main` of another shape.
 
@@ -112,7 +116,7 @@ fn writes(cx: &Cx, out: Out, cache: Dir<ReadWrite>, api: Net) -> Result<(), Erro
 fn launch_cat(io: &Io, fd3: Option<&[u8]>) -> (Status, StdString, bool) {
     RAN.with(|ran| ran.set(false));
     let mut said = StdString::new();
-    let manifest = manifest!(out: Out, data: Dir<ReadOnly>);
+    let manifest = &CAT;
     let status = launch_in(manifest, fd3, io.clone(), &mut said, crate::launch_body!(cat; out: Out, data: Dir<ReadOnly>));
     (status, said, RAN.with(Cell::get))
 }
@@ -122,7 +126,7 @@ fn every_shape_of_main_is_filled_and_runs() {
     let mut said = StdString::new();
     // What fills itself needs no spec; `out` and `err` are the two streams.
     let io = Io::sim(2);
-    let manifest = manifest!(out: Out, err: Out, args: Args, clock: Clock);
+    let manifest = &STREAMS;
     let body = crate::launch_body!(streams; out: Out, err: Out, args: Args, clock: Clock);
     assert_eq!(launch_in(manifest, None, io.clone(), &mut said, body), Status::OK);
     assert_eq!(written(&io), "to out\n0\n");
@@ -145,7 +149,7 @@ fn every_shape_of_main_is_filled_and_runs() {
     let io = Io::sim(5);
     let spec = bare();
     let mut said = StdString::new();
-    let status = launch_in(manifest!(out: Out, spec: Spec), Some(&delivered(&spec)), io.clone(), &mut said, crate::launch_body!(own_spec; out: Out, spec: Spec));
+    let status = launch_in(&OWN_SPEC, Some(&delivered(&spec)), io.clone(), &mut said, crate::launch_body!(own_spec; out: Out, spec: Spec));
     assert_eq!((status, said.as_str()), (Status::OK, ""));
     assert_eq!(written(&io), std::format!("{}\n", spec.digest(a())));
 
@@ -154,7 +158,7 @@ fn every_shape_of_main_is_filled_and_runs() {
     let mut spec = bare();
     spec.put_grant(granted("cache", dir_scope("cache", true)));
     spec.put_grant(granted("api", Scope::Net { at: text("example.com:443"), listen: false }));
-    let manifest = manifest!(out: Out, cache: Dir<ReadWrite>, api: Net);
+    let manifest = &WRITES;
     let mut said = StdString::new();
     let status = launch_in(manifest, Some(&delivered(&spec)), io.clone(), &mut said, crate::launch_body!(writes; out: Out, cache: Dir<ReadWrite>, api: Net));
     assert_eq!((status, said.as_str(), written(&io).as_str()), (Status::OK, "", "wrote\n"));
@@ -178,7 +182,7 @@ fn the_manifest_is_data_printed_when_asked() {
 /// `main` that still took a whole world could say nothing of what it reaches.
 #[test]
 fn the_hello_world_manifest_is_out_alone() {
-    let manifest = manifest!(out: Out);
+    let manifest = &HELLO;
     assert_eq!(manifest.params, &[Param::new("out", Kind::Out)]);
     assert!(Kind::Out.fills_itself());
     let json = manifest.write(a());
@@ -221,7 +225,7 @@ fn boxes(_cx: &Cx, heap: crate::mem::Heap) -> Status {
 /// says so. Prints `test tests::grants::a_main_that_names_the_heap_is_handed_it ... ok`.
 #[test]
 fn a_main_that_names_the_heap_is_handed_it() {
-    let manifest = manifest!(heap: crate::mem::Heap);
+    let manifest = &BOXES;
     assert_eq!(manifest.params, &[Param::new("heap", Kind::Heap)]);
     assert_eq!(
         manifest.write(a()).as_str(),
@@ -241,7 +245,7 @@ fn a_main_without_the_heap_is_handed_none() {
         out.line(cx, "no heap")?;
         Ok(())
     }
-    let manifest = manifest!(out: Out);
+    let manifest = &HELLO;
     assert!(manifest.params.iter().all(|param| param.kind != Kind::Heap));
     let io = Io::sim(10);
     let mut said = StdString::new();
@@ -325,7 +329,7 @@ fn each_refusal_says_its_own_fix_and_starts_nothing() {
 #[test]
 fn a_grant_never_widens_and_an_unbuilt_provider_is_refused() {
     let io = Io::sim(9);
-    let manifest = manifest!(out: Out, cache: Dir<ReadWrite>, api: Net);
+    let manifest = &WRITES;
     let launch = |spec: &RunSpec<LaunchAlloc>| {
         let mut said = StdString::new();
         let body = crate::launch_body!(writes; out: Out, cache: Dir<ReadWrite>, api: Net);

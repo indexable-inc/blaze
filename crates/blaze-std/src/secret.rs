@@ -21,6 +21,8 @@ use core::mem::{ManuallyDrop, size_of};
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
 
+use crate::pod::{Pod, as_bytes, as_bytes_mut};
+
 // ---------------------------------------------------------------------------
 // Non-eliminable volatile zeroization
 // ---------------------------------------------------------------------------
@@ -125,16 +127,15 @@ pub fn ct_eq_u64(a: u64, b: u64) -> bool {
 /// Constant-time byte-slice equality using branchless XOR accumulation and a volatile
 /// optimization barrier.
 ///
-/// Slice lengths are treated as public metadata; unequal lengths return `false` immediately.
-/// Equal-length slices always visit every byte without early exit.
+/// Lengths are public. Visit every byte of both inputs, padding the shorter
+/// with zeros and folding the length mismatch into the result separately.
 #[inline(never)]
 #[must_use]
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut diff = u8::from(a.len() != b.len());
+    let padded = short.iter().copied().chain(core::iter::repeat(0));
+    for (&x, y) in long.iter().zip(padded) {
         diff |= core::hint::black_box(x ^ y);
     }
     let opaque = u16::from(ct_barrier_u8(diff));
@@ -205,24 +206,30 @@ pub trait Zeroize {
     fn zeroize(&mut self);
 }
 
-macro_rules! impl_zeroize_prim {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl Zeroize for $ty {
-                #[inline(never)]
-                fn zeroize(&mut self) {
-                    // SAFETY: `self` is a valid, aligned, exclusively borrowed primitive value.
-                    unsafe {
-                        ptr::write_volatile::<$ty>(self, 0);
-                    }
-                    compiler_fence(Ordering::SeqCst);
-                }
-            }
-        )*
-    };
-}
+// Restrict the shared implementations to integers. Other Pod types (e.g.
+// floats) need not have a unique byte representation for equal values.
+trait SecretInteger: Pod + Default {}
+impl SecretInteger for u8 {}
+impl SecretInteger for u16 {}
+impl SecretInteger for u32 {}
+impl SecretInteger for u64 {}
+impl SecretInteger for u128 {}
+impl SecretInteger for usize {}
+impl SecretInteger for i8 {}
+impl SecretInteger for i16 {}
+impl SecretInteger for i32 {}
+impl SecretInteger for i64 {}
+impl SecretInteger for i128 {}
+impl SecretInteger for isize {}
 
-impl_zeroize_prim!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+impl<T: SecretInteger> Zeroize for T {
+    #[inline(never)]
+    fn zeroize(&mut self) {
+        // SAFETY: The integer is aligned and exclusively borrowed. Its default is zero.
+        unsafe { ptr::write_volatile(self, T::default()) }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 impl Zeroize for [u8] {
     #[inline]
@@ -239,24 +246,16 @@ impl<const N: usize> Zeroize for [u8; N] {
 }
 
 impl<const N: usize> Zeroize for [u32; N] {
-    #[inline(never)]
+    #[inline]
     fn zeroize(&mut self) {
-        // SAFETY: `[u32; N]` is a single contiguous, exclusively borrowed array of
-        // `N * size_of::<u32>()` bytes with no drop invariants.
-        unsafe {
-            zeroize_raw_volatile(self.as_mut_ptr().cast::<u8>(), size_of::<Self>());
-        }
+        zeroize_slice_volatile(as_bytes_mut(self));
     }
 }
 
 impl<const N: usize> Zeroize for [u64; N] {
-    #[inline(never)]
+    #[inline]
     fn zeroize(&mut self) {
-        // SAFETY: `[u64; N]` is a single contiguous, exclusively borrowed array of
-        // `N * size_of::<u64>()` bytes with no drop invariants.
-        unsafe {
-            zeroize_raw_volatile(self.as_mut_ptr().cast::<u8>(), size_of::<Self>());
-        }
+        zeroize_slice_volatile(as_bytes_mut(self));
     }
 }
 
@@ -268,20 +267,12 @@ pub trait CtEq {
     fn ct_eq(&self, other: &Self) -> bool;
 }
 
-macro_rules! impl_ct_eq_int {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl CtEq for $ty {
-                #[inline]
-                fn ct_eq(&self, other: &Self) -> bool {
-                    ct_eq_bytes(&self.to_le_bytes(), &other.to_le_bytes())
-                }
-            }
-        )*
-    };
+impl<T: SecretInteger> CtEq for T {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq_bytes(as_bytes(self), as_bytes(other))
+    }
 }
-
-impl_ct_eq_int!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 impl CtEq for [u8] {
     #[inline]
@@ -504,6 +495,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_padding_never_hides_length_mismatch() {
+        let mut empty = SecretBytes::<0>::from_slice(&[]).expect("empty key");
+        empty.zeroize_now();
+        assert!(empty.is_empty());
+        assert!(empty.ct_eq(&SecretBytes::zeroed()));
+        assert!(!empty.ct_eq_bytes(&[0; 256]));
+
+        let key = SecretBytes::new([0x80, 0]);
+        for other in [&[0x80][..], &[0x80, 0, 0]] {
+            assert!(!key.ct_eq_bytes(other));
+            assert!(!other.ct_eq(key.expose()));
+        }
+    }
+
+    #[test]
+    fn signed_and_wide_secrets_compare_every_bit_and_wipe() {
+        let mut signed = Secret::new(i128::MIN);
+        assert!(!signed.ct_eq(&Secret::new(0)));
+        assert!(!signed.ct_eq(&Secret::new(i128::MIN + 1)));
+        signed.zeroize_now();
+        assert!(signed.ct_eq(&Secret::new(0)));
+
+        let mut words = Secret::new([u64::MAX; 3]);
+        words.zeroize_now();
+        words.expose_with(|key| assert_eq!(*key, [0; 3]));
+    }
+
+    #[test]
     fn ct_eq_bytes_handles_equal_diff_at_every_position_and_length_mismatch() {
         assert!(ct_eq_bytes(&[], &[]));
         assert!(!ct_eq_bytes(&[], &[0]));
@@ -601,12 +620,13 @@ mod tests {
         // SAFETY: `slot` is initialized and uniquely owned on this stack frame; `drop_in_place`
         // runs `Secret::drop` while `slot`'s stack bytes remain live, allowing volatile readback.
         unsafe {
-            let raw = slot.as_ptr().cast::<u8>();
+            let value = slot.as_mut_ptr();
+            let raw = value.cast::<u8>();
             // Verify secret bytes are genuinely present before drop.
             assert_eq!(ptr::read_volatile(raw), 0xA5);
             assert_eq!(ptr::read_volatile(raw.add(63)), 0xA5);
 
-            ptr::drop_in_place(slot.as_mut_ptr());
+            ptr::drop_in_place(value);
 
             for i in 0..64 {
                 assert_eq!(
@@ -621,10 +641,11 @@ mod tests {
         let mut scalar_slot = MaybeUninit::new(Secret::new(0xDEAD_BEEF_CAFE_BABEu64));
         // SAFETY: Same live-stack `MaybeUninit` contract as above.
         unsafe {
-            let raw = scalar_slot.as_ptr().cast::<u8>();
+            let value = scalar_slot.as_mut_ptr();
+            let raw = value.cast::<u8>();
             assert_ne!(ptr::read_volatile(raw), 0x00);
 
-            ptr::drop_in_place(scalar_slot.as_mut_ptr());
+            ptr::drop_in_place(value);
 
             for i in 0..size_of::<u64>() {
                 assert_eq!(

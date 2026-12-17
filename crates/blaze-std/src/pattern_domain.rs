@@ -88,70 +88,106 @@ pub trait PatternDomain<T> {
 // 1. `IntIntervalDomain`: exact signed 64-bit integer interval algebra
 // =================================================================================================
 
-// Both domains use closed ranges over discrete keys. Keep the key arithmetic at
-// its native width and the unused slots zeroed (they participate in Eq and Hash).
-macro_rules! closed_ranges {
-    ($pat:ident, $field:ident, $range:ident, $key:ty, $invalid:ident $(, $max:expr)?) => {
-        impl $pat {
-            fn canonical(raw: &[$range]) -> Result<Self, DomainParseError> {
-                let mut buf = Self::EMPTY.$field;
-                for (i, &r) in raw.iter().enumerate() {
-                    if r.lo > r.hi $(|| r.hi > $max)? {
-                        return Err(DomainParseError::$invalid);
-                    }
-                    if i >= MAX_DOMAIN_INTERVALS {
-                        return Err(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS });
-                    }
-                    // Insert in (lo, hi) order. At most 16 ranges fit inline.
-                    let mut j = i;
-                    while j > 0 && buf[j - 1] > r {
-                        buf[j] = buf[j - 1];
-                        j -= 1;
-                    }
-                    buf[j] = r;
-                }
+// Keep arithmetic at each domain's native width and unused slots zeroed for Eq and Hash.
+trait ClosedRange: Copy + Ord {
+    type Key: Copy + Ord + From<u8> + core::ops::Add<Output = Self::Key>;
 
-                let mut out = Self::EMPTY;
-                for &r in &buf[..raw.len()] {
-                    let n = usize::from(out.len);
-                    if n > 0 {
-                        let prev = &mut out.$field[n - 1];
-                        if r.lo <= prev.hi.saturating_add(1) {
-                            prev.hi = prev.hi.max(r.hi);
-                            continue;
-                        }
-                    }
-                    out.$field[n] = r;
-                    out.len += 1;
-                }
-                Ok(out)
-            }
-
-            fn first_gap(&self, covered: &[Self]) -> Option<$key> {
-                for u in self.as_slice() {
-                    let mut cur = u.lo;
-                    loop {
-                        let best_hi = covered.iter()
-                            .flat_map(|pat| pat.as_slice())
-                            .filter(|r| r.lo <= cur && cur <= r.hi)
-                            .map(|r| r.hi)
-                            .max();
-                        match best_hi {
-                            None => return Some(cur),
-                            Some(hi) if hi >= u.hi => break,
-                            // hi < u.hi, so adding one cannot overflow.
-                            Some(hi) => cur = hi + 1,
-                        }
-                    }
-                }
-                None
-            }
-        }
-    };
+    fn bounds(self) -> (Self::Key, Self::Key);
+    fn set_hi(&mut self, hi: Self::Key);
+    fn validate(self) -> Result<(), DomainParseError>;
 }
 
-closed_ranges!(IntIntervalPat, intervals, IntInterval, i64, InvalidRange);
-closed_ranges!(SemverPat, ranges, SemverRange, u128, InvalidSemver, SEMVER_MAX_KEY);
+impl ClosedRange for IntInterval {
+    type Key = i64;
+
+    fn bounds(self) -> (i64, i64) {
+        (self.lo, self.hi)
+    }
+
+    fn set_hi(&mut self, hi: i64) {
+        self.hi = hi;
+    }
+
+    fn validate(self) -> Result<(), DomainParseError> {
+        if self.lo > self.hi { Err(DomainParseError::InvalidRange) } else { Ok(()) }
+    }
+}
+
+impl ClosedRange for SemverRange {
+    type Key = u128;
+
+    fn bounds(self) -> (u128, u128) {
+        (self.lo, self.hi)
+    }
+
+    fn set_hi(&mut self, hi: u128) {
+        self.hi = hi;
+    }
+
+    fn validate(self) -> Result<(), DomainParseError> {
+        if self.lo > self.hi || self.hi > SEMVER_MAX_KEY {
+            return Err(DomainParseError::InvalidSemver);
+        }
+        Ok(())
+    }
+}
+
+fn canonical<R: ClosedRange>(
+    raw: &[R],
+    out: &mut [R; MAX_DOMAIN_INTERVALS],
+) -> Result<u8, DomainParseError> {
+    let mut buf = *out;
+    for (i, &range) in raw.iter().enumerate() {
+        range.validate()?;
+        let slot = buf.get_mut(i)
+            .ok_or(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS })?;
+        *slot = range;
+    }
+    let ranges = &mut buf[..raw.len()];
+    ranges.sort_unstable();
+    let mut len = 0u8;
+    for &range in ranges.iter() {
+        let n = usize::from(len);
+        if let Some(prev) = out[..n].last_mut() {
+            let (lo, hi) = range.bounds();
+            let (_, end) = prev.bounds();
+            // Only add one when end < lo, so even a maximal endpoint is safe.
+            if lo <= end || lo == end + R::Key::from(1u8) {
+                prev.set_hi(end.max(hi));
+                continue;
+            }
+        }
+        out[n] = range;
+        len += 1;
+    }
+    Ok(len)
+}
+
+fn first_gap<'a, P, R: ClosedRange + 'a>(
+    universe: &[R],
+    covered: &'a [P],
+    ranges: impl Fn(&'a P) -> &'a [R],
+) -> Option<R::Key> {
+    for interval in universe {
+        let (mut cur, end) = interval.bounds();
+        loop {
+            let best_hi = covered.iter()
+                .flat_map(&ranges)
+                .filter_map(|range| {
+                    let (lo, hi) = range.bounds();
+                    (lo <= cur && cur <= hi).then_some(hi)
+                })
+                .max();
+            match best_hi {
+                None => return Some(cur),
+                Some(hi) if hi >= end => break,
+                // hi < end, so adding one cannot overflow.
+                Some(hi) => cur = hi + R::Key::from(1u8),
+            }
+        }
+    }
+    None
+}
 
 /// Inclusive signed 64-bit integer interval `[lo..=hi]` with invariant `lo <= hi`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -194,7 +230,9 @@ impl IntIntervalPat {
     /// Constructs a canonical pattern from a slice of inclusive intervals (sorting & merging
     /// overlapping or adjacent intervals). Refuses any inverted interval (`lo > hi`).
     pub fn from_intervals(raw: &[IntInterval]) -> Result<Self, DomainParseError> {
-        Self::canonical(raw)
+        let mut out = Self::EMPTY;
+        out.len = canonical(raw, &mut out.intervals)?;
+        Ok(out)
     }
 
     /// Canonical sorted disjoint intervals.
@@ -287,7 +325,7 @@ impl PatternDomain<i64> for IntIntervalDomain {
     }
 
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<i64> {
-        universe.first_gap(covered)
+        first_gap(universe.as_slice(), covered, IntIntervalPat::as_slice)
     }
 }
 
@@ -381,7 +419,9 @@ impl SemverPat {
     /// Constructs a canonical merged pattern from raw closed ranges. Refuses inverted or
     /// out-of-domain ranges (`lo > hi` or `hi > SEMVER_MAX_KEY`).
     pub fn from_ranges(raw: &[SemverRange]) -> Result<Self, DomainParseError> {
-        Self::canonical(raw)
+        let mut out = Self::EMPTY;
+        out.len = canonical(raw, &mut out.ranges)?;
+        Ok(out)
     }
 
     #[inline]
@@ -581,7 +621,7 @@ impl PatternDomain<Semver> for SemverDomain {
     }
 
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<Semver> {
-        universe.first_gap(covered).map(Semver::from_key)
+        first_gap(universe.as_slice(), covered, SemverPat::as_slice).map(Semver::from_key)
     }
 }
 

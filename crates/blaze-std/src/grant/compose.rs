@@ -242,35 +242,83 @@ impl<T: Alternatives> Grant for OneOf<T> {
     }
 }
 
-macro_rules! alternatives {
-    ($chosen:ident; $($t:ident => $variant:ident),+) => {
-        /// Which alternative of a [`OneOf`] was granted, in written order.
-        pub enum $chosen<$($t),+> {
-            $($variant($t)),+
-        }
-
-        impl<$($t: Grant),+> Alternatives for ($($t,)+) {
-            type Chosen = $chosen<$($t),+>;
-            const KINDS: &'static [Kind] = &[$(<$t as Grant>::KIND),+];
-            const FORMS: &'static [Form] = &[$(<$t as Grant>::FORM),+];
-
-            fn choose(from: &Granting<'_>) -> Result<Self::Chosen, Want> {
-                $(
-                    match <$t as Grant>::grant(from) {
-                        Ok(made) => return Ok($chosen::$variant(made)),
-                        Err(want) if passes_over(&want) => {}
-                        Err(want) => return Err(want),
-                    }
-                )+
-                Err(Want::NoneOf(Self::KINDS))
-            }
-        }
-    };
+/// Only an absent or inapplicable grant allows the next alternative.
+fn alternative<G: Grant, T>(from: &Granting<'_>, wrap: impl FnOnce(G) -> T) -> Result<Option<T>, Want> {
+    match G::grant(from) {
+        Ok(made) => Ok(Some(wrap(made))),
+        Err(want) if passes_over(&want) => Ok(None),
+        Err(want) => Err(want),
+    }
 }
 
-alternatives!(Chosen2; A => First, B => Second);
-alternatives!(Chosen3; A => First, B => Second, C => Third);
-alternatives!(Chosen4; A => First, B => Second, C => Third, D => Fourth);
+/// Which alternative of a [`OneOf`] was granted, in written order.
+pub enum Chosen2<A, B> {
+    First(A),
+    Second(B),
+}
+
+impl<A: Grant, B: Grant> Alternatives for (A, B) {
+    type Chosen = Chosen2<A, B>;
+    const KINDS: &'static [Kind] = &[A::KIND, B::KIND];
+    const FORMS: &'static [Form] = &[A::FORM, B::FORM];
+
+    fn choose(from: &Granting<'_>) -> Result<Self::Chosen, Want> {
+        if let Some(chosen) = alternative(from, Chosen2::First)? {
+            return Ok(chosen);
+        }
+        alternative(from, Chosen2::Second)?.ok_or(Want::NoneOf(Self::KINDS))
+    }
+}
+
+/// Which alternative of a [`OneOf`] was granted, in written order.
+pub enum Chosen3<A, B, C> {
+    First(A),
+    Second(B),
+    Third(C),
+}
+
+impl<A: Grant, B: Grant, C: Grant> Alternatives for (A, B, C) {
+    type Chosen = Chosen3<A, B, C>;
+    const KINDS: &'static [Kind] = &[A::KIND, B::KIND, C::KIND];
+    const FORMS: &'static [Form] = &[A::FORM, B::FORM, C::FORM];
+
+    fn choose(from: &Granting<'_>) -> Result<Self::Chosen, Want> {
+        if let Some(chosen) = alternative(from, Chosen3::First)? {
+            return Ok(chosen);
+        }
+        if let Some(chosen) = alternative(from, Chosen3::Second)? {
+            return Ok(chosen);
+        }
+        alternative(from, Chosen3::Third)?.ok_or(Want::NoneOf(Self::KINDS))
+    }
+}
+
+/// Which alternative of a [`OneOf`] was granted, in written order.
+pub enum Chosen4<A, B, C, D> {
+    First(A),
+    Second(B),
+    Third(C),
+    Fourth(D),
+}
+
+impl<A: Grant, B: Grant, C: Grant, D: Grant> Alternatives for (A, B, C, D) {
+    type Chosen = Chosen4<A, B, C, D>;
+    const KINDS: &'static [Kind] = &[A::KIND, B::KIND, C::KIND, D::KIND];
+    const FORMS: &'static [Form] = &[A::FORM, B::FORM, C::FORM, D::FORM];
+
+    fn choose(from: &Granting<'_>) -> Result<Self::Chosen, Want> {
+        if let Some(chosen) = alternative(from, Chosen4::First)? {
+            return Ok(chosen);
+        }
+        if let Some(chosen) = alternative(from, Chosen4::Second)? {
+            return Ok(chosen);
+        }
+        if let Some(chosen) = alternative(from, Chosen4::Third)? {
+            return Ok(chosen);
+        }
+        alternative(from, Chosen4::Fourth)?.ok_or(Want::NoneOf(Self::KINDS))
+    }
+}
 
 /// The member of the grant named `grant` under the parameter `param`: `a` of `inputs.a`.
 pub fn member_of<'n>(grant: &'n str, param: &str) -> Option<&'n str> {

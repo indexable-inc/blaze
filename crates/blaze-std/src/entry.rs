@@ -64,6 +64,11 @@ impl Status {
     /// `main` was not started: a grant it takes is missing or wrong, or the run spec was
     /// refused (crate::grant). 77 is `EX_NOPERM` of sysexits.h: permission denied.
     pub const REFUSED: Status = Status(77);
+
+    /// Report an output failure without losing a more specific process failure.
+    pub(crate) fn output_failed(self) -> Self {
+        if self == Self::OK { Self::FAILED } else { self }
+    }
 }
 
 /// What a `main` of the blaze edition may return: anything that says how the program ended.
@@ -201,8 +206,29 @@ pub fn run_in<R: Outcome>(io: Io, said: &mut dyn fmt::Write, main: impl FnOnce(&
         }
     };
     let kept = Unflushed { io: io.clone(), armed: true };
-    let status = main(&cx, io).status(said);
-    kept.end(status, said)
+    kept.end(main(&cx, io), said)
+}
+
+/// A nonzero exit can be silent. Separate a flush error only from actual output.
+struct Diagnostic<'a> {
+    sink: &'a mut dyn fmt::Write,
+    wrote: bool,
+}
+
+impl fmt::Write for Diagnostic<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.sink.write_str(text)?;
+        self.wrote |= !text.is_empty();
+        Ok(())
+    }
+}
+
+impl Diagnostic<'_> {
+    fn flush_error(self, status: Status, error: impl fmt::Display) -> Status {
+        let separator = if self.wrote { "; " } else { "" };
+        let _ = write!(self.sink, "{separator}{error}");
+        status.output_failed()
+    }
 }
 
 /// The world `main` was handed, kept by the entry so that what its streams' buffers hold is
@@ -216,20 +242,13 @@ struct Unflushed {
 impl Unflushed {
     /// `main` returned with `status`: the buffers written. A write refused turns an `OK` into
     /// `FAILED`, and what was refused is said after whatever `main`'s failure said.
-    fn end(mut self, status: Status, said: &mut dyn fmt::Write) -> Status {
+    fn end(mut self, outcome: impl Outcome, said: &mut dyn fmt::Write) -> Status {
+        let mut diagnostic = Diagnostic { sink: said, wrote: false };
+        let status = outcome.status(&mut diagnostic);
         self.armed = false;
         match self.io.flush_streams("main") {
             Ok(()) => status,
-            Err(error) => {
-                let _ = match status {
-                    Status::OK => write!(said, "{error}"),
-                    _ => write!(said, "; {error}"),
-                };
-                match status {
-                    Status::OK => Status::FAILED,
-                    failed => failed,
-                }
-            }
+            Err(error) => diagnostic.flush_error(status, error),
         }
     }
 }
@@ -263,8 +282,24 @@ pub(crate) fn run_on<R: Outcome>(
     let deadline = blaze_core::wait::Deadline::after(io.now(), MAIN_BUDGET);
     let cx = Cx::root_on(deadline, frame, io.clone(), pool);
     let kept = Unflushed { io: io.clone(), armed: true };
-    let status = main(&cx, io).status(said);
-    kept.end(status, said)
+    kept.end(main(&cx, io), said)
+}
+
+#[cfg(test)]
+#[test]
+fn flush_errors_preserve_exit_codes_and_separate_only_nonempty_diagnostics() {
+    for (outcome, expected, message) in [
+        (Ok(Exit(Status::OK)), Status::FAILED, "flush"),
+        (Ok(Exit(Status::REFUSED)), Status::REFUSED, "flush"),
+        (Err(""), Status::FAILED, "flush"),
+        (Err("main"), Status::FAILED, "main; flush"),
+    ] {
+        let mut said = String::new();
+        let mut diagnostic = Diagnostic { sink: &mut said, wrote: false };
+        let status = outcome.status(&mut diagnostic);
+        assert_eq!(diagnostic.flush_error(status, "flush"), expected);
+        assert_eq!(said, message);
+    }
 }
 
 /// The process's `main` of a `#[bstd::main]` program (the run spec read from file descriptor 3).

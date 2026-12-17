@@ -117,6 +117,7 @@ pub const ACTOR_BLOCK_VOL_CHECKPOINT_CAP: usize = 64;
 /// diagnostics, and [`SimActorRuntime`] routing tables.
 #[blaze::handle]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ActorId {
     /// Content-addressed / registered program identifier for this actor's code.
     pub program_id: u64,
@@ -249,6 +250,7 @@ impl<M> From<ActorRef<M>> for ActorId {
 /// dedicated per-player actor or shard without tearing down the peer TCP stream.
 #[blaze::handle]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ConnHandle {
     /// Host node identifier that owns the underlying OS socket descriptor.
     pub node_id: u32,
@@ -276,6 +278,7 @@ impl Show for ConnHandle {
 
 /// Typed failure returned by actor spawn, send, and receive requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ActorError {
     /// Spawn requested a program identifier not registered with the host runtime.
     UnknownProgram { program_id: u64 },
@@ -354,6 +357,7 @@ impl Show for ActorError {
 
 /// Typed failure returned by TCP listen, accept, rebind, and socket I/O requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum TcpError {
     /// No incoming connection is currently queued on `port`.
     NoPendingConnection { port: u16 },
@@ -972,6 +976,7 @@ pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(
 /// Typed failure returned by [`SimActorContext`] when a passive wait or timer tick has no ready
 /// event yet on the virtual clock.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum WaitError {
     /// None of the waited passive sources is currently ready.
     NoneReady,
@@ -1013,6 +1018,7 @@ impl Show for WaitError {
 
 /// Metadata returned when a live machine-code hot swap completes at a loop-top safepoint.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct HotSwapInfo {
     /// Previous code generation executing before the swap.
     pub from_gen: u64,
@@ -1275,38 +1281,36 @@ impl<M, const CAP: usize> BatchDrain<'_, M, CAP> {
     }
 }
 
-macro_rules! impl_fifo_drain {
-    ($drain:ident, $field:ident, $item:ty) => {
-        impl<M, const CAP: usize> Iterator for $drain<'_, M, CAP> {
-            type Item = $item;
+impl<M, const CAP: usize> Iterator for BatchDrain<'_, M, CAP> {
+    type Item = M;
 
-            #[blaze::max_complexity(O(1))]
-            #[inline]
-            fn next(&mut self) -> Option<$item> {
-                self.$field.pop()
-            }
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    fn next(&mut self) -> Option<M> {
+        self.items.pop()
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                let len = self.$field.len();
-                (len, Some(len))
-            }
-        }
-
-        impl<M, const CAP: usize> ExactSizeIterator for $drain<'_, M, CAP> {}
-
-        impl<M, const CAP: usize> Drop for $drain<'_, M, CAP> {
-            #[inline]
-            fn drop(&mut self) {
-                // Restore original FIFO drop order for any unconsumed tail before clearing.
-                self.$field.as_mut_slice().reverse();
-                self.$field.clear();
-            }
-        }
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining();
+        (len, Some(len))
+    }
 }
 
-impl_fifo_drain!(BatchDrain, items, M);
+impl<M, const CAP: usize> ExactSizeIterator for BatchDrain<'_, M, CAP> {}
+
+// Both drains reverse their storage on entry. Restore FIFO order before dropping the tail.
+fn clear_drain<T, const CAP: usize>(items: &mut FixedVec<T, CAP>) {
+    items.as_mut_slice().reverse();
+    items.clear();
+}
+
+impl<M, const CAP: usize> Drop for BatchDrain<'_, M, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        clear_drain(self.items);
+    }
+}
 
 /// Bounded, zero-heap, O(1) inline sans-IO event ring buffer (`#![no_std]`,
 /// `#![forbid(unsafe_code)]`, Rule 18 `bounded-progress`).
@@ -1910,7 +1914,30 @@ impl<M, const CAP: usize> OutboxDrain<'_, M, CAP> {
     }
 }
 
-impl_fifo_drain!(OutboxDrain, entries, OutboxEntry<M>);
+impl<M, const CAP: usize> Iterator for OutboxDrain<'_, M, CAP> {
+    type Item = OutboxEntry<M>;
+
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.pop()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining();
+        (len, Some(len))
+    }
+}
+
+impl<M, const CAP: usize> ExactSizeIterator for OutboxDrain<'_, M, CAP> {}
+
+impl<M, const CAP: usize> Drop for OutboxDrain<'_, M, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        clear_drain(self.entries);
+    }
+}
 
 /// Linear request flushing an entire [`Outbox`] in ONE sans-IO batch (`outbox.flush_batch().do` /
 /// `actors.send_batch(&mut outbox).do`).
@@ -2180,6 +2207,7 @@ impl Request for TimerTickReq {
 
 /// Typed reason why an actor exited or transitioned out of active execution.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ExitReason {
     /// Actor completed its workflow normally.
     Normal,
@@ -2231,6 +2259,7 @@ impl Show for ExitReason {
 
 /// Lifecycle exit notification delivered to all monitors watching `actor`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ActorExit {
     /// Actor whose lifecycle transitioned.
     pub actor: ActorId,
@@ -2258,6 +2287,7 @@ impl Show for ActorExit {
 
 /// Strong newtype identifying an active monitor subscription (Rule 73).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct MonitorId(pub u32);
 
 impl Show for MonitorId {
@@ -2268,6 +2298,7 @@ impl Show for MonitorId {
 
 /// Supervision restart policy governing how a supervisor reacts to [`ActorExit`] events.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum RestartPolicy {
     /// Never restart the child actor on exit.
     Never,
@@ -2311,6 +2342,7 @@ impl Show for RestartPolicy {
 
 /// Pure sans-IO supervision decision returned by [`SupervisorBudget::on_exit`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum RestartDecision {
     /// Restart the child actor; `attempt` is the 1-based restart count inside the active window.
     Restart { attempt: u16 },
@@ -2438,6 +2470,7 @@ impl<const CAP: usize> SupervisorBudget<CAP> {
 
 /// Active lifecycle state of an actor slot inside [`SimActorRuntime`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ActorLifecycle {
     /// Actor is active and holds its live volatile `TenantMemorySlice` RAM.
     Running,
@@ -2539,24 +2572,18 @@ pub struct StopReq {
     pub target: ActorId,
 }
 
-macro_rules! impl_target_request {
-    ($req:ident, $answer:ty) => {
-        impl $req {
-            /// Consumes this request into its target [`ActorId`].
-            #[blaze::consumes]
-            #[inline]
-            pub const fn into_target(self) -> ActorId {
-                self.target
-            }
-        }
-
-        impl Request for $req {
-            type Answer<'s> = Result<$answer, ActorError>;
-        }
-    };
+impl StopReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
 }
 
-impl_target_request!(StopReq, ActorExit);
+impl Request for StopReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
 
 /// Linear request forcefully terminating `target` and reclaiming its RAM (`actors.kill(target).do`).
 #[blaze::linear]
@@ -2566,7 +2593,18 @@ pub struct KillReq {
     pub target: ActorId,
 }
 
-impl_target_request!(KillReq, ActorExit);
+impl KillReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for KillReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
 
 /// Linear request hibernating `target`: reclaims volatile slice RAM while preserving its durable
 /// [`ActorBlockVol`] (`actors.hibernate(target).do`).
@@ -2577,7 +2615,18 @@ pub struct HibernateReq {
     pub target: ActorId,
 }
 
-impl_target_request!(HibernateReq, ActorExit);
+impl HibernateReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for HibernateReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
 
 /// Linear request subscribing the calling actor to [`ActorExit`] lifecycle notifications for
 /// `target` (`actors.monitor(target).do`).
@@ -2588,7 +2637,18 @@ pub struct MonitorReq {
     pub target: ActorId,
 }
 
-impl_target_request!(MonitorReq, MonitorId);
+impl MonitorReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for MonitorReq {
+    type Answer<'s> = Result<MonitorId, ActorError>;
+}
 
 // ---------------------------------------------------------------------------
 // 4c. Compile-Time Linear Request-Reply (`ReplyOnce<R, E>`) & Handoff (`HandoffTicket<T>`)
@@ -2624,6 +2684,7 @@ impl<R, E> Reply<R, E> {
 /// Typed failure returned by [`ReplySlot::complete`] on correlation/caller mismatch or duplicate
 /// completion (Rule 3 `no-fallback`, Rule 19 `errors-name-the-thing`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ReplyError {
     /// Slot already received a reply for `corr_id`.
     AlreadyCompleted { corr_id: u64 },
@@ -2860,6 +2921,7 @@ pub trait Join: Sized {
 
 /// Bounded `u8` max-semilattice (`a ⊔ b = max(a, b)`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct MaxU8(pub u8);
 
 impl Join for MaxU8 {
@@ -2887,6 +2949,7 @@ impl Show for MaxU8 {
 /// so `join` is strictly commutative, associative, and idempotent regardless of message arrival
 /// order across shards.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SourcePower {
     /// Signal strength (`0..=255`).
     pub power: u8,
@@ -2923,6 +2986,7 @@ impl Show for SourcePower {
 /// Typed bounded-capacity error returned when a [`LatticeTable`] cannot admit a new distinct key
 /// (Rule 18 `bounded-progress`, Rule 3 `no-fallback`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct TableFull {
     /// Compile-time capacity of the full table.
     pub capacity: usize,
@@ -3070,6 +3134,7 @@ impl<K: Eq, V: Eq, const CAP: usize> Eq for LatticeTable<K, V, CAP> {}
 /// Typed error returned when intra-tick BSP superstep convergence hits its hop bound (Rule 18
 /// `bounded-progress`, Rule 19 `errors-name-the-thing`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SuperstepBudgetExceeded {
     /// Simulation tick whose intra-tick hop budget was exhausted.
     pub tick: u64,
@@ -3094,6 +3159,7 @@ impl Show for SuperstepBudgetExceeded {
 /// `tick` so cyclic or pathological cross-shard cascades terminate with a typed
 /// [`SuperstepBudgetExceeded`] error instead of spinning forever.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SuperstepClock {
     /// Monotonic simulation tick counter.
     pub tick: u64,
@@ -4622,6 +4688,7 @@ fn deadline_to_ms(deadline: Deadline) -> u64 {
 
 /// Cooperative reason why an [`ActorScope`] or scoped child actor is shutting down.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ScopeShutdownReason {
     /// Lexical scope body returned normally and is draining its scoped children.
     ScopeExit,
@@ -4658,6 +4725,7 @@ pub struct ActorScopeOpts {
 
 /// Deterministic teardown summary produced when a lexical [`ActorScope`] closes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ActorScopeReport {
     /// Total child actors spawned directly within this scope.
     pub spawned: usize,
@@ -5086,7 +5154,7 @@ mod tests {
         ActorScopeOpts, ActorScopeOutcome, ActorScopeReport, Actors, ConnHandle, DueBatch,
         DueTimer, EventBatch, EventQueue, ExitReason, HandoffTicket, HibernateReq, HotSafepoint,
         HotSwapInfo, Inbox, Join, KillReq, LatticeEntry, LatticeMap, LatticeTable, MaxU8,
-        MonitorId, MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
+        MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
         ReplyError, ReplyOnce, ReplySlot, RestartDecision, RestartPolicy,
         SIM_DEFAULT_SLICE_RAM_BYTES, ScopeShutdownReason, SendReq, SimActorRuntime, SourcePower,
         SpawnReq, StopReq, SuperstepBudget, SuperstepBudgetExceeded, SuperstepClock,
@@ -5095,24 +5163,12 @@ mod tests {
         hot_safepoint, scope, scope_with_drain, wait_any2, wait_any3, wait_batch,
     };
 
-    macro_rules! debug_via_show {
-        ($($name:ident $(<$param:ident>)?),+ $(,)?) => {
-            $(
-                impl $(<$param>)? fmt::Debug for $name $(<$param>)? {
-                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        fmt::Display::fmt(&blaze_text::Shown(self), f)
-                    }
-                }
-            )+
-        };
+    // Deriving Debug here would unnecessarily require M: Debug.
+    impl<M> fmt::Debug for ActorRef<M> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
     }
-
-    debug_via_show!(
-        ActorId, ActorRef<M>, ConnHandle, ActorError, TcpError, WaitError, HotSwapInfo,
-        ExitReason, ActorExit, MonitorId, RestartPolicy, RestartDecision, ActorLifecycle,
-        ReplyError, MaxU8, SourcePower, TableFull, SuperstepBudgetExceeded, SuperstepClock,
-        ScopeShutdownReason, ActorScopeReport,
-    );
 
     impl<M> fmt::Debug for Inbox<M> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

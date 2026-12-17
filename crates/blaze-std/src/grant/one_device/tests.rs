@@ -115,7 +115,7 @@ fn takes_camera(_cx: &Cx, camera: Camera) -> Status {
 static CAMERA_ORDINARY: Manifest = Manifest::new(&[Param::of::<Camera>("camera")]);
 
 /// An ordinary start (no spec on file descriptor 3) with no grant gives the process's camera
-/// whole, as a `whole!` capability's would. Control: the same start on a world that offers no
+/// whole, like any whole capability. Control: the same start on a world that offers no
 /// camera is refused by name. Its device grant narrows on such a start too, which is
 /// a_device_grant_reaches_that_device_only's check (the launcher reads the grant either way).
 /// Expected: `test grant::one_device::tests::an_ordinary_start_takes_the_process_s_device ... ok`.
@@ -153,7 +153,7 @@ fn takes_gpu(_cx: &Cx, gpu: Gpu) -> Status {
     Status(10)
 }
 
-/// A `Gpu` is granted whole (`whole!`), and the simulation has no device, so a granted `gpu`
+/// A `Gpu` is granted whole, and the simulation has no device, so a granted `gpu`
 /// is refused by name there; with no grant the refusal says so instead (the control: the first
 /// refusal is the device's, not the grant's).
 /// Expected: `test grant::one_device::tests::a_gpu_is_granted_whole_and_the_simulation_has_none ... ok`.

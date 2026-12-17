@@ -361,47 +361,62 @@ impl Bluetooth {
     }
 }
 
-/// A capability over devices that are read from and written to as bytes, narrowed to one.
-macro_rules! byte_device {
-    ($(#[$doc:meta])* $name:ident, $kind:expr) => {
-        $(#[$doc])*
-        #[derive(Clone)]
-        pub struct $name {
-            io: Io,
-            allowed: Allowed<DeviceName>,
-        }
-
-        impl $name {
-            pub(crate) fn new(io: Io) -> $name {
-                $name { io, allowed: Allowed::Any }
-            }
-
-            /// Only the device `device`, if this reaches it already.
-            pub fn only(&self, device: &DeviceName) -> $name {
-                $name { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
-            }
-
-            /// What the device `device` sent, added to `into`; how many bytes.
-            pub fn read(&self, cx: &Cx, device: &DeviceName, into: &mut Bytes<'_>) -> Result<usize, DeviceError> {
-                read(&self.io, cx, stringify!($name), $kind, &self.allowed, device, into)
-            }
-
-            /// All of `bytes` written to the device `device`, or an error: never a part said
-            /// written.
-            pub fn write_all(&self, cx: &Cx, device: &DeviceName, bytes: &[u8]) -> Result<(), DeviceError> {
-                write(&self.io, cx, stringify!($name), $kind, &self.allowed, device, bytes)
-            }
-        }
-    };
+/// USB devices: from [`Io::usb`]. Narrowed to a device.
+#[derive(Clone)]
+pub struct Usb {
+    io: Io,
+    allowed: Allowed<DeviceName>,
 }
 
-byte_device! {
-    /// USB devices: from [`Io::usb`]. Narrowed to a device.
-    Usb, DeviceKind::Usb
+impl Usb {
+    pub(crate) fn new(io: Io) -> Self {
+        Self { io, allowed: Allowed::Any }
+    }
+
+    /// Only the device `device`, if this reaches it already.
+    pub fn only(&self, device: &DeviceName) -> Self {
+        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+    }
+
+    /// What the device `device` sent, added to `into`; how many bytes.
+    pub fn read(&self, cx: &Cx, device: &DeviceName, into: &mut Bytes<'_>) -> Result<usize, DeviceError> {
+        read(&self.io, cx, "Usb", DeviceKind::Usb, &self.allowed, device, into)
+    }
+
+    /// All of `bytes` written to the device `device`, or an error: never a part said
+    /// written.
+    pub fn write_all(&self, cx: &Cx, device: &DeviceName, bytes: &[u8]) -> Result<(), DeviceError> {
+        write(&self.io, cx, "Usb", DeviceKind::Usb, &self.allowed, device, bytes)
+    }
 }
-byte_device! {
-    /// Serial ports: from [`Io::serial`]. Narrowed to a device.
-    Serial, DeviceKind::Serial
+
+/// Serial ports: from [`Io::serial`]. Narrowed to a device.
+#[derive(Clone)]
+pub struct Serial {
+    io: Io,
+    allowed: Allowed<DeviceName>,
+}
+
+impl Serial {
+    pub(crate) fn new(io: Io) -> Self {
+        Self { io, allowed: Allowed::Any }
+    }
+
+    /// Only the device `device`, if this reaches it already.
+    pub fn only(&self, device: &DeviceName) -> Self {
+        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+    }
+
+    /// What the device `device` sent, added to `into`; how many bytes.
+    pub fn read(&self, cx: &Cx, device: &DeviceName, into: &mut Bytes<'_>) -> Result<usize, DeviceError> {
+        read(&self.io, cx, "Serial", DeviceKind::Serial, &self.allowed, device, into)
+    }
+
+    /// All of `bytes` written to the device `device`, or an error: never a part said
+    /// written.
+    pub fn write_all(&self, cx: &Cx, device: &DeviceName, bytes: &[u8]) -> Result<(), DeviceError> {
+        write(&self.io, cx, "Serial", DeviceKind::Serial, &self.allowed, device, bytes)
+    }
 }
 
 /// The clipboard: from [`Io::clipboard`]. Narrowed to reading or to writing.

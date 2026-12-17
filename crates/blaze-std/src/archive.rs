@@ -169,24 +169,6 @@ impl core::error::Error for ArchiveError {}
 // Little-endian unaligned wire primitives (align = 1, zero `as` casts)
 // ---------------------------------------------------------------------------
 
-macro_rules! write_le {
-    ($native:ty, $archived:ty) => {
-        impl ArchiveWrite for $native {
-            type Archived = $archived;
-
-            #[inline]
-            fn write_archive(
-                &self,
-                writer: &mut ArchiveWriter,
-                pos: usize,
-            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-                let _ = alloc;
-                writer.patch_bytes(pos, &self.to_le_bytes())
-            }
-        }
-    };
-}
-
 macro_rules! define_le_int {
     ($name:ident, $native:ty, $size:expr, $doc:expr) => {
         #[doc = $doc]
@@ -267,8 +249,32 @@ macro_rules! define_le_int {
             }
         }
 
-        write_le!($name, $name);
-        write_le!($native, $name);
+        impl ArchiveWrite for $name {
+            type Archived = Self;
+
+            #[inline]
+            fn write_archive(
+                &self,
+                writer: &mut ArchiveWriter,
+                pos: usize,
+            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+                let _ = alloc;
+                writer.patch_bytes(pos, &self.0)
+            }
+        }
+
+        impl ArchiveWrite for $native {
+            type Archived = $name;
+
+            #[inline]
+            fn write_archive(
+                &self,
+                writer: &mut ArchiveWriter,
+                pos: usize,
+            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+                $name::from_native(*self).write_archive(writer, pos)
+            }
+        }
 
         impl ArchiveDecode for $name {
             type Owned = $native;
@@ -739,53 +745,46 @@ pub trait ArchiveDecode: ArchiveValidate {
 // Primitive and relative-pointer trait impls
 // ---------------------------------------------------------------------------
 
-macro_rules! archive_byte_int {
-    ($byte:ty) => {
-        impl ArchiveValidate for $byte {
-            const WIRE_SIZE: usize = 1;
-            const WIRE_ALIGN: usize = 1;
-            const IS_POD: bool = true;
-
-            #[inline]
-            fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
-                ctx.check_in_bounds(pos, 1)
-            }
-
-            #[inline]
-            fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
-                let raw = bytes.get(pos).copied().ok_or(ArchiveError::Truncated {
-                    needed: pos.saturating_add(1),
-                    available: bytes.len(),
-                })?;
-                Ok(Self::from_le_bytes([raw]))
-            }
-        }
-
-        write_le!($byte, $byte);
-    };
+// A byte is its own archived and materialized type. Only the integer
+// representations can skip validation of individual elements in a slice.
+trait WireByte: Copy {
+    const ALL_BITS_VALID: bool;
+    fn encode(self) -> u8;
+    fn decode(raw: u8, pos: usize) -> Result<Self, ArchiveError>;
 }
 
-archive_byte_int!(u8);
-archive_byte_int!(i8);
+impl WireByte for u8 {
+    const ALL_BITS_VALID: bool = true;
 
-impl ArchiveValidate for bool {
-    const WIRE_SIZE: usize = 1;
-    const WIRE_ALIGN: usize = 1;
-    const IS_POD: bool = false;
-
-    #[inline]
-    fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
-        ctx.check_in_bounds(pos, 1)?;
-        let raw = u8::read_at(ctx.bytes(), pos)?;
-        if raw > 1 {
-            return Err(ArchiveError::InvalidBool { offset: pos, raw });
-        }
-        Ok(())
+    fn encode(self) -> u8 {
+        self
     }
 
-    #[inline]
-    fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
-        let raw = u8::read_at(bytes, pos)?;
+    fn decode(raw: u8, _: usize) -> Result<Self, ArchiveError> {
+        Ok(raw)
+    }
+}
+
+impl WireByte for i8 {
+    const ALL_BITS_VALID: bool = true;
+
+    fn encode(self) -> u8 {
+        u8::from_le_bytes(self.to_le_bytes())
+    }
+
+    fn decode(raw: u8, _: usize) -> Result<Self, ArchiveError> {
+        Ok(Self::from_le_bytes([raw]))
+    }
+}
+
+impl WireByte for bool {
+    const ALL_BITS_VALID: bool = false;
+
+    fn encode(self) -> u8 {
+        u8::from(self)
+    }
+
+    fn decode(raw: u8, pos: usize) -> Result<Self, ArchiveError> {
         match raw {
             0 => Ok(false),
             1 => Ok(true),
@@ -794,8 +793,31 @@ impl ArchiveValidate for bool {
     }
 }
 
-impl ArchiveWrite for bool {
-    type Archived = bool;
+impl<T: WireByte> ArchiveValidate for T {
+    const WIRE_SIZE: usize = 1;
+    const IS_POD: bool = T::ALL_BITS_VALID;
+
+    #[inline]
+    fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
+        ctx.check_in_bounds(pos, 1)?;
+        if !T::ALL_BITS_VALID {
+            Self::read_at(ctx.bytes(), pos)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
+        let raw = bytes.get(pos).copied().ok_or(ArchiveError::Truncated {
+            needed: pos.saturating_add(1),
+            available: bytes.len(),
+        })?;
+        T::decode(raw, pos)
+    }
+}
+
+impl<T: WireByte> ArchiveWrite for T {
+    type Archived = Self;
 
     #[inline]
     fn write_archive(
@@ -804,28 +826,20 @@ impl ArchiveWrite for bool {
         pos: usize,
     ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
         let _ = alloc;
-        writer.patch_bytes(pos, &[u8::from(*self)])
+        writer.patch_bytes(pos, &[self.encode()])
     }
 }
 
-macro_rules! decode_byte {
-    ($byte:ty) => {
-        impl ArchiveDecode for $byte {
-            type Owned = $byte;
+impl<T: WireByte> ArchiveDecode for T {
+    type Owned = Self;
 
-            #[inline]
-            fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
-            using alloc: Alloc<'_> {
-                let _ = alloc;
-                Self::read_at(bytes, pos)
-            }
-        }
-    };
+    #[inline]
+    fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
+    using alloc: Alloc<'_> {
+        let _ = alloc;
+        Self::read_at(bytes, pos)
+    }
 }
-
-decode_byte!(u8);
-decode_byte!(i8);
-decode_byte!(bool);
 
 impl<T: ArchiveValidate> ArchiveValidate for RelPtr<T> {
     const WIRE_SIZE: usize = 4;

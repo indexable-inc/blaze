@@ -126,8 +126,80 @@ impl TryFrom<&str> for VarName {
     }
 }
 
+/// A borrowed, compile-time- or runtime-validated environment variable name (non-empty,
+/// no `=`, no NUL). Macro-free replacement for [`crate::var!`]:
+/// `const HOME: EnvVar<'static> = EnvVar::const_new("HOME");`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EnvVar<'a>(&'a str);
+
+impl<'a> EnvVar<'a> {
+    /// Validates `raw` at compile time or runtime without allocating.
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn try_new(raw: &'a str) -> Result<Self, VarNameWhy> {
+        match refused(raw) {
+            None => Ok(Self(raw)),
+            Some(why) => Err(why),
+        }
+    }
+
+    /// Macro-free compile-time constructor for literal environment variable names, replacing
+    /// `bstd::var!`. Panics at const-evaluation time if `raw` is empty or contains `=` or NUL.
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    #[track_caller]
+    pub const fn const_new(raw: &'a str) -> Self {
+        check_literal(raw);
+        Self(raw)
+    }
+
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+
+    /// Converts this validated borrowed name into an owned [`VarName`] without re-validating.
+    #[blaze::pure(trusted = "Arc::from allocates an immutable Arc<str> for a pre-validated name")]
+    #[blaze::nonblocking]
+    pub fn to_var_name(&self) -> VarName {
+        VarName(Arc::from(self.0))
+    }
+}
+
+impl AsRef<str> for EnvVar<'_> {
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
+impl fmt::Display for EnvVar<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl fmt::Debug for EnvVar<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EnvVar({:?})", self.0)
+    }
+}
+
+impl From<EnvVar<'_>> for VarName {
+    fn from(var: EnvVar<'_>) -> VarName {
+        var.to_var_name()
+    }
+}
+
 /// A [`VarName`] from a string literal, checked as the crate compiles: `var!("HOME")`. A bad
 /// literal (`var!("A=B")`) is a compile error saying why.
+///
+/// Prefer the macro-free `const fn` [`EnvVar::const_new`] (with [`EnvVar::to_var_name`]).
+/// Retained temporarily for external callers in `harness-ghostty-config` and
+/// `blaze-bstd-convert` until migrated in the cross-crate cleanup pass.
 #[macro_export]
 macro_rules! var {
     ($raw:literal) => {{
@@ -568,5 +640,21 @@ mod tests {
         assert!(matches!(env_of(&[]).temp_dir(), Ok(None)), "unset is said, not replaced by /tmp");
         assert!(matches!(env_of(&[("TMPDIR", "tmp")]).temp_dir(), Err(TempDirError::NotRooted(_))));
         assert!(matches!(set.only(&[name("HOME")]).temp_dir(), Err(TempDirError::NotAllowed)));
+    }
+
+    #[test]
+    fn env_var_const_new_validates_at_compile_time() {
+        const HOME: EnvVar<'static> = EnvVar::const_new("HOME");
+        const EMPTY: Result<EnvVar<'static>, VarNameWhy> = EnvVar::try_new("");
+        const EQUALS: Result<EnvVar<'static>, VarNameWhy> = EnvVar::try_new("A=B");
+        const NUL: Result<EnvVar<'static>, VarNameWhy> = EnvVar::try_new("A\0B");
+        assert_eq!(HOME.as_str(), "HOME");
+        assert_eq!(EMPTY, Err(VarNameWhy::Empty));
+        assert_eq!(EQUALS, Err(VarNameWhy::Equals));
+        assert_eq!(NUL, Err(VarNameWhy::Nul));
+        let owned: VarName = HOME.into();
+        assert_eq!(owned.as_str(), "HOME");
+        let env = env_of(&[("HOME", "/home/b")]);
+        assert_eq!(env.get(&HOME.to_var_name()).ok().flatten(), Some("/home/b"));
     }
 }

@@ -81,76 +81,73 @@ pub const fn narrows_to_device(capability: &str) -> bool {
     false
 }
 
-/// A capability a grant narrows to one device: how it is had whole from its world, and its own
-/// narrowing.
-trait OneDevice: Sized {
-    /// Its root capability's name, in [`ONE_DEVICE`].
-    const CAPABILITY: &'static str;
-
-    /// The capability whole, from the grant's world.
-    fn whole(io: &crate::io::Io) -> Result<Self, crate::io::Missing>;
-
-    /// The capability narrowed to `device`.
-    fn only(&self, device: &DeviceName) -> Self;
-}
-
-/// The one making of every [`OneDevice`] grant: the whole grant gives it whole, the device grant
-/// gives its `only(device)`; a grant of another capability is the wrong kind.
-fn grant_one<T: OneDevice>(from: &Granting<'_>) -> Result<T, Want> {
-    // An ordinary start with no grant of it: the process's capability whole, as `whole!` gives
-    // (coordinator's decision 1). A grant it does carry (`--grant mic=device:<name>`, or the
-    // attribute's default) is read below, so a device grant narrows there too.
+/// A grant without a device gives the capability whole. Apply any explicit
+/// device selection even on ordinary starts (including attribute defaults).
+fn grant_one<T: Grant>(
+    from: &Granting<'_>,
+    whole: impl FnOnce(&crate::io::Io) -> Result<T, crate::io::Missing>,
+    only: impl FnOnce(&T, &DeviceName) -> T,
+) -> Result<T, Want> {
     if from.started() == super::Started::Ordinary && from.granted().is_none() {
-        return T::whole(from.process()).map_err(Want::NotOffered);
+        return whole(from.process()).map_err(Want::NotOffered);
     }
     let (scope, io) = from.scope("whole")?;
     let Scope::Whole { capability, device } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
-    if capability.as_str() != T::CAPABILITY {
+    if !matches!(T::KIND, Kind::Whole(name) if capability.as_str() == name) {
         return Err(Want::WrongKind { given: scope.kind_name() });
     }
-    let whole = T::whole(io).map_err(Want::NotOffered)?;
-    let Some(device) = device else { return Ok(whole) };
-    // The spec's reader checked the name; a name it let through and this refuses is said, not
-    // dropped.
-    let device = DeviceName::new(device.as_str()).map_err(|why| {
-        let mut said = blaze_own::String::new_in(from.alloc());
-        blaze_text::PutDisplay::put_display(&mut said, &why);
-        Want::Failed(said)
-    })?;
-    Ok(whole.only(&device))
+    let cap = whole(io).map_err(Want::NotOffered)?;
+    let Some(device) = device else { return Ok(cap) };
+    let device = DeviceName::new(device.as_str()).map_err(|why| from.failed(&why))?;
+    Ok(only(&cap, &device))
 }
 
-macro_rules! one_device {
-    ($($ty:ty => $name:literal, |$io:ident| $whole:expr;)*) => {$(
-        impl OneDevice for $ty {
-            const CAPABILITY: &'static str = $name;
+impl Grant for AudioOut {
+    const KIND: Kind = Kind::Whole("audio");
 
-            fn whole($io: &crate::io::Io) -> Result<$ty, crate::io::Missing> {
-                $whole
-            }
-
-            fn only(&self, device: &DeviceName) -> $ty {
-                <$ty>::only(self, device)
-            }
-        }
-
-        impl Grant for $ty {
-            const KIND: Kind = Kind::Whole($name);
-
-            fn grant(from: &Granting<'_>) -> Result<$ty, Want> {
-                grant_one::<$ty>(from)
-            }
-        }
-    )*};
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        grant_one(from, |io| io.need_audio().map(|audio| audio.out()), Self::only)
+    }
 }
 
-one_device! {
-    AudioOut => "audio", |io| io.need_audio().map(|audio| audio.out());
-    AudioIn => "audio_in", |io| io.need_audio().and_then(|audio| audio.need_input());
-    Camera => "camera", |io| io.need_camera();
-    Bluetooth => "bluetooth", |io| io.need_bluetooth();
-    Usb => "usb", |io| io.need_usb();
-    Serial => "serial", |io| io.need_serial();
+impl Grant for AudioIn {
+    const KIND: Kind = Kind::Whole("audio_in");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        grant_one(from, |io| io.need_audio().and_then(|audio| audio.need_input()), Self::only)
+    }
+}
+
+impl Grant for Camera {
+    const KIND: Kind = Kind::Whole("camera");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        grant_one(from, crate::io::Io::need_camera, Self::only)
+    }
+}
+
+impl Grant for Bluetooth {
+    const KIND: Kind = Kind::Whole("bluetooth");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        grant_one(from, crate::io::Io::need_bluetooth, Self::only)
+    }
+}
+
+impl Grant for Usb {
+    const KIND: Kind = Kind::Whole("usb");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        grant_one(from, crate::io::Io::need_usb, Self::only)
+    }
+}
+
+impl Grant for Serial {
+    const KIND: Kind = Kind::Whole("serial");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        grant_one(from, crate::io::Io::need_serial, Self::only)
+    }
 }
 
 #[cfg(test)]

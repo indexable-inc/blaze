@@ -6,9 +6,9 @@
 //! [`Net`] instead (`--grant api=host:443`, or the attribute's default).
 //!
 //! `Network` is not a `Net`: it opens no connection itself, so nothing below the entry reaches
-//! an endpoint nobody narrowed to. It is a whole capability (grant.rs `whole!`, by the offer's
-//! name `net` in `Offers::NAMES`, as every whole capability is): filled from the process's own world on an ordinary start, and by
-//! `--grant <name>=whole` on a run spec.
+//! an endpoint nobody narrowed to. Its whole grant uses the offer name `net` in
+//! `Offers::NAMES`. Ordinary starts use the process's world and run specs require
+//! `--grant <name>=whole`.
 
 use crate::{
     io::{Io, Missing},
@@ -34,7 +34,7 @@ impl Network {
 
 impl Io {
     /// The whole network of this world, or what it does not offer: the one way a `Network` is
-    /// made (its grant, grant.rs `whole!`, calls it).
+    /// made by its grant.
     pub fn need_network(&self) -> Result<Network, Missing> {
         self.need_net().map(|net| Network { net })
     }
@@ -60,9 +60,8 @@ mod tests {
 
     /// An ordinary start (no run spec: a person typed the command) fills a whole capability
     /// from the process's own world (coordinator's decision 1, 2026-11-16); a spec start that
-    /// grants nothing is refused before `main`. Without the `Started::Ordinary` arm in
-    /// grant.rs `whole!` the first assertion fails (`web` has no grant). Passes as
-    /// `network::tests::an_ordinary_start_fills_the_whole_network ... ok`.
+    /// grants nothing is refused before `main`. Without the ordinary case in
+    /// `Granting::whole` the first assertion fails because `web` has no grant.
     #[test]
     fn an_ordinary_start_fills_the_whole_network() {
         let alloc = blaze_own::testing::heap().shared();

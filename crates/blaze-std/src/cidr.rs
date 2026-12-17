@@ -126,141 +126,12 @@ fn parse_prefix_len(s: &str, max: u8) -> Result<u8, CidrError> {
     Ok(prefix)
 }
 
-macro_rules! network_impl {
-    ($net:ident, $addr:ident, $word:ident, $width:ident, $mask:ident, $convert:ident) => {
-        impl $net {
-            /// Construct a canonical network, masking host bits to zero.
-            #[inline]
-            pub const fn new(addr: $addr, prefix: u8) -> Result<Self, CidrError> {
-                if prefix > $width {
-                    return Err(CidrError::PrefixTooLong { prefix, max: $width });
-                }
-                let raw = $word::from_be_bytes(addr.octets());
-                Ok(Self { addr: raw & $mask(prefix), prefix })
-            }
-
-            /// Construct a network, refusing addresses with non-zero host bits.
-            #[inline]
-            pub const fn new_strict(addr: $addr, prefix: u8) -> Result<Self, CidrError> {
-                if prefix > $width {
-                    return Err(CidrError::PrefixTooLong { prefix, max: $width });
-                }
-                let raw = $word::from_be_bytes(addr.octets());
-                let masked = raw & $mask(prefix);
-                if raw != masked {
-                    return Err(CidrError::NonZeroHostBits);
-                }
-                Ok(Self { addr: masked, prefix })
-            }
-
-            /// Strictly parse `address/len`, canonicalizing host bits to zero.
-            pub fn parse(s: &str) -> Result<Self, CidrError> {
-                let Some((addr_part, prefix_part)) = s.split_once('/') else {
-                    return Err(CidrError::MissingSlash);
-                };
-                let Ok(addr) = $addr::from_str(addr_part) else {
-                    return Err(CidrError::InvalidAddress);
-                };
-                let prefix = parse_prefix_len(prefix_part, $width)?;
-                Self::new(addr, prefix)
-            }
-
-            /// Strictly parse `address/len`, refusing any non-zero host bits.
-            pub fn parse_strict(s: &str) -> Result<Self, CidrError> {
-                let Some((addr_part, prefix_part)) = s.split_once('/') else {
-                    return Err(CidrError::MissingSlash);
-                };
-                let Ok(addr) = $addr::from_str(addr_part) else {
-                    return Err(CidrError::InvalidAddress);
-                };
-                let prefix = parse_prefix_len(prefix_part, $width)?;
-                Self::new_strict(addr, prefix)
-            }
-
-            /// Canonical network address (first address in the block).
-            #[inline]
-            #[must_use]
-            pub const fn network(self) -> $addr {
-                $convert(self.addr)
-            }
-
-            /// Subnet mask corresponding to `prefix_len`.
-            #[inline]
-            #[must_use]
-            pub const fn netmask(self) -> $addr {
-                $convert($mask(self.prefix))
-            }
-
-            /// Prefix length in bits.
-            #[inline]
-            #[must_use]
-            pub const fn prefix_len(self) -> u8 {
-                self.prefix
-            }
-
-            /// Return `true` if `ip` belongs to this prefix.
-            #[inline]
-            #[must_use]
-            pub const fn contains_ip(self, ip: $addr) -> bool {
-                ($word::from_be_bytes(ip.octets()) & $mask(self.prefix)) == self.addr
-            }
-
-            /// Return `true` if `other` is equal to or a subnet of `self`.
-            #[inline]
-            #[must_use]
-            pub const fn contains_net(self, other: Self) -> bool {
-                self.prefix <= other.prefix && (other.addr & $mask(self.prefix)) == self.addr
-            }
-
-            /// Return `true` if `self` and `other` share at least one address.
-            #[inline]
-            #[must_use]
-            pub const fn overlaps(self, other: Self) -> bool {
-                self.contains_net(other) || other.contains_net(self)
-            }
-
-            /// Immediate parent prefix (`prefix - 1`), or `None` for a zero-length prefix.
-            #[inline]
-            #[must_use]
-            pub const fn supernet(self) -> Option<Self> {
-                if self.prefix == 0 {
-                    return None;
-                }
-                let next_prefix = self.prefix - 1;
-                Some(Self { addr: self.addr & $mask(next_prefix), prefix: next_prefix })
-            }
-
-            /// Split into the two immediate child subnets (`prefix + 1`), or `None` for a single address.
-            #[inline]
-            #[must_use]
-            pub const fn subnets(self) -> Option<(Self, Self)> {
-                if self.prefix >= $width {
-                    return None;
-                }
-                let next_prefix = self.prefix + 1;
-                let bit: $word = 1 << ($width - next_prefix);
-                Some((
-                    Self { addr: self.addr, prefix: next_prefix },
-                    Self { addr: self.addr | bit, prefix: next_prefix },
-                ))
-            }
-        }
-
-        impl fmt::Display for $net {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}/{}", self.network(), self.prefix)
-            }
-        }
-
-        impl FromStr for $net {
-            type Err = CidrError;
-
-            #[inline]
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Self::parse(s)
-            }
-        }
+fn parse_network<A: FromStr>(s: &str, width: u8) -> Result<(A, u8), CidrError> {
+    let (addr, prefix) = s.split_once('/').ok_or(CidrError::MissingSlash)?;
+    let Ok(addr) = A::from_str(addr) else {
+        return Err(CidrError::InvalidAddress);
     };
+    Ok((addr, parse_prefix_len(prefix, width)?))
 }
 
 /// Canonical IPv4 CIDR network block (host bits are always masked to zero).
@@ -270,9 +141,115 @@ pub struct Ipv4Net {
     prefix: u8,
 }
 
-network_impl!(Ipv4Net, Ipv4Addr, u32, IPV4_BITS, v4_mask, u32_to_ipv4);
+impl fmt::Display for Ipv4Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network(), self.prefix)
+    }
+}
+
+impl FromStr for Ipv4Net {
+    type Err = CidrError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
 
 impl Ipv4Net {
+    /// Construct a canonical network, masking host bits to zero.
+    #[inline]
+    pub const fn new(addr: Ipv4Addr, prefix: u8) -> Result<Self, CidrError> {
+        if prefix > IPV4_BITS {
+            return Err(CidrError::PrefixTooLong { prefix, max: IPV4_BITS });
+        }
+        Ok(Self { addr: u32::from_be_bytes(addr.octets()) & v4_mask(prefix), prefix })
+    }
+
+    /// Construct a network, refusing addresses with non-zero host bits.
+    #[inline]
+    pub const fn new_strict(addr: Ipv4Addr, prefix: u8) -> Result<Self, CidrError> {
+        match Self::new(addr, prefix) {
+            Ok(net) if net.addr != u32::from_be_bytes(addr.octets()) => Err(CidrError::NonZeroHostBits),
+            Ok(net) => Ok(net),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Parse `address/len`, canonicalizing host bits to zero.
+    pub fn parse(s: &str) -> Result<Self, CidrError> {
+        let (addr, prefix) = parse_network(s, IPV4_BITS)?;
+        Self::new(addr, prefix)
+    }
+
+    /// Parse `address/len`, refusing any non-zero host bits.
+    pub fn parse_strict(s: &str) -> Result<Self, CidrError> {
+        let (addr, prefix) = parse_network(s, IPV4_BITS)?;
+        Self::new_strict(addr, prefix)
+    }
+
+    /// Canonical network address (first address in the block).
+    #[inline]
+    #[must_use]
+    pub const fn network(self) -> Ipv4Addr { u32_to_ipv4(self.addr) }
+
+    /// Subnet mask corresponding to `prefix_len`.
+    #[inline]
+    #[must_use]
+    pub const fn netmask(self) -> Ipv4Addr { u32_to_ipv4(v4_mask(self.prefix)) }
+
+    /// Prefix length in bits.
+    #[inline]
+    #[must_use]
+    pub const fn prefix_len(self) -> u8 { self.prefix }
+
+    /// Return `true` if `ip` belongs to this prefix.
+    #[inline]
+    #[must_use]
+    pub const fn contains_ip(self, ip: Ipv4Addr) -> bool {
+        (u32::from_be_bytes(ip.octets()) & v4_mask(self.prefix)) == self.addr
+    }
+
+    /// Return `true` if `other` is equal to or a subnet of `self`.
+    #[inline]
+    #[must_use]
+    pub const fn contains_net(self, other: Self) -> bool {
+        self.prefix <= other.prefix && (other.addr & v4_mask(self.prefix)) == self.addr
+    }
+
+    /// Return `true` if `self` and `other` share at least one address.
+    #[inline]
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.contains_net(other) || other.contains_net(self)
+    }
+
+    /// Immediate parent prefix (`prefix - 1`), or `None` for a zero-length prefix.
+    #[inline]
+    #[must_use]
+    pub const fn supernet(self) -> Option<Self> {
+        if self.prefix == 0 {
+            return None;
+        }
+        let next_prefix = self.prefix - 1;
+        Some(Self { addr: self.addr & v4_mask(next_prefix), prefix: next_prefix })
+    }
+
+    /// Split into the two immediate child subnets (`prefix + 1`), or `None` for a single address.
+    #[inline]
+    #[must_use]
+    pub const fn subnets(self) -> Option<(Self, Self)> {
+        if self.prefix >= IPV4_BITS {
+            return None;
+        }
+        let next_prefix = self.prefix + 1;
+        let bit: u32 = 1 << (IPV4_BITS - next_prefix);
+        Some((
+            Self { addr: self.addr, prefix: next_prefix },
+            Self { addr: self.addr | bit, prefix: next_prefix },
+        ))
+    }
+
     /// Broadcast address (last address in the block).
     #[inline]
     #[must_use]
@@ -295,9 +272,115 @@ pub struct Ipv6Net {
     prefix: u8,
 }
 
-network_impl!(Ipv6Net, Ipv6Addr, u128, IPV6_BITS, v6_mask, u128_to_ipv6);
+impl fmt::Display for Ipv6Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network(), self.prefix)
+    }
+}
+
+impl FromStr for Ipv6Net {
+    type Err = CidrError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
 
 impl Ipv6Net {
+    /// Construct a canonical network, masking host bits to zero.
+    #[inline]
+    pub const fn new(addr: Ipv6Addr, prefix: u8) -> Result<Self, CidrError> {
+        if prefix > IPV6_BITS {
+            return Err(CidrError::PrefixTooLong { prefix, max: IPV6_BITS });
+        }
+        Ok(Self { addr: u128::from_be_bytes(addr.octets()) & v6_mask(prefix), prefix })
+    }
+
+    /// Construct a network, refusing addresses with non-zero host bits.
+    #[inline]
+    pub const fn new_strict(addr: Ipv6Addr, prefix: u8) -> Result<Self, CidrError> {
+        match Self::new(addr, prefix) {
+            Ok(net) if net.addr != u128::from_be_bytes(addr.octets()) => Err(CidrError::NonZeroHostBits),
+            Ok(net) => Ok(net),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Parse `address/len`, canonicalizing host bits to zero.
+    pub fn parse(s: &str) -> Result<Self, CidrError> {
+        let (addr, prefix) = parse_network(s, IPV6_BITS)?;
+        Self::new(addr, prefix)
+    }
+
+    /// Parse `address/len`, refusing any non-zero host bits.
+    pub fn parse_strict(s: &str) -> Result<Self, CidrError> {
+        let (addr, prefix) = parse_network(s, IPV6_BITS)?;
+        Self::new_strict(addr, prefix)
+    }
+
+    /// Canonical network address (first address in the block).
+    #[inline]
+    #[must_use]
+    pub const fn network(self) -> Ipv6Addr { u128_to_ipv6(self.addr) }
+
+    /// Subnet mask corresponding to `prefix_len`.
+    #[inline]
+    #[must_use]
+    pub const fn netmask(self) -> Ipv6Addr { u128_to_ipv6(v6_mask(self.prefix)) }
+
+    /// Prefix length in bits.
+    #[inline]
+    #[must_use]
+    pub const fn prefix_len(self) -> u8 { self.prefix }
+
+    /// Return `true` if `ip` belongs to this prefix.
+    #[inline]
+    #[must_use]
+    pub const fn contains_ip(self, ip: Ipv6Addr) -> bool {
+        (u128::from_be_bytes(ip.octets()) & v6_mask(self.prefix)) == self.addr
+    }
+
+    /// Return `true` if `other` is equal to or a subnet of `self`.
+    #[inline]
+    #[must_use]
+    pub const fn contains_net(self, other: Self) -> bool {
+        self.prefix <= other.prefix && (other.addr & v6_mask(self.prefix)) == self.addr
+    }
+
+    /// Return `true` if `self` and `other` share at least one address.
+    #[inline]
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.contains_net(other) || other.contains_net(self)
+    }
+
+    /// Immediate parent prefix (`prefix - 1`), or `None` for a zero-length prefix.
+    #[inline]
+    #[must_use]
+    pub const fn supernet(self) -> Option<Self> {
+        if self.prefix == 0 {
+            return None;
+        }
+        let next_prefix = self.prefix - 1;
+        Some(Self { addr: self.addr & v6_mask(next_prefix), prefix: next_prefix })
+    }
+
+    /// Split into the two immediate child subnets (`prefix + 1`), or `None` for a single address.
+    #[inline]
+    #[must_use]
+    pub const fn subnets(self) -> Option<(Self, Self)> {
+        if self.prefix >= IPV6_BITS {
+            return None;
+        }
+        let next_prefix = self.prefix + 1;
+        let bit: u128 = 1 << (IPV6_BITS - next_prefix);
+        Some((
+            Self { addr: self.addr, prefix: next_prefix },
+            Self { addr: self.addr | bit, prefix: next_prefix },
+        ))
+    }
+
     /// Total number of IPv6 addresses in this prefix (saturating at `u128::MAX` for `::/0`).
     #[inline]
     #[must_use]
@@ -688,8 +771,8 @@ impl<V, A: Allocator> PrefixMap<V, A> {
     /// Insert or replace `value` for `net`, returning the previous value if `net` was present.
     pub fn insert(&mut self, net: IpNet, value: V) -> Result<Option<V>, AllocFailure> {
         let prev = match net {
-            IpNet::V4(v4) => insert_v4(&mut self.v4, v4, value)?,
-            IpNet::V6(v6) => insert_v6(&mut self.v6, v6, value)?,
+            IpNet::V4(v4) => insert_prefix(&mut self.v4, v4_bits(v4.addr), v4.prefix, value)?,
+            IpNet::V6(v6) => insert_prefix(&mut self.v6, v6_bits(v6.addr), v6.prefix, value)?,
         };
         if prev.is_none() {
             self.len += 1;
@@ -712,90 +795,80 @@ impl<V, A: Allocator> PrefixMap<V, A> {
     ) -> Option<(IpNet, &V)> {
         match ip {
             IpAddr::V4(addr) => {
-                longest_match_v4(self.v4.as_slice(), addr, plant_short_override)
-                    .map(|(net, v)| (IpNet::V4(net), v))
+                let bits = u32::from_be_bytes(addr.octets());
+                let (prefix, value) = lookup_prefix(self.v4.as_slice(), v4_bits(bits), plant_short_override)?;
+                Some((IpNet::V4(Ipv4Net { addr: bits & v4_mask(prefix), prefix }), value))
             }
             IpAddr::V6(addr) => {
-                longest_match_v6(self.v6.as_slice(), addr, plant_short_override)
-                    .map(|(net, v)| (IpNet::V6(net), v))
+                let bits = u128::from_be_bytes(addr.octets());
+                let (prefix, value) = lookup_prefix(self.v6.as_slice(), v6_bits(bits), plant_short_override)?;
+                Some((IpNet::V6(Ipv6Net { addr: bits & v6_mask(prefix), prefix }), value))
             }
         }
     }
 }
 
-macro_rules! prefix_trie {
-    ($insert:ident, $lookup:ident, $net:ident, $addr:ident, $word:ident, $width:ident, $mask:ident) => {
-        fn $insert<V, A: Allocator>(
-            arena: &mut Vec<TrieNode<V>, A>,
-            net: $net,
-            value: V,
-        ) -> Result<Option<V>, AllocFailure> {
-            if arena.is_empty() {
-                if let Err(refused) = arena.try_push(TrieNode::empty()) {
-                    return Err(refused.why);
-                }
-            }
-
-            let mut cur = 0usize;
-            for depth in 0..net.prefix {
-                let bit_is_one = ((net.addr >> ($width - 1 - depth)) & 1) != 0;
-                let existing =
-                    arena.get(cur).and_then(|node| if bit_is_one { node.right } else { node.left });
-                if let Some(child) = existing {
-                    cur = child;
-                } else {
-                    let new_idx = arena.len();
-                    if let Err(refused) = arena.try_push(TrieNode::empty()) {
-                        return Err(refused.why);
-                    }
-                    if let Some(parent) = arena.get_mut(cur) {
-                        if bit_is_one {
-                            parent.right = Some(new_idx);
-                        } else {
-                            parent.left = Some(new_idx);
-                        }
-                    }
-                    cur = new_idx;
-                }
-            }
-
-            Ok(arena.get_mut(cur).and_then(|node| node.value.replace(value)))
-        }
-
-        fn $lookup<V>(
-            arena: &[TrieNode<V>],
-            addr: $addr,
-            plant_short_override: bool,
-        ) -> Option<($net, &V)> {
-            let root = arena.first()?;
-            let bits = $word::from_be_bytes(addr.octets());
-            let mut best: Option<(u8, &V)> = root.value.as_ref().map(|v| (0, v));
-            let mut cur = 0usize;
-
-            for depth in 0..$width {
-                let Some(node) = arena.get(cur) else {
-                    break;
-                };
-                let bit_is_one = ((bits >> ($width - 1 - depth)) & 1) != 0;
-                let next = if bit_is_one { node.right } else { node.left };
-                let Some(child_idx) = next else {
-                    break;
-                };
-                cur = child_idx;
-                if !plant_short_override || best.is_none() {
-                    if let Some(val) = arena.get(cur).and_then(|child| child.value.as_ref()) {
-                        best = Some((depth + 1, val));
-                    }
-                }
-            }
-
-            best.map(|(prefix, val)| ($net { addr: bits & $mask(prefix), prefix }, val))
-        }
-    };
+// Walk most-significant bit first. Keep each family's native word width.
+fn v4_bits(addr: u32) -> impl Iterator<Item = bool> {
+    (0..IPV4_BITS).rev().map(move |shift| (addr >> shift) & 1 != 0)
 }
 
-prefix_trie!(insert_v4, longest_match_v4, Ipv4Net, Ipv4Addr, u32, IPV4_BITS, v4_mask);
-prefix_trie!(insert_v6, longest_match_v6, Ipv6Net, Ipv6Addr, u128, IPV6_BITS, v6_mask);
+fn v6_bits(addr: u128) -> impl Iterator<Item = bool> {
+    (0..IPV6_BITS).rev().map(move |shift| (addr >> shift) & 1 != 0)
+}
+
+fn insert_prefix<V, A: Allocator>(
+    arena: &mut Vec<TrieNode<V>, A>,
+    bits: impl Iterator<Item = bool>,
+    prefix: u8,
+    value: V,
+) -> Result<Option<V>, AllocFailure> {
+    if arena.is_empty() {
+        arena.try_push(TrieNode::empty()).map_err(|refused| refused.why)?;
+    }
+
+    let mut cur = 0;
+    for right in bits.take(usize::from(prefix)) {
+        let child = arena.get(cur).and_then(|node| if right { node.right } else { node.left });
+        if let Some(idx) = child {
+            cur = idx;
+        } else {
+            let idx = arena.len();
+            arena.try_push(TrieNode::empty()).map_err(|refused| refused.why)?;
+            if let Some(parent) = arena.get_mut(cur) {
+                if right {
+                    parent.right = Some(idx);
+                } else {
+                    parent.left = Some(idx);
+                }
+            }
+            cur = idx;
+        }
+    }
+    Ok(arena.get_mut(cur).and_then(|node| node.value.replace(value)))
+}
+
+fn lookup_prefix<V>(
+    arena: &[TrieNode<V>],
+    bits: impl Iterator<Item = bool>,
+    plant_short_override: bool,
+) -> Option<(u8, &V)> {
+    let mut node = arena.first()?;
+    let mut best = node.value.as_ref().map(|v| (0, v));
+    for (depth, right) in (1u8..=IPV6_BITS).zip(bits) {
+        let next = if right { node.right } else { node.left };
+        let Some(child) = next.and_then(|idx| arena.get(idx)) else {
+            break;
+        };
+        node = child;
+        if !plant_short_override || best.is_none() {
+            if let Some(value) = node.value.as_ref() {
+                best = Some((depth, value));
+            }
+        }
+    }
+    best
+}
 
 #[cfg(test)]
 mod tests {

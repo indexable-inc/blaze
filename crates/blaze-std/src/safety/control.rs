@@ -101,3 +101,53 @@ impl<'a, T, K: PartialEq, F: FnMut(&'a T) -> K> Iterator for KeyRuns<'a, T, K, F
 }
 
 impl<'a, T, K: PartialEq, F: FnMut(&'a T) -> K> FusedIterator for KeyRuns<'a, T, K, F> {}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScopeGuard, eintr_retry};
+    use core::cell::Cell;
+    use core::panic::AssertUnwindSafe;
+    use crate::rt::catch_unwind;
+
+    #[test]
+    fn unwind_runs_only_armed_guards_once() {
+        let total = Cell::new(0);
+        let add = |value| total.set(total.get() + value);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut armed = ScopeGuard::new(1, add);
+            *armed += ScopeGuard::new(2, add).defuse();
+            panic!("leave scope");
+        }));
+        assert!(result.is_err());
+        assert_eq!(total.get(), 3);
+    }
+
+    #[test]
+    fn cleanup_panic_still_drops_the_payload_once() {
+        let drops = Cell::new(0);
+        let payload = ScopeGuard::new((), |()| drops.set(drops.get() + 1));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(ScopeGuard::new(payload, |_owned| panic!("cleanup failed")));
+        }));
+        assert!(result.is_err());
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn maximum_retry_budget_stops_on_the_first_terminal_result() {
+        for terminal in [Ok(7), Err("permanent")] {
+            let mut calls = 0;
+            let result = eintr_retry(
+                usize::MAX,
+                || {
+                    calls += 1;
+                    assert_eq!(calls, 1);
+                    terminal
+                },
+                |err| *err == "interrupted",
+            );
+            assert_eq!(result, terminal);
+            assert_eq!(calls, 1);
+        }
+    }
+}

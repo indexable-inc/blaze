@@ -263,19 +263,13 @@ impl FrameError {
     }
 }
 
-macro_rules! frame_drop {
-    ($ty:ident) => {
-        impl<'a> DropWith<Alloc<'a>> for $ty {
-            #[inline]
-            #[blaze::consumes]
-            fn drop_with(self, cx: Alloc<'a>) {
-                with alloc = cx { self.free() }
-            }
-        }
-    };
+impl<'a> DropWith<Alloc<'a>> for FrameError {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
 }
-
-frame_drop!(FrameError);
 
 impl fmt::Debug for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -465,7 +459,13 @@ impl ColumnData {
     }
 }
 
-frame_drop!(ColumnData);
+impl<'a> DropWith<Alloc<'a>> for ColumnData {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Named columnar series inside a [`DataFrame`].
 #[blaze::linear]
@@ -490,7 +490,13 @@ impl Column {
     }
 }
 
-frame_drop!(Column);
+impl<'a> DropWith<Alloc<'a>> for Column {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Columnar SoA DataFrame with zero row-object heap allocations and zero stored allocators.
 #[blaze::linear]
@@ -669,7 +675,13 @@ impl DataFrame {
     }
 }
 
-frame_drop!(DataFrame);
+impl<'a> DropWith<Alloc<'a>> for DataFrame {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Typed Expression & Relational LogicalPlan IR
@@ -753,7 +765,13 @@ impl ExprNode {
     }
 }
 
-frame_drop!(ExprNode);
+impl<'a> DropWith<Alloc<'a>> for ExprNode {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// One aggregate column specification in [`PlanOp::GroupAgg`].
 #[blaze::linear]
@@ -778,7 +796,13 @@ impl AggSpec {
     }
 }
 
-frame_drop!(AggSpec);
+impl<'a> DropWith<Alloc<'a>> for AggSpec {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Relational operator node in [`LogicalPlan`].
 /// Structurally linear through its [`Vec`]/[`String`]/[`AggSpec`] payloads
@@ -882,7 +906,13 @@ impl PlanOp {
     }
 }
 
-frame_drop!(PlanOp);
+impl<'a> DropWith<Alloc<'a>> for PlanOp {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Arena-backed relational logical query plan (zero recursive heap pointers, zero stored allocator).
 #[blaze::linear]
@@ -1365,7 +1395,13 @@ impl LogicalPlan {
     }
 }
 
-frame_drop!(LogicalPlan);
+impl<'a> DropWith<Alloc<'a>> for LogicalPlan {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 4-Pass Relational Query Optimizer
@@ -1427,7 +1463,13 @@ impl OptimizedPlan {
     }
 }
 
-frame_drop!(OptimizedPlan);
+impl<'a> DropWith<Alloc<'a>> for OptimizedPlan {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Optimize a [`LogicalPlan`] through all 4 relational passes:
 /// 1. Constant folding & pure filter fusion
@@ -2493,7 +2535,13 @@ impl ExecResult {
     }
 }
 
-frame_drop!(ExecResult);
+impl<'a> DropWith<Alloc<'a>> for ExecResult {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Execute an [`OptimizedPlan`] over named source [`DataFrame`]s.
 pub fn execute(

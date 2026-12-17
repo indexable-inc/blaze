@@ -913,14 +913,14 @@ pub fn finish<R: Outcome>(io: &Io, ran: R) -> Status {
         Err(error) => {
             let after = if said.wrote { "; " } else { "" };
             let _ = core::fmt::Write::write_fmt(&mut said, format_args!("{after}{error}"));
-            Status::FAILED
+            status.output_failed()
         }
     };
     if said.wrote && !said.failed && io.write_out(Stream::Err, &[b"\n"]).is_err() {
-        return Status::FAILED;
+        return status.output_failed();
     }
     if said.failed {
-        return Status::FAILED;
+        return status.output_failed();
     }
     status
 }

@@ -102,47 +102,46 @@ pub const MAX_ACCEL_BINDINGS: usize = 4;
 /// Maximum inline byte size of a kernel uniform block bound through [`DispatchEncoder::bind_uniform`].
 pub const MAX_UNIFORM_BYTES: usize = 256;
 
-macro_rules! backend_id {
-    (#[$doc:meta] $name:ident, #[$constructor:meta] from_raw) => {
-        #[$doc]
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub struct $name(u64);
+/// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct GpuBufId(u64);
 
-        impl $name {
-            #[$constructor]
-            #[inline]
-            pub const fn from_raw(raw: u64) -> Self {
-                Self(raw)
-            }
-
-            /// Underlying backend identifier.
-            #[inline]
-            pub const fn raw(self) -> u64 {
-                self.0
-            }
-        }
-    };
-}
-
-backend_id! {
-    /// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
-    GpuBufId,
+impl GpuBufId {
     /// Constructs a [`GpuBufId`] from a backend-assigned non-zero identifier.
-    from_raw
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
 }
 
-backend_id! {
-    /// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
-    AccelStructId,
+/// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AccelStructId(u64);
+
+impl AccelStructId {
     /// Constructs an [`AccelStructId`] from a backend-assigned identifier.
-    from_raw
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
 }
 
-backend_id! {
-    /// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
-    SubmissionId,
+/// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SubmissionId(u64);
+
+impl SubmissionId {
     /// Constructs a [`SubmissionId`] from a backend-assigned identifier.
-    from_raw
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
 }
 
 /// Device and tenant execution limits carried by a [`Gpu`] capability.

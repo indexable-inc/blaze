@@ -3,7 +3,10 @@
 //! [`Out`]: [`Io::out`] for standard output, [`Io::err`] for standard error, two capabilities
 //! of one type, so a function that takes `&Out` writes where its caller chose.
 //!
-//! **One way to say something.** [`Out::line`] writes a value and a line feed, [`Out::write`]
+//! [`Out::print`] and [`Out::println`] validate a [`crate::fmt`] template against its arguments
+//! before writing. Both return [`crate::fmt::PrintError`] on failure.
+//!
+//! [`Out::line`] writes a value and a line feed, [`Out::write`]
 //! a value alone; the value is anything that is a [`Show`] (blaze-text's human form, written
 //! straight into the buffer), so text, numbers and formatted text are the same call and none
 //! allocates. Text goes into the buffer as it is, with no formatter between: a hello world
@@ -237,6 +240,42 @@ impl Out {
     /// Which stream this is.
     pub fn stream(&self) -> Stream {
         self.stream
+    }
+
+    /// Write a validated template and its arguments through the same buffer as [`Out::write`].
+    pub fn print<A: crate::fmt::FmtArgs, F: crate::fmt::FmtInput<A>>(
+        &self,
+        cx: &Cx,
+        fmt: F,
+        args: A,
+    ) -> Result<(), crate::fmt::PrintError> {
+        self.print_with_suffix(cx, fmt, args, "")
+    }
+
+    /// As [`Out::print`], with a line feed after a successful render.
+    pub fn println<A: crate::fmt::FmtArgs, F: crate::fmt::FmtInput<A>>(
+        &self,
+        cx: &Cx,
+        fmt: F,
+        args: A,
+    ) -> Result<(), crate::fmt::PrintError> {
+        self.print_with_suffix(cx, fmt, args, "\n")
+    }
+
+    fn print_with_suffix<A: crate::fmt::FmtArgs, F: crate::fmt::FmtInput<A>>(
+        &self,
+        cx: &Cx,
+        fmt: F,
+        args: A,
+        suffix: &str,
+    ) -> Result<(), crate::fmt::PrintError> {
+        let template = fmt.validate_for_args()?;
+        let mut held = Held::new(self, cx);
+        let rendered = crate::fmt::render(&mut held, template, &args)
+            .and_then(|()| fmt::Write::write_str(&mut held, suffix));
+        // A sink failure also stops the formatter. Recover its original cause first.
+        held.end()?;
+        rendered.map_err(|fmt::Error| crate::fmt::PrintError::Write)
     }
 
     /// `what` and a line feed, appended to the stream's buffer at once when they are at most
