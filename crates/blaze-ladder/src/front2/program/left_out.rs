@@ -87,6 +87,7 @@ impl LeftOut {
             )
             | Front2Refusal::Front(..)
             | Front2Refusal::MissingModule { .. }
+            | Front2Refusal::ItemMacro { .. }
             | Front2Refusal::AmbiguousModule { .. }
             | Front2Refusal::NoMain
             | Front2Refusal::MainTakenBy { .. }

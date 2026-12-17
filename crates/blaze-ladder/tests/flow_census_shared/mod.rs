@@ -387,7 +387,7 @@ impl Tally {
             });
             return;
         }
-        let borrows_part = spent.ns[blaze_ladder::front2::tables::cost::Part::Borrows as usize];
+        let borrows_part = spent.ns[blaze_ladder::front2::tables::cost::Part::Borrows.index()];
         self.borrows_ns += borrows_part;
         self.slowest.push((took, borrows_part, at));
         match &borrows.refused {

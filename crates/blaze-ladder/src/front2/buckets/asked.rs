@@ -405,7 +405,21 @@ impl BucketIndex {
             Covariant::new(CapVec::with_capacity(rows.len()), alloc)
         };
         for (row, why) in rows.iter() {
-            if let Some(count) = self.indexed.not_filed.get_mut(*why as usize) {
+            // Match the order of blaze_scope's NOT_FILED labels.
+            let index = match why {
+                NotFiled::HeaderUnread => 0,
+                NotFiled::TraitNotPath => 1,
+                NotFiled::TraitNotRead => 2,
+                NotFiled::TraitNotFound => 3,
+                NotFiled::TraitNotTrait => 4,
+                NotFiled::SelfOther => 5,
+                NotFiled::SelfNotPath => 6,
+                NotFiled::SelfNotRead => 7,
+                NotFiled::SelfAlias => 8,
+                NotFiled::SelfKindNotHeld => 9,
+                NotFiled::RefusedCall => 10,
+            };
+            if let Some(count) = self.indexed.not_filed.get_mut(index) {
                 *count = count.saturating_add(1);
             }
             with alloc = self.indexed.alloc { plain.push(*row); }

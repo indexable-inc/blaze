@@ -119,7 +119,7 @@ trait Copy {}
         let view = slab.view();
         let mut out = std::vec::Vec::new();
         for i in 0..view.item_kind.len() {
-            if view.item_kind[i] != ItemKind::Impl as u8 {
+            if view.item_kind[i] != ItemKind::Impl.byte() {
                 continue;
             }
             if let Ok(idx_u32) = u32::try_from(i) {

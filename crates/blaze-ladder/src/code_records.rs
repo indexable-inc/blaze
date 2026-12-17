@@ -275,11 +275,21 @@ pub fn poly_code_key(parts: &PolyKeyParts, builder: &Builder) -> CodeKey {
     let mut h = Hasher::new(POLY_KEY_DOMAIN);
     h.part(&parts.item.0.to_le_bytes());
     h.id(&parts.shape_key.0);
-    h.part(&[parts.opt_tier as u8]);
+    h.part(&[parts.opt_tier.wire_byte()]);
     h.id(&parts.body);
     h.part(&[parts.sink_variant]);
     // GPU triples do not encode the host OS; retain every ISA field in this identity.
-    h.part(&[builder.isa.arch as u8, builder.isa.os as u8]);
+    let arch = match builder.isa.arch {
+        blaze_emit::Arch::Arm64 => 0,
+        blaze_emit::Arch::X86_64 => 1,
+        blaze_emit::Arch::Nvptx64 => 2,
+        blaze_emit::Arch::Amdgpu => 3,
+    };
+    let os = match builder.isa.os {
+        Os::MacOs => 0,
+        Os::Linux => 1,
+    };
+    h.part(&[arch, os]);
     hash_builder(&mut h, builder, KeyPlant::None);
     CodeKey(h.finish())
 }
@@ -334,7 +344,11 @@ pub(crate) fn hash_builder_with_producer(
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
     if plant != KeyPlant::WithoutTier {
-        h.part(&[builder.tier as u8]);
+        h.part(&[match builder.tier {
+            TierName::Reference => 0,
+            TierName::Fast => 1,
+            TierName::Optimizer => 2,
+        }]);
     }
     let s = builder.settings;
     let panic: u8 = match s.panic {
@@ -350,9 +364,16 @@ pub(crate) fn hash_builder_with_producer(
     if plant != KeyPlant::WithoutEdition {
         let blaze = match builder.edition.blaze {
             None => 0,
-            Some(edition) => 1 + edition as u8,
+            Some(edition::BlazeEdition::Blaze2026_11) => 1,
+            Some(edition::BlazeEdition::Blaze2027) => 2,
         };
-        h.part(&[builder.edition.syntax as u8, blaze]);
+        let syntax = match builder.edition.syntax {
+            edition::Edition::Edition2015 => 0,
+            edition::Edition::Edition2018 => 1,
+            edition::Edition::Edition2021 => 2,
+            edition::Edition::Edition2024 => 3,
+        };
+        h.part(&[syntax, blaze]);
     }
     blaze_lir::legalize::hash_version(h);
     h.part(&ENTRY_FORM.to_le_bytes());

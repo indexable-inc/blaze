@@ -27,6 +27,10 @@
 //! `FRONT2_HEADS_OUT` (a file the report is also written to). It needs the installed toolchain
 //! under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+#[path = "support/count.rs"]
+mod count;
+use count::len_f64;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -492,7 +496,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     // The tables.
     let all = rows.len();
     let built = rows.iter().filter(|r| r.got.is_ok()).count();
-    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * len_f64(a) / len_f64(b) };
     out.push_str(&format!("HEADS crate {cname}: heads {all}, built {built} ({:.1}%); {cfg_skipped} members skipped by their container's cfg (not counted); {:?}\n", pct(built, all), start.elapsed()));
     let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for r in &rows {

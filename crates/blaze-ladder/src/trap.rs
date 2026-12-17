@@ -690,7 +690,7 @@ fn thread_token() -> usize {
     #[cfg(target_os = "linux")]
     {
         // Linux gettid always returns a positive pid_t (i32), which fits a native word.
-        blaze_sys::linux::sample::gettid() as usize
+        blaze_own::blaze_int::idx(blaze_sys::linux::sample::gettid().unsigned_abs())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -709,7 +709,11 @@ unsafe fn regs(context: *mut c_void) -> Regs {
     // SAFETY: the caller's contract; on macOS `uc_mcontext` points at the thread state the
     // kernel saved for this signal (`__darwin_mcontext64`), valid as long as the context.
     let ss = unsafe { &(*(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext).__ss };
-    Regs { pc: ss.__pc as usize, fp: ss.__fp as usize, sp: ss.__sp as usize }
+    Regs {
+        pc: blaze_own::Int::truncate_to::<usize>(ss.__pc),
+        fp: blaze_own::Int::truncate_to::<usize>(ss.__fp),
+        sp: blaze_own::Int::truncate_to::<usize>(ss.__sp),
+    }
 }
 
 /// # Safety
@@ -719,7 +723,11 @@ unsafe fn regs(context: *mut c_void) -> Regs {
     // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
     let mc = unsafe { &(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext };
     let [.., fp, _] = &mc.regs;
-    Regs { pc: mc.pc as usize, fp: *fp as usize, sp: mc.sp as usize }
+    Regs {
+        pc: blaze_own::Int::truncate_to::<usize>(mc.pc),
+        fp: blaze_own::Int::truncate_to::<usize>(*fp),
+        sp: blaze_own::Int::truncate_to::<usize>(mc.sp),
+    }
 }
 
 /// Makes the interrupted thread resume at `pc` with `x0` and `x1` set, when the handler returns.

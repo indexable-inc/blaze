@@ -285,7 +285,7 @@ fn walk(f: &Fixture, ids: &TextIds, store: &mut dyn CodeStore) -> (Counts, Check
 /// One walk from `entry` with a fresh reader and a fresh `Maker` built for `b`: its counts and
 /// the maker, its lazy program kept for the seam's questions after the walk. The records' log
 /// must be empty after it.
-fn walk_keeping(f: &Fixture, ids: &dyn BodyIds, entry: ItemKey, store: &mut dyn CodeStore, b: &Builder) -> (Counts, Maker<'static>) {
+fn walk_keeping(f: &Fixture, ids: &dyn BodyIds, entry: ItemKey, store: &mut dyn CodeStore, b: &Builder) -> (Counts, Maker<'static, blaze_ladder::body_ids::Fixture>) {
     let names = reader(f);
     let mut maker = Maker::new(names, Some(entry), b, alloc());
     let (_, counts) = walk_records(entry, ids, store, b, &producer(), &mut maker, alloc()).unwrap_or_else(|e| {
@@ -1959,7 +1959,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
 
     struct FreshStaticMaker<'n> {
         names: NamesRecords<'n>,
-        fns: Maker<'n>,
+        fns: Maker<'n, GrantFixture>,
         b: Builder,
     }
     impl Make for FreshStaticMaker<'static> {

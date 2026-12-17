@@ -177,7 +177,7 @@ fn assert_entered_once(run: &Run) {
     assert!(run.types_clean(), "ONE ASK: the chain's types did not check clean:\n{}", run.diagnosis());
     assert_eq!(run.rounds, 1, "ONE ASK: entered {} times (one entry is the design):\n{}", run.rounds, run.diagnosis());
     assert_eq!(run.again, 0, "ONE ASK: entered again:\n{}", run.diagnosis());
-    assert!(served(body) >= run.links as u64, "ONE ASK: fewer needs served than links (each link's inherent answer is one):\n{}", run.diagnosis());
+    assert!(served(body) >= blaze_own::Int::widen_to::<u64>(run.links), "ONE ASK: fewer needs served than links (each link's inherent answer is one):\n{}", run.diagnosis());
     let reads = body.reads.as_slice();
     let unread: std::vec::Vec<_> = body.held_heads().iter().filter(|(read, _)| reads.binary_search(read).is_err()).collect();
     assert!(unread.is_empty(), "ONE ASK: heads made that the body's final typing never read: {unread:?}\n{}", run.diagnosis());
@@ -242,7 +242,7 @@ fn a_chain_of_three_hundred_needs_is_one_entry_where_the_restart_path_stops_at_i
     assert_agree(&old, &new);
     // Past `MOST_PROGRESS_ROUNDS` (2048): the restart path stops at its progress cap while
     // the one ask still enters once.
-    let big_links = (MOST_PROGRESS_ROUNDS as usize) / 2 + 20;
+    let big_links = blaze_own::blaze_int::idx(MOST_PROGRESS_ROUNDS) / 2 + 20;
     let big = chain(big_links);
     let big_new = run(big, big_links, Side::Once);
     assert_entered_once(&big_new);

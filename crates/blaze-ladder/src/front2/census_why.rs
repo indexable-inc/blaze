@@ -355,7 +355,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
     let at = failed_segment(why);
     let segments = segments.as_slice();
     let name = at.and_then(|i| segments.get(i).copied()).or(segments.last().copied()).unwrap_or(written);
-    block.line(format_args!("the impl {} names `{written}`; it stops at segment {} `{name}`", ItemShown::of_lib(names, impl_), at.map_or(-1, |i| i as i128)));
+    block.line(format_args!("the impl {} names `{written}`; it stops at segment {} `{name}`", ItemShown::of_lib(names, impl_), at.map_or(-1, blaze_own::Int::widen_to::<i128>)));
     let Some(krate) = names.crate_of(impl_) else {
         block.line(format_args!("not recorded: the crate of impl {impl_:x}"));
         return;

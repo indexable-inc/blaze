@@ -175,7 +175,8 @@ fn inline_for_specialized_row_index_compares_only_hash_candidates() {
     let item = ItemKey(1);
     let mut rows = InlineForRows::new_in(alloc);
     for row in 0..1024 {
-        let nodes = [PNode::Uint(UintTy::Usize), PNode::ConstValue { ty: PTy(0), bits: row as u128 }];
+        let bits = blaze_own::Int::widen_to::<u128>(row);
+        let nodes = [PNode::Uint(UintTy::Usize), PNode::ConstValue { ty: PTy(0), bits }];
         rows.insert(item, &[PTy(1)], PTys::flat(&nodes, &[]), row, alloc);
     }
 

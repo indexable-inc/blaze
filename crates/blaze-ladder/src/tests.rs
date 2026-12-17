@@ -63,7 +63,7 @@ fn an_or_pattern_in_a_let_is_a_named_refusal() {
     assert_eq!(r.rule, RefusalRule::Unsupported, "{r:?}");
     assert!(r.construct.is_some_and(|c| c.starts_with("a pattern other than a binding, `_`,")), "{r:?}");
     assert!(r.message.ends_with(NOT_YET), "{}", r.message);
-    let at = (r.place + r.start) as usize;
+    let at = blaze_own::blaze_int::idx(r.place + r.start);
     // The or-pattern inside its grouping parentheses (line 2, column 7).
     assert!(text[at..].starts_with("E::A(x) | E::B(x))"), "{r:?}: at `{}`", &text[at..]);
     let column = at - text.find('\n').expect("two lines");
@@ -135,7 +135,7 @@ fn every_node_kind_has_a_plain_name() {
         SyntaxKind::MACHINE_STATE,
         SyntaxKind::MACHINE_TRANSITION,
     ];
-    let nodes = (SyntaxKind::ABI as u16..=SyntaxKind::YIELD_EXPR as u16).map(SyntaxKind::from).chain(late);
+    let nodes = (u16::from(SyntaxKind::ABI)..=u16::from(SyntaxKind::YIELD_EXPR)).map(SyntaxKind::from).chain(late);
     let missing: Vec<SyntaxKind> = nodes.filter(|&k| syntax_name(k).is_none()).collect();
     assert!(missing.is_empty(), "node kinds with no plain name: {missing:?}");
     for k in [SyntaxKind::TRY_EXPR, SyntaxKind::CLOSURE_EXPR, SyntaxKind::FOR_EXPR, SyntaxKind::MACRO_CALL, SyntaxKind::ENUM] {

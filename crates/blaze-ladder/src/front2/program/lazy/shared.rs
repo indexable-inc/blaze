@@ -161,65 +161,132 @@ pub struct SharedPolyCodeEntry {
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
-// Keep the public snapshot and its atomic source in lockstep. Adding a counter
-// here also initializes and aggregates it for every shard.
-macro_rules! front_counters {
-    ($($field:ident),+ $(,)?) => {
-        /// Snapshot of [`SharedLazyFront`] cache telemetry for `blaze build --stats` and tests.
-        #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-        pub struct SharedLazyFrontStats {
-            $(pub $field: u64,)+
-        }
-
-        #[repr(align(128))]
-        struct ShardCounterRow {
-            $($field: AtomicU64,)+
-        }
-
-        struct ShardCounters {
-            rows: [ShardCounterRow; SHARDS],
-        }
-
-        impl ShardCounters {
-            const fn new() -> Self {
-                Self { rows: [const { ShardCounterRow { $($field: AtomicU64::new(0),)+ } }; SHARDS] }
-            }
-
-            #[inline]
-            fn row(&self, shard: usize) -> &ShardCounterRow {
-                let [first, ..] = &self.rows;
-                self.rows.get(shard & (SHARDS - 1)).unwrap_or(first)
-            }
-
-            fn snapshot(&self) -> SharedLazyFrontStats {
-                let mut out = SharedLazyFrontStats::default();
-                for row in &self.rows {
-                    $(out.$field = out.$field.saturating_add(row.$field.load(Ordering::Relaxed));)+
-                }
-                out
-            }
-        }
-    };
+/// Cache telemetry for `blaze build --stats` and tests. Shard counters share
+/// the snapshot's fields so a new counter must also be included in the sum.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SharedLazyFrontStats<T = u64> {
+    pub head_hits: T,
+    pub head_backing_hits: T,
+    pub head_misses: T,
+    pub head_puts: T,
+    pub head_singleflight_waits: T,
+    pub head_singleflight_hits: T,
+    pub const_bit_hits: T,
+    pub const_bit_misses: T,
+    pub pure_const_hits: T,
+    pub pure_const_misses: T,
+    pub pure_static_hits: T,
+    pub pure_static_misses: T,
+    pub member_index_hits: T,
+    pub member_index_misses: T,
+    pub typed_hits: T,
+    pub typed_misses: T,
+    pub typed_puts: T,
+    pub typed_singleflight_waits: T,
+    pub typed_singleflight_hits: T,
+    pub poly_usage_hits: T,
+    pub poly_usage_misses: T,
+    pub poly_usage_puts: T,
+    pub poly_witness_hits: T,
+    pub poly_witness_misses: T,
+    pub poly_witness_puts: T,
+    pub adt_param_use_hits: T,
+    pub adt_param_use_misses: T,
+    pub adt_param_use_puts: T,
+    pub poly_generic_calls: T,
+    pub poly_canonicalized_calls: T,
+    pub poly_dedup_hits: T,
+    pub poly_dedup_saved_items: T,
+    pub verified_text_hits: T,
+    pub verified_text_misses: T,
+    pub verified_text_puts: T,
+    pub fn_row_facts_hits: T,
+    pub fn_row_facts_misses: T,
+    pub fn_row_facts_puts: T,
+    pub resolve_hits: T,
+    pub resolve_misses: T,
+    pub resolve_puts: T,
+    pub drop_impl_hits: T,
+    pub drop_impl_misses: T,
+    pub drop_impl_puts: T,
+    pub track_caller_hits: T,
+    pub track_caller_misses: T,
+    pub track_caller_puts: T,
 }
 
-front_counters! {
-    head_hits, head_backing_hits, head_misses, head_puts,
-    head_singleflight_waits, head_singleflight_hits,
-    const_bit_hits, const_bit_misses,
-    pure_const_hits, pure_const_misses,
-    pure_static_hits, pure_static_misses,
-    member_index_hits, member_index_misses,
-    typed_hits, typed_misses, typed_puts,
-    typed_singleflight_waits, typed_singleflight_hits,
-    poly_usage_hits, poly_usage_misses, poly_usage_puts,
-    poly_witness_hits, poly_witness_misses, poly_witness_puts,
-    adt_param_use_hits, adt_param_use_misses, adt_param_use_puts,
-    poly_generic_calls, poly_canonicalized_calls, poly_dedup_hits, poly_dedup_saved_items,
-    verified_text_hits, verified_text_misses, verified_text_puts,
-    fn_row_facts_hits, fn_row_facts_misses, fn_row_facts_puts,
-    resolve_hits, resolve_misses, resolve_puts,
-    drop_impl_hits, drop_impl_misses, drop_impl_puts,
-    track_caller_hits, track_caller_misses, track_caller_puts,
+type ShardCounterRow = SharedLazyFrontStats<AtomicU64>;
+
+struct ShardCounters {
+    rows: [CachePadded<ShardCounterRow>; SHARDS],
+}
+
+impl ShardCounters {
+    fn new() -> Self {
+        Self { rows: core::array::from_fn(|_| CachePadded(ShardCounterRow::default())) }
+    }
+
+    #[inline]
+    fn row(&self, shard: usize) -> &ShardCounterRow {
+        let [first, ..] = &self.rows;
+        &self.rows.get(shard & (SHARDS - 1)).unwrap_or(first).0
+    }
+
+    fn snapshot(&self) -> SharedLazyFrontStats {
+        let add = |sum: u64, counter: &AtomicU64| sum.saturating_add(counter.load(Ordering::Relaxed));
+        let mut out = SharedLazyFrontStats::<u64>::default();
+        for CachePadded(row) in &self.rows {
+            out = SharedLazyFrontStats {
+                head_hits: add(out.head_hits, &row.head_hits),
+                head_backing_hits: add(out.head_backing_hits, &row.head_backing_hits),
+                head_misses: add(out.head_misses, &row.head_misses),
+                head_puts: add(out.head_puts, &row.head_puts),
+                head_singleflight_waits: add(out.head_singleflight_waits, &row.head_singleflight_waits),
+                head_singleflight_hits: add(out.head_singleflight_hits, &row.head_singleflight_hits),
+                const_bit_hits: add(out.const_bit_hits, &row.const_bit_hits),
+                const_bit_misses: add(out.const_bit_misses, &row.const_bit_misses),
+                pure_const_hits: add(out.pure_const_hits, &row.pure_const_hits),
+                pure_const_misses: add(out.pure_const_misses, &row.pure_const_misses),
+                pure_static_hits: add(out.pure_static_hits, &row.pure_static_hits),
+                pure_static_misses: add(out.pure_static_misses, &row.pure_static_misses),
+                member_index_hits: add(out.member_index_hits, &row.member_index_hits),
+                member_index_misses: add(out.member_index_misses, &row.member_index_misses),
+                typed_hits: add(out.typed_hits, &row.typed_hits),
+                typed_misses: add(out.typed_misses, &row.typed_misses),
+                typed_puts: add(out.typed_puts, &row.typed_puts),
+                typed_singleflight_waits: add(out.typed_singleflight_waits, &row.typed_singleflight_waits),
+                typed_singleflight_hits: add(out.typed_singleflight_hits, &row.typed_singleflight_hits),
+                poly_usage_hits: add(out.poly_usage_hits, &row.poly_usage_hits),
+                poly_usage_misses: add(out.poly_usage_misses, &row.poly_usage_misses),
+                poly_usage_puts: add(out.poly_usage_puts, &row.poly_usage_puts),
+                poly_witness_hits: add(out.poly_witness_hits, &row.poly_witness_hits),
+                poly_witness_misses: add(out.poly_witness_misses, &row.poly_witness_misses),
+                poly_witness_puts: add(out.poly_witness_puts, &row.poly_witness_puts),
+                adt_param_use_hits: add(out.adt_param_use_hits, &row.adt_param_use_hits),
+                adt_param_use_misses: add(out.adt_param_use_misses, &row.adt_param_use_misses),
+                adt_param_use_puts: add(out.adt_param_use_puts, &row.adt_param_use_puts),
+                poly_generic_calls: add(out.poly_generic_calls, &row.poly_generic_calls),
+                poly_canonicalized_calls: add(out.poly_canonicalized_calls, &row.poly_canonicalized_calls),
+                poly_dedup_hits: add(out.poly_dedup_hits, &row.poly_dedup_hits),
+                poly_dedup_saved_items: add(out.poly_dedup_saved_items, &row.poly_dedup_saved_items),
+                verified_text_hits: add(out.verified_text_hits, &row.verified_text_hits),
+                verified_text_misses: add(out.verified_text_misses, &row.verified_text_misses),
+                verified_text_puts: add(out.verified_text_puts, &row.verified_text_puts),
+                fn_row_facts_hits: add(out.fn_row_facts_hits, &row.fn_row_facts_hits),
+                fn_row_facts_misses: add(out.fn_row_facts_misses, &row.fn_row_facts_misses),
+                fn_row_facts_puts: add(out.fn_row_facts_puts, &row.fn_row_facts_puts),
+                resolve_hits: add(out.resolve_hits, &row.resolve_hits),
+                resolve_misses: add(out.resolve_misses, &row.resolve_misses),
+                resolve_puts: add(out.resolve_puts, &row.resolve_puts),
+                drop_impl_hits: add(out.drop_impl_hits, &row.drop_impl_hits),
+                drop_impl_misses: add(out.drop_impl_misses, &row.drop_impl_misses),
+                drop_impl_puts: add(out.drop_impl_puts, &row.drop_impl_puts),
+                track_caller_hits: add(out.track_caller_hits, &row.track_caller_hits),
+                track_caller_misses: add(out.track_caller_misses, &row.track_caller_misses),
+                track_caller_puts: add(out.track_caller_puts, &row.track_caller_puts),
+            };
+        }
+        out
+    }
 }
 
 #[inline]

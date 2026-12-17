@@ -48,6 +48,19 @@ pub const PARTS: [Part; 7] = [Part::Setup, Part::Lower, Part::Heads, Part::Round
 const MOST_DEPTH: usize = 32;
 
 impl Part {
+    /// Position in [`PARTS`] and the per-part columns of [`Spent`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Setup => 0,
+            Self::Lower => 1,
+            Self::Heads => 2,
+            Self::Rounds => 3,
+            Self::Impls => 4,
+            Self::Borrows => 5,
+            Self::Reads => 6,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Part::Setup => "setup",
@@ -61,7 +74,7 @@ impl Part {
     }
 }
 
-/// What was spent so far, per part (indexed by `Part as usize`).
+/// What was spent so far, per part (indexed by [`Part::index`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Spent {
     pub ns: [u64; PARTS.len()],
@@ -251,7 +264,7 @@ impl<'g> Cost<'g> {
         };
         cost.switch();
         let mut spent = cost.spent.get();
-        *spent.entries.get_mut(part as usize)? += 1;
+        *spent.entries.get_mut(part.index())? += 1;
         cost.spent.set(spent);
         *slot = part;
         cost.stack.set(stack);
@@ -303,7 +316,7 @@ impl<'g> Cost<'g> {
         let (t, b) = self.at.replace(now);
         let Some(index) = self.depth.get().checked_sub(1) else { return };
         if let Some(&part) = self.stack.get().get(index) {
-            let top = part as usize;
+            let top = part.index();
             let mut spent = self.spent.get();
             if let (Some(ns), Some(bytes)) = (spent.ns.get_mut(top), spent.bytes.get_mut(top)) {
                 *ns += now.0.saturating_sub(t);
@@ -344,8 +357,8 @@ mod tests {
             let _nested = Cost::enter(Some(&cost), Part::Impls);
         }
         assert_eq!(ticks.0.get(), 4);
-        assert_eq!(cost.spent().ns[Part::Heads as usize], 2);
-        assert_eq!(cost.spent().ns[Part::Impls as usize], 1);
+        assert_eq!(cost.spent().ns[Part::Heads.index()], 2);
+        assert_eq!(cost.spent().ns[Part::Impls.index()], 1);
         assert_eq!(cost.take_slowest()[0], Some((3, want)));
     }
 
@@ -359,6 +372,6 @@ mod tests {
         assert_eq!(cost.take_slowest()[0], Some((1, want)));
         drop(parts);
         assert_eq!(cost.spent().too_deep, 1);
-        assert_eq!(cost.spent().ns[Part::Lower as usize], 2 * MOST_DEPTH as u64 + 1);
+        assert_eq!(cost.spent().ns[Part::Lower.index()], 2 * blaze_own::Int::widen_to::<u64>(MOST_DEPTH) + 1);
     }
 }

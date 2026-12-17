@@ -42,6 +42,10 @@ use blaze_own::{Alloc, Int};
 use blaze_scope::resolve::{At, Names};
 use blaze_surface::ItemDetail;
 
+#[path = "../tests/support/count.rs"]
+mod count;
+use count::{count_f64, len_f64};
+
 const EDITION: &str = "blaze-2026.11";
 const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
     io.need_out()?.line(cx, \"Hello, world!\")?;
@@ -179,14 +183,14 @@ fn tally_lines(label: &str, recs: &[&Rec], out: &mut String) {
             asks.push_str(&format!(" {name} {};", t.asks[i]));
         }
     }
-    out.push_str(&format!("{label} questions: {total} ({} missing), {:.1} per check:{asks}\n", t.missing, total as f64 / t.checks.max(1) as f64));
+    out.push_str(&format!("{label} questions: {total} ({} missing), {:.1} per check:{asks}\n", t.missing, count_f64(total) / count_f64(t.checks.max(1))));
     out.push_str(&format!(
         "{label} table conversions {}: entries converted {}; entries reached {}; entries offered {} ({:.0} per conversion)\n",
         t.conversions,
         t.entries_converted,
         t.entries_reached,
         t.entries_offered,
-        t.entries_offered as f64 / t.conversions.max(1) as f64
+        count_f64(t.entries_offered) / count_f64(t.conversions.max(1))
     ));
     out.push_str(&format!(
         "{label} time in checks {}: world answers {}, hashing answers {}, the rest (walk, solver, conversions) {}; of all, facts fills (their asks included) {}\n",
@@ -201,14 +205,14 @@ fn tally_lines(label: &str, recs: &[&Rec], out: &mut String) {
         "{label} solver: {} calls in {} ({:.1} us each), {} repeated after a fact fill; frames {} ({:.1} per call); cache hits {}; ground fast path {}; impl candidates {} ({:.2} per frame); cycle reruns {}\n",
         s.calls,
         ms(s.ns),
-        s.ns as f64 / 1000.0 / s.calls.max(1) as f64,
+        count_f64(s.ns) / 1000.0 / count_f64(s.calls.max(1)),
         s.refills,
         s.stats.frames,
-        s.stats.frames as f64 / s.calls.max(1) as f64,
+        count_f64(s.stats.frames) / count_f64(s.calls.max(1)),
         s.stats.cache_hits,
         s.stats.fast_path,
         s.stats.candidates,
-        s.stats.candidates as f64 / s.stats.frames.max(1) as f64,
+        count_f64(s.stats.candidates) / count_f64(s.stats.frames.max(1)),
         s.stats.reruns
     ));
     out.push_str(&format!(
@@ -243,25 +247,26 @@ fn ns(t: Instant) -> u64 {
 }
 
 fn ms(n: u64) -> String {
-    format!("{:.1} ms", n as f64 / 1e6)
+    format!("{:.1} ms", count_f64(n) / 1e6)
 }
 
 fn us(n: u64) -> String {
-    format!("{:.1} us", n as f64 / 1e3)
+    format!("{:.1} us", count_f64(n) / 1e3)
 }
 
 fn rate(count: usize, total_ns: u64) -> f64 {
-    if total_ns == 0 { 0.0 } else { count as f64 / (total_ns as f64 / 1e9) }
+    if total_ns == 0 { 0.0 } else { len_f64(count) / (count_f64(total_ns) / 1e9) }
 }
 
 /// Peak resident set so far, in MB (macOS reports `ru_maxrss` in bytes).
 fn maxrss_mb() -> f64 {
     let Ok(ru) = blaze_sys::posix::thread::process_rusage() else { return -1.0 };
     #[cfg(target_os = "macos")]
-    let b = ru.max_rss_bytes as f64;
+    let (rss, unit) = (ru.max_rss_bytes, 1.0);
     #[cfg(target_os = "linux")]
-    let b = ru.max_rss_kb as f64 * 1024.0;
-    b / 1e6
+    let (rss, unit) = (ru.max_rss_kb, 1024.0);
+    let mb = count_f64(rss.unsigned_abs()) * unit / 1e6;
+    if rss < 0 { -mb } else { mb }
 }
 
 fn load() -> f64 {
@@ -624,7 +629,7 @@ fn main() -> Result<(), String> {
     let nb = pass_a.len().max(1);
     out.push_str(&format!(
         "rss after A: {rss_a:.0} MB; table nodes made per body {:.1} ({} -> {}); store after A: {}\n",
-        st.store.tys.len().saturating_sub(tys_before) as f64 / nb as f64,
+        len_f64(st.store.tys.len().saturating_sub(tys_before)) / len_f64(nb),
         tys_before,
         st.store.tys.len(),
         kinds(&st.store)
@@ -645,9 +650,9 @@ fn main() -> Result<(), String> {
         "split from outside: A check {} = B (records present: checker + world answers read) {} ({:.1}%) + first-pass extra (records made, extra rounds) {} ({:.1}%); outcomes changed A->B: {changed}\n",
         ms(a_chk),
         ms(b_chk),
-        100.0 * b_chk as f64 / a_chk.max(1) as f64,
+        100.0 * count_f64(b_chk) / count_f64(a_chk.max(1)),
         ms(a_chk.saturating_sub(b_chk)),
-        100.0 * a_chk.saturating_sub(b_chk) as f64 / a_chk.max(1) as f64
+        100.0 * count_f64(a_chk.saturating_sub(b_chk)) / count_f64(a_chk.max(1))
     ));
     print!("{out}");
     out.clear();
@@ -738,7 +743,7 @@ fn main() -> Result<(), String> {
             st.store.tys.len(),
             us(pass_b[i].check_ns),
             us(pass_b[i].lower_ns),
-            r.check_ns as f64 / w.check_ns.max(1) as f64
+            count_f64(r.check_ns) / count_f64(w.check_ns.max(1))
         ));
     }
     print!("{out}");

@@ -402,14 +402,14 @@ fn walk(p: &dyn Program, ids: &dyn BodyIds, store: &mut MemoryStore<'static>) ->
 }
 
 /// A fresh maker over a fresh reader of `p`, for the program whose entry is `main`.
-fn fresh(p: &dyn Program) -> (Maker<'static>, NamesRecords<'static>) {
+fn fresh(p: &dyn Program) -> (Maker<'static, Grant>, NamesRecords<'static>) {
     let names = p.reader();
     let entry = fn_named(names.records, "main");
     (Maker::new(names, Some(entry), &builder(p.panic()), alloc()), names)
 }
 
 /// `m` made again by `maker`: its bytes, or the refusal's words.
-fn make_again(maker: &mut Maker<'static>, grant: &Grant, m: &Made) -> Result<Vec<u8>, String> {
+fn make_again(maker: &mut Maker<'static, Grant>, grant: &Grant, m: &Made) -> Result<Vec<u8>, String> {
     let mut entry = EntryBuffer::new(blaze_own::cap::Vec::new(), alloc());
     let made = match m.what {
         What::Fn => maker.make(grant, m.tabled, &m.name, &mut entry),
@@ -585,7 +585,7 @@ fn test_b() -> u32 {
     let prog = alone(&[(ROOT.to_string(), TWO_TESTS.to_string())]);
     let b = builder(prog.panic());
 
-    let walk_one_test = |maker: Maker<'static>, test_key: ItemKey| {
+    let walk_one_test = |maker: Maker<'static, Grant>, test_key: ItemKey| {
         let mut store = MemoryStore::new_in(alloc());
         let ids = EveryItemBut { left_out: None };
         let prod = producer();
@@ -642,7 +642,7 @@ fn test_b() -> u32 {
 
     // Control: a `ByRule` maker must report `MakerKind::ByRule` and refuse `set_direct_entry`.
     let names_rule = prog.reader();
-    let mut by_rule: Maker<'static> = Maker::of_start(names_rule, Some(key_a), MakerStart::ByRule, SecondCheck, &b, None, alloc());
+    let mut by_rule: Maker<'static, Grant> = Maker::of_start(names_rule, Some(key_a), MakerStart::ByRule, SecondCheck, &b, None, alloc());
     assert_eq!(by_rule.made_for(), MakerKind::ByRule(Some(key_a)));
     assert!(!by_rule.set_direct_entry(Some(key_b), MakerStart::Direct(lib_b)), "ByRule maker must refuse direct retarget");
 }

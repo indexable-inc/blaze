@@ -83,6 +83,8 @@ pub(super) fn publish_exec(
 pub enum Front2Refusal {
     /// The front end over the program's names could not start.
     Front(super::FrontError),
+    /// Scope refused an item macro under the calling crate's edition.
+    ItemMacro { call: LibKey, name: Box<str>, error: blaze_expand::ExpandError },
     /// A `mod` declaration in the program's crate names a file that does not exist (E0583).
     MissingModule {
         name: blaze_own::String<Alloc<'static>>,
@@ -223,6 +225,7 @@ impl core::fmt::Display for Front2Refusal {
             }
             Front2Refusal::Lazy(e) => write!(f, "{e}"),
             Front2Refusal::NoRowPath(e) => write!(f, "{e}"),
+            Front2Refusal::ItemMacro { name, error, .. } => write!(f, "front2: item macro `{name}`: {error}"),
             Front2Refusal::NoMain => write!(f, "front2: the crate root has no `main`"),
             Front2Refusal::MainTakenBy { call, path, implicit, why } => {
                 let taken = blaze_scope::main_call::MainCall { call: *call, path: &**path, implicit: *implicit, at: None, why: *why };
@@ -1578,6 +1581,23 @@ impl<'n> Front2Program<'n> {
             Starts::Tests(keys) | Starts::Within { roots: keys, .. } => super::linked::Linked::of_keys(names, keys, alloc),
         }
         .map_err(|e| Front2Refusal::Front(super::FrontError::Roots(e)))?;
+        // A rejected item expansion leaves no invocation for reachability to visit.
+        // Include test roots and dependencies, but exclude unrelated workspace crates.
+        use blaze_scope::resolve::{ExpandNote, NamesNote};
+        for krate in linked.crates() {
+            for note in names.notes(krate) {
+                if let NamesNote::Expand {
+                    call,
+                    note: ExpandNote::Expand {
+                        macro_name,
+                        error: error @ blaze_expand::ExpandError::MacrosForbiddenInBlazeEdition { .. },
+                    },
+                    ..
+                } = note {
+                    return Err(Front2Refusal::ItemMacro { call: *call, name: (*macro_name).into(), error: *error });
+                }
+            }
+        }
         let mut front = Front2::for_program_in(names, frame, user, &linked, alloc).map_err(Front2Refusal::Front)?;
         // Made before the roots: a Rust program's start reads `main`'s head (start.rs).
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);

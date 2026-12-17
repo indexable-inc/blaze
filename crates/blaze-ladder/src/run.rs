@@ -1941,6 +1941,42 @@ pub fn build_with<P: FrontEnd>(program: &mut P, overflow: OverflowChecks, alloc:
     build_from(program, None, None, plan, alloc)?.ok_or(RunError::NoMain)
 }
 
+/// Instantiate a checked, constant-free generic leaf with nominal types published
+/// by the comptime resolver. The caller supplies the ground substitution explicitly
+/// until front2 can resolve these type applications in source.
+#[cfg(feature = "testing")]
+pub fn build_nominal_instance(
+    program: &mut Front2Program<'_>,
+    row: usize,
+    subst: &mut Subst<'_, '_>,
+    types: &blaze_build::comptime_type::ComptimeTypes<'_>,
+    alloc: Alloc<'static>,
+) -> Result<blaze_build::Built<Alloc<'static>>, RunError> {
+    let mut checked = program.check_all()?;
+    let result = (|| {
+        let done = checked.get(row).and_then(Option::as_ref).ok_or_else(|| missing_row(row))?;
+        let exec = published_exec(program, row, done)?;
+        let signature = program.sig(row).ok_or_else(|| missing_row(row))?;
+        let langs = BackLangs::of(program)?;
+        let bodies = Bodies {
+            checked: &checked,
+            closures: ClosureTable::of(program, &checked, alloc)?,
+            coroutines: crate::front2::coroutines::Coroutines::of(program, &checked, alloc),
+            const_at: crate::front2::const_at::ConstTable::new_in(alloc),
+            overflow: OverflowChecks::Off,
+            ub: IN_PROCESS_UB,
+            panic: Panic::Abort,
+            alloc,
+        };
+        let front = FrontAdts(&*program, row, &[], &langs, &bodies);
+        let facts = blaze_build::comptime_type::ComptimeAdts::new(&front, types);
+        blaze_build::build(&exec.body(), exec.checked(), &signature, subst, &facts, alloc)
+            .map_err(|error| map_step_build_error(program, row, error))
+    })();
+    program.restore_checked(&mut checked);
+    result
+}
+
 /// Builds one test row of a whole-program suite ([`crate::front2::program::suite::SuiteEntry`]):
 /// either the test fn directly (`Direct`, `Entry::Unit`) or its test report shim (`Report`,
 /// `Entry::I32`, calling `test()` then `<R as Termination>::report`, returning the `ExitCode` byte).

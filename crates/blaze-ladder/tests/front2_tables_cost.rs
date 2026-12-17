@@ -801,7 +801,7 @@ fn cost_of_one_body() {
         {
             use blaze_ladder::front2::tables::cost::Part;
             let label = NamesSource::name_of(task_records, *key).unwrap_or("?").to_string();
-            let (heads, impls) = (spent.entries[Part::Heads as usize], spent.entries[Part::Impls as usize]);
+            let (heads, impls) = (spent.entries[Part::Heads.index()], spent.entries[Part::Impls.index()]);
             say(&mut said, &format!("SEEDED BODY `{label}`: rounds {} heads asked {heads} impl questions {impls}", spent.rounds));
             per_body.push((spent.rounds, heads, impls, label));
         }

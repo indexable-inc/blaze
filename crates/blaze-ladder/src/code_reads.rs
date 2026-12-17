@@ -145,6 +145,38 @@ pub enum ReadKind {
 }
 
 impl ReadKind {
+    const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Adt => 1,
+            Self::Repr => 2,
+            Self::Discriminant => 3,
+            Self::ValidRange => 4,
+            Self::Normalize => 5,
+            Self::OpaqueHidden => 6,
+            Self::Const => 7,
+            Self::ConstBlock => 8,
+            Self::Promoted => 9,
+            Self::Static => 10,
+            Self::ObjectTrait => 11,
+            Self::DropImpl => 12,
+            Self::Abi => 13,
+            Self::Nounwind => 14,
+            Self::TrackCaller => 15,
+            Self::Resolve => 16,
+            Self::ForeignStatic => 17,
+            Self::ForeignFn => 18,
+            Self::CVariadic => 19,
+            Self::LegacyConstGenerics => 20,
+            Self::Laid => 21,
+            Self::CoroutineState => 22,
+            Self::CoroutineNiche => 23,
+            Self::PolyBodyText => 24,
+            Self::DropWithImpl => 25,
+            Self::FnMode => 26,
+        }
+    }
+
+    // Dense wire order, starting at one. The round-trip test pins this inverse.
     const ALL: [ReadKind; 26] = [
         ReadKind::Adt,
         ReadKind::Repr,
@@ -176,7 +208,7 @@ impl ReadKind {
 
     /// The kind whose byte is `byte`.
     pub fn of(byte: u8) -> Option<ReadKind> {
-        ReadKind::ALL.iter().copied().find(|kind| *kind as u8 == byte)
+        Self::ALL.get(usize::from(byte.checked_sub(1)?)).copied()
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -471,7 +503,7 @@ impl<'a> ReadLog<'a> {
             let list = ground.intern_list(args).map_err(|_| ReadsError::Full { kind: a.kind, item: a.item })?;
             let question_start = bytes.len();
             with alloc = scratch {
-                bytes.push(a.kind as u8);
+                bytes.push(a.kind.wire_byte());
                 bytes.extend_from_slice(&a.extra.to_le_bytes());
                 encode_instance_into(a.item, list, ground.view(), &mut bytes)
                     .map_err(|why| ReadsError::Symbol { kind: a.kind, item: a.item, why })?;
@@ -878,7 +910,7 @@ impl KeyPart for NameOf {
 
 impl KeyPart for ReadKind {
     fn put(&self, w: &mut PartWriter<'_>) {
-        w.part(&(*self as u8));
+        w.part(&self.wire_byte());
     }
 }
 
@@ -1882,8 +1914,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_kind_wire_bytes_round_trip() {
+        for kind in ReadKind::ALL {
+            assert_eq!(ReadKind::of(kind.wire_byte()), Some(kind));
+        }
+        assert_eq!(ReadKind::of(0), None);
+        assert_eq!(ReadKind::of(27), None);
+    }
+
+    #[test]
     fn question_head_requires_the_whole_scalar_and_preserves_the_name() {
-        let bytes = [ReadKind::Adt as u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let bytes = [ReadKind::Adt.wire_byte(), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         for len in 0..9 {
             assert!(matches!(question_head(&bytes[..len]), Err(ReadsError::Question)));
         }

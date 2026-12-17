@@ -133,7 +133,11 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         let mut h = StableHasher::new(INPUT_DOMAIN);
         h.u32(ADT_FACTS_VERSION);
         h.u128(key);
-        h.tag(lang as u8);
+        h.tag(match lang {
+            AdtLang::Plain => 0,
+            AdtLang::PhantomData => 1,
+            AdtLang::UnsafeCell => 2,
+        });
         h.u32(lifetimes);
         h.u32(generics);
         let at = self.fields.len();
@@ -1255,12 +1259,12 @@ fn hash_node(h: &mut StableHasher, n: &LaidNode) {
     match n.node {
         N::Ref(m, _) => {
             h.tag(1);
-            h.tag(m as u8);
+            h.tag(u8::from(m == tc::Mutbl::Mut));
         }
         N::OutRef(_) => h.tag(25),
         N::Ptr(m, _) => {
             h.tag(2);
-            h.tag(m as u8);
+            h.tag(u8::from(m == tc::Mutbl::Mut));
         }
         N::Adt(k, _) => {
             h.tag(3);

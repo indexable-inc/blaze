@@ -22,7 +22,7 @@ use blaze_emit::Optimizer;
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::{VerifyError, func::View, verify};
 #[cfg(any(test, all(target_arch = "aarch64", unix)))]
-use blaze_lir::{Ty, func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, Sig, SigId}};
+use blaze_lir::{Ty, func::{Conv, Ext, FnAttrs, ParamKind, Sig, SigId}};
 use blaze_own::Alloc;
 use blaze_tier::{
     Arch, Machine, Names, Os, Outside, RoutinePlaces, Tier, TierError,
@@ -117,9 +117,9 @@ impl Words for PureLeafWords {
 #[cfg(any(test, all(target_arch = "aarch64", unix)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ComptimeSig {
-    Nullary = 0,
-    Unary = 1,
-    Binary = 2,
+    Nullary,
+    Unary,
+    Binary,
 }
 
 #[cfg(any(test, all(target_arch = "aarch64", unix)))]
@@ -134,21 +134,37 @@ impl ComptimeSig {
 
     fn check(sig: Sig<'_>) -> Result<Self, DirectExecError> {
         // Even a scalar with range facts need not accept arbitrary u64 inputs.
-        let word = ParamRec { ty: Ty::I64.0, kind: ParamKind::Value as u8, ext: Ext::None as u8, facts: 0 };
-        if sig.conv != Conv::C as u8 || sig.bits != 0 || sig.rets != [word] {
+        let [word] = sig.rets else {
+            return Err(DirectExecError::UnsupportedSignature);
+        };
+        if Conv::from_byte(sig.conv) != Some(Conv::C)
+            || sig.bits != 0
+            || word.ty != Ty::I64.0
+            || ParamKind::from_byte(word.kind) != Some(ParamKind::Value)
+            || Ext::from_byte(word.ext) != Some(Ext::None)
+            || word.facts != 0
+        {
             return Err(DirectExecError::UnsupportedSignature);
         }
         match sig.params {
             [] => Ok(Self::Nullary),
-            [a] if *a == word => Ok(Self::Unary),
-            [a, b] if *a == word && *b == word => Ok(Self::Binary),
+            [a] if a == word => Ok(Self::Unary),
+            [a, b] if a == word && b == word => Ok(Self::Binary),
             [..] => Err(DirectExecError::UnsupportedSignature),
+        }
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Self::Nullary => 0,
+            Self::Unary => 1,
+            Self::Binary => 2,
         }
     }
 
     fn require(self, requested: Self) -> Result<(), DirectExecError> {
         if self != requested {
-            return Err(DirectExecError::ArityMismatch { expected: self as usize, supplied: requested as usize });
+            return Err(DirectExecError::ArityMismatch { expected: self.arity(), supplied: requested.arity() });
         }
         Ok(())
     }
@@ -359,7 +375,7 @@ mod tests {
     use blaze_lir::{
         Flags, IntCond, Op,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
-        func::{BlockKind, RefKind, SigRec},
+        func::{BlockKind, ParamRec, RefKind, SigRec},
     };
 
     #[test]
@@ -459,7 +475,7 @@ mod tests {
             for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
                 assert_eq!(binary_policy(ty, op, Flags::NONE, None), Err(DirectExecError::UnsafeComptimeOp { op, at: 1 }));
                 assert_eq!(binary_policy(ty, op, Flags::NONE, Some(0)), Err(DirectExecError::UnsafeComptimeOp { op, at: 2 }));
-                for rhs in [3, (-2i32) as u128] {
+                for rhs in [3, u128::from_ne_bytes((-2i128).to_ne_bytes())] {
                     assert_eq!(binary_policy(ty, op, Flags::NONE, Some(rhs)), Ok(()));
                 }
                 let result = binary_policy(ty, op, Flags::NONE, Some(u128::MAX));
@@ -470,14 +486,14 @@ mod tests {
                 }
             }
             for ty in [Ty::I32, Ty::I64, Ty::I128] {
-                assert_eq!(binary_policy(ty, op, Flags::NONE, Some(i32::MIN as u128)), Ok(()));
+                assert_eq!(binary_policy(ty, op, Flags::NONE, Some(u128::from_ne_bytes(i128::from(i32::MIN).to_ne_bytes()))), Ok(()));
             }
             for ty in [Ty::I64, Ty::I128] {
                 for rhs in [0xffff_ffffu128, 1u128 << 40] {
                     assert_eq!(binary_policy(ty, op, Flags::NONE, Some(rhs)), Ok(()));
                 }
             }
-            for rhs in [1u128 << 64, (1u128 << 64) | u64::MAX as u128] {
+            for rhs in [1u128 << 64, (1u128 << 64) | u128::from(u64::MAX)] {
                 assert_eq!(binary_policy(Ty::I128, op, Flags::NONE, Some(rhs)), Ok(()));
             }
         }
@@ -498,12 +514,16 @@ mod tests {
 
     #[test]
     fn rejects_non_word_and_non_c_signatures() {
+        fn byte<T: PartialEq>(value: T, decode: fn(u8) -> Option<T>) -> u8 {
+            (0..=u8::MAX).find(|&b| decode(b).as_ref() == Some(&value)).expect("LIR wire byte")
+        }
+
         let word = ParamRec { ty: Ty::I64.0, ..ParamRec::default() };
-        let base = Sig { conv: Conv::C as u8, bits: 0, params: &[word], rets: &[word] };
+        let base = Sig { conv: byte(Conv::C, Conv::from_byte), bits: 0, params: &[word], rets: &[word] };
         assert_eq!(ComptimeSig::check(Sig { params: &[], ..base }), Ok(ComptimeSig::Nullary));
         assert_eq!(ComptimeSig::check(Sig { params: &[word, word], ..base }), Ok(ComptimeSig::Binary));
         for sig in [
-            Sig { conv: Conv::BlazeResult as u8, ..base },
+            Sig { conv: byte(Conv::BlazeResult, Conv::from_byte), ..base },
             Sig { bits: SigRec::VARIADIC, ..base },
             Sig { params: &[word, word, word], ..base },
             Sig { rets: &[], ..base },
@@ -514,9 +534,9 @@ mod tests {
         for bad in [
             ParamRec { ty: Ty::F64.0, ..word },
             ParamRec { ty: Ty::I32.0, ..word },
-            ParamRec { kind: ParamKind::Sret as u8, ..word },
-            ParamRec { kind: ParamKind::Byval as u8, ..word },
-            ParamRec { ext: Ext::Zext as u8, ..word },
+            ParamRec { kind: byte(ParamKind::Sret, ParamKind::from_byte), ..word },
+            ParamRec { kind: byte(ParamKind::Byval, ParamKind::from_byte), ..word },
+            ParamRec { ext: byte(Ext::Zext, Ext::from_byte), ..word },
             ParamRec { facts: 1, ..word },
         ] {
             assert_eq!(ComptimeSig::check(Sig { params: &[word, bad], ..base }), Err(DirectExecError::UnsupportedSignature));
