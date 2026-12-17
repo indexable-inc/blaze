@@ -8,7 +8,10 @@
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "heap-write"}'
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "heap-report"}'
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Moves, Path, SCRIPT, Since, TreeError, Walked, atomic, base_list, comment_end, crate_of, expect, fail, fmt,
+    ident_len, item_end, lower_row, one_message, quote_end, ratchet, read_text, scan_file, source_span, string_end, trailing_word, walk, word_end,
+};
 
 /// What ambient.rs's `DOC` says of the heap's ratchet, appended to it in the usage error.
 pub(super) const HEAP_DOC: &str = r#"

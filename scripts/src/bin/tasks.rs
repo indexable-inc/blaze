@@ -2719,7 +2719,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, check_add_cycle_rejected_without_mutating_file, check_canonical_round_trip_serialization,
+        check_cycle_detection_reports_exact_cycle, check_dangling_dependency_rejected,
+        check_duplicate_id_and_unknown_field_rejected, check_kahn_forward_wake_and_round_trip,
+        check_paths_conflict_prefix_star_and_boundaries, check_self_dependency_cycle_rejected,
+        check_touches_conflict_exclusion_between_popped_and_in_progress, check_typed_input_and_endpoint_validation,
+        dag, make_frame,
+    };
 
     #[test]
     fn cycle_detection_reports_exact_cycle() {
@@ -2774,7 +2781,10 @@ mod tests {
     #[test]
     fn repo_live_tasks_json_is_valid_and_canonical() {
         let live = blaze_script::repo_root().join("agents").join("tasks.json");
-        let raw = std::fs::read_to_string(&live).expect("agents/tasks.json exists");
+        let raw = match std::fs::read_to_string(&live) {
+            Ok(raw) => raw,
+            Err(error) => panic!("cannot read {}: {error}", live.display()),
+        };
         let frame = make_frame();
         with alloc = Alloc::of(&frame) {
             let mut parsed = dag::parse_task_file(&raw, "agents/tasks.json")

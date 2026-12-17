@@ -31,7 +31,7 @@ mod tests;
 use alloc::alloc::Global;
 use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 
-pub use crate::error::*;
+pub use crate::error::Error;
 pub use crate::eval::{
     Binding, Database, Evaluator, Facts, Limits, MAX_ROWS, Relation, Row, Value,
 };

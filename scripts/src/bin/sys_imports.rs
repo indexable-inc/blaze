@@ -671,7 +671,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     /// The script's own cases run under `blaze test` and `cargo test` too.
     #[test]

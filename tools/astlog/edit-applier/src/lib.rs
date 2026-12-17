@@ -176,7 +176,8 @@ pub fn unified_diff(files: &[Source], rewrites: &[FileRewrite]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Edit, FileRewrite, Source, apply, check_overlaps, unified_diff};
+    use std::path::PathBuf;
 
     fn file(name: &str, text: &str) -> Source {
         (PathBuf::from(name), text.to_owned())
@@ -210,7 +211,9 @@ mod tests {
             Edit { file: 0, start: 0, end: 5, replacement: "x".to_owned() },
             Edit { file: 0, start: 3, end: 8, replacement: "y".to_owned() },
         ];
-        let error = check_overlaps(&paths, &edits).unwrap_err();
+        let Err(error) = check_overlaps(&paths, &edits) else {
+            panic!("expected overlapping edits to be rejected: {edits:?}");
+        };
         assert_eq!(error.first_end, 5);
         assert_eq!(error.second_start, 3);
     }

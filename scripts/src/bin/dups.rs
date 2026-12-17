@@ -996,7 +996,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SCRIPT, Tests, selftest};
 
     #[test]
     fn the_selftest_holds() {

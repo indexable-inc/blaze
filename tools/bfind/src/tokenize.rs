@@ -514,7 +514,9 @@ fn long_compounds_preserve_offsets_and_boundaries() {
 fn sequence_checks_tokens_beyond_the_anchor_cache() {
     let query = b"a b c d e f g h i j k l m n o p q";
     let text = b"a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q";
-    let span = find_token_sequence_span(text, query).expect("full sequence");
+    let Some(span) = find_token_sequence_span(text, query) else {
+        panic!("full sequence");
+    };
     assert_eq!(span.slice(text), text);
     assert!(find_token_sequence_span(b"a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_x", query).is_none());
 }

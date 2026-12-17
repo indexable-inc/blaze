@@ -1310,7 +1310,7 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::all_selftest_cases;
 
     #[test]
     fn selftest_controls_all_pass() {

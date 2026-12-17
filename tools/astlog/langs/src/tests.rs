@@ -1,4 +1,4 @@
-use super::*;
+use super::{Lang, detect, detect_from_extension};
 
 mod validation;
 

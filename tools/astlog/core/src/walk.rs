@@ -438,13 +438,16 @@ mod tests {
     #[test]
     fn path_depth_is_checked_before_probing_prefixes() {
         let path = "x/".repeat(super::MAX_PATH_COMPONENTS + 1);
-        let error = super::checked_metadata(std::path::Path::new(&path))
-            .expect_err("too many components");
+        let Err(error) = super::checked_metadata(std::path::Path::new(&path)) else {
+            panic!("metadata lookup accepted too many path components");
+        };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn matches(line: &str, path: &str) -> bool {
-        let pattern = Pattern::parse(line.as_bytes()).expect("a pattern");
+        let Some(pattern) = Pattern::parse(line.as_bytes()) else {
+            panic!("expected a pattern for {line:?}");
+        };
         let name = path.rsplit('/').next().unwrap_or(path);
         let subject = if pattern.anchored { path } else { name };
         let mut steps = usize::MAX;
@@ -474,7 +477,9 @@ mod tests {
         assert!(matches(".dev.vars*", ".dev.vars.prod"));
         assert!(matches("\\#x", "#x"));
         assert!(Pattern::parse(b"# comment").is_none());
-        let negated = Pattern::parse(b"!analysis/lake-manifest.json").expect("a pattern");
+        let Some(negated) = Pattern::parse(b"!analysis/lake-manifest.json") else {
+            panic!("expected a negated manifest pattern");
+        };
         assert!(negated.negated && negated.anchored);
         assert!(Pattern::parse(b"vendor/").is_some_and(|it| it.dir_only && !it.anchored));
     }

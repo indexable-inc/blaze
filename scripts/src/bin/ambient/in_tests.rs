@@ -7,7 +7,11 @@
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "tests-write"}'
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "tests-report"}'
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, KINDS, Kind, Moves, Path, SCRIPT, TEST_DIRS, TempDir, TreeError, Walked, at_base, atomic, base_list,
+    count, crate_of, expect, fail, failed, fmt, ident_len, one_message, path_head, ratchet, read_text, shown, tally,
+    test_path, trailing_word, tree_files, universal_newlines, walk,
+};
 
 /// What ambient.rs's `DOC` says of the tests' count, appended to it in the usage error.
 pub(super) const TESTS_DOC: &str = r#"
@@ -809,7 +813,7 @@ pub(super) fn selftest() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     /// D72's count of test code: prints `ambient tests selftest: ok` (see [`selftest`]).
     #[test]

@@ -908,7 +908,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut it = finding(Severity::Error);
         it.message = "a \"b\"\n\u{e9}".to_owned();
-        let text = blaze_json::to_string_in(&super::finding_json(&it, alloc), super::JSON, alloc).unwrap();
+        let text = blaze_json::to_string_in(&super::finding_json(&it, alloc), super::JSON, alloc)
+            .unwrap_or_else(|error| panic!("failed to encode finding as JSON: {error}"));
         assert_eq!(
             text.as_str(),
             r#"{"rule":"r","severity":"error","message":"a \"b\"\né","file":"f.nix","line":1,"column":1,"endLine":1,"endColumn":2,"text":"t"}"#
@@ -923,7 +924,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut it = finding(Severity::Warning);
         it.file = PathBuf::from(std::ffi::OsStr::from_bytes(b"f\xff.rs"));
-        let why = blaze_json::to_string_in(&super::finding_json(&it, alloc), super::JSON, alloc).unwrap_err();
+        let Err(why) = blaze_json::to_string_in(&super::finding_json(&it, alloc), super::JSON, alloc) else {
+            panic!("JSON encoding accepted a non-UTF-8 file name");
+        };
         assert!(why.to_string().starts_with("file: bytes have no JSON form"), "{why}");
     }
 

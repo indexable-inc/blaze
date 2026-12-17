@@ -1059,7 +1059,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Patterns;
 
     /// Every pattern compiles with the regex features the lock builds (a `(?i)` needs
     /// `unicode-case`), so a missing feature fails `blaze test`, not the script's first run.

@@ -16,7 +16,10 @@ use super::heap::{
     ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, check_table_problems, entry_file, load_table_rows, table_base,
     parse_table_rows, render_table, report_problems, report_problems_ok, row_text, tally_table, write_table,
 };
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Path, SCRIPT, TempDir, TreeError, Walked, comment_end, crate_of, expect, fail, ident_len, item_end, one_message,
+    quote_end, scan_file, source_span, string_end, trailing_word, walk, word_end,
+};
 
 /// What ambient.rs's `DOC` says of the reach ratchet, appended to it in the usage error.
 pub(super) const REACH_DOC: &str = r#"

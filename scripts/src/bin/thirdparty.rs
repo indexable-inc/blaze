@@ -1925,7 +1925,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     /// The script's own cases run under `blaze test` and `cargo test` too: one that fails ends
     /// the test process with status 1, which fails the run.

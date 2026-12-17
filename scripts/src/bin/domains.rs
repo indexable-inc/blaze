@@ -519,7 +519,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BTreeMap, Patterns, Site, env_problems, envs_in, hasher_in, ledger_problems, stem};
 
     /// A tree's domains for [`ledger_problems`]: each written once, outside tests.
     fn written(domains: &[&str]) -> BTreeMap<String, Vec<Site>> {

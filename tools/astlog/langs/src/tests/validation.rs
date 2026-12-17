@@ -1,4 +1,4 @@
-use super::super::*;
+use crate::Lang;
 
 #[test]
 fn test_language_all() {
