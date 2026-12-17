@@ -104,6 +104,7 @@ impl<'a> ScopeView<'a> {
     /// this process, and they have not changed since (they are borrowed immutably for `'a`, and
     /// a mapped segment is mapped read-only). The one caller is blaze-scope's names record,
     /// whose `Verified` proof is made only by running `read` on every module scope it holds.
+    // SAFETY: the caller preserves the checked scope, columns and UTF-8 strings in place.
     pub unsafe fn trusted(buffer: &'a [u8]) -> ScopeView<'a> {
         // SAFETY: `read` began with `blaze_format::open::<ModuleScopeRoot>(buffer)`, which
         // returned `Ok` for these unchanged bytes at this address (the caller's promise): what

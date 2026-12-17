@@ -19,6 +19,22 @@ use crate::file_items::{
 use crate::kind::{ItemIndex, Range, WrittenVis};
 use crate::path::Rename;
 
+#[test]
+fn item_flags_are_one_byte_with_only_the_low_four_bits_defined() {
+    use blaze_format::Record;
+
+    assert_eq!(core::mem::align_of::<ItemFlags>(), 1);
+    assert_eq!(core::mem::size_of::<ItemFlags>(), 1);
+    for byte in 0..=u8::MAX {
+        let bytes = [byte];
+        assert_eq!(ItemFlags::check(&bytes, &bytes).is_ok(), byte < 16);
+        assert_eq!(ItemFlags::check_shallow(&bytes, &bytes).is_ok(), byte < 16);
+        if let Some(flags) = ItemFlags::from_bits(byte) {
+            assert_eq!(blaze_format::bytes_of_slice(&[flags]), &bytes[..]);
+        }
+    }
+}
+
 /// A range inside an entry `len` bytes long.
 fn range_in(tape: &Tape, len: u32) -> Range {
     let start = small(tape, len + 1, "range start");

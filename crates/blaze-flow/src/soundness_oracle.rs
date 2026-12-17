@@ -630,6 +630,9 @@ impl ConflictCause {
 struct MachineState {
     pc: u32,
     init_mask: [u8; MAX_TRACKED_LOCALS],
+    // Dereferences share a concrete cell. When its contents are moved out,
+    // remember the depth of the innermost dereference crossed by the move.
+    live_pointers: [[u8; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
     moved_mask: [u8; MAX_TRACKED_LOCALS],
     shared_loans: [[u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
     mut_loans: [[u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
@@ -651,6 +654,7 @@ impl MachineState {
         Self {
             pc: flow.entry().0,
             init_mask,
+            live_pointers: [[0; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
             moved_mask: [0u8; MAX_TRACKED_LOCALS],
             shared_loans: [[0u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
             mut_loans: [[0u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
@@ -658,6 +662,18 @@ impl MachineState {
             invalidated_loans: 0,
             loan_cell_mask: [0u8; MAX_TRACKED_LOANS],
         }
+    }
+
+    fn clear_cells<A: Allocator>(&mut self, flow: &Flow<A>, place: Place, mask: u8) {
+        let li = flow.place(place).local.index();
+        let depth = u8::try_from(flow.last_deref_depth(place)).expect("bounded cell projection");
+        for (cell, live) in self.live_pointers[li].iter_mut().enumerate() {
+            let bit = 1u8 << cell;
+            if mask & bit != 0 {
+                *live = if self.init_mask[li] & bit != 0 { depth } else { (*live).min(depth) };
+            }
+        }
+        self.init_mask[li] &= !mask;
     }
 
     fn cell_state(&self, local: Local, cell: usize) -> CellState {
@@ -688,6 +704,10 @@ impl MachineState {
                 | (u64::from(self.local_loans[li]) << 16);
             if packed != 0 {
                 mix(&mut h, packed ^ (u64::try_from(li).unwrap_or(0) << 56));
+            }
+            let live = u32::from_le_bytes(self.live_pointers[li]);
+            if live != 0 {
+                mix(&mut h, u64::from(live) | (u64::try_from(li).unwrap_or(0) << 32));
             }
             for c in 0..CELLS_PER_LOCAL {
                 let s = self.shared_loans[li][c];
@@ -864,14 +884,16 @@ fn deref_boundary_allows_conflict<A: Allocator>(
         return false;
     }
 
-    if rb.depth < ra.depth && flow.is_prefix(access.place, loan_row.place) {
+    // The caller already intersected the loan and access on a concrete cell,
+    // so their prefixes overlap even when their index projections differ.
+    if rb.depth < ra.depth {
         for d in (rb.depth + 1)..=ra.depth {
             let step = flow.place(flow.ancestor(loan_row.place, d));
-            if step.of_shared_ref {
+            if step.of_shared_ref || (!access.write && !access.deep && step.proj == Some(Proj::DerefBox)) {
                 return false;
             }
         }
-        if access.drop {
+        if access.drop && flow.is_prefix(access.place, loan_row.place) {
             for d in (rb.depth + 1)..=ra.depth {
                 let step = flow.place(flow.ancestor(loan_row.place, d));
                 if step.of_drop_type {
@@ -1080,22 +1102,30 @@ fn push_branch_capped(
     }
 }
 
-/// Applies one operand (`Copy` / `Move` / `Const`) across every concrete state in `frontier`.
+enum Input {
+    Operand(Operand),
+    PointerPrefix(Place),
+}
+
+/// A pointer prefix uses the same concrete index choices as an operand. It is
+/// read shallowly and does not transfer the pointer's loans into the result.
 fn apply_operand_frontier<A: Allocator>(
     flow: &Flow<A>,
     ctx: &OracleCtx,
     stmt: Stmt,
-    op: Operand,
+    input: Input,
     frontier: &mut Vec<BranchState>,
     next_frontier: &mut Vec<BranchState>,
     branch_cap: usize,
 ) -> Option<(UbKind, Option<u8>)> using alloc: Alloc<'_> {
-    let (place, is_move) = match op {
-        Operand::Copy(p) => (p, false),
-        Operand::Move(p) => (p, true),
-        Operand::Const => return None,
+    let (place, is_move, deep) = match input {
+        Input::Operand(Operand::Copy(p)) => (p, false, true),
+        Input::Operand(Operand::Move(p)) => (p, true, true),
+        Input::Operand(Operand::Const) => return None,
+        Input::PointerPrefix(p) => (p, false, false),
     };
     let resolved = resolve_cells_with_layouts(flow, &ctx.layouts, place, &[]);
+    let pointer_depth = if deep { None } else { Some(flow.place(place).depth) };
     next_frontier.clear();
 
     for br in frontier.iter() {
@@ -1105,7 +1135,7 @@ fn apply_operand_frontier<A: Allocator>(
         }
         if resolved.0.is_empty() {
             let mut updated = *br;
-            if li < MAX_TRACKED_LOCALS {
+            if deep && li < MAX_TRACKED_LOCALS {
                 updated.incoming_loans |= br.state.local_loans[li];
             }
             push_branch_capped(next_frontier, &updated, branch_cap);
@@ -1113,9 +1143,15 @@ fn apply_operand_frontier<A: Allocator>(
         }
         for res in resolved.0.iter() {
             let idx_choice = res.chosen_index.or(br.index_choice);
-            if let Some(ub) =
-                check_cells_initialized(&br.state, stmt, res.local, res.cell_mask, is_move)
-            {
+            let mut required = res.cell_mask;
+            if let Some(depth) = pointer_depth {
+                for (cell, &live) in br.state.live_pointers[li].iter().enumerate() {
+                    if depth < u32::from(live) {
+                        required &= !(1u8 << cell);
+                    }
+                }
+            }
+            if let Some(ub) = check_cells_initialized(&br.state, stmt, res.local, required, is_move) {
                 return Some((ub, idx_choice));
             }
             let mut updated = *br;
@@ -1130,16 +1166,16 @@ fn apply_operand_frontier<A: Allocator>(
                     stmt,
                     place,
                     write: is_move,
-                    deep: true,
+                    deep,
                     drop: false,
                     is_borrow_or_activate: false,
                     except: None,
                 },
             );
-            if li < MAX_TRACKED_LOCALS {
+            if deep && li < MAX_TRACKED_LOCALS {
                 updated.incoming_loans |= updated.state.local_loans[li];
                 if is_move {
-                    updated.state.init_mask[li] &= !res.cell_mask;
+                    updated.state.clear_cells(flow, place, res.cell_mask);
                     updated.state.moved_mask[li] |= res.cell_mask;
                     if flow.place(place).depth == 0 {
                         updated.state.local_loans[li] = 0;
@@ -1215,6 +1251,11 @@ fn apply_dest_frontier<A: Allocator>(
             apply_kills(flow, &mut updated.state, dest);
             if dest_li < MAX_TRACKED_LOCALS {
                 updated.state.init_mask[dest_li] |= res.cell_mask;
+                for (cell, live) in updated.state.live_pointers[dest_li].iter_mut().enumerate() {
+                    if res.cell_mask & (1u8 << cell) != 0 {
+                        *live = 0;
+                    }
+                }
                 updated.state.moved_mask[dest_li] &= !res.cell_mask;
                 let filtered = ctx.filter_loans_for_local(dest_row.local, updated.incoming_loans);
                 if dest_row.depth == 0 {
@@ -1330,58 +1371,38 @@ fn explore<'a, A: Allocator>(
 
         match kind {
             StmtKind::Assign { dest, value } => match value {
-                Value::Use(op) => {
-                    if let Some((ub, idx_choice)) = apply_operand_frontier(
-                        flow,
-                        &ctx,
-                        stmt,
-                        op,
-                        &mut frontier,
-                        &mut next_frontier,
-                        branch_cap,
-                    ) {
-                        return Some(build_trace(
-                            &nodes,
-                            node_idx,
-                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
-                            ub,
-                        ));
-                    }
-                    if let Some((ub, idx_choice)) = apply_dest_frontier(
-                        flow,
-                        &ctx,
-                        stmt,
-                        dest,
-                        &mut frontier,
-                        &mut next_frontier,
-                        branch_cap,
-                    ) {
-                        return Some(build_trace(
-                            &nodes,
-                            node_idx,
-                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
-                            ub,
-                        ));
-                    }
-                }
-                Value::Aggregate(ops) => {
-                    for &op in flow.ops(ops) {
-                        if let Some((ub, idx_choice)) = apply_operand_frontier(
+                Value::Use(_) | Value::Aggregate(_) => {
+                    let mut apply = |input| {
+                        apply_operand_frontier(
                             flow,
                             &ctx,
                             stmt,
-                            op,
+                            input,
                             &mut frontier,
                             &mut next_frontier,
                             branch_cap,
-                        ) {
-                            return Some(build_trace(
-                                &nodes,
-                                node_idx,
-                                TraceStep { stmt, index_choice: idx_choice, branch_target: None },
-                                ub,
-                            ));
+                        )
+                    };
+                    let failure = match flow.raw_address(stmt) {
+                        Some((place, _)) => flow.deref_pointers(place)
+                            .find_map(|prefix| apply(Input::PointerPrefix(prefix))),
+                        None => {
+                            let mut error = None;
+                            crate::moves::for_each_operand(flow, value, |op| {
+                                if error.is_none() {
+                                    error = apply(Input::Operand(op));
+                                }
+                            });
+                            error
                         }
+                    };
+                    if let Some((ub, idx_choice)) = failure {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                        ));
                     }
                     if let Some((ub, idx_choice)) = apply_dest_frontier(
                         flow,
@@ -1554,7 +1575,7 @@ fn explore<'a, A: Allocator>(
                         flow,
                         &ctx,
                         stmt,
-                        op,
+                        Input::Operand(op),
                         &mut frontier,
                         &mut next_frontier,
                         branch_cap,
@@ -1589,6 +1610,7 @@ fn explore<'a, A: Allocator>(
                 if li < MAX_TRACKED_LOCALS {
                     for br in frontier.iter_mut() {
                         br.state.init_mask[li] = 0;
+                        br.state.live_pointers[li] = [0; CELLS_PER_LOCAL];
                         br.state.moved_mask[li] = 0;
                         br.state.local_loans[li] = 0;
                     }
@@ -1618,6 +1640,7 @@ fn explore<'a, A: Allocator>(
                         );
                         apply_kills(flow, &mut br.state, lp);
                         br.state.init_mask[li] = 0;
+                        br.state.live_pointers[li] = [0; CELLS_PER_LOCAL];
                         br.state.moved_mask[li] = 0;
                         br.state.local_loans[li] = 0;
                     }
@@ -1674,12 +1697,12 @@ fn explore<'a, A: Allocator>(
                                         except: None,
                                     },
                                 );
-                                updated.state.init_mask[li] &= !res.cell_mask;
                                 updated.state.moved_mask[li] &= !res.cell_mask;
                                 if row.depth == 0 {
                                     updated.state.local_loans[li] = 0;
                                 }
                             }
+                            updated.state.clear_cells(flow, place, res.cell_mask);
                         }
                         push_branch_capped(&mut next_frontier, &updated, branch_cap);
                     }

@@ -12,6 +12,7 @@ use blaze_own::Arc;
 
 /// The most bytes stored inline.
 pub(crate) const INLINE: usize = 23;
+const _: () = assert!(INLINE <= u8::MAX as usize);
 
 /// Where a text longer than [`INLINE`] is held: a parse's kept value (blaze-mem `Kept`).
 const HELD: Kept = Kept(Tag::Parse);
@@ -50,7 +51,8 @@ impl SmolStr {
         match &self.0 {
             Repr::Inline { len, bytes } => {
                 let bytes = &bytes[..usize::from(*len)];
-                // SAFETY: `new` copied these bytes from a `str` whole, so they are UTF-8.
+                // SAFETY: only new constructs Inline. Its length fits u8, so this
+                // immutable prefix is the entire original str, even after cloning.
                 unsafe { core::str::from_utf8_unchecked(bytes) }
             }
             Repr::Static(text) => text,
@@ -155,5 +157,14 @@ impl fmt::Debug for SmolStr {
 impl fmt::Display for SmolStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn multibyte_tail_at_inline_boundary() {
+    for text in ["1234567890123456789🦀", "12345678901234567890🦀"] {
+        let name = SmolStr::new(text);
+        assert_eq!(name.clone().as_str(), text);
     }
 }

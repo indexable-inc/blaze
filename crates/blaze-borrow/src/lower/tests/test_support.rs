@@ -30,7 +30,7 @@ pub(crate) fn lower_async_checked<A: Allocator + Copy, F: LowerFacts>(
 
 /// The first difference between production's lowering `p` and the witness's `w` of one async
 /// block, origins dropped: the locals and their types, wraps and identities, the statements,
-/// blocks, operands, successors, places, loans (place, kind, statement) and suspensions, and
+/// blocks, operands, successors, places, raw addresses, loans (place, kind, statement) and suspensions, and
 /// the saved bits. `None`: equal.
 pub(crate) fn witness_differs<A: Allocator + Copy>(p: &LoweredAsync<A>, w: &LoweredAsync<A>, alloc: A) -> Option<String<A>> {
     let (pf, wf) = (&p.flow, &w.flow);
@@ -48,6 +48,12 @@ pub(crate) fn witness_differs<A: Allocator + Copy>(p: &LoweredAsync<A>, w: &Lowe
     }
     if let Some(i) = (0..pf.stmts.len()).find(|&i| pf.stmts[i] != wf.stmts[i]) {
         return Some(format_in!(alloc, "statement {i}: {:?} vs {:?}", pf.stmts[i], wf.stmts[i]));
+    }
+    for i in 0..pf.stmts.len() {
+        let s = blaze_flow::flow::Stmt(i as u32);
+        if pf.raw_address(s) != wf.raw_address(s) {
+            return Some(format_in!(alloc, "raw address at {i}: {:?} vs {:?}", pf.raw_address(s), wf.raw_address(s)));
+        }
     }
     if pf.blocks[..] != wf.blocks[..] || pf.operands[..] != wf.operands[..] || pf.succ[..] != wf.succ[..] {
         return Some(String::from_str_in("the blocks, operands or successors", alloc));

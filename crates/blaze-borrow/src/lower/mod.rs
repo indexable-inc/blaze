@@ -4027,7 +4027,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let t = self.temp(out, e)?;
         self.name_local(t, Identity::Temp(e, Role::Borrow));
         let tp = self.place_of(t);
-        self.b.aggregate(tp, &[Operand::Copy(p)], self.span(e));
+        self.b.raw_address(tp, p, m == Mutbl::Mut, self.span(e));
         self.relate(p, tp, out, e)?;
         Ok(tp)
     }

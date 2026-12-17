@@ -36,9 +36,11 @@ impl Cpu {
     ///
     /// # Safety
     ///
-    /// The CPU this value is used on has AVX2 (for example, `is_x86_feature_detected!("avx2")`
-    /// said so): every function that takes this `Cpu` runs AVX2 instructions.
+    /// AVX2 must be usable wherever this value or any of its copies runs, including
+    /// after thread migration. This includes OS support for saving YMM state, as
+    /// checked by `is_x86_feature_detected!("avx2")`.
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: only the caller can establish this machine-wide guarantee in no_std.
     pub const unsafe fn avx2_unchecked() -> Cpu {
         // SAFETY: this function's caller promised the CPU has AVX2, which is `Avx2`'s contract.
         let avx2 = unsafe { Avx2::new_unchecked() };

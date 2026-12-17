@@ -60,6 +60,9 @@ fn straight_line(t: &Tape, reborrow: bool, use_after_move: bool) -> Air {
         b.mentions_no_drop(5, child);
         b.borrow(Place(5), BorrowKind::Shared, referent, child, S);
         b.subset(parent, child);
+        // Both addresses are valid even with the field moved and the loan live.
+        b.raw_address(Place(0), field, t.coin("mutable field address"), S);
+        b.raw_address(Place(0), referent, t.coin("mutable referent address"), S);
         b.project(Place(5), Proj::Deref)
     } else {
         referent
@@ -174,7 +177,9 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
             StmtKind::Assign { dest, value } => {
                 let killed = match value {
                     Value::Use(Operand::Move(p)) => descendants[p.index()],
-                    _ => 0,
+                    Value::Use(Operand::Copy(_) | Operand::Const) | Value::Borrow { .. } => 0,
+                    Value::Aggregate(_) if flow.raw_address(s).is_some() => 0,
+                    Value::Aggregate(_) => return Err(broke!(harness: "unexpected aggregate")),
                 };
                 (mask & !killed) | descendants[dest.index()]
             }
@@ -182,7 +187,10 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
             StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
                 mask & !descendants[flow.local_place(l).index()]
             }
-            _ => mask,
+            StmtKind::Activate(_) | StmtKind::Mention(_) | StmtKind::Goto(_)
+            | StmtKind::Switch { .. } | StmtKind::Return | StmtKind::Unreachable
+            | StmtKind::Suspend { .. } => mask,
+            StmtKind::Call { .. } => return Err(broke!(harness: "unexpected call")),
         };
         flow.for_each_succ(s, |succ| {
             if !states.contains(&(succ, next)) {
@@ -194,7 +202,7 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
     let mut expected = Vec::new_in(alloc);
     for (index, row) in flow.stmts.iter().enumerate() {
         let s = Stmt(u32::try_from(index).expect("tiny statement table"));
-        let mut masks = states.iter().filter_map(|&(at, mask)| (at == s).then_some(mask));
+        let masks = states.iter().filter_map(|&(at, mask)| (at == s).then_some(mask));
         if let StmtKind::Drop(p) = row.kind {
             let (mut initialized, mut uninitialized) = (0, 0);
             for mask in masks {
@@ -217,23 +225,38 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
             }
             continue;
         }
+        let mut check_read = |place: Place, required: u16| {
+            if masks.clone().any(|mask| mask & required != required) {
+                expected.push(MoveFinding {
+                    at: Point::start(s),
+                    place,
+                    kind: MoveFindingKind::UseOfMoved,
+                    span: row.span,
+                });
+            }
+        };
+        if let Some((place, _)) = flow.raw_address(s) {
+            for prefix in flow.deref_pointers(place) {
+                // Only the pointer and its ancestors need initialization.
+                check_read(prefix, overlaps[prefix.index()]);
+            }
+            continue;
+        }
         let read = match row.kind {
             StmtKind::Assign { value: Value::Use(Operand::Copy(p) | Operand::Move(p)), .. }
             | StmtKind::Assign { value: Value::Borrow { place: p, .. }, .. }
             | StmtKind::Switch { on: p, .. } => Some(p),
             StmtKind::Return => Some(Place(0)),
-            _ => None,
+            StmtKind::Assign { value: Value::Use(Operand::Const), .. }
+            | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Drop(_)
+            | StmtKind::Activate(_) | StmtKind::Mention(_) | StmtKind::Goto(_)
+            | StmtKind::Unreachable | StmtKind::Suspend { .. } => None,
+            StmtKind::Assign { value: Value::Aggregate(_), .. } | StmtKind::Call { .. } => {
+                return Err(broke!(harness: "unexpected multi-operand statement in path oracle"));
+            }
         };
         if let Some(p) = read {
-            let required = descendants[p.index()] | overlaps[p.index()];
-            if masks.any(|mask| mask & required != required) {
-                expected.push(MoveFinding {
-                    at: Point::start(s),
-                    place: p,
-                    kind: MoveFindingKind::UseOfMoved,
-                    span: row.span,
-                });
-            }
+            check_read(p, descendants[p.index()] | overlaps[p.index()]);
         }
     }
     if expected.as_slice() != found {

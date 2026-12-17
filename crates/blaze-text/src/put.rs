@@ -261,8 +261,10 @@ fn arena_text<'a>(
     let text = with alloc = arena.alloc() { write_cap(capacity, write) };
     let result = core::ptr::from_ref(text.as_str());
     text.drop_in_bump();
-    // SAFETY: all writes went through Put into this arena's UTF-8 buffer. Consuming the
-    // owner without deallocating leaves the bytes immutable and live for the arena borrow.
+    // SAFETY: TextSink can only append valid UTF-8 in this arena. Its scoped borrow
+    // cannot escape. drop_in_bump consumes the handle without touching the u8 buffer,
+    // so the original str pointer retains its provenance and length for 'a. An empty
+    // string can also use its original aligned dangling pointer for zero bytes.
     unsafe { &*result }
 }
 

@@ -181,12 +181,15 @@ impl<'w> Walk<'_, '_, 'w> {
     /// Lend or return only the empty backing block. Each guard keeps its typed cleanup.
     fn swap_empty_nodes(&mut self) {
         self.reached.clear();
+        debug_assert!(self.scratch.reached.is_empty());
         let stored = with alloc = self.scratch.alloc {
             ptr::from_mut(&mut *self.scratch.reached).cast::<Vec<Reached<'w>>>()
         };
-        // SAFETY: The stored list starts empty and only receives an empty list here.
-        // Both use scratch.alloc, have identical layouts and are exclusively borrowed.
-        // No reference to this walk's world can reach the 'static list.
+        // SAFETY: the cast preserves the exclusive borrow of the disjoint stored
+        // vector and changes only a lifetime. Both vectors use scratch.alloc.
+        // Storage starts empty and only receives empty vectors here. Even on
+        // unwind, clear removes all Reached values (Copy, no destructors) before
+        // the non-panicking mem::swap, so no world borrow becomes 'static.
         unsafe { swap_linear(&mut *stored, &mut *self.reached) };
     }
 

@@ -57,7 +57,13 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
     };
     match flow.stmt(s).kind {
         StmtKind::Assign { dest, value } => {
-            for_each_operand(flow, value, |o| operand(o, &mut f));
+            if let Some((place, _)) = flow.raw_address(s) {
+                for pointer in flow.deref_pointers(place) {
+                    f(access(pointer, false, false));
+                }
+            } else {
+                for_each_operand(flow, value, |o| operand(o, &mut f));
+            }
             if let Value::Borrow { kind, place, .. } = value {
                 match kind {
                     BorrowKind::Shared | BorrowKind::TwoPhase => f(access(place, false, true)),
@@ -186,8 +192,7 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
     {
         return false;
     }
-    // Prefix checks when the access is a strict prefix of the borrowed place (`a.place` above
-    // `row.place`):
+    // An access can overlap a borrowed prefix through a different index.
     // 1. A loan behind a `Proj::Deref` of a shared reference (`&T`) or raw pointer
     //    (`of_shared_ref`) does not lock prefixes above that deref: `&T` is `Copy` and mutating,
     //    borrowing or dropping an ancestor holding `&T` cannot invalidate its referent (rustc
@@ -195,33 +200,24 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
     // 2. Dropping a value without a `Drop` impl (and whose intermediate fields up to the deref
     //    have no `Drop` impl) never accesses behind a `&`/`&mut` `Proj::Deref` (`Proj::DerefBox`
     //    still conflicts because dropping `Box` frees its referent).
+    let (ra, rb) = (flow.place(row.place), flow.place(a.place));
+    if ra.local == rb.local && rb.depth < ra.depth
+        && overlap(flow, flow.ancestor(row.place, rb.depth), false, a.place, false)
     {
-        let (ra, rb) = (flow.place(row.place), flow.place(a.place));
-        if ra.local == rb.local && rb.depth < ra.depth {
-            let mut prefix = true;
-            for d in 1..=rb.depth {
-                if flow.ancestor(row.place, d) != flow.ancestor(a.place, d) {
-                    prefix = false;
+        for d in (rb.depth + 1)..=ra.depth {
+            let step = flow.place(flow.ancestor(row.place, d));
+            if step.of_shared_ref || (!a.write && !a.deep && step.proj == Some(Proj::DerefBox)) {
+                return false;
+            }
+        }
+        if a.drop && flow.is_prefix(a.place, row.place) {
+            for d in (rb.depth + 1)..=ra.depth {
+                let step = flow.place(flow.ancestor(row.place, d));
+                if step.of_drop_type {
                     break;
                 }
-            }
-            if prefix {
-                for d in (rb.depth + 1)..=ra.depth {
-                    let step = flow.place(flow.ancestor(row.place, d));
-                    if step.of_shared_ref {
-                        return false;
-                    }
-                }
-                if a.drop {
-                    for d in (rb.depth + 1)..=ra.depth {
-                        let step = flow.place(flow.ancestor(row.place, d));
-                        if step.of_drop_type {
-                            break;
-                        }
-                        if step.proj == Some(Proj::Deref) {
-                            return false;
-                        }
-                    }
+                if step.proj == Some(Proj::Deref) {
+                    return false;
                 }
             }
         }
@@ -257,13 +253,14 @@ fn for_each_stmt_use_no_drop<A: Allocator>(flow: &Flow<A>, s: Stmt, mut used: im
     let local = |p: Place| flow.place(p).local;
     match flow.stmt(s).kind {
         StmtKind::Assign { dest, value } => {
-            for_each_operand(flow, value, |o| {
-                if let Operand::Copy(p) | Operand::Move(p) = o {
-                    used(local(p));
-                }
-            });
-            if let Value::Borrow { place, .. } = value {
+            if let Some(place) = flow.addressed_place(s) {
                 used(local(place));
+            } else {
+                for_each_operand(flow, value, |o| {
+                    if let Operand::Copy(p) | Operand::Move(p) = o {
+                        used(local(p));
+                    }
+                });
             }
             if flow.place(dest).depth > 0 {
                 used(local(dest));

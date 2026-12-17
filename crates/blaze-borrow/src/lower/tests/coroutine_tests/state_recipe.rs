@@ -15,7 +15,7 @@
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
-use blaze_typeck::{ExprId, Mutbl, PNode, PTy, UintTy};
+use blaze_typeck::{Expr, ExprId, IntSuffix, Mutbl, PNode, PTy, UintTy};
 
 use super::{Case, adt_ty, borrow_across, case, lowered};
 use crate::lower::identity::{Identity, Role};
@@ -62,6 +62,53 @@ fn a_local_borrowed_across_an_await_is_saved() {
     );
     assert_eq!(recipe.points, 1, "one .await");
     std::println!("a borrowed local is in the recipe: x and r");
+}
+
+/// The only use after suspension is of the pointer itself. In the inner-block
+/// case the pointer can still be passed around, but must never be dereferenced.
+fn raw_across(b: &mut Bb, mutbl: Mutbl, inner_block: bool) -> ExprId {
+    let value = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+    let x = match mutbl {
+        Mutbl::Not => b.bind("x"),
+        Mutbl::Mut => b.bind_mut("x"),
+    };
+    let init = b.let_(x, None, value);
+    let operand = b.local(x);
+    let addr = b.borrow(mutbl, operand);
+    b.exprs[addr.ix()] = Expr::RawRef { mutbl, operand };
+    let rhs = if inner_block { b.block(&[init], Some(addr)) } else { addr };
+    let p = b.bind("p");
+    let pointer = b.let_(p, None, rhs);
+    let ready = b.path(&["ready"]);
+    let future = b.call(ready, &[]);
+    let wait = b.await_(future);
+    let suspend = b.semi(wait);
+    let result = b.local(p);
+    if inner_block {
+        b.block(&[pointer, suspend], Some(result))
+    } else {
+        b.block(&[init, pointer, suspend], Some(result))
+    }
+}
+
+#[test]
+fn raw_addresses_save_storage_only_until_scope_exit() {
+    let assert_case = |mutbl: Mutbl, inner_block: bool, inner: fn(&mut Bb) -> ExprId| {
+        let k = case(inner);
+        let recipe = recipe_of(&k);
+        assert_eq!(recipe.points, 1);
+        let types = k.c.types.view();
+        let byte = |t| matches!(types.node(t), Ok(PNode::Uint(UintTy::U8)));
+        let bindings = || recipe.saved.iter().filter(|s| s.wrap.is_none() && matches!(s.identity, Identity::Binding(_)));
+        assert_eq!(bindings().any(|s| byte(s.ty)), !inner_block, "x: {:?}", recipe.saved);
+        assert!(bindings().any(|s| {
+            matches!(types.node(s.ty), Ok(PNode::Ptr(m, t)) if m == mutbl && byte(t))
+        }), "p: {:?}", recipe.saved);
+    };
+    assert_case(Mutbl::Not, false, |b| raw_across(b, Mutbl::Not, false));
+    assert_case(Mutbl::Mut, false, |b| raw_across(b, Mutbl::Mut, false));
+    assert_case(Mutbl::Not, true, |b| raw_across(b, Mutbl::Not, true));
+    assert_case(Mutbl::Mut, true, |b| raw_across(b, Mutbl::Mut, true));
 }
 
 /// `take(&make_rc(), ready().await)`: the temporary `Rc<i32>` lives across the `.await` (the

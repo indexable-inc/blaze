@@ -33,7 +33,8 @@ pub(crate) struct Avx2(());
 impl Avx2 {
     /// # Safety
     ///
-    /// The CPU every use of the value runs on has AVX2.
+    /// Every use of this value and its copies requires CPU and OS support for AVX2.
+    // SAFETY: the field is private so only this constructor can mint the proof.
     pub(crate) const unsafe fn new_unchecked() -> Avx2 {
         Avx2(())
     }

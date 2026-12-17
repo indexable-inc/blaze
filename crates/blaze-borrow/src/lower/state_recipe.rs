@@ -11,8 +11,9 @@
 //! gap of this layer, fixed here (and a wrong `Send` answer too).
 //!
 //! The rule (blaze-flow suspend.rs, D-A1): a local is saved when, at some `Suspend`, it is maybe
-//! storage-live AND (live by use on its resume or cancel path, OR maybe borrowed since its
-//! `StorageLive`). rustc's is the same shape: rustc_mir_transform/src/coroutine/layout.rs
+//! storage-live AND (live by use on its resume or cancel path, OR maybe borrowed or raw-addressed
+//! since its `StorageLive`). The pinned state keeps those addresses stable even when only the
+//! pointer is used on resume. rustc's is the same shape: rustc_mir_transform/src/coroutine/layout.rs
 //! `locals_live_across_suspend_points` (line 82) unions `MaybeBorrowedLocals` into the liveness
 //! at each suspension (lines 120-132) and intersects `MaybeRequiresStorage` (lines 141-144).
 //! Ours intersects MAYBE STORAGE-LIVE, a superset of rustc's "requires storage" (which also
