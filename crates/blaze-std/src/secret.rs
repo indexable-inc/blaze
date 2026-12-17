@@ -1,8 +1,8 @@
 //! Compiler-enforced constant-time secrets and guaranteed volatile zeroize-on-drop.
 //!
-//! [`Secret<T>`] and [`SecretBytes<N>`] intentionally do **not** implement `Debug`, `Display`,
+//! [`Secret<T>`] and [`SecretBytes<N>`] intentionally do **not** implement `Display`,
 //! `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Clone`, `Copy`, or `Hash`:
-//! - Accidental formatting/logging (`format!("{secret:?}")`) is a compile error.
+//! - Only [`SecretBytes<N>`] implements `Debug`, always printing `[REDACTED]`.
 //! - Accidental short-circuiting comparison (`a == b`) is a compile error; callers must use
 //!   [`Secret::ct_eq`] or [`ct_eq_bytes`].
 //! - Accidental silent duplication (`secret.clone()`) is a compile error.
@@ -16,6 +16,7 @@
 )]
 #![blaze::sans_io]
 
+use core::fmt;
 use core::mem::{ManuallyDrop, size_of};
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -134,7 +135,7 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= core::hint::black_box(x ^ y);
     }
     let opaque = u16::from(ct_barrier_u8(diff));
     // `opaque == 0` => `0u16.wrapping_sub(1) == 0xFFFF` => `>> 8 == 0xFF` (nonzero).
@@ -397,11 +398,17 @@ impl<T> Drop for Secret<T> {
 /// Fixed-size stack-allocated secret byte array (`[u8; N]`) with constant-time equality,
 /// constant-time selection, and guaranteed volatile zeroize-on-drop.
 ///
-/// Intentionally does **not** implement `Debug`, `Display`, `PartialEq`, `Eq`, `PartialOrd`,
-/// `Ord`, `Clone`, `Copy`, or `Hash`.
+/// `Debug` always prints `[REDACTED]`. Intentionally omits `Display`, `PartialEq`, `Eq`,
+/// `PartialOrd`, `Ord`, `Clone`, `Copy`, and `Hash`.
 #[repr(transparent)]
 pub struct SecretBytes<const N: usize> {
     inner: Secret<[u8; N]>,
+}
+
+impl<const N: usize> fmt::Debug for SecretBytes<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 impl<const N: usize> SecretBytes<N> {
@@ -441,10 +448,16 @@ impl<const N: usize> SecretBytes<N> {
         N == 0
     }
 
+    /// Borrows the secret bytes. The caller must wipe any copies it makes.
+    #[inline]
+    pub fn expose(&self) -> &[u8; N] {
+        &self.inner.inner
+    }
+
     /// Explicitly scopes read-only access to the underlying secret bytes.
     #[inline]
     pub fn expose_with<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> R {
-        self.inner.expose_with(f)
+        f(self.expose())
     }
 
     /// Explicitly scopes mutable access to the underlying secret bytes.

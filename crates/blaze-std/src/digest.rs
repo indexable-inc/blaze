@@ -95,18 +95,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; SHA256_LEN] {
 }
 
 /// Constant-time equality comparison for equal-length byte slices (e.g. MACs and digests).
-#[inline(never)]
-#[must_use]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    core::hint::black_box(diff) == 0
-}
+pub use crate::secret::ct_eq_bytes as ct_eq;
 
 // ---------------------------------------------------------------------------
 // XXH32 & XXH64 (Yann Collet's xxHash specification)

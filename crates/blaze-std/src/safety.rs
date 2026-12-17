@@ -1,5 +1,5 @@
 //! Checked values, relative source spans, slice operations, deterministic map traversal,
-//! bounded recursion, wire reads and atomic publication.
+//! bounded recursion, wire reads, portable relative paths, secrets and atomic publication.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,85 @@ pub use span::{FileOffset, RelSpan};
 pub use wire::WireSlice;
 
 pub use crate::sync::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
+
+/// Fixed-size secret bytes with redacted debug output and volatile erasure on drop.
+/// Compare with [`Secret::ct_eq`] and borrow the bytes explicitly with [`Secret::expose`].
+pub use crate::secret::SecretBytes as Secret;
+
+/// A borrowed, slash-separated extraction name. Every segment is nonempty and
+/// normal. Drive names, alternate streams, device stems and ambiguous Windows
+/// suffixes are refused even on Unix. Validation is lexical and does no I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SafeRelPath<'a>(&'a str);
+
+/// The reason a borrowed name cannot be used beneath a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeRelPathError {
+    Empty,
+    Rooted,
+    Backslash,
+    Nul,
+    Control,
+    /// Includes drive-relative paths and alternate data streams.
+    Colon,
+    EmptySegment,
+    CurrentDir,
+    ParentDir,
+    /// Windows may strip these characters during name resolution.
+    TrailingDotOrSpace,
+    /// Reserved even with an extension or spaces before the extension.
+    Device,
+}
+
+impl fmt::Display for SafeRelPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "path is empty",
+            Self::Rooted => "path starts with a slash",
+            Self::Backslash => "path contains a backslash",
+            Self::Nul => "path contains NUL",
+            Self::Control => "path contains an ASCII control character",
+            Self::Colon => "path contains a drive prefix or colon",
+            Self::EmptySegment => "path contains an empty segment",
+            Self::CurrentDir => "path contains a current directory segment",
+            Self::ParentDir => "path contains a parent directory segment",
+            Self::TrailingDotOrSpace => "path segment ends in a dot or space",
+            Self::Device => "path segment names a reserved Windows device",
+        })
+    }
+}
+
+impl core::error::Error for SafeRelPathError {}
+
+impl<'a> SafeRelPath<'a> {
+    /// Validate in one pass without allocating or normalizing the input.
+    #[blaze::pure]
+    pub fn parse(input: &'a str) -> Result<Self, SafeRelPathError> {
+        crate::path::validate_relative(input, true, false)?;
+        Ok(Self(input))
+    }
+
+    #[blaze::pure]
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+
+    pub fn segments(&self) -> core::str::Split<'a, char> {
+        self.0.split('/')
+    }
+}
+
+impl AsRef<str> for SafeRelPath<'_> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for SafeRelPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
 
 /// A nonzero power of two, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -174,6 +253,80 @@ impl<const MAX: u16> Depth<MAX> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_paths_borrow_segments_and_join_beneath_a_path() {
+        for raw in [
+            "a", "a/b/c.txt", "foo.bar/baz_1-2", "con_file", "my.con", "com0",
+            "com10", "lpt0", "lpt10", ".profile", "a..b", "résumé/日本語",
+        ] {
+            let path = crate::SafeRelPath::parse(raw).expect("portable name");
+            assert_eq!(path.as_str(), raw);
+            assert_eq!(path.as_ref(), raw);
+            assert_eq!(format!("{path}"), raw);
+            assert_eq!(path.join_under(&crate::path!("cache/tree")).as_str(), format!("cache/tree/{raw}"));
+        }
+        let mut parts = crate::path::SafeRelPath::parse("a/b/c.txt").expect("three parts").segments();
+        assert_eq!(parts.next(), Some("a"));
+        assert_eq!(parts.next_back(), Some("c.txt"));
+        assert_eq!(parts.next(), Some("b"));
+        assert_eq!(parts.next(), None);
+    }
+
+    #[test]
+    fn portable_paths_reject_ambiguous_or_escaping_names() {
+        use SafeRelPathError::*;
+        for (raw, why) in [
+            ("", Empty), ("/a", Rooted), ("//server/share", Rooted),
+            (r"\a", Backslash), (r"\\server\share", Backslash), (r"a\b", Backslash),
+            ("a/", EmptySegment), ("a//b", EmptySegment),
+            (".", CurrentDir), ("./a", CurrentDir), ("a/./b", CurrentDir), ("a/.", CurrentDir),
+            ("..", ParentDir), ("../a", ParentDir), ("a/../b", ParentDir), ("a/..", ParentDir),
+            ("C:foo", Colon), ("c:/foo", Colon), ("Z:", Colon), ("dir/a:stream", Colon),
+            ("a\0b", Nul), ("a\x7fb", Control), ("a./b", TrailingDotOrSpace),
+            ("a/b ", TrailingDotOrSpace), (".. /x", TrailingDotOrSpace),
+        ] {
+            assert_eq!(SafeRelPath::parse(raw), Err(why), "{raw:?}");
+        }
+        for byte in 1u8..=31 {
+            let raw = format!("a{}b", char::from(byte));
+            assert_eq!(SafeRelPath::parse(&raw), Err(Control), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn device_stems_are_reserved_in_every_segment() {
+        for raw in [
+            "CON", "PRN", "AUX", "NUL", "con", "PrN", "con.txt", "CON .txt",
+            "nul.tar.gz", "dir/aux.rs", "dir/NuL  .ext/file", "Com¹", "lpt².txt", "COM³",
+        ] {
+            assert_eq!(SafeRelPath::parse(raw), Err(SafeRelPathError::Device), "{raw}");
+        }
+        for digit in 1..=9 {
+            for prefix in ["COM", "LPT", "cOm", "lPt"] {
+                let name = format!("{prefix}{digit}");
+                let nested = format!("dir/{name}.txt/sub");
+                for raw in [name.as_str(), nested.as_str()] {
+                    assert_eq!(SafeRelPath::parse(raw), Err(SafeRelPathError::Device), "{raw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secrets_redact_compare_and_wipe_in_place() {
+        let mut key = crate::Secret::new([1, 2, 3, 4, 5]);
+        assert_eq!(format!("{key:?}"), "[REDACTED]");
+        assert_eq!(format!("{key:#?}"), "[REDACTED]");
+        assert_eq!(key.expose(), &[1, 2, 3, 4, 5]);
+        assert!(key.ct_eq(&Secret::new([1, 2, 3, 4, 5])));
+        for bytes in [[0, 2, 3, 4, 5], [1, 2, 0, 4, 5], [1, 2, 3, 4, 0]] {
+            assert!(!key.ct_eq(&Secret::new(bytes)));
+        }
+        assert!(Secret::<0>::new([]).ct_eq(&Secret::new([])));
+        key.zeroize_now();
+        assert_eq!(key.expose(), &[0; 5]);
+    }
 
     #[test]
     fn alignment_accepts_exactly_powers_of_two() {

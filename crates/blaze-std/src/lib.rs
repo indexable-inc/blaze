@@ -434,7 +434,7 @@ pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub mod router;
 /// Checked numbers, relative source spans, slice operations, deterministic map traversal,
-/// recursion limits, bounded wire reads and named atomics.
+/// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
 pub mod safety;
 /// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
 pub mod secret;
@@ -1175,8 +1175,8 @@ pub use crate::{
     pending::Pending,
     safety::{
         Align, Depth, DepthExceeded, FileOffset, FiniteF32, FiniteF64, IntNarrowExt, LenMismatch,
-        MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize, RelSpan, SliceSafeExt,
-        WireSlice, sorted_entries,
+        MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize, RelSpan, SafeRelPath,
+        SafeRelPathError, Secret, SliceSafeExt, WireSlice, sorted_entries,
     },
     task::{Scope, Task},
 };
