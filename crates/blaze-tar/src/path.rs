@@ -35,7 +35,7 @@ pub(crate) fn normalize<E>(
         match part {
             b"" | b"." => {}
             b".." if !plant.has(TarPlant::ParentUnchecked) => return Err(path(PathWhy::Parent)),
-            _ => {
+            part => {
                 if !out.is_empty() {
                     out.push(b'/');
                 }
@@ -165,7 +165,8 @@ impl Paths {
             Ok(Some(_)) => return Err(Why::PathConflict),
             Err(refused) => {
                 let (key, _) = refused.value;
-                self.key = key;
+                let (_, empty) = blaze_own::replace_linear(&mut self.key, key);
+                empty.drop_with(alloc);
                 return Err(Why::Alloc(refused.why));
             }
         }
@@ -301,7 +302,7 @@ impl Paths {
             match part {
                 b"" | b"." => {}
                 b".." => return Err(Why::TargetEscapes),
-                _ => {
+                part => {
                     id = self.child(id, part)?;
                     if parts.peek().is_some() {
                         self.directory(id, Role::TargetParent, plant)?;

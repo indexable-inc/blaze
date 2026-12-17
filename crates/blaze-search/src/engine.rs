@@ -523,7 +523,6 @@ struct Posting {
 
 /// Indexed document metadata + owned term list for clean O(doc_terms) re-indexing on upsert.
 struct DocRecord {
-    id: DocId,
     namespace: cap::String,
     kind: DocKind,
     script: ScriptKind,
@@ -535,8 +534,9 @@ struct DocRecord {
 
 // Own the index buffers independently so callers can still move out graph or ledger.
 struct InvertedIndex<A: Allocator> {
-    // Append order is the ID space. Only an uncommitted suffix is ever popped.
-    docs: OrderMap<cap::String, DocRecord>,
+    // Both collections append in DocId order. Replacements update records in place.
+    doc_ids: OrderMap<cap::String, DocId>,
+    docs: cap::Vec<DocRecord>,
     terms: OrderMap<cap::String, u32>,
     postings: cap::Vec<cap::Vec<Posting>>,
     total_field_lengths: [u64; FieldKind::COUNT],
@@ -547,15 +547,18 @@ impl<A: Allocator> Drop for InvertedIndex<A> {
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();
-        while let Some((uri, doc)) = self.docs.pop() {
-            uri.drop_with(alloc);
+        while let Some(doc) = self.docs.pop() {
             doc.namespace.drop_with(alloc);
             doc.indexed_terms.drop_with(alloc);
         }
+        replace_linear(&mut self.docs, cap::Vec::new()).drop_with(alloc);
+        while let Some((uri, _)) = self.doc_ids.pop() {
+            uri.drop_with(alloc);
+        }
+        replace_linear(&mut self.doc_ids, OrderMap::new()).drop_with(alloc);
         while let Some((term, _)) = self.terms.pop() {
             term.drop_with(alloc);
         }
-        replace_linear(&mut self.docs, OrderMap::new()).drop_with(alloc);
         replace_linear(&mut self.terms, OrderMap::new()).drop_with(alloc);
         replace_linear(&mut self.postings, cap::Vec::new()).drop_with_alloc_elems(alloc);
     }
@@ -587,7 +590,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             graph: EntityGraph::new_in(alloc.clone()),
             ledger: SignalLedger::new_in(alloc.clone()),
             index: InvertedIndex {
-                docs: OrderMap::new(),
+                doc_ids: OrderMap::new(),
+                docs: cap::Vec::new(),
                 terms: OrderMap::new(),
                 postings: cap::Vec::new(),
                 total_field_lengths: [0; FieldKind::COUNT],
@@ -605,7 +609,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     /// Looks up a document ID by its URI.
     #[inline]
     pub fn doc_by_uri(&self, uri: &str) -> Option<DocId> {
-        self.index.docs.get(uri).map(|doc| doc.id)
+        self.index.doc_ids.get(uri).copied()
     }
 
     /// Inserts a new document or replaces an existing document with the same URI in place
@@ -695,7 +699,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             *total = total.saturating_add(u64::from(added));
         }
 
-        let (_, rec) = index.docs.get_index_mut(doc_id.index()).ok_or(IndexError::DocumentIdsExhausted)?;
+        let Some(rec) = index.docs.get_mut_at(doc_id.index()) else {
+            return Err(IndexError::DocumentIdsExhausted);
+        };
         if existing.is_some() {
             with alloc = owner.handle() {
                 rec.namespace.clear();
@@ -704,7 +710,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         }
         for (&term_id, &field_tf) in doc_terms.iter() {
             let term_index = usize::try_from(term_id).map_err(IndexError::TermIndex)?;
-            let list = index.postings.get_mut(term_index).ok_or(IndexError::TermIdsExhausted)?;
+            let Some(list) = index.postings.get_mut_at(term_index) else {
+                return Err(IndexError::TermIdsExhausted);
+            };
             // Each pair is unique and both IDs fit in u32. Neither list contains
             // this pair yet, so each length is strictly below 2^32.
             let doc_slot = u32::try_from(rec.indexed_terms.len())
@@ -739,16 +747,21 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         with alloc = owner.handle() {
             for (&tid, _) in terms.iter() {
                 let at = usize::try_from(tid).map_err(IndexError::TermIndex)?;
-                let list = index.postings.get_mut(at).ok_or(IndexError::TermIdsExhausted)?;
+                let Some(list) = index.postings.get_mut_at(at) else {
+                    return Err(IndexError::TermIdsExhausted);
+                };
                 list.try_reserve(1).map_err(IndexError::Allocation)?;
             }
             if replacing {
-                let (_, rec) = index.docs.get_index_mut(id.index()).ok_or(IndexError::DocumentIdsExhausted)?;
+                let Some(rec) = index.docs.get_mut_at(id.index()) else {
+                    return Err(IndexError::DocumentIdsExhausted);
+                };
                 let extra = terms.len().saturating_sub(rec.indexed_terms.len());
                 rec.indexed_terms.try_reserve(extra).map_err(IndexError::Allocation)?;
                 let bytes = input.namespace.len().saturating_sub(rec.namespace.len());
                 rec.namespace.try_reserve(bytes).map_err(IndexError::Allocation)?;
             } else {
+                index.doc_ids.try_reserve(1).map_err(IndexError::Allocation)?;
                 index.docs.try_reserve(1).map_err(IndexError::Allocation)?;
                 let namespace = LinearGuard::new(
                     cap::String::try_from_str(input.namespace).map_err(IndexError::Allocation)?,
@@ -759,8 +772,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     |v| v.drop_with(alloc),
                 );
                 let uri = cap::String::try_from_str(input.uri).map_err(IndexError::Allocation)?;
-                index.docs.insert(uri, DocRecord {
-                    id,
+                index.doc_ids.insert(uri, id);
+                index.docs.push(DocRecord {
                     namespace: LinearGuard::dismiss(namespace),
                     kind: input.kind,
                     script: ScriptKind::Other,
@@ -775,16 +788,22 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
     /// Removes old inverted-index postings and field-length totals for `doc_id` before re-indexing.
     fn remove_doc_postings(&mut self, doc_id: DocId) -> Result<(), IndexError> {
-        let (_, rec) = self.index.docs.get_index_mut(doc_id.index()).ok_or(IndexError::DocumentIdsExhausted)?;
+        let Some(rec) = self.index.docs.get_mut_at(doc_id.index()) else {
+            return Err(IndexError::DocumentIdsExhausted);
+        };
         let old_lengths = rec.field_lengths;
         for (total, &sub) in self.index.total_field_lengths.iter_mut().zip(old_lengths.iter()) {
             *total = total.saturating_sub(u64::from(sub));
         }
-        while let Some((term_id, slot)) = self.index.docs.get_index_mut(doc_id.index())
-            .ok_or(IndexError::DocumentIdsExhausted)?.1.indexed_terms.pop()
-        {
+        loop {
+            let Some(rec) = self.index.docs.get_mut_at(doc_id.index()) else {
+                return Err(IndexError::DocumentIdsExhausted);
+            };
+            let Some((term_id, slot)) = rec.indexed_terms.pop() else { break };
             let term_index = usize::try_from(term_id).map_err(IndexError::TermIndex)?;
-            let list = self.index.postings.get_mut(term_index).ok_or(IndexError::TermIdsExhausted)?;
+            let Some(list) = self.index.postings.get_mut_at(term_index) else {
+                return Err(IndexError::TermIdsExhausted);
+            };
             let index = usize::try_from(slot).map_err(IndexError::DocumentIndex)?;
             if index >= list.len() {
                 return Err(IndexError::DocumentIdsExhausted);
@@ -793,8 +812,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             if let Some(moved) = list.get(index) {
                 let doc_slot = usize::try_from(moved.doc_slot)
                     .map_err(IndexError::TermIndex)?;
-                let (_, moved_rec) = self.index.docs.get_index_mut(moved.doc_id.index())
-                    .ok_or(IndexError::DocumentIdsExhausted)?;
+                let Some(moved_rec) = self.index.docs.get_mut_at(moved.doc_id.index()) else {
+                    return Err(IndexError::DocumentIdsExhausted);
+                };
                 let backlink = moved_rec.indexed_terms.get_mut(doc_slot)
                     .ok_or(IndexError::TermIdsExhausted)?;
                 backlink.1 = slot;
@@ -1027,7 +1047,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 let idf = narrow(blaze_math::ln(1.0 + (n_f64 - df + 0.5) / (df + 0.5)));
 
                 for posting in posting_list.iter() {
-                    let Some((_, rec)) = self.index.docs.get_index(posting.doc_id.index()) else {
+                    let Some(rec) = self.index.docs.get(posting.doc_id.index()) else {
                         continue;
                     };
                     if !Self::matches_filters(rec, query) {
@@ -1089,7 +1109,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 if !score.is_normal() || score <= 0.0 {
                     continue;
                 }
-                let Some((_, rec)) = self.index.docs.get_index(doc_id.index()) else {
+                let Some(rec) = self.index.docs.get(doc_id.index()) else {
                     continue;
                 };
                 if !Self::matches_filters(rec, query) {
@@ -1147,7 +1167,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let mut scored = cap::Vec::with_capacity(total_matched.min(MAX_INITIAL_ROWS));
 
         for (&doc_id, cand) in candidates.iter() {
-            let Some((uri, rec)) = self.index.docs.get_index(doc_id.index()) else {
+            let Some((uri, _)) = self.index.doc_ids.get_index(doc_id.index()) else {
+                continue;
+            };
+            let Some(rec) = self.index.docs.get(doc_id.index()) else {
                 continue;
             };
 

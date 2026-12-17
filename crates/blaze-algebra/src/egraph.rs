@@ -8,7 +8,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Erased, LinearGuard, cap::Vec, replace_linear, swap_linear};
+use blaze_own::{DropWith, Erased, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
 use crate::{
     AlgebraError, ExprGraph, ExprId, Op, VarId, canonical_f64_bits, det_tanh, u32_to_usize,
@@ -307,27 +307,45 @@ impl<A: Allocator + Copy> EGraph<A> {
         let (keep, merge) = if ra.0 < rb.0 { (ra, rb) } else { (rb, ra) };
         let keep_idx = u32_to_usize(keep.0);
         let merge_idx = u32_to_usize(merge.0);
-        if merge_idx >= self.classes.len() {
+        if keep_idx >= merge_idx {
             return false;
         }
-        let (low, high) = self.classes.as_mut_slice().split_at_mut(merge_idx);
-        let (Some(dst), Some(src)) = (low.get_mut(keep_idx), high.first_mut()) else {
-            return false;
+        let Some(keep_len) = self.classes.get(keep_idx).map(Vec::len) else { return false };
+        let Some(merge_len) = self.classes.get(merge_idx).map(Vec::len) else { return false };
+        // Reserve in the eventual destination while both lists still belong to the graph.
+        let (grow_idx, add_len) = if keep_len < merge_len {
+            (merge_idx, keep_len)
+        } else {
+            (keep_idx, merge_len)
         };
-        let Some(slot) = self.parent.get_mut(merge_idx) else { return false };
-        *slot = keep.0;
+        let storage = Erased::new(self.alloc);
+        let Some(grow) = self.classes.get_mut_at(grow_idx) else { return false };
+        with alloc = storage.handle() { grow.reserve(add_len); }
+        let Some(parent) = self.parent.get_mut(merge_idx) else { return false };
+        *parent = keep.0;
         let merge_const = self.const_val.get(merge_idx).copied().flatten();
         if let Some(keep_c) = self.const_val.get_mut(keep_idx).filter(|slot| slot.is_none()) {
             *keep_c = merge_const;
         }
         // Keep the minimum representative but move only the smaller node list.
         // Hashconsing already guarantees unique raw nodes across classes.
+        let Some(slot) = self.classes.get_mut_at(merge_idx) else { return false };
+        let mut src = replace_linear(slot, Vec::new());
+        let Some(dst) = self.classes.get_mut_at(keep_idx) else {
+            src.drop_with(storage.handle());
+            return false;
+        };
         if dst.len() < src.len() {
-            swap_linear(dst, src);
+            swap_linear(dst, &mut src);
         }
-        let storage = Erased::new(self.alloc);
-        with alloc = storage.handle() { dst.extend_from_slice(src.as_slice()) };
+        with alloc = storage.handle() { dst.extend_from_slice(src.as_slice()); }
         src.clear();
+        let Some(slot) = self.classes.get_mut_at(merge_idx) else {
+            src.drop_with(storage.handle());
+            return false;
+        };
+        let placeholder = replace_linear(slot, src);
+        placeholder.drop_with(storage.handle());
         true
     }
 

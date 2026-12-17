@@ -297,7 +297,7 @@ fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize) -> (u
 fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
     // Even the remainder times the scale can overflow u128 for quadratic bounds.
     // Construct the greatest representable quotient whose product fits, high bit first.
-    let scaled = mul_wide_u128(num, 100 + u128::from(slack_pct));
+    let scaled = mul_wide_u128(num, 100u128.saturating_add(u128::from(slack_pct)));
     let mut ratio = 0u64;
     let mut bit = 1u64 << 63;
     while bit != 0 {

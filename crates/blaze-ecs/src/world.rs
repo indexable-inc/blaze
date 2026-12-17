@@ -161,8 +161,8 @@ impl ComponentRegisterOpts {
     }
 
     fn with_copy<T: Copy + 'static>(mut self) -> Self {
-        self.enable_copy_col = Some(enable_copy_any::<T>);
-        self.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
+        self.enable_copy_col = Some(|col| enable_copy_any::<T>(col));
+        self.enable_copy_sparse = Some(|col| enable_copy_sparse_any::<T>(col));
         self
     }
 }
@@ -657,31 +657,33 @@ impl<'a> World<'a> {
     /// Register a component with a deterministic [`SnapshotCodec`] for full binary round-trip.
     pub fn register_codec<T: SnapshotCodec>(&mut self) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
+        let dense: fn(&mut dyn AnyColumn) = |col| enable_codec_any::<T>(col);
+        let sparse: fn(&mut dyn AnySparseColumn) = |col| enable_codec_sparse_any::<T>(col);
         if let Some(cid) = self.component_id::<T>() {
             if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
-                meta.enable_codec_col = Some(enable_codec_any::<T>);
-                meta.enable_codec_sparse = Some(enable_codec_sparse_any::<T>);
+                meta.enable_codec_col = Some(dense);
+                meta.enable_codec_sparse = Some(sparse);
             }
             for table in self.tables.as_mut_slice() {
                 if let Some(idx) = table.column_index(cid) {
                     if let Some(entry) = table.columns.get_mut_at(idx) {
-                        enable_codec_any::<T>(entry.col.as_mut());
+                        dense(entry.col.as_mut());
                     }
                 }
             }
             if let Some(col) = self.sparse_components.get_mut(&cid) {
-                enable_codec_sparse_any::<T>(col.as_mut());
+                sparse(col.as_mut());
             }
             for (&(component, _), col) in self.pair_data.iter_mut() {
                 if component == cid {
-                    enable_codec_sparse_any::<T>(col.as_mut());
+                    sparse(col.as_mut());
                 }
             }
             return Ok(cid);
         }
         let mut opts = ComponentRegisterOpts::plain();
-        opts.enable_codec_col = Some(enable_codec_any::<T>);
-        opts.enable_codec_sparse = Some(enable_codec_sparse_any::<T>);
+        opts.enable_codec_col = Some(dense);
+        opts.enable_codec_sparse = Some(sparse);
         self.register_component_inner::<T>(short_type_name::<T>(), opts)
     }
 
@@ -828,8 +830,8 @@ impl<'a> World<'a> {
     fn upgrade_columns<T: 'static>(
         &mut self,
         cid: ComponentId,
-        dense: fn(&mut TypedColumn<T>),
-        sparse: fn(&mut dyn AnySparseColumn),
+        mut dense: impl FnMut(&mut TypedColumn<T>),
+        mut sparse: impl FnMut(&mut dyn AnySparseColumn),
     ) -> Result<(), EcsError> {
         for table in self.tables.as_mut_slice() {
             if let Some(idx) = table.column_index(cid) {
@@ -854,13 +856,17 @@ impl<'a> World<'a> {
         if let Some(cid) = self.component_id::<T>() {
             let needs_upgrade = self.component_meta(cid).is_some_and(|meta| !meta.can_copy);
             if needs_upgrade {
+                let dense: fn(&mut dyn AnyColumn) = |col| enable_copy_any::<T>(col);
+                let sparse: fn(&mut dyn AnySparseColumn) = |col| enable_copy_sparse_any::<T>(col);
                 if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
-                    meta.enable_copy_col = Some(enable_copy_any::<T>);
-                    meta.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
+                    meta.enable_copy_col = Some(dense);
+                    meta.enable_copy_sparse = Some(sparse);
                     meta.can_copy = true;
                 }
                 self.upgrade_columns::<T>(
-                    cid, TypedColumn::<T>::enable_copy, enable_copy_sparse_any::<T>,
+                    cid,
+                    |col| col.enable_copy(),
+                    |col| enable_copy_sparse_any::<T>(col),
                 )?;
             }
             return Ok(cid);
@@ -884,7 +890,9 @@ impl<'a> World<'a> {
                     meta.validate_value_fn = Some(validate_reflected_value::<T>);
                 }
                 self.upgrade_columns::<T>(
-                    cid, TypedColumn::<T>::enable_reflect, enable_reflect_sparse_any::<T>,
+                    cid,
+                    |col| col.enable_reflect(),
+                    |col| enable_reflect_sparse_any::<T>(col),
                 )?;
             }
             return Ok(cid);

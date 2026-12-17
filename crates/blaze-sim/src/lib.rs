@@ -65,6 +65,14 @@ fn root_alloc() -> blaze_own::Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+/// Borrow a capability vector with its concrete usize length index.
+#[blaze::nopanic(trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
+#[blaze::noalloc(trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
+#[blaze::nonblocking(trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
+fn cap_slice<T>(values: &blaze_own::cap::Vec<T>) -> &[T] {
+    values.as_slice()
+}
+
 pub mod any_in;
 pub mod board;
 pub mod check;

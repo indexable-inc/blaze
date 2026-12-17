@@ -69,7 +69,7 @@ impl<T> Flight<T> {
     }
 
     /// Due at `due`: not delivered before it.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "Vec::push uses usize RawParts for the in-memory queue and the test root for growth")]
     pub fn ask_at(&mut self, due: Nanos, answer: T) {
         with alloc = crate::root_alloc() {
             self.waiting.push((due, answer));
@@ -94,7 +94,18 @@ impl<T> Flight<T> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn earliest(&self) -> Option<Nanos> {
-        self.waiting.iter().map(|(due, _)| *due).min()
+        let slice = crate::cap_slice(&self.waiting);
+        let mut earliest: Option<Nanos> = None;
+        let mut index = 0usize;
+        while index < slice.len() {
+            let due = slice[index].0;
+            earliest = Some(match earliest {
+                Some(at) if at <= due => at,
+                Some(_) | None => due,
+            });
+            index += 1;
+        }
+        earliest
     }
 
     /// One of the answers due by `now`, chosen by the tape: calm is the one asked first. `None`
@@ -122,9 +133,10 @@ impl<T> Flight<T> {
     }
 
     /// A kill: everything in flight is gone. How many were.
+    /// Answers must drop without panicking, allocating, or blocking.
     #[blaze::nopanic(trusted = "Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop")]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "Vec::clear retains usize RawParts storage and requires in-flight answers to drop without allocation")]
+    #[blaze::nonblocking(trusted = "Vec::clear updates usize RawParts in place and requires in-flight answers to drop without blocking")]
     pub fn kill(&mut self) -> usize {
         let gone = self.waiting.len();
         self.waiting.clear();

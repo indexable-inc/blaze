@@ -187,6 +187,11 @@ pub struct LockWait {
 /// Where locks record their waits: a profiler the process installs, or a simulation. Every
 /// method is called only on a slow path, never while an uncontended lock is taken or let go.
 pub trait Probe: Sync {
+    /// Hosted probes should report whether the calling thread is unwinding so
+    /// lock cleanup can skip other callbacks. This query must never panic.
+    fn unwinding(&self) -> bool {
+        false
+    }
     /// Now, in nanoseconds on the probe's clock (the injected clock: the profiler's monotonic
     /// one, or a simulation's virtual one).
     fn now_ns(&self) -> u64;
@@ -221,18 +226,14 @@ impl Span {
     }
 }
 
-// Only hosted targets can allocate a contention slot. Abort builds never
-// unwind and need no runtime query.
-#[cfg(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
-#[expect(blaze::std_use, reason = "only the hosted unwind runtime exposes the thread panic state")]
-fn unwinding() -> bool {
-    extern crate std;
-    std::thread::panicking()
+#[cfg(all(test, panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
+fn unwinding(probe: Option<&'static dyn Probe>) -> bool {
+    probe.is_some_and(Probe::unwinding) || std::thread::panicking()
 }
 
-#[cfg(not(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows))))]
-fn unwinding() -> bool {
-    false
+#[cfg(not(all(test, panic = "unwind", any(target_os = "linux", target_os = "macos", windows))))]
+fn unwinding(probe: Option<&'static dyn Probe>) -> bool {
+    probe.is_some_and(Probe::unwinding)
 }
 
 /// Runs `call`, a file call that may wait for a device (a clone, a write-back, a listing),
@@ -421,10 +422,10 @@ impl Meta {
     #[cold]
     #[inline(never)]
     fn released(&self, site: &'static Location<'static>, mode: Mode, acquired_ns: u64) {
-        if unwinding() {
+        let probe = self.probe();
+        if unwinding(probe) {
             return;
         }
-        let probe = self.probe();
         let slot = self.slot_or_make();
         let now = Meta::now_ns(probe, slot);
         let span = probe.map_or(0, |probe| probe.span());
@@ -628,7 +629,7 @@ impl Drop for Waiting<'_> {
         if self.ended {
             return;
         }
-        if unwinding() {
+        if unwinding(self.probe) {
             self.unregister();
         } else {
             self.finish_cancelled();
@@ -1261,7 +1262,9 @@ pub type SharedSetBy<K, S, A> = blaze_hash::shared::Set<K, S, A, MapLock>;
 mod tests {
     #![forbid(unsafe_code)]
 
-    use super::*;
+    use super::{Duration, deadline};
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    use super::{AtomicU64, Awaits, Lock, LockWait, Ordering, Probe, Signal, std, thread_mark};
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1340,6 +1343,28 @@ mod tests {
         drop(lock.enqueue().take());
         assert_eq!(lock.meta.waiting.load(Ordering::Relaxed), 0);
         assert_eq!(PROBE.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn unwinding_probe_skips_wait_end_without_std_panicking() {
+        struct Unwinding;
+        impl Probe for Unwinding {
+            fn unwinding(&self) -> bool { true }
+            fn now_ns(&self) -> u64 { 1 }
+            fn span(&self) -> u64 { 0 }
+            fn thread(&self) -> u64 { thread_mark() }
+            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn wait_end(&self, _: u64) {
+                panic!("must be skipped when Probe::unwinding is true");
+            }
+            fn record(&self, _: &LockWait) { panic!("cancelled wait acquired the lock"); }
+        }
+        let lock = Lock::probed("cancel.unwinding", (), &Unwinding);
+        let queued = lock.enqueue();
+        assert_eq!(lock.meta.waiting.load(Ordering::Relaxed), 1);
+        drop(queued);
+        assert_eq!(lock.meta.waiting.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
