@@ -94,6 +94,8 @@ impl<T> PtrRepr<T, Align4NonNull<()>> for Align4NonNull<T> {
 
     #[inline(always)]
     fn into_non_null(ptr: Align4NonNull<()>) -> NonNull<T> {
+        // Copy the packed field by value. Packing affects only the pointer's
+        // storage, never the address or alignment of its pointee (including ZSTs).
         ptr.0.cast()
     }
 }
@@ -246,7 +248,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     /// Computes `(new_cap, new_layout)` for amortized (`exact == false`) or exact growth.
-    pub(crate) fn plan_grow(&self, additional: usize, exact: bool) -> Result<(I, Layout), AllocFailure> {
+    fn plan_grow(&self, additional: usize, exact: bool) -> Result<(I, Layout), AllocFailure> {
         let len = self.len();
         let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
         let Some(required) = len.checked_add(additional) else {
@@ -339,8 +341,8 @@ impl<T, I: LenIdx> RawParts<T, I> {
         // SAFETY: `index < len`, so `ptr.add(index)` holds an initialized `T`.
         let value = unsafe { ptr.add(index).read() };
         if index != last {
-            // SAFETY: `index != last` and both are `< len`, so slots are distinct and valid;
-            // `ptr.add(last)` moves bitwise into the vacated `index` slot.
+            // SAFETY: distinct in-bounds indices have disjoint byte ranges (both empty
+            // for ZSTs). Move the last value into the vacated slot before shortening.
             unsafe { ptr::copy_nonoverlapping(ptr.add(last), ptr.add(index), 1) };
         }
         // SAFETY: `last < len <= I::MAX_USIZE`, so `last` fits in `I`.
@@ -379,6 +381,11 @@ impl<T, I: LenIdx> RawParts<T, I> {
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
+        // Even an exact request within spare capacity must never pass a
+        // smaller layout to Allocator::grow or allocate for a ZST.
+        if !self.needs_to_grow(additional) {
+            return Ok(());
+        }
         let (new_cap, new_layout) = self.plan_grow(additional, exact)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
         let block = match self.current_layout() {
@@ -396,10 +403,11 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     /// Grows a full or undersized buffer without returning the old block to an allocator.
+    /// Requests that fit in spare capacity are a no-op.
     ///
     /// # Safety
-    /// Any current block must be arena storage live for `'id`, and `additional`
-    /// must exceed spare capacity. Leave all backing blocks to their arenas.
+    /// Any current block must be arena storage live for `'id`. Leave all backing
+    /// blocks to their arenas.
     #[cold]
     #[inline(never)]
     pub(crate) unsafe fn try_grow_in_bump<'id, A: Allocator>(
@@ -408,6 +416,9 @@ impl<T, I: LenIdx> RawParts<T, I> {
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
+        if !self.needs_to_grow(additional) {
+            return Ok(());
+        }
         let (new_cap, new_layout) = self.plan_grow(additional, exact)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
         // The newest block of the arena grows where it lies: the bytes stay, nothing is copied
@@ -590,7 +601,7 @@ unsafe impl<T: Sync, I: LenIdx> Sync for FrameVecIdx<'_, T, I> {}
 
 // Only the linear vector marks element-preserving mutable receivers with #[blaze::consumes].
 macro_rules! branded_vec_methods {
-    ($grant:ident, $accessor:ident $(, capacity: $capacity_attr:meta)?; $($attr:tt)*) => {
+    ($grant:ident, $accessor:ident $(, extra: $extra_attr:meta)?; $($attr:tt)*) => {
         #[inline]
         pub fn len(&self) -> usize {
             self.raw.len()
@@ -602,12 +613,13 @@ macro_rules! branded_vec_methods {
         }
 
         /// Capacity in elements (`I::MAX` for zero-sized `T`).
-        $(#[$capacity_attr])?
+        $(#[$extra_attr])?
         #[inline]
         pub fn capacity(&self) -> usize {
             self.raw.capacity()
         }
 
+        $(#[$extra_attr])?
         #[inline]
         pub fn as_mut_ptr($($attr)* &mut self) -> *mut T {
             self.raw.as_mut_ptr()
@@ -624,6 +636,7 @@ macro_rules! branded_vec_methods {
         }
 
         /// Removes and returns the last element, or `None` if empty.
+        $(#[$extra_attr])?
         #[blaze::cost(O(1))]
         #[inline]
         pub fn pop($($attr)* &mut self) -> Option<T> {
@@ -631,12 +644,14 @@ macro_rules! branded_vec_methods {
         }
 
         /// Drops all elements, resetting `len` to 0 while retaining capacity.
+        $(#[$extra_attr])?
         #[inline]
         pub fn clear(&mut self) {
             self.truncate(0);
         }
 
         /// Shortens the vector to `len`, dropping excess elements in place.
+        $(#[$extra_attr])?
         #[inline]
         pub fn truncate(&mut self, len: usize) {
             self.raw.truncate(len);
@@ -688,6 +703,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     }
 
     /// Creates an empty `FrameVecIdx` with room for at least `capacity` elements in `arena`.
+    #[cfg(test)]
     #[inline]
     pub fn try_with_capacity_in<A: Allocator>(
         arena: &BrandedBump<'id, A>,
@@ -700,6 +716,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
 
     /// Creates an empty `FrameVecIdx` with room for at least `capacity` elements; panics with
     /// [`AllocFailure`], naming the arena, on overflow or OOM.
+    #[cfg(test)]
     #[inline]
     #[track_caller]
     pub fn with_capacity_in<A: Allocator>(arena: &BrandedBump<'id, A>, capacity: usize) -> Self {
@@ -709,7 +726,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         }
     }
 
-    branded_vec_methods!(BrandedBump, inner, capacity: cfg(test););
+    branded_vec_methods!(BrandedBump, inner, extra: cfg(test););
 
     /// Reserves room for at least `additional` more elements in `arena` (amortized doubling).
     ///
@@ -738,6 +755,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     }
 
     /// Reserves room for at least `additional` more elements without exponential over-allocation.
+    #[cfg(test)]
     #[inline]
     pub fn try_reserve_exact<A: Allocator>(
         &mut self,
@@ -1194,14 +1212,16 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         let mut guard = DropGuard::new((len, f), |(mut remaining, mut f)| {
             while remaining > 0 {
                 remaining -= 1;
-                // SAFETY: slots `0..remaining` hold initialized `T`s not yet moved out.
+                // SAFETY: after decrement, slot `remaining` is the last initialized
+                // slot not yet moved out. The vector itself already counts none.
                 let elem = unsafe { ptr.add(remaining).read() };
                 f(elem, alloc);
             }
         });
         while guard.0 > 0 {
             guard.0 -= 1;
-            // SAFETY: `guard.0` was decremented from an initialized index `< len`.
+            // SAFETY: decrementing the nonzero prefix length selects its last
+            // initialized element and excludes it from the unwind drain.
             let elem = unsafe { ptr.add(guard.0).read() };
             (guard.1)(elem, alloc);
         }
@@ -1248,6 +1268,7 @@ impl_vec_index!(BrandedVecIdx<'_, T, I>);
 impl_vec_ref_iter!(LenIdx, BrandedVecIdx<'_, T, I>);
 
 /// Growing methods borrow the arena. Removal and retention only move or drop elements.
+#[cfg(test)]
 impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Inserts `value` at `index`, shifting the rest right; a refused growth gives the value
     /// back with why, the vector unchanged.
@@ -1289,7 +1310,6 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_shift(&mut self, index: usize) -> T {
-        #[cfg(test)]
         if crate::plant::on(crate::plant::Plant::FrameRemoveSwaps) {
             return self.raw.remove_swap(index);
         }
@@ -1313,7 +1333,10 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         self.raw.len = I::ZERO;
         let mut walk =
             DropGuard::new(Retain { len: &mut self.raw.len, processed: 0, deleted: 0, original }, |walk| {
-                walk.close(base);
+                // SAFETY: this exclusive walk never reallocates. At each call to user
+                // code the counters exclude exactly the dropped or moved slots,
+                // and no element borrow survives the predicate's return or unwind.
+                unsafe { walk.close(base) };
             });
         while walk.processed < original {
             // SAFETY: `processed < original`: the slot holds a value not yet looked at, lent
@@ -1341,7 +1364,6 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Appends every item of `items`; a refused growth is returned, the vector holding what
     /// it held and every item pushed before (the item that did not fit and the rest of the
     /// iterator are dropped).
-    #[cfg(test)]
     pub fn try_extend<A: Allocator>(
         &mut self,
         arena: &BrandedBump<'id, A>,
@@ -1363,7 +1385,6 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// The elements as a slice that lives as long as the arena borrow: the vector is
     /// consumed, its block left to the arena (which frees it in bulk). The elements must
     /// need no drop because the slice has no owner to run their destructors.
-    #[cfg(test)]
     #[inline]
     pub fn into_slice(self) -> &'id mut [T] {
         const { assert!(!core::mem::needs_drop::<T>(), "FrameVecIdx::into_slice requires elements without drop glue") };
@@ -1480,6 +1501,7 @@ impl<T> Drop for IntoIter<'_, T> {
 }
 
 /// [`FrameVecIdx::retain_mut`]'s walk: `processed` slots looked at, `deleted` of them removed.
+#[cfg(test)]
 struct Retain<'l, I: LenIdx> {
     len: &'l mut I,
     processed: usize,
@@ -1487,9 +1509,15 @@ struct Retain<'l, I: LenIdx> {
     original: usize,
 }
 
+#[cfg(test)]
 impl<I: LenIdx> Retain<'_, I> {
     /// Moves the slots not yet looked at down over the holes, and counts what is kept.
-    fn close<T>(self, base: *mut T) {
+    ///
+    /// # Safety
+    /// `base` must exclusively cover the original vector, with `deleted <= processed <= original`.
+    /// The first `processed - deleted` slots and the suffix from `processed` must be
+    /// initialized, separated by exactly `deleted` holes.
+    unsafe fn close<T>(self, base: *mut T) {
         let rest = self.original - self.processed;
         if self.deleted > 0 && rest > 0 {
             // SAFETY: slots `processed..original` hold values not yet looked at; the `deleted`

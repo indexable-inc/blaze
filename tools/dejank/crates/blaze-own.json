@@ -562,55 +562,11 @@
     },
     {
       "severity": "P2",
-      "summary": "H434. UnmanagedBitCol appears 5 times in 2 external files.",
-      "files": [
-        "crates/blaze-profile/src/dedup.rs",
-        "crates/blaze-profile/src/generation.rs"
-      ],
-      "blocked_by": "Preserve page liveness and generation masks."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. FrameBox appears 4 times in 2 external files.",
-      "files": [
-        "crates/blaze-data/src/frame_types.rs",
-        "crates/blaze-data/src/frame_types_tests.rs"
-      ],
-      "blocked_by": "Preserve conversion to Value and its test."
-    },
-    {
-      "severity": "P2",
       "summary": "H434. FrameBytes appears 4 times in 1 external file.",
       "files": [
         "crates/blaze-format/src/cursor/frame.rs"
       ],
       "blocked_by": "Preserve the cursor Bytes implementation."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. FrameSortedMap appears 4 times in 2 external files.",
-      "files": [
-        "crates/blaze-data/src/frame_types.rs",
-        "crates/blaze-data/src/frame_types_tests.rs"
-      ],
-      "blocked_by": "Preserve sorted map conversion to Value and its test."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. FrameSortedSet appears 4 times in 2 external files.",
-      "files": [
-        "crates/blaze-data/src/frame_types.rs",
-        "crates/blaze-data/src/frame_types_tests.rs"
-      ],
-      "blocked_by": "Preserve sorted set conversion to Value and its test."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. FrameSoa has 0 direct external callers and 1 macro caller.",
-      "files": [
-        "crates/blaze-std/src/tests/forms.rs"
-      ],
-      "blocked_by": "The blaze_own::soa! invocation at crates/blaze-std/src/tests/forms.rs:23 uses the frame arm to generate Points. Its storage requires FrameSoa and its constructors and resize methods require raw_soa::FrameCopyRows."
     },
     {
       "severity": "P2",
@@ -628,14 +584,6 @@
         "tools/mblaze/tests/stage1_live_harness.c"
       ],
       "blocked_by": "Preserve the range layout and linked entry points."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. OnesIter is inferred at 5 UnmanagedBitCol::iter_ones calls in 1 file.",
-      "files": [
-        "crates/blaze-profile/src/dedup.rs"
-      ],
-      "blocked_by": "Preserve the iterator returned to page deduplication."
     },
     {
       "severity": "P2",
@@ -709,22 +657,6 @@
     },
     {
       "severity": "P2",
-      "summary": "H434. AThinArcSlice appears 3 times in 1 external file.",
-      "files": [
-        "crates/blaze-profile/src/heat.rs"
-      ],
-      "blocked_by": "Migrate these uses of AThinArcSlice with their Alloc lifetime."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. BBox appears 2 times in 1 external file.",
-      "files": [
-        "crates/blaze-mem/src/lexical_region.rs"
-      ],
-      "blocked_by": "Migrate these uses of BBox with their Bump lifetime."
-    },
-    {
-      "severity": "P2",
       "summary": "H434. BucketBuilder, BucketCounts and BucketsIter each appear 4 times in 1 external file.",
       "files": [
         "crates/blaze-std/src/lib.rs"
@@ -762,6 +694,7 @@
     "H315 retains contract traps for allocation, reference counts, invalid indices, ranges, lengths, malformed iterators, formatters and encodings, bucket completion and explicit assertions. Two B-tree spare-node guards protect partially moved trees. SoA const layout loops use bounded indices. The one production allow confines the crate's denied blaze::std_use to feature-gated host imports. Static review only. No compilation, tests or Miri.",
     "H352. Deleted frame_deque.rs and its module, FrameDeque, FrameLists, FrameBitCol, FrameSmallTagCol, UnmanagedSmallTagCol, UnmanagedBuckets, UnmanagedBucketWriter, FrameBuckets, FrameBucketWriter, FrameSortedEntry, OccupiedFrameSortedEntry and VacantFrameSortedEntry. Removed the sorted map entry and try_entry methods. Removed cap::Box::{drop_with_alloc_inner, drop_with_inner}, cap::VecIdx::{drop_with_each_mut, free_with_each_mut, drop_in_bump_each, drop_in_bump_each_mut}, cap::Lists::free_elements_with and cap::Buckets::free_elements_with. BrandedBox retains drop_with_alloc_inner. BucketBuilder uses cap storage and finishes into cap::Buckets. Generated archetype columns use cap::Vec with const new, ambient allocation and guarded teardown. Static review only.",
     "H401. Removed archetypal!, __tag_index, __make_handle, __overflow_variant, impl_zeroable!, impl_transparent!, AArc, AThinArc and AThinStr. Kept the ArchetypeHandle C ABI and round-trip test. Removed UnmanagedLists::{try_open_row, open_row, clear_elements_with, free_elements_with, discard_unfinished_row} and UnmanagedOpenRow::{index, items, try_push, push, finish, Drop}. Appends retain rollback guards. Replaced write_varint! with a generic writer, shared reverse cursor refill checks, checked initialization and B-tree traversal, exercised all Color variants and converted Wrong explicitly. BrandedVec, BrandedVecIdx and BrandedBox remain supported. Static source audit only. No builds, tests or link checks.",
-    "H434. Removed VecIdx::{free_with_each, drop_in_bump_fn}, UnmanagedLists and UnmanagedStringIdx. Renamed UnmanagedVecIdx to BrandedVecIdx, made FrameVecIdx internal and removed sorted frame vector conversions. Deleted indexed_string.rs, FrameStringIdx, FrameSink, UnmanagedSink and frame_format! after #4281 and #4283 removed their last external uses. Kept with_soa_cols! for internal tests after #4283 removed its last external use. Removed FrameTexts, frame_flat.rs and texts.rs after #4287, ADeque after #4291 and drop_in_bump_fn after #4296. Kept FrameSoa, FrameCopyRows and the frame arm of soa! for Points in blaze-std tests. Refreshed external callers through #4297 by static source review only."
+    "H434. Removed VecIdx::{free_with_each, drop_in_bump_fn}, UnmanagedLists and UnmanagedStringIdx. Renamed UnmanagedVecIdx to BrandedVecIdx, made FrameVecIdx internal and removed sorted frame vector conversions. Deleted indexed_string.rs, FrameStringIdx, FrameSink, UnmanagedSink and frame_format! after #4281 and #4283 removed their last external uses. Kept with_soa_cols! for internal tests after #4283 removed its last external use. Removed FrameTexts, frame_flat.rs and texts.rs after #4287, ADeque after #4291 and drop_in_bump_fn after #4296. Kept FrameSoa, FrameCopyRows and the frame arm of soa! for Points in blaze-std tests. Refreshed external callers through #4297 by static source review only.",
+    "H475. Audited cap::* unsafe code for ZSTs, OOM, alignment and panic unwinding. Guarded satisfied requests and ZSTs in RawParts::try_grow_in, RawParts::try_grow_in_bump and RawSoa::try_grow_in. Marked Retain::close unsafe fn and passed raw pointers to BucketWriter::drop_written to avoid overlapping borrows. Tightened SAFETY comments in cap.rs, indexed_vec.rs, raw_soa.rs, soa.rs, brand.rs and buckets.rs. Added tests/cap_soundness for ZSTs, over-aligned values, OOM via every_failure and unwind safety. Permanently deleted BBox, AThinArcSlice, FrameSoa, FrameCopyRows, soa! { frame ... }, UnmanagedBitCol and OnesIter after #4316, #4320 and #4326 removed their last callers. Deleted FrameBox, FrameSortedMap and FrameSortedSet after #4331 removed their last external callers. Static audit only. No local builds or tests ran."
   ]
 }

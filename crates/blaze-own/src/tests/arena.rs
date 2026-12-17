@@ -6,16 +6,14 @@
 //! |---|---|---|
 //! | `FrameVecIdx` | `Plant::FrameRemoveSwaps` | indexed_vec.rs, `FrameVecIdx::remove_shift`: `return self.raw.remove_swap(index);` |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
-//! | `FrameSortedMap` | `Plant::FrameSortedInsertAppends` | frame_sorted.rs, `FrameSortedMap::put`: the `at` the search gave (the plant puts a new key at the end) |
 //!
 //! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
 //! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
 //! one lifetime. `a_lone_growing_vector_takes_its_final_size_once` checks that a lone vector
 //! takes about 1x its final size in the arena.
 //!
-//! That the brand keeps a container inside its arena's borrow is a compile-time fact: the
-//! `compile_fail` examples on [`Arena`] cover both a collection and a string slice outliving
-//! the arena, beside the passing example.
+//! The `compile_fail` examples on [`Arena`] show that arena-backed values cannot outlive
+//! the arena borrow.
 
 use std::{
     format,
@@ -28,7 +26,7 @@ use blaze_sim::{Broke, Tape};
 
 use super::{Token, cases, panics, same, tokens};
 use crate::{
-    AllocFailure, Arena, Erased, FrameBox, FrameSortedMap, FrameSortedSet, Inline, cap,
+    AllocFailure, Arena, Erased, Inline, cap,
     indexed_vec::FrameVecIdx,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
@@ -266,57 +264,6 @@ fn frame_vec_stays_whole_when_user_code_panics() -> Result<(), Broke> {
     })
 }
 
-/// A `FrameBox` drops what it owns, once, and frees nothing: one value, a slice of clones, a
-/// collected slice, a vector's elements, a value moved out (not dropped by the box), and a
-/// value behind `dyn` (the vtable's drop); `put`'s owning twin. The sizes are const asserts in
-/// frame_box.rs.
-#[test]
-fn a_frame_box_drops_what_it_owns_once() -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        let one = FrameBox::new_in(&arena, Token::new(7));
-        tokens::check(1)?;
-        same("a box's value", [one.value].into_iter(), [7].into_iter())?;
-        drop(one);
-        tokens::check(0)?;
-
-        let items: StdVec<Token> = (0..4).map(Token::new).collect();
-        let mut cloned = FrameBox::from_slice_clone_in(&arena, &items);
-        cloned[1] = Token::new(40);
-        tokens::check(8)?;
-        drop(items);
-        same("a box of clones", cloned.iter().map(|t| t.value), [0, 40, 2, 3].into_iter())?;
-        drop(cloned);
-        tokens::check(0)?;
-
-        // An array's iterator: an exact length, which `Range<u64>` does not promise.
-        let collected = FrameBox::from_iter_in(&arena, [0, 1, 2].into_iter().map(Token::new));
-        let none = FrameBox::from_iter_in(&arena, core::iter::empty::<Token>());
-        same("a collected box", collected.iter().map(|t| t.value), 0..3)?;
-        same("an empty box", [none.len()].into_iter(), [0].into_iter())?;
-        drop((collected, none));
-        tokens::check(0)?;
-
-        let boxed = ten(&arena).into_boxed_slice();
-        tokens::check(10)?;
-        same("a vector's box", boxed.iter().map(|t| t.value), 0..10)?;
-        drop(boxed);
-        tokens::check(0)?;
-
-        let out = FrameBox::into_inner(FrameBox::new_in(&arena, Token::new(3)));
-        tokens::check(1)?;
-        drop(out);
-        tokens::check(0)?;
-
-        let shown: FrameBox<'_, dyn core::fmt::Debug> = FrameBox::new_in(&arena, Token::new(5));
-        let array: FrameBox<'_, [Token]> = FrameBox::new_in(&arena, [Token::new(1), Token::new(2)]);
-        tokens::check(3)?;
-        same("an unsized array box", [array.len()].into_iter(), [2].into_iter())?;
-        drop((shown, array));
-        tokens::check(0)
-    })
-}
-
 /// A preallocated vector clones each item once.
 #[test]
 fn frame_vec_extend_from_slice_clones_once() -> Result<(), Broke> {
@@ -332,30 +279,6 @@ fn frame_vec_extend_from_slice_clones_once() -> Result<(), Broke> {
         tokens::check(0)
     })
 }
-
-/// An iterator whose `len()` is `said` and which gives `gives` tokens.
-struct Liar {
-    said: usize,
-    gives: u64,
-    given: u64,
-}
-
-impl Iterator for Liar {
-    type Item = Token;
-
-    fn next(&mut self) -> Option<Token> {
-        (self.given < self.gives).then(|| {
-            self.given += 1;
-            Token::new(self.given)
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.said, Some(self.said))
-    }
-}
-
-impl ExactSizeIterator for Liar {}
 
 #[test]
 fn frame_vec_additions_stay_whole_when_user_code_panics() -> Result<(), Broke> {
@@ -382,21 +305,6 @@ fn frame_vec_additions_stay_whole_when_user_code_panics() -> Result<(), Broke> {
         drop(it.next());
         tokens::panic_on_drop(4);
         panics(|| drop(it))?;
-        tokens::check(0)?;
-
-        // A clone that panics in `FrameBox::from_slice_clone_in` (the one path of
-        // `put_slice_clone`): the clones before it dropped.
-        let items: StdVec<Token> = (0..5).map(Token::new).collect();
-        tokens::panic_on_clone(3);
-        panics(|| drop(FrameBox::from_slice_clone_in(&arena, &items)))?;
-        tokens::check(5)?;
-        drop(items);
-
-        // An iterator that lies about its length to `FrameBox::from_iter_in` (the one path of
-        // `put_iter`), short or long: a panic, and every item it gave dropped.
-        panics(|| drop(FrameBox::from_iter_in(&arena, Liar { said: 5, gives: 3, given: 0 })))?;
-        tokens::check(0)?;
-        panics(|| drop(FrameBox::from_iter_in(&arena, Liar { said: 2, gives: 3, given: 0 })))?;
         tokens::check(0)
     })
 }
@@ -654,95 +562,4 @@ fn arena_string_refuses_a_piece_whole_and_checks_boundaries() {
         assert_eq!(s.as_str(), "日本");
         s.free();
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// `FrameSortedMap` and `FrameSortedSet`.
-
-/// A sorted map of `u16` to `Token` against a `BTreeMap` of the values, and a sorted set of the
-/// keys against a `BTreeSet`: insert, get-or-insert, remove, pop, retain, range, every
-/// key looked up and the walk compared in order after every step; no arena call-back.
-fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        let mut ours: FrameSortedMap<'_, u16, Token> = FrameSortedMap::new();
-        let mut set: FrameSortedSet<'_, u16> = FrameSortedSet::new();
-        let mut model: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
-        let keys = 1 + u16::try_from(tape.below(60, "keys")).unwrap();
-        for _ in 0..tape.index(80, "steps") {
-            let key = u16::try_from(tape.below(u64::from(keys), "key")).unwrap();
-            let v = tape.below(1000, "value");
-            match tape.below(8, "op") {
-                0 | 1 => {
-                    let old = ours.insert(&arena, key, Token::new(v)).map(|t| t.value);
-                    if old != model.insert(key, v) {
-                        return Err(Broke::Oracle(format!("insert {key}: the old value differs from the model")));
-                    }
-                    if set.insert(&arena, key) == old.is_some() {
-                        return Err(Broke::Oracle(format!("set insert {key}: newness differs from the model")));
-                    }
-                }
-                2 | 3 => {
-                    let got = ours.get_or_insert_with(&arena, &key, |k| (*k, Token::new(v))).value;
-                    let want = *model.entry(key).or_insert(v);
-                    set.insert(&arena, key);
-                    if got != want {
-                        return Err(Broke::Oracle(format!("get_or_insert_with {key}: {got}, differs from the model's {want}")));
-                    }
-                }
-                4 | 5 => {
-                    let got = ours.remove(&key).map(|t| t.value);
-                    if got != model.remove(&key) || set.remove(&key) != got.is_some() {
-                        return Err(Broke::Oracle(format!("remove {key}: differs from the model")));
-                    }
-                }
-                6 => {
-                    let first = tape.coin("first");
-                    let got = if first { ours.pop_first() } else { ours.pop_last() }.map(|(k, t)| (k, t.value));
-                    let want = if first { model.pop_first() } else { model.pop_last() };
-                    if let Some((k, _)) = got {
-                        set.remove(&k);
-                    }
-                    if got != want {
-                        return Err(Broke::Oracle(format!("pop: {got:?}, differs from the model's {want:?}")));
-                    }
-                }
-                _ => {
-                    let m = 2 + u16::try_from(tape.below(3, "m")).unwrap();
-                    ours.retain(|k, _| k % m != 0);
-                    set.retain(|k| k % m != 0);
-                    model.retain(|k, _| k % m != 0);
-                }
-            }
-            let walked: StdVec<(u16, u64)> = ours.iter().map(|(k, t)| (*k, t.value)).collect();
-            let modelled: StdVec<(u16, u64)> = model.iter().map(|(k, v)| (*k, *v)).collect();
-            if walked != modelled || !set.iter().copied().eq(model.keys().copied()) {
-                return Err(Broke::Oracle(format!("the walk {walked:?} differs from the model's {modelled:?}")));
-            }
-            for probe in 0..keys {
-                if ours.get(&probe).map(|t| t.value) != model.get(&probe).copied() || set.contains(&probe) != model.contains_key(&probe) {
-                    return Err(Broke::Oracle(format!("get {probe}: differs from the model")));
-                }
-            }
-            let (lo, hi) = (key / 2, key);
-            if !ours.range(lo..hi).map(|(k, t)| (*k, t.value)).eq(model.range(lo..hi).map(|(k, v)| (*k, *v))) {
-                return Err(Broke::Oracle(format!("range {lo}..{hi}: differs from the model")));
-            }
-            tokens::check(model.len())?;
-        }
-        drop(ours);
-        tokens::check(0)
-    })
-}
-
-#[test]
-fn frame_sorted_map_and_set_match_std() {
-    blaze_sim::check(cases(300), frame_sorted_case);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_sorted_map_and_set_match_std`")]
-fn the_oracle_catches_a_sorted_insert_that_appends() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_sorted_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameSortedInsertAppends, "differs from the model", run);
 }
