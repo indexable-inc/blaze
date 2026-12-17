@@ -6,6 +6,7 @@
 
 use super::{Chosen2, Connect, Listen, Many, Maybe, OneOf};
 use crate::{
+    test::expect_ok,
     cx::Cx,
     entry::{Status, launch_in},
     fs::{Dir, ReadOnly, ReadWrite},
@@ -34,7 +35,7 @@ fn net(at: &str, listen: bool, alloc: LaunchAlloc) -> Scope<LaunchAlloc> {
 fn spec(grants: &[(&str, Scope<LaunchAlloc>)], alloc: LaunchAlloc) -> blaze_own::Vec<u8, LaunchAlloc> {
     let mut spec = RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), text("/work", alloc), alloc);
     for (name, scope) in grants {
-        let name = GrantName::new(name, alloc).expect("a grant's name (a member's `p.m` too)");
+        let name = expect_ok(GrantName::new(name, alloc));
         spec.put_grant(Granted { name, scope: scope.clone(), provider: None, layers: None });
     }
     delivery(&spec, alloc)
@@ -66,9 +67,9 @@ fn takes_maybe(_cx: &Cx, cache: Maybe<Dir<ReadWrite>>) -> Status {
 #[test]
 fn an_absent_maybe_is_none_never_a_refusal() {
     let a = alloc();
-    let (status, said) = launch(&MAYBE, &spec(&[], a), crate::launch_body!(takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(&MAYBE, &spec(&[], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
     assert_eq!((status, said.as_str()), (Status(4), ""));
-    let (status, said) = launch(&MAYBE, &spec(&[("cache", dir("cache", true, a))], a), crate::launch_body!(takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(&MAYBE, &spec(&[("cache", dir("cache", true, a))], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
     assert_eq!((status, said.as_str()), (Status(3), ""));
 }
 
@@ -79,10 +80,10 @@ fn an_absent_maybe_is_none_never_a_refusal() {
 #[test]
 fn a_wrong_maybe_grant_is_always_a_refusal() {
     let a = alloc();
-    let (status, said) = launch(&MAYBE, &spec(&[("cache", dir("cache", false, a))], a), crate::launch_body!(takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(&MAYBE, &spec(&[("cache", dir("cache", false, a))], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("- cache (Dir<ReadWrite>): granted read only, and it writes"), "{said}");
-    let (status, said) = launch(&MAYBE, &spec(&[("cache", net("example.com:443", false, a))], a), crate::launch_body!(takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(&MAYBE, &spec(&[("cache", net("example.com:443", false, a))], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
     assert_eq!(status, Status::REFUSED, "{said}");
 }
 
@@ -102,7 +103,7 @@ fn takes_store(_cx: &Cx, store: OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>) -> Statu
 #[test]
 fn one_of_takes_the_first_alternative_granted() {
     let a = alloc();
-    let body = || crate::launch_body!(takes_store; store: OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>);
+    let body = || crate::main!(@launch_body takes_store; store: OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>);
     let (status, said) = launch(&WRITE_ELSE_READ, &spec(&[("store", dir("store", true, a))], a), body());
     assert_eq!((status, said.as_str()), (Status(5), ""));
     let (status, said) = launch(&WRITE_ELSE_READ, &spec(&[("store", dir("store", false, a))], a), body());
@@ -127,7 +128,7 @@ fn takes_folder_or_endpoint(_cx: &Cx, store: OneOf<(Dir<ReadWrite>, Connect)>) -
 #[test]
 fn one_of_two_kinds_is_chosen_by_the_grant_s_kind() {
     let a = alloc();
-    let body = || crate::launch_body!(takes_folder_or_endpoint; store: OneOf<(Dir<ReadWrite>, Connect)>);
+    let body = || crate::main!(@launch_body takes_folder_or_endpoint; store: OneOf<(Dir<ReadWrite>, Connect)>);
     let (status, said) = launch(&FOLDER_OR_ENDPOINT, &spec(&[("store", net("example.com:443", false, a))], a), body());
     assert_eq!((status, said.as_str()), (Status(8), ""));
     let (status, said) = launch(&FOLDER_OR_ENDPOINT, &spec(&[("store", dir("store", true, a))], a), body());
@@ -140,7 +141,7 @@ static MANY: Manifest = Manifest::new(&[Param::of::<Many<Dir<ReadOnly>>>("inputs
 fn takes_many(_cx: &Cx, inputs: Many<Dir<ReadOnly>>) -> Status {
     let mut names = inputs.iter().map(|(name, _)| name);
     let ordered = matches!((names.next(), names.next(), names.next()), (Some("a"), Some("b"), None));
-    let count = u8::try_from(inputs.len()).expect("at most two test inputs");
+    let count = expect_ok(u8::try_from(inputs.len()));
     Status(10 * count + u8::from(ordered))
 }
 
@@ -150,7 +151,7 @@ fn takes_many(_cx: &Cx, inputs: Many<Dir<ReadOnly>>) -> Status {
 #[test]
 fn many_takes_every_member_in_name_order() {
     let a = alloc();
-    let body = || crate::launch_body!(takes_many; inputs: Many<Dir<ReadOnly>>);
+    let body = || crate::main!(@launch_body takes_many; inputs: Many<Dir<ReadOnly>>);
     let fd3 = spec(&[("inputs.b", dir("b", false, a)), ("inputs.a", dir("a", false, a))], a);
     let (status, said) = launch(&MANY, &fd3, body());
     assert_eq!((status, said.as_str()), (Status(21), ""));
@@ -177,9 +178,9 @@ fn takes_listen(_cx: &Cx, feed: Listen) -> Status {
 #[test]
 fn a_direction_in_the_type_refuses_the_other() {
     let a = alloc();
-    let (status, said) = launch(&LISTENS, &spec(&[("feed", net("127.0.0.1:8080", true, a))], a), crate::launch_body!(takes_listen; feed: Listen));
+    let (status, said) = launch(&LISTENS, &spec(&[("feed", net("127.0.0.1:8080", true, a))], a), crate::main!(@launch_body takes_listen; feed: Listen));
     assert_eq!((status, said.as_str()), (Status(9), ""));
-    let (status, said) = launch(&LISTENS, &spec(&[("feed", net("127.0.0.1:8080", false, a))], a), crate::launch_body!(takes_listen; feed: Listen));
+    let (status, said) = launch(&LISTENS, &spec(&[("feed", net("127.0.0.1:8080", false, a))], a), crate::main!(@launch_body takes_listen; feed: Listen));
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("granted a `net (connect)`"), "{said}");
 }

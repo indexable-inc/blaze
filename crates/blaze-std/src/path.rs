@@ -85,7 +85,7 @@ pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -
     if rest.is_empty() {
         return Err(SafeRelPathError::Empty);
     }
-    if matches!(rest, [b'/', ..]) || (!portable && matches!(rest, [_, b':', ..])) {
+    if matches!(rest, [b'/', ..]) || (!cfg!(windows) && !portable && matches!(rest, [_, b':', ..])) {
         return Err(SafeRelPathError::Rooted);
     }
     let mut result = Ok(());
@@ -103,6 +103,10 @@ pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -
             }
             if byte == b'\\' {
                 return Err(SafeRelPathError::Backslash);
+            }
+            #[cfg(windows)]
+            if !portable && byte == b':' {
+                return Err(SafeRelPathError::Colon);
             }
             rest = tail;
             if portable {
@@ -173,17 +177,32 @@ pub const fn check_literal(raw: &str) {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct CheckedLiteral<'a>(&'a str);
+
+impl<'a> CheckedLiteral<'a> {
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn new(raw: &'a str) -> Self {
+        check_literal(raw);
+        Self(raw)
+    }
+}
+
 /// A [`Path`] from a string literal, checked as the crate compiles: `path!("data/log")`. A bad
 /// literal (`path!("../x")`) is a compile error saying why.
 ///
-/// Prefer the macro-free `const fn` [`SafeRelPath::const_parse`] (with [`Path::from_safe`]).
+/// Legacy transition. Use [`SafeRelPath::const_parse`] with [`Path::from_safe`] for portable paths.
 /// Retained temporarily for external callers in `blaze-proc-macro`, `blaze-ctx`, `blaze-cli`,
 /// and `blaze-consteval` until migrated in the cross-crate cleanup pass.
 #[macro_export]
 macro_rules! path {
     ($raw:literal) => {{
-        const _: () = $crate::path::check_literal($raw);
-        $crate::path::Path::new($raw).expect("a path! literal was checked as the crate compiled")
+        const CHECKED: $crate::path::CheckedLiteral<'static> =
+            $crate::path::CheckedLiteral::new($raw);
+        $crate::path::Path::from_checked_literal(CHECKED)
     }};
 }
 
@@ -201,8 +220,24 @@ impl Path {
     #[blaze::pure(trusted = "blaze_core::FileName::new only allocates an immutable name for a pre-validated relative path")]
     #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
     pub fn from_safe(path: SafeRelPath<'_>) -> Path {
-        let name = FileName::new(path.as_str()).expect("a SafeRelPath is a valid relative FileName");
-        Path(name)
+        Self::validated(path.as_str())
+    }
+
+    #[doc(hidden)]
+    #[blaze::pure(trusted = "FileName::new only allocates the validated name")]
+    #[blaze::nonblocking(trusted = "FileName::new never blocks")]
+    pub fn from_checked_literal(raw: CheckedLiteral<'_>) -> Path {
+        Self::validated(raw.0)
+    }
+
+    /// Portable paths and joins of validated components satisfy the driver's lexical rules.
+    #[blaze::pure(trusted = "FileName::new only allocates the validated name")]
+    #[blaze::nonblocking(trusted = "FileName::new never blocks")]
+    fn validated(raw: &str) -> Path {
+        match FileName::new(raw) {
+            Some(name) => Path(name),
+            None => panic!("blaze-core rejected a validated relative path"),
+        }
     }
 
     #[blaze::pure(trusted = "blaze_core::FileName::new only validates UTF-8 bytes and allocates; never blocks, suspends, or mutates ambient state")]
@@ -212,8 +247,7 @@ impl Path {
             // alloc: an error's message.
             return Err(PathError { path: raw.to_owned(), why });
         }
-        let name = FileName::new(raw).expect("a path is a name of blaze-core's");
-        Ok(Path(name))
+        Ok(Self::validated(raw))
     }
 
     /// `raw` with `..` let through, for the test that plants [`crate::Plant::LexicalParent`]:
@@ -246,7 +280,7 @@ impl Path {
     fn joined(&self, more: &str) -> Path {
         // alloc: once per path joined.
         let joined = format!("{}/{more}", self.as_str());
-        Path(FileName::new(&joined).expect("two paths joined are a path"))
+        Self::validated(&joined)
     }
 
     /// Its `/`-separated parts, in order: each non-empty and none `.` or `..` (what
@@ -393,7 +427,7 @@ mod tests {
     use super::Path;
 
     fn path(raw: &str) -> Path {
-        Path::new(raw).expect("a path")
+        crate::test::expect_ok(Path::new(raw))
     }
 
     /// The accessors std's `Path` callers move onto. The law: a path is its parent, a `/`, and

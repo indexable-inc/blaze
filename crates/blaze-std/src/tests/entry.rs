@@ -5,6 +5,7 @@
 //! process and is crates/blaze-engine/tests/repro.rs's.
 
 use crate::{
+    test::expect_ok,
     cx::Cx,
     entry::{Error, Exit, Outcome, Status, run_in},
     io::{Io, Offers},
@@ -13,7 +14,8 @@ use crate::{
 
 /// What the simulated world's standard output holds.
 fn written(io: &Io) -> String {
-    String::from_utf8(io.script(|host| host.out.clone()).expect("a simulated world")).expect("UTF-8")
+    let Some(bytes) = io.script(|host| host.out.clone()) else { panic!("expected a simulated world") };
+    expect_ok(String::from_utf8(bytes))
 }
 
 fn hello(cx: &Cx, io: Io) -> Result<(), Error> {
@@ -108,7 +110,7 @@ fn grantless_main_passes_exit_through_launcher_and_hosted_finish() {
     }
     let io = Io::sim(10);
     let mut said = String::new();
-    let status = crate::entry::launch_in(&MANIFEST, None, io.clone(), &mut said, crate::launch_body!(rooted;));
+    let status = crate::entry::launch_in(&MANIFEST, None, io.clone(), &mut said, crate::main!(@launch_body rooted;));
     assert_eq!(status, Status(u8::MAX));
     assert_eq!(crate::guest::finish(&io, Exit(status)), status);
     assert_eq!(said, "");
@@ -119,8 +121,8 @@ fn grantless_main_passes_exit_through_launcher_and_hosted_finish() {
 #[test]
 fn a_write_under_a_stopped_context_writes_nothing() {
     let io = Io::sim(5);
-    let cx = io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME).expect("a root frame");
-    let out = io.out().expect("Io::sim offers out");
+    let cx = expect_ok(io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME));
+    let out = expect_ok(io.need_out());
     let refused: OutError = out.line(&cx, "late").expect_err("the deadline passed");
     assert!(matches!(refused.why, OutWhy::Stopped(crate::Stopped::Deadline { .. })), "{refused}");
     assert_eq!(written(&io), "");
@@ -128,7 +130,8 @@ fn a_write_under_a_stopped_context_writes_nothing() {
 
 /// What the simulated world's standard error holds.
 fn written_err(io: &Io) -> String {
-    String::from_utf8(io.script(|host| host.err.clone()).expect("a simulated world")).expect("UTF-8")
+    let Some(bytes) = io.script(|host| host.err.clone()) else { panic!("expected a simulated world") };
+    expect_ok(String::from_utf8(bytes))
 }
 
 /// Invariant: what `line` and `write` put on a stream is exactly what `format!` of the
@@ -138,16 +141,16 @@ fn written_err(io: &Io) -> String {
 fn line_and_write_say_what_format_gives() {
     let io = Io::sim(6);
     let cx = super::root(&io);
-    let out = io.out().expect("Io::sim offers out");
+    let out = expect_ok(io.need_out());
     let (x, name) = (42u64, "Ada");
-    out.line(&cx, "plain").unwrap();
-    out.line(&cx, format_args!("x = {x}, name = {name:?}")).unwrap();
-    out.write(&cx, format_args!("{x:>5}|")).unwrap();
-    out.write(&cx, 7.5f64).unwrap();
-    out.write_all(&cx, b"\n").unwrap();
+    expect_ok(out.line(&cx, "plain"));
+    expect_ok(out.line(&cx, format_args!("x = {x}, name = {name:?}")));
+    expect_ok(out.write(&cx, format_args!("{x:>5}|")));
+    expect_ok(out.write(&cx, 7.5f64));
+    expect_ok(out.write_all(&cx, b"\n"));
     let long = "abcdefghij".repeat(HELD / 4);
     assert!(long.len() > 2 * HELD);
-    out.line(&cx, format_args!("<{long}>")).unwrap();
+    expect_ok(out.line(&cx, format_args!("<{long}>")));
     let expected = format!("plain\nx = {x}, name = {name:?}\n{x:>5}|7.5\n<{long}>\n");
     assert_eq!(written(&io), expected);
     assert_eq!(written_err(&io), "", "nothing went to standard error");
@@ -159,11 +162,11 @@ fn line_and_write_say_what_format_gives() {
 fn err_is_its_own_stream() {
     let io = Io::sim(7);
     let cx = super::root(&io);
-    let err = io.err().expect("Io::sim offers err");
+    let err = expect_ok(io.need_err());
     assert_eq!(err.stream(), Stream::Err);
-    err.line(&cx, format_args!("warning: {} left", 3)).unwrap();
+    expect_ok(err.line(&cx, format_args!("warning: {} left", 3)));
     assert_eq!((written(&io).as_str(), written_err(&io).as_str()), ("", "warning: 3 left\n"));
-    let stopped = io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME).expect("a root frame");
+    let stopped = expect_ok(io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME));
     let refused = err.line(&stopped, "late").expect_err("the deadline passed");
     assert_eq!(refused.stream, Stream::Err);
     assert!(refused.to_string().contains("standard error"), "{refused}");
@@ -176,14 +179,14 @@ fn the_writer_takes_write_macros_and_keeps_the_first_error() {
     use core::fmt::Write as _;
     let io = Io::sim(8);
     let cx = super::root(&io);
-    let out = io.out().expect("Io::sim offers out");
+    let out = expect_ok(io.need_out());
     let mut to = out.with(&cx);
-    write!(to, "a{}", 1).unwrap();
-    writeln!(to, " b{}", 2).unwrap();
+    expect_ok(write!(to, "a{}", 1));
+    expect_ok(writeln!(to, " b{}", 2));
     assert!(to.failed().is_none());
-    to.finish().unwrap();
+    expect_ok(to.finish());
     assert_eq!(written(&io), "a1 b2\n");
-    let stopped = io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME).expect("a root frame");
+    let stopped = expect_ok(io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME));
     let mut late = out.with(&stopped);
     assert!(writeln!(late, "late {}", 1).is_err());
     let why = late.finish().expect_err("the deadline passed");
@@ -204,7 +207,7 @@ fn a_display_that_fails_is_said() {
     }
     let io = Io::sim(9);
     let cx = super::root(&io);
-    let out = io.out().expect("out");
+    let out = expect_ok(io.need_out());
     let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.line(&cx, format_args!("{Broken}"))))
         .expect_err("a `Display` that fails on its own stops the write");
     let said = said.downcast_ref::<&str>().copied().or_else(|| said.downcast_ref::<String>().map(String::as_str));

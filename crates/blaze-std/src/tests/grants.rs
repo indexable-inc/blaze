@@ -1,6 +1,6 @@
 //! `main`'s parameters as grants (crate::grant) and the run spec (crate::spec), on the
 //! simulated world: programs of several signatures run through [`launch_in`] with the body
-//! `#[bstd::main]` makes ([`crate::launch_body!`]), each refusal with its own words, and the
+//! `#[bstd::main]` makes (the `@launch_body` arm of [`crate::main!`]), each refusal with its own words, and the
 //! spec's round trip to equal bytes and an equal digest.
 
 use std::{cell::Cell, string::String as StdString};
@@ -10,6 +10,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, path, root};
 use crate::{
+    test::expect_ok,
     Plant,
     args::Args,
     clock::Clock,
@@ -38,7 +39,7 @@ fn bare() -> RunSpec<LaunchAlloc> {
 }
 
 fn granted(name: &str, scope: Scope<LaunchAlloc>) -> Granted<LaunchAlloc> {
-    Granted { name: GrantName::new(name, a()).expect("a test's grant name"), scope, provider: None, layers: None }
+    Granted { name: expect_ok(GrantName::new(name, a())), scope, provider: None, layers: None }
 }
 
 fn dir_scope(at: &str, write: bool) -> Scope<LaunchAlloc> {
@@ -52,15 +53,17 @@ fn delivered(spec: &RunSpec<LaunchAlloc>) -> std::vec::Vec<u8> {
 
 /// What the simulated world's standard output holds.
 fn written(io: &Io) -> StdString {
-    StdString::from_utf8(io.script(|host| host.out.clone()).expect("a simulated world")).expect("UTF-8")
+    let Some(bytes) = io.script(|host| host.out.clone()) else { panic!("expected a simulated world") };
+    expect_ok(StdString::from_utf8(bytes))
 }
 
 /// A simulated world whose `fixtures/hello.txt` holds `hello from data`.
 fn with_fixture(seed: u64) -> Io {
     let io = Io::sim(seed);
     let cx = root(&io);
-    let fixtures = io.need_fs().expect("a file tree").open_dir(&cx, &path("fixtures")).expect("a folder");
-    super::write_synced(&cx, &fixtures, &path("hello.txt"), b"hello from data").expect("the fixture is written");
+    let fs = expect_ok(io.need_fs());
+    let fixtures = expect_ok(fs.open_dir(&cx, &path("fixtures")));
+    expect_ok(super::write_synced(&cx, &fixtures, &path("hello.txt"), b"hello from data"));
     io
 }
 
@@ -117,7 +120,7 @@ fn launch_cat(io: &Io, fd3: Option<&[u8]>) -> (Status, StdString, bool) {
     RAN.with(|ran| ran.set(false));
     let mut said = StdString::new();
     let manifest = &CAT;
-    let status = launch_in(manifest, fd3, io.clone(), &mut said, crate::launch_body!(cat; out: Out, data: Dir<ReadOnly>));
+    let status = launch_in(manifest, fd3, io.clone(), &mut said, crate::main!(@launch_body cat; out: Out, data: Dir<ReadOnly>));
     (status, said, RAN.with(Cell::get))
 }
 
@@ -127,10 +130,11 @@ fn every_shape_of_main_is_filled_and_runs() {
     // What fills itself needs no spec; `out` and `err` are the two streams.
     let io = Io::sim(2);
     let manifest = &STREAMS;
-    let body = crate::launch_body!(streams; out: Out, err: Out, args: Args, clock: Clock);
+    let body = crate::main!(@launch_body streams; out: Out, err: Out, args: Args, clock: Clock);
     assert_eq!(launch_in(manifest, None, io.clone(), &mut said, body), Status::OK);
     assert_eq!(written(&io), "to out\n0\n");
-    assert_eq!(io.script(|host| host.err.clone()).expect("a simulated world"), b"to err\n");
+    let Some(err) = io.script(|host| host.err.clone()) else { panic!("expected a simulated world") };
+    assert_eq!(err, b"to err\n");
 
     // A folder granted read only, read.
     let io = with_fixture(3);
@@ -149,7 +153,7 @@ fn every_shape_of_main_is_filled_and_runs() {
     let io = Io::sim(5);
     let spec = bare();
     let mut said = StdString::new();
-    let status = launch_in(&OWN_SPEC, Some(&delivered(&spec)), io.clone(), &mut said, crate::launch_body!(own_spec; out: Out, spec: Spec));
+    let status = launch_in(&OWN_SPEC, Some(&delivered(&spec)), io.clone(), &mut said, crate::main!(@launch_body own_spec; out: Out, spec: Spec));
     assert_eq!((status, said.as_str()), (Status::OK, ""));
     assert_eq!(written(&io), std::format!("{}\n", spec.digest(a())));
 
@@ -160,7 +164,7 @@ fn every_shape_of_main_is_filled_and_runs() {
     spec.put_grant(granted("api", Scope::Net { at: text("example.com:443"), listen: false }));
     let manifest = &WRITES;
     let mut said = StdString::new();
-    let status = launch_in(manifest, Some(&delivered(&spec)), io.clone(), &mut said, crate::launch_body!(writes; out: Out, cache: Dir<ReadWrite>, api: Net));
+    let status = launch_in(manifest, Some(&delivered(&spec)), io.clone(), &mut said, crate::main!(@launch_body writes; out: Out, cache: Dir<ReadWrite>, api: Net));
     assert_eq!((status, said.as_str(), written(&io).as_str()), (Status::OK, "", "wrote\n"));
 }
 
@@ -216,7 +220,7 @@ fn boxes(_cx: &Cx, heap: crate::mem::Heap) -> Status {
     drop((boxed, pinned));
     match (ran, dropped.get()) {
         (core::task::Poll::Ready(3), 2) => Status(7),
-        _ => Status::FAILED,
+        (core::task::Poll::Ready(_) | core::task::Poll::Pending, _) => Status::FAILED,
     }
 }
 
@@ -232,7 +236,7 @@ fn a_main_that_names_the_heap_is_handed_it() {
         "{\"params\":[{\"fills_itself\":true,\"kind\":\"heap\",\"name\":\"heap\"}],\"version\":1}"
     );
     let mut said = StdString::new();
-    let status = launch_in(manifest, None, Io::sim(9), &mut said, crate::launch_body!(boxes; heap: crate::mem::Heap));
+    let status = launch_in(manifest, None, Io::sim(9), &mut said, crate::main!(@launch_body boxes; heap: crate::mem::Heap));
     assert_eq!((status, said.as_str()), (Status(7), ""));
 }
 
@@ -249,7 +253,7 @@ fn a_main_without_the_heap_is_handed_none() {
     assert!(manifest.params.iter().all(|param| param.kind != Kind::Heap));
     let io = Io::sim(10);
     let mut said = StdString::new();
-    let status = launch_in(manifest, None, io.clone(), &mut said, crate::launch_body!(hello; out: Out));
+    let status = launch_in(manifest, None, io.clone(), &mut said, crate::main!(@launch_body hello; out: Out));
     assert_eq!((status, said.as_str(), written(&io).as_str()), (Status::OK, "", "no heap\n"));
 }
 
@@ -304,7 +308,7 @@ fn each_refusal_says_its_own_fix_and_starts_nothing() {
     // An unknown field.
     let mut good = bare();
     good.put_grant(granted("data", dir_scope("fixtures", false)));
-    let json = StdString::from_utf8(good.write(a()).as_bytes().to_vec()).expect("UTF-8");
+    let json = expect_ok(StdString::from_utf8(good.write(a()).as_bytes().to_vec()));
     let mut fd3 = spec::SPEC_HEADER.to_vec();
     fd3.extend_from_slice(json.replacen("\"version\":1", "\"colour\":\"red\",\"version\":1", 1).as_bytes());
     let said = refused(Some(&fd3));
@@ -332,7 +336,7 @@ fn a_grant_never_widens_and_an_unbuilt_provider_is_refused() {
     let manifest = &WRITES;
     let launch = |spec: &RunSpec<LaunchAlloc>| {
         let mut said = StdString::new();
-        let body = crate::launch_body!(writes; out: Out, cache: Dir<ReadWrite>, api: Net);
+        let body = crate::main!(@launch_body writes; out: Out, cache: Dir<ReadWrite>, api: Net);
         (launch_in(manifest, Some(&delivered(spec)), io.clone(), &mut said, body), said)
     };
     let mut spec = bare();
@@ -363,7 +367,10 @@ fn a_fake_grant_reaches_the_fake_world_only() {
 /// A spec drawn from a tape.
 fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
     const WORDS: [&str; 5] = ["a", "B_2", "fixtures", "x y \"q\" \\ é", ""];
-    let word = |label| *tape.pick(&WORDS, label).expect("words");
+    let word = |label| match tape.pick(&WORDS, label) {
+        Some(word) => *word,
+        None => panic!("empty word list"),
+    };
     let mut args = Vec::new_in(a());
     for _ in 0..tape.below(4, "args") {
         args.push(text(word("arg")));
@@ -377,7 +384,10 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
     for _ in 0..tape.below(5, "grants") {
         let scope = match tape.below(6, "scope") {
             // A folder is a bstd path (relative, plain): the reader refuses any other.
-            0 => dir_scope(tape.pick(&["fixtures", "a/b_2", "data.d"], "path").expect("paths"), tape.coin("write")),
+            0 => {
+                let Some(path) = tape.pick(&["fixtures", "a/b_2", "data.d"], "path") else { panic!("empty path list") };
+                dir_scope(path, tape.coin("write"))
+            }
             1 => Scope::Net { at: text("example.com:8080"), listen: tape.coin("listen") },
             2 => {
                 let mut names = Vec::new_in(a());
@@ -388,7 +398,8 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
             4 => Scope::Whole { capability: text("camera"), device: Some(text("front")) },
             _ => Scope::Whole { capability: text("rng"), device: None },
         };
-        let mut one = granted(tape.pick(&NAMES, "name").expect("names"), scope);
+        let Some(name) = tape.pick(&NAMES, "name") else { panic!("empty grant names") };
+        let mut one = granted(name, scope);
         if tape.coin("provider") {
             one.provider = Some([Provider::Real, Provider::Fake, Provider::Replay][tape.index(3, "which")]);
         }
@@ -434,9 +445,9 @@ fn a_spec_round_trips_to_equal_bytes_and_an_equal_digest() {
 fn a_grant_argument_is_read_by_its_parameters_kind() {
     static M: Manifest =
         Manifest::new(&[Param::new("out", Kind::Out), Param::new("data", Kind::Dir { write: false }), Param::new("api", Kind::Net)]);
-    let data = spec::grant_arg(&M, "data=fixtures", a()).expect("a folder");
+    let data = expect_ok(spec::grant_arg(&M, "data=fixtures", a()));
     assert!(matches!(&data.scope, Scope::Dir { path, write: false } if path.as_str() == "fixtures"), "{:?}", data.scope);
-    let api = spec::grant_arg(&M, "api=listen:localhost:8080", a()).expect("an endpoint");
+    let api = expect_ok(spec::grant_arg(&M, "api=listen:localhost:8080", a()));
     assert!(matches!(&api.scope, Scope::Net { at, listen: true } if at.as_str() == "localhost:8080"), "{:?}", api.scope);
     assert_eq!(spec::grant_arg(&M, "out=x", a()).map(|_| ()), Err(spec::GrantArgError::FillsItself));
     assert_eq!(spec::grant_arg(&M, "cache=x", a()).map(|_| ()), Err(spec::GrantArgError::NoParameter));

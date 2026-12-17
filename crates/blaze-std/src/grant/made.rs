@@ -30,8 +30,8 @@
 //! every whole capability a handle on the world (a refcount); a `Spec` the spec's `Arc`. So a
 //! refused start leaks nothing and closes nothing twice.
 //!
-//! The macros' side ([`launch_body!`](crate::launch_body)): each parameter is checked in
-//! written order, `filled()?` refuses or proves, and [`__made!`](crate::__made) is the pattern
+//! The `@launch_body` arm of [`crate::main!`] checks each parameter in
+//! written order, `filled()?` refuses or proves, and `@made` supplies the pattern
 //! that takes the values out by the parameters' own names:
 //!
 //! ```ignore
@@ -40,7 +40,7 @@
 //! let checking = checking.check::<Dir<ReadOnly>>("data");
 //! let filled = checking.filled()?;
 //! let cx = filled.cx();
-//! let $crate::__made!(out, data) = filled.hand_out(); // `(((), out), data)`
+//! let crate::main!(@made out, data) = filled.hand_out(); // `(((), out), data)`
 //! main(cx, out, data)
 //! ```
 
@@ -144,20 +144,10 @@ impl<'f, M> Filled<'f, M> {
     }
 
     /// The values the checks made, in written order, as the left-nested tuple
-    /// [`__made!`](crate::__made) matches.
+    /// the `@made` arm of [`crate::main!`] matches.
     pub fn hand_out(self) -> M {
         self.made
     }
-}
-
-/// The pattern that takes the values [`Filled::hand_out`] gives, by the parameters' names in
-/// written order: `__made!(a, b)` is `(((), a), b)`; `__made!()` is `()`. One step per name.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __made {
-    (@ $held:tt ;) => { $held };
-    (@ $held:tt ; $name:tt $(, $rest:tt)*) => { $crate::__made!(@ ($held, $name) ; $($rest),*) };
-    ($($name:tt),* $(,)?) => { $crate::__made!(@ () ; $($name),*) };
 }
 
 #[cfg(test)]

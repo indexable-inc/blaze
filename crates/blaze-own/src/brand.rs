@@ -216,6 +216,11 @@ impl<T: DropWith<C>, U: DropWith<C>, C: Copy> DropWith<C> for (T, U) {
 
 /// Scoped teardown guard for `#[blaze::linear]` values (counterpart to [`core::mem::DropGuard`]).
 ///
+/// Legacy guard. For owners such as [`crate::cap::Vec`] that store no allocator,
+/// use a lexical `region` and explicit `DropWith<Alloc<'_>>` with the original
+/// allocator. Preserve teardown on early return and unwind when migrating.
+/// This guard will be removed once external callers migrate.
+///
 /// [`LinearGuard::new`] takes ownership of `value` (`#[blaze::consumes]`) and pairs it with a
 /// teardown closure `f: FnOnce(T)`. Either [`LinearGuard::dismiss`] returns `value` by value
 /// (restoring its linear obligation in the caller) and drops `f` without calling it, or dropping

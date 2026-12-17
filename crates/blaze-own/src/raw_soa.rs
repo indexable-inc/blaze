@@ -50,7 +50,10 @@ impl<C: Columns> CompactRaw<'_, C> {
 /// maintains the initialized prefix, and drops its values before freeing the slab.
 /// Each field must describe its actual type's size and power-of-two alignment,
 /// with size a multiple of alignment. This applies even to all-ZST rows.
-/// There is no automatic teardown. Empty and all-ZST slabs never allocate.
+/// The slab stores neither layouts nor destructors. Its owner must explicitly
+/// retire the rows and release the slab with the original layouts. The typed
+/// [`crate::cap::Soa`] owner provides [`DropWith`] for this purpose.
+/// Empty and all-ZST slabs never allocate.
 #[must_use]
 pub struct SoaSlab {
     base: NonNull<u8>,
@@ -98,11 +101,10 @@ impl SoaSlab {
     /// The owner is responsible for any values removed from the prefix.
     #[inline]
     pub unsafe fn set_len(&mut self, len: usize) {
-        let Ok(count) = u32::try_from(len) else {
-            out_of_bounds("SoaSlab::set_len", len, self.capacity());
-        };
-        debug_assert!(count <= self.cap);
-        self.len = count;
+        match u32::try_from(len) {
+            Ok(count) if count <= self.cap => self.len = count,
+            Ok(_) | Err(_) => out_of_bounds("SoaSlab::set_len", len, self.capacity()),
+        }
     }
 
     /// The column start, or an aligned sentinel for an empty allocation or ZST.
@@ -158,7 +160,9 @@ impl SoaSlab {
             for (field, info) in fields.iter().enumerate() {
                 if info.size != 0 {
                     let prefix = col_prefix(fields, field);
-                    // SAFETY: both column ranges fit and the allocations are disjoint.
+                    // SAFETY: slab_layout checked row_size * capacity for each slab.
+                    // info.size <= row_size and len fits both capacities, so the
+                    // byte count fits each disjoint column without overflowing.
                     unsafe {
                         ptr::copy_nonoverlapping(
                             column_start(self.base, self.capacity(), prefix),

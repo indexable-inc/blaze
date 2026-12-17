@@ -18,8 +18,8 @@
 //! | `p = whole`                  | a whole capability        | `whole`                     |
 //! | `p = device("name")`         | a capability of one device | `device:name`              |
 //!
-//! [`crate::__grant_spellings!`] is the one parser of these spellings: `#[bstd::main]` calls it,
-//! and so does `#[bstd::test]` for the spellings it shares (`connect`, `listen`). A spelling
+//! The `@grant_spellings` arm of [`crate::main!`] parses these spellings for `#[bstd::main]`,
+//! which shares the `connect` and `listen` spellings with `#[bstd::test]`. A spelling
 //! becomes the very `--grant` value text, which spec.rs `grant_arg` reads, so a default and a
 //! command-line grant are read by one reader (rule 30), and a default can always be written out
 //! as the `--grant` line that would replace it.
@@ -209,51 +209,6 @@ impl core::fmt::Display for OrdinaryError<'_> {
 }
 
 impl core::error::Error for OrdinaryError<'_> {}
-
-/// The one parser of a grant's spelling (the module's doc): an array of [`Spelling`]s from the
-/// attribute's arguments, or a compile error naming what it does not take.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __grant_spellings {
-    (@ [$($done:expr),*] ;) => { [$($done),*] };
-    (@ [$($done:expr),*] ; env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(
-            "env", $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
-        )] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $g:ident = env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(
-            ::core::stringify!($g), $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
-        )] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $g:ident = dir($path:literal) $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Dir, $path)] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $g:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Net, $at)] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $g:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(
-            ::core::stringify!($g), $crate::grant::Shape::Net, ::core::concat!("listen:", $at)
-        )] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $g:ident = whole $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $g:ident = device($device:literal) $(, $($rest:tt)*)?) => {
-        $crate::__grant_spellings!(@ [$($done,)* $crate::grant::Spelling::new(
-            ::core::stringify!($g), $crate::grant::Shape::Whole, ::core::concat!("device:", $device)
-        )] ; $($($rest)*)?)
-    };
-    (@ [$($done:expr),*] ; $($other:tt)*) => {
-        ::core::compile_error!(::core::concat!(
-            "bstd::main: a default it does not take: `", ::core::stringify!($($other)*),
-            "`; it takes `<dir> = dir(\"path\")`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
-            "`env(NAME, ..)` or `<env> = env(NAME, ..)`, `<capability> = whole` or `device(\"name\")`"
-        ))
-    };
-    ($($arg:tt)*) => { $crate::__grant_spellings!(@ [] ; $($arg)*) };
-}
 
 #[cfg(test)]
 mod tests;

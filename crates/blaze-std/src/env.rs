@@ -197,14 +197,14 @@ impl From<EnvVar<'_>> for VarName {
 /// A [`VarName`] from a string literal, checked as the crate compiles: `var!("HOME")`. A bad
 /// literal (`var!("A=B")`) is a compile error saying why.
 ///
-/// Prefer the macro-free `const fn` [`EnvVar::const_new`] (with [`EnvVar::to_var_name`]).
+/// Legacy transition. Use [`EnvVar::const_new`] and [`EnvVar::to_var_name`] for an owned name.
 /// Retained temporarily for external callers in `harness-ghostty-config` and
 /// `blaze-bstd-convert` until migrated in the cross-crate cleanup pass.
 #[macro_export]
 macro_rules! var {
     ($raw:literal) => {{
-        const _: () = $crate::env::check_literal($raw);
-        $crate::env::VarName::new($raw).expect("a var! literal was checked as the crate compiled")
+        const VAR: $crate::env::EnvVar<'static> = $crate::env::EnvVar::const_new($raw);
+        VAR.to_var_name()
     }};
 }
 

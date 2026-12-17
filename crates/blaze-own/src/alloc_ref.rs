@@ -1146,10 +1146,29 @@ impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
 }
 
 /// A [`Box`] over the handle (`ABox<'a, str>`, `ABox<'a, [T]>` too).
+///
+/// Legacy alias. For sized values, [`crate::cap::Box`] stores no allocator.
+/// Use `DropWith<Alloc<'_>>` with the original allocator before leaving the lexical
+/// `region`. This alias will be removed once external callers migrate.
 pub type ABox<'a, T> = Box<T, Alloc<'a>>;
+
 /// An [`Rc`] over the handle.
+///
+/// Legacy alias. [`crate::cap::Rc`] stores no allocator. Release each handle with
+/// `DropWith<Alloc<'_>>` using the original allocator before leaving the lexical
+/// `region`. This alias will be removed once external callers migrate.
 pub type ARc<'a, T> = Rc<T, Alloc<'a>>;
+
 /// A [`BTreeMap`] over the handle.
+///
+/// Legacy alias. [`crate::cap::BTreeMap`] stores no allocator. Use
+/// `DropWith<Alloc<'_>>` with the original allocator before leaving the lexical
+/// `region`. This alias will be removed once external callers migrate.
 pub type ABTreeMap<'a, K, V> = BTreeMap<K, V, Alloc<'a>>;
+
 /// A [`BTreeSet`] over the handle.
+///
+/// Legacy alias. [`crate::cap::BTreeSet`] stores no allocator. Use
+/// `DropWith<Alloc<'_>>` with the original allocator before leaving the lexical
+/// `region`. This alias will be removed once external callers migrate.
 pub type ABTreeSet<'a, T> = BTreeSet<T, Alloc<'a>>;

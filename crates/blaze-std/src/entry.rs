@@ -315,8 +315,8 @@ pub use blaze_core::Os;
 /// [`launch`] on a world its caller made: what file descriptor 3 would hold is
 /// `delivered` (`None`: closed), the process's world is `io`, and a manifest asked for is
 /// written to `io`'s standard output. A test runs a `#[bstd::main]`-shaped program with it on
-/// [`Io::sim`]: the macro's `body` is [`launch_body!`](crate::launch_body). It is a test's
-/// entry, so it takes the process's heap ([`process_heap`], D120): the launcher's spec and
+/// [`Io::sim`]. The [`crate::main!`] arm `@launch_body` supplies the body. As a test's
+/// entry, it takes the process's heap ([`process_heap`], D120). The launcher's spec and
 /// problems are made in it, and a `heap: Heap` parameter is handed it.
 pub fn launch_in<R: Outcome>(
     manifest: &'static crate::grant::Manifest,
@@ -370,6 +370,9 @@ pub fn launch_in<R: Outcome>(
 /// compile error at its parameter; an `Out` not named `out` or `err` is one too. What `main`
 /// returns is an [`Outcome`]. It is a `macro_rules!` attribute (`macro_attr`), as
 /// `#[bstd::test]` is, so it needs no proc macro.
+///
+/// Legacy transition for existing entry attributes and compiler expansion.
+/// New programs should use native `fn main() using ...`.
 #[macro_export]
 macro_rules! main {
     // A `main` that takes nothing (D104): no context and no grant. It is wrapped as one that
@@ -399,7 +402,7 @@ macro_rules! main {
             $crate::entry::launch_with(
                 $crate::entry::Os::process(),
                 &MANIFEST,
-                $crate::launch_body!(rooted;),
+                $crate::main!(@launch_body rooted;),
             )
         }
     };
@@ -412,9 +415,9 @@ macro_rules! main {
             fn main($cx: $cxty $(, $name: $ty)*) $(-> $returns)? $body
             /// The program's manifest: what it takes, as data in the binary.
             const PARAMS: &[$crate::grant::Param] = &[
-                $( $crate::grant::Param::of::<$ty>(stringify!($name)) ),*
+                $( $crate::grant::Param::of::<$ty>(::core::stringify!($name)) ),*
             ];
-            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::__grant_spellings!($($default)*);
+            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::main!(@grant_spellings $($default)*);
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS)
                 // The attribute's defaults (grant/defaults.rs), checked here as the crate compiles.
                 .with_defaults(DEFAULTS);
@@ -423,7 +426,7 @@ macro_rules! main {
             #[unsafe(no_mangle)]
             pub extern "C" fn bstd_hosted_start(table: *const $crate::wire::HostTable) -> i32 {
                 fn hosted(cx: &$crate::Cx, io: $crate::Io) -> $crate::entry::Status {
-                    let ran = main(cx $(, match $crate::guest::grant::<$ty>(&io, stringify!($name)) {
+                    let ran = main(cx $(, match $crate::guest::grant::<$ty>(&io, ::core::stringify!($name)) {
                         ::core::option::Option::Some(granted) => granted,
                         ::core::option::Option::None => return $crate::entry::Status::REFUSED,
                     })*);
@@ -434,27 +437,65 @@ macro_rules! main {
             $crate::entry::launch_with(
                 $crate::entry::Os::process(),
                 &MANIFEST,
-                $crate::launch_body!(main; $($name : $ty),*),
+                $crate::main!(@launch_body main; $($name : $ty),*),
             )
         }
     };
-}
 
-/// The launcher's body for a `main` whose parameters after `cx` are `$name: $ty`: each checked
-/// by making it, once, in written order (crate::grant's made.rs); when every one was made and
-/// the spec grants nothing else, `main` is called with the values the checks made; else every
-/// problem is the refusal, and what was made is dropped in order. For [`main!`] and for a test
-/// that runs a program through [`launch_in`].
-#[macro_export]
-macro_rules! launch_body {
-    ($main:ident; $($name:tt : $ty:ty),*) => {
+    // Check grants once in parameter order, then hand the checked values to main.
+    (@launch_body $main:ident; $($name:tt : $ty:ty),*) => {
         |given: &mut $crate::grant::Given<'_>| {
             let checking = given.checking();
-            $( let checking = checking.check::<$ty>(stringify!($name)); )*
+            $( let checking = checking.check::<$ty>(::core::stringify!($name)); )*
             let filled = checking.filled()?;
             let cx = filled.cx();
-            let $crate::__made!($($name),*) = filled.hand_out();
+            let $crate::main!(@made $($name),*) = filled.hand_out();
             ::core::result::Result::Ok($main(cx $(, $name)*))
         }
     };
+
+    // Match the left-nested tuple from Filled::hand_out in parameter order.
+    (@made @ $held:tt ;) => { $held };
+    (@made @ $held:tt ; $name:tt $(, $rest:tt)*) => { $crate::main!(@made @ ($held, $name) ; $($rest),*) };
+    (@made $($name:tt),* $(,)?) => { $crate::main!(@made @ () ; $($name),*) };
+
+    // Parse attribute defaults into a Spelling array or diagnose the invalid suffix.
+    (@grant_spellings @ [$($done:expr),*] ;) => { [$($done),*] };
+    (@grant_spellings @ [$($done:expr),*] ; env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            "env", $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            ::core::stringify!($g), $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = dir($path:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Dir, $path)] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Net, $at)] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            ::core::stringify!($g), $crate::grant::Shape::Net, ::core::concat!("listen:", $at)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = whole $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = device($device:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            ::core::stringify!($g), $crate::grant::Shape::Whole, ::core::concat!("device:", $device)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $($other:tt)*) => {
+        ::core::compile_error!(::core::concat!(
+            "bstd::main: a default it does not take: `", ::core::stringify!($($other)*),
+            "`; it takes `<dir> = dir(\"path\")`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
+            "`env(NAME, ..)` or `<env> = env(NAME, ..)`, `<capability> = whole` or `device(\"name\")`"
+        ))
+    };
+    (@grant_spellings $($arg:tt)*) => { $crate::main!(@grant_spellings @ [] ; $($arg)*) };
 }

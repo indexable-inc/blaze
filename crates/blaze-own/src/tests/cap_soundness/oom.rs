@@ -1,6 +1,7 @@
 //! Refuse each allocation in turn. Check the still-live prefix before the guard frees it.
 //! Each workload stays below the Miri sampling threshold.
 
+use super::require_success;
 use crate::{
     AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard, cap,
     testing::{TestHeap, every_failure},
@@ -34,7 +35,7 @@ fn vector_and_box_return_the_refused_value() {
             Ok(())
         }
     });
-    assert!(events.expect("vector/box refusal") > 2);
+    assert!(require_success(events) > 2);
 }
 
 #[test]
@@ -61,7 +62,7 @@ fn branded_vector_and_box_preserve_ownership_on_refusal() {
             Ok(())
         })
     });
-    assert!(events.expect("branded vector/box refusal") > 2);
+    assert!(require_success(events) > 2);
 }
 
 #[test]
@@ -97,7 +98,7 @@ fn soa_preserves_both_columns_on_refusal() {
             Ok(())
         }
     });
-    assert!(events.expect("SoA refusal") > 2);
+    assert!(require_success(events) > 2);
 }
 
 #[test]
@@ -134,7 +135,7 @@ fn row_item_and_end_refusals_roll_back_before_scatter() {
             Ok(())
         }
     });
-    assert!(events.expect("row/scatter refusal") > 3);
+    assert!(require_success(events) > 3);
 }
 
 #[test]
@@ -168,5 +169,5 @@ fn utf8_and_packed_words_stay_whole_on_refusal() {
             Ok(())
         }
     });
-    assert!(events.expect("string/tag refusal") > 5);
+    assert!(require_success(events) > 5);
 }
