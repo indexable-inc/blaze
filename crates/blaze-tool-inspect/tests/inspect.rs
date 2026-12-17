@@ -130,25 +130,26 @@ pub fn demo(mode: u32) -> u32 {
 ";
 
 #[test]
-fn inspect_command_emits_annotated_hints_and_json() {
+fn inspect_command_emits_annotated_hints_and_json() -> Result<(), Box<dyn std::error::Error>> {
     let ws = std::env::temp_dir().join(format!("blaze-tool-inspect-{}", std::process::id()));
-    std::fs::create_dir(&ws).expect("create inspect workspace");
-    std::fs::write(ws.join("sample.rs"), INSPECT_SAMPLE).expect("write sample");
-    let inspect = |args: &[&str]| {
+    std::fs::create_dir(&ws)?;
+    std::fs::write(ws.join("sample.rs"), INSPECT_SAMPLE)?;
+    let inspect = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_blaze-inspect"))
             .args(args)
             .current_dir(&ws)
             .env("HOME", &ws)
             .env("PWD", &ws)
-            .output()
-            .expect("start blaze-inspect");
+            .output()?;
         assert!(result.status.success(), "{args:?} failed: {result:?}");
-        String::from_utf8(result.stdout).expect("UTF-8 report")
+        Ok(String::from_utf8(result.stdout)?)
     };
 
     // 1. Default LLM view output on the full file (header, outline, annotated source).
-    let ann = inspect(&["sample.rs"]);
-    assert!(ann.contains("# sample.rs (lines 1-127 of 127"), "missing header:\n{}", ann);
+    let ann = inspect(&["sample.rs"])?;
+    let lines = INSPECT_SAMPLE.lines().count();
+    let header = format!("# sample.rs (lines 1-{lines} of {lines},");
+    assert!(ann.contains(header.as_str()), "missing header:\n{}", ann);
     assert!(ann.contains("> semantic-hints: complete"), "missing semantic status:\n{}", ann);
     assert!(ann.contains("## Outline") && ann.contains("`pub fn load(mode: u32) -> Result<u32, _>`"), "missing load in outline:\n{}", ann);
     assert!(ann.contains("## Source"), "missing source section:\n{}", ann);
@@ -160,7 +161,7 @@ fn inspect_command_emits_annotated_hints_and_json() {
     assert!(ann.contains("rest/*: ") && ann.contains("c/*: ErrC*/"), "missing union residual narrowing hints:\n{}", ann);
 
     // 2. Filtered JSON output (`sample.rs::load --json`).
-    let json = inspect(&["inspect", "sample.rs::load", "--json"]);
+    let json = inspect(&["inspect", "sample.rs::load", "--json"])?;
     assert!(json.contains("\"outline\": ["), "missing outline array:\n{}", json);
     assert!(json.contains("\"hints\": ["), "missing hints array:\n{}", json);
     assert!(json.contains("\"name\": \"load\""), "missing load outline item:\n{}", json);
@@ -171,12 +172,11 @@ fn inspect_command_emits_annotated_hints_and_json() {
     assert!(json.contains("\"kind\": \"binding\""), "missing binding hint:\n{}", json);
 
     // 3. Opt-out flags (`--no-coercions --no-defaults`).
-    let stripped = inspect(&["inspect", "sample.rs::demo", "--no-coercions", "--no-defaults"]);
+    let stripped = inspect(&["inspect", "sample.rs::demo", "--no-coercions", "--no-defaults"])?;
     assert!(!stripped.contains("project ->"), "--no-coercions must omit coercions:\n{}", stripped);
     assert!(!stripped.contains("..defaults:"), "--no-defaults must omit defaults:\n{}", stripped);
     assert!(stripped.contains("/*: u32*/"), "bindings should remain enabled:\n{}", stripped);
 
-    std::fs::remove_dir_all(&ws).expect("remove inspect workspace");
-    println!("=== ANNOTATED SAMPLE (demo + load) ===\n{}", ann);
-    println!("=== JSON SAMPLE (load) ===\n{}", json);
+    std::fs::remove_dir_all(&ws)?;
+    Ok(())
 }

@@ -5,12 +5,17 @@
 
 use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, unzlib_prefix};
 use blaze_int::Int;
-use blaze_memchr::{memchr, memmem};
+use blaze_memchr::{memchr2, memmem};
 use blaze_own::cap::BrandedVec;
 use blaze_own::{BrandedAlloc, FixedVec, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
 
 /// Maximum metadata field length in bytes.
 const MAX_META_BYTES: usize = 4_096;
+
+// Independent ceilings even when callers pass usize::MAX for every limit.
+const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_NESTING: usize = 64;
 
 /// Maximum dictionary lookback window before a `stream` keyword.
 const STREAM_DICT_LOOKBACK: usize = 2_048;
@@ -24,7 +29,8 @@ const MAX_TOKENS_PER_STREAM: usize = 200_000;
 /// Maximum warnings recorded per PDF document.
 const MAX_WARNINGS: usize = 32;
 
-/// Explicit bounds for PDF extraction (rule 18).
+/// Explicit bounds for PDF extraction. Hard ceilings are 64 MiB input,
+/// 8 MiB text and the standard stream count, decoded size and ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PdfLimits {
     /// Maximum extracted plain-text output bytes across the whole document.
@@ -66,6 +72,10 @@ impl PdfLimits {
 pub enum PdfWarning {
     /// Input does not contain a `%PDF-` header within the first 1024 bytes.
     NotAPdf,
+    /// Input exceeds the document scan budget.
+    InputLimitReached,
+    /// Decoded stream bytes or content tokens reached the processing limit.
+    ContentLimitReached,
     /// `max_streams` cap was reached before all streams were scanned.
     StreamLimitReached,
     /// `max_output_bytes` cap was reached; text output was truncated.
@@ -110,6 +120,17 @@ pub fn extract_pdf<'a>(data: &[u8], limits: PdfLimits, alloc: SharedAlloc<'a>) -
         push_warning(&mut doc.warnings, PdfWarning::NotAPdf);
         return doc;
     }
+    if data.len() > MAX_INPUT_BYTES {
+        push_warning(&mut doc.warnings, PdfWarning::InputLimitReached);
+        return doc;
+    }
+    let ceiling = PdfLimits::standard();
+    let limits = PdfLimits::new(
+        limits.max_output_bytes.min(MAX_OUTPUT_BYTES),
+        limits.max_streams.min(ceiling.max_streams),
+        limits.max_stream_decoded_bytes.min(ceiling.max_stream_decoded_bytes),
+        limits.max_ratio.min(ceiling.max_ratio),
+    );
 
     BrandedAlloc::scope(alloc, |cx| {
         doc.title = extract_info_field(data, b"/Title", cx, &mut doc.warnings);
@@ -155,6 +176,18 @@ fn skip_pdf_ws(mut rest: &[u8]) -> &[u8] {
         } else {
             break;
         }
+    }
+    rest
+}
+
+// Outside strings a comment is whitespace, including between a key and its value.
+fn skip_pdf_trivia(mut rest: &[u8]) -> &[u8] {
+    rest = skip_pdf_ws(rest);
+    while let Some(comment) = rest.strip_prefix(b"%") {
+        let Some(end) = memchr2(b'\r', b'\n', comment) else {
+            return b"";
+        };
+        rest = skip_pdf_ws(comment.get(end..).unwrap_or(b""));
     }
     rest
 }
@@ -241,6 +274,7 @@ enum StreamKind {
     Uncompressed,
     FlateDecode,
     Skip,
+    Malformed,
 }
 
 fn classify_stream_dict(dict_window: &[u8]) -> StreamKind {
@@ -249,11 +283,34 @@ fn classify_stream_dict(dict_window: &[u8]) -> StreamKind {
     // truncate `/Filter /FlateDecode`.
     let dict = match find_enclosing_dict_start(dict_window) {
         Some(pos) => dict_window.get(pos..).unwrap_or(dict_window),
-        None => dict_window,
+        None => return StreamKind::Malformed,
     };
 
-    // Skip obvious binary image/font payloads.
-    if contains_name(dict, b"/Image")
+    // Never follow object references or xref offsets. A numeric /Length is
+    // advisory only, never used to advance the cursor or size an allocation.
+    for pos in memmem::find_iter(dict, b"/Length") {
+        let Some(after) = dict.get(pos.saturating_add(b"/Length".len())..) else {
+            return StreamKind::Malformed;
+        };
+        if after.first().is_some_and(|&b| is_pdf_regular(b)) {
+            continue;
+        }
+        let value = skip_pdf_trivia(after);
+        let len = value.iter().take_while(|&&b| is_pdf_regular(b)).count();
+        let Some(token) = value.get(..len) else {
+            return StreamKind::Malformed;
+        };
+        let Ok(number) = core::str::from_utf8(token) else {
+            return StreamKind::Malformed;
+        };
+        if !matches!(number.parse::<usize>(), Ok(n) if n <= MAX_INPUT_BYTES) {
+            return StreamKind::Malformed;
+        }
+    }
+
+    if contains_name(dict, b"/XRef")
+        || contains_name(dict, b"/ObjStm")
+        || contains_name(dict, b"/Image")
         || contains_name(dict, b"/DCTDecode")
         || contains_name(dict, b"/JPXDecode")
         || contains_name(dict, b"/JBIG2Decode")
@@ -291,20 +348,22 @@ fn find_enclosing_dict_start(haystack: &[u8]) -> Option<usize> {
     let mut depth = 0usize;
     while let Some((_, before_last)) = rest.split_last() {
         if let Some(before) = rest.strip_suffix(b">>") {
-            // Each level consumes two bytes of the bounded lookback window.
+            if depth >= MAX_NESTING {
+                return None;
+            }
             depth += 1;
             rest = before;
         } else if let Some(before) = rest.strip_suffix(b"<<") {
-            if depth <= 1 {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
                 return Some(before.len());
             }
-            depth -= 1;
             rest = before;
         } else {
             rest = before_last;
         }
     }
-    memmem::find_iter(haystack, b"<<").last()
+    None
 }
 
 fn extract_all_streams<'id, 'a>(
@@ -351,11 +410,23 @@ fn extract_all_streams<'id, 'a>(
             continue;
         }
 
+        // Charge framing and classification even for skipped binary streams.
+        if streams_seen >= limits.max_streams {
+            push_warning_once(&mut doc.warnings, PdfWarning::StreamLimitReached);
+            break;
+        }
+        streams_seen += 1;
+
         let Some(after_payload) = data.get(payload_start..) else {
             push_warning(&mut doc.warnings, PdfWarning::MalformedStream);
             break;
         };
-        let Some(end_rel) = memmem::find(after_payload, b"endstream") else {
+        let Some(end_rel) = memmem::find_iter(after_payload, b"endstream").find(|&pos| {
+            let before = pos.checked_sub(1).and_then(|i| after_payload.get(i));
+            let after = after_payload.get(pos.saturating_add(b"endstream".len()));
+            before.is_none_or(|&b| matches!(b, b'\r' | b'\n'))
+                && after.is_none_or(|&b| !is_pdf_regular(b))
+        }) else {
             push_warning(&mut doc.warnings, PdfWarning::MalformedStream);
             break;
         };
@@ -363,57 +434,61 @@ fn extract_all_streams<'id, 'a>(
         // Advance cursor past `endstream` before any continue/break.
         cursor = payload_start.saturating_add(end_rel).saturating_add(9);
 
-        let raw_stream = after_payload.get(..end_rel).unwrap_or(b"");
-        let raw_stream = raw_stream
-            .strip_suffix(b"\r\n")
-            .or_else(|| raw_stream.strip_suffix(b"\n"))
-            .or_else(|| raw_stream.strip_suffix(b"\r"))
-            .unwrap_or(raw_stream);
+        let framed = after_payload.get(..end_rel).unwrap_or(b"");
 
         let dict_start = abs.saturating_sub(STREAM_DICT_LOOKBACK);
         let dict_window = data.get(dict_start..abs).unwrap_or(b"");
         let kind = classify_stream_dict(dict_window);
-        if kind == StreamKind::Skip {
-            continue;
-        }
-
-        if streams_seen >= limits.max_streams {
-            push_warning_once(&mut doc.warnings, PdfWarning::StreamLimitReached);
-            break;
-        }
-        streams_seen += 1;
-
         if doc.text.len() >= limits.max_output_bytes {
             push_warning_once(&mut doc.warnings, PdfWarning::OutputTruncated);
             break;
         }
 
         let content = match kind {
-            StreamKind::Uncompressed => raw_stream
-                .get(..limits.max_stream_decoded_bytes)
-                .unwrap_or(raw_stream),
+            StreamKind::Uncompressed => {
+                let raw_stream = framed
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| framed.strip_suffix(b"\n"))
+                    .or_else(|| framed.strip_suffix(b"\r"))
+                    .unwrap_or(framed);
+                if raw_stream.len() > limits.max_stream_decoded_bytes {
+                    push_warning_once(&mut doc.warnings, PdfWarning::ContentLimitReached);
+                }
+                raw_stream.get(..limits.max_stream_decoded_bytes).unwrap_or(raw_stream)
+            }
             StreamKind::FlateDecode => {
                 inflated.clear();
-                let trimmed_input = skip_leading_newlines(raw_stream);
+                // Let the decoder distinguish the checksum's last byte from CRLF.
+                let trimmed_input = skip_leading_newlines(framed);
                 let deflate_limits = DeflateLimits {
                     most_out: limits.max_stream_decoded_bytes.widen_to::<u64>(),
                     most_ratio: limits.max_ratio,
                     most_header: 0,
                 };
                 match unzlib_prefix(trimmed_input, deflate_limits, alloc, &mut inflated) {
-                    Ok(_) => inflated.as_slice(),
+                    Ok(consumed) => {
+                        if !matches!(trimmed_input.get(consumed..), Some(b"" | b"\n" | b"\r" | b"\r\n")) {
+                            push_warning_once(&mut doc.warnings, PdfWarning::DeflateError);
+                            continue;
+                        }
+                        inflated.as_slice()
+                    }
                     Err(error) => {
                         let warning = if let blaze_deflate::Why::Alloc(cause) = error.why {
                             PdfWarning::AllocationFailed(cause)
                         } else {
                             PdfWarning::DeflateError
                         };
-                        push_warning(&mut doc.warnings, warning);
+                        push_warning_once(&mut doc.warnings, warning);
                         continue;
                     }
                 }
             }
             StreamKind::Skip => continue,
+            StreamKind::Malformed => {
+                push_warning_once(&mut doc.warnings, PdfWarning::MalformedStream);
+                continue;
+            }
         };
         if let Err(warning) = extract_text_from_content_stream(
             content,
@@ -459,26 +534,20 @@ fn extract_text_from_content_stream<'id, 'a>(
     let mut has_pending_array = false;
     let mut last_num: Option<i64> = None;
     let mut tokens: usize = 0;
+    let mut dict_depth = 0usize;
 
     while !rest.is_empty() && tokens < MAX_TOKENS_PER_STREAM {
         if out.len() >= max_output_bytes {
             return Err(PdfWarning::OutputTruncated);
         }
 
-        rest = skip_pdf_ws(rest);
+        rest = skip_pdf_trivia(rest);
         let Some((&b, tail)) = rest.split_first() else {
             break;
         };
         tokens += 1;
 
         match b {
-            b'%' => {
-                // Comment to end of line.
-                rest = match memchr(b'\n', tail) {
-                    Some(pos) => tail.get(pos.saturating_add(1)..).unwrap_or(b""),
-                    None => b"",
-                };
-            }
             b'(' => {
                 pending_str.clear();
                 let cap = max_output_bytes.saturating_sub(out.len()).min(65_536);
@@ -487,6 +556,10 @@ fn extract_text_from_content_stream<'id, 'a>(
             }
             b'<' => {
                 if let Some(after_dict) = rest.strip_prefix(b"<<") {
+                    if dict_depth >= MAX_NESTING {
+                        return Err(PdfWarning::MalformedStream);
+                    }
+                    dict_depth += 1;
                     rest = after_dict;
                 } else {
                     pending_str.clear();
@@ -496,7 +569,8 @@ fn extract_text_from_content_stream<'id, 'a>(
                 }
             }
             b'>' => {
-                rest = rest.strip_prefix(b">>").unwrap_or(tail);
+                rest = rest.strip_prefix(b">>").ok_or(PdfWarning::MalformedStream)?;
+                dict_depth = dict_depth.checked_sub(1).ok_or(PdfWarning::MalformedStream)?;
             }
             b'[' => {
                 pending_array.clear();
@@ -527,6 +601,9 @@ fn extract_text_from_content_stream<'id, 'a>(
             _ => {
                 // Regular token: number or operator.
                 let tok_len = rest.iter().take_while(|&&ch| is_pdf_regular(ch)).count();
+                if tok_len == 0 {
+                    return Err(PdfWarning::MalformedStream);
+                }
                 let (tok, after) = rest.split_at_checked(tok_len).ok_or(PdfWarning::MalformedStream)?;
                 rest = after;
 
@@ -585,6 +662,12 @@ fn extract_text_from_content_stream<'id, 'a>(
             }
         }
     }
+    if !skip_pdf_trivia(rest).is_empty() {
+        return Err(PdfWarning::ContentLimitReached);
+    }
+    if dict_depth != 0 {
+        return Err(PdfWarning::MalformedStream);
+    }
     Ok(())
 }
 
@@ -602,7 +685,7 @@ fn parse_literal_string<'d, 'id>(
         match b {
             b'\\' => {
                 let Some((&esc, after_esc)) = tail.split_first() else {
-                    return Ok(b"");
+                    return Err(PdfWarning::MalformedStream);
                 };
                 rest = after_esc;
                 let decoded = match esc {
@@ -640,7 +723,10 @@ fn parse_literal_string<'d, 'id>(
                 }
             }
             b'(' => {
-                depth = depth.saturating_add(1);
+                if depth >= MAX_NESTING {
+                    return Err(PdfWarning::MalformedStream);
+                }
+                depth += 1;
                 if out.len() < max_bytes {
                     out.try_push(cx, b'(').map_err(|e| PdfWarning::AllocationFailed(e.why))?;
                 }
@@ -664,7 +750,7 @@ fn parse_literal_string<'d, 'id>(
             }
         }
     }
-    Ok(b"")
+    Err(PdfWarning::MalformedStream)
 }
 
 /// Parse a PDF hex string `<...>` starting at `<`. Returns remaining slice after `>`.
@@ -688,9 +774,7 @@ fn parse_hex_string<'d, 'id>(
         if is_pdf_whitespace(b) {
             continue;
         }
-        let Some(nib) = hex_val(b) else {
-            continue;
-        };
+        let nib = hex_val(b).ok_or(PdfWarning::MalformedStream)?;
         match high {
             None => high = Some(nib),
             Some(hi) => {
@@ -701,7 +785,7 @@ fn parse_hex_string<'d, 'id>(
             }
         }
     }
-    Ok(b"")
+    Err(PdfWarning::MalformedStream)
 }
 
 /// Parse a PDF `TJ` array body starting right after `[` until `]`.
@@ -715,14 +799,20 @@ fn parse_tj_array<'d, 'id>(
     let mut items: usize = 0;
     let mut last: Option<char> = None;
 
-    while !rest.is_empty() && items < 16_384 {
-        rest = skip_pdf_ws(rest);
+    while !rest.is_empty() {
+        rest = skip_pdf_trivia(rest);
         let Some((&b, tail)) = rest.split_first() else {
-            return Ok(b"");
+            return Err(PdfWarning::MalformedStream);
         };
+        if b == b']' {
+            return Ok(tail);
+        }
+        if items >= 16_384 {
+            return Err(PdfWarning::ContentLimitReached);
+        }
         items += 1;
         match b {
-            b']' => return Ok(tail),
+            b'[' => return Err(PdfWarning::MalformedStream),
             b'(' | b'<' if !rest.starts_with(b"<<") => {
                 raw.clear();
                 let cap = max_bytes.saturating_sub(out.len());
@@ -755,7 +845,7 @@ fn parse_tj_array<'d, 'id>(
             }
         }
     }
-    Ok(rest)
+    Err(PdfWarning::MalformedStream)
 }
 
 fn hex_val(b: u8) -> Option<u8> {

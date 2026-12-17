@@ -54,7 +54,7 @@ impl<N> Value<N> {
 
 pub type Row<N> = Vec<Value<N>>;
 
-fn row_cost<N>(row: &[Value<N>]) -> usize {
+pub(crate) fn row_cost<N>(row: &[Value<N>]) -> usize {
     row.iter().fold(32usize, |cost, value| cost.saturating_add(value.cost()))
 }
 
@@ -542,15 +542,19 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     ///
     /// # Errors
     ///
-    /// A source atom's failure, or a builtin given a value of the wrong kind.
+    /// Source or builtin errors, row limits, or [`Error::Limit`] on work or round exhaustion.
     pub fn fixpoint(&mut self) -> Result<(), FError<F>> {
+        self.fixpoint_with_rounds(crate::MAX_ROUNDS)
+    }
+
+    pub(super) fn fixpoint_with_rounds(&mut self, cap: usize) -> Result<(), FError<F>> {
         for stratum in self.program.strata()? {
-            self.stratum(&stratum)?;
+            self.stratum(&stratum, cap)?;
         }
         Ok(())
     }
 
-    fn stratum(&mut self, stratum: &[usize]) -> Result<(), FError<F>> {
+    fn stratum(&mut self, stratum: &[usize], cap: usize) -> Result<(), FError<F>> {
         let members = stratum.iter().map(|&rule| self.rules.get(rule).map(|r| r.relation))
             .collect::<Option<alloc::collections::BTreeSet<_>>>().ok_or_else(|| Error::Internal {
                 what: "stratum refers to a missing rule".to_owned(),
@@ -568,6 +572,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             return Ok(());
         };
         let line = first.line;
+        let exhausted = || Error::Limit { line, resource: "fixpoint rounds", cap };
+        let mut remaining = cap.checked_sub(1).ok_or_else(exhausted)?;
         // Round 0: everything known.
         let mut before: Vec<usize> = self.relations.iter().map(|r| r.rows.len()).collect();
         let mut staged = Vec::new();
@@ -590,6 +596,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             if !grew {
                 return Ok(());
             }
+            remaining = remaining.checked_sub(1).ok_or_else(exhausted)?;
             let delta_from = before;
             before = self.relations.iter().map(|r| r.rows.len()).collect();
             for &rule in stratum {

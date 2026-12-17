@@ -135,7 +135,7 @@ fn for_each_candidate(
 ) -> Result<(), Error> {
     // Charge before cloning paths, snippets and messages. One large template
     // can otherwise be copied for every row in a relation.
-    let mut remaining = 128 * 1024 * 1024usize;
+    let mut remaining = MAX_FINDING_WORK;
     for lint in &program.lints {
         let relation = db.relations.get(&lint.relation).ok_or_else(|| {
             Error::Internal {
@@ -160,8 +160,8 @@ fn for_each_candidate(
             let cost = 768usize.saturating_add(lint.relation.len())
                 .saturating_add(text.len())
                 .saturating_add(file.path.as_os_str().len());
-            remaining = remaining.checked_sub(cost).ok_or_else(|| Error::Dsl {
-                line: lint.line, message: "lint finding storage limit exceeded".to_owned(),
+            remaining = remaining.checked_sub(cost).ok_or(Error::Limit {
+                line: lint.line, resource: "lint finding storage", cap: MAX_FINDING_WORK,
             })?;
             let start = corpus.position(node.file, info.start);
             let end = corpus.position(node.file, info.end);
@@ -183,6 +183,9 @@ fn for_each_candidate(
     }
     Ok(())
 }
+
+/// Shared by candidate storage, text traversal and template expansion.
+const MAX_FINDING_WORK: usize = 128 << 20;
 
 /// Instantiate a lint message template against one relation row. Spliced
 /// values are flattened with [`one_line`] so a message never spans lines.
@@ -212,16 +215,16 @@ fn render_message(
                     what: format!("lint `{}` row lacks column `{var}`", lint.relation),
                 })?;
                 let text = corpus.value_text(value);
-                *remaining = remaining.checked_sub(text.len()).ok_or_else(|| Error::Dsl {
-                    line: lint.line, message: "lint message work limit exceeded".to_owned(),
+                *remaining = remaining.checked_sub(text.len()).ok_or(Error::Limit {
+                    line: lint.line, resource: "lint message work", cap: MAX_FINDING_WORK,
                 })?;
                 rendered = one_line(&text);
                 &rendered
             }
         };
         // Even an empty substitution costs a column lookup.
-        *remaining = remaining.checked_sub(part.len().max(columns.len())).ok_or_else(|| Error::Dsl {
-            line: lint.line, message: "lint message limit exceeded".to_owned(),
+        *remaining = remaining.checked_sub(part.len().max(columns.len())).ok_or(Error::Limit {
+            line: lint.line, resource: "lint message", cap: MAX_FINDING_WORK,
         })?;
         message.push_str(part);
     }

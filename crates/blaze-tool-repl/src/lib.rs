@@ -16,6 +16,8 @@ pub use host::{CliError, Phases, parse_error_to_cli, store, user_home};
 // input on the granted stream on every platform.
 pub struct ToolInput<'a>(pub &'a bstd::input::In);
 
+const MAX_INTERRUPTED_READS: usize = 64;
+
 impl bstd::io::ReadSome for ToolInput<'_> {
     type Error = CliError;
 
@@ -24,9 +26,10 @@ impl bstd::io::ReadSome for ToolInput<'_> {
         if !cx.is_simulated() {
             use std::io::{ErrorKind, Read};
             let mut input = std::io::stdin().lock();
+            let mut retries = MAX_INTERRUPTED_READS;
             loop {
                 match input.read(into) {
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::Interrupted && retries > 0 => retries -= 1,
                     result => return result.map_err(|err| CliError::UsageText(format_usage_text(&err))),
                 }
             }

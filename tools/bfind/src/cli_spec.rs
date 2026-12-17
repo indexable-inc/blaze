@@ -4,13 +4,19 @@
 
 use core::fmt;
 
-use bfind_expr::GuardedVec;
+use bfind_expr::{GuardedVec, MAX_QUERY_BYTES};
 use blaze_own::cap::BrandedVec;
 use blaze_own::{BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString};
 use blaze_search::model::{ActorKind, EventKind};
 
 use crate::format::{Output, OutputFormat};
+use crate::query::MAX_EXT_FILTERS;
 use crate::signals::parse_event_kind;
+
+/// Hard ceiling shared by the CLI and file readers.
+pub const MAX_FILE_BYTES: u64 = 64 << 20;
+pub const MAX_ARGS: usize = 4096;
+pub const MAX_ARG_BYTES: usize = 2 * MAX_QUERY_BYTES;
 
 /// Parsed, validated CLI invocation options.
 #[derive(Debug)]
@@ -162,13 +168,13 @@ OPTIONS:
   -F, --names-only        Search directory and file names only (zero file reads)
   -C, --content-only      Show only files with content matches
   -e, --ext <EXT>         Restrict to extension (repeatable or comma-separated)
-  -d, --max-depth <N>     Maximum directory depth (default: 64)
+  -d, --max-depth <N>     Maximum directory depth (default: 64, maximum: 65535)
   -H, --hidden            Include hidden dotfiles and dot-directories
       --no-ignore         Ignore .gitignore and built-in noise-dir pruning
   -s, --case-sensitive    Case-sensitive matching (default: case-insensitive)
   -o, --out <FILE>        Custom path for full overflow spill file
       --no-spill          Do not write an overflow spill file when truncated
-      --max-file-size <B> Max file size to scan in bytes (default: 2097152)
+      --max-file-size <B> Max file size in bytes (default: 2097152, maximum: 67108864)
       --max-files <N>     Bounded walk cap on files visited (default: 500000)
       --max-dirs <N>      Bounded walk cap on dirs visited (default: 100000)
       --timeout-ms <MS>   Bounded walk deadline in ms, 0 = 30000 (default: 30000)
@@ -190,6 +196,17 @@ OPTIONS:
 ";
 
 pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcome<'a>, CliError<'a>> {
+    if args.len() > MAX_ARGS {
+        return Err(cli_err(alloc, "arguments", "too many arguments"));
+    }
+    let mut remaining = MAX_ARG_BYTES;
+    for arg in args {
+        remaining = remaining.checked_sub(arg.len())
+            .ok_or_else(|| cli_err(alloc, "arguments", "exceed 128 KiB in total"))?;
+        if arg.contains('\0') {
+            return Err(cli_err(alloc, "arguments", "embedded NUL byte"));
+        }
+    }
     BrandedAlloc::scope(alloc, |cx| parse_with_scratch(args, cx))
 }
 
@@ -269,6 +286,9 @@ fn parse_with_scratch<'a>(
                 for part in v.split(',') {
                     let p = part.trim().trim_start_matches('.');
                     if !p.is_empty() {
+                        if parsed.extra_exts.len() >= MAX_EXT_FILTERS {
+                            return Err(cli_err(alloc, flag, "too many extension filters"));
+                        }
                         let mut ext = copy_arg(p, alloc)?;
                         ext.as_mut_str().make_ascii_lowercase();
                         parsed.extra_exts.try_push(ext).map_err(|e| cli_err(alloc, "arguments", e.why))?;
@@ -277,7 +297,7 @@ fn parse_with_scratch<'a>(
             }
             "-d" | "--max-depth" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.max_depth = parse_count::<u32>(v, flag, alloc)?;
+                parsed.max_depth = u32::from(parse_count::<u16>(v, flag, alloc)?);
             }
             "-o" | "--out" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -286,6 +306,9 @@ fn parse_with_scratch<'a>(
             "--max-file-size" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
                 parsed.max_file_size = parse_count::<u64>(v, flag, alloc)?;
+                if parsed.max_file_size > MAX_FILE_BYTES {
+                    return Err(cli_err(alloc, flag, "exceeds 64 MiB"));
+                }
             }
             "--max-files" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -323,11 +346,11 @@ fn parse_with_scratch<'a>(
             "--explain" => parsed.explain = true,
             "--query-tab" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.query_tab = Some(copy_arg(v, alloc)?);
+                parsed.query_tab = Some(copy_query(v, alloc)?);
             }
             "--query-json" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                parsed.query_json = Some(copy_arg(v, alloc)?);
+                parsed.query_json = Some(copy_query(v, alloc)?);
             }
             "--color" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -405,6 +428,10 @@ fn parse_with_scratch<'a>(
         args
     };
     for (idx, p) in words.iter().enumerate() {
+        let added = p.len().saturating_add(usize::from(idx > 0));
+        if parsed.query.len().saturating_add(added) > MAX_QUERY_BYTES {
+            return Err(cli_err(alloc, "query", "exceeds 64 KiB"));
+        }
         if idx > 0 {
             parsed.query.try_push(' ').map_err(|e| cli_err(alloc, "arguments", e))?;
         }
@@ -550,7 +577,7 @@ fn parse_vote_args<'a>(
             return Err(cli_err(alloc, other, "expected `+1` or `-1` for vote direction"));
         }
     };
-    let query = copy_arg(raw_query, alloc)?;
+    let query = copy_query(raw_query, alloc)?;
     if query.as_str().trim().is_empty() {
         return Err(cli_err(alloc, "vote", "query must not be empty"));
     }
@@ -596,7 +623,7 @@ fn parse_signal_common<'a>(
             }
             "-q" | "--query" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                query = Some(copy_arg(v, alloc)?);
+                query = Some(copy_query(v, alloc)?);
             }
             "--dwell-ms" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -682,6 +709,13 @@ fn parse_count<'a, T: core::str::FromStr<Err = core::num::ParseIntError>>(
     alloc: SharedAlloc<'a>,
 ) -> Result<T, CliError<'a>> {
     v.parse::<T>().map_err(|e| cli_err(alloc, flag, format_args!("expected non-negative integer: {e}")))
+}
+
+fn copy_query<'a>(value: &str, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, CliError<'a>> {
+    if value.len() > MAX_QUERY_BYTES {
+        return Err(cli_err(alloc, "query", "exceeds 64 KiB"));
+    }
+    copy_arg(value, alloc)
 }
 
 fn copy_arg<'a>(value: &str, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, CliError<'a>> {

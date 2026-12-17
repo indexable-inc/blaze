@@ -7,6 +7,9 @@ use blaze_tool_rt::guarded::{Guarded, Scratch, format_into, guard};
 
 use super::{Format, MAX_REPORT_ROWS, Row, SizeReport, demangle::demangle};
 
+// Bound the work for one lookup before copying or escaping any bytes.
+const MAX_NAME_BYTES: usize = 1 << 20;
+
 fn name_budget(file_bytes: usize) -> usize {
     file_bytes.saturating_mul(8).min(bstd::json::Limits::SHIPPED.most_bytes)
 }
@@ -75,7 +78,7 @@ fn fixed_name(field: &[u8]) -> &[u8] {
 // Limit aggregate scans and materialized names, allowing ordinary suffix sharing.
 fn string_at<'b>(table: &'b [u8], at: usize, remaining: &mut usize) -> Option<&'b [u8]> {
     let tail = table.get(at..)?;
-    let len = tail.iter().take(*remaining).position(|&byte| byte == 0)?;
+    let len = tail.iter().take((*remaining).min(MAX_NAME_BYTES + 1)).position(|&byte| byte == 0)?;
     *remaining -= len + 1;
     tail.get(..len)
 }
@@ -98,6 +101,7 @@ fn rows<'a>(
     format: Format,
     mut sections: Scratch<'a, Section<'a>>,
     mut symbols: Scratch<'a, Symbol<'_>>,
+    mut name_bytes: usize,
 ) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
     // Keep aliases, but give each the extent to the next distinct address. For an ELF
     // symbol appearing in two tables, prefer the row with the larger declared size.
@@ -106,15 +110,13 @@ fn rows<'a>(
             .then_with(|| b.size.cmp(&a.size))
     });
     blaze_tool_rt::guarded::dedup_sorted_by_key(&mut symbols, |s| (s.section, s.address, s.name));
-    let Ok(file_bytes) = usize::try_from(total) else { return None };
-    let mut section_bytes = name_budget(file_bytes);
     let mut report = SizeReport::new(total, format, alloc);
     report.0.symbols.reserve(symbols.len());
     for section_symbols in symbols.chunk_by(|a, b| a.section == b.section) {
         let section = sections.get(section_symbols.first()?.section)?;
         // Row owns its section name, so bound replication as well as input scans.
         let copies = section_symbols.len().checked_mul(section.name.as_str().len())?;
-        section_bytes = section_bytes.checked_sub(copies)?;
+        name_bytes = name_bytes.checked_sub(copies)?;
         let mut aliases = section_symbols.chunk_by(|a, b| a.address == b.address).peekable();
         while let Some(group) = aliases.next() {
             let end = match aliases.peek() {
@@ -126,6 +128,7 @@ fn rows<'a>(
                     Ok(name) => demangle(name, alloc),
                     Err(_) => display_name(symbol.name),
                 };
+                name_bytes = name_bytes.checked_sub(name.as_str().len())?;
                 report.0.symbols.push(Row {
                     section: String::from_str(section.name.0.as_str()),
                     name: name.dismiss().0,
@@ -155,6 +158,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
         return None;
     }
     let mut name_bytes = name_budget(bytes.len());
+    let mut materialized = name_bytes;
     let mut sections = Scratch::new();
     let mut symtab = None;
     let mut image_header = None;
@@ -193,6 +197,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
                     if !matches!(section_kind, 0x01 | 0x0c | 0x12) && size != 0 {
                         file_span(bytes, u64::from(le32(entry, 48)?), size)?;
                     }
+                    materialized = materialized.checked_sub(name.as_str().len())?;
                     sections.push(Section { name, address, size });
                 }
             }
@@ -237,7 +242,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
             }
         }
     }
-    rows(total, Format::MachO, sections, symbols)
+    rows(total, Format::MachO, sections, symbols, materialized)
 }
 
 fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
@@ -318,6 +323,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
     };
     let names = if names_at == 0 { None } else { Some(strings(names_at)?) };
     let mut name_bytes = name_budget(bytes.len());
+    let mut materialized = name_bytes;
     let mut sections = Scratch::new();
     let mut extended = Scratch::new();
     extended.resize(count, None);
@@ -349,6 +355,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
                 return None;
             }
         }
+        materialized = materialized.checked_sub(name.as_str().len())?;
         sections.push(Section { name, address, size });
     }
     // Overlapping ELF symbol tables must not multiply work per file byte.
@@ -404,7 +411,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
             }
         }
     }
-    rows(total, Format::Elf, sections, symbols)
+    rows(total, Format::Elf, sections, symbols, materialized)
 }
 
 fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
@@ -440,6 +447,7 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
     };
     let section_headers = table(bytes, optional_at.checked_add(optional.len())?, usize::from(le16(coff, 2)?), 40)?;
     let mut name_bytes = name_budget(bytes.len());
+    let mut materialized = name_bytes;
     let mut sections = Scratch::new();
     for (number, entry) in section_headers.chunks_exact(40).enumerate() {
         let short = fixed_name(span(entry, 0, 8)?);
@@ -463,6 +471,7 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
         if name.0.is_empty() {
             format_into(&mut name.0, format_args!("section #{}", number + 1));
         }
+        materialized = materialized.checked_sub(name.as_str().len())?;
         sections.push(Section { name, address, size });
     }
     let mut symbols = Scratch::new();
@@ -511,7 +520,7 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
         }
         symbols.push(Symbol { name, section, address, size: explicit });
     }
-    rows(total, format, sections, symbols)
+    rows(total, format, sections, symbols, materialized)
 }
 
 fn coff_string<'b>(strings: &'b [u8], offset: usize, remaining: &mut usize) -> Option<&'b [u8]> {
@@ -552,6 +561,21 @@ mod tests {
         assert!(string_at(table, 0, &mut remaining).is_none());
         assert_eq!(string_at(table, 1, &mut remaining), Some(&table[1..3]));
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn one_long_name_cannot_consume_the_whole_table_budget() {
+        let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        with alloc = erased.handle() {
+            let mut table = Scratch::new();
+            table.resize(MAX_NAME_BYTES + 1, b'a');
+            table.push(0);
+            let mut remaining = table.len();
+            assert!(string_at(table.as_slice(), 0, &mut remaining).is_none());
+            assert_eq!(remaining, table.len());
+            assert_eq!(string_at(table.as_slice(), 1, &mut remaining).map(|name| name.len()), Some(MAX_NAME_BYTES));
+        }
     }
 
     #[test]

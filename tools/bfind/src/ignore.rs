@@ -13,6 +13,10 @@ use blaze_own::{AllocFailure, SharedAlloc, ThinStr};
 
 use crate::tokenize::{eq_ignore_ascii_case, file_extension};
 
+pub const MAX_GITIGNORE_BYTES: usize = 128 << 10;
+const MAX_IGNORE_LINE: usize = 4096;
+const MAX_IGNORE_RULES: usize = 16_384;
+
 /// Coarse file category driving both content-scan skipping and ranking priors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileClass {
@@ -300,13 +304,30 @@ impl<'a> IgnoreStack<'a> {
         Ok(Self { rules: GuardedVec::try_from_slice_in(self.rules.as_slice(), alloc)? })
     }
 
-    /// Parses and classifies lines of a `.gitignore` or `.ignore` file ONCE.
+    /// Reject an invalid or over-budget file atomically, preserving inherited rules.
     pub fn push_gitignore_bytes(&mut self, base_dir: &str, bytes: &[u8], alloc: SharedAlloc<'a>) -> bool {
+        if bytes.len() > MAX_GITIGNORE_BYTES || bytes.contains(&0)
+            || base_dir.len() > MAX_IGNORE_LINE || base_dir.contains('\0')
+        {
+            return false;
+        }
+        let inherited = self.rules.len();
+        if !self.append_rules(base_dir, bytes, alloc) {
+            self.rules.truncate(inherited);
+            return false;
+        }
+        true
+    }
+
+    fn append_rules(&mut self, base_dir: &str, bytes: &[u8], alloc: SharedAlloc<'a>) -> bool {
         // A long directory prefix is shared by every rule and inherited stack.
         let Ok(base_dir) = ThinStr::try_from_str_in(base_dir, alloc) else {
             return false;
         };
         for bytes in bytes.split(|&b| b == b'\n') {
+            if bytes.len() > MAX_IGNORE_LINE {
+                return false;
+            }
             let Ok(raw_line) = core::str::from_utf8(bytes) else {
                 continue;
             };
@@ -354,6 +375,9 @@ impl<'a> IgnoreStack<'a> {
                 }
             }
 
+            if self.rules.len() >= MAX_IGNORE_RULES {
+                return false;
+            }
             let Ok(literal) = ThinStr::try_from_str_in(lit_slice, alloc) else {
                 return false;
             };

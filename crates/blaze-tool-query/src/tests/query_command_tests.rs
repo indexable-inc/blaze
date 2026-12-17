@@ -47,18 +47,17 @@ impl CodeDbQueryTransport for RecordingTransport {
         request: &CodeDbQueryRequest<'_>,
     ) -> Result<CodeDbHttpResponse, QueryTransportError> {
         self.calls += 1;
-        let expected = self.expected.as_ref().expect("unexpected network call");
+        let expected = self.expected.as_ref().ok_or(QueryTransportError::RequestFailed)?;
         assert_eq!(request.url(), EXEC_URL);
         assert_eq!(request.body(), expected.body);
         assert_eq!(request.accept_header(), expected.format.accept_header());
-        let Ok(header) = request.token.authorization_header() else {
-            panic!("could not format authorization header");
-        };
+        let header = request.token.authorization_header()
+            .map_err(|err| QueryTransportError::detail(super::AuthError::Endpoint(err)))?;
         assert_eq!(header.as_str(), blaze_own::text::format(test_heap().shared(), format_args!("Authorization: Bearer {TOKEN}")).as_str());
         assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{request:?}")).as_str().contains(TOKEN));
         assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{request}")).as_str().contains(TOKEN));
         {
-            let wire = request.to_http(test_heap().shared()).expect("HTTP request");
+            let wire = request.to_http(test_heap().shared())?;
             assert_eq!(wire.method, blaze_http::Method::Post);
             assert!(wire.https_only);
             assert_eq!(wire.url.as_str(), EXEC_URL);
@@ -98,14 +97,6 @@ impl CodeDbQueryTransport for RecordingTransport {
             wire_format,
             body: ResponseBytes::from_slice_in(bytes, test_heap().shared()),
         })
-    }
-}
-
-struct RefusingStdin;
-
-impl QueryStdin for RefusingStdin {
-    fn read(&mut self, _out: &mut CapString) -> Result<(), CliError> using alloc: Alloc<'_> {
-        panic!("stdin must not be read for this invocation");
     }
 }
 
@@ -152,7 +143,7 @@ fn logged_out_shows_login_without_network_for_each_terminal_mode() {
             (Some("https://pkg.ix.dev"), Some(TOKEN)),
         ] {
             let mut world = SimWorld::new(1, Limits::USUAL);
-            world.ttys[0] = tty;
+            world.ttys = [tty, Tty::NotTerminal];
             if no_color {
                 world.env.push(("NO_COLOR".into(), "1".into()));
             }
@@ -168,7 +159,7 @@ fn logged_out_shows_login_without_network_for_each_terminal_mode() {
             let out = io.need_out().expect("output");
             let env = io.env();
             let mut transport = RecordingTransport::default();
-            let mut stdin = RefusingStdin;
+            let mut stdin = StaticStdin::new("");
             for argv in [&["blaze", "query"][..], &["blaze", "query", r#"callers("foo")"#]] {
                 let result = command_with_transport_and_stdin(
                     &cx,
@@ -182,6 +173,7 @@ fn logged_out_shows_login_without_network_for_each_terminal_mode() {
                 assert_eq!(result.expect("logged-out query"), Status::FAILED);
             }
             assert_eq!(transport.calls, 0);
+            assert_eq!(stdin.reads, 0);
             let printed = stdout(&cx, &out, &io);
             assert!(printed.contains("Connect to ix Code DB"));
             assert!(printed.contains("blaze login --org '<ORG>' --url '<CODE_DB_URL>' --token '<TOKEN>'"));
@@ -255,7 +247,7 @@ fn saved_login_and_environment_route_all_repl_queries_through_single_exec_endpoi
             assert_eq!(result.expect("save auth.json"), Status::OK);
         }
         let mut transport = RecordingTransport::default();
-        let mut stdin = RefusingStdin;
+        let mut stdin = StaticStdin::new("");
         for &(query, format, body) in queries {
             let mut argv = blaze_own::Vec::from_array_in(["blaze", "query"], test_heap().shared());
             argv.extend_from_slice(query);
@@ -272,6 +264,7 @@ fn saved_login_and_environment_route_all_repl_queries_through_single_exec_endpoi
             assert_eq!(result.expect("query result"), Status::OK);
         }
         assert_eq!(transport.calls, queries.len());
+        assert_eq!(stdin.reads, 0);
         let printed = stdout(&cx, &out, &io);
         assert!(printed.contains("canonical_path\tkind\nrun_order\tfn\n"));
         assert!(printed.contains(r#""format":"json""#));
@@ -304,7 +297,7 @@ fn file_and_stdin_inputs_and_option_validation() {
     let expected_body =
         r#"{"expr":"failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(5)","format":"blaze-tab"}"#;
     let mut transport = RecordingTransport::default();
-    let mut refusing_stdin = RefusingStdin;
+    let mut refusing_stdin = StaticStdin::new("");
 
     for argv in [
         &["blaze", "query", "--file", "queries/borrow_errors.blz"][..],
@@ -402,9 +395,20 @@ fn file_and_stdin_inputs_and_option_validation() {
     // Invalid invocations are refused locally with zero extra network calls.
     let calls_before = transport.calls;
     let mut empty_stdin = StaticStdin::new("   \n\t ");
+    let mut long_path = blaze_own::String::new_in(test_heap().shared());
+    for _ in 0..=super::MAX_PATH_BYTES / 2 {
+        long_path.push('é');
+    }
+    let mut deep_path = blaze_own::String::new_in(test_heap().shared());
+    for _ in 0..super::MAX_PATH_COMPONENTS {
+        deep_path.push_str("a/");
+    }
+    deep_path.push_str("query.blz");
     let invalid_cases: &[&[&str]] = &[
         &["blaze", "query", "entropy()", "--file", "queries/borrow_errors.blz"],
         &["blaze", "query", "--file", "queries/over_limit.blz"],
+        &["blaze", "query", "--file", long_path.as_str()],
+        &["blaze", "query", "--file", deep_path.as_str()],
         &["blaze", "query", "--file", "queries/bad\x1bname.blz"],
         &["blaze", "query", "--file", TOKEN],
         &["blaze", "query"],
@@ -435,14 +439,18 @@ fn file_and_stdin_inputs_and_option_validation() {
         if let Err(ref e) = err {
             assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{e}")).as_str().contains(TOKEN));
         }
-        match err {
-            Err(CliError::Usage(_)) => {}
-            Err(CliError::UsageText(detail)) if argv.last() == Some(&"not-a-number") => {
-                assert!(detail.as_str().contains("--fuel"));
-            }
-            other => panic!("expected usage error for {argv:?}, got {other:?}"),
+        if argv.last() == Some(&"not-a-number") {
+            assert!(matches!(err, Err(CliError::UsageText(detail)) if detail.as_str().contains("--fuel")));
+        } else {
+            assert!(matches!(err, Err(CliError::Usage(_))), "expected usage error for {argv:?}");
         }
     }
+    let mut nul_stdin = StaticStdin::new("entropy()\0");
+    let result = command_with_transport_and_stdin(
+        &cx, &args(&["blaze", "query"]), &fs, env.as_ref(), &out, &mut transport, &mut nul_stdin,
+    );
+    assert_eq!(nul_stdin.reads, 1);
+    assert!(matches!(result, Err(CliError::Usage(_))));
     assert_eq!(transport.calls, calls_before);
 
     for (flag, value) in [("--fuel", "0"), ("--branch", "/main"), ("--snap-id", "bad")] {
@@ -458,6 +466,7 @@ fn file_and_stdin_inputs_and_option_validation() {
         assert!(matches!(result, Err(CliError::Usage(_))));
     }
     assert_eq!(transport.calls, calls_before);
+    assert_eq!(refusing_stdin.reads, 0);
 }
 
 #[test]
@@ -477,7 +486,7 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
     let json_body = r#"{"expr":"entropy()","format":"json"}"#;
 
     let mut transport = RecordingTransport::default();
-    let mut stdin = RefusingStdin;
+    let mut stdin = StaticStdin::new("");
 
     let error_cases: &[(u16, &[u8], &[&str])] = &[
         (
@@ -511,6 +520,21 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
             &["HTTP 400", "ExecParseError", "line1 line2 forged"],
         ),
         (
+            400,
+            br#"{"error":"bad\u2028code","detail":"line1\u2029line2"}"#,
+            &["HTTP 400", "line1 line2"],
+        ),
+        (
+            400,
+            br#"{"error":"ambiguous","\u0065rror":"duplicate","detail":"ambiguous"}"#,
+            &["HTTP 400"],
+        ),
+        (
+            400,
+            br#"{"detail":false,"detail":"ambiguous"}"#,
+            &["HTTP 400"],
+        ),
+        (
             401,
             br#"{"error":"InvalidAuthToken","detail":"reflected \u0062lz_tok_QUERY_TEST_SECRET"}"#,
             &["HTTP 401", "blaze login"],
@@ -535,7 +559,10 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
         );
         assert_eq!(result.expect("http error status"), Status::FAILED);
         let full = stdout(&cx, &out, &io);
-        let delta = &full[before_len..];
+        let delta = full.as_str().get(before_len..).expect("stdout retained its previous UTF-8 prefix");
+        assert!(!delta.contains("ambiguous"));
+        assert!(!delta.contains('\u{2028}'));
+        assert!(!delta.contains('\u{2029}'));
         assert!(!delta.contains('\r'), "CR leaked on HTTP {status}:\n{delta:?}");
         assert_eq!(delta.matches('\n').count(), 1, "error diagnostic must be single-line on HTTP {status}:\n{delta:?}");
         for needle in needles {
@@ -619,6 +646,11 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
         (ResponseWireFormat::Json, br#"{"ok":true,"ok":"false"}"#.as_slice()),
         (ResponseWireFormat::Json, br#"{"ok":[],"ok":true}"#.as_slice()),
         (ResponseWireFormat::Json, br#"{"ok":true,"\u006fk":true}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"rows":[],"\u0072ows":[]}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"rows":true}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"row_count":-1}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"row_count":1,"rows":[]}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"row_count":0,"row_count":0}"#.as_slice()),
         (ResponseWireFormat::Json, br#"{"items":[]}"#.as_slice()),
         (ResponseWireFormat::Json, b"not JSON".as_slice()),
         (ResponseWireFormat::BlazeTab, SAMPLE_TAB_RESPONSE),
@@ -658,12 +690,39 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
     }
 
     let printed = stdout(&cx, &out, &io);
+    assert_eq!(stdin.reads, 0);
     assert!(printed.contains("invalid or unsafe blaze-tab response"));
     assert!(printed.contains("invalid or unsafe JSON response"));
     assert!(printed.contains("could not complete the Code DB request"));
     assert!(printed.contains("Code DB request timed out"));
     assert!(!printed.contains(TOKEN));
     assert!(!printed.contains("QUERY_TEST_SECRET"));
+}
+
+#[test]
+fn response_row_limit_counts_complete_rows_only() {
+    let token = super::RedactedToken::parse(TOKEN).expect("test credential");
+    let valid = |text: &str, format, wire| {
+        super::validate_ok_response(text.as_bytes(), format, wire, &token, test_heap().alloc()).is_ok()
+    };
+    let mut tab = blaze_own::String::from_str_in("id\n", test_heap().shared());
+    let mut json = blaze_own::String::from_str_in(r#"{"ok":true,"rows":["#, test_heap().shared());
+    for n in 0..super::MAX_EXEC_ROWS {
+        tab.push_str("1\n");
+        if n != 0 {
+            json.push(',');
+        }
+        json.push_str(r#"{"id":[1,2]}"#);
+    }
+    let rows_end = json.len();
+    json.push_str("]}");
+    assert!(valid(tab.as_str(), ExecOutputFormat::BlazeTab, ResponseWireFormat::BlazeTab));
+    assert!(valid(json.as_str(), ExecOutputFormat::Json, ResponseWireFormat::Json));
+    tab.push('2');
+    json.truncate(rows_end);
+    json.push_str(",0]}");
+    assert!(!valid(tab.as_str(), ExecOutputFormat::BlazeTab, ResponseWireFormat::BlazeTab));
+    assert!(!valid(json.as_str(), ExecOutputFormat::Json, ResponseWireFormat::Json));
 }
 
 #[test]
@@ -721,7 +780,7 @@ fn plaintext_query_endpoint_is_refused_before_transport() {
     let env = io.env();
     let out = io.need_out().expect("output");
     let mut transport = RecordingTransport::default();
-    let mut stdin = RefusingStdin;
+    let mut stdin = StaticStdin::new("");
     let refused = command_with_transport_and_stdin(
         &cx,
         &args(&["blaze", "query", "entropy()"]),
@@ -731,11 +790,7 @@ fn plaintext_query_endpoint_is_refused_before_transport() {
         &mut transport,
         &mut stdin,
     );
-    match refused {
-        Err(CliError::Usage(msg)) => {
-            assert_eq!(msg, "blaze query: the Code DB endpoint must use HTTPS");
-        }
-        other => panic!("expected HTTPS refusal, got {other:?}"),
-    }
+    assert!(matches!(refused, Err(CliError::Usage("blaze query: the Code DB endpoint must use HTTPS"))));
+    assert_eq!(stdin.reads, 0);
     assert_eq!(transport.calls, 0);
 }

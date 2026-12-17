@@ -82,6 +82,18 @@ const MAX_WARM_CANDIDATES: usize = 20;
 /// Maximum bytes read from any single `Cargo.toml` during dynamic completion.
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 
+// A single --line argument expands to many words. Bound the split itself,
+// then bound planning and paths copied into each suggestion.
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_WORDS: usize = 4096;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_DEPTH: usize = 128;
+const MAX_DIRECTORY_ENTRIES: usize = 8192;
+
+// The GitHub endpoint requests per_page=10. Apply the same limit to cached rows.
+const MAX_GITHUB_RESULTS: usize = 10;
+const MAX_GITHUB_QUERY_BYTES: usize = 256;
+
 /// Maximum display length of a package or GitHub description in shell Tab menus.
 const MAX_DESC_BYTES: usize = 84;
 
@@ -144,16 +156,23 @@ fn require_home<'e>(env: Option<&'e Env>, what: &str, heap: &'static Heap) -> Re
     install_base(home)
 }
 
+// Confined walks can materialize every prefix of a path.
+fn bounded_path(raw: &str) -> bool {
+    raw.len() <= MAX_PATH_BYTES
+        && !raw.chars().any(char::is_control)
+        && raw.split('/').count() <= MAX_PATH_DEPTH
+}
+
 // Validate before appending suffixes. In particular "/" must never become an
 // empty prefix, which would put user completions in a system directory.
 fn install_base(raw: &str) -> Result<&str, CliError> {
+    if !bounded_path(raw) {
+        return Err(CliError::Usage("installation path too long, too deep or contains a control character"));
+    }
     let base = raw.trim_end_matches('/');
     let Some(relative) = base.strip_prefix('/') else {
         return Err(CliError::Usage("HOME and XDG install paths must be absolute and below root"));
     };
-    if base.chars().any(char::is_control) {
-        return Err(CliError::Usage("control character in installation path"));
-    }
     checkout::checked_path(relative)?;
     Ok(base)
 }
@@ -198,6 +217,9 @@ fn open_target_dir(
 ) -> Result<Dir<ReadWrite>, CliError> {
     if raw_dir.starts_with('/') {
         return open_abs_dir(cx, fs, raw_dir, heap);
+    }
+    if !bounded_path(raw_dir) {
+        return Err(CliError::Usage("invalid or oversized man output path"));
     }
     match checkout::checkout(Some(raw_dir), frame)? {
         checkout::Checkout::Here => Ok(fs.root()),
@@ -421,16 +443,16 @@ fn install_optional_zsh_site_functions(
     out: &Out,
 ) -> Result<(), CliError> {
     let leaf = Path::new("_blaze")?;
-    let site_rel = Path::new("site-functions")?;
-    for zsh in ["opt/homebrew/share/zsh", "usr/local/share/zsh"] {
-        let zsh_dir = match fs.home(cx, "/", &Path::new(zsh)?) {
+    for site in ["opt/homebrew/share/zsh/site-functions", "usr/local/share/zsh/site-functions"] {
+        let site_rel = Path::new(site)?;
+        let site_dir = match fs.home(cx, "/", &site_rel) {
             Ok(d) => d,
             Err(err) => {
                 bstd::error::ignored(err, Ignore::OptionalZshSiteDir);
                 continue;
             }
         };
-        let exists_as_dir = match zsh_dir.entries_confined(cx, &site_rel) {
+        let exists_as_dir = match site_dir.world().need_fs()?.root().entries_confined(cx, &site_rel) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(err) => {
@@ -441,10 +463,9 @@ fn install_optional_zsh_site_functions(
         if !exists_as_dir {
             continue;
         }
-        let site_dir = zsh_dir.subdir(&site_rel);
         match site_dir.publish_unsynced(cx, &leaf, Content::bytes(script_bytes), Unsynced::No) {
             Ok(_) => {
-                out.line(cx, format_args!("installed zsh completion: /{zsh}/site-functions/_blaze"))?;
+                out.line(cx, format_args!("installed zsh completion: /{site}/_blaze"))?;
             }
             Err(err) => {
                 bstd::error::ignored(err, Ignore::OptionalZshSiteDir);
@@ -575,6 +596,9 @@ fn complete(
         return Err(CliError::Usage("use either --line or -- followed by words"));
     }
     let split_owned = match parsed.opt("line") {
+        Some(line) if line.len() > MAX_LINE_BYTES => {
+            return Err(CliError::Usage("completion line exceeds 16 KiB"));
+        }
         Some(line) => Some(
             split_command_line_in(line, alloc)
                 .map_err(|err| CliError::context("cannot split --line tokens", err))?,
@@ -582,6 +606,10 @@ fn complete(
         None => None,
     };
 
+    let count = split_owned.as_ref().map_or_else(|| parsed.passthrough().len(), |tokens| tokens.len());
+    if count > MAX_WORDS {
+        return Err(CliError::Usage("too many completion words"));
+    }
     let words = with alloc = alloc {
         let mut words = Scratch::new();
         if let Some(ref owned) = split_owned {
@@ -600,6 +628,9 @@ fn complete(
     };
     if words.is_empty() {
         return Ok(Status::OK);
+    }
+    if words.as_slice().get(cursor_index).is_some_and(|word| word.len() > MAX_PATH_BYTES) {
+        return Err(CliError::Usage("completion word exceeds 4096 bytes"));
     }
     // The generic planner treats the first word after `--` as a positional.
     // Blaze passes it to the guest. Never send it to a target provider, even
@@ -770,7 +801,7 @@ fn resolve_local_dirs_and_rs<'a>(
     let at = if scan_rel.is_empty() { InPackage::Root } else { InPackage::Beneath };
     let show_hidden = leaf_prefix.starts_with('.');
     let mut emitted = 0usize;
-    for i in 0..entries.len() {
+    for i in 0..entries.len().min(MAX_DIRECTORY_ENTRIES) {
         if emitted >= MAX_LOCAL_TARGET_ENTRIES {
             break;
         }
@@ -845,11 +876,15 @@ fn resolve_run_targets<'a>(
             continue;
         }
         desc.0.clear();
-        if let Err(err) = write_completion_description(m.entry, &mut desc) {
+        let mut entry = m.entry;
+        entry.summary = bstd::safety::truncate_utf8(entry.summary, MAX_DESC_BYTES);
+        entry.alias = bstd::safety::truncate_utf8(entry.alias, MAX_DESC_BYTES);
+        if let Err(err) = write_completion_description(entry, &mut desc) {
             bstd::error::ignored(err, Ignore::WorkspaceScanIo);
             desc.0.clear();
         }
-        push_grouped(out, m.entry.target, desc.as_str(), "packages", alloc);
+        let description = bstd::safety::truncate_utf8(desc.as_str(), MAX_DESC_BYTES);
+        push_grouped(out, m.entry.target, description, "packages", alloc);
     }
 }
 
@@ -869,6 +904,9 @@ fn resolve_github_repos<'a>(
     alloc: Alloc<'a>,
     heap: &'static Heap,
 ) {
+    if query.len() > MAX_GITHUB_QUERY_BYTES || query.chars().any(char::is_control) {
+        return;
+    }
     let cache = match completion_cache_dir(cx, fs, env) {
         Ok(dir) => dir,
         Err(err) => {
@@ -1013,8 +1051,12 @@ fn read_github_cache<'a>(
     let query = entry.key.as_str().strip_prefix("github-repo:")?;
     if entry.fetched_at_secs > now_secs || entry.ttl_secs > GITHUB_CACHE_TTL_SECS
         || matches!(entry.freshness(now_secs, GITHUB_CACHE_STALE_GRACE_SECS), CacheFreshness::Expired)
+        || query.len() > MAX_GITHUB_QUERY_BYTES || query.chars().any(char::is_control)
         || github_cache_path(query, alloc)?.as_str() != leaf.as_str()
-        || !entry.candidates.as_slice().iter().all(|cand| valid_github_target(cand.value.as_str()))
+        || entry.candidates.len() > MAX_GITHUB_RESULTS
+        || entry.candidates.as_slice().iter().any(|cand| {
+            !valid_github_target(cand.value.as_str()) || cand.description.len() > MAX_DESC_BYTES
+        })
     {
         return None;
     }
@@ -1026,7 +1068,7 @@ fn valid_github_target(value: &str) -> bool {
         return false;
     };
     [owner, repo].iter().all(|part| {
-        !part.is_empty() && !matches!(*part, "." | "..")
+        !part.is_empty() && part.len() <= 255 && !matches!(*part, "." | "..")
             && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     })
 }
@@ -1054,7 +1096,7 @@ fn collect_cached_github_prefix<'a>(
 
     let mut scanned = 0usize;
     let mut added = 0usize;
-    for i in 0..entries.len() {
+    for i in 0..entries.len().min(MAX_DIRECTORY_ENTRIES) {
         if scanned >= MAX_WARM_CACHE_FILES || added >= MAX_WARM_CANDIDATES {
             break;
         }
@@ -1108,6 +1150,9 @@ fn fetch_github_candidates_live<'a>(
     let token = optional_non_empty_env(env, "GITHUB_TOKEN", Ignore::CompletionNetworkFetch)
         .or_else(|| optional_non_empty_env(env, "GH_TOKEN", Ignore::CompletionNetworkFetch));
 
+    if token.is_some_and(|value| value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic())) {
+        return None;
+    }
     let places = blaze_http::roots::Places {
         cert_file: cert_file.map(AsRef::as_ref),
         cert_dir: cert_dir.map(AsRef::as_ref),
@@ -1195,7 +1240,7 @@ fn fetch_github_candidates_live<'a>(
         ttl_secs: GITHUB_CACHE_TTL_SECS,
         candidates: OwnVec::new_in(alloc),
     };
-    for item in parsed.0.as_slice() {
+    for item in parsed.0.as_slice().iter().take(MAX_GITHUB_RESULTS) {
         let value = format_scratch(alloc, format_args!("github:{}", item.insert.as_str()));
         if valid_github_target(value.as_str()) {
             let mut desc = guard(Text::new(), alloc);
@@ -1263,6 +1308,9 @@ fn read_manifest_text<'b>(
     rel_path: &str,
     buf: &'b mut Bytes<'_>,
 ) -> Option<&'b str> {
+    if !bounded_path(rel_path) {
+        return None;
+    }
     let path = match checkout::checked_path(rel_path) {
         Ok(path) => path,
         Err(err) => {
@@ -1291,6 +1339,9 @@ fn read_manifest_text<'b>(
 }
 
 fn workspace_entries(cx: &Cx, root: &Dir<ReadWrite>, rel: &str) -> Option<bstd::fs::Entries> {
+    if !bounded_path(rel) {
+        return None;
+    }
     let result = if rel.is_empty() {
         root.own_entries(cx).map(Some)
     } else {
@@ -1349,7 +1400,7 @@ fn collect_member_dirs<'a>(
                 continue;
             }
             let Some(entries) = workspace_entries(cx, root, parent) else { continue };
-            for i in 0..entries.len() {
+            for i in 0..entries.len().min(MAX_DIRECTORY_ENTRIES) {
                 if dirs.len() >= MAX_WORKSPACE_MEMBERS {
                     break;
                 }
@@ -1473,7 +1524,7 @@ fn package_selection_stops_at_guest_arguments() {
 
 fn has_main(cx: &Cx, root: &Dir<ReadWrite>, dir: &str) -> bool {
     workspace_entries(cx, root, dir).is_some_and(|entries| {
-        (0..entries.len()).any(|i| {
+        (0..entries.len().min(MAX_DIRECTORY_ENTRIES)).any(|i| {
             matches!(entries.name(i), "main.bl" | "main.rs") && entries.kind(i) == EntryKind::File
         })
     })
@@ -1522,7 +1573,7 @@ fn resolve_workspace_bins<'a>(
         }
         with alloc = alloc { src.0.push_str("/bin"); }
         let Some(entries) = workspace_entries(cx, &root, src.as_str()) else { return };
-        for i in 0..entries.len() {
+        for i in 0..entries.len().min(MAX_DIRECTORY_ENTRIES) {
             if out.len() >= limit {
                 break;
             }
@@ -1736,23 +1787,52 @@ mod tests {
     }
 
     #[test]
-    fn completions_renders_and_installs_all_four_shells() {
+    fn completion_rejects_oversized_lines_words_and_paths() -> Result<(), super::CliError> {
+        let heap = blaze_own::testing::heap();
+        for (chunk, count) in [
+            ("x", super::MAX_LINE_BYTES + 1),
+            ("x ", super::MAX_WORDS),
+            ("x", super::MAX_PATH_BYTES + 1),
+        ] {
+            let mut line = OwnString::new_in(heap.alloc());
+            for _ in 0..count {
+                line.push_str(chunk);
+            }
+            let io = sim_with(&["blaze", "__complete", "--line", line.as_str()], &[]);
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let result = complete(
+                &cx, &io.need_args()?, &io.need_fs()?, io.env().as_ref(),
+                &io.need_clock()?, &io.need_out()?, heap,
+            );
+            assert!(matches!(result, Err(super::CliError::Usage(_))));
+            assert!(stdout_of(&io).is_empty());
+        }
+        let mut path = OwnString::from_str_in("a", heap.alloc());
+        for _ in 1..super::MAX_PATH_DEPTH {
+            path.push_str("/a");
+        }
+        assert!(super::bounded_path(path.as_str()));
+        path.push_str("/a");
+        assert!(!super::bounded_path(path.as_str()));
+        assert!(!super::bounded_path("a\0b"));
+        Ok(())
+    }
+
+    #[test]
+    fn completions_renders_and_installs_all_four_shells() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
 
         // Direct stdout rendering for fish.
         let io = sim_with(&["blaze", "completions", "fish"], &[]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let status = match completions(
+        let status = completions(
             &cx,
-            &io.need_args().expect("args"),
-            &io.need_fs().expect("fs"),
+            &io.need_args()?,
+            &io.need_fs()?,
             io.env().as_ref(),
-            &io.need_out().expect("out"),
+            &io.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("fish completions: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         let fish_out = stdout_of(&io);
         assert!(fish_out.contains("complete -c blaze"));
@@ -1761,18 +1841,15 @@ mod tests {
         // `--install` writes all 4 autoloaded shell completion files under HOME.
         let io = sim_with(&["blaze", "completions", "--install"], &[("HOME", "/h")]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        let status = match completions(
+        let fs = io.need_fs()?;
+        let status = completions(
             &cx,
-            &io.need_args().expect("args"),
+            &io.need_args()?,
             &fs,
             io.env().as_ref(),
-            &io.need_out().expect("out"),
+            &io.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("install completions: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
 
         for rel in [
@@ -1783,30 +1860,27 @@ mod tests {
         ] {
             let mut bytes = Bytes::new_in(cx.frame(), "check installed completion");
             fs.root()
-                .read_all(&cx, &Path::new(rel).expect("path"), &mut bytes)
-                .unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+                .read_all(&cx, &Path::new(rel)?, &mut bytes)?;
             assert!(!bytes.as_slice().is_empty(), "{rel} should be non-empty");
         }
+        Ok(())
     }
 
     #[test]
-    fn man_renders_single_page_and_installs_all_pages() {
+    fn man_renders_single_page_and_installs_all_pages() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
 
         // Single subcommand man page on stdout.
         let io = sim_with(&["blaze", "man", "build"], &[]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let status = match man(
+        let status = man(
             &cx,
-            &io.need_args().expect("args"),
-            &io.need_fs().expect("fs"),
+            &io.need_args()?,
+            &io.need_fs()?,
             io.env().as_ref(),
-            &io.need_out().expect("out"),
+            &io.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("man build: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         let page = stdout_of(&io);
         assert!(page.contains(".TH BLAZE-BUILD 1 "));
@@ -1815,18 +1889,15 @@ mod tests {
         // `--install` writes blaze.1 and subcommand pages into $HOME/.local/share/man/man1.
         let io = sim_with(&["blaze", "man", "--install"], &[("HOME", "/h")]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        let status = match man(
+        let fs = io.need_fs()?;
+        let status = man(
             &cx,
-            &io.need_args().expect("args"),
+            &io.need_args()?,
             &fs,
             io.env().as_ref(),
-            &io.need_out().expect("out"),
+            &io.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("man --install: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
 
         for rel in [
@@ -1837,17 +1908,17 @@ mod tests {
         ] {
             let mut bytes = Bytes::new_in(cx.frame(), "check installed man page");
             fs.root()
-                .read_all(&cx, &Path::new(rel).expect("path"), &mut bytes)
-                .unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+                .read_all(&cx, &Path::new(rel)?, &mut bytes)?;
             assert!(
                 core::str::from_utf8(bytes.as_slice()).expect("utf8").contains(".TH "),
                 "{rel} should contain roff .TH header"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn dynamic_complete_resolves_workspace_grants_explain_and_cached_github() {
+    fn dynamic_complete_resolves_workspace_grants_explain_and_cached_github() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
 
         // 1. Workspace packages and bins via Nushell `--line` protocol.
@@ -1856,36 +1927,31 @@ mod tests {
             &[("HOME", "/h")],
         );
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
+        let fs = io.need_fs()?;
         fs.root()
             .publish(
                 &cx,
-                &Path::new("Cargo.toml").expect("p"),
+                &Path::new("Cargo.toml")?,
                 Content::bytes(b"[workspace]\nmembers = [\"crates/*\"]\n"),
                 Durable::No,
-            )
-            .expect("write root Cargo.toml");
+            )?;
         fs.root()
             .publish(
                 &cx,
-                &Path::new("crates/app/Cargo.toml").expect("p"),
+                &Path::new("crates/app/Cargo.toml")?,
                 Content::bytes(b"[package]\nname = \"app-cli\"\ndescription = \"Main app\"\n\n[[bin]]\nname = \"run-app\"\n"),
                 Durable::No,
-            )
-            .expect("write member Cargo.toml");
+            )?;
 
-        let status = match complete(
+        let status = complete(
             &cx,
-            &io.need_args().expect("args"),
+            &io.need_args()?,
             &fs,
             io.env().as_ref(),
-            &io.need_clock().expect("clock"),
-            &io.need_out().expect("out"),
+            &io.need_clock()?,
+            &io.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("__complete -p: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         assert!(stdout_of(&io).contains("app-cli\tMain app\n"));
 
@@ -1906,8 +1972,8 @@ mod tests {
             &[("HOME", "/h")],
         );
         let cx_gh = io_gh.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs_gh = io_gh.need_fs().expect("fs");
-        let clock_gh = io_gh.need_clock().expect("clock");
+        let fs_gh = io_gh.need_fs()?;
+        let clock_gh = io_gh.need_clock()?;
         let erased = Erased::new(cx_gh.frame());
         let fname = cache_filename_in("github-repo", "rip", erased.handle()).expect("fname");
         let mut cands = OwnVec::new_in(erased.handle());
@@ -1935,24 +2001,20 @@ mod tests {
             .root()
             .publish(
                 &cx_gh,
-                &Path::new(cache_rel.as_str()).expect("cache path"),
+                &Path::new(cache_rel.as_str())?,
                 Content::bytes(encoded.as_bytes()),
                 Durable::No,
-            )
-            .expect("seed cache");
+            )?;
 
-        let status = match complete(
+        let status = complete(
             &cx_gh,
-            &io_gh.need_args().expect("args"),
+            &io_gh.need_args()?,
             &fs_gh,
             io_gh.env().as_ref(),
             &clock_gh,
-            &io_gh.need_out().expect("out"),
+            &io_gh.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("__complete github:: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         assert!(stdout_of(&io_gh).contains("github:BurntSushi/ripgrep\t★ 52k · Rust\n"));
 
@@ -1974,18 +2036,15 @@ mod tests {
             &[],
         );
         let cx_g = io_grant.cx(BUDGET, TASK_FRAME).expect("cx");
-        let status = match complete(
+        let status = complete(
             &cx_g,
-            &io_grant.need_args().expect("args"),
-            &io_grant.need_fs().expect("fs"),
+            &io_grant.need_args()?,
+            &io_grant.need_fs()?,
             io_grant.env().as_ref(),
-            &io_grant.need_clock().expect("clock"),
-            &io_grant.need_out().expect("out"),
+            &io_grant.need_clock()?,
+            &io_grant.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("__complete --grant: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         let grant_out = stdout_of(&io_grant);
         assert!(grant_out.contains("fs=ro:.\n"));
@@ -1999,18 +2058,19 @@ mod tests {
         let cx = inline.cx(BUDGET, TASK_FRAME).expect("cx");
         complete(
             &cx,
-            &inline.need_args().expect("args"),
-            &inline.need_fs().expect("fs"),
+            &inline.need_args()?,
+            &inline.need_fs()?,
             inline.env().as_ref(),
-            &inline.need_clock().expect("clock"),
-            &inline.need_out().expect("out"),
+            &inline.need_clock()?,
+            &inline.need_out()?,
             heap,
-        ).expect("inline grant completion");
+        )?;
         assert_eq!(stdout_of(&inline).as_str(), "--grant=fs=ro:.\n--grant=fs=rw:.\n");
+        Ok(())
     }
 
     #[test]
-    fn completions_all_four_shells_wire_dynamic_complete() {
+    fn completions_all_four_shells_wire_dynamic_complete() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
 
         for shell_name in ["zsh", "bash", "fish", "nushell"] {
@@ -2018,13 +2078,12 @@ mod tests {
             let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
             let status = completions(
                 &cx,
-                &io.need_args().expect("args"),
-                &io.need_fs().expect("fs"),
+                &io.need_args()?,
+                &io.need_fs()?,
                 io.env().as_ref(),
-                &io.need_out().expect("out"),
+                &io.need_out()?,
                 heap,
-            )
-            .unwrap_or_else(|e| panic!("completions {shell_name} failed: {e}"));
+            )?;
             assert_eq!(status.0, 0);
             let script = stdout_of(&io);
             assert!(
@@ -2040,10 +2099,11 @@ mod tests {
                 assert!(script.contains("_describe -t dynamic 'completions' entries -U"));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn dynamic_complete_run_target_expands_pkg_index_and_prefers_local_first() {
+    fn dynamic_complete_run_target_expands_pkg_index_and_prefers_local_first() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
 
         // 1. `blaze run rg`, `blaze run ripg`, `blaze run github:ripg`, `blaze run ~ripg`,
@@ -2074,14 +2134,13 @@ mod tests {
             let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
             let status = complete(
                 &cx,
-                &io.need_args().expect("args"),
-                &io.need_fs().expect("fs"),
+                &io.need_args()?,
+                &io.need_fs()?,
                 io.env().as_ref(),
-                &io.need_clock().expect("clock"),
-                &io.need_out().expect("out"),
+                &io.need_clock()?,
+                &io.need_out()?,
                 heap,
-            )
-            .unwrap_or_else(|e| panic!("__complete {cmd} {token}: {e}"));
+            )?;
             assert_eq!(status.0, 0);
             let out_str = stdout_of(&io);
             assert!(
@@ -2107,36 +2166,31 @@ mod tests {
             &[("HOME", "/h")],
         );
         let cx_l = io_local.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs_l = io_local.need_fs().expect("fs");
+        let fs_l = io_local.need_fs()?;
         fs_l.root()
             .publish(
                 &cx_l,
-                &Path::new("rg-demo.rs").expect("p"),
+                &Path::new("rg-demo.rs")?,
                 Content::bytes(b"fn main() {}\n"),
                 Durable::No,
-            )
-            .expect("write local .rs");
+            )?;
         fs_l.root()
             .publish(
                 &cx_l,
-                &Path::new("rg-local/Cargo.toml").expect("p"),
+                &Path::new("rg-local/Cargo.toml")?,
                 Content::bytes(b"[package]\nname = \"rg-local\"\n"),
                 Durable::No,
-            )
-            .expect("write local dir");
+            )?;
 
-        let status = match complete(
+        let status = complete(
             &cx_l,
-            &io_local.need_args().expect("args"),
+            &io_local.need_args()?,
             &fs_l,
             io_local.env().as_ref(),
-            &io_local.need_clock().expect("clock"),
-            &io_local.need_out().expect("out"),
+            &io_local.need_clock()?,
+            &io_local.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("__complete local + pkg_index: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         let local_out = stdout_of(&io_local);
         let rs_pos = local_out.find("rg-demo.rs\tRust source file\n").expect("local .rs");
@@ -2159,7 +2213,7 @@ mod tests {
             &[("HOME", "/h")],
         );
         let cx_ov = io_ov.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs_ov = io_ov.need_fs().expect("fs");
+        let fs_ov = io_ov.need_fs()?;
         let bzix = blaze_fetch::pkg_index::encode_pkg_index_in(
             &[blaze_fetch::pkg_index::PkgEntry::new(
                 "livepkg",
@@ -2178,29 +2232,26 @@ mod tests {
             .root()
             .publish(
                 &cx_ov,
-                &Path::new(idx_rel.as_str()).expect("p"),
+                &Path::new(idx_rel.as_str())?,
                 Content::bytes(bzix.as_slice()),
                 Durable::No,
-            )
-            .expect("write pkg-index.bzix");
+            )?;
 
-        let status = match complete(
+        let status = complete(
             &cx_ov,
-            &io_ov.need_args().expect("args"),
+            &io_ov.need_args()?,
             &fs_ov,
             io_ov.env().as_ref(),
-            &io_ov.need_clock().expect("clock"),
-            &io_ov.need_out().expect("out"),
+            &io_ov.need_clock()?,
+            &io_ov.need_out()?,
             heap,
-        ) {
-            Ok(s) => s,
-            Err(e) => panic!("__complete overlay: {e}"),
-        };
+        )?;
         assert_eq!(status.0, 0);
         assert!(
             stdout_of(&io_ov).contains("github:ix-dev/livepkg\t12k★ from cdn pkg-index.bzix\n"),
             "overlay entry missing:\n{}",
             stdout_of(&io_ov)
         );
+        Ok(())
     }
 }

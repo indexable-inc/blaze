@@ -84,7 +84,8 @@
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 16 to zero. No local compilation.",
     "H360 P2 (src/query_command.rs, src/tests/query_command_tests.rs). Retain query failure context without exposing credentials. Report JSON byte offsets, transport failure classes, input errors and invalid fuel. Keep HTTP and JSON wire buffers.",
     "H411 Request headers, body and Fetched::Answered response bytes retain blaze_http vector types. No other public legacy Vec, panic or matching Pack 3–4 targets found.",
-    "H443 Moved bounded Unix and simulated stdin to bstd In and removed host formatting, strings and vectors from tests. Static review only."
+    "H443 Moved bounded Unix and simulated stdin to bstd In and removed host formatting, strings and vectors from tests. Static review only.",
+    "H476 Bound script path bytes and depth before checkout and limit interrupted non-Unix stdin retries. Reject unsafe expression controls and limit JSON and blaze-tab replies to 8192 rows. Check declared row counts against streamed rows, refuse duplicate table fields, suppress ambiguous HTTP error fields and keep Unicode line breaks out of diagnostics. Added boundary and malformed-input cases and replaced test panics with read counts and checked results. Static review only."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [

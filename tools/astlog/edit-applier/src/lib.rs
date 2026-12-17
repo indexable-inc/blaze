@@ -118,22 +118,26 @@ pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
             let (path, text) = files.get(file)?;
             // Stable and by place alone: their text never decides the order.
             file_edits.sort_by_key(|edit| (edit.start, edit.end));
-            // Read only from the original. A reversed gap signals an overlap.
-            let mut content = String::new();
+            // Validate the entire file before allocating its output. A reversed
+            // gap signals an overlap. Check both endpoints on the original.
             let mut cursor = 0;
-            for edit in file_edits {
+            let mut len = 0usize;
+            for edit in &file_edits {
                 let gap = text.get(cursor..edit.start)?;
                 text.get(edit.start..edit.end)?;
-                if content.try_reserve(gap.len().checked_add(edit.replacement.len())?).is_err() {
-                    return None;
-                }
-                content.push_str(gap);
-                content.push_str(&edit.replacement);
+                len = len.checked_add(gap.len())?.checked_add(edit.replacement.len())?;
                 cursor = edit.end;
             }
             let rest = text.get(cursor..)?;
-            if content.try_reserve(rest.len()).is_err() {
+            let mut content = String::new();
+            if content.try_reserve_exact(len.checked_add(rest.len())?).is_err() {
                 return None;
+            }
+            cursor = 0;
+            for edit in file_edits {
+                content.push_str(text.get(cursor..edit.start)?);
+                content.push_str(&edit.replacement);
+                cursor = edit.end;
             }
             content.push_str(rest);
             Some(FileRewrite { path: path.clone(), content })
@@ -221,6 +225,22 @@ mod tests {
             ];
             assert!(apply(&files, &edits).is_empty());
         }
+    }
+
+    #[test]
+    fn rejects_overlaps_but_keeps_ordered_insertions_in_other_files() {
+        let files = [file("a.rs", "abc"), file("b.rs", "é")];
+        let edits = [
+            Edit { file: 0, start: 1, end: 3, replacement: String::new() },
+            Edit { file: 1, start: 2, end: 2, replacement: "z".to_owned() },
+            Edit { file: 0, start: 0, end: 2, replacement: String::new() },
+            Edit { file: 1, start: 2, end: 2, replacement: "a".to_owned() },
+            Edit { file: usize::MAX, start: 0, end: 0, replacement: String::new() },
+        ];
+        assert_eq!(
+            apply(&files, &edits),
+            vec![FileRewrite { path: PathBuf::from("b.rs"), content: "éza".to_owned() }]
+        );
     }
 
     #[test]

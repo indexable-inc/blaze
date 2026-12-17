@@ -7,7 +7,7 @@ use core::fmt;
 
 use bfind_expr::{
     DEFAULT_RRF_K, FieldKind, FileKind, LeafPred, NumRange, ParsedQuery, PositiveTerms,
-    QueryBranch, QueryExpr, QueryHints, RangeFilter, TimeRange, eval_bool_expr, write_explain_ast,
+    QueryBranch, QueryExpr, QueryHints, RangeFilter, TimeRange, ValidatedExpr, write_explain_ast,
     extract_positive_terms, parse_query_json, parse_query_str, parse_query_tab,
 };
 use bfind_extract::{CodeLang, CodeSymbol, ImageMetadata, MediaMetadata, PdfDoc, SymbolKind};
@@ -17,7 +17,7 @@ use blaze_search::signals::query_signature;
 
 use crate::format::{Output, RenderError};
 use crate::ignore::FileClass;
-use crate::query::{MAX_TERMS, Query, QueryTerm, TypeFilter};
+use crate::query::{MAX_EXT_FILTERS, MAX_TERMS, Query, QueryTerm, TypeFilter};
 use crate::tokenize::{
     TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_literal, find_token_sequence_span,
     fold_ascii, is_compound_identifier,
@@ -25,14 +25,6 @@ use crate::tokenize::{
 
 /// Bound the aggregate work per document, including all alternations and predicates.
 const MAX_REGEX_BYTES: usize = 1024;
-
-/// Bound allocations and repeated NEAR phrase merging before the AST exists.
-fn check_query_input<'a>(text: &str, alloc: SharedAlloc<'a>) -> Result<(), QueryCompileError<'a>> {
-    if text.len() > 64 * 1024 {
-        return Err(QueryCompileError::new(alloc, format_args!("query exceeds 64 KiB")));
-    }
-    Ok(())
-}
 
 /// The parser bounds nesting, but AND/OR and structured queries can introduce
 /// additional levels. Bound the resulting tree before DNF expansion and evaluation.
@@ -111,7 +103,7 @@ pub struct CompiledQuery<'a> {
     /// Display/canonical query label for headers and spill files.
     pub display_query: OwnString<SharedAlloc<'a>>,
     /// Only the compiler may install a tree after checking its size and depth.
-    expr: QueryExpr<'a>,
+    expr: ValidatedExpr<'a>,
     /// Boost weights and case-sensitivity hints.
     pub hints: QueryHints,
     /// Positive literals, sorted unique trigrams, and bounded DNF clauses.
@@ -163,7 +155,6 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
-        check_query_input(input, alloc)?;
         let expr = parse_query_str(input, alloc).map_err(|err| {
             QueryCompileError::new(alloc, format_args!("query syntax error: {err}"))
         })?;
@@ -184,7 +175,6 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
-        check_query_input(tab_text, alloc)?;
         let parsed = parse_query_tab(tab_text.as_bytes(), alloc).map_err(|err| {
             QueryCompileError::new(alloc, format_args!("--query-tab error: {err}"))
         })?;
@@ -198,7 +188,6 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
-        check_query_input(json_text, alloc)?;
         let parsed = parse_query_json(json_text.as_bytes(), alloc).map_err(|err| {
             QueryCompileError::new(alloc, format_args!("--query-json error: {err}"))
         })?;
@@ -215,6 +204,17 @@ impl<'a> CompiledQuery<'a> {
         let mut nodes = 4 * MAX_TERMS;
         let mut regex_bytes = MAX_REGEX_BYTES;
         let compile_error = |reason: &'static str| QueryCompileError::new(alloc, format_args!("{reason}"));
+        if extra_exts.len() > MAX_EXT_FILTERS {
+            return Err(compile_error("too many extension filters"));
+        }
+        let mut filter_bytes = bfind_expr::MAX_QUERY_BYTES;
+        for ext in extra_exts {
+            filter_bytes = filter_bytes.checked_sub(ext.len())
+                .ok_or_else(|| compile_error("extension filters exceed 64 KiB"))?;
+            if ext.as_str().contains('\0') {
+                return Err(compile_error("extension filter contains NUL"));
+            }
+        }
         // Every branch is searched. Charge their combined work before extracting
         // positive terms or copying inherited filters into any branch.
         for expr in core::iter::once(&parsed.expr).chain(parsed.branches.iter().map(|b| &b.expr)) {
@@ -230,7 +230,10 @@ impl<'a> CompiledQuery<'a> {
         } else {
             DEFAULT_RRF_K
         };
-        let positive = extract_positive_terms(&parsed.expr, alloc).map_err(allocation_error)?;
+        let expression_error = |err: bfind_expr::ParseError| {
+            QueryCompileError::new(alloc, format_args!("query expression: {err}"))
+        };
+        let positive = extract_positive_terms(&parsed.expr, alloc).map_err(expression_error)?;
 
         let (display_query, force_strict) = match raw_input {
             Some(input) => {
@@ -254,7 +257,11 @@ impl<'a> CompiledQuery<'a> {
             acc.ext_filters.try_push(s).map_err(|err| allocation_error(err.why))?;
         }
 
-        acc.scan_ast(&parsed.expr, None, false, true).map_err(allocation_error)?;
+        let expr = ValidatedExpr::new(parsed.expr).map_err(expression_error)?;
+        acc.scan_ast(&expr, None, false, true).map_err(allocation_error)?;
+        if acc.ext_filters.len() > MAX_EXT_FILTERS {
+            return Err(compile_error("too many extension filters"));
+        }
 
         // Compile each weighted RRF branch cleanly, inheriting top-level extension & path filters.
         let mut compiled_branches = GuardedVec::new_in(alloc);
@@ -303,7 +310,7 @@ impl<'a> CompiledQuery<'a> {
             && (!acc.ext_filters.is_empty()
                 || !acc.path_filters.is_empty()
                 || acc.type_filter != TypeFilter::Any);
-        let has_termless_branch = expr_satisfiable_without_positive_terms(&parsed.expr);
+        let has_termless_branch = expr_satisfiable_without_positive_terms(&expr);
         let strict_boolean = force_strict || acc.requires_strict_eval || filter_only;
         let allows_termless_match = acc.has_metadata_or_range_filter
             || acc.similar_target.is_some()
@@ -326,7 +333,7 @@ impl<'a> CompiledQuery<'a> {
 
         Ok(Self {
             display_query,
-            expr: parsed.expr,
+            expr,
             hints,
             positive,
             legacy,
@@ -1246,7 +1253,7 @@ pub struct DocEvalContext<'d, 'a> {
 
 /// Evaluates `compiled.expr` strictly against `ctx` using `bfind_expr::eval_bool_expr`.
 pub fn eval_query_on_doc(compiled: &CompiledQuery<'_>, ctx: &DocEvalContext<'_, '_>) -> bool {
-    eval_bool_expr(&compiled.expr, |leaf| eval_leaf(leaf, ctx))
+    compiled.expr.eval_bool_expr(|leaf| eval_leaf(leaf, ctx))
 }
 
 fn eval_leaf(leaf: &LeafPred<'_, '_>, ctx: &DocEvalContext<'_, '_>) -> bool {

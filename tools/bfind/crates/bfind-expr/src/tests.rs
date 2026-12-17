@@ -529,6 +529,150 @@ fn depth_limit_and_byte_offset_errors() {
 }
 
 #[test]
+fn query_byte_token_and_node_budgets_are_independent() {
+    use crate::parser::{MAX_EXPR_NODES, MAX_QUERY_BYTES, MAX_QUERY_TOKENS};
+
+    let alloc = test_alloc();
+    let bytes = [b' '; MAX_QUERY_BYTES + 1];
+    let text = core::str::from_utf8(&bytes).expect("ASCII spaces");
+    assert!(matches!(
+        parse_query_str(text, alloc),
+        Err(ParseError::Limit { resource: "query bytes", max: MAX_QUERY_BYTES, .. })
+    ));
+
+    // Parentheses count as tokens even though they collapse out of the AST.
+    let mut tokens = FixedString::<{ 2 * MAX_QUERY_TOKENS }>::new();
+    for _ in 0..=MAX_QUERY_TOKENS / 9 {
+        assert!(tokens.try_push_str("((((x)))) ").is_ok());
+    }
+    assert!(matches!(
+        parse_query_str(tokens.as_str(), alloc),
+        Err(ParseError::Limit { resource: "tokens", max: MAX_QUERY_TOKENS, .. })
+    ));
+
+    let mut nodes = FixedString::<{ 2 * MAX_EXPR_NODES }>::new();
+    for _ in 0..MAX_EXPR_NODES {
+        assert!(nodes.try_push_str("x ").is_ok());
+    }
+    // The AND node itself also consumes a slot.
+    assert!(matches!(
+        parse_query_str(nodes.as_str(), alloc),
+        Err(ParseError::Limit { resource: "expression nodes", max: MAX_EXPR_NODES, .. })
+    ));
+}
+
+#[test]
+fn manually_nested_ast_is_checked_before_visiting_leaves() {
+    use crate::explain::ExplainError;
+
+    let alloc = test_alloc();
+    let mut expr = parse_query_str("leaf", alloc).expect("term");
+    for _ in 0..=MAX_PARSE_DEPTH {
+        let inner = blaze_own::Box::try_new_in(expr, alloc).map_err(|err| err.why).expect("box");
+        expr = QueryExpr::Not(inner);
+    }
+    let visited = core::cell::Cell::new(false);
+    let result = eval_bool_expr(&expr, |_| {
+        visited.set(true);
+        true
+    });
+    assert!(matches!(result, Err(ParseError::TooDeep { .. })));
+    assert!(!visited.get());
+    assert!(matches!(extract_positive_terms(&expr, alloc), Err(ParseError::TooDeep { .. })));
+    assert!(matches!(expr.try_clone_in(alloc), Err(ParseError::TooDeep { .. })));
+    assert!(matches!(expr.scale_boost(2.0), Err(ParseError::TooDeep { .. })));
+    assert!(matches!(
+        explain_ast(&expr, alloc),
+        Err(ExplainError::Limit(ParseError::TooDeep { .. }))
+    ));
+    assert!(matches!(
+        expr.fingerprint(alloc),
+        Err(ExplainError::Limit(ParseError::TooDeep { .. }))
+    ));
+}
+
+#[test]
+fn dnf_product_accepts_limit_and_refuses_next_factor() {
+    let alloc = test_alloc();
+    let expr = parse_query_str("(a|b) (c|d) (e|f) (g|h) (i|j) (k|l)", alloc).expect("64 clauses");
+    let terms = extract_positive_terms(&expr, alloc).expect("bounded product");
+    assert_eq!(terms.dnf_clauses.len(), MAX_DNF_CLAUSES);
+    // The negated product has just seven clauses, even with a group boost.
+    let negated = parse_query_str(
+        "!((a|b) (c|d) (e|f) (g|h) (i|j) (k|l) (m|n))^2", alloc,
+    ).expect("boost preserves polarity");
+    assert_eq!(extract_positive_terms(&negated, alloc).expect("negated product").dnf_clauses.len(), 7);
+    for input in [
+        "(a|b) (c|d) (e|f) (g|h) (i|j) (k|l) (m|n)",
+        "!(!a !b | !c !d | !e !f | !g !h | !i !j | !k !l | !m !n)",
+    ] {
+        assert!(matches!(
+            parse_query_str(input, alloc),
+            Err(ParseError::Limit { resource: "DNF clauses", max: MAX_DNF_CLAUSES, .. })
+        ), "{input}");
+    }
+}
+
+#[test]
+fn malformed_ranges_and_nonfinite_boost_products_are_rejected() {
+    let alloc = test_alloc();
+    assert_eq!(crate::parse_size_bytes("18446744073709551615b"), Some(u64::MAX));
+    assert_eq!(crate::parse_seconds_atom("1:59:59", false), Some(7199));
+    for input in [
+        "size:18446744073709551616b",
+        "size:1..=",
+        "duration:1:60",
+        "duration:1:60:00",
+        "duration:18446744073709551615:00:00",
+        "pages:4294967296",
+        "width:10..界",
+    ] {
+        assert!(matches!(parse_query_str(input, alloc), Err(ParseError::InvalidRange { .. })), "{input}");
+    }
+    assert!(matches!(
+        parse_query_str("x^1e30 NEAR y^1e30", alloc),
+        Err(ParseError::InvalidBoost { .. })
+    ));
+    assert!(matches!(
+        parse_query_str("(x^1e30)^1e30", alloc),
+        Err(ParseError::InvalidBoost { .. })
+    ));
+}
+
+#[test]
+fn nul_and_invalid_utf8_are_rejected_at_query_boundaries() {
+    let alloc = test_alloc();
+    let direct = QueryExpr::try_term("a\0b", 0, 1.0, alloc).expect("term storage");
+    assert!(matches!(crate::ValidatedExpr::new(direct), Err(ParseError::Nul { .. })));
+    assert_eq!(
+        parse_query_str("界\0β", alloc),
+        Err(ParseError::Nul { offset: "界".len() })
+    );
+    assert!(matches!(
+        parse_query_json(br#"{"must":["a\u0000b"]}"#, alloc),
+        Err(SchemaError::Nul)
+    ));
+    assert!(parse_query_json(b"{\"must\":[\"\xff\"]}", alloc).is_err());
+    assert!(parse_query_tab(b"{must:[\"\xff\"]}", alloc).is_err());
+}
+
+#[test]
+fn schema_counts_predicates_copied_to_each_branch() {
+    let mut json = FixedString::<2048>::new();
+    assert!(json.try_push_str(r#"{"must":[""#).is_ok());
+    for _ in 0..512 {
+        assert!(json.try_push_str("x ").is_ok());
+    }
+    assert!(json.try_push_str(
+        r#""],"branches":[{"terms":"a"},{"terms":"b"},{"terms":"c"}]}"#
+    ).is_ok());
+    assert!(matches!(
+        parse_query_json(json.as_str().as_bytes(), test_alloc()),
+        Err(SchemaError::Limit { resource: "branch expression nodes", .. })
+    ));
+}
+
+#[test]
 fn eval_bool_expr_and_field_propagation() {
     let alloc = test_alloc();
 
@@ -558,6 +702,7 @@ fn eval_bool_expr_and_field_propagation() {
             LeafPred::Term { .. } | LeafPred::Phrase { .. } | LeafPred::Regex { .. }
             | LeafPred::Range(_) | LeafPred::SimilarTo { .. } => false,
         })
+        .expect("validated expression")
     };
 
     let good = Doc {
@@ -618,7 +763,7 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
     assert!(!extracted.trigrams.contains(b"zzy"));
 
     // DNF has 2 clauses: [insta, post, story, fuzzy] and [instagram, post, story, fuzzy]
-    let dnf = extracted.dnf_clauses.as_ref().expect("DNF within bound");
+    let dnf = &extracted.dnf_clauses;
     let [first, second] = dnf.as_slice() else { panic!("expected two clauses") };
     assert_eq!(first.as_slice(), &[0, 2, 3, 4]);
     assert_eq!(second.as_slice(), &[1, 2, 3, 4]);
@@ -630,16 +775,6 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
     assert_eq!(dm_pos.literals.len(), 1);
     assert_eq!(dm_pos.literals[0].lower.as_str(), "beta");
     assert!(!dm_pos.literals[0].required);
-
-    // Exponential DNF blowup (`(a0|b0) (a1|b1) ... (a7|b7)` = 256 > MAX_DNF_CLAUSES=64) caps cleanly!
-    let wide = parse_query_str(
-        "(a0|b0) (a1|b1) (a2|b2) (a3|b3) (a4|b4) (a5|b5) (a6|b6) (a7|b7)",
-        alloc,
-    )
-    .expect("wide CNF");
-    let wide_ext = extract_positive_terms(&wide, alloc).expect("positive terms");
-    assert_eq!(wide_ext.literals.len(), 16);
-    assert!(wide_ext.dnf_clauses.is_none(), "expected bounded DNF cap > {MAX_DNF_CLAUSES}");
 
     // SIMD anchor scan helper via `blaze-memchr`
     let story_lit = extracted
@@ -871,7 +1006,7 @@ fn query_outputs_propagate_refused_allocations() {
     let storage = Erased::new(FailAt::at(test_alloc(), 0));
     assert!(matches!(
         extract_positive_terms(&expr, storage.shared()),
-        Err(AllocFailure::Refused { .. })
+        Err(ParseError::AllocationFailed { source: AllocFailure::Refused { .. }, .. })
     ));
     let output = Erased::new(FailAt::at(test_alloc(), 0));
     assert!(matches!(

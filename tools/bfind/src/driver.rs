@@ -27,9 +27,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bfind::cli_spec::MAX_FILE_BYTES;
+use bfind_extract::media::{extract_image_prefix, extract_video_prefix};
 use bfind_extract::{
-    CodeLang, DEFAULT_MAX_SYMBOLS, MediaError, PdfLimits, extract_code_symbols, extract_image_metadata,
-    extract_pdf, extract_video_metadata, format_timestamp_ms, parse_subtitles,
+    CodeLang, DEFAULT_MAX_SYMBOLS, MediaError, PdfLimits, extract_code_symbols,
+    extract_pdf, format_timestamp_ms, parse_subtitles,
 };
 use bfind_expr::GuardedVec;
 use blaze_own::cap::BrandedVec;
@@ -49,7 +51,9 @@ use bfind::format::Output;
 use bfind::gpu_search::{
     extract_visual_descriptor, rank_similar_via_gpu, screen_trigram_bloom_via_gpu,
 };
-use bfind::ignore::{FileClass, IgnoreStack, classify_file, is_default_noise_dir, is_project_marker};
+use bfind::ignore::{
+    FileClass, IgnoreStack, MAX_GITIGNORE_BYTES, classify_file, is_default_noise_dir, is_project_marker,
+};
 use bfind::index::{
     CHECKSUM_CHUNK_SIZE, ChangedFileInput, DirInput, ExtractOutcome, FileInput, IndexBuilder, IndexConfig,
     IndexError, IndexView, KeptFileInput, REFRESH_LOCK_MAX_AGE_SECS, TrigramExtractor,
@@ -72,8 +76,11 @@ const BULK_BUF_SIZE: usize = 64 << 10;
 /// Using `pread` instead of `mmap`/`munmap` avoids XNU's global VM-map lock across 14+ cores!
 const INITIAL_READ_BUF: usize = 256 << 10;
 
-/// Maximum `.gitignore` file size read per directory (128 KiB).
-const MAX_GITIGNORE_BYTES: usize = 128 << 10;
+/// Bound scratch storage before filtering entries or charging per-walk visits.
+const MAX_DIRECTORY_RECORDS: usize = 262_144;
+const MAX_DIRECTORY_NAME_BYTES: usize = 16 << 20;
+const MAX_REL_PATH_BYTES: usize = 4096;
+const MAX_DIRECTORY_TASK_BYTES: usize = 128 << 20;
 
 /// Bounded header/tail read cap for video container metadata (NEVER reads multi-GB video streams!).
 const MAX_VIDEO_META_BYTES: u64 = 256 << 10;
@@ -138,6 +145,41 @@ impl DirTask {
     }
 }
 
+/// Charge queued paths before copying them. A visit counter alone only limits
+/// work after dequeue, so a broad tree can accumulate an unbounded frontier.
+#[derive(Default)]
+struct DirectoryBudget {
+    claimed: AtomicU64,
+    bytes: AtomicUsize,
+}
+
+impl DirectoryBudget {
+    fn reserve(
+        &self,
+        limit: u64,
+        path: &str,
+        project: &str,
+        reason: &Mutex<Option<&'static str>>,
+    ) -> bool {
+        let charge = size_of::<DirTask>().saturating_add(path.len()).saturating_add(project.len());
+        let failure = if !claim_visit(&self.claimed, limit) {
+            "max_dirs"
+        } else if self.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(charge).filter(|&n| n <= MAX_DIRECTORY_TASK_BYTES)
+        }).is_err() {
+            "directory task byte limit"
+        } else {
+            return true;
+        };
+        // Drain already reserved tasks, but never publish a partial index.
+        let mut guard = reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(failure);
+        }
+        false
+    }
+}
+
 /// Shared two-tier shallow-first work queue.
 struct WorkQueue {
     /// Shallow directories (depth <= 2) are popped BEFORE deep subdirectories so
@@ -156,7 +198,7 @@ struct SharedState<'q> {
     deadline: Instant,
     queue: Mutex<WorkQueue>,
     cv: Condvar,
-    dirs_visited: AtomicU64,
+    directories: DirectoryBudget,
     files_visited: AtomicU64,
     stop: AtomicBool,
     hit_limit_reason: Mutex<Option<&'static str>>,
@@ -237,13 +279,11 @@ impl WorkerScratch {
         let mut has_project_marker = false;
         let mut has_gitignore = false;
         let mut has_dot_ignore = false;
-        let mut entries_complete = true;
-
         list_dir_entries(dir_fd, &mut self.bulk_buf, |ent| {
-            if !entries_complete || (!ent.is_dir && !ent.is_file) || ent.name.is_empty()
-                || ent.name == "." || ent.name == ".." || ent.name.contains('/')
+            if (!ent.is_dir && !ent.is_file) || ent.name.is_empty()
+                || ent.name == "." || ent.name == ".." || ent.name.contains(['/', '\0'])
             {
-                return;
+                return Ok(());
             }
             if is_project_marker(ent.name) {
                 has_project_marker = true;
@@ -255,18 +295,13 @@ impl WorkerScratch {
                     has_dot_ignore = true;
                 }
             }
-            let Ok(name_len) = u16::try_from(ent.name.len()) else {
-                entries_complete = false;
-                return;
-            };
-            let Ok(name_start) = u32::try_from(self.name_pool.len()) else {
-                entries_complete = false;
-                return;
-            };
-            if self.name_pool.try_reserve(ent.name.len()).is_err() || self.entries.try_reserve(1).is_err() {
-                entries_complete = false;
-                return;
+            if self.name_pool.len().saturating_add(ent.name.len()) > MAX_DIRECTORY_NAME_BYTES {
+                return Err(Errno::Overflow);
             }
+            let name_len = u16::try_from(ent.name.len()).map_err(|_| Errno::NameTooLong)?;
+            let name_start = u32::try_from(self.name_pool.len()).map_err(|_| Errno::Overflow)?;
+            self.name_pool.try_reserve(ent.name.len()).map_err(|_| Errno::NoMem)?;
+            self.entries.try_reserve(1).map_err(|_| Errno::NoMem)?;
             self.name_pool.extend_from_slice(ent.name.as_bytes());
             self.entries.push(EntryMeta {
                 name_start,
@@ -276,10 +311,8 @@ impl WorkerScratch {
                 size: ent.size,
                 mtime_secs: ent.mtime_secs,
             });
+            Ok(())
         })?;
-        if !entries_complete {
-            return Err(Errno::NoMem);
-        }
         Ok(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore })
     }
 }
@@ -325,7 +358,7 @@ pub fn parallel_walk(
             active_workers: 0,
         }),
         cv: Condvar::new(),
-        dirs_visited: AtomicU64::new(0),
+        directories: DirectoryBudget::default(),
         files_visited: AtomicU64::new(0),
         stop: AtomicBool::new(false),
         hit_limit_reason: Mutex::new(None),
@@ -503,8 +536,7 @@ fn process_directory<'id>(
     local_stats: &mut CorpusStats,
     alloc: SharedAlloc<'static>,
 ) {
-    if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
-        shared.record_limit("max_dirs");
+    if task.depth == 0 && !shared.directories.reserve(shared.cfg.max_dirs, "", "", &shared.hit_limit_reason) {
         return;
     }
     if Instant::now() >= shared.deadline {
@@ -662,12 +694,21 @@ fn process_directory<'id>(
         scratch.path_scratch.truncate(prefix_len);
         scratch.path_scratch.push_str(name);
         let child_rel = scratch.path_scratch.as_str();
+        if child_rel.len() > MAX_REL_PATH_BYTES {
+            shared.record_limit("relative path exceeds 4096 bytes");
+            break;
+        }
 
         if !shared.cfg.no_ignore && ignores.is_ignored(child_rel, name, ent.is_dir, alloc) {
             continue;
         }
 
         if ent.is_dir {
+            if !shared.directories.reserve(
+                shared.cfg.max_dirs, child_rel, current_project_bucket, &shared.hit_limit_reason,
+            ) {
+                continue;
+            }
             scratch.child_batch.push(DirTask {
                 rel_path: child_rel.to_owned(),
                 project_bucket: current_project_bucket.to_owned(),
@@ -797,7 +838,7 @@ fn load_ignores(
                 return Err("ignore file exceeds 128 KiB");
             }
             if !stack.push_gitignore_bytes(prefix, &bytes, alloc) {
-                return Err("cannot allocate ignore rules");
+                return Err("invalid ignore file, rule limit or allocation failure");
             }
         }
     }
@@ -865,7 +906,9 @@ fn skip_child_error(error: Errno, depth: u16) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put: F) -> Result<(), Errno> {
+fn list_dir_entries(
+    dir_fd: Fd, buf: &mut [u8], mut put: impl FnMut(RawEntry<'_>) -> Result<(), Errno>,
+) -> Result<(), Errno> {
     use core::ffi::c_void;
     use blaze_sys::posix::proc;
 
@@ -886,6 +929,7 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
         forkattr: 0,
     };
 
+    let mut remaining = MAX_DIRECTORY_RECORDS;
     let skip = buf.as_ptr().align_offset(4);
     let Some(buf) = buf.get_mut(skip..).and_then(|b| b.get_mut(..BULK_BUF_SIZE)) else {
         return Err(Errno::Inval);
@@ -924,6 +968,7 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
             return Err(Errno::Inval);
         }
 
+        remaining = remaining.checked_sub(count).ok_or(Errno::Overflow)?;
         let mut at = 0usize;
         for _ in 0..count {
             let Some(header_end) = at.checked_add(4) else {
@@ -950,7 +995,7 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
             at = end;
 
             match decode_bulk_entry(entry) {
-                BulkDecode::Entry(parsed) => put(parsed),
+                BulkDecode::Entry(parsed) => put(parsed)?,
                 BulkDecode::Skip => {}
                 BulkDecode::Malformed => return Err(Errno::Inval),
             }
@@ -1091,10 +1136,13 @@ fn decode_bulk_entry(entry: &[u8]) -> BulkDecode<'_> {
 }
 
 #[cfg(target_os = "linux")]
-fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put: F) -> Result<(), Errno> {
+fn list_dir_entries(
+    dir_fd: Fd, buf: &mut [u8], mut put: impl FnMut(RawEntry<'_>) -> Result<(), Errno>,
+) -> Result<(), Errno> {
     use blaze_sys::linux::{EntryKind as DirentKind, getdents64};
     use blaze_sys::posix::proc::{AT_SYMLINK_NOFOLLOW, S_IFDIR, stat_at};
 
+    let mut remaining = MAX_DIRECTORY_RECORDS;
     loop {
         // Entries bounds-checks each record and its NUL-terminated name against
         // the bytes returned by this call, including the final short batch.
@@ -1107,6 +1155,7 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
             return Ok(());
         }
         for entry in entries {
+            remaining = remaining.checked_sub(1).ok_or(Errno::Overflow)?;
             if let Ok(name) = core::str::from_utf8(entry.name) {
                 let mut is_dir = entry.kind == DirentKind::Dir;
                 let mut is_file = entry.kind == DirentKind::Regular;
@@ -1134,7 +1183,7 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
                     size = st.st_size.max(0).unsigned_abs();
                     mtime_secs = st.st_mtime.max(0).unsigned_abs();
                 }
-                put(RawEntry { name, is_dir, is_file, size, mtime_secs });
+                put(RawEntry { name, is_dir, is_file, size, mtime_secs })?;
             }
         }
     }
@@ -1672,7 +1721,7 @@ struct BuildShared<'q> {
     deadline: Instant,
     queue: Mutex<WorkQueue>,
     cv: Condvar,
-    dirs_visited: AtomicU64,
+    directories: DirectoryBudget,
     files_visited: AtomicU64,
     stop: AtomicBool,
     hit_limit_reason: Mutex<Option<&'static str>>,
@@ -1732,7 +1781,7 @@ pub fn parallel_walk_and_build_index(
             active_workers: 0,
         }),
         cv: Condvar::new(),
-        dirs_visited: AtomicU64::new(0),
+        directories: DirectoryBudget::default(),
         files_visited: AtomicU64::new(0),
         stop: AtomicBool::new(false),
         hit_limit_reason: Mutex::new(None),
@@ -1877,8 +1926,7 @@ fn process_directory_for_build<'id>(
     cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
 ) {
-    if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
-        shared.record_limit("max_dirs");
+    if task.depth == 0 && !shared.directories.reserve(shared.cfg.max_dirs, "", "", &shared.hit_limit_reason) {
         return;
     }
     if Instant::now() >= shared.deadline {
@@ -2046,12 +2094,21 @@ fn process_directory_for_build<'id>(
         scratch.path_scratch.truncate(prefix_len);
         scratch.path_scratch.push_str(name);
         let child_rel = scratch.path_scratch.as_str();
+        if child_rel.len() > MAX_REL_PATH_BYTES {
+            shared.record_limit("relative path exceeds 4096 bytes");
+            break;
+        }
 
         if !shared.cfg.no_ignore && ignores.is_ignored(child_rel, name, ent.is_dir, alloc) {
             continue;
         }
 
         if ent.is_dir {
+            if !shared.directories.reserve(
+                shared.cfg.max_dirs, child_rel, current_project_bucket, &shared.hit_limit_reason,
+            ) {
+                continue;
+            }
             scratch.child_batch.push(DirTask {
                 rel_path: child_rel.to_owned(),
                 project_bucket: current_project_bucket.to_owned(),
@@ -2256,7 +2313,7 @@ struct RefreshShared<'v> {
     deadline: Instant,
     queue: Mutex<WorkQueue>,
     cv: Condvar,
-    dirs_visited: AtomicU64,
+    directories: DirectoryBudget,
     files_visited: AtomicU64,
     stop: AtomicBool,
     hit_limit_reason: Mutex<Option<&'static str>>,
@@ -2312,7 +2369,7 @@ pub fn incremental_refresh_index(
             active_workers: 0,
         }),
         cv: Condvar::new(),
-        dirs_visited: AtomicU64::new(0),
+        directories: DirectoryBudget::default(),
         files_visited: AtomicU64::new(0),
         stop: AtomicBool::new(false),
         hit_limit_reason: Mutex::new(None),
@@ -2443,8 +2500,7 @@ fn process_directory_for_refresh<'id>(
     cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
 ) {
-    if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
-        shared.record_limit("max_dirs");
+    if task.depth == 0 && !shared.directories.reserve(shared.cfg.max_dirs, "", "", &shared.hit_limit_reason) {
         return;
     }
     if Instant::now() >= shared.deadline {
@@ -2551,12 +2607,21 @@ fn process_directory_for_refresh<'id>(
         scratch.path_scratch.truncate(prefix_len);
         scratch.path_scratch.push_str(name);
         let child_rel = scratch.path_scratch.as_str();
+        if child_rel.len() > MAX_REL_PATH_BYTES {
+            shared.record_limit("relative path exceeds 4096 bytes");
+            break;
+        }
 
         if !shared.cfg.no_ignore && ignores.is_ignored(child_rel, name, ent.is_dir, alloc) {
             continue;
         }
 
         if ent.is_dir {
+            if !shared.directories.reserve(
+                shared.cfg.max_dirs, child_rel, current_project_bucket, &shared.hit_limit_reason,
+            ) {
+                continue;
+            }
             scratch.child_batch.push(DirTask {
                 rel_path: child_rel.to_owned(),
                 project_bucket: current_project_bucket.to_owned(),
@@ -3421,7 +3486,7 @@ fn push_children(
             cv.notify_all();
         }
     }
-    if q.active_workers == 0 && q.shallow.is_empty() && q.deep.is_empty() {
+    if stop.load(Ordering::Relaxed) || (q.active_workers == 0 && q.shallow.is_empty() && q.deep.is_empty()) {
         cv.notify_all();
     }
 }
@@ -3453,6 +3518,12 @@ fn open_beneath_no_symlinks(
     pbuf: &mut [u8; 4096],
     leaf_mode: OpenFlags,
 ) -> Result<OwnedFd, Errno> {
+    if rel_or_leaf.len() > MAX_REL_PATH_BYTES {
+        return Err(Errno::NameTooLong);
+    }
+    if rel_or_leaf.contains('\0') {
+        return Err(Errno::Inval);
+    }
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
     let mut cur_owned: Option<OwnedFd> = None;
     let mut iter = rel_or_leaf.split('/').peekable();
@@ -3502,6 +3573,9 @@ fn read_regular_bytes(fd: Fd, size: ReadSize, read_buf: &mut Vec<u8>) -> Option<
         ReadSize::Exact(_) => actual,
         ReadSize::Prefix(limit) => limit.min(actual),
     };
+    if count_u64(want) > MAX_FILE_BYTES {
+        return None;
+    }
     if read_buf.len() < want {
         read_buf.try_reserve_exact(want.checked_sub(read_buf.len())?).ok()?;
         read_buf.resize(want, 0);
@@ -3721,9 +3795,9 @@ fn evaluate_file_rich_with_bytes(
         None
     };
 
-    // 2. Image metadata extraction (`bfind-extract::extract_image_metadata`)!
+    // 2. Image metadata from a bounded prefix of a file with a known size.
     let image_meta = if let Some(bytes) = preloaded_bytes.filter(|_| is_image && compiled.needs_image_meta) {
-        rich_output(rel_path, optional_metadata(extract_image_metadata(bytes, alloc)))?
+        rich_output(rel_path, optional_metadata(extract_image_prefix(bytes, file_size, alloc)))?
     } else {
         None
     };
@@ -3924,7 +3998,7 @@ fn evaluate_video_file(
                     st.total_files_read = st.total_files_read.saturating_add(1);
                     st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(filled));
                 }
-                let head = extract_video_metadata(read_buf.get(..filled)?, alloc);
+                let head = extract_video_prefix(read_buf.get(..filled)?, file_size, alloc);
                 video_meta = rich_output(rel_path, optional_metadata(head))?;
                 // For non-faststart MP4/MOV files whose `moov` box follows a large `mdat`, walk
                 // actual top-level ISOBMFF box headers via bounded 16-byte `pread`s to locate the
@@ -3944,7 +4018,7 @@ fn evaluate_video_file(
                                     if let Some(ref mut st) = stats_opt {
                                         st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(n));
                                     }
-                                    let moov = extract_video_metadata(read_buf.get(..n)?, alloc);
+                                    let moov = extract_video_prefix(read_buf.get(..n)?, moov_len, alloc);
                                     if let Some(moov_meta) = rich_output(rel_path, optional_metadata(moov))? {
                                         if moov_meta.duration_secs.is_some() || moov_meta.width.is_some() {
                                             video_meta = Some(moov_meta);
@@ -4143,6 +4217,7 @@ fn walk_auxiliary(
     let mut scratch = WorkerScratch::new();
     let mut dirs = 0u64;
     let mut files = 0u64;
+    let mut remaining_bytes = MAX_DIRECTORY_TASK_BYTES;
     while let Some((prefix, depth, inherited)) = queue.pop_front() {
         if dirs >= cfg.max_dirs || started.elapsed() >= timeout {
             break;
@@ -4176,6 +4251,9 @@ fn walk_auxiliary(
                 continue;
             }
             let rel = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+            if rel.len() > MAX_REL_PATH_BYTES {
+                continue;
+            }
             if ignores.is_ignored(&rel, name, ent.is_dir, alloc) {
                 continue;
             }
@@ -4191,6 +4269,9 @@ fn walk_auxiliary(
             if ent.is_dir && u32::from(child_depth) < cfg.max_depth
                 && u64::try_from(queue.len()).is_ok_and(|queued| queued < cfg.max_dirs - dirs)
             {
+                let charge = size_of::<DirTask>().saturating_add(rel.len());
+                let Some(left) = remaining_bytes.checked_sub(charge) else { return dirs };
+                remaining_bytes = left;
                 queue.push_back((rel, child_depth, Arc::clone(&ignores)));
             }
         }

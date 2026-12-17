@@ -328,6 +328,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         if code.len() > blaze_repl::MAX_SESSION_FRAME_BYTES {
             return error_eval_response(self.turn(), "REPL input exceeds the session frame limit", "", "", 0);
         }
+        if let Err(message) = blaze_repl::validate_session_code(code) {
+            return error_eval_response(self.turn(), message, "", "", 0);
+        }
         if reset {
             self.reset_state(cx, fs);
         }
@@ -1120,7 +1123,7 @@ mod tests {
                                 .read_all(&cx, &Path::new("src/defs.rs").expect("defs"), &mut bytes)
                                 .expect("read defs.rs");
                             let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
-                            assert!(defs.contains(expected_defs.expect("executable turn")));
+                            assert!(expected_defs.is_some_and(|needle| defs.contains(needle)));
                             // A later turn must restore even unchanged definitions.
                             session_dir.remove_unsynced(&cx, &Path::new("src/defs.rs").expect("defs"), Unsynced::No)
                                 .expect("remove generated definitions");

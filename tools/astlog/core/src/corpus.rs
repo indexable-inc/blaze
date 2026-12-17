@@ -243,9 +243,7 @@ fn load_file(
     budget.nodes = budget.nodes.checked_sub(count).ok_or_else(|| SourceError::CorpusLimit {
         path: path.clone(), resource: "syntax nodes",
     })?;
-    let Some(table) = build_node_table(&tree, &text) else {
-        return Err(SourceError::ParseFile { path }.into());
-    };
+    let table = build_node_table(&tree, &text, &path)?;
     let line_starts = build_line_starts(&text, &mut budget.lines).ok_or_else(|| {
         SourceError::CorpusLimit { path: path.clone(), resource: "line index" }
     })?;
@@ -260,7 +258,13 @@ struct NodeTable {
     by_id: HashMap<usize, usize, Global>,
 }
 
-fn build_node_table(tree: &tree_sitter::Tree, text: &str) -> Option<NodeTable> {
+fn build_node_table(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    path: &Path,
+) -> Result<NodeTable, SourceError> {
+    // The root has depth zero. Bound both the cursor stack and later ancestor walks.
+    const MAX_NODE_DEPTH: usize = 512;
     let mut nodes = Vec::new();
     let mut by_id = HashMap::new_in(Global);
     let mut parents: Vec<usize> = Vec::new();
@@ -270,7 +274,9 @@ fn build_node_table(tree: &tree_sitter::Tree, text: &str) -> Option<NodeTable> {
         // Validate once before scan, eval and rewrite use the span as a UTF-8 slice.
         let start = node.start_byte();
         let end = node.end_byte();
-        text.get(start..end)?;
+        if text.get(start..end).is_none() {
+            return Err(SourceError::ParseFile { path: path.to_path_buf() });
+        }
         let index = nodes.len();
         by_id.insert(node.id(), index);
         nodes.push(NodeInfo {
@@ -281,6 +287,12 @@ fn build_node_table(tree: &tree_sitter::Tree, text: &str) -> Option<NodeTable> {
             named: node.is_named(),
         });
         if cursor.goto_first_child() {
+            if parents.len() >= MAX_NODE_DEPTH {
+                return Err(SourceError::CorpusLimit {
+                    path: path.to_path_buf(),
+                    resource: "syntax depth",
+                });
+            }
             parents.push(index);
             continue;
         }
@@ -289,7 +301,7 @@ fn build_node_table(tree: &tree_sitter::Tree, text: &str) -> Option<NodeTable> {
                 break;
             }
             if !cursor.goto_parent() {
-                return Some(NodeTable { nodes, by_id });
+                return Ok(NodeTable { nodes, by_id });
             }
             parents.pop();
         }

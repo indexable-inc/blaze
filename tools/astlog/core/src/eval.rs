@@ -31,10 +31,18 @@ struct QueryBudget {
 }
 
 impl QueryBudget {
+    const STEPS: usize = 100_000_000;
+    const CELLS: usize = 8_000_000;
+
+    fn new() -> Self {
+        Self { steps: Cell::new(Self::STEPS), cells: Cell::new(Self::CELLS) }
+    }
+
     fn spend(&self, line: usize, steps: usize) -> Result<(), Error> {
-        self.steps.set(self.steps.get().checked_sub(steps).ok_or_else(|| Error::Dsl {
+        self.steps.set(self.steps.get().checked_sub(steps).ok_or(Error::Limit {
             line,
-            message: "tree-sitter query work limit exceeded".to_owned(),
+            resource: "tree-sitter query work",
+            cap: Self::STEPS,
         })?);
         Ok(())
     }
@@ -42,9 +50,10 @@ impl QueryBudget {
     fn row(&self, line: usize, columns: usize) -> Result<(), Error> {
         // Include the row header even for a match with no captures.
         let cells = columns.saturating_add(1);
-        self.cells.set(self.cells.get().checked_sub(cells).ok_or_else(|| Error::Dsl {
+        self.cells.set(self.cells.get().checked_sub(cells).ok_or(Error::Limit {
             line,
-            message: "tree-sitter query row storage limit exceeded".to_owned(),
+            resource: "tree-sitter query row storage",
+            cap: Self::CELLS,
         })?);
         Ok(())
     }
@@ -66,7 +75,7 @@ impl<'a> TreeFacts<'a> {
     /// compiled query does not know, or a match that leaves a capture out.
     pub(crate) fn new(program: &'a Program, corpus: &'a Corpus) -> Result<Self, Error> {
         let mut matches = HashMap::new_in(Global);
-        let budget = QueryBudget { steps: Cell::new(100_000_000), cells: Cell::new(8_000_000) };
+        let budget = QueryBudget::new();
         // The engine's own row limit only takes effect after materialization.
         let mut remaining = astlog_engine::MAX_ROWS;
         let rule_atoms = program.rules.iter().flat_map(|rule| &rule.body);
@@ -261,18 +270,19 @@ fn materialize(
         // Tree-sitter checks cancellation every 100 cursor operations. Charge
         // the initial batch even if there are no matches or callbacks.
         budget.spend(line, 100)?;
-        let mut cancelled = false;
+        let mut cancelled = None;
         let mut progress = |_: &tree_sitter::QueryCursorState| {
-            if let Some(steps) = budget.steps.get().checked_sub(100) {
-                budget.steps.set(steps);
-                ControlFlow::Continue(())
-            } else {
-                cancelled = true;
-                ControlFlow::Break(())
+            match budget.spend(line, 100) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => {
+                    cancelled = Some(error);
+                    ControlFlow::Break(())
+                }
             }
         };
+        const MAX_MATCHES: u16 = 256;
         let mut cursor = tree_sitter::QueryCursor::new();
-        cursor.set_match_limit(256);
+        cursor.set_match_limit(u32::from(MAX_MATCHES));
         let options = tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress);
         let mut matches =
             cursor.matches_with_options(&query, file.root(), file.text.as_bytes(), options);
@@ -324,18 +334,22 @@ fn materialize(
             rows.push(row);
         }
         drop(matches);
-        if cancelled {
-            return Err(Error::Dsl {
-                line,
-                message: format!("tree-sitter work limit exceeded in {}", file.path.display()),
-            });
+        if let Some(error) = cancelled {
+            let Error::Limit { line, resource, cap } = error else {
+                return Err(error);
+            };
+            return Err(SourceError::QueryLimit {
+                line, path: file.path.clone(), resource, cap,
+            }.into());
         }
         // Tree-sitter can discard unfinished matches and still return a partial result.
         if cursor.did_exceed_match_limit() {
-            return Err(Error::Dsl {
+            return Err(SourceError::QueryLimit {
                 line,
-                message: format!("tree-sitter match limit exceeded in {}", file.path.display()),
-            });
+                path: file.path.clone(),
+                resource: "tree-sitter match",
+                cap: usize::from(MAX_MATCHES),
+            }.into());
         }
     }
     Ok(rows)
@@ -419,8 +433,7 @@ fn check_query(query: &str, line: usize) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryBudget, check_query};
-    use core::cell::Cell;
+    use super::{Error, QueryBudget, check_query};
 
     #[test]
     fn query_parser_bounds_groups_fields_and_predicates() {
@@ -434,10 +447,18 @@ mod tests {
 
     #[test]
     fn wide_and_empty_rows_spend_the_same_shared_budget() {
-        let budget = QueryBudget { cells: Cell::new(5), steps: Cell::new(0) };
+        let budget = QueryBudget::new();
+        assert!(budget.row(1, QueryBudget::CELLS - 6).is_ok());
         assert!(budget.row(1, 3).is_ok());
         assert!(budget.row(1, 0).is_ok());
-        assert!(budget.row(1, 0).is_err());
-        assert!(budget.spend(1, 1).is_err());
+        assert!(matches!(
+            budget.row(2, 0),
+            Err(Error::Limit { line: 2, cap: QueryBudget::CELLS, .. })
+        ));
+        assert!(budget.spend(1, QueryBudget::STEPS).is_ok());
+        assert!(matches!(
+            budget.spend(3, 1),
+            Err(Error::Limit { line: 3, cap: QueryBudget::STEPS, .. })
+        ));
     }
 }

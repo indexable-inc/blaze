@@ -27,6 +27,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let out = io.need_out()?;
     let err = io.need_err()?;
     let args = io.need_args()?;
+    blaze_tool_rt::entry::validate_args(&args).map_err(CliError::Usage)?;
     let fs = io.need_fs()?;
     let env = io.env();
     let net = io.net();

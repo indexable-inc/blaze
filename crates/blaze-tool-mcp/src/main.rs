@@ -49,8 +49,8 @@ enum Frame {
     Truncated,
 }
 
-/// Retain at most one payload plus CRLF. Drain the entire record even when
-/// over limit so its tail can never become a second request.
+/// Retain at most one payload plus CRLF. Recover only at a newline within
+/// two frame lengths. Otherwise end the session without dispatching the tail.
 fn read_bounded_line(
     cx: &Cx,
     reader: &mut BufReader<'_, ToolInput<'_>>,
@@ -58,6 +58,7 @@ fn read_bounded_line(
 ) -> Result<Frame, CliError> using alloc: Alloc<'_> {
     out.clear();
     let max_keep = MAX_MESSAGE_BYTES + 2;
+    let mut remaining = 2 * MAX_MESSAGE_BYTES;
     let mut oversized = false;
     let header = b"Content-Length";
     let mut matched = Some(0usize);
@@ -67,8 +68,11 @@ fn read_bounded_line(
         if available.is_empty() {
             return Ok(if out.is_empty() { Frame::Eof } else { Frame::Truncated });
         }
-        let newline = available.iter().position(|&b| b == b'\n');
+        let newline = available.iter().take(remaining).position(|&b| b == b'\n');
         let len = newline.map_or(available.len(), |i| i + 1);
+        remaining = remaining.checked_sub(len)
+            .filter(|&left| left != 0 || newline.is_some())
+            .ok_or(CliError::Text { what: "no MCP newline within 8 MiB" })?;
         // Check even discarded bytes. Padding can push the header or colon
         // beyond max_keep and leave its body looking like a second request.
         for &byte in available.iter().take(len) {
@@ -338,6 +342,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let out = io.need_out()?;
     let err = io.need_err()?;
     let args = io.need_args()?;
+    blaze_tool_rt::entry::validate_args(&args).map_err(CliError::Usage)?;
     let fs = io.need_fs()?;
     let env = io.env();
     let net = io.net();
@@ -424,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_lines_distinguish_crlf_overflow_and_missing_delimiter() {
+    fn bounded_lines_distinguish_crlf_overflow_and_missing_delimiter() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut bytes = OwnVec::from_elem_in(b' ', MAX_MESSAGE_BYTES, heap.shared());
@@ -433,9 +438,8 @@ mod tests {
         bytes.extend_from_slice(b"\rX\n{}\n  cOntent-lEngth : 2\r\n{}");
         let (cx, input) = scripted_input(bytes.as_slice());
         let mut buf = [0; 257];
-        let Ok(mut reader) = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf }) else {
-            panic!("empty input buffer");
-        };
+        let mut reader = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf })
+            .map_err(|_| "empty input buffer")?;
         with alloc = alloc {
             let mut line = guarded::Scratch::new();
             for expected in [
@@ -446,26 +450,34 @@ mod tests {
                 assert!(line.len() <= MAX_MESSAGE_BYTES + 2);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn oversized_header_padding_cannot_hide_a_framed_body() {
+    fn oversized_header_padding_and_unterminated_records_are_bounded() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut bytes = OwnVec::from_elem_in(b' ', MAX_MESSAGE_BYTES, heap.shared());
-        bytes.extend_from_slice(b"Content-Length: 2\r\n{}\n");
+        bytes.extend_from_slice(b"Content-Length: 2\r\n");
+        bytes.resize(bytes.len() + 2 * MAX_MESSAGE_BYTES, b' ');
+        bytes.extend_from_slice(b"{}\n");
         let (cx, input) = scripted_input(bytes.as_slice());
-        let mut buf = [0; 257];
-        let Ok(mut reader) = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf }) else {
-            panic!("empty input buffer");
-        };
+        let mut buf = [0; 8192];
+        let mut reader = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf })
+            .map_err(|_| "empty input buffer")?;
         with alloc = alloc {
             let mut line = guarded::Scratch::new();
             assert_eq!(
                 read_bounded_line(&cx, &mut reader, &mut line).expect("read"),
                 Frame::UnsupportedHeader,
             );
+            assert!(matches!(
+                read_bounded_line(&cx, &mut reader, &mut line),
+                Err(CliError::Text { what: "no MCP newline within 8 MiB" })
+            ));
+            assert!(line.len() <= MAX_MESSAGE_BYTES + 2);
         }
+        Ok(())
     }
 
     #[test]
@@ -502,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_initialize_tools_list_and_eval_meta_step_cleanly() {
+    fn mcp_initialize_tools_list_and_eval_meta_step_cleanly() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let (cx, input) = scripted_input(
@@ -519,9 +531,8 @@ mod tests {
             .as_bytes(),
         );
         let mut buf = [0; 257];
-        let Ok(mut cursor) = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf }) else {
-            panic!("empty input buffer");
-        };
+        let mut cursor = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf })
+            .map_err(|_| "empty input buffer")?;
         with alloc = alloc {
             let mut line = guarded::Scratch::new();
             let mut replies = guarded::Scratch::new();
@@ -546,15 +557,18 @@ mod tests {
                     Step::CallRpc { id, request } => {
                         id.free();
                         drop(request);
-                        panic!("unexpected rpc step");
+                        return Err("unexpected rpc step");
                     }
                 }
             }
             assert_eq!(read_bounded_line(&cx, &mut cursor, &mut line).expect("read"), Frame::Eof);
-            assert_eq!(replies.len(), 2);
-            assert!(replies[0].0.as_str().contains("\"protocolVersion\":\"2025-03-26\""));
-            assert!(replies[1].0.as_str().contains("\"blaze_eval\""));
-            assert!(replies[1].0.as_str().contains("\"blaze_rpc\""));
+            let [initialize, tools] = replies.as_slice() else {
+                return Err("expected initialize and tools/list replies");
+            };
+            assert!(initialize.0.as_str().contains("\"protocolVersion\":\"2025-03-26\""));
+            assert!(tools.0.as_str().contains("\"blaze_eval\""));
+            assert!(tools.0.as_str().contains("\"blaze_rpc\""));
+            Ok(())
         }
     }
 }

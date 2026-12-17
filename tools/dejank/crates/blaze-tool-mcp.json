@@ -70,7 +70,8 @@
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. No wildcard error mappings found. No local compilation.",
     "H360 P2 (src/main.rs). Use guarded argument and diagnostic buffers. Collect arguments in Scratch and format RPC, input and cleanup diagnostics with format_scratch.",
     "H411 Response::Err diagnostics require the external blaze_api vector. No public panic or exact Pack 3–4 match found. Interrupted fill_buf retries are unbounded.",
-    "H443 Uses bstd BufReader and REPL ToolInput with simulated short reads and explicit allocation. The non-Unix std bridge lives in blaze-tool-repl. Static review only."
+    "H443 Uses bstd BufReader and REPL ToolInput with simulated short reads and explicit allocation. The non-Unix std bridge lives in blaze-tool-repl. Static review only.",
+    "H476 static audit applied shared argv limits before normalization and capped oversized frame recovery at 8 MiB. Missing that delimiter ends the session before any tail can be dispatched. Extended simulated framing coverage and removed explicit test panics and reply indexing."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [

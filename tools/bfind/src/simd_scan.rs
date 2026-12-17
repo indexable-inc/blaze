@@ -314,12 +314,10 @@ fn scan_match<'a>(
     let mut line_cands_len = 0usize;
 
     for c in candidates.iter() {
-        let ls = find_line_start(bytes, c.offset);
-        let le = find_line_end(bytes, c.offset);
-        // Merge into existing line entry if same line_start.
-        let mut found = false;
-        for lc in line_cands.iter_mut().take(line_cands_len) {
-            if lc.line_start == ls {
+        // Candidates are sorted by offset. Reuse the previous end so a long
+        // single-line file is only scanned once for line boundaries.
+        if let Some(lc) = line_cands.get_mut(..line_cands_len)?.last_mut() {
+            if c.offset <= lc.line_end {
                 if c.clause_id < 64 {
                     lc.clause_mask |= 1u64 << c.clause_id;
                 }
@@ -329,26 +327,22 @@ fn scan_match<'a>(
                 if c.is_phrase {
                     lc.has_phrase = true;
                 }
-                found = true;
-                break;
+                continue;
             }
         }
-        if !found && line_cands_len < line_cands.len() {
-            let mut mask = 0u64;
-            if c.clause_id < 64 {
-                mask |= 1u64 << c.clause_id;
-            }
-            *line_cands.get_mut(line_cands_len)? = LineCand {
-                line_start: ls,
-                line_end: le,
-                focus_offset: c.offset,
-                clause_mask: mask,
-                exact_count: if c.is_exact { 1 } else { 0 },
-                has_phrase: c.is_phrase,
-                score: 0,
-            };
-            line_cands_len += 1;
+        if line_cands_len == line_cands.len() {
+            break;
         }
+        *line_cands.get_mut(line_cands_len)? = LineCand {
+            line_start: find_line_start(bytes, c.offset),
+            line_end: find_line_end(bytes, c.offset),
+            focus_offset: c.offset,
+            clause_mask: 1u64.checked_shl(u32::from(c.clause_id)).unwrap_or(0),
+            exact_count: u16::from(c.is_exact),
+            has_phrase: c.is_phrase,
+            score: 0,
+        };
+        line_cands_len += 1;
     }
 
     // Refine each candidate line by checking ALL query terms on that line (catches multi-term lines
@@ -756,14 +750,16 @@ fn format_snippet_in<'a>(
     let (win_start, win_end, prefix_dots, suffix_dots) = if trimmed.len() <= MAX_SNIPPET_BYTES {
         (0, trimmed.len(), false, false)
     } else {
-        let half = MAX_SNIPPET_BYTES / 2;
+        // Keep both truncation markers inside the public byte limit.
+        let width = MAX_SNIPPET_BYTES - 2 * "...".len();
+        let half = width / 2;
         let ws = rel_focus.saturating_sub(half);
-        let we = ws.saturating_add(MAX_SNIPPET_BYTES).min(trimmed.len());
-        let ws = we.saturating_sub(MAX_SNIPPET_BYTES);
+        let we = ws.saturating_add(width).min(trimmed.len());
+        let ws = we.saturating_sub(width);
         (ws, we, ws > 0, we < trimmed.len())
     };
 
-    let mut out = OwnString::try_with_capacity_in(MAX_SNIPPET_BYTES + 8, alloc)?;
+    let mut out = OwnString::try_with_capacity_in(MAX_SNIPPET_BYTES, alloc)?;
     if prefix_dots {
         out.try_push_str("...")?;
     }

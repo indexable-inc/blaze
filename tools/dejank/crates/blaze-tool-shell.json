@@ -65,6 +65,7 @@
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 10 to zero. No local compilation.",
     "H360 P2 (src/lib.rs). Use guarded shell completion scratch storage. Build paths and diagnostics in cap::String, collect temporary rows in Scratch and preserve completion errors.",
     "H411 push_truncated_str uses truncate_utf8 for the prefix before the ellipsis. Stored vectors remain at HTTP and CompletionCacheEntry boundaries. No public panic targets found.",
-    "H443 static audit replaced test stdout and path formatting with allocator-backed text. The HTTP roots Places fields still require borrowed OsStr values, supplied via AsRef. All three binary entry points still need migration."
+    "H443 static audit replaced test stdout and path formatting with allocator-backed text. The HTTP roots Places fields still require borrowed OsStr values, supplied via AsRef. All three binary entry points still need migration.",
+    "H476 static audit bounded completion lines, word counts, active words, path depth and directory scans. Checked optional Zsh installation from the filesystem root. Capped GitHub queries, bearer headers, live and cached suggestions and package descriptions. Added oversized input and path tests and propagated CLI and filesystem errors in shell tests. Directory listings are still materialized by bstd before iteration. No builds or tests run."
   ]
 }

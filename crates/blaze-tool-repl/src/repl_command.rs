@@ -204,6 +204,13 @@ impl PipelineHost for CliPipelineHost<'_> {
         if self.cx.is_simulated() {
             return Err(CompactString::from_str("`.changed()` requires a real git checkout"));
         }
+        if git_ref.is_some_and(|name| {
+            name.is_empty() || name.starts_with('-') || name.len() > 4096 || name.contains('\0')
+        }) {
+            return Err(CompactString::from_str(
+                "invalid git ref for `.changed(ref)` (expected 1–4096 bytes, no NUL or leading dash)",
+            ));
+        }
         let ws_dir = guard(resolve_workspace_root(self.cx, self.env).map_err(|err| pipeline_error(err))?, alloc);
         let path = blaze_tool_rt::cli_util::env_var(self.env, "PATH")
             .map_err(|err| pipeline_error(err))?
@@ -218,7 +225,7 @@ impl PipelineHost for CliPipelineHost<'_> {
             &["status", "--porcelain=v1", "-uall", "--no-renames", "-z"],
         )?;
         let status = guard(status_out, alloc);
-        let base = git_ref.filter(|name| !name.is_empty() && *name != "HEAD");
+        let base = git_ref.filter(|name| *name != "HEAD");
         let diff = if let Some(name) = base {
             guard(run_git_diff_names(self.cx, ws_dir.0.as_str(), path, self.clock, self.host, name)?, alloc)
         } else {
@@ -410,6 +417,9 @@ fn changed_paths(status: &str, diff: &str) -> Result<CompactVec<CompactString>, 
             } else {
                 Some(record)
             }.filter(|s| !s.is_empty()).ok_or_else(|| CompactString::from_str("invalid git path record"))?;
+            if paths.len() >= MAX_GIT_PATHS {
+                return Err(CompactString::from_str("git path record limit exceeded"));
+            }
             paths.push(path);
             text = rest;
         }
@@ -435,12 +445,15 @@ fn changed_paths_preserve_git_framing() {
             }
             Err(err) => panic!("{}", guard(err, alloc).0.as_str()),
         }
-        match changed_paths(" M truncated", "") {
-            Err(err) => drop(guard(err, alloc)),
-            Ok(paths) => {
-                paths.drop_with_alloc_elems(alloc);
-                panic!("accepted truncated git status");
-            }
+        let mut repeated = guard(String::new(), alloc);
+        for _ in 0..=MAX_GIT_PATHS {
+            repeated.0.push_str("x\0");
+        }
+        for (status, diff) in [(" M truncated", ""), ("", repeated.as_str())] {
+            let parsed = changed_paths(status, diff)
+                .map(|paths| LinearGuard::new(paths, |v| v.drop_with_alloc_elems(alloc)))
+                .map_err(|err| guard(err, alloc));
+            assert!(parsed.is_err());
         }
     }
 }
@@ -450,6 +463,7 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
 }
 
 const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GIT_PATHS: usize = 65_536;
 const MAX_TELEMETRY_BYTES: usize = 4 * 1024 * 1024;
 const AB_SINGLE_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -610,9 +624,6 @@ fn run_git_diff_names(
     host: &Host,
     git_ref: &str,
 ) -> Result<CompactString, CompactString> using alloc: Alloc<'_> {
-    if git_ref.is_empty() || git_ref.starts_with('-') {
-        return Err(CompactString::from_str("invalid git ref for `.changed(ref)` (must be non-empty and not start with `-`)"));
-    }
     // Resolve the user-supplied ref to a verified commit OID before invoking `git diff`.
     let commit = crate::guarded::format_scratch(alloc, format_args!("{git_ref}^{{commit}}"));
     let oid_out = run_git_bounded(
@@ -1010,17 +1021,7 @@ pub fn run(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let raw_alloc = heap.alloc();
-    let frame = blaze_own::Erased::new(cx.frame());
-    let argv = with alloc = frame.handle() {
-        let mut argv = Scratch::new();
-        argv.extend_from_iter(args.each());
-        argv
-    };
-    let parsed = match bstd::cli::parse_in(
-        &blaze_cli_spec::blaze_app::BLAZE_APP,
-        argv.as_slice().get(1..).unwrap_or(&[]),
-        raw_alloc,
-    ) {
+    let parsed = match blaze_tool_rt::entry::parse::<core::convert::Infallible>(args, raw_alloc) {
         Ok(bstd::cli::ParseOutcome::Matched(p)) => p,
         Ok(bstd::cli::ParseOutcome::Help { command, path }) => {
             let help = bstd::cli::format_help_with_path_in(command, path.as_slice(), out.is_terminal(), raw_alloc)
@@ -1032,10 +1033,9 @@ pub fn run(
             out.line(cx, format_args!("{name} {version}"))?;
             return Ok(Status::OK);
         }
-        Err(error) => return Err(crate::parse_error_to_cli(error)),
+        Err(error) => return Err(CliError::UsageText(crate::format_usage_text(&error))),
     };
 
-    drop(argv);
     let sub = parsed.active_command().name;
     let json_mode = parsed.flag("json");
     let flag_reset = parsed.flag("reset");
@@ -1163,6 +1163,8 @@ pub fn run(
         if code.len() > MAX_SESSION_FRAME_BYTES {
             return Err(CliError::Usage("REPL input exceeds the session frame limit"));
         }
+        // Reject before a direct --reset can replace the previous snapshot.
+        blaze_repl::validate_session_code(code).map_err(CliError::Usage)?;
         if let Some(name) = session_name {
             return eval_in_named_session(
                 cx,
@@ -1655,15 +1657,20 @@ struct CellBalance {
 }
 
 impl CellBalance {
+    const MAX_DEPTH: usize = 256;
+
     fn new(heap: &'static Heap) -> Self {
         Self { closers: blaze_own::Vec::new_in(heap.shared()), comments: 0, quoted: false, raw_hashes: None }
     }
 
-    fn needs_more(&mut self, line: &str) -> bool {
+    fn needs_more(&mut self, line: &str) -> Result<bool, &'static str> {
         let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
             if self.comments != 0 {
                 if c == '/' && chars.next_if_eq(&'*').is_some() {
+                    if self.comments >= Self::MAX_DEPTH {
+                        return Err("REPL comment nesting limit exceeded");
+                    }
                     self.comments += 1;
                 } else if c == '*' && chars.next_if_eq(&'/').is_some() {
                     self.comments -= 1;
@@ -1702,6 +1709,9 @@ impl CellBalance {
                             chars = probe;
                         }
                     }
+                    '(' | '[' | '{' if self.closers.len() >= Self::MAX_DEPTH => {
+                        return Err("REPL delimiter nesting limit exceeded");
+                    }
                     '(' => self.closers.push(')'),
                     '[' => self.closers.push(']'),
                     '{' => self.closers.push('}'),
@@ -1709,14 +1719,14 @@ impl CellBalance {
                         if self.closers.pop() != Some(c) {
                             // Submit mismatches for diagnostics without consuming another cell.
                             self.closers.clear();
-                            return false;
+                            return Ok(false);
                         }
                     }
                     _ordinary_char => {}
                 }
             }
         }
-        self.quoted || self.raw_hashes.is_some() || self.comments != 0 || !self.closers.is_empty()
+        Ok(self.quoted || self.raw_hashes.is_some() || self.comments != 0 || !self.closers.is_empty())
     }
 }
 
@@ -1724,14 +1734,26 @@ impl CellBalance {
 #[test]
 fn cell_balance_ignores_literals_lifetimes_and_nested_comments() {
     let mut cell = CellBalance::new(blaze_own::testing::heap());
-    assert!(cell.needs_more("fn f<'a>() { // }\n"));
-    assert!(cell.needs_more("/* /* */ } */ let c = '}'; let s = r##\"}\n"));
-    assert!(cell.needs_more("\"# }\n"));
-    assert!(!cell.needs_more("\"##; }\n"));
-    assert!(cell.needs_more("\"\\\" {\n"));
-    assert!(!cell.needs_more("\"\n"));
-    assert!(!cell.needs_more("([)\n"));
-    assert!(!cell.needs_more("42\n"));
+    assert_eq!(cell.needs_more("fn f<'a>() { // }\n"), Ok(true));
+    assert_eq!(cell.needs_more("/* /* */ } */ let c = '}'; let s = r##\"}\n"), Ok(true));
+    assert_eq!(cell.needs_more("\"# }\n"), Ok(true));
+    assert_eq!(cell.needs_more("\"##; }\n"), Ok(false));
+    assert_eq!(cell.needs_more("\"\\\" {\n"), Ok(true));
+    assert_eq!(cell.needs_more("\"\n"), Ok(false));
+    assert_eq!(cell.needs_more("([)\n"), Ok(false));
+    assert_eq!(cell.needs_more("42\n"), Ok(false));
+}
+
+#[cfg(test)]
+#[test]
+fn cell_balance_bounds_nesting_across_lines() {
+    for line in ["(\n", "/*\n"] {
+        let mut cell = CellBalance::new(blaze_own::testing::heap());
+        for _ in 0..CellBalance::MAX_DEPTH {
+            assert_eq!(cell.needs_more(line), Ok(true));
+        }
+        assert!(cell.needs_more(line).is_err());
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "interactive repl loop with explicit capabilities")]
@@ -1840,7 +1862,7 @@ fn run_interactive_repl(
                 .map_err(|err| CliError::context("REPL input is not UTF-8", err))?;
             let command = start == 0 && added.trim_start().starts_with(':')
                 && !added.trim_start().starts_with("::");
-            if !command && balance.needs_more(added) {
+            if !command && balance.needs_more(added).map_err(CliError::Usage)? {
                 continue;
             }
             let trimmed = core::str::from_utf8(line.as_slice())
@@ -1919,6 +1941,9 @@ fn list_sessions(
                     if let Some(has_snap) = names.0.get_mut(name) {
                         *has_snap |= snapshot.is_some();
                     } else {
+                        if names.0.len() >= 512 {
+                            return Err(CliError::Usage("REPL session listing exceeds 512 sessions"));
+                        }
                         with alloc = raw_alloc {
                             let _previous = names.0.insert(name, snapshot.is_some());
                         }
@@ -1998,7 +2023,7 @@ fn list_sessions(
                 raw_alloc,
             ) {
                 Ok(rendered) => out.line(cx, rendered.as_str()).map_err(CliError::from),
-                Err(_) => Err(CliError::Text { what: "cannot encode sessions as JSON" }),
+                Err(err) => Err(CliError::context("cannot encode sessions as JSON", err)),
             }
         } else {
             let rendered = tbl.render_in(format);

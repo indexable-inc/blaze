@@ -232,7 +232,7 @@ mod tests {
         let home = HomeRoot::BlazeHome("/home");
         for path in ["/outside", "../outside", r"\outside", "C:/outside", "run/../outside"] {
             let result = home.open_subpath(&cx, &fs, path, cx.frame());
-            assert!(matches!(result, Err(error) if error.why == HomeWhy::Dotted), "{path}");
+            assert!(result.is_err_and(|error| error.why == HomeWhy::Dotted), "{path}");
         }
         let dir = home.open_dir(&cx, &fs).expect("lazy home");
         let link = dir.name().child("run").expect("child");
@@ -242,11 +242,11 @@ mod tests {
 
     #[test]
     fn validate_both_home_sources_before_splitting() {
-        assert_eq!(HomeRoot::UserHome("relative").split_for_fs().unwrap_err().why, HomeWhy::NotAbsolute);
-        assert_eq!(HomeRoot::BlazeHome("/a/../b").split_for_fs().unwrap_err().why, HomeWhy::Dotted);
-        assert_eq!(HomeRoot::BlazeHome("/b").split_for_fs().unwrap(), ("/", "b"));
-        assert_eq!(HomeRoot::BlazeHome(r"C:\b\").split_for_fs().unwrap(), (r"C:\", "b"));
+        assert!(HomeRoot::UserHome("relative").split_for_fs().is_err_and(|e| e.why == HomeWhy::NotAbsolute));
+        assert!(HomeRoot::BlazeHome("/a/../b").split_for_fs().is_err_and(|e| e.why == HomeWhy::Dotted));
+        assert!(HomeRoot::BlazeHome("/b").split_for_fs().is_ok_and(|pair| pair == ("/", "b")));
+        assert!(HomeRoot::BlazeHome(r"C:\b\").split_for_fs().is_ok_and(|pair| pair == (r"C:\", "b")));
         #[cfg(unix)]
-        assert_eq!(HomeRoot::BlazeHome(r"/a/b\").split_for_fs().unwrap(), ("/a", r"b\"));
+        assert!(HomeRoot::BlazeHome(r"/a/b\").split_for_fs().is_ok_and(|pair| pair == ("/a", r"b\")));
     }
 }

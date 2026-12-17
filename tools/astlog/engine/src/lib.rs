@@ -44,21 +44,33 @@ pub use crate::sexpr::{MAX_RULE_BYTES, Sexpr};
 
 type FError<F> = Error<<<F as Facts>::Lang as Language>::Error>;
 
+/// Per stratum, including the initial pass and the pass proving convergence.
+const MAX_ROUNDS: usize = 65_536;
+
 /// One shared allowance for work and allocation, including failed joins and duplicate rows.
 /// Charge in byte-sized units, with a minimum per operation so even empty rows cost fuel.
-struct Budget<S>(core::cell::Cell<usize>, core::marker::PhantomData<fn() -> S>);
+struct Budget<S> {
+    remaining: core::cell::Cell<usize>,
+    cap: usize,
+    marker: core::marker::PhantomData<fn() -> S>,
+}
 
 impl<S: core::error::Error + 'static> Budget<S> {
     fn new() -> Self {
-        Self(core::cell::Cell::new(256 * 1024 * 1024), core::marker::PhantomData)
+        Self::with_cap(256 * 1024 * 1024)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        Self { remaining: core::cell::Cell::new(cap), cap, marker: core::marker::PhantomData }
     }
 
     fn charge(&self, line: usize, units: usize) -> Result<(), Error<S>> {
-        let left = self.0.get().checked_sub(units.max(16)).ok_or_else(|| Error::Dsl {
+        let left = self.remaining.get().checked_sub(units.max(16)).ok_or(Error::Limit {
             line,
-            message: String::from("evaluation work or allocation limit exceeded"),
+            resource: "evaluation work or allocation",
+            cap: self.cap,
         })?;
-        self.0.set(left);
+        self.remaining.set(left);
         Ok(())
     }
 }

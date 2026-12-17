@@ -153,6 +153,7 @@ const MAX_REGEXES: usize = 128;
 const MAX_REGEX_BYTES: usize = 16 * 1024;
 const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 const MAX_BODY_ATOMS: usize = 128;
+const MAX_ACTIONS: usize = 128;
 const MAX_COLUMNS: usize = 128;
 const MAX_EDGE_VISITS: usize = 4_000_000;
 
@@ -424,7 +425,7 @@ impl<L: Language> Program<L> {
     ///
     /// [`Error::UnstratifiableProgram`] if a relation depends on itself through a negation or a
     /// count, naming the relations on that cycle. An unchecked dependency can also produce
-    /// [`Error::UnknownRelation`]. [`Error::Dsl`] on level overflow or work limit exhaustion.
+    /// [`Error::UnknownRelation`]. [`Error::Dsl`] on level overflow and [`Error::Limit`] on work exhaustion.
     pub fn strata(&self) -> Result<Vec<Vec<usize>>, LError<L>> {
         let edges = self.edges();
         // Relax stratum levels: a positive edge a->b needs level(a) >= level(b); a negative edge
@@ -439,9 +440,10 @@ impl<L: Language> Program<L> {
             line: self.rules.iter().find(|r| r.name == head).map_or(0, |r| r.line),
         };
         for pass in 0..=passes {
-            remaining = remaining.checked_sub(edges.len()).ok_or_else(|| Error::Dsl {
+            remaining = remaining.checked_sub(edges.len()).ok_or_else(|| Error::Limit {
                 line: self.rules.first().map_or(1, |rule| rule.line),
-                message: format!("stratification exceeds {MAX_EDGE_VISITS} edge visits"),
+                resource: "stratification edge visits",
+                cap: MAX_EDGE_VISITS,
             })?;
             let mut grew: Option<&str> = None;
             for &(a, b, negative) in &edges {
@@ -463,9 +465,10 @@ impl<L: Language> Program<L> {
                 Some(name) if pass == passes => {
                     let line = self.rules.iter().find(|r| r.name == name).map_or(0, |r| r.line);
                     let cycle = negative_cycle(&edges, remaining)
-                        .ok_or_else(|| Error::Dsl {
+                        .ok_or(Error::Limit {
                             line,
-                            message: "negation cycle exceeds stratification work limit".to_owned(),
+                            resource: "stratification edge visits",
+                            cap: MAX_EDGE_VISITS,
                         })?
                         .join(", ");
                     return Err(Error::UnstratifiableProgram { cycle, line });
@@ -953,8 +956,14 @@ fn expect_list<'a, S: core::error::Error + 'static>(
     let Sexpr::List { items, line } = form else {
         return Err(Error::Dsl { line: form.line(), message: format!("{what} must be a list") });
     };
-    let Some((Sexpr::Atom { text, .. }, rest)) = items.split_first() else {
-        return Err(Error::Dsl { line: *line, message: format!("{what} must start with an atom") });
+    let Some((first, rest)) = items.split_first() else {
+        return Err(Error::Dsl { line: *line, message: format!("{what} cannot be empty") });
+    };
+    let Sexpr::Atom { text, .. } = first else {
+        return Err(Error::Dsl {
+            line: first.line(),
+            message: format!("{what} must start with an atom"),
+        });
     };
     Ok((text, rest))
 }
@@ -968,8 +977,11 @@ fn parse_rule<L: Language>(
         return Err(Error::Dsl { line, message: "(rule ...) needs a head".to_owned() });
     };
     let (name, head_args) = expect_list(head, "rule head")?;
-    if head_args.len() > MAX_COLUMNS {
-        return Err(Error::Dsl { line, message: format!("rule head exceeds {MAX_COLUMNS} columns") });
+    if let Some(extra) = head_args.get(MAX_COLUMNS) {
+        return Err(Error::Dsl {
+            line: extra.line(),
+            message: format!("rule head exceeds {MAX_COLUMNS} columns"),
+        });
     }
     let head_vars = head_args
         .iter()
@@ -1000,6 +1012,12 @@ fn parse_rewrite<L: Language>(
         let Some(action) = parse_action::<L>(form)? else {
             break;
         };
+        if actions.len() == MAX_ACTIONS {
+            return Err(Error::Dsl {
+                line: form.line(),
+                message: format!("rewrite `{name}` exceeds {MAX_ACTIONS} actions"),
+            });
+        }
         actions.push(action);
         body = before;
     }
@@ -1018,9 +1036,7 @@ fn parse_rewrite<L: Language>(
 }
 
 fn parse_action<L: Language>(form: &Sexpr) -> Result<Option<Action<L::Action>>, LError<L>> {
-    let Ok((head, args)) = expect_list::<L::Error>(form, "action") else {
-        return Ok(None);
-    };
+    let (head, args) = expect_list(form, "rewrite body atom or action")?;
     let kind = match head {
         "replace" => TextKind::Replace,
         "delete" => TextKind::Delete,

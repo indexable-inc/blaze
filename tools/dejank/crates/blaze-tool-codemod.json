@@ -76,6 +76,7 @@
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 1 to zero. No local compilation.",
     "H360 P2 (src/codemod_command.rs, src/main.rs). Use guarded vectors for arguments, candidates, plans and source records. Build joined paths in cap::String and report source length conversion failures.",
     "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
-    "H443 Replaced enum_from! with explicit CliError conversions and clarified the filesystem documentation."
+    "H443 Replaced enum_from! with explicit CliError conversions and clarified the filesystem documentation.",
+    "H476 Static audit. Validate argument count, bytes and NULs before normalization, reject competing rewrite targets, and enforce the source size limit on rewritten files before publication. Added an ambiguous-scope regression and simplified the missing-target assertion."
   ]
 }

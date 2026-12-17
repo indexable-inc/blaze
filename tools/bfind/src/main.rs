@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, SignalArgs, VoteArgs, parse_args};
+use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, MAX_ARGS, MAX_ARG_BYTES, SignalArgs, VoteArgs, parse_args};
 use bfind::expr_bridge::CompiledQuery;
 use bfind::format::{
     ColorSupport, IndexFreshness, OutputFormat, RenderError, RenderMeta, try_render_output, try_render_spill_file,
@@ -78,7 +78,13 @@ fn stdout_status(result: io::Result<()>) -> ExitCode {
 fn main() -> ExitCode {
     let alloc = process_alloc();
     let mut owned_args = Vec::new();
+    let mut remaining = MAX_ARG_BYTES;
     for arg in env::args_os().skip(1) {
+        if owned_args.len() >= MAX_ARGS || arg.len() > remaining {
+            report(format_args!("arguments exceed {MAX_ARGS} entries or {MAX_ARG_BYTES} bytes"));
+            return ExitCode::from(2);
+        }
+        remaining -= arg.len();
         match arg.into_string() {
             Ok(text) => owned_args.push(text),
             Err(_) => {
@@ -188,7 +194,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let root_hash = hash_root_path(canonical_root.as_os_str().as_encoded_bytes());
+    // Path strings are part of document identities. Replacement characters can
+    // merge unrelated files in ranking signals.
+    let Some(root_prefix) = canonical_root.to_str() else {
+        report(format_args!("canonical search root is not UTF-8"));
+        return ExitCode::from(2);
+    };
+    let root_hash = hash_root_path(root_prefix.as_bytes());
     let index_path = match resolve_index_path(&cli, &root_hash, alloc) {
         Ok(path) => path,
         Err(e) => {
@@ -217,7 +229,6 @@ fn main() -> ExitCode {
     };
     let now_secs = now_unix_secs();
     let now_ms = now_unix_ms();
-    let root_prefix = canonical_root.to_string_lossy().into_owned();
     let query_sigs = match compiled.try_query_signatures(alloc) {
         Ok(sigs) => sigs,
         Err(e) => {
@@ -270,12 +281,12 @@ fn main() -> ExitCode {
         now_secs,
     };
 
-    let cochange_owned = extract_git_cochange_groups(&canonical_root, &root_prefix);
+    let cochange_owned = extract_git_cochange_groups(&canonical_root, root_prefix);
     let cochange_slices: Vec<&[DocId]> = cochange_owned.iter().map(Vec::as_slice).collect();
     let rank_signals = RankSignals {
         ledger: ledger_opt.as_ref(),
         query_sigs: query_sigs.as_slice(),
-        root_prefix: &root_prefix,
+        root_prefix,
         now_ms,
         cochange_groups: cochange_slices.as_slice(),
     };
@@ -545,7 +556,7 @@ fn main() -> ExitCode {
             };
             inject_navboost_candidates(
                 &canonical_root,
-                &root_prefix,
+                root_prefix,
                 navboost_doc_ids,
                 &compiled,
                 compatible_index(&view, walk_cfg).then_some(&view),
@@ -556,7 +567,7 @@ fn main() -> ExitCode {
         } else {
             inject_navboost_candidates(
                 &canonical_root,
-                &root_prefix,
+                root_prefix,
                 navboost_doc_ids,
                 &compiled,
                 None,
@@ -877,20 +888,23 @@ fn resolve_index_path(
         return Ok(expand_tilde(custom.as_str()));
     }
     let fname = try_index_filename_for_hash(root_hash, alloc)?;
-    let base_dir = match env::var("HOME") {
-        Ok(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
-        Ok(_) | Err(_) => env::temp_dir().join("bfind-cache"),
-    };
-    Ok(base_dir.join(fname.as_str()))
+    Ok(cache_dir().join(fname.as_str()))
+}
+
+fn cache_dir() -> PathBuf {
+    match env::var_os("HOME") {
+        Some(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
+        Some(_) | None => env::temp_dir().join("bfind-cache"),
+    }
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" {
-        if let Ok(home) = env::var("HOME") {
+        if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
             return PathBuf::from(home);
         }
     } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
+        if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
             return Path::new(&home).join(rest.trim_start_matches('/'));
         }
     }
@@ -901,29 +915,31 @@ fn resolve_signals_path(custom: Option<&str>) -> PathBuf {
     if let Some(p) = custom {
         return expand_tilde(p);
     }
-    if let Ok(env_p) = env::var("BFIND_SIGNALS_PATH") {
+    if let Some(env_p) = env::var_os("BFIND_SIGNALS_PATH") {
         if !env_p.is_empty() {
-            return expand_tilde(&env_p);
+            return match env_p.to_str() {
+                Some(path) => expand_tilde(path),
+                None => PathBuf::from(env_p),
+            };
         }
     }
-    let base_dir = match env::var("HOME") {
-        Ok(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
-        Ok(_) | Err(_) => env::temp_dir().join("bfind-cache"),
-    };
-    base_dir.join("signals.bsg1")
+    cache_dir().join("signals.bsg1")
 }
 
-fn canonicalize_target_path(raw: &str) -> String {
+fn canonicalize_target_path(raw: &str) -> io::Result<String> {
     let p = expand_tilde(raw);
-    if let Ok(canon) = fs::canonicalize(&p) {
-        return canon.to_string_lossy().into_owned();
-    }
-    let abs = if p.is_absolute() {
-        p
-    } else {
-        env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+    let abs = match fs::canonicalize(&p) {
+        Ok(canon) => canon,
+        // A signal may refer to a file that has since been removed.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if p.is_absolute() { p } else { env::current_dir()?.join(p) }
+        }
+        Err(err) => return Err(err),
     };
-    abs.to_string_lossy().trim_end_matches('/').to_owned()
+    let text = abs.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "canonical target is not UTF-8")
+    })?;
+    Ok(if text == "/" { text } else { text.trim_end_matches('/') }.to_owned())
 }
 
 fn write_signal_ack(
@@ -942,7 +958,13 @@ fn write_signal_ack(
 
 fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     let signals_path = resolve_signals_path(vote.signals_path.as_ref().map(|s| s.as_str()));
-    let canon_target = canonicalize_target_path(vote.path.as_str());
+    let canon_target = match canonicalize_target_path(vote.path.as_str()) {
+        Ok(path) => path,
+        Err(err) => {
+            report(format_args!("cannot resolve vote target: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let doc_id = doc_id_for_path(&canon_target);
     let ts_ms = now_unix_ms();
     let q_sig = query_signature(vote.query.as_str());
@@ -975,7 +997,13 @@ fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>)
 
 fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     let signals_path = resolve_signals_path(sig.signals_path.as_ref().map(|s| s.as_str()));
-    let canon_target = canonicalize_target_path(sig.path.as_str());
+    let canon_target = match canonicalize_target_path(sig.path.as_str()) {
+        Ok(path) => path,
+        Err(err) => {
+            report(format_args!("cannot resolve signal target: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let doc_id = doc_id_for_path(&canon_target);
     let ts_ms = now_unix_ms();
     let q_sig = sig

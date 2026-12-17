@@ -93,9 +93,9 @@ impl RemoteCasEndpoint {
             }
             port
         };
-        if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(1..)))
+        if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || !p.parse::<u16>().is_ok_and(|n| n > 0))
             || path.contains(['?', '#', '\\', '%'])
-            || (!path.is_empty() && path.split('/').any(|part| matches!(part, "" | "." | "..")))
+            || (!path.is_empty() && path.split('/').any(|part| ["", ".", ".."].contains(&part)))
         {
             return Err(RemoteCasClientError::InvalidCacheUrl);
         }
@@ -219,7 +219,7 @@ impl RemoteCasEndpoint {
         branch: &str,
     ) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
         let valid_seg = |s: &str, allow_slash: bool| -> bool {
-            if s.contains("..") || s.contains(['?', '#', '%']) || s.split('/').any(|part| matches!(part, "" | ".")) {
+            if s.contains("..") || s.contains(['?', '#', '%']) || s.split('/').any(|part| part.is_empty() || part == ".") {
                 return false;
             }
             for &b in s.as_bytes() {
@@ -366,15 +366,15 @@ mod tests {
     }
 
     #[test]
-    fn private_batch_requires_the_configured_route_and_a_valid_header() {
-        let Ok(ep) = RemoteCasEndpoint::parse("https://example.org/v1/orgs/acme/v1") else {
-            panic!("supported org endpoint");
-        };
+    fn private_batch_requires_the_configured_route_and_a_valid_header() -> Result<(), &'static str> {
+        let ep = RemoteCasEndpoint::parse("https://example.org/v1/orgs/acme/v1")
+            .map_err(|_error| "supported org endpoint")?;
         let namespace = ep.mode.namespace();
         let header = Some("Authorization: Bearer test");
         let url = "https://example.org/orgs/acme/v1/cas/batch";
-        assert!(matches!(ep.batch_auth(namespace, url, header), Ok(Some(_))));
+        assert!(ep.batch_auth(namespace, url, header).is_ok_and(|auth| auth == header));
         assert!(ep.batch_auth(namespace, url, Some("Authorization: Bearer test\n")).is_err());
         assert!(ep.batch_auth(namespace, "https://other.org/orgs/acme/v1/cas/batch", header).is_err());
+        Ok(())
     }
 }

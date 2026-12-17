@@ -92,7 +92,16 @@ pub(crate) fn command(
 
     let rule = select_rule(&parsed)?;
     let add_use = parsed.opt("add-use");
-    let target_arg = parsed.opt("in").or_else(|| parsed.positional(0));
+    // A second scope must never silently override the intended rewrite boundary.
+    let targets = parsed.opt_all("in", frame_alloc)
+        .map_err(|err| CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: cannot collect targets: {err:?}"
+        ))))?;
+    let target_arg = match (targets.as_slice(), parsed.positionals()) {
+        ([], []) => None,
+        ([path], []) | ([], [path]) => Some(*path),
+        _ => return Err(CliError::Usage("`blaze codemod`: supply one target via `--in` or PATH")),
+    };
     let skip_tests = parsed.flag("skip-tests");
     let apply = parsed.flag("apply");
     let json = parsed.flag("json");
@@ -162,6 +171,16 @@ pub(crate) fn command(
                 "`blaze codemod`: {err} in `{display}`"
             ))))?;
         if let Some(plan) = plan {
+            // Do not emit a replacement that the next invocation cannot read.
+            if u64::try_from(plan.rewritten.as_bytes().len()).map_err(|err| {
+                CliError::UsageText(crate::format_usage_text(&format_args!(
+                    "`blaze codemod`: invalid rewritten length for `{display}`: {err}"
+                )))
+            })? > MAX_FILE_BYTES {
+                return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                    "`blaze codemod`: rewrite exceeds {MAX_FILE_BYTES}-byte safety cap for `{display}`"
+                ))));
+            }
             if apply {
                 if src == plan.rewritten.as_str() {
                     with alloc = heap_alloc { sources.push(None); }
@@ -493,11 +512,27 @@ mod tests {
             &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--in", "missing"],
             heap.shared(),
         ));
-        match command(&cx, &args, &fs, &out, heap) {
-            Err(CliError::UsageText(message)) => assert!(message.as_str().contains("no such target")),
-            Err(err) => panic!("unexpected error: {err}"),
-            Ok(status) => panic!("missing target returned {status:?}"),
-        }
+        assert!(matches!(
+            command(&cx, &args, &fs, &out, heap),
+            Err(CliError::UsageText(message)) if message.as_str().contains("no such target")
+        ));
+    }
+
+    #[test]
+    fn rejects_ambiguous_apply_scope_before_walking() {
+        let io = Io::simulated(SimWorld::new(4, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("files");
+        let out = io.need_out().expect("stdout");
+        let heap = blaze_own::testing::heap();
+        let args = Args::from_list(ArgList::from_slices_in(
+            &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--apply", "--in", ".", "src"],
+            heap.shared(),
+        ));
+        assert!(matches!(
+            command(&cx, &args, &fs, &out, heap),
+            Err(CliError::Usage(message)) if message.contains("one target")
+        ));
     }
 
     #[test]

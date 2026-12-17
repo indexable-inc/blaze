@@ -5,9 +5,13 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, Erased, cap::String};
+use blaze_own::{Alloc, AllocFailure, Erased, cap::String};
+use bstd::Cx;
+use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::path::{Path, PathError, PathWhy};
+use bstd::vfs::{MAX_NAME_LEN, MAX_PATH_LEN};
 
+use crate::entry::CliError;
 use crate::guarded::{Scratch, guard};
 
 /// What the checkout argument names.
@@ -31,6 +35,9 @@ pub fn checkout<A: Allocator>(raw: Option<&str>, alloc: A) -> Result<Checkout, P
     if raw.starts_with('/') {
         return Err(refused(PathWhy::Rooted));
     }
+    if raw.len() > MAX_PATH_LEN {
+        return Err(refused(PathWhy::Forbidden));
+    }
     let erased = Erased::new(alloc);
     let mut canonical = guard(String::new(), erased.handle());
     with alloc = erased.handle() {
@@ -50,16 +57,64 @@ pub fn checkout<A: Allocator>(raw: Option<&str>, alloc: A) -> Result<Checkout, P
 /// Check drive prefixes in every component, including ones that become the first
 /// component when a caller opens a subdirectory or strips a checkout prefix.
 pub fn checked_path(raw: &str) -> Result<Path, PathError> {
+    if raw.len() > MAX_PATH_LEN || raw.split('/').any(|part| part.len() > MAX_NAME_LEN) {
+        return Err(PathError { path: raw.into(), why: PathWhy::Forbidden });
+    }
     let path = Path::new(raw)?;
     if raw.split('/').any(|part| part.as_bytes().get(1) == Some(&b':')
         && part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)) {
         return Err(PathError { path: raw.into(), why: PathWhy::Rooted });
     }
-    // A colon elsewhere can select an NTFS alternate data stream.
-    if cfg!(windows) && raw.contains(':') {
+    // Windows also aliases device names, trailing spaces/dots and alternate data streams.
+    if cfg!(windows) && bstd::path::SafeRelPath::parse(raw).is_err() {
         return Err(PathError { path: raw.into(), why: PathWhy::Forbidden });
     }
     Ok(path)
+}
+
+/// Resolve a file beneath the workspace or an explicit filesystem root.
+/// Validate both sides of an absolute path before opening its parent directory.
+pub fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<ReadWrite>, Path), CliError> {
+    if raw.len() > MAX_PATH_LEN {
+        return Err(CliError::Usage("file path exceeds the VFS path limit"));
+    }
+    let is_separator = |ch| ch == '/' || (cfg!(windows) && ch == '\\');
+    if let None | Some("" | "." | "..") = raw.rsplit(is_separator).next() {
+        return Err(CliError::Usage("expected a file path"));
+    }
+    let absolute = blaze_paths::strip_absolute_prefix(raw)
+        .filter(|_| cfg!(windows) || raw.starts_with('/'));
+    if cfg!(windows) && raw.starts_with(['/', '\\']) {
+        return Err(CliError::Usage("use a workspace-relative or drive-absolute path"));
+    }
+    let relative = absolute.unwrap_or(raw);
+    let normalized = with alloc = alloc {
+        let mut normalized = guard(String::new(), alloc);
+        // Confined drivers may retain each directory prefix during the walk.
+        let mut remaining = 128usize;
+        for part in relative.split(is_separator).filter(|part| !part.is_empty() && *part != ".") {
+            remaining = remaining.checked_sub(1)
+                .ok_or(CliError::Usage("file path exceeds 128 components"))?;
+            if !normalized.is_empty() {
+                normalized.0.push('/');
+            }
+            normalized.0.push_str(part);
+        }
+        normalized
+    };
+    let Some(relative) = absolute else {
+        return Ok((fs.root(), checked_path(normalized.as_str())?));
+    };
+    let root = raw.strip_suffix(relative)
+        .ok_or(CliError::Usage("invalid absolute path prefix"))?;
+    let Some((folder, leaf)) = normalized.as_str().rsplit_once('/') else {
+        return Err(CliError::Usage("absolute paths must name a file below a directory"));
+    };
+    let folder = checked_path(folder)?;
+    let leaf = checked_path(leaf)?;
+    let dir = fs.home(cx, root, &folder)
+        .map_err(|err| CliError::UsageText(crate::cli_util::format_usage_text(&err)))?;
+    Ok((dir, leaf))
 }
 
 /// A missing directory at any depth invalidates the walk, even after a successful listing
@@ -117,7 +172,13 @@ pub fn walk_confined<E>(
         for i in 0..entries.len() {
             let leaf = checked_path(entries.name(i)).map_err(WalkFailure::Path)?;
             let path = match &folder {
-                Some(parent) => parent.join(&leaf),
+                Some(parent) => {
+                    let len = parent.as_str().len().saturating_add(1).saturating_add(leaf.as_str().len());
+                    if len > MAX_PATH_LEN {
+                        return Err(Limit("checkout path length limit exceeded"));
+                    }
+                    parent.join(&leaf)
+                }
                 None => leaf,
             };
             let kind = entries.kind(i);
@@ -157,29 +218,38 @@ mod tests {
     }
 
     #[test]
+    fn checkout_enforces_path_and_component_byte_limits() {
+        let name = core::str::from_utf8(&[b'x'; MAX_NAME_LEN + 1]).expect("ASCII component");
+        assert!(checked_path(name).is_err());
+        assert!(checked_path(name.strip_suffix('x').expect("suffix")).is_ok());
+        let dots = core::str::from_utf8(&[b'.'; MAX_PATH_LEN + 1]).expect("ASCII path");
+        assert!(of(Some(dots)).is_err());
+    }
+
+    #[test]
     fn no_argument_is_here() {
-        assert_eq!(of(None), Ok(Checkout::Here));
+        assert!(of(None) == Ok(Checkout::Here));
     }
 
     #[test]
     fn empty_argument_does_not_select_the_working_directory() {
-        assert_eq!(of(Some("")).expect_err("empty path").why, PathWhy::Empty);
+        assert!(of(Some("")).expect_err("empty path").why == PathWhy::Empty);
     }
 
     #[test]
     fn dot_is_here() {
-        assert_eq!(of(Some(".")), Ok(Checkout::Here));
-        assert_eq!(of(Some("./")), Ok(Checkout::Here));
-        assert_eq!(of(Some("./.")), Ok(Checkout::Here));
+        assert!(of(Some(".")) == Ok(Checkout::Here));
+        assert!(of(Some("./")) == Ok(Checkout::Here));
+        assert!(of(Some("./.")) == Ok(Checkout::Here));
     }
 
     #[test]
     fn spellings_of_one_directory_are_one_path() {
         for raw in ["hello", "./hello", "hello/", "./hello/", "hello/."] {
-            assert_eq!(of(Some(raw)), Ok(under("hello")), "{raw}");
+            assert!(of(Some(raw)) == Ok(under("hello")), "{raw}");
         }
         for raw in ["a/b", "./a/b", "a//b", "a/./b/", "a/b/"] {
-            assert_eq!(of(Some(raw)), Ok(under("a/b")), "{raw}");
+            assert!(of(Some(raw)) == Ok(under("a/b")), "{raw}");
         }
     }
 
@@ -187,7 +257,7 @@ mod tests {
     fn parent_is_refused_by_its_written_name() {
         for raw in ["..", "../x", "./a/../b", "a/.."] {
             let error = of(Some(raw)).expect_err(raw);
-            assert_eq!((error.path.as_str(), error.why), (raw, PathWhy::Parent));
+            assert!((error.path.as_str(), error.why) == (raw, PathWhy::Parent));
         }
     }
 
@@ -195,15 +265,15 @@ mod tests {
     fn root_is_refused_by_its_written_name() {
         for raw in ["/etc", "repo/C:/src", "./repo//d:relative/file"] {
             let error = of(Some(raw)).expect_err(raw);
-            assert_eq!((error.path.as_str(), error.why), (raw, PathWhy::Rooted));
+            assert!((error.path.as_str(), error.why) == (raw, PathWhy::Rooted));
         }
     }
 
     #[cfg(windows)]
     #[test]
     fn streams_are_not_checkout_files() {
-        for raw in ["main.rs:stream", "src/main.rs::$DATA", "repo:stream/src"] {
-            assert_eq!(of(Some(raw)).expect_err(raw).why, PathWhy::Forbidden);
+        for raw in ["main.rs:stream", "src/main.rs::$DATA", "repo:stream/src", "aux.txt", "src/dir./item"] {
+            assert!(of(Some(raw)).expect_err(raw).why == PathWhy::Forbidden);
         }
     }
 }

@@ -113,6 +113,7 @@ fn command(cx: &Cx, args: &Args, io: bstd::Io, _heap: &'static Heap) -> Result<S
 
 /// Environment variable holding the content-addressed `direnv` cache key exported by `blaze env apply`.
 const BLAZE_ENV_CACHE: &str = "BLAZE_ENV_CACHE";
+const MAX_EXPORT_BYTES: usize = 128 * 1024;
 
 const REPO_CONFIG_FILE: &str = "blaze.rs";
 const HOME_CONFIG_FILE: &str = "home.rs";
@@ -176,17 +177,22 @@ fn detect_repo_kind(cx: &Cx, root: &Dir<ReadWrite>) -> Result<RepoKind, CliError
     }
 }
 
-fn parse_u64_id(raw: &str) -> Option<u64> {
-    let mut val: u64 = 0;
-    let mut saw = false;
-    for &b in raw.trim().as_bytes() {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        saw = true;
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+fn rollback_target(action: &str, raw: Option<&str>) -> Result<Option<GenerationId>, CliError> {
+    let Some(raw) = raw else { return Ok(None) };
+    if action != "rollback" {
+        return Err(CliError::Usage("generation id requires rollback"));
     }
-    if saw { Some(val) } else { None }
+    // Only an omitted argument may select the parent. Ledger IDs start at one.
+    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::Usage("expected a decimal generation id"));
+    }
+    let id = raw.parse::<u64>().map_err(|error| {
+        CliError::UsageText(format_usage_text(&format_args!("invalid generation id: {error}")))
+    })?;
+    if !matches!(usize::try_from(id), Ok(1..=blaze_env::generation::MAX_GENERATIONS)) {
+        return Err(CliError::Usage("generation id outside ledger bounds"));
+    }
+    Ok(Some(GenerationId(id)))
 }
 
 // The verification API ties raw artifact bytes to the resulting lock's arena.
@@ -211,7 +217,7 @@ fn private_pins<'a>(
 }
 
 fn valid_leaf(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
+    name.len() <= 255 && !matches!(name, "" | "." | "..")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
 }
 
@@ -325,11 +331,29 @@ fn check_bound_lock(
     if data.packages.len() != packages.len() || data.vars.as_slice() != vars {
         return Err(CliError::Usage("lock package count or variables differ from configuration"));
     }
+    check_lock_inputs(packages, vars)?;
     check_artifact(cx, home, data.blaze_pin, trusted_pin(pins, toolchain)?, "")?;
     for (&pkg, &spec) in data.packages.as_slice().iter().zip(packages) {
         check_artifact(cx, home, pkg, trusted_pin(pins, spec)?, spec.bin)?;
     }
     Ok(())
+}
+
+// The evaluators sort packages by name and target first. Reject unsealable
+// manifests before reading and retaining potentially large artifact bytes.
+fn check_lock_inputs(packages: &[PkgSpec<'_>], vars: &[blaze_env::EnvVar<'_>]) -> Result<(), CliError> {
+    if packages.len() > blaze_env::lock::MAX_LOCK_PACKAGES || vars.len() > blaze_env::lock::MAX_LOCK_VARS {
+        return Err(CliError::Usage("manifest exceeds lock package or variable limits"));
+    }
+    if packages.windows(2).any(|pair| {
+        matches!(pair, [a, b] if a.name == b.name && a.target == b.target)
+    }) {
+        return Err(CliError::Usage("duplicate package and target in manifest"));
+    }
+    if packages.iter().any(|pkg| !pkg.bin.is_empty() && !valid_leaf(pkg.bin)) {
+        return Err(CliError::Usage("package binary must be a single file name"));
+    }
+    check_exports(vars)
 }
 
 fn lock_repo_env<'a>(
@@ -349,6 +373,7 @@ fn lock_repo_env<'a>(
     let host = Target::from_platform(host_platform()?);
     let manifest = eval_env_source(source, host, PureEvalBudget::SHIPPED, arena)
         .map_err(core_err)?;
+    check_lock_inputs(manifest.packages.as_slice(), manifest.vars.as_slice())?;
     let blaze_ver = if manifest.blaze_version.is_empty() {
         BLAZE_VERSION.trim()
     } else {
@@ -751,6 +776,13 @@ fn run_env(
             )
             .map_err(core_err)?;
 
+            // Count one separator per component (the last accounts for NUL).
+            let prefix_bytes = delta.path_prepend.as_slice().iter().fold("PATH=".len(), |bytes, path| {
+                bytes.saturating_add(path.len()).saturating_add(1)
+            });
+            if prefix_bytes > MAX_EXPORT_BYTES {
+                return Err(CliError::Usage("generated PATH prefix exceeds 128 KiB"));
+            }
             let mut script = EnvText::new(arena);
             render_shell_delta(&delta, shell, &mut script);
             out.write(cx, script.as_str()?)?;
@@ -763,16 +795,21 @@ fn run_env(
 // Shell quoting protects a literal value, but several shell variables evaluate it again.
 fn shell_key(key: &str) -> bool {
     blaze_env::is_valid_env_key(key)
-        && !key.starts_with("_BLAZE_") && !key.starts_with("BASH_")
-        && !key.starts_with("LD_") && !key.starts_with("DYLD_")
-        && !matches!(key, "BLAZE_ENV_CACHE" | "BLAZE_HOME" | "HOME" | "ENV" | "IFS" | "CDPATH"
-            | "PROMPT_COMMAND" | "PROMPT" | "RPROMPT" | "RPS1" | "PS1" | "PS2" | "PS3" | "PS4"
-            | "chpwd_functions" | "precmd_functions" | "preexec_functions" | "periodic_functions"
-            | "zshaddhistory_functions" | "zshexit_functions" | "zsh_directory_name_functions"
-            | "RANDOM" | "SECONDS" | "LINENO" | "OPTIND" | "HISTSIZE" | "HISTFILESIZE" | "SAVEHIST"
-            | "TMOUT" | "TIMEOUT" | "COLUMNS" | "LINES" | "SHLVL" | "MAILCHECK" | "KEYTIMEOUT"
-            | "PERIOD" | "DIRSTACKSIZE" | "HISTCMD" | "UID" | "EUID" | "GID" | "EGID" | "PPID"
-            | "ZDOTDIR" | "SHELLOPTS" | "BASHOPTS" | "path" | "fpath" | "FPATH" | "fish_user_paths")
+        && !key.starts_with("_BLAZE_")
+        && !matches!(key, "MAILPATH" | "mailpath" | "MODULE_PATH" | "module_path" | "ZLE_RPROMPT_INDENT")
+}
+
+fn check_exports(vars: &[blaze_env::EnvVar<'_>]) -> Result<(), CliError> {
+    for var in vars {
+        if !shell_key(var.key) || var.value.contains('\0') {
+            return Err(CliError::Usage("invalid shell variable"));
+        }
+        // Include '=' and the terminating NUL in the per-string exec budget.
+        if var.key.len().saturating_add(var.value.len()) > MAX_EXPORT_BYTES - 2 {
+            return Err(CliError::Usage("shell variable exceeds 128 KiB"));
+        }
+    }
+    Ok(())
 }
 
 fn check_global_toolchain(lock: &VerifiedEnvLock<'_>, platform: HostPlatform) -> Result<(), CliError> {
@@ -799,11 +836,10 @@ fn check_shell_lock(lock: &VerifiedEnvLock<'_>, layer: LayerKind) -> Result<(), 
     let data = lock.lock();
     if data.layer != layer
         || data.packages.as_slice().iter().any(|pkg| !pkg.name.split('/').all(valid_leaf))
-        || data.vars.as_slice().iter().any(|v| !shell_key(v.key))
     {
-        return Err(CliError::Usage("invalid shell variable, layer or package name"));
+        return Err(CliError::Usage("invalid layer or package name"));
     }
-    Ok(())
+    check_exports(data.vars.as_slice())
 }
 
 fn load_ledger<'a>(
@@ -862,9 +898,7 @@ fn run_home_action(
     env: Option<&Env>,
     out: &Out,
 ) -> Result<Status, CliError> {
-    if gen_arg.is_some() && action != "rollback" {
-        return Err(CliError::Usage("generation id requires rollback"));
-    }
+    let target = rollback_target(action, gen_arg)?;
     let frame = lock_frame(matches!(action, "lock" | "update"))?;
     let arena = frame.as_ref().unwrap_or(cx.frame()).arena();
     let home_dir = open_blaze_home_dir(cx, fs, env)?
@@ -899,6 +933,7 @@ fn run_home_action(
             })?;
             let spec = eval_home_source(src, host, PureEvalBudget::SHIPPED, arena)
                 .map_err(core_err)?;
+            check_lock_inputs(spec.packages.as_slice(), spec.vars.as_slice())?;
             let ver = if spec.blaze_version.is_empty() {
                 BLAZE_VERSION.trim()
             } else {
@@ -981,12 +1016,6 @@ fn run_home_action(
             Ok(Status::OK)
         }
         "rollback" => {
-            let target = match gen_arg {
-                Some(s) => Some(GenerationId(
-                    parse_u64_id(s).ok_or(CliError::Usage("invalid generation id"))?,
-                )),
-                None => None,
-            };
             let rec = change_generation(cx, &home_dir, HOME_LEDGER_FILE, LayerKind::Home, dry_run,
                 arena, |ledger| ledger.rollback(target))?;
             let mut line = EnvText::new(arena);
@@ -1041,12 +1070,9 @@ fn run_os(
     out: &Out,
 ) -> Result<Status, CliError> {
     let action = parsed.positional(0).unwrap_or("status");
+    let target = rollback_target(action, parsed.positional(1))?;
     let frame = lock_frame(action == "init")?;
     let arena = frame.as_ref().unwrap_or(cx.frame()).arena();
-    let gen_arg = parsed.positional(1);
-    if gen_arg.is_some() && action != "rollback" {
-        return Err(CliError::Usage("generation id requires rollback"));
-    }
     let dry_run = parsed.flag("dry-run");
     let plat = match parsed.opt("platform") {
         Some(raw) => HostPlatform::parse(raw)
@@ -1163,12 +1189,6 @@ fn run_os(
         }
         "rollback" => {
             let state_dir = state_dir()?;
-            let target = match gen_arg {
-                Some(s) => Some(GenerationId(
-                    parse_u64_id(s).ok_or(CliError::Usage("invalid generation id"))?,
-                )),
-                None => None,
-            };
             let rec = change_generation(cx, &state_dir, SYSTEM_LEDGER_FILE, LayerKind::System, dry_run,
                 arena, |ledger| {
                     let record = ledger.rollback(target)?;
@@ -1318,20 +1338,46 @@ fn render_switch_summary<P: blaze_text::Put + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_u64_id, shell_key, valid_leaf, HostPlatform, LockedPkg};
+    use super::{
+        check_exports, check_lock_inputs, rollback_target, shell_key, valid_leaf,
+        GenerationId, HostPlatform, LockedPkg, PkgSpec, MAX_EXPORT_BYTES,
+    };
     use blaze_env::{ArtifactBlake3, ArtifactSha256, CapManifestDigest, SlsaAttestationDigest};
 
     #[test]
-    fn generation_argument_overflow_does_not_select_parent() {
-        assert_eq!(parse_u64_id("18446744073709551615"), Some(u64::MAX));
-        assert_eq!(parse_u64_id("18446744073709551616"), None);
-        assert_eq!(parse_u64_id("1é"), None);
+    fn only_an_omitted_generation_selects_the_parent() {
+        assert!(matches!(rollback_target("rollback", None), Ok(None)));
+        assert!(matches!(rollback_target("rollback", Some("1")), Ok(Some(GenerationId(1)))));
+        assert!(matches!(rollback_target("rollback", Some("4096")), Ok(Some(GenerationId(4096)))));
+        assert!(rollback_target("switch", Some("1")).is_err());
+        for raw in ["", "0", "4097", "18446744073709551616", "000000000000000000001", "1é", "+1", " 1"] {
+            assert!(rollback_target("rollback", Some(raw)).is_err());
+        }
+    }
+
+    #[test]
+    fn reject_unsealable_manifest_before_artifact_reads() {
+        let pkg = PkgSpec::attested("tool", "1", HostPlatform::LinuxAarch64);
+        assert!(check_lock_inputs(&[pkg], &[]).is_ok());
+        assert!(check_lock_inputs(&[pkg, pkg], &[]).is_err());
+        assert!(check_lock_inputs(&[PkgSpec { bin: "../tool", ..pkg }], &[]).is_err());
+    }
+
+    #[test]
+    fn shell_variable_budget_includes_separator_and_terminator() -> Result<(), core::str::Utf8Error> {
+        const VALUE: &[u8] = &[b'x'; MAX_EXPORT_BYTES - 3];
+        let var = blaze_env::EnvVar { key: "X", value: core::str::from_utf8(VALUE)? };
+        assert!(check_exports(&[var]).is_ok());
+        assert!(check_exports(&[blaze_env::EnvVar { key: "XX", ..var }]).is_err());
+        assert!(check_exports(&[blaze_env::EnvVar { value: "a\0b", ..var }]).is_err());
+        Ok(())
     }
 
     #[test]
     fn reject_shell_control_variables_and_invalid_names() {
         for key in ["PROMPT_COMMAND", "BASH_ENV", "PATH", "path", "_BLAZE_KEYS", "a;echo", "LD_PRELOAD",
-            "chpwd_functions", "precmd_functions", "HISTSIZE", "OPTIND"] {
+            "chpwd_functions", "precmd_functions", "HISTSIZE", "OPTIND", "MAILPATH", "module_path",
+            "MODULE_PATH", "mailpath", "ZLE_RPROMPT_INDENT"] {
             assert!(!shell_key(key));
         }
         assert!(shell_key("BLAZE_ENV_ACTIVE"));
@@ -1354,6 +1400,9 @@ mod tests {
         assert!(pkg.validate().is_ok());
         assert!(!valid_leaf("indexable-inc/blaze"));
         assert!(!valid_leaf(".."));
+        assert!(!valid_leaf("bad\0leaf"));
+        assert!(core::str::from_utf8(&[b'x'; 255]).is_ok_and(valid_leaf));
+        assert!(core::str::from_utf8(&[b'x'; 256]).is_ok_and(|leaf| !valid_leaf(leaf)));
         assert!(valid_leaf("blaze"));
         for path in ["store/env/aaaaaaaaaaaaaaaa/bin", "store/env/abababababababab/bin:/tmp", "../bin"] {
             pkg.store_rel_path = path;

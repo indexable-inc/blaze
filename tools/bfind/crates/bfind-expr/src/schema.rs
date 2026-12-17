@@ -16,7 +16,9 @@ use crate::ast::{
 };
 use crate::error::{ParseError, SchemaError, TabSyntaxError};
 use crate::explain::{ExplainError, render_in};
-use crate::parser::parse_query_str;
+use crate::parser::{
+    MAX_EXPR_NODES, MAX_PARSE_DEPTH, MAX_QUERY_BYTES, MAX_QUERY_TOKENS, check_phrase, parse_query_str,
+};
 use crate::range::{
     RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range,
     parse_pages_range, parse_resolution_range, parse_size_range,
@@ -71,7 +73,12 @@ pub fn parse_query_tab<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
     let local = alloc.local();
-    let value = blaze_tab::read(bytes, blaze_tab::Limits::SHIPPED, local).map_err(|err| {
+    let limits = blaze_tab::Limits {
+        most_bytes: MAX_QUERY_BYTES,
+        most_depth: MAX_PARSE_DEPTH,
+        ..blaze_tab::Limits::SHIPPED
+    };
+    let value = blaze_tab::read(bytes, limits, local).map_err(|err| {
         let path = match OwnString::try_from_str_in(err.path.as_str(), alloc) {
             Ok(path) => path,
             Err(source) => return SchemaError::Allocation(source),
@@ -92,7 +99,12 @@ pub fn parse_query_json<'a>(
     bytes: &[u8],
     alloc: SharedAlloc<'a>,
 ) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
-    let value = blaze_json::read_in(bytes, blaze_json::Limits::SHIPPED, alloc)
+    let limits = blaze_json::Limits {
+        most_bytes: MAX_QUERY_BYTES,
+        most_depth: MAX_PARSE_DEPTH,
+        ..blaze_json::Limits::SHIPPED
+    };
+    let value = blaze_json::read_in(bytes, limits, alloc)
         .map_err(SchemaError::Json)?;
     parse_query_value_in(&value, alloc, alloc)
 }
@@ -112,8 +124,53 @@ pub fn parse_query_value_in<'a, A: Allocator + Clone>(
     val_alloc: A,
     out_alloc: SharedAlloc<'a>,
 ) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
+    let mut bytes = MAX_QUERY_BYTES;
+    let mut tokens = MAX_QUERY_TOKENS;
+    check_value(value, 0, &mut bytes, &mut tokens)?;
     let root = Cursor::root(value, val_alloc);
     decode_query_cursor(&root, out_alloc).map_err(|err| err.into_schema(out_alloc))
+}
+
+// Direct Value callers bypass the wire limits. Check keys too, before producing
+// diagnostics or copying field text into branch expressions.
+fn check_value<'a, A: Allocator>(
+    value: &Value<A>,
+    depth: usize,
+    bytes: &mut usize,
+    tokens: &mut usize,
+) -> Result<(), SchemaError<'a>> {
+    if depth >= MAX_PARSE_DEPTH && matches!(value, Value::List(_) | Value::Map(_)) {
+        return Err(SchemaError::Limit { resource: "schema depth", max: MAX_PARSE_DEPTH });
+    }
+    *tokens = tokens.checked_sub(1).ok_or(SchemaError::Limit {
+        resource: "schema values", max: MAX_QUERY_TOKENS,
+    })?;
+    let charge = |left: &mut usize, data: &[u8]| {
+        *left = left.checked_sub(data.len()).ok_or(SchemaError::Limit {
+            resource: "query bytes", max: MAX_QUERY_BYTES,
+        })?;
+        if data.contains(&0) {
+            return Err(SchemaError::Nul);
+        }
+        Ok(())
+    };
+    match value {
+        Value::Text(s) => charge(bytes, s.as_bytes())?,
+        Value::Bytes(b) => charge(bytes, b.as_slice())?,
+        Value::List(items) => {
+            for item in items.iter() {
+                check_value(item, depth + 1, bytes, tokens)?;
+            }
+        }
+        Value::Map(map) => {
+            for (key, item) in map.iter() {
+                charge(bytes, key.as_bytes())?;
+                check_value(item, depth + 1, bytes, tokens)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+    }
+    Ok(())
 }
 
 fn expr_err<'a, A: Allocator + Clone>(
@@ -125,7 +182,7 @@ fn expr_err<'a, A: Allocator + Clone>(
         Ok(path) => path,
         Err(ExplainError::Allocation(source)) => return LocalErr::from(source),
         // Preserve the original parse error even when the path itself cannot be formatted.
-        Err(ExplainError::Format(_)) => OwnString::new_in(alloc),
+        Err(ExplainError::Format(_) | ExplainError::Limit(_)) => OwnString::new_in(alloc),
     };
     LocalErr::Schema(SchemaError::Expr { path, error })
 }
@@ -331,15 +388,38 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
 
     // Conjoin every top-level predicate (`must`, `should`, `must_not`, `ext`, `path`, `size`, ...)
     // onto each RRF branch so mandatory exclusions and filters apply identically across all branches.
+    if !branches.is_empty() {
+        // Charge the entire fan-out before making the first deep copy.
+        let mut nodes = if clauses.is_empty() { 0 } else { branches.len() };
+        let mut bytes = 0usize;
+        for (expr, copies) in branch_or_exprs.iter().map(|expr| (expr, 1usize))
+            .chain(clauses.iter().map(|expr| (expr, branches.len())))
+        {
+            let (n, b) = expr.validated_size().map_err(|e| expr_err(root, e, alloc))?;
+            nodes = nodes.saturating_add(n.saturating_mul(copies));
+            bytes = bytes.saturating_add(b.saturating_mul(copies));
+            if nodes > MAX_EXPR_NODES {
+                return Err(LocalErr::Schema(SchemaError::Limit {
+                    resource: "branch expression nodes", max: MAX_EXPR_NODES,
+                }));
+            }
+            if bytes > MAX_QUERY_BYTES {
+                return Err(LocalErr::Schema(SchemaError::Limit {
+                    resource: "branch bytes", max: MAX_QUERY_BYTES,
+                }));
+            }
+        }
+    }
     if !branches.is_empty() && !clauses.is_empty() {
         for branch in branches.as_mut_slice().iter_mut() {
-            let mut combined = GuardedVec::try_with_capacity_in(1 + clauses.len().min(4096), alloc)?;
+            let mut combined = GuardedVec::try_with_capacity_in(1 + clauses.len(), alloc)?;
             let orig = core::mem::replace(&mut branch.expr, QueryExpr::And(GuardedVec::new_in(alloc)));
             combined.try_push(orig)?;
             for clause in clauses.iter() {
-                combined.try_push(clause.try_clone_in(alloc)?)?;
+                combined.try_push(clause.try_clone_in(alloc).map_err(|e| expr_err(root, e, alloc))?)?;
             }
             branch.expr = QueryExpr::try_and(combined, alloc)?;
+            branch.expr.validate().map_err(|e| expr_err(root, e, alloc))?;
         }
     }
 
@@ -351,7 +431,9 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
         return Err(LocalErr::Schema(SchemaError::EmptyQuery));
     }
 
-    Ok(ParsedQuery { expr: QueryExpr::try_and(clauses, alloc)?, hints, branches, rrf_k })
+    let expr = QueryExpr::try_and(clauses, alloc)?;
+    expr.validate().map_err(|e| expr_err(root, e, alloc))?;
+    Ok(ParsedQuery { expr, hints, branches, rrf_k })
 }
 
 fn decode_branches<'a, A: Allocator + Clone>(
@@ -390,7 +472,7 @@ fn decode_single_branch<'a, A: Allocator + Clone>(
             return Err(expr_err(&terms_c, ParseError::EmptyQuery, alloc));
         }
         let expr = parse_query_str(terms_raw, alloc).map_err(|e| expr_err(&terms_c, e, alloc))?;
-        let dup_expr = expr.try_clone_in(alloc)?;
+        let dup_expr = expr.try_clone_in(alloc).map_err(|e| expr_err(&terms_c, e, alloc))?;
         let lang = match f.cursor_opt("lang")? {
             Some(lc) if !lc.is_null() => {
                 let l = lc.text()?.trim();
@@ -465,6 +547,7 @@ fn decode_single_phrase<'a, A: Allocator + Clone>(
             if trimmed.starts_with('"') {
                 return parse_query_str(trimmed, alloc).map_err(|e| expr_err(cursor, e, alloc));
             }
+            check_phrase(trimmed, 0).map_err(|e| expr_err(cursor, e, alloc))?;
             Ok(QueryExpr::try_phrase(trimmed, 0, 1.0, alloc)?)
         }
         Value::Map(_) => cursor.fields(|f| {
@@ -481,6 +564,7 @@ fn decode_single_phrase<'a, A: Allocator + Clone>(
                 Some(bc) if !bc.is_null() => decode_positive_f32(&bc)?,
                 None | Some(_) => 1.0,
             };
+            check_phrase(text, 0).map_err(|e| expr_err(&text_c, e, alloc))?;
             Ok(QueryExpr::try_phrase(text, slop, boost, alloc)?)
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {

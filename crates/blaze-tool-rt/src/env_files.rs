@@ -171,7 +171,9 @@ mod tests {
         let file = root.name().child(REPO_LOCK_FILE).expect("file");
         io.with_sim(|sim| sim.grow(&file, 1 << 40)).expect("simulation");
         let read = read_opt_file::<Infallible>(&cx, &root, REPO_LOCK_FILE, cx.frame().arena());
-        assert!(matches!(read, Err(CliError::UsageText(msg)) if msg.as_str().contains("exceeds")));
+        assert!(read.is_err_and(|error| {
+            if let CliError::UsageText(msg) = error { msg.as_str().contains("exceeds") } else { false }
+        }));
     }
 
     #[test]
@@ -181,13 +183,13 @@ mod tests {
         let root = io.need_fs().expect("filesystem").root();
         let path = Path::new("repo/blaze.lock").expect("valid test path");
         let read = || read_opt_file::<Infallible>(&cx, &root, "repo/blaze.lock", cx.frame().arena());
-        assert_eq!(read().expect("absent"), None);
+        assert!(read().is_ok_and(|value| value.is_none()));
         replace_synced(&cx, &root, &path, b"before").expect("first publish");
         let reserved = Path::new("repo/.blaze-write.lock").expect("valid test path");
         assert!(replace_synced(&cx, &root, &reserved, b"replacement").is_err());
         assert!(replace_synced(&cx, &root.quota(1), &path, b"too long").is_err());
-        assert_eq!(read().expect("retained"), Some("before"));
+        assert!(read().expect("retained") == Some("before"));
         replace_synced(&cx, &root, &path, b"ok").expect("lock released");
-        assert_eq!(read().expect("replaced"), Some("ok"));
+        assert!(read().expect("replaced") == Some("ok"));
     }
 }

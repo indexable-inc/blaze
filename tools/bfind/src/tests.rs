@@ -369,6 +369,21 @@ fn simd_scanner_handles_binary_exclusions_phrases_and_lines() {
 }
 
 #[test]
+fn long_line_snippet_preserves_hit_within_utf8_budget() {
+    let alloc = test_alloc();
+    let query = Query::parse("needle", true, alloc).expect("parse query");
+    let padding = "界".repeat(24_000);
+    let mut body = std::vec::Vec::from(padding.as_bytes());
+    body.extend_from_slice(b"\xff needle \x1b");
+    body.extend_from_slice(padding.as_bytes());
+    let scan = scan_content(&body, &query, 1, alloc).expect("scan").expect("hit");
+    let text = scan.snippets.first().expect("snippet").text.as_str();
+    assert!(text.len() <= 160);
+    assert!(text.contains("needle"));
+    assert!(!text.chars().any(char::is_control));
+}
+
+#[test]
 fn ranking_is_100_percent_deterministic_under_reversed_input_order() {
     let alloc = test_alloc();
     let query = Query::parse("alpha beta", false, alloc).expect("test allocation");
@@ -428,6 +443,44 @@ fn ignore_rules_and_file_classifier() {
     assert!(!anchored.is_ignored("sub/app.log", "app.log", false, alloc));
     assert!(anchored.is_ignored("sub/dir/abc", "abc", false, alloc));
     assert!(!anchored.is_ignored("sub/dir/abbc", "abbc", false, alloc));
+}
+
+#[test]
+fn rejected_ignore_files_preserve_inherited_rules() {
+    let alloc = test_alloc();
+    let mut stack = IgnoreStack::new(alloc);
+    assert!(stack.push_gitignore_bytes("", b"*.log\n", alloc));
+    let long_line = std::format!("!app.log\n{}", "x".repeat(4097));
+    let large_file = std::vec![b'\n'; crate::ignore::MAX_GITIGNORE_BYTES + 1];
+    let excess_rules = "x\n".repeat(16_384);
+    for bytes in [
+        b"!app.log\nbad\0name".as_slice(),
+        long_line.as_bytes(),
+        large_file.as_slice(),
+        excess_rules.as_bytes(),
+    ] {
+        assert!(!stack.push_gitignore_bytes("", bytes, alloc));
+        assert_eq!(stack.rules.len(), 1);
+        assert!(stack.is_ignored("app.log", "app.log", false, alloc));
+    }
+}
+
+#[test]
+fn cli_rejects_nul_and_out_of_bounds_inputs() {
+    let alloc = test_alloc();
+    assert!(parse_args(&["story", "/tmp/a\0b"], alloc).is_err());
+    assert!(parse_args(&["--ext=rs\0txt", "story"], alloc).is_err());
+    assert!(parse_args(&["--max-depth", "65535", "--max-file-size", "67108864", "story"], alloc).is_ok());
+    assert!(parse_args(&["--max-depth", "65536", "story"], alloc).is_err());
+    assert!(parse_args(&["--max-file-size", "67108865", "story"], alloc).is_err());
+    assert!(parse_args(&std::vec!["x"; 4097], alloc).is_err());
+    assert!(parse_args(&["--ext", &"rs,".repeat(1025), "story"], alloc).is_err());
+    let half = "é".repeat(16_384);
+    assert!(parse_args(&[half.as_str(), &"x".repeat(32_767), "."], alloc).is_ok());
+    assert!(parse_args(&[half.as_str(), half.as_str(), "."], alloc).is_err());
+    assert!(Query::parse(&"x".repeat(65_537), false, alloc).is_err());
+    assert!(Query::parse("a\0b", false, alloc).is_err());
+    assert!(CompiledQuery::from_json(r#"{"must":["a\u0000b"]}"#, false, &[], alloc).is_err());
 }
 
 #[test]
@@ -498,6 +551,20 @@ fn default_test_index_cfg() -> IndexConfig {
         max_depth: 64,
         max_file_size: 2 * 1024 * 1024,
     }
+}
+
+#[test]
+fn index_rejects_nul_project_and_excess_postings() {
+    let alloc = test_alloc();
+    let build = || IndexBuilder::new(hash_root_path(b"/demo"), default_test_index_cfg(), 0, alloc);
+    let mut dirs = build();
+    dirs.add_dir("src", "demo\0bad", 1, false, 0);
+    assert!(matches!(dirs.finish_to_bytes(), Err(IndexError::CorruptLayout(_))));
+
+    let mut files = build();
+    let trigrams: std::vec::Vec<u16> = (0..=u16::MAX).take(MAX_TRIGRAMS_PER_FILE + 1).collect();
+    files.add_file_with_trigrams(code_input("src/a.rs", "src", 10_000, 0), 2000, false, true, &trigrams);
+    assert!(matches!(files.finish_to_bytes(), Err(IndexError::CorruptLayout(_))));
 }
 
 #[test]
@@ -1888,6 +1955,36 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
     assert!(tab.as_str().contains("index_freshness"));
     assert!(tab.as_str().contains("serving-cached-bg-refreshing"));
     assert!(json.as_str().contains("\"index_freshness\": \"serving-cached-bg-refreshing\""));
+}
+
+#[test]
+fn control_characters_in_paths_cannot_create_output_records() {
+    let alloc = test_alloc();
+    let query = Query::parse("story", false, alloc).expect("parse query");
+    let mut stats = CorpusStats::default();
+    let mut cands = GuardedVec::new_in(alloc);
+    let file = make_file_cand("界\n\x1bstory.rs", "demo", 1, b"story", &query, &mut stats, alloc)
+        .expect("matching file");
+    cands.try_push(file).map_err(|e| e.why).expect("test allocation");
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank");
+    let meta = RenderMeta {
+        query: "story",
+        root_display: ".",
+        elapsed_ms: 0,
+        color: ColorSupport::None,
+        spill_path: None,
+        highlight_terms: &["story"],
+        case_sensitive: false,
+        index_freshness: IndexFreshness::Fresh,
+        show_explain: false,
+    };
+    assert!(matches!(
+        try_render_output(&outcome, &stats, OutputFormat::Paths, meta, alloc),
+        Err(crate::format::RenderError::ControlInPath)
+    ));
+    let pretty = try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc).expect("pretty");
+    assert!(pretty.as_str().contains("界\\n"));
+    assert!(!pretty.as_str().contains('\x1b'));
 }
 
 #[test]

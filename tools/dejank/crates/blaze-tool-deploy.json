@@ -87,6 +87,7 @@
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 9 to zero. No local compilation.",
     "H360 P2 (src/deploy.rs, src/main.rs). Share argument parsing and preserve deployment failure details. Use guarded storage for internal formatting, retain HTTP and JSON boundary types, and verify authenticated request order without recording tokens.",
     "H411 Only blaze_http::Request headers and body require stored vectors. No public panic or exact Pack 3–4 match found. The reason filter retains printable escape payloads.",
-    "H443 Guarded deploy diagnostics and redaction buffers now use the caller's allocator. Tests use blaze_own containers and formatting, core atomics and blaze_core locks and temporary directories. Static review only."
+    "H443 Guarded deploy diagnostics and redaction buffers now use the caller's allocator. Tests use blaze_own containers and formatting, core atomics and blaze_core locks and temporary directories. Static review only.",
+    "H476 Bound deploy URLs, tokens, response text and diagnostics. Count JSON values and limit nesting before allocating response trees. Reject control bytes in server URLs, omit invalid response URLs from diagnostics and exclude mixed-case metadata directories from snapshots. Added boundary tests including port overflow and replaced fixture indexing and parser unwraps with assertions and fallible protocol tests. Static review only."
   ]
 }
