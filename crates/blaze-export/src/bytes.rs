@@ -82,31 +82,31 @@ pub fn put64(out: &mut [u8], at: usize, value: u64) -> Option<()> {
 
 #[inline]
 pub fn rd_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    let field = bytes.get(at..)?.get(..2)?.try_into().ok()?;
+    let field = <[u8; 2]>::try_from(bytes.get(at..)?.get(..2)?).ok()?;
     Some(u16::from_le_bytes(field))
 }
 
 #[inline]
 pub fn rd_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let field = bytes.get(at..)?.get(..4)?.try_into().ok()?;
+    let field = <[u8; 4]>::try_from(bytes.get(at..)?.get(..4)?).ok()?;
     Some(u32::from_le_bytes(field))
 }
 
 #[inline]
 pub fn rd_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    let field = bytes.get(at..)?.get(..8)?.try_into().ok()?;
+    let field = <[u8; 8]>::try_from(bytes.get(at..)?.get(..8)?).ok()?;
     Some(u64::from_le_bytes(field))
 }
 
 #[inline]
 pub fn rd_be32(bytes: &[u8], at: usize) -> Option<u32> {
-    let field = bytes.get(at..)?.get(..4)?.try_into().ok()?;
+    let field = <[u8; 4]>::try_from(bytes.get(at..)?.get(..4)?).ok()?;
     Some(u32::from_be_bytes(field))
 }
 
 #[inline]
 pub fn rd_be64(bytes: &[u8], at: usize) -> Option<u64> {
-    let field = bytes.get(at..)?.get(..8)?.try_into().ok()?;
+    let field = <[u8; 8]>::try_from(bytes.get(at..)?.get(..8)?).ok()?;
     Some(u64::from_be_bytes(field))
 }
 

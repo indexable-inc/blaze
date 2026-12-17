@@ -2574,10 +2574,14 @@ fn fill_trap_chunk(bytes: &mut [u8], offset: usize, is_x86_64: bool) {
     if is_x86_64 {
         bytes.fill(0xCC);
     } else {
-        let trap = 0xD420_0000u32.to_le_bytes();
-        let phase = offset % trap.len();
-        for (byte, value) in bytes.iter_mut().zip(trap.iter().cycle().skip(phase)) {
-            *byte = *value;
+        let [a, b, c, d] = a64::brk(0).to_le_bytes();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = match offset.wrapping_add(i) & 3 {
+                0 => a,
+                1 => b,
+                2 => c,
+                _ => d,
+            };
         }
     }
 }
@@ -5011,7 +5015,7 @@ impl<'a> SlotTable<'a> {
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), crate::par::EmitError<E>>,
     ) -> Result<SlotTable<'a>, crate::par::EmitError<E>> using alloc: Alloc<'a> {
         let text_len = usize_to_u64(text_plan.total_text_len());
-        let mut scratch = [0; 16 << 10];
+        let mut scratch = [0u8; 16 << 10];
         let text_end = laid.text_at.saturating_add(text_len);
         let functions_end = text_plan.stub_at.iter().copied()
             .filter(|&at| at != NO_STUB)

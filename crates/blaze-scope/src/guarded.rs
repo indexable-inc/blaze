@@ -189,7 +189,7 @@ impl<'a, T> GuardedVec<'a, T> {
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut kept = 0;
         for read in 0..self.len() {
-            if self.get(read).map_or(false, &mut keep) {
+            if self.get(read).is_some_and(|item| keep(item)) {
                 if read != kept {
                     self.swap(kept, read);
                 }

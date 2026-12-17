@@ -1031,8 +1031,8 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             for (source_key, patch) in root_raw.patches.iter() {
                 if let Some(path) = &patch.path {
                     if let Some(joined) = join(&root_dir, path, alloc) {
-                        let entry = patch_sources.entry(joined.clone_in(alloc))
-                            .or_insert_with(|| LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch)));
+                        let sources = LinearGuard::new(BrandedVec::<(&Text<'a>, &RawDep<'a>)>::new(), |v| v.free(&scratch));
+                        let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert(sources);
                         entry.push(&scratch, (source_key, patch));
                         visit.push(&scratch, (joined, true));
                     } else {
@@ -1218,7 +1218,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         }
         // Component by component: a literal one is joined, a pattern one matched against the
         // listing of the directories so far.
-        let frontier = || LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
+        let frontier = || LinearGuard::new(BrandedVec::<Text<'a>>::new(), |v| v.free(&scratch));
         let mut dirs = frontier();
         dirs.push(&scratch, String::from_str_in(root, alloc));
         let mut complete = true;

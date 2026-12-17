@@ -210,7 +210,7 @@ fn narrow(n: usize) -> Result<u32, RelocError> {
 
 // Only used for fixed fields inside an already bounded table or header.
 fn field<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
-    match bytes.get(at..).and_then(super::split_field::<N>) {
+    match bytes.get(at..).and_then(|tail| super::split_field::<N>(tail)) {
         Some((value, _)) => *value,
         None => [0; N],
     }
@@ -895,7 +895,7 @@ impl<'a> VerifiedRelocWorld<'a> {
         let groups = u32_to_usize(word(b, 4));
         let dir = 8 + u32_to_usize(count) * 16;
         let postings = dir + groups * 16;
-        let mut previous = None;
+        let mut previous: Option<(u32, u32)> = None;
         let mut next = 0u32;
         for i in 0..groups {
             let at = dir + i * 16;
@@ -909,7 +909,7 @@ impl<'a> VerifiedRelocWorld<'a> {
                 return Err(InvalidTable("impl directory"));
             }
             previous = Some(key);
-            let mut last = None;
+            let mut last: Option<u32> = None;
             for j in next..next + len {
                 let id = word(b, postings + u32_to_usize(j) * 4);
                 let r = self.impl_row(id).ok_or(InvalidTable("impl ordinal"))?;

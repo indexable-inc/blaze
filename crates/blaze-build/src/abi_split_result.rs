@@ -375,13 +375,12 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
     }
 
     fn return_prefix<'a, T>(&self, lanes: &'a [T; 3]) -> &'a [T] {
-        let [one @ .., _, _] = lanes;
-        let [two @ .., _] = lanes;
-        match self.return_count {
-            1 => one,
-            2 => two,
-            _ => lanes,
-        }
+        let count = match self.return_count {
+            1 => 1usize,
+            2 => 2,
+            _ => lanes.len(),
+        };
+        lanes.split_at(count).0
     }
 
     pub fn cold_slot<A: Allocator + Clone, S: Sink<A>>(&self, b: &mut Builder<A, S>) -> Value {

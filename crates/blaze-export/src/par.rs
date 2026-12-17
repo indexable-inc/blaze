@@ -547,7 +547,7 @@ pub(crate) fn resize_zero(buf: &mut Vec<u8>, new_len: usize) -> Result<(), Expor
 
 /// Allocates an exact-size zero-filled byte buffer using bulk `memcpy` chunks.
 pub(crate) fn alloc_zeroed(len: usize) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
-    let out = Vec::try_with_capacity(len)
+    let out = Vec::<u8>::try_with_capacity(len)
         .map_err(|cause| ExportError::Allocation { what: "zeroed text buffer", cause })?;
     let mut out = LinearGuard::new(out, move |v| v.drop_with(alloc));
     resize_zero(&mut out, len)?;
@@ -690,7 +690,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
             })());
         }
     }).map_err(|error| ExportError::Runner { what: "BLAKE3 image read", error })?;
-    let mut cvs = Vec::try_with_capacity(count)
+    let mut cvs = Vec::<[u32; 8]>::try_with_capacity(count)
         .map_err(|cause| ExportError::Allocation { what: "BLAKE3 read subtrees", cause })?;
     let result = outcomes.iter_mut().try_for_each(|outcome| {
         let done = outcome.take().ok_or(EmitError::Export(ExportError::IncompleteWorker {

@@ -39,7 +39,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let UsingCapQuery::Known(caps) = self.adts.using_caps(owner, self.subst.ground)? else {
             return Ok(());
         };
-        if !matches!(caps, UsingCapList::EMPTY | UsingCapList::CALLER_LOCATION) {
+        if caps != UsingCapList::EMPTY && caps != UsingCapList::CALLER_LOCATION {
             return Ok(());
         }
         if caps.tracks_caller() {

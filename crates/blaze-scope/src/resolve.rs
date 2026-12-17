@@ -955,7 +955,10 @@ pub(crate) fn by_item_key<'s, 'b, V>(
     map: &'s HashMap<ItemKey, V, Alloc<'_>>,
     alloc: Alloc<'b>,
 ) -> GuardedVec<'b, (&'s ItemKey, &'s V)> {
-    let mut rows = GuardedVec::from_iter_in(map.iter(), alloc);
+    let mut rows = GuardedVec::<(&ItemKey, &V)>::with_capacity_in(map.len(), alloc);
+    for row in map.iter() {
+        rows.push(row);
+    }
     rows.sort_unstable_by_key(|&(key, _)| *key);
     rows
 }
@@ -1352,7 +1355,11 @@ impl<'a> Names<'a> {
 
     /// Every item with text of `krate` in key order: its key, its module, its place.
     pub fn items(&self, krate: usize) -> impl Iterator<Item = (ItemKey, ItemKey, Place)> + '_ {
-        self.crates.get(krate).into_iter().flat_map(move |&c| by_item_key(&c.tables.texts, self.alloc))
+        let rows = match self.crates.get(krate) {
+            Some(c) => by_item_key(&c.tables.texts, self.alloc),
+            None => GuardedVec::<(&ItemKey, &(ItemText<'a>, At))>::new_in(self.alloc),
+        };
+        rows.into_iter()
             .map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
     }
 

@@ -4140,14 +4140,11 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     return false;
                 };
                 if attrs.prelude_import {
-                    match leaves.as_slice() {
-                        [UseLeaf { abs, segments, form: UseForm::Glob }] => {
-                            let loc = self.loc(at);
-                            self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
-                        }
-                        [] | [UseLeaf { form: UseForm::Named { .. }, .. }] | [_, _, ..] => {
-                            self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text);
-                        }
+                    if let [UseLeaf { abs, segments, form: UseForm::Glob }] = leaves.as_slice() {
+                        let loc = self.loc(at);
+                        self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
+                    } else {
+                        self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text);
                     }
                     return false;
                 }

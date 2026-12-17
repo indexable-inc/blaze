@@ -757,17 +757,17 @@ fn windows_arm64_start_with_args(
         0xB940_03E9,                          //  84: ldr w9, [sp]
         0x8B09_0C04,                          //  88: add x4, x0, x9, lsl #3
         0xF800_849F,                          //  92: str xzr, [x4], #8 (argv[argc] = NULL)
-        pair_instruction(a64::stp(X0, X4, Reg::SP, 16)), //  96
+        pair_instruction(a64::stp(X0, X4, Reg::SP, 16), 16)?, //  96
         TEXT_BYTES,                                       // 100
-        pair_instruction(a64::stp(Reg::ZR, X5, Reg::SP, 32)), // 104
-        pair_instruction(a64::ldp(X9, X5, Reg::SP, 32)), // 108: loop
+        pair_instruction(a64::stp(Reg::ZR, X5, Reg::SP, 32), 32)?, // 104
+        pair_instruction(a64::ldp(X9, X5, Reg::SP, 32), 32)?, // 108: loop
         0xB940_03EA,                          // 112: ldr w10, [sp]
         0xEB0A_013F,                          // 116: cmp x9, x10
         0x5400_02E2,                          // 120: b.hs done
         0x3400_0405,                          // 124: cbz w5, fail
         0xF940_07EB,                          // 128: ldr x11, [sp, #8]
         0xF869_7962,                          // 132: ldr x2, [x11, x9, lsl #3] (wide[i])
-        pair_instruction(a64::ldp(X11, X4, Reg::SP, 16)), // 136
+        pair_instruction(a64::ldp(X11, X4, Reg::SP, 16), 16)?, // 136
         0xF829_7964,                          // 140: str x4, [x11, x9, lsl #3] (argv[i])
         a64::movz_w(X0, 65001, 0),            // 144: CP_UTF8
         a64::movz_w(X1, 128, 0),              // 148: WC_ERR_INVALID_CHARS
@@ -776,12 +776,12 @@ fn windows_arm64_start_with_args(
         a64::movz(Reg::new(7), 0, 0),         // 160: no substitution indicator
         ADRP_X16, LDR_X16, BLR_X16,          // 164: WideCharToMultiByte
         0x3400_0260,                          // 176: cbz w0, fail
-        pair_instruction(a64::ldp(X9, X5, Reg::SP, 32)), // 180
+        pair_instruction(a64::ldp(X9, X5, Reg::SP, 32), 32)?, // 180
         0xF940_0FE4,                          // 184: ldr x4, [sp, #24]
         0x8B20_4084,                          // 188: add x4, x4, w0, uxtw
         0x4B00_00A5,                          // 192: sub w5, w5, w0
         0x9100_0529,                          // 196: add x9, x9, #1
-        pair_instruction(a64::stp(X9, X5, Reg::SP, 32)), // 200
+        pair_instruction(a64::stp(X9, X5, Reg::SP, 32), 32)?, // 200
         0xF900_0FE4,                          // 204: str x4, [sp, #24]
         0x17FF_FFE7,                          // 208: b loop
         0xF940_07E0,                          // 212: done: ldr x0, [sp, #8]

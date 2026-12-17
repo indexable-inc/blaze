@@ -208,7 +208,7 @@ fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
 fn word(bytes: &[u8], off: usize) -> u32 {
     // Callers validate the containing record first. A missing field is an
     // out-of-range offset or count, never an implicit zero.
-    match bytes.get(off..).and_then(split_field::<4>) {
+    match bytes.get(off..).and_then(|tail| split_field::<4>(tail)) {
         Some((field, _)) => u32::from_le_bytes(*field),
         None => u32::MAX,
     }
