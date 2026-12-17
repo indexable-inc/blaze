@@ -1,8 +1,8 @@
 {
   "crate": "blaze-remote",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3980,
+  "wave": 6,
+  "last_pr": 4105,
   "fixed": [
     {
       "pr": 3938,
@@ -46,6 +46,44 @@
         "crates/blaze-remote/src/trust.rs",
         "crates/blaze-remote/src/wire_segment.rs"
       ]
+    },
+    {
+      "pr": 4105,
+      "lane": "H194",
+      "severity": "P0",
+      "summary": "Harden canonical path/symlink validation, bounded transport/decompression/pre-allocation caps, digest verification, and panic-free decoding",
+      "mechanism": "Enforced canonical relative paths, reserved Windows device-name checks (including superscript digits), and existing symlink rejection in name.rs, settings.rs, cmd.rs, and published/set.rs; bounded HTTP/HTTP3/S3/XML/segment/bundle/pack/shard/rlnc/sketch/exec frame sizes, decompression expansion, and delayed pre-allocations across 29 files (preserving valid zero-length pack records and isolated HTTP/3 request cancellation); enforced CAS/segment/shard/published digest verification and test-only verification bypasses; removed remaining production expect/panic paths in wire.rs, pull.rs, and exec.rs; confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards.",
+      "files": [
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/cmd.rs",
+        "crates/blaze-remote/src/compute_driver.rs",
+        "crates/blaze-remote/src/exec.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/http3_tests.rs",
+        "crates/blaze-remote/src/machine.rs",
+        "crates/blaze-remote/src/name.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/published/set.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/machine.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/read/tests.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/s3.rs",
+        "crates/blaze-remote/src/segment.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/store_bundle.rs",
+        "crates/blaze-remote/src/tests.rs",
+        "crates/blaze-remote/src/trust.rs",
+        "crates/blaze-remote/src/wire.rs",
+        "crates/blaze-remote/src/wire_segment.rs"
+      ]
     }
   ],
   "open": [],
@@ -58,6 +96,7 @@
     "H127 static audit found zero unsafe code sites in src, including tests. The crate root now enforces #![forbid(unsafe_code)] in place of #![deny(unsafe_code)].",
     "Wave-2 hardening closed trust rotation, CAS BLAKE3 verification, namespace privacy, authenticated cache identity, XML/wire/bundle framing, and atomic staging across 34 files (#3938).",
     "H102 cross-crate seam audit across (blaze-remote, blaze-fetch, blaze-p2p) verified digest domains, signed statements, namespaces, framing, and CAS contracts with zero P0/P1 mismatches (#3959).",
-    "#3982 (H123) closed the HTTP/3 duplicate response-header observation on the blaze-http/src/h3/endpoint/requests.rs transport seam by rejecting duplicate singleton headers before delivery."
+    "#3982 (H123) closed the HTTP/3 duplicate response-header observation on the blaze-http/src/h3/endpoint/requests.rs transport seam by rejecting duplicate singleton headers before delivery.",
+    "H194 path/symlink containment, bounded allocation/decompression/transport caps, digest verification, and panic-free decoding sweep hardened 29 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
   ]
 }
