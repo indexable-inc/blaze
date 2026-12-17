@@ -841,6 +841,7 @@ impl<'a> DropWith<Alloc<'a>> for DeltaEdit {
 /// threshold and must roll up into a fresh `BEP9` base answer.
 #[blaze::linear]
 pub struct FoldedDelta {
+    parent_digest: [u8; 32],
     pub serial: Serial,
     pub retired_row_ids: CapVec<Name>,
     pub updated_rows: CapVec<DeltaRow>,
@@ -903,6 +904,7 @@ pub struct DeltaJournal {
     base_answer_digest: [u8; 32],
     base_rows: usize,
     base_bytes: u64,
+    base_serial: Serial,
     deltas: CapVec<DeltaRecord>,
 }
 
@@ -913,6 +915,7 @@ impl DeltaJournal {
             base_answer_digest,
             base_rows,
             base_bytes,
+            base_serial: Serial(0),
             deltas: CapVec::new(),
         }
     }
@@ -945,7 +948,7 @@ impl DeltaJournal {
     }
 
     fn validate_next_serial(&self, serial: Serial) -> Result<(), DeltaCodecError> {
-        if serial <= self.deltas.as_slice().last().map_or(Serial(0), |head| head.fields().serial) {
+        if serial <= self.deltas.as_slice().last().map_or(self.base_serial, |head| head.fields().serial) {
             return Err(DeltaCodecError::UnsortedOrDuplicate { what: "chain serials" });
         }
         Ok(())
@@ -982,6 +985,7 @@ impl DeltaJournal {
             });
         }
         self.validate_next_serial(fields.serial)?;
+        validate_cell_history(self.deltas(), fields.cell_updates.as_slice())?;
         with alloc = alloc {
             // A failed growth must unwind through the guard that owns the nested rows.
             self.deltas.try_reserve(1)?;
@@ -995,6 +999,7 @@ impl DeltaJournal {
         let mut edit_guard = LinearGuard::new(edit, |e: DeltaEdit| e.drop_with(alloc));
         self.validate_next_serial(edit_guard.serial)?;
         edit_guard.canonicalize(alloc)?;
+        validate_cell_history(self.deltas(), edit_guard.cell_updates.as_slice())?;
 
         let dirty_rows = edit_guard.dirty_row_count();
         let current_depth = self.delta_depth();
@@ -1065,7 +1070,7 @@ impl DeltaJournal {
                     edit_guard.cell_updates.as_slice(), edit_guard.owed_cell_edits.as_slice(),
                 )?;
                 let incoming = LinearGuard::dismiss(edit_guard);
-                let folded = fold_chain_with_edit(self.deltas.as_slice(), incoming, alloc)?;
+                let folded = fold_chain_with_edit(self.deltas.as_slice(), self.head_digest(), incoming, alloc)?;
                 let stats = AnswerCommitStats {
                     answer_commit_mode: AnswerCommitMode::Full,
                     full_reason: Some(reason),
@@ -1080,20 +1085,29 @@ impl DeltaJournal {
         }
     }
 
-    /// Resets the delta chain after the caller has persisted a compacted `BEP9` base answer.
+    /// Confirm the fold that produced the persisted base. A competing commit
+    /// invalidates the proposal and must never be discarded by a late writer.
     pub fn record_full_rollup(
         &mut self,
+        folded: &FoldedDelta,
         new_base_digest: [u8; 32],
         new_base_rows: usize,
         new_base_bytes: u64,
         alloc: Alloc<'_>,
-    ) {
+    ) -> Result<(), DeltaCodecError> {
+        let expected = self.head_digest();
+        if folded.parent_digest != expected {
+            return Err(DeltaCodecError::ChainParentMismatch { expected, found: folded.parent_digest });
+        }
+        self.validate_next_serial(folded.serial)?;
+        self.base_serial = folded.serial;
         while let Some(delta) = self.deltas.pop() {
             delta.drop_with(alloc);
         }
         self.base_answer_digest = new_base_digest;
         self.base_rows = new_base_rows;
         self.base_bytes = new_base_bytes;
+        Ok(())
     }
 
     /// Opens an O(1)-indexed [`DeltaAnswerView`] over `base` and all active chained deltas.
@@ -1102,6 +1116,9 @@ impl DeltaJournal {
         base: &'b L,
         alloc: Alloc<'_>,
     ) -> Result<DeltaAnswerView<'b, L>, DeltaCodecError> {
+        if base.serial() < self.base_serial {
+            return Err(DeltaCodecError::UnsortedOrDuplicate { what: "stale rollup base" });
+        }
         DeltaAnswerView::open(base, self.deltas.as_slice(), alloc)
     }
 }
@@ -1498,6 +1515,12 @@ impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
         self.deltas.len()
     }
 
+    fn require_valid(&self) -> Result<(), LastError> {
+        match self.refusal() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 impl<'a, L: LastAnswer<Task = Name, Cell = CellId>> DropWith<Alloc<'a>> for DeltaAnswerView<'_, L> {
@@ -1536,7 +1559,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn certificate(&self, tree: &TreeDigest) -> bool {
-        if self.deltas.is_empty() {
+        if self.deltas.is_empty() && self.refusal().is_none() {
             self.base.certificate(tree)
         } else {
             false
@@ -1560,6 +1583,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn row(&self, task: Name) -> Result<Option<LastRow>, LastError> {
+        self.require_valid()?;
         match self.index.row(task) {
             Some(RowOverride::Retired) => Ok(None),
             Some(RowOverride::Updated { row, .. }) => {
@@ -1570,8 +1594,10 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn reads(&self, task: Name) -> Option<Self::Reads<'_>> {
+        if self.refusal().is_some() { return None; }
         match self.index.row(task) {
             Some(RowOverride::Retired) => None,
+            Some(RowOverride::Updated { row, .. }) if row.flags.0 & Flags::UNMADE != 0 => None,
             Some(RowOverride::Updated { row, .. }) => {
                 Some(DeltaReads::Delta(row.reads.as_slice().iter()))
             }
@@ -1580,8 +1606,10 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn defines(&self, task: Name) -> Option<Self::Defines<'_>> {
+        if self.refusal().is_some() { return None; }
         match self.index.row(task) {
             Some(RowOverride::Retired) => None,
+            Some(RowOverride::Updated { row, .. }) if row.flags.0 & Flags::UNMADE != 0 => None,
             Some(RowOverride::Updated { row, .. }) => {
                 Some(DeltaDefines::Delta { of: task, inner: row.defines.as_slice().iter() })
             }
@@ -1605,6 +1633,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn read_of(&self, task: Name, cell: CellId) -> Result<ReadOf, LastError> {
+        self.require_valid()?;
         match self.index.row(task) {
             Some(RowOverride::Retired) => Ok(ReadOf { found: Found::NotRead, compared: 0 }),
             Some(RowOverride::Updated { row, .. }) => Ok(row.read_of(&cell)),
@@ -1613,6 +1642,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn batch_reads(&self, task: Name) -> Result<BatchReads<Self::Seen<'_>, Self::Reads<'_>>, LastError> {
+        self.require_valid()?;
         Ok(match self.index.row(task) {
             Some(RowOverride::Retired) => BatchReads::Missing,
             Some(RowOverride::Updated { row, .. }) => {
@@ -1632,6 +1662,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn row_exists_if_gen_reads(&self, task: Name) -> Result<Option<bool>, LastError> {
+        self.require_valid()?;
         if self.index.row(task).is_some() {
             return Ok(None);
         }
@@ -1639,6 +1670,9 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn content_eq(&self, cell: CellId, want: &ContentId) -> bool {
+        if self.refusal().is_some() {
+            return false;
+        }
         match self.index.cell(&cell) {
             Some(entry) => entry.digest == *want,
             None => self.base.content_eq(cell, want),
@@ -1646,6 +1680,9 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn digest(&self, cell: CellId) -> CellDigest {
+        if self.refusal().is_some() {
+            return CellDigest::ABSENT;
+        }
         match self.index.cell(&cell) {
             Some(entry) if entry.digest == ABSENT => CellDigest::ABSENT,
             Some(entry) => CellDigest::of(&entry.digest),
@@ -1654,6 +1691,9 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn content(&self, cell: CellId) -> ContentId {
+        if self.refusal().is_some() {
+            return ABSENT;
+        }
         match self.index.cell(&cell) {
             Some(entry) => entry.digest,
             None => self.base.content(cell),
@@ -1661,6 +1701,9 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn moved(&self, cell: CellId) -> Serial {
+        if self.refusal().is_some() {
+            return Serial(u64::MAX);
+        }
         let moved = match self.index.cell(&cell) {
             Some(entry) => entry.moved,
             None => self.base.moved(cell),
@@ -1671,8 +1714,10 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn seen(&self, task: Name) -> Option<Self::Seen<'_>> {
+        if self.refusal().is_some() { return None; }
         match self.index.row(task) {
             Some(RowOverride::Retired) => None,
+            Some(RowOverride::Updated { row, .. }) if row.flags.0 & Flags::UNMADE != 0 => None,
             Some(RowOverride::Updated { row, .. }) => {
                 Some(DeltaSeen::Delta(row.reads.as_slice().iter()))
             }
@@ -1681,6 +1726,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn readers(&self, cell: CellId) -> Result<CapVec<Name>, LastError> using alloc: Alloc<'_> {
+        self.require_valid()?;
         let mut base_readers = guard_column(self.base.readers(cell)?, alloc);
         // Replaced rows are reinserted from the new read sets below.
         base_readers.retain_mut(|reader| self.index.row(*reader).is_none());
@@ -1690,6 +1736,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn reader_bloom(&self, cell: CellId, task: Name) -> Option<ModBloom> {
+        if self.refusal().is_some() { return None; }
         match self.index.reader_edit(&cell, task) {
             Some(edge) if !edge.added => None,
             Some(edge) => edge.bloom,
@@ -1699,6 +1746,9 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn for_each_reader_bloom(&self, cell: CellId, tasks: &[Name], mut visit: impl FnMut(usize, ModBloom)) {
+        if self.refusal().is_some() {
+            return;
+        }
         let edits = self.index.reader_edits_for(&cell);
         if edits.is_empty() && self.index.rows.is_empty() {
             self.base.for_each_reader_bloom(cell, tasks, visit);
@@ -1723,6 +1773,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn file_tasks(&self, file: Name) -> Result<CapVec<Name>, LastError> using alloc: Alloc<'_> {
+        self.require_valid()?;
         let base_tasks = guard_column(self.base.file_tasks(file)?, alloc);
         if self.index.rows.is_empty() {
             return Ok(LinearGuard::dismiss(base_tasks));
@@ -1747,9 +1798,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn owed(&self) -> Result<CapVec<Planned>, LastError> using alloc: Alloc<'_> {
-        if let Some(error) = self.refusal() {
-            return Err(error);
-        }
+        self.require_valid()?;
         let base_owed = guard_column(self.base.owed()?, alloc);
         if self.index.rows.is_empty() {
             return Ok(LinearGuard::dismiss(base_owed));
@@ -1771,6 +1820,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn owed_cells(&self) -> Result<CapVec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
+        self.require_valid()?;
         let base_owed = guard_column(self.base.owed_cells()?, alloc);
         if self.index.owed_cells.is_empty() && self.index.cells.is_empty() {
             return Ok(LinearGuard::dismiss(base_owed));
@@ -1797,6 +1847,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn with_findings(&self) -> Result<CapVec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
+        self.require_valid()?;
         let base_findings = guard_column(self.base.with_findings()?, alloc);
         if self.index.rows.is_empty() {
             return Ok(LinearGuard::dismiss(base_findings));
@@ -1828,6 +1879,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
 
 fn fold_chain_with_edit(
     deltas: &[DeltaRecord],
+    parent_digest: [u8; 32],
     incoming: DeltaEdit,
     alloc: Alloc<'_>,
 ) -> Result<FoldedDelta, DeltaCodecError> {
@@ -1962,6 +2014,7 @@ fn fold_chain_with_edit(
         reader_edits.as_slice(), owed_cell_edits.as_slice(),
     )?;
     Ok(FoldedDelta {
+        parent_digest,
         serial,
         retired_row_ids: LinearGuard::dismiss(retired_row_ids),
         updated_rows: LinearGuard::dismiss(updated_rows),
@@ -2006,12 +2059,32 @@ fn sort_delta_rows_by_name(rows: &mut CapVec<DeltaRow>, alloc: Alloc<'_>) -> Res
     Ok(())
 }
 
+// Folding discards older stamps, so reject contradictions before they can
+// disappear into a new base. A carry must preserve the previous value.
+fn validate_cell_history(history: &[DeltaRecord], cells: &[DeltaCell]) -> Result<(), DeltaCodecError> {
+    let Some(head) = history.last() else { return Ok(()) };
+    for cell in cells {
+        if cell.moved <= head.fields().serial {
+            let prior = history.iter().rev().find_map(|older| {
+                find_entry(older.fields().cell_updates.as_slice(), &cell.cell, |c| c.cell)
+            });
+            if matches!(prior, Some(old) if old.moved > cell.moved || old.digest != cell.digest) {
+                return Err(DeltaCodecError::UnsortedOrDuplicate { what: "stale cell generation" });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_generations(
     serial: Serial,
     rows: &[DeltaRow],
     cells: &[DeltaCell],
     owed: &[DeltaOwedCellEdit],
 ) -> Result<(), DeltaCodecError> {
+    if serial == Serial(0) {
+        return Err(DeltaCodecError::UnsortedOrDuplicate { what: "chain serials" });
+    }
     if rows.iter().any(|row| row.serial > serial) {
         return Err(DeltaCodecError::UnsortedOrDuplicate { what: "row serial after request" });
     }
@@ -2415,6 +2488,12 @@ mod tests {
         assert!(matches!(view.refusal(), Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
             section: "BED8 missing cell tombstone", ..
         }))));
+        let id = CellId { of: name, cell: test_cell(0) };
+        assert_eq!(view.row(name).err(), view.refusal());
+        assert_eq!(view.read_of(name, id).err(), view.refusal());
+        assert!(!view.content_eq(id, &base.cell(&id)));
+        assert_eq!(view.content(id), ABSENT);
+        assert_eq!(view.stands(name), None);
         let tail = LinearGuard::new(
             DeltaAnswerView::open(&base, &journal.deltas()[1..], alloc).expect("allocate delta view"),
             |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc),
@@ -2422,6 +2501,71 @@ mod tests {
         assert!(matches!(tail.refusal(), Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
             section: "BED8 chain linkage", ..
         }))));
+        assert_eq!(tail.row(name).err(), tail.refusal());
+    }
+
+    #[test]
+    fn bed8_unmade_plan_has_no_standing_row() -> Result<(), DeltaCodecError> {
+        let h = heap();
+        let alloc = h.alloc();
+        let base = build_base_answer(32, h.shared());
+        let mut journal = LinearGuard::new(DeltaJournal::new([1; 32], 32, 4096), |j: DeltaJournal| j.drop_with(alloc));
+        let name = test_name("unmade", 0);
+        let mut edit = DeltaEdit::new(Serial(11));
+        let row = DeltaRow::build(name, Key::default(), ABSENT, Serial(11), Phase::new(Stage::Bodies, 0),
+            test_file(0), ContentId([2; 32]), Flags(Flags::UNMADE | Flags::OWED), 0, &[], &[], alloc)?;
+        with alloc = alloc { edit.updated_rows.push(row); }
+        journal.commit_delta(edit, alloc)?.drop_with(alloc);
+        let view = LinearGuard::new(journal.view(&base, alloc)?, |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc));
+        assert_eq!(view.refusal(), None);
+        assert!(view.row(name).expect("plan").is_some());
+        assert!(view.reads(name).is_none());
+        assert!(view.defines(name).is_none());
+        assert!(view.seen(name).is_none());
+        assert_eq!(view.stands(name), None);
+        Ok(())
+    }
+
+    #[test]
+    fn bed8_torn_or_refused_append_keeps_previous_head() -> Result<(), DeltaCodecError> {
+        let fail = blaze_own::testing::FailAt::never(heap().alloc());
+        let erased = blaze_own::Erased::new(&fail);
+        let alloc = erased.handle();
+        let mut journal = LinearGuard::new(DeltaJournal::new([1; 32], 32, 4096), |j: DeltaJournal| j.drop_with(alloc));
+        let mut source = LinearGuard::new(DeltaJournal::new([1; 32], 32, 4096), |j: DeltaJournal| j.drop_with(alloc));
+        let result = LinearGuard::new(source.commit_delta(DeltaEdit::new(Serial(11)), alloc)?,
+            |outcome: DeltaCommitOutcome| outcome.drop_with(alloc));
+        let DeltaCommitOutcome::Delta { encoded, .. } = &*result else { panic!("expected delta") };
+        for end in 0..encoded.len() {
+            match DeltaRecord::decode(&encoded.as_slice()[..end], alloc) {
+                Err(DeltaCodecError::Truncated { .. }) => {}
+                Err(error) => return Err(error),
+                Ok(record) => {
+                    record.drop_with(alloc);
+                    panic!("accepted torn delta");
+                }
+            }
+        }
+        let record = DeltaRecord::decode(encoded.as_slice(), alloc)?;
+        let mut zero = [0u8; HEADER_BYTES + CHECKSUM_BYTES];
+        zero.copy_from_slice(encoded.as_slice());
+        zero[8..16].copy_from_slice(&0u64.to_le_bytes());
+        let checksum = ContentId::of(DELTA_CHECKSUM_DOMAIN, &zero[..HEADER_BYTES]);
+        zero[HEADER_BYTES..].copy_from_slice(&checksum.0);
+        match DeltaRecord::decode(&zero, alloc) {
+            Ok(bad) => {
+                bad.drop_with(alloc);
+                panic!("accepted reserved request generation");
+            }
+            Err(error) => assert_eq!(error, DeltaCodecError::UnsortedOrDuplicate { what: "chain serials" }),
+        }
+        fail.fail_at(fail.seen());
+        assert!(matches!(journal.push_verified_delta(record, alloc), Err(DeltaCodecError::Allocation(_))));
+        assert_eq!(journal.head_digest(), [1; 32]);
+        assert_eq!(journal.delta_depth(), 0);
+        journal.push_verified_delta(DeltaRecord::decode(encoded.as_slice(), alloc)?, alloc)?;
+        assert_eq!(journal.head_digest(), source.head_digest());
+        Ok(())
     }
 
     /// Rule-23 causal test:
@@ -2661,6 +2805,25 @@ mod tests {
         }
         assert_eq!(journal.delta_depth(), MAX_DELTA_DEPTH);
 
+        // A stale edit must not erase a newer cell movement during compaction.
+        let tip = journal.head_digest();
+        let mut stale = DeltaEdit::new(Serial(19));
+        with alloc = alloc {
+            stale.cell_updates.push(DeltaCell {
+                cell: CellId { of: test_name("base_row", 10), cell: test_cell(10) },
+                digest: ABSENT,
+                moved: Serial(11),
+            });
+        }
+        match journal.commit_delta(stale, alloc) {
+            Ok(outcome) => {
+                outcome.drop_with(alloc);
+                panic!("accepted backdated change");
+            }
+            Err(error) => assert_eq!(error, DeltaCodecError::UnsortedOrDuplicate { what: "stale cell generation" }),
+        }
+        assert_eq!(journal.head_digest(), tip);
+
         // Next edit at delta_depth == 8 MUST trigger automatic full rollup with all accumulated edits.
         let mut ninth = DeltaEdit::new(Serial(19));
         let ninth_name = test_name("base_row", 200);
@@ -2717,8 +2880,23 @@ mod tests {
 
         // Applying full rollup resets delta depth to 0 cleanly.
         let new_base = ContentId::of("bep9 rolled-up root", b"v2").0;
-        journal.record_full_rollup(new_base, BASE_ROWS_USIZE - 2, BASE_BYTES, alloc);
+        let DeltaCommitOutcome::RequiresFullRollup { folded, .. } = &*rollup else { panic!("expected fold") };
+        journal.record_full_rollup(folded, new_base, BASE_ROWS_USIZE - 2, BASE_BYTES, alloc).expect("confirm fold");
+        assert!(matches!(
+            journal.record_full_rollup(folded, [0; 32], 0, 0, alloc),
+            Err(DeltaCodecError::ChainParentMismatch { .. })
+        ));
         assert_eq!(journal.delta_depth(), 0);
+        assert_eq!(journal.head_digest(), new_base);
+        for serial in [Serial(18), Serial(19)] {
+            match journal.commit_delta(DeltaEdit::new(serial), alloc) {
+                Ok(outcome) => {
+                    outcome.drop_with(alloc);
+                    panic!("accepted stale generation");
+                }
+                Err(error) => assert_eq!(error, DeltaCodecError::UnsortedOrDuplicate { what: "chain serials" }),
+            }
+        }
         assert_eq!(journal.head_digest(), new_base);
     }
 }

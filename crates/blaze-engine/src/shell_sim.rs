@@ -873,8 +873,12 @@ impl TaskKind<'static> for Outlines<'_> {
     }
 }
 
-/// One request of the outline stage: `changed` replanned from `texts`, on two threads.
-fn outline_request(texts: &[(Name, &str)], changed: &[Name], last: Answer<'static>) -> Finished<'static> {
+fn outline_drive(
+    texts: &[(Name, &str)],
+    changed: &[Name],
+    last: Answer<'static>,
+    pool: &mut impl Pool<'static, Cx = ()>,
+) -> Result<Drove<'static, Everything>, Error<'static>> {
     let kind = Outlines { texts };
     let list: [&dyn TaskKind<'static>; 1] = [&kind];
     let kinds = match Kinds::new(&list) {
@@ -902,8 +906,13 @@ fn outline_request(texts: &[(Name, &str)], changed: &[Name], last: Answer<'stati
         Ok(ready) => ready,
         Err(error) => panic!("the core refused: {error}"),
     };
+    shell::drive(ready, &kinds, pool, alloc())
+}
+
+/// One request of the outline stage: `changed` replanned from `texts`, on two threads.
+fn outline_request(texts: &[(Name, &str)], changed: &[Name], last: Answer<'static>) -> Finished<'static> {
     let mut pool = ThreadPool { threads: 2, epoch: Instant::now() };
-    let drove = match shell::drive(ready, &kinds, &mut pool, alloc()) {
+    let drove = match outline_drive(texts, changed, last, &mut pool) {
         Ok(drove) => drove,
         Err(error) => panic!("the shell stopped: {error}"),
     };
@@ -915,6 +924,46 @@ fn outline_request(texts: &[(Name, &str)], changed: &[Name], last: Answer<'stati
     match drove.quiet.finish() {
         Ok(finished) => finished,
         Err(error) => panic!("the finish refused: {error}"),
+    }
+}
+
+#[test]
+fn interrupted_and_tied_completions_respect_worker_stamps() {
+    struct Batch {
+        later_start: Name,
+        end: Option<Time>,
+    }
+
+    impl Pool<'static> for Batch {
+        type Cx = ();
+
+        fn now(&self) -> Time {
+            Time(0)
+        }
+
+        fn run(&mut self, jobs: &mut [Job<'static>], _until: Time, work: &(dyn Fn(&(), &mut Job<'static>) + Sync)) {
+            for job in jobs.iter_mut().rev() {
+                work(&(), job);
+                if let Some(end) = self.end {
+                    job.timed(Time(u64::from(job.task().planned.name == self.later_start)), end);
+                }
+            }
+        }
+    }
+
+    let a = Name::new(Kind::FileItems, ContentId([1; 32]));
+    let b = Name::new(Kind::FileItems, ContentId([2; 32]));
+    let mut pool = Batch { later_start: a, end: None };
+    for end in [None, Some(Time(0))] {
+        pool.end = end;
+        let result = outline_drive(&[(a, "a"), (b, "b")], &[a, b], Answer::new_in(alloc()), &mut pool);
+        assert!(matches!(result, Err(Error::Unrun { name }) if name == a));
+    }
+    pool.end = Some(Time(2));
+    for later in [a, b] {
+        pool.later_start = later;
+        let result = outline_drive(&[(a, "a;a"), (b, "b;b")], &[a, b], Answer::new_in(alloc()), &mut pool);
+        assert!(matches!(result, Err(Error::Refused { name, refusal: Refusal::DefinedTwice { .. } }) if name == a));
     }
 }
 

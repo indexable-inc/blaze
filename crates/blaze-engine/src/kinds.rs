@@ -545,7 +545,10 @@ impl<'r, 'a> Recorded<'r, 'a> {
             }
             if self.source.digest(id) != *digest {
                 let refusal = Refusal::ReadTwoDigests { name: self.reader, read: *id };
-                self.log.borrow_mut().refusal.get_or_insert(refusal);
+                let mut log = self.log.borrow_mut();
+                if matches!(log.refusal, None | Some(Refusal::ReadsTaken { .. })) {
+                    log.refusal = Some(refusal);
+                }
                 return Err(refusal);
             }
         }
@@ -563,6 +566,9 @@ impl<'r, 'a> Recorded<'r, 'a> {
     fn refuse(&self, id: &CellId) -> NotYet {
         let mut guard = self.log.borrow_mut();
         let log = &mut *guard;
+        if matches!(log.refusal, Some(Refusal::ReadsTaken { .. })) {
+            log.refusal = Some(Refusal::ResultAfterRefusal { name: self.reader, read: *id });
+        }
         if let Some(needs) = log.refused.as_mut() {
             match needs.add(*id) {
                 Ok(()) => {}
@@ -593,10 +599,22 @@ impl<'r, 'a> Recorded<'r, 'a> {
         Ok(())
     }
 
-    /// Allocation failure must stop even a kind that returns early without taking its reads.
+    /// A kind may still have used the host after taking the result's list.
+    /// Check the log again at the point where the shell accepts its outcome.
     pub(crate) fn finish_run(&self, ran: Ran<'a>) -> Ran<'a> {
-        if let Some(refusal @ Refusal::Allocation { .. }) = self.log.borrow().refusal {
+        let log = self.log.borrow();
+        if let Some(refusal @ Refusal::Allocation { .. }) = log.refusal {
             return Ran::Failed(refusal);
+        }
+        if matches!(ran, Ran::Done(_)) {
+            if let Some(needs) = log.refused.as_ref() {
+                return Ran::Failed(Refusal::ResultAfterRefusal { name: self.reader, read: needs.first() });
+            }
+            match log.refusal {
+                Some(Refusal::ReadsTaken { .. }) | None if log.reads.is_empty() => {}
+                Some(refusal) => return Ran::Failed(refusal),
+                None => return Ran::Failed(Refusal::ReadsTaken { name: self.reader }),
+            }
         }
         ran
     }
@@ -805,6 +823,32 @@ impl<'k, 'a, C: ?Sized> Kinds<'k, 'a, C> {
 #[cfg(test)]
 mod stage_order_tests {
     use super::*;
+
+    #[test]
+    fn finished_result_cannot_omit_a_late_read_or_refusal() {
+        struct Late(bool);
+        impl Source for Late {
+            fn digest(&self, _: &CellId) -> ContentId { ContentId([1; 32]) }
+            fn is_final(&self, _: Name, _: Name) -> bool { self.0 }
+            fn hit(&self, _: Name, _: Key) -> Option<RowFacts> { None }
+            fn row(&self, _: Name) -> Option<RowFacts> { None }
+        }
+        let name = Name::units();
+        let read = CellId { of: Name::new(Kind::Signature, ContentId([3; 32])), cell: ROW_CELL };
+        for source in [Late(false), Late(true)] {
+            let host = Recorded::new(&source, name, crate::sim::alloc());
+            let reads = host.reads().expect("initial list");
+            let result = Outcome::failed(ContentId([2; 32]), Failure::ByReads, reads);
+            assert_eq!(host.cell(&read).is_ok(), source.0);
+            let _ = host.need();
+            let expected = if source.0 {
+                Refusal::ReadsTaken { name }
+            } else {
+                Refusal::ResultAfterRefusal { name, read }
+            };
+            assert_eq!(host.finish_run(Ran::Done(result)), Ran::Failed(expected));
+        }
+    }
 
     #[test]
     fn placed_conflicts_and_consumed_logs_cannot_certify_empty_reads() {

@@ -1046,6 +1046,45 @@ fn direct(
     engine.finish()
 }
 
+#[test]
+fn unedited_out_of_scope_row_requires_current_key_and_reads() {
+    struct Held;
+    impl Scope for Held {
+        fn runs(&self, _: &Planned) -> bool {
+            false
+        }
+    }
+    let mut plan = switch_plan(false, 0);
+    let mut reader = plan.pop().expect("body");
+    reader.file = outline(1);
+    let files = [(outline(0), plan.as_slice()), (reader.file, core::slice::from_ref(&reader))];
+    for (removed, changed_tool) in [(false, false), (true, false), (false, true)] {
+        let last = direct(Answer::new_in(alloc()), &files, Plant::None, Pools::One,
+            &|view, task, buffer| switch_work(false, 0, view, task, buffer)).expect("initial answer");
+        let tool = if changed_tool { Tool(ContentId([8; 32])) } else { TOOL };
+        let tools = crate::Tools([tool; key::KINDS]);
+        let deletion: [(Name, &[Planned]); 1] = [(outline(0), &[])];
+        let edit = Edit { files: if removed { &deletion } else { &[] } };
+        let engine = Engine::new_in(tools, last.answer, &edit, Held, Plant::None, alloc()).expect("held reader");
+        assert_eq!(engine.stands_or_absent(reader.name), Ok(!removed && !changed_tool));
+    }
+}
+
+#[test]
+fn refused_view_cannot_hit_a_matching_row() {
+    let plan = switch_plan(false, 0);
+    let files = [(outline(0), plan.as_slice())];
+    let last = direct(Answer::new_in(alloc()), &files, Plant::None, Pools::One,
+        &|view, task, buffer| switch_work(false, 0, view, task, buffer)).expect("initial answer");
+    let name = body(2);
+    let key = last.answer.rows.get(&name).expect("reader").key;
+    let overlay = crate::Overlay::new_in(last.answer, Gen(2), Plant::None, alloc()).expect("overlay");
+    let view = View::from_overlay(&overlay);
+    assert!(view.hit(name, key).is_some());
+    overlay.refuse();
+    assert!(view.hit(name, key).is_none());
+}
+
 /// The switch world in A, then edited to B (the switch moves and `head(1)`, the second read's
 /// definer, leaves the plan): `body(2)` is entered for its first read, the walk looks up that
 /// read alone, and its rows keep the reads in read order.
@@ -1186,6 +1225,37 @@ fn growing_a_passed_phase_is_refused() {
     let in_time = [Planned { name: body(7), phase: Phase::new(Stage::Bodies, 0), source: d("sim engine in time", &[]), file: head(1) }];
     let twice = attempt(&in_time, true);
     assert!(matches!(twice, Err(EngineError::GrownTwice { by }) if by == head(1)), "a second growth: {twice:?}");
+}
+
+#[test]
+fn discovered_and_grown_tasks_cannot_steal_an_edited_member() {
+    let plan = switch_plan(true, 0);
+    let files = [(outline(0), plan.as_slice())];
+    let tools = crate::Tools([TOOL; key::KINDS]);
+    let mut engine = Engine::new_in(tools, Answer::new_in(alloc()), &Edit { files: &files },
+        Everything, Plant::None, alloc()).expect("plan");
+    let mut buffers = [Buffer::new_in(alloc())];
+    drive_growing(&mut engine, &mut Pools::One, &mut buffers,
+        &|_, view, task, buffer| switch_work(true, 0, view, task, buffer), &mut |engine| {
+            if engine.merged().contains(&head(1)) {
+                let name = body(2);
+                let stolen = Planned { name, phase: Phase::new(Stage::Bodies, 0), source: switch_digest(true), file: head(1) };
+                assert_eq!(engine.grow(head(1), &[stolen]), Err(EngineError::TwoValues { name }));
+                let file = outline(1);
+                let own = Planned { name: file, file, source: switch_digest(false), phase: Phase::new(Stage::Outlines, 0) };
+                let done = Done {
+                    name: file, key: tools.key(file, &own.source), out: own.source,
+                    defines: Vec::new_in(alloc()), reads: Vec::new_in(alloc()), findings: 0, failed: false,
+                };
+                assert_eq!(engine.plan_file(file, Some(done), &[own, Planned { file, ..stolen }]),
+                    Err(EngineError::TwoValues { name }));
+            }
+            Ok(())
+        }).expect("original plan still runs");
+    let answer = engine.finish().expect("finish").answer;
+    assert_eq!(answer.rows.get(&body(2)).map(|row| row.file), Some(outline(0)));
+    assert!(!answer.by_file.contains_key(&outline(1)));
+    assert!(!answer.by_file.contains_key(&head(1)));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The byte form of the drive's own records: little-endian fixed-width fields, lengths before
 //! lists, written once and read in place. Deterministic: no field holds the machine, a time or a
-//! map's order (rule 25); every list is sorted by its writer.
+//! map's order (rule 25). Shape names and cell keys are sorted. Other lists retain task order.
 
 use core::fmt;
 
@@ -23,7 +23,7 @@ pub struct WireError {
 pub enum WireWhy {
     /// Fewer bytes than the field needs.
     Short,
-    /// The first four bytes are not this form's.
+    /// A record identifier disagrees with its contents (magic or file path identity).
     Magic,
     /// A byte that is no task kind.
     Kind(u8),
@@ -35,7 +35,7 @@ pub enum WireWhy {
     Count(u32),
     /// Bytes after the record's end.
     Trailing,
-    /// A list its writer sorts that is not sorted.
+    /// A key list is not strictly increasing, or a range ends before its start.
     Unsorted,
     /// Text that is not UTF-8.
     Utf8,

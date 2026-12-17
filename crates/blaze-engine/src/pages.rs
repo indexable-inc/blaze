@@ -70,8 +70,8 @@
 //! mismatch is [`PagesError::Digest`]. A fetched record keeps its own check at its fetch.
 //!
 //! The structure is covered by the same proof: the writer puts each entry's start in the page's
-//! head, so [`VerifiedPage::open`] checks the head alone (form, bits, index, that the start table
-//! fits and ends at the page's length) and walks nothing. [`VerifiedPage::open_whole`] walks
+//! head. [`VerifiedPage::open`] checks the head, entry spans, dictionaries and columns used
+//! by infallible iterators. [`VerifiedPage::open_whole`] walks
 //! every entry (each count, kind byte, order, page membership, and each start against the walk)
 //! for an explicit verify and for [`decode`]'s exhaustive read. A refusal names the page and the
 //! section (rule 19); the caller reports it and answers fresh (rule 3: a stated path, never a
@@ -435,7 +435,18 @@ pub struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
+    fn validate_audit(&self) -> Result<(), PagesError> {
+        if let Some(Err(error)) = &self.answer.read_audit {
+            if let crate::LastError::Pages(error) = error {
+                return Err(*error);
+            }
+            return Err(PagesError::Base { serial: self.answer.serial });
+        }
+        Ok(())
+    }
+
     fn whole_answer(&self) -> Result<&Answer<'a>, PagesError> {
+        self.validate_audit()?;
         if self.answer.work().is_some() || self.answer.stored().is_some() {
             return Err(PagesError::Base { serial: self.answer.serial });
         }
@@ -1034,9 +1045,7 @@ struct PageEncodeJob<'k, 'm, 't> {
     /// so every already-sorted section is already in exact ascending `TaskId` / `CellNo` order.
     tasks_monotonic: bool,
     last_flat_key: Option<Key>,
-    all_rows: &'k SMap<'m, Name, Row<'m>>,
-    all_owed_tasks: &'k SMap<'m, Name, Planned>,
-    reader_blooms: &'k SMap<'m, (CellId, Name), ModBloom>,
+    answer: &'k Answer<'m>,
     row_blooms_by_reader: &'k [(Name, CellId, ModBloom)],
     rows: &'k [(&'k Name, &'k Row<'m>)],
     cells: &'k [(&'k CellId, &'k (ContentId, Gen))],
@@ -1130,6 +1139,42 @@ impl WholePageJob<'_, '_, '_> {
     }
 }
 
+// A read of an absent cell still needs a wakeup if the cell appears later.
+fn validate_readers(answer: &Answer<'_>, name: Name, row: &Row<'_>, bits: u8) -> Result<(), PagesError> {
+    for (id, _) in row.reads.iter() {
+        if !answer.readers.get(id).is_some_and(|names| names.binary_search(&name).is_ok()) {
+            return Err(PagesError::Total { page: readers_page_of(id, bits), field: "missing reverse edge" });
+        }
+    }
+    Ok(())
+}
+
+// Whole encodes and exhaustive restores derive the standing plan from
+// exactly the same row facts, in Name order even on compact pages.
+fn append_file_plan(
+    answer: &Answer<'_>,
+    file: Name,
+    names: &[Name],
+    page: u32,
+    bytes: &mut CapVec<u8>,
+) -> Result<Option<ContentId>, PagesError> using alloc: Alloc<'_> {
+    let count = PagesError::wire_u32(page, "file members", names.len())?;
+    let size = PagesError::Total { page, field: "file members" };
+    let additional = names.len().checked_mul(FILE_MEMBER).and_then(|n| n.checked_add(NAME + 4)).ok_or(size)?;
+    bytes.try_reserve(additional).map_err(|why| PagesError::allocation(page, "file plan", why))?;
+    let start = bytes.len();
+    put_flat_name(bytes, file);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    let mut standing = true;
+    for &name in names {
+        let claim = answer.rows.get(&name).and_then(|row| changes::claim(row, file, answer.owed_tasks.contains_key(&name)));
+        standing &= claim.is_some();
+        changes::put_member(bytes, name, claim);
+    }
+    let flat = bytes.get(start..).ok_or(size)?;
+    Ok(standing.then(|| changes::file_digest(flat)))
+}
+
 impl PageEncodeJob<'_, '_, '_> {
     fn run_in_with_crc<'a, C: Fn(&[u8; 32], &[u8]) -> u32>(
         &self,
@@ -1137,6 +1182,42 @@ impl PageEncodeJob<'_, '_, '_> {
         crc_fn: Option<C>,
     ) -> Result<PageBuiltOut<'a>, PagesError> using alloc: Alloc<'_> {
         let is_compact = (self.page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
+        let serial = self.answer.serial;
+        if self.rows.iter().any(|&(_, row)| row.serial > serial)
+            || self.cells.iter().any(|&(_, &(_, moved))| moved > serial)
+            || self.owed_cells.iter().any(|&(_, &moved)| moved > serial)
+            || self.causes.iter().any(|&(_, &(at, _))| at > serial)
+        {
+            return Err(PagesError::Total { page: self.index, field: "future generation" });
+        }
+        if self.owed_tasks.iter().any(|&(&name, plan)| name != plan.name) {
+            return Err(PagesError::Total { page: self.index, field: "owed task name" });
+        }
+        for &(&name, row) in self.rows {
+            validate_readers(self.answer, name, row, self.bits)?;
+            // Compact rows discard observed digests. Never replace a stale
+            // observation with a generation that would certify it on reopen.
+            if is_compact && !self.answer.owed_tasks.contains_key(&name) {
+                for (id, seen) in row.reads.iter() {
+                    let (value, at) = self.answer.cells.get(id).copied().unwrap_or((blaze_drive::key::ABSENT, Gen(0)));
+                    if *seen != value && at <= row.serial && !self.answer.owed_cells.contains_key(id) {
+                        return Err(PagesError::Total { page: self.index, field: "stale compact observation" });
+                    }
+                }
+            }
+            for &(cell, digest) in row.defines.iter() {
+                let id = CellId { of: name, cell };
+                match self.answer.cells.get(&id) {
+                    Some(&(value, _)) if value != digest => {
+                        return Err(PagesError::Total { page: self.index, field: "cell definition digest" });
+                    }
+                    None if digest != blaze_drive::key::ABSENT && self.answer.readers.get(&id).is_some() => {
+                        return Err(PagesError::Total { page: self.index, field: "missing cell generation" });
+                    }
+                    Some(_) | None => {}
+                }
+            }
+        }
         let row_blooms = if self.row_blooms_by_reader.is_empty() {
             bep7::RowBlooms::None
         } else {
@@ -1158,40 +1239,14 @@ impl PageEncodeJob<'_, '_, '_> {
             .and_then(|head| head.checked_add(total_file_members.checked_mul(FILE_MEMBER)?))
             .filter(|&n| isize::try_from(n).is_ok()).ok_or(too_large)?;
         let mut file_digests = guarded_column(self.files.len(), out_alloc.local());
-        let mut files_arena = guarded_column(staging_len, alloc);
+        let mut files_arena = crate::last::try_guarded_column(staging_len, alloc)
+            .map_err(|why| PagesError::allocation(self.index, "file plan", why))?;
         let mut file_ranges = guarded_column(self.files.len(), alloc);
         for &(&file, names) in self.files {
             let start = files_arena.len();
-            files_arena.push(file.kind.wire_byte());
-            files_arena.extend_from_slice(&file.subject.0);
-            let count = PagesError::wire_u32(self.index, "file members", names.len())?;
-            files_arena.extend_from_slice(&count.to_le_bytes());
-            let mut standing = true;
-            for &name in names.iter() {
-                let claim = self
-                    .all_rows
-                    .get(&name)
-                    .and_then(|row| changes::claim(row, file, self.all_owed_tasks.contains_key(&name)));
-                standing &= claim.is_some();
-                files_arena.push(name.kind.wire_byte());
-                files_arena.extend_from_slice(&name.subject.0);
-                match claim {
-                    Some(c) => {
-                        files_arena.push(1);
-                        files_arena.extend_from_slice(&c.key.0.0);
-                        files_arena.push(c.phase.stage.wire_byte());
-                        files_arena.extend_from_slice(&c.phase.wave.to_le_bytes());
-                        files_arena.extend_from_slice(&c.source.0);
-                    }
-                    None => {
-                        files_arena.push(0);
-                        files_arena.extend_from_slice(&[0u8; ID + 3 + ID]);
-                    }
-                }
-            }
+            let digest = append_file_plan(self.answer, file, names, self.index, &mut files_arena)?;
             let end = files_arena.len();
-            let flat = files_arena.get(start..end).ok_or(too_large)?;
-            with alloc = out_alloc.local() { file_digests.push((file, standing.then(|| changes::file_digest(flat)))) };
+            with alloc = out_alloc.local() { file_digests.push((file, digest)) };
             file_ranges.push((file, start, end));
         }
 
@@ -1200,14 +1255,14 @@ impl PageEncodeJob<'_, '_, '_> {
         // Uses ONE `BTreeMap::range` probe per cell instead of `O(|edges| log |blooms|)` point probes!
         let mut blooms_arena = guarded_column(0, alloc);
         let mut reader_bloom_ranges = guarded_column(self.readers.len(), alloc);
-        if self.reader_blooms.is_empty() {
+        if self.answer.reader_blooms.is_empty() {
             for _ in 0..self.readers.len() {
                 reader_bloom_ranges.push(None);
             }
         } else {
             let min_name = Name::new(Kind::Units, ContentId([0u8; 32]));
             for &(id, names) in self.readers {
-                let mut cell_blooms = self
+                let mut cell_blooms = self.answer
                     .reader_blooms
                     .range((*id, min_name)..)
                     .take_while(|&(&(cid, _), _)| cid == *id)
@@ -2474,7 +2529,7 @@ where
         }
     }
 
-    let mut staged = tasks.edit();
+    let mut staged = tasks.edit()?;
     let tasks_monotonic = intern_from_collected(&mut staged, names, cells, extras, alloc)?;
     let out = encode_after_parts(
         kept,
@@ -2814,9 +2869,7 @@ where
                     tasks,
                     tasks_monotonic,
                     last_flat_key,
-                    all_rows: &answer.rows,
-                    all_owed_tasks: &answer.owed_tasks,
-                    reader_blooms: &answer.reader_blooms,
+                    answer,
                     row_blooms_by_reader: row_blooms_by_reader.as_slice(),
                     rows,
                     cells,
@@ -2906,13 +2959,15 @@ where
             if unchanged || old_shard_key == Key::default() {
                 with alloc = alloc.local() { old_shards.push(None) };
             } else {
-                // Old shards are optional here. Without an authenticated comparison,
-                // emit every rebuilt page in this shard and omit the delta proof.
-                match requested(get_radix(old_shard_key), old_shard_key, ROOT_PAGE)
-                    .and_then(|sealed| decode_radix_shard(sealed, shard_u32, bits, alloc))
-                {
-                    Ok(shard) => with alloc = alloc.local() { old_shards.push(Some(shard)) },
-                    Err(_) => {
+                // Serial callers need no old shard. A supplied record, however,
+                // must authenticate before it can inform the delta proof.
+                match get_radix(old_shard_key) {
+                    Some(record) => {
+                        let sealed = requested(Some(record), old_shard_key, ROOT_PAGE)?;
+                        let shard = decode_radix_shard(sealed, shard_u32, bits, alloc)?;
+                        with alloc = alloc.local() { old_shards.push(Some(shard)) };
+                    }
+                    None => {
                         all_old_shards_known = false;
                         with alloc = alloc.local() { old_shards.push(None) };
                     }
@@ -3091,7 +3146,8 @@ pub fn decode_radix_shard<'a>(sealed: Sealed<'_>, shard: u32, bits: u8, alloc: S
             PagesError::Trailing { page: ROOT_PAGE, at: bep7::sat_u32(RADIX_SHARD_BYTES) }
         });
     }
-    let mut keys = blaze_own::Box::new_in([Key::default(); RADIX_LEAF_PAGES], alloc);
+    let mut keys = blaze_own::Box::try_new_in([Key::default(); RADIX_LEAF_PAGES], alloc)
+        .map_err(|r| PagesError::allocation(ROOT_PAGE, "radix keys", r.why))?;
     for slot in keys.iter_mut() {
         *slot = Key(r.id()?);
     }
@@ -3138,11 +3194,19 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
             return Err(PagesError::Count { page: ROOT_PAGE, count: bep7::sat_u32(task_chunk_count) });
         }
     }
-    let mut task_chunks = Vec::with_capacity_in(task_chunk_count.min(4096), alloc);
-    for _ in 0..task_chunk_count {
-        task_chunks.push(Key(r.id()?));
+    if compact && live_pages != 0 && task_chunk_count == 0 {
+        return Err(PagesError::Count { page: ROOT_PAGE, count: 0 });
     }
-    if !is_radix {
+    let mut task_chunks = Vec::try_with_capacity_in(task_chunk_count.min(4096), alloc)
+        .map_err(|why| PagesError::allocation(ROOT_PAGE, "task chunk keys", why))?;
+    for _ in 0..task_chunk_count {
+        let key = Key(r.id()?);
+        if key == Key::default() {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "task chunk key" });
+        }
+        task_chunks.try_push(key).map_err(|r| PagesError::allocation(ROOT_PAGE, "task chunk keys", r.why))?;
+    }
+    let root = if !is_radix {
         if bits > RADIX_FLAT_MAX_BITS {
             return Err(PagesError::Tag { page: ROOT_PAGE, at: 21, byte: flags });
         }
@@ -3153,7 +3217,8 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
                 count: u32::try_from(count).unwrap_or(u32::MAX),
             });
         }
-        let mut pages = Vec::with_capacity_in(count, alloc);
+        let mut pages = Vec::try_with_capacity_in(count, alloc)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "page keys", why))?;
         let mut nonzero = 0u32;
         for _ in 0..count {
             let key = Key(r.id()?);
@@ -3165,7 +3230,7 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
         if live_pages != nonzero {
             return Err(PagesError::Count { page: ROOT_PAGE, count: live_pages });
         }
-        changes::read_flat_directory(r, serial, bits, total, live_pages, outlines, compact, task_chunks, pages, alloc)
+        changes::read_flat_directory(r, serial, bits, total, live_pages, outlines, compact, task_chunks, pages, alloc)?
     } else {
         if bits <= RADIX_FLAT_MAX_BITS {
             return Err(PagesError::Tag { page: ROOT_PAGE, at: 21, byte: flags });
@@ -3178,7 +3243,8 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
                 count: u32::try_from(shard_count).unwrap_or(u32::MAX),
             });
         }
-        let mut page_shards = Vec::with_capacity_in(shard_count, alloc);
+        let mut page_shards = Vec::try_with_capacity_in(shard_count, alloc)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "page shard keys", why))?;
         let mut nonempty_shards = 0u32;
         for _ in 0..shard_count {
             let key = Key(r.id()?);
@@ -3191,8 +3257,15 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
         if live_pages < nonempty_shards || live_pages > radix_cap {
             return Err(PagesError::Count { page: ROOT_PAGE, count: live_pages });
         }
-        changes::read_radix_directory(r, serial, bits, total, live_pages, outlines, compact, task_chunks, page_shards, get, alloc)
+        changes::read_radix_directory(r, serial, bits, total, live_pages, outlines, compact, task_chunks, page_shards, get, alloc)?
+    };
+    // Even a page with no entries needs its header and the terminal u32 offset.
+    // That offset must represent the entire page length.
+    let live = u64::from(live_pages);
+    if total < live * bep7::sat_u64(bep7::HEAD_V7 + bep7::IDX) || total > live * u64::from(u32::MAX) {
+        return Err(PagesError::Total { page: ROOT_PAGE, field: "page count or bytes" });
     }
+    Ok(root)
 }
 
 
@@ -3303,8 +3376,9 @@ pub fn decode_compact_at<'a, 'g>(
                 }
             }
         }
-        if force_owe {
-            kept.answer.owed_tasks.entry(name).or_insert_with(|| crate::RowFacts::of(row).planned(name));
+        if force_owe && !kept.answer.owed_tasks.contains_key(&name) {
+            let _ = kept.answer.owed_tasks.try_insert(name, crate::RowFacts::of(row).planned(name))
+                .map_err(|r| PagesError::allocation(content_page_of(name, root.bits), "owed task", r.why))?;
         }
     }
     Ok(kept)
@@ -3331,20 +3405,34 @@ fn restore_pages<'a, 'g>(
     root.validate_geometry()?;
     let mut kept = Kept::new_in(alloc);
     kept.answer.serial = root.serial;
-    kept.places.extend(root.places.iter().map(|(&file, &place)| (file, place)));
+    for (&file, &place) in root.places.iter() {
+        let _ = kept.places.try_insert(file, place)
+            .map_err(|r| PagesError::allocation(ROOT_PAGE, "file places", r.why))?;
+    }
     let mut reader_pairs = guarded_column(0, alloc.local());
+    // File pages can precede their rows. Keep only borrowed views until the
+    // rows are available to verify the claims used by lazy plan lookups.
+    let mut file_pages = BTreeMap::new_in(alloc);
     let mut live = 0u32;
     let mut bytes = 0u64;
     let mut restore = |index: u32, sealed: Sealed<'g>| -> Result<(), PagesError> {
         live += 1;
         bytes = bytes.checked_add(bep7::sat_u64(sealed.bytes().len()))
             .ok_or(PagesError::Total { page: index, field: "page byte count" })?;
+        let page = match tasks {
+            Some(table) => VerifiedPage::open_whole_compact(sealed, index, root.bits, table)?,
+            None => VerifiedPage::open_whole(sealed, index, root.bits)?,
+        };
+        page.validate_serial(root.serial)?;
         match tasks {
-            Some(table) => VerifiedPage::open_whole_compact(sealed, index, root.bits, table)?
-                .restore_compact(table, &mut kept, &mut reader_pairs, alloc),
-            None => VerifiedPage::open_whole(sealed, index, root.bits)?
-                .restore(&mut kept, &mut reader_pairs, alloc),
+            Some(table) => page.restore_compact(table, &mut kept, &mut reader_pairs, alloc),
+            None => page.restore(&mut kept, &mut reader_pairs, alloc),
+        }?;
+        if page.entries(FILES).next().is_some() {
+            let _ = file_pages.try_insert(index, page)
+                .map_err(|r| PagesError::allocation(index, "file pages", r.why))?;
         }
+        Ok(())
     };
     if !root.is_radix() {
         for (index, &key) in (0u32..).zip(root.pages.iter()) {
@@ -3373,7 +3461,70 @@ fn restore_pages<'a, 'g>(
     {
         return Err(PagesError::Base { serial: root.serial });
     }
-    kept.answer.readers = Readers::from_cap_pairs(&mut reader_pairs, alloc);
+    kept.answer.readers = Readers::try_from_cap_pairs(&mut reader_pairs, alloc)
+        .map_err(|why| PagesError::allocation(ROOT_PAGE, "reverse index", why))?;
+    // A perfectly sealed older page can still disagree with its siblings.
+    // Walk the materialized rows once, including observations of absent cells:
+    // creating such a cell must wake those readers after a restart.
+    let answer = &mut kept.answer;
+    let mut units = root.units.iter();
+    let mut findings = root.findings.iter();
+    let mut outlines = 0u32;
+    let summary = PagesError::Total { page: ROOT_PAGE, field: "row summary" };
+    for (&name, row) in answer.rows.iter() {
+        if row.phase.stage == Stage::Units && units.next() != Some(&name) {
+            return Err(summary);
+        }
+        if row.phase.stage == Stage::Outlines {
+            outlines = outlines.checked_add(1).ok_or(summary)?;
+        }
+        if (row.failed || row.findings > 0) && findings.next() != Some((&name, &row.findings)) {
+            return Err(summary);
+        }
+        for &(cell, digest) in row.defines.iter() {
+            let id = CellId { of: name, cell };
+            let page = content_page_of(name, root.bits);
+            match answer.cells.get(&id) {
+                Some(&(value, _)) if !root.compact && value != digest => {
+                    return Err(PagesError::Total { page, field: "cell definition digest" });
+                }
+                None if digest != blaze_drive::key::ABSENT => {
+                    // A sparse producer can omit an unobserved cell. Without a
+                    // move stamp no existing observation can be certified.
+                    if answer.readers.get(&id).is_some() {
+                        return Err(PagesError::Total { page, field: "missing cell generation" });
+                    }
+                    let _ = answer.cells.try_insert(id, (digest, root.serial))
+                        .map_err(|why| PagesError::allocation(page, "sparse cell", why))?;
+                }
+                Some(_) | None => {}
+            }
+        }
+        validate_readers(answer, name, row, root.bits)?;
+    }
+    if units.next().is_some() || findings.next().is_some() || outlines != root.outlines {
+        return Err(summary);
+    }
+    let directory = PagesError::Total { page: ROOT_PAGE, field: "file directory" };
+    if answer.by_file.len() != root.files.len() {
+        return Err(directory);
+    }
+    let mut flat = guarded_column(0, alloc.local());
+    for ((&file, names), (&expected, &digest)) in answer.by_file.iter().zip(root.files.iter()) {
+        flat.clear();
+        let page = content_page_of(file, root.bits);
+        let actual = with alloc = alloc.local() { append_file_plan(answer, file, names, page, &mut flat)? };
+        if file != expected || actual != digest {
+            return Err(directory);
+        }
+        // A None directory digest still permits individual standing members.
+        // Compare their actual wire claims, including phase and source.
+        let view = file_pages.get(&page).ok_or(directory)?;
+        let claims = flat.get(NAME + 4..).ok_or(directory)?;
+        if !view.file_members_match_flat(file, claims, tasks) {
+            return Err(PagesError::Total { page, field: "file member claim" });
+        }
+    }
     Ok(kept)
 }
 
@@ -3408,6 +3559,12 @@ mod codex_regression_tests {
             bytes[5..9].copy_from_slice(&shard.to_le_bytes());
             let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed leaf");
             assert_eq!(decode_radix_shard(sealed, shard, depth, alloc).is_ok(), valid);
+            if valid {
+                let fail = blaze_own::testing::FailAt::at(alloc, 0);
+                let erased = Erased::new(&fail);
+                assert!(matches!(decode_radix_shard(sealed, shard, depth, erased.shared()), Err(PagesError::Refused { .. })));
+                assert!(decode_radix_shard(sealed, shard, depth, erased.shared()).is_ok());
+            }
         }
     }
 
@@ -3453,6 +3610,44 @@ mod codex_regression_tests {
         let of = Name::new(Kind::BodyCheck, ContentId::of("owed", b"task"));
         root.owed_cells.insert(CellId { of, cell: Cell([1; 16]) }, Gen(1));
         assert!(matches!(decode_at(&root, |_| None, alloc), Err(PagesError::Base { .. })));
+    }
+
+    #[test]
+    fn root_keys_and_sizes_are_checked_before_lazy_use() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(1);
+        let of = Name::new(Kind::BodyCheck, ContentId([3; ID]));
+        kept.answer.owed_cells.insert(CellId { of, cell: Cell([1; CELL]) }, Gen(1));
+        let encoded = encode_compact(&kept, &mut TaskTable::new_in(alloc), None, alloc).expect("one chunk");
+        let (_, bytes) = encoded.puts.last().expect("root");
+        let read = |bytes: &[u8]| decode_root_hashed(content_key(bytes), bytes, alloc);
+        assert!(read(bytes).is_ok());
+        for end in 0..bytes.len() {
+            assert!(read(&bytes[..end]).is_err());
+        }
+        let mut bad = Vec::from_slice_in(bytes, alloc);
+        bad.push(0);
+        assert!(matches!(read(&bad), Err(PagesError::Trailing { .. })));
+        for size in [0, u64::MAX] {
+            let mut bad = Vec::from_slice_in(bytes, alloc);
+            bad[13..21].copy_from_slice(&size.to_le_bytes());
+            assert!(matches!(read(&bad), Err(PagesError::Total { field: "page count or bytes", .. })));
+        }
+        let mut zero = Vec::from_slice_in(bytes, alloc);
+        zero[ROOT_HEAD + 4..ROOT_HEAD + 4 + ID].fill(0);
+        assert!(matches!(read(&zero), Err(PagesError::Total { field: "task chunk key", .. })));
+        let mut none = Vec::from_slice_in(&bytes[..ROOT_HEAD], alloc);
+        none.extend_from_slice(&0u32.to_le_bytes());
+        none.extend_from_slice(&bytes[ROOT_HEAD + 4 + ID..]);
+        assert!(matches!(read(&none), Err(PagesError::Count { count: 0, .. })));
+
+        for at in 0..2 {
+            let fail = blaze_own::testing::FailAt::at(alloc, at);
+            let erased = Erased::new(&fail);
+            assert!(matches!(decode_root_hashed(encoded.root, bytes, erased.shared()), Err(PagesError::Refused { .. })));
+            assert!(decode_root_hashed(encoded.root, bytes, erased.shared()).is_ok());
+        }
     }
 
     #[test]
@@ -3591,6 +3786,7 @@ mod codex_regression_tests {
     fn try_encode_par_rejects_missing_or_duplicate_pages() {
         let alloc = blaze_own::testing::heap().shared();
         let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(1);
         let of = Name::new(Kind::BodyCheck, ContentId::of("page", b"producer"));
         let reader = Name::new(Kind::BodyCheck, ContentId::of("page", b"reader"));
         let id = CellId { of, cell: Cell([1; 16]) };
@@ -3939,13 +4135,13 @@ mod codex_regression_tests {
     }
 
     #[test]
-    fn adding_reader_mutates_only_upper_half_leaving_content_pages_byte_identical() {
+    fn adding_reader_rewrites_producer_only_for_missing_stamps() {
         let alloc = blaze_own::testing::heap().shared();
         let tools = crate::Tools([blaze_drive::key::Tool(ContentId([5; 32])); blaze_drive::key::KINDS]);
         let phase_names = Phase::new(Stage::Names, 0);
         let phase_bodies = Phase::new(Stage::Bodies, 0);
 
-        for bits in [4u8, 10u8] {
+        for (bits, sparse) in [(4u8, false), (10u8, false), (4u8, true), (10u8, true)] {
             let half = half_pages(bits);
             let producer_file = Name::new(Kind::FileItems, ContentId::of("core file", b"core/lib.rs"));
             let producer = Name::new(Kind::CrateScope, ContentId::of("core scope", b"core"));
@@ -3984,7 +4180,9 @@ mod codex_regression_tests {
             let mut cold = Kept::new_in(alloc);
             cold.answer.serial = Gen(1);
             for &(cid, dig) in producer_cells.iter() {
-                cold.answer.cells.insert(cid, (dig, Gen(1)));
+                if !sparse || cid == producer_cells[0].0 {
+                    cold.answer.cells.insert(cid, (dig, Gen(1)));
+                }
             }
             cold.answer.rows.insert(producer, Row {
                 key: tools.key(producer, &producer_src), phase: phase_names, file: producer_file,
@@ -4097,11 +4295,7 @@ mod codex_regression_tests {
             let enc_v2 = encode_changes(&edit_kept, &root_v1, alloc, |k| store.get(&k).map(|b| Sealed::hashed(k, b)))
                 .expect("encode_changes");
             let deltas = enc_v2.page_deltas.as_ref().expect("incremental deltas");
-            // Producer's lower-half content page MUST be completely untouched!
-            assert!(
-                deltas.iter().all(|d| d.index != producer_page),
-                "adding 12 reader edges to producer's cells must NOT mutate producer's content page {producer_page} (deltas: {deltas:?})"
-            );
+            assert_eq!(deltas.iter().any(|d| d.index == producer_page), sparse);
             // Every touched readers page must lie in the upper half and have 0 page_records!
             let mut rec_map: BTreeMap<Key, usize, _> = BTreeMap::new_in(alloc);
             for (k, recs) in enc_v2.page_records() {
@@ -4114,8 +4308,7 @@ mod codex_regression_tests {
                 assert_eq!(rec_map.get(&delta.new).copied().unwrap_or(0), 0, "readers page {rp} must have 0 RECORDS");
             }
 
-            // Release borrows of `store`, store v2 puts, and verify producer's page key is byte-identical
-            // and the full answer decodes and re-encodes identically.
+            // Only a sparse producer needs a new page to carry its first stamps.
             drop(edit_kept);
             drop(edit_causes);
             drop(stored);
@@ -4130,9 +4323,8 @@ mod codex_regression_tests {
             )
             .expect("decode root v2");
             assert_eq!(
-                page_key_in(&root_v2, producer_page, &store),
-                producer_page_key_v1,
-                "producer's content page key must stay byte-identical at bits={bits}"
+                page_key_in(&root_v2, producer_page, &store) != producer_page_key_v1,
+                sparse
             );
             // Verify every cell's readers list includes `added_body`.
             for &(cid, _) in producer_cells.iter() {
@@ -4142,6 +4334,9 @@ mod codex_regression_tests {
                 assert!(vp.readers(&cid).any(|r| r == added_body), "added_body must be in readers of {cid:?}");
             }
             let decoded = decode(enc_v2.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc).expect("decode v2");
+            for &(cid, digest) in producer_cells.iter() {
+                assert_eq!(decoded.answer.cells.get(&cid), Some(&(digest, Gen(1))));
+            }
             assert_eq!(encode_at_bits(&decoded, bits, alloc).root, enc_v2.root, "round-trip v2 at bits={bits}");
         }
     }
@@ -4329,8 +4524,7 @@ mod codex_regression_tests {
             kept.records.insert(name, Key(out));
         }
 
-        // Synthetic cell present ONLY in `row.reads` (absent from `cells` and `readers`) to test
-        // `extra_cells` / `extra_names` propagation across shards.
+        // An absent observation must still have a reverse edge.
         let orphan_read_owner = Name::new(Kind::Signature, ContentId::of("cpar orphan owner", b"o"));
         let orphan_read_cid = CellId { of: orphan_read_owner, cell: Cell([0xAB; 16]) };
 
@@ -4357,6 +4551,7 @@ mod codex_regression_tests {
             if b == 0 {
                 reads.push((orphan_read_cid, blaze_drive::key::ABSENT));
                 by_cell.push(128);
+                reader_pairs.push((orphan_read_cid, name));
             }
             kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(alloc)).push(name);
             kept.places.insert(file, FilePlace { unit: file, edition: 3, flags: 0 });
@@ -5064,6 +5259,17 @@ mod codex_regression_tests {
         // Edit a single row out of 600 and re-encode via whole-answer compact path reusing `tasks_v1`
         // + `get_v1` radix lookup.
         let kept_v2 = make_kept(Some(42), Gen(2));
+        // A supplied failed verification must not be mistaken for an
+        // unavailable optional shard. The staged task edit must roll back.
+        let mut retry = TaskTable::new_in(alloc);
+        let torn = encode_compact_with(
+            &kept_v2, &mut retry, Some(&root_v1), Some(bits), PagesPlant::None,
+            |key| Some(Sealed::hashed(key, b"cut")), alloc,
+            |jobs| run_parts_serial(jobs, alloc),
+            |jobs| run_whole_serial(jobs, alloc),
+        );
+        assert!(matches!(torn, Err(PagesError::Digest { page: ROOT_PAGE, .. })));
+        assert_eq!((retry.total_slots(), retry.cell_count()), (0, 0));
         let mut tasks_v2 = tasks_v1.clone_in(alloc);
         let enc_v2 = encode_compact_with(
             &kept_v2,

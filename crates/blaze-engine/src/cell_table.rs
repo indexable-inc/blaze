@@ -151,43 +151,71 @@ impl<'a, V> CellTable<'a, V> {
         self.get(id).is_some()
     }
 
-    fn grow(&mut self) {
-        // Slot size bounds any allocated length well below usize::MAX / 2.
-        let size = self.slots.len().saturating_mul(2).max(2);
+    fn replace_slots(&mut self, slots: Vec<Slot>) {
         let cap = self.alloc.local();
-        let mut slots = guard_column(with alloc = cap { Vec::from_elem(Slot::EMPTY, size) }, cap);
+        let mut slots = guard_column(slots, cap);
         for slot in self.slots.iter().filter(|slot| slot.row != usize::MAX) {
             place(&mut slots, *slot);
         }
         with alloc = cap { replace_linear(&mut self.slots, LinearGuard::dismiss(slots)).free() };
     }
 
+    fn next_size(&self) -> usize {
+        self.slots.len().saturating_mul(2).max(2)
+    }
+
+    /// Preflight all growing columns before publishing the row. A replacement
+    /// never needs space, even at the half-full boundary.
+    pub(crate) fn try_insert(&mut self, id: CellId, value: V) -> Result<Option<V>, AllocFailure> {
+        let row = self.len();
+        let grow = row == self.slots.len() / 2;
+        if grow || self.rows.capacity() == row || self.order.capacity() == row {
+            if let Some(old) = self.get_mut(&id) {
+                return Ok(Some(core::mem::replace(old, value)));
+            }
+            with alloc = self.alloc.local() {
+                self.rows.try_reserve(1)?;
+                if self.order.len() == row {
+                    self.order.try_reserve(1)?;
+                }
+                if grow {
+                    let slots = Vec::try_from_elem(Slot::EMPTY, self.next_size())?;
+                    self.replace_slots(slots);
+                }
+            }
+        }
+        Ok(self.insert(id, value))
+    }
+
     pub fn insert(&mut self, id: CellId, value: V) -> Option<V> {
         let tag = tag(&id);
-        if self.slots.is_empty() {
-            self.grow();
-        }
         let at = loop {
             match self.probe::<false>(&id, tag) {
                 Ok((_, row)) => return Some(core::mem::replace(&mut self.rows.get_mut(row)?.1, value)),
-                Err(_) if self.len() == self.slots.len() / 2 => self.grow(),
+                Err(_) if self.len() == self.slots.len() / 2 => {
+                    let slots = with alloc = self.alloc.local() { Vec::from_elem(Slot::EMPTY, self.next_size()) };
+                    self.replace_slots(slots);
+                }
                 Err(at) => break at,
             }
         };
         let row = self.len();
-        // Commit the row and slot together. If growing the optional order index
-        // unwinds, its shorter length makes iter rebuild it from the live rows.
+        let ordered = self.order.len() == row
+            && self.order.last().map_or(true, |&last| self.rows.get(last).map_or(false, |prev| prev.0 < id));
         let slot = self.slots.get_mut(at)?;
-        with alloc = self.alloc.local() { self.rows.push((id, value)) };
+        with alloc = self.alloc.local() {
+            if ordered {
+                self.order.reserve(1);
+            }
+            self.rows.push((id, value));
+        }
         *slot = Slot { tag, row };
         // A cold answer is filled by the sorted fold. Keep its order as we append, so
         // encoding it needs no second sort. Unordered writes are sorted together at fold.
-        if self.order.len() == row {
-            if self.order.last().map_or(true, |&last| self.rows.get(last).map_or(false, |prev| prev.0 < id)) {
-                with alloc = self.alloc.local() { self.order.push(row) };
-            } else {
-                self.order.clear();
-            }
+        if ordered {
+            with alloc = self.alloc.local() { self.order.push(row) };
+        } else {
+            self.order.clear();
         }
         None
     }

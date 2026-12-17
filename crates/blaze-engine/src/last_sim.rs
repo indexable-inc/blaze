@@ -608,6 +608,83 @@ fn dag_body(i: usize) -> Name {
     Name::new(blaze_drive::Kind::BodyCheck, ContentId([i.to_le_bytes()[0]; 32]))
 }
 
+#[test]
+fn overlay_refuses_duplicate_and_future_debt() {
+    let reader = dag_body(1);
+    let plan = Planned { name: reader, phase: Phase::new(crate::Stage::Bodies, 0), file: Name::file(b"lib.rs"), source: reader.subject };
+    for (duplicate_plan, duplicate_cell, moved) in [(true, false, 1), (false, true, 1), (false, false, 2)] {
+        let mut last = SimLast::of(&Answer::new_in(alloc()));
+        last.serial = 1;
+        last.owed.push(plan);
+        last.cells.push(dag_cell(reader, 0));
+        last.owed_cells.push((0, moved));
+        if duplicate_plan {
+            last.owed.push(Planned { source: ABSENT, ..plan });
+        }
+        if duplicate_cell {
+            last.owed_cells.push((0, 0));
+        }
+        assert!(matches!(
+            crate::Overlay::new_in(last, Gen(2), Plant::None, alloc()),
+            Err(EngineError::Last { error: LastError::Pages(crate::pages::PagesError::Total { .. }) })
+        ));
+    }
+}
+
+#[test]
+fn lazy_cells_reconcile_definitions_and_the_immutable_root_generation() {
+    use crate::pages::{Kept, Sealed, VerifiedPage, encode};
+    let a = alloc();
+    let name = dag_body(1);
+    let id = dag_cell(name, 1);
+    let sparse = dag_cell(name, 2);
+    let digest = ContentId([33; 32]);
+    let other = ContentId([44; 32]);
+    let moved = Gen(0x1234_5678_90ab_cdef);
+    let mut kept = Kept::new_in(a);
+    kept.answer.serial = moved;
+    kept.answer.by_file.insert(Name::file(b"lib.rs"), Vec::from_slice_in(&[name], a));
+    kept.answer.cells.insert(id, (digest, moved));
+    kept.answer.rows.insert(name, Row {
+        key: Key(name.subject), phase: Phase::new(crate::Stage::Bodies, 0), file: Name::file(b"lib.rs"),
+        source: name.subject, out: digest, serial: Gen(2), findings: 0, failed: false, inline: false,
+        defines: Vec::from_slice_in(&[(id.cell, digest), (sparse.cell, other)], a),
+        reads: Vec::new_in(a), by_cell: Vec::new_in(a),
+    });
+    let encoded = encode(&kept, None, a).expect("sparse answer");
+    let key = *encoded.pages.first().expect("content key");
+    let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).expect("content page");
+    let content = VerifiedPage::open(Sealed::hashed(key, bytes).expect("sealed"), 0, encoded.bits).expect("content");
+    let stored = DagPage { content: Some(content), readers: None, headers: BTreeMap::new() };
+    let current = Answer::from_pages(&stored, moved, a);
+    assert_eq!(current.content(id), digest);
+    assert!(current.content_eq(sparse, &other));
+    assert_eq!(current.moved(sparse), Serial(moved.0));
+    assert_eq!(current.refusal(), None);
+
+    let old = Answer::from_pages(&stored, Gen(1), a);
+    assert!(old.read_of(name, id).is_err());
+    assert!(old.refusal().is_some());
+    let old = Answer::from_pages(&stored, Gen(2), a);
+    assert!(!old.content_eq(id, &digest));
+    assert_eq!(old.moved(id), Serial(u64::MAX));
+    assert!(old.refusal().is_some());
+
+    // CELLS stores a dictionary index immediately before the movement stamp.
+    // Point it at another valid digest and reseal the page.
+    let mut bad = StdVec::from(bytes.as_slice());
+    let at = bad.windows(8).position(|window| window == moved.0.to_le_bytes()).expect("movement stamp");
+    let index = bad.get_mut(at - 4..at).expect("digest index");
+    let old_index = u32::from_le_bytes((&*index).try_into().expect("u32"));
+    index.copy_from_slice(&u32::from(old_index == 0).to_le_bytes());
+    let sealed = Sealed::hashed(blaze_drive::key::content_key(&bad), &bad).expect("resealed");
+    let content = VerifiedPage::open(sealed, 0, encoded.bits).expect("valid dictionary index");
+    let stored = DagPage { content: Some(content), readers: None, headers: BTreeMap::new() };
+    let wrong = Answer::from_pages(&stored, moved, a);
+    assert!(wrong.has_cell(&id).is_err());
+    assert!(wrong.refusal().is_some());
+}
+
 fn dag_outline_source(revision: u8, values: &[ContentId; SELECTORS]) -> ContentId {
     let mut source = StdVec::from([revision]);
     for value in values {

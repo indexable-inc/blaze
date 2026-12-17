@@ -106,49 +106,53 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
     }
     // Prefer a failure of its own, then the least waited-on name.
     on.sort_unstable_by_key(|edge| (edge.0, edge.1));
-    let mut path = LinearGuard::new(Vec::new(), |v: Vec<&core::cell::Cell<State>>| v.drop_with(alloc));
+    // Resolve every outgoing edge before publishing a task's preferred cause.
+    // Following only the first edge hides rings through a later wait.
+    type Frame<'a> = (&'a Edge, &'a [Edge], Option<Cause>);
+    let mut path = LinearGuard::new(Vec::new(), |v: Vec<Frame<'_>>| v.drop_with(alloc));
     let mut pairs = LinearGuard::new(Vec::new(), |v: Vec<(Cause, Name)>| v.drop_with(alloc));
-    for (name, first, state) in on.iter() {
-        let Some(mut next) = *first else {
-            state.set(State::Done(Cause::Failed(*name)));
+    let edges = |name: Name| {
+        let start = on.partition_point(|edge| edge.0 < name);
+        let tail = on.get(start..)?;
+        let first = tail.first().filter(|edge| edge.0 == name)?;
+        Some((first, tail))
+    };
+    for (name, _, _) in on.iter() {
+        let Some((root, pending)) = edges(*name) else { continue };
+        if matches!(root.2.get(), State::Done(_)) {
             continue;
-        };
-        let cause = match state.get() {
-            State::Done(cause) => cause,
-            State::Visiting => return Err(NotRunError::Cycle { at: *name }),
-            State::Unvisited => {
-                path.clear();
-                path.try_push(state).map_err(|error| NotRunError::Alloc(error.why))?;
-                state.set(State::Visiting);
-                let resolved = loop {
-                    let j = on.partition_point(|edge| edge.0 < next);
-                    let Some((_, after, target)) = on.get(j).filter(|edge| edge.0 == next) else {
-                        break Cause::Dropped(next);
-                    };
-                    match target.get() {
-                        State::Done(cause) => break cause,
-                        State::Visiting => return Err(NotRunError::Cycle { at: next }),
-                        State::Unvisited => match *after {
-                            None => {
-                                let cause = Cause::Failed(next);
-                                target.set(State::Done(cause));
-                                break cause;
-                            }
-                            Some(following) => {
-                                target.set(State::Visiting);
-                                path.try_push(target).map_err(|error| NotRunError::Alloc(error.why))?;
-                                next = following;
+        }
+        root.2.set(State::Visiting);
+        path.try_push((root, pending, None)).map_err(|error| NotRunError::Alloc(error.why))?;
+        while let Some((task, remaining, preferred)) = path.pop() {
+            let Some((edge, rest)) = remaining.split_first().filter(|(edge, _)| edge.0 == task.0) else {
+                if let Some(cause) = preferred {
+                    task.2.set(State::Done(cause));
+                }
+                continue;
+            };
+            let cause = match edge.1 {
+                None => Cause::Failed(task.0),
+                Some(next) => {
+                    let cause = match edges(next) {
+                        None => Cause::Dropped(next),
+                        Some((child, outgoing)) => match child.2.get() {
+                            State::Done(cause) => cause,
+                            State::Visiting => return Err(NotRunError::Cycle { at: next }),
+                            State::Unvisited => {
+                                child.2.set(State::Visiting);
+                                path.try_push((task, remaining, preferred)).map_err(|error| NotRunError::Alloc(error.why))?;
+                                path.try_push((child, outgoing, None)).map_err(|error| NotRunError::Alloc(error.why))?;
+                                continue;
                             }
                         },
-                    }
-                };
-                for visited in path.iter() {
-                    visited.set(State::Done(resolved));
+                    };
+                    pairs.try_push((cause, task.0)).map_err(|error| NotRunError::Alloc(error.why))?;
+                    cause
                 }
-                resolved
-            }
-        };
-        pairs.try_push((cause, *name)).map_err(|error| NotRunError::Alloc(error.why))?;
+            };
+            path.try_push((task, rest, preferred.or(Some(cause)))).map_err(|error| NotRunError::Alloc(error.why))?;
+        }
     }
     pairs.sort_unstable();
     Ok(LinearGuard::dismiss(pairs))

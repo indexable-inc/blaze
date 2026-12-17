@@ -19,8 +19,8 @@
 use core::fmt;
 
 use blaze_id::ContentId;
-use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::Alloc;
+use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_unit_graph::record::{self, NotItsCfg, Source};
 use blaze_unit_graph::{
     Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, Scratch, SourceError, StoreSources, TargetDesc, Text, UnitError,
@@ -85,7 +85,7 @@ pub enum UnitGraphTaskError<'a> {
 impl fmt::Display for UnitGraphTaskError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnitGraphTaskError::InvalidLockId { id } => write!(f, "package {} is outside the supplied lock", id.0),
+            UnitGraphTaskError::InvalidLockId { id } => write!(f, "package {} is absent, mismatched or bound twice in the supplied lock", id.0),
             UnitGraphTaskError::SessionClosed => write!(f, "only a unit graph session waiting for sources can be resumed"),
             UnitGraphTaskError::Source(e) => write!(f, "{e}"),
             UnitGraphTaskError::Resolve(e) => write!(f, "{e}"),
@@ -190,12 +190,30 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         open: Open<'b>,
         alloc: Alloc<'a>,
     ) -> Result<UnitGraphSession<'l, 'b, 'a>, UnitGraphTaskError<'a>> {
-        let bindings = inputs.members.iter().chain(inputs.path_packages.iter());
-        for &id in inputs.ask.roots.iter().chain(bindings.map(|(id, _)| id)) {
+        for &id in inputs.ask.roots.iter() {
             if id.index() >= lock.packages.len() {
                 return Err(UnitGraphTaskError::InvalidLockId { id });
             }
         }
+        // Resolution replaces an existing answer. A second binding could overwrite a
+        // member's facts while retaining its member flag, or bypass a pinned fetch.
+        let mut ids = LinearGuard::new(Vec::new(), |v: Vec<LockId>| v.drop_with(alloc));
+        for (id, package) in inputs.members.iter().chain(inputs.path_packages.iter()) {
+            let locked = lock.packages.get(id.index()).ok_or(UnitGraphTaskError::InvalidLockId { id: *id })?;
+            if !matches!(locked.source, LockSource::Path) || package.name.as_str() != locked.name.as_str() {
+                return Err(UnitGraphTaskError::InvalidLockId { id: *id });
+            }
+            with alloc = alloc { ids.try_push(*id) }.map_err(|error| UnitGraphTaskError::Resolve(UnitError::Allocation(error.why)))?;
+        }
+        ids.sort_unstable();
+        for pair in ids.windows(2) {
+            if let [left, right] = pair {
+                if left == right {
+                    return Err(UnitGraphTaskError::InvalidLockId { id: *left });
+                }
+            }
+        }
+        drop(ids);
         let sources = StoreSources::new(lock, ExternalRecords, open, alloc).map_err(UnitGraphTaskError::Source)?;
         let mut res = Resolution::new(lock, inputs.target, inputs.host, inputs.ask, inputs.resolver, alloc);
         for (is_member, (id, package)) in inputs
@@ -373,7 +391,6 @@ pub fn run<'b, 'a, R: Records<'b>>(
 
 #[cfg(test)]
 mod session_tests {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
     use super::*;
     use blaze_fetch::SourceId;
     use blaze_fetch::pack::{Builder, FOOTER, Fixed, HEADER, Kind as PackKind, Limits, Mode, PackView, ROW};
@@ -466,6 +483,18 @@ mod session_tests {
             }
         };
         let first = encode(&inputs);
+        let [(_, mut wrong)] = members.clone();
+        wrong.name = text("wrong");
+        let mismatched = [(id, wrong)];
+        for bad in [
+            UnitGraphInputs { path_packages: &members, ..inputs },
+            UnitGraphInputs { members: &mismatched, ..inputs },
+        ] {
+            assert!(matches!(
+                UnitGraphSession::new(&bad, &lock, PackView::open_source_put, alloc),
+                Err(UnitGraphTaskError::InvalidLockId { id: rejected }) if rejected == id
+            ));
+        }
         let invalid = [(LockId(1), members[0].1.clone())];
         assert!(matches!(
             UnitGraphSession::new(&UnitGraphInputs { members: &invalid, ..inputs }, &lock, PackView::open_source_put, alloc),
@@ -540,14 +569,14 @@ mod session_tests {
         let app_id = lock.named("app").next().expect("app");
         let app_pkg = member_from_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid = \"1\"\n", alloc);
 
-        let mid_toml = b"[package]\nname = \"mid\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\nleaf = \"1\"\n";
+        let mid_toml = "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\nleaf = \"1\"\n";
         let leaf_toml = b"[package]\nname = \"leaf\"\nversion = \"1.0.0\"\nedition = \"2021\"\n";
         let mid_sha = [0xAA; 32];
         let leaf_sha = [0xBB; 32];
         let mid_src = SourceId::Crate { name: "mid", version: "1.0.0", sha256: mid_sha };
         let leaf_src = SourceId::Crate { name: "leaf", version: "1.0.0", sha256: leaf_sha };
         let mid_pack = LinearGuard::new(
-            with alloc = alloc { make_pack(mid_sha, &[("Cargo.toml", mid_toml), ("src/lib.rs", b"pub fn m() {}\n")]) },
+            with alloc = alloc { make_pack(mid_sha, &[("Cargo.toml", mid_toml.as_bytes()), ("src/lib.rs", b"pub fn m() {}\n")]) },
             |v: Vec<u8>| v.drop_with(alloc),
         );
         let leaf_pack = LinearGuard::new(
@@ -570,6 +599,13 @@ mod session_tests {
             host: &target,
             ask: &ask,
         };
+
+        let mid_id = lock.named("mid").next().expect("mid");
+        let injected = [(mid_id, member_from_toml(mid_toml, alloc))];
+        assert!(matches!(
+            UnitGraphSession::new(&UnitGraphInputs { path_packages: &injected, ..inputs }, &lock, PackView::open_source_put, alloc),
+            Err(UnitGraphTaskError::InvalidLockId { id }) if id == mid_id
+        ));
 
         struct Counting<'p, 'a> {
             handed: &'a mut Vec<(ContentId, &'p [u8])>,

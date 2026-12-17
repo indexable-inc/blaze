@@ -59,30 +59,41 @@ pub struct ProjectedBase<'a> {
     pub stats: ProjectStats,
 }
 
-fn stored_cell(stored: &dyn StoredPages, id: &CellId) -> Result<Option<(ContentId, Gen)>, PagesError> {
+fn stored_cell(stored: &dyn StoredPages, id: &CellId, serial: Gen) -> Result<Option<(ContentId, Gen)>, PagesError> {
     let Some(page) = stored.page_for(id.of, Ask::Cell(id.cell))? else {
         return Ok(None);
     };
-    if page.is_compact() {
+    let tasks = if page.is_compact() {
         let tasks = compact_tasks(stored)?;
-        let Some((prefix, moved_at)) = page.cell_prefix(id, Some(tasks)) else {
-            return Ok(None);
-        };
-        let full = compact_digest(page, tasks, id, prefix)?;
-        return Ok(Some((full, moved_at)));
-    }
-    Ok(page.cell(id))
-}
-
-fn stored_cell_moved_at(stored: &dyn StoredPages, id: &CellId) -> Result<Option<Gen>, PagesError> {
-    let Some(page) = stored.page_for(id.of, Ask::Cell(id.cell))? else {
-        return Ok(None);
+        if let Some((prefix, moved_at)) = page.cell_prefix(id, Some(tasks)) {
+            if moved_at > serial {
+                return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected cell generation" });
+            }
+            return Ok(Some((compact_digest(page, tasks, id, prefix, serial)?, moved_at)));
+        }
+        Some(tasks)
+    } else {
+        None
     };
-    if page.is_compact() {
-        let tasks = compact_tasks(stored)?;
-        return Ok(page.cell_prefix(id, Some(tasks)).map(|(_, moved_at)| moved_at));
+    let definition = page.try_row_define_of_with_tasks(id.of, id.cell, tasks)?;
+    if matches!(definition, Some((_, at)) if at > serial) {
+        return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected row generation" });
     }
-    Ok(page.cell(id).map(|(_, moved_at)| moved_at))
+    if tasks.is_none() {
+        if let Some((digest, at)) = page.cell(id) {
+            if at > serial {
+                return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected cell generation" });
+            }
+            if matches!(definition, Some((value, _)) if value != digest) {
+                return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" });
+            }
+            return Ok(Some((digest, at)));
+        }
+    }
+    if matches!(definition, Some((value, _)) if value != ABSENT) {
+        return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "missing projected cell" });
+    }
+    Ok(None)
 }
 
 /// Projects ONLY `kept_files` (plus their transitive grown tasks and surviving inline `Made`
@@ -156,18 +167,32 @@ pub fn project_kept_base<'a>(
         capacity: None,
     }).map_err(allocation)?;
     let mut worklist = try_guarded_column(kept_sorted.len(), alloc.local()).map_err(allocation)?;
+    let mut sparse: Set<CellId, DigestState, SharedAlloc<'a>> = Set::try_new(SetOpts {
+        hasher: DigestState, alloc, capacity: None,
+    }).map_err(allocation)?;
 
     // Transfer each deduplicated column directly into Answer::by_file.
-    let file_members = |page: &crate::pages::VerifiedPage<'_>, file: Name, tasks: Option<&crate::TaskTable<'_>>|
+    let mut claims = try_guarded_column(0, alloc.local()).map_err(allocation)?;
+    let mut file_members = |page: &crate::pages::VerifiedPage<'_>, file: Name, tasks: Option<&crate::TaskTable<'_>>|
         -> Result<SVec<'a, Name>, PagesError> {
         let mut members = Vec::new_in(alloc);
-        let mut add = |member| members.try_push(member).map_err(|r| allocation(r.why));
+        if page.try_file_members(file, tasks)?.is_none() {
+            return Ok(members);
+        }
+        let mut add = |(member, key)| {
+            if let Some(key) = key {
+                with alloc = alloc.local() { claims.try_push((file, member, key)) }.map_err(|r| allocation(r.why))?;
+            }
+            members.try_push(member).map_err(|r| allocation(r.why))
+        };
         match tasks {
-            Some(table) => page.file_tasks_with_tasks(file, table).try_for_each(&mut add)?,
-            None => page.file_tasks(file).try_for_each(&mut add)?,
+            Some(table) => page.file_member_keys_with_tasks(file, table).try_for_each(&mut add)?,
+            None => page.file_member_keys(file).try_for_each(&mut add)?,
         }
         members.sort_unstable();
-        members.dedup();
+        if members.windows(2).any(|w| matches!(w, [a, b] if a == b)) {
+            return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "duplicate projected member" });
+        }
         Ok(members)
     };
 
@@ -233,6 +258,9 @@ pub fn project_kept_base<'a>(
                 None => page.cause(name)?,
             };
             if let Some(c) = cause {
+                if c.0 > base.serial {
+                    return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected cause generation" });
+                }
                 let _ = causes.try_insert(name, c).map_err(|r| allocation(r.why))?;
             }
             if row.findings > 0
@@ -246,22 +274,35 @@ pub fn project_kept_base<'a>(
                 let cid = CellId { of: name, cell };
                 let moved_at = if page.is_compact() {
                     match page.cell_prefix(&cid, tasks) {
-                        Some((prefix, at)) if prefix == crate::pages::digest_prefix16(&digest) => at,
+                        Some((prefix, at)) if prefix == crate::pages::digest_prefix16(&digest) => Some(at),
                         Some(_) => return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" }),
-                        None => row.serial,
+                        None => None,
                     }
                 } else {
                     match page.cell(&cid) {
-                        Some((full, at)) if full == digest => at,
+                        Some((full, at)) if full == digest => Some(at),
                         Some(_) => return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" }),
-                        None => row.serial,
+                        None => None,
                     }
                 };
-                answer.cells.insert(cid, (digest, moved_at));
+                // A sparse definition can omit its stamp only while unread.
+                // Reconcile against the retained read sets once they are known.
+                let moved_at = match moved_at {
+                    Some(at) => at,
+                    None if digest == ABSENT => continue,
+                    None => {
+                        let _ = sparse.try_replace(cid).map_err(|r| allocation(r.why))?;
+                        base.serial
+                    }
+                };
+                if moved_at > base.serial {
+                    return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected cell generation" });
+                }
+                let _ = answer.cells.try_insert(cid, (digest, moved_at)).map_err(allocation)?;
             }
             // Grown tasks live in the `FILES` section on the same content page as `ROWS`
             // (`pages::page_for_ask` maps both `Ask::Row` and `Ask::File` to `content_page_of`).
-            if row.file != name && page.has_file_with_tasks(name, tasks) {
+            if row.file != name {
                 let grown = file_members(page, name, tasks)?;
                 if !grown.is_empty() {
                     for &child in grown.iter() {
@@ -324,16 +365,27 @@ pub fn project_kept_base<'a>(
         }
     }
 
+    // A standing file member certifies both the owner and the actual stored
+    // key. An absent row is legitimate only for an uncertified plan.
+    for &(file, name, key) in claims.as_slice() {
+        if !matches!(answer.rows.get(&name), Some(row) if row.key == key && row.file == file) {
+            return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected member claim" });
+        }
+    }
+
     // Preserve any `owed_tasks` belonging to grown/inline tasks discovered in Step 2, and any
     // pre-existing `owed_cells` defined by kept tasks.
     for (&name, &planned) in base.owed_tasks.iter() {
         if kept_rows.contains(&NameKey(name)) || answer.by_file.contains_key(&planned.file) {
-            answer.owed_tasks.entry(name).or_insert(planned);
+            let _ = answer.owed_tasks.try_insert(name, planned).map_err(|r| allocation(r.why))?;
         }
     }
     for (&cid, &at) in base.owed_cells.iter() {
+        if at > base.serial {
+            return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected debt generation" });
+        }
         if kept_rows.contains(&NameKey(cid.of)) {
-            answer.owed_cells.insert(cid, at);
+            let _ = answer.owed_cells.try_insert(cid, at).map_err(|r| allocation(r.why))?;
         }
     }
 
@@ -342,14 +394,29 @@ pub fn project_kept_base<'a>(
     //    directly from kept rows' reads (ZERO `READERS` pages read!).
     let mut reader_pairs = try_guarded_column(total_reads, alloc.local()).map_err(allocation)?;
     let mut dropped_cell_cache: Map<CellId, Option<(ContentId, Gen)>, DigestState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
+        Map::try_new(MapOpts { hasher: DigestState, alloc, capacity: None }).map_err(allocation)?;
     let mut kept_absent_moved_cache: Map<CellId, Gen, DigestState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
+        Map::try_new(MapOpts { hasher: DigestState, alloc, capacity: None }).map_err(allocation)?;
+
+    let mut owe = |id: CellId, at: Gen| -> Result<bool, PagesError> {
+        if at > base.serial {
+            return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected debt generation" });
+        }
+        if let Some(old) = answer.owed_cells.get_mut(&id) {
+            *old = at.max(*old);
+            return Ok(false);
+        }
+        let _ = answer.owed_cells.try_insert(id, at).map_err(|r| allocation(r.why))?;
+        Ok(true)
+    };
 
     for (&reader_name, row) in answer.rows.iter_mut() {
         let is_gen = gen_reads_rows.contains(&NameKey(reader_name));
         let mut force_owe_row = false;
         for (cid, seen) in row.reads.iter_mut() {
+            if sparse.contains(cid) {
+                return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "missing projected cell" });
+            }
             with alloc = alloc.local() { reader_pairs.push((*cid, reader_name)) };
             if is_gen {
                 // Like decode_compact_at, preserve pre-existing debt even if
@@ -359,7 +426,7 @@ pub fn project_kept_base<'a>(
                     if moved_at <= row.serial {
                         *seen = dig;
                     } else {
-                        answer.owed_cells.entry(*cid).or_insert(moved_at);
+                        let _ = owe(*cid, moved_at)?;
                         if dig != ABSENT {
                             *seen = ABSENT;
                         }
@@ -372,13 +439,17 @@ pub fn project_kept_base<'a>(
                     let moved_at = if let Some(&cached) = kept_absent_moved_cache.get(cid) {
                         cached
                     } else {
-                        let stored_at = stored_cell_moved_at(stored, cid)?
+                        let old = stored_cell(stored, cid, base.serial)?;
+                        if matches!(old, Some((digest, _)) if digest != ABSENT) {
+                            return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "orphan projected cell" });
+                        }
+                        let stored_at = old.map(|(_, at)| at)
                             .max(base.owed_cells.get(cid).copied())
                             .unwrap_or(Gen(0));
                         *kept_absent_moved_cache.try_get_or_insert_with(cid, |&key| (key, stored_at)).map_err(allocation)?
                     };
                     if moved_at > row.serial {
-                        answer.owed_cells.entry(*cid).or_insert(moved_at);
+                        let _ = owe(*cid, moved_at)?;
                         force_owe_row = true;
                     } else {
                         *seen = ABSENT;
@@ -387,18 +458,18 @@ pub fn project_kept_base<'a>(
                     let old = if let Some(&cached) = dropped_cell_cache.get(cid) {
                         cached
                     } else {
-                        let fetched = stored_cell(stored, cid)?;
+                        let fetched = stored_cell(stored, cid, base.serial)?;
                         *dropped_cell_cache.try_get_or_insert_with(cid, |&key| (key, fetched)).map_err(allocation)?
                     };
                     // A later move invalidated this read before projection. The producer's
                     // current digest cannot stand in for what the older reader observed.
                     let moved_at = old.map(|(_, at)| at).max(base.owed_cells.get(cid).copied());
                     if let Some(at) = moved_at.filter(|at| *at > row.serial) {
-                        answer.owed_cells.entry(*cid).or_insert(at);
+                        let _ = owe(*cid, at)?;
                         force_owe_row = true;
                     } else if let Some((dig, _)) = old.filter(|(dig, _)| *dig != ABSENT) {
                         *seen = dig;
-                        if answer.owed_cells.insert(*cid, base.serial).is_none() {
+                        if owe(*cid, base.serial)? {
                             stats.cross_boundary_owed = stats.cross_boundary_owed.checked_add(1)
                                 .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cross_boundary_owed" })?;
                         }
@@ -408,27 +479,27 @@ pub fn project_kept_base<'a>(
                 }
             } else if !kept_rows.contains(&NameKey(cid.of)) {
                 if *seen != ABSENT {
-                    if answer.owed_cells.insert(*cid, base.serial).is_none() {
+                    if owe(*cid, base.serial)? {
                         stats.cross_boundary_owed = stats.cross_boundary_owed.checked_add(1)
                             .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cross_boundary_owed" })?;
                     }
                 } else if let Some(at) = base.owed_cells.get(cid).copied().filter(|at| *at > row.serial) {
-                    answer.owed_cells.entry(*cid).or_insert(at);
+                    let _ = owe(*cid, at)?;
                     force_owe_row = true;
                 }
             }
         }
-        if force_owe_row {
-            answer.owed_tasks.entry(reader_name).or_insert_with(|| Planned {
+        if force_owe_row && !answer.owed_tasks.contains_key(&reader_name) {
+            let _ = answer.owed_tasks.try_insert(reader_name, Planned {
                 name: reader_name,
                 phase: row.phase,
                 file: row.file,
                 source: row.source,
-            });
+            }).map_err(|r| allocation(r.why))?;
         }
     }
 
-    answer.readers = Readers::from_cap_pairs(&mut reader_pairs, alloc);
+    answer.readers = Readers::try_from_cap_pairs(&mut reader_pairs, alloc).map_err(allocation)?;
     drop(reader_pairs);
     if let Some(error) = stored.refusal() {
         return Err(error);
@@ -504,6 +575,7 @@ mod tests {
         // StoredPages requires Sync. Mark each opened page directly on a hit.
         pages: StdBTreeMap<u32, (VerifiedPage<'b>, AtomicBool)>,
         readers_reads: AtomicUsize,
+        missing_row: Option<Name>,
     }
 
     impl<'b> CountingStore<'b> {
@@ -545,6 +617,7 @@ mod tests {
                 tasks,
                 pages: opened,
                 readers_reads: AtomicUsize::new(0),
+                missing_row: None,
             }
         }
 
@@ -570,6 +643,9 @@ mod tests {
         }
 
         fn page_for(&self, name: Name, ask: Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
+            if ask == Ask::Row && self.missing_row == Some(name) {
+                return Ok(None);
+            }
             let idx = pages::page_for_ask(name, ask, self.root.bits);
             if ask == Ask::Readers {
                 self.readers_reads.fetch_add(1, Ordering::Relaxed);
@@ -596,6 +672,52 @@ mod tests {
 
         fn refusal(&self) -> Option<PagesError> {
             None
+        }
+    }
+
+    #[test]
+    fn projection_checks_sparse_cells_missing_claims_and_future_stamps() {
+        let a = alloc();
+        let file = file_name(1);
+        let name = sig_name(1, 0);
+        let id = CellId { of: name, cell: cell_tag(1) };
+        let mut kept = Kept::new_in(a);
+        kept.answer.serial = Gen(2);
+        kept.answer.by_file.insert(file, Vec::from_slice_in(&[name], a));
+        kept.answer.rows.insert(name, crate::Row {
+            key: Key(src(2)), phase: Phase::new(Stage::Heads, 0), file, source: src(3),
+            out: src(4), serial: Gen(1), defines: Vec::from_slice_in(&[(id.cell, src(4))], a),
+            reads: Vec::new_in(a), by_cell: Vec::new_in(a), findings: 0, inline: false, failed: false,
+        });
+        for stamp in [None, Some(Gen(2)), Some(Gen(1))] {
+            if let Some(at) = stamp {
+                kept.answer.cells.insert(id, (src(4), at));
+            }
+            let mut tasks = TaskTable::new_in(a);
+            let encoded = pages::encode_compact_at_bits(&kept, &mut tasks, 2, a).expect("compact fixture");
+            let mut backing = StdBTreeMap::new();
+            for (key, bytes) in encoded.puts.iter() {
+                backing.insert(*key, bytes.as_slice().to_vec());
+            }
+            let mut store = CountingStore::open_compact(encoded.root, &backing, a);
+            let (base_serial, expected) = match stamp {
+                None => {
+                    let base = Answer::from_pages(&store, store.root.serial, a);
+                    let projected = project_kept_base(&store, &base, &[file], a).expect("unread sparse definition");
+                    assert_eq!(projected.answer.cells.get(&id), Some(&(src(4), Gen(2))));
+                    assert!(matches!(stored_cell(&store, &id, store.root.serial),
+                        Err(PagesError::Total { field: "missing projected cell", .. })));
+                    continue;
+                }
+                Some(Gen(1)) => {
+                    store.missing_row = Some(name);
+                    (store.root.serial, "projected member claim")
+                }
+                Some(_) => (Gen(1), "projected cell generation"),
+            };
+            let base = Answer::from_pages(&store, base_serial, a);
+            assert!(matches!(project_kept_base(&store, &base, &[file], a),
+                Err(PagesError::Total { field, .. }) if field == expected));
         }
     }
 
@@ -808,10 +930,27 @@ mod tests {
             "projected pages ({proj_pages_on_open}) must be O(kept) << full-retire O(total_pages) ({full_pages_on_open})"
         );
 
+        // Refuse the final reverse-index allocation after rows have been copied.
+        // Retrying on the same immutable base must recover the same projection.
+        let fail = blaze_own::testing::FailAt::never(a);
+        let erased = blaze_own::Erased::new(&fail);
+        let first = project_kept_base(&store, &base_b, &kept_files, erased.shared()).expect("count projection");
+        let events = fail.seen();
+        fail.fail_at(events + events - 1);
+        assert!(matches!(project_kept_base(&store, &base_b, &kept_files, erased.shared()),
+            Err(PagesError::Refused { field: "base projection", .. })));
+        let retry = project_kept_base(&store, &base_b, &kept_files, erased.shared()).expect("retry projection");
+        assert_eq!(retry.stats, first.stats);
+        assert_eq!(retry.answer.readers, first.answer.readers);
+
         // The generation-only row cannot prove what it saw for an owed cell.
         base_b.owed_cells.insert(shared_inline_cell, store.root.serial);
         let pending = project_kept_base(&store, &base_b, &kept_files, a).expect("project with debt");
         assert!(pending.answer.owed_tasks.contains_key(&sig_name(1, 0)));
+        base_b.owed_cells.insert(shared_inline_cell, Gen(u64::MAX));
+        assert!(matches!(project_kept_base(&store, &base_b, &kept_files, a),
+            Err(PagesError::Total { field: "projected debt generation", .. })));
+        base_b.owed_cells.insert(shared_inline_cell, store.root.serial);
 
         // A fresh projection must not hide an earlier failed worker lookup.
         base_b.invalid_page.store(true, Ordering::Release);

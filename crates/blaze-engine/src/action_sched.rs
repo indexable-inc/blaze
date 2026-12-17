@@ -1821,13 +1821,20 @@ using alloc: Alloc<'_> {
     });
 
     let top_p = roots.len().min(p);
-    // Round-robin overflow roots, then give each worker its heaviest LIFO root last.
+    // Reserve the last local slot for each worker's heaviest root. Otherwise a
+    // full deque spills that root into the injector, behind all local work.
     let queues = deques.as_slice();
     let ordered = roots.as_slice();
-    let overflow = ordered.iter().skip(top_p).zip(queues.iter().cycle());
-    let heaviest = ordered.iter().take(top_p).zip(queues.iter());
-    for (&root, deque) in overflow.chain(heaviest) {
-        if let Err(action) = deque.push(root).or_else(|id| global.try_push(id)) {
+    let local_limit = queues.first().map_or(0, |q| p.saturating_mul(q.capacity() - 1));
+    let overflow = ordered.iter().skip(top_p).zip(queues.iter().cycle()).enumerate()
+        .map(|(rank, (root, deque))| (root, (rank < local_limit).then_some(deque)));
+    let heaviest = ordered.iter().take(top_p).zip(queues.iter().map(Some));
+    for (&root, local) in overflow.chain(heaviest) {
+        let pushed = match local {
+            Some(deque) => deque.push(root),
+            None => global.try_push(root),
+        };
+        if let Err(action) = pushed {
             roots.drop_with(alloc);
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
@@ -2992,6 +2999,30 @@ mod tests {
     #[test]
     fn blaze_sim_planted_controls_catch_lost_wake_and_duplicate_claim() {
         controls(SimConfig::cases(64), |tape, plant: SchedSimPlant| run_sim_case(tape, plant));
+    }
+
+    #[test]
+    fn overflow_preserves_heaviest_roots_and_id_ties() {
+        let alloc = shared_alloc().local();
+        with alloc = alloc {
+            let mut builder = ActionGraphBuilder::new();
+            for weight in [3, 9, 9, 1, 2, 4] {
+                builder.add_action(ActionKind::OutlineChunk, weight, 0).expect("root");
+            }
+            let graph = builder.build().expect("roots");
+            let cfg = SchedConfig { deque_capacity: 2, ..SchedConfig::new(2) };
+            let (state, slots) = init_run_state(&graph, cfg).expect("queues");
+            for (deque, (first, second)) in state.deques.as_slice().iter().zip([(1, 5), (2, 0)]) {
+                assert_eq!(deque.pop(), Some(ActionId(first)));
+                assert_eq!(deque.pop(), Some(ActionId(second)));
+            }
+            assert_eq!(state.global.try_pop(), Some(ActionId(4)));
+            assert_eq!(state.global.try_pop(), Some(ActionId(3)));
+            assert_eq!(state.global.try_pop(), None);
+            slots.drop_with_alloc_elems(alloc);
+            state.drop_with(alloc);
+            graph.drop_with(alloc);
+        }
     }
 
     #[test]

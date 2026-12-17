@@ -1016,19 +1016,28 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// The request numbered `serial` over `last`: the owed tasks and cells read whole (small by
     /// construction), nothing else read.
     pub fn new_in(last: L, serial: Gen, plant: Plant, alloc: SharedAlloc<'a>) -> Result<Overlay<'a, L>, EngineError> {
+        let base_serial = Gen(last.serial().0);
+        let invalid = |field| LastError::Pages(crate::pages::PagesError::Total { page: crate::pages::ROOT_PAGE, field });
         let mut owed_tasks: SMap<'a, Name, Planned> = BTreeMap::new_in(alloc);
         let cap = Alloc::from(alloc);
         for planned in guard_column(with alloc = cap { last.owed()? }, cap).iter() {
-            owed_tasks.insert(planned.name, *planned);
+            if owed_tasks.try_insert(planned.name, *planned).map_err(|r| r.why)?.is_some() {
+                return Err(invalid("duplicate owed task").into());
+            }
         }
         let mut owed_cells: SMap<'a, CellId, Gen> = BTreeMap::new_in(alloc);
         for (cell, at) in guard_column(with alloc = cap { last.owed_cells()? }, cap).iter() {
             let id = last.cell_id(*cell).ok_or(EngineError::LastUnnamed { what: "an owed cell", by: None })?;
-            owed_cells.insert(id, Gen(at.0));
+            if Gen(at.0) > base_serial {
+                return Err(invalid("future owed cell generation").into());
+            }
+            if owed_cells.try_insert(id, Gen(at.0)).map_err(|r| r.why)?.is_some() {
+                return Err(invalid("duplicate owed cell").into());
+            }
         }
         let work = Work {
             alloc,
-            base_serial: Gen(last.serial().0),
+            base_serial,
             refusal: None,
             serial,
             plant,
@@ -1182,9 +1191,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     fn detach_row(&mut self, name: Name) -> Result<Option<(Taken<'a>, bool)>, EngineError> {
         let alloc = self.work.alloc;
         let cap = alloc.local();
-        if let Some(slot) = self.work.rows.get_mut(&name) {
-            let _ = self.replaced_again.try_insert(name).map_err(|refused| refused.why)?;
-            let Some(row) = slot.as_ref() else { return Ok(None) };
+        let mut pending = guard_column(CapVec::new(), cap);
+        if let Some(slot) = self.work.rows.get(&name) {
+            let Some(row) = slot.as_ref() else {
+                let _ = self.replaced_again.try_insert(name).map_err(|refused| refused.why)?;
+                return Ok(None);
+            };
             let mut taken = Taken {
                 alloc, facts: RowFacts::of(row), reads: CapVec::new(), defines: CapVec::new(), from_last: false,
             };
@@ -1192,12 +1204,22 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 taken.reads.try_extend_from_iter(row.reads.iter().map(|(id, _)| *id))?;
                 taken.defines.try_extend_from_iter(row.defines.iter().map(|(cell, digest)| (*cell, CellDigest::of(digest))))?;
             }
-            let Some(row) = slot.take() else { return Ok(None) };
             for (id, seen) in row.reads.iter() {
                 // Its stale reads of counted cells leave the counts (the module's "Stale counts").
                 if self.stale.contains_key(id) && *seen != self.digest(id) {
-                    self.unstale(*id)?;
+                    with alloc = cap { pending.try_push(*id) }.map_err(|r| r.why)?;
                 }
+            }
+            self.check_last()?;
+            let added = self.replaced_again.try_insert(name).map_err(|r| r.why)?;
+            if let Err(error) = self.unstale_all(&pending) {
+                if added {
+                    let _ = self.replaced_again.remove(&name);
+                }
+                return Err(error);
+            }
+            if let Some(slot) = self.work.rows.get_mut(&name) {
+                *slot = None;
             }
             return Ok(Some((taken, true)));
         }
@@ -1219,13 +1241,17 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         let Some(facts) = self.last_facts(task)? else { return Ok(None) };
         let mut taken = Taken { alloc, facts, reads: CapVec::new(), defines: CapVec::new(), from_last: true };
-        let mut stale_seen = guard_column(CapVec::new(), cap);
+        let mut calls = 0u64;
+        let mut probes = 0u64;
         let has_seen = if self.plant != Plant::LinearSaw && !self.stale.is_empty() {
             if let Some(seen_iter) = self.last.seen(task) {
                 for (cell, seen) in seen_iter {
                     let id = self.id_of(cell, name)?;
                     if self.stale.contains_key(&id) {
-                        with alloc = cap { stale_seen.try_push((id, seen)) }.map_err(|refused| refused.why)?;
+                        calls = calls.saturating_add(1);
+                        if seen != self.digest(&id) {
+                            with alloc = cap { pending.try_push(id) }.map_err(|r| r.why)?;
+                        }
                     }
                     with alloc = cap { taken.reads.try_push(id) }.map_err(|refused| refused.why)?;
                 }
@@ -1261,26 +1287,19 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                         continue;
                     }
                     let (saw, compared) = self.saw(name, *id, self.digest(id))?;
-                    self.saw_calls = self.saw_calls.saturating_add(1);
-                    self.compared = self.compared.saturating_add(u64::from(compared));
+                    calls = calls.saturating_add(1);
+                    probes = probes.saturating_add(u64::from(compared));
                     if saw == Some(false) {
-                        self.unstale(*id)?;
+                        with alloc = cap { pending.try_push(*id) }.map_err(|r| r.why)?;
                     }
                 }
-            } else if has_seen {
-                for &(id, seen) in stale_seen.iter() {
-                    self.saw_calls = self.saw_calls.saturating_add(1);
-                    if seen != self.digest(&id) {
-                        self.unstale(id)?;
-                    }
-                }
-            } else {
+            } else if !has_seen {
                 let row_serial = Serial(facts.serial.0);
                 for id in taken.reads.iter() {
                     if !self.stale.contains_key(id) {
                         continue;
                     }
-                    self.saw_calls = self.saw_calls.saturating_add(1);
+                    calls = calls.saturating_add(1);
                     let saw = match self.last.cell(id) {
                         None => false,
                         Some(cell) if self.plant == Plant::GenSawIgnoresRequest => {
@@ -1289,12 +1308,19 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                         Some(cell) => !self.moved_now(id, cell) && self.last.moved(cell) <= row_serial,
                     };
                     if !saw {
-                        self.unstale(*id)?;
+                        with alloc = cap { pending.try_push(*id) }.map_err(|r| r.why)?;
                     }
                 }
             }
         }
+        self.check_last()?;
         let _ = self.work.rows.try_insert(name, None).map_err(|refused| refused.why)?;
+        if let Err(error) = self.unstale_all(&pending) {
+            let _ = self.work.rows.remove(&name);
+            return Err(error);
+        }
+        self.saw_calls = self.saw_calls.saturating_add(calls);
+        self.compared = self.compared.saturating_add(probes);
         Ok(Some((taken, true)))
     }
 
@@ -1324,13 +1350,26 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         self.stale.get(id).copied()
     }
 
-    /// A stale reader of the counted cell `id` left it. `Plant::StaleKeptOnTake`: it stays.
-    fn unstale(&mut self, id: CellId) -> Result<(), EngineError> {
+    /// All storage is ready before changing counts. Undo the exact prefix on
+    /// underflow, including repeated cells from an inconsistent read list.
+    fn unstale_all(&mut self, pending: &[CellId]) -> Result<(), EngineError> {
         if self.plant == Plant::StaleKeptOnTake {
             return Ok(());
         }
-        let count = self.stale.get_mut(&id).ok_or(EngineError::StaleCount { cell: id })?;
-        *count = count.checked_sub(1).ok_or(EngineError::StaleCount { cell: id })?;
+        for (done, id) in pending.iter().enumerate() {
+            if let Some(count) = self.stale.get_mut(id) {
+                if let Some(next) = count.checked_sub(1) {
+                    *count = next;
+                    continue;
+                }
+            }
+            for previous in pending.iter().take(done) {
+                if let Some(count) = self.stale.get_mut(previous) {
+                    *count += 1;
+                }
+            }
+            return Err(EngineError::StaleCount { cell: *id });
+        }
         Ok(())
     }
 
@@ -1348,6 +1387,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// and how many reads were looked up to find it: the walk stops there (engine.rs invariant 9).
     /// `reverse` walks from the last read: `Plant::LaterReadFirst` alone. No row: nothing moved.
     pub fn first_moved(&self, name: Name, reverse: bool) -> Result<(Option<Cause>, u32), EngineError> {
+        // Infallible iterators and cell queries may return placeholders while
+        // recording a page failure. No such walk can certify a standing row.
+        let result = self.first_moved_inner(name, reverse)?;
+        self.check_last()?;
+        Ok(result)
+    }
+
+    fn first_moved_inner(&self, name: Name, reverse: bool) -> Result<(Option<Cause>, u32), EngineError> {
         if let Some(slot) = self.work.rows.get(&name) {
             let Some(row) = slot else { return Ok((None, 0)) };
             let mut compared = 0u32;
@@ -1585,6 +1632,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     pub fn saw(&self, reader: Name, id: CellId, now: ContentId) -> Result<(Option<bool>, u32), EngineError> {
         let linear = self.plant == Plant::LinearSaw;
         if let Some(slot) = self.work.rows.get(&reader) {
+            self.check_last()?;
             let Some(row) = slot else { return Ok((None, 0)) };
             let (seen, compared) = match linear {
                 true => walked(row.reads.iter().map(|(read, seen)| (*read, *seen)), |read| *read == id),
@@ -1593,7 +1641,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             return Ok((Some(seen == Some(now)), compared));
         }
         let prepared = self.prepare_saw(id, now);
-        self.saw_prepared(reader, &prepared)
+        let result = self.saw_prepared(reader, &prepared)?;
+        self.check_last()?;
+        Ok(result)
     }
 
     // Cells (rule 2).
@@ -2284,6 +2334,63 @@ mod cold_apply_tests {
     }
 
     #[test]
+    fn detach_refusals_preserve_the_row_and_stale_counts() -> Result<(), EngineError> {
+        let reader = mk_name(Kind::BodyCheck, 1);
+        let file = mk_name(Kind::FileItems, 1);
+        let first = mk_cell(file, 1);
+        let second = mk_cell(file, 2);
+        for owned in [false, true] {
+            let mut failure = 0;
+            loop {
+                let fail = blaze_own::testing::FailAt::never(blaze_own::testing::heap().shared());
+                let erased = blaze_own::Erased::new(&fail);
+                let alloc = erased.shared();
+                let stale = ContentId([42; 32]);
+                let reads = Vec::from_slice_in(&[(first, stale), (second, stale)], alloc);
+                let row = mk_row(reader, Stage::Bodies, file, reads, alloc);
+                let mut answer = Answer::new_in(alloc);
+                answer.serial = Gen(1);
+                answer.rows.insert(reader, row);
+                let mut view = Overlay::new_in(answer, Gen(2), Plant::None, alloc)?;
+                if owned {
+                    let reads = Vec::from_slice_in(&[(first, stale), (second, stale)], alloc);
+                    view.put_row(reader, mk_row(reader, Stage::Bodies, file, reads, alloc));
+                }
+                view.count_stale(first, 1);
+                view.count_stale(second, 1);
+                fail.fail_at(fail.seen() + failure);
+                match view.take_row(reader) {
+                    Ok(taken) => {
+                        assert!(taken.is_some());
+                        assert!(failure > 0);
+                        break;
+                    }
+                    Err(EngineError::Alloc { .. }) => {
+                        assert!(view.row(reader)?.is_some());
+                        assert!(!view.replaced_again.contains(&reader));
+                        assert_eq!(view.stale_of(&first), Some(1));
+                        assert_eq!(view.stale_of(&second), Some(1));
+                        assert_eq!(view.take_cost(), (0, 0));
+                        view.count_stale(second, 0);
+                        assert!(matches!(view.take_row(reader), Err(EngineError::StaleCount { cell }) if cell == second));
+                        assert!(view.row(reader)?.is_some());
+                        assert_eq!(view.stale_of(&first), Some(1));
+                        assert_eq!(view.stale_of(&second), Some(0));
+                        assert_eq!(view.take_cost(), (0, 0));
+                        view.count_stale(second, 1);
+                        assert!(view.take_row(reader)?.is_some());
+                        assert_eq!(view.stale_of(&first), Some(0));
+                        assert_eq!(view.stale_of(&second), Some(0));
+                        failure += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refused_cell_lookup_cannot_certify_absence() {
         struct Refused;
         impl crate::StoredPages for Refused {
@@ -2315,6 +2422,15 @@ mod cold_apply_tests {
         assert!(matches!(answer.saw(reader, id), Err(LastError::Pages(_))));
         assert_eq!(answer.stands(reader), None);
         assert!(!answer.content_eq(id, &ABSENT));
+        let overlay = Overlay::new_in(fresh(), Gen(2), Plant::None, alloc).expect("open overlay");
+        let key = overlay.row(reader).expect("owned header").expect("reader").key;
+        assert_eq!(crate::View::from_overlay(&overlay).hit(reader, key), None);
+        assert!(matches!(overlay.first_moved(reader, false), Err(EngineError::Last { .. })));
+        let mut overlay = Overlay::new_in(fresh(), Gen(2), Plant::None, alloc).expect("open overlay");
+        assert!(matches!(overlay.saw(reader, id, ABSENT), Err(EngineError::Last { .. })));
+        let reads = Vec::from_slice_in(&[(id, ABSENT)], alloc);
+        overlay.put_row(reader, mk_row(reader, Stage::Bodies, file, reads, alloc));
+        assert!(matches!(overlay.saw(reader, id, ABSENT), Err(EngineError::Last { .. })));
     }
 
     #[test]
