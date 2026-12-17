@@ -138,29 +138,69 @@ pub fn dropped<A: Allocator>(n: usize, len: usize, alloc: A) -> String<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::BTreeMap;
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::{TestHeap, heap};
+    use blaze_own::{BTreeMap, DropWith, cap, replace_linear};
 
     const H: TestHeap = TestHeap;
 
-    fn bytes(b: &[u8]) -> Vec<u8, TestHeap> {
-        let mut v = Vec::new_in(H);
-        v.extend_from_slice(b);
-        v
+    /// Each branch owns its copy, including when the oracle stops at the first failure.
+    struct Snapshot<T>(cap::Vec<T>);
+
+    impl<T> Snapshot<T> {
+        fn new() -> Self {
+            Self(cap::Vec::new())
+        }
+
+        fn from_slice(items: &[T]) -> Self
+        where
+            T: Clone,
+        {
+            with alloc = heap().alloc() { Self(cap::Vec::from_slice(items)) }
+        }
+
+        fn push(&mut self, value: T) {
+            with alloc = heap().alloc() { self.0.push(value) }
+        }
+    }
+
+    impl<T: Clone> Clone for Snapshot<T> {
+        fn clone(&self) -> Self {
+            Self::from_slice(self)
+        }
+    }
+
+    impl<T> Drop for Snapshot<T> {
+        fn drop(&mut self) {
+            replace_linear(&mut self.0, cap::Vec::new()).drop_with(heap().alloc());
+        }
+    }
+
+    impl<T> core::ops::Deref for Snapshot<T> {
+        type Target = [T];
+
+        fn deref(&self) -> &[T] {
+            self.0.as_slice()
+        }
+    }
+
+    impl<T> core::ops::DerefMut for Snapshot<T> {
+        fn deref_mut(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
     }
 
     /// A file: what it holds now, and what of that the disk has (an fsync makes them equal).
     #[derive(Clone)]
     struct File {
-        data: Vec<u8, TestHeap>,
-        synced: Vec<u8, TestHeap>,
+        data: Snapshot<u8>,
+        synced: Snapshot<u8>,
     }
 
     /// The chat's directory on a disk that can lose power: its names now and as last synced, the files they name,
     /// and the index's mark (SQLite: durable when written).
     #[derive(Clone)]
     struct Disk {
-        files: Vec<File, TestHeap>,
+        files: Snapshot<File>,
         names: BTreeMap<&'static str, usize, TestHeap>,
         synced_names: BTreeMap<&'static str, usize, TestHeap>,
         marked: bool,
@@ -170,19 +210,19 @@ mod tests {
         fn new(chat: &[u8]) -> Self {
             let mut names = BTreeMap::new_in(H);
             names.insert("chat", 0);
-            let mut files = Vec::new_in(H);
-            files.push(File { data: bytes(chat), synced: bytes(chat) });
+            let mut files = Snapshot::new();
+            files.push(File { data: Snapshot::from_slice(chat), synced: Snapshot::from_slice(chat) });
             Self { files, synced_names: names.clone(), names, marked: false }
         }
 
         fn chat(&self) -> Option<&[u8]> {
-            self.names.get("chat").map(|&i| self.files[i].data.as_slice())
+            self.names.get("chat").map(|&i| &self.files[i].data[..])
         }
 
         fn step(&mut self, s: &Step<TestHeap>) {
             match s {
                 Step::WriteTmp(b) => {
-                    self.files.push(File { data: b.clone(), synced: Vec::new_in(H) });
+                    self.files.push(File { data: Snapshot::from_slice(b), synced: Snapshot::new() });
                     self.names.insert(TMP, self.files.len() - 1);
                 }
                 Step::SyncTmp => {
@@ -200,38 +240,30 @@ mod tests {
 
         /// Every state a power loss now can leave: the directory as synced or as it is (a rename may reach the disk
         /// before its fsync, and before the data it names), and each named file's unsynced bytes lost, torn or kept.
-        fn crashes(&self) -> Vec<Disk, TestHeap> {
-            let mut out = Vec::new_in(H);
+        fn crashes(&self) -> Snapshot<Disk> {
+            let mut out = Snapshot::new();
             for names in [&self.synced_names, &self.names] {
-                let mut ids = Vec::new_in(H);
-                ids.extend(names.values().copied());
-                let mut choices: Vec<Vec<Vec<u8, TestHeap>, TestHeap>, TestHeap> = Vec::new_in(H);
-                for &i in ids.iter() {
+                // Synced files already have their only possible contents in the clone.
+                let mut choices = Snapshot::new();
+                for &i in names.values() {
                     let f = &self.files[i];
-                    let mut c = Vec::new_in(H);
-                    if f.data == f.synced {
-                        c.push(f.data.clone());
-                    } else {
-                        c.push(f.synced.clone());
-                        c.push(bytes(&f.data[..f.data.len() / 2]));
-                        c.push(f.data.clone());
+                    if f.data[..] != f.synced[..] {
+                        let torn = &f.data[..f.data.len() / 2];
+                        choices.push((i, [&f.synced[..], torn, &f.data[..]], 0usize));
                     }
-                    choices.push(c);
                 }
-                let mut pick = Vec::new_in(H);
-                pick.resize(ids.len(), 0usize);
                 loop {
                     let mut d = self.clone();
-                    for (k, &i) in ids.iter().enumerate() {
-                        let kept = choices[k][pick[k]].clone();
+                    for &(i, outcomes, pick) in choices.iter() {
+                        let kept = Snapshot::from_slice(outcomes[pick]);
                         d.files[i] = File { data: kept.clone(), synced: kept };
                     }
                     d.names = names.clone();
                     d.synced_names = names.clone();
                     out.push(d);
-                    let Some(k) = (0..ids.len()).find(|&k| pick[k] + 1 < choices[k].len()) else { break };
-                    pick[k] += 1;
-                    pick[..k].iter_mut().for_each(|p| *p = 0);
+                    let Some(k) = choices.iter().position(|(_, outcomes, pick)| *pick + 1 < outcomes.len()) else { break };
+                    choices[k].2 += 1;
+                    choices[..k].iter_mut().for_each(|choice| choice.2 = 0);
                 }
             }
             out
@@ -239,7 +271,7 @@ mod tests {
     }
 
     /// Two turns' events, a REPL cell's detail with steps, and a torn last line.
-    fn old_log() -> Vec<u8, TestHeap> {
+    fn old_log() -> Snapshot<u8> {
         let lines: [&str; 11] = [
             r#"{"ev":"session","agent":"claude","model":"opus","session_id":"9f2c","ts":1}"#,
             r#"{"ev":"user","text":"count the files","ts":2}"#,
@@ -253,20 +285,20 @@ mod tests {
             r#"{"ev":"busy","busy":false,"ts":10}"#,
             r#"{"ev":"block","block":"m2:0","kind":"te"#,
         ];
-        let mut out = Vec::new_in(H);
+        let mut out = Snapshot::new();
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
                 out.push(b'\n');
             }
-            out.extend_from_slice(line.as_bytes());
+            with alloc = heap().alloc() { out.0.extend_from_slice(line.as_bytes()) }
         }
         out
     }
 
     /// The oracle: what the old log's events are, each once and in order, and its one torn line reported.
-    fn expected() -> Vec<Event<TestHeap>, TestHeap> {
+    fn expected() -> Snapshot<Event<TestHeap>> {
         let log = old_log();
-        let mut evs = Vec::new_in(H);
+        let mut evs = Snapshot::new();
         for l in log.split(|&b| b == b'\n') {
             if let Some(ev) = blaze_json::read_in(l, blaze_json::Limits::SHIPPED, H).ok().and_then(|v| Event::from_json(&v, H)) {
                 evs.push(ev);
@@ -299,19 +331,21 @@ mod tests {
         if let Some((at, len)) = log.torn {
             return Err(text_in(H, |o| o.str("a torn frame at ").int(at).str(", ").int(len).str(" bytes")));
         }
-        let mut got = Vec::new_in(H);
-        for r in log.records {
-            got.push(r.event.map_err(|e| text_in(H, |o| o.show(&e)))?);
+        let count = log.records.len();
+        let mut equal = count == want.len();
+        for (i, r) in log.records.into_iter().enumerate() {
+            let event = r.event.map_err(|e| text_in(H, |o| o.show(&e)))?;
+            equal &= want.get(i) == Some(&event);
         }
-        if got.as_slice() != want {
-            return Err(text_in(H, |o| o.int(got.len()).str(" events, want ").int(want.len())));
+        if !equal {
+            return Err(text_in(H, |o| o.int(count).str(" events, want ").int(want.len())));
         }
         Ok(())
     }
 
     /// Run `plan` on `d` to the end, crashing after `crash` of its steps when asked: the states a crash leaves, or the
     /// finished disk.
-    fn run(d: &Disk, plant: Plant, crash: Option<usize>) -> Result<Vec<Disk, TestHeap>, Why> {
+    fn run(d: &Disk, plant: Plant, crash: Option<usize>) -> Result<Snapshot<Disk>, Why> {
         let steps = plan_planted(d.marked, d.chat(), plant, H).map_err(|e| text_in(H, |o| o.show(&e)))?;
         let mut d = d.clone();
         for (i, s) in steps.iter().enumerate() {
@@ -323,7 +357,7 @@ mod tests {
         if crash == Some(steps.len()) {
             return Ok(d.crashes());
         }
-        let mut done = Vec::new_in(H);
+        let mut done = Snapshot::new();
         done.push(d);
         Ok(done)
     }
@@ -344,17 +378,25 @@ mod tests {
             })
         };
         for crash in 0..=5 {
-            for c1 in run(&start, plant, Some(crash)).ok()?.iter() {
+            let first = match run(&start, plant, Some(crash)) {
+                Ok(states) => states,
+                Err(e) => return Some(at(crash, None, &e)),
+            };
+            for c1 in first.iter() {
                 if let Err(e) = intact(c1, &old, &want) {
                     return Some(at(crash, None, &e));
                 }
                 for crash2 in 0..=5 {
-                    for c2 in run(c1, plant, Some(crash2)).ok()?.iter() {
+                    let second = match run(c1, plant, Some(crash2)) {
+                        Ok(states) => states,
+                        Err(e) => return Some(at(crash, Some(crash2), &e)),
+                    };
+                    for c2 in second.iter() {
                         if let Err(e) = intact(c2, &old, &want) {
                             return Some(at(crash, Some(crash2), &e));
                         }
                         let done = match run(c2, plant, None) {
-                            Ok(mut v) => v.remove(0),
+                            Ok(mut v) => v.0.pop().expect("one completed disk"),
                             Err(e) => return Some(at(crash, Some(crash2), &e)),
                         };
                         let whole = match done.chat() {

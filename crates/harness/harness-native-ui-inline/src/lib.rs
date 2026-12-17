@@ -223,6 +223,8 @@ pub enum Refused {
     Expr { tag: String, prop: String, expr: String },
     /// `<tag> prop` is not a line number (1 or more).
     NotALine { tag: String, prop: String },
+    /// The line number could not be parsed as an unsigned 32-bit integer.
+    ParseLine { tag: String, prop: String, source: core::num::ParseIntError },
     /// `<tag>`'s format `fmt` has an unmatched brace.
     UnmatchedBrace { tag: String, fmt: String },
     /// `loc` is neither a path nor an http(s) link.
@@ -238,6 +240,7 @@ impl core::fmt::Display for Refused {
                 "<{tag}> {prop}={{{expr}}} is an expression the words cannot evaluate: write the value as a string, {prop}=\"...\""
             ),
             Self::NotALine { tag, prop } => write!(f, "<{tag}> {prop} is not a line number (1 or more)"),
+            Self::ParseLine { tag, prop, source } => write!(f, "<{tag}> {prop} is not a line number (1 or more): {source}"),
             Self::UnmatchedBrace { tag, fmt } => write!(f, "<{tag}>'s format {fmt:?} has an unmatched brace"),
             Self::NotATarget { loc } => write!(f, "{loc:?} is not a path or an http(s) link"),
         }
@@ -294,7 +297,8 @@ impl Tag {
             Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => fmt_number(*n).parse::<u32>(),
             Some(Prop::Text(s)) => s.parse::<u32>(),
             Some(Prop::Number(_) | Prop::Expr(_)) => return Err(invalid()),
-        }.map_err(|_| invalid())?;
+        }
+        .map_err(|source| Refused::ParseLine { tag: self.name.clone(), prop: name.to_owned(), source })?;
         if line == 0 { Err(invalid()) } else { Ok(Some(line)) }
     }
 }
@@ -486,6 +490,8 @@ mod tests {
         assert_eq!(t.prop("loc").unwrap(), "/Volumes/Projects/blaze");
         let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").unwrap();
         assert_eq!((t.label.as_str(), t.line("line").unwrap()), ("b.rs", Some(12)));
+        let (t, _) = at(&v, "<Path loc='b.rs' line='4294967296' />").unwrap();
+        assert!(matches!(t.line("line"), Err(Refused::ParseLine { source, .. }) if source.kind() == &core::num::IntErrorKind::PosOverflow));
         let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").unwrap();
         let e = t.prop("loc").unwrap_err();
         assert!(matches!(&e, Refused::Expr { prop, expr, .. } if prop == "loc" && expr == "blazePath"));

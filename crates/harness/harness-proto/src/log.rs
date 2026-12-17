@@ -158,19 +158,23 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, N
 mod tests {
     use super::*;
     use crate::event::Body;
-    use blaze_own::String;
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::{TestHeap, heap};
+    use blaze_own::{DropWith, LinearGuard, String, cap};
 
     #[test]
     fn records_and_a_torn_tail() {
         let h = TestHeap;
         let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: Vec::new_in(h) } }.frame(h);
         let b = Event::<TestHeap> { ts: 2, body: Body::Busy { busy: true } }.frame(h);
-        let mut log = Vec::new_in(h);
-        log.extend_from_slice(MAGIC);
-        log.extend_from_slice(&a);
-        log.extend_from_slice(&b);
-        let whole = read(&log, h).unwrap();
+        let alloc = heap().alloc();
+        let mut log = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            log.extend_from_slice(MAGIC);
+            log.extend_from_slice(&a);
+            log.extend_from_slice(&b);
+        };
+        let log = log.as_slice();
+        let whole = read(log, h).unwrap();
         assert_eq!((whole.records.len(), whole.torn, whole.end), (2, None, log.len()));
         assert_eq!(whole.records[1].frame, &b[..]);
         let cut = &log[..log.len() - 1];

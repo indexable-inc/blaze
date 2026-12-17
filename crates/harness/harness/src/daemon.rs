@@ -2,7 +2,8 @@
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
 //! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
 //! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
-use crate::err::{Context, Error, Result, bail, ensure, err};
+use crate::err::{Context, Error, Result, bail, ensure, err, panic_text};
+use blaze_own::{DropWith, LinearGuard, cap};
 use crate::frame_io;
 use crate::json::{self, J};
 use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up, Value};
@@ -34,11 +35,17 @@ pub(crate) enum SignalTarget {
 impl SignalTarget {
     pub(crate) fn send(self, signal: i32) -> std::io::Result<()> {
         // kill(0, ...) targets our group and kill(-1, ...) broadcasts.
-        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid signal target");
+        let checked_pid = |pid: u32| {
+            i32::try_from(pid).map_err(|e| std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, format!("invalid signal target {pid}: {e}"),
+            ))
+        };
         let target = match self {
-            Self::Process(0) | Self::Group(0 | 1) => return Err(invalid()),
-            Self::Process(pid) => i32::try_from(pid).map_err(|_| invalid())?,
-            Self::Group(pid) => -i32::try_from(pid).map_err(|_| invalid())?,
+            Self::Process(0) | Self::Group(0 | 1) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid signal target"));
+            }
+            Self::Process(pid) => checked_pid(pid)?,
+            Self::Group(pid) => -checked_pid(pid)?,
         };
         loop {
             // SAFETY: kill borrows no memory. Checked pid_t conversion and exclusion of
@@ -729,8 +736,8 @@ impl Daemon {
             // A descendant may hold the slave open. Reap and publish exit
             // promptly, but never compact while the reader can still append.
             s.release_child();
-            if reader_thread.join().is_err() {
-                eprintln!("session {id}: PTY reader panicked");
+            if let Err(p) = reader_thread.join() {
+                eprintln!("session {id}: PTY reader panicked: {}", panic_text(&*p));
             }
             archive::compact_bg(format!("s{}", s.id));
         }).map_err(rollback)?;
@@ -867,7 +874,9 @@ impl Daemon {
                 eprintln!("chat session {id}: waiting for agent: {e}");
             }
             // Every line it wrote is recorded before the chat says it ended (and before a resume can start another).
-            let _ = reader.join();
+            if let Err(p) = reader.join() {
+                eprintln!("chat session {id}: reader panicked: {}", panic_text(&*p));
+            }
             let code = st.as_ref().ok().and_then(std::process::ExitStatus::code).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| std::os::unix::process::ExitStatusExt::signal(st).is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
@@ -949,11 +958,7 @@ impl Daemon {
                 let mut v = self.list(a);
                 if all || chats {
                     let live: std::collections::HashSet<u64> = v.iter().map(|s| s.id).collect();
-                    for s in db::sessions(a) {
-                        if !live.contains(&s.id) && (all || s.mode == "chat") {
-                            v.push(s);
-                        }
-                    }
+                    db::sessions(a, &mut v, |s| !live.contains(&s.id) && (all || s.mode == "chat"));
                     v.sort_by_key(|s| s.id);
                 }
                 let started = STARTED_MS.get().copied().unwrap_or(0);
@@ -1287,7 +1292,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     // Stop the watch before reaping so it can never signal a recycled PID.
     drop(stdin);
     drop(done);
-    watch.join().map_err(|_| err!("{oid}: aside timer panicked"))?;
+    watch.join().map_err(|p| err!("{oid}: aside timer panicked: {}", panic_text(&*p)))?;
     if child.0.try_wait()?.is_none() {
         child.0.kill().with_context(|| format!("{oid}: stop aside"))?;
         child.0.wait().with_context(|| format!("{oid}: reap aside"))?;
@@ -1431,11 +1436,6 @@ fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     if let Err(e) = sent {
         eprintln!("reporting a connection's panic to its client: {e}");
     }
-}
-
-/// What a panic said.
-fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_owned())
 }
 
 /// `f` on the blocking pool; a panic in it is the error of `what` (the request it served), never the connection's or
@@ -1729,9 +1729,10 @@ async fn send_events(w: &mut tokio::net::unix::OwnedWriteHalf, frames: &[u8], ev
 
 /// A chat's history to an attach, about 256 KB of frames at a time.
 async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
-    let mut buf = proto::Bytes::with_capacity_in(256 * 1024, a);
+    let bytes = with alloc = a.local() { cap::Vec::try_with_capacity(256 * 1024) }?;
+    let mut buf = LinearGuard::new(bytes, move |v: cap::Vec<u8>| v.drop_with(a.local()));
     for f in history {
-        buf.extend_from_slice(f);
+        with alloc = a.local() { buf.try_extend_from_slice(f) }?;
         if buf.len() >= 256 * 1024 {
             send_events(w, &buf, events, a).await?;
             buf.clear();

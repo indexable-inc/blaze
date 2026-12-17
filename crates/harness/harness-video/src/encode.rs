@@ -16,6 +16,7 @@
 //! the soundtrack's `Vec` (harness-native-blaze's `soundtrack` gives a std `Vec`; the encoder takes no allocator yet: the
 //! next step is `EncoderOpts { alloc, .. }` from `main`'s heap). The writer's stall is timed and waited out on `main`'s
 //! `Clock` grant. The caller publishes the staged file through its `Fs` grant after the writer finishes.
+use core::num::TryFromIntError;
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -139,7 +140,7 @@ pub enum EncodeError {
     FrameLimit { frame: u32, sent: u32 },
     TargetSize { frame: u32, actual: (usize, usize), expected: (usize, usize) },
     InvalidPixelBuffer { format: u32, planes: usize },
-    InvalidTextureUsage,
+    IntegerRange { field: &'static str, why: TryFromIntError },
     InvalidPlane { plane: usize, w: usize, h: usize, stride: usize, expected: (usize, usize) },
     /// A frame the encoder's callback said nothing usable of.
     Lost(Lost),
@@ -173,7 +174,7 @@ pub enum EncodeError {
     AudioAppend { at_s: f64, why: Option<Retained<NSError>> },
     WriterStalled { pending: usize, audio_left: bool, why: Option<Retained<NSError>> },
     CountMismatch { sent: u32, received: u64 },
-    FinishTimeout,
+    FinishWait(RecvTimeoutError),
     FinishFailed { status: isize, why: Option<Retained<NSError>> },
     NoAudioFormat,
     NoBlockBuffer,
@@ -253,7 +254,7 @@ impl Show for EncodeError {
                 out.str("frame ").int(*frame).str(" has target size ").int(actual.0).byte(b'x').int(actual.1);
                 out.str(", expected ").int(expected.0).byte(b'x').int(expected.1);
             }
-            EncodeError::InvalidTextureUsage => _ = out.str("Metal texture usage flags exceed the CoreVideo integer range"),
+            EncodeError::IntegerRange { field, why } => _ = out.str(field).str(": ").put_display(why),
             EncodeError::InvalidPixelBuffer { format, planes } => {
                 out.str("invalid pixel buffer format ").int(*format).str(" with ").int(*planes).str(" planes (expected two-plane x420)");
             }
@@ -318,7 +319,8 @@ impl Show for EncodeError {
             EncodeError::CountMismatch { sent, received } => {
                 out.str("sent ").int(*sent).str(" frames, the encoder gave back ").int(*received);
             }
-            EncodeError::FinishTimeout => _ = out.str("AVAssetWriter did not finish within ").int(wait).str(" s"),
+            EncodeError::FinishWait(RecvTimeoutError::Timeout) => _ = out.str("AVAssetWriter did not finish within ").int(wait).str(" s"),
+            EncodeError::FinishWait(RecvTimeoutError::Disconnected) => _ = out.str("AVAssetWriter completion channel disconnected"),
             EncodeError::FinishFailed { status, why } => {
                 out.str("finishing failed (status ").int(*status).str("): ").show(&Words(why));
             }
@@ -446,10 +448,9 @@ impl Encoder {
         clock: Clock,
     ) -> Result<Self, EncodeError> {
         let scale = i32::try_from(crate::rounded_count(f64::from(fps) * 1000.0))
-            .map_err(|_| EncodeError::InvalidFrameRate { fps })?;
-        let invalid = || EncodeError::InvalidDimensions { w, h };
-        let width = i32::try_from(w).map_err(|_| invalid())?;
-        let height = i32::try_from(h).map_err(|_| invalid())?;
+            .map_err(|why| EncodeError::IntegerRange { field: "frame timescale", why })?;
+        let width = i32::try_from(w).map_err(|why| EncodeError::IntegerRange { field: "encoder width", why })?;
+        let height = i32::try_from(h).map_err(|why| EncodeError::IntegerRange { field: "encoder height", why })?;
         if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
             return Err(EncodeError::InvalidDimensions { w, h });
         }
@@ -541,8 +542,8 @@ impl Encoder {
             video: None,
             audio,
             pending: VecDeque::new(),
-            w: usize::try_from(w).map_err(|_| invalid())?,
-            h: usize::try_from(h).map_err(|_| invalid())?,
+            w: usize::try_from(w).map_err(|why| EncodeError::IntegerRange { field: "texture width", why })?,
+            h: usize::try_from(h).map_err(|why| EncodeError::IntegerRange { field: "texture height", why })?,
             tick: 1000,
             timescale: scale,
             last_frame: None,
@@ -561,7 +562,7 @@ impl Encoder {
             status(Call::Set(property), r)
         };
         let gop = i32::try_from(crate::rounded_count(f64::from(fps) / 2.0).max(1))
-            .map_err(|_| EncodeError::InvalidFrameRate { fps })?;
+            .map_err(|why| EncodeError::IntegerRange { field: "key frame interval", why })?;
         let mastering = CFData::from_bytes(&mastering_display());
         // SAFETY: VideoToolbox and CoreVideo string constants, alive for the process.
         unsafe {
@@ -621,7 +622,8 @@ impl Encoder {
             }
         }
         let flags = (MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits();
-        let usage = CFNumber::new_i64(i64::try_from(flags).map_err(|_| EncodeError::InvalidTextureUsage)?);
+        let usage = i64::try_from(flags).map_err(|why| EncodeError::IntegerRange { field: "Metal texture usage", why })?;
+        let usage = CFNumber::new_i64(usage);
         // SAFETY: a CoreVideo string constant, alive for the process.
         let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCVMetalTextureUsage }], &[&usage]);
         let (w, h) = (self.w, self.h);
@@ -693,7 +695,7 @@ impl Encoder {
         // the last u32 frame timestamp fits i64.
         let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * tick, self.timescale), CMTime::new(tick, self.timescale)) };
         let tx = self.tx.clone();
-        let frame = usize::try_from(i).map_err(|_| EncodeError::FrameLimit { frame: i, sent: self.sent })?;
+        let frame = usize::try_from(i).map_err(|why| EncodeError::IntegerRange { field: "frame index", why })?;
         let handler = RcBlock::new(move |status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer| {
             callback(|| {
                 let msg = if status != 0 {
@@ -855,8 +857,8 @@ impl Encoder {
                 let input = a.input.as_ref().ok_or(EncodeError::NoAudioInput)?;
                 let limit = if video_done { f64::INFINITY } else { self.video_end + AUDIO_LEAD };
                 while a.at < a.frames.len() {
-                    let at = i64::try_from(a.at).map_err(|_| EncodeError::InvalidTimestamp)?;
-                    let rate = i32::try_from(a.rate).map_err(|_| EncodeError::InvalidAudioRate { rate: a.rate })?;
+                    let at = i64::try_from(a.at).map_err(|why| EncodeError::IntegerRange { field: "audio offset", why })?;
+                    let rate = i32::try_from(a.rate).map_err(|why| EncodeError::IntegerRange { field: "audio rate", why })?;
                     // SAFETY: lpcm verified a positive rate and the offset fits CMTimeValue.
                     let pts = unsafe { CMTime::new(at, rate) };
                     // SAFETY: a numeric CMTime and a live writer input.
@@ -921,8 +923,9 @@ impl Encoder {
         unsafe {
             self.writer.finishWritingWithCompletionHandler(&handler);
         }
-        // A timeout and a handler dropped unrun are the same failure: the writer did not say it finished.
-        rx.recv_timeout(WAIT).map_err(|_| EncodeError::FinishTimeout)?;
+        // Release our sender so dropping the writer's copy without calling it disconnects the channel.
+        drop(handler);
+        rx.recv_timeout(WAIT).map_err(EncodeError::FinishWait)?;
         // SAFETY: AVAssetWriter's status and error getters.
         let (st, err) = unsafe { (self.writer.status(), self.writer.error()) };
         if st != AVAssetWriterStatus::Completed {
@@ -978,7 +981,7 @@ fn chunk(format: &CMFormatDescription, pts: CMTime, at: usize, frames: &[[f32; 2
     if frames.is_empty() {
         return Err(EncodeError::EmptyAudioChunk { at });
     }
-    let count = isize::try_from(frames.len()).map_err(|_| EncodeError::InvalidTimestamp)?;
+    let count = isize::try_from(frames.len()).map_err(|why| EncodeError::IntegerRange { field: "audio sample count", why })?;
     let bytes = core::mem::size_of_val(frames);
     let mut block: *mut CMBlockBuffer = core::ptr::null_mut();
     // SAFETY: a block buffer CoreMedia allocates now (null memory block, the default allocator), `bytes` long; `block`

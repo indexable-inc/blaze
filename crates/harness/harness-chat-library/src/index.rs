@@ -6,16 +6,17 @@
 //! Driver over SQLite (rusqlite: FTS5, triggers, `bm25`/`snippet`, pragmas, transactions; blaze-sqlite has none of
 //! these yet, the crate's report lists them) and, in [`Index::open`], std's file system.
 use core::alloc::Allocator;
+use core::num::TryFromIntError;
 use core::time::Duration;
 
 use blaze_hash::{HashMap, HashSet};
-use blaze_own::{String, Vec};
+use blaze_own::{DropWith, Erased, String, Vec, cap, replace_linear};
 use blaze_text::{Put, Show, Writes, text_in};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::metadata::{Metadata, MetadataError, Sql, text_at};
 use crate::source::{Os, SourceError};
-use crate::{Parsed, Roots, Session, Source};
+use crate::{Parsed, Roots, Scratch, Session, Source};
 
 const SCHEMA: i64 = 1;
 const APP_ID: i64 = 0x4843_4c31;
@@ -57,10 +58,17 @@ impl<A: Allocator> Show for Failed<A> {
 pub struct Index<A: Allocator> {
     db: Connection,
     path: String<A>,
-    diagnostics: Vec<Failed<A>, A>,
+    diagnostics: cap::Vec<Failed<A>>,
     alloc: A,
     #[cfg(test)]
     plant: Plant,
+}
+
+impl<A: Allocator> Drop for Index<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.diagnostics, cap::Vec::new()).drop_with(erased.handle());
+    }
 }
 
 #[cfg(test)]
@@ -102,9 +110,9 @@ pub enum IndexWhy<A: Allocator> {
     /// Another application or schema.
     Schema { app: i64, version: i64 },
     /// A stored integer of `source` that is negative.
-    Negative { source: String<A>, what: &'static str, value: i64 },
+    Negative { source: String<A>, what: &'static str, value: i64, cause: TryFromIntError },
     /// An integer of `source` past SQLite's.
-    PastSqlite { source: String<A>, what: &'static str, value: u64 },
+    PastSqlite { source: String<A>, what: &'static str, value: u64, cause: TryFromIntError },
     /// A stored session record that is no session: the source (or the search) it was read for.
     Record { of: String<A>, error: harness_proto::cbor::Error<A> },
     /// The parser described `source` under another path.
@@ -164,10 +172,10 @@ impl<A: Allocator> Show for IndexError<A> {
                     .str(", schema ")
                     .int(SCHEMA);
             }
-            IndexWhy::Negative { source, what, value } => {
+            IndexWhy::Negative { source, what, value, .. } => {
                 _ = out.str("chat index ").str(index).str(": source ").str(source).str(": stored ").str(what).byte(b' ').int(*value).str(" is negative");
             }
-            IndexWhy::PastSqlite { source, what, value } => {
+            IndexWhy::PastSqlite { source, what, value, .. } => {
                 _ = out.str("chat index source ").str(source).str(": ").str(what).byte(b' ').int(*value).str(" exceeds SQLite's integer range");
             }
             IndexWhy::Record { of, error } => {
@@ -221,7 +229,14 @@ impl<A: Allocator> core::fmt::Debug for IndexError<A> {
     }
 }
 
-impl<A: Allocator> core::error::Error for IndexError<A> {}
+impl<A: Allocator> core::error::Error for IndexError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let IndexWhy::Negative { cause, .. } | IndexWhy::PastSqlite { cause, .. } = &self.why {
+            return Some(cause);
+        }
+        None
+    }
+}
 
 /// The error for the index at `index`.
 fn fail<A: Allocator + Copy>(index: &String<A>, why: IndexWhy<A>) -> IndexError<A> {
@@ -329,7 +344,7 @@ impl<A: Allocator + Copy> Index<A> {
         Ok(Self {
             db,
             path,
-            diagnostics: Vec::new_in(alloc),
+            diagnostics: cap::Vec::new(),
             alloc,
             #[cfg(test)]
             plant: Plant::None,
@@ -357,11 +372,11 @@ impl<A: Allocator + Copy> Index<A> {
     pub fn refresh_with_progress(&mut self, roots: &Roots<A>, progress: impl FnMut(&Self, usize, usize)) -> Result<usize, IndexError<A>> {
         self.diagnostics.clear();
         let alloc = self.alloc;
-        let sources = crate::discover(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Discover(e)))?;
+        let mut sources = crate::discover(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Discover(e)))?;
         let metadata = crate::metadata(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Metadata(e)))?;
         self.patch_metadata(&metadata)?;
         self.refresh_sources(
-            sources,
+            &mut sources,
             |source| {
                 let mut parsed = crate::read(source, alloc)?;
                 crate::apply_metadata(&mut parsed.session, &metadata);
@@ -376,11 +391,12 @@ impl<A: Allocator + Copy> Index<A> {
     fn patch_metadata(&mut self, metadata: &Metadata<A>) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let mut patched: HashSet<String<A>, A> = HashSet::new_in(alloc); // descriptors matched by both their key and provider identity
-        let mut keys: Vec<&str, A> = Vec::new_in(alloc);
-        keys.extend(metadata.keys().map(|key| key.as_str()));
+        let erased = Erased::new(alloc);
+        let mut keys = Scratch::new(erased.handle());
+        with alloc = erased.handle() { keys.values.extend_from_iter(metadata.keys().map(|key| key.as_str())) }
         keys.sort_unstable();
         for &key in keys.iter() {
-            let mut rows: Vec<(String<A>, Vec<u8, A>), A> = Vec::new_in(alloc);
+            let mut rows = Scratch::new(erased.handle());
             {
                 let doing = || Doing::PatchMetadata { source: self.s(key) };
                 let mut query = self
@@ -391,7 +407,7 @@ impl<A: Allocator + Copy> Index<A> {
                 while let Some(r) = found.next().map_err(|e| sql(&self.path, doing(), e))? {
                     let path = text_at(r, 0).map_err(|e| sql(&self.path, doing(), e))?;
                     let bytes = r.get_ref(1).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| sql(&self.path, doing(), e))?;
-                    let mut held = Vec::with_capacity_in(bytes.len().min(64 << 10), alloc);
+                    let mut held = Scratch::new(erased.handle());
                     held.extend_from_slice(bytes);
                     rows.push((self.s(path), held));
                 }
@@ -433,11 +449,12 @@ impl<A: Allocator + Copy> Index<A> {
 
     fn refresh_sources(
         &mut self,
-        mut sources: Vec<Source<A>, A>,
+        sources: &mut [Source<A>],
         mut read: impl FnMut(&Source<A>) -> Result<Parsed<A>, SourceError<A>>,
         mut progress: impl FnMut(&Self, usize, usize),
     ) -> Result<usize, IndexError<A>> {
         self.diagnostics.clear();
+        let erased = Erased::new(self.alloc);
         sources.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.path.as_str().cmp(b.path.as_str())));
         let mut old = self.stamps()?;
         let total = sources.len();
@@ -463,7 +480,7 @@ impl<A: Allocator + Copy> Index<A> {
                                 .map_err(|e| sql(&self.path, Doing::Delete { source: self.s(key) }, e))?;
                         }
                         let path = self.s(key);
-                        self.diagnostics.push(Failed { path, error });
+                        with alloc = erased.handle() { self.diagnostics.push(Failed { path, error }) }
                     }
                 }
             }
@@ -474,8 +491,8 @@ impl<A: Allocator + Copy> Index<A> {
         }
         if !old.is_empty() && !self.keep_removed() {
             let index = &self.path;
-            let mut paths: Vec<&str, A> = Vec::new_in(self.alloc);
-            paths.extend(old.keys().map(|path| path.as_str()));
+            let mut paths = Scratch::new(erased.handle());
+            with alloc = erased.handle() { paths.values.extend_from_iter(old.keys().map(|path| path.as_str())) }
             paths.sort_unstable();
             let tx = self.db.transaction().map_err(|e| sql(index, Doing::RemoveDisappeared, e))?;
             for &path in paths.iter() {
@@ -531,9 +548,11 @@ impl<A: Allocator + Copy> Index<A> {
             let agent = text_at(r, 1).map_err(error)?;
             let modified: i64 = r.get(2).map_err(|e| error(e.into()))?;
             let len: i64 = r.get(3).map_err(|e| error(e.into()))?;
-            let negative = |what, value| fail(&self.path, IndexWhy::Negative { source: self.s(path), what, value });
-            let modified = u64::try_from(modified).map_err(|_| negative("modification time", modified))?;
-            let len = u64::try_from(len).map_err(|_| negative("length", len))?;
+            let unsigned = |what, value: i64| {
+                u64::try_from(value).map_err(|cause| fail(&self.path, IndexWhy::Negative { source: self.s(path), what, value, cause }))
+            };
+            let modified = unsigned("modification time", modified)?;
+            let len = unsigned("length", len)?;
             stamps.insert(self.s(path), (self.s(agent), modified, len));
         }
         Ok(stamps)
@@ -712,7 +731,10 @@ impl<A: Allocator + Copy> Index<A> {
 
 /// `n` as SQLite's integer, or the error naming `what` of `source`.
 fn sql_u64<A: Allocator + Copy>(index: &String<A>, n: u64, what: &'static str, source: &str) -> Result<i64, IndexError<A>> {
-    i64::try_from(n).map_err(|_| fail(index, IndexWhy::PastSqlite { source: String::from_str_in(source, *index.allocator()), what, value: n }))
+    i64::try_from(n).map_err(|cause| {
+        let source = String::from_str_in(source, *index.allocator());
+        fail(index, IndexWhy::PastSqlite { source, what, value: n, cause })
+    })
 }
 
 /// `s` lowercased character by character (`char::to_lowercase`; `str::to_lowercase`'s final-sigma rule is not

@@ -10,7 +10,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{CloneIn, String, Vec, VecDeque};
+use blaze_own::{Alloc, CloneIn, DropWith, Erased, String, Vec, VecDeque, cap, replace_linear};
 
 use crate::course::{Course, Lesson, STEPS_MAX, Step, check_key};
 use crate::memory::{Day, Progress, count_f32};
@@ -87,15 +87,23 @@ enum Of<A: Allocator> {
 pub struct Run<A: Allocator> {
     course: String<A>,
     of: Of<A>,
-    items: Vec<Item<A>, A>,
+    items: cap::Vec<Item<A>>,
     queue: VecDeque<usize, A>,
     picked: Option<usize>,
     typed: String<A>,
-    order: Vec<usize, A>,
+    order: cap::Vec<usize>,
     mark: Option<Mark>,
     seed: u64,
     summary: Option<Summary<A>>,
     alloc: A,
+}
+
+impl<A: Allocator> Drop for Run<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.items, cap::Vec::new()).drop_with(storage.handle());
+        replace_linear(&mut self.order, cap::Vec::new()).drop_with(storage.handle());
+    }
 }
 
 /// The next value of a small deterministic generator (SplitMix64): the host passes the seed, so a run is a function of
@@ -109,11 +117,8 @@ fn next(seed: &mut u64) -> u64 {
 }
 
 /// `out` set to `0..n` shuffled, never in order when `n > 1` (an order check shown already solved asks nothing).
-fn shuffle_into<A: Allocator>(out: &mut Vec<usize, A>, n: usize, seed: &mut u64) {
-    out.clear();
-    for i in 0..n {
-        out.push(i);
-    }
+fn shuffle_into(out: &mut cap::Vec<usize>, n: usize, seed: &mut u64) using alloc: Alloc<'_> {
+    out.extend_from_iter(0..n);
     for i in (1..n).rev() {
         let width = u64::try_from(i + 1).unwrap_or(u64::MAX);
         let j = usize::try_from(next(seed) % width).unwrap_or(i);
@@ -148,47 +153,55 @@ impl<A: Allocator + Copy> Run<A> {
         if lesson.steps.is_empty() {
             return None;
         }
-        let mut items = Vec::with_capacity_in(lesson.steps.len().min(STEPS_MAX), alloc);
+        let mut run = Self::new(course, Of::Lesson(lesson.id.clone_in(alloc)), lesson.steps.len().min(STEPS_MAX), seed, alloc);
         for s in lesson.steps.iter() {
-            items.push(Item { lesson: lesson.id.clone_in(alloc), step: s.clone_in(alloc), first: None, passed: false, seen: 0 });
+            run.enqueue(&lesson.id, s);
         }
-        Some(Self::of(course, Of::Lesson(lesson.id.clone_in(alloc)), items, seed, alloc))
+        run.arrive();
+        Some(run)
     }
 
     /// A review of `due` (from [`Progress::due`]): those checks alone, no reading, held in `alloc`. `None` when
     /// nothing is due.
     pub fn review(course: &Course<A>, due: &[(&str, &str)], seed: u64, alloc: A) -> Option<Run<A>> {
-        let mut items = Vec::with_capacity_in(due.len().min(256), alloc);
+        let mut run = Self::new(course, Of::Review, due.len().min(256), seed, alloc);
         for &(l, c) in due {
             let Some(step) = course.lesson(l).and_then(|x| x.steps.iter().find(|s| s.check_id() == Some(c))) else { continue };
-            items.push(Item { lesson: String::from_str_in(l, alloc), step: step.clone_in(alloc), first: None, passed: false, seen: 0 });
+            run.enqueue(l, step);
         }
-        if items.is_empty() {
+        if run.items.is_empty() {
             return None;
         }
-        Some(Self::of(course, Of::Review, items, seed, alloc))
+        run.arrive();
+        Some(run)
     }
 
-    fn of(course: &Course<A>, of: Of<A>, items: Vec<Item<A>, A>, seed: u64, alloc: A) -> Run<A> {
-        let mut queue = VecDeque::with_capacity_in(items.len().min(256), alloc);
-        for i in 0..items.len() {
-            queue.push_back(i);
-        }
-        let mut run = Run {
+    fn new(course: &Course<A>, of: Of<A>, capacity: usize, seed: u64, alloc: A) -> Run<A> {
+        let storage = Erased::new(&alloc);
+        let queue = VecDeque::with_capacity_in(capacity, alloc);
+        Run {
             course: course.id.clone_in(alloc),
             of,
-            items,
+            items: with alloc = storage.handle() { cap::Vec::with_capacity(capacity) },
             queue,
             picked: None,
             typed: String::new_in(alloc),
-            order: Vec::new_in(alloc),
+            order: cap::Vec::new(),
             mark: None,
             seed,
             summary: None,
             alloc,
-        };
-        run.arrive();
-        run
+        }
+    }
+
+    fn enqueue(&mut self, lesson: &str, step: &Step<A>) {
+        let lesson = String::from_str_in(lesson, self.alloc);
+        let step = step.clone_in(self.alloc);
+        self.queue.push_back(self.items.len());
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() {
+            self.items.push(Item { lesson, step, first: None, passed: false, seen: 0 });
+        }
     }
 
     /// The step at the front of the queue was just reached: its answer starts empty (an order's items shuffled).
@@ -201,7 +214,8 @@ impl<A: Allocator + Copy> Run<A> {
             let Some(item) = self.items.get_mut(i) else { return };
             item.seen = item.seen.saturating_add(1);
             if let Step::Order { items, .. } = &item.step {
-                shuffle_into(&mut self.order, items.len(), &mut self.seed);
+                let storage = Erased::new(&self.alloc);
+                with alloc = storage.handle() { shuffle_into(&mut self.order, items.len(), &mut self.seed); }
             }
         }
     }
@@ -240,7 +254,8 @@ impl<A: Allocator + Copy> Run<A> {
             }
             Input::Move { from, to } if self.mark.is_none() && from < self.order.len() && to < self.order.len() => {
                 let x = self.order.remove_shift(from);
-                self.order.insert_shift(to, x);
+                let storage = Erased::new(&self.alloc);
+                with alloc = storage.handle() { self.order.insert_shift(to, x); }
             }
             Input::Choose(_) | Input::Type(_) | Input::Move { .. } => {}
         }

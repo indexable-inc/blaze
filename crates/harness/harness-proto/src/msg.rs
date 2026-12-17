@@ -582,6 +582,13 @@ const REQUEST: &[&str] = &[
     "github_status", "github_checks", "page_peek",
 ];
 const RUN_REQ: &[&str] = &["run", "run_status", "runs", "run_read", "run_kill", "run_wait", "run_stdin"];
+const ALL_REQUESTS: [&str; REQUEST.len() + RUN_REQ.len()] = {
+    let mut names = [""; REQUEST.len() + RUN_REQ.len()];
+    let (requests, runs) = names.split_at_mut(REQUEST.len());
+    requests.copy_from_slice(REQUEST);
+    runs.copy_from_slice(RUN_REQ);
+    names
+};
 const REPLY: &[&str] = &[
     "ok", "spawned", "sessions", "daemon", "last", "screen", "attached", "watching", "listening", "browser", "github",
     "github_checks", "page", "aside", "record",
@@ -684,13 +691,7 @@ impl<A: Allocator + Clone> Request<A> {
             "github_checks" => record(c, |f| Ok(Self::GithubChecks { pr: f.take("pr")? }))?,
             "page_peek" => record(c, |f| Ok(Self::PagePeek { url: f.take("url")? }))?,
             op if RUN_REQ.contains(&op) => Self::Runs(RunReq::from_value(c)?),
-            _ => {
-                // Neither a request's op nor a run's: the refusal lists both.
-                let mut known = Vec::with_capacity_in(REQUEST.len() + RUN_REQ.len(), a.clone());
-                known.extend_from_slice(REQUEST);
-                known.extend_from_slice(RUN_REQ);
-                return Err(unknown_tag(c, "op", &known));
-            }
+            _ => return Err(unknown_tag(c, "op", &ALL_REQUESTS)),
         })
     }
 }

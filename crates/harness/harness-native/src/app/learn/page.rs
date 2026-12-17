@@ -25,7 +25,7 @@ fn page_url(config: &crate::config::Config) -> Result<String, String> {
 fn screen(l: &Learn) -> Value {
     let day = today();
     let p = &l.saved.progress;
-    let a = l.a;
+    let a = l.saved.a;
     let home = || {
         let rows: Vec<Value> = l
             .saved
@@ -69,7 +69,7 @@ fn screen(l: &Learn) -> Value {
 
 /// A lesson's step in front.
 fn step(l: &Learn, run: &Run) -> Value {
-    let a = l.a;
+    let a = l.saved.a;
     let Some(s) = run.view() else { return value!(in a; {"kind": "start", "note": "", "continue": []}) };
     let course = l.course(run.course_id());
     let lesson = run.lesson_id().and_then(|id| course.and_then(|c| c.lesson(id))).map_or("Review", |x| x.title.as_str());

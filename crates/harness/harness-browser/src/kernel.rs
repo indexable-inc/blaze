@@ -13,14 +13,14 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{Sender, channel};
 
-use blaze_own::{Arc, Vec};
+use blaze_own::{Arc, Box};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_proto::browser::{KernelDown, KernelUp, SOCK};
 use harness_proto::frame::FrameError;
 use harness_proto::{SCHEMA, cbor, frame};
 
 use crate::cdp_ids::ClientId;
-use crate::extensions::Lossy;
+use crate::extensions::{Lossy, Scratch};
 use crate::host::{Al, Cmd, Poster, Text};
 
 /// The bytes one read asks the socket for.
@@ -28,7 +28,7 @@ const READ_CHUNK: usize = 64 << 10;
 
 /// Preserve the request number or restored DevTools id when a reply exceeds the wire limit.
 #[must_use]
-pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Vec<u8, Al> {
+pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Box<[u8], Al> {
     // Avoid cloning a DevTools payload already too large even without its CBOR envelope.
     let cdp_len = if let KernelDown::Cdp { message, .. } = msg { message.len() } else { 0 };
     let error = if cdp_len > frame::MAX_FRAME {
@@ -36,7 +36,7 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Vec<u8, A
     } else {
         let payload = cbor::encode(msg, alloc);
         match frame::try_frame(frame::T_CBOR, &payload, alloc) {
-            Ok(bytes) => return bytes,
+            Ok(bytes) => return bytes.into_boxed_slice(),
             Err(error) => blaze_text::text_in(alloc, |out| out.str("browser response refused: ").show(&error)),
         }
     };
@@ -52,12 +52,12 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Vec<u8, A
         },
         KernelDown::Hello { .. } => KernelDown::Error { req: None, error },
     };
-    frame::frame(frame::T_CBOR, &cbor::encode(&refusal, alloc), alloc)
+    frame::frame(frame::T_CBOR, &cbor::encode(&refusal, alloc), alloc).into_boxed_slice()
 }
 
 /// What the socket refused, naming the path or connection.
 pub enum KernelError {
-    AtCapacity { conn: u64 },
+    AtCapacity { conn: u64, active: usize },
     Live { path: std::path::PathBuf },
     Lock { path: std::path::PathBuf, error: std::io::Error },
     Probe { path: std::path::PathBuf, error: std::io::Error },
@@ -86,7 +86,7 @@ impl Show for KernelError {
             Self::RemoveStale { path, error } => path_text(out.str("removing the stale socket "), path).str(": ").put_display(error),
             Self::Bind { path, error } => path_text(out.str("binding the kernel socket "), path).str(": ").put_display(error),
             Self::Chmod { path, error } => path_text(out.str("chmod 0600 "), path).str(": ").put_display(error),
-            Self::AtCapacity { conn } => out.str("refusing connection ").int(*conn).str(": already serving ").int(MAX_CONNECTIONS).str(" connections"),
+            Self::AtCapacity { conn, active } => out.str("refusing connection ").int(*conn).str(": already serving ").int(*active).str(" connections"),
             Self::Spawn { what, conn, error } => out.str("connection ").int(*conn).str(": spawning ").str(what).str(": ").put_display(error),
             Self::Clone { conn, error } => out.str("connection ").int(*conn).str(": cloning the socket for its writer: ").put_display(error),
             Self::Read { conn, error } => out.str("reading connection ").int(*conn).str(": ").put_display(error),
@@ -222,7 +222,7 @@ impl ConnectionPermit {
         CONNECTIONS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_CONNECTIONS).then_some(n + 1))
             .map(|_| Self)
-            .map_err(|_| KernelError::AtCapacity { conn })
+            .map_err(|active| KernelError::AtCapacity { conn, active })
     }
 }
 
@@ -235,12 +235,14 @@ impl Drop for ConnectionPermit {
 #[cfg(test)]
 #[test]
 fn connection_limit_recovers_exactly_one_slot_on_drop() {
-    let mut slots: [Option<ConnectionPermit>; MAX_CONNECTIONS] =
-        core::array::from_fn(|i| Some(ConnectionPermit::acquire(i as u64 + 1).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e)))));
-    assert!(matches!(ConnectionPermit::acquire(100), Err(KernelError::AtCapacity { conn: 100 })));
+    let mut slots: [Option<ConnectionPermit>; MAX_CONNECTIONS] = core::array::from_fn(|i| {
+        let conn = u64::try_from(i).unwrap() + 1;
+        Some(ConnectionPermit::acquire(conn).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e))))
+    });
+    assert!(matches!(ConnectionPermit::acquire(100), Err(KernelError::AtCapacity { conn: 100, active: MAX_CONNECTIONS })));
     drop(slots[0].take());
     let _replacement = ConnectionPermit::acquire(101).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e)));
-    assert!(matches!(ConnectionPermit::acquire(102), Err(KernelError::AtCapacity { conn: 102 })));
+    assert!(matches!(ConnectionPermit::acquire(102), Err(KernelError::AtCapacity { conn: 102, active: MAX_CONNECTIONS })));
 }
 
 struct Peer {
@@ -266,13 +268,13 @@ impl Peer {
 
 pub struct Replies {
     peer: Arc<Peer, Al>,
-    tx: Sender<(Vec<u8, Al>, usize)>,
+    tx: Sender<(Box<[u8], Al>, usize)>,
 }
 
 impl Replies {
     /// The UI thread must never wait for socket space. Disconnect a stalled client
     /// instead of dropping individual replies and leaving requests unresolved.
-    pub fn send(&self, bytes: Vec<u8, Al>) {
+    pub fn send(&self, bytes: Box<[u8], Al>) {
         let peer = &self.peer;
         if peer.closed.load(Ordering::Relaxed) {
             return;
@@ -322,7 +324,7 @@ fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<()
     let poster = poster.clone();
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.read"))
-        .spawn(move || read_loop(conn, Frames { stream, buf: Vec::new_in(alloc), start: 0 }, &tx, &poster, alloc))
+        .spawn(move || read_loop(conn, Frames { stream, buf: Scratch::new(alloc), start: 0 }, &tx, &poster, alloc))
         .map(drop)
         .map_err(|error| KernelError::Spawn { what: "its reader thread", conn, error })
 }
@@ -332,7 +334,7 @@ struct Frames {
     stream: UnixStream,
     /// Bytes read and not yet taken as a frame; bounded by `frame::MAX_FRAME` plus one chunk (`split` refuses a longer
     /// header).
-    buf: Vec<u8, Al>,
+    buf: Scratch<u8, Al>,
     start: usize,
 }
 
@@ -353,7 +355,9 @@ impl Frames {
             }
             // Compact once per read, not once per message in a batch of small frames.
             if self.start != 0 {
-                self.buf.drain(..self.start);
+                let remaining = rest.len();
+                self.buf.copy_within(self.start.., 0);
+                self.buf.truncate(remaining);
                 self.start = 0;
             }
             // Waits for: the peer's next bytes.

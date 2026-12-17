@@ -584,8 +584,8 @@ mod tests {
     fn the_band_only_moves_right() {
         let s = sheen(1.3, 0.0, 1);
         let mut last = f32::MIN;
-        for i in 0..130 {
-            let m = s.middle(i as f32 * 0.01, 0, 80.0).expect("no rest: always crossing");
+        for i in 0_u8..130 {
+            let m = s.middle(f32::from(i) * 0.01, 0, 80.0).expect("no rest: always crossing");
             assert!(m >= last, "went back at {i}");
             last = m;
         }

@@ -169,7 +169,7 @@ mod tests {
 
     /// Ten points a character: in 60 points, five characters and the ellipsis.
     fn w(s: &str) -> f32 {
-        s.chars().count() as f32 * 10.0
+        count_f32(s.chars().count()) * 10.0
     }
 
     #[test]

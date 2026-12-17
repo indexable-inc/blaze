@@ -37,7 +37,7 @@ mod scene;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, DropWith, String as OwnString, cap, replace_linear};
 #[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
@@ -103,6 +103,32 @@ pub struct Video {
 #[cfg(target_os = "macos")]
 type Text = OwnString<Alloc<'static>>;
 
+/// A scene query or diagnostic can outlive the scope that collected it on an error.
+/// Keep its heap grant for teardown on both success and early return.
+#[cfg(target_os = "macos")]
+struct Scratch<T> {
+    values: cap::Vec<T>,
+    alloc: Alloc<'static>,
+}
+
+#[cfg(target_os = "macos")]
+impl<T> Scratch<T> {
+    fn new(alloc: Alloc<'static>) -> Self {
+        Self { values: cap::Vec::new(), alloc }
+    }
+
+    fn push(&mut self, value: T) {
+        with alloc = self.alloc { self.values.push(value) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<T> Drop for Scratch<T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc);
+    }
+}
+
 /// What the command could not do. `'a` is the command line's: an argument an error names is borrowed from it.
 #[cfg(target_os = "macos")]
 enum VideoError<'a> {
@@ -113,21 +139,22 @@ enum VideoError<'a> {
     /// text today (their errors become this variant's type when those crates type them).
     App { why: std::string::String },
     NoVideo { scene: &'a str },
-    ManyVideos { scene: &'a str, paths: OwnVec<Text, Alloc<'static>> },
+    ManyVideos { scene: &'a str, paths: Scratch<Text> },
     /// A side, the rate, the length or the scale is not above 0.
     BadVideo { scene: &'a str, video: Video },
     /// 4:2:0 needs whole, even sides in pixels.
     OddPixels { scene: &'a str, video: Video, pw: f32, ph: f32 },
+    PixelRange { scene: &'a str, side: f32, why: core::num::TryFromIntError },
     /// A `Sound` under the frame with a value out of its range.
     BadSound { path: Text, at: f32, dur: f32, freq: f32, amp: f32, pos: f32, sweep: f32 },
     BadMark { path: Text, start: f32, exit: f32, limit: f32 },
     FireTooLong { path: Text, dur: f32, limit: f32 },
     MixTooLong { seconds: f32, rate: u32 },
-    ManyMarks { paths: OwnVec<Text, Alloc<'static>> },
+    ManyMarks { paths: Scratch<Text> },
     /// The timeline's cues at a frame.
     Cues(CueErrors<'static>),
     /// The painter could not draw nodes of a frame.
-    Painted { frame: u32, time: f32, why: OwnVec<std::string::String, Alloc<'static>> },
+    Painted { frame: u32, time: f32, why: Scratch<std::string::String> },
     /// The glyph atlas overflowed: the frame would miss glyphs.
     AtlasOverflow { frame: u32, time: f32 },
     NoSoundtrack { scene: &'a str },
@@ -198,6 +225,7 @@ impl Show for VideoError<'_> {
                 out.str(scene).str(": no entity has a Video (the root node of the frame carries one)");
             }
             VideoError::ManyVideos { scene, paths } => {
+                let paths = paths.values.as_slice();
                 out.str(scene).str(": ").int(paths.len()).str(" entities have a Video (").join(paths.iter(), ", ");
                 out.str("); a scene is one video");
             }
@@ -207,6 +235,9 @@ impl Show for VideoError<'_> {
             VideoError::OddPixels { scene, video, pw, ph } => {
                 out.str(scene).str(": Video ").debug(video).str(" is ").float(*pw).byte(b'x').float(*ph);
                 out.str(" pixels; expected even sides between 2 and 16384 and at most ").int(MAX_FRAME_PIXELS).str(" pixels");
+            }
+            VideoError::PixelRange { scene, side, why } => {
+                out.str(scene).str(": pixel side ").float(*side).str(" does not fit u16: ").put_display(why);
             }
             VideoError::BadSound { path, at, dur, freq, amp, pos, sweep } => {
                 out.show(path).str(": sound at ").float(*at).str(" for ").float(*dur).str(" s, ").float(*freq);
@@ -224,12 +255,13 @@ impl Show for VideoError<'_> {
                 out.float(*seconds).str(" s at ").int(*rate).str(" Hz exceeds the mix limit of ").int(MAX_MIX_FRAMES).str(" frames");
             }
             VideoError::ManyMarks { paths } => {
+                let paths = paths.values.as_slice();
                 out.int(paths.len()).str(" BlazeMarks (").join(paths.iter(), ", ").str("): the soundtrack follows one");
             }
             VideoError::Cues(cues) => _ = out.show(cues),
             VideoError::Painted { frame, time, why } => {
                 out.str("frame ").int(*frame).str(" (").float_fixed(*time, 3).str(" s):\n");
-                out.join(why.iter().map(std::string::String::as_str), "\n");
+                out.join(why.values.as_slice().iter().map(std::string::String::as_str), "\n");
             }
             VideoError::AtlasOverflow { frame, time } => {
                 out.str("frame ").int(*frame).str(" (").float_fixed(*time, 3);
@@ -291,19 +323,16 @@ impl Stage {
         harness_native_ui_input::install(w);
         harness_native_ui_motion::install(w);
         harness_native_ui_draw::install(w);
-        let mut videos = OwnVec::new_in(alloc);
-        world.new_query::<&Video>().each_entity(|e, v| videos.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), (*e.id(), *v))));
-        let (root, video) = match videos.as_slice() {
-            [(_, v)] => *v,
-            [] => return Err(VideoError::NoVideo { scene }),
-            _ => {
-                let mut paths = OwnVec::with_capacity_in(videos.len().min(4096), alloc);
-                for (p, _) in videos {
-                    paths.push(p);
-                }
-                return Err(VideoError::ManyVideos { scene, paths });
-            }
-        };
+        let mut paths = Scratch::new(alloc);
+        let mut found = None;
+        world.new_query::<&Video>().each_entity(|e, v| {
+            paths.push(blaze_text::text_in(alloc, |o| o.show(&e.path())));
+            found = Some((*e.id(), *v));
+        });
+        if paths.values.len() > 1 {
+            return Err(VideoError::ManyVideos { scene, paths });
+        }
+        let (root, video) = found.ok_or(VideoError::NoVideo { scene })?;
         let values = [video.width, video.height, video.fps, video.seconds, video.scale];
         let timescale = (f64::from(video.fps) * 1000.0).round();
         if values.iter().any(|&x| !x.is_finite() || x <= 0.0)
@@ -319,7 +348,7 @@ impl Stage {
             if !(2.0..=16_384.0).contains(&x) || x % 2.0 != 0.0 {
                 return Err(invalid());
             }
-            u16::try_from(rounded_count(f64::from(x))).map_err(|_| invalid())
+            u16::try_from(rounded_count(f64::from(x))).map_err(|why| VideoError::PixelRange { scene, side: x, why })
         };
         let pixels = (side(pw)?, side(ph)?);
         if usize::from(pixels.0) * usize::from(pixels.1) > MAX_FRAME_PIXELS {
@@ -344,10 +373,14 @@ impl Stage {
         // Fire renders its full duration before mixing. Allow the score's 6.2 s
         // burn-out tail beyond the clip, including on clips shorter than a note.
         let fire_limit = self.video.seconds + 6.2;
-        let mut marks = OwnVec::new_in(alloc);
-        self.world.new_query::<&BlazeMark>().each_entity(|e, m| marks.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), *m)));
+        let mut paths = Scratch::new(alloc);
+        let mut found = None;
+        self.world.new_query::<&BlazeMark>().each_entity(|e, m| {
+            paths.push(blaze_text::text_in(alloc, |o| o.show(&e.path())));
+            found = Some(*m);
+        });
         // Each glyph that arrives (a `GlyphsIn`) rings as it does, in time order.
-        let mut glints = OwnVec::new_in(alloc);
+        let mut glints = Scratch::new(alloc);
         self.world.new_query::<(&GlyphsIn, &Text)>().each(|(g, t)| {
             let n = t.s.as_str().chars().filter(|c| !c.is_whitespace()).count();
             for i in 0..n {
@@ -355,10 +388,10 @@ impl Stage {
             }
         });
         // Equal times are the same number, so an unstable sort gives the same order every run.
-        glints.sort_unstable_by(f32::total_cmp);
+        glints.values.as_mut_slice().sort_unstable_by(f32::total_cmp);
         // The scene's own sounds (a `Sound` and its `Onset` under the frame; the rest default as the voice's prefab would leave them),
         // sorted by time then path so the mix is the same every run.
-        let mut notes = OwnVec::new_in(alloc);
+        let mut notes = Scratch::new(alloc);
         let mut bad = None;
         self.world.new_query::<(&Sound, &Onset)>().each_entity(|e, (s, o)| {
             // Only the video's own: the app's scene has sounds too (its cues, `hn.sound`).
@@ -396,14 +429,21 @@ impl Stage {
             return Err(err);
         }
         // Paths are unique, so (time, path) is a total order and an unstable sort gives the same mix every run.
-        notes.sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.as_str().cmp(b.0.as_str())));
-        let mut played = OwnVec::with_capacity_in(notes.len().min(4096), alloc);
-        for (_, n) in notes {
-            played.push(n);
+        notes.values.as_mut_slice().sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        let mut played = Scratch {
+            values: with alloc = alloc { cap::Vec::with_capacity(notes.values.len().min(4096)) },
+            alloc,
+        };
+        for (_, n) in notes.values.as_slice() {
+            played.push(*n);
         }
-        let mark = match marks.as_slice() {
-            [] => None,
-            [(path, m)] => {
+        drop(notes);
+        if paths.values.len() > 1 {
+            return Err(VideoError::ManyMarks { paths });
+        }
+        let mark = match found.zip(paths.values.as_slice().first()) {
+            None => None,
+            Some((m, path)) => {
                 let exit = (m.exit > m.start).then_some(m.exit);
                 // Match sound::score, including the extra fade after an explicit exit.
                 let lit = m.start + harness_native_blaze::mark::IGNITE_AT;
@@ -415,23 +455,16 @@ impl Stage {
                 }
                 Some((m.start, exit))
             }
-            _ => {
-                let mut paths = OwnVec::with_capacity_in(marks.len().min(4096), alloc);
-                for (p, _) in marks {
-                    paths.push(p);
-                }
-                return Err(VideoError::ManyMarks { paths });
-            }
         };
-        if mark.is_none() && played.is_empty() {
+        if mark.is_none() && played.values.is_empty() {
             return Ok(None);
         }
         // Match soundtrack's conversion for both movie audio and standalone WAV.
         if self.video.seconds * timeline_number(sr) > timeline_number(MAX_MIX_FRAMES) {
             return Err(VideoError::MixTooLong { seconds: self.video.seconds, rate: sr });
         }
-        let glints: &[f32] = if mark.is_some() { &glints } else { &[] };
-        Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, glints, &played, 7)))
+        let glints = if mark.is_some() { glints.values.as_slice() } else { &[] };
+        Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, glints, played.values.as_slice(), 7)))
     }
 
     /// Step the world to frame `i` (`dt` since the last step) and flatten it into a Draw.
@@ -470,7 +503,7 @@ impl Stage {
             clear: [0.0, 0.0, 0.0, 1.0],
             ..Draw::default()
         };
-        let mut errors = OwnVec::new_in(self.alloc);
+        let mut errors = Scratch::new(self.alloc);
         for &(id, p) in harness_native_ui_draw::painted_in(w, self.alloc).iter() {
             let e = w.entity_from_id(id);
             let Some(laid) = e.try_cloned::<&Laid>() else { continue };
@@ -482,7 +515,7 @@ impl Stage {
                 errors.push(err);
             }
         }
-        if !errors.is_empty() {
+        if !errors.values.is_empty() {
             return Err(VideoError::Painted { frame: i, time, why: errors });
         }
         if self.painter.end_frame() {
@@ -636,9 +669,9 @@ fn publish_movie<'a>(
 /// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by bstd in `alloc`.
 #[cfg(target_os = "macos")]
 fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
-    let mut pixels = OwnVec::with_capacity_in(px.len().min(MAX_FRAME_PIXELS * 4), alloc);
-    pixels.extend_from_slice(px);
-    let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels).and_then(|image| bstd::image::encode(&image, alloc));
+    // Image takes ownership of a stored-allocator vector.
+    let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, blaze_own::Vec::from_slice_in(px, alloc))
+        .and_then(|image| bstd::image::encode(&image, alloc));
     let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(why) => return Err(VideoError::Png { path, why }),
@@ -690,11 +723,11 @@ fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();
-    let mut words = OwnVec::new_in(alloc);
+    let mut words = Scratch::new(alloc);
     for word in args.each().skip(1) {
         words.push(word);
     }
-    match video(cx, &words, Grants { err: &err, fs: &fs, clock }, alloc) {
+    match video(cx, words.values.as_slice(), Grants { err: &err, fs: &fs, clock }, alloc) {
         Ok(()) => Ok(Status::OK),
         Err(e) => {
             err.line(cx, show_with(|o| _ = o.str("harness-video: ").show(&e))).map_err(Entry::Said)?;

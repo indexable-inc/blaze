@@ -110,7 +110,7 @@ fn caret_blink_holds_then_blinks() {
         let b = caret_blink(t, hold, period, fade);
         assert!((0.0..=1.0).contains(&b));
         assert_eq!(caret_blink(hold * f(tape, 0.0, 0.999, "share of hold"), hold, period, fade), 1.0);
-        let k = i(tape, 0, 10, "cycle") as f32;
+        let k = f32::from(tape.int_in(0u8..=10, "cycle"));
         assert_eq!(caret_blink(hold + period * (k + 0.25), hold, period, fade), 1.0);
         assert_eq!(caret_blink(hold + period * (k + 0.75), hold, period, fade), 0.0);
     });
@@ -402,8 +402,9 @@ fn sp_lines_draws_whole_pixel_light_lines() {
 fn sp_dash_makes_n_dashes() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let (w, h, t) = (i(tape, 8, 60, "w"), i(tape, 4, 40, "h"), i(tape, 1, 3, "t"));
-        let n = i(tape, 2, 4, "n");
-        let b = (i(tape, 0, 2, "gap kind") as u32) << 2;
+        let dashes = tape.int_in(2u8..=4, "n");
+        let n = i32::from(dashes);
+        let b = tape.int_in(0u32..=2, "gap kind") << 2;
         let want = match b >> 2 {
             0 => t.max(4),
             1 => t,
@@ -414,7 +415,7 @@ fn sp_dash_makes_n_dashes() {
         let mut runs = Vec::new();
         let mut prev = false;
         for x in 0..w {
-            let on = sp_dash(ivec2(x, y), w, h, t, n as u32, b);
+            let on = sp_dash(ivec2(x, y), w, h, t, u32::from(dashes), b);
             if on && !prev {
                 runs.push(0);
             }
@@ -423,7 +424,7 @@ fn sp_dash_makes_n_dashes() {
             }
             prev = on;
         }
-        assert_eq!(runs.len() as i32, n, "{runs:?}");
+        assert_eq!(runs.len(), usize::from(dashes), "{runs:?}");
         assert_eq!(runs.iter().sum::<i32>(), w - n * gap);
         assert!(runs.iter().max().unwrap() - runs.iter().min().unwrap() <= 1, "{runs:?}");
     });
@@ -437,7 +438,7 @@ fn sp_braille_dots_are_disjoint_squares() {
         let (w, h) = (i(tape, 4, 40, "w"), i(tape, 8, 60, "h"));
         assert_eq!(count(w, h, |p| sp_braille(p, w, h, 0)), 0);
         let each: Vec<i32> = (0..8).map(|b| count(w, h, |p| sp_braille(p, w, h, 1 << b))).collect();
-        let side = (each[0] as f32).sqrt() as i32;
+        let side = each[0].isqrt();
         assert!(each.iter().all(|&c| c == side * side), "{each:?}");
         assert_eq!(count(w, h, |p| sp_braille(p, w, h, 0xFF)), each.iter().sum::<i32>());
     });
@@ -448,16 +449,18 @@ fn sp_braille_dots_are_disjoint_squares() {
 fn sprite_cov_shades_and_blocks() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let (w, h) = (i(tape, 1, 40, "w"), i(tape, 1, 60, "h"));
-        let a = i(tape, 0, 3, "side") as u32;
-        let b = i(tape, 0, 8, "share") as u32;
+        let a = tape.int_in(0u32..=3, "side");
+        let b = tape.int_in(0u8..=8, "share");
         let s = |kind, a, b| SpriteInst { rect: ivec4(0, 0, w, h), shape: uvec4(kind, a, b, 1), ..SpriteInst::default() };
         assert_eq!(sprite_cov(s(SPRITE_SHADE, 51, 0), ivec2(0, 0)), 0.2);
-        let along = |n: i32| ((n as f32) * (b as f32 / 8.0)).round() as i32;
+        // Round nonnegative eighths to the nearest pixel, with ties rounding up.
+        let along = |n: i32| (n * i32::from(b) + 4) / 8;
         let expect = if a < 2 { along(w) * h } else { w * along(h) };
-        let got = count(w, h, |p| sprite_cov(s(SPRITE_BLOCK, a, b), p) == 1.0);
+        let block = s(SPRITE_BLOCK, a, u32::from(b));
+        let got = count(w, h, |p| sprite_cov(block, p) == 1.0);
         assert_eq!(got, expect, "block side {a} share {b}/8");
         let first = if a == 1 { ivec2(w - 1, 0) } else if a == 3 { ivec2(0, h - 1) } else { ivec2(0, 0) };
-        assert_eq!(sprite_cov(s(SPRITE_BLOCK, a, b), first) == 1.0, b > 0 && expect > 0, "flush to side {a}");
+        assert_eq!(sprite_cov(block, first) == 1.0, b > 0 && expect > 0, "flush to side {a}");
     });
 }
 

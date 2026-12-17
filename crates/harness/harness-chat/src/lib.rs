@@ -26,7 +26,7 @@ pub mod group;
 use core::alloc::{Allocator, AllocatorClone};
 
 use blaze_data::Value;
-use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, Vec, VecDeque};
+use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, DropWith, Erased, String, Vec, VecDeque, cap, replace_linear};
 use blaze_text::{Put, Show, Writes, text_in};
 use harness_proto::cbor;
 use harness_proto::event::{self as ev, Body, Event, Kind};
@@ -241,9 +241,31 @@ pub struct Transcript<A: Allocator> {
     /// The item each block id is, for its deltas and its final form.
     at: BTreeMap<String<A>, usize, A>,
     /// Bytes of a frame not finished yet.
-    buf: Vec<u8, A>,
-    /// What every field above lives in.
+    buf: FrameBuffer<A>,
+}
+
+// Keep cleanup on the buffer so callers can still move public fields out of a transcript.
+struct FrameBuffer<A: Allocator> {
+    bytes: cap::Vec<u8>,
     alloc: A,
+}
+
+impl<A: Allocator> FrameBuffer<A> {
+    fn new(alloc: A) -> Self {
+        Self { bytes: cap::Vec::new(), alloc }
+    }
+
+    fn append(&mut self, part: &[u8]) {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.bytes.extend_from_slice(part); }
+    }
+}
+
+impl<A: Allocator> Drop for FrameBuffer<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.bytes, cap::Vec::new()).drop_with(storage.handle());
+    }
 }
 
 /// Two transcripts are equal when they hold the same conversation: the redraw counter, a part frame not finished yet and
@@ -362,15 +384,14 @@ impl<A: Allocator + Copy> Transcript<A> {
             started: BTreeMap::new_in(alloc),
             queued: VecDeque::new_in(alloc),
             at: BTreeMap::new_in(alloc),
-            buf: Vec::new_in(alloc),
-            alloc,
+            buf: FrameBuffer::new(alloc),
         }
     }
 
     /// What it holds its state in.
     #[must_use]
     pub fn allocator(&self) -> A {
-        self.alloc
+        self.buf.alloc
     }
 
     /// Whether item `n` is a message of the person's the agent has not taken yet ([`Transcript::queued`]).
@@ -408,48 +429,48 @@ impl<A: Allocator + Copy> Transcript<A> {
     /// is not an event (a schema bug, never a torn write: the socket carries whole frames) is skipped, and a header this
     /// schema refuses drops the rest of the bytes it came with; both come back in the [`Fed`] for the driver to say.
     pub fn feed(&mut self, mut bytes: &[u8]) -> Fed<A> {
-        let mut fed = Fed { skipped: Vec::new_in(self.alloc), dropped: None };
+        let mut fed = Fed { skipped: Vec::new_in(self.allocator()), dropped: None };
         while !bytes.is_empty() {
             // Validate the header before copying payload bytes. An attach may replay many frames in one slice.
-            if self.buf.len() < frame::HEAD {
-                let take = (frame::HEAD - self.buf.len()).min(bytes.len());
+            if self.buf.bytes.len() < frame::HEAD {
+                let take = (frame::HEAD - self.buf.bytes.len()).min(bytes.len());
                 let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
-                self.buf.extend_from_slice(part);
+                self.buf.append(part);
                 bytes = rest;
             }
-            let Some(prefix) = self.buf.get(..frame::HEAD) else { break };
+            let Some(prefix) = self.buf.bytes.get(..frame::HEAD) else { break };
             let Ok(header) = <&[u8; frame::HEAD]>::try_from(prefix) else { break };
             let (t, len) = match frame::check(header) {
                 Ok(head) => head,
                 Err(e) => {
                     fed.dropped = Some(e);
-                    self.buf.clear();
+                    self.buf.bytes.clear();
                     break;
                 }
             };
-            let needed = frame::HEAD + len - self.buf.len();
+            let needed = frame::HEAD + len - self.buf.bytes.len();
             let take = needed.min(bytes.len());
             let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
-            self.buf.extend_from_slice(part);
+            self.buf.append(part);
             bytes = rest;
             if take < needed {
                 break;
             }
             if t == frame::T_EVENT {
-                let Some(payload) = self.buf.get(frame::HEAD..) else { break };
-                match cbor::decode::<Event<A>, A>(payload, self.alloc) {
+                let Some(payload) = self.buf.bytes.get(frame::HEAD..) else { break };
+                match cbor::decode::<Event<A>, A>(payload, self.allocator()) {
                     Ok(e) => self.apply(&e),
                     Err(e) => fed.skipped.push(e),
                 }
             }
-            self.buf.clear();
+            self.buf.bytes.clear();
         }
         fed
     }
 
     fn push(&mut self, block: &str, item: Item<A>) {
         if !block.is_empty() {
-            self.at.insert(String::from_str_in(block, self.alloc), self.items.len());
+            self.at.insert(String::from_str_in(block, self.allocator()), self.items.len());
         }
         self.items.push(item);
     }
@@ -461,7 +482,7 @@ impl<A: Allocator + Copy> Transcript<A> {
 
     /// When tool call `block` began, unless it was said already.
     fn start(&mut self, block: &str, ts: u64) {
-        let alloc = self.alloc;
+        let alloc = self.allocator();
         _ = self.started.get_or_insert_with(block, |b| (String::from_str_in(b, alloc), ts));
     }
 
@@ -476,7 +497,7 @@ impl<A: Allocator + Copy> Transcript<A> {
     }
 
     fn apply_body(&mut self, e: &Event<A>) {
-        let a = self.alloc;
+        let a = self.allocator();
         match &e.body {
             Body::Session { agent, model, session_id, effort } => {
                 set(&mut self.agent, agent);
@@ -701,13 +722,13 @@ mod tests {
             r#"{"ev":"turn_end","ok":true,"stop":"end_turn","duration_ms":1200,"cost_usd":0.01}"#,
             r#"{"ev":"busy","busy":false}"#,
         ];
-        let mut all = Vec::new_in(TestHeap);
+        let mut all = FrameBuffer::new(TestHeap);
         for l in lines {
-            all.extend_from_slice(&event(l).frame(TestHeap));
+            all.append(&event(l).frame(TestHeap));
         }
         // Fed in two pieces cut mid-frame.
         let mut t = Transcript::new_in(TestHeap);
-        let (a, b) = all.split_at(57);
+        let (a, b) = all.bytes.split_at(57);
         assert!(t.feed(a).is_clean());
         assert!(t.feed(b).is_clean());
         assert_eq!(t.items.len(), 4);
@@ -727,7 +748,7 @@ mod tests {
             assert!(t.feed(&bytes[..cut]).is_clean());
             assert!(t.feed(&bytes[cut..]).is_clean());
             assert_eq!(t.items.len(), 1);
-            assert!(t.buf.is_empty());
+            assert!(t.buf.bytes.is_empty());
         }
     }
 
@@ -735,8 +756,7 @@ mod tests {
     /// protocol drops the rest.
     #[test]
     fn a_bad_frame_is_reported_not_printed() {
-        let mut bytes = Vec::new_in(TestHeap);
-        bytes.extend_from_slice(&frame::frame(frame::T_EVENT, &[0xff], TestHeap));
+        let mut bytes = frame::frame(frame::T_EVENT, &[0xff], TestHeap);
         bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap));
         let mut t = Transcript::new_in(TestHeap);
         let fed = t.feed(&bytes);

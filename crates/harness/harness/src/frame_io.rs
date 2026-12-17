@@ -5,7 +5,29 @@ use std::io;
 use harness_proto::frame::{self, HEAD};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::proto::{Bytes, H};
+use blaze_own::{DropWith, cap::Vec, replace_linear};
+use crate::proto::H;
+
+/// A frame can cross Tokio threads or be cancelled during a read. Keep the shared grant
+/// for teardown and borrow its local form only while growing or freeing the bytes.
+pub struct Payload {
+    bytes: Vec<u8>,
+    alloc: H,
+}
+
+impl core::ops::Deref for Payload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc.local());
+    }
+}
 
 /// Write one frame of type `t`, then flush.
 ///
@@ -30,7 +52,7 @@ pub async fn write_frames<W: AsyncWrite + Unpin>(w: &mut W, frames: &[u8]) -> io
 /// # Errors
 /// The reader's, a stream that ends mid-frame (`UnexpectedEof`), or a header `frame::check` refuses (`InvalidData`,
 /// with its reason).
-pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Bytes)>> {
+pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Payload)>> {
     let mut h = [0u8; HEAD];
     let n = r.read(&mut h).await?;
     if n == 0 {
@@ -40,13 +62,13 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Optio
     r.read_exact(rest).await?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // A peer can send a valid header and then stall. Grow only as the body arrives.
-    let mut payload = Bytes::new_in(alloc);
+    let mut payload = Payload { bytes: Vec::new(), alloc };
     while payload.len() < len {
         let start = payload.len();
         let chunk = (len - start).min(64 * 1024);
-        payload.try_reserve(chunk).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-        payload.resize(start + chunk, 0);
-        let body = payload.get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame payload offset"))?;
+        with alloc = alloc.local() { payload.bytes.try_resize(start + chunk, 0) }
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        let body = payload.bytes.as_mut_slice().get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame payload offset"))?;
         r.read_exact(body).await?;
     }
     Ok(Some((t, payload)))

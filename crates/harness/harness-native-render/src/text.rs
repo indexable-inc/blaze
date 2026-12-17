@@ -2049,8 +2049,8 @@ mod wrap_tests {
 
     /// The widths a sidebar's spring passes through a fold, narrowing and then widening.
     fn fold_widths() -> impl Iterator<Item = f32> {
-        let narrowing = (0..60).map(|k| 640.0 - 7.25 * k as f32);
-        let widening = (0..60).map(|k| 212.5 + 7.25 * k as f32);
+        let narrowing = (0u8..60).map(|k| 640.0 - 7.25 * f32::from(k));
+        let widening = (0u8..60).map(|k| 212.5 + 7.25 * f32::from(k));
         narrowing.chain(widening)
     }
 
@@ -2082,7 +2082,7 @@ mod wrap_tests {
         let Some(n) = std::env::var("HARNESS_BENCH_WRAP").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
         let mut fonts = Fonts::default();
         let widths: Vec<f32> = fold_widths().collect();
-        let per_width = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3 / widths.len() as f64;
+        let per_width = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3 / crate::numeric::to_f64(widths.len());
         let t = std::time::Instant::now();
         let shaped: Vec<Rc<Shaped>> =
             (0..n).map(|_| Rc::new(Shaped::new(&mut fonts, PROSE, &BOLD, &[], &[], STYLE, 0.0))).collect();

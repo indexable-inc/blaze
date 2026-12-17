@@ -151,7 +151,7 @@ pub enum VoxelsWhat<'a> {
     /// `op` ran out of numbers.
     NeedsNumbers { op: &'a str },
     NotANumber { word: &'a str },
-    NotWholeCells { word: &'a str },
+    NotWholeCells { word: &'a str, cause: core::num::IntErrorKind },
     NoSuchInk { name: &'a str },
     /// `ink` without a name and a colour.
     InkLine,
@@ -187,7 +187,15 @@ impl Show for VoxelsError<'_> {
             VoxelsWhat::NoHeader => out.str("a voxels file starts with `voxels 1`"),
             VoxelsWhat::NeedsNumbers { op } => out.byte(b'`').str(op).str("` needs more numbers"),
             VoxelsWhat::NotANumber { word } => out.byte(b'`').str(word).str("` is not a number"),
-            VoxelsWhat::NotWholeCells { word } => out.byte(b'`').str(word).str("` is not a whole number of cells"),
+            VoxelsWhat::NotWholeCells { word, cause } => {
+                use core::num::IntErrorKind;
+                let reason = if matches!(cause, IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
+                    "` is outside the i32 cell range"
+                } else {
+                    "` is not a whole number of cells"
+                };
+                out.byte(b'`').str(word).str(reason)
+            }
             VoxelsWhat::NoSuchInk { name } => out.str("no ink is called `").str(name).byte(b'`'),
             VoxelsWhat::InkLine => out.str("`ink` is a name and a #rrggbb colour"),
             VoxelsWhat::NotAColour { word } => out.byte(b'`').str(word).str("` is not a #rrggbb colour"),
@@ -244,7 +252,7 @@ impl Model {
             };
             let int = |i: usize| -> Result<i32, VoxelsError<'a>> {
                 let &w = words.get(i).ok_or_else(|| at(VoxelsWhat::NeedsNumbers { op }))?;
-                w.parse::<i32>().map_err(|_| at(VoxelsWhat::NotWholeCells { word: w }))
+                w.parse::<i32>().map_err(|e| at(VoxelsWhat::NotWholeCells { word: w, cause: *e.kind() }))
             };
             if !header {
                 if words.as_slice() != ["voxels", "1"] {
@@ -428,6 +436,19 @@ mod tests {
         assert!(e == VoxelsError { line: 0, what: VoxelsWhat::NoHeader });
         let Err(e) = Model::parse("voxels 1\npart body at x 0 0\n") else { panic!("a word for a number parsed") };
         assert_said(e, "line 2: `x` is not a number");
+    }
+
+    #[test]
+    fn cell_errors_preserve_the_integer_parse_failure() {
+        use core::num::IntErrorKind;
+        for (text, word, cause) in [
+            ("voxels 1\ncell 0.5 0 0 body", "0.5", IntErrorKind::InvalidDigit),
+            ("voxels 1\ncell 2147483648 0 0 body", "2147483648", IntErrorKind::PosOverflow),
+            ("voxels 1\ncell -2147483649 0 0 body", "-2147483649", IntErrorKind::NegOverflow),
+        ] {
+            let Err(e) = Model::parse(text) else { panic!("invalid cell coordinate parsed") };
+            assert!(e == VoxelsError { line: 2, what: VoxelsWhat::NotWholeCells { word, cause } });
+        }
     }
 
     #[test]

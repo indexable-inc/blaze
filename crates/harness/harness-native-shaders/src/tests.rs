@@ -92,7 +92,8 @@ fn mascot_vs_frames_kip_inside_his_picture() {
     }).collect();
     assert!(!verts.is_empty());
     for vid in 0..verts.len() {
-        let o = mascot::mascot_vs(VertexIndex(vid as u32), &mf, &verts);
+        let index = u32::try_from(vid).expect("mascot vertex index fits the shader's u32 input");
+        let o = mascot::mascot_vs(VertexIndex(index), &mf, &verts);
         let p = o.pos.0;
         let inside = p.x.abs() <= 1.0 + 1e-4 && p.y.abs() <= 1.0 + 1e-4 && (-1e-4..=1.0 + 1e-4).contains(&p.z);
         assert!(inside && p.w == 1.0, "vertex {vid} ({:?}) lands at {p:?}, outside his picture", verts[vid]);

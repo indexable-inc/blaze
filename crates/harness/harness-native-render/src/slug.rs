@@ -9,7 +9,8 @@
 //! the two differ in how many bands a glyph is cut into (here the count that keeps the longest list short, chosen per
 //! axis; there one count from the curve count) and in how a point is narrowed to `f32`. Their one home is to be a
 //! small slug crate both call.
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec, replace_linear};
+use crate::vector::Scratch;
 use crate::numeric::{to_f32, to_f64, to_usize};
 
 /// Largest distance, in ems, a cubic's quadratic replacements may stray from it at the same parameter.
@@ -137,12 +138,39 @@ pub fn cubic_quads(c: [[f64; 2]; 4], tol: f64, mut each: impl FnMut([[f64; 2]; 3
     }
 }
 
+/// Nested lists share a single grant. Releasing the outer buffer alone would leak the inner lists.
+pub struct Rows<'a, T> {
+    alloc: Alloc<'a>,
+    lists: Vec<Vec<T>>,
+}
+
+impl<'a, T> Rows<'a, T> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { alloc, lists: Vec::new() }
+    }
+}
+
+impl<T> core::ops::Deref for Rows<'_, T> {
+    type Target = [Vec<T>];
+
+    fn deref(&self) -> &Self::Target {
+        self.lists.as_slice()
+    }
+}
+
+impl<T> Drop for Rows<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.lists, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
+}
+
+pub type Contours<'a> = Rows<'a, Quad>;
+
 /// Contours of quadratics from path elements, in the builder's allocator: lines become {p1, p2, p2}, cubics split by
 /// [`cubic_quads`], and every contour closes (a closing line when its last point is not its first).
 pub struct PathBuilder<'a> {
-    alloc: Alloc<'a>,
-    done: Vec<Vec<Quad, Alloc<'a>>, Alloc<'a>>,
-    cur: Vec<Quad, Alloc<'a>>,
+    done: Contours<'a>,
+    cur: Scratch<'a, Quad>,
     start: [f64; 2],
     at: [f64; 2],
 }
@@ -155,7 +183,7 @@ impl<'a> PathBuilder<'a> {
     /// No contours yet; what it builds is in `alloc`.
     #[must_use]
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        PathBuilder { alloc, done: Vec::new_in(alloc), cur: Vec::new_in(alloc), start: [0.0; 2], at: [0.0; 2] }
+        PathBuilder { done: Rows::new(alloc), cur: Scratch::new(alloc), start: [0.0; 2], at: [0.0; 2] }
     }
 
     pub fn move_to(&mut self, p: [f64; 2]) {
@@ -185,14 +213,16 @@ impl<'a> PathBuilder<'a> {
     pub fn close(&mut self) {
         if !self.cur.is_empty() {
             self.line_to(self.start);
-            let done = core::mem::replace(&mut self.cur, Vec::new_in(self.alloc));
-            self.done.push(done);
+            with alloc = self.done.alloc {
+                self.done.lists.reserve(1);
+                self.done.lists.push(self.cur.take());
+            }
         }
         self.at = self.start;
     }
 
     #[must_use]
-    pub fn finish(mut self) -> Vec<Vec<Quad, Alloc<'a>>, Alloc<'a>> {
+    pub fn finish(mut self) -> Contours<'a> {
         self.close();
         self.done
     }
@@ -202,7 +232,7 @@ impl<'a> PathBuilder<'a> {
 /// emboldening relies on it.
 #[derive(Clone, PartialEq)]
 pub struct Outline<'a> {
-    pub curves: Vec<Quad, Alloc<'a>>,
+    pub curves: Scratch<'a, Quad>,
     /// x0, y0, x1, y1: the curves' own bounds.
     pub bbox: [f32; 4],
 }
@@ -211,17 +241,17 @@ impl<'a> Outline<'a> {
     /// The outline of `contours`, its curves in `alloc`; None when there is nothing to draw (no curves, or bounds with
     /// no area).
     #[must_use]
-    pub fn new(mut contours: Vec<Vec<Quad, Alloc<'_>>, Alloc<'_>>, alloc: Alloc<'a>) -> Option<Self> {
+    pub fn new(mut contours: Contours<'_>, alloc: Alloc<'a>) -> Option<Self> {
         if contours.iter().map(|c| signed_area(c)).sum::<f64>() < 0.0 {
-            for c in contours.iter_mut() {
+            for c in contours.lists.iter_mut() {
                 c.reverse();
                 for q in c.iter_mut() {
                     *q = q.reversed();
                 }
             }
         }
-        let mut curves = Vec::new_in(alloc);
-        curves.extend(contours.iter().flat_map(|c| c.iter().copied()).filter(|q| !q.is_point()));
+        let mut curves = Scratch::new(alloc);
+        curves.extend_from_iter(contours.iter().flat_map(|c| c.iter().copied()).filter(|q| !q.is_point()));
         let bbox = curves
             .iter()
             .map(Quad::bounds)
@@ -244,17 +274,22 @@ pub struct Packed {
 
 /// The curves (by index) whose span on `axis` meets each of `n` equal bands over `lo..hi`, a band's list sorted by the
 /// curves' greatest coordinate on the other axis, descending. A curve flat on `axis` (parallel to the ray) is in none.
-fn assign<'s>(curves: &[Quad], axis: usize, n: usize, lo: f32, hi: f32, scratch: Alloc<'s>) -> Vec<Vec<u32, Alloc<'s>>, Alloc<'s>> {
+fn assign<'s>(curves: &[Quad], axis: usize, n: usize, lo: f32, hi: f32, scratch: Alloc<'s>) -> Rows<'s, u32> {
     let thick = (hi - lo) / to_f32(n);
     let other = 1 - axis;
-    let mut bands = Vec::with_capacity_in(n, scratch);
-    bands.resize_with(n, || Vec::new_in(scratch));
+    let mut bands = Rows::new(scratch);
+    with alloc = scratch {
+        bands.lists.reserve_exact(n);
+        for _ in 0..n {
+            bands.lists.push(Vec::new());
+        }
+    }
     for (k, q) in (0u32..).zip(curves.iter()).filter(|(_, q)| !q.flat(axis)) {
         let (cl, ch) = q.span(axis);
-        for (b, list) in bands.iter_mut().enumerate() {
+        for (b, list) in bands.lists.iter_mut().enumerate() {
             let (bl, bh) = (lo + thick * to_f32(b), lo + thick * to_f32(b + 1));
             if ch >= bl - BAND_EPS && cl <= bh + BAND_EPS {
-                list.push(k);
+                with alloc = scratch { list.push(k); }
             }
         }
     }
@@ -262,15 +297,15 @@ fn assign<'s>(curves: &[Quad], axis: usize, n: usize, lo: f32, hi: f32, scratch:
         Ok(i) => curves.get(i).map_or(f32::NEG_INFINITY, |q| q.span(other).1),
         Err(_) => f32::NEG_INFINITY,
     };
-    for list in bands.iter_mut() {
+    for list in bands.lists.iter_mut() {
         list.sort_by(|&a, &b| extent(b).total_cmp(&extent(a)).then(a.cmp(&b)));
     }
     bands
 }
 
 /// The band count (up to [`MAX_BANDS`]) that keeps the longest list short, a few more bands costing less than a curve.
-fn bands_along<'s>(curves: &[Quad], axis: usize, lo: f32, hi: f32, scratch: Alloc<'s>) -> Vec<Vec<u32, Alloc<'s>>, Alloc<'s>> {
-    let cost = |b: &Vec<Vec<u32, Alloc<'s>>, Alloc<'s>>| b.iter().map(|l| l.len()).max().unwrap_or(0) * 8 + b.len();
+fn bands_along<'s>(curves: &[Quad], axis: usize, lo: f32, hi: f32, scratch: Alloc<'s>) -> Rows<'s, u32> {
+    let cost = |b: &Rows<'s, u32>| b.iter().map(|l| l.len()).max().unwrap_or(0) * 8 + b.len();
     let mut best = assign(curves, axis, 1, lo, hi, scratch);
     for n in 2..=MAX_BANDS {
         let next = assign(curves, axis, n, lo, hi, scratch);
@@ -284,7 +319,13 @@ fn bands_along<'s>(curves: &[Quad], axis: usize, lo: f32, hi: f32, scratch: Allo
 /// `o` appended to the curve buffer `curves` and the band buffer `bands` (its band lists' curve indices count from the
 /// curve buffer's start); the band lists are worked out in `scratch`. If either buffer would exceed the
 /// shader's 32-bit address space, leave both untouched and return empty bounds.
-pub fn pack_into(o: &Outline<'_>, curves: &mut Vec<[f32; 4], Alloc<'_>>, bands: &mut Vec<u32, Alloc<'_>>, scratch: Alloc<'_>) -> Packed {
+pub(crate) fn pack_into(
+    o: &Outline<'_>,
+    curves: &mut Vec<[f32; 4]>,
+    bands: &mut Vec<u32>,
+    output: Alloc<'_>,
+    scratch: Alloc<'_>,
+) -> Packed {
     let [x0, y0, x1, y1] = o.bbox;
     let empty = Packed { bbox: [0.0; 4], band: [0.0; 4], gdata: [0; 4] };
     let (Ok(curve_base), Ok(count), Ok(band_base)) =
@@ -309,16 +350,20 @@ pub fn pack_into(o: &Outline<'_>, curves: &mut Vec<[f32; 4], Alloc<'_>>, bands: 
             bands.truncate(start);
             return empty;
         }
-        bands.extend_from_slice(&[len, at]);
+        with alloc = output { bands.extend_from_slice(&[len, at]); }
         at += len;
     }
     for q in o.curves.iter() {
         let [[ax, ay], [bx, by], [cx, cy]] = q.0;
-        curves.push([ax, ay, bx, by]);
-        curves.push([cx, cy, 0.0, 0.0]);
+        with alloc = output {
+            curves.push([ax, ay, bx, by]);
+            curves.push([cx, cy, 0.0, 0.0]);
+        }
     }
     for list in lists {
-        bands.extend(list.iter().map(|&k| curve_base + CURVE_SLOTS * k));
+        with alloc = output {
+            bands.extend_from_iter(list.iter().map(|&k| curve_base + CURVE_SLOTS * k));
+        }
     }
     let (sx, sy) = (to_f32(nv) / (x1 - x0), to_f32(nh) / (y1 - y0));
     Packed {
@@ -326,4 +371,25 @@ pub fn pack_into(o: &Outline<'_>, curves: &mut Vec<[f32; 4], Alloc<'_>>, bands: 
         band: [sx, sy, -x0 * sx, -y0 * sy],
         gdata: [band_base, nv - 1, nh - 1, 0],
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_path_releases_closed_and_pending_contours() {
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let parse = |next: Option<[f64; 2]>| {
+        let mut path = PathBuilder::new_in(erased.handle());
+        path.line_to([1.0, 0.0]);
+        path.move_to([2.0, 0.0]);
+        path.line_to([3.0, 0.0]);
+        // One closed contour, its outer list and the unfinished contour all own storage.
+        assert_eq!(counting.live(), 3);
+        path.line_to(next?);
+        Some(path.finish())
+    };
+    assert!(parse(None).is_none());
+    counting.assert_empty();
 }

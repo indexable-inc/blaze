@@ -562,21 +562,19 @@ fn quiet<A: Allocator>(it: &Item<A>) -> bool {
 
 /// The calls (and quiet items after each) gathered since the last thing that ends a run, as pieces: a run when there
 /// are two calls or more (the quiet items before its first call and after its last outside it: nothing came after
-/// those yet), else each an item. Leaves both lists empty.
-fn flush<B: Allocator + Copy>(pending: &mut Vec<usize, B>, calls: &mut Vec<(usize, Call<B>), B>, pieces: &mut Vec<Piece<B>, B>, alloc: B) {
+/// those yet), else each an item. Leaves the call list empty.
+fn flush<B: Allocator + Copy>(pending: core::ops::Range<usize>, calls: &mut Vec<(usize, Call<B>), B>, pieces: &mut Vec<Piece<B>, B>, alloc: B) {
     if let [(first, _), .., (last, _)] = calls.as_slice() {
         let (first, last) = (*first, *last);
-        // `pending` is in item order, so it is the items before the run, the run's, then those after it.
-        pieces.extend(pending.iter().filter(|&&i| i < first).map(|&i| Piece::Item(i)));
+        pieces.extend((pending.start..first).map(Piece::Item));
         let mut inside = Vec::new_in(alloc);
-        inside.extend(pending.iter().copied().filter(|&i| first <= i && i <= last));
+        inside.extend(first..=last);
         let calls = core::mem::replace(calls, Vec::new_in(alloc));
         pieces.push(Piece::Run(Run { items: inside, calls }));
-        pieces.extend(pending.iter().filter(|&&i| i > last).map(|&i| Piece::Item(i)));
+        pieces.extend((last + 1..pending.end).map(Piece::Item));
     } else {
-        pieces.extend(pending.iter().map(|&i| Piece::Item(i)));
+        pieces.extend(pending.map(Piece::Item));
     }
-    pending.clear();
     calls.clear();
 }
 
@@ -585,26 +583,20 @@ impl<B: Allocator + Copy> Grouped<B> {
     #[must_use]
     pub fn of<A: Allocator + Copy>(t: &Transcript<A>, alloc: B) -> Self {
         let mut pieces = Vec::new_in(alloc);
-        let mut pending = Vec::new_in(alloc);
+        let mut start = 0;
         let mut calls = Vec::new_in(alloc);
         for (i, it) in t.items.iter().enumerate() {
             match call(t, i, alloc) {
-                Some(c) if !c.draws => {
-                    pending.push(i);
-                    calls.push((i, c));
-                }
-                Some(_) => {
-                    flush(&mut pending, &mut calls, &mut pieces, alloc);
+                Some(c) if !c.draws => calls.push((i, c)),
+                None if quiet(it) => {}
+                Some(_) | None => {
+                    flush(start..i, &mut calls, &mut pieces, alloc);
                     pieces.push(Piece::Item(i));
-                }
-                None if quiet(it) => pending.push(i),
-                None => {
-                    flush(&mut pending, &mut calls, &mut pieces, alloc);
-                    pieces.push(Piece::Item(i));
+                    start = i + 1;
                 }
             }
         }
-        flush(&mut pending, &mut calls, &mut pieces, alloc);
+        flush(start..t.items.len(), &mut calls, &mut pieces, alloc);
         Grouped { pieces }
     }
 }
@@ -618,9 +610,9 @@ mod tests {
 
     const H: TestHeap = TestHeap;
 
-    fn transcript(lines: &[Value<TestHeap>]) -> Transcript<TestHeap> {
+    fn transcript(groups: &[&[Value<TestHeap>]]) -> Transcript<TestHeap> {
         let mut t = Transcript::new_in(H);
-        for l in lines {
+        for l in groups.iter().copied().flatten() {
             t.apply(&Event::from_json(l, H).unwrap());
         }
         t
@@ -641,19 +633,19 @@ mod tests {
     /// failed said as what could not be done; prose ends a run; a lone call is no run.
     #[test]
     fn runs_group_and_say_what_failed() {
-        let mut lines = Vec::new_in(H);
-        lines.push(value!(in H; {"ev": "user", "text": "go"}));
-        lines.extend(tool("a", "Read", value!(in H; {"file_path": "x"}), "x", false));
-        lines.push(value!(in H; {"ev": "block", "block": "th", "kind": "thinking", "text": "hmm"}));
-        lines.extend(tool("b", "Bash", value!(in H; {"command": "false"}), "boom. more", true));
-        lines.extend(tool("c", "Read", value!(in H; {"file_path": "y"}), "y", false));
-        lines.push(value!(in H; {"ev": "block", "block": "m", "kind": "text", "text": "Now searching."}));
-        lines.extend(tool("d", "Grep", value!(in H; {"pattern": "p"}), "", false));
-        lines.push(value!(in H; {"ev": "block", "block": "m2", "kind": "text", "text": "And:"}));
-        lines.extend(tool("e", "apply_patch", value!(in H; {"paths": ["a", "b"]}), "completed", false));
-        lines.extend(tool("f", "shell", value!(in H; {"command": "ls"}), "a b", false));
-        lines.push(value!(in H; {"ev": "turn_end", "ok": true, "stop": "end_turn"}));
-        let t = transcript(&lines);
+        let t = transcript(&[
+            &[value!(in H; {"ev": "user", "text": "go"})],
+            &tool("a", "Read", value!(in H; {"file_path": "x"}), "x", false),
+            &[value!(in H; {"ev": "block", "block": "th", "kind": "thinking", "text": "hmm"})],
+            &tool("b", "Bash", value!(in H; {"command": "false"}), "boom. more", true),
+            &tool("c", "Read", value!(in H; {"file_path": "y"}), "y", false),
+            &[value!(in H; {"ev": "block", "block": "m", "kind": "text", "text": "Now searching."})],
+            &tool("d", "Grep", value!(in H; {"pattern": "p"}), "", false),
+            &[value!(in H; {"ev": "block", "block": "m2", "kind": "text", "text": "And:"})],
+            &tool("e", "apply_patch", value!(in H; {"paths": ["a", "b"]}), "completed", false),
+            &tool("f", "shell", value!(in H; {"command": "ls"}), "a b", false),
+            &[value!(in H; {"ev": "turn_end", "ok": true, "stop": "end_turn"})],
+        ]);
         let g = Grouped::of(&t, H);
         let mut rs = runs(&g);
         let (r0, r1) = (rs.next().unwrap(), rs.next().unwrap());
@@ -683,22 +675,22 @@ mod tests {
             let detail = text_in(H, |o| o.str("exit ").int(code));
             value!(in H; {"kind": "exec", "done": "Ran x", "status": status, "detail": detail})
         };
-        let mut lines = Vec::new_in(H);
-        lines.push(value!(in H; {"ev": "user", "text": "go"}));
-        lines.extend(cell("a", value!(in H; [exec(0), exec(0)]), Value::Null));
-        lines.extend(cell("b", value!(in H; [exec(1)]), Value::Null));
-        lines.extend(cell("v", value!(in H; []), value!(in H; {"type": "Text", "props": {}, "children": []})));
-        lines.extend(cell("c", value!(in H; []), Value::Null));
-        lines.extend(cell(
-            "d",
-            value!(in H; [
-                {"kind": "search", "done": "Searched", "status": "ok"},
-                {"kind": "net", "done": "Fetched localhost", "status": "error", "detail": "No browser is connected"},
-                {"kind": "wait", "done": "Waited", "status": "ok"}
-            ]),
-            Value::Null,
-        ));
-        let t = transcript(&lines);
+        let t = transcript(&[
+            &[value!(in H; {"ev": "user", "text": "go"})],
+            &cell("a", value!(in H; [exec(0), exec(0)]), Value::Null),
+            &cell("b", value!(in H; [exec(1)]), Value::Null),
+            &cell("v", value!(in H; []), value!(in H; {"type": "Text", "props": {}, "children": []})),
+            &cell("c", value!(in H; []), Value::Null),
+            &cell(
+                "d",
+                value!(in H; [
+                    {"kind": "search", "done": "Searched", "status": "ok"},
+                    {"kind": "net", "done": "Fetched localhost", "status": "error", "detail": "No browser is connected"},
+                    {"kind": "wait", "done": "Waited", "status": "ok"}
+                ]),
+                Value::Null,
+            ),
+        ]);
         let g = Grouped::of(&t, H);
         let mut rs = runs(&g);
         let (r0, r1) = (rs.next().unwrap(), rs.next().unwrap());

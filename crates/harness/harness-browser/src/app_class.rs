@@ -14,15 +14,14 @@
 use core::cell::Cell;
 
 use blaze_text::{Put, Show, Writes};
-use harness_mach::c_str;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 
 use crate::callback;
 
-const CLASS: &core::ffi::CStr = c_str!("HarnessBrowserApplication");
-const IVAR: &core::ffi::CStr = c_str!("handling");
+const CLASS: &core::ffi::CStr = c"HarnessBrowserApplication";
+const IVAR: &core::ffi::CStr = c"handling";
 
 /// What made the application class impossible.
 pub enum InstallError {
@@ -99,16 +98,19 @@ extern "C-unwind" fn send_event(this: &AnyObject, _cmd: Sel, event: *mut AnyObje
 /// `NSApp` already something else.
 pub fn install() -> Result<(), InstallError> {
     let _main = objc2::MainThreadMarker::new().ok_or(InstallError::OffMainThread)?;
-    let ns_app = AnyClass::get(c_str!("NSApplication")).ok_or(InstallError::NoAppKit)?;
+    let ns_app = AnyClass::get(c"NSApplication").ok_or(InstallError::NoAppKit)?;
     let mut b = ClassBuilder::new(CLASS, ns_app).ok_or(InstallError::Taken)?;
     b.add_ivar::<Bool>(IVAR);
+    let getter: extern "C-unwind" fn(_, _) -> _ = is_handling;
+    let setter: extern "C-unwind" fn(_, _, _) = set_handling;
+    let send: extern "C-unwind" fn(_, _, _) = send_event;
     // SAFETY: each function's signature is the selector's (BOOL getter, BOOL setter, void with one object).
     unsafe {
-        b.add_method(sel!(isHandlingSendEvent), is_handling as extern "C-unwind" fn(_, _) -> _);
-        b.add_method(sel!(setHandlingSendEvent:), set_handling as extern "C-unwind" fn(_, _, _));
-        b.add_method(sel!(sendEvent:), send_event as extern "C-unwind" fn(_, _, _));
+        b.add_method(sel!(isHandlingSendEvent), getter);
+        b.add_method(sel!(setHandlingSendEvent:), setter);
+        b.add_method(sel!(sendEvent:), send);
     }
-    for name in [c_str!("CrAppProtocol"), c_str!("CrAppControlProtocol")] {
+    for name in [c"CrAppProtocol", c"CrAppControlProtocol"] {
         b.add_protocol(AnyProtocol::get(name).ok_or(InstallError::NoProtocol { name })?);
     }
     let cls = b.register();

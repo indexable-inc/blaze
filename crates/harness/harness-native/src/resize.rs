@@ -102,17 +102,17 @@ mod tests {
         for start in [240.0_f32, 0.0] {
             let mut g = Gesture::new(start, start, L);
             let mut snaps = 0;
-            for i in 0..400 {
-                let wobble = ((i as f32) * 0.7).sin() * 7.9;
+            for i in 0_u16..400 {
+                let wobble = (f32::from(i) * 0.7).sin() * 7.9;
                 snaps += usize::from(g.update(100.0 + wobble, L).snapped);
             }
             assert_eq!(snaps, 0, "a wobble inside the latch from {start} never snaps");
             let mut g = Gesture::new(start, start, L);
             let mut snaps = 0;
-            for i in 0..400 {
+            for i in 0_u16..400 {
                 // Drifting across the boundary while wobbling: one snap on the way through.
-                let x = if start > 0.0 { 140.0 - i as f32 * 0.2 } else { 60.0 + i as f32 * 0.2 };
-                snaps += usize::from(g.update(x + ((i as f32) * 1.3).sin() * 7.0, L).snapped);
+                let x = if start > 0.0 { 140.0 - f32::from(i) * 0.2 } else { 60.0 + f32::from(i) * 0.2 };
+                snaps += usize::from(g.update(x + (f32::from(i) * 1.3).sin() * 7.0, L).snapped);
             }
             assert_eq!(snaps, 1, "one snap crossing the boundary from {start}");
         }
@@ -138,8 +138,8 @@ mod tests {
         let mut g = Gesture::new(300.0, 300.0, L);
         let mut pulses = 0;
         // Hovering around the maximum within the rearm: one pulse.
-        for i in 0..200 {
-            pulses += usize::from(g.update(420.0 + ((i as f32) * 0.9).sin() * 7.5, L).reached_limit);
+        for i in 0_u16..200 {
+            pulses += usize::from(g.update(420.0 + (f32::from(i) * 0.9).sin() * 7.5, L).reached_limit);
         }
         assert_eq!(pulses, 1);
         // Three deliberate trips out and back: three more.
@@ -171,8 +171,8 @@ mod tests {
     fn the_stretch_is_monotonic_and_bounded() {
         let mut g = Gesture::new(300.0, 300.0, L);
         let mut last = 0.0_f32;
-        for i in 0..20_000 {
-            let x = 300.0 + i as f32 * 0.5;
+        for i in 0_u16..20_000 {
+            let x = 300.0 + f32::from(i) * 0.5;
             let u = g.update(x, L);
             assert!(u.display >= last, "the drawn edge never moves back while the pointer moves out ({x})");
             assert!(u.display - u.width < L.give, "the stretch stays under give ({x})");
@@ -180,8 +180,8 @@ mod tests {
             last = u.display;
         }
         // And on the way back the drawn edge follows the pointer down, never up.
-        for i in 0..20_000 {
-            let x = 10_300.0 - i as f32 * 0.5;
+        for i in 0_u16..20_000 {
+            let x = 10_300.0 - f32::from(i) * 0.5;
             let u = g.update(x, L);
             assert!(u.display <= last, "{x}");
             last = u.display;

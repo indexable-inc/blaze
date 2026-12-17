@@ -197,7 +197,7 @@ impl Gpu {
         let (w, h) = surface.size();
         let (width, height) = bgra_size(w, h)?;
         if surface.packed_bgra_id().is_none() {
-            return Err(GpuError::BadSurface { w, h, at: surface.as_ptr() as usize });
+            return Err(GpuError::BadSurface { w, h, at: surface.as_ptr().addr() });
         }
         // SAFETY: Surface owns a non-null IOSurfaceRef through this call. Metal retains the backing surface.
         let s: &IOSurfaceRef = unsafe { &*surface.as_ptr().cast::<IOSurfaceRef>() };
@@ -280,7 +280,7 @@ impl Ring {
         let slot = || -> Result<Slot, GpuError> {
             let surface = create_surface(w, h)?;
             if surface.size() != (w, h) {
-                return Err(GpuError::BadSurface { w, h, at: surface.as_ptr() as usize });
+                return Err(GpuError::BadSurface { w, h, at: surface.as_ptr().addr() });
             }
             let tex = gpu.wrap(&surface)?;
             Ok(Slot { surface, tex })

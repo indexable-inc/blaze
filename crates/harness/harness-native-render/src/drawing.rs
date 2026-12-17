@@ -16,13 +16,13 @@
 //!
 //! A sans-IO core: [`Drawings::new`] reads the set into its owner's allocator (the painter's); [`Art::emit`] flattens
 //! into a scratch allocator for the frame.
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 pub use harness_native_kip::model::hex_colour;
 
 use crate::draw::Draw;
 use crate::numeric::to_f32;
 use crate::pack::{LineInst, PathInst};
-use crate::vector::Seg;
+use crate::vector::{Scratch, Seg};
 
 /// The most points one drawing flattens to (an icon takes a few hundred); past it the paint fails, named.
 const MAX_POINTS: usize = 20_000;
@@ -37,7 +37,7 @@ const MAX_ATTRS: usize = 32;
 /// user units) over it. Inks are straight sRGB with their opacity folded in.
 #[derive(Clone, PartialEq)]
 pub struct Layer<'a> {
-    pub segs: Vec<Seg, Alloc<'a>>,
+    pub segs: Scratch<'a, Seg>,
     pub fill: Option<[f32; 4]>,
     pub even_odd: bool,
     pub stroke: Option<([f32; 4], f64)>,
@@ -47,37 +47,98 @@ pub struct Layer<'a> {
 #[derive(Clone, PartialEq)]
 pub struct Art<'a> {
     pub view: [f64; 4],
-    pub layers: Vec<Layer<'a>, Alloc<'a>>,
-}
-
-macro_rules! files {
-    ($($name:literal),* $(,)?) => {
-        &[$(($name, include_str!(concat!("../icons/files/", $name, ".svg")))),*]
-    };
+    pub layers: Scratch<'a, Layer<'a>>,
 }
 
 /// The vendored drawings by name (the file's stem): `<name>_dark` is a name's dark-appearance variant, where it has one.
-const SOURCES: &[(&str, &str)] = files![
-    "archive", "archive_dark", "binaryData", "binaryData_dark", "c", "c_dark", "config", "config_dark", "cpp", "cpp_dark",
-    "css", "css_dark", "csv", "csv_dark", "docker", "docker_dark", "editorConfig", "editorConfig_dark", "folder",
-    "folder_dark", "folderGithub", "folderGithub_dark", "folderOpen", "folderOpen_dark", "font", "font_dark", "gitignore",
-    "go", "go_dark", "graphql", "graphql_dark", "h", "h_dark", "html", "html_dark", "image", "image_dark", "java",
-    "java_dark", "javaScript", "javaScript_dark", "json", "json_dark", "kotlin", "kotlin_dark", "lockFile",
-    "lockFile_dark", "markdown", "markdown_dark", "nix", "nix_dark", "python", "python_dark", "ruby", "ruby_dark", "rust",
-    "rust_dark", "shell", "shell_dark", "sql", "sql_dark", "swiftLang", "swiftLang_dark", "terraform", "terraform_dark",
-    "text", "text_dark", "toml", "toml_dark", "typeScript", "typeScript_dark", "xml", "xml_dark", "yaml", "yaml_dark",
+const SOURCES: &[(&str, &str)] = &[
+    ("archive", include_str!("../icons/files/archive.svg")),
+    ("archive_dark", include_str!("../icons/files/archive_dark.svg")),
+    ("binaryData", include_str!("../icons/files/binaryData.svg")),
+    ("binaryData_dark", include_str!("../icons/files/binaryData_dark.svg")),
+    ("c", include_str!("../icons/files/c.svg")),
+    ("c_dark", include_str!("../icons/files/c_dark.svg")),
+    ("config", include_str!("../icons/files/config.svg")),
+    ("config_dark", include_str!("../icons/files/config_dark.svg")),
+    ("cpp", include_str!("../icons/files/cpp.svg")),
+    ("cpp_dark", include_str!("../icons/files/cpp_dark.svg")),
+    ("css", include_str!("../icons/files/css.svg")),
+    ("css_dark", include_str!("../icons/files/css_dark.svg")),
+    ("csv", include_str!("../icons/files/csv.svg")),
+    ("csv_dark", include_str!("../icons/files/csv_dark.svg")),
+    ("docker", include_str!("../icons/files/docker.svg")),
+    ("docker_dark", include_str!("../icons/files/docker_dark.svg")),
+    ("editorConfig", include_str!("../icons/files/editorConfig.svg")),
+    ("editorConfig_dark", include_str!("../icons/files/editorConfig_dark.svg")),
+    ("folder", include_str!("../icons/files/folder.svg")),
+    ("folder_dark", include_str!("../icons/files/folder_dark.svg")),
+    ("folderGithub", include_str!("../icons/files/folderGithub.svg")),
+    ("folderGithub_dark", include_str!("../icons/files/folderGithub_dark.svg")),
+    ("folderOpen", include_str!("../icons/files/folderOpen.svg")),
+    ("folderOpen_dark", include_str!("../icons/files/folderOpen_dark.svg")),
+    ("font", include_str!("../icons/files/font.svg")),
+    ("font_dark", include_str!("../icons/files/font_dark.svg")),
+    ("gitignore", include_str!("../icons/files/gitignore.svg")),
+    ("go", include_str!("../icons/files/go.svg")),
+    ("go_dark", include_str!("../icons/files/go_dark.svg")),
+    ("graphql", include_str!("../icons/files/graphql.svg")),
+    ("graphql_dark", include_str!("../icons/files/graphql_dark.svg")),
+    ("h", include_str!("../icons/files/h.svg")),
+    ("h_dark", include_str!("../icons/files/h_dark.svg")),
+    ("html", include_str!("../icons/files/html.svg")),
+    ("html_dark", include_str!("../icons/files/html_dark.svg")),
+    ("image", include_str!("../icons/files/image.svg")),
+    ("image_dark", include_str!("../icons/files/image_dark.svg")),
+    ("java", include_str!("../icons/files/java.svg")),
+    ("java_dark", include_str!("../icons/files/java_dark.svg")),
+    ("javaScript", include_str!("../icons/files/javaScript.svg")),
+    ("javaScript_dark", include_str!("../icons/files/javaScript_dark.svg")),
+    ("json", include_str!("../icons/files/json.svg")),
+    ("json_dark", include_str!("../icons/files/json_dark.svg")),
+    ("kotlin", include_str!("../icons/files/kotlin.svg")),
+    ("kotlin_dark", include_str!("../icons/files/kotlin_dark.svg")),
+    ("lockFile", include_str!("../icons/files/lockFile.svg")),
+    ("lockFile_dark", include_str!("../icons/files/lockFile_dark.svg")),
+    ("markdown", include_str!("../icons/files/markdown.svg")),
+    ("markdown_dark", include_str!("../icons/files/markdown_dark.svg")),
+    ("nix", include_str!("../icons/files/nix.svg")),
+    ("nix_dark", include_str!("../icons/files/nix_dark.svg")),
+    ("python", include_str!("../icons/files/python.svg")),
+    ("python_dark", include_str!("../icons/files/python_dark.svg")),
+    ("ruby", include_str!("../icons/files/ruby.svg")),
+    ("ruby_dark", include_str!("../icons/files/ruby_dark.svg")),
+    ("rust", include_str!("../icons/files/rust.svg")),
+    ("rust_dark", include_str!("../icons/files/rust_dark.svg")),
+    ("shell", include_str!("../icons/files/shell.svg")),
+    ("shell_dark", include_str!("../icons/files/shell_dark.svg")),
+    ("sql", include_str!("../icons/files/sql.svg")),
+    ("sql_dark", include_str!("../icons/files/sql_dark.svg")),
+    ("swiftLang", include_str!("../icons/files/swiftLang.svg")),
+    ("swiftLang_dark", include_str!("../icons/files/swiftLang_dark.svg")),
+    ("terraform", include_str!("../icons/files/terraform.svg")),
+    ("terraform_dark", include_str!("../icons/files/terraform_dark.svg")),
+    ("text", include_str!("../icons/files/text.svg")),
+    ("text_dark", include_str!("../icons/files/text_dark.svg")),
+    ("toml", include_str!("../icons/files/toml.svg")),
+    ("toml_dark", include_str!("../icons/files/toml_dark.svg")),
+    ("typeScript", include_str!("../icons/files/typeScript.svg")),
+    ("typeScript_dark", include_str!("../icons/files/typeScript_dark.svg")),
+    ("xml", include_str!("../icons/files/xml.svg")),
+    ("xml_dark", include_str!("../icons/files/xml_dark.svg")),
+    ("yaml", include_str!("../icons/files/yaml.svg")),
+    ("yaml_dark", include_str!("../icons/files/yaml_dark.svg")),
 ];
 
 /// Every vendored drawing, read once into its owner's allocator, in [`SOURCES`]' order.
 pub struct Drawings<'a> {
-    arts: Vec<Result<Art<'a>, String>, Alloc<'a>>,
+    arts: Scratch<'a, Result<Art<'a>, String>>,
 }
 
 impl<'a> Drawings<'a> {
     /// Read each file independently so one malformed icon only fails its own lookup.
     #[must_use]
     pub fn new(alloc: Alloc<'a>) -> Self {
-        let mut arts = Vec::with_capacity_in(SOURCES.len(), alloc);
+        let mut arts = Scratch::with_capacity(SOURCES.len(), alloc);
         for &(name, svg) in SOURCES {
             arts.push(parse(svg, alloc).map_err(|e| format!("icons/files/{name}.svg: {e}")));
         }
@@ -149,7 +210,7 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
     let mut view = None;
     // The fill a shape that says none inherits from the `<svg>` (SVG's initial fill is black).
     let mut root_fill = Some([0.0, 0.0, 0.0, 1.0]);
-    let mut layers = Vec::new_in(alloc);
+    let mut layers = Scratch::new(alloc);
     let mut attrs: [(&str, &str); MAX_ATTRS] = [("", ""); MAX_ATTRS];
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
@@ -168,7 +229,7 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
         let attrs = attrs.get(..n_attrs).ok_or("invalid attribute count")?;
         let attr = |k: &str| attrs.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
         let num = |k: &str| -> Result<f64, String> {
-            attr(k).map_or(Ok(0.0), |v| v.trim().parse::<f64>().map_err(|_| format!("<{name}> {k}=\"{v}\" is not a number")))
+            attr(k).map_or(Ok(0.0), |v| v.trim().parse::<f64>().map_err(|error| format!("<{name}> {k}=\"{v}\" is not a number: {error}")))
         };
         if name == "title" {
             // A title's words are not drawn: past them to its close.
@@ -184,7 +245,7 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
             let mut v = [0.0f64; 4];
             let mut n = 0usize;
             for t in attr("viewBox").ok_or("<svg> has no viewBox")?.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
-                let x = t.parse::<f64>().map_err(|_| format!("<svg> viewBox has {t:?}, not a number"))?;
+                let x = t.parse::<f64>().map_err(|error| format!("<svg> viewBox has {t:?}, not a number: {error}"))?;
                 if let Some(slot) = v.get_mut(n) {
                     *slot = x;
                 }
@@ -203,29 +264,28 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
             }
             continue;
         }
-        let segs = match name {
-            "path" => crate::vector::segments(attr("d").ok_or("<path> has no d")?, alloc).map_err(|e| format!("<path> d: {e}"))?,
+        let mut segs = Scratch::new(alloc);
+        match name {
+            "path" => crate::vector::read_segments(attr("d").ok_or("<path> has no d")?, |s| segs.push(s))
+                .map_err(|e| format!("<path> d: {e}"))?,
             "rect" => {
                 let (rx, ry) = (attr("rx").map(|_| num("rx")).transpose()?, attr("ry").map(|_| num("ry")).transpose()?);
-                let mut segs = Vec::new_in(alloc);
                 let (w, h) = (num("width")?, num("height")?);
                 if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
                     return Err(format!("<rect> invalid dimensions {w} by {h}"));
                 }
                 rect(num("x")?, num("y")?, w, h, rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0), &mut segs);
-                segs
             }
             "circle" | "ellipse" => {
                 let (rx, ry) = if name == "circle" { (num("r")?, num("r")?) } else { (num("rx")?, num("ry")?) };
-                Vec::from_slice_in(&ellipse(num("cx")?, num("cy")?, rx, ry), alloc)
+                segs.extend_from_slice(&ellipse(num("cx")?, num("cy")?, rx, ry));
             }
-            "line" => Vec::from_slice_in(&[Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])], alloc),
+            "line" => segs.extend_from_slice(&[Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])]),
             "polyline" | "polygon" => {
-                let mut segs = Vec::new_in(alloc);
                 // The points two at a time; a lone last number is read past, as before.
                 let mut pending = None;
                 for t in attr("points").unwrap_or("").split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
-                    let v = t.parse::<f64>().map_err(|_| format!("<{name}> points has {t:?}, not a number"))?;
+                    let v = t.parse::<f64>().map_err(|error| format!("<{name}> points has {t:?}, not a number: {error}"))?;
                     match pending.take() {
                         None => pending = Some(v),
                         Some(x) => segs.push(if segs.is_empty() { Seg::Move([x, v]) } else { Seg::Line([x, v]) }),
@@ -234,7 +294,6 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
                 if name == "polygon" {
                     segs.push(Seg::Close);
                 }
-                segs
             }
             other => return Err(format!("<{other}>: the drawing reader draws path, rect, circle, ellipse, line, polyline and polygon only")),
         };
@@ -329,7 +388,7 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
 
 /// A rectangle with corners of radii `rx` by `ry` (each at most half its side), clockwise from its top edge, appended
 /// to `out`.
-fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, out: &mut Vec<Seg, Alloc<'_>>) {
+fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, out: &mut Scratch<'_, Seg>) {
     let (rx, ry) = (rx.clamp(0.0, w * 0.5), ry.clamp(0.0, h * 0.5));
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
@@ -455,7 +514,7 @@ mod tests {
         // The shoelace sum of every ring. Chords sit inside the curve, so the flattened area is a little under the true
         // one (vector::flatten's own floor on its tolerance): within 0.1 of a 16-unit icon's, far under a pixel.
         let area = |segs: &[Seg]| {
-            let (rings, _) = crate::vector::flatten(segs, |p| [p[0] as f32, p[1] as f32], 0.001, 100_000, alloc());
+            let (rings, _) = crate::vector::flatten(segs, |p| p.map(to_f32), 0.001, 100_000, alloc());
             let ring = |pts: &[[f32; 2]]| {
                 let n = pts.len();
                 (0..n).map(|i| f64::from(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1])).sum::<f64>() * 0.5
@@ -463,7 +522,7 @@ mod tests {
             rings.iter().map(|r| ring(&r.pts)).sum::<f64>().abs()
         };
         let rounded = |rx: f64, ry: f64| {
-            let mut segs = Vec::new_in(alloc());
+            let mut segs = Scratch::new(alloc());
             rect(0.0, 0.0, 10.0, 6.0, rx, ry, &mut segs);
             area(&segs)
         };

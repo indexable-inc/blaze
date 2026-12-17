@@ -355,7 +355,7 @@ mod tests {
             assert!(lit(0.6 - 1e-4, at) < 1e-3, "nothing lit at the end: {at:?}");
         }
         // Where the band's middle is on the top row a moment in, the row below is still dark.
-        let first = (0..60).map(|x| x as f32).find(|&x| lit(0.2, (x, 0.0)) > 0.99);
+        let first = (0u8..60).map(f32::from).find(|&x| lit(0.2, (x, 0.0)) > 0.99);
         let x = first.expect("the band is on the top row at 200 ms");
         assert!(lit(0.2, (x, 50.0)) < lit(0.2, (x, 0.0)), "the bottom row lights after the top");
     }

@@ -31,6 +31,7 @@ pub enum HdrError {
     Pipeline(Retained<NSError>),
     NoQueue,
     NoPeakBuffer,
+    PeakLock(String),
     NoCommandBuffer,
     NoComputeEncoder,
     InvalidThreadgroup { width: usize, limit: usize },
@@ -54,6 +55,7 @@ impl Show for HdrError {
             HdrError::Pipeline(e) => _ = out.str("P010 pipeline: ").put_display(&**e),
             HdrError::NoQueue => _ = out.str("no Metal command queue"),
             HdrError::NoPeakBuffer => _ = out.str("no peak buffer"),
+            HdrError::PeakLock(why) => _ = out.str("peak buffer lock: ").str(why),
             HdrError::NoCommandBuffer => _ = out.str("no command buffer"),
             HdrError::NoComputeEncoder => _ = out.str("no compute encoder"),
             HdrError::InvalidThreadgroup { width, limit } => {
@@ -239,7 +241,7 @@ impl P010 {
         }
         // Serialize all GPU writes and CPU reads through completion, including calls
         // from different threads sharing this P010. Poison prevents reuse after unwind.
-        let top = self.top.lock().map_err(|_| HdrError::NoPeakBuffer)?;
+        let top = self.top.lock().map_err(|why| HdrError::PeakLock(why.to_string()))?;
         let cmd = self.queue.commandBuffer().ok_or(HdrError::NoCommandBuffer)?;
         let enc = cmd.computeCommandEncoder().ok_or(HdrError::NoComputeEncoder)?;
         let p = Params { w: self.w, h: self.h, white: WHITE_NITS, peak: PEAK_NITS };

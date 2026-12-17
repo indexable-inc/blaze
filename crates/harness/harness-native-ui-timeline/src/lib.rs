@@ -10,7 +10,7 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, String, Vec, cap};
 use blaze_text::{Put, Show, Shown, Writes};
 use harness_native_flecs::MemberError;
 use harness_native_flecs::prelude::*;
@@ -107,7 +107,7 @@ impl core::fmt::Display for CueErrors<'_> {
 /// component or member that does not exist or is not a number) and the rule that refused it; nothing is skipped quietly.
 /// What it gathers, and the errors, are made in `alloc`.
 pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(), CueErrors<'a>> {
-    let mut found: Vec<Found, Alloc<'a>> = Vec::new_in(alloc);
+    let mut found = cap::Vec::new();
     let mut errors: Vec<CueError<'a>, Alloc<'a>> = Vec::new_in(alloc);
     world.new_query::<&Cue>().each_entity(|e, c| {
         let refused = |refused| CueError {
@@ -133,14 +133,16 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             return;
         }
         // clone: the component's value (its member a flecs string), out of the query's borrow.
-        found.push(Found { cue: *e.id(), node: *node.id(), dot, c: c.clone() });
+        with alloc = alloc {
+            found.push(Found { cue: *e.id(), node: *node.id(), dot, c: c.clone() });
+        }
     });
     // Each (node, member) in turn, its cues by start, then by entity id: ids are unique, so the order is total and equal
     // starts settle the same way every run.
-    found.sort_unstable_by(|a, b| {
+    found.as_mut_slice().sort_unstable_by(|a, b| {
         a.node.cmp(&b.node).then_with(|| a.parts().cmp(&b.parts())).then(a.c.at.total_cmp(&b.c.at)).then(a.cue.cmp(&b.cue))
     });
-    let mut cues = found.iter().peekable();
+    let mut cues = found.as_slice().iter().peekable();
     while let Some(first) = cues.next() {
         let mut active = (first.c.at <= time).then_some(first);
         while let Some(next) = cues.next_if(|f| f.node == first.node && f.c.member.as_str() == first.c.member.as_str()) {
@@ -168,6 +170,7 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             });
         }
     }
+    found.drop_with(alloc);
     if errors.is_empty() { Ok(()) } else { Err(CueErrors(errors)) }
 }
 

@@ -4,7 +4,7 @@
 //! entities, archetypes, `ChildOf`/`IsA` prefab hierarchies, queries, phased systems, observers,
 //! recipe-driven JSON reflection, mutable world tokens, and native Rust reactive templates run
 //! directly on `crates/blaze-ecs/`.
-#![feature(thread_local)]
+#![feature(core_intrinsics, discriminant_kind, thread_local)]
 
 mod checked;
 pub(crate) mod engine;
@@ -36,10 +36,16 @@ use hyperion_layout::layout::Layout as LayoutTrait;
 
 #[doc(hidden)]
 pub mod __private {
+    pub use bstd::int::Cast;
     pub use crate::migrate::{Golden, GoldenField};
     pub use hyperion_api_layouts::ApiComponent;
     pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize};
     pub use inventory;
+
+    /// Read the compiler's numeric tag in const recipes, even for padded enums.
+    pub const fn discriminant<T: core::marker::DiscriminantKind>(value: &T) -> T::Discriminant {
+        core::intrinsics::discriminant_value(value)
+    }
 
     pub fn layout_proof<T: Layout>() -> Option<Proof<T>> {
         // SAFETY: ScriptString's Str recipe describes the whole value. Reflection
@@ -176,42 +182,22 @@ pub mod flecs {
         Panic,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum TraitKind {
-        Exclusive,
-        Symmetric,
-        Transitive,
-        Reflexive,
-        Acyclic,
-        Traversable,
-        PairIsTag,
-        Relationship,
-        Target,
-        Trait,
-        Final,
-        Singleton,
-        Inherit,
-        DontInherit,
-        Copy,
-        Sparse,
-        DontFragment,
-        CanToggle,
-        Inheritable,
-    }
-
     /// Marker trait for [`ComponentView::add_trait`](crate::ComponentView::add_trait).
     pub trait FlecsTrait {
         const TRAIT: TraitKind;
     }
 
     macro_rules! traits {
-        ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
-            $(#[$doc])*
-            pub struct $name;
-            impl FlecsTrait for $name {
-                const TRAIT: TraitKind = TraitKind::$name;
-            }
-        )*};
+        ($($name:ident),* $(,)?) => {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum TraitKind { $($name),* }
+            $(
+                pub struct $name;
+                impl FlecsTrait for $name {
+                    const TRAIT: TraitKind = TraitKind::$name;
+                }
+            )*
+        };
     }
 
     traits! {

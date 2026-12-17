@@ -1,6 +1,6 @@
 use super::*;
 use blaze_own::DefaultIn;
-use blaze_own::testing::TestHeap;
+use blaze_own::testing::{TestHeap, heap};
 use blaze_sim::{Config, Tape};
 use blaze_text::Shown;
 
@@ -18,7 +18,7 @@ fn memory() -> Index<TestHeap> {
 
 fn document(n: u64, title: &str, text: &str, updated: u64) -> (Source<TestHeap>, Parsed<TestHeap>) {
     let path = || text_in(H, |o| o.str("/sim/claude-").int(n).str(".jsonl"));
-    let source = Source { path: path(), provider: Provider::Claude, modified_ms: updated, len: text.len() as u64, harness_id: None };
+    let source = Source { path: path(), provider: Provider::Claude, modified_ms: updated, len: u64::try_from(text.len()).unwrap(), harness_id: None };
     let session = Session {
         key: text_in(H, |o| o.str("claude:chat-").int(n)),
         agent: s("claude"),
@@ -44,8 +44,8 @@ fn put(index: &mut Index<TestHeap>, n: u64, title: &str, text: &str, updated: u6
     index.replace(&source, &parsed, false).unwrap();
 }
 
-fn keys(index: &Index<TestHeap>, query: &str) -> Vec<String<TestHeap>, TestHeap> {
-    let mut out = Vec::new_in(H);
+fn keys(index: &Index<TestHeap>, query: &str) -> Scratch<'static, String<TestHeap>> {
+    let mut out = Scratch::new(heap().alloc());
     for hit in index.search(query, 100).unwrap().iter() {
         out.push(s(&hit.session.key));
     }
@@ -113,9 +113,9 @@ fn provider_renames_patch_search_without_reparsing_unchanged_transcripts() {
     let result = index.search("Renamed", 1).unwrap();
     assert!(result[0].session.effort.as_str() == "max");
     assert!(result[0].session.updated_ms == 3);
-    let mut sources = Vec::new_in(H);
+    let mut sources = Scratch::new(heap().alloc());
     sources.push(document(1, "Original title", "conversation body", 1).0);
-    index.refresh_sources(sources, |_| panic!("metadata changes must not reread unchanged transcript bytes"), |_, _, _| {}).unwrap();
+    index.refresh_sources(&mut sources, |_| panic!("metadata changes must not reread unchanged transcript bytes"), |_, _, _| {}).unwrap();
     assert!(are(&keys(&index, "Renamed"), &["claude:chat-1"]));
 }
 
@@ -153,13 +153,13 @@ fn failed_source(fail: u64, plant: Plant) -> Result<(), Broken> {
     for n in 0..3 {
         put(&mut index, n, &title("oldtitle", n), &title("stale", n), 1);
     }
-    let mut sources = Vec::new_in(H);
+    let mut sources = Scratch::new(heap().alloc());
     for n in 0..3 {
         sources.push(document(n, &title("newtitle", n), &title("fresh", n), 2).0);
     }
     let error = index
         .refresh_sources(
-            sources,
+            &mut sources,
             |source| {
                 let n = number(source);
                 if n == fail {
@@ -207,11 +207,11 @@ fn harness_owns_a_conversation_when_an_external_copy_is_also_indexed() {
     assert!(are(&keys(&index, "chat-1"), &["harness:s7"]));
     assert!(are(&keys(&index, "same topic"), &["harness:s7"]));
     assert!(index.search("", 20).unwrap()[0].session.harness_id == Some(7));
-    let mut sources = Vec::new_in(H);
+    let mut sources = Scratch::new(heap().alloc());
     sources.push(document(1, "External title", "same topic", 90).0);
     index
         .refresh_sources(
-            sources,
+            &mut sources,
             |s| {
                 assert!(s.provider == Provider::Claude);
                 panic!("the unchanged external source must not be reparsed")
@@ -222,9 +222,9 @@ fn harness_owns_a_conversation_when_an_external_copy_is_also_indexed() {
     assert!(are(&keys(&index, "chat-1"), &["claude:chat-1"]), "removing the Harness source reveals the external copy");
 }
 
-fn snapshot(index: &mut Index<TestHeap>) -> Vec<u8, TestHeap> {
+fn snapshot(index: &mut Index<TestHeap>) -> Scratch<'static, u8> {
     let image = index.db.serialize(rusqlite::MAIN_DB).unwrap();
-    let mut out = Vec::new_in(H);
+    let mut out = Scratch::new(heap().alloc());
     out.extend_from_slice(&image);
     out
 }
@@ -270,16 +270,16 @@ fn simulate(tape: &Tape, keep_removed_source: bool) -> Result<(), Broken> {
             let text = text_in(H, |o| o.str("needle").int(n).str(" revision ").int(revision));
             expected[slot] = Some(Expected { title: title("topic ", n), text, updated: revision });
         }
-        let mut sources = Vec::new_in(H);
+        let mut sources = Scratch::new(heap().alloc());
         for (n, e) in expected.iter().enumerate() {
             if let Some(e) = e {
-                sources.push(document(n as u64, &e.title, &e.text, e.updated).0);
+                sources.push(document(u64::try_from(n).unwrap(), &e.title, &e.text, e.updated).0);
             }
         }
         index.plant = if keep_removed_source { Plant::KeepRemoved } else { Plant::None };
         index
             .refresh_sources(
-                sources,
+                &mut sources,
                 |s| {
                     let n = number(s);
                     let e = expected[usize::try_from(n).unwrap()].as_ref().unwrap();
@@ -292,14 +292,14 @@ fn simulate(tape: &Tape, keep_removed_source: bool) -> Result<(), Broken> {
         let before = keys(&index, "");
         let (s, p) = document(99, "uncommitted", "notvisible", revision);
         assert!(matches!(index.replace(&s, &p, true).err().unwrap().why, IndexWhy::Injected { .. }));
-        assert!(keys(&index, "") == before);
+        assert!(*keys(&index, "") == *before);
         assert!(keys(&index, "notvisible").is_empty());
         let bytes = snapshot(&mut index);
         index = restore(&bytes);
         let mut fresh = memory();
         for (n, e) in expected.iter().enumerate() {
             if let Some(e) = e {
-                let (s, p) = document(n as u64, &e.title, &e.text, e.updated);
+                let (s, p) = document(u64::try_from(n).unwrap(), &e.title, &e.text, e.updated);
                 fresh.replace(&s, &p, false).unwrap();
             }
         }

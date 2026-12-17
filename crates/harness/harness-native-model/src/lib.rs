@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 
 use blaze_data::Value;
 use blaze_hash::{FixedState, Fnv1a64, MapOpts, SetOpts};
-use blaze_own::{Alloc, SharedAlloc};
+use blaze_own::{Alloc, DropWith, SharedAlloc, cap, replace_linear};
 use harness_native_api::APP;
 use harness_native_flecs::prelude::*;
 
@@ -52,6 +52,50 @@ mod tests;
 
 /// One record of a daemon answer (a session of `list`, a run of `runs`), as blaze-data reads it.
 pub type Record = Value<Alloc<'static>>;
+
+/// The inbox can skip a duplicate answer or return during reconciliation. Keep the
+/// grant with the guard so all scratch buffers are released on either path.
+struct Scratch<'a, T> {
+    values: cap::Vec<T>,
+    grant: Alloc<'a>,
+}
+
+impl<'a, T> Scratch<'a, T> {
+    fn new(capacity: usize, grant: Alloc<'a>) -> Self {
+        let values = with alloc = grant { cap::Vec::with_capacity(capacity) };
+        Self { values, grant }
+    }
+
+    fn push(&mut self, value: T) {
+        with alloc = self.grant { self.values.push(value) }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    fn sorted(&mut self) -> &[T]
+    where
+        T: Ord,
+    {
+        self.values.as_mut_slice().sort_unstable();
+        self.as_slice()
+    }
+}
+
+impl<T> core::ops::Deref for Scratch<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<T> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.grant);
+    }
+}
 
 /// Daemon ids to entity ids.
 type IdMap<K> = blaze_hash::HashMap<K, u64, Alloc<'static>>;
@@ -576,10 +620,10 @@ impl Mailbox {
 enum Mail {
     /// Link, Refused, Data, Exit, Detached and RunData: no records.
     Plain(Msg),
-    List(blaze_own::Vec<Record, Alloc<'static>>),
-    Runs(blaze_own::Vec<Record, Alloc<'static>>),
-    RunsPage { runs: blaze_own::Vec<Record, Alloc<'static>>, full: bool },
-    RunsFound(blaze_own::Vec<Record, Alloc<'static>>),
+    List(Scratch<'static, Record>),
+    Runs(Scratch<'static, Record>),
+    RunsPage { runs: Scratch<'static, Record>, full: bool },
+    RunsFound(Scratch<'static, Record>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1059,10 +1103,10 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
 
 /// A run's output for a terminal parser: it is a program's plain output, not a terminal's, so a bare newline also
 /// returns the carriage; stderr is tinted red.
-fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
-    let mut out = blaze_own::Vec::with_capacity_in(bytes.len().min(64 * 1024) + 32, alloc);
+fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> Scratch<'a, u8> {
+    let mut out = Scratch::new(bytes.len().min(64 * 1024) + 32, alloc);
     if err {
-        out.extend_from_slice(b"\x1b[38;2;235;107;107m");
+        with alloc = alloc { out.values.extend_from_slice(b"\x1b[38;2;235;107;107m") }
     }
     let mut prev = 0u8;
     for &b in bytes {
@@ -1073,7 +1117,7 @@ fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> blaze_own::Vec
         prev = b;
     }
     if err {
-        out.extend_from_slice(b"\x1b[39m");
+        with alloc = alloc { out.values.extend_from_slice(b"\x1b[39m") }
     }
     out
 }
@@ -1213,7 +1257,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
     let floor = runs.last().and_then(run_number)
         .filter(|_| !matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)));
     // Destruction feeds the world's reusable IDs. Keep hash bucket order out of that sequence.
-    let mut gone = blaze_own::Vec::new_in(idx.alloc);
+    let mut gone = Scratch::new(0, idx.alloc);
     idx.runs.retain(|n, e| {
         let keep = seen.contains(n) || w.entity_from_id(*e).has(Paged::id()) || floor.is_some_and(|b| *n < b);
         if !keep {
@@ -1228,8 +1272,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
         }
         keep
     });
-    gone.sort_unstable();
-    for id in gone {
+    for &id in gone.sorted() {
         let e = w.entity_from_id(id);
         if e.is_alive() {
             e.destruct();
@@ -1331,21 +1374,20 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             e.child_of(parent);
         }
     }
-    let mut gone = blaze_own::Vec::new_in(alloc);
+    let mut gone = Scratch::new(0, alloc);
     for id in by_id.keys() {
         if !seen.contains(id) {
             gone.push(*id);
         }
     }
-    gone.sort_unstable();
-    for id in gone {
+    for &id in gone.sorted() {
         if let Some(e) = by_id.remove(&id) {
             let e = w.entity_from_id(e);
             if e.is_alive() {
                 // Its children go back to the device rather than with it.
-                let mut kids = blaze_own::Vec::new_in(alloc);
+                let mut kids = Scratch::new(0, alloc);
                 e.each_child(|c| kids.push(*c.id()));
-                for k in kids {
+                for &k in kids.as_slice() {
                     w.entity_from_id(k).child_of(dev);
                 }
                 e.destruct();
@@ -1400,15 +1442,14 @@ pub fn session_name<'a, A: core::alloc::Allocator>(s: &Value<A>, alloc: Alloc<'a
 #[must_use]
 pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<(u64, usize), Alloc<'b>> {
     fn walk<'b>(w: WorldRef<'_>, e: EntityView<'_>, depth: usize, out: &mut blaze_own::Vec<(u64, usize), Alloc<'b>>, alloc: Alloc<'b>) {
-        let mut kids: blaze_own::Vec<(u64, u64), Alloc<'b>> = blaze_own::Vec::new_in(alloc);
+        let mut kids = Scratch::new(0, alloc);
         each_live_kid(e, &mut |c| {
             if c.has(Object::id()) {
                 kids.push((c.try_cloned::<&Created>().map_or(0, |c| c.ms), *c.id()));
             }
             true
         });
-        kids.sort_unstable();
-        for (_, k) in kids {
+        for &(_, k) in kids.sorted() {
             out.push((k, depth));
             walk(w, w.entity_from_id(k), depth + 1, out, alloc);
         }
@@ -1461,7 +1502,7 @@ impl<'a> Walk<'a> {
         if e.has(Device::id()) && folded(e) { return; }
         let all = depth == 0;
         let folded = !all && !e.has(Unfolded::id());
-        let mut kids: blaze_own::Vec<(u8, u64, u64), Alloc<'b>> = blaze_own::Vec::new_in(alloc);
+        let mut kids = Scratch::new(0, alloc);
         each_live_kid(e, &mut |c| {
             let id = Some(*c.id());
             let shown = if folded { self.sel == id || self.sel_parent == id } else { all || self.live(c) };
@@ -1475,8 +1516,7 @@ impl<'a> Walk<'a> {
             }
             true
         });
-        kids.sort_unstable();
-        for (_, _, k) in kids {
+        for &(_, _, k) in kids.sorted() {
             out.push(Row { e: k, depth });
             self.walk(self.w.entity_from_id(k), depth + 1, out, alloc);
         }
@@ -1566,15 +1606,14 @@ fn any_live_kid(e: EntityView<'_>, mut pred: impl FnMut(EntityView<'_>) -> bool)
 /// The sessions and runs in the Archive (not stages), oldest first by when they ended (else began), in `alloc`.
 #[must_use]
 pub fn archived_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<u64, Alloc<'b>> {
-    let mut by_end: blaze_own::Vec<(u64, u64), Alloc<'b>> = blaze_own::Vec::new_in(alloc);
+    let mut by_end = Scratch::new(0, alloc);
     world.query::<&Created>().with(Archived::id()).build().each_entity(|e, c| {
         if e.has(Object::id()) || e.has(Run::id()) {
             by_end.push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), *e.id()));
         }
     });
-    by_end.sort_unstable();
     let mut out = blaze_own::Vec::with_capacity_in(by_end.len().min(4096), alloc);
-    for (_, e) in by_end {
+    for &(_, e) in by_end.sorted() {
         out.push(e);
     }
     out

@@ -480,15 +480,15 @@ pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    if let Err(e) = writer.join().map_err(|_| format!("{what}: stdin writer panicked"))? {
+    if let Err(e) = writer.join().map_err(|p| format!("{what}: stdin writer panicked: {}", err::panic_text(&*p)))? {
         // A child can exit with a diagnostic before consuming all of its input.
         if e.kind() != std::io::ErrorKind::BrokenPipe {
             return Err(format!("{what}: writing stdin: {e}"));
         }
     }
-    let stdout = out.join().map_err(|_| format!("{what}: stdout reader panicked"))?
+    let stdout = out.join().map_err(|p| format!("{what}: stdout reader panicked: {}", err::panic_text(&*p)))?
         .map_err(|e| format!("{what}: reading stdout: {e}"))?;
-    let stderr = err.join().map_err(|_| format!("{what}: stderr reader panicked"))?
+    let stderr = err.join().map_err(|p| format!("{what}: stderr reader panicked: {}", err::panic_text(&*p)))?
         .map_err(|e| format!("{what}: reading stderr: {e}"))?;
     Ok(Ran { stdout, stderr, code })
 }

@@ -6,11 +6,12 @@
 //!
 //! The windows are the agent's last `plan` event (harness-proto `Body::Plan`: claude's `rate_limit_event`, codex's
 //! `account/rateLimits/updated`). The plan is the account's, so a chat shows the latest any chat of its agent kind was
-//! told ([`App::chat_plan`]), and nothing until one was. An offscreen shot can stand one in
+//! told ([`App::with_chat_plan`]), and nothing until one was. An offscreen shot can stand one in
 //! (`HARNESS_NATIVE_SHOT_PLAN`, [`App::set_shot_plan`]).
 use super::pick::{TRACK_ALPHA, fill_of, set_fill};
 use super::*;
 use super::wire::PlanWindow;
+use blaze_own::{DropWith, cap, replace_linear};
 
 /// The window the bar shows: the one nearest its limit, a refused one first, then one the agent warns of, then the most
 /// used; on a tie the first (the shorter: the adapters list them shortest first). None for no windows.
@@ -175,17 +176,16 @@ pub(in crate::app) fn fill_plan(slot: View<'_>, windows: &[PlanWindow], agent: &
 impl App {
     /// The plan as the latest any chat of agent kind `kind` was told (it is the account's, not one chat's): its windows,
     /// none before any said. An offscreen shot's stand-in ([`App::set_shot_plan`]) wins.
-    pub(in crate::app) fn chat_plan(&self, kind: &str) -> blaze_own::Vec<PlanWindow, super::wire::Al> {
-        if !self.shot_plan.is_empty() {
-            return self.shot_plan.clone();
+    pub(in crate::app) fn with_chat_plan(&self, kind: &str, show: impl FnOnce(&[PlanWindow])) {
+        if let Some(plan) = &self.shot_plan {
+            return show(plan.windows.as_slice());
         }
         let chats = self.chats.borrow();
-        // A few windows, once a frame for the chat in view, in the app's allocator.
-        chats
+        let latest = chats
             .iter()
             .filter(|(_, t)| t.agent == kind && !t.plan.is_empty())
-            .max_by_key(|(sid, t)| (t.plan_at, **sid))
-            .map_or_else(|| blaze_own::Vec::new_in(self.wire_alloc()), |(_, t)| t.plan.clone())
+            .max_by_key(|(sid, t)| (t.plan_at, **sid));
+        show(latest.map_or(&[], |(_, t)| t.plan.as_slice()));
     }
 
     /// For an offscreen shot (shot.rs `HARNESS_NATIVE_SHOT_PLAN`): every chat's status bar shows the plan `spec` says, as
@@ -193,22 +193,35 @@ impl App {
     /// share for a window the agent refuses for; each warns from [`PlanWindow::WARN`] of it used, the five-hour one
     /// resetting two hours from now and any other three days on.
     pub fn set_shot_plan(&mut self, spec: &str) -> Result<(), String> {
-        self.shot_plan = shot_plan(spec, model::now_ms() / 1000, self.wire_alloc())?;
+        self.shot_plan = Some(shot_plan(spec, model::now_ms() / 1000, self.wire_alloc())?);
         Ok(())
     }
 }
 
+pub(in crate::app) struct ShotPlan {
+    windows: cap::Vec<PlanWindow>,
+    alloc: super::wire::Al,
+}
+
+impl Drop for ShotPlan {
+    fn drop(&mut self) {
+        replace_linear(&mut self.windows, cap::Vec::new()).drop_with(self.alloc.local());
+    }
+}
+
 /// [`App::set_shot_plan`]'s windows for `spec` at unix second `now`, in `alloc`, or why `spec` is not one.
-fn shot_plan(spec: &str, now: u64, alloc: super::wire::Al) -> Result<blaze_own::Vec<PlanWindow, super::wire::Al>, String> {
-    let mut out = blaze_own::Vec::new_in(alloc);
+fn shot_plan(spec: &str, now: u64, alloc: super::wire::Al) -> Result<ShotPlan, String> {
+    let mut out = ShotPlan { windows: cap::Vec::new(), alloc };
     for w in spec.split(',') {
         let bad = || format!("HARNESS_NATIVE_SHOT_PLAN={spec}: {w:?} is not name=share (5h=0.08, week=1!)");
         let (name, share) = w.trim().split_once('=').ok_or_else(bad)?;
         let (share, limited) = share.strip_suffix('!').map_or((share, false), |s| (s, true));
-        let used: f64 = share.parse().map_err(|_| bad())?;
+        let used: f64 = share.parse().map_err(|e| format!("{}: {e}", bad()))?;
         let later = if name == "5h" { 2 * 3_600 } else { 3 * 86_400 };
         let name = super::wire::Str::from_str_in(name, alloc);
-        out.push(PlanWindow { name, used, resets_at: now.checked_add(later), warn: limited || used >= PlanWindow::WARN, limited });
+        with alloc = alloc.local() {
+            out.windows.push(PlanWindow { name, used, resets_at: now.checked_add(later), warn: limited || used >= PlanWindow::WARN, limited });
+        }
     }
     Ok(out)
 }
@@ -252,7 +265,7 @@ mod tests {
     /// tooltip says every window and whose plan it is.
     #[test]
     fn resets_in_plain_words() {
-        let at = |day: i64, wday: usize, hour: i32, min: i32| Clock { day, wday, mon: 10, mday: 9 + (day - 100) as i32, hour, min };
+        let at = |day: i32, wday: usize, hour: i32, min: i32| Clock { day: i64::from(day), wday, mon: 10, mday: 9 + (day - 100), hour, min };
         let now = at(100, 1, 11, 0);
         assert_eq!(reset_words(at(100, 1, 15, 10), now), "at 3:10 pm");
         assert_eq!(reset_words(at(101, 2, 9, 0), now), "tomorrow at 9 am");
@@ -278,9 +291,10 @@ mod tests {
     #[test]
     fn a_shot_stands_in_a_plan() {
         let ws = shot_plan("5h=0.08,week=0.79", 1_000, a()).unwrap();
-        assert_eq!(ws.iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
-        assert!(shot_plan("week=1!", 0, a()).unwrap()[0].limited);
-        // `expect_err`, not `unwrap_err`: a list of `PlanWindow`s has no `Debug` (it prints by reflection).
+        assert_eq!(ws.windows.as_slice().iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
+        assert!(shot_plan("week=1!", 0, a()).unwrap().windows.as_slice()[0].limited);
+        let error = bstd::test::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
+        assert!(error.contains(&"bad".parse::<f64>().unwrap_err().to_string()));
         assert!(bstd::test::expect_err(shot_plan("week", 0, a())).contains("week"));
     }
 }

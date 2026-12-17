@@ -14,11 +14,12 @@
 //! versions of one name under a granted root), and no thread is spawned through bstd from a
 //! caller with no `Cx` (the report lists them as signatures).
 
-use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc, Vec};
+use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc, cap};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
 use bstd::env::Env;
 
-use crate::config::{Cadence, Config, Forced, PathBytes, Places, Sources, join_in};
+use crate::Scratch;
+use crate::config::{Cadence, Config, Forced, Places, Sources};
 use crate::load::{Event, Load, LoadError, Loaded, Need};
 
 /// A variable of the environment this crate reads.
@@ -178,14 +179,14 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
     use std::io::{Read, Write};
 
     let mut machine = Load::new(src, alloc);
-    let max = u64::try_from(crate::load::MAX_CONFIG_BYTES).map_err(|_| LoadError::TooManyBytes)?;
+    let max = u64::from(crate::load::MAX_CONFIG_BYTES);
     while let Some(Need::Read(path)) = machine.next_effect()? {
         // Missing candidates are routine. Preserve Ghostty's skip semantics for
         // unreadable files, but report why an existing layer was skipped.
         // One extra byte lets the machine reject an oversized file without parsing a prefix.
         let bytes = match std::fs::File::open(host(path)).and_then(|file| {
             let mut data = std::vec::Vec::new();
-            file.take(max.saturating_add(1)).read_to_end(&mut data)?;
+            file.take(max + 1).read_to_end(&mut data)?;
             Ok(data)
         }) {
             Ok(bytes) => Some(bytes),
@@ -208,26 +209,30 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
 /// What a watched file looked like: where its links led, when it changed and how long it was.
 #[derive(PartialEq, Eq)]
 pub struct Stat<'a> {
-    real: PathBytes<'a>,
+    real: Scratch<'a, u8>,
     modified: std::time::SystemTime,
     len: u64,
 }
 
 /// Each watched file's [`Stat`], `None` where it is not there.
-type Prints<'a> = Vec<Option<Stat<'a>>, Alloc<'a>>;
+type Prints<'a> = Scratch<'a, Option<Stat<'a>>>;
 
 fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, AllocFailure> {
     use std::os::unix::ffi::OsStrExt;
-    let mut out = Vec::try_with_capacity_in(config.watched.len().min(1024), alloc)?;
+    let mut out = Scratch::new(alloc);
+    with alloc = alloc { out.values.try_reserve_exact(config.watched.len().min(1024)) }?;
     for p in config.watched() {
         let stat = match std::fs::canonicalize(host(p)) {
             Ok(real) => match std::fs::metadata(&real).and_then(|m| Ok((m.modified()?, m.len()))) {
-                Ok((modified, len)) => Some(Stat { real: join_in(b"", real.as_os_str().as_bytes(), alloc)?, modified, len }),
+                Ok((modified, len)) => {
+                    let values = with alloc = alloc { cap::Vec::try_from_slice(real.as_os_str().as_bytes()) }?;
+                    Some(Stat { real: Scratch { alloc, values }, modified, len })
+                }
                 Err(_) => None,
             },
             Err(_) => None,
         };
-        out.try_push(stat).map_err(|r| r.why)?;
+        out.try_push(stat)?;
     }
     Ok(out)
 }
@@ -235,7 +240,6 @@ fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, Alloc
 /// The config, re-read when a file it read (or looked for) changed. Checks at most every
 /// [`Cadence::CONFIG`].
 pub struct Live<'a> {
-    alloc: Alloc<'a>,
     config: Config<'a>,
     src: Sources<'a>,
     prints: Prints<'a>,
@@ -257,7 +261,7 @@ impl<'a> Live<'a> {
     pub fn with(src: Sources<'a>, alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
         let config = load(&src, alloc)?;
         let prints = prints(&config, alloc)?;
-        Ok(Live { alloc, config, src, prints, cadence: Cadence::CONFIG })
+        Ok(Live { config, src, prints, cadence: Cadence::CONFIG })
     }
 
     #[must_use]
@@ -271,11 +275,12 @@ impl<'a> Live<'a> {
         if !self.cadence.due(now_ns) {
             return Ok(false);
         }
-        if prints(&self.config, self.alloc)? == self.prints {
+        let alloc = self.prints.alloc;
+        if prints(&self.config, alloc)? == self.prints {
             return Ok(false);
         }
-        let config = load(&self.src, self.alloc)?;
-        self.prints = prints(&config, self.alloc)?;
+        let config = load(&self.src, alloc)?;
+        self.prints = prints(&config, alloc)?;
         let changed = config != self.config;
         self.config = config;
         Ok(changed)
@@ -462,7 +467,7 @@ mod mac {
             if CFPreferencesSynchronize(any, user, host) == 0 {
                 return Err(AppearanceError::Synchronize);
             }
-            let key = CFStringCreateWithCString(core::ptr::null(), b"AppleInterfaceStyle\0".as_ptr().cast(), UTF8);
+            let key = CFStringCreateWithCString(core::ptr::null(), c"AppleInterfaceStyle".as_ptr(), UTF8);
             if key.is_null() {
                 return Err(AppearanceError::KeyString);
             }

@@ -15,7 +15,7 @@
 //! only a standalone receive copies it out.
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, blaze_int::idx, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::{MAX_BODY, MAX_PORTS, SendError};
@@ -43,6 +43,13 @@ fn pad4(n: usize) -> usize {
 /// The message to send to `dest` carrying `ports` (copied send rights) and `body`, as `u32`s so it is 4-aligned, in
 /// `alloc` (one block, sized exactly; a refusal is the caller's to report).
 pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, SendError> using alloc: Alloc<'_> {
+    let (words, _) = encode_for_send(dest, ports, body)?;
+    Ok(words)
+}
+
+/// Give mach_msg the very same checked byte count written into the header.
+pub(super) fn encode_for_send(dest: u32, ports: &[u32], body: &[u8]) -> Result<(Vec<u32>, u32), SendError>
+using alloc: Alloc<'_> {
     // Public callers need not have gone through SendRight::send. Bound both
     // counts before padding, multiplying or narrowing to Mach's u32 fields.
     let too_big = SendError::TooBig { body: body.len(), ports: ports.len() };
@@ -50,9 +57,9 @@ pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, SendErr
         return Err(too_big);
     }
     let size = HEADER + BODY_COUNT + PORT_DESC * ports.len() + LEN + pad4(body.len());
-    let wire_size = u32::try_from(size).map_err(|_| too_big)?;
-    let count = u32::try_from(ports.len()).map_err(|_| too_big)?;
-    let body_len = u32::try_from(body.len()).map_err(|_| too_big)?;
+    let [Ok(wire_size), Ok(count), Ok(body_len)] = [size, ports.len(), body.len()].map(u32::try_from) else {
+        return Err(too_big);
+    };
     let mut words = Vec::try_with_capacity(size / 4).map_err(|why| SendError::NoMemory { why })?;
     let bits = u32::from(MACH_MSG_TYPE_COPY_SEND) | MACH_MSGH_BITS_COMPLEX;
     for w in [bits, wire_size, dest, 0, 0, MSG_ID_WORD, count] {
@@ -72,7 +79,7 @@ pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, SendErr
         }
         words.push(u32::from_ne_bytes(bytes));
     }
-    Ok(words)
+    Ok((words, wire_size))
 }
 
 /// A decoded message: its body, borrowed from the bytes decoded, and the port names it carried (send rights the
@@ -191,8 +198,8 @@ impl RecvBuf {
 }
 
 fn word(b: &[u8], at: usize) -> Result<u32, DecodeError> {
-    let bytes = b.get(at..at.saturating_add(4)).ok_or(DecodeError::Short { at })?;
-    Ok(u32::from_ne_bytes(bytes.try_into().map_err(|_| DecodeError::Short { at })?))
+    let bytes = b.get(at..).and_then(|tail| tail.first_chunk::<4>()).ok_or(DecodeError::Short { at })?;
+    Ok(u32::from_ne_bytes(*bytes))
 }
 
 fn byte(b: &[u8], at: usize) -> Result<u8, DecodeError> {
@@ -202,7 +209,7 @@ fn byte(b: &[u8], at: usize) -> Result<u8, DecodeError> {
 /// Read a message laid out as [`encode`] does (the bytes from its header on). The body borrows from `b`.
 pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
     let bits = word(b, 0)?;
-    let size = usize::try_from(word(b, 4)?).map_err(|_| DecodeError::Short { at: 4 })?;
+    let size = idx(word(b, 4)?);
     let b = b.get(..size).ok_or(DecodeError::Short { at: size })?;
     let id = word(b, 20)?;
     if id != MSG_ID_WORD {
@@ -211,7 +218,7 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
     if bits & MACH_MSGH_BITS_COMPLEX == 0 {
         return Err(DecodeError::NotComplex);
     }
-    let n = usize::try_from(word(b, HEADER)?).map_err(|_| DecodeError::Short { at: HEADER })?;
+    let n = idx(word(b, HEADER)?);
     if n > MAX_PORTS {
         return Err(DecodeError::Descriptors { n });
     }
@@ -231,10 +238,12 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
             return Err(DecodeError::InvalidName { i, name });
         }
         // n <= MAX_PORTS, the FixedVec's room, was checked above; a refusal would be that same count.
-        ports.push(name).map_err(|_| DecodeError::Descriptors { n })?;
+        if ports.try_push(name).is_err() {
+            return Err(DecodeError::Descriptors { n });
+        }
     }
     let at = HEADER + BODY_COUNT + PORT_DESC * n;
-    let len = usize::try_from(word(b, at)?).map_err(|_| DecodeError::Short { at })?;
+    let len = idx(word(b, at)?);
     if len > MAX_BODY || at + LEN + len > size {
         return Err(DecodeError::BodyPast { len, size });
     }
@@ -276,7 +285,7 @@ mod tests {
         let long = [1u8; 1001];
         let cases: [(&[u32], &[u8]); 3] = [(&[], &[]), (&[5], b"x"), (&[7, 9, 11], &long)];
         for (ports, body) in cases {
-            let sent = with alloc = alloc { encode(3, ports, body) }.unwrap();
+            let (sent, size) = with alloc = alloc { encode_for_send(3, ports, body) }.unwrap();
             let sent = LinearGuard::new(sent, move |v: Vec<u32>| v.drop_with(alloc));
             let mut renamed: FixedVec<u32, MAX_PORTS> = FixedVec::new();
             for p in ports {
@@ -284,7 +293,8 @@ mod tests {
             }
             let received = with alloc = alloc { as_received(&sent, &renamed) };
             let received = LinearGuard::new(received, move |v: Vec<u8>| v.drop_with(alloc));
-            assert_eq!(sent.len() * 4, word(&received, 4).unwrap() as usize);
+            assert_eq!(sent.len() * 4, idx(size));
+            assert_eq!(word(&received, 4).unwrap(), size);
             let d = decode(&received).unwrap();
             assert_eq!(d.body, body);
             assert_eq!(d.ports.as_slice(), renamed.as_slice());
@@ -329,7 +339,7 @@ mod tests {
         assert_eq!(decode(&b).err(), Some(DecodeError::Padding { at: expected - 1 }));
         b[expected - 1] = 0;
         for size in [expected - 1, expected + 4] {
-            b[4..8].copy_from_slice(&(size as u32).to_ne_bytes());
+            b[4..8].copy_from_slice(&u32::try_from(size).unwrap().to_ne_bytes());
             assert_eq!(decode(&b).err(), Some(DecodeError::Size { expected, size }));
         }
     }

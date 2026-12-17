@@ -1,5 +1,5 @@
 use super::*;
-use blaze_own::testing::TestHeap;
+use blaze_own::testing::{TestHeap, heap};
 use blaze_text::text_in;
 use harness_proto::event::Body;
 
@@ -15,8 +15,8 @@ fn source(provider: Provider) -> Source<TestHeap> {
 }
 
 /// Rows as JSONL: each row, then a newline.
-fn jsonl(rows: &[&str]) -> Vec<u8, TestHeap> {
-    let mut bytes = Vec::new_in(H);
+fn jsonl(rows: &[&str]) -> Scratch<'static, u8> {
+    let mut bytes = Scratch::new(heap().alloc());
     for row in rows {
         bytes.extend_from_slice(row.as_bytes());
         bytes.push(b'\n');
@@ -24,8 +24,8 @@ fn jsonl(rows: &[&str]) -> Vec<u8, TestHeap> {
     bytes
 }
 
-fn bytes(of: &[u8]) -> Vec<u8, TestHeap> {
-    let mut out = Vec::new_in(H);
+fn bytes(of: &[u8]) -> Scratch<'static, u8> {
+    let mut out = Scratch::new(heap().alloc());
     out.extend_from_slice(of);
     out
 }
@@ -58,6 +58,13 @@ fn a_malformed_timestamp_is_refused_by_line() {
     let rows = [r#"{"type":"user","sessionId":"c","timestamp":"yesterday","message":{"content":"hi"}}"#];
     let error = parse(&source(Provider::Claude), &jsonl(&rows), H).err().unwrap();
     assert!(matches!((error.at, &error.why), (Place::Line(1), ParseWhy::Timestamp(_))));
+}
+
+#[test]
+fn a_timestamp_before_epoch_keeps_the_signed_milliseconds() {
+    let rows = [r#"{"type":"user","sessionId":"c","timestamp":"1969-12-31T23:59:59.999Z","message":{"content":"hi"}}"#];
+    let error = parse(&source(Provider::Claude), &jsonl(&rows), H).err().unwrap();
+    assert!(matches!((error.at, &error.why), (Place::Line(1), ParseWhy::TimestampRange { millis: -1, .. })));
 }
 
 /// A Claude subagent shares its parent's sessionId but must remain a separate selectable conversation.
@@ -164,7 +171,7 @@ fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_append
             let mut bytes = bytes(&rows);
             bytes.extend_from_slice(suffix);
             let snapshot = parse(&source, &bytes, H).unwrap();
-            let streamed = read_jsonl(&source, &mut BufReader::with_capacity(capacity, Cursor::new(bytes.as_slice())), H).unwrap();
+            let streamed = read_jsonl(&source, &mut BufReader::with_capacity(capacity, Cursor::new(&bytes[..])), H).unwrap();
             assert!(streamed.session == snapshot.session, "buffer capacity {capacity}");
             assert!(streamed.events == snapshot.events, "buffer capacity {capacity}");
             assert!(streamed.text == snapshot.text, "buffer capacity {capacity}");
@@ -173,7 +180,7 @@ fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_append
     }
     let mut bad = rows;
     bad.extend_from_slice(b"{broken}\n");
-    let error = read_jsonl(&source, &mut Cursor::new(bad.as_slice()), H).err().unwrap();
+    let error = read_jsonl(&source, &mut Cursor::new(&bad[..]), H).err().unwrap();
     assert!(matches!(error.why, SourceWhy::Parse(ParseError { at: Place::Line(6), why: ParseWhy::Json(_), .. })));
 
     let mut source = source;
@@ -184,7 +191,7 @@ fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_append
     bytes.extend_from_slice(&event.frame(H));
     bytes.extend_from_slice(&[harness_proto::frame::T_EVENT, 0, 0]);
     let snapshot = parse(&source, &bytes, H).unwrap();
-    let streamed = read_harness(&source, &mut BufReader::with_capacity(3, Cursor::new(bytes.as_slice())), H).unwrap();
+    let streamed = read_harness(&source, &mut BufReader::with_capacity(3, Cursor::new(&bytes[..])), H).unwrap();
     assert!(streamed.session == snapshot.session);
     assert!(streamed.events == snapshot.events);
     assert!(streamed.text == snapshot.text);
@@ -231,8 +238,8 @@ const SESSION_CBOR: &[&[u8]] = &[
     b"\x05",
 ];
 
-fn joined(pieces: &[&[u8]]) -> Vec<u8, TestHeap> {
-    let mut out = Vec::new_in(H);
+fn joined(pieces: &[&[u8]]) -> Scratch<'static, u8> {
+    let mut out = Scratch::new(heap().alloc());
     for piece in pieces {
         out.extend_from_slice(piece);
     }
@@ -243,11 +250,11 @@ fn joined(pieces: &[&[u8]]) -> Vec<u8, TestHeap> {
 #[test]
 fn session_records_keep_their_wire_shape() {
     let wire = joined(SESSION_CBOR);
-    assert!(harness_proto::cbor::encode(&fixture_session(), H).as_slice() == wire.as_slice());
+    assert!(harness_proto::cbor::encode(&fixture_session(), H).as_slice() == &wire[..]);
     let read: Session<TestHeap> = harness_proto::cbor::decode(&wire, H).unwrap();
     assert!(read == fixture_session());
     // A key a later writer adds is skipped, not refused (`zz: 0` sorts first: shortest key).
-    let mut with_extra: Vec<&[u8], TestHeap> = Vec::new_in(H);
+    let mut with_extra: Scratch<'_, &[u8]> = Scratch::new(heap().alloc());
     with_extra.extend_from_slice(&[b"\xab", b"\x62zz", b"\x00"]);
     with_extra.extend_from_slice(&SESSION_CBOR[1..]);
     let read: Session<TestHeap> = harness_proto::cbor::decode(&joined(&with_extra), H).unwrap();

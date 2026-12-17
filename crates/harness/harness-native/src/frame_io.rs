@@ -1,7 +1,9 @@
 //! Blocking driver for [`harness_proto::frame`] on the daemon link and world API threads.
 
+use core::ops::Deref;
 use std::io::{self, Read, Write};
 
+use blaze_own::{DropWith, LinearGuard, cap};
 use harness_proto::frame::{self, HEAD};
 
 use crate::proto::{Bytes, H};
@@ -24,7 +26,7 @@ pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
 /// # Errors
 /// The reader's (a read timeout as `WouldBlock`/`TimedOut`), a stream that ends mid-frame (`UnexpectedEof`), or a
 /// header `frame::check` refuses (`InvalidData`, with its reason).
-pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Bytes)>> {
+pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, impl Deref<Target = cap::Vec<u8>> + use<R>)>> {
     let mut h = [0u8; HEAD];
     let n = loop {
         match r.read(&mut h) {
@@ -39,12 +41,14 @@ pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Byt
     r.read_exact(tail)?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // A peer can send a valid header and then stall. Grow only as the body arrives.
-    let mut payload = Bytes::new_in(alloc);
+    let grant = alloc.local();
+    let mut payload = LinearGuard::new(cap::Vec::new(), move |bytes: cap::Vec<u8>| bytes.drop_with(grant));
     while payload.len() < len {
         let start = payload.len();
         let chunk = (len - start).min(64 * 1024);
-        payload.try_reserve(chunk).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-        payload.resize(start + chunk, 0);
+        with alloc = grant {
+            payload.try_resize(start + chunk, 0).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        }
         let tail = payload.get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame body offset"))?;
         r.read_exact(tail)?;
     }

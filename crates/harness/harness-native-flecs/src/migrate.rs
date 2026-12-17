@@ -17,9 +17,9 @@
 //! but its arguments and the inventory. The inventory (`inventory::collect!`, a link-time registry) is the one registration
 //! there is no blaze home for yet: blaze's Tier-0 comptime reflection would list every `Layout` type at compile time instead.
 use blaze_data::Value;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap};
 use blaze_text::{Put, Show, Shown, Writes, text_in};
-use core::fmt;
+use core::{any::Any, fmt};
 use hyperion_layout::layout::{Field, Prim, Recipe};
 
 /// One field (or enum constant, or choice variant) of a type's golden. `at` is the offset, or the constant's value.
@@ -321,30 +321,38 @@ pub(crate) fn truncated_integer(value: f64) -> Option<i128> {
 }
 
 // A signed discriminant and its unsigned storage share the same low bits.
-pub(crate) fn tag_bits<T: TryFrom<i64>>(value: i64, mask: i64) -> Result<T, T::Error> {
-    T::try_from(value & mask)
+pub(crate) fn write_tag(raw: i64, out: &mut [u8]) -> bool {
+    let [a, b, c, d, ..] = raw.to_le_bytes();
+    match out.len() {
+        1 => out.copy_from_slice(&[a]),
+        2 => out.copy_from_slice(&u16::from_le_bytes([a, b]).to_ne_bytes()),
+        4 => out.copy_from_slice(&u32::from_le_bytes([a, b, c, d]).to_ne_bytes()),
+        8 => out.copy_from_slice(&raw.to_ne_bytes()),
+        _ => return false,
+    }
+    true
 }
 
 fn read_num(kind: Prim, b: &[u8]) -> Option<f64> {
     Some(match kind {
         Prim::Bool => f64::from(u8::from(*b.first()? != 0)),
         Prim::U8 => f64::from(*b.first()?),
-        Prim::U16 => f64::from(u16::from_ne_bytes(b.get(..2)?.try_into().ok()?)),
-        Prim::U32 => f64::from(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
-        Prim::U64 => unsigned_float(u64::from_ne_bytes(b.get(..8)?.try_into().ok()?)),
+        Prim::U16 => f64::from(u16::from_ne_bytes(*b.first_chunk()?)),
+        Prim::U32 => f64::from(u32::from_ne_bytes(*b.first_chunk()?)),
+        Prim::U64 => unsigned_float(u64::from_ne_bytes(*b.first_chunk()?)),
         Prim::I8 => f64::from(i8::from_ne_bytes([*b.first()?])),
-        Prim::I16 => f64::from(i16::from_ne_bytes(b.get(..2)?.try_into().ok()?)),
-        Prim::I32 => f64::from(i32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
-        Prim::I64 => signed_float(i64::from_ne_bytes(b.get(..8)?.try_into().ok()?)),
-        Prim::F32 => f64::from(f32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
-        Prim::F64 => f64::from_ne_bytes(b.get(..8)?.try_into().ok()?),
+        Prim::I16 => f64::from(i16::from_ne_bytes(*b.first_chunk()?)),
+        Prim::I32 => f64::from(i32::from_ne_bytes(*b.first_chunk()?)),
+        Prim::I64 => signed_float(i64::from_ne_bytes(*b.first_chunk()?)),
+        Prim::F32 => f64::from(f32::from_ne_bytes(*b.first_chunk()?)),
+        Prim::F64 => f64::from_ne_bytes(*b.first_chunk()?),
         Prim::Ptr | Prim::Str => return None,
     })
 }
 
 // A 64-bit integer must never pass through f64 on its way to another integer.
 fn wide_integer(kind: Prim, bytes: &[u8]) -> Option<i128> {
-    let bits: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    let bits = *bytes.first_chunk::<8>()?;
     match kind {
         Prim::I64 => Some(i128::from(i64::from_ne_bytes(bits))),
         Prim::U64 => Some(i128::from(u64::from_ne_bytes(bits))),
@@ -353,43 +361,45 @@ fn wide_integer(kind: Prim, bytes: &[u8]) -> Option<i128> {
     }
 }
 
-fn write_num(kind: Prim, v: f64, exact: Option<i128>, out: &mut [u8]) -> bool {
-    let width = match kind {
-        Prim::Bool | Prim::U8 | Prim::I8 => 1,
-        Prim::U16 | Prim::I16 => 2,
-        Prim::U32 | Prim::I32 | Prim::F32 => 4,
-        Prim::U64 | Prim::I64 | Prim::F64 => 8,
-        Prim::Ptr | Prim::Str => return false,
-    };
-    if out.len() != width {
-        return false;
-    }
-    macro_rules! integer {
-        ($ty:ty) => {{
-            let Some(n) = exact.or_else(|| truncated_integer(v)) else { return false };
-            let Ok(n) = <$ty>::try_from(n) else { return false };
-            if v.fract() != 0.0 {
+// Reflection validates without a destination before writing. Migration has
+// already rejected fractional inputs when it reaches this width check.
+pub(crate) fn write_integer(kind: Prim, value: i128, out: Option<&mut [u8]>) -> bool {
+    fn encode<T: TryFrom<i128>, const N: usize>(value: i128, out: Option<&mut [u8]>, bytes: fn(T) -> [u8; N]) -> bool {
+        let Ok(n) = T::try_from(value) else { return false };
+        if let Some(dst) = out {
+            if dst.len() != N {
                 return false;
             }
-            out.copy_from_slice(&n.to_ne_bytes());
-        }};
+            dst.copy_from_slice(&bytes(n));
+        }
+        true
     }
     match kind {
-        Prim::U8 => integer!(u8),
-        Prim::U16 => integer!(u16),
-        Prim::U32 => integer!(u32),
-        Prim::U64 => integer!(u64),
-        Prim::I8 => integer!(i8),
-        Prim::I16 => integer!(i16),
-        Prim::I32 => integer!(i32),
-        Prim::I64 => integer!(i64),
-        Prim::F32 => {
+        Prim::U8 => encode(value, out, u8::to_ne_bytes),
+        Prim::U16 => encode(value, out, u16::to_ne_bytes),
+        Prim::U32 => encode(value, out, u32::to_ne_bytes),
+        Prim::U64 => encode(value, out, u64::to_ne_bytes),
+        Prim::I8 => encode(value, out, i8::to_ne_bytes),
+        Prim::I16 => encode(value, out, i16::to_ne_bytes),
+        Prim::I32 => encode(value, out, i32::to_ne_bytes),
+        Prim::I64 => encode(value, out, i64::to_ne_bytes),
+        Prim::Bool | Prim::F32 | Prim::F64 | Prim::Ptr | Prim::Str => false,
+    }
+}
+
+fn write_num(kind: Prim, v: f64, exact: Option<i128>, out: &mut [u8]) -> bool {
+    match kind {
+        Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => {
+            let Some(n) = exact.or_else(|| truncated_integer(v)) else { return false };
+            return v.fract() == 0.0 && write_integer(kind, n, Some(out));
+        }
+        Prim::F32 if out.len() == 4 => {
             let Some(n) = blaze_ecs::guarded::f64_to_f32_no_cast(v) else { return false };
             out.copy_from_slice(&n.to_ne_bytes());
         }
-        Prim::F64 => out.copy_from_slice(&v.to_ne_bytes()),
-        Prim::Bool => out.copy_from_slice(&[u8::from(v != 0.0)]),
-        Prim::Ptr | Prim::Str => return false,
+        Prim::F64 if out.len() == 8 => out.copy_from_slice(&v.to_ne_bytes()),
+        Prim::Bool if out.len() == 1 => out.copy_from_slice(&[u8::from(v != 0.0)]),
+        Prim::Bool | Prim::F32 | Prim::F64 | Prim::Ptr | Prim::Str => return false,
     }
     true
 }
@@ -470,49 +480,23 @@ fn convert_value<'a>(
         // The derive describes signed discriminants with unsigned tags of
         // the same width. Match the stored bits, including zero-sized enums.
         let unreadable = || problem(path, Why::UnreadableTag, alloc);
-        let (value, mask) = match ob.len() {
-            0 if oc.len() == 1 => (0, 0),
-            1 => (i64::from(*ob.first().ok_or_else(unreadable)?), i64::from(u8::MAX)),
-            2 => (i64::from(u16::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?)), i64::from(u16::MAX)),
-            4 => (i64::from(u32::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?)), i64::from(u32::MAX)),
-            8 => (i64::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?), -1),
+        let (value, mask) = match *ob {
+            [] if oc.len() == 1 => (0, 0),
+            [v] => (i64::from(v), i64::from(u8::MAX)),
+            [a, b] => (i64::from(u16::from_ne_bytes([a, b])), i64::from(u16::MAX)),
+            [a, b, c, d] => (i64::from(u32::from_ne_bytes([a, b, c, d])), i64::from(u32::MAX)),
+            [a, b, c, d, e, f, g, h] => (i64::from_ne_bytes([a, b, c, d, e, f, g, h]), -1),
             _ => return Err(unreadable()),
         };
         let name = oc.iter().find(|(_, v)| *v & mask == value).map(|(n, _)| *n)
             .ok_or_else(|| problem(path, Why::UnknownChoice { value }, alloc))?;
         let to = nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(path, Why::ChoiceGone { choice: name }, alloc))?;
-        match nb.len() {
-            0 if nc.len() == 1 => {}
-            1 => nb.copy_from_slice(&tag_bits::<u8>(to.1, i64::from(u8::MAX)).map_err(|_| unreadable())?.to_ne_bytes()),
-            2 => nb.copy_from_slice(&tag_bits::<u16>(to.1, i64::from(u16::MAX)).map_err(|_| unreadable())?.to_ne_bytes()),
-            4 => nb.copy_from_slice(&tag_bits::<u32>(to.1, i64::from(u32::MAX)).map_err(|_| unreadable())?.to_ne_bytes()),
-            8 => nb.copy_from_slice(&to.1.to_ne_bytes()),
-            _ => return Err(unreadable()),
+        if !(nb.is_empty() && nc.len() == 1) && !write_tag(to.1, nb) {
+            return Err(unreadable());
         }
         return Ok(());
     }
     Err(problem(path, Why::NeedsStep { was: old, now: new }, alloc))
-}
-
-// Dispatch only to padding-free numbers with native byte codecs. Copy alone
-// would also permit references and types with uninitialized padding.
-macro_rules! scalar {
-    ($kind:expr, $number:ident, $boolean:expr, $invalid:expr) => {
-        match $kind {
-            Prim::Bool => $boolean,
-            Prim::U8 => $number!(u8),
-            Prim::U16 => $number!(u16),
-            Prim::U32 => $number!(u32),
-            Prim::U64 => $number!(u64),
-            Prim::I8 => $number!(i8),
-            Prim::I16 => $number!(i16),
-            Prim::I32 => $number!(i32),
-            Prim::I64 => $number!(i64),
-            Prim::F32 => $number!(f32),
-            Prim::F64 => $number!(f64),
-            Prim::Ptr | Prim::Str => $invalid,
-        }
-    };
 }
 
 /// A value of the old layout, read by field name.
@@ -535,17 +519,35 @@ impl OldValue<'_> {
             return None;
         }
         let bytes = self.bytes.get(f.offset..end)?;
-        let typed = |v: &dyn core::any::Any| v.downcast_ref::<T>().copied();
-        macro_rules! read {
-            ($ty:ty) => {
-                typed(&<$ty>::from_ne_bytes(bytes.try_into().ok()?))
-            };
+        // Decode only padding-free primitives. Copy alone also permits references.
+        fn read<N: 'static, T: Copy + 'static, const W: usize>(bytes: &[u8], decode: fn([u8; W]) -> N) -> Option<T> {
+            if bytes.len() != W {
+                return None;
+            }
+            let value: &dyn Any = &decode(*bytes.first_chunk()?);
+            value.downcast_ref::<T>().copied()
         }
-        scalar!(kind, read, match bytes {
-            [0] => typed(&false),
-            [1] => typed(&true),
-            _ => None,
-        }, None)
+        match kind {
+            Prim::Bool => {
+                let value: &dyn Any = match bytes {
+                    [0] => &false,
+                    [1] => &true,
+                    _ => return None,
+                };
+                value.downcast_ref::<T>().copied()
+            }
+            Prim::U8 => read(bytes, u8::from_ne_bytes),
+            Prim::U16 => read(bytes, u16::from_ne_bytes),
+            Prim::U32 => read(bytes, u32::from_ne_bytes),
+            Prim::U64 => read(bytes, u64::from_ne_bytes),
+            Prim::I8 => read(bytes, i8::from_ne_bytes),
+            Prim::I16 => read(bytes, i16::from_ne_bytes),
+            Prim::I32 => read(bytes, i32::from_ne_bytes),
+            Prim::I64 => read(bytes, i64::from_ne_bytes),
+            Prim::F32 => read(bytes, f32::from_ne_bytes),
+            Prim::F64 => read(bytes, f64::from_ne_bytes),
+            Prim::Ptr | Prim::Str => None,
+        }
     }
 }
 
@@ -567,7 +569,7 @@ impl NewValue<'_> {
         }
         let mismatch = StepError::Type { field: name };
         let kind = prim_kind(f.ty).ok_or(mismatch)?;
-        let value: &dyn core::any::Any = &v;
+        let value: &dyn Any = &v;
         let mut store = |src: &[u8]| {
             let bytes = f.offset.checked_add(src.len())
                 .filter(|&end| end <= self.recipe.size())
@@ -576,12 +578,27 @@ impl NewValue<'_> {
             bytes.copy_from_slice(src);
             Ok(())
         };
-        macro_rules! write_number {
-            ($ty:ty) => {
-                store(&value.downcast_ref::<$ty>().ok_or(mismatch)?.to_ne_bytes())
-            };
+        fn encode<N: Copy + 'static, const W: usize>(
+            value: &dyn Any,
+            bytes: fn(N) -> [u8; W],
+            mismatch: StepError,
+        ) -> Result<[u8; W], StepError> {
+            value.downcast_ref::<N>().copied().map(bytes).ok_or(mismatch)
         }
-        scalar!(kind, write_number, store(&[u8::from(*value.downcast_ref::<bool>().ok_or(mismatch)?)]), Err(mismatch))
+        match kind {
+            Prim::Bool => store(&[u8::from(*value.downcast_ref::<bool>().ok_or(mismatch)?)]),
+            Prim::U8 => store(&encode(value, u8::to_ne_bytes, mismatch)?),
+            Prim::U16 => store(&encode(value, u16::to_ne_bytes, mismatch)?),
+            Prim::U32 => store(&encode(value, u32::to_ne_bytes, mismatch)?),
+            Prim::U64 => store(&encode(value, u64::to_ne_bytes, mismatch)?),
+            Prim::I8 => store(&encode(value, i8::to_ne_bytes, mismatch)?),
+            Prim::I16 => store(&encode(value, i16::to_ne_bytes, mismatch)?),
+            Prim::I32 => store(&encode(value, i32::to_ne_bytes, mismatch)?),
+            Prim::I64 => store(&encode(value, i64::to_ne_bytes, mismatch)?),
+            Prim::F32 => store(&encode(value, f32::to_ne_bytes, mismatch)?),
+            Prim::F64 => store(&encode(value, f64::to_ne_bytes, mismatch)?),
+            Prim::Ptr | Prim::Str => Err(mismatch),
+        }
     }
 }
 
@@ -674,16 +691,17 @@ fn check_obj<'a>(
             }
         }
     }
-    let mut unknown = Vec::new_in(alloc);
+    let mut unknown = LinearGuard::new(cap::Vec::new(), |keys| keys.drop_with(alloc));
     for (k, _) in obj.iter() {
         if !fields.iter().any(|f| f.name == k) {
-            unknown.push(String::from_str_in(k, alloc));
+            with alloc = alloc { unknown.push(String::from_str_in(k, alloc)) }
         }
     }
-    for k in unknown {
+    for k in unknown.as_slice() {
         obj.remove(k.as_str());
         report.dropped.push(join(path, k.as_str(), alloc));
     }
+    drop(unknown);
     for f in fields {
         let here = join(path, f.name, alloc);
         match obj.get_mut(f.name) {
@@ -748,8 +766,18 @@ impl Show for LockError {
 /// # Errors
 /// Two types of one crate with the same name (the lock keys by `crate::Name`).
 pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'a>>, LockError> {
-    let mut lines: Vec<(&'static str, String<Alloc<'a>>), Alloc<'a>> = Vec::new_in(alloc);
+    let mut layouts = LinearGuard::new(cap::Vec::new(), |items| items.drop_with(alloc));
     for g in goldens() {
+        with alloc = alloc { layouts.push(g) }
+    }
+    layouts.as_mut_slice().sort_unstable_by_key(|g| g.key);
+    let mut out = Vec::with_capacity_in(layouts.as_slice().len(), alloc);
+    let mut previous = None;
+    for &g in layouts.as_slice() {
+        if previous == Some(g.key) {
+            return Err(LockError { key: g.key });
+        }
+        previous = Some(g.key);
         let line = text_in(alloc, |o| {
             o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
             for (i, f) in g.fields.iter().enumerate() {
@@ -763,33 +791,40 @@ pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'
             }
             o
         });
-        lines.push((g.key, line));
+        out.push(line);
     }
-    lines.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    for pair in lines.windows(2) {
-        let [first, second] = pair else { break };
-        if first.0 == second.0 {
-            return Err(LockError { key: first.0 });
-        }
-    }
-    let mut steps = Vec::new_in(alloc);
+    drop(layouts);
+    let start = out.len();
     for m in inventory::iter::<Migration> {
-        steps.push(text_in(alloc, |o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));
+        out.push(text_in(alloc, |o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));
     }
+    let (_, steps) = out.as_mut_slice().split_at_mut(start);
     steps.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    let mut out = Vec::with_capacity_in(lines.len() + steps.len(), alloc);
-    for (_, l) in lines {
-        out.push(l);
-    }
-    for s in steps {
-        out.push(s);
-    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_tags_keep_low_bits_in_native_order() {
+        let mut out = [0; 2];
+        assert!(write_tag(-258, &mut out));
+        assert_eq!(out, (-258i16).to_ne_bytes());
+        assert!(!write_tag(1, &mut [0; 3]));
+    }
+
+    #[test]
+    fn scalar_steps_preserve_type_and_bits() {
+        let mut bytes = [0; 8];
+        let mut new = NewValue { recipe: &FLEX, bytes: &mut bytes };
+        assert!(new.set("grow", -0.0f32).is_ok());
+        assert!(matches!(new.set("grow", 1u32), Err(StepError::Type { field: "grow" })));
+        let old = OldValue { recipe: &FLEX, bytes: &bytes };
+        assert_eq!(old.get::<f32>("grow").map(f32::to_bits), Some((-0.0f32).to_bits()));
+        assert_eq!(old.get::<u32>("grow"), None);
+    }
 
     #[test]
     fn integer_conversions_preserve_wide_values_and_refuse_overflow() {

@@ -514,9 +514,9 @@ mod tests {
         let mut st = Matched::default();
         assert!(!chase(&mut st, row(0.0), tune, 3.0, false, 1.0 / 60.0));
         let mut last = st.y.x;
-        for k in 1..=8 {
+        for k in 1_u8..=8 {
             for _ in 0..3 {
-                chase(&mut st, row(k as f32), tune, 3.0, false, 1.0 / 60.0);
+                chase(&mut st, row(f32::from(k)), tune, 3.0, false, 1.0 / 60.0);
                 assert!(st.y.x >= last - 1e-3, "press {k}: {} after {last}", st.y.x);
                 assert!(st.y.x - last < 30.0, "a jump of {}", st.y.x - last);
                 last = st.y.x;

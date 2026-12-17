@@ -2,7 +2,7 @@
 //! checks line's words, the rows the list under it shows (one a check not passed: failed first, then running, then
 //! queued) and the row the passed and skipped ones fold into, and how long each took or has taken. Pure: the answer and
 //! the time (Unix seconds) in, words out, in the caller's allocator.
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, cap::Vec};
 use blaze_text::{Writes, text_in};
 use super::wire::{GhCheck, GhCheckState};
 
@@ -50,11 +50,11 @@ pub(super) fn summary<'a>(checks: &[GhCheck], total: u64, now: i64, alloc: Alloc
 
 /// The checks the list shows, one row each: every one that failed or runs, failed first; within each the one started
 /// first first (an unknown start last), then by name. What only waits has not run: it is counted in the folded row.
-pub(super) fn listed<'c, 'a>(checks: &'c [GhCheck], alloc: Alloc<'a>) -> Vec<(usize, &'c GhCheck), Alloc<'a>> {
-    let mut rows = Vec::new_in(alloc);
+pub(super) fn listed<'c>(checks: &'c [GhCheck], alloc: Alloc<'_>) -> impl core::ops::Deref<Target = Vec<(usize, &'c GhCheck)>> {
+    let mut rows = LinearGuard::new(Vec::new(), move |v: Vec<(usize, &'c GhCheck)>| v.drop_with(alloc));
     for (i, c) in checks.iter().enumerate() {
         if matches!(c.state, GhCheckState::Failed | GhCheckState::Running) {
-            rows.push((i, c));
+            with alloc = alloc { rows.push((i, c)) }
         }
     }
     rows.sort_by(|(_, a), (_, b)| {
@@ -159,10 +159,11 @@ mod tests {
         use GhCheckState::*;
         let a = blaze_own::testing::heap().alloc();
         let now = 1_000;
-        let mut cs = blaze_own::vec_in![a; check("a", Running, 760), check("b", Running, 900), check("c", Queued, 990)];
-        for i in 0..6 {
-            cs.push(check(text_in(a, |o| o.str("p").int(i)).as_str(), Passed, 100));
-        }
+        let mut cs = [
+            check("a", Running, 760), check("b", Running, 900), check("c", Queued, 990),
+            check("p0", Passed, 100), check("p1", Passed, 100), check("p2", Passed, 100),
+            check("p3", Passed, 100), check("p4", Passed, 100), check("p5", Passed, 100),
+        ];
         assert_eq!(summary(&cs, 9, now, a).as_str(), "2 of 9 running · 4m");
         cs[2].state = Failed;
         assert_eq!(summary(&cs, 9, now, a).as_str(), "1 failed · 2 of 9 running · 4m");

@@ -22,6 +22,8 @@ pub mod config;
 pub mod driver;
 pub mod load;
 
+use blaze_own::{Alloc, AllocFailure, DropWith, cap, replace_linear};
+
 pub use config::{
     BUILTIN_ANSI, BUILTIN_BG, BUILTIN_FG, Cadence, Colors, Config, Forced, Places, Rgb, Sources, Theme, Themes, builtin,
     parse_rgb, xterm_256,
@@ -31,9 +33,39 @@ pub use driver::{
     standard_sources_from, watch, watch_from,
 };
 
+/// Keep the grant with the owner so partial loads and failed polls release every entry.
+struct Scratch<'a, T> {
+    alloc: Alloc<'a>,
+    values: cap::Vec<T>,
+}
+
+impl<'a, T> Scratch<'a, T> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { alloc, values: cap::Vec::new() }
+    }
+
+    fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.values.try_push(value).map_err(|r| r.why) }
+    }
+}
+
+impl<T> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc);
+    }
+}
+
+impl<T: PartialEq> PartialEq for Scratch<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.values.as_slice() == other.values.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for Scratch<'_, T> {}
+
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, HostPath, Vec};
+    use blaze_own::{HostPath, Vec};
 
     use super::*;
     use crate::load::{Event, Load, Loaded, Need, Warning};

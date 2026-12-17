@@ -60,8 +60,6 @@ use cef::*;
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_int, c_void};
 #[cfg(target_os = "macos")]
-use harness_mach::c_str;
-#[cfg(target_os = "macos")]
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
@@ -248,18 +246,18 @@ fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
         // SAFETY: dlerror takes no arguments. Its non-null thread-local C string is copied immediately.
         let why = unsafe {
             let message = libc::dlerror();
-            if message.is_null() { c_str!("dlopen failed without a diagnostic").to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
+            if message.is_null() { c"dlopen failed without a diagnostic".to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
         };
         return Err(MainError::SandboxLoad { lib, why });
     }
     let library = SandboxLibrary(h);
     // SAFETY: library owns the live handle and the static symbol name is NUL-terminated.
-    let sym = unsafe { libc::dlsym(library.0, c_str!("cef_sandbox_initialize").as_ptr()) };
+    let sym = unsafe { libc::dlsym(library.0, c"cef_sandbox_initialize".as_ptr()) };
     if sym.is_null() {
         return Err(MainError::NoSandboxInit { lib });
     }
     // SAFETY: the live library handle owns both symbols. Resolve cleanup before creating a context.
-    let destroy = unsafe { libc::dlsym(library.0, c_str!("cef_sandbox_destroy").as_ptr()) };
+    let destroy = unsafe { libc::dlsym(library.0, c"cef_sandbox_destroy".as_ptr()) };
     if destroy.is_null() {
         return Err(MainError::NoSandboxDestroy { lib });
     }
@@ -314,9 +312,8 @@ fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, MainError> {
     let home_bytes = blaze_own::HostPath::from_bytes(home_text.as_bytes());
     let dir_bytes = harness_proto::browser::dir(home_bytes, alloc);
     let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&dir_bytes));
-    let mut home = blaze_own::Vec::with_capacity_in(home_text.len().min(4096), alloc);
-    home.extend_from_slice(home_text.as_bytes());
-    let config = host::Config { home, dir: dir_bytes, daemon_pid, alloc };
+    let service = harness_proto::browser::service_name(home_bytes, alloc);
+    let config = host::Config { service, dir: dir_bytes.into_boxed_slice(), daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|error| MainError::CreateDir { path: dir.clone(), error })?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| MainError::Chmod { path: dir.clone(), error })?;
     let profile = dir.join("profile");

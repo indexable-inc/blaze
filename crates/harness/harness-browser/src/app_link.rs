@@ -114,7 +114,7 @@ fn hello(schema: u32, m: Msg<&[u8]>, alloc: Al) {
         let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }, alloc), &[], alloc.local());
         return;
     }
-    for bh in host::app_hello(port).into_iter().flatten() {
+    for bh in host::app_hello(port).as_deref().into_iter().flatten() {
         bh.set_windowless_frame_rate(host::FPS_IDLE);
     }
 }

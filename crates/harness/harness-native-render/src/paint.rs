@@ -808,8 +808,8 @@ impl Painter {
                 let mut grow = None;
                 let mut lit = None;
                 if let Some(t) = edit.filter(|t| t.anchor != t.caret) {
-                    let lo = usize::try_from(t.anchor.min(t.caret)).map_err(|_| "selection start exceeds address space")?;
-                    let hi = usize::try_from(t.anchor.max(t.caret)).map_err(|_| "selection end exceeds address space")?;
+                    let lo = usize::try_from(t.anchor.min(t.caret)).map_err(|error| format!("selection start exceeds address space: {error}"))?;
+                    let hi = usize::try_from(t.anchor.max(t.caret)).map_err(|error| format!("selection end exceeds address space: {error}"))?;
                     let plates: Vec<select::Plate> = spans_of(&lay, lo, hi)
                         .into_iter()
                         .map(|[x, y, w, h]| select::Plate::of(laid.x + x, laid.y + y, w, h))
@@ -838,8 +838,8 @@ impl Painter {
                     });
                     for (r, f, shape) in marks {
                         let ink = rgba(if dark { f.dark } else { f.light });
-                        let lo = usize::try_from(r.from).map_err(|_| "text range start exceeds address space")?;
-                        let hi = usize::try_from(r.to).map_err(|_| "text range end exceeds address space")?;
+                        let lo = usize::try_from(r.from).map_err(|error| format!("text range start exceeds address space: {error}"))?;
+                        let hi = usize::try_from(r.to).map_err(|error| format!("text range end exceeds address space: {error}"))?;
                         for [x, y, w, h] in spans_of(&lay, lo, hi) {
                             d.panel(panel_from(ink, [0.0; 4], shape, [laid.x + x, laid.y + y, w, h], p.alpha));
                         }
@@ -1271,7 +1271,8 @@ impl Painter {
         } else if let Some(s) = self.paths.get(v.d.as_str()) {
             Some(s.clone())
         } else {
-            let parsed = crate::vector::segments(v.d.as_str(), self.alloc)
+            let mut parsed = crate::vector::Scratch::new(self.alloc);
+            crate::vector::read_segments(v.d.as_str(), |seg| parsed.push(seg))
                 .map_err(|err| format!("{}: Vector path data: {err}", e.path()))?;
             let segs: Rc<[crate::vector::Seg]> = Rc::from(parsed.as_slice());
             if self.paths.len() > 4096 {
@@ -1558,7 +1559,7 @@ impl Painter {
             ));
         }
         let h = info.height / count;
-        let count = usize::try_from(count).map_err(|_| "frame count exceeds address space")?;
+        let count = usize::try_from(count).map_err(|error| format!("frame count exceeds address space: {error}"))?;
         let per = rgba.len() / count;
         let frames = rgba.chunks_exact(per).map(Rc::from).collect();
         let sheet = Rc::new(Sheet { w: info.width, h, frames, peak: None });

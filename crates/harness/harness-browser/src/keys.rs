@@ -276,14 +276,17 @@ pub fn events<A: Allocator>(k: &Key<A>) -> Result<Events<'_>, UnknownKey> {
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
-    use blaze_own::{CollectIn, String, Vec};
+    use blaze_own::String;
+    use crate::extensions::Scratch;
 
     fn key(kind: KeyKind, code: u16, chars: &str, unmod: &str) -> Key<TestHeap> {
         Key { kind, code, chars: String::from_str_in(chars, TestHeap), unmod: String::from_str_in(unmod, TestHeap), mods: 0 }
     }
 
-    fn all(k: &Key<TestHeap>) -> Vec<Fields, TestHeap> {
-        events(k).unwrap().collect_in(TestHeap)
+    fn all(k: &Key<TestHeap>) -> Scratch<Fields, TestHeap> {
+        let mut fields = Scratch::new(TestHeap);
+        fields.extend(events(k).unwrap());
+        fields
     }
 
     #[test]
@@ -318,7 +321,7 @@ mod tests {
     #[test]
     fn down_up_and_chars() {
         let d = all(&key(KeyKind::Down, 0x00, "a", "a"));
-        assert_eq!(&d[..], &[Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: 'a' as u16, unmodified_character: 'a' as u16 }]);
+        assert_eq!(&d[..], &[Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: u16::from(b'a'), unmodified_character: u16::from(b'a') }]);
         let u = all(&key(KeyKind::Up, 0x00, "a", "a"));
         assert_eq!(u.len(), 1);
         assert_eq!(u[0].kind, Kind::KeyUp);
@@ -326,7 +329,7 @@ mod tests {
         let c = all(&key(KeyKind::Char, 0x00, "😀", "a"));
         assert_eq!(c.len(), 2);
         assert!(c.iter().all(|e| e.kind == Kind::Char));
-        assert_eq!(c[0].unmodified_character, 'a' as u16);
+        assert_eq!(c[0].unmodified_character, u16::from(b'a'));
         let e = events(&key(KeyKind::Down, 0x34, "", "")).err().unwrap();
         assert_eq!(e, UnknownKey { code: 0x34 });
         assert!(blaze_text::Shown(e).to_string().contains("0x34"));
