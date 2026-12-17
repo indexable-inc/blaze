@@ -361,8 +361,8 @@ impl Class {
         self.gather(Free::Cold, -1);
         let at = self.region.at(offset);
         if fill == Fill::Zeroed {
-            // SAFETY: as in `take_raw`; its pages are the process's again (`reuse`), and what
-            // was given back reads zeros or what was left, cleared here.
+            // SAFETY: the cold pop acquired this entire carved block exclusively, and
+            // reuse recommitted every page it spans. Writing requires no prior contents.
             unsafe { at.write_bytes(0, self.size()) };
         }
         Ok(at)
@@ -385,7 +385,7 @@ impl Class {
     /// it onto the cold stack, counted.
     #[inline]
     fn give(&self, at: NonNull<u8>) -> bool {
-        let offset = at.as_ptr() as usize - self.region.base().as_ptr() as usize;
+        let offset = at.addr().get() - self.region.base().addr().get();
         debug_assert_eq!(offset % self.size, 0, "a block's start");
         let index = (offset / self.size) as u32;
         if self.at_once {
@@ -528,9 +528,8 @@ impl Class {
                 }
             }
         };
-        // SAFETY: `scratch` holds `TRIM_MOST` `u32`s, reserved and committed above on the first
-        // trim and aligned to a page; the `trimming` flag, swapped to true above, makes this
-        // thread the one that touches it until the flag is cleared below.
+        // SAFETY: the page-aligned region starts zeroed and holds TRIM_MOST committed u32s.
+        // Only the trimmer touches them, between acquiring the flag and TrimGuard's release.
         let held = unsafe {
             core::slice::from_raw_parts_mut(scratch.base().cast::<u32>().as_ptr(), TRIM_MOST)
         };
@@ -864,7 +863,7 @@ pub struct Owned {
 // exactly one `Owned`, never both), and its class is shared through atomics and a synchronized
 // stack, so it may move to and be read from any thread.
 unsafe impl Send for Owned {}
-// SAFETY: as for `Send`: `&Owned` hands out only the address and the length.
+// SAFETY: shared access exposes immutable metadata and a raw pointer, never safe byte access.
 unsafe impl Sync for Owned {}
 
 impl Owned {
@@ -909,11 +908,6 @@ pub struct Slice<T> {
     _owns: PhantomData<T>,
 }
 
-// SAFETY: a `Slice` owns its values as a `Box<[T]>` does: moving it moves them.
-unsafe impl<T: Send> Send for Slice<T> {}
-// SAFETY: `&Slice` hands out `&[T]` only.
-unsafe impl<T: Sync> Sync for Slice<T> {}
-
 impl<T> Slice<T> {
     /// `len` values, the one at `at` made by `make(at)`, counted to `tag`.
     pub fn new_with(
@@ -950,16 +944,17 @@ impl<T> Deref for Slice<T> {
 
     #[inline]
     fn deref(&self) -> &[T] {
-        // SAFETY: the first `len` places of the block are values (`new_with`), aligned, and
-        // live until the slice drops; `&self` lends them shared.
+        // SAFETY: new_with initialized this prefix in one nonnull, T-aligned block.
+        // Its byte size is bounded by LARGEST (< isize::MAX), even for ZSTs.
+        // The shared borrow keeps the block alive and prevents a concurrent drop.
         unsafe { core::slice::from_raw_parts(self.first().as_ptr(), self.len) }
     }
 }
 
 impl<T> Drop for Slice<T> {
     fn drop(&mut self) {
-        // SAFETY: the first `len` places are values no one else drops; the block, given back
-        // after this, is not read again by this slice.
+        // SAFETY: new_with counts only initialized elements, including during unwind.
+        // We exclusively own that aligned prefix and the block outlives slice drop glue.
         unsafe {
             core::ptr::slice_from_raw_parts_mut(self.first().as_ptr(), self.len).drop_in_place()
         };
@@ -1019,10 +1014,10 @@ impl Kept {
     }
 }
 
-// SAFETY: a block is handed out by one `take_raw` and given back once, by `deallocate`, `grow`
+// SAFETY: take_raw hands out one block, returned once by `deallocate`, `grow`
 // or `shrink`, to the class its layout picks, which is the class it came from: `class_of` is
-// a function of the layout, and any size the contract lets a caller name for a block (from
-// what was asked up to the block's length, which `allocate` returns) picks the same class.
+// monotone in size at the same alignment. Every fitting layout between the request and
+// the returned class size therefore selects that same smallest aligned class.
 // Blocks of one class are disjoint and live as long as the process (a class is never
 // unreserved), so a block stays valid until given back, and any `Kept` (a copy) may give back
 // what another took. Zero-size layouts are a dangling, aligned pointer, never given back.
@@ -1046,6 +1041,9 @@ unsafe impl core::alloc::Allocator for Kept {
             return;
         }
         let class = self.class(layout).expect("a block's class, made when the block was taken");
+        // A resize caller still holds the old pointer until success. Once give can purge
+        // or publish it, a panic (e.g. a stalled trim) must never unwind to that caller.
+        let retiring = mem::DropGuard::new((), |()| crate::sync::abort());
         let warm = i32::from(class.give(ptr));
         let size = class.size();
         // The tag's freed bytes and the class's warm blocks, gathered in one thread-local
@@ -1060,6 +1058,7 @@ unsafe impl core::alloc::Allocator for Kept {
         if fold != 0 {
             class.fold(Free::Warm, fold, true);
         }
+        mem::DropGuard::dismiss(retiring);
     }
 
     unsafe fn grow(
@@ -1068,7 +1067,7 @@ unsafe impl core::alloc::Allocator for Kept {
         old: core::alloc::Layout,
         new: core::alloc::Layout,
     ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: the caller's contract, passed on: `ptr` is a block of `old`, `new` no smaller.
+        // SAFETY: grow transfers the live block fitting old, with new no smaller.
         unsafe { self.moved(ptr, old, new, Fill::Any) }
     }
 
@@ -1078,7 +1077,7 @@ unsafe impl core::alloc::Allocator for Kept {
         old: core::alloc::Layout,
         new: core::alloc::Layout,
     ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: as for `grow`.
+        // SAFETY: grow_zeroed transfers the live block fitting old, with new no smaller.
         unsafe { self.moved(ptr, old, new, Fill::Zeroed) }
     }
 
@@ -1088,7 +1087,7 @@ unsafe impl core::alloc::Allocator for Kept {
         old: core::alloc::Layout,
         new: core::alloc::Layout,
     ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: as for `grow`, `new` no larger.
+        // SAFETY: shrink transfers the live block fitting old, with new no larger.
         unsafe { self.moved(ptr, old, new, Fill::Any) }
     }
 }
@@ -1153,8 +1152,8 @@ impl Kept {
                 let offset = ptr.addr().get() - from.region.base().addr().get();
                 let block = from.region.at(offset);
                 if fill == Fill::Zeroed && size > old.size() {
-                    // SAFETY: the caller exclusively owns the entire class block, including
-                    // the spare capacity beyond the requested new size.
+                    // SAFETY: both layouts select this live block. Its region pointer covers
+                    // the full class, and the caller transferred exclusive access to the tail.
                     unsafe { block.add(old.size()).write_bytes(0, size - old.size()) };
                 }
                 return Ok(NonNull::slice_from_raw_parts(block, size));
@@ -1171,7 +1170,8 @@ impl Kept {
                 old.size().min(new.size()),
             )
         };
-        // SAFETY: `ptr` is a block of `old`, given back once; the caller does not use it again.
+        // SAFETY: old still fits ptr, the copy is complete, and the caller relinquishes
+        // the old block on success. Deallocation cannot unwind after retiring the block.
         unsafe { core::alloc::Allocator::deallocate(&self, ptr, old) };
         Ok(made)
     }
@@ -1236,13 +1236,14 @@ mod vm_perf_tests {
             self.class.size()
         }
 
-        fn fill(&self, byte: u8) {
-            // SAFETY: the block is committed and exclusively owned by `self`.
+        fn fill(&mut self, byte: u8) {
+            // SAFETY: this exclusive borrow rules out live bytes() views of the committed block.
             unsafe { self.at.write_bytes(byte, self.len()) };
         }
 
         fn bytes(&self) -> &[u8] {
-            // SAFETY: the block is committed and exclusively owned by `self`.
+            // SAFETY: these private classes only store bytes. Each read follows a full fill
+            // or a zeroed take, and the borrow excludes fill and return to the class.
             unsafe { core::slice::from_raw_parts(self.at.as_ptr(), self.len()) }
         }
     }
@@ -1271,7 +1272,7 @@ mod vm_perf_tests {
             // Repeated take/fill/drop cycles within KEEP must stay 100% warm with 0 purges.
             for round in 0..6u8 {
                 let marker = round.wrapping_add(0x41);
-                let blocks: Vec<LocalOwned<'_>> =
+                let mut blocks: Vec<LocalOwned<'_>> =
                     (0..keep_blocks).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
                 if round > 0 {
                     let prev = (round - 1).wrapping_add(0x41);
@@ -1284,7 +1285,7 @@ mod vm_perf_tests {
                         assert_eq!(block.bytes()[size - 1], prev);
                     }
                 }
-                for block in &blocks {
+                for block in &mut blocks {
                     block.fill(marker);
                 }
                 assert_eq!(class.carved(), keep_blocks as u32, "reused without carving");
@@ -1299,9 +1300,9 @@ mod vm_perf_tests {
             }
 
             // Dropping one more block past KEEP trims excess to cold while keeping KEEP/2 warm.
-            let over: Vec<LocalOwned<'_>> =
+            let mut over: Vec<LocalOwned<'_>> =
                 (0..keep_blocks + 1).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
-            for block in &over {
+            for block in &mut over {
                 block.fill(0x99);
             }
             drop(over);
@@ -1339,7 +1340,7 @@ mod vm_perf_tests {
                 Class::new(page, (total + 4) * page, None, Tag::Chunks).expect("a page class");
             let mut live: Vec<(usize, LocalOwned<'_>)> = Vec::with_capacity(total);
             for i in 0..total {
-                let block = LocalOwned::take(&class, Fill::Any);
+                let mut block = LocalOwned::take(&class, Fill::Any);
                 block.fill(((i % 251) + 1) as u8);
                 live.push((i, block));
             }
@@ -1394,7 +1395,7 @@ mod vm_perf_tests {
                 .expect("a 64B class");
             let blocks: Vec<LocalOwned<'_>> = (0..total)
                 .map(|i| {
-                    let block = LocalOwned::take(&class, Fill::Any);
+                    let mut block = LocalOwned::take(&class, Fill::Any);
                     block.fill(((i % 251) + 1) as u8);
                     block
                 })
@@ -1441,8 +1442,8 @@ mod vm_perf_tests {
             assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
             let mut addrs: Vec<usize> = retaken
                 .iter()
-                .map(|b| b.as_ptr().as_ptr() as usize)
-                .chain(kept_live.iter().map(|(_, b)| b.as_ptr().as_ptr() as usize))
+                .map(|b| b.as_ptr().addr().get())
+                .chain(kept_live.iter().map(|(_, b)| b.as_ptr().addr().get()))
                 .collect();
             addrs.sort_unstable();
             addrs.dedup();
@@ -1459,8 +1460,8 @@ mod vm_perf_tests {
         // Large (>= AT_ONCE) blocks purge immediately on drop into cold_bytes and Snapshot::purged.
         {
             let class = Class::new(AT_ONCE, 4 * AT_ONCE, None, Tag::Chunks).expect("4 MiB class");
-            let a = LocalOwned::take(&class, Fill::Any);
-            let b = LocalOwned::take(&class, Fill::Any);
+            let mut a = LocalOwned::take(&class, Fill::Any);
+            let mut b = LocalOwned::take(&class, Fill::Any);
             a.fill(0xAA);
             b.fill(0xBB);
             drop(a);
@@ -1494,9 +1495,9 @@ mod vm_perf_tests {
         {
             let size = 256 << 10;
             let class = Class::new(size, 4 << 20, None, Tag::Chunks).expect("256 KiB class");
-            let blocks: Vec<LocalOwned<'_>> =
+            let mut blocks: Vec<LocalOwned<'_>> =
                 (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
-            for block in &blocks {
+            for block in &mut blocks {
                 block.fill(0xCC);
             }
             drop(blocks);

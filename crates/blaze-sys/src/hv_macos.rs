@@ -11,7 +11,7 @@
 //!   `dlopen`/`dlsym` (zero static link dependency, zero changes to `blaze-sys-libsystem.txt`).
 //! - [`HvVcpu<'_>`] borrows [`HvVm`] so every vCPU is destroyed before `hv_vm_destroy`.
 
-use core::ffi::{CStr, c_int, c_void};
+use core::ffi::{CStr, c_void};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
 
@@ -21,6 +21,7 @@ use crate::hv_pure::{
     hv_validate_gpa_mapping,
 };
 use crate::posix::io::{MapFlags, Prot, mmap, munmap};
+use crate::power::Image;
 
 // ---- Apple `Hypervisor.framework` AArch64 ABI Constants & Structs ----------------------------
 
@@ -145,8 +146,8 @@ type FnVcpuGetSysReg = unsafe extern "C" fn(HvVcpuId, HvSysReg, *mut u64) -> HvR
 type FnVcpuSetSysReg = unsafe extern "C" fn(HvVcpuId, HvSysReg, u64) -> HvReturn;
 type FnVcpuSetVtimerMask = unsafe extern "C" fn(HvVcpuId, bool) -> HvReturn;
 
-#[derive(Clone, Copy)]
 struct HvApi {
+    _framework: Image,
     vm_create: FnVmCreate,
     vm_destroy: FnVmDestroy,
     vm_map: FnVmMap,
@@ -162,48 +163,37 @@ struct HvApi {
     vcpu_set_vtimer_mask: FnVcpuSetVtimerMask,
 }
 
-const RTLD_LAZY: c_int = 1;
 const HV_FRAMEWORK_PATH: &CStr = c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Result<T, HvMacosError> {
-    const {
-        assert!(size_of::<T>() == size_of::<*mut c_void>());
-    }
-    // SAFETY: `handle` is a live `dlopen` handle for `Hypervisor.framework` and `name` is NUL-terminated.
-    let ptr = unsafe { crate::macos::ffi::dlsym(handle, name.as_ptr()) };
-    if ptr.is_null() {
-        return Err(HvMacosError::FrameworkUnavailable);
-    }
-    // SAFETY: Compile-time assert proved `size_of::<T>() == size_of::<*mut c_void>()`, and caller
-    // passes the exact C function pointer type matching `Hypervisor.framework`'s header.
-    Ok(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
-}
 
 impl HvApi {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn load() -> Result<HvApi, HvMacosError> {
-        // SAFETY: `HV_FRAMEWORK_PATH` is a static NUL-terminated framework path passed to `dlopen`.
-        let handle = unsafe { crate::macos::ffi::dlopen(HV_FRAMEWORK_PATH.as_ptr(), RTLD_LAZY) };
-        if handle.is_null() {
-            return Err(HvMacosError::FrameworkUnavailable);
+        let framework = Image::open(HV_FRAMEWORK_PATH).ok_or(HvMacosError::FrameworkUnavailable)?;
+        macro_rules! resolve {
+            ($name:literal, $ty:ty) => {{
+                let ptr = framework.symbol($name).ok_or(HvMacosError::FrameworkUnavailable)?;
+                // SAFETY: each non-null Hypervisor symbol below is paired with its
+                // hv_vm.h or hv_vcpu.h C signature. HvApi owns the image through
+                // the final VM call and cannot copy out a detached dispatch table.
+                unsafe { core::mem::transmute::<*mut c_void, $ty>(ptr.as_ptr()) }
+            }};
         }
         Ok(HvApi {
-            vm_create: load_sym(handle, c"hv_vm_create")?,
-            vm_destroy: load_sym(handle, c"hv_vm_destroy")?,
-            vm_map: load_sym(handle, c"hv_vm_map")?,
-            vm_unmap: load_sym(handle, c"hv_vm_unmap")?,
-            vm_protect: load_sym(handle, c"hv_vm_protect")?,
-            vcpu_create: load_sym(handle, c"hv_vcpu_create")?,
-            vcpu_destroy: load_sym(handle, c"hv_vcpu_destroy")?,
-            vcpu_run: load_sym(handle, c"hv_vcpu_run")?,
-            vcpu_get_reg: load_sym(handle, c"hv_vcpu_get_reg")?,
-            vcpu_set_reg: load_sym(handle, c"hv_vcpu_set_reg")?,
-            vcpu_get_sys_reg: load_sym(handle, c"hv_vcpu_get_sys_reg")?,
-            vcpu_set_sys_reg: load_sym(handle, c"hv_vcpu_set_sys_reg")?,
-            vcpu_set_vtimer_mask: load_sym(handle, c"hv_vcpu_set_vtimer_mask")?,
+            vm_create: resolve!(c"hv_vm_create", FnVmCreate),
+            vm_destroy: resolve!(c"hv_vm_destroy", FnVmDestroy),
+            vm_map: resolve!(c"hv_vm_map", FnVmMap),
+            vm_unmap: resolve!(c"hv_vm_unmap", FnVmUnmap),
+            vm_protect: resolve!(c"hv_vm_protect", FnVmProtect),
+            vcpu_create: resolve!(c"hv_vcpu_create", FnVcpuCreate),
+            vcpu_destroy: resolve!(c"hv_vcpu_destroy", FnVcpuDestroy),
+            vcpu_run: resolve!(c"hv_vcpu_run", FnVcpuRun),
+            vcpu_get_reg: resolve!(c"hv_vcpu_get_reg", FnVcpuGetReg),
+            vcpu_set_reg: resolve!(c"hv_vcpu_set_reg", FnVcpuSetReg),
+            vcpu_get_sys_reg: resolve!(c"hv_vcpu_get_sys_reg", FnVcpuGetSysReg),
+            vcpu_set_sys_reg: resolve!(c"hv_vcpu_set_sys_reg", FnVcpuSetSysReg),
+            vcpu_set_vtimer_mask: resolve!(c"hv_vcpu_set_vtimer_mask", FnVcpuSetVtimerMask),
+            _framework: framework,
         })
     }
 }
@@ -262,10 +252,9 @@ impl HvVm {
             .map_err(HvMacosError::Range)?;
         let size_usize = usize::try_from(size_in_bytes)
             .map_err(|_| HvMacosError::Range(HvMapRangeError::OutOfBounds))?;
-        // SAFETY: `hv_validate_gpa_mapping` proved `host_offset + size_in_bytes <= ram.len()`.
-        let src = unsafe { ram.base.as_ptr().add(host_offset) };
-        // SAFETY: `src` points to `size_usize` 16 KiB-aligned anonymous private RW pages owned by `ram`,
-        // and caller guarantees `ram` outlives this stage-2 mapping.
+        let src = ram.base.as_ptr().wrapping_add(host_offset);
+        // SAFETY: validation bounds the 16 KiB-aligned byte range in private anonymous
+        // RW RAM. The caller keeps it live and excludes host slices during guest runs.
         check_hv(unsafe { (self.api.vm_map)(src.cast(), guest_ipa, size_usize, access.bits()) })
     }
 
@@ -277,9 +266,12 @@ impl HvVm {
         if size_in_bytes == 0 || (guest_ipa & mask) != 0 || (size_in_bytes & mask) != 0 {
             return Err(HvMacosError::Range(HvMapRangeError::Unaligned));
         }
+        if guest_ipa.checked_add(size_in_bytes).is_none() {
+            return Err(HvMacosError::Range(HvMapRangeError::OutOfBounds));
+        }
         let size_usize = usize::try_from(size_in_bytes)
             .map_err(|_| HvMacosError::Range(HvMapRangeError::OutOfBounds))?;
-        // SAFETY: `self` owns the live Hypervisor VM; range alignment was validated above.
+        // SAFETY: the VM is live and the nonempty IPA range is aligned and cannot wrap.
         check_hv(unsafe { (self.api.vm_unmap)(guest_ipa, size_usize) })
     }
 
@@ -296,9 +288,12 @@ impl HvVm {
         if size_in_bytes == 0 || (guest_ipa & mask) != 0 || (size_in_bytes & mask) != 0 {
             return Err(HvMacosError::Range(HvMapRangeError::Unaligned));
         }
+        if guest_ipa.checked_add(size_in_bytes).is_none() {
+            return Err(HvMacosError::Range(HvMapRangeError::OutOfBounds));
+        }
         let size_usize = usize::try_from(size_in_bytes)
             .map_err(|_| HvMacosError::Range(HvMapRangeError::OutOfBounds))?;
-        // SAFETY: `self` owns the live Hypervisor VM; range alignment was validated above.
+        // SAFETY: the VM is live and the nonempty IPA range is aligned and cannot wrap.
         check_hv(unsafe { (self.api.vm_protect)(guest_ipa, size_usize, access.bits()) })
     }
 
@@ -322,7 +317,8 @@ impl HvVm {
 impl Drop for HvVm {
     fn drop(&mut self) {
         if !self.destroyed {
-            // SAFETY: All borrowed `HvVcpu<'_>` handles have already dropped before `HvVm` drops.
+            // SAFETY: no usable vCPU borrow remains. The framework may reject
+            // teardown if a forgotten vCPU is still attached.
             let _ = unsafe { (self.api.vm_destroy)() };
         }
     }

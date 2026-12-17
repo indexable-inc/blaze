@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // The meter's clock around each call: blaze-sys's one path for both systems,
 // `posix::io::clock_gettime(ClockId::Monotonic)` (Linux: the raw system call, macOS:
 // libSystem's through the cold table). Unix only: only Unix's calls are timed ([`timed`]).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use blaze_sys::posix::io::{ClockId, clock_gettime};
 
 /// Which call.
@@ -93,7 +93,7 @@ pub struct Calls {
 /// call, a few hundred nanoseconds: nothing next to the `mmap`/`madvise` it brackets). A clock
 /// that refuses (a seccomp filter) is a stop naming it, as `std::time::Instant::now`'s was:
 /// a meter that read 0 would report a wrong time and say nothing.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 fn monotonic_ns() -> u64 {
     match clock_gettime(ClockId::Monotonic) {
@@ -103,7 +103,7 @@ fn monotonic_ns() -> u64 {
 }
 
 /// Runs `call`, a system call of `kind`, counting it and its time.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 pub(crate) fn timed<R>(kind: Kind, call: impl FnOnce() -> R) -> R {
     let start = monotonic_ns();

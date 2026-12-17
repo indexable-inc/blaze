@@ -150,7 +150,7 @@ impl<T, A: Allocator> Allocation<T, A> {
     fn into_raw(value: T, alloc: A) -> *mut T {
         let boxed = Box::new_in(Self { value, owner: MaybeUninit::uninit() }, alloc);
         let (raw, owner) = Box::into_raw_with_allocator(boxed);
-        // SAFETY: exclusively owned and not yet published.
+        // SAFETY: the fresh box is exclusive and aligned for Self, including its owner field.
         unsafe { (&raw mut (*raw).owner).write(MaybeUninit::new(owner)) };
         raw.cast()
     }
@@ -246,8 +246,10 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     }
 
     /// Under the shard's lock: the slot of `key`, or else the slot an insert of it takes (the
-    /// first tombstone of its run, or the empty slot that ends it), and whether it is the key's.
-    fn place<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> (usize, bool) {
+    /// first tombstone of its run, or the empty slot that ends it), and any matching entry.
+    fn place<'g, Q: ?Sized + Equivalent<K>>(
+        &'g self, hash: u64, key: &Q, _task: &'g Guard,
+    ) -> (usize, Option<&'g Entry<K, V>>) {
         let mut at = hash as usize & self.mask;
         let mut free = None;
         loop {
@@ -255,15 +257,16 @@ impl<K, V, A: Allocator> Table<K, V, A> {
             // before it by the lock.
             let slot = self.slots[at].load(Ordering::Relaxed);
             if slot.is_null() {
-                return (free.unwrap_or(at), false);
+                return (free.unwrap_or(at), None);
             }
             if slot == tombstone() {
                 free.get_or_insert(at);
             } else {
-                // SAFETY: a live slot of the current table, under the lock: nothing frees it.
+                // SAFETY: the writer lock orders this live slot after initialization.
+                // The borrowed task prevents reclamation even after the lock is released.
                 let entry = unsafe { &*slot };
                 if entry.hash == hash && key.equivalent(&entry.key) {
-                    return (at, true);
+                    return (at, Some(entry));
                 }
             }
             at = (at + 1) & self.mask;
@@ -384,14 +387,13 @@ pub struct Map<K, V, S, A: Allocator + Clone, L: ShardLock> {
     _owns: PhantomData<Box<Entry<K, V>, A>>,
 }
 
-// SAFETY: the map owns its keys and values (boxed entries) and hands them to whichever thread
-// drops the map or an entry's grace passes on, so they are `Send`; any thread may read them
-// through a pin, so they are `Sync`. The rest is atomics, a lock and the allocator handle,
-// which every thread that writes or drops uses.
+// SAFETY: keys, values, allocator and hasher can move to the dropping thread.
+// ShardLock guarantees the same for both locks, which hold Send writer state or ().
 unsafe impl<K: Send + Sync, V: Send + Sync, S: Send, A: Allocator + Clone + Send + Sync, L: ShardLock> Send for Map<K, V, S, A, L> {}
 
-// SAFETY: as for `Send`: a shared map lends `&K` and `&V` to every thread and moves them to
-// the thread whose write unlinks them; any thread's write allocates through `&A`.
+// SAFETY: readers borrow Sync keys, values, hasher and allocator. ShardLock serializes
+// writers, atomics publish initialized entries, and pins delay their destruction.
+// Retired keys, values and allocator handles are Send for cross-thread destruction.
 unsafe impl<K: Send + Sync, V: Send + Sync, S: Sync, A: Allocator + Clone + Send + Sync, L: ShardLock> Sync for Map<K, V, S, A, L> {}
 
 /// What a shared [`Map`] is made from ([`Map::new`], rule 83 options-struct): every field is
@@ -693,7 +695,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
                     return None;
                 }
                 sync::read(entry.cast_const());
-                // SAFETY: a live slot's entry, held back from freeing by this pin.
+                // SAFETY: Acquire observes a published, initialized entry after the sentinel
+                // checks. The iterator borrows the pin that prevents reclamation.
                 let entry = unsafe { &*entry };
                 Some((&entry.key, &entry.value))
             })
@@ -1037,17 +1040,15 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         let (taken, passed) = {
             let mut writer = lock(shard);
             let taken = shard.current().and_then(|table| {
-                let (at, held) = table.place(hash, key);
-                held.then(|| (table, at))
+                let (at, held) = table.place(hash, key, &self._task);
+                held.map(|entry| (table, at, entry))
             });
             let taken = match taken {
                 None => Ok(None),
-                Some((table, at)) => {
-                    let entry = table.slots[at].load(Ordering::Relaxed);
-                    // SAFETY: a live slot of the current table, under the lock; once retired
-                    // below it stays readable while this pin lives.
-                    let held: &Entry<K, V> = unsafe { &*entry };
+                Some((table, at, held)) => {
                     if should(&held.key, &held.value) {
+                        // Keep the allocation pointer for retirement, including its owner tail.
+                        let entry = table.slots[at].load(Ordering::Relaxed);
                         table.slots[at].store(tombstone(), Ordering::Release);
                         shard.len.0.fetch_sub(1, Ordering::Relaxed);
                         note_remove(&self.map.approx_len.0, &mut writer);
@@ -1095,28 +1096,21 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 self.map.len() >= limit
             });
             let wrote = if full {
-                let mut existing = None;
-                if held == Held::Keep {
-                    if let Some(table) = shard.current() {
-                        let (at, holds) = table.place(hash, &key);
-                        if holds {
-                            existing = table.slots.get(at).map(|slot| slot.load(Ordering::Relaxed));
-                        }
-                    }
-                }
+                let existing = if held == Held::Keep {
+                    shard.current().and_then(|table| table.place(hash, &key, &self._task).1)
+                } else {
+                    None
+                };
                 if let Some(entry) = existing {
-                    // SAFETY: a live slot of the current table, under the lock; this pin keeps it.
-                    Wrote::Kept(unsafe { &*entry }, value)
+                    Wrote::Kept(entry, value)
                 } else {
                     Wrote::Full(value)
                 }
             } else {
                 let table = room(shard, &mut writer, &self.map.alloc);
-                let (at, holds) = table.place(hash, &key);
-                if holds && held == Held::Keep {
-                    let entry = table.slots[at].load(Ordering::Relaxed);
-                    // SAFETY: a live slot of the current table, under the lock; this pin keeps it.
-                    Wrote::Kept(unsafe { &*entry }, value)
+                let (at, existing) = table.place(hash, &key, &self._task);
+                if let (Some(entry), Held::Keep) = (existing, held) {
+                    Wrote::Kept(entry, value)
                 } else {
                     // Different shards could both observe the last free place. Take
                     // this lock after probing, and hold it through the length increment.
@@ -1133,20 +1127,19 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     sync::wrote(fresh.cast_const());
                     let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
                     let old = table.slots[at].swap(fresh, publish);
-                    // SAFETY: just published, and freed only once retired: this pin keeps it.
-                    let fresh_ref = unsafe { &*fresh };
-                    if live(old) {
+                    // The same writer lock covers the probe and the swap.
+                    if let Some(entry) = existing {
                         retire_entry(shard, &mut writer, old, plant);
-                        // SAFETY: retired, not freed (except under the planted bug): readable while
-                        // this pin lives, as every task that began before its grace.
-                        Wrote::Replaced(unsafe { &*old })
+                        Wrote::Replaced(entry)
                     } else {
                         if old.is_null() {
                             writer.used += 1;
                         }
                         shard.len.0.fetch_add(1, Ordering::Relaxed);
                         note_insert(&self.map.approx_len.0, &mut writer);
-                        Wrote::Inserted(fresh_ref)
+                        // SAFETY: into_raw initialized this entry and the pin keeps it
+                        // alive through any later removal.
+                        Wrote::Inserted(unsafe { &*fresh })
                     }
                 }
             };

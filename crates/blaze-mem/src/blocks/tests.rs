@@ -10,12 +10,13 @@ fn own_class(size: usize, space: usize) -> &'static Class {
 }
 
 fn bytes_of(block: &Owned) -> &[u8] {
-    // SAFETY: the block is committed for its whole length and this test's alone while it lives.
+    // SAFETY: tests read committed blocks only after a full fill, a zeroed take, or
+    // a fresh carve or warm recycle in a private byte-only class. The borrow excludes fill.
     unsafe { std::slice::from_raw_parts(block.as_ptr().as_ptr(), block.len()) }
 }
 
-fn fill(block: &Owned, byte: u8) {
-    // SAFETY: as in `bytes_of`, and no shared borrow of it is live.
+fn fill(block: &mut Owned, byte: u8) {
+    // SAFETY: the full block is committed, and the exclusive borrow excludes readers.
     unsafe { block.as_ptr().write_bytes(byte, block.len()) };
 }
 
@@ -39,23 +40,23 @@ fn live_blocks(tape: &Tape) {
         let bytes = tape.int_in(0..=1usize << 16, "bytes");
         let align = 1usize << tape.int_in(0..=MAX_ALIGN.trailing_zeros(), "align shift");
         let zeroed = tape.bool("zeroed");
-        let block = take(bytes, align, if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other)
+        let mut block = take(bytes, align, if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other)
             .expect("a block");
         assert!(block.len() >= bytes && block.len() >= SMALLEST);
-        assert_eq!(block.as_ptr().as_ptr() as usize % align, 0, "aligned to {align}");
+        assert_eq!(block.as_ptr().addr().get() % align, 0, "aligned to {align}");
         if zeroed {
             assert!(bytes_of(&block).iter().all(|&byte| byte == 0), "a zeroed block of {bytes}");
         }
-        let start = block.as_ptr().as_ptr() as usize;
+        let start = block.as_ptr().addr().get();
         for (other, _, _) in &live {
-            let other_start = other.as_ptr().as_ptr() as usize;
+            let other_start = other.as_ptr().addr().get();
             assert!(
                 start + block.len() <= other_start || other_start + other.len() <= start,
                 "blocks overlap"
             );
         }
         let byte = step as u8 | 1;
-        fill(&block, byte);
+        fill(&mut block, byte);
         live.push((block, bytes, byte));
         for (block, _, byte) in &live {
             assert!(bytes_of(block).iter().all(|it| it == byte), "a block lost its bytes");
@@ -74,9 +75,9 @@ fn a_recycled_block(tape: &Tape) {
     let index = tape.int_in(0..=(16 - MIN_SHIFT) as usize * STEPS, "class index");
     let class = own_class(class_size(index), 64 << 16);
     let count = tape.int_in(1..=32usize, "count");
-    let blocks: Vec<Owned> =
+    let mut blocks: Vec<Owned> =
         (0..count).map(|_| class.take(Fill::Any, Tag::Other).expect("a block")).collect();
-    for block in &blocks {
+    for block in &mut blocks {
         assert!(bytes_of(block).iter().all(|&byte| byte == 0), "a carved block is zero");
         fill(block, 0xAB);
     }
@@ -84,11 +85,11 @@ fn a_recycled_block(tape: &Tape) {
     drop(blocks);
     for _ in 0..count {
         let zeroed = tape.bool("zeroed");
-        let block =
+        let mut block =
             class.take(if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other).expect("a block");
         let want = if zeroed { 0 } else { 0xAB };
         assert!(bytes_of(&block).iter().all(|&byte| byte == want), "recycled, zeroed: {zeroed}");
-        fill(&block, 0xAB);
+        fill(&mut block, 0xAB);
     }
     assert_eq!(class.carved(), carved, "every take was a recycled block");
 }
@@ -181,7 +182,7 @@ fn a_slice_of_over_aligned_values_is_aligned() {
     #[repr(align(128))]
     struct Line(u8);
     let slice = Slice::new_with(5, Tag::Other, |at| Line(at as u8)).expect("a slice");
-    assert_eq!(slice.as_ptr() as usize % 128, 0);
+    assert_eq!(slice.as_ptr().addr() % 128, 0);
     assert_eq!(slice[4].0, 4);
     let empty = Slice::new_with(0, Tag::Other, |at| Line(at as u8)).expect("an empty slice");
     assert!(empty.is_empty());
@@ -234,7 +235,7 @@ fn kept_values_keep_their_bytes_count_to_their_tag_and_skip_the_global_heap() {
         );
         let zeroed =
             kept.allocate_zeroed(std::alloc::Layout::from_size_align(3000, 8).unwrap()).unwrap();
-        // SAFETY: a block of at least 3000 bytes, just made.
+        // SAFETY: allocate_zeroed initialized the full returned class, still owned here.
         assert!(unsafe { zeroed.as_ref() }.iter().all(|&byte| byte == 0));
         // SAFETY: the block of that layout, given back once.
         unsafe {
@@ -264,7 +265,7 @@ fn kept_values_keep_their_bytes_count_to_their_tag_and_skip_the_global_heap() {
 #[cfg(target_os = "linux")]
 fn resident_pages(at: NonNull<u8>, len: usize) -> usize {
     let page = crate::os::page_size();
-    assert!(at.as_ptr() as usize % page == 0 && len % page == 0, "whole pages");
+    assert!(at.addr().get() % page == 0 && len % page == 0, "whole pages");
     let mut flags = vec![0u8; len / page];
     // SAFETY: the range is mapped (a committed part of a class's region) and `flags` has a
     // byte per page.
@@ -278,8 +279,8 @@ fn resident_pages(at: NonNull<u8>, len: usize) -> usize {
 #[test]
 fn a_large_block_gives_its_pages_back_as_it_is_given() {
     let class = own_class(AT_ONCE, 4 * AT_ONCE);
-    let block = class.take(Fill::Any, Tag::Other).expect("a block");
-    fill(&block, 0x5A);
+    let mut block = class.take(Fill::Any, Tag::Other).expect("a block");
+    fill(&mut block, 0x5A);
     let at = block.as_ptr();
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -310,9 +311,9 @@ fn a_small_class_past_its_keep_gives_whole_pages_back() {
     let size = 96;
     let count = 3 * KEEP / size;
     let class = own_class(size, 2 * count * size);
-    let blocks: Vec<Owned> =
+    let mut blocks: Vec<Owned> =
         (0..count).map(|_| class.take(Fill::Any, Tag::Other).expect("a block")).collect();
-    for block in &blocks {
+    for block in &mut blocks {
         fill(block, 0xC3);
     }
     let first = blocks[0].as_ptr();
@@ -353,7 +354,7 @@ fn a_small_class_past_its_keep_gives_whole_pages_back() {
         );
     }
     let _ = first;
-    let again: Vec<Owned> = (0..count)
+    let mut again: Vec<Owned> = (0..count)
         .map(|at| {
             class
                 .take(if at % 2 == 0 { Fill::Zeroed } else { Fill::Any }, Tag::Other)
@@ -362,11 +363,11 @@ fn a_small_class_past_its_keep_gives_whole_pages_back() {
         .collect();
     assert_eq!(class.carved() as usize, count, "every take was a block given back");
     let mut starts: Vec<usize> =
-        again.iter().map(|block| block.as_ptr().as_ptr() as usize).collect();
+        again.iter().map(|block| block.as_ptr().addr().get()).collect();
     starts.sort_unstable();
     starts.dedup();
     assert_eq!(starts.len(), count, "each block once");
-    for (at, block) in again.iter().enumerate() {
+    for (at, block) in again.iter_mut().enumerate() {
         if at % 2 == 0 {
             assert!(bytes_of(block).iter().all(|&byte| byte == 0), "zeroed when asked");
         }
@@ -417,8 +418,8 @@ fn threads_taking_and_giving_through_trims_keep_their_blocks() {
                     let grow = held.len() < 100 || (seed % 3 != 0 && held.len() < 2000);
                     if grow {
                         let byte = (step as u8) ^ thread;
-                        let block = class.take(Fill::Any, Tag::Other).expect("a block");
-                        fill(&block, byte);
+                        let mut block = class.take(Fill::Any, Tag::Other).expect("a block");
+                        fill(&mut block, byte);
                         held.push((block, byte));
                     } else {
                         let at = (seed >> 8) as usize % held.len();

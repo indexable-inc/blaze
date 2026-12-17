@@ -98,6 +98,15 @@ pub struct NetPort {
     pub port: u64,
 }
 
+// add_rule infers the copy length from the rule type alone.
+const _: () = {
+    assert!(size_of::<RulesetAttr>() == 24);
+    assert!(size_of::<PathBeneath>() == 12);
+    assert!(align_of::<PathBeneath>() == 1);
+    assert!(core::mem::offset_of!(PathBeneath, parent_fd) == 8);
+    assert!(size_of::<NetPort>() == 16);
+};
+
 /// `LANDLOCK_CREATE_RULESET_VERSION`.
 const CREATE_RULESET_VERSION: usize = 1 << 0;
 /// `LANDLOCK_RULE_PATH_BENEATH` and `LANDLOCK_RULE_NET_PORT`.

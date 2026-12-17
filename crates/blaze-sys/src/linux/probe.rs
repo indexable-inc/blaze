@@ -678,8 +678,6 @@ use super::uring::{MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER, MemRegionReg, 
 const REGION_BYTES: usize = 64 * 1024;
 /// `STATX__RESERVED`: a mask bit no kernel accepts.
 const STATX_RESERVED: usize = 0x8000_0000;
-/// `PR_GET_AUXV` (linux/prctl.h).
-const PR_GET_AUXV: usize = 0x4155_5856;
 /// `PR_FUTEX_HASH` (linux/prctl.h, 6.16).
 pub(super) const PR_FUTEX_HASH: usize = 78;
 /// `PR_FUTEX_HASH_SET_SLOTS`: `prctl(PR_FUTEX_HASH, SET_SLOTS, slots, flags)`.
@@ -902,8 +900,8 @@ impl Drop for Mapping {
 /// A small ring of the probe's (and the tests'): set up with the wait ring's flags, enabled,
 /// its queues mapped. One thread, its issuer (`SINGLE_ISSUER`), uses it.
 pub(super) struct ProbeRing {
-    // Closed first (fields drop in order): the kernel ends what is in flight, then the
-    // mappings go.
+    // Closing the descriptor releases our fd reference. Mappings also hold kernel
+    // references, so close alone is not a completion barrier.
     fd: OwnedFd,
     rings: Mapping,
     sqes: Mapping,
@@ -940,6 +938,9 @@ impl ProbeRing {
         let mut params = UringParams { flags: wait_ring_setup().bits(), ..UringParams::default() };
         let fd = io_uring_setup(entries, &mut params)?;
         let (sq, cq) = (params.sq_off, params.cq_off);
+        if cq.cqes as usize % align_of::<Cqe>() != 0 {
+            return Err(Errno::Fault);
+        }
         let sq_len = (sq.array as usize).saturating_add((params.sq_entries as usize).saturating_mul(size_of::<u32>()));
         let cq_len = (cq.cqes as usize).saturating_add((params.cq_entries as usize).saturating_mul(size_of::<Cqe>()));
         let rings = Mapping::new(sq_len.max(cq_len), Some(fd.fd()), OFF_SQ_RING)?;
@@ -986,7 +987,7 @@ impl ProbeRing {
         // SAFETY: in the entries' mapping (checked above), 64-byte aligned (page-aligned
         // mapping, a multiple of 64 in), and past the kernel's head: not the kernel's until the
         // tail below publishes it.
-        unsafe { self.sqes.at.as_ptr().wrapping_add(at).cast::<Sqe>().write(sqe) };
+        unsafe { self.sqes.at.as_ptr().wrapping_add(at).cast::<Sqe>().write_volatile(sqe) };
         self.tail = self.tail.wrapping_add(1);
         tail.store(self.tail, Ordering::Release);
         true
@@ -998,8 +999,9 @@ impl ProbeRing {
     ///
     /// # Safety
     ///
-    /// Every request pushed names memory that lives until its completion is taken or the ring
-    /// is closed.
+    /// Every futex word must remain live and atomically accessible while the kernel
+    /// can read it. These waits compare during submission, then queue by private address
+    /// key. Cancellation uses only user_data. Closing a descriptor does not await CQEs.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub(super) unsafe fn enter(&self, to_submit: u32, min: u32, most: Duration) -> Result<u32, Errno> {
@@ -1024,9 +1026,10 @@ impl ProbeRing {
         while head != tail {
             let at = (self.cqes as usize).saturating_add(((head & self.cq_mask) as usize).saturating_mul(size_of::<Cqe>()));
             if at.saturating_add(size_of::<Cqe>()) <= self.rings.len {
-                // SAFETY: in the rings' mapping (checked above), 16-byte aligned, and posted
-                // (the acquire above); not reused until the head moves past it.
-                let cqe = unsafe { self.rings.at.as_ptr().wrapping_add(at).cast::<Cqe>().read() };
+                // SAFETY: the page base and checked CQ offset align every Cqe. This slot
+                // is in bounds and initialized by the acquired tail, and the kernel cannot
+                // reuse it before the release of head.
+                let cqe = unsafe { self.rings.at.as_ptr().wrapping_add(at).cast::<Cqe>().read_volatile() };
                 if let Some(slot) = room.get_mut(got) {
                     *slot = Completion { user_data: cqe.user_data, res: cqe.res };
                     got = got.wrapping_add(1);
@@ -1242,7 +1245,8 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
     if !probe.push(Sqe::futex_wait(&word, 0, WAITED)) {
         return Err(failed(Answer::Value(0)));
     }
-    // SAFETY: the one request names `word`, which outlives the ring.
+    // SAFETY: this non-SQPOLL ring submits the wait inline on the live atomic word.
+    // Once queued, a private futex wait uses only the address key.
     match unsafe { probe.enter(1, 0, RING_FUTEX_BOUND) } {
         Ok(1) => {}
         Err(Errno::Perm | Errno::Acces) => return Ok(RingFutex::Denied),
@@ -1269,7 +1273,7 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         (Some(_), other) => return Err(failed(Answer::Value(other as usize))),
     };
     if woken == 1 {
-        // SAFETY: as above.
+        // SAFETY: no submissions, only waiting for the existing wait on the live word.
         end_within(unsafe { probe.enter(0, 1, RING_FUTEX_BOUND) }).map_err(failed)?;
         let got = probe.completions(&mut room);
         let mut found = None;
@@ -1290,7 +1294,7 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         if !probe.push(Sqe::cancel(WAITED, CANCEL)) {
             return Err(failed(Answer::Value(0)));
         }
-        // SAFETY: as above; the cancel names no memory.
+        // SAFETY: the word is still live and the cancel names only a user_data value.
         end_within(unsafe { probe.enter(1, 2, RING_FUTEX_BOUND) }).map_err(failed)?;
         let got = probe.completions(&mut room);
         let taken = room.get(..got).unwrap_or(&[]);
@@ -1386,12 +1390,9 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
             Ok(_) | Err(_) => answered(Fact::Mseal, result, &[Errno::Inval])?,
         },
     );
-    // SAFETY: a null buffer of length 0: a kernel with `PR_GET_AUXV` copies nothing and
-    // answers the saved vector's size; one without refuses the unknown option with EINVAL.
-    let result = unsafe { raw::syscall5(nr::PRCTL, PR_GET_AUXV, 0, 0, 0, 0) };
     set(
         GET_AUXV,
-        match raw::check(result) {
+        match super::auxv::prctl_get_auxv(&mut []) {
             Ok(size) if size > 0 => Presence::Present,
             Err(Errno::Inval | Errno::NoSys) => Presence::Absent,
             Err(Errno::Perm | Errno::Acces) => Presence::Denied,

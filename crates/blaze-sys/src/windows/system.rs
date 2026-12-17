@@ -96,6 +96,8 @@ const _: () = {
 
 // ---- Functions -------------------------------------------------------------------------------
 
+// SAFETY: kernel32 system ABI with pointer-sized module handles, DWORD capacities,
+// 64-bit LARGE_INTEGER counters and the checked SYSTEM_INFO layout above.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `GetSystemInfo` (sysinfoapi.h): fills `lpsysteminfo`; it cannot fail.
@@ -108,6 +110,9 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::LibraryLoader::GetModuleHandleW
     pub fn GetModuleHandleW(lpmodulename: PCWSTR) -> HMODULE;
+
+    /// With GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, acquire a reference by image address.
+    fn GetModuleHandleExW(flags: u32, address: PCWSTR, module: *mut HMODULE) -> Bool;
 
     /// `GetModuleFileNameW` (libloaderapi.h): retrieves the fully qualified path for the file
     /// that contains `hmodule` (null for the current process's executable) into `lpfilename`
@@ -220,16 +225,18 @@ pub fn get_system_info() -> SYSTEM_INFO {
 ///
 /// # Safety
 ///
-/// Loading a native DLL executes its `DllMain` inside the calling process; callers must verify
-/// the target file before calling.
+/// The caller must ensure that executing the resolved DLL and its dependencies is safe,
+/// including their initialization and teardown in this process.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError> {
-    if !matches!(path_wide_nul.last(), Some(&0)) {
+    let Some((&0, path)) = path_wide_nul.split_last() else {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    };
+    if path.is_empty() || path.contains(&0) {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
     }
-    // SAFETY: `path_wide_nul` is NUL-terminated and live for the duration of `LoadLibraryW`;
-    // the caller guarantees the DLL image has been verified.
+    // SAFETY: the borrowed path has exactly one final NUL and the caller trusts all loaded code.
     let module = unsafe { LoadLibraryW(path_wide_nul.as_ptr()) };
     if module.is_null() {
         return Err(WinError::last());
@@ -246,7 +253,7 @@ pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError>
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn free_library(module: HMODULE) -> Result<(), WinError> {
-    // SAFETY: guaranteed by caller.
+    // SAFETY: caller transfers a live loader reference and excludes use after final unload.
     if unsafe { FreeLibrary(module) }.is_true() {
         Ok(())
     } else {
@@ -285,7 +292,7 @@ pub fn monotonic_nanos() -> Result<u64, WinError> {
         return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
     }
     let nanos = (ticks as u128).saturating_mul(1_000_000_000u128) / (freq as u128);
-    Ok(nanos as u64)
+    u64::try_from(nanos).map_err(|_| WinError(super::foundation::ERROR_INVALID_FUNCTION))
 }
 
 /// `GetSystemTimePreciseAsFileTime`: high-precision UTC wall clock in 100 ns intervals since
@@ -300,15 +307,16 @@ pub fn system_time_precise() -> FILETIME {
 }
 
 /// Resolves an exported symbol across the current process's loaded modules in load order
-/// (`K32EnumProcessModules` + `GetProcAddress`), returning its address or `None`.
+/// (`K32EnumProcessModules` + `GetProcAddress`), returning its address or `None`. The address
+/// remains valid for the process lifetime, including for forwarded exports.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
-    const { assert!(size_of::<usize>() >= size_of::<u32>(), "Windows targets are >= 32-bit"); }
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 1;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
     let mut modules: [HMODULE; 256] = [core::ptr::null_mut(); 256];
     let mut needed: u32 = 0;
-    let [b0, b1, b2, b3, ..] = size_of_val(&modules).to_le_bytes();
-    let buf_bytes = u32::from_le_bytes([b0, b1, b2, b3]);
+    let buf_bytes = super::clamp_usize_to_u32(size_of_val(&modules));
     // SAFETY: `Handle::INVALID` is the current-process pseudo-handle; `modules` has `buf_bytes`
     // writable bytes and `needed` is a live output `u32`.
     let ok = unsafe {
@@ -317,16 +325,42 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
     if !ok.is_true() {
         return None;
     }
-    let [n0, n1, n2, n3] = needed.to_le_bytes();
-    let needed_usize = (usize::from(u16::from_le_bytes([n2, n3])) << 16)
-        | usize::from(u16::from_le_bytes([n0, n1]));
-    let count = (needed_usize / size_of::<HMODULE>()).min(modules.len());
+    let count = super::u32_to_usize(needed) / size_of::<HMODULE>();
     for &module in modules.iter().take(count) {
-        // SAFETY: `module` is a live loaded `HMODULE` returned by `K32EnumProcessModules` and
-        // `name` is a valid NUL-terminated C string.
-        if let Some(proc_fn) = unsafe { GetProcAddress(module, name.as_ptr().cast::<u8>()) } {
-            let ptr: *const () = proc_fn as *const ();
-            return Some(ptr.addr());
+        if module.is_null() {
+            continue;
+        }
+        let mut held = core::ptr::null_mut();
+        // SAFETY: FROM_ADDRESS treats the snapshot value as an address, never a string.
+        // The loader checks membership and writes a counted reference into our local on success.
+        let acquired = unsafe {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, module.cast(), &raw mut held)
+        };
+        if !acquired.is_true() {
+            continue;
+        }
+        // SAFETY: the counted reference keeps the module live and CStr supplies a final NUL.
+        let proc = unsafe { GetProcAddress(held, name.as_ptr().cast()) };
+        let address = proc.and_then(|f| {
+            let ptr = f as *const ();
+            let mut pinned = core::ptr::null_mut();
+            // SAFETY: FROM_ADDRESS uses the address of the resolved function. A forwarder
+            // may point into another DLL, so pin that image while we still hold the exporter.
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    ptr.cast(),
+                    &raw mut pinned,
+                )
+            };
+            ok.is_true().then(|| ptr.expose_provenance())
+        });
+        // SAFETY: release only the temporary reference, leaving the process pin intact.
+        if !unsafe { FreeLibrary(held) }.is_true() {
+            return None;
+        }
+        if address.is_some() {
+            return address;
         }
     }
     None
@@ -399,39 +433,29 @@ pub fn current_exe_path_utf8(out: &mut [u8]) -> Result<usize, WinError> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
-    // SAFETY: passing a null module name asks kernel32 for the current process's main
-    // executable image base (`libloaderapi.h`); takes no reference and cannot invalidate memory.
-    let module = unsafe { GetModuleHandleW(core::ptr::null()) };
-    if module.is_null() {
-        return None;
-    }
-    let base = module.cast::<u8>().cast_const();
-    // SAFETY: `GetModuleHandleW(NULL)` returns the mapped base address of the current
-    // executable image. Windows maps the initial header page (at least 4096 bytes, covering the
-    // 64-byte `IMAGE_DOS_HEADER`) read-only for the lifetime of the process.
-    let dos = unsafe { core::slice::from_raw_parts(base, crate::win_pure::PE_DOS_HEADER_SIZE) };
-    let pe_off = crate::win_pure::parse_pe_dos_lfanew(dos)?;
+    use super::memory::{MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQueryEx};
 
-    let probe_len = pe_off
-        .checked_add(4)?
-        .checked_add(crate::win_pure::PE_COFF_HEADER_SIZE)?
-        .checked_add(crate::win_pure::PE_OPT_HEADER_COMMON_PREFIX)?;
-    if probe_len > crate::win_pure::PE_MAX_HEADER_OFFSET {
+    let Ok(base) = current_module_base() else {
+        return None;
+    };
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: query the current process at its image base with one full writable output record.
+    let written = unsafe { VirtualQueryEx(Handle::INVALID, base.cast(), &raw mut region, size) };
+    if written != size
+        || region.BaseAddress.cast_const() != base.cast()
+        || region.AllocationBase.cast_const() != base.cast()
+        || region.Type != MEM_IMAGE
+        || region.State != MEM_COMMIT
+        || region.Protect != PAGE_READONLY
+    {
         return None;
     }
-    // SAFETY: `pe_off` is the validated `e_lfanew` of the running PE image, whose headers up to
-    // `SizeOfHeaders` are mapped read-only at `base` by the Windows loader.
-    let probe = unsafe { core::slice::from_raw_parts(base, probe_len) };
-    let (_, size_of_headers, size_of_image) = crate::win_pure::parse_pe_header_bounds(probe)?;
-    let headers_len = super::u32_to_usize(size_of_headers);
-    // SAFETY: `size_of_headers` was validated by `parse_pe_header_bounds` (`<= size_of_image`,
-    // covering DOS + NT + Optional + Section headers); Windows maps `[0..SizeOfHeaders)` as a
-    // contiguous `PAGE_READONLY` region for the lifetime of the process.
+    let headers_len = region.RegionSize.min(super::u32_to_usize(crate::win_pure::PE_MAX_HEADER_SIZE));
+    // SAFETY: the process-lifetime executable starts at non-null base. This prefix lies in
+    // one committed, read-only, loader-initialized region and is capped at 4 MiB.
     let headers = unsafe { core::slice::from_raw_parts(base, headers_len) };
     let info = crate::win_pure::parse_pe_header_info(headers)?;
-    if info.size_of_image != size_of_image {
-        return None;
-    }
 
     if info.debug_size == 0 {
         return Some(crate::win_pure::PeBuildId::HeaderIdentity(info.header_identity));
@@ -445,14 +469,28 @@ pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
 
     let debug_off = super::u32_to_usize(info.debug_rva);
     let debug_len = super::u32_to_usize(info.debug_size);
-    // SAFETY: `is_readable_rva_range` verified `[debug_rva .. debug_rva + debug_size)` lies
-    // within `SizeOfImage` and within either the read-only PE headers or a section marked
-    // `IMAGE_SCN_MEM_READ` in the current process's mapped image.
-    let debug_dir = unsafe { core::slice::from_raw_parts(base.add(debug_off), debug_len) };
+    // Section flags do not guarantee immutable, resident pages. Copy only each requested record.
+    let read = |offset: usize, out: &mut [u8]| -> Option<()> {
+        let mut copied = 0usize;
+        // SAFETY: ReadProcessMemory validates the source address in this process. Both output
+        // buffers are live, disjoint locals. No Rust reference is formed into the section.
+        let ok = unsafe {
+            super::diagnostics::ReadProcessMemory(
+                Handle::INVALID,
+                base.wrapping_add(offset).cast(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &raw mut copied,
+            )
+        };
+        (ok.is_true() && copied == out.len()).then_some(())
+    };
     let count = (debug_len / crate::win_pure::PE_DEBUG_DIRECTORY_SIZE)
         .min(crate::win_pure::PE_MAX_DEBUG_ENTRIES);
     for idx in 0..count {
-        let entry = crate::win_pure::parse_pe_debug_entry(debug_dir, idx)?;
+        let mut record = [0u8; crate::win_pure::PE_DEBUG_DIRECTORY_SIZE];
+        read(debug_off.checked_add(idx.checked_mul(record.len())?)?, &mut record)?;
+        let entry = crate::win_pure::parse_pe_debug_entry(&record, 0)?;
         if entry.kind != crate::win_pure::IMAGE_DEBUG_TYPE_CODEVIEW {
             continue;
         }
@@ -462,16 +500,13 @@ pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
         if !info.is_readable_rva_range(headers, entry.address_of_raw_data, entry.size_of_data) {
             return None;
         }
-        if entry.size_of_data < 24 {
+        if super::u32_to_usize(entry.size_of_data) < crate::win_pure::PE_RSDS_PREFIX_SIZE {
             continue;
         }
         let cv_off = super::u32_to_usize(entry.address_of_raw_data);
-        // SAFETY: `is_readable_rva_range` verified `[address_of_raw_data .. +size_of_data)`
-        // (with `size_of_data >= 24`) lies within a readable `IMAGE_SCN_MEM_READ` section of the
-        // current process's mapped PE image; reading its 24-byte `RSDS` prefix is in-bounds.
-        let cv_prefix =
-            unsafe { core::slice::from_raw_parts(base.add(cv_off), crate::win_pure::PE_RSDS_PREFIX_SIZE) };
-        if let Some(rsds) = crate::win_pure::parse_codeview_rsds(cv_prefix) {
+        let mut cv_prefix = [0u8; crate::win_pure::PE_RSDS_PREFIX_SIZE];
+        read(cv_off, &mut cv_prefix)?;
+        if let Some(rsds) = crate::win_pure::parse_codeview_rsds(&cv_prefix) {
             return Some(crate::win_pure::PeBuildId::CodeViewRsds(rsds));
         }
     }

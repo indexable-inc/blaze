@@ -60,6 +60,8 @@ struct PerfAttr {
     bp_addr: u64,
 }
 
+const _: () = assert!(size_of::<PerfAttr>() == 64);
+
 /// `PERF_TYPE_HARDWARE`, and its `PERF_COUNT_HW_CPU_CYCLES` and `PERF_COUNT_HW_INSTRUCTIONS`.
 const HARDWARE: u32 = 0;
 const CYCLES: u64 = 0;
@@ -80,7 +82,7 @@ pub struct PerfCounters {
 }
 
 fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
-    let attr = PerfAttr {
+    let mut attr = PerfAttr {
         kind: HARDWARE,
         size: size_of::<PerfAttr>() as u32,
         config,
@@ -93,10 +95,10 @@ fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
         bp_addr: 0,
     };
     let group = group.map_or(usize::MAX, arg);
-    // SAFETY: the kernel reads `attr.size` bytes of the live local given and keeps nothing of
-    // it; pid 0 and cpu -1 are this thread on any CPU; the result is a new descriptor.
+    // SAFETY: the kernel can read all 64 bytes and write its expected size on
+    // E2BIG. It retains no pointer and returns a fresh descriptor on success.
     owned(unsafe {
-        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::from_ref(&attr) as usize, 0, usize::MAX, group, FD_CLOEXEC)
+        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::from_mut(&mut attr) as usize, 0, usize::MAX, group, FD_CLOEXEC)
     })
 }
 
@@ -286,15 +288,14 @@ pub fn perf_event_open(
 ) -> Result<OwnedFd, Errno> {
     let group = group.map_or(usize::MAX, arg);
     // The size is this struct's, whatever the caller wrote: the kernel reads no byte past it.
-    let attr = PerfEventAttr { size: size_of::<PerfEventAttr>() as u32, ..*attr };
-    // SAFETY: the kernel reads `attr.size` bytes of the live local (all of it) and keeps
-    // nothing of it; an address it finds in `config1` (a probe's name) it reads with its own
-    // checks (`copy_from_user`), never writing this process's memory; the result is a new
-    // descriptor.
+    let mut attr = PerfEventAttr { size: size_of::<PerfEventAttr>() as u32, ..*attr };
+    // SAFETY: the initialized local is readable for size bytes and writable
+    // for size negotiation on E2BIG. The kernel checks probe names itself,
+    // retains no user pointer and returns a fresh descriptor on success.
     owned(unsafe {
         raw::syscall5(
             nr::PERF_EVENT_OPEN,
-            core::ptr::from_ref(&attr) as usize,
+            core::ptr::from_mut(&mut attr) as usize,
             pid as isize as usize,
             cpu as isize as usize,
             group,

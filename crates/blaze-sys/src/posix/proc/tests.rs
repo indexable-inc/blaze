@@ -63,10 +63,7 @@ fn the_layouts_are_libcs() {
         assert_eq!(offset_of!(fstore_t, offset), offset_of!(libc::fstore_t, fst_offset));
         assert_eq!(offset_of!(fstore_t, length), offset_of!(libc::fstore_t, fst_length));
         assert_eq!(offset_of!(fstore_t, bytes_alloc), offset_of!(libc::fstore_t, fst_bytesalloc));
-        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes), and
-        // the kernel reads the two fields at these offsets either way.
-        assert_eq!(size_of::<radvisory>(), 12);
-        assert_eq!(align_of::<radvisory>(), 4);
+        same_shape!(radvisory, libc::radvisory);
         assert_eq!(offset_of!(radvisory, offset), offset_of!(libc::radvisory, ra_offset));
         assert_eq!(offset_of!(radvisory, count), offset_of!(libc::radvisory, ra_count));
         assert_eq!(size_of::<posix_spawnattr_t>(), size_of::<libc::posix_spawnattr_t>());
@@ -266,7 +263,7 @@ fn the_linux_signatures_are_libcs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_kernel_calls_answer_as_libcs() {
-    // SAFETY: errno cleared, then one call that takes numbers.
+    // SAFETY: __errno_location returns this thread's writable errno. getpriority takes only scalars.
     let theirs = unsafe {
         *libc::__errno_location() = 0;
         libc::getpriority(libc::PRIO_PROCESS, 0)
@@ -284,12 +281,11 @@ fn the_kernel_calls_answer_as_libcs() {
     for path in [c"/proc/self/..", c"/", c"/proc/self/fd/.."] {
         let mut room = [0u8; 4096];
         let ours = realpath(crate::Path::new(path), &mut room).expect("realpath");
-        let mut resolved = [0 as libc::c_char; 4096];
+        let mut resolved = [0u8; libc::PATH_MAX as usize];
         // SAFETY: a NUL-terminated path and `PATH_MAX` bytes of room.
-        let got = unsafe { libc::realpath(path.as_ptr(), resolved.as_mut_ptr()) };
+        let got = unsafe { libc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
         assert!(!got.is_null(), "libc's realpath");
-        // SAFETY: libc wrote a NUL-terminated string into `resolved`.
-        let theirs = unsafe { core::ffi::CStr::from_ptr(resolved.as_ptr()) };
+        let theirs = core::ffi::CStr::from_bytes_until_nul(&resolved).expect("terminated realpath");
         assert_eq!(ours, theirs.to_bytes(), "{path:?}");
     }
     assert_eq!(
@@ -311,19 +307,29 @@ fn the_kernel_calls_answer_as_libcs() {
 ///
 /// The child calls only what is async-signal-safe until it exits.
 unsafe fn forked() -> Option<libc::pid_t> {
-    // SAFETY: the caller's.
+    // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
     #[cfg(target_os = "linux")]
     return match unsafe { fork() }.expect("fork") {
         crate::linux::Cloned::Child => None,
         crate::linux::Cloned::Parent(pid) => Some(pid),
     };
-    // SAFETY: the caller's.
+    // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
     #[cfg(target_os = "macos")]
     let child = unsafe { fork() };
     #[cfg(target_os = "macos")]
     assert!(child >= 0, "fork");
     #[cfg(target_os = "macos")]
     return (child != 0).then_some(child);
+}
+
+/// An interrupted wait leaves the child to be reaped.
+fn reap(child: libc::pid_t) -> (libc::pid_t, WaitStatus) {
+    loop {
+        match wait_pid(child, WaitFlags::NONE) {
+            Err(Errno::Intr) => {}
+            result => return result.expect("waitpid").expect("a child"),
+        }
+    }
 }
 
 /// A child that exits 3 reads back as exited with 3 through [`wait_pid`], and one ended by
@@ -335,7 +341,7 @@ fn a_child_is_waited_for() {
         // SAFETY: the child ends here.
         unsafe { libc::_exit(3) };
     };
-    let (reaped, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    let (reaped, status) = reap(child);
     assert_eq!(reaped, child);
     assert_eq!(status.exit_code(), Some(3));
     assert_eq!(status.signal(), None);
@@ -345,7 +351,7 @@ fn a_child_is_waited_for() {
         loop {
             #[cfg(target_os = "linux")]
             let _ = pause();
-            // SAFETY: sleeps until a signal.
+            // SAFETY: pause is async-signal-safe and takes no arguments.
             #[cfg(target_os = "macos")]
             unsafe {
                 pause()
@@ -354,7 +360,7 @@ fn a_child_is_waited_for() {
     };
     // SAFETY: a signal to the child just made.
     assert_eq!(unsafe { libc::kill(child, libc::SIGKILL) }, 0);
-    let (_, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    let (_, status) = reap(child);
     assert_eq!(status.signal(), Some(libc::SIGKILL));
 
     assert_eq!(wait_pid(child, WaitFlags::NO_HANG), Err(Errno::Child));
@@ -364,21 +370,18 @@ fn a_child_is_waited_for() {
 /// names the same inode.
 #[test]
 fn stat_fd_is_libcs_fstat() {
-    let dir = c"/";
-    // SAFETY: a NUL-terminated path; the descriptor is closed below.
-    let fd = unsafe { libc::open(dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
-    assert!(fd >= 0, "open /");
-    let ours = stat_fd(crate::Fd::new(fd)).expect("fstat");
+    use crate::posix::io::{CWD, OpenFlags, openat};
+    let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
+    let dir = openat(CWD, crate::Path::new(c"/"), flags, 0).expect("open /");
+    let ours = stat_fd(dir.fd()).expect("fstat");
     // SAFETY: zero bytes are a valid `libc::stat`, which the call writes.
     let mut theirs: libc::stat = unsafe { core::mem::zeroed() };
     // SAFETY: an open descriptor and a live `stat`.
-    assert_eq!(unsafe { libc::fstat(fd, &raw mut theirs) }, 0);
+    assert_eq!(unsafe { libc::fstat(dir.fd().raw(), &raw mut theirs) }, 0);
     assert_eq!((ours.st_dev as i64, ours.st_ino as u64, ours.st_mode as u32), (theirs.st_dev as i64, theirs.st_ino as u64, theirs.st_mode as u32));
     assert_eq!(ours.st_mode & S_IFMT, S_IFDIR);
-    let at = stat_at(crate::Fd::new(fd), crate::Path::new(c"."), 0).expect("fstatat");
+    let at = stat_at(dir.fd(), crate::Path::new(c"."), 0).expect("fstatat");
     assert_eq!(at.st_ino, ours.st_ino);
-    // SAFETY: the descriptor opened above, closed once.
-    unsafe { libc::close(fd) };
 }
 
 /// `posix::signal::abort` ends a child by `SIGABRT` even where the child ignored the signal
@@ -397,7 +400,7 @@ fn abort_ends_by_sigabrt_through_an_ignored_action() {
         }
         abort();
     };
-    let (_, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    let (_, status) = reap(child);
     assert_eq!(status.exit_code(), None, "the child exited instead of aborting");
     assert_eq!(status.signal(), Some(SIGABRT));
 }

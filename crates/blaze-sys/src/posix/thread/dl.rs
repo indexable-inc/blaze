@@ -143,6 +143,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "linux")]
+// SAFETY: glibc dlfcn.h and link.h use the pointer and integer layouts checked above.
+// Callers keep images, strings and callbacks live and bound callback reads by the supplied size.
 unsafe extern "C" {
     /// `dlsym` (dlfcn.h, glibc): the address of `symbol` in `handle` (or [`RTLD_DEFAULT`]); null
     /// where there is none. Declaration only (never called from blaze-sys itself, so
@@ -235,6 +237,8 @@ mod macos_dl {
         }
     }
 
+    // SAFETY: Darwin dlfcn.h uses pointer handles and the checked Dl_info layout. Callers
+    // must trust initializers and finalizers and keep handles live through all symbol uses.
     unsafe extern "C" {
         /// `dlopen` (dlfcn.h): the image at `path` loaded (or the one already loaded counted
         /// again) with `mode` ([`RtldFlags::bits`]); null on failure, with [`dlerror`] saying why.
@@ -281,7 +285,7 @@ mod macos_dl {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
-        // SAFETY: the caller's contract.
+        // SAFETY: the caller supplies a live handle or dyld sentinel and a readable NUL-terminated name.
         unsafe { crate::macos::ffi::dlsym(handle, symbol) }
     }
 
@@ -304,6 +308,8 @@ mod macos_dl {
     /// What image and exported symbol `address` is in: `dladdr`, `None` where it is in no image.
     /// Used by the symbolizers and a native library's own path.
     ///
+    /// Returned pointers are borrowed. Keep the image loaded while using them.
+    ///
     /// replaces libc::dladdr (the typed form)
     #[blaze::noalloc]
     #[blaze::nopanic]
@@ -319,7 +325,8 @@ mod macos_dl {
     // dyld's image list.
     // -----------------------------------------------------------------------------------------
 
-    #[allow(clashing_extern_declarations, reason = "blaze-sys's own typed signatures; macos_sample.rs declares `_dyld_get_image_vmaddr_slide` with the same types")]
+    // SAFETY: dyld.h takes u32 indices and returns borrowed pointers or an intptr_t slide.
+    // The argument-free count is safe, but no query pins an image against unloading.
     unsafe extern "C" {
         /// `_dyld_image_count` (mach-o/dyld.h): how many images are loaded now; image 0 is the
         /// executable. Another thread may load or unload one between calls.

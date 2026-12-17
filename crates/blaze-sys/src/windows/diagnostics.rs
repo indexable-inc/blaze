@@ -37,6 +37,7 @@ pub type EXCEPTION_DISPOSITION = i32;
 ///
 /// replaces windows_sys::Win32::System::Kernel::EXCEPTION_ROUTINE
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+// SAFETY: the nullable system-ABI handler takes the dispatcher's live exception and frame data.
 pub type EXCEPTION_ROUTINE = Option<
     unsafe extern "system" fn(
         exceptionrecord: *mut EXCEPTION_RECORD,
@@ -48,12 +49,11 @@ pub type EXCEPTION_ROUTINE = Option<
 
 // ---- Win32::System::Diagnostics::Debug: structures, every processor ---------------------------
 
-/// `M128A` (winnt.h): one 128-bit register image, low half first. windows-sys gives it the
-/// alignment of its halves (8), not the header's 16.
+/// `M128A` (winnt.h): one 16-byte-aligned register image, low half first.
 ///
 /// replaces windows_sys::Win32::System::Diagnostics::Debug::M128A
 #[derive(Clone, Copy, Default)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct M128A {
     pub Low: u64,
     pub High: i64,
@@ -176,7 +176,7 @@ pub struct XSAVE_FORMAT {
 ///
 /// replaces windows_sys::Win32::System::Diagnostics::Debug::UNWIND_HISTORY_TABLE
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct UNWIND_HISTORY_TABLE {
     pub Count: u32,
@@ -189,24 +189,14 @@ pub struct UNWIND_HISTORY_TABLE {
     pub Entry: [UNWIND_HISTORY_TABLE_ENTRY; 12],
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-impl Default for UNWIND_HISTORY_TABLE {
-    fn default() -> Self {
-        // SAFETY: integers and raw pointers only; all zero is a value of each (an empty table).
-        unsafe { core::mem::zeroed() }
-    }
-}
-
 // ---- x86-64 --------------------------------------------------------------------------------------
 
-/// `CONTEXT` (winnt.h, x64): a thread's registers. windows-sys aligns it to 8; the header's
-/// `DECLSPEC_ALIGN(16)` is not kept, so `RtlCaptureContext`, which stores the vector registers
-/// with aligned stores, needs a caller's 16-byte aligned wrapper.
+/// `CONTEXT` (winnt.h, x64): aligned for `RtlCaptureContext`'s vector stores.
 ///
 /// replaces windows_sys::Win32::System::Diagnostics::Debug::CONTEXT
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct CONTEXT {
     pub P1Home: u64,
     pub P2Home: u64,
@@ -388,11 +378,11 @@ pub struct KNONVOLATILE_CONTEXT_POINTERS_1_0 {
     pub R15: *mut u64,
 }
 
-// winnt.h, x64 (as windows-sys lays it out: `M128A` and `CONTEXT` aligned to 8).
+// winnt.h, x64.
 #[cfg(target_arch = "x86_64")]
 const _: () = {
     use core::mem::offset_of;
-    assert!(size_of::<XSAVE_FORMAT>() == 512 && align_of::<XSAVE_FORMAT>() == 8);
+    assert!(size_of::<XSAVE_FORMAT>() == 512 && align_of::<XSAVE_FORMAT>() == 16);
     assert!(offset_of!(XSAVE_FORMAT, MxCsr) == 24);
     assert!(offset_of!(XSAVE_FORMAT, FloatRegisters) == 32);
     assert!(offset_of!(XSAVE_FORMAT, XmmRegisters) == 160);
@@ -400,7 +390,7 @@ const _: () = {
     assert!(size_of::<CONTEXT_0_0>() == 416);
     assert!(offset_of!(CONTEXT_0_0, Xmm0) == 160);
     assert!(size_of::<CONTEXT_0>() == 512);
-    assert!(size_of::<CONTEXT>() == 1232 && align_of::<CONTEXT>() == 8);
+    assert!(size_of::<CONTEXT>() == 1232 && align_of::<CONTEXT>() == 16);
     assert!(offset_of!(CONTEXT, ContextFlags) == 48);
     assert!(offset_of!(CONTEXT, MxCsr) == 52);
     assert!(offset_of!(CONTEXT, SegCs) == 56);
@@ -425,13 +415,12 @@ const _: () = {
 
 // ---- arm64 ---------------------------------------------------------------------------------------
 
-/// `CONTEXT` (winnt.h, ARM64): a thread's registers. windows-sys aligns it to 8; the header's
-/// `DECLSPEC_ALIGN(16)` is not kept.
+/// `CONTEXT` (winnt.h, ARM64): a thread's 16-byte-aligned register state.
 ///
 /// replaces windows_sys::Win32::System::Diagnostics::Debug::CONTEXT
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct CONTEXT {
     pub ContextFlags: CONTEXT_FLAGS,
     pub Cpsr: u32,
@@ -539,7 +528,7 @@ pub struct KNONVOLATILE_CONTEXT_POINTERS {
     pub D15: *mut u64,
 }
 
-// winnt.h, ARM64 (as windows-sys lays it out: `CONTEXT` aligned to 8; 0x390 bytes).
+// winnt.h, ARM64.
 #[cfg(target_arch = "aarch64")]
 const _: () = {
     use core::mem::offset_of;
@@ -548,7 +537,7 @@ const _: () = {
     assert!(offset_of!(CONTEXT_0_0, Fp) == 232);
     assert!(offset_of!(CONTEXT_0_0, Lr) == 240);
     assert!(size_of::<CONTEXT_0>() == 248);
-    assert!(size_of::<CONTEXT>() == 912 && align_of::<CONTEXT>() == 8);
+    assert!(size_of::<CONTEXT>() == 912 && align_of::<CONTEXT>() == 16);
     assert!(offset_of!(CONTEXT, Cpsr) == 4);
     assert!(offset_of!(CONTEXT, Anonymous) == 8);
     assert!(offset_of!(CONTEXT, Sp) == 256);
@@ -567,9 +556,16 @@ const _: () = {
 };
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl Default for UNWIND_HISTORY_TABLE_ENTRY {
+    fn default() -> Self {
+        Self { ImageBase: 0, FunctionEntry: core::ptr::null_mut() }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl Default for CONTEXT {
     fn default() -> Self {
-        // SAFETY: integers, and unions and arrays of integers, only; all zero is a value of each.
+        // SAFETY: every register and union view admits zero, including the ARM64 float lanes.
         unsafe { core::mem::zeroed() }
     }
 }
@@ -586,7 +582,7 @@ impl Default for KNONVOLATILE_CONTEXT_POINTERS {
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
     use core::mem::offset_of;
-    assert!(size_of::<M128A>() == 16 && align_of::<M128A>() == 8);
+    assert!(size_of::<M128A>() == 16 && align_of::<M128A>() == 16);
     assert!(offset_of!(M128A, High) == 8);
     assert!(size_of::<EXCEPTION_RECORD>() == 152 && align_of::<EXCEPTION_RECORD>() == 8);
     assert!(offset_of!(EXCEPTION_RECORD, ExceptionRecord) == 8);
@@ -644,6 +640,8 @@ const _: () = {
 
 // ---- Functions -------------------------------------------------------------------------------
 
+// SAFETY: kernel32 system ABI, pointer-sized handles and byte counts, DWORD snapshot fields,
+// and architecture-specific winnt.h layouts checked above. Rtl table APIs return BYTE BOOLEAN.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `FlushInstructionCache` (processthreadsapi.h).
@@ -824,8 +822,9 @@ pub unsafe fn flush_current_instruction_cache(
 ///
 /// # Safety
 ///
-/// `entries` must remain pinned and valid until unregistered with [`delete_function_table`], and
-/// every RVA inside `entries` must lie within the code image rooted at `base_address`.
+/// `entries` must point to `entry_count` aligned, initialized entries sorted by start RVA.
+/// The table must describe the actual code and valid unwind data relative to `base_address`.
+/// Keep all three stable and readable until successful removal and completion of all readers.
 #[cfg(target_arch = "x86_64")]
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -834,7 +833,7 @@ pub unsafe fn add_function_table(
     entry_count: u32,
     base_address: u64,
 ) -> Result<(), super::WinError> {
-    // SAFETY: caller upholds `entries` lifetime and RVA validity until `delete_function_table`.
+    // SAFETY: caller supplies a stable sorted array of this count and matching live code and unwind data.
     if unsafe { RtlAddFunctionTable(entries, entry_count, base_address) } != 0 {
         Ok(())
     } else {
@@ -847,15 +846,16 @@ pub unsafe fn add_function_table(
 ///
 /// # Safety
 ///
-/// `entries` must be the exact pointer previously passed to [`add_function_table`], and no active
-/// call stack frame may be executing inside the removed code range during unwind.
+/// Pass the exact live registration pointer once, after excluding concurrent unregister,
+/// lookup and unwind and retiring all frames that depend on this table. Failure keeps the
+/// registration lifetime obligations in force.
 #[cfg(target_arch = "x86_64")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn delete_function_table(
     entries: *mut IMAGE_RUNTIME_FUNCTION_ENTRY,
 ) -> Result<(), super::WinError> {
-    // SAFETY: caller guarantees `entries` matches a live registered dynamic function table.
+    // SAFETY: caller exclusively retires this exact live table after all users have quiesced.
     if unsafe { RtlDeleteFunctionTable(entries) } != 0 {
         Ok(())
     } else {
@@ -868,8 +868,9 @@ pub unsafe fn delete_function_table(
 ///
 /// # Safety
 ///
-/// `entries` must remain pinned and valid until unregistered with [`delete_function_table`], and
-/// every RVA inside `entries` must lie within the code image rooted at `base_address`.
+/// `entries` must point to `entry_count` aligned, initialized entries sorted by start RVA.
+/// The table must describe the actual code and valid unwind data relative to `base_address`.
+/// Keep all three stable and readable until successful removal and completion of all readers.
 #[cfg(target_arch = "aarch64")]
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -878,7 +879,7 @@ pub unsafe fn add_function_table(
     entry_count: u32,
     base_address: usize,
 ) -> Result<(), super::WinError> {
-    // SAFETY: caller upholds `entries` lifetime and RVA validity until `delete_function_table`.
+    // SAFETY: caller supplies a stable sorted array of this count and matching live code and unwind data.
     if unsafe { RtlAddFunctionTable(entries, entry_count, base_address) } != 0 {
         Ok(())
     } else {
@@ -891,14 +892,16 @@ pub unsafe fn add_function_table(
 ///
 /// # Safety
 ///
-/// `entries` must be the exact pointer previously passed to [`add_function_table`].
+/// Pass the exact live registration pointer once, after excluding concurrent unregister,
+/// lookup and unwind and retiring all frames that depend on this table. Failure keeps the
+/// registration lifetime obligations in force.
 #[cfg(target_arch = "aarch64")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn delete_function_table(
     entries: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY,
 ) -> Result<(), super::WinError> {
-    // SAFETY: caller guarantees `entries` matches a live registered dynamic function table.
+    // SAFETY: caller exclusively retires this exact live table after all users have quiesced.
     if unsafe { RtlDeleteFunctionTable(entries) } != 0 {
         Ok(())
     } else {

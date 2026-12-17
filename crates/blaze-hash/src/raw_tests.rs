@@ -207,6 +207,7 @@ fn a_forgotten_drain_leaves_the_map_empty() {
     let forgotten = std::boxed::Box::into_raw(std::boxed::Box::new(drain));
     #[cfg(miri)]
     {
+        // SAFETY: Miri supplies this Rust-ABI shim. The leaked Box gives it a live root.
         unsafe extern "Rust" {
             /// Miri's shim: the allocation at `ptr`, and all it reaches, is not a leak.
             safe fn miri_static_root(ptr: *const u8);
@@ -261,22 +262,37 @@ fn a_set_of_borrowed_keys_outlives_its_owner_by_its_drop() {
 /// After a destructor unwinds, no lookup may reach a slot that clear already dropped.
 #[test]
 fn clear_restores_empty_slots_on_unwind() {
-    struct Brittle(bool);
+    use core::cell::Cell;
 
-    impl Drop for Brittle {
+    struct Brittle<'a> {
+        drops: &'a Cell<usize>,
+        first: &'a Cell<bool>,
+    }
+
+    impl Drop for Brittle<'_> {
         fn drop(&mut self) {
-            assert!(!self.0, "the old value panics on drop");
+            self.drops.set(self.drops.get() + 1);
+            assert!(!self.first.replace(false), "the first value panics on drop");
         }
     }
 
-    let mut map: Map<u32, Brittle, FixedState, Global> = Map::new_in(Global);
-    map.insert(7, Brittle(true));
+    let drops = [const { Cell::new(0) }; 16];
+    let first = Cell::new(true);
+    let mut map: Map<usize, Brittle<'_>, FixedState, Global> = Map::new_in(Global);
+    for (key, count) in drops.iter().enumerate() {
+        map.insert(key, Brittle { drops: count, first: &first });
+    }
     let capacity = map.capacity();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map.clear()));
     assert!(result.is_err());
     assert_eq!(map.capacity(), capacity);
-    assert!(!map.contains_key(&7));
-    assert!(map.insert(7, Brittle(false)).is_none());
+    for (key, count) in drops.iter().enumerate() {
+        assert_eq!(count.get(), 1);
+        assert!(!map.contains_key(&key));
+    }
+    assert!(map.insert(7, Brittle { drops: &drops[7], first: &first }).is_none());
+    drop(map);
+    assert_eq!(drops[7].get(), 2);
 }
 
 /// A clone whose value's `clone` panics partway leaves a copy that drops exactly the values

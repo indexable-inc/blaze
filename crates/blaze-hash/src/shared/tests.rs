@@ -12,7 +12,8 @@ pub(crate) enum TestLock {}
     clippy::disallowed_types,
     reason = "a test below blaze-core, whose named lock gives the build's instantiation"
 )]
-// SAFETY: std's mutex: one guard at a time, each lock's writes before its next guard.
+// SAFETY: std's mutex is Send + Sync for Send T, lends only its own value exclusively,
+// and orders each unlock before the next acquisition even during poison recovery.
 unsafe impl ShardLock for TestLock {
     type Lock<T> = std::sync::Mutex<T>;
     type Guard<'a, T: 'a> = std::sync::MutexGuard<'a, T>;
@@ -27,7 +28,8 @@ unsafe impl ShardLock for TestLock {
 }
 
 #[cfg(blaze_check)]
-// SAFETY: the model checker's mutex, which it explores as a mutex.
+// SAFETY: the model mutex supports Send T across threads and serializes guards of
+// the stored value, ordering each unlock before the next acquisition.
 unsafe impl ShardLock for TestLock {
     type Lock<T> = blaze_check::sync::Mutex<T>;
     type Guard<'a, T: 'a> = blaze_check::sync::MutexGuard<'a, T>;
@@ -102,7 +104,8 @@ mod threads {
 
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
             self.live.fetch_sub(1, Ordering::Relaxed);
-            // SAFETY: the caller returns the block with its original layout.
+            // SAFETY: Pool forwards Global's block unchanged, and the caller supplies
+            // a fitting layout and exclusive ownership of that live block.
             unsafe { Global.deallocate(ptr, layout) }
         }
     }

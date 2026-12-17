@@ -6,10 +6,11 @@
 //! | call | header | what it is for |
 //! |---|---|---|
 //! | `pthread_self`, `pthread_mach_thread_np` | pthread.h | a worker's own Mach thread port |
-//! | `mach_port_mod_refs(+1 send)` | mach/mach_port.h | a reference on that port, so its name is never reused for another thread while the slot holds it |
+//! | `mach_port_mod_refs(+1 send)`, `mach_port_deallocate` | mach/mach_port.h | retain a port name for the lifetime of the slot |
 //! | `pthread_get_stackaddr_np`, `pthread_get_stacksize_np` | pthread.h | its stack's exact range, the walk's bounds |
 //! | `thread_suspend`, `thread_resume` | mach/thread_act.h | stop the worker and let it go |
 //! | `thread_get_state(ARM_THREAD_STATE64)` | mach/thread_act.h | the stopped thread's `pc`, `fp` (x29), `sp` |
+//! | `mach_vm_read_overwrite` | mach/mach_vm.h | copy frame records without dereferencing untrusted frame pointers |
 //! | `_dyld_get_image_vmaddr_slide(0)` | mach-o/dyld.h | the main image's slide, the symbolizer's input |
 //!
 //! macOS opens no kernel sampler to a process for itself (no perf; kperf needs root), and a
@@ -18,11 +19,12 @@
 //!
 //! The rule between `thread_suspend` and `thread_resume`: no lock, no allocation, nothing but
 //! the slot's own ring (reserved before). The stopped worker may hold the allocator's lock or
-//! any other; [`sample`] calls only `thread_get_state`, the pure walk and the ring's `offer`.
+//! any other. Use only direct Mach calls and the slot while stopped.
 
-use core::ffi::c_void;
-
-use crate::sample::{Regs, SamplePlant, Slot, take};
+use crate::{
+    posix::thread::{_dyld_get_image_vmaddr_slide, mach_task_self, pthread_mach_thread_np, pthread_self, this_thread_stack},
+    sample::{Regs, SamplePlant, Slot, Stack, take_records},
+};
 
 /// A Mach `kern_return_t` other than `KERN_SUCCESS`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,21 +49,12 @@ const STATE_COUNT: u32 = (size_of::<RawState>() / size_of::<u32>()) as u32;
 const _: () = assert!(STATE_COUNT == 68);
 /// `MACH_PORT_RIGHT_SEND` (mach/port.h).
 const MACH_PORT_RIGHT_SEND: u32 = 0;
+/// `KERN_FAILURE` (mach/kern_return.h) for a successful call with an incomplete answer.
+const KERN_FAILURE: i32 = 5;
 
+// SAFETY: mach/mach_port.h and mach/thread_act.h use 32-bit names, flavors,
+// word counts and return codes. The state parameter points to natural_t words.
 unsafe extern "C" {
-    static mach_task_self_: u32;
-    #[blaze::noalloc(trusted = "libSystem C query")]
-    #[blaze::nopanic(trusted = "libSystem C query")]
-    fn pthread_self() -> *mut c_void;
-    #[blaze::noalloc(trusted = "libSystem C query")]
-    #[blaze::nopanic(trusted = "libSystem C query")]
-    fn pthread_mach_thread_np(thread: *mut c_void) -> u32;
-    #[blaze::noalloc(trusted = "libSystem C query")]
-    #[blaze::nopanic(trusted = "libSystem C query")]
-    fn pthread_get_stackaddr_np(thread: *mut c_void) -> *mut c_void;
-    #[blaze::noalloc(trusted = "libSystem C query")]
-    #[blaze::nopanic(trusted = "libSystem C query")]
-    fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
     #[blaze::noalloc(trusted = "Mach C syscall")]
     #[blaze::nopanic(trusted = "Mach C syscall")]
     fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
@@ -74,13 +67,20 @@ unsafe extern "C" {
     #[blaze::noalloc(trusted = "Mach C syscall")]
     #[blaze::nopanic(trusted = "Mach C syscall")]
     fn thread_get_state(target: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
-    #[blaze::noalloc(trusted = "libSystem dyld query")]
-    #[blaze::nopanic(trusted = "libSystem dyld query")]
-    fn _dyld_get_image_vmaddr_slide(image: u32) -> isize;
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.entered() {
+            // SAFETY: only a successful record_stack owns the +1 from enter.
+            // Exclusive drop excludes samplers. Deallocate also handles a dead name.
+            let _ = unsafe { crate::macos_proc::mach_port_deallocate(mach_task_self(), self.marks().thread) };
+        }
+    }
 }
 
 /// The calling thread enters `slot`: its port (with one more send reference, held until the
-/// process exits, so the port's name stays this thread's: a dead thread's name is a dead name
+/// slot drops, so the port's name stays this thread's: a dead thread's name is a dead name
 /// that `thread_suspend` refuses, never another thread) and its stack's exact top. `false`
 /// when the slot was entered already.
 #[blaze::noalloc]
@@ -89,26 +89,22 @@ pub fn enter(slot: &Slot) -> Result<bool, Kern> {
     if slot.entered() {
         return Ok(false);
     }
-    // SAFETY: `pthread_self` has no precondition and returns the calling thread, alive.
-    let me = unsafe { pthread_self() };
-    // SAFETY: `me` is the calling thread; its port name is valid while it lives.
-    let port = unsafe { pthread_mach_thread_np(me) };
-    // SAFETY: `mach_task_self_` is libSystem's, set before `main`; the port is this task's.
-    let said = unsafe { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, 1) };
+    let stack = this_thread_stack().map_err(|_| Kern(KERN_FAILURE))?;
+    // SAFETY: pthread_self identifies the calling thread, alive for the query.
+    let port = unsafe { pthread_mach_thread_np(pthread_self()) };
+    let task = mach_task_self();
+    // SAFETY: pthread lends this task's thread send right. Retain one user reference.
+    let said = unsafe { mach_port_mod_refs(task, port, MACH_PORT_RIGHT_SEND, 1) };
     if said != 0 {
         return Err(Kern(said));
     }
-    // SAFETY: as above: the top of the calling thread's stack (it grows down from there).
-    let top = unsafe { pthread_get_stackaddr_np(me) } as u64;
-    // SAFETY: as above: its size.
-    let size = unsafe { pthread_get_stacksize_np(me) } as u64;
-    if slot.record_stack(port, top.saturating_sub(size), top) {
+    if slot.record_stack(port, stack.low as u64, stack.high as u64) {
         return Ok(true);
     }
     // Another thread claimed the slot after our first check. Only its reference
     // must outlive registration. Our thread and its port are still live here.
     // SAFETY: undo exactly the successful +1 above, on the same send right.
-    let released = unsafe { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, -1) };
+    let released = unsafe { mach_port_mod_refs(task, port, MACH_PORT_RIGHT_SEND, -1) };
     if released == 0 { Ok(false) } else { Err(Kern(released)) }
 }
 
@@ -139,12 +135,14 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
     }
     let port = slot.marks().thread;
     let (low, high) = slot.stack();
-    // SAFETY: as in `enter`: the calling thread's own port. A thread never suspends itself.
+    // SAFETY: pthread_self identifies the live calling thread for this query.
     if port == unsafe { pthread_mach_thread_np(pthread_self()) } {
         return Ok(Taken::Skipped);
     }
-    // SAFETY: `port` names a thread of this task by a send right `enter` added (never another
-    // thread's name); a thread that has exited makes this fail, and nothing below runs.
+    // Resolve before suspension: the worker may be holding dyld's lock.
+    let _ = crate::macos::cold::mach_vm_read_overwrite();
+    // SAFETY: entered() acquired the send reference published by enter. The
+    // slot borrow keeps its name reserved even if the worker has since exited.
     let said = unsafe { thread_suspend(port) };
     if said != 0 {
         return Err(Kern(said));
@@ -156,26 +154,16 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
     // thread is suspended, so the state is the instant it stopped at.
     let got = unsafe { thread_get_state(port, ARM_THREAD_STATE64, (&raw mut state).cast(), &mut count) };
     let mut taken = Taken::Skipped;
-    if got == 0 {
-        // The walk's bounds: the thread's own stack, from its sp (nothing below it is in use).
-        let sp = state.sp.max(low);
-        let inside = state.sp >= low && state.sp < high;
+    if got == 0 && count == STATE_COUNT {
+        // On an alternate stack keep just the PC. Even an aligned, in-range FP
+        // need not name initialized Rust memory. Let Mach copy each whole record
+        // and let the walker record Stop::Bounds on a failed or short copy.
+        let fp = if state.sp >= low && state.sp < high { state.fp } else { 0 };
+        let regs = Regs { pc: state.pc, fp, sp: state.sp };
         let wrote = slot.write(|ring, marks| {
-            let regs = Regs { pc: state.pc, fp: state.fp, sp };
-            let read = |at: u64| -> u64 {
-                // SAFETY: `walk` asks only for 8-byte words of records inside `[sp, high)`
-                // (`Stack::holds_record`), which is inside the suspended thread's stack as
-                // pthread recorded it: mapped, in use above its sp, 8-aligned (records are
-                // 16-aligned), and not written while the thread is stopped. Volatile: the
-                // compiler may not assume the memory unchanged between samples.
-                unsafe { core::ptr::with_exposed_provenance::<u64>(at as usize).read_volatile() }
-            };
-            if inside {
-                take(ring, marks.parked, regs, high, marks.span, tick, read, SamplePlant::None);
-            } else {
-                // An sp outside the recorded stack (a signal stack): the pc alone.
-                take(ring, marks.parked, Regs { pc: state.pc, fp: 0, sp }, high, marks.span, tick, |_| 0, SamplePlant::None);
-            }
+            let stack = Stack { low: state.sp, high };
+            let read = |addr| crate::backtrace::read_frame(stack, addr);
+            take_records(ring, marks.parked, regs, high, marks.span, tick, read, SamplePlant::None);
         });
         if wrote {
             taken = Taken::Sampled;
@@ -183,11 +171,14 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
     }
     // SAFETY: suspended above, not yet resumed: one suspend, one resume.
     let resumed = unsafe { thread_resume(port) };
+    if resumed != 0 {
+        return Err(Kern(resumed));
+    }
     if got != 0 {
         return Err(Kern(got));
     }
-    if resumed != 0 {
-        return Err(Kern(resumed));
+    if count != STATE_COUNT {
+        return Err(Kern(KERN_FAILURE));
     }
     Ok(taken)
 }
@@ -201,7 +192,7 @@ pub fn main_image_slide() -> u64 {
     unsafe { _dyld_get_image_vmaddr_slide(0) as i64 as u64 }
 }
 
-/// Every symbol this file declares, for the test.
+/// Every symbol this sampler uses, for the test.
 pub const SAMPLE_SYMBOLS: &[&core::ffi::CStr] = &[
     c"mach_task_self_",
     c"pthread_self",
@@ -209,6 +200,8 @@ pub const SAMPLE_SYMBOLS: &[&core::ffi::CStr] = &[
     c"pthread_get_stackaddr_np",
     c"pthread_get_stacksize_np",
     c"mach_port_mod_refs",
+    c"mach_port_deallocate",
+    c"mach_vm_read_overwrite",
     c"thread_suspend",
     c"thread_resume",
     c"thread_get_state",
@@ -219,8 +212,8 @@ pub const SAMPLE_SYMBOLS: &[&core::ffi::CStr] = &[
 mod tests {
     use crate::sample::Slot;
 
+    // SAFETY: mach/mach_port.h uses natural_t (u32) for names, right and user references.
     unsafe extern "C" {
-        fn dlsym(handle: *mut core::ffi::c_void, name: *const core::ffi::c_char) -> *mut core::ffi::c_void;
         fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
     }
 
@@ -231,9 +224,10 @@ mod tests {
         let port = slot.marks().thread;
         let refs = || {
             let mut count = 0;
-            // SAFETY: enter retained this thread's port and count is a live output.
+            // SAFETY: pthread keeps the current thread's port live even after slot
+            // drop. The call writes one natural_t into the exclusive count local.
             let status = unsafe {
-                mach_port_get_refs(super::mach_task_self_, port, super::MACH_PORT_RIGHT_SEND, &raw mut count)
+                mach_port_get_refs(super::mach_task_self(), port, super::MACH_PORT_RIGHT_SEND, &raw mut count)
             };
             assert_eq!(status, 0);
             count
@@ -241,16 +235,14 @@ mod tests {
         let before = refs();
         assert_eq!(super::enter(&slot), Ok(false));
         assert_eq!(refs(), before);
+        drop(slot);
+        assert_eq!(refs() + 1, before);
     }
-
-    /// `RTLD_DEFAULT` on macOS.
-    const DEFAULT: *mut core::ffi::c_void = -2isize as *mut core::ffi::c_void;
 
     #[test]
     fn every_sample_symbol_exists() {
         for name in super::SAMPLE_SYMBOLS {
-            // SAFETY: `RTLD_DEFAULT` searches every loaded image; `name` is NUL-terminated.
-            let at = unsafe { dlsym(DEFAULT, name.as_ptr()) };
+            let at = crate::macos::cold::lookup(name);
             assert!(!at.is_null(), "{name:?}, which bstd's sampler stops workers with, is gone from this macOS");
         }
     }
@@ -258,11 +250,12 @@ mod tests {
     #[test]
     fn a_worker_is_sampled_from_another_thread() {
         let slot = std::boxed::Box::new(Slot::new());
-        let slot: &'static Slot = std::boxed::Box::leak(slot);
+        let slot = std::sync::Arc::<Slot>::from(slot);
+        let worker_slot = slot.clone();
         let stop = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let worker = std::thread::spawn(move || {
-            assert_eq!(super::enter(slot), Ok(true));
+            assert_eq!(super::enter(&worker_slot), Ok(true));
             let mut n = 0u64;
             while !stop2.load(core::sync::atomic::Ordering::Relaxed) {
                 n = n.wrapping_mul(31).wrapping_add(1);
@@ -271,7 +264,7 @@ mod tests {
         });
         let mut sampled = 0;
         for tick in 0..2000u64 {
-            if super::sample(slot, tick) == Ok(super::Taken::Sampled) {
+            if super::sample(&slot, tick) == Ok(super::Taken::Sampled) {
                 sampled += 1;
             }
             if sampled >= 20 {

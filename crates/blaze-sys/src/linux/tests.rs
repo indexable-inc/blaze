@@ -428,7 +428,7 @@ fn a_file_is_written_read_renamed_and_removed() {
     // libc reads the same bytes through the same descriptor.
     let mut libcs = [0u8; 32];
     // SAFETY: a live buffer of the length passed.
-    let n = unsafe { libc::pread(file.fd().raw(), libcs.as_mut_ptr().cast(), 32, 0) };
+    let n = unsafe { libc::pread(file.fd().raw(), libcs.as_mut_ptr().cast(), libcs.len(), 0) };
     assert_eq!((n, &libcs[..13]), (13, &back[..13]));
     assert_eq!(fsync(file.fd()), Ok(()));
     assert_eq!(fdatasync(file.fd()), Ok(()));
@@ -456,9 +456,13 @@ fn a_file_is_written_read_renamed_and_removed() {
         openat(scratch.fd(), Path::new(c"a"), CREATE | OpenFlags::EXCLUSIVE, 0o644).map(|_| ()),
         Err(Errno::Exist)
     );
-    // SAFETY: a live NUL-terminated path.
-    assert_eq!(unsafe { libc::openat(scratch.fd().raw(), c"a".as_ptr(), libc::O_CREAT | libc::O_EXCL, 0o644) }, -1);
-    assert_eq!(libc_errno(), Errno::Exist);
+    // SAFETY: a live NUL-terminated path and the mode_t required by O_CREAT. Any successful
+    // open returns an unowned descriptor, transferred immediately to OwnedFd.
+    let result = unsafe {
+        let fd = libc::openat(scratch.fd().raw(), c"a".as_ptr(), libc::O_CREAT | libc::O_EXCL, 0o644 as libc::mode_t);
+        if fd < 0 { Err(libc_errno()) } else { Ok(OwnedFd::from_raw(fd)) }
+    };
+    assert_eq!(result.unwrap_err(), Errno::Exist);
 
     assert_eq!(mkdirat(scratch.fd(), Path::new(c"d"), 0o755), Ok(()));
     assert_eq!(mkdirat(scratch.fd(), Path::new(c"d"), 0o755), Err(Errno::Exist));
@@ -596,24 +600,25 @@ fn a_clone_shares_or_is_refused() {
 
 #[test]
 fn memory_is_mapped_protected_advised_and_unmapped() {
-    const LEN: usize = 4 * 4096;
-    // SAFETY: an anonymous private mapping at an address the kernel picks; the test owns it
-    // and makes no reference that outlives a call below.
+    let page = crate::facts::Aux::from_proc().unwrap().page_size();
+    let len = page.checked_mul(4).unwrap();
+    // SAFETY: four private anonymous pages at a kernel-chosen address. Only raw accesses,
+    // within writable pages, and no access after the one successful unmap.
     unsafe {
-        let at = mmap(None, LEN, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
+        let at = mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
             .unwrap();
-        assert_eq!(at.as_ptr() as usize % 4096, 0);
-        at.as_ptr().write_bytes(0xab, LEN);
-        assert_eq!(madvise(at, 4096, Advice::DontNeed), Ok(()));
+        assert_eq!(at.as_ptr() as usize % page, 0);
+        at.as_ptr().write_bytes(0xab, len);
+        assert_eq!(madvise(at, page, Advice::DontNeed), Ok(()));
         assert_eq!(at.as_ptr().read(), 0, "a page given back reads as zero");
-        assert_eq!(at.as_ptr().add(4096).read(), 0xab);
-        assert_eq!(mprotect(at, 4096, Prot::READ), Ok(()));
-        assert_eq!(mprotect(at, 4096, Prot::READ | Prot::WRITE), Ok(()));
-        assert_eq!(munmap(at, LEN), Ok(()));
+        assert_eq!(at.as_ptr().add(page).read(), 0xab);
+        assert_eq!(mprotect(at, page, Prot::READ), Ok(()));
+        assert_eq!(mprotect(at, page, Prot::READ | Prot::WRITE), Ok(()));
         // A length of 0 is refused, as libc's call is.
         assert_eq!(munmap(at, 0), Err(Errno::Inval));
         assert_eq!(libc::munmap(at.as_ptr().cast(), 0), -1);
         assert_eq!(libc_errno(), Errno::Inval);
+        assert_eq!(munmap(at, len), Ok(()));
     }
 }
 
@@ -734,9 +739,14 @@ fn a_child_by_clone3_is_waited_for_and_reaped() {
     };
     // SAFETY: the child calls only `exit_group`, which is async-signal-safe; `pidfd` is a
     // live `int` for the kernel to write.
-    let pid = match unsafe { clone3_process(&args) }.unwrap() {
-        Cloned::Child => exit_group(7),
-        Cloned::Parent(pid) => pid,
+    let pid = match unsafe { clone3_process(&args) } {
+        Ok(Cloned::Child) => exit_group(7),
+        Ok(Cloned::Parent(pid)) => pid,
+        Err(Errno::NoSys) => {
+            println!("clone3 unavailable on this kernel or under seccomp");
+            return;
+        }
+        Err(errno) => panic!("clone3 with CLONE_PIDFD failed: {errno}"),
     };
     assert!(pid > 0 && pidfd >= 0);
     // SAFETY: the kernel returned the pidfd to this call alone.
@@ -761,17 +771,17 @@ fn a_child_by_clone3_is_waited_for_and_reaped() {
 /// decodes it.
 #[test]
 fn a_killed_child_is_reaped_with_its_signal() {
-    let args = CloneArgs { exit_signal: libc::SIGCHLD as u64, ..CloneArgs::default() };
+    use super::slot::{StartProcess, Started};
     // SAFETY: the child only sleeps by a raw call and exits.
-    let pid = match unsafe { clone3_process(&args) }.unwrap() {
-        Cloned::Child => {
+    let pid = match unsafe { StartProcess::Clone.fork() }.unwrap() {
+        Started::Child => {
             _ = clock_nanosleep_until(
                 ClockId::Monotonic,
                 Timespec { sec: i64::MAX / 2, nsec: 0 },
             );
             exit_group(1)
         }
-        Cloned::Parent(pid) => pid,
+        Started::Parent { pid, .. } => pid,
     };
     assert_eq!(wait4_now(pid).map(|it| it.map(|_| ())), Ok(None), "a running child is not reaped");
     assert_eq!(kill(pid, libc::SIGKILL as u32), Ok(()));
@@ -840,15 +850,28 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
     assert_eq!(libcs_has, 1);
     rt_sigprocmask(MaskHow::Set, before).unwrap();
 
-    assert_eq!(rt_sigaction(usr1, Disposition::Ignore), Ok(()));
-    // SAFETY: a zeroed `sigaction` is valid, and the call fills it.
-    let handler = unsafe {
-        let mut old: libc::sigaction = core::mem::zeroed();
-        assert_eq!(libc::sigaction(libc::SIGUSR1, core::ptr::null(), &mut old), 0);
-        old.sa_sigaction
-    };
-    assert_eq!(handler, libc::SIG_IGN);
-    assert_eq!(rt_sigaction(usr1, Disposition::Default), Ok(()));
+    // Signal dispositions belong to the entire process. Leave the runner's handlers intact.
+    let status = in_fresh_child(|| {
+        if rt_sigaction(usr1, Disposition::Ignore).is_err() {
+            return 1;
+        }
+        // SAFETY: sigaction is async-signal-safe. Null requests a query into a writable
+        // integer/pointer record, and the handler is inspected only on success.
+        unsafe {
+            let mut old: libc::sigaction = core::mem::zeroed();
+            if libc::sigaction(libc::SIGUSR1, core::ptr::null(), &mut old) != 0 {
+                return 2;
+            }
+            if old.sa_sigaction != libc::SIG_IGN {
+                return 3;
+            }
+        }
+        if rt_sigaction(usr1, Disposition::Default).is_err() {
+            return 4;
+        }
+        0
+    });
+    assert_eq!(status, 0, "SIGUSR1 disposition check {status} failed");
     assert_eq!(rt_sigaction(libc::SIGKILL as u32, Disposition::Ignore), Err(Errno::Inval));
 }
 
@@ -857,8 +880,9 @@ fn a_thread_is_named() {
     std::thread::spawn(|| {
         assert_eq!(prctl(Prctl::Name(c"blaze-sys-test")), Ok(()));
         let mut name = [0u8; 16];
-        // SAFETY: `PR_GET_NAME` writes up to 16 bytes into a live buffer.
-        assert_eq!(unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr()) }, 0);
+        // SAFETY: PR_GET_NAME writes at most 16 bytes. Supply all four unsigned long slots.
+        let result = unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr() as usize, 0usize, 0usize, 0usize) };
+        assert_eq!(result, 0);
         assert_eq!(&name[..15], b"blaze-sys-test\0");
         assert_eq!(super::thread_name().map(|ours| ours == name), Ok(true));
     })
@@ -890,32 +914,20 @@ fn io_uring_setup_refused_by_a_filter_is_the_typed_errno() {
     /// Runs `io_uring_setup` in a child, under the filter or not: 0 for a ring, else the
     /// errno's number (as the exit status, which holds 0 to 255).
     fn in_child(filtered: bool) -> i32 {
-        let args = CloneArgs { exit_signal: libc::SIGCHLD as u64, ..CloneArgs::default() };
-        // SAFETY: the child makes raw calls only and exits.
-        let pid = match unsafe { clone3_process(&args) }.unwrap() {
-            Cloned::Child => {
-                if filtered {
-                    let installed = prctl(Prctl::NoNewPrivs)
-                        .and_then(|()| seccomp_filter(&refuse_io_uring(), SeccompFlags::NONE));
-                    if installed.is_err() {
-                        exit_group(250);
-                    }
-                }
-                let mut params = UringParams::default();
-                match io_uring_setup(4, &mut params) {
-                    Ok(_ring) => exit_group(0),
-                    Err(errno) => exit_group(i32::from(errno.raw()).min(249)),
+        in_fresh_child(|| {
+            if filtered {
+                let installed = prctl(Prctl::NoNewPrivs)
+                    .and_then(|()| seccomp_filter(&refuse_io_uring(), SeccompFlags::NONE));
+                if installed.is_err() {
+                    return 250;
                 }
             }
-            Cloned::Parent(pid) => pid,
-        };
-        let pidfd = pidfd_open(pid).unwrap();
-        let mut fds = [PollFd::new(pidfd.fd(), PollEvents::IN)];
-        assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), None), Ok(1));
-        match waitid(Children::Pid(pid), WaitOptions::EXITED | WaitOptions::NO_HANG).unwrap() {
-            Some(Waited { ended: Ended::Exited(status), .. }) => status,
-            other => panic!("the child of the io_uring test ended as {other:?}"),
-        }
+            let mut params = UringParams::default();
+            match io_uring_setup(4, &mut params) {
+                Ok(_ring) => 0,
+                Err(errno) => i32::from(errno.raw()).min(249),
+            }
+        })
     }
     assert_eq!(in_child(true), i32::from(Errno::NoSys.raw()), "the filter's answer, typed");
     let unfiltered = in_child(false);
@@ -942,7 +954,8 @@ fn a_ring_is_set_up_and_entered() {
         Err(other) => panic!("io_uring_setup: {other}"),
     };
     assert!(params.sq_entries >= 4 && params.cq_entries >= params.sq_entries);
-    // SAFETY: the ring holds no submission.
+    // SAFETY: no SQEs are pending. The wait borrows a live timeout and registration copies
+    // two empty (-1) slots from the local array before returning.
     unsafe {
         assert_eq!(io_uring_enter(ring.fd(), 0, 0, EnterFlags::NONE, None), Ok(0));
         let wait = EnterWait { left: Some(Timespec::from_duration(Duration::from_millis(20))), mask: None };
@@ -960,9 +973,9 @@ fn a_ring_is_set_up_and_entered() {
 #[test]
 fn the_meters_counters_are_this_threads() {
     let mine = getrusage(Who::Thread).unwrap();
-    // SAFETY: libc's oracle writes one `struct rusage` into the local given.
+    // SAFETY: Linux rusage contains only integer counters and integer time fields.
     let mut oracle: libc::rusage = unsafe { core::mem::zeroed() };
-    // SAFETY: as above.
+    // SAFETY: getrusage writes a single rusage to the exclusive local.
     assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut oracle) }, 0);
     // `rest` is `ru_ixrss` on: `ru_minflt` is its fourth.
     assert!(oracle.ru_minflt >= mine.rest[3], "the oracle reads after: its minor faults are no fewer");
@@ -1168,7 +1181,7 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
 
     let then = Timespec { sec: 1_000_000_000, nsec: 5 };
     assert_eq!(utimensat(scratch.fd(), Path::new(c"a"), FileTime::Keep, FileTime::At(then), AtFlags::NONE), Ok(()));
-    // SAFETY: as above.
+    // SAFETY: the descriptor is still live and stat is writable for this call.
     assert_eq!(unsafe { libc::fstat(file.fd().raw(), &mut stat) }, 0);
     assert_eq!((stat.st_mtime, stat.st_mtime_nsec), (1_000_000_000, 5));
     let late = Timespec { sec: 0, nsec: 1_000_000_000 };
@@ -1178,7 +1191,7 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
         "a second's nanoseconds"
     );
     assert_eq!(utimensat(file.fd(), Path::EMPTY, FileTime::Now, FileTime::Now, AtFlags::EMPTY_PATH), Ok(()));
-    // SAFETY: as above.
+    // SAFETY: the descriptor is still live and stat is writable for this call.
     assert_eq!(unsafe { libc::fstat(file.fd().raw(), &mut stat) }, 0);
     assert!(stat.st_mtime > 1_000_000_000, "now is after 2001");
 
@@ -1237,11 +1250,15 @@ fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
     let flags = FanInit::REPORT_FID | FanInit::CLOSE_ON_EXEC | FanInit::NONBLOCK;
     // SAFETY: the call takes numbers.
     let libcs = unsafe { libc::fanotify_init(flags.bits(), libc::O_RDONLY as u32) };
-    let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(libcs) };
+    let libcs = if libcs < 0 {
+        Err(libc_errno())
+    } else {
+        // SAFETY: successful fanotify_init transfers a new descriptor, also owned on mismatch.
+        Ok(unsafe { OwnedFd::from_raw(libcs) })
+    };
     match (fanotify_init(flags, OpenFlags::READ), libcs) {
         (Ok(group), Ok(theirs)) => {
-            // SAFETY: libc's descriptor, closed once.
-            unsafe { libc::close(theirs) };
+            close(theirs).unwrap();
             let scratch = Scratch::new("fanotify");
             let mask = FanMask::CREATE | FanMask::MODIFY | FanMask::ON_CHILD;
             assert_eq!(fanotify_mark(group.fd(), FanMark::ADD, mask, scratch.fd(), Path::EMPTY), Ok(()));
@@ -1351,8 +1368,9 @@ fn yield_group_signals_and_a_refused_exec() {
 /// for a directory is added (no process is confined: a test cannot undo it).
 #[test]
 fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
-    // SAFETY: a null attribute of size 0 with the version flag reads no memory.
-    let libcs = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, core::ptr::null::<u8>(), 0usize, 1u32) };
+    // SAFETY: VERSION with a null attribute and zero size reads no memory. Fill all six
+    // machine-word argument slots consumed by the libc syscall trampoline.
+    let libcs = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize) };
     let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(libcs as u32) };
     assert_eq!(landlock_abi(), libcs);
     let Ok(abi) = libcs else {
@@ -1426,36 +1444,36 @@ fn every_wait_many_form_answers_alike() {
 #[test]
 fn every_close_range_form_answers_alike() {
     use super::slot::CloseRange;
+    // A high descriptor number does not imply ownership. Use the child's private table so
+    // neither close_range nor the /proc walk can close another test's descriptors.
+    fn check(form: CloseRange) -> Result<(), Errno> {
+        let base = openat(CWD, Path::new(c"/dev/null"), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)?;
+        let kept = fdctl::dup_at_least(base.fd(), base.fd().raw(), true)?;
+        let above = fdctl::dup_at_least(kept.fd(), kept.fd().raw(), true)?;
+        let higher = fdctl::dup_at_least(above.fd(), above.fd().raw(), true)?;
+        let first = above.into_raw();
+        let last = higher.into_raw();
+        form.close_from(first as u32, &mut [0u8; 4096])?;
+        if fdctl::close_on_exec(base.fd())? && fdctl::close_on_exec(kept.fd())?
+            && fdctl::close_on_exec(Fd::new(first)) == Err(Errno::BadF)
+            && fdctl::close_on_exec(Fd::new(last)) == Err(Errno::BadF)
+        {
+            Ok(())
+        } else {
+            Err(Errno::Io)
+        }
+    }
     let facts = kernel_facts();
-    let mut buffer = [0u8; 4096];
     for form in CloseRange::ALL {
         if !form.available(&facts) {
             println!("{form:?}: not on this kernel");
             continue;
         }
-        // SAFETY: plain descriptor calls on a descriptor of this test.
-        let base = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        assert!(base >= 0);
-        // Numbers this test owns, under the common soft limit of 1024.
-        // SAFETY: as above.
-        let (kept, above, higher) = unsafe {
-            (
-                libc::fcntl(base, libc::F_DUPFD_CLOEXEC, 990),
-                libc::fcntl(base, libc::F_DUPFD_CLOEXEC, 1000),
-                libc::fcntl(base, libc::F_DUPFD_CLOEXEC, 1010),
-            )
-        };
-        assert!(kept >= 990 && kept < 1000 && above >= 1000 && higher > above, "{kept} {above} {higher}");
-        form.close_from(above as u32, &mut buffer).unwrap();
-        // SAFETY: `F_GETFD` reads a descriptor's flags and touches no memory.
-        let open = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
-        assert!(open(kept) && open(base), "{form:?}: closed one below the range");
-        assert!(!open(above) && !open(higher), "{form:?}: left one in the range");
-        // SAFETY: the test's own descriptors, closed once.
-        unsafe {
-            libc::close(kept);
-            libc::close(base);
-        }
+        let status = in_fresh_child(|| match check(form) {
+            Ok(()) => 0,
+            Err(errno) => i32::from(errno.raw()).min(255),
+        });
+        assert_eq!(status, 0, "{form:?}: child errno {status}");
     }
 }
 
@@ -1539,26 +1557,25 @@ fn every_open_beneath_form_answers_alike() {
 /// Every form of signalling reaches the child: 0 finds it, `SIGKILL` ends it.
 #[test]
 fn every_signal_form_answers_alike() {
-    use super::slot::Signal;
+    use super::slot::{Signal, StartProcess, Started};
     let facts = kernel_facts();
     for form in Signal::ALL {
         if !form.available(&facts) {
             println!("{form:?}: not on this kernel");
             continue;
         }
-        let args = CloneArgs { exit_signal: libc::SIGCHLD as u64, ..CloneArgs::default() };
         // SAFETY: the child only sleeps by a raw call and exits.
-        let pid = match unsafe { clone3_process(&args) }.unwrap() {
-            Cloned::Child => {
+        let (pid, pidfd) = match unsafe { StartProcess::Clone.fork() }.unwrap() {
+            Started::Child => {
                 _ = clock_nanosleep_until(ClockId::Monotonic, Timespec { sec: i64::MAX / 2, nsec: 0 });
                 exit_group(1)
             }
-            Cloned::Parent(pid) => pid,
+            Started::Parent { pid, pidfd } => (pid, pidfd),
         };
-        let pidfd = pidfd_open(pid).unwrap();
-        assert_eq!(form.send(pid, pidfd.fd(), 0), Ok(()), "{form:?}: is there");
+        let present = form.send(pid, pidfd.fd(), 0);
         assert_eq!(form.send(pid, pidfd.fd(), libc::SIGKILL as u32), Ok(()), "{form:?}: kill");
         let reaped = waitid(Children::Pidfd(pidfd.fd()), WaitOptions::EXITED);
+        assert_eq!(present, Ok(()), "{form:?}: is there");
         assert_eq!(reaped, Ok(Some(Waited { pid, ended: Ended::Signaled(libc::SIGKILL) })), "{form:?}");
     }
 }
@@ -1600,8 +1617,7 @@ fn every_resident_pages_form_answers_alike() {
     use core::num::NonZeroUsize;
     let facts = kernel_facts();
     let scratch = Scratch::new("slot-resident");
-    // SAFETY: `sysconf` reads a number.
-    let page = NonZeroUsize::new(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).unwrap();
+    let page = NonZeroUsize::new(crate::facts::Aux::from_proc().unwrap().page_size()).unwrap();
     let file = scratch_file(&scratch, "f", &vec![7u8; page.get() * 3]);
     let len = NonZeroUsize::new(page.get() * 3).unwrap();
     let mut held = [0u8; 3];
@@ -1630,16 +1646,15 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
     }
     match Seal::choose(&facts) {
         Ok(form) => {
-            // SAFETY: a new private anonymous page this test never unmaps but to see the seal.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            // SAFETY: as above.
+            let page = crate::facts::Aux::from_proc().unwrap().page_size();
+            // SAFETY: non-fixed, private anonymous page at a kernel-chosen address.
             let at = unsafe {
                 mmap(None, page, Prot::READ, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
             }
             .unwrap();
             // SAFETY: the page is this test's, and kept for the life of the process.
             assert_eq!(unsafe { form.seal(at, page) }, Ok(()));
-            // SAFETY: a sealed mapping refuses the unmap and stays.
+            // SAFETY: the page is exclusively owned and unused after this call, even on success.
             assert_eq!(unsafe { munmap(at, page) }, Err(Errno::Perm), "sealed");
         }
         Err(refused) => assert_eq!(refused, Refused { slot: Slot::Seal, fact: Fact::Mseal }),
@@ -1657,30 +1672,30 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
                 OpenFlags::READ_WRITE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::DIRECT,
                 0,
             );
-            // SAFETY: querying the host page size; no memory touched.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
             let len = slot.min() as usize;
-            let map_len = len.next_multiple_of(page);
-            // SAFETY: a private anonymous page-aligned buffer, filled and unmapped below.
+            // SAFETY: kernel-chosen, anonymous and page-aligned. MAP_SHARED avoids private
+            // COW pages during O_DIRECT if another test forks. No child accesses this buffer.
             let buf_ptr = unsafe {
-                mmap(None, map_len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
+                mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::SHARED | MapFlags::ANONYMOUS, None, 0)
             }
             .unwrap();
-            // SAFETY: `buf_ptr` points to `map_len >= len` freshly mapped writable bytes.
+            // SAFETY: the sole view of len zero-filled writable bytes, u32-sized on Linux64.
             let unit = unsafe { core::slice::from_raw_parts_mut(buf_ptr.as_ptr(), len) };
             unit.fill(1u8);
-            match direct {
-                Ok(direct_fd) => match slot.write(direct_fd.fd(), unit, 0) {
-                    Ok(n) => assert_eq!(n, unit.len()),
+            let result = direct.map(|fd| slot.write(fd.fd(), unit, 0));
+            let unaligned = slot.write(file.fd(), unit, 1);
+            // SAFETY: both synchronous writes returned and the sole slice borrow has ended.
+            unsafe { munmap(buf_ptr, len) }.unwrap();
+            match result {
+                Ok(written) => match written {
+                    Ok(n) => assert_eq!(n, len),
                     Err(Errno::OpNotSupp) => println!("atomic write: refused EOPNOTSUPP on this filesystem"),
                     other => panic!("atomic write on O_DIRECT fd: {other:?}"),
                 },
                 Err(Errno::Inval | Errno::OpNotSupp) => println!("atomic write: O_DIRECT refused on this filesystem"),
                 Err(errno) => panic!("opening O_DIRECT fd: {errno:?}"),
             }
-            assert_eq!(slot.write(file.fd(), unit, 1), Err(Errno::Inval), "unaligned");
-            // SAFETY: unmaps the private anonymous buffer mapped above.
-            unsafe { munmap(buf_ptr, map_len) }.unwrap();
+            assert_eq!(unaligned, Err(Errno::Inval), "unaligned");
         }
         Err(refused) => println!("{refused}"),
     }
@@ -1689,19 +1704,39 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
 // ---------------------------------------------------------------------------------------------
 // The wait slot, the ring futex fact and denied facts (D185).
 
-/// Runs `body` in a fresh `clone3` child (one thread, its own copy of memory: no private
+/// Runs `body` in a fresh `clone` child (one thread, its own copy of memory: no private
 /// futex hash yet) and answers its exit status, waited for under a minute's bound.
-fn in_fresh_child(body: fn() -> i32) -> i32 {
-    let args = CloneArgs { exit_signal: libc::SIGCHLD as u64, ..CloneArgs::default() };
-    // SAFETY: the child makes raw calls only and exits.
-    let pid = match unsafe { clone3_process(&args) }.unwrap() {
-        Cloned::Child => exit_group(body()),
-        Cloned::Parent(pid) => pid,
+fn in_fresh_child(body: impl FnOnce() -> i32) -> i32 {
+    use super::slot::{StartProcess, Started};
+    // SAFETY: all callers use only stack data, raw calls and async-signal-safe sigaction.
+    // The child exits directly, without running parent destructors.
+    let (pid, pidfd) = match unsafe { StartProcess::Clone.fork() }.unwrap() {
+        Started::Child => exit_group(body()),
+        Started::Parent { pid, pidfd } => (pid, pidfd),
     };
-    let pidfd = pidfd_open(pid).unwrap();
     let mut fds = [PollFd::new(pidfd.fd(), PollEvents::IN)];
-    assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), None), Ok(1), "the child ended");
-    match waitid(Children::Pid(pid), WaitOptions::EXITED | WaitOptions::NO_HANG).unwrap() {
+    let deadline = monotonic() + Duration::from_secs(60);
+    let ready = loop {
+        let left = deadline.saturating_sub(monotonic());
+        match ppoll(&mut fds, Some(Timespec::from_duration(left)), None) {
+            Err(Errno::Intr) if !left.is_zero() => {}
+            result => break result,
+        }
+    };
+    if ready != Ok(1) {
+        match pidfd_send_signal(pidfd.fd(), libc::SIGKILL as u32) {
+            Ok(()) | Err(Errno::Srch) => {}
+            Err(errno) => panic!("child poll {ready:?}, kill failed: {errno}"),
+        }
+    }
+    let ended = loop {
+        match waitid(Children::Pid(pid), WaitOptions::EXITED) {
+            Err(Errno::Intr) => {}
+            result => break result,
+        }
+    };
+    assert_eq!(ready, Ok(1), "the child ended before the deadline");
+    match ended.unwrap() {
         Some(Waited { ended: Ended::Exited(status), .. }) => status,
         other => panic!("the child ended as {other:?}"),
     }

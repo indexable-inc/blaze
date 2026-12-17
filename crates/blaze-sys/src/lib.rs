@@ -93,6 +93,7 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("hv_pure.rs"),
     include_bytes!("hv_guest_ram.rs"),
     include_bytes!("hv_macos.rs"),
+    include_bytes!("power.rs"),
     include_bytes!("hv_linux_kvm.rs"),
     include_bytes!("hv_windows_whpx.rs"),
 ];
@@ -165,7 +166,7 @@ pub mod seatbelt;
 pub mod sample;
 
 /// The calling thread's return addresses by its frame-pointer chain, the sampler's walk into
-/// the caller's slice: no allocation, no system call.
+/// the caller's slice using allocation-free kernel snapshots.
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod backtrace;
 

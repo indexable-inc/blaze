@@ -17,6 +17,7 @@ impl OwnedFd {
     /// `raw` is an open descriptor nothing else owns.
     #[blaze::noalloc]
     #[blaze::nopanic]
+    // SAFETY: the caller transfers sole ownership. Drop consumes it in one close.
     pub const unsafe fn from_raw(raw: i32) -> OwnedFd {
         OwnedFd(raw)
     }
@@ -58,8 +59,8 @@ pub(super) const fn arg(fd: Fd) -> usize {
 #[blaze::nopanic]
 pub(super) fn owned(result: usize) -> Result<OwnedFd, Errno> {
     let raw = raw::check(result)?;
-    // SAFETY: the kernel returned a new descriptor to this call alone.
-    Ok(unsafe { OwnedFd::from_raw(raw as i32) })
+    // Success transfers a fresh Linux int descriptor.
+    Ok(OwnedFd(raw as i32))
 }
 
 /// `AT_FDCWD`: paths are resolved from the process's current directory. For blaze-core's
@@ -217,7 +218,7 @@ pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pread(fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
-    // SAFETY: as `read`.
+    // SAFETY: the kernel writes at most the length of this exclusive slice during pread.
     raw::check(unsafe {
         raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
     })
@@ -282,7 +283,7 @@ mod write_from_address_tests {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pwrite(fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
-    // SAFETY: as `write`.
+    // SAFETY: the kernel reads at most the length of this live slice during pwrite.
     raw::check(unsafe {
         raw::syscall4(nr::PWRITE64, arg(fd), bytes.as_ptr() as usize, bytes.len(), at as usize)
     })
@@ -556,11 +557,16 @@ impl FileHandle {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(FileHandle, i32), Errno> {
+    // AtFlags::from_bits can carry AT_HANDLE_MNT_ID_UNIQUE, which makes the
+    // kernel write eight bytes into the four-byte mount id. Admit only our ABI.
+    if flags.bits() & !(AtFlags::FOLLOW.bits() | AtFlags::EMPTY_PATH.bits()) != 0 {
+        return Err(Errno::Inval);
+    }
     let mut handle = FileHandle::EMPTY;
     let mut mount_id: i32 = 0;
-    // SAFETY: `path` is a live NUL-terminated string the kernel reads; `handle` is a live
-    // `file_handle` whose `handle_bytes` says the room after its header (all of `f_handle`),
-    // which the kernel writes at most; `mount_id` a live `int` it writes; it keeps none.
+    // SAFETY: the admitted flags select a four-byte mount id. EMPTY advertises
+    // exactly the writable array capacity. Both outputs and the NUL-terminated
+    // path remain live for the call and the kernel retains no pointers.
     raw::check(unsafe {
         raw::syscall5(
             nr::NAME_TO_HANDLE_AT,
@@ -584,9 +590,11 @@ pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(Fil
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Result<OwnedFd, Errno> {
-    // SAFETY: `handle` is a live `file_handle` of `handle_bytes` bytes after its header
-    // (`FileHandle::new` and `name_to_handle_at` keep it in the array), which the kernel only
-    // reads and does not keep; the result is a new descriptor.
+    if handle.handle_bytes as usize > handle.f_handle.len() {
+        return Err(Errno::Overflow);
+    }
+    // SAFETY: the checked count fits the initialized array after the C header.
+    // The kernel only reads the handle during the call and returns a fresh fd.
     owned(unsafe {
         raw::syscall3(nr::OPEN_BY_HANDLE_AT, arg(mount), core::ptr::from_ref(handle) as usize, flags.bits() as usize)
     })
@@ -596,6 +604,14 @@ pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Re
 mod file_handle_tests {
     use super::{AtFlags, CWD, FileHandle, MAX_HANDLE_SZ, OpenFlags, name_to_handle_at, open_by_handle_at};
     use crate::{Errno, Path};
+
+    #[test]
+    fn file_handle_syscalls_check_buffer_sizes() {
+        assert_eq!(name_to_handle_at(CWD, Path::EMPTY, AtFlags::from_bits(u32::MAX)), Err(Errno::Inval));
+        let mut oversized = FileHandle::EMPTY;
+        oversized.handle_bytes += 1;
+        assert_eq!(open_by_handle_at(CWD, &oversized, OpenFlags::PATH).unwrap_err(), Errno::Overflow);
+    }
 
     /// The struct is libc's `file_handle` with its array given room, `MAX_HANDLE_SZ` is
     /// libc's, and a directory's handle opens again where this process may (or is refused
@@ -942,10 +958,11 @@ impl<'a> Iterator for Entries<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getdents64(fd: Fd, into: &mut [u8]) -> Result<Entries<'_>, Errno> {
-    // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes whole records
-    // into, at most that many bytes.
+    // Linux takes an unsigned int count and rejects counts above INT_MAX.
+    let count = into.len().min(i32::MAX as usize);
+    // SAFETY: count fits the exclusive buffer and the kernel retains no pointer.
     let filled = raw::check(unsafe {
-        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr() as usize, into.len())
+        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr() as usize, count)
     })?;
     Ok(Entries::from_buffer(into.get(..filled).ok_or(Errno::Overflow)?))
 }
@@ -959,17 +976,15 @@ const FICLONERANGE: usize = 0x4020_940d;
 const TCGETS: usize = 0x5401;
 /// `TIOCGWINSZ` (asm-generic/ioctls.h): a terminal's size.
 const TIOCGWINSZ: usize = 0x5413;
-/// `struct termios` (asm-generic/termbits.h) is 60 bytes on every Linux target; read whole and
-/// dropped.
-const TERMIOS: usize = 60;
 
 /// Whether `fd` is a terminal: `ioctl(TCGETS)` succeeds on one only (glibc's `isatty`). Used
 /// by `bstd::out::Out::is_terminal`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn is_terminal(fd: Fd) -> bool {
-    let mut termios = [0u8; TERMIOS];
-    // SAFETY: TCGETS writes one `struct termios`, `TERMIOS` bytes, into the buffer given.
+    let mut termios = [0u32; 9];
+    // SAFETY: on x86-64 and AArch64 TCGETS writes four u32 flags, a line
+    // byte and 19 control bytes. This aligned 36-byte output lives through ioctl.
     raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TCGETS, termios.as_mut_ptr() as usize) }).is_ok()
 }
 
@@ -1047,8 +1062,8 @@ pub fn pipe2(flags: PipeFlags) -> Result<(OwnedFd, OwnedFd), Errno> {
     // SAFETY: `ends` is two live `int`s the kernel writes.
     raw::check(unsafe { raw::syscall2(nr::PIPE2, ends.as_mut_ptr() as usize, flags.bits() as usize) })?;
     let [read, write] = ends;
-    // SAFETY: the kernel returned two new descriptors to this call alone.
-    Ok(unsafe { (OwnedFd::from_raw(read), OwnedFd::from_raw(write)) })
+    // Successful pipe2 transfers two distinct fresh descriptors.
+    Ok((OwnedFd(read), OwnedFd(write)))
 }
 
 flag_set! {
@@ -1137,14 +1152,15 @@ pub fn symlinkat(target: Path<'_>, dir: Fd, link: Path<'_>) -> Result<(), Errno>
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn readlinkat<'a>(dir: Fd, path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errno> {
-    // SAFETY: `path` is a live NUL-terminated string the kernel reads; `into` is live memory of
-    // `into.len()` bytes it writes at most that many bytes of; it keeps neither.
+    let count = into.len().min(i32::MAX as usize);
+    // SAFETY: the NUL-terminated path and exclusive buffer live through the
+    // call. The signed int count fits both the ABI and the buffer.
     let len = raw::check(unsafe {
-        raw::syscall4(nr::READLINKAT, arg(dir), path.as_ptr() as usize, into.as_mut_ptr() as usize, into.len())
+        raw::syscall4(nr::READLINKAT, arg(dir), path.as_ptr() as usize, into.as_mut_ptr() as usize, count)
     })?;
     // The buffer, lent back for as long as the caller lent it.
     let into: &'a [u8] = into;
-    if len >= into.len() {
+    if len >= count {
         return Err(Errno::NameTooLong);
     }
     into.get(..len).ok_or(Errno::NameTooLong)

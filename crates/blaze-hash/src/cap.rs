@@ -21,7 +21,7 @@ use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem::{self, DropGuard, size_of},
-    ptr::{self, NonNull},
+    ptr::NonNull,
     slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -88,23 +88,21 @@ const _: () = assert!(size_of::<Set<u64>>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Option<Set<u64>>>() == 24);
 
-// SAFETY: `Map` uniquely owns its entries and hasher and holds no allocator handle; `&Map` exposes
-// only `&K`, `&V`, and `&S`.
+// SAFETY: ownership of the slab, its Send entries and the Send hasher transfers together.
 unsafe impl<K: Send, V: Send, S: Send> Send for Map<K, V, S> {}
-// SAFETY: as above.
+// SAFETY: shared access reads control words and shares only Sync keys, values and hasher.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for Map<K, V, S> {}
-
-// SAFETY: `Set` delegates uniquely to `Map<T, (), S>`.
-unsafe impl<T: Send, S: Send> Send for Set<T, S> {}
-// SAFETY: as above.
-unsafe impl<T: Sync, S: Sync> Sync for Set<T, S> {}
 
 /// # Safety
 /// `ctrl` points to a raw allocation for `groups` groups of `T`, or is dangling for zero groups.
 #[inline]
 pub(crate) unsafe fn slots_of<T>(ctrl: NonNull<u64>, groups: usize) -> NonNull<T> {
+    if groups == 0 {
+        return NonNull::dangling();
+    }
     let offset = (groups * size_of::<u64>()).next_multiple_of(mem::align_of::<T>());
-    // SAFETY: this is the offset of the slots in raw::layout::<T>(groups).
+    // SAFETY: raw::layout checked the padded control span and aligned the slab for T.
+    // For ZSTs the offset may point one past the allocation.
     unsafe { ctrl.cast::<u8>().add(offset).cast() }
 }
 
@@ -120,11 +118,9 @@ pub(crate) unsafe fn drop_live_entries<K, V>(ctrl: NonNull<u64>, groups: usize, 
     }
     // SAFETY: the caller guarantees the layout of this slab.
     let slots = unsafe { slots_of::<(K, V)>(ctrl, groups) };
-    let mut live = Live::over(ctrl, groups, items);
-    while let Some(index) = live.next_in(ctrl, groups) {
-        // SAFETY: `index` is a live initialized slot owned by this table and dropped once.
-        unsafe { slots.as_ptr().add(index).drop_in_place() };
-    }
+    let live = Live::over(ctrl, groups, items);
+    // SAFETY: the caller transfers every live slot and retains the slab through cleanup.
+    unsafe { live.drop_remaining(raw::Parts { ctrl, slots, groups }) };
 }
 
 /// Drops all `items` live entries and frees the slab in `alloc` (panic-safe via `DropGuard`).
@@ -135,11 +131,11 @@ pub(crate) unsafe fn drop_live_entries<K, V>(ctrl: NonNull<u64>, groups: usize, 
 #[inline]
 unsafe fn free_parts<K, V>(ctrl: NonNull<u64>, groups: usize, items: usize, alloc: &Alloc<'_>) {
     let _slab = DropGuard::new((ctrl, groups), |(c, g)| {
-        // SAFETY: live entries are dropped (or leaked on panic) before freeing `c`, which was
+        // SAFETY: live entries finish dropping before freeing `c`, which was
         // allocated in `alloc` for `g` groups.
         unsafe { raw::deallocate::<(K, V), _>(c, g, alloc) };
     });
-    // SAFETY: caller's contract.
+    // SAFETY: the caller transfers all tagged pairs. The slab guard only frees the storage.
     unsafe { drop_live_entries::<K, V>(ctrl, groups, items) };
 }
 
@@ -208,8 +204,7 @@ macro_rules! compact_map_methods {
         #[inline]
         fn slot_ptr(&self, index: usize) -> *mut (K, V) {
             debug_assert!(index < self.groups_usize() * SLOTS);
-            // SAFETY: `index < groups * SLOTS`, within the slots region.
-            unsafe { self.slots().as_ptr().add(index) }
+            self.slots().as_ptr().wrapping_add(index)
         }
 
         #[inline]
@@ -461,32 +456,21 @@ impl<K, V, S> Map<K, V, S> {
             // entries tagged in `c`.
             unsafe { free_parts::<K, V>(c, g, u32_usize(cloned_items), &alloc) };
         });
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, groups) {
-            let (k, v) = self.slot_entry(index);
-            // SAFETY: `index` is a slot in the freshly allocated slab with `groups` groups.
-            unsafe { slots.as_ptr().add(index).write((K::clone(k), V::clone(v))) };
-            let group = index / SLOTS;
-            let slot = index % SLOTS;
-            let tag = self.word(group).tag_at(slot);
-            // SAFETY: `group < groups`, within the fresh slab's control words.
-            unsafe {
-                let dst = ctrl.as_ptr().add(group);
-                *dst = Ctrl::<SLOTS>(*dst).with(slot, tag).0;
-            }
-            guard.2 += 1;
-        }
-        for group in 0..groups {
+        // SAFETY: raw::allocate zeroed these disjoint, exclusively owned control words.
+        let words = unsafe { slice::from_raw_parts_mut(ctrl.as_ptr(), groups) };
+        for (group, word) in words.iter_mut().enumerate() {
             let source = self.word(group);
-            // SAFETY: `group < groups`, within the fresh slab's control words.
-            let mut word = Ctrl::<SLOTS>(unsafe { *ctrl.as_ptr().add(group) });
-            for slot in source.full() {
-                if source.tag_at(slot) == DEAD {
-                    word = word.with(slot, DEAD);
-                }
+            for slot in source.live() {
+                let index = group * SLOTS + slot;
+                let (k, v) = self.slot_entry(index);
+                let pair = (K::clone(k), V::clone(v));
+                // SAFETY: the destination has the same slot count and each slot is visited once.
+                unsafe { slots.as_ptr().add(index).write(pair) };
+                // Publish only complete pairs to the unwind guard before the next clone.
+                *word = Ctrl::<SLOTS>(*word).with(slot, source.tag_at(slot)).0;
+                guard.2 += 1;
             }
-            // SAFETY: `group < groups`, exclusive write to the fresh slab.
-            unsafe { *ctrl.as_ptr().add(group) = word.0 };
+            *word = source.0; // Preserve tombstones once all live pairs are in place.
         }
         let hasher = S::clone(&self.hasher);
         let (ctrl, _, cloned_items) = DropGuard::dismiss(guard);
@@ -1441,9 +1425,6 @@ unsafe impl<K: Send, V: Send, S: Send> Send for OrderMap<K, V, S> {}
 // SAFETY: `&OrderMap` exposes only `&K`, `&V`, and `&S`.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for OrderMap<K, V, S> {}
 
-unsafe impl<T: Send, S: Send> Send for OrderSet<T, S> {}
-unsafe impl<T: Sync, S: Sync> Sync for OrderSet<T, S> {}
-
 impl<K, V> OrderMap<K, V, FixedState> {
     /// Creates an empty insertion-ordered map on [`FixedState`] with zero allocations.
     #[inline]
@@ -2383,19 +2364,16 @@ pub mod shared {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<Option<Set<u64>>>() == 16);
 
-    // SAFETY: each shard guards its `cap::Map` under mutual exclusion; keys, values, and hasher
-    // move/share across threads under `Send + Sync`.
+    // SAFETY: the array is uniquely owned and all its keys, values and hashers are Send.
     unsafe impl<K: Send + Sync, V: Send + Sync, S: Send + Sync> Send for Map<K, V, S> {}
-    // SAFETY: as above.
+    // SAFETY: Acquire/Release shard locks serialize access to Send contents. The outer
+    // hasher is Sync and the relaxed count is atomic and never authorizes entry access.
     unsafe impl<K: Send + Sync, V: Send + Sync, S: Send + Sync> Sync for Map<K, V, S> {}
 
-    unsafe impl<T: Send + Sync, S: Send + Sync> Send for Set<T, S> {}
-    unsafe impl<T: Send + Sync, S: Send + Sync> Sync for Set<T, S> {}
-
     #[inline]
-    fn shards_layout<K, V, S>() -> Layout {
-        // SAFETY: `SHARDS == 64`, never overflows `Layout::array`.
-        Layout::array::<Shard<K, V, S>>(SHARDS).expect("shard array layout")
+    fn shards_layout<K, V, S>() -> Result<Layout, AllocFailure> {
+        Layout::array::<Shard<K, V, S>>(SHARDS)
+            .map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: SHARDS })
     }
 
     impl<K, V> Map<K, V, FixedState> {
@@ -2435,11 +2413,16 @@ pub mod shared {
     impl<K, V, S: Clone> Map<K, V, S> {
         /// Allocates a sharded concurrent map on `hasher` from `using alloc: Alloc<'_>`.
         pub fn try_with_hasher(hasher: S) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-            let layout = shards_layout::<K, V, S>();
+            let layout = shards_layout::<K, V, S>()?;
             let block = alloc
                 .allocate(layout)
                 .map_err(|_| AllocFailure::Refused { what: WHAT, layout })?;
             let shards: NonNull<Shard<K, V, S>> = block.cast();
+            let mut initialized = DropGuard::new(0usize, |count| {
+                // SAFETY: this unpublished array belongs to alloc. Only the counted prefix
+                // has initialized shard states if cloning the next hasher unwinds.
+                unsafe { free_shared_shards(shards, count, Some(&alloc)) };
+            });
             for i in 0..SHARDS {
                 let shard = Shard {
                     locked: AtomicBool::new(false),
@@ -2454,7 +2437,9 @@ pub mod shared {
                 };
                 // SAFETY: `i < SHARDS` lies within the freshly allocated shard array.
                 unsafe { shards.as_ptr().add(i).write(shard) };
+                *initialized += 1;
             }
+            let _ = DropGuard::dismiss(initialized);
             Ok(Self { shards, approx_len: AtomicUsize::new(0), hasher, _owns: PhantomData })
         }
 
@@ -2573,7 +2558,7 @@ pub mod shared {
         pub fn free(self) using alloc: Alloc<'_> {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; every shard and the array belong to `alloc`.
-            unsafe { free_shared_shards(shards, Some(&alloc)) };
+            unsafe { free_shared_shards(shards, SHARDS, Some(&alloc)) };
         }
 
         /// Drops live entries across shards without freeing backing memory (0 instructions when
@@ -2583,36 +2568,50 @@ pub mod shared {
         pub fn drop_in_bump(self) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; bump arena reclaims slabs in O(1).
-            unsafe { free_shared_shards(shards, None) };
+            unsafe { free_shared_shards(shards, SHARDS, None) };
         }
     }
 
+    /// # Safety
+    /// Transfer exclusive ownership of a full-sized array with exactly its first
+    /// `initialized <= SHARDS` shards live. The array and slabs belong to the supplied
+    /// allocator, or to an arena that will reclaim their storage when `alloc` is None.
     #[inline]
-    unsafe fn free_shared_shards<K, V, S>(shards: NonNull<Shard<K, V, S>>, alloc: Option<&Alloc<'_>>) {
+    unsafe fn free_shared_shards<K, V, S>(
+        shards: NonNull<Shard<K, V, S>>,
+        initialized: usize,
+        alloc: Option<&Alloc<'_>>,
+    ) {
         if alloc.is_none() && !mem::needs_drop::<(K, V)>() && !mem::needs_drop::<S>() {
             return;
         }
         let _array = DropGuard::new(alloc, |alloc| {
             if let Some(a) = alloc {
-                // SAFETY: `shards` was allocated in `a` with `shards_layout::<K, V, S>()`.
-                unsafe { a.deallocate(shards.cast(), shards_layout::<K, V, S>()) };
+                let layout = shards_layout::<K, V, S>().expect("previously allocated shard array");
+                // SAFETY: the caller transfers the full array allocated in a, even for a prefix.
+                unsafe { a.deallocate(shards.cast(), layout) };
             }
         });
-        for i in 0..SHARDS {
-            // SAFETY: `self` was consumed exclusively; each shard `i` is read out once.
-            let shard = unsafe { shards.as_ptr().add(i).read() };
-            let ShardState { ctrl, groups, items, .. } = shard.map.into_inner();
-            match alloc {
-                Some(a) => {
-                    // SAFETY: `ctrl` was allocated in `a` for `groups` groups with `items` live entries.
-                    unsafe { super::free_parts::<K, V>(ctrl, u32_usize(groups), u32_usize(items), a) };
-                }
-                None => {
-                    // SAFETY: `ctrl` holds `items` live entries; bump arena reclaims the slab in O(1).
-                    unsafe { super::drop_live_entries::<K, V>(ctrl, u32_usize(groups), u32_usize(items)) };
-                }
+        raw::finish_on_unwind(initialized, |remaining| {
+            while *remaining != 0 {
+                *remaining -= 1;
+                // SAFETY: this shard just left the exclusively owned initialized prefix.
+                let shard = unsafe { shards.as_ptr().add(*remaining).read() };
+                let ShardState { ctrl, groups, items, hasher, .. } = shard.map.into_inner();
+                let slab = DropGuard::new((ctrl, u32_usize(groups), u32_usize(items)), |(c, g, n)| {
+                    // SAFETY: the moved shard owns n live entries in g groups. Its slab
+                    // belongs to the supplied allocator or will be reclaimed by the arena.
+                    unsafe {
+                        match alloc {
+                            Some(a) => super::free_parts::<K, V>(c, g, n, a),
+                            None => super::drop_live_entries::<K, V>(c, g, n),
+                        }
+                    }
+                });
+                drop(hasher);
+                drop(slab);
             }
-        }
+        });
     }
 
     impl<'a, K, V, S> DropWith<Alloc<'a>> for Map<K, V, S> {
@@ -2621,7 +2620,7 @@ pub mod shared {
         fn drop_with(self, cx: Alloc<'a>) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; shards were allocated in `cx`.
-            unsafe { free_shared_shards(shards, Some(&cx)) };
+            unsafe { free_shared_shards(shards, SHARDS, Some(&cx)) };
         }
     }
 
@@ -2631,7 +2630,7 @@ pub mod shared {
         fn drop_with(self, _cx: Bump<'a>) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; bump arena reclaims memory in O(1).
-            unsafe { free_shared_shards(shards, None) };
+            unsafe { free_shared_shards(shards, SHARDS, None) };
         }
     }
 
@@ -2641,7 +2640,7 @@ pub mod shared {
         fn drop_with(self, _cx: Arena<'a>) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; arena reclaims memory in O(1).
-            unsafe { free_shared_shards(shards, None) };
+            unsafe { free_shared_shards(shards, SHARDS, None) };
         }
     }
 

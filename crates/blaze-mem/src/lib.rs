@@ -40,8 +40,8 @@
 //! bound, its use and its parent (`blaze_own::alloc_ref::Describe::refusal`).
 //!
 //! The store's buffer pool reads and gives back pages of one sparse [`Region`] by ranges
-//! ([`Region::reuse`], [`Region::evict`]), counted to [`Tag::Pool`], and copies bytes the evictor
-//! may drop meanwhile through [`racy`]'s atomic copies.
+//! ([`Region::reuse`], [`Region::evict`]), counted to [`Tag::Pool`], and uses [`racy`] for atomic copies.
+//! Only on Linux may those reads overlap eviction.
 //!
 //! Unsafe code is confined to [`os`] (the kernel's virtual memory), [`racy`], the few lines in each
 //! allocator that turn a committed address into a typed place; every block says which
@@ -133,22 +133,23 @@ pub fn page_size() -> usize {
     os::page_size()
 }
 
-/// Discards whole host pages inside `slice` back to the OS so subsequent reads fault in fresh
-/// zero pages (leaving untouched pages unallocated), and zeroes any unaligned head/tail bytes.
-/// Returns the raw OS errno on failure.
+/// Zeroes `slice`. Linux discards whole pages with `MADV_DONTNEED` and fills
+/// the unaligned ends. Other targets fill the entire slice to keep its mapping
+/// live. Returns the raw OS errno on failure.
 ///
 /// # Safety
 ///
-/// Every whole host page contained in `slice` must belong to a private anonymous
-/// `PROT_READ | PROT_WRITE` mapping exclusively owned by the caller. Never pass stack,
-/// static, file-backed or shared pages, or allocator-managed pages whose discard or
-/// `MAP_FIXED` replacement would violate Rust or allocator invariants.
+/// On Linux every whole host page in `slice` must belong to a private anonymous
+/// `PROT_READ | PROT_WRITE` mapping exclusively owned by the caller. Discard with
+/// `MADV_DONTNEED` must preserve allocator invariants. Exclude stack, static,
+/// file-backed and shared pages.
 pub unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
-    // SAFETY: the caller guarantees the mapping and ownership required by the OS operation.
+    // SAFETY: the caller owns discardable private anonymous pages on Linux.
+    // Elsewhere only the exclusive slice borrow is required.
     unsafe { os::decommit_zeroed(slice) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(blaze_check)))]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 

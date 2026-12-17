@@ -130,11 +130,11 @@ pub use on_macos::*;
 /// `fcntl` commands of Apple's systems.
 #[cfg(target_os = "macos")]
 mod on_macos {
-    use core::ffi::{c_int, c_uint, c_void};
+    use core::ffi::{c_int, c_void};
 
     use crate::{
         Errno, Fd, Path,
-        macos::cold,
+        macos::{cold, ffi::fcntl},
         posix::io::{counted, said},
     };
 
@@ -142,6 +142,7 @@ mod on_macos {
     pub(in crate::posix::io) mod sys_fd {
         use core::ffi::{c_int, c_void};
 
+        // SAFETY: Darwin unistd.h uses int descriptors, size_t lengths and ssize_t results.
         unsafe extern "C" {
             /// unistd.h: `int close(int fd)`.
             #[blaze::noalloc(trusted = "POSIX close C syscall")]
@@ -265,9 +266,14 @@ mod on_macos {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
-        // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep; the
-        // mode is passed through `...` as the `c_uint` C promotes a `mode_t` to.
-        let fd = said(unsafe { cold::openat(dir.raw(), path.as_ptr().cast(), flags.bits() as c_int, mode as c_uint) })?;
+        let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
+            c_int::from(u16::try_from(mode).map_err(|_| Errno::Inval)?)
+        } else {
+            0
+        };
+        // SAFETY: Path lends a NUL-terminated string for the call. O_CREAT reads a
+        // Darwin mode_t promoted to int, and other calls ignore the extra argument.
+        let fd = said(unsafe { cold::openat(dir.raw(), path.as_ptr().cast(), flags.bits() as c_int, mode) })?;
         // SAFETY: the call returned a new descriptor to this call alone.
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
@@ -299,7 +305,7 @@ mod on_macos {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: as `read`.
+        // SAFETY: pread may write up to the exclusive slice length and retains no pointer.
         counted(unsafe { cold::pread(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
     }
 
@@ -333,7 +339,7 @@ mod on_macos {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: as `write`.
+        // SAFETY: pwrite only reads the initialized slice for the duration of this call.
         counted(unsafe { cold::pwrite(fd.raw(), bytes.as_ptr().cast(), bytes.len(), at) })
     }
 
@@ -418,18 +424,6 @@ mod on_macos {
     /// `F_PUNCHHOLE`: deallocate a block-aligned byte range of a file.
     pub(in crate::posix::io) const F_PUNCHHOLE: c_int = 99;
 
-    /// `fcntl(fd, command, arg)` with a pointer argument, through libSystem's `fcntl`.
-    ///
-    /// # Safety
-    ///
-    /// `arg` is what `command` reads or writes, live for the call.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    unsafe fn fcntl_ptr(fd: Fd, command: c_int, arg: *mut c_void) -> Result<c_int, Errno> {
-        // SAFETY: the caller's contract.
-        said(unsafe { crate::macos::ffi::fcntl(fd.raw(), command, arg) })
-    }
-
     /// `fcntl(F_GETPATH)`: writes the NUL-terminated path of `fd` into `buf` (`PATH_MAX` = 1024
     /// bytes on macOS) and returns its length in bytes (excluding the NUL terminator).
     /// replaces libc::fcntl with libc::F_GETPATH
@@ -441,15 +435,8 @@ mod on_macos {
     ) -> Result<usize, Errno> {
         // SAFETY: `F_GETPATH` writes a NUL-terminated path of at most `MAXPATHLEN` (1024) bytes
         // into `buf`, which is `PATH_MAX` (1024) live writable bytes for the call.
-        unsafe { fcntl_ptr(fd, F_GETPATH, buf.as_mut_ptr().cast()) }?;
-        let mut len = 0usize;
-        while let Some(&byte) = buf.get(len) {
-            if byte == 0 {
-                break;
-            }
-            len = len.wrapping_add(1);
-        }
-        Ok(len)
+        said(unsafe { fcntl(fd.raw(), F_GETPATH, buf.as_mut_ptr().cast::<c_void>()) })?;
+        buf.iter().position(|&byte| byte == 0).ok_or(Errno::NameTooLong)
     }
 
     /// `fcntl(F_BARRIERFSYNC)`: the file's bytes ordered before any later write reaches the
@@ -496,20 +483,18 @@ mod on_macos {
         super::fcntl_int(fd, F_GLOBAL_NOCACHE, c_int::from(enabled)).map(|_| ())
     }
 
-    /// `struct radvisory` (sys/fcntl.h): `F_RDADVISE`'s argument. Packed to 4 bytes (`#pragma
-    /// pack(4)`): 12 bytes, `count` right after `offset`. replaces libc::radvisory.
+    /// `struct radvisory` (sys/fcntl.h): `F_RDADVISE`'s argument. replaces libc::radvisory.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(C, packed(4))]
+    #[repr(C)]
     pub struct Radvisory {
         pub offset: i64,
         pub count: c_int,
     }
 
-    // sys/fcntl.h, macOS (`#pragma pack(4)`): `off_t ra_offset; int ra_count;`, 12 bytes,
-    // aligned to 4.
+    // Darwin packs log2phys only. radvisory has four bytes of trailing padding.
     const _: () = {
-        assert!(size_of::<Radvisory>() == 12);
-        assert!(align_of::<Radvisory>() == 4);
+        assert!(size_of::<Radvisory>() == 16);
+        assert!(align_of::<Radvisory>() == 8);
         assert!(core::mem::offset_of!(Radvisory, offset) == 0);
         assert!(core::mem::offset_of!(Radvisory, count) == 8);
     };
@@ -523,9 +508,11 @@ mod on_macos {
         let (Ok(offset), Ok(count)) = (i64::try_from(at), c_int::try_from(count)) else {
             return Err(Errno::Inval);
         };
-        let mut advice = Radvisory { offset, count };
-        // SAFETY: `F_RDADVISE` reads one `struct radvisory`, live for the call.
-        unsafe { fcntl_ptr(fd, F_RDADVISE, (&raw mut advice).cast()) }.map(|_| ())
+        // Initialize even the tail bytes copied by the kernel. All supported Macs
+        // are little-endian, so the low half of word 1 is ra_count at byte 8.
+        let mut advice = [offset, i64::from(count)];
+        // SAFETY: F_RDADVISE reads one aligned 16-byte radvisory, laid out as above.
+        said(unsafe { fcntl(fd.raw(), F_RDADVISE, advice.as_mut_ptr().cast::<c_void>()) }).map(|_| ())
     }
 
     flag_set! {
@@ -588,7 +575,7 @@ mod on_macos {
     pub fn preallocate(fd: Fd, store: &mut Fstore) -> Result<(), Errno> {
         // SAFETY: `F_PREALLOCATE` reads and writes one `fstore_t`, live for the call (the
         // layout asserted above).
-        unsafe { fcntl_ptr(fd, F_PREALLOCATE, core::ptr::from_mut(store).cast()) }.map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PREALLOCATE, core::ptr::from_mut(store).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `fpunchhole_t` (sys/fcntl.h): `F_PUNCHHOLE`'s argument.
@@ -623,7 +610,7 @@ mod on_macos {
         };
         let mut hole = Fpunchhole { flags: 0, reserved: 0, offset, length };
         // SAFETY: `F_PUNCHHOLE` reads one `fpunchhole_t` (layout asserted above), live for the call.
-        unsafe { fcntl_ptr(fd, F_PUNCHHOLE, (&raw mut hole).cast()) }.map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PUNCHHOLE, (&raw mut hole).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `IOPOL_TYPE_DISK` (sys/resource.h, macOS).
@@ -888,19 +875,19 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd), Errno> {
 }
 
 /// `ioctl(fd, request, arg)`: a device's own request; the value it returns (0 for most),
-/// through the cold table, which passes `arg` on for every request whose encoding says it
-/// takes one. The typed requests have their own functions ([`fionbio`]). replaces libc::ioctl.
+/// through libSystem. The typed requests have their own functions ([`fionbio`]). replaces libc::ioctl.
 ///
 /// # Safety
 ///
-/// `arg` is what `request` reads or writes, live for the call (or null for a request that
-/// takes nothing).
+/// The request must accept a pointer argument or ignore it. Provide aligned, initialized
+/// inputs and exclusively writable outputs (including nested pointers) for as long as the
+/// device may access them. Uphold all device-specific lifetime and ownership requirements.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int, Errno> {
-    // SAFETY: the caller's contract.
-    said(unsafe { crate::macos::cold::ioctl(fd.raw(), request, arg) })
+    // SAFETY: the caller guarantees the device accepts this pointer and all accesses it makes.
+    said(unsafe { crate::macos::cold::ioctl()(fd.raw(), request, arg) })
 }
 
 /// `ioctl(FIONBIO)`: the descriptor's non-blocking mode set (`on`) or cleared in one call (a
@@ -980,6 +967,7 @@ pub fn readlink<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errn
 pub use crate::macos::cold::fflush;
 
 #[cfg(target_os = "linux")]
+// SAFETY: stdio.h declares int fflush(FILE *), with FILE opaque here.
 unsafe extern "C" {
     /// `int fflush(FILE *stream)` (stdio.h): flushes `stream` (or every open C stdio output
     /// stream when `stream` is null). Declaration only (never called from blaze-sys itself, so

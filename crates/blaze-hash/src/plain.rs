@@ -133,9 +133,9 @@ pub fn hash_plain<K: PlainKey>(key: &K) -> u64 {
 /// The bytes of a slice of plain values, all `size_of_val(values)` of them.
 #[inline(always)]
 fn bytes_of_slice<T: PlainKey>(values: &[T]) -> &[u8] {
-    // SAFETY: `values` is a live shared slice, so its `size_of_val(values)` bytes are one
-    // readable allocation, unchanged for the borrow; elements sit at a stride of their size,
-    // so there is no padding between them, and `PlainKey` promises none within one.
+    // SAFETY: the slice pointer remains non-null and byte-aligned even for zero bytes.
+    // The same borrow covers the entire byte range (at most isize::MAX bytes).
+    // PlainKey guarantees initialized, padding-free elements and slices add no gaps.
     unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
 }
 

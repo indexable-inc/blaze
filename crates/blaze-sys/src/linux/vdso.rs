@@ -143,18 +143,12 @@ impl Vdso {
     /// read its vector.
     pub const NONE: Vdso = Vdso { clock_gettime: None };
 
-    /// This process's vDSO, its `clock_gettime` resolved: [`Vdso::NONE`] where `aux` has no
-    /// vDSO address (a kernel built without one, or a child whose facts its parent told it:
-    /// after `execve` its vDSO is at a new address the parent cannot know, so
-    /// `Aux::from_parent` carries none and the clock reads are the system call, the stated
-    /// path, until the child enters at `_start`); a `Vdso` without `clock_gettime` where the
-    /// image lacks the symbol at its version; [`VdsoError`] where the image is not what the
-    /// kernel maps.
+    /// The kernel's read-only ELF image and its checked program headers.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub fn find(aux: &Aux) -> Result<Vdso, VdsoError> {
-        let Some(base) = aux.vdso() else { return Ok(Vdso::NONE) };
-        if base % PAGE_MIN != 0 {
+    fn image(aux: &Aux) -> Result<Option<(&[u8], Load)>, VdsoError> {
+        let Some(base) = aux.vdso() else { return Ok(None) };
+        if base == 0 || base % PAGE_MIN != 0 || base.checked_add(PAGE_MIN).is_none() {
             return Err(VdsoError::Malformed { what: "the image's address" });
         }
         // SAFETY: `base` is this process's own `AT_SYSINFO_EHDR`: an `Aux` carries a vDSO
@@ -162,19 +156,31 @@ impl Vdso {
         // `from_proc`; its fields are private), where the kernel mapped the vDSO page-aligned,
         // readable, at least one page, for the process's life; nothing here unmaps it. The
         // bytes are not written while read: the image is read-only.
-        let head: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE_MIN) };
+        let head = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE_MIN) };
         let load = layout(head)?;
         let Ok(size) = usize::try_from(load.size) else { return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" }) };
-        // SAFETY: the image's one `PT_LOAD` maps the file from offset 0 for `p_filesz` bytes
-        // (checked in `layout`), so `size` bytes from `base` are the kernel's mapping, read-only
-        // for the process's life, as above.
-        let image: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+        if base.checked_add(size).is_none() {
+            return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" });
+        }
+        // SAFETY: the kernel maps its single PT_LOAD read-only from file offset zero.
+        // layout bounds p_filesz by IMAGE_CAP (< isize::MAX), and the end cannot wrap.
+        let image = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+        Ok(Some((image, load)))
+    }
+
+    /// Resolve this process's clock function. Without an address (including facts from a
+    /// parent across exec) or a matching symbol, clocks use the system call. A malformed
+    /// kernel image returns [`VdsoError`].
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn find(aux: &Aux) -> Result<Vdso, VdsoError> {
+        let Some((image, load)) = Self::image(aux)? else { return Ok(Vdso::NONE) };
         let (name, version) = CLOCK_GETTIME;
         let clock_gettime = match symbol(image, &load, name, version)? {
             None => None,
             Some(offset) => {
                 let Ok(offset) = usize::try_from(offset) else { return Err(VdsoError::Malformed { what: "the symbol's value" }) };
-                let Some(at) = base.checked_add(offset) else { return Err(VdsoError::Malformed { what: "the symbol's value" }) };
+                let at = image.as_ptr().wrapping_add(offset);
                 // SAFETY: `at` is inside the image's executable `PT_LOAD` (checked in `symbol`),
                 // the defined `STT_FUNC` the kernel exports as its `clock_gettime`, whose ABI is
                 // the C one with `clockid_t` and `struct timespec *` (vdso(7)); the code stays
@@ -497,12 +503,9 @@ mod tests {
 
     /// This process's vDSO image, copied.
     fn image() -> (usize, std::vec::Vec<u8>) {
-        let base = own().vdso().unwrap();
-        // SAFETY: the kernel's vDSO, as in `Vdso::find`.
-        let head = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE_MIN) };
-        let load = layout(head).unwrap();
-        // SAFETY: the `PT_LOAD`'s bytes, as in `Vdso::find`.
-        (base, unsafe { core::slice::from_raw_parts(base as *const u8, load.size as usize) }.to_vec())
+        let aux = own();
+        let (image, _) = Vdso::image(&aux).unwrap().unwrap();
+        (aux.vdso().unwrap(), image.to_vec())
     }
 
     #[test]

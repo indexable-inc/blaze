@@ -84,7 +84,7 @@ pub type SysCode = core::convert::Infallible;
 /// The step of a commit on the reserved hugetlb pool that was refused (os.rs `commit_reserved`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HugetlbStep {
-    /// The `MAP_FIXED | MAP_HUGETLB` mapping over the range.
+    /// Preparing the `MAP_HUGETLB` mapping before fixed installation.
     Map,
     /// `MADV_DONTFORK` over it.
     ExcludeFork,

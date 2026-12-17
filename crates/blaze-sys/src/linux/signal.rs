@@ -155,6 +155,8 @@ const _: () = {
 /// replaces glibc's __restore_rt (the restorer glibc's sigaction supplies)
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
+// SAFETY: installed only as the kernel's return trampoline. No prologue
+// changes rsp before rt_sigreturn consumes the handler's signal frame.
 pub(crate) unsafe extern "C" fn restore_rt() {
     core::arch::naked_asm!("mov rax, {number}", "syscall", number = const nr::RT_SIGRETURN);
 }
@@ -168,6 +170,8 @@ pub(crate) unsafe extern "C" fn restore_rt() {
 /// replaces the vDSO's __kernel_rt_sigreturn (aarch64's default restorer)
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
+// SAFETY: installed only as the kernel's return trampoline. No prologue
+// changes sp before rt_sigreturn consumes the handler's signal frame.
 pub(crate) unsafe extern "C" fn restore_rt() {
     core::arch::naked_asm!("mov x8, #{number}", "svc #0", number = const nr::RT_SIGRETURN);
 }
@@ -200,6 +204,7 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
 /// replaces libc::sigaction (a write)
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller guarantees handler lifetime, ABI and signal safety.
 pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, Errno> {
     let mut new = *action;
     new.sa_flags |= SA_RESTORER;
@@ -243,6 +248,8 @@ pub fn alt_stack() -> Result<Stack, Errno> {
 /// replaces libc::sigaltstack (a write)
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: unless disabled, the caller reserves exclusive writable storage
+// for the whole time the kernel may use the alternate stack.
 pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
     let mut before = Stack::DISABLED;
     // SAFETY: `stack` and `before` are live `stack_t`s, read and written and not kept; the

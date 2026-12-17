@@ -361,53 +361,70 @@ fn readers_never_see_a_node_freed_under_them() {
         }
     }
     const NODES: usize = 20_000;
+    const READS_PER_GUARD: u64 = 8;
     let freed: Arc<Vec<AtomicBool>> =
         Arc::new((0..NODES).map(|_| AtomicBool::new(false)).collect());
-    let shared =
-        Arc::new(AtomicPtr::new(Box::into_raw(Box::new(Node { id: 0, freed: freed.clone() }))));
+    // If the writer unwinds before all readers join, leak both sets of
+    // owners. Dropping a JoinHandle detaches its reader.
+    let mut linked = ManuallyDrop::new(Arc::new(Node { id: 0, freed: freed.clone() }));
+    let mut limbo = ManuallyDrop::new(Limbo::new());
+    let shared = Arc::new(AtomicPtr::new(Arc::as_ptr(&linked).cast_mut()));
     let stop = Arc::new(AtomicBool::new(false));
+    struct StopReaders(Arc<AtomicBool>);
+    impl Drop for StopReaders {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    // Also signal detached readers if spawning or writing unwinds.
+    let stop_readers = StopReaders(stop.clone());
     let (bad, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(0)));
     let readers: Vec<_> = (0..4)
         .map(|_| {
             let (shared, stop, freed, bad, reads) =
                 (shared.clone(), stop.clone(), freed.clone(), bad.clone(), reads.clone());
             thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Acquire) {
                     let guard = enter();
-                    for _ in 0..8 {
-                        // SAFETY: what the pointer names is freed only after a grace that
-                        // began once it was unlinked, and this task is inside that grace.
+                    for _ in 0..READS_PER_GUARD {
+                        // SAFETY: acquire sees an initialized Arc::as_ptr. The
+                        // writer retains its owner through a post-unlink grace
+                        // or until join, and our guard spans the read.
                         let node = unsafe { &*shared.load(Ordering::Acquire) };
                         let id = node.id;
                         thread::yield_now();
                         if freed[id].load(Ordering::SeqCst) {
                             bad.fetch_add(1, Ordering::SeqCst);
                         }
-                        reads.fetch_add(1, Ordering::Relaxed);
                     }
                     drop(guard);
+                    reads.fetch_add(READS_PER_GUARD, Ordering::Release);
                 }
             })
         })
         .collect();
-    let mut limbo = Limbo::new();
+    while reads.load(Ordering::Acquire) == 0 {
+        thread::yield_now();
+    }
     for id in 1..NODES {
-        let new = Box::into_raw(Box::new(Node { id, freed: freed.clone() }));
-        let old = shared.swap(new, Ordering::AcqRel);
-        // SAFETY: `old` was unlinked by the swap and is owned by the limbo from here.
-        limbo.retire(unsafe { Box::from_raw(old) });
+        let new = ManuallyDrop::new(Arc::new(Node { id, freed: freed.clone() }));
+        let previous = shared.swap(Arc::as_ptr(&new).cast_mut(), Ordering::AcqRel);
+        assert_eq!(previous, Arc::as_ptr(&linked).cast_mut());
+        let old = std::mem::replace(&mut linked, new);
+        limbo.hold(Grace::start(), ManuallyDrop::into_inner(old));
         if id % 64 == 0 {
             limbo.collect();
         }
     }
-    stop.store(true, Ordering::SeqCst);
+    drop(stop_readers);
     for reader in readers {
         reader.join().unwrap();
     }
+    let mut limbo = ManuallyDrop::into_inner(limbo);
+    let linked = ManuallyDrop::into_inner(linked);
     collect_all(&mut limbo);
     assert_eq!(bad.load(Ordering::SeqCst), 0, "a node was freed while a task read it");
     assert!(reads.load(Ordering::Relaxed) > 0);
-    // SAFETY: every reader has ended; the last node is owned here.
-    drop(unsafe { Box::from_raw(shared.load(Ordering::Acquire)) });
+    drop(linked);
     assert!(freed.iter().all(|it| it.load(Ordering::SeqCst)), "every node was freed in the end");
 }

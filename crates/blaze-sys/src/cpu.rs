@@ -442,9 +442,11 @@ mod x86 {
         let highest = __cpuid(0).eax;
         let leaf1 = __cpuid(1);
         let leaf7 = if highest >= 7 { Some(__cpuid_count(7, 0)) } else { None };
-        let xcr0 = if leaf1.ecx & OSXSAVE != 0 {
-            // SAFETY: OSXSAVE is set, so XGETBV is enabled and XCR0 (register 0) readable.
-            Some(unsafe { xcr0() })
+        const XSAVE: u32 = 1 << 26;
+        let xcr0 = if leaf1.ecx & (XSAVE | OSXSAVE) == (XSAVE | OSXSAVE) {
+            // SAFETY: CPUID confirms the intrinsic's xsave feature and OS enablement.
+            // XCR0 (index zero) is always readable with both bits set.
+            Some(unsafe { core::arch::x86_64::_xgetbv(0) })
         } else {
             None
         };
@@ -454,17 +456,6 @@ mod x86 {
             leaf7_ecx: leaf7.map_or(0, |leaf| leaf.ecx),
             xcr0,
         }
-    }
-
-    /// XCR0 by `xgetbv`, which needs the `xsave` target feature enabled for the call.
-    ///
-    /// # Safety
-    ///
-    /// The CPU's OSXSAVE bit is set.
-    #[target_feature(enable = "xsave")]
-    unsafe fn xcr0() -> u64 {
-        // SAFETY: the caller checked OSXSAVE, and `xsave` is enabled in this function.
-        unsafe { core::arch::x86_64::_xgetbv(0) }
     }
 }
 

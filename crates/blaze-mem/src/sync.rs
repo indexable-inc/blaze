@@ -56,8 +56,8 @@ pub(crate) fn once_value<T, E>(got: Result<T, OnceCellError<E>>) -> Result<T, E>
 
 /// Ends the process now, no destructor run: for the few states no job's failure can contain (a
 /// count past its bound, which is wrong for every owner; a free list that would hand one range to
-/// two owners). blaze-sys's `abort` on Unix; Windows' `TerminateProcess` of this process; a trap
-/// on wasm.
+/// two owners). Use blaze-sys on Linux, macOS and Windows, a trap on wasm and the
+/// standard library's abort on other targets.
 #[cold]
 #[inline(never)]
 pub(crate) fn abort() -> ! {
@@ -67,11 +67,8 @@ pub(crate) fn abort() -> ! {
     }
     #[cfg(windows)]
     {
-        use blaze_sys::windows::threading::{GetCurrentProcess, TerminateProcess};
-        // SAFETY: ends this process (the pseudo-handle `GetCurrentProcess` names it); nothing
-        // runs after.
-        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 3) };
-        unreachable!("TerminateProcess of the calling process returned")
+        // Even a failed TerminateProcess must not unwind past a refcount overflow.
+        blaze_sys::windows::threading::abort()
     }
     #[cfg(all(not(any(target_os = "linux", target_os = "macos", windows)), target_arch = "wasm64"))]
     {
@@ -80,6 +77,16 @@ pub(crate) fn abort() -> ! {
     #[cfg(all(not(any(target_os = "linux", target_os = "macos", windows)), target_arch = "wasm32"))]
     {
         core::arch::wasm32::unreachable()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        target_arch = "wasm32",
+        target_arch = "wasm64",
+    )))]
+    {
+        std::process::abort()
     }
 }
 

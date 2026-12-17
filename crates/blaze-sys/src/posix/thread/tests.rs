@@ -161,12 +161,15 @@ fn this_process_lists_its_own_socket_and_file() {
         sin_zero: [0; 8],
     };
     let mut at = sockaddr_storage::ZERO;
-    // SAFETY: a `sockaddr_storage` is larger than and as aligned as a `sockaddr_in`.
+    // SAFETY: storage is exclusive, large and aligned enough for the padding-free IPv4
+    // record. Every bit pattern is valid for the underlying integer fields.
     unsafe { core::ptr::from_mut(&mut at).cast::<sockaddr_in>().write(loopback) };
     bind(listener.fd(), &at, 16).unwrap();
     listen(listener.fd(), 1).unwrap();
-    let (bound, _) = getsockname(listener.fd()).unwrap();
-    // SAFETY: as above; `getsockname` of an `AF_INET` socket wrote a `sockaddr_in`.
+    let (bound, len) = getsockname(listener.fd()).unwrap();
+    assert_eq!(len as usize, size_of::<sockaddr_in>());
+    assert_eq!(bound.ss_family as c_int, AF_INET);
+    // SAFETY: bound contains a complete IPv4 address and storage is aligned for sockaddr_in.
     let port = u16::from_be(unsafe { core::ptr::from_ref(&bound).cast::<sockaddr_in>().read() }.sin_port);
     let file = openat(CWD, Path::new(c"/bin/sh"), OpenFlags::READ, 0).unwrap();
     let pid = getpid();
@@ -205,14 +208,20 @@ fn this_process_lists_its_own_socket_and_file() {
 
 #[test]
 fn the_initializers_are_libcs() {
-    /// A value's bytes.
-    fn bytes<T>(value: &T) -> &[u8] {
-        // SAFETY: `value` is live for the borrow and `size_of::<T>()` bytes long; the types here
-        // are plain C data with no padding read as uninitialized (signatures and byte arrays).
-        unsafe { core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
+    type MutexBytes = [u8; size_of::<pthread_mutex_t>()];
+    type CondBytes = [u8; size_of::<pthread_cond_t>()];
+    // SAFETY: both implementations initialize the full byte arrays on Linux and a
+    // 64-bit signature followed by full byte arrays on Darwin, with no padding.
+    unsafe {
+        assert_eq!(
+            core::mem::transmute::<pthread_mutex_t, MutexBytes>(PTHREAD_MUTEX_INITIALIZER),
+            core::mem::transmute::<libc::pthread_mutex_t, MutexBytes>(libc::PTHREAD_MUTEX_INITIALIZER),
+        );
+        assert_eq!(
+            core::mem::transmute::<pthread_cond_t, CondBytes>(PTHREAD_COND_INITIALIZER),
+            core::mem::transmute::<libc::pthread_cond_t, CondBytes>(libc::PTHREAD_COND_INITIALIZER),
+        );
     }
-    assert_eq!(bytes(&PTHREAD_MUTEX_INITIALIZER), bytes(&libc::PTHREAD_MUTEX_INITIALIZER));
-    assert_eq!(bytes(&PTHREAD_COND_INITIALIZER), bytes(&libc::PTHREAD_COND_INITIALIZER));
 }
 
 #[test]
@@ -309,7 +318,8 @@ fn the_linux_signatures_are_libcs() {
 
 #[test]
 fn the_calls_agree_with_libcs() {
-    // SAFETY: each libc call takes no memory, or a live local it writes.
+    // SAFETY: the ID queries take scalars only. rlimit and utsname contain only integers
+    // and arrays, valid at zero. Both outputs are exclusive and checked before comparison.
     unsafe {
         assert_eq!(getppid(), libc::getppid());
         assert_eq!(getuid(), libc::getuid());
@@ -355,19 +365,22 @@ fn the_linux_calls_agree_with_libcs() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_key_holds_this_threads_value() {
+    assert_eq!(key_delete(pthread_key_t::MAX), Err(crate::Errno::Inval));
     let key = key_create(None).unwrap();
-    let value = 0x5eed_usize as *const c_void;
+    let local = 0x5eed_usize;
+    let value = core::ptr::from_ref(&local).cast::<c_void>();
     // SAFETY: `key` is live, and has no destructor to be called with `value`.
-    unsafe { set_specific(key, value).unwrap() };
-    // SAFETY: as above.
-    assert_eq!(unsafe { pthread_getspecific(key) }.cast_const(), value);
-    std::thread::spawn(move || {
-        // SAFETY: as above; another thread's value under the key is its own, null.
-        assert!(unsafe { pthread_getspecific(key) }.is_null());
-    })
-    .join()
-    .unwrap();
+    let set = unsafe { set_specific(key, value) };
+    // SAFETY: the key remains allocated and the local still lives.
+    let current = unsafe { pthread_getspecific(key) }.cast_const();
+    let other = std::thread::Builder::new().spawn(move || {
+        // SAFETY: the key remains allocated until after join. This thread has no value.
+        unsafe { pthread_getspecific(key) }.is_null()
+    }).map(|thread| thread.join());
     key_delete(key).unwrap();
+    set.unwrap();
+    assert_eq!(current, value);
+    assert!(other.unwrap().unwrap());
 }
 
 #[test]
@@ -400,7 +413,7 @@ fn the_loader_finds_what_is_loaded() {
     let found = unsafe { symbol(RTLD_DEFAULT, c"getpid") }.expect("getpid in some image");
     let info = address_info(found.as_ptr()).expect("getpid's address in an image");
     assert!(!info.dli_fname.is_null());
-    // SAFETY: as above.
+    // SAFETY: RTLD_DEFAULT is valid for lookups even when the symbol does not exist.
     assert!(unsafe { symbol(RTLD_DEFAULT, c"blaze_sys_no_such_symbol") }.is_none());
     let here = address_info(the_loader_finds_what_is_loaded as *const c_void).expect("this test's own image");
     assert!(!here.dli_fbase.is_null());
@@ -411,7 +424,8 @@ fn the_loader_finds_what_is_loaded() {
 fn the_affinity_is_libcs() {
     let ours = affinity().unwrap();
     assert!(ours.count() > 0);
-    // SAFETY: `theirs` is a live `cpu_set_t` of the size given.
+    // SAFETY: zero initializes an empty bitset. The call receives exclusive storage of
+    // the stated size and must succeed before we read it.
     let theirs = unsafe {
         let mut theirs: libc::cpu_set_t = core::mem::zeroed();
         assert_eq!(libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut theirs), 0);
@@ -445,7 +459,7 @@ fn the_task_answers_are_the_kernels() {
     {
         let basic = task_basic_info_self().unwrap();
         assert!({ basic.resident_size } > 0);
-        // SAFETY: the calling thread's port, for this task.
+        // SAFETY: pthread_self identifies the live caller. Its Mach port is borrowed.
         let me = unsafe { pthread_mach_thread_np(pthread_self()) };
         let thread = thread_basic_info_of(me).unwrap();
         assert_eq!(thread.suspend_count, 0);

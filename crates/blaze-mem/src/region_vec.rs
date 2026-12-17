@@ -25,13 +25,9 @@ pub struct RegionVec<T> {
     /// Elements committed: pushing below this touches no system call.
     capacity: usize,
     max_len: usize,
+    // Propagate T's ownership, Send and Sync requirements alongside Region's.
     _owns: PhantomData<T>,
 }
-
-// SAFETY: a `RegionVec<T>` owns its `T`s as a `Vec<T>` does; the region is an address range.
-unsafe impl<T: Send> Send for RegionVec<T> {}
-// SAFETY: `&RegionVec<T>` gives only `&T`.
-unsafe impl<T: Sync> Sync for RegionVec<T> {}
 
 impl<T> RegionVec<T> {
     const SIZE: usize = {
@@ -129,8 +125,8 @@ impl<T> RegionVec<T> {
             self.grow(self.len + 1)?;
         }
         let index = self.len;
-        // SAFETY: `index < capacity`, so the slot is committed, inside the reservation and
-        // aligned (a page-aligned base plus a multiple of `size_of::<T>()`); it holds no value.
+        // SAFETY: index < capacity puts this exclusive spare slot inside the committed
+        // prefix. The page-aligned base and T-sized stride preserve T's alignment.
         unsafe { self.ptr().wrapping_add(index).write(value) };
         self.len = index + 1;
         Ok(index)
@@ -163,8 +159,8 @@ impl<T> RegionVec<T> {
             return None;
         }
         self.len -= 1;
-        // SAFETY: the slot at the old last index holds a value, which `len` no longer counts,
-        // so it is read out once.
+        // SAFETY: the old last slot is aligned, committed and initialized. Exclusive
+        // access and decrementing len first transfer its value exactly once.
         Some(unsafe { self.ptr().wrapping_add(self.len).read() })
     }
 
@@ -175,9 +171,8 @@ impl<T> RegionVec<T> {
         }
         let tail = ptr::slice_from_raw_parts_mut(self.ptr().wrapping_add(len), self.len - len);
         self.len = len;
-        // SAFETY: `tail` is the initialized elements past the new length, which nothing counts
-        // any more, dropped once (the length went down first, so a panicking drop leaks rather
-        // than drops twice).
+        // SAFETY: tail covers only aligned, initialized slots in the committed prefix.
+        // It is exclusively ours and already excluded from len, even if a drop unwinds.
         unsafe { ptr::drop_in_place(tail) };
     }
 
@@ -189,9 +184,11 @@ impl<T> RegionVec<T> {
     /// room): after a burst, so resident memory returns to the working set.
     pub fn shrink_to(&mut self, keep_len: usize) {
         let keep = keep_len.max(self.len).saturating_mul(Self::SIZE);
+        // The syscall meter can unwind after remapping the tail but before returning.
+        // A caught panic must force the next push to check the committed prefix.
+        self.capacity = self.len;
         let result = self.region.decommit_after(keep);
-        // Remapping can succeed before restoring NUMA placement fails. Even on unwind,
-        // no future push may use the old capacity without recommitting those pages.
+        // Even an error restoring NUMA placement can follow a successful remap.
         self.capacity = (self.region.committed() / Self::SIZE).min(self.max_len);
         if let Err(error) = result {
             panic!("{}: shrinking a region column failed: {error}", self.tag());
@@ -199,21 +196,24 @@ impl<T> RegionVec<T> {
     }
 
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: the first `len` slots are initialized, committed and aligned; the base is not
-        // null.
+        // SAFETY: Region reserves one non-null, page-aligned range of at most isize::MAX
+        // bytes even when empty. Its first len slots are committed, initialized and
+        // shared only for this borrow. SIZE limits T's alignment to a page.
         unsafe { slice::from_raw_parts(self.ptr(), self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: as for `as_slice`, and `&mut self` makes the borrow unique.
+        // SAFETY: the same initialized, aligned prefix as as_slice, with exclusive
+        // access to its storage for the lifetime of this mutable borrow.
         unsafe { slice::from_raw_parts_mut(self.ptr(), self.len) }
     }
 
     /// The spare committed room past the length, to fill before [`RegionVec::set_len`].
     pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
         let spare = self.ptr().wrapping_add(self.len).cast::<MaybeUninit<T>>();
-        // SAFETY: `[len, capacity)` is committed, aligned and holds no value; `MaybeUninit`
-        // needs no initialization.
+        // SAFETY: len <= capacity bounds this exclusive range within the committed
+        // reservation. Even at its end spare is non-null and aligned. MaybeUninit<T>
+        // has T's layout and permits any state of initialization.
         unsafe { slice::from_raw_parts_mut(spare, self.capacity - self.len) }
     }
 
@@ -252,9 +252,9 @@ impl<T: Copy> RegionVec<T> {
         }
         self.reserve(values.len())?;
         let dst = self.ptr().wrapping_add(self.len);
-        // SAFETY: `[self.len, self.len + values.len())` is committed and uninitialized (`reserve`
-        // succeeded), aligned for `T`, and disjoint from `values` because `&mut self` uniquely
-        // borrows the backing region while `values` is a live shared slice.
+        // SAFETY: reserve committed enough aligned spare slots. Exclusive ownership
+        // of that tail excludes overlap with the live source slice. T: Copy permits
+        // duplicating its elements without transferring ownership.
         unsafe { ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len()) };
         self.len += values.len();
         Ok(())

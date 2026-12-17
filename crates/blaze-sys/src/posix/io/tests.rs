@@ -198,12 +198,7 @@ fn the_layouts_are_libcs() {
         same!(Tm, libc::tm, sec = tm_sec, mday = tm_mday, year = tm_year, isdst = tm_isdst, gmtoff = tm_gmtoff, zone = tm_zone);
         same!(Kevent, libc::kevent, ident = ident, filter = filter, flags = flags, fflags = fflags, data = data, udata = udata);
         same!(TimeValue, libc::time_value_t, seconds = seconds, microseconds = microseconds);
-        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes) to match
-        // macOS `<sys/fcntl.h>` `#pragma pack(4)`.
-        assert_eq!(size_of::<Radvisory>(), 12);
-        assert_eq!(align_of::<Radvisory>(), 4);
-        assert_eq!(offset_of!(Radvisory, offset), offset_of!(libc::radvisory, ra_offset));
-        assert_eq!(offset_of!(Radvisory, count), offset_of!(libc::radvisory, ra_count));
+        same!(Radvisory, libc::radvisory, offset = ra_offset, count = ra_count);
         assert_eq!(size_of::<Fstore>(), 32);
         same!(Fstore, libc::fstore_t, flags = fst_flags, posmode = fst_posmode, offset = fst_offset, length = fst_length, bytes_alloc = fst_bytesalloc);
     }
@@ -282,7 +277,7 @@ fn a_mapping_maps_and_unmaps() {
     assert_eq!(held[0] & 1, 1, "the page written is resident");
     // SAFETY: nothing else uses the mapping; read-only is taken away below by the unmap.
     unsafe { mprotect(at, len, Prot::READ) }.unwrap();
-    // SAFETY: as above.
+    // SAFETY: this page-aligned mapping is still live and private to the test.
     unsafe { madvise(at, len, Advice::WillNeed) }.unwrap();
     // SAFETY: nothing uses the mapping after.
     unsafe { munmap(at, len) }.unwrap();
@@ -343,7 +338,7 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
         libc::iovec { iov_base: la.as_mut_ptr().cast::<c_void>(), iov_len: la.len() },
         libc::iovec { iov_base: lb.as_mut_ptr().cast::<c_void>(), iov_len: lb.len() },
     ];
-    // SAFETY: two live iovecs over live buffers.
+    // SAFETY: the two iovecs cover distinct writable arrays kept live through preadv.
     let libcs = unsafe { libc::preadv(raw, iov.as_ptr(), 2, 2) };
     assert_eq!(read as isize, libcs);
     assert_eq!((&a, &b), (&la, &lb));
@@ -353,9 +348,9 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
     // fallocate keeping the size, then a shared mapping written, synced and resident.
     fallocate(fd, FallocateFlags::KEEP_SIZE, 0, 8192).unwrap();
     let len = 4096;
-    // SAFETY: a new shared mapping of the memfd, not fixed.
+    // SAFETY: the test owns the memfd and maps it without MAP_FIXED or concurrent access.
     let at = unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::SHARED, Some(fd), 0) }.unwrap();
-    // SAFETY: the mapping is `len` bytes, writable.
+    // SAFETY: byte zero is writable and within the 11 bytes stored before KEEP_SIZE.
     unsafe { at.as_ptr().write(b'H') };
     // SAFETY: the range is this mapping, page-aligned.
     unsafe { msync(at, len, MsyncFlags::SYNC) }.unwrap();

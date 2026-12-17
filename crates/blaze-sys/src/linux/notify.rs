@@ -382,7 +382,7 @@ impl<'a> FanEvents<'a> {
     }
 
     /// Whether the walk stopped at an event of a version this layout is not
-    /// ([`FAN_METADATA_VERSION`]) or whose lengths are shorter than its head: the reader stops
+    /// ([`FAN_METADATA_VERSION`]) or whose header or payload is truncated: the reader stops
     /// with an error naming it, never skips it.
     #[blaze::noalloc]
     #[blaze::nopanic]
@@ -398,11 +398,21 @@ impl<'a> Iterator for FanEvents<'a> {
     type Item = FanEvent<'a>;
 
     fn next(&mut self) -> Option<FanEvent<'a>> {
-        let head = self.left.first_chunk::<FAN_HEAD>()?;
+        let Some(head) = self.left.first_chunk::<FAN_HEAD>() else {
+            if !self.left.is_empty() {
+                self.refused = true;
+                self.left = &[];
+            }
+            return None;
+        };
         let event_len = u32::from_ne_bytes(*head.first_chunk::<4>()?) as usize;
         let version = *head.get(4)?;
         let metadata_len = u16::from_ne_bytes(*head.get(6..8)?.first_chunk::<2>()?) as usize;
-        if version != FAN_METADATA_VERSION || metadata_len < FAN_HEAD || event_len < metadata_len {
+        if version != FAN_METADATA_VERSION
+            || metadata_len < FAN_HEAD
+            || event_len < metadata_len
+            || event_len > self.left.len()
+        {
             self.refused = true;
             self.left = &[];
             return None;
@@ -414,5 +424,19 @@ impl<'a> Iterator for FanEvents<'a> {
         let info = event.get(metadata_len..)?;
         self.left = self.left.get(event_len..)?;
         Some(FanEvent { mask: FanMask::from_bits(mask), fd, pid, info })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fanotify_truncation_is_not_end_of_input() {
+    let mut head = [0u8; FAN_HEAD];
+    head[..4].copy_from_slice(&28u32.to_ne_bytes());
+    head[4] = FAN_METADATA_VERSION;
+    head[6..8].copy_from_slice(&(FAN_HEAD as u16).to_ne_bytes());
+    for len in 1..=FAN_HEAD {
+        let mut events = FanEvents::new(&head[..len]);
+        assert_eq!(events.next(), None);
+        assert!(events.refused());
     }
 }

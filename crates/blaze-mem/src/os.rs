@@ -1,15 +1,15 @@
 //! The kernel's virtual memory: reserve address space, commit pages of it, give pages back,
 //! release it. Linux and macOS through `mmap`/`mprotect`/`madvise`, Windows through
 //! `VirtualAlloc`/`VirtualFree`. Every other function of the crate reaches the kernel through
-//! these. On wasm there is no address space to reserve, so a reservation is memory taken whole
-//! from the global allocator.
+//! these. Targets without a blaze-sys mapping backend (including other Unix targets)
+//! take each reservation whole from the global allocator.
 //!
 //! A reservation costs address space and a mapping, no memory. On Linux and macOS it is readable
 //! and writable from the start (`MAP_NORESERVE`, so nothing is charged before a page is touched),
 //! and committing never calls `mprotect`: on Linux it prefaults large growths
 //! (`MADV_POPULATE_WRITE`), and on macOS fresh growth needs no syscall at all (previously purged
-//! ranges below `purged_hwm` issue `MADV_FREE_REUSE`). Other Unixes use `PROT_NONE` (Windows
-//! `PAGE_NOACCESS`, `MEM_RESERVE`), where committing makes a prefix readable and writable and
+//! ranges below `purged_hwm` issue `MADV_FREE_REUSE`). Windows uses `PAGE_NOACCESS` and
+//! `MEM_RESERVE`, where committing makes a prefix readable and writable and
 //! charges it to the commit limit. Every `mprotect`, `munmap` and `MAP_FIXED` takes the kernel's
 //! map lock for writing: on 2026-11-05 a cold `blaze check` on 64-core Linux spent 99.7% of its
 //! CPU in the fault handler behind those writers (each `madvise` and `mmap` taking 4 to 5 s),
@@ -34,9 +34,9 @@ use core::{ptr::NonNull, sync::atomic};
 use crate::error::OsError;
 #[cfg(target_os = "linux")]
 use crate::error::HugetlbStep;
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use crate::error::SYSTEM;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::error::SysCode;
 
 /// What a kernel call of this module gives: the value, or the typed refusal.
@@ -51,9 +51,9 @@ fn last_error(call: &'static str) -> OsError {
     OsError::Call { call, code }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::syscalls::{Kind, timed};
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use blaze_sys::posix::io::{Advice, MapFlags, Prot, madvise, mmap_anonymous, mprotect, munmap};
 
 /// Alignment of every reservation: a huge page on Unix (so a huge region starts on one);
@@ -92,6 +92,12 @@ pub(crate) fn try_page_size() -> Result<usize, PageSizeError> {
         return Ok(page);
     }
     let page = query_page_size()?;
+    // Reservation bases and both ends of a huge page must also be host-page
+    // aligned. This bound also makes the two-page eviction probe representable.
+    #[cfg(unix)]
+    if !page.is_power_of_two() || page > RESERVE_ALIGN {
+        return Err(PageSizeError::Invalid { field: "page_size" });
+    }
     PAGE.store(page, atomic::Ordering::Relaxed);
     Ok(page)
 }
@@ -124,6 +130,18 @@ fn query_page_size() -> Result<usize, PageSizeError> {
     blaze_sys::facts::Aux::from_system().map(|aux| aux.page_size())
 }
 
+// Other Unix ABIs have different sysconf selectors. Ask for the size directly
+// and apply the same alignment checks as on Linux and macOS.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn query_page_size() -> Result<usize, PageSizeError> {
+    unsafe extern "C" {
+        fn getpagesize() -> core::ffi::c_int;
+    }
+    // SAFETY: getpagesize takes no arguments and reads process configuration.
+    usize::try_from(unsafe { getpagesize() })
+        .map_err(|_| PageSizeError::Invalid { field: "page_size" })
+}
+
 /// Windows' page is 4 KB on every architecture it runs blaze on (x86-64, arm64); without
 /// virtual memory (wasm32) it is only the unit regions commit in.
 #[cfg(not(unix))]
@@ -149,7 +167,7 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[inline]
     fn exact(base: NonNull<u8>, len: usize) -> Reservation {
         Reservation { base, raw_base: base, raw_len: len }
@@ -159,13 +177,9 @@ impl Reservation {
 /// Reserves `bytes` (a multiple of [`page_size`]) of address space, aligned to
 /// [`RESERVE_ALIGN`], none of it committed. With `huge`, the kernel is asked to back it with
 /// transparent huge pages where it can.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn reserve(bytes: usize, huge: bool) -> OsResult<Reservation> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let prot = Prot::READ | Prot::WRITE;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let prot = Prot::NONE;
-    reserve_with(bytes, huge, prot)
+    reserve_with(bytes, huge, Prot::READ | Prot::WRITE)
 }
 
 /// Whether a reservation is readable and writable from the start, so a commit issues no `mprotect`
@@ -180,7 +194,7 @@ pub(crate) const RESERVATION_WRITABLE: bool = cfg!(any(target_os = "linux", targ
 /// resident. Windows can make a range accessible only by committing it, so there it is
 /// committed whole and charged ([`crate::Region::reserve_sparse`] counts it so); without
 /// virtual memory it is [`reserve`], which reads zeros already.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     // Base pages, advised so by `reserve_with` (`advise_pages`).
     reserve_with(bytes, false, Prot::READ | Prot::WRITE)
@@ -189,6 +203,9 @@ pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
 #[cfg(windows)]
 pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     use blaze_sys::windows::memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    if bytes == 0 || bytes > isize::MAX as usize {
+        return Err(OsError::Overflow { bytes });
+    }
     // SAFETY: a fresh reservation at an address the kernel picks, committed whole.
     let base =
         unsafe { VirtualAlloc(core::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -197,13 +214,13 @@ pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
         .ok_or_else(|| last_error("VirtualAlloc"))
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     reserve(bytes, false)
 }
 
 /// [`reserve`] with the pages' protection `prot`.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     // Every offset into the raw mapping, including its alignment padding, must fit isize.
     if bytes == 0 || bytes > isize::MAX as usize - RESERVE_ALIGN {
@@ -217,18 +234,19 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     })
     .map_err(|code| refused_reservation(padded, prot, code))?
     .cast::<u8>();
+    // blaze-sys rejects both the kernel error sentinel and a null mapping.
     let head = crate::align::padding_for(raw_base.as_ptr().addr(), RESERVE_ALIGN);
-    // SAFETY: head < RESERVE_ALIGN, so the aligned range is inside this padded mapping.
-    let base = unsafe { raw_base.add(head) };
+    let base = NonNull::new(raw_base.as_ptr().wrapping_add(head))
+        .expect("alignment padding stays inside the live mapping");
     #[cfg(target_os = "linux")]
     {
         let promote = huge && bytes > crate::HUGE_PAGE;
-        advise_pages(base.as_ptr(), bytes, promote);
+        advise_pages(base, bytes, promote);
         if promote && prot != Prot::NONE {
             // A writable reservation advised huge pages whole would make its first touch a
             // 2 MiB page, so a small huge region would cost a huge page: its first huge page's
             // worth stays base pages until it grows past it ([`promote_first`]).
-            advise_pages(base.as_ptr(), crate::HUGE_PAGE, false);
+            advise_pages(base, crate::HUGE_PAGE, false);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -240,7 +258,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
 /// when the system ignores `MAP_NORESERVE` (`vm.overcommit_memory = 2`), which a reservation of
 /// tens of GiB passes.
 // to remove: callers pass HostMemory (bstd move): this reads the overcommit mode here.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn refused_reservation(bytes: usize, prot: Prot, code: SysCode) -> OsError {
     refused_reservation_in(bytes, prot, code, overcommit_here())
@@ -248,7 +266,7 @@ fn refused_reservation(bytes: usize, prot: Prot, code: SysCode) -> OsError {
 
 /// As [`refused_reservation`], worded with the host's `overcommit` mode given (a
 /// [`HostMemory`](crate::HostMemory) fact read at boot).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn refused_reservation_in(
     bytes: usize,
@@ -358,12 +376,11 @@ fn pool_here() -> Option<u64> {
 /// A fresh mapping over part of a range (a hugetlb range's `MAP_FIXED`) loses the advice, so
 /// each such mapping is advised again.
 #[cfg(target_os = "linux")]
-fn advise_pages(ptr: *mut u8, bytes: usize, huge: bool) {
+fn advise_pages(ptr: NonNull<u8>, bytes: usize, huge: bool) {
     let advice = if huge { Advice::HugePage } else { Advice::NoHugePage };
-    // SAFETY: the caller's range is a mapping of its own; advice changes no contents.
-    let _ = timed(Kind::Advise, || unsafe {
-        madvise(NonNull::new_unchecked(ptr), bytes, advice)
-    });
+    // SAFETY: both huge-page hints preserve all bytes and permissions, even
+    // when the kernel refuses the hint. Neither discards the caller's data.
+    let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, advice) });
 }
 
 /// Keeps `[ptr, ptr + bytes)`, a mapping its caller made outside a region (a fiber's stack),
@@ -375,9 +392,12 @@ fn advise_pages(ptr: *mut u8, bytes: usize, huge: bool) {
 /// The range is a live mapping the caller owns.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn keep_base_pages(ptr: NonNull<u8>, bytes: usize) {
-    advise_pages(ptr.as_ptr(), bytes, false);
+    advise_pages(ptr, bytes, false);
 }
 
+/// # Safety
+///
+/// The caller owns the live mapping.
 #[cfg(not(target_os = "linux"))]
 pub(crate) unsafe fn keep_base_pages(_ptr: NonNull<u8>, _bytes: usize) {}
 
@@ -421,6 +441,9 @@ pub(crate) fn opt_out_unadvised(_pages: crate::huge::Pages) -> crate::huge::Thp 
 #[cfg(windows)]
 pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
     use blaze_sys::windows::memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    if bytes == 0 || bytes > isize::MAX as usize {
+        return Err(OsError::Overflow { bytes });
+    }
     // SAFETY: a fresh reservation at an address the kernel picks.
     let base = unsafe { VirtualAlloc(core::ptr::null(), bytes, MEM_RESERVE, PAGE_NOACCESS) };
     NonNull::new(base.cast::<u8>())
@@ -431,7 +454,7 @@ pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
 /// Without virtual memory (wasm32's linear memory only grows at its end) a
 /// reservation is the whole range taken at once, zeroed, from the global allocator: it never
 /// moves, as on the kernels, but costs its full size from the start.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
     let layout = whole(bytes)?;
     // SAFETY: `layout` has a nonzero size (`whole` refuses zero).
@@ -467,6 +490,9 @@ pub(crate) fn reserve_on(bytes: usize, _huge: bool, node: u32) -> OsResult<Reser
         memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAllocExNuma},
         threading::GetCurrentProcess,
     };
+    if bytes == 0 || bytes > isize::MAX as usize {
+        return Err(OsError::Overflow { bytes });
+    }
     // SAFETY: a fresh reservation in this process at an address the kernel picks; the node is a
     // number the kernel checks.
     let base = unsafe {
@@ -537,7 +563,10 @@ pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> OsResu
     let mut highest = 0u32;
     // SAFETY: `highest` is a live `u32` to write.
     let known = unsafe { GetNumaHighestNodeNumber(&mut highest) }.is_true();
-    if known && highest == 0 && node == 0 {
+    if !known {
+        return Err(last_error("GetNumaHighestNodeNumber"));
+    }
+    if highest == 0 && node == 0 {
         return Ok(());
     }
     Err(OsError::NumaAfterReserve { node })
@@ -560,9 +589,12 @@ fn one_node(node: u32) -> OsResult<()> {
     Err(OsError::OneNode { node })
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn whole(bytes: usize) -> OsResult<core::alloc::Layout> {
-    core::alloc::Layout::from_size_align(bytes.max(1), RESERVE_ALIGN).map_err(|_| OsError::Overflow { bytes })
+    if bytes == 0 {
+        return Err(OsError::Overflow { bytes });
+    }
+    core::alloc::Layout::from_size_align(bytes, RESERVE_ALIGN).map_err(|_| OsError::Overflow { bytes })
 }
 
 /// Makes `[ptr, ptr + bytes)` readable and writable. On Linux and macOS it is already
@@ -591,17 +623,13 @@ pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
 
 /// On macOS the reservation is already `PROT_READ | PROT_WRITE` (`MAP_NORESERVE`), so fresh
 /// growth needs no `mprotect` syscall.
+///
+/// # Safety
+///
+/// The range is page-aligned and within one live reservation.
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
-    // SAFETY: the caller says the range is inside a live reservation of ours, which nothing
-    // else maps; changing its protection touches no other memory.
-    timed(Kind::Mprotect, || unsafe { mprotect(ptr, bytes, Prot::READ | Prot::WRITE) })
-        .map_err(|code| OsError::Call { call: "mprotect", code })
 }
 
 /// # Safety
@@ -610,8 +638,11 @@ pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
 #[cfg(windows)]
 pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     use blaze_sys::windows::memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-    // SAFETY: the caller says the range is inside a live reservation of ours; committing
-    // committed pages leaves them as they are.
+    if bytes == 0 {
+        return Ok(());
+    }
+    // SAFETY: this nonempty range contains only whole pages of the caller's
+    // live reservation. Recommitting a committed page preserves its contents.
     let got = unsafe { VirtualAlloc(ptr.as_ptr().cast(), bytes, MEM_COMMIT, PAGE_READWRITE) };
     if got.is_null() { Err(last_error("VirtualAlloc")) } else { Ok(()) }
 }
@@ -621,7 +652,7 @@ pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
 /// # Safety
 ///
 /// As on Linux: `[_ptr, _ptr + _bytes)` is page-aligned and inside one live reservation of [`reserve`].
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
 }
@@ -633,7 +664,7 @@ const POOL: &core::ffi::CStr = c"/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hu
 /// Whether Linux makes transparent huge pages for a region advised `MADV_HUGEPAGE`: the
 /// setting is `always` or `madvise`, not `never`, and the kernel has them at all.
 // to remove: callers pass HostMemory (bstd move): `HostMemory::transparent_offered`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the tests' reader until they pass HostMemory"))]
+#[cfg(all(test, not(blaze_check)))]
 pub(crate) fn transparent_offered() -> bool {
     cfg!(target_os = "linux") && thp_here().offers()
 }
@@ -661,8 +692,8 @@ pub(crate) fn reserved_pool_in(_pages: Option<u64>) -> OsResult<()> {
 }
 
 /// Makes `[ptr, ptr + bytes)` readable and writable on 2 MiB pages of the reserved hugetlb
-/// pool, every page made now, preferred on NUMA node `node` when given. Errs, with the range
-/// given back to the reservation, when the pool has too few free pages: populating is what
+/// pool, every page made now, preferred on NUMA node `node` when given. Preparation
+/// leaves the destination intact on refusal. Populating the temporary mapping is what
 /// takes them, so no later touch can fault for want of one (`MADV_POPULATE_WRITE`, Linux 5.14).
 ///
 /// The range is also `MADV_DONTFORK`: a child made by `fork` gets no copy of it, so a write
@@ -672,55 +703,81 @@ pub(crate) fn reserved_pool_in(_pages: Option<u64>) -> OsResult<()> {
 /// # Safety
 ///
 /// The range is 2 MiB-aligned at both ends, inside one live reservation of [`reserve`], not
-/// committed, and reached by nothing until this returns; the caller makes no other commit of it
-/// at once.
+/// committed, and reached by nothing until `publish` runs. The caller serializes commits.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn commit_reserved(
     ptr: NonNull<u8>,
     bytes: usize,
     node: Option<u32>,
+    publish: impl FnOnce(),
 ) -> OsResult<()> {
+    if bytes == 0 {
+        publish();
+        return Ok(());
+    }
     debug_assert!(ptr.as_ptr().addr() % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
-    // SAFETY: the caller says the range is uncommitted space of a live reservation of ours
-    // that nothing reaches; the fixed mapping replaces only it. `MAP_NORESERVE` defers the
-    // pool's pages to the populate below, which reports their want as an error.
-    // SAFETY: the range is uncommitted space of a live reservation of ours that nothing reaches.
-    let got = timed(Kind::MapFixed, || unsafe {
-        mmap_anonymous(
-            Some(ptr),
-            bytes,
-            Prot::READ | Prot::WRITE,
-            MapFlags::FIXED | MapFlags::NO_RESERVE | MapFlags::HUGETLB | MapFlags::HUGE_2MB,
-        )
+    struct Prepared {
+        base: NonNull<u8>,
+        bytes: usize,
+    }
+
+    impl Drop for Prepared {
+        fn drop(&mut self) {
+            // SAFETY: until moved, this private mapping has no other users.
+            // Cleanup can run from a timing hook's unwind, so do not meter it.
+            if let Err(code) = unsafe { munmap(self.base, self.bytes) } {
+                panic!("blaze-mem: munmap of {} prepared hugetlb bytes failed: {code:?}", self.bytes);
+            }
+        }
+    }
+
+    // Establish ownership inside the timed call, before its trailing hook.
+    let mapping = timed(Kind::Reserve, || {
+        // SAFETY: a whole number of huge pages at a kernel-selected address.
+        let base = unsafe {
+            mmap_anonymous(
+                None,
+                bytes,
+                Prot::READ | Prot::WRITE,
+                MapFlags::NO_RESERVE | MapFlags::HUGETLB | MapFlags::HUGE_2MB,
+            )
+        }
+        .map_err(|code| OsError::Hugetlb { step: HugetlbStep::Map, bytes, code })?;
+        Ok::<Prepared, OsError>(Prepared { base, bytes })
+    })?;
+    let base = mapping.base;
+    // SAFETY: the fresh mapping is private and unused until installation.
+    timed(Kind::Advise, || unsafe { madvise(base, bytes, Advice::DontFork) })
+        .map_err(|code| OsError::Hugetlb { step: HugetlbStep::ExcludeFork, bytes, code })?;
+    if let Some(node) = node {
+        // SAFETY: set the policy before populating the fresh mapping.
+        unsafe { bind(base, bytes, node) }?;
+    }
+    // SAFETY: populate writes only to our unpublished writable pages.
+    timed(Kind::Populate, || unsafe { madvise(base, bytes, Advice::PopulateWrite) })
+        .map_err(|code| OsError::Hugetlb { step: HugetlbStep::Populate, bytes, code })?;
+
+    const MREMAP_MAYMOVE: core::ffi::c_int = 1;
+    const MREMAP_FIXED: core::ffi::c_int = 2;
+    unsafe extern "C" {
+        fn mremap(old: *mut u8, old_len: usize, new_len: usize, flags: core::ffi::c_int, ...) -> *mut u8;
+    }
+    timed(Kind::MapFixed, || {
+        // SAFETY: the two huge-aligned ranges are disjoint and exclusively
+        // owned. FIXED takes the destination as the fifth argument. Moving
+        // preserves the populated pages, fork exclusion and placement policy.
+        let moved = unsafe {
+            mremap(base.as_ptr(), bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, ptr.as_ptr())
+        };
+        if moved != ptr.as_ptr() {
+            // The kernel may already have removed the destination mapping.
+            crate::sync::abort();
+        }
+        // The source address can already belong to someone else.
+        core::mem::forget(mapping);
+        // Publish before the trailing timing hook can unwind and strand pool pages.
+        publish();
     });
-    if let Err(code) = got {
-        return Err(OsError::Hugetlb { step: HugetlbStep::Map, bytes, code });
-    }
-    let made = (|| {
-        // SAFETY: the range just mapped, ours alone; the advice changes what `fork` copies.
-        if let Err(code) = timed(Kind::Advise, || unsafe {
-            madvise(ptr, bytes, Advice::DontFork)
-        }) {
-            return Err(OsError::Hugetlb { step: HugetlbStep::ExcludeFork, bytes, code });
-        }
-        if let Some(node) = node {
-            // SAFETY: the range just mapped, holding no page yet; the fresh mapping has the
-            // default policy, which this replaces before the populate below makes its pages.
-            unsafe { bind(ptr, bytes, node) }?;
-        }
-        // SAFETY: the range just mapped, readable and writable; populating writes zero pages
-        // that nothing has read.
-        if let Err(code) = timed(Kind::Populate, || unsafe { madvise(ptr, bytes, Advice::PopulateWrite) }) {
-            return Err(OsError::Hugetlb { step: HugetlbStep::Populate, bytes, code });
-        }
-        Ok(())
-    })();
-    if let Err(why) = made {
-        // SAFETY: the same range, ours alone, whose contents nobody reads; this maps it back to
-        // reserved space and returns what pages it took to the pool.
-        unsafe { decommit(ptr, bytes, crate::huge::Pages::Reserved) }?;
-        return Err(why);
-    }
     Ok(())
 }
 
@@ -732,6 +789,7 @@ pub(crate) unsafe fn commit_reserved(
     _ptr: NonNull<u8>,
     _bytes: usize,
     _node: Option<u32>,
+    _publish: impl FnOnce(),
 ) -> OsResult<()> {
     reserved_pool()
 }
@@ -750,6 +808,9 @@ pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
     let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, Advice::Collapse) });
 }
 
+/// # Safety
+///
+/// The range is huge-page aligned and committed in one live reservation.
 #[cfg(not(target_os = "linux"))]
 pub(crate) unsafe fn collapse(_ptr: NonNull<u8>, _bytes: usize) {}
 
@@ -762,11 +823,14 @@ pub(crate) unsafe fn collapse(_ptr: NonNull<u8>, _bytes: usize) {}
 /// As for [`collapse`]: `ptr` is the reservation's base and `bytes` one huge page, committed.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn promote_first(ptr: NonNull<u8>, bytes: usize) {
-    advise_pages(ptr.as_ptr(), bytes, true);
-    // SAFETY: as the caller says, committed memory of ours.
+    advise_pages(ptr, bytes, true);
+    // SAFETY: the first committed huge page starts at the huge-aligned base.
     unsafe { collapse(ptr, bytes) };
 }
 
+/// # Safety
+///
+/// The range is the first whole committed huge page of a live reservation.
 #[cfg(not(target_os = "linux"))]
 pub(crate) unsafe fn promote_first(_ptr: NonNull<u8>, _bytes: usize) {}
 
@@ -776,32 +840,44 @@ pub(crate) unsafe fn promote_first(_ptr: NonNull<u8>, _bytes: usize) {}
 /// range of the reserved pool (`pages` [`Pages::Reserved`](crate::huge::Pages::Reserved)) is
 /// mapped afresh over it, as base pages, so its 2 MiB pages go back to the pool and a later
 /// commit can map the pool's again; then it says `true`: the new mapping lost the placement.
-/// Elsewhere a fresh `PROT_NONE` mapping replaces it (`true`).
+/// Targets without a mapping backend zero the retired bytes in place.
 ///
 /// # Safety
 ///
-/// As for [`commit`], and nothing reads or writes the range until it is committed again.
+/// As for [`commit`]. Cover whole hugetlb pages where present. No references
+/// may remain and nothing may access these pages until recommit.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
     pages: crate::huge::Pages,
 ) -> OsResult<bool> {
+    if bytes == 0 {
+        return Ok(false);
+    }
     if pages != crate::huge::Pages::Reserved {
         // SAFETY: the caller says the range is inside a live reservation of ours that nothing
         // uses; dropping its pages loses only contents nobody reads.
         let rc = timed(Kind::Purge, || unsafe { madvise(ptr, bytes, Advice::DontNeed) });
         return rc.map(|_| false).map_err(|code| OsError::Call { call: "madvise(MADV_DONTNEED)", code });
     }
-    // SAFETY: as above; a fixed mapping over it replaces only those pages.
-    let got = timed(Kind::MapFixed, || unsafe {
-        mmap_anonymous(Some(ptr), bytes, Prot::READ | Prot::WRITE, MapFlags::FIXED | MapFlags::NO_RESERVE)
+    // SAFETY: the caller owns every page being replaced, including whole
+    // hugetlb pages wherever the range intersects the pool.
+    timed(Kind::MapFixed, || unsafe {
+        if mmap_anonymous(
+            Some(ptr),
+            bytes,
+            Prot::READ | Prot::WRITE,
+            MapFlags::FIXED | MapFlags::NO_RESERVE,
+        )
+        .is_err()
+        {
+            // As in commit_reserved, the old range may no longer belong to us.
+            crate::sync::abort();
+        }
     });
-    if let Err(code) = got {
-        return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
-    }
     // The same range, mapped afresh just now: the new mapping lost the advice.
-    advise_pages(ptr.as_ptr(), bytes, false);
+    advise_pages(ptr, bytes, false);
     Ok(true)
 }
 
@@ -832,27 +908,6 @@ pub(crate) unsafe fn decommit(
 ///
 /// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
 /// and nothing reads or writes it until committed again.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) unsafe fn decommit(
-    ptr: NonNull<u8>,
-    bytes: usize,
-    _pages: crate::huge::Pages,
-) -> OsResult<bool> {
-    // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses;
-    // a fixed mapping over it replaces only those pages.
-    let got = timed(Kind::MapFixed, || unsafe {
-        mmap_anonymous(Some(ptr), bytes, Prot::NONE, MapFlags::FIXED | MapFlags::NO_RESERVE)
-    });
-    if let Err(code) = got {
-        return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
-    }
-    Ok(true)
-}
-
-/// # Safety
-///
-/// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
-/// and nothing reads or writes it until committed again.
 #[cfg(windows)]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
@@ -860,7 +915,11 @@ pub(crate) unsafe fn decommit(
     _pages: crate::huge::Pages,
 ) -> OsResult<bool> {
     use blaze_sys::windows::memory::{MEM_DECOMMIT, VirtualFree};
-    // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses.
+    // Zero at the base would decommit the whole reservation.
+    if bytes == 0 {
+        return Ok(false);
+    }
+    // SAFETY: only the caller's nonempty, page-aligned, unused range is decommitted.
     let ok = unsafe { VirtualFree(ptr.as_ptr().cast(), bytes, MEM_DECOMMIT) };
     if ok.is_true() { Ok(false) } else { Err(last_error("VirtualFree")) }
 }
@@ -871,7 +930,7 @@ pub(crate) unsafe fn decommit(
 ///
 /// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
 /// and nothing reads or writes it until committed again.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
@@ -909,17 +968,16 @@ pub(crate) unsafe fn discard(
         .map_err(|code| OsError::Call { call: "madvise(MADV_FREE_REUSABLE)", code })
 }
 
-#[cfg(any(
-    target_os = "linux",
-    all(unix, not(any(target_os = "linux", target_os = "macos"))),
-    windows,
-))]
+/// # Safety
+///
+/// The caller owns whole pages of a live reservation and excludes all access until recommit.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) unsafe fn discard(
     ptr: NonNull<u8>,
     bytes: usize,
     pages: crate::huge::Pages,
 ) -> OsResult<bool> {
-    // SAFETY: caller upholds the same preconditions as `decommit`.
+    // SAFETY: the caller owns this page-aligned range and leaves it unused until recommit.
     unsafe { decommit(ptr, bytes, pages) }
 }
 
@@ -927,7 +985,7 @@ pub(crate) unsafe fn discard(
 ///
 /// As on macOS/Linux: `[_ptr, _ptr + _bytes)` is page-aligned inside one live reservation of
 /// [`reserve`] and nothing reads or writes it until committed again.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn discard(
     _ptr: NonNull<u8>,
     _bytes: usize,
@@ -936,67 +994,38 @@ pub(crate) unsafe fn discard(
     Ok(false)
 }
 
-/// Discards whole host pages inside `slice` back to the OS so subsequent reads fault in fresh
-/// zero pages (leaving untouched pages unallocated), and zeroes any unaligned head/tail bytes.
+/// Zero the slice, discarding whole host pages on Linux.
 ///
 /// # Safety
 ///
-/// As for [`crate::decommit_zeroed`], the caller must exclusively own every whole host
-/// page in `slice` in a private anonymous `PROT_READ | PROT_WRITE` mapping. Exclude stack,
-/// static, file-backed and shared pages, and any allocator-managed pages whose discard
-/// or `MAP_FIXED` replacement would violate Rust or allocator invariants.
+/// On Linux the caller must exclusively own every full page in `slice` in a
+/// private, anonymous, writable mapping where MADV_DONTNEED is permitted.
 pub(crate) unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
-    if slice.is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        let page = page_size();
-        if !page.is_power_of_two() {
-            return Err(22);
-        }
-        let base = slice.as_mut_ptr().addr();
-        let end = base.saturating_add(slice.len());
-        let aligned_start = base.checked_next_multiple_of(page).unwrap_or(end);
-        let aligned_end = end & !(page - 1);
-        if aligned_start >= aligned_end {
-            slice.fill(0);
+        if slice.is_empty() {
             return Ok(());
         }
-        let head = aligned_start - base;
-        let body_len = aligned_end - aligned_start;
-        if let Some(prefix) = slice.get_mut(..head) {
-            prefix.fill(0);
+        let page = page_size();
+        let head = crate::align::padding_for(slice.as_ptr().addr(), page).min(slice.len());
+        let (prefix, rest) = slice.split_at_mut(head);
+        let body_len = crate::align::align_down(rest.len(), page);
+        let (body, suffix) = rest.split_at_mut(body_len);
+        prefix.fill(0);
+        suffix.fill(0);
+        if body.is_empty() {
+            return Ok(());
         }
-        if let Some(suffix) = slice.get_mut(head + body_len..) {
-            suffix.fill(0);
-        }
-        // SAFETY: `head < slice.len()`, so adding `head` stays within the slice's allocation.
-        let raw_ptr = unsafe { slice.as_mut_ptr().add(head) };
-        // SAFETY: `raw_ptr` is derived from a live non-null slice pointer.
-        let ptr = unsafe { NonNull::new_unchecked(raw_ptr) };
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: `slice` is exclusively borrowed and `[ptr, ptr + body_len)` is a
-            // page-aligned subrange of a private anonymous mapping; `MADV_DONTNEED` takes
-            // `mmap_lock` for reading only and guarantees fresh zero pages on next touch.
-            timed(Kind::Purge, || unsafe { madvise(ptr, body_len, Advice::DontNeed) })
-                .map_err(|error| i32::try_from(error.raw()).unwrap_or(22))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: `slice` is exclusively borrowed and `[ptr, ptr + body_len)` is a
-            // page-aligned subrange of a private `PROT_READ | PROT_WRITE` mapping; `MAP_FIXED`
-            // atomically replaces those pages with fresh zero-on-demand anonymous pages.
-            timed(Kind::MapFixed, || unsafe {
-                mmap_anonymous(Some(ptr), body_len, Prot::READ | Prot::WRITE, MapFlags::FIXED)
-            })
-            .map(|_| ())
+        let ptr = NonNull::from(body).cast::<u8>();
+        // SAFETY: the caller owns these complete private anonymous pages.
+        // MADV_DONTNEED keeps the slice mapped and readable, with fresh zeroes.
+        timed(Kind::Purge, || unsafe { madvise(ptr, body_len, Advice::DontNeed) })
             .map_err(|error| i32::try_from(error.raw()).unwrap_or(22))
-        }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
+        // A fixed remap could invalidate the live slice. Darwin's reusable
+        // advice preserves the mapping but does not guarantee zeroes.
         slice.fill(0);
         Ok(())
     }
@@ -1014,7 +1043,7 @@ pub(crate) unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
 ///
 /// As for [`commit`], the range is committed, and nothing holds data in it or touches it
 /// before [`reuse`] is called over it.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) unsafe fn purge(ptr: NonNull<u8>, bytes: usize) -> bool {
     #[cfg(target_os = "macos")]
     let advice = Advice::FreeReusable;
@@ -1024,12 +1053,19 @@ pub(crate) unsafe fn purge(ptr: NonNull<u8>, bytes: usize) -> bool {
     timed(Kind::Purge, || unsafe { madvise(ptr, bytes, advice) }).is_ok()
 }
 
+/// # Safety
+///
+/// The caller owns whole committed pages and excludes all access until reuse.
 #[cfg(windows)]
 pub(crate) unsafe fn purge(ptr: NonNull<u8>, bytes: usize) -> bool {
     use blaze_sys::windows::memory::{MEM_DECOMMIT, VirtualFree};
+    // Zero at the base would decommit the whole reservation.
+    if bytes == 0 {
+        return false;
+    }
     // A refusal leaves the pages committed, which costs memory and not correctness: `reuse`
     // commits them either way.
-    // SAFETY: the caller says the committed range holds nothing anyone reads, and nothing
+    // SAFETY: this nonempty, page-aligned range holds no live data and nothing
     // touches it before `reuse` commits it again.
     unsafe { VirtualFree(ptr.as_ptr().cast(), bytes, MEM_DECOMMIT) }.is_true()
 }
@@ -1039,7 +1075,7 @@ pub(crate) unsafe fn purge(ptr: NonNull<u8>, bytes: usize) -> bool {
 /// # Safety
 ///
 /// As on Unix/Windows: `[_ptr, _ptr + _bytes)` is committed and unused until [`reuse`].
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn purge(_ptr: NonNull<u8>, _bytes: usize) -> bool {
     false
 }
@@ -1055,19 +1091,24 @@ pub(crate) unsafe fn purge(_ptr: NonNull<u8>, _bytes: usize) -> bool {
 /// As for [`commit`]: the range is inside a live, committed reservation of ours.
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
-    // Advice: a refusal leaves the pages counted as reusable, which misstates the footprint
-    // and costs no correctness, as libmalloc treats it.
-    // SAFETY: the caller says the range is inside a live writable reservation of ours.
-    let _ = timed(Kind::Reuse, || unsafe { madvise(ptr, bytes, Advice::FreeReuse) });
-    Ok(())
+    // SAFETY: the range is still mapped and writable. Do not authorize
+    // access to previously discarded pages until Darwin accepts reuse.
+    timed(Kind::Reuse, || unsafe { madvise(ptr, bytes, Advice::FreeReuse) })
+        .map_err(|code| OsError::Call { call: "madvise(MADV_FREE_REUSE)", code })
 }
 
+/// # Safety
+///
+/// The range contains only whole pages of a live reservation.
 #[cfg(windows)]
 pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: as for `commit`: the range is inside a live reservation of ours.
     unsafe { commit(ptr, bytes) }
 }
 
+/// # Safety
+///
+/// The range contains only whole pages of a live reservation.
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) unsafe fn reuse(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
@@ -1078,8 +1119,9 @@ pub(crate) unsafe fn reuse(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
 /// The `iovec`s live on the caller's stack, 4 KiB of them.
 pub(crate) const EVICT_BATCH: usize = 256;
 
-/// Gives the pages of each of `ranges` (byte offsets from `base`) back to the kernel, every byte
-/// still readable and writable after, and says how many bytes went. The ranges go in order and a
+/// Gives the pages of each of `ranges` (byte offsets from `base`) back to the kernel.
+/// Advance `given` before each trailing timing hook so unwind retains the completed prefix.
+/// The ranges go in order and a
 /// refusal stops the call, so the bytes given back are those of a prefix of `ranges`, each range
 /// whole; a refused range leaves its pages resident, which costs memory and not correctness.
 ///
@@ -1102,12 +1144,11 @@ pub(crate) const EVICT_BATCH: usize = 256;
 ///
 /// # Safety
 ///
-/// Each range is page-aligned at both ends and inside one live sparse reservation of
-/// [`reserve_sparse`] at `base`, and nothing reads or writes it through a plain reference
+/// Each range is page-aligned at both ends and inside one live writable reservation
+/// at `base`, and nothing reads or writes it through a plain reference
 /// meanwhile (only [`crate::racy`]'s atomic copies, which may see any bytes).
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
-    let mut given = 0;
+pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
     for batch in ranges.chunks(EVICT_BATCH) {
         let mut iov = [[0usize; 2]; EVICT_BATCH];
         let mut want = 0;
@@ -1122,99 +1163,74 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
         // inside a live reservation of ours that nothing references, so dropping its pages
         // loses only bytes no one reads through a reference.
         let got = timed(Kind::Purge, || unsafe {
-            blaze_sys::linux::process_madvise(
+            let result = blaze_sys::linux::process_madvise(
                 blaze_sys::linux::PIDFD_SELF_THREAD_GROUP,
                 &iov[..batch.len()],
                 Advice::DontNeed,
-            )
+            );
+            if let Ok(bytes) = result {
+                *given += bytes;
+            }
+            result
         });
         let Ok(got) = got else { break };
-        given += got;
         if got != want {
             break;
         }
     }
-    given
 }
-
 
 /// # Safety
 ///
-/// As on Linux: each range is page-aligned inside one live sparse reservation at `base` and
-/// nothing reads or writes it through a plain reference meanwhile.
+/// Each range is page-aligned inside a live writable reservation. Exclude
+/// all access, including atomic copies, until reuse and reinitialization.
 #[cfg(target_os = "macos")]
-pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
-    let mut given = 0;
+pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
     for range in ranges {
-        let at = base.as_ptr().wrapping_add(range.start);
-        // SAFETY: `range.start` is inside the live reservation `base`, so `at` is non-null.
-        let ptr = unsafe { NonNull::new_unchecked(at) };
-        // SAFETY: the caller says the range is page-aligned inside a live reservation of ours
-        // that nothing references; marking it reusable loses only bytes no one reads.
-        let rc = timed(Kind::Purge, || unsafe { madvise(ptr, range.len(), Advice::FreeReusable) });
-        if rc.is_err() {
+        let ptr = NonNull::new(base.as_ptr().wrapping_add(range.start))
+            .expect("a range inside a live reservation cannot start at null");
+        // SAFETY: the caller retires all accesses to these whole pages,
+        // including optimistic readers, before marking them reusable.
+        let success = timed(Kind::Purge, || {
+            if unsafe { madvise(ptr, range.len(), Advice::FreeReusable) }.is_err() {
+                return false;
+            }
+            *given += range.len();
+            true
+        });
+        if !success {
             break;
         }
-        given += range.len();
     }
-    given
-}
-
-/// The other Unixes have no reusable advice and no vector call: `MADV_DONTNEED` per range,
-/// which drops a private anonymous page now there too.
-///
-/// # Safety
-///
-/// As on Linux: each range is page-aligned inside one live sparse reservation at `base` and
-/// nothing reads or writes it through a plain reference meanwhile.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
-    let mut given = 0;
-    for range in ranges {
-        let at = base.as_ptr().wrapping_add(range.start);
-        // SAFETY: `range.start` is inside the live reservation `base`, so `at` is non-null.
-        let ptr = unsafe { NonNull::new_unchecked(at) };
-        // SAFETY: as on macOS.
-        let rc = timed(Kind::Purge, || unsafe { madvise(ptr, range.len(), Advice::DontNeed) });
-        if rc.is_err() {
-            break;
-        }
-        given += range.len();
-    }
-    given
 }
 
 /// # Safety
 ///
-/// As on Linux: each range is page-aligned inside one live sparse reservation at `base` and
-/// nothing reads or writes it through a plain reference meanwhile.
+/// Each range is page-aligned within the live reservation. No access, even
+/// an atomic read, may race decommit or follow it until reuse.
 #[cfg(windows)]
-pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
+pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
     use blaze_sys::windows::memory::{MEM_DECOMMIT, VirtualFree};
-    let mut given = 0;
     // MEM_DECOMMIT with zero bytes at the reservation base decommits the entire
     // reservation, including pages still owned outside this batch.
     for range in ranges.iter().filter(|range| !range.is_empty()) {
         let at = base.as_ptr().wrapping_add(range.start);
-        // SAFETY: the caller says the range is inside a live reservation of ours that nothing
-        // references or reads.
+        // SAFETY: the filtered range contains only whole owned pages, is nonempty,
+        // and the caller excludes even atomic accesses until recommit.
         if !unsafe { VirtualFree(at.cast(), range.len(), MEM_DECOMMIT) }.is_true() {
             break;
         }
-        given += range.len();
+        *given += range.len();
     }
-    given
 }
 
 /// Nothing gives pages back here ([`check_evict`] says so).
 ///
 /// # Safety
 ///
-/// As on Linux: each range is page-aligned inside one live sparse reservation at `_base`.
-#[cfg(not(any(unix, windows)))]
-pub(crate) unsafe fn evict(_base: NonNull<u8>, _ranges: &[core::ops::Range<usize>]) -> usize {
-    0
-}
+/// As on Linux: each range is page-aligned inside one live writable reservation at `_base`.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) unsafe fn evict(_base: NonNull<u8>, _ranges: &[core::ops::Range<usize>], _given: &mut usize) {}
 
 /// Purges pre-coalesced, non-empty, page-aligned byte `ranges` inside a live reservation at
 /// `base`, returning total bytes purged. On Linux a single range uses `madvise(MADV_DONTNEED)`
@@ -1233,16 +1249,17 @@ pub(crate) unsafe fn purge_batch(base: NonNull<u8>, ranges: &[core::ops::Range<u
     #[cfg(target_os = "linux")]
     if ranges.len() == 1 {
         let range = &ranges[0];
-        let at = base.as_ptr().wrapping_add(range.start);
-        // SAFETY: `range.start` is inside the live reservation `base`, so `at` is non-null.
-        let ptr = unsafe { NonNull::new_unchecked(at) };
+        let ptr = NonNull::new(base.as_ptr().wrapping_add(range.start))
+            .expect("a range inside a live reservation cannot start at null");
         // SAFETY: caller guarantees `[ptr, ptr + range.len())` is page-aligned inside a live
         // reservation and nothing reads or touches it before reuse.
         return if unsafe { purge(ptr, range.len()) } { range.len() } else { 0 };
     }
-    // SAFETY: caller guarantees every range is non-empty, page-aligned inside the live
-    // reservation `base`, and unused until reuse.
-    unsafe { evict(base, ranges) }
+    let mut given = 0;
+    // SAFETY: these are whole writable pages in the live reservation. The caller
+    // excludes all access until reuse, including atomic copies.
+    unsafe { evict(base, ranges, &mut given) };
+    given
 }
 
 /// Whether [`check_evict`] passed in this process.
@@ -1265,7 +1282,7 @@ pub(crate) fn check_evict() -> OsResult<()> {
     Ok(())
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn probe_evict() -> OsResult<()> {
     let page = page_size();
     let bytes = 2 * page;
@@ -1276,12 +1293,13 @@ fn probe_evict() -> OsResult<()> {
         unsafe { base.as_ptr().add(at).write_volatile(0xA5) };
     }
     let ranges = [0..page, page..bytes];
+    let mut given = 0;
     // SAFETY: two page-aligned ranges of the fresh reservation, which nothing else knows of.
-    let given = unsafe { evict(base, &ranges) };
+    unsafe { evict(base, &ranges, &mut given) };
     // Only Linux promises what a page given back reads (zeros); a Windows page decommitted
     // faults when read.
     let kept = if cfg!(target_os = "linux") {
-        // SAFETY: as above: on Linux the range stays readable and writable after a give-back.
+        // SAFETY: Linux preserves readability on eviction and both offsets are in bounds.
         [0, page].map(|at| unsafe { base.as_ptr().add(at).read_volatile() })
     } else {
         [0, 0]
@@ -1299,7 +1317,7 @@ fn probe_evict() -> OsResult<()> {
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn probe_evict() -> OsResult<()> {
     Err(OsError::EvictUnsupported)
 }
@@ -1320,17 +1338,17 @@ pub(crate) const EVICT_NEEDS: &str = "the store's pool cannot give its pages bac
 
 /// The kernel's name and release, for an error: `uname`'s `sysname` and `release`, asked when
 /// the error's text is written (a cold `uname`, nothing allocated for it).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 pub(crate) fn system_release() -> SystemRelease {
     SystemRelease(blaze_sys::posix::thread::system_name())
 }
 
 /// `uname`'s answer, shown as its `sysname` and `release` ([`system_release`]).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct SystemRelease(Result<blaze_sys::posix::thread::utsname, blaze_sys::Errno>);
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl core::fmt::Display for SystemRelease {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Ok(name) = &self.0 else { return f.write_str("a kernel uname does not name") };
@@ -1347,7 +1365,7 @@ impl core::fmt::Display for SystemRelease {
 
 /// The bytes of a `uname` field before its first NUL (at most 256, the longest field, macOS's),
 /// as UTF-8 with each sequence that is not shown as U+FFFD.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn nul_ended(f: &mut core::fmt::Formatter<'_>, field: impl Iterator<Item = u8>) -> core::fmt::Result {
     let mut bytes = [0u8; 256];
     let mut len = 0;
@@ -1364,7 +1382,7 @@ fn nul_ended(f: &mut core::fmt::Formatter<'_>, field: impl Iterator<Item = u8>) 
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[cold]
 pub(crate) fn system_release() -> &'static str {
     SYSTEM
@@ -1376,7 +1394,7 @@ pub(crate) fn system_release() -> &'static str {
 ///
 /// `res` is exactly what [`reserve`], [`reserve_sparse`] or [`reserve_on`] returned, and nothing
 /// uses the range again.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) unsafe fn release(res: Reservation) {
     // SAFETY: the caller hands over the whole raw reservation, which nothing uses any more.
     if let Err(code) = timed(Kind::Munmap, || unsafe { munmap(res.raw_base, res.raw_len) }) {
@@ -1392,7 +1410,7 @@ pub(crate) unsafe fn release(res: Reservation) {
 /// `[ptr, ptr + bytes)` must be non-empty, page-aligned at both ends, inside a live mapping
 /// (committed on Windows) owned by the caller, and no live references may access it once made
 /// inaccessible.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) unsafe fn protect_none(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a page-aligned subrange of a live
     // mapping we own and no live references access it once protected `PROT_NONE`.
@@ -1417,7 +1435,7 @@ pub(crate) unsafe fn protect_none(ptr: NonNull<u8>, bytes: usize) -> OsResult<()
 /// # Safety
 ///
 /// As on Unix/Windows.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn protect_none(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Err(OsError::ProtectUnsupported)
 }
@@ -1429,7 +1447,7 @@ pub(crate) unsafe fn protect_none(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<
 ///
 /// `[ptr, ptr + bytes)` must be non-empty, page-aligned at both ends, and inside a live mapping
 /// (committed on Windows) owned by the caller.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) unsafe fn protect_read_write(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a page-aligned subrange of a live
     // mapping we own; restoring read/write touches no other memory.
@@ -1454,21 +1472,28 @@ pub(crate) unsafe fn protect_read_write(ptr: NonNull<u8>, bytes: usize) -> OsRes
 /// # Safety
 ///
 /// As on Unix/Windows.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn protect_read_write(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Err(OsError::ProtectUnsupported)
 }
 
+/// # Safety
+///
+/// Pass the original reservation exactly once and exclude every subsequent access.
 #[cfg(windows)]
 pub(crate) unsafe fn release(res: Reservation) {
     use blaze_sys::windows::memory::{MEM_RELEASE, VirtualFree};
-    // SAFETY: the caller hands over the whole reservation, which nothing uses any more.
+    // SAFETY: MEM_RELEASE takes the original base and zero length. The caller
+    // relinquishes the entire reservation and excludes subsequent access.
     if !unsafe { VirtualFree(res.raw_base.as_ptr().cast(), 0, MEM_RELEASE) }.is_true() {
         panic!("blaze-mem: release of {} reserved bytes failed: {}", res.raw_len, last_error("VirtualFree"));
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+/// # Safety
+///
+/// Pass the original reservation exactly once and exclude every subsequent access.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn release(res: Reservation) {
     let layout = whole(res.raw_len).expect("a live reservation has a valid allocation layout");
     // SAFETY: the caller hands over exactly what `reserve` returned for `res.raw_len`, which

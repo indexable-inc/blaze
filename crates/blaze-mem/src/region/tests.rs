@@ -2,32 +2,42 @@
 //! the pool's reservation of terabytes, the kernel's
 //! give-back of its pages, and its tag following every reuse and eviction.
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::ops::Range;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use blaze_sim::{Config, Tape};
 
-use crate::{Region, Tag, racy, tag};
+use crate::{Region, Tag};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use crate::{racy, tag};
 
 /// The pool's page (`pool::PAGE` in blaze-cas): 64 KiB, a whole number of base pages on every
 /// system blaze runs on.
 const PAGE: usize = 64 << 10;
 
 /// The pool's default reservation: 4 TiB, 4096 windows of 1 GiB.
+#[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
 const POOL_RESERVATION: usize = 4 << 40;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn write_page(region: &Region, at: usize, byte: u8) {
+    assert!(region.sparse && at <= region.reserved() - PAGE);
     let bytes = vec![byte; PAGE]; // alloc: a test's page of bytes
     // SAFETY: `[at, at + PAGE)` is a page of the live sparse region this test reused and
     // nothing else references.
     unsafe { racy::copy_in(region.at(at).as_ptr(), &bytes) };
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 /// The page's first and last word, read atomically.
 fn ends_of(region: &Region, at: usize) -> [u8; 16] {
+    assert!(region.sparse && at <= region.reserved() - PAGE);
     let mut out = [0; 16];
-    // SAFETY: inside the live sparse region, every byte of which is readable; the copy is atomic.
+    // SAFETY: callers read freshly zeroed pages, initialized held pages, or (on
+    // Linux) zero-filled evicted pages. Both reads are in bounds, disjoint from out.
     unsafe { racy::copy_out(region.at(at).as_ptr(), &mut out[..8]) };
-    // SAFETY: as above.
+    // SAFETY: the final eight bytes are in the same readable, writable page.
     unsafe { racy::copy_out(region.at(at + PAGE - 8).as_ptr(), &mut out[8..]) };
     out
 }
@@ -36,6 +46,8 @@ fn ends_of(region: &Region, at: usize) -> [u8; 16] {
 #[cfg(target_os = "linux")]
 fn resident(region: &Region, at: usize, len: usize) -> usize {
     let page = crate::page_size();
+    assert!(at % page == 0 && len % page == 0 && len <= region.reserved());
+    assert!(at <= region.reserved() - len);
     let mut pages = vec![0u8; len / page]; // alloc: a test's residency vector
     // SAFETY: the range is page-aligned inside the live region; `pages` holds one byte a page.
     unsafe {
@@ -52,7 +64,7 @@ fn resident(region: &Region, at: usize, len: usize) -> usize {
 /// The pool's reservation is granted, costs nothing until touched, and its pages anywhere in it
 /// (the first, one 2 TiB in, the last) are made the process's, hold what is written, and go back
 /// in one call. Run on macOS and Linux, where the pool reserves this much at the store's open.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn the_pools_four_tib_reservation_is_granted_and_gives_pages_back() {
     let region = Region::reserve_sparse(POOL_RESERVATION, Tag::Other)
@@ -61,8 +73,7 @@ fn the_pools_four_tib_reservation_is_granted_and_gives_pages_back() {
     assert_eq!((region.committed(), region.held()), (0, 0), "a reservation holds nothing");
     let pages = [0, POOL_RESERVATION / 2, POOL_RESERVATION - PAGE];
     for (n, &at) in pages.iter().enumerate() {
-        // SAFETY: inside the live region, every byte of which reads zero until written.
-        assert_eq!(unsafe { region.at(at).as_ptr().read_volatile() }, 0, "untouched reads zero");
+        assert_eq!(ends_of(&region, at), [0; 16], "untouched reads zero");
         region.reuse(at, PAGE).expect("reuse a page of the reservation");
         write_page(&region, at, n as u8 + 1);
     }
@@ -113,6 +124,7 @@ fn the_kernel_gives_a_sparse_regions_pages_back() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 /// One step of [`the_tag_follows_reuses_and_evictions`].
 #[derive(Debug)]
 enum Step {
@@ -122,16 +134,19 @@ enum Step {
     Evict { page: usize, len: usize },
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const PAGES: usize = 48;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn step(tape: &Tape) -> Step {
     let page = tape.index(PAGES, "page");
     let len = tape.int_in(1..=12usize, "len");
     if tape.bool("reuse") { Step::Reuse { page, len } } else { Step::Evict { page, len } }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 /// Every reuse adds its bytes to the region's tag and every eviction takes off what the kernel
-/// gave back, so the tag holds exactly the held pages (`Tag::Pool` equals the loaded pages times `PAGE`, for the layer below the pool); held pages
+/// gave back, so the tag holds the held pages plus any initial Windows commit. Held pages
 /// keep their bytes across other pages' evictions; on Linux a page given back reads zeros; and
 /// dropping the region takes the rest off. The only test that moves `Tag::Pool`.
 #[test]
@@ -139,9 +154,11 @@ fn the_tag_follows_reuses_and_evictions() {
     blaze_sim::check(Config::cases(64), |tape| the_tag_follows(tape))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn the_tag_follows(tape: &Tape) {
     let before = tag::snapshot().get(Tag::Pool).live;
     let region = Region::reserve_sparse(PAGES * PAGE, Tag::Pool).expect("reserve");
+    let initial = if cfg!(windows) { region.reserved() as u64 } else { 0 };
     let mut held: [Option<u8>; PAGES] = [None; PAGES];
     let steps = tape.vec(0..=40, "steps", step);
     for (n, step) in steps.into_iter().enumerate() {
@@ -166,7 +183,7 @@ fn the_tag_follows(tape: &Tape) {
                     }
                     match ranges.last_mut() {
                         Some(last) if last.end == it * PAGE => last.end += PAGE,
-                        _ => ranges.push(it * PAGE..(it + 1) * PAGE),
+                        Some(_) | None => ranges.push(it * PAGE..(it + 1) * PAGE),
                     }
                     held[it] = None;
                 }
@@ -181,7 +198,7 @@ fn the_tag_follows(tape: &Tape) {
         assert_eq!(region.held(), holds, "the region's held bytes after {n} steps");
         assert_eq!(
             tag::snapshot().get(Tag::Pool).live,
-            before + holds as u64,
+            before + initial + holds as u64,
             "Tag::Pool after {n} steps"
         );
         for (it, byte) in held.iter().enumerate() {
@@ -196,6 +213,16 @@ fn the_tag_follows(tape: &Tape) {
     }
     drop(region);
     assert_eq!(tag::snapshot().get(Tag::Pool).live, before, "dropping the region takes its pages off");
+}
+
+#[test]
+fn sparse_prefix_cannot_be_purged_behind_ensure() {
+    let region = Region::reserve_sparse(PAGE, Tag::Other).expect("reserve");
+    region.ensure(PAGE).expect("commit");
+    // SAFETY: no reference or data is held in the page, which is never read.
+    assert_eq!(unsafe { region.purge(0, PAGE) }, 0);
+    // SAFETY: the page remains unused and the range descriptor lives on the stack.
+    assert_eq!(unsafe { region.purge_batch(&[0..PAGE]) }, 0);
 }
 
 #[test]
@@ -250,6 +277,7 @@ fn phys_footprint() -> u64 {
 #[test]
 fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
     use blaze_meter::{Call, Meter};
+    #[cfg(target_os = "macos")]
     use crate::syscalls::{Kind, snapshot};
 
     let page = crate::page_size();
@@ -350,9 +378,10 @@ fn purge_batch_coalesces_adjacent_ranges() {
     use std::sync::atomic::Ordering;
 
     let page = crate::page_size();
-    let region = Region::reserve(16 << 20, Tag::Other).expect("reserve");
-    region.ensure(8 << 20).expect("commit");
-    for off in (0..8 << 20).step_by(page) {
+    let bytes = (8usize << 20).max(320 * page);
+    let region = Region::reserve(bytes, Tag::Other).expect("reserve");
+    region.ensure(bytes).expect("commit");
+    for off in (0..bytes).step_by(page) {
         // SAFETY: `off` is inside the committed prefix owned by this test.
         unsafe { region.at(off).as_ptr().write_volatile(0x3E) };
     }
@@ -392,7 +421,8 @@ fn purge_batch_coalesces_adjacent_ranges() {
 
     // Untouched middle pages `[4*page, 10*page)` retain their bytes.
     for p in 4..10 {
-        // SAFETY: page `p` was not in `ranges` and stays committed.
+        // SAFETY: page p was written above and remains committed. The sub-page
+        // input on page 6 rounds inward to an empty range.
         assert_eq!(unsafe { region.at(p * page).as_ptr().read_volatile() }, 0x3E);
     }
 
@@ -413,6 +443,23 @@ fn purge_batch_coalesces_adjacent_ranges() {
     assert_eq!(many_used.calls(Call::Other).0, 1, "300 adjacent pages coalesce into 1 syscall");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn purge_batch_counts_each_page_once_across_flushes() {
+    let page = crate::page_size();
+    let runs = crate::os::EVICT_BATCH + 1;
+    let bytes = 2 * runs * page;
+    let region = Region::reserve(bytes, Tag::Other).expect("reserve");
+    region.ensure(bytes).expect("commit");
+    let mut ranges: Vec<Range<usize>> =
+        (0..runs).map(|i| 2 * i * page..(2 * i + 1) * page).collect();
+    ranges.push(0..page);
+    ranges.push(2 * page..5 * page);
+    // SAFETY: the mapping is unreferenced throughout and is never touched again.
+    let given = unsafe { region.purge_batch(&ranges) };
+    assert_eq!(given, (runs + 1) * page);
+}
+
 /// `decommit_after` still zeroes bytes on recommit, and regrow issues 0 `mprotect`.
 #[test]
 fn decommit_after_still_zeroes_bytes() {
@@ -426,10 +473,11 @@ fn decommit_after_still_zeroes_bytes() {
     region.decommit_after(1 << 20).expect("decommit_after");
     assert_eq!(region.committed(), 1 << 20);
     // Kept prefix retains its bytes.
-    // SAFETY: `[0, 1 MiB)` stays committed.
-    assert_eq!(unsafe { region.at(0).as_ptr().read() }, 0xA5);
-    // SAFETY: last byte of kept prefix stays committed.
-    assert_eq!(unsafe { region.at((1 << 20) - 1).as_ptr().read() }, 0xA5);
+    // SAFETY: the first MiB of this private mapping was initialized above, stays
+    // committed, and is only read until this borrow ends before regrowth.
+    let kept = unsafe { core::slice::from_raw_parts(region.base().as_ptr(), 1 << 20) };
+    assert_eq!(kept.first(), Some(&0xA5));
+    assert_eq!(kept.last(), Some(&0xA5));
 
     let before_regrow = Meter::now();
     region.ensure(4 << 20).expect("recommit");
@@ -438,7 +486,8 @@ fn decommit_after_still_zeroes_bytes() {
     assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "recommit after decommit_after issues 0 mprotect");
     let _ = regrow_used;
 
-    // SAFETY: `[1 MiB, 4 MiB)` is re-committed and exclusively owned by this test.
+    // SAFETY: this 3 MiB suffix is one contiguous, freshly zero-filled mapping
+    // owned exclusively by the test. No writer overlaps the shared borrow.
     let recommitted = unsafe { core::slice::from_raw_parts(region.at(1 << 20).as_ptr(), 3 << 20) };
     assert!(recommitted.iter().all(|&b| b == 0), "decommit_after must zero-fill on recommit");
 }
@@ -453,7 +502,8 @@ fn decommit_zeroed_zeroes_edges_and_pages() {
     let len = 4 * page;
     let region = Region::reserve(len, Tag::Other).expect("reserve");
     region.ensure(len).expect("commit");
-    // SAFETY: `[0, len)` is committed and exclusively owned by this test.
+    // SAFETY: one private zero-filled mapping covers len bytes, bounded by the
+    // region's isize limit. Only this slice accesses them until the test ends.
     let whole = unsafe { core::slice::from_raw_parts_mut(region.at(0).as_ptr(), len) };
     whole.fill(0xDD);
 

@@ -31,7 +31,8 @@ unsafe impl Allocator for Counted<'_> {
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: `ptr` is a block `allocate` above got from `Global` with `layout`.
+        // SAFETY: the caller supplies a live block and fitting layout. Counted
+        // delegates all allocations to Global without changing size or alignment.
         unsafe { Global.deallocate(ptr, layout) }
     }
 }

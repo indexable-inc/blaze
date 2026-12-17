@@ -77,7 +77,9 @@ mod tests {
     #[test]
     fn the_real_entries_are_libsystems() {
         let real = real();
-        // SAFETY: each is libSystem's own function, called as its header says.
+        // SAFETY: errno is queried on this thread. mmap chooses a fresh anonymous
+        // range, checked before protecting and unmapping it once with no references.
+        // Both lookups use RTLD_DEFAULT and the same static NUL-terminated name.
         unsafe {
             let cell = (real.errno)();
             assert_eq!(cell, libc::__error());
@@ -90,8 +92,9 @@ mod tests {
                 0,
             );
             assert_ne!(page, libc::MAP_FAILED);
-            assert_eq!((real.mprotect)(page, 16384, libc::PROT_READ), 0);
+            let protected = (real.mprotect)(page, 16384, libc::PROT_READ);
             assert_eq!(libc::munmap(page, 16384), 0);
+            assert_eq!(protected, 0);
             let found = (real.dlsym)(real.default_handle, c"getpid".as_ptr());
             assert_eq!(found, libc::dlsym(libc::RTLD_DEFAULT, c"getpid".as_ptr()));
         }

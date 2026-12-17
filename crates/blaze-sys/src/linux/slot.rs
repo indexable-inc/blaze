@@ -282,13 +282,15 @@ impl CloseRange {
     /// Closes every open descriptor numbered `first` or more. A descriptor whose close
     /// reports an error is closed all the same (as `close_range` does). `buffer` is the walk's
     /// room for directory entries (unused by [`CloseRange::Call`]).
+    /// Use in a child with a private descriptor table, with no owners that will later
+    /// use or drop the closed descriptors, and no concurrent opens or closes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn close_from(self, first: u32, buffer: &mut [u8]) -> Result<(), Errno> {
         match self {
             CloseRange::Call => {
-                // SAFETY: the call takes numbers and no memory; the caller owns every
-                // descriptor from `first` up and gives them all away.
+                // SAFETY: both bounds and the flags are scalars. The kernel accesses no
+                // user memory. This operation invalidates all handles in the range.
                 raw::check(unsafe { raw::syscall3(nr::CLOSE_RANGE, first as usize, u32::MAX as usize, 0) })
                     .map(|_| ())
             }
@@ -302,8 +304,8 @@ impl CloseRange {
                         any = true;
                         let Some(number) = descriptor_number(entry.name) else { continue };
                         if number >= i64::from(first) && number != i64::from(own) {
-                            // SAFETY: the call takes a number; the caller gave away every
-                            // descriptor from `first` up, and the walk's own is skipped.
+                            // SAFETY: close takes only an int, checked by descriptor_number.
+                            // Skip our owned directory and never retry a possibly reused fd.
                             _ = unsafe { raw::syscall1(nr::CLOSE, number as usize) };
                         }
                     }
@@ -460,7 +462,8 @@ impl StartProcess {
         entry: super::vfork::ChildEntry<T>,
         arg: &mut T,
     ) -> Result<super::vfork::Launched, super::vfork::StartFailed> {
-        // SAFETY: the caller keeps start_on_stack's contract.
+        // SAFETY: forward the exclusive stack and argument unchanged. The caller guarantees
+        // sufficient stack and an entry obeying the shared-memory child restrictions.
         unsafe { super::vfork::start_on_stack(self, stack, entry, arg) }
     }
 }
@@ -887,18 +890,48 @@ impl ResidentPages {
             }
             ResidentPages::Mincore => {
                 let p = page.get();
-                let pages = len
-                    .get()
-                    .checked_div(p)
-                    .unwrap_or(0)
-                    .saturating_add(usize::from(len.get().checked_rem(p).unwrap_or(0) != 0));
+                // Linux x86-64 uses 4 KiB base pages. AArch64 also supports 16 and 64 KiB.
+                // This safe API cannot trust even a plausible caller-supplied page size.
+                const MIN_PAGE: usize = 4096;
+                if len.get() > isize::MAX as usize
+                    || (p != MIN_PAGE && !(cfg!(target_arch = "aarch64") && (p == 16384 || p == 65536)))
+                {
+                    return Err(Errno::Inval);
+                }
+                let pages = len.get().wrapping_sub(1).checked_div(p).ok_or(Errno::Inval)?.wrapping_add(1);
                 let held = held.get_mut(..pages).ok_or(Errno::Inval)?;
                 // SAFETY: a new shared read-only mapping of `file`; nothing else is replaced
                 // (no hint), and it is only read by the kernel's `mincore` before the unmap.
                 let mapped = unsafe { mmap(None, len.get(), Prot::READ, MapFlags::SHARED, Some(file), at) }?;
-                // SAFETY: `mapped` is the start of the `len`-byte mapping just made, page
-                // aligned; `held` has a byte for each of its pages.
-                let asked = unsafe { mincore(mapped, len.get(), held) };
+                let asked = if p == MIN_PAGE {
+                    // A larger actual page leaves the unused suffix untouched.
+                    #[cfg(target_arch = "aarch64")]
+                    held.fill(0);
+                    // SAFETY: each page needs one byte and is at least MIN_PAGE bytes.
+                    unsafe { mincore(mapped, len.get(), held) }
+                } else {
+                    // Query in 1 MiB chunks, a multiple of every base page size. Always
+                    // provide space for the smallest pages even if the caller lies.
+                    let mut offset = 0usize;
+                    let mut result = Ok(());
+                    let per_chunk = if p == 16384 { 64 } else { 16 };
+                    for out in held.chunks_mut(per_chunk) {
+                        let mut scratch = [0u8; (1 << 20) / MIN_PAGE];
+                        let bytes = len.get().wrapping_sub(offset).min(1 << 20);
+                        // SAFETY: offset is a page-aligned chunk start inside this mapping,
+                        // below its checked isize bound. The last chunk can only be shorter.
+                        // The kernel writes at most ceil(1 MiB / MIN_PAGE) result bytes.
+                        result = unsafe { mincore(mapped.add(offset), bytes, &mut scratch) };
+                        if result.is_err() {
+                            break;
+                        }
+                        for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                            *dst = *src;
+                        }
+                        offset = offset.wrapping_add(bytes);
+                    }
+                    result
+                };
                 // SAFETY: the mapping made above, unmapped once; nothing points into it.
                 let gone = unsafe { munmap(mapped, len.get()) };
                 asked?;

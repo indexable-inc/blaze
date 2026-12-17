@@ -270,14 +270,12 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
                             let tag_byte =
                                 ((tid.wrapping_mul(31)) ^ (round.wrapping_mul(17)) ^ blk) as u8;
                             let s = f.alloc_slice_fill_with(1 << 20, |_| tag_byte);
-                            slices.push((s.as_ptr(), s.len(), tag_byte));
+                            slices.push((s, tag_byte));
                         }
-                        for (ptr, len, expected) in slices {
-                            // SAFETY: live inside `f`'s borrow for this `with_reset` scope.
-                            let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+                        for (bytes, expected) in slices {
                             assert_eq!(bytes[0], expected, "chunk start corrupted on tid {tid}");
                             assert_eq!(
-                                bytes[len - 1],
+                                bytes[bytes.len() - 1],
                                 expected,
                                 "chunk end corrupted on tid {tid}"
                             );

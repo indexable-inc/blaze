@@ -5,6 +5,8 @@
 //! the shared (`cfg(unix)`) code uses on both systems: [`stat_fd`], [`stat_at`],
 //! [`change_mode`], [`change_mode_at`], [`rename_at`], [`unlink_at`].
 
+#![expect(non_camel_case_types, reason = "Preserve the C ABI type names")]
+
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
 use core::ffi::{c_int, c_uint};
@@ -22,7 +24,6 @@ use crate::{
 /// has on both architectures, asserted there), what `newfstatat` fills.
 /// replaces libc::stat
 #[cfg(target_os = "linux")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type stat = crate::linux::task::Stat;
 
 /// The calls on a file's status, names and owners by system call on Linux: `fstat` and
@@ -41,7 +42,6 @@ pub use crate::linux::task::{RealPathError, fchown, fchownat, fstat, fstatat, mk
 /// what `fstat` and `fstatat` fill.
 /// replaces libc::stat
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct stat {
@@ -118,17 +118,42 @@ impl stat {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn zeroed() -> stat {
-        // SAFETY: every field is an integer or an array of them, for which zero bytes are valid.
-        unsafe { core::mem::zeroed() }
+        Self {
+            st_dev: 0,
+            st_mode: 0,
+            st_nlink: 0,
+            st_ino: 0,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_atime: 0,
+            st_atime_nsec: 0,
+            st_mtime: 0,
+            st_mtime_nsec: 0,
+            st_ctime: 0,
+            st_ctime_nsec: 0,
+            st_birthtime: 0,
+            st_birthtime_nsec: 0,
+            st_size: 0,
+            st_blocks: 0,
+            st_blksize: 0,
+            st_flags: 0,
+            st_gen: 0,
+            st_lspare: 0,
+            st_qspare: [0; 2],
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin stat uses the asserted 64-bit inode layout and a writable output.
+// mkfifo takes a NUL-terminated path. All remaining arguments are scalars.
 unsafe extern "C" {
     /// `int fstat(int fd, struct stat *buf)` (sys/stat.h): the status of the open file `fd`.
     /// replaces libc::fstat
     #[blaze::noalloc(trusted = "POSIX fstat C syscall")]
     #[blaze::nopanic(trusted = "POSIX fstat C syscall")]
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     pub fn fstat(fd: c_int, buf: *mut stat) -> c_int;
 
     /// `int mkfifo(const char *path, mode_t mode)` (sys/stat.h): a named pipe made at `path`.
@@ -152,6 +177,8 @@ unsafe extern "C" {
 pub use crate::macos::cold::fstatat;
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin realpath accepts a NUL-terminated input and a separate writable
+// PATH_MAX buffer, or null to allocate the output.
 unsafe extern "C" {
     /// `char *realpath(const char *path, char *resolved)` (stdlib.h): `path` with every link,
     /// `.` and `..` resolved, written to `resolved` (`PATH_MAX` bytes); null and `errno`.
@@ -591,6 +618,7 @@ pub fn rename_at_ex(
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin renameat reads two NUL-terminated paths during the call.
 unsafe extern "C" {
     /// `int renameat(int from_dir, const char *from, int to_dir, const char *to)` (stdio.h).
     /// The typed call on both systems is [`rename_at`].
@@ -607,7 +635,6 @@ unsafe extern "C" {
 /// and by [`statfs()`].
 /// replaces libc::statfs
 #[cfg(target_os = "linux")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type statfs = crate::linux::Statfs;
 
 /// `fstatfs(fd)`: the file system the open file `fd` is on, by system call.
@@ -624,7 +651,6 @@ pub use crate::linux::task::statfs;
 /// `struct statfs` (sys/mount.h, macOS, 64-bit-inode form): what `statfs` and `fstatfs` fill.
 /// replaces libc::statfs
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct statfs {
@@ -687,8 +713,25 @@ impl statfs {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn zeroed() -> statfs {
-        // SAFETY: every field is an integer or an array of them, for which zero bytes are valid.
-        unsafe { core::mem::zeroed() }
+        Self {
+            f_bsize: 0,
+            f_iosize: 0,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: [0; 2],
+            f_owner: 0,
+            f_type: 0,
+            f_flags: 0,
+            f_fssubtype: 0,
+            f_fstypename: [0; 16],
+            f_mntonname: [0; 1024],
+            f_mntfromname: [0; 1024],
+            f_flags_ext: 0,
+            f_reserved: [0; 7],
+        }
     }
 }
 
@@ -699,12 +742,14 @@ impl statfs {
 pub use crate::macos::cold::statfs;
 
 #[cfg(target_os = "macos")]
+// SAFETY: The selected Darwin symbol writes one statfs in the asserted layout.
 unsafe extern "C" {
     /// `int fstatfs(int fd, struct statfs *buf)` (sys/mount.h): the file system the open file
     /// `fd` is on.
     /// replaces libc::fstatfs
     #[blaze::noalloc(trusted = "POSIX fstatfs C syscall")]
     #[blaze::nopanic(trusted = "POSIX fstatfs C syscall")]
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
     pub fn fstatfs(fd: c_int, buf: *mut statfs) -> c_int;
 }
 
@@ -737,13 +782,11 @@ pub const MNT_IGNORE_OWNERSHIP: c_int = 0x0020_0000;
 /// `attrgroup_t` (sys/attr.h): a group of `ATTR_*` bits.
 /// replaces libc::attrgroup_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type attrgroup_t = u32;
 
 /// `struct attrlist` (sys/attr.h): which attributes `getattrlistbulk` returns.
 /// replaces libc::attrlist
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
 pub struct attrlist {
@@ -858,6 +901,7 @@ pub fn fclonefile_at(from: Fd, to_dir: Fd, to: Path<'_>, flags: CloneFlags) -> R
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin clonefile reads two NUL-terminated paths and a 32-bit flag word.
 unsafe extern "C" {
     /// `int clonefile(const char *from, const char *to, uint32_t flags)` (sys/clonefile.h): `to`
     /// made a copy of `from` that shares its blocks (APFS); [`Errno::NotSup`] on a volume that
@@ -877,18 +921,16 @@ pub fn clone_file(from: Path<'_>, to: Path<'_>) -> Result<(), Errno> {
     said(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) }).map(drop)
 }
 
-/// `struct radvisory` (sys/fcntl.h, macOS): re-export of the one canonical 12-byte packed
+/// `struct radvisory` (sys/fcntl.h, macOS): re-export of the one canonical 16-byte
 /// [`crate::posix::io::Radvisory`].
 /// replaces libc::radvisory
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub use crate::posix::io::Radvisory as radvisory;
 
 /// `fstore_t` (sys/fcntl.h, macOS): re-export of the one canonical 32-byte
 /// [`crate::posix::io::Fstore`].
 /// replaces libc::fstore_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub use crate::posix::io::Fstore as fstore_t;
 
 // ---- Linux: advice, room, mounts --------------------------------------------------------
@@ -978,6 +1020,9 @@ pub const XATTR_CREATE: c_int = 0x0002;
 pub const XATTR_REPLACE: c_int = 0x0004;
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin xattr calls take NUL-terminated paths and names, size_t lengths
+// and 32-bit positions. Callers provide readable set buffers and writable get
+// buffers of the stated size, or null for size queries.
 unsafe extern "C" {
     /// `int setxattr(const char *path, const char *name, const void *value, size_t size,
     /// u_int32_t position, int options)` (sys/xattr.h, macOS: a resource fork's position and

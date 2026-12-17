@@ -19,10 +19,8 @@ use crate::hv_pure::{
     HvAarch64Regs, HvExit, HvMemoryAccess, HvStepControl,
 };
 use crate::windows::whpx::{
-    self, AnonymousPrivateGuestRam, WHV_REGISTER_NAME, WHV_REGISTER_VALUE,
-    WHV_RUN_VP_EXIT_CONTEXT, WHvRunVpExitReasonCanceled, WHvRunVpExitReasonException,
-    WHvRunVpExitReasonHypercall, WHvRunVpExitReasonMemoryAccess,
-    WHvRunVpExitReasonUnrecoverableException, WhvError, WhvMapGpaRangeFlags, WhvPartition,
+    self, AnonymousPrivateGuestRam, WHV_REGISTER_NAME, WHV_REGISTER_VALUE, WHV_UINT128,
+    WHV_RUN_VP_EXIT_CONTEXT, WhvError, WhvMapGpaRangeFlags, WhvPartition,
     WhvVirtualProcessor,
 };
 
@@ -121,7 +119,9 @@ const fn hv_access_to_whpx(access: HvMemoryAccess) -> WhvMapGpaRangeFlags {
 #[blaze::noalloc]
 #[blaze::nopanic]
 const fn reg64_value(val: u64) -> WHV_REGISTER_VALUE {
-    WHV_REGISTER_VALUE { Reg64: val }
+    // A caller-supplied register ID can select a full-width register. Initialize
+    // all 16 bytes of the SDK union even when writing a scalar.
+    WHV_REGISTER_VALUE { Reg128: WHV_UINT128 { Low64: val, High64: 0 } }
 }
 
 #[blaze::noalloc]
@@ -160,9 +160,10 @@ impl WhpxVm {
     /// # Safety
     ///
     /// Caller must:
-    /// 1. Keep `ram` alive and unmoved until [`Self::unmap_gpa`] succeeds or `self` drops.
-    /// 2. Ensure no host slice borrows (`as_slice`/`as_mut_slice`) of `ram` overlap concurrent
-    ///    guest vCPU execution (`WhpxVcpu::run`).
+    /// 1. Keep the backing allocation live until successful unmap or partition deletion,
+    ///    including when a partition handle is forgotten.
+    /// 2. Exclude host slice borrows of the mapped bytes throughout guest execution
+    ///    on every vCPU and through every mapping alias.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn map_gpa(
@@ -228,8 +229,9 @@ impl WhpxGuestMemoryVm {
         size_in_bytes: u64,
         access: HvMemoryAccess,
     ) -> Result<(), WhpxError> {
-        // SAFETY: `self.ram` is owned by `self` and guaranteed by struct field drop order to
-        // outlive `self.vm`; `&mut self` proves no `WhpxVcpu<'_>` is currently executing.
+        // SAFETY: field drop order keeps the allocation live through partition deletion,
+        // and &mut self excludes existing vCPUs and host borrows. Subsequent guest
+        // execution also requires excluding the shared ram() view (see ram).
         unsafe { self.vm.map_gpa(&self.ram, host_offset, guest_gpa, size_in_bytes, access) }
     }
 
@@ -240,7 +242,8 @@ impl WhpxGuestMemoryVm {
         self.vm.unmap_gpa(guest_gpa, size_in_bytes)
     }
 
-    /// Borrows the host view of guest RAM read-only (safe only while no vCPU is running).
+    /// No vCPU may execute while this read-only host view is live. The shared
+    /// receiver on both this method and `create_vcpu` does not enforce that rule.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn ram(&self) -> &[u8] {
@@ -255,6 +258,7 @@ impl WhpxGuestMemoryVm {
     }
 
     /// Creates one scoped virtual processor borrowing `&self`.
+    /// End all host `ram()` borrows before running it, even though both receivers are shared.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn create_vcpu(&self, vp_index: u32) -> Result<WhpxVcpu<'_>, WhpxError> {
@@ -275,33 +279,42 @@ impl WhpxVcpu<'_> {
         let mut ctx = WHV_RUN_VP_EXIT_CONTEXT::default();
         self.vp.run(&mut ctx).map_err(WhpxError::Whv)?;
         Ok(match ctx.ExitReason {
-            WHvRunVpExitReasonException | WHvRunVpExitReasonHypercall => {
-                let (syndrome, virtual_address) = self.read_esr_far()?;
-                HvExit::Exception { syndrome, virtual_address, physical_address: 0 }
-            }
-            WHvRunVpExitReasonMemoryAccess => {
-                // On WHPX memory-access exits, also read architectural ESR_EL1/FAR_EL1 so the
-                // sans-IO `LinuxSentry` receives the exact fault syndrome and faulting VA.
-                let (syndrome, virtual_address) = self.read_esr_far()?;
+            #[cfg(target_arch = "x86_64")]
+            whpx::WHvRunVpExitReasonException => self.exception_exit(0)?,
+            whpx::WHvRunVpExitReasonHypercall => self.exception_exit(0)?,
+            #[cfg(target_arch = "aarch64")]
+            whpx::WHvRunVpExitReasonGpaIntercept | whpx::WHvRunVpExitReasonUnmappedGpa => {
+                // Payload[0] is Reserved1. WHV_MEMORY_ACCESS_CONTEXT starts at
+                // byte 16, with Gva, Gpa and Syndrome at offsets 40, 48 and 56.
+                // ARM64 AccessInfo is byte 29 of the context (Payload[4], byte 5).
+                // GvaValid is bit 0 of that byte in WinHvPlatformDefs.h.
+                let gva_valid = ctx.Payload[4] & (1_u64 << 40) != 0;
                 HvExit::Exception {
-                    syndrome,
-                    virtual_address,
-                    physical_address: ctx.Payload[2],
+                    syndrome: ctx.Payload[8],
+                    virtual_address: if gva_valid { ctx.Payload[6] } else { 0 },
+                    physical_address: ctx.Payload[7],
                 }
             }
-            WHvRunVpExitReasonCanceled => HvExit::Interrupted,
-            WHvRunVpExitReasonUnrecoverableException => HvExit::Shutdown,
+            // x64 has a 40-byte VP context and Gpa is 24 bytes into the union.
+            #[cfg(target_arch = "x86_64")]
+            whpx::WHvRunVpExitReasonMemoryAccess => self.exception_exit(ctx.Payload[8])?,
+            whpx::WHvRunVpExitReasonCanceled => HvExit::Interrupted,
+            whpx::WHvRunVpExitReasonUnrecoverableException => HvExit::Shutdown,
             other => HvExit::Unknown { code: other },
         })
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn read_esr_far(&self) -> Result<(u64, u64), WhpxError> {
+    fn exception_exit(&self, physical_address: u64) -> Result<HvExit, WhpxError> {
         let names = [WHV_ARM64_REG_ESR_EL1, WHV_ARM64_REG_FAR_EL1];
         let mut vals = [WHV_REGISTER_VALUE::default(); 2];
         self.vp.get_registers(&names, &mut vals).map_err(WhpxError::Whv)?;
-        Ok((read_reg64(vals[0]), read_reg64(vals[1])))
+        Ok(HvExit::Exception {
+            syndrome: read_reg64(vals[0]),
+            virtual_address: read_reg64(vals[1]),
+            physical_address,
+        })
     }
 
     /// Reads the complete EL0/EL1 register snapshot in one batched `WHvGetVirtualProcessorRegisters` call.

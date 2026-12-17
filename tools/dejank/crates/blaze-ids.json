@@ -28,6 +28,15 @@
       "files": [
         "crates/blaze-ids/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H135",
+      "severity": "P2",
+      "summary": "Miri-grade line-by-line unsafe audit across all 20 files (12 unsafe sites verified, 4 SAFETY proofs tightened)",
+      "mechanism": "Audited all 12 unsafe sites across b3.rs, crc32c.rs, lib.rs, and many.rs for alignment, provenance, SIMD preconditions, and initializedness; zero soundness bugs found; tightened 4 SAFETY proofs in many.rs.",
+      "files": [
+        "crates/blaze-ids/src/many.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +48,7 @@
   "conclusions": [
     "All Wave-2 checked-arithmetic, digest-poisoning, bounded-probing, and exhaustive-match fixes landed in H20 (#3884); marked clean in H51 (#3899).",
     "Sharded interner waiters recover cleanly from abandoned growth unwinds instead of timing out into Hang panics (H74).",
-    "Cross-crate hashing seam verification (H74): domain memoization derives content from domain text, keyed BLAKE3 frames domains with LE64 variable-length prefixes and option tags, ContentId contributes 32 bytes, persisted index SipKeys derive deterministically via LE words, string/path/bytes key forms have distinct tags, tuples include arity, and producer row framing is explicit."
+    "Cross-crate hashing seam verification (H74): domain memoization derives content from domain text, keyed BLAKE3 frames domains with LE64 variable-length prefixes and option tags, ContentId contributes 32 bytes, persisted index SipKeys derive deterministically via LE words, string/path/bytes key forms have distinct tags, tuples include arity, and producer row framing is explicit.",
+    "Miri-grade unsafe audit (H135): all 12 unsafe sites across 20 files verified sound with tightened SAFETY proofs in many.rs; zero soundness defects."
   ]
 }

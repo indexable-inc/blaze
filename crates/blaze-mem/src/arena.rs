@@ -62,7 +62,7 @@ impl Links for ChunkLinks {
 /// A region of one allocation bigger than a chunk, its header at its start.
 struct Large {
     next: *mut Large,
-    region: ManuallyDrop<Region>,
+    region: Region,
 }
 
 /// 128-byte cache-line padded wrapper isolating hot shared `Arena` atomics across cores (rule 86).
@@ -81,12 +81,6 @@ pub struct Arena {
     held_bytes: AtomicUsize,
     allocated: Padded<AtomicUsize>,
 }
-
-// SAFETY: every shared field is atomic; the chunks and regions it holds are reached only
-// through blocks handed out once each, whose users synchronize their own data.
-unsafe impl Sync for Arena {}
-// SAFETY: as for `Sync`; the `*mut Large` it holds are owned regions, freed by whoever drops it.
-unsafe impl Send for Arena {}
 
 impl Arena {
     /// An empty arena for `tag`: no memory, no system call until its first allocation.
@@ -229,7 +223,7 @@ impl Arena {
         let reserved = region.reserved();
         // SAFETY: the region is fresh, committed for `bytes >= size_of::<Large>()` and
         // page-aligned, so its start holds a `Large`; nothing else knows of it yet.
-        unsafe { node.write(Large { next: ptr::null_mut(), region: ManuallyDrop::new(region) }) };
+        unsafe { node.write(Large { next: ptr::null_mut(), region }) };
         let mut head = self.large.load(Ordering::Relaxed);
         loop {
             // SAFETY: `node` is ours until the swap below publishes it.
@@ -251,6 +245,9 @@ impl Arena {
 
     /// Frees everything: its chunks go back to the cache, its large regions to the kernel.
     pub fn reset(&mut self) {
+        // Detach the bump cursor before returning any chunk. Even if cleanup unwinds,
+        // a later local must never allocate from a chunk the cache can already reuse.
+        *self.current.0.get_mut() = NO_CHUNK;
         // `&mut self`: no local takes a chunk meanwhile, so the held list is walked with plain
         // loads and given back up to `GIVE_RUN` chunks per compare-and-swap.
         let mut run = [NONE; chunks::GIVE_RUN];
@@ -269,17 +266,12 @@ impl Arena {
         let mut node = *self.large.get_mut();
         *self.large.get_mut() = ptr::null_mut();
         while !node.is_null() {
-            // SAFETY: `node` heads a region this arena made in `large` and linked once; `&mut
-            // self` says no block of it is borrowed, so this is the only reference to it.
-            let header = unsafe { &mut *node };
-            let next = header.next;
-            // SAFETY: the region is taken out of its own header once; the header is not used
-            // after, as dropping the region unmaps it.
-            let region = unsafe { ManuallyDrop::take(&mut header.region) };
-            drop(region);
-            node = next;
+            // SAFETY: each aligned, initialized Large was linked once. Exclusive reset
+            // detached the list, so we can move the header out before unmapping its storage.
+            let header = unsafe { node.read() };
+            node = header.next;
+            drop(header.region);
         }
-        *self.current.0.get_mut() = NO_CHUNK;
         *self.held_bytes.get_mut() = 0;
     }
 }
@@ -398,12 +390,7 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     #[track_caller]
     pub fn alloc<T>(&self, value: T) -> &'a mut T {
-        let ptr = self.alloc_layout(Layout::new::<T>()).cast::<T>();
-        // SAFETY: fresh memory of the arena, sized and aligned for `T`, handed out once; it is
-        // valid until the arena resets, which takes `&mut Arena` and so outlives `'a`.
-        unsafe { ptr.write(value) };
-        // SAFETY: just initialized, and no other reference to it exists.
-        unsafe { &mut *ptr.as_ptr() }
+        self.alloc_uninit_slice::<T>(1)[0].write(value)
     }
 
     #[inline]
@@ -418,27 +405,15 @@ impl<'a> ArenaLocal<'a> {
             }),
         };
         let ptr = self.alloc_layout(layout).cast::<MaybeUninit<T>>();
-        // SAFETY: fresh memory for `len` elements, aligned, handed out once, valid for `'a`.
+        // SAFETY: Layout::array bounds the exclusive storage by isize::MAX. Even for
+        // zero bytes the pointer is non-null and aligned. Reset is excluded for 'a.
         unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) }
     }
 
     #[inline]
     #[track_caller]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &'a mut [T] {
-        let slots = self.alloc_uninit_slice::<T>(values.len());
-        if !values.is_empty() {
-            // SAFETY: `slots` is freshly allocated, aligned for `T`, and disjoint from `values`,
-            // with room for `values.len()` elements; copying `Copy` values initializes every slot.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    values.as_ptr(),
-                    slots.as_mut_ptr().cast::<T>(),
-                    values.len(),
-                );
-            }
-        }
-        // SAFETY: every element was just written.
-        unsafe { slots.assume_init_mut() }
+        self.alloc_uninit_slice::<T>(values.len()).write_copy_of_slice(values)
     }
 
     #[inline]
@@ -494,8 +469,8 @@ impl<'a> ArenaLocal<'a> {
     }
 }
 
-// SAFETY: `ArenaLocal` bump-allocates from its parent `Arena`, whose chunks are reclaimed in bulk
-// when the arena resets or drops; forgetting a handle never leaks memory past the arena.
+// SAFETY: only the owner can release or resize a live allocation. The parent Arena
+// reclaims even forgotten blocks in bulk, and reset/drop require ending its borrow.
 unsafe impl blaze_own::BumpAlloc for ArenaLocal<'_> {}
 
 // SAFETY: `#[repr(C)]` with `header: Header::of::<ArenaLocal>()` its first field, made in
@@ -551,7 +526,8 @@ impl blaze_own::ExtendTop for ArenaLocal<'_> {
 impl blaze_own::ExtendTop for &ArenaLocal<'_> {
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> blaze_own::Extension {
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: the same owned nonempty block and equal-alignment growth request
+        // are forwarded unchanged to the borrowed local.
         unsafe { blaze_own::ExtendTop::extend_top(*self, ptr, old, new) }
     }
 }
@@ -560,7 +536,7 @@ impl blaze_own::ExtendTop for &ArenaLocal<'_> {
 // out once each, disjoint and committed. Each stays valid until the arena resets or drops, both
 // of which take `&mut Arena` or ownership, impossible while this local (which borrows the arena
 // for `'a`) is alive. `deallocate` and `shrink` move only this local's cursor, and only over the
-// top block; nothing here unwinds.
+// top block. No allocator operation runs a destructor on the stored bytes.
 unsafe impl Allocator for ArenaLocal<'_> {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {

@@ -38,15 +38,14 @@ pub struct Column<T> {
     claimed: Padded<AtomicUsize>,
     max: usize,
     id: u64,
-    _owns: PhantomData<T>,
+    // Invariant in T: a shared borrow can insert values retained by the original owner.
+    _owns: PhantomData<(T, fn(T))>,
 }
 
 // SAFETY: a value is written once by the pusher that claimed its index, before its ready byte
 // is set with release, and read only after the byte is seen with acquire; `T: Send` lets a value
 // made on one thread be dropped on another, `T: Sync` lets every thread read it.
 unsafe impl<T: Send + Sync> Sync for Column<T> {}
-// SAFETY: the column owns its values as a `Vec` does.
-unsafe impl<T: Send> Send for Column<T> {}
 
 /// A ready byte's value once its value is published; committed memory starts zeroed.
 const READY: u8 = 1;
@@ -121,7 +120,8 @@ impl<T> Column<T> {
             return None;
         }
         // SAFETY: the byte is committed (checked just now), and committed memory is zeroed by
-        // the kernel, a valid `AtomicU8`; it lives as long as `self`.
+        // the kernel, a valid byte-aligned `AtomicU8`. Only atomic accesses follow and
+        // the region stays committed for the borrow.
         Some(unsafe { self.ready.at(index).cast::<AtomicU8>().as_ref() })
     }
 
@@ -208,7 +208,8 @@ impl<T> Column<T> {
             return None;
         }
         // SAFETY: the ready byte is set, so the value was written whole before it (release,
-        // acquire above) and is never written again; it lives as long as `self`.
+        // acquire above) at a claimed, committed index below max. Page alignment and SIZE
+        // give T alignment, and the slot cannot be replaced during this shared borrow.
         Some(unsafe { self.values.at(index * Self::SIZE).cast::<T>().as_ref() })
     }
 
@@ -230,19 +231,39 @@ impl<T> Column<T> {
     }
 }
 
+struct DropReady<'a, T> {
+    column: &'a mut Column<T>,
+    remaining: core::ops::Range<usize>,
+}
+
+impl<T> DropReady<'_, T> {
+    fn drain(&mut self) {
+        // Advance before calling user code so unwinding resumes at the next claim.
+        for index in self.remaining.by_ref() {
+            if self.column.get(index as u32).is_some() {
+                let slot = self.column.values.at(index * Column::<T>::SIZE).cast::<T>();
+                // SAFETY: exclusive access excludes readers. Each published slot is visited
+                // once, and both regions outlive this guard even during unwind.
+                unsafe { slot.drop_in_place() };
+            }
+        }
+    }
+}
+
+impl<T> Drop for DropReady<'_, T> {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 impl<T> Drop for Column<T> {
     fn drop(&mut self) {
         if !mem::needs_drop::<T>() {
             return;
         }
         // Claims are lazy. The untouched tail has no ready bytes and owns no values.
-        for index in 0..self.len().min(self.ready.committed()) {
-            if self.get(index as u32).is_some() {
-                let slot = self.values.at(index * Self::SIZE).cast::<T>();
-                // SAFETY: `&mut self`: no reader is left, and a published value is dropped once.
-                unsafe { slot.drop_in_place() };
-            }
-        }
+        let remaining = 0..self.len().min(self.ready.committed());
+        DropReady { column: self, remaining }.drain();
     }
 }
 
@@ -250,4 +271,31 @@ impl<T: fmt::Debug> fmt::Debug for Column<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
+}
+
+#[cfg(all(test, not(blaze_check), panic = "unwind"))]
+#[test]
+fn column_drop_resumes_past_a_panicking_value_and_an_unfilled_claim() {
+    use core::cell::Cell;
+
+    struct Value<'a>(&'a Cell<usize>, usize);
+
+    impl Drop for Value<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+            if self.1 == 1 {
+                panic!("second column value");
+            }
+        }
+    }
+
+    let counts = [Cell::new(0), Cell::new(0), Cell::new(0)];
+    let column = Column::new(4, Tag::Other).expect("reserve");
+    column.push(Value(&counts[0], 0)).expect("first");
+    column.push(Value(&counts[1], 1)).expect("second");
+    column.claim(1).expect("unfilled");
+    column.push(Value(&counts[2], 2)).expect("last");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(column)));
+    assert!(result.is_err());
+    assert_eq!(counts.map(Cell::into_inner), [1, 1, 1]);
 }

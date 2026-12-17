@@ -212,6 +212,10 @@ const _: () = {
     assert!(offset_of!(TOKEN_USER, User) == 0);
 };
 
+// SAFETY: securitybaseapi.h and aclapi.h use WINAPI, 32-bit BOOL/DWORD and
+// pointer-sized handles and addresses. Callers must supply aligned storage
+// covering each byte count and keep referenced ACLs and SIDs live. Read outputs
+// only on the documented status (GetSecurityInfo returns an error code directly).
 #[link(name = "advapi32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `AddAccessAllowedAce` (securitybaseapi.h): appends an allowed ACE of `psid` to `pacl`.
@@ -306,6 +310,8 @@ unsafe extern "system" {
     ) -> WIN32_ERROR;
 }
 
+// SAFETY: userenv.h uses WINAPI and DWORD* for the in/out capacity in UTF-16
+// units including the terminator. Callers supply a live token and matching buffer.
 #[link(name = "userenv", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `GetUserProfileDirectoryW` (userenv.h): the profile directory of the token's user, into
@@ -317,6 +323,8 @@ unsafe extern "system" {
     pub fn GetUserProfileDirectoryW(htoken: Handle, lpprofiledir: PWSTR, lpcchsize: *mut u32) -> Bool;
 }
 
+// SAFETY: ProcessPrng takes a writable BYTE* and a SIZE_T byte count, and
+// returns a Win32 BOOL. The caller supplies exclusive access to that range.
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `ProcessPrng` (bcryptprimitives.dll; documented in the CNG reference, not in a header):
@@ -331,7 +339,11 @@ unsafe extern "system" {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn process_prng(out: &mut [u8]) -> Result<(), super::WinError> {
-    // SAFETY: `out` is `out.len()` writable bytes, the only memory the call writes; it keeps no
-    // pointer past the call.
-    unsafe { ProcessPrng(out.as_mut_ptr(), out.len()) }.ok()
+    if out.is_empty() {
+        return Ok(());
+    }
+    let len = out.len();
+    // SAFETY: the nonempty slice grants exclusive access to exactly len bytes.
+    // ProcessPrng writes them synchronously and retains no pointer.
+    unsafe { ProcessPrng(out.as_mut_ptr(), len) }.ok()
 }

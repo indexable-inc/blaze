@@ -117,7 +117,7 @@ pub fn getcpu() -> Result<(u32, u32), Errno> {
     let mut node = 0u32;
     // SAFETY: `cpu` and `node` are live `u32` locals the kernel writes once; the third argument
     // (`tcache`, unused since Linux 2.6.24) is null; the kernel keeps no pointers.
-    raw::check(unsafe { raw::syscall3(nr::GETCPU, (&raw mut cpu).addr(), (&raw mut node).addr(), 0) })?;
+    raw::check(unsafe { raw::syscall3(nr::GETCPU, (&raw mut cpu) as usize, (&raw mut node) as usize, 0) })?;
     Ok((cpu, node))
 }
 
@@ -184,7 +184,7 @@ pub fn uname() -> Result<Utsname, Errno> {
     let mut name = Utsname::ZERO;
     // SAFETY: the kernel writes one `struct new_utsname` (390 bytes, the layout asserted
     // above) into the live local given, and keeps no pointer to it.
-    raw::check(unsafe { raw::syscall1(nr::UNAME, (&raw mut name).addr()) })?;
+    raw::check(unsafe { raw::syscall1(nr::UNAME, (&raw mut name) as usize) })?;
     Ok(name)
 }
 
@@ -273,13 +273,13 @@ const _: () = {
 pub fn prlimit64(pid: i32, resource: Resource, new: Option<&Rlimit>) -> Result<Rlimit, Errno> {
     let mut old = Rlimit::default();
     let new = match new {
-        Some(limit) => core::ptr::from_ref(limit).addr(),
+        Some(limit) => core::ptr::from_ref(limit) as usize,
         None => 0,
     };
     // SAFETY: `new` is null or a live `struct rlimit64` the kernel reads once; `old` is a live
     // local it writes once; neither is kept.
     raw::check(unsafe {
-        raw::syscall4(nr::PRLIMIT64, pid as isize as usize, resource.0 as usize, new, (&raw mut old).addr())
+        raw::syscall4(nr::PRLIMIT64, pid as isize as usize, resource.0 as usize, new, (&raw mut old) as usize)
     })?;
     Ok(old)
 }
@@ -361,7 +361,7 @@ pub fn sched_setaffinity(thread: i32, set: &CpuSet) -> Result<(), Errno> {
     // SAFETY: `set` is a live `CpuSet` of the size given, which the kernel reads and does not
     // keep.
     raw::check(unsafe {
-        raw::syscall3(nr::SCHED_SETAFFINITY, thread as isize as usize, size_of::<CpuSet>(), core::ptr::from_ref(set).addr())
+        raw::syscall3(nr::SCHED_SETAFFINITY, thread as isize as usize, size_of::<CpuSet>(), core::ptr::from_ref(set) as usize)
     })
     .map(|_| ())
 }
@@ -379,7 +379,7 @@ pub fn sched_getaffinity(thread: i32) -> Result<CpuSet, Errno> {
     // SAFETY: `set` is a live `CpuSet` of the size given, which the kernel writes at most that
     // many bytes of and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::SCHED_GETAFFINITY, thread as isize as usize, size_of::<CpuSet>(), (&raw mut set).addr())
+        raw::syscall3(nr::SCHED_GETAFFINITY, thread as isize as usize, size_of::<CpuSet>(), (&raw mut set) as usize)
     })?;
     Ok(set)
 }

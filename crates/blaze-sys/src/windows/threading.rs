@@ -34,11 +34,13 @@ pub type LPPROC_THREAD_ATTRIBUTE_LIST = *mut c_void;
 /// `LPFIBER_START_ROUTINE` (winbase.h): a fiber's entry.
 ///
 /// replaces windows_sys::Win32::System::Threading::LPFIBER_START_ROUTINE
+// SAFETY: the fiber entry uses WINAPI and receives its original opaque parameter.
 pub type LPFIBER_START_ROUTINE = Option<unsafe extern "system" fn(lpfiberparameter: *mut c_void)>;
 /// `WAITORTIMERCALLBACK` (winnt.h): a thread-pool wait's callback; the `BOOLEAN` is whether
 /// the wait timed out.
 ///
 /// replaces windows_sys::Win32::System::Threading::WAITORTIMERCALLBACK
+// SAFETY: CALLBACK uses the system ABI. The timeout flag is TRUE or FALSE (one-byte BOOLEAN).
 pub type WAITORTIMERCALLBACK = Option<unsafe extern "system" fn(param0: *mut c_void, param1: bool)>;
 /// `JOB_OBJECT_LIMIT`: `JOBOBJECT_BASIC_LIMIT_INFORMATION::LimitFlags`.
 ///
@@ -312,6 +314,8 @@ const _: () = {
 };
 
 #[link(name = "kernel32", kind = "raw-dylib")]
+// SAFETY: kernel32 uses WINAPI, DWORD/BOOL are 32 bits, and SIZE_T and handles are
+// pointer-sized. Callers supply live records, locks and callback contexts as required.
 unsafe extern "system" {
     /// `CreateProcessW` (processthreadsapi.h).
     ///
@@ -590,6 +594,8 @@ pub fn current_thread_stack_limits() -> (usize, usize) {
 
 // windows-sys links these through the API set the Win32 reference names (kernelbase's exports).
 #[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+// SAFETY: synchapi.h uses WINAPI and SIZE_T for the comparison width. Callers keep
+// the addresses stable and supply matching 1, 2, 4 or 8 byte operands for the wait.
 unsafe extern "system" {
     /// `WaitOnAddress` (synchapi.h): sleeps while the `addresssize` bytes at `address` equal
     /// those at `compareaddress`, until woken or the time runs out (false, `ERROR_TIMEOUT`).
@@ -612,6 +618,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]
+// SAFETY: OpenProcessToken takes a HANDLE, DWORD and writable PHANDLE via WINAPI.
 unsafe extern "system" {
     /// `OpenProcessToken` (processthreadsapi.h; advapi32 per the API reference).
     ///
@@ -638,12 +645,15 @@ pub enum Wait {
 /// without end, which a caller passes only where its own deadline is elsewhere). `WAIT_FAILED`
 /// is the thread's last error; a return the API does not document for a non-alertable wait is
 /// passed on as `WinError` of that raw value, never read as one of the three.
+/// The handle must support duplication. A private duplicate keeps the wait valid even
+/// if another thread drops the original owner. Duplication errors are returned directly.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wait_for_single_object(handle: Handle, timeout_ms: u32) -> Result<Wait, WinError> {
-    // SAFETY: the call takes a handle value and a number and reads no memory of ours; a handle
-    // that is not a waitable object is the call's own error (`WAIT_FAILED`), not undefined.
-    match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+    let owned = super::foundation::duplicate_handle(handle, false)?;
+    // SAFETY: only this scope owns the duplicate, so it cannot close during the wait.
+    // Windows checks the object type and SYNCHRONIZE access. Capture errors before drop.
+    match unsafe { WaitForSingleObject(owned.handle(), timeout_ms) } {
         WAIT_OBJECT_0 => Ok(Wait::Signaled),
         WAIT_ABANDONED => Ok(Wait::Abandoned),
         WAIT_TIMEOUT => Ok(Wait::TimedOut),
@@ -684,20 +694,16 @@ pub fn get_current_thread_id() -> u32 {
 pub fn abort() -> ! {
     // `STATUS_FATAL_APP_EXIT` / CRT abort exit code `3`.
     const ABORT_EXIT_CODE: u32 = 3;
-    // SAFETY: `GetCurrentProcess()` returns the current-process pseudo-handle and
-    // `TerminateProcess` terminates the calling process immediately; `ExitProcess` is an
-    // unreachable fallback to satisfy the `!` return type.
-    unsafe {
-        let _ = TerminateProcess(GetCurrentProcess(), ABORT_EXIT_CODE);
-        ExitProcess(ABORT_EXIT_CODE)
-    }
+    // Termination of the current process returns only on failure.
+    let _ = terminate_process(get_current_process(), ABORT_EXIT_CODE);
+    exit_process(ABORT_EXIT_CODE)
 }
 
 /// `ExitProcess`: immediately terminates the calling process with exit code `code`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn exit_process(code: u32) -> ! {
-    // SAFETY: terminates the process cleanly without returning.
+    // SAFETY: every DWORD is a valid exit code. ExitProcess does not return.
     unsafe { ExitProcess(code) }
 }
 
@@ -742,8 +748,8 @@ pub struct SpawnStdio<'a> {
     pub flags: PROCESS_CREATION_FLAGS,
     /// Explicit `(stdin, stdout, stderr)` handles when `STARTF_USESTDHANDLES` is desired.
     pub std_handles: Option<[Handle; 3]>,
-    /// Exact handles the child may inherit (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). When empty,
-    /// `bInheritHandles` is `FALSE`.
+    /// Exact inheritable handles to keep open through process creation, including every
+    /// requested stdio handle. When empty, `bInheritHandles` is `FALSE`.
     pub inherit_handles: &'a [Handle],
 }
 
@@ -752,8 +758,8 @@ struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
 
 impl Drop for AttrListGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList` in
-        // `spawn_with_stdio` and has not been deleted yet.
+        // SAFETY: the sole guard is installed after initialization and drops before
+        // the backing array and the borrowed handle list go out of scope.
         unsafe { DeleteProcThreadAttributeList(self.0) };
     }
 }
@@ -763,7 +769,8 @@ impl Drop for AttrListGuard {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, WinError> {
-    if spec.command_line.last() != Some(&0) {
+    // CreateProcessW counts the terminator in the 32,767 UTF-16 unit limit.
+    if spec.command_line.len() > 32_767 || spec.command_line.last() != Some(&0) {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
     }
     let env_ptr: *const c_void = match spec.environment {
@@ -784,37 +791,61 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         None => core::ptr::null(),
     };
 
-    let mut flags = spec.flags;
+    // This wrapper chooses the startup record size and supplies the attribute list.
+    let mut flags = spec.flags & !EXTENDED_STARTUPINFO_PRESENT;
     if spec.environment.is_some() {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
     let (std_flags, h_in, h_out, h_err) = match spec.std_handles {
-        Some([stdin, stdout, stderr]) => (STARTF_USESTDHANDLES, stdin, stdout, stderr),
+        Some([stdin, stdout, stderr]) => {
+            // Windows copies stdio values verbatim, even if the child did not inherit them.
+            if !spec.inherit_handles.contains(&stdin)
+                || !spec.inherit_handles.contains(&stdout)
+                || !spec.inherit_handles.contains(&stderr)
+            {
+                return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+            }
+            (STARTF_USESTDHANDLES, stdin, stdout, stderr)
+        }
         None => (0, Handle::NULL, Handle::NULL, Handle::NULL),
     };
 
-    // Stack-allocated attribute list storage for 1 attribute (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`:
-    // 48 bytes on 64-bit Windows; 128 bytes leaves generous headroom with zero heap allocation).
+    // Pointer-aligned storage. Check the runtime's required byte size before initializing.
     let mut attr_buf = [0usize; 16];
     let mut _attr_guard: Option<AttrListGuard> = None;
     let use_inherit = !spec.inherit_handles.is_empty();
     let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = if use_inherit {
+        for handle in spec.inherit_handles {
+            // Exclude null and the reserved process, thread and token pseudo-handles (-6..=-1).
+            if handle.is_null() || handle.raw().addr() >= usize::MAX - 5 {
+                return Err(WinError(super::foundation::ERROR_INVALID_HANDLE));
+            }
+        }
         flags |= EXTENDED_STARTUPINFO_PRESENT;
         let mut needed = 0usize;
-        // SAFETY: size query with null list writes only `needed`.
-        unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &raw mut needed) };
+        // SAFETY: the null-list size probe writes only to the live SIZE_T output.
+        let probe = unsafe {
+            InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &raw mut needed)
+        };
+        if !probe.is_true() {
+            let err = WinError::last();
+            if err.code() != super::foundation::ERROR_INSUFFICIENT_BUFFER {
+                return Err(err);
+            }
+        }
         if needed == 0 || needed > size_of_val(&attr_buf) {
             return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
         }
         let list_ptr: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
-        // SAFETY: `attr_buf` is 8-byte aligned and at least `needed` bytes long.
+        // SAFETY: the exclusive pointer-aligned array holds at least `needed` bytes
+        // and stays in place until the guard deletes the list. The size is a separate in/out.
         super::foundation::check_bool(unsafe {
             InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut needed)
         })?;
         _attr_guard = Some(AttrListGuard(list_ptr));
-        // SAFETY: `list_ptr` is initialized with 1 attribute slot and `spec.inherit_handles`
-        // outlives the `CreateProcessW` call below.
+        // SAFETY: the list has one free slot. The nonempty HANDLE array is passed in
+        // bytes and stays borrowed through list deletion. Both reserved outputs are null.
         super::foundation::check_bool(unsafe {
             UpdateProcThreadAttribute(
                 list_ptr,
@@ -871,9 +902,10 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         dwProcessId: 0,
         dwThreadId: 0,
     };
-    // SAFETY: `app_ptr` and `dir_ptr` are valid `WideCStr` or null; `command_line` is mutable and
-    // NUL-terminated; `env_ptr` is double-NUL-terminated UTF-16 or null; `startup` matches
-    // `EXTENDED_STARTUPINFO_PRESENT` iff `use_inherit`; `pi` is a live output record.
+    // SAFETY: optional paths are WideCStr, the exclusive command line is bounded and
+    // terminated, and any UTF-16 environment ends in two NULs. The pointer covers the
+    // entire repr(C) record. Its cb and flags select the same prefix or guarded extended
+    // list. The call writes a separate pi, consumed only on success.
     super::foundation::check_bool(unsafe {
         CreateProcessW(
             app_ptr,
@@ -890,7 +922,7 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
     })?;
     // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.
     let process = unsafe { super::OwnedHandle::from_raw(pi.hProcess) };
-    // SAFETY: as above.
+    // SAFETY: the successful call also transfers a distinct, unowned primary thread handle.
     let thread = unsafe { super::OwnedHandle::from_raw(pi.hThread) };
     Ok(super::SpawnedProcess { process, thread, pid: pi.dwProcessId, tid: pi.dwThreadId })
 }
@@ -915,8 +947,8 @@ pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
     }
     let result = process_exit_code(handle).map(|code| code.is_none());
     // SAFETY: `handle` was just opened by `OpenProcess` above and has no other owner.
-    let _ = unsafe { super::foundation::close_handle(handle) };
-    result
+    let closed = unsafe { super::foundation::close_handle(handle) };
+    result.and_then(|alive| closed.map(|()| alive))
 }
 
 /// `Sleep` for `ms` milliseconds ([`INFINITE`] never returns).

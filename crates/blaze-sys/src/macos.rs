@@ -114,9 +114,8 @@ pub const COLD_PRIVATE: &[Symbol] = &[private(
 )];
 
 /// The declarations. Nothing calls them in slice 1 but the symbol test's `dlsym`.
-#[allow(dead_code, reason = "declared for the slices that build on them; each is looked up by the symbol test")]
+#[expect(dead_code, reason = "declared for the slices that build on them; each is looked up by the symbol test")]
 #[expect(blaze::unwired, reason = "unwired until the slices that build on these declarations call them")]
-#[allow(clashing_extern_declarations, reason = "this crate's own typed signatures, not the libc crate's")]
 pub(crate) mod ffi {
     use super::{c_char, c_int, c_uint, c_void};
 
@@ -134,6 +133,8 @@ pub(crate) mod ffi {
         pub(crate) ext: [u64; 4],
     }
 
+    // SAFETY: Darwin LP64 prototypes. KeventQos is the 72-byte kevent_qos_s
+    // and os_unfair_lock_s is a single aligned 32-bit word.
     unsafe extern "C" {
         #[blaze::noalloc(trusted = "libSystem C syscall")]
         #[blaze::nopanic(trusted = "libSystem C syscall")]
@@ -197,12 +198,6 @@ pub(crate) mod ffi {
         #[blaze::noalloc(trusted = "libSystem C syscall")]
         #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
-        pub(crate) fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
-        pub(crate) fn ioctl(fd: c_int, request: core::ffi::c_ulong, ...) -> c_int;
         #[blaze::noalloc(trusted = "libSystem commpage clock read")]
         #[blaze::nopanic(trusted = "libSystem commpage clock read")]
         #[blaze::nonblocking(trusted = "libSystem commpage clock read never blocks")]
@@ -253,14 +248,33 @@ pub(crate) mod ffi {
 /// The signature of each entry is its header's (named per entry), with a struct passed as
 /// `*mut c_void`.
 ///
-/// Every entry is the arm64 symbol. On x86-64 macOS, not a host blaze supports, the stat calls
-/// are `$INODE64` symbols the program would reference instead, so those entries go unused.
+/// On x86-64 macOS the 64-bit inode ABI requires a suffix on both exports and lookups.
 pub mod cold {
     use core::{
-        ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void},
+        ffi::{CStr, c_char, c_int, c_uint, c_void},
         ptr,
         sync::atomic::{AtomicPtr, Ordering},
     };
+
+    /// Resolve once before installing a handler that issues terminal requests.
+    /// Keep the ellipsis at the actual call site so Darwin arm64 passes the
+    /// optional argument on the stack with the type required by the request.
+    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::nopanic(trusted = "ioctl is always present in libSystem")]
+    pub fn ioctl() -> unsafe extern "C" fn(c_int, core::ffi::c_ulong, ...) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        // SAFETY: libSystem remains loaded and sys/ioctl.h declares exactly this ABI.
+        unsafe { core::mem::transmute(resolve(&SLOT, c"ioctl")) }
+    }
+
+    /// Resolve before suspending another thread, which may hold the dyld lock.
+    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::nopanic(trusted = "mach_vm_read_overwrite is always present in libSystem")]
+    pub(crate) fn mach_vm_read_overwrite() -> unsafe extern "C" fn(u32, u64, u64, u64, *mut u64) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        // SAFETY: libSystem remains loaded and mach/mach_vm.h declares this ABI.
+        unsafe { core::mem::transmute(resolve(&SLOT, c"mach_vm_read_overwrite")) }
+    }
 
     /// `RTLD_LAZY` (`<dlfcn.h>`): standard lazy binding flag for `dlopen`.
     const RTLD_LAZY: c_int = 0x1;
@@ -275,13 +289,39 @@ pub mod cold {
     /// `dyld`'s `RTLD_NEXT` fails because the caller's return address is not inside any loaded
     /// Mach-O image). Only called from cold first-use symbol resolution.
     fn libsystem() -> *mut c_void {
+        // Retain one handle for the process lifetime, like the cached function pointers.
+        static HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let current = HANDLE.load(Ordering::Acquire);
+        if !current.is_null() {
+            return current;
+        }
         // SAFETY: `LIBSYSTEM_PATH` is a live NUL-terminated path; `RTLD_LAZY | RTLD_NOLOAD`
         // queries the already-loaded dyld image without loading new libraries.
         let handle = unsafe { super::ffi::dlopen(LIBSYSTEM_PATH.as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
         if handle.is_null() {
             missing(LIBSYSTEM_PATH);
         }
-        handle
+        match HANDLE.compare_exchange(ptr::null_mut(), handle, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => handle,
+            Err(winner) => {
+                // RTLD_NOLOAD increments the reference count even on concurrent opens.
+                // SAFETY: our successful dlopen owns this handle and the literal has a NUL.
+                let close = unsafe { super::ffi::dlsym(handle, c"dlclose".as_ptr()) };
+                if close.is_null() {
+                    missing(c"dlclose");
+                }
+                // SAFETY: dyld returned libSystem's non-null int dlclose(void *). Release
+                // only this thread's extra reference, leaving the published handle live.
+                let status = unsafe {
+                    let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(close);
+                    call(handle)
+                };
+                if status != 0 {
+                    panic!("dlclose failed releasing an extra libSystem reference");
+                }
+                winner
+            }
+        }
     }
 
     /// Look up `name` directly in `libSystem.B.dylib`, bypassing this table's own definitions.
@@ -329,6 +369,23 @@ pub mod cold {
         }
     }
 
+    // sys/cdefs.h __DARWIN_INODE64 and __DARWIN_ALIAS_I. Redirecting only the lookup
+    // would still export a legacy ABI name that accepts smaller destination buffers.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! symbol {
+        (fdopendir) => { "fdopendir$INODE64" };
+        (readdir) => { "readdir$INODE64" };
+        (lstat) => { "lstat$INODE64" };
+        (stat) => { "stat$INODE64" };
+        (fstatat) => { "fstatat$INODE64" };
+        (statfs) => { "statfs$INODE64" };
+        ($name:ident) => { stringify!($name) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    macro_rules! symbol {
+        ($name:ident) => { stringify!($name) };
+    }
+
     macro_rules! cold {
         ($(
             $(#[$meta:meta])*
@@ -339,22 +396,25 @@ pub mod cold {
                 ///
                 /// # Safety
                 ///
-                /// The C call's own contract, as its header states it.
-                #[unsafe(no_mangle)]
+                /// Meet the named C header's argument, lifetime and ownership contract.
+                /// First use requires a context where dyld may run.
+                #[cfg_attr(target_arch = "x86_64", unsafe(export_name = symbol!($name)))]
+                #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
                 #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
                 #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
                 pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                     static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-                    let found = resolve(&SLOT, name(concat!(stringify!($name), "\0")));
+                    let found = resolve(&SLOT, name(concat!(symbol!($name), "\0")));
                     // SAFETY: `found` is the address of libSystem's symbol of this name, whose C
                     // type is the one declared here (each entry's header).
                     let call: unsafe extern "C" fn($($ty),*) $(-> $ret)? = unsafe { core::mem::transmute(found) };
-                    // SAFETY: the caller's contract.
+                    // SAFETY: arguments pass unchanged under the same C contract.
+                    // The handle stays open even if the call retains caller pointers.
                     unsafe { call($($arg),*) }
                 }
             )*
             /// Every symbol of the table, for `every_cold_symbol_exists`.
-            pub const SYMBOLS: &[&CStr] = &[$(name(concat!(stringify!($name), "\0"))),* , c"openat", c"ioctl"];
+            pub const SYMBOLS: &[&CStr] = &[$(name(concat!(symbol!($name), "\0"))),*, c"openat", c"ioctl", c"mach_vm_read_overwrite"];
         };
     }
 
@@ -363,7 +423,8 @@ pub mod cold {
     ///
     /// # Safety
     ///
-    /// The C call's own contract.
+    /// Supply a live NUL-terminated path and, with O_CREAT, a mode promoted to int.
+    /// First use requires a context where dyld may run.
     #[unsafe(no_mangle)]
     #[blaze::noalloc(trusted = "libSystem openat does not use Rust allocator")]
     #[blaze::nopanic(trusted = "libSystem openat is verified present and never Rust-panics")]
@@ -372,39 +433,13 @@ pub mod cold {
         const O_CREAT: c_int = 0x200;
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, c"openat");
-        // SAFETY: libSystem's `openat`, called with its fixed arguments and, for a create, the
-        // mode the caller passed (promoted to `c_uint` as C passes a `mode_t` through `...`).
+        // SAFETY: resolved non-null openat has this variadic ABI. Read the caller's
+        // mode only with O_CREAT. Darwin's unsigned 16-bit mode_t promotes to int.
         unsafe {
             let call: unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int = core::mem::transmute(found);
             match flags & O_CREAT {
                 0 => call(dir, path, flags),
-                _ => call(dir, path, flags, rest.next_arg::<c_uint>()),
-            }
-        }
-    }
-
-    /// `ioctl` (sys/ioctl.h), variadic: a request whose direction bits say `IOC_VOID` takes no
-    /// argument (`FIOCLEX`), every other one argument, a pointer (sys/ioccom.h's encoding), which
-    /// is read and passed on.
-    ///
-    /// # Safety
-    ///
-    /// The C call's own contract.
-    #[unsafe(no_mangle)]
-    #[blaze::noalloc(trusted = "libSystem ioctl does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem ioctl is verified present and never Rust-panics")]
-    pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, mut rest: ...) -> c_int {
-        /// `IOC_DIRMASK` and `IOC_VOID` (sys/ioccom.h).
-        const IOC_DIRMASK: c_ulong = 0xe000_0000;
-        const IOC_VOID: c_ulong = 0x2000_0000;
-        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-        let found = resolve(&SLOT, c"ioctl");
-        // SAFETY: libSystem's `ioctl` with the arguments its request's encoding says it takes.
-        unsafe {
-            let call: unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int = core::mem::transmute(found);
-            match request & IOC_DIRMASK {
-                IOC_VOID => call(fd, request),
-                _ => call(fd, request, rest.next_arg::<*mut c_void>()),
+                _ => call(dir, path, flags, rest.next_arg::<c_int>()),
             }
         }
     }
@@ -541,7 +576,7 @@ pub mod cold {
         fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int;
         /// sys/socket.h.
         fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
-        /// signal.h; `pid_t` is `i32`.
+        /// signal.h. Warm with kill(getpid(), 0) before installing handlers.
         fn kill(pid: i32, signal: c_int) -> c_int;
         /// unistd.h; `off_t` is `i64`.
         fn lseek(fd: c_int, at: i64, whence: c_int) -> i64;
@@ -635,13 +670,10 @@ pub fn window_size(fd: crate::Fd) -> Result<crate::WindowSize, crate::Errno> {
     /// `TIOCGWINSZ` (sys/ttycom.h): `_IOR('t', 104, struct winsize)`.
     const TIOCGWINSZ: core::ffi::c_ulong = 0x4008_7468;
     let mut size = crate::types::Winsize::default();
-    // SAFETY: TIOCGWINSZ writes one `struct winsize` into the one given; `ioctl` passes the
-    // pointer on (its request is not `IOC_VOID`).
-    let said = unsafe { ffi::ioctl(fd.raw(), TIOCGWINSZ, &raw mut size) };
+    // SAFETY: TIOCGWINSZ writes one winsize into the aligned, exclusive local.
+    let said = unsafe { cold::ioctl()(fd.raw(), TIOCGWINSZ, &raw mut size) };
     if said != 0 {
-        // SAFETY: `__error` returns the calling thread's `errno`, valid while it runs.
-        let code = unsafe { *ffi::__error() };
-        return Err(crate::Errno::from_raw(code as u16));
+        return Err(crate::posix::signal::errno());
     }
     Ok(crate::WindowSize { cols: size.cols, rows: size.rows })
 }
@@ -673,22 +705,23 @@ pub fn thread_counts() -> Result<ThreadCounts, crate::Errno> {
     // above) into the buffer of the size given and keeps nothing.
     let said = unsafe { cold::thread_selfcounts(TIME_CPI, (&raw mut counts).cast(), size_of::<ThreadCounts>()) };
     if said != 0 {
-        // SAFETY: `__error` returns the calling thread's `errno`, valid while it runs.
-        let code = unsafe { *ffi::__error() };
-        return Err(crate::Errno::from_raw(code as u16));
+        return Err(crate::posix::signal::errno());
     }
     Ok(counts)
 }
 
 /// `mach_timebase_info`: Mach absolute time is `numer / denom` nanoseconds a unit (125 / 3 on
-/// Apple silicon, 1 / 1 on Intel). Read once by a caller and kept: it never changes.
+/// Apple silicon, 1 / 1 on Intel). Abort if Mach cannot supply a valid ratio; callers cache it for life.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn timebase() -> (u32, u32) {
     let mut info = [0u32; 2];
-    // SAFETY: `mach_timebase_info` writes one `mach_timebase_info_data_t` (two `uint32_t`s).
-    unsafe { cold::mach_timebase_info(info.as_mut_ptr().cast()) };
+    // SAFETY: exclusive storage for both uint32_t terms, read only on success.
+    let status = unsafe { cold::mach_timebase_info(info.as_mut_ptr().cast()) };
     let [numer, denom] = info;
+    if status != 0 || numer == 0 || denom == 0 {
+        crate::posix::signal::abort();
+    }
     (numer, denom)
 }
 
@@ -698,7 +731,7 @@ pub fn timebase() -> (u32, u32) {
 pub struct Timeval {
     pub sec: i64,
     pub usec: i32,
-    pad: i32,
+    // Leave C tail padding implicit. getrusage need not initialize it.
 }
 
 /// `struct rusage` on 64-bit macOS: two [`Timeval`]s and fourteen `long`s (`ru_maxrss` in
@@ -793,18 +826,17 @@ pub fn process_usage() -> Result<(Rusage, RusageInfoV4), crate::Errno> {
     const INFO_V4: c_int = 4;
     let mut usage = Rusage::default();
     let mut info = RusageInfoV4 { uuid: [0; 16], words: [0; 35] };
-    // SAFETY: `getrusage` writes one `struct rusage` (the layout above) into the one given.
+    // SAFETY: getrusage writes one LP64 rusage into the exclusive local. Timeval's
+    // trailing padding is never interpreted as an integer.
     let said = unsafe { cold::getrusage(SELF, (&raw mut usage).cast()) };
     if said != 0 {
-        // SAFETY: as in `thread_counts`.
-        return Err(crate::Errno::from_raw(unsafe { *ffi::__error() } as u16));
+        return Err(crate::posix::signal::errno());
     }
     // SAFETY: `RUSAGE_INFO_V4` writes one `struct rusage_info_v4` (the layout above) for the
     // pid given, this process's own.
     let said = unsafe { cold::proc_pid_rusage(cold::getpid(), INFO_V4, (&raw mut info).cast()) };
     if said != 0 {
-        // SAFETY: as above.
-        return Err(crate::Errno::from_raw(unsafe { *ffi::__error() } as u16));
+        return Err(crate::posix::signal::errno());
     }
     Ok((usage, info))
 }
@@ -817,8 +849,7 @@ pub fn sched_yield() -> Result<(), crate::Errno> {
     // SAFETY: `int sched_yield(void)`: no arguments, no memory.
     let said = unsafe { cold::sched_yield() };
     if said != 0 {
-        // SAFETY: as in `thread_counts`.
-        return Err(crate::Errno::from_raw(unsafe { *ffi::__error() } as u16));
+        return Err(crate::posix::signal::errno());
     }
     Ok(())
 }
@@ -843,8 +874,7 @@ pub fn has_extended_acl(path: &CStr) -> Result<bool, crate::Errno> {
     // success which we always release with `acl_free` before returning.
     let acl = unsafe { cold::acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        // SAFETY: `__error()` returns the calling thread's errno cell.
-        let errno = crate::Errno::from_raw(unsafe { *ffi::__error() } as u16);
+        let errno = crate::posix::signal::errno();
         return if errno == crate::Errno::NoEnt { Ok(false) } else { Err(errno) };
     }
     let mut entry: *mut c_void = core::ptr::null_mut();
@@ -865,8 +895,7 @@ pub fn has_extended_acl_fd(fd: crate::Fd) -> Result<bool, crate::Errno> {
     // SAFETY: `fd` is passed to `acl_get_fd_np`; on success `acl` is freed below with `acl_free`.
     let acl = unsafe { cold::acl_get_fd_np(fd.raw(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        // SAFETY: `__error()` returns the calling thread's errno cell.
-        let errno = crate::Errno::from_raw(unsafe { *ffi::__error() } as u16);
+        let errno = crate::posix::signal::errno();
         return if errno == crate::Errno::NoEnt { Ok(false) } else { Err(errno) };
     }
     let mut entry: *mut c_void = core::ptr::null_mut();
@@ -892,8 +921,7 @@ pub fn sysctl_u32(name: &CStr) -> Result<Option<u32>, crate::Errno> {
         cold::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &raw mut len, core::ptr::null_mut(), 0)
     };
     if said != 0 {
-        // SAFETY: as in `thread_counts`.
-        let errno = crate::Errno::from_raw(unsafe { *ffi::__error() } as u16);
+        let errno = crate::posix::signal::errno();
         return if errno == crate::Errno::NoEnt { Ok(None) } else { Err(errno) };
     }
     if len != size_of::<u32>() {
@@ -953,14 +981,16 @@ mod tests {
     #[test]
     fn the_programs_calls_reach_the_table() {
         let ours = cold::geteuid as unsafe extern "C" fn() -> u32 as *mut c_void;
-        // SAFETY: as above.
+        // SAFETY: RTLD_DEFAULT is a Darwin lookup scope and the literal is NUL-terminated.
         let first = unsafe { ffi::dlsym(RTLD_DEFAULT, c"geteuid".as_ptr()) };
         let system = cold::lookup(c"geteuid");
         assert_eq!(first, ours, "the executable's `geteuid` is the table's");
         assert_ne!(system, ours);
-        // SAFETY: libSystem's `geteuid`, `uid_t geteuid(void)`.
+        assert!(!system.is_null());
+        // SAFETY: non-null libSystem geteuid address, with Darwin's uid_t geteuid(void) ABI.
         let system: unsafe extern "C" fn() -> u32 = unsafe { core::mem::transmute(system) };
-        // SAFETY: no arguments; `kill` with signal 0 only checks the process can be signalled.
+        // SAFETY: getpid and both geteuid implementations take no arguments.
+        // kill with signal 0 probes our own pid without delivering a signal.
         unsafe {
             assert_eq!(cold::geteuid(), system());
             assert_eq!(libc::geteuid(), system());
@@ -971,14 +1001,10 @@ mod tests {
     /// A pipe is not a terminal, and has no window size: `ENOTTY`, named.
     #[test]
     fn a_pipe_is_not_a_terminal() {
-        let mut ends = [0; 2];
-        // SAFETY: `pipe` writes two descriptors into the array given.
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
-        for end in ends {
-            assert!(!is_terminal(crate::Fd::new(end)));
-            assert_eq!(window_size(crate::Fd::new(end)), Err(crate::Errno::NoTty));
-            // SAFETY: an end of the pipe made above, closed once.
-            unsafe { libc::close(end) };
+        let (read, write) = crate::posix::io::pipe().unwrap();
+        for end in [read, write] {
+            assert!(!is_terminal(end.fd()));
+            assert_eq!(window_size(end.fd()), Err(crate::Errno::NoTty));
         }
     }
 
@@ -990,20 +1016,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("blaze-sys-cold-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = std::ffi::CString::new(dir.join("made").into_os_string().into_encoded_bytes()).unwrap();
-        // SAFETY: a live NUL-terminated path; the descriptor is closed below.
-        let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640 as c_uint) };
+        // SAFETY: live NUL-terminated path and promoted int mode for O_CREAT.
+        let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640 as c_int) };
         assert!(fd >= 0, "openat created the file");
+        // SAFETY: openat returned a fresh nonnegative descriptor, transferred exactly once.
+        let owner = unsafe { crate::posix::io::OwnedFd::from_raw(fd) };
         let mode = std::fs::metadata(dir.join("made")).unwrap();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777, 0o640);
-        // SAFETY: `fd` is open; FIOCLEX takes no argument, FIONBIO an `int` to read.
+        // Apply the same umask and directory defaults without changing process-wide state.
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let control = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(dir.join("control"))
+            .unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, control.metadata().unwrap().permissions().mode() & 0o777);
+        // SAFETY: owner keeps fd open. FIOCLEX and both fcntl queries take no
+        // argument. FIONBIO reads one aligned, live int.
         unsafe {
-            assert_eq!(cold::ioctl(fd, libc::FIOCLEX), 0);
+            assert_eq!(cold::ioctl()(fd, libc::FIOCLEX), 0);
             assert_eq!(libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
             let mut on: c_int = 1;
-            assert_eq!(cold::ioctl(fd, libc::FIONBIO, &raw mut on), 0);
+            assert_eq!(cold::ioctl()(fd, libc::FIONBIO, &raw mut on), 0);
             assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
-            libc::close(fd);
         }
+        drop(owner);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1011,7 +1048,7 @@ mod tests {
     /// found symbol means something.
     #[test]
     fn a_missing_symbol_is_not_found() {
-        // SAFETY: as above.
+        // SAFETY: RTLD_DEFAULT is a Darwin lookup scope and the literal is NUL-terminated.
         let found = unsafe { ffi::dlsym(RTLD_DEFAULT, c"__blaze_sys_no_such_symbol".as_ptr()) };
         assert!(found.is_null());
     }
@@ -1119,7 +1156,8 @@ mod tests {
         assert_eq!(sched_yield(), Ok(()));
         let mut libcs = 0u32;
         let mut len = size_of::<u32>();
-        // SAFETY: as in `sysctl_u32`.
+        // SAFETY: NUL-terminated key, disjoint u32 and length outputs, and initial
+        // length equal to the full size of the writable integer.
         let said = unsafe {
             libc::sysctlbyname(c"hw.ncpu".as_ptr(), (&raw mut libcs).cast(), &raw mut len, core::ptr::null_mut(), 0)
         };
@@ -1134,13 +1172,18 @@ mod tests {
     fn set_process_name_updates_proc_name_and_getprogname() {
         set_process_name(c"blaze-0.20261128.0");
         let mut buf = [0u8; 64];
-        // SAFETY: `getpid` is always safe; `proc_name` writes at most `buf.len()` bytes into `buf`.
+        // SAFETY: getpid and getprogname take no arguments. proc_name has exclusive
+        // access to this 64-byte output and its size fits u32.
         let (len, prog) = unsafe {
             let pid = libc::getpid();
             let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32);
-            let prog = CStr::from_ptr(cold::getprogname());
+            let prog = cold::getprogname();
             (len, prog)
         };
+        assert!(!prog.is_null());
+        // SAFETY: set_process_name installed a static, immutable C string and
+        // getprogname returns a NUL-terminated basename within it.
+        let prog = unsafe { CStr::from_ptr(prog) };
         assert_eq!(prog.to_bytes(), b"blaze-0.20261128.0");
         assert!(len > 0, "proc_name returned {len}");
         let observed = &buf[..len as usize];

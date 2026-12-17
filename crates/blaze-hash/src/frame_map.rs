@@ -63,10 +63,10 @@ pub struct FrameMap<'a, K, V, S = FixedState> {
     _owns: PhantomData<(K, V)>,
 }
 
-// SAFETY: the map owns its entries and its hasher and holds no allocator; `&FrameMap` hands out
-// only `&K`, `&V` and `&S`.
+// SAFETY: moving transfers exclusive ownership of the Send entries and hasher.
+// The slab stays live for 'a and dropping the map never accesses the arena allocator.
 unsafe impl<K: Send, V: Send, S: Send> Send for FrameMap<'_, K, V, S> {}
-// SAFETY: as above.
+// SAFETY: shared access only reads tags and borrows Sync entries and the Sync hasher.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for FrameMap<'_, K, V, S> {}
 
 impl<'a, K, V> FrameMap<'a, K, V, FixedState> {
@@ -627,13 +627,13 @@ impl<K, V, S: Default> Default for FrameMap<'_, K, V, S> {
     }
 }
 
-// SAFETY (`may_dangle` on `K` and `V` only, as `raw`'s): the drop drops the entries it owns
-// (`_owns` tells dropck) and reads no borrow an entry holds; NOT on `'a`, whose arena holds
-// the entries the drop reads.
+// SAFETY: Drop only runs drop glue on K and V, never inspecting their borrows.
+// `_owns` retains dropck for owned entries with destructors, and 'a stays live.
 unsafe impl<'a, #[may_dangle] K, #[may_dangle] V, S> Drop for FrameMap<'a, K, V, S> {
     fn drop(&mut self) {
         let items = crate::cap::u32_usize(mem::replace(&mut self.items, 0));
-        // SAFETY: the map owns the live entries and the arena outlives this drop.
+        // SAFETY: the arena outlives this drop. Exactly the saved count of tagged
+        // pairs remains initialized, exclusively owned and never accessed afterward.
         unsafe { crate::cap::drop_live_entries::<K, V>(self.ctrl, self.groups_usize(), items) };
     }
 }
@@ -669,9 +669,11 @@ impl<K, V> Clone for Iter<'_, K, V> {
     }
 }
 
-// SAFETY: an `Iter` lends `&K` and `&V` only, as a `&FrameMap` does.
+// SAFETY: the map borrow keeps the slab live and read-only. Only the cursor
+// moves with the iterator, and it lends shared references to Sync keys and values.
 unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
-// SAFETY: as above.
+// SAFETY: advancing requires exclusive cursor access. Clones share only the
+// borrowed controls and Sync pairs, each with its own cursor.
 unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
 compact_iter!();

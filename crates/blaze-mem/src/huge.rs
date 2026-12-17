@@ -149,12 +149,13 @@ pub fn thp() -> Thp {
 ///
 /// The range is a live mapping the caller owns.
 pub unsafe fn keep_base_pages(ptr: core::ptr::NonNull<u8>, bytes: usize) {
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller owns the live mapping and we forward its exact base and length.
     unsafe { crate::os::keep_base_pages(ptr, bytes) };
 }
 
 /// The pages `value` of `BLAZE_HUGE_PAGES` chooses on this system.
 // to remove: callers pass HostMemory (bstd move): this reads the host's files here.
+#[cfg(all(test, not(blaze_check)))]
 #[cold]
 pub(crate) fn choose(value: Option<&[u8]>) -> Result<Pages, OsError> {
     pages_for(&crate::os::host_memory_here(choice(value)?))

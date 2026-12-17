@@ -12,7 +12,7 @@
 //! back to the cache), the build, and two release stores.
 
 use core::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     marker::PhantomData,
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
@@ -68,7 +68,7 @@ struct Slot<B: Built> {
     /// The revision's record, in its arena; null when the slot holds none.
     value: AtomicPtr<Placed<'static, B>>,
     /// Started when the slot stopped being current; its arena is reused once it has passed.
-    retired: UnsafeCell<Option<Grace>>,
+    retired: Cell<Option<Grace>>,
 }
 
 /// Two arenas, one revision current in each turn.
@@ -84,12 +84,12 @@ pub struct Revisions<B: Built> {
     _built: PhantomData<B>,
 }
 
-// SAFETY: readers share only `&B::Value`, which is `Sync`; a slot's arena and grace are touched
-// by the one publisher (`publishing`) and only while no reader can reach that slot (its grace
-// has passed or it never held a value); values are `Send`, built on the publisher's thread and
-// dropped on whichever thread publishes or drops later.
+// SAFETY: only the publisher accesses the slot cells. Readers acquire a fully
+// initialized Sync value and may share its Sync arena until their guards end.
+// Reuse waits for the grace started after unlinking the record.
 unsafe impl<B: Built> Sync for Revisions<B> {}
-// SAFETY: as for `Sync`.
+// SAFETY: Arena and every B::Value are Send, the boxed arena and its records
+// stay put across moves, and the marker owns no instance of B.
 unsafe impl<B: Built> Send for Revisions<B> {}
 
 /// The current revision, read for as long as the reader's task guard lives.
@@ -117,11 +117,9 @@ impl<B: Built> Revisions<B> {
         if placed.is_null() {
             return None;
         }
-        // SAFETY: `placed` was published with a release store after it was built and is
-        // dropped only after a grace started once it stopped being current has passed; this
-        // thread is in a task (`guard`) that began before such a grace or sees the newer
-        // revision, so the record outlives `'g`. It was built borrowing its arena, which lives
-        // as long as the slot, so reading it as `'static` and shortening to `'g` is sound.
+        // SAFETY: Acquire observes the initialized, aligned arena record. The guard
+        // either pins it through 'g or forces us to see its replacement. The erased
+        // arena lifetime never escapes: shorten is generic over that lifetime.
         let placed: &'g Placed<'static, B> = unsafe { &*placed };
         Some(Current { number: placed.number, value: B::shorten(&placed.value) })
     }
@@ -155,13 +153,11 @@ impl<B: Built> Revisions<B> {
         assert!(number <= (u64::MAX >> 1), "revision number exhausted");
         let next_slot = if current == 0 { 0 } else { 1 - (current & 1) as usize };
         let slot = &self.slots[next_slot];
-        // SAFETY: only the publisher (this thread, by `publishing`) reads or writes `retired`.
-        let retired = unsafe { &mut *slot.retired.get() };
-        if let Some(grace) = *retired {
+        if let Some(grace) = slot.retired.get() {
             if !grace.passed() {
                 return Err(PublishError::Readers);
             }
-            *retired = None;
+            slot.retired.set(None);
         }
         let old = slot.value.swap(ptr::null_mut(), Ordering::Relaxed);
         if !old.is_null() {
@@ -191,8 +187,7 @@ impl<B: Built> Revisions<B> {
         self.state.store((number << 1) | next_slot as u64, Ordering::Release);
         if current != 0 {
             let before = &self.slots[(current & 1) as usize];
-            // SAFETY: the publisher alone touches `retired`.
-            unsafe { *before.retired.get() = Some(Grace::start()) };
+            before.retired.set(Some(Grace::start()));
         }
         Ok(number)
     }
@@ -203,7 +198,7 @@ impl<B: Built> Slot<B> {
         Slot {
             arena: UnsafeCell::new(None),
             value: AtomicPtr::new(ptr::null_mut()),
-            retired: UnsafeCell::new(None),
+            retired: Cell::new(None),
         }
     }
 }

@@ -53,7 +53,6 @@
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    cell::UnsafeCell,
     fmt, hint,
     ops::Range,
     ptr::{self, NonNull},
@@ -349,7 +348,7 @@ enum LockKind {
     Large,
 }
 
-/// Bounded spinlock shared by [`List`], [`Shard`], and [`LargeHeap`]: guards bounded in-memory
+/// Bounded spinlock shared by [`List`] and [`Shard`]: guards bounded in-memory
 /// operations, never blocks, and stops naming what stuck past [`YIELDS`] yields (rules 12, 18, 30).
 #[expect(
     clippy::disallowed_methods,
@@ -568,7 +567,7 @@ impl ExtentNode {
     };
 }
 
-/// Mutable state of the large-extent allocator, serialized by [`LargeHeap::held`].
+/// Mutable state of the large-extent allocator, serialized by [`LargeHeap::state`].
 struct LargeState {
     /// High-water carved byte offset inside `large_region`.
     carved: usize,
@@ -599,7 +598,7 @@ struct LargeState {
     /// Doubly-linked list heads per cold (purged) size bin.
     cold_heads: [u32; LARGE_BINS],
     /// Cached base pointer of [`LargeHeap::meta`] once reserved, avoiding bounds checks on every
-    /// AVL/bin lookup while keeping `Region::reserve`/`ensure` syscalls outside `LargeHeap::held`.
+    /// AVL/bin lookup while keeping reservation and commit outside the state lock.
     meta_base: Option<NonNull<ExtentNode>>,
 }
 
@@ -624,24 +623,6 @@ impl LargeState {
         }
     }
 
-    fn reset_fields(&mut self) {
-        self.carved = 0;
-        self.avl_root = NONE_NODE;
-        self.node_cap = 0;
-        self.node_free_head = NONE_NODE;
-        self.free_nodes = 0;
-        self.free_extents = 0;
-        self.live_blocks = 0;
-        self.warm_mask = 0;
-        self.cold_mask = 0;
-        self.warm_free_bytes = 0;
-        self.cold_free_bytes = 0;
-        self.next_purge_at = LARGE_WARM_BUDGET;
-        self.warm_heads = [NONE_NODE; LARGE_BINS];
-        self.cold_heads = [NONE_NODE; LARGE_BINS];
-        self.meta_base = None;
-    }
-
     #[inline]
     fn has_node_capacity(&self, extra: u32) -> bool {
         self.free_nodes >= self.live_blocks.saturating_add(extra)
@@ -651,21 +632,19 @@ impl LargeState {
     fn node_ptr(&self, idx: u32) -> *mut ExtentNode {
         debug_assert!(idx < self.node_cap);
         let base = self.meta_base.expect("meta region initialized before any extent node exists");
-        // SAFETY: `idx < self.node_cap` was initialized in `Root::grow_large_nodes` within
-        // `LargeHeap::meta`'s committed prefix.
-        unsafe { base.as_ptr().add(idx as usize) }
+        base.as_ptr().wrapping_add(idx as usize)
     }
 
     #[inline]
     fn node(&self, idx: u32) -> ExtentNode {
-        // SAFETY: `idx < self.node_cap` was initialized in `ensure_node_capacity`, lies inside
-        // `meta.committed()`, and `&self` holds `LargeHeap::held` exclusively.
+        // SAFETY: links index aligned, initialized slots below node_cap in the committed
+        // table (grow_large_nodes or the test array). The guard excludes writers; nodes are Copy.
         unsafe { self.node_ptr(idx).read() }
     }
 
     #[inline]
     fn write_node(&mut self, idx: u32, val: ExtentNode) {
-        // SAFETY: as in `node`, with `&mut self` guaranteeing exclusive access.
+        // SAFETY: same aligned table slot as in node; exclusive state access owns all slots.
         unsafe { self.node_ptr(idx).write(val) }
     }
 
@@ -1161,7 +1140,6 @@ impl LargeState {
 
 /// Coalescing, splitting, purgeable large-extent heap (`> 16 KiB`), cache-line isolated inside [`Root`].
 struct LargeHeap {
-    held: AtomicBool,
     /// Mirror of `state.carved` for lock-free [`Root::used`].
     carved: AtomicUsize,
     /// Exact bytes currently marked purged in `crate::tag::purged_add`/`purged_sub`.
@@ -1169,30 +1147,33 @@ struct LargeHeap {
     /// Mirror of `meta.committed()` for lock-free [`Root::used`].
     meta_committed: AtomicUsize,
     /// Lazily reserved out-of-band metadata region holding `ExtentNode` descriptors, initialized
-    /// and committed outside `self.held` so no kernel syscall ever runs under the spinlock.
+    /// and committed outside the state lock so no kernel syscall runs under the spinlock.
     meta: crate::sync::Once<Region>,
-    state: UnsafeCell<LargeState>,
+    state: SpinMutex<LargeState, crate::sync::OsYield>,
 }
 
-// SAFETY: all accesses to `LargeHeap::state` are serialized by `self.held` (or `&mut self`).
-unsafe impl Send for LargeHeap {}
-// SAFETY: as for `Send`: `&LargeHeap` synchronizes every state mutation through `self.held`.
-unsafe impl Sync for LargeHeap {}
+// SAFETY: moving the state transfers exclusive access to plain ExtentNodes. Their
+// storage stays put in the heap's metadata region (a local array in the isolated test).
+unsafe impl Send for LargeState {}
 
 impl LargeHeap {
     const fn empty() -> LargeHeap {
         LargeHeap {
-            held: AtomicBool::new(false),
             carved: AtomicUsize::new(0),
             purged_bytes: AtomicUsize::new(0),
             meta_committed: AtomicUsize::new(0),
             meta: crate::sync::once("blaze-mem root: large extent metadata"),
-            state: UnsafeCell::new(LargeState::empty()),
+            state: SpinMutex::new(SpinMutexOpts {
+                name: "blaze-mem root large extents",
+                value: LargeState::empty(),
+                yielder: crate::sync::OsYield,
+                rounds: YIELDS,
+            }),
         }
     }
 
-    fn lock(&self, tag: Tag) -> SpinGuard<'_> {
-        acquire_spin(&self.held, LockKind::Large, tag)
+    fn lock(&self, tag: Tag) -> blaze_own::spin::SpinGuard<'_, LargeState, crate::sync::OsYield> {
+        self.state.lock().unwrap_or_else(|_| stuck(LockKind::Large, tag))
     }
 }
 
@@ -1449,31 +1430,33 @@ impl Root {
         let large_committed = self.large_region.committed();
         let meta_committed = self.large.0.meta.get().map_or(0, Region::committed);
 
-        let purged = *self.large.0.purged_bytes.get_mut();
-        // Keep the cold extent map intact until the whole prefix is discarded or usable.
-        // On Windows a failed discard can leave previously purged pages inaccessible.
+        // A meter panic after discard can leave the region's committed prefix empty.
+        // Retire all extent routes before that call so a caught panic cannot grant a
+        // formerly warm block without first recommitting its pages.
+        let old = core::mem::replace(self.large.0.state.get_mut(), LargeState::empty());
+        *self.large.0.carved.get_mut() = 0;
+        let purged = core::mem::take(self.large.0.purged_bytes.get_mut());
+        crate::tag::purged_sub(purged);
         if large_committed != 0 {
             if let Err(discard) = self.large_region.discard_after(0) {
-                if purged != 0 {
-                    self.large_region.reuse(0, large_committed).unwrap_or_else(|reuse| {
-                        panic!("root reset could neither discard ({discard:?}) nor reuse ({reuse}) large pages")
-                    });
+                // A refused discard on Windows may retain the entire prefix, including
+                // inaccessible cold pages. Restore their map if recommit also fails.
+                if purged != 0 && self.large_region.committed() == large_committed {
+                    if let Err(reuse) = self.large_region.reuse(0, large_committed) {
+                        *self.large.0.carved.get_mut() = old.carved;
+                        *self.large.0.state.get_mut() = old;
+                        *self.large.0.purged_bytes.get_mut() = purged;
+                        crate::tag::purged_add(purged);
+                        panic!("root reset could neither discard ({discard:?}) nor reuse ({reuse}) large pages");
+                    }
                 }
             }
-        }
-        if purged != 0 {
-            *self.large.0.purged_bytes.get_mut() = 0;
-            crate::tag::purged_sub(purged);
         }
 
         *self.owner_shard.get_mut() = usize::MAX;
         *self.shared_mode.get_mut() = false;
         *self.carved.0.get_mut() = 0;
         *self.refusal.0.get_mut() = None;
-        *self.large.0.held.get_mut() = false;
-        *self.large.0.carved.get_mut() = 0;
-        *self.large.0.meta_committed.get_mut() = 0;
-        self.large.0.state.get_mut().reset_fields();
         for list in self.lists.iter_mut() {
             *list.held.get_mut() = false;
             *list.top.get_mut() = 0;
@@ -1494,6 +1477,7 @@ impl Root {
             // A refused discard leaves the pages committed: memory held, nothing broken.
             let _ = self.region.discard_after(0);
         }
+        *self.large.0.meta_committed.get_mut() = 0;
         if let Some(mut meta) = core::mem::replace(
             &mut self.large.0.meta,
             crate::sync::once("blaze-mem root: large extent metadata"),
@@ -1690,10 +1674,8 @@ impl Root {
         let top = list.top.load(Ordering::Relaxed);
         let at = top.checked_sub(1)?;
         let link = self.region.at(at).cast::<usize>();
-        // SAFETY: `at` is a free block of this class (only `push` puts it on the list): carved,
-        // so committed and inside the reservation, at least `GRAIN` bytes and aligned to `GRAIN`
-        // (so to `usize`); its first word was written by `push` under this list's lock, which is
-        // held here (so that write happened before), and no owner reaches a free block.
+        // SAFETY: the lock publishes initialized links from push or push_chain. Each free
+        // block is committed, GRAIN-aligned, at least GRAIN bytes and has no live owner.
         let next = unsafe { link.read() };
         list.top.store(next, Ordering::Relaxed);
         Some(at)
@@ -1709,7 +1691,7 @@ impl Root {
         let _held = list.lock(class, self.region.tag());
         let first_top = list.top.load(Ordering::Relaxed);
         let first_at = first_top.checked_sub(1)?;
-        // SAFETY: `first_at` is on this class's free list under `list.lock`.
+        // SAFETY: the lock protects this committed, GRAIN-aligned block's initialized link.
         let mut next_top = unsafe { self.region.at(first_at).cast::<usize>().read() };
         if max <= 1 || next_top == 0 {
             list.top.store(next_top, Ordering::Relaxed);
@@ -1722,14 +1704,14 @@ impl Root {
         let rest_limit = u8::try_from(max - 1).unwrap_or(flush).min(flush);
         while rest_count < rest_limit && next_top != 0 {
             let Some(at) = next_top.checked_sub(1) else { break };
-            // SAFETY: `at` is a free block on this class's list under `list.lock`.
+            // SAFETY: the next free block has the same aligned, initialized link under this lock.
             next_top = unsafe { self.region.at(at).cast::<usize>().read() };
             rest_tail_at = at;
             rest_count += 1;
         }
         list.top.store(next_top, Ordering::Relaxed);
         if rest_count > 0 {
-            // SAFETY: `rest_tail_at` was just detached from `list` and belongs to this caller.
+            // SAFETY: `rest_tail_at` was just detached; its aligned link word is exclusively ours.
             unsafe { self.region.at(rest_tail_at).cast::<usize>().write(0) };
         }
         Some((first_at, rest_head_top, rest_tail_at, rest_count))
@@ -1753,7 +1735,7 @@ impl Root {
         let Some(list) = self.lists.get(class) else { return };
         let _held = list.lock(class, self.region.tag());
         let old_top = list.top.load(Ordering::Relaxed);
-        // SAFETY: `tail_at` is the last block of a detached free chain of `class` owned by this
+        // SAFETY: `tail_at` is a committed, aligned link in a detached free chain owned by this
         // thread; under `list.lock` no reader reaches it until `list.top` publishes `head_top`.
         unsafe { self.region.at(tail_at).cast::<usize>().write(old_top) };
         list.top.store(head_top, Ordering::Relaxed);
@@ -1770,7 +1752,7 @@ impl Root {
         let _held = shard.lock(class, self.region.tag());
         let top = head_slot.load(Ordering::Relaxed);
         let at = top.checked_sub(1)?;
-        // SAFETY: `at` is a free block of `class` in `shard`'s magazine, protected by `shard.lock`.
+        // SAFETY: `at` is a committed, aligned free block whose link the shard lock publishes.
         let next = unsafe { self.region.at(at).cast::<usize>().read() };
         head_slot.store(next, Ordering::Relaxed);
         count_slot.store(count_slot.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
@@ -1785,7 +1767,7 @@ impl Root {
         };
         let _held = shard.lock(class, self.region.tag());
         let old_head = head_slot.load(Ordering::Relaxed);
-        // SAFETY: `tail_at` is the tail of a newly carved or detached free chain owned by this
+        // SAFETY: `tail_at` is the aligned link of a committed free chain owned by this
         // thread; joining it to `old_head` under `shard.lock` publishes it safely.
         unsafe { self.region.at(tail_at).cast::<usize>().write(old_head) };
         head_slot.store(head_top, Ordering::Relaxed);
@@ -1804,7 +1786,7 @@ impl Root {
         let spill = {
             let _held = shard.lock(class, self.region.tag());
             let next = head_slot.load(Ordering::Relaxed);
-            // SAFETY: `at` is a returned block of `class`, written under `shard.lock`.
+            // SAFETY: `at` is a returned, committed block with a GRAIN-aligned word exclusively ours.
             unsafe { self.region.at(at).cast::<usize>().write(next) };
             head_slot.store(at + 1, Ordering::Relaxed);
             let count = count_slot.load(Ordering::Relaxed).saturating_add(1);
@@ -1817,13 +1799,13 @@ impl Root {
                 let mut flushed = 0u8;
                 while flushed < flush && cur_top != 0 {
                     let Some(node_at) = cur_top.checked_sub(1) else { break };
-                    // SAFETY: `node_at` is a free block on this shard's list under `shard.lock`.
+                    // SAFETY: `node_at` has an initialized, aligned link protected by the shard lock.
                     cur_top = unsafe { self.region.at(node_at).cast::<usize>().read() };
                     flush_tail_at = node_at;
                     flushed += 1;
                 }
                 if flushed > 0 {
-                    // SAFETY: `at` is still held under `shard.lock`.
+                    // SAFETY: `at` still names the aligned word written above under this shard lock.
                     unsafe { self.region.at(at).cast::<usize>().write(cur_top) };
                     count_slot.store(count - flushed, Ordering::Relaxed);
                     Some((flush_head_top, flush_tail_at))
@@ -1878,7 +1860,7 @@ impl Root {
                         let block_at = start + i * size;
                         let next_top = if i + 1 < count { start + (i + 1) * size + 1 } else { 0 };
                         // SAFETY: `[start, start + count * size)` was just carved and committed
-                        // for this thread alone; `size >= GRAIN >= align_of::<usize>()`.
+                        // for this thread; start and each stride are multiples of GRAIN, which fits usize.
                         unsafe { self.region.at(block_at).cast::<usize>().write(next_top) };
                     }
                     let head_top = start + size + 1;
@@ -1900,7 +1882,7 @@ impl Root {
     }
 
     /// Grows [`LargeHeap`]'s out-of-band `ExtentNode` pool so `free_nodes >= live_blocks + extra`,
-    /// running `Region::reserve` and `Region::ensure` strictly **outside** `LargeHeap::held` so no
+    /// running `Region::reserve` and `Region::ensure` strictly **outside** `LargeHeap::state` so no
     /// kernel syscall ever executes while holding the spinlock.
     #[cold]
     fn grow_large_nodes(&self, extra: u32) -> Result<(), Refused> {
@@ -1912,9 +1894,7 @@ impl Root {
 
         loop {
             let (new_cap, want_bytes) = {
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &*self.large.0.state.get() };
+                let state = &*self.large.0.lock(tag);
                 if state.has_node_capacity(extra) {
                     return Ok(());
                 }
@@ -1940,9 +1920,7 @@ impl Root {
             meta.ensure(want_bytes).map_err(|e| Refused::of_mem(&e, want_bytes))?;
             self.large.0.meta_committed.fetch_max(meta.committed(), Ordering::Release);
 
-            let _held = self.large.0.lock(tag);
-            // SAFETY: `self.large.0.held` is held exclusively.
-            let state = unsafe { &mut *self.large.0.state.get() };
+            let state = &mut *self.large.0.lock(tag);
             if state.meta_base.is_none() {
                 state.meta_base = Some(meta.base().cast::<ExtentNode>());
             }
@@ -1958,7 +1936,7 @@ impl Root {
                     let off = (idx as usize) * size_of::<ExtentNode>();
                     // SAFETY: `off + size_of::<ExtentNode>() <= want_bytes <= meta.committed()`,
                     // `meta.base()` is 64 KiB aligned and `size_of::<ExtentNode>()` is a multiple
-                    // of `align_of::<ExtentNode>()`, and `self.large.0.held` is held exclusively.
+                    // of `align_of::<ExtentNode>()`, and the state guard excludes other writers.
                     unsafe { meta.at(off).cast::<ExtentNode>().write(slot) };
                     head = idx;
                 }
@@ -1984,9 +1962,7 @@ impl Root {
             let mut cold_take: Option<usize> = None;
 
             {
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &mut *self.large.0.state.get() };
+                let state = &mut *self.large.0.lock(tag);
                 // Maintain `free_nodes >= live_blocks` after `live_blocks += 1` + up to 2 split fragments.
                 if !state.has_node_capacity(3) {
                     need_nodes = true;
@@ -2080,9 +2056,7 @@ impl Root {
 
             if let Some(aligned) = cold_take {
                 if let Err(err) = self.large_region.reuse(aligned, size) {
-                    let _held = self.large.0.lock(tag);
-                    // SAFETY: `self.large.0.held` is held exclusively.
-                    let state = unsafe { &mut *self.large.0.state.get() };
+                    let state = &mut *self.large.0.lock(tag);
                     state.live_blocks -= 1;
                     state.insert_coalesced(aligned, size, 1, &self.large.0.carved);
                     return Err(Refused::of_mem(&err, size));
@@ -2106,9 +2080,7 @@ impl Root {
     fn large_dealloc(&self, at: usize, size: usize) {
         let tag = self.region.tag();
         let should_purge = {
-            let _held = self.large.0.lock(tag);
-            // SAFETY: `self.large.0.held` is held exclusively.
-            let state = unsafe { &mut *self.large.0.state.get() };
+            let state = &mut *self.large.0.lock(tag);
             debug_assert!(state.live_blocks > 0);
             state.live_blocks -= 1;
             state.insert_coalesced(at, size, 0, &self.large.0.carved);
@@ -2131,9 +2103,7 @@ impl Root {
 
         for round in 0..MAX_PURGE_ROUNDS {
             let count = {
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &mut *self.large.0.state.get() };
+                let state = &mut *self.large.0.lock(tag);
                 if state.warm_free_bytes <= LARGE_WARM_TARGET {
                     state.next_purge_at = LARGE_WARM_BUDGET;
                     return;
@@ -2155,9 +2125,9 @@ impl Root {
                 *dst = start..(start + len);
             }
 
-            // SAFETY: every range in `active_ranges` is page-aligned, strictly within
-            // `large_region.committed()`, and detached from `LargeState` so no thread references
-            // or can allocate it until re-inserted; any future allocation calls `Region::reuse`.
+            // SAFETY: these sorted, page-aligned extents are committed and detached under
+            // the state lock. Purged bytes require reuse before allocation and clients
+            // receive uninitialized storage, so no old contents need to survive.
             let given = unsafe { self.large_region.purge_batch(active_ranges) };
 
             let mut rem = given;
@@ -2169,20 +2139,22 @@ impl Root {
                     marked_purged += len;
                     rem -= len;
                 } else {
+                    *flag = false;
                     if rem > 0 {
-                        // Defensive: if a target ever partially purges a single range, re-activate
-                        // the prefix so this extent stays 100% warm with exact purged accounting.
-                        let _ = self.large_region.reuse(start, rem);
+                        // Only publish a warm extent if its entire prefix is accessible again.
+                        // On failure keep the whole detached extent cold until a full reuse.
+                        if let Err(error) = self.large_region.reuse(start, rem) {
+                            self.refuse(Refused::of_mem(&error, rem));
+                            *flag = true;
+                            marked_purged += len;
+                        }
                         rem = 0;
                     }
-                    *flag = false;
                 }
             }
 
             let done = {
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &mut *self.large.0.state.get() };
+                let state = &mut *self.large.0.lock(tag);
                 if marked_purged != 0 {
                     self.large.0.purged_bytes.fetch_add(marked_purged, Ordering::Relaxed);
                     crate::tag::purged_add(marked_purged);
@@ -2222,9 +2194,7 @@ impl Root {
         loop {
             let mut need_nodes = false;
             let should_purge = {
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &mut *self.large.0.state.get() };
+                let state = &mut *self.large.0.lock(tag);
                 // `live_blocks` stays unchanged while splitting the tail needs at most 1 descriptor.
                 if !state.has_node_capacity(1) {
                     need_nodes = true;
@@ -2267,9 +2237,7 @@ impl Root {
             let mut extended = false;
 
             {
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &mut *self.large.0.state.get() };
+                let state = &mut *self.large.0.lock(tag);
                 // Detached neighbors supply their own rollback slots. At most one extra slot
                 // is needed for either a split remainder or the newly carved piece.
                 if !state.has_node_capacity(2) {
@@ -2396,9 +2364,7 @@ impl Root {
 
             if let Some((p_start, p_len)) = purged_piece {
                 let result = self.large_region.reuse(p_start, p_len);
-                let _held = self.large.0.lock(tag);
-                // SAFETY: `self.large.0.held` is held exclusively.
-                let state = unsafe { &mut *self.large.0.state.get() };
+                let state = &mut *self.large.0.lock(tag);
                 let retained = &retained_nodes[..retained_count];
                 if let Err(err) = result {
                     state.rollback_grow_in_place(
@@ -2512,9 +2478,7 @@ impl Root {
     /// coalescing of same-state neighbors, node freelist balance, and exact byte conservation.
     #[cfg(test)]
     pub(crate) fn verify_large_invariants(&self) {
-        let _held = self.large.0.lock(self.region.tag());
-        // SAFETY: `self.large.0.held` is held exclusively.
-        let state = unsafe { &*self.large.0.state.get() };
+        let state = &*self.large.0.lock(self.region.tag());
 
         // 1. Walk AVL tree in-order: verify parent pointers, heights, AVL balance, strict
         //    non-overlap, coalescing of same-state neighbors, and sum warm/cold bytes.
@@ -2639,16 +2603,14 @@ impl Root {
     /// Test-only snapshot of large-heap telemetry: `(carved, warm_free_bytes, cold_free_bytes, free_extents)`.
     #[cfg(test)]
     pub(crate) fn large_stats(&self) -> (usize, usize, usize, u32) {
-        let _held = self.large.0.lock(self.region.tag());
-        // SAFETY: `self.large.0.held` is held exclusively.
-        let state = unsafe { &*self.large.0.state.get() };
+        let state = &*self.large.0.lock(self.region.tag());
         (state.carved, state.warm_free_bytes, state.cold_free_bytes, state.free_extents)
     }
 }
 
 // SAFETY: a block given is either `[at, at + class_size)` in `self.region` (small/medium) or
 // `[at, at + page_rounded_size)` in `self.large_region` (large). Carves are disjoint (CAS on
-// `self.carved` or serialized under `LargeHeap::held`), free blocks live on one list/tree once,
+// `self.carved` or serialized under `LargeHeap::state`), free blocks live on one list/tree once,
 // purged large extents are detached before `purge_batch` and re-activated with `Region::reuse`
 // before hand-out, and every returned pointer is committed and aligned to `layout.align()` (up to
 // `MAX_ALIGN`). Every deallocate/resize routes by `layout` back to the exact allocator that
@@ -2728,7 +2690,7 @@ unsafe impl Allocator for Root {
 }
 
 // SAFETY: `#[repr(C)]` with the header its first field, made by `Header::of::<Root>()` in
-// `Root::new`, the only constructor, and never written after (the field is private).
+// `Root::new_as`, the only constructor, and never written after (the field is private).
 unsafe impl Headed for Root {}
 
 impl<'a> blaze_own::Provide<'a, blaze_own::Alloc<'a>> for Root {
@@ -2777,12 +2739,12 @@ impl Describe for &Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        self.check_live_at_end("dropped");
-        let purged = *self.large.0.purged_bytes.get_mut();
+        // A live-allocation diagnostic can unwind while the regions are being released.
+        let purged = core::mem::take(self.large.0.purged_bytes.get_mut());
         if purged != 0 {
-            *self.large.0.purged_bytes.get_mut() = 0;
             crate::tag::purged_sub(purged);
         }
+        self.check_live_at_end("dropped");
         // The regions (`region`, `large_region`, and `large.meta`), dropped after this, give every
         // page back to the kernel.
     }
@@ -2917,13 +2879,35 @@ impl<'a> blaze_own::Provide<'a, blaze_own::Arena<'a>> for SharedBump {
     }
 }
 
-// SAFETY: `self.root` is created with `LiveAtDrop::Freed`, so every frozen bump allocation is
-// reclaimed in bulk when `SharedBump` drops.
+// SAFETY: the private root never resets or moves live blocks through a shared borrow
+// except on an owner-requested resize. Its Freed policy reclaims frozen blocks at drop.
 unsafe impl blaze_own::BumpAlloc for SharedBump {}
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leak_after_use_keeps_free_extent_separate_from_root() {
+        let root = Root::new(RootOpts { reserve: 1 << 20, ..RootOpts::TEST }).expect("root");
+        let unit = 64 << 10;
+        let first = root.large_alloc(unit, unit).expect("first");
+        let pin = root.large_alloc(unit, unit).expect("pin");
+        root.large_dealloc(first, unit);
+        let leaked = Root::leak(root).expect("leak after use");
+        // The free extent at zero stays available. Neither it nor the next carve
+        // may overlap the permanently borrowed Root object.
+        let at = leaked.large_block_at(NonNull::from(leaked).cast::<u8>());
+        assert_eq!(at, pin + unit);
+        let reused = leaked.large_alloc(unit, unit).expect("reuse");
+        assert_eq!(reused, first);
+        let next = leaked.large_alloc(unit, unit).expect("next");
+        assert!(next >= at + size_of::<Root>());
+        leaked.large_dealloc(next, unit);
+        leaked.large_dealloc(reused, unit);
+        leaked.large_dealloc(pin, unit);
+        leaked.verify_large_invariants();
+    }
 
     #[test]
     fn grow_rollback_keeps_three_slots_across_concurrent_carve() {
@@ -3061,7 +3045,8 @@ mod magazine_tests {
         assert!(mid.allocations >= WORKERS * (5 * 96 + ITERS));
 
         // 2. Cross-thread alloc -> free verifies signed per-shard deltas sum to exact zero.
-        let (tx, rx) = mpsc::channel::<(usize, Layout)>();
+        // Move the original pointer through the channel with its allocation provenance.
+        let (tx, rx) = mpsc::channel::<(core::sync::atomic::AtomicPtr<u8>, Layout)>();
         thread::scope(|scope| {
             let producer = scope.spawn(move || {
                 let layout = Layout::from_size_align(64, 16).expect("layout");
@@ -3069,15 +3054,15 @@ mod magazine_tests {
                     let ptr = shared.allocate(layout).expect("alloc").cast::<u8>();
                     // SAFETY: live 64-byte block owned by producer until sent.
                     unsafe { core::ptr::write_bytes(ptr.as_ptr(), i, 64) };
-                    tx.send((ptr.addr().get(), layout)).expect("send");
+                    tx.send((core::sync::atomic::AtomicPtr::new(ptr.as_ptr()), layout)).expect("send");
                 }
             });
             let consumer = scope.spawn(move || {
-                for (expected, (addr, layout)) in rx.into_iter().enumerate() {
-                    let ptr = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(addr))
-                        .expect("non-null");
+                for (expected, (sent, layout)) in rx.into_iter().enumerate() {
+                    let ptr = core::ptr::NonNull::new(sent.into_inner()).expect("non-null");
                     let byte = u8::try_from(expected & 0xff).unwrap_or(0);
-                    // SAFETY: received unique ownership from producer.
+                    // SAFETY: receive synchronizes with the producer's full initialization and
+                    // transfers its only pointer. The slice ends before deallocation.
                     let slice = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), layout.size()) };
                     assert!(slice.iter().all(|&b| b == byte));
                     // SAFETY: allocated from `shared` with `layout`.

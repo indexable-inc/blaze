@@ -22,7 +22,7 @@
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
-    reason = "epoch reclamation: the per-thread slot blocks are leaked and never freed, so a `&'static` to one is sound, and a retired value is freed (`Box::from_raw`) only once its grace has passed and no task can still read it"
+    reason = "epoch reclamation: published slot blocks live forever, unpublished candidates stay private, and park words transfer a single live slot claim"
 )]
 // Not yet `#![no_std]`, `#![blaze::sans_io]` or the deny lints: the domain is process state
 // (`EPOCH`, `FIRST`, the thread-local `LOCAL` and `SCANS`) and `Limbo`, `Passed` and the slot
@@ -93,7 +93,8 @@ impl Block {
 
     fn next(&self) -> Option<&'static Block> {
         let next = self.next.load(Ordering::Acquire);
-        // SAFETY: a block linked on is leaked (`Box::into_raw`) and never freed.
+        // SAFETY: a non-null link acquires a fully initialized Box<Block> published
+        // once by claim. Linked blocks are never freed and only atomics change.
         (!next.is_null()).then(|| unsafe { &*next })
     }
 }
@@ -120,22 +121,24 @@ fn claim() -> &'static Slot {
             Some(next) => next,
             None => {
                 let new = Box::into_raw(Box::new(Block::new()));
-                match block.next.compare_exchange(
+                let linked = match block.next.compare_exchange(
                     ptr::null_mut(),
                     new,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    // SAFETY: `new` is now linked on, so leaked for the process.
-                    Ok(_) => unsafe { &*new },
+                    Ok(_) => new,
                     Err(other) => {
-                        // SAFETY: `new` was never published, so this is its only owner.
+                        // SAFETY: this exact Box::into_raw pointer lost the CAS, so it
+                        // never escaped and we still own the initialized Block alone.
                         drop(unsafe { Box::from_raw(new) });
-                        // SAFETY: `other` is the block another thread linked on: leaked with
-                        // `Box::into_raw` and never freed, so it lives for the process.
-                        unsafe { &*other }
+                        other
                     }
-                }
+                };
+                // SAFETY: either we published our Block or the failed strong CAS
+                // acquired the winner's non-null Box pointer. Both live forever
+                // once linked and all subsequent writes are atomic.
+                unsafe { &*linked }
             }
         };
     }
@@ -288,7 +291,8 @@ pub unsafe fn unpark(parked: NonZeroUsize) {
     LOCAL.with(|local| {
         let depth = local.depth.get();
         if depth != 0 {
-            // SAFETY: the caller guarantees abandonment on refusal.
+            // SAFETY: the synchronized word is consumed only here on refusal,
+            // and the caller abandoned every suspended guard and borrow.
             unsafe { end_parked(parked) };
             panic!("a parked task put on a thread in a task {depth} deep");
         }
@@ -296,7 +300,8 @@ pub unsafe fn unpark(parked: NonZeroUsize) {
             spare.since.store(OUT, Ordering::Release);
             spare.taken.store(false, Ordering::Release);
         }
-        // SAFETY: the caller transferred the live park word exactly once.
+        // SAFETY: the synchronized handoff supplies the unique live park word.
+        // The refusal branch diverges, so it cannot also consume this word.
         let slot = unsafe { parked_slot(parked) };
         local.slot.set(Some(slot));
         local.depth.set(slot.parked.swap(0, Ordering::Relaxed));
@@ -312,7 +317,8 @@ pub unsafe fn unpark(parked: NonZeroUsize) {
 /// No guard from that task may ever be dropped or used again, and all accesses
 /// through protected borrows must have ended.
 pub unsafe fn end_parked(parked: NonZeroUsize) {
-    // SAFETY: the caller transferred the live park word exactly once.
+    // SAFETY: the caller transferred this live word once after suspending the
+    // task, and no guard or borrow survives the slot release below.
     let slot = unsafe { parked_slot(parked) };
     slot.parked.store(0, Ordering::Relaxed);
     slot.since.store(OUT, Ordering::Release);
@@ -320,9 +326,12 @@ pub unsafe fn end_parked(parked: NonZeroUsize) {
 }
 
 /// The slot a [`park`] word names.
+///
+/// # Safety
+/// Supply the unmodified word of an outstanding park after synchronized transfer.
 unsafe fn parked_slot(parked: NonZeroUsize) -> &'static Slot {
-    // SAFETY: `parked` is the address of a slot `park` gave, and slots are never freed (their
-    // blocks are leaked); it was taken off its thread, so it is this task's alone.
+    // SAFETY: park exposed the provenance of this aligned Slot in FIRST or a
+    // permanently linked Block. It remains initialized and shared only via atomics.
     unsafe { &*ptr::with_exposed_provenance::<Slot>(parked.get()) }
 }
 
@@ -478,11 +487,10 @@ impl Limbo {
         // alloc: the list's room for one more, the owner's (charged to the tag its caller runs
         // under), before the box, so the push below cannot fail
         self.held.reserve(1);
-        // alloc: the value's box, as above
-        let boxed = Box::into_raw(Box::new(value));
-        // SAFETY: `ManuallyDrop<T>` is `repr(transparent)` over `T`, so the box's allocation and
-        // layout are a `Box<T>`'s; from here the limbo owns the value and drops it once passed.
-        let boxed: Box<T> = unsafe { Box::from_raw(boxed.cast::<T>()) };
+        // Keep the value protected until both allocations succeed. Writing the
+        // fresh box then transfers ownership without another allocation.
+        let storage = Box::<T>::new_uninit();
+        let boxed = Box::write(storage, ManuallyDrop::into_inner(value));
         self.held.push((grace, boxed));
         grace.include_in_min(&mut self.min_grace);
     }

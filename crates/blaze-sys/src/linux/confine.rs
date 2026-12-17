@@ -445,24 +445,6 @@ impl TestConfineError {
     }
 }
 
-/// Owned raw file descriptor closed on drop, local to sandbox setup.
-struct LocalFd(i32);
-
-impl LocalFd {
-    fn raw(&self) -> i32 {
-        self.0
-    }
-}
-
-impl Drop for LocalFd {
-    fn drop(&mut self) {
-        if let Ok(raw_fd) = usize::try_from(self.0) {
-            // SAFETY: `self.0` is an open file descriptor owned exclusively by this `LocalFd`.
-            let _ = unsafe { raw::syscall1(super::nr::CLOSE, raw_fd) };
-        }
-    }
-}
-
 /// Formats `u32` as decimal ASCII into `buf`, returning bytes written.
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -495,7 +477,13 @@ fn fmt_u32(mut n: u32, buf: &mut [u8]) -> usize {
 fn write_proc_bytes(which: &'static str, path: &CStr, data: &[u8]) -> Result<(), TestConfineError> {
     let flags = OpenFlags::WRITE.with(OpenFlags::CLOSE_ON_EXEC);
     let fd = openat(CWD, Path::new(path), flags, 0).map_err(|errno| TestConfineError::IdMap { which, errno })?;
-    let wrote = write(fd.fd(), data).map_err(|errno| TestConfineError::IdMap { which, errno })?;
+    let wrote = loop {
+        match write(fd.fd(), data) {
+            Ok(n) => break n,
+            Err(Errno::Intr) => {}
+            Err(errno) => return Err(TestConfineError::IdMap { which, errno }),
+        }
+    };
     if wrote != data.len() {
         return Err(TestConfineError::IdMap { which, errno: Errno::Io });
     }
@@ -527,7 +515,7 @@ fn write_id_map(which: &'static str, path: &CStr, id: u32) -> Result<(), TestCon
     write_proc_bytes(which, path, data)
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 struct IfReqFlags {
     name: [u8; 16],
     flags: u16,
@@ -546,9 +534,10 @@ fn bring_up_loopback() -> Result<(), TestConfineError> {
         flags: IFF_UP | IFF_RUNNING,
         pad: [0; 22],
     };
-    // SAFETY: `ifr` is a valid 40-byte Linux `struct ifreq` read by `SIOCSIFFLAGS` and not kept.
+    // SAFETY: the socket ioctl copies in a 40-byte ifreq. Its name is NUL-terminated
+    // and the 24-byte union is fully initialized with flags in the first two bytes.
     raw::check(unsafe {
-        raw::syscall3(IOCTL, super::fs::arg(fd.fd()), SIOCSIFFLAGS, core::ptr::from_ref(&ifr).addr())
+        raw::syscall3(IOCTL, super::fs::arg(fd.fd()), SIOCSIFFLAGS, core::ptr::from_ref(&ifr).expose_provenance())
     })
     .map_err(TestConfineError::Loopback)?;
     Ok(())
@@ -564,31 +553,34 @@ struct MountAttr {
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn open_tree_clone(which: &'static str, path: &CStr) -> Result<LocalFd, TestConfineError> {
+fn open_tree_clone(which: &'static str, path: &CStr) -> Result<OwnedFd, TestConfineError> {
     const OPEN_TREE_CLONE: usize = 1;
     const OPEN_TREE_CLOEXEC: usize = 0o200_0000;
-    // SAFETY: `path` is a live NUL-terminated C string read by the kernel and not kept.
-    let fd = raw::check(unsafe {
-        raw::syscall3(OPEN_TREE, super::fs::arg(CWD), path.as_ptr().addr(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)
+    // SAFETY: open_tree borrows the NUL-terminated path only for this call and
+    // returns a new descriptor on success, transferred directly to OwnedFd.
+    super::fs::owned(unsafe {
+        raw::syscall3(
+            OPEN_TREE,
+            super::fs::arg(CWD),
+            path.as_ptr().expose_provenance(),
+            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
+        )
     })
-    .map_err(|errno| TestConfineError::Mount { which, errno })?;
-    let raw_fd = i32::try_from(fd).map_err(|_| TestConfineError::Mount { which, errno: Errno::Inval })?;
-    Ok(LocalFd(raw_fd))
+    .map_err(|errno| TestConfineError::Mount { which, errno })
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn move_mount_empty(which: &'static str, tree: &LocalFd, target: &CStr) -> Result<(), TestConfineError> {
+fn move_mount_empty(which: &'static str, tree: &OwnedFd, target: &CStr) -> Result<(), TestConfineError> {
     const MOVE_MOUNT_F_EMPTY_PATH: usize = 4;
-    let tree_arg = usize::try_from(tree.raw()).map_err(|_| TestConfineError::Mount { which, errno: Errno::BadF })?;
     // SAFETY: `c""` and `target` are live NUL-terminated C strings; `tree` is an open detached mount fd.
     raw::check(unsafe {
         raw::syscall5(
             MOVE_MOUNT,
-            tree_arg,
-            c"".as_ptr().addr(),
+            super::fs::arg(tree.fd()),
+            c"".as_ptr().expose_provenance(),
             super::fs::arg(CWD),
-            target.as_ptr().addr(),
+            target.as_ptr().expose_provenance(),
             MOVE_MOUNT_F_EMPTY_PATH,
         )
     })
@@ -603,14 +595,15 @@ fn mount_setattr_ro(which: &'static str, path: &CStr, recursive: bool) -> Result
     const MOUNT_ATTR_RDONLY: u64 = 1;
     let attr = MountAttr { attr_set: MOUNT_ATTR_RDONLY, attr_clr: 0, propagation: 0, userns_fd: 0 };
     let flags = if recursive { AT_RECURSIVE } else { 0 };
-    // SAFETY: `path` and `attr` are live for the duration of the syscall and not kept.
+    // SAFETY: the kernel copies a NUL-terminated path and the four initialized
+    // u64 fields of mount_attr synchronously, retaining neither pointer.
     raw::check(unsafe {
         raw::syscall5(
             MOUNT_SETATTR,
             super::fs::arg(CWD),
-            path.as_ptr().addr(),
+            path.as_ptr().expose_provenance(),
             flags,
-            core::ptr::from_ref(&attr).addr(),
+            core::ptr::from_ref(&attr).expose_provenance(),
             core::mem::size_of::<MountAttr>(),
         )
     })
@@ -688,20 +681,12 @@ fn mkdir_under_masked(which: &'static str, path: &CStr, start: usize) -> Result<
     while i <= bytes.len() {
         let is_sep = i == bytes.len() || bytes.get(i).copied() == Some(b'/');
         if is_sep && i > start {
-            if let (Some(dst), Some(src)) = (buf.get_mut(..i), bytes.get(..i)) {
-                copy_bytes(dst, src);
-            }
-            if let Some(nul) = buf.get_mut(i) {
-                *nul = 0;
-            }
-            if let Some(end) = i.checked_add(1)
-                && let Some(slice) = buf.get(..end)
-                && let Some(sub) = Path::from_bytes_with_nul(slice)
-            {
-                match mkdirat(CWD, sub, 0o700) {
-                    Ok(()) | Err(Errno::Exist) | Err(Errno::RoFs) => {}
-                    Err(errno) => return Err(TestConfineError::Mount { which, errno }),
-                }
+            let prefix = bytes.get(..i).ok_or(TestConfineError::Mount { which, errno: Errno::Inval })?;
+            let sub = make_prefixed_path(&mut buf, prefix, b"")
+                .ok_or(TestConfineError::Mount { which, errno: Errno::Inval })?;
+            match mkdirat(CWD, sub, 0o700) {
+                Ok(()) | Err(Errno::Exist) | Err(Errno::RoFs) => {}
+                Err(errno) => return Err(TestConfineError::Mount { which, errno }),
             }
         }
         i = i.saturating_add(1);
@@ -715,15 +700,24 @@ struct CapHeader {
     pid: i32,
 }
 
+const _: () = {
+    assert!(size_of::<Rlimit>() == 16);
+    assert!(size_of::<IfReqFlags>() == 40);
+    assert!(core::mem::offset_of!(IfReqFlags, flags) == 16);
+    assert!(size_of::<MountAttr>() == 32);
+    assert!(size_of::<CapHeader>() == 8);
+};
+
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn drop_all_capabilities() -> Result<(), TestConfineError> {
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-    let hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let mut hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
     let data = [0u32; 6];
-    // SAFETY: `hdr` and `data` are valid kernel `cap_user_header_t` / `cap_user_data_t[2]`.
+    // SAFETY: capset may write the supported version back into the exclusive
+    // header. Version 3 reads two triples of u32 from data and keeps no pointers.
     raw::check(unsafe {
-        raw::syscall2(CAPSET, core::ptr::from_ref(&hdr).addr(), data.as_ptr().addr())
+        raw::syscall2(CAPSET, core::ptr::from_mut(&mut hdr).expose_provenance(), data.as_ptr().expose_provenance())
     })
     .map_err(TestConfineError::CapDrop)?;
     Ok(())
@@ -767,7 +761,7 @@ fn pick_temp_mount(keep_ro: &[&CStr]) -> Result<&'static CStr, TestConfineError>
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn make_prefixed_path<'a>(buf: &'a mut [u8; 512], prefix: &[u8], name: &[u8]) -> Option<Path<'a>> {
+fn make_prefixed_path<'a>(buf: &'a mut [u8], prefix: &[u8], name: &[u8]) -> Option<Path<'a>> {
     let total = prefix.len().checked_add(name.len())?;
     let end = total.checked_add(1)?;
     if end > buf.len() {
@@ -892,7 +886,7 @@ fn mirror_dir_into(
 /// `env!("CARGO_BIN_EXE_<name>")` paths exist as real, kernel-visible executable files.
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn pivot_root_with_bins(bins_tree: LocalFd) -> Result<(), TestConfineError> {
+fn pivot_root_with_bins(bins_tree: OwnedFd) -> Result<(), TestConfineError> {
     let tmpfs_flags = MountFlags::NO_SUID.with(MountFlags::NO_DEV);
     mount(Some(Path::new(c"tmpfs")), Path::new(c"/tmp"), Some(Path::new(c"tmpfs")), tmpfs_flags, Some(c"size=4m,mode=0755"))
         .map_err(|errno| TestConfineError::Mount { which: "mount staging /tmp", errno })?;
@@ -996,7 +990,7 @@ pub fn enter_test_sandbox(
     };
 
     // Snapshot any `keep_ro` paths (at most 6) that live under a masked directory before overmounting.
-    let mut saved_ro: [Option<(LocalFd, usize)>; 6] = [None, None, None, None, None, None];
+    let mut saved_ro: [Option<(OwnedFd, usize)>; 6] = [None, None, None, None, None, None];
     let mut i = 0usize;
     while let (Some(&path), Some(slot)) = (keep_ro.get(i), saved_ro.get_mut(i)) {
         if let Some(prefix_len) = masked_prefix_len(cstr_bytes(path)) {

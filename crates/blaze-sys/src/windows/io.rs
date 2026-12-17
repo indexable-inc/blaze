@@ -21,6 +21,9 @@ pub type LPOVERLAPPED_COMPLETION_ROUTINE =
 
 /// `OVERLAPPED` (minwinbase.h): one asynchronous operation's state, which the kernel writes
 /// until the operation completes; its address is the operation's identity on the port.
+/// Keep each submitted instance and its buffers at stable addresses without conflicting
+/// accesses until completion, even after cancellation. Drain any queued notification before
+/// reusing the address as another operation's identity.
 /// replaces windows_sys::Win32::System::IO::OVERLAPPED
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -48,8 +51,8 @@ pub union OVERLAPPED_0 {
 
 impl Default for OVERLAPPED_0 {
     fn default() -> Self {
-        // The pointer is the widest member, so all 8 bytes are zero.
-        OVERLAPPED_0 { Pointer: core::ptr::null_mut() }
+        // Initialize both offset words even when a pointer occupies only four bytes.
+        OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0::default() }
     }
 }
 
@@ -84,6 +87,8 @@ impl Default for OVERLAPPED_ENTRY {
     }
 }
 
+// SAFETY: ioapiset.h uses WINAPI, pointer-sized handles and keys, and 32-bit BOOLs and
+// DWORDs. Callers supply the stated buffer extents and retain pending operations as above.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `CancelIoEx` (ioapiset.h): cancels the operation `lpoverlapped` names, or all of the
@@ -92,7 +97,7 @@ unsafe extern "system" {
     pub fn CancelIoEx(hfile: Handle, lpoverlapped: *const OVERLAPPED) -> Bool;
 
     /// `CreateIoCompletionPort` (ioapiset.h): a new port when `existingcompletionport` is
-    /// [`Handle::NULL`] (and `filehandle` [`Handle::INVALID`]), else the file bound to it;
+    /// [`Handle::NULL`], otherwise the supplied port. A valid file is bound in either case;
     /// [`Handle::NULL`] on failure.
     /// replaces windows_sys::Win32::System::IO::CreateIoCompletionPort
     pub fn CreateIoCompletionPort(
@@ -366,6 +371,8 @@ pub const PIPE_REJECT_REMOTE_CLIENTS: NAMED_PIPE_MODE = 8u32;
 /// replaces windows_sys::Win32::System::Pipes::PIPE_UNLIMITED_INSTANCES
 pub const PIPE_UNLIMITED_INSTANCES: u32 = 255u32;
 
+// SAFETY: namedpipeapi.h and winbase.h use WINAPI and DWORD byte counts. Callers provide
+// terminated wide names, valid optional attributes, and distinct writable outputs.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `ConnectNamedPipe` (namedpipeapi.h): waits for a client on an instance; overlapped, false
@@ -522,28 +529,36 @@ pub fn create_completion_port(threads: u32) -> Result<Handle, WinError> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn associate_completion_port(file: Handle, port: Handle, key: usize) -> Result<(), WinError> {
-    // SAFETY: two handles and two numbers; the call reads no memory.
+    // A null port requests creation, which would lose ownership of the returned handle.
+    if port.is_null() || port.is_invalid() || file.is_null() || file.is_invalid() {
+        return Err(WinError(super::foundation::ERROR_INVALID_HANDLE));
+    }
+    // SAFETY: both handles are opaque, validated by Windows. A non-null existing port
+    // precludes creation, so success only returns the borrowed port. The key is copied.
     let bound = unsafe { CreateIoCompletionPort(file, port, key, 0) };
     if bound.is_null() { Err(WinError::last()) } else { Ok(()) }
 }
 
 /// `GetQueuedCompletionStatusEx`, not alertable: fills the front of `entries` and returns how
 /// many it filled; a timeout is `Err(WinError(258))` (`WAIT_TIMEOUT`), as the call reports it.
-/// More than `u32::MAX` entries are offered as `u32::MAX`.
+/// An empty slice is invalid. More than `u32::MAX` entries are offered as `u32::MAX`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_ms: u32) -> Result<usize, WinError> {
+    if entries.is_empty() {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
     let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
     let mut removed = 0u32;
-    // SAFETY: `entries` is `count` or more live entries the call may write; `removed` is a
-    // live `u32`; nothing is kept past the call.
+    // SAFETY: count is positive and bounded by the exclusive entry slice. The disjoint
+    // removed count is used only on success. Neither output pointer is retained.
     unsafe { GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), count, &mut removed, timeout_ms, Bool::FALSE) }
         .ok()?;
     Ok(removed as usize)
 }
 
 /// `PostQueuedCompletionStatus`: queues a completion of `bytes`, `key` and `overlapped` on
-/// `port`. The kernel never reads through `overlapped`; whoever receives it does.
+/// `port`. Treat the received pointer as opaque until independently validated.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn post_completion(port: Handle, bytes: u32, key: usize, overlapped: *const OVERLAPPED) -> Result<(), WinError> {
@@ -574,32 +589,17 @@ pub fn create_pipe_pair(
     read_inheritable: bool,
     write_inheritable: bool,
 ) -> Result<(super::OwnedHandle, super::OwnedHandle), WinError> {
-    let sa_len = match u32::try_from(size_of::<SECURITY_ATTRIBUTES>()) {
-        Ok(n) => n,
-        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
-    };
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: sa_len,
-        lpSecurityDescriptor: core::ptr::null_mut(),
-        bInheritHandle: Bool::from(read_inheritable || write_inheritable),
-    };
-    let mut read_raw = Handle::NULL;
-    let mut write_raw = Handle::NULL;
-    // SAFETY: `read_raw`, `write_raw`, and `sa` are live stack values valid for the call.
-    super::foundation::check_bool(unsafe {
-        CreatePipe(&raw mut read_raw, &raw mut write_raw, &raw const sa, buffer_size)
-    })?;
-    // SAFETY: `CreatePipe` just created two fresh kernel handles uniquely owned here.
+    // Never expose the private end to a concurrent inheriting CreateProcess.
+    let (read_raw, write_raw) = create_pipe(buffer_size)?;
+    // SAFETY: successful CreatePipe transfers a fresh CloseHandle-owned read end.
     let read = unsafe { super::OwnedHandle::from_raw(read_raw) };
-    // SAFETY: as above.
+    // SAFETY: the fresh write end is distinct from the read end and also uniquely owned.
     let write = unsafe { super::OwnedHandle::from_raw(write_raw) };
-    if sa.bInheritHandle.is_true() {
-        if !read_inheritable {
-            super::foundation::set_handle_inherit(read.handle(), false)?;
-        }
-        if !write_inheritable {
-            super::foundation::set_handle_inherit(write.handle(), false)?;
-        }
+    if read_inheritable {
+        super::foundation::set_handle_inherit(read.handle(), true)?;
+    }
+    if write_inheritable {
+        super::foundation::set_handle_inherit(write.handle(), true)?;
     }
     Ok((read, write))
 }
@@ -624,4 +624,25 @@ pub fn peek_pipe_available(pipe: Handle) -> Result<u32, WinError> {
         )
     })?;
     Ok(avail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn association_rejects_port_creation_sentinels() {
+        assert_eq!(
+            associate_completion_port(Handle::INVALID, Handle::NULL, 0),
+            Err(WinError(super::super::foundation::ERROR_INVALID_HANDLE)),
+        );
+    }
+
+    #[test]
+    fn empty_completion_batch_is_rejected_before_waiting() {
+        assert_eq!(
+            get_completions(Handle::NULL, &mut [], 0),
+            Err(WinError(super::super::foundation::ERROR_INVALID_PARAMETER)),
+        );
+    }
 }

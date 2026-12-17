@@ -45,6 +45,8 @@ pub const SYMBOLS: &[(&CStr, crate::macos::Api, &str)] = &[
 mod ffi {
     use core::ffi::{c_char, c_int, c_void};
 
+    // SAFETY: Darwin libSystem C ABI. PIDs, signals, flavors and results are
+    // 32-bit ints, flags are uint64_t and the sandbox error is a char **.
     unsafe extern "C" {
         #[blaze::noalloc(trusted = "libSystem seatbelt C call")]
         #[blaze::nopanic(trusted = "libSystem seatbelt C call")]
@@ -137,8 +139,8 @@ pub struct Refused<'b> {
 ///
 /// # Safety
 ///
-/// The caller is a child between `fork` and `execve`, or a process that means to be confined
-/// for the rest of its life.
+/// The caller accepts permanent confinement and may invoke allocating library code.
+/// Never call this after `vfork` or in the child of a multithreaded `fork` before exec.
 pub unsafe fn apply_to_self<'b>(profile: &CStr, why: &'b mut [u8]) -> Result<(), Refused<'b>> {
     let parameters: [*const c_char; 1] = [core::ptr::null()];
     let mut error: *mut c_char = core::ptr::null_mut();
@@ -166,6 +168,7 @@ mod tests {
 
     use super::SYMBOLS;
 
+    // SAFETY: Darwin dlsym takes an opaque handle and C name, returning a pointer.
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     }

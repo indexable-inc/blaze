@@ -22,8 +22,8 @@
 //! without the flag in its place (rule no-fallback): the facts of a kernel that old say one
 //! block, so no caller asks.
 
-use super::fs::{arg, owned};
-use super::{OwnedFd, nr, raw};
+use super::fs::arg;
+use super::{nr, raw};
 use crate::{Errno, Fd, Path};
 
 /// `BLKSSZGET` (linux/fs.h, `_IO(0x12, 104)`): the logical block, an `int`.
@@ -176,11 +176,11 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     let mut put = |bytes: &[u8], path: &mut [u8; SYSFS_PATH]| {
         // Bounded by the type: every part fits (`SYSFS_PATH`'s sum, with the NUL).
         for &byte in bytes {
-            if at.saturating_add(1) < SYSFS_PATH
-                && let Some(slot) = path.get_mut(at)
-            {
-                *slot = byte;
-                at = at.saturating_add(1);
+            if at.saturating_add(1) < SYSFS_PATH {
+                if let Some(slot) = path.get_mut(at) {
+                    *slot = byte;
+                    at = at.saturating_add(1);
+                }
             }
         }
     };
@@ -195,8 +195,21 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     let Some(text) = at.checked_add(1).and_then(|end| path.get(..end)).and_then(Path::from_bytes_with_nul) else {
         return Err(Errno::NameTooLong);
     };
-    let fd: OwnedFd = owned(open_read(text))?;
-    let n = super::read(fd.fd(), into)?;
+    let flags = super::OpenFlags::READ.with(super::OpenFlags::CLOSE_ON_EXEC);
+    let fd = loop {
+        match super::openat(super::CWD, text, flags, 0) {
+            Err(Errno::Intr) => {}
+            Ok(value) => break value,
+            Err(error) => return Err(error),
+        }
+    };
+    let n = loop {
+        match super::read(fd.fd(), into) {
+            Err(Errno::Intr) => {}
+            Ok(value) => break value,
+            Err(error) => return Err(error),
+        }
+    };
     let mut line = n;
     let mut i = 0usize;
     while i < n {
@@ -207,17 +220,6 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
         i = i.saturating_add(1);
     }
     Ok(line)
-}
-
-/// `openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC)`, the kernel's raw result for [`owned`].
-/// Whole paths from the process's root: sysfs is not beneath any grant's folder, and only
-/// these fixed names under `/sys/dev/block` are opened.
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn open_read(path: Path<'_>) -> usize {
-    let flags = super::OpenFlags::READ.with(super::OpenFlags::CLOSE_ON_EXEC);
-    // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    unsafe { raw::syscall4(nr::OPENAT, arg(super::CWD), path.as_ptr() as usize, flags.bits() as usize, 0) }
 }
 
 /// `n` in decimal, in `into`'s last bytes: the slice of them.

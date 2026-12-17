@@ -18,7 +18,7 @@ use core::{
 use super::raw;
 use crate::{
     Errno, Path, Timespec,
-    sample::{Regs, SamplePlant, Slot, take},
+    sample::{Regs, SamplePlant, Slot, Stack, take_records},
 };
 
 /// `SIGPROF`: 27 on both architectures.
@@ -62,28 +62,6 @@ pub fn gettid() -> i32 {
 /// The handler a sampling signal runs: the signal, its `siginfo_t`, its `ucontext_t`.
 pub type Handler = extern "C" fn(signal: i32, info: *mut c_void, context: *mut c_void);
 
-/// `rt_sigaction(signal, handler)` with `SA_SIGINFO | SA_RESTART` (an interrupted call that
-/// can be restarted is; `blaze_core::wait` sees `EINTR` for one that cannot, as from any
-/// spurious wake) and nothing masked, through [`super::signal::set_action`], which puts in
-/// blaze-sys's one restorer on both architectures.
-///
-/// # Safety
-///
-/// `handler` is async-signal-safe: it allocates nothing, takes no lock and touches only memory
-/// the interrupted thread does not hold borrowed (bstd's: its own worker's ring).
-#[blaze::noalloc]
-#[blaze::nopanic]
-unsafe fn install_handler(signal: u32, handler: Handler) -> Result<(), Errno> {
-    let action = super::signal::SigAction {
-        sa_sigaction: (handler as *const ()).expose_provenance(),
-        sa_flags: (SA_SIGINFO | SA_RESTART) as core::ffi::c_int,
-        ..super::signal::SigAction::DEFAULT
-    };
-    // SAFETY: the handler's contract (three arguments under `SA_SIGINFO`, async-signal-safe,
-    // living as long as the process) is this function's caller's.
-    unsafe { super::signal::set_action(signal, &action) }.map(|_| ())
-}
-
 /// The kernel's `struct sigevent` (64 bytes) for `SIGEV_THREAD_ID`.
 #[repr(C)]
 struct SigEvent {
@@ -94,7 +72,12 @@ struct SigEvent {
     pad: [i32; 11],
 }
 
-const _: () = assert!(size_of::<SigEvent>() == 64);
+const _: () = {
+    assert!(size_of::<SigEvent>() == 64);
+    assert!(core::mem::offset_of!(SigEvent, tid) == 16);
+    assert!(size_of::<ItimerSpec>() == 32);
+    assert!(core::mem::offset_of!(ItimerSpec, value) == 16);
+};
 
 /// A CPU-time timer of the calling thread that, on each expiry, sends `signal` to thread `tid`
 /// (the calling thread's [`gettid`]) with `value` in its `si_value`. Not armed: see
@@ -145,6 +128,7 @@ pub fn timer_delete(id: TimerId) -> Result<(), Errno> {
 /// `info` is the `siginfo_t` the kernel handed a `SA_SIGINFO` handler, for a timer's signal.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: only called after the handler checked SI_TIMER on the live siginfo.
 unsafe fn siginfo_value(info: *const c_void) -> usize {
     // SAFETY: the caller's: `info` is a live, aligned `siginfo_t` of 128 bytes.
     unsafe { info.cast::<u8>().add(24).cast::<usize>().read() }
@@ -172,6 +156,7 @@ pub struct Interrupted {
 /// `context` is the `ucontext_t` the kernel handed a `SA_SIGINFO` handler.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the SA_SIGINFO handler supplies its kernel-built context before returning.
 unsafe fn interrupted(context: *const c_void) -> Interrupted {
     #[cfg(target_arch = "aarch64")]
     let (pc_at, fp_at, sp_at) = (440usize, 416usize, 432usize);
@@ -197,6 +182,7 @@ unsafe fn interrupted(context: *const c_void) -> Interrupted {
 /// As [`interrupted`].
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the handler lends its live ucontext, including the saved stack_t.
 unsafe fn on_alternate_stack(context: *const c_void) -> bool {
     // SAFETY: the caller's: a live kernel `ucontext_t`; `ss_flags` is an aligned `int`.
     let flags = unsafe { context.cast::<u8>().add(24).cast::<i32>().read() };
@@ -254,10 +240,16 @@ pub fn install() -> Result<(), SampleError> {
     if INSTALLED.load(Ordering::Acquire) {
         return Ok(());
     }
-    // SAFETY: `on_tick` is async-signal-safe: atomics, one `gettid`, the slot's own ring (its
-    // `write` never waits), reads of the interrupted thread's own in-use stack; no allocation,
-    // no lock, no panic path.
-    if let Err(errno) = unsafe { install_handler(SIGPROF, on_tick) } {
+    let handler: Handler = on_tick;
+    let action = super::signal::SigAction {
+        sa_sigaction: (handler as *const ()).expose_provenance(),
+        sa_flags: (SA_SIGINFO | SA_RESTART) as core::ffi::c_int,
+        ..super::signal::SigAction::DEFAULT
+    };
+    // SAFETY: on_tick has the three-argument SA_SIGINFO ABI and lives for the
+    // process. It uses only atomics, the slot's nonwaiting writer and raw
+    // gettid/getpid/process_vm_readv calls that leave libc errno untouched.
+    if let Err(errno) = unsafe { super::signal::set_action(SIGPROF, &action) } {
         return Err(SampleError::Call { call: "rt_sigaction", errno });
     }
     INSTALLED.store(true, Ordering::Release);
@@ -462,8 +454,8 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
     if registered.is_null() || registered == RESERVED {
         return;
     }
-    // SAFETY: only committed static slots remain. Even after stop and index reuse, this
-    // slot and its once-recorded stack bounds live for the rest of the process.
+    // SAFETY: the acquire load saw a released pointer derived from a static
+    // shared Slot. Removal cannot free it, though its stack mapping can expire.
     let slot: &'static Slot = unsafe { &*registered };
     // SAFETY: SI_TIMER's _tid (kernel timer ID) is at offset 16 on both targets.
     let timer = unsafe { info.cast::<u8>().add(16).cast::<i32>().read() };
@@ -473,7 +465,7 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
     let me = gettid() as u32;
     // SAFETY: the kernel's `ucontext_t` for this delivery.
     let at = unsafe { interrupted(context) };
-    // SAFETY: as above.
+    // SAFETY: the same live kernel context includes the saved alternate stack flags.
     let alternate = unsafe { on_alternate_stack(context) };
     let (low, top) = slot.stack();
     slot.write(|ring, marks| {
@@ -483,22 +475,13 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
             return;
         }
         let tick = ring.seen();
-        let regs = Regs { pc: at.pc, fp: at.fp, sp: at.sp };
-        if alternate || at.sp < low || at.sp >= top {
-            // Not on the stack `enter` recorded: the pc alone.
-            take(ring, marks.parked, Regs { fp: 0, ..regs }, top, marks.span, tick, |_| 0, SamplePlant::None);
-            return;
-        }
-        let read = |word: u64| -> u64 {
-            // SAFETY: `walk` asks only for 8-byte words of records inside `[sp, top)`
-            // (`Stack::holds_record`), and `sp` was checked inside `[low, top)`: this thread's
-            // own stack, in use above its interrupted sp, inside the readable mapping `enter`
-            // found (it stays mapped while the thread lives, and it is running this handler).
-            // 8-aligned: records are 16-aligned. The thread is in its handler, so nothing
-            // writes them meanwhile; volatile so the loads are not assumed unchanged.
-            unsafe { core::ptr::with_exposed_provenance::<u64>(word as usize).read_volatile() }
-        };
-        take(ring, marks.parked, regs, top, marks.span, tick, read, SamplePlant::None);
+        // Off the recorded stack, report the PC alone. Bound local reads to
+        // the interrupted thread's live frames if the kernel denies copies.
+        let fp = if alternate || at.sp < low || at.sp >= top { 0 } else { at.fp };
+        let regs = Regs { pc: at.pc, fp, sp: at.sp };
+        let stack = Stack { low: at.sp, high: top };
+        let read = |addr| crate::backtrace::read_frame(stack, addr);
+        take_records(ring, marks.parked, regs, top, marks.span, tick, read, SamplePlant::None);
     });
 }
 

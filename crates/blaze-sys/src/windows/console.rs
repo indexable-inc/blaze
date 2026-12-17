@@ -2,8 +2,6 @@
 //! `Win32::System::Console`, declared from the Win32 API reference (`consoleapi.h`,
 //! `consoleapi2.h`, `processenv.h`, `wincontypes.h`).
 
-use core::mem::MaybeUninit;
-
 use super::foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_HANDLE};
 use super::{Bool, Handle, WinError};
 
@@ -77,6 +75,8 @@ const _: () = {
     assert!(offset_of!(CONSOLE_SCREEN_BUFFER_INFO, dwMaximumWindowSize) == 18);
 };
 
+// SAFETY: these WINAPI declarations use pointer-sized HANDLE, 32-bit DWORD
+// and BOOL, and the console structure layout checked above.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `GetStdHandle` (processenv.h): [`Handle::INVALID`] on error, [`Handle::NULL`] when the
@@ -122,8 +122,8 @@ impl StdStream {
     }
 }
 
-/// Returns the non-null, valid standard handle for `stream`, or `Ok(None)` when the process has
-/// no handle attached to that stream (e.g. a detached GUI process).
+/// Returns the borrowed standard handle for `stream`, or `Ok(None)` when detached.
+/// The process can replace it and Windows validates it only on use. Do not close it.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn std_handle(stream: StdStream) -> Result<Option<Handle>, WinError> {
@@ -142,13 +142,18 @@ pub fn std_handle(stream: StdStream) -> Result<Option<Handle>, WinError> {
 /// when it is attached to a Windows console.
 ///
 /// Returns `Ok(true)` if VT processing is now active on a real console, `Ok(false)` if the
-/// stream is redirected (pipe/file) or detached, and `Err(WinError)` for any unexpected OS error.
+/// handle is detached or is not a console screen buffer, and `Err(WinError)` for unexpected errors.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn enable_virtual_terminal(stream: StdStream) -> Result<bool, WinError> {
     let Some(handle) = std_handle(stream)? else {
         return Ok(false);
     };
+    // GetConsoleMode accepts input handles too, where bit 0x4 enables echo.
+    // Check the actual handle since any standard stream can be redirected.
+    if screen_buffer_info(handle)?.is_none() {
+        return Ok(false);
+    }
     let mut mode: CONSOLE_MODE = 0;
     // SAFETY: `mode` is a live `u32` written by `GetConsoleMode`; a non-console handle returns
     // `FALSE` with `ERROR_INVALID_HANDLE` or `ERROR_INVALID_FUNCTION`.
@@ -161,7 +166,7 @@ pub fn enable_virtual_terminal(stream: StdStream) -> Result<bool, WinError> {
     }
     let desired = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     if desired != mode {
-        // SAFETY: `handle` is a valid console output handle verified by `GetConsoleMode` above.
+        // SAFETY: Windows validates the borrowed handle and takes mode bits by value.
         unsafe { SetConsoleMode(handle, desired) }.ok()?;
     }
     Ok(true)
@@ -174,17 +179,9 @@ pub fn window_size(stream: StdStream) -> Result<Option<crate::WindowSize>, WinEr
     let Some(handle) = std_handle(stream)? else {
         return Ok(None);
     };
-    let mut info = MaybeUninit::<CONSOLE_SCREEN_BUFFER_INFO>::uninit();
-    // SAFETY: `info` has the exact documented `CONSOLE_SCREEN_BUFFER_INFO` layout.
-    if !unsafe { GetConsoleScreenBufferInfo(handle, info.as_mut_ptr()) }.is_true() {
-        let err = WinError::last();
-        if err.code() == ERROR_INVALID_HANDLE || err.code() == ERROR_INVALID_FUNCTION {
-            return Ok(None);
-        }
-        return Err(err);
-    }
-    // SAFETY: `GetConsoleScreenBufferInfo` succeeded and initialized all fields.
-    let info = unsafe { info.assume_init() };
+    let Some(info) = screen_buffer_info(handle)? else {
+        return Ok(None);
+    };
     let cols = i32::from(info.srWindow.Right)
         .saturating_sub(i32::from(info.srWindow.Left))
         .saturating_add(1);
@@ -198,4 +195,20 @@ pub fn window_size(stream: StdStream) -> Result<Option<crate::WindowSize>, WinEr
         cols: cols.min(i32::from(u16::MAX)) as u16,
         rows: rows.min(i32::from(u16::MAX)) as u16,
     }))
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn screen_buffer_info(handle: Handle) -> Result<Option<CONSOLE_SCREEN_BUFFER_INFO>, WinError> {
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: Windows checks the borrowed handle and synchronously writes to
+    // exclusive, aligned storage of the checked console buffer layout.
+    if !unsafe { GetConsoleScreenBufferInfo(handle, &raw mut info) }.is_true() {
+        let err = WinError::last();
+        if err.code() == ERROR_INVALID_HANDLE || err.code() == ERROR_INVALID_FUNCTION {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(info))
 }

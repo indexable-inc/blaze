@@ -279,8 +279,7 @@ impl KvmVm {
     ) -> Result<(), KvmError> {
         hv_validate_gpa_mapping(ram.len(), host_offset, guest_phys_addr, size_in_bytes, host_page_size)
             .map_err(KvmError::Range)?;
-        // SAFETY: `hv_validate_gpa_mapping` proved `host_offset + size_in_bytes <= ram.len()`.
-        let src = unsafe { ram.base.as_ptr().add(host_offset) };
+        let src = ram.base.as_ptr().wrapping_add(host_offset);
         let flags = if (access.bits() & HvMemoryAccess::WRITE.bits()) == 0 {
             KVM_MEM_READONLY
         } else {
@@ -293,7 +292,9 @@ impl KvmVm {
             memory_size: size_in_bytes,
             userspace_addr: src as usize as u64,
         };
-        // SAFETY: `region` is a live `KvmUserspaceMemoryRegion` pointing into caller's `ram`.
+        // SAFETY: KVM copies the live repr(C) descriptor synchronously. Validation
+        // bounds the backing range, which the caller keeps live and free of host
+        // borrows during guest execution until the slot is cleared or the VM dies.
         unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, (&raw mut region).cast()) }
             .map_err(KvmError::Os)?;
         Ok(())
@@ -366,7 +367,8 @@ impl KvmVcpu<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn run(&mut self) -> Result<HvExit, KvmError> {
-        // SAFETY: `KVM_RUN` takes no pointer argument and populates `self.run_ptr`.
+        // SAFETY: KVM_RUN has no pointer argument. This exclusive vCPU owns a live
+        // run mapping, and slot installers must exclude host borrows during the call.
         let res = unsafe { ioctl(self.vcpu_fd.fd(), KVM_RUN, core::ptr::null_mut()) };
         if let Err(Errno::Intr) = res {
             return Ok(HvExit::Interrupted);
@@ -378,15 +380,30 @@ impl KvmVcpu<'_> {
         let exit_reason = unsafe { core::ptr::read_volatile(&raw const (*hdr_ptr).exit_reason) };
         Ok(match exit_reason {
             KVM_EXIT_MMIO => {
-                // SAFETY: KVM populates `kvm_run.mmio` whenever `exit_reason == KVM_EXIT_MMIO`.
-                let (phys_addr, data, len, is_write) = unsafe {
+                // SAFETY: this successful MMIO exit initializes the metadata in
+                // the page-aligned run mapping. No new run can overlap this borrow.
+                let (phys_addr, len, is_write) = unsafe {
                     (
                         core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.phys_addr),
-                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.data),
                         core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.len),
                         core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.is_write),
                     )
                 };
+                let mut data = [0u8; 8];
+                if len == 0 || len as usize > data.len() {
+                    return Err(KvmError::Os(Errno::Inval));
+                }
+                // A read exit requests a response; only writes supply data, and
+                // bytes past len may still belong to a previous union variant.
+                if is_write != 0 {
+                    for (index, byte) in data.iter_mut().take(len as usize).enumerate() {
+                        // SAFETY: KVM initialized this write's first len bytes,
+                        // index < len <= 8, and the vCPU is still stopped.
+                        *byte = unsafe {
+                            core::ptr::read_volatile((&raw const (*hdr_ptr).mmio.data).cast::<u8>().add(index))
+                        };
+                    }
+                }
                 HvExit::Mmio { phys_addr, data, len, is_write: is_write != 0 }
             }
             KVM_EXIT_INTR => HvExit::Interrupted,

@@ -37,11 +37,9 @@
 //!
 //! # macOS: libSystem
 //!
-//! On macOS, `kill` and `exit` are entries of `crate::macos::cold` (defined in this crate under
-//! their C names, found on first call); this file calls them there and declares neither. A cold
-//! entry's first call runs `dlsym`, which is not async-signal-safe: [`kill`] and [`exit`] say so.
-//! Every other function here is a plain libSystem import, linked as every macOS program links
-//! it.
+//! On macOS, warm [`kill`] with `kill(getpid(), 0)` before installing a signal handler
+//! that calls it. First use enters dyld. [`exit`] also runs exit handlers. Use
+//! [`exit_now`] to terminate from a signal handler.
 //!
 //! Sources (named again on each type): Linux's include/uapi/asm-generic/signal.h,
 //! signal-defs.h and siginfo.h, arch/x86/include/uapi/asm/{signal,sigcontext,ucontext}.h,
@@ -50,11 +48,13 @@
 //! `mach/arm/_structs.h`. The `tests` below compare every layout and constant with the `libc`
 //! crate's (0.2.191), field by field where Linux's kernel type and glibc's differ in size.
 
-#![allow(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
+#![expect(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
 
 #[cfg(target_os = "macos")]
 use core::ffi::c_long;
 use core::ffi::{c_int, c_ulong, c_void};
+#[cfg(target_os = "linux")]
+use core::mem::MaybeUninit;
 
 use super::types::{pid_t, sighandler_t, size_t, uid_t};
 use crate::Errno;
@@ -404,7 +404,7 @@ pub struct siginfo_t {
     pub si_errno: c_int,
     /// Why it was sent (`SI_USER`, `SI_TIMER`, `SEGV_MAPERR`, `CLD_EXITED`, ...).
     pub si_code: c_int,
-    __pad0: c_int,
+    __pad0: MaybeUninit<c_int>,
     _sifields: SigFields,
 }
 
@@ -412,8 +412,13 @@ pub struct siginfo_t {
 impl siginfo_t {
     /// All zero: what a `waitid` writes into, with no `mem::zeroed`.
     /// replaces core::mem::zeroed::<libc::siginfo_t>()
-    pub const ZERO: siginfo_t =
-        siginfo_t { si_signo: 0, si_errno: 0, si_code: 0, __pad0: 0, _sifields: SigFields { ints: [0; 28] } };
+    pub const ZERO: siginfo_t = siginfo_t {
+        si_signo: 0,
+        si_errno: 0,
+        si_code: 0,
+        __pad0: MaybeUninit::new(0),
+        _sifields: SigFields { ints: [0; 28] },
+    };
 
     /// The sender's or the child's pid (offset 16).
     ///
@@ -424,10 +429,8 @@ impl siginfo_t {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const unsafe fn si_pid(&self) -> pid_t {
-        // SAFETY: all 112 bytes are initialized (the value is a copy of one the kernel or `ZERO`
-        // wrote), so either view reads initialized bytes; their meaning is the caller's.
-        let [pid, ..] = unsafe { self._sifields.ints };
-        pid
+        // SAFETY: the caller selects a sender or child record. Read only its initialized pid.
+        unsafe { self._sifields.ints[0] }
     }
 
     /// The sender's or the child's real uid (offset 20).
@@ -439,9 +442,8 @@ impl siginfo_t {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const unsafe fn si_uid(&self) -> uid_t {
-        // SAFETY: as `si_pid`.
-        let [_, uid, ..] = unsafe { self._sifields.ints };
-        uid.cast_unsigned()
+        // SAFETY: sender and child records both initialize the uid at offset 20.
+        unsafe { self._sifields.ints[1] }.cast_unsigned()
     }
 
     /// A `SIGCHLD`'s exit status or signal (offset 24).
@@ -453,39 +455,35 @@ impl siginfo_t {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const unsafe fn si_status(&self) -> c_int {
-        // SAFETY: as `si_pid`.
-        let [_, _, status, ..] = unsafe { self._sifields.ints };
-        status
+        // SAFETY: the caller selects a child record, which initializes status at offset 24.
+        unsafe { self._sifields.ints[2] }
     }
 
     /// A fault's address (offset 16).
     ///
     /// # Safety
     ///
-    /// The value is a fault's (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP` from the
-    /// kernel) for the answer to mean an address. Any other value's word is read too (the
-    /// union is plain integers, every bit pattern valid): for a signal a process sent it is
-    /// the sender's pid and uid, which a report that prints the word for either may show.
+    /// The first union word must be initialized. It denotes an address only for a kernel
+    /// fault. For process-sent signals it contains the sender's pid and uid.
     /// replaces libc::siginfo_t::si_addr
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const unsafe fn si_addr(&self) -> *mut c_void {
-        // SAFETY: as `si_pid`.
-        let [addr, ..] = unsafe { self._sifields.words };
-        addr
+        // SAFETY: the caller guarantees the first word is initialized. No dereference.
+        unsafe { self._sifields.words[0] }
     }
 
     /// A timer's or a queued signal's value (offset 24).
     ///
     /// # Safety
     ///
-    /// `si_code` is `SI_TIMER` or `SI_QUEUE` (or `SI_MESGQ`).
+    /// `si_code` is `SI_TIMER`, `SI_QUEUE` or `SI_MESGQ` and the entire sigval word is initialized.
     /// replaces libc::siginfo_t::si_value
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const unsafe fn si_value(&self) -> sigval {
-        // SAFETY: as `si_pid`.
-        let [_, value, ..] = unsafe { self._sifields.words };
+        // SAFETY: the caller guarantees a complete sigval at offset 24. Read only that word.
+        let value = unsafe { self._sifields.words[1] };
         sigval { sival_ptr: value }
     }
 }
@@ -697,9 +695,9 @@ pub struct mcontext_t {
     /// PSTATE.
     pub pstate: u64,
     /// The pad to `__reserved`'s 16-byte alignment.
-    __pad: u64,
+    __pad: MaybeUninit<u64>,
     /// The FP/SIMD and other records (4096 bytes at 288, aligned 16), which blaze does not read.
-    __reserved: [u8; 4096],
+    __reserved: [MaybeUninit<u8>; 4096],
 }
 
 /// Linux aarch64's `ucontext_t`: the kernel's `struct ucontext`
@@ -719,7 +717,7 @@ pub struct ucontext_t {
     /// The mask the interrupted code had, put back on return.
     pub uc_sigmask: sigset_t,
     /// The kernel's pad: `1024 / 8 - sizeof(sigset_t)` bytes.
-    __unused: [u8; 120],
+    __unused: [MaybeUninit<u8>; 120],
     /// The interrupted registers, put back on return.
     pub uc_mcontext: mcontext_t,
 }
@@ -794,7 +792,7 @@ pub struct mcontext_t {
     pub gregs: [greg_t; 23],
     /// glibc's `fpregset_t`, a `struct _libc_fpstate *`.
     pub fpregs: *mut c_void,
-    __private: [u64; 8],
+    __private: [MaybeUninit<u64>; 8],
 }
 
 /// Linux x86-64's `ucontext_t`: the kernel's `struct ucontext`
@@ -974,6 +972,7 @@ const _: () = {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin signal.h uses the checked C layouts above and pointer-sized handler words.
 unsafe extern "C" {
     /// signal.h: `int sigaction(int sig, const struct sigaction *act, struct sigaction *oact)`.
     /// The action of `sig` read into `oact` (unless null) and set to `act` (unless null); 0, or
@@ -1036,6 +1035,7 @@ unsafe extern "C" {
 /// The C library's functions only the wrappers below call: macOS only.
 #[cfg(target_os = "macos")]
 mod ffi {
+    // SAFETY: Darwin unistd.h and stdlib.h declare these scalar-only calls as noreturn.
     unsafe extern "C" {
         /// unistd.h: the process ends at once, no `atexit` handler run. Async-signal-safe.
         #[blaze::noalloc(trusted = "POSIX _exit C syscall")]
@@ -1113,6 +1113,7 @@ pub unsafe fn __error() -> *mut c_int {
 }
 
 #[cfg(target_os = "linux")]
+// SAFETY: glibc errno.h returns an int pointer and stdlib.h declares exit(int) noreturn.
 unsafe extern "C" {
     /// `__errno_location` (errno.h, glibc): pointer to the calling thread's C-library `errno`
     /// cell. Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib`
@@ -1367,7 +1368,7 @@ pub unsafe fn set_alt_stack(stack: &stack_t) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn full_set() -> sigset_t {
     let mut set = SIGSET_EMPTY;
-    // SAFETY: `set` is a live set the call writes; `sigfillset` cannot fail on a valid pointer.
+    // SAFETY: `set` is a live set the call writes; sigfillset cannot fail on a valid pointer.
     unsafe { sigfillset(&raw mut set) };
     set
 }
@@ -1418,10 +1419,8 @@ pub fn kill(pid: pid_t, signal: c_int) -> Result<(), Errno> {
     crate::linux::kill(pid, signal.cast_unsigned())
 }
 
-/// `signal` sent to the process `pid` (as on Linux). macOS by `crate::macos::cold::kill`, whose
-/// first call in the process runs `dlsym`: not async-signal-safe until a first call has been
-/// made, so a program that may first kill from a handler or between `fork` and `exec` makes a
-/// `kill(getpid(), 0)` at its start.
+/// `signal` sent to the process `pid` (as on Linux). Only async-signal-safe after
+/// warming the cached address with `kill(getpid(), 0)` before handler setup or fork.
 /// replaces libc::kill
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
@@ -1743,7 +1742,7 @@ mod tests {
         set_errno(Errno::Inval);
         // SAFETY: the calling thread's live cell.
         assert_eq!(unsafe { *theirs }, libc::EINVAL);
-        // SAFETY: as above.
+        // SAFETY: the thread-local errno cell remains exclusively writable on this thread.
         unsafe { *theirs = libc::ENOENT };
         assert_eq!(errno(), Errno::NoEnt);
         set_errno(Errno::from_raw(0));
@@ -1774,7 +1773,7 @@ mod tests {
             assert_eq!(theirs.sa_flags & crate::linux::signal::SA_RESTORER, crate::linux::signal::SA_RESTORER);
             assert_eq!(theirs.sa_restorer.map(|it| it as usize), Some(restorer));
         }
-        // SAFETY: the action that was there, put back.
+        // SAFETY: SIGUSR2 is reserved for this test and its original disposition remains valid.
         unsafe { set_action(SIGUSR2, &before) }.expect("SIGUSR2's action put back");
     }
 
@@ -1794,7 +1793,7 @@ mod tests {
         let before = unsafe { set_action(signal, &ours) }.expect("the handler set");
         raise_signal(signal).expect("the signal raised");
         assert_eq!(RAN.load(Ordering::SeqCst), signal);
-        // SAFETY: the action that was there, put back.
+        // SAFETY: the private signal's original disposition remains valid throughout this test.
         unsafe { set_action(signal, &before) }.expect("the action put back");
     }
 
@@ -1813,7 +1812,7 @@ mod tests {
         // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
         let mut theirs: libc::sigaction = unsafe { core::mem::zeroed() };
         theirs.sa_sigaction = glibcs as extern "C" fn(c_int) as libc::sighandler_t;
-        // SAFETY: as above.
+        // SAFETY: zero denotes SIG_DFL, an empty mask, clear flags and no restorer.
         let mut before: libc::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: live locals; `glibcs` is async-signal-safe and lives as long as the process.
         assert_eq!(unsafe { libc::sigaction(signal, &theirs, &mut before) }, 0);
@@ -1849,10 +1848,15 @@ mod tests {
         let expected: &[u8] = &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
         #[cfg(target_arch = "aarch64")]
         let expected: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
-        let at = (crate::linux::signal::restore_rt as unsafe extern "C" fn() as usize) as *const u8;
-        // SAFETY: the function's first bytes, readable code of this binary.
-        let ours = unsafe { core::slice::from_raw_parts(at, expected.len()) };
-        assert_eq!(ours, expected);
+        // Let the kernel read the text mapping. A function pointer does not grant a Rust
+        // data borrow of the instruction bytes.
+        use crate::linux::task::{RemoteSlice, process_vm_readv};
+        use crate::linux::{IoSliceMut, getpid};
+        let base = crate::linux::signal::restore_rt as unsafe extern "C" fn() as usize;
+        let remote = RemoteSlice { base, len: expected.len() };
+        let mut ours = [0u8; 9];
+        let read = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut ours)], &[remote]).expect("read restorer");
+        assert_eq!(&ours[..read], expected);
     }
 
     /// glibc's own two signals are refused, as glibc refuses them.
@@ -1860,8 +1864,7 @@ mod tests {
     #[test]
     fn the_c_librarys_signals_are_refused() {
         for signal in [32, 33] {
-            // SAFETY: refused before any call.
-            assert_eq!(unsafe { set_action(signal, &sigaction::DEFAULT) }.err(), Some(Errno::Inval), "{signal}");
+            assert_eq!(reset_default(signal).err(), Some(Errno::Inval), "{signal}");
             // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
             let theirs: libc::sigaction = unsafe { core::mem::zeroed() };
             // SAFETY: a live local, read and not kept; glibc refuses before any change.
@@ -1879,12 +1882,11 @@ mod tests {
         let theirs = as_libcs(&set);
         // SAFETY: a live set.
         assert_eq!(unsafe { libc::sigismember(&theirs, libc::SIGUSR1) }, 1);
-        // SAFETY: as above.
+        // SAFETY: initialized local set and a valid signal number.
         assert_eq!(unsafe { libc::sigismember(&theirs, libc::SIGUSR2) }, 0);
         for signal in (SIGNALS.start() - 1)..=(SIGNALS.end() + 1) {
             let mut ours = SIGSET_EMPTY;
-            // SAFETY: an all-zero set is the empty set.
-            let mut theirs: libc::sigset_t = unsafe { core::mem::zeroed() };
+            let mut theirs = as_libcs(&SIGSET_EMPTY);
             // SAFETY: a live set.
             let glibcs = unsafe { libc::sigaddset(&mut theirs, signal) };
             assert_eq!(add_to_set(&mut ours, signal).is_ok(), glibcs == 0, "sigaddset({signal})");
@@ -1896,8 +1898,7 @@ mod tests {
             }
         }
         let full = as_libcs(&full_set());
-        // SAFETY: an all-zero set, then filled.
-        let mut filled: libc::sigset_t = unsafe { core::mem::zeroed() };
+        let mut filled = as_libcs(&SIGSET_EMPTY);
         // SAFETY: a live set.
         assert_eq!(unsafe { libc::sigfillset(&mut filled) }, 0);
         for signal in SIGNALS {
@@ -1916,14 +1917,13 @@ mod tests {
         #[cfg(target_os = "linux")]
         let set = crate::linux::SigSet(set.0 | C_LIBRARY_SIGNALS);
         let before = set_mask(SIG_BLOCK, &set).expect("the signal blocked");
-        // SAFETY: an all-zero set, then written.
-        let mut now: libc::sigset_t = unsafe { core::mem::zeroed() };
+        let mut now = as_libcs(&SIGSET_EMPTY);
         // SAFETY: a read of the calling thread's mask into a live local.
         assert_eq!(unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, core::ptr::null(), &mut now) }, 0);
         // SAFETY: a live set.
         assert_eq!(unsafe { libc::sigismember(&now, signal) }, 1);
         #[cfg(target_os = "linux")]
-        // SAFETY: as above.
+        // SAFETY: pthread_sigmask succeeded and 33 is in the kernel's set.
         assert_eq!(unsafe { libc::sigismember(&now, 33) }, 0, "SIGSETXID taken out");
         assert_eq!(set_mask(SIG_SETMASK, &before).map(|_| ()), Ok(()));
         assert_eq!(set_mask(99, &before).err(), Some(Errno::Inval));
@@ -1936,18 +1936,23 @@ mod tests {
         let before = alt_stack().expect("the thread's alternate stack");
         let mut memory = std::vec![0u8; SIGSTKSZ * 2];
         let stack = stack_t { ss_sp: memory.as_mut_ptr().cast(), ss_flags: 0, ss_size: memory.len() };
-        // SAFETY: `memory` outlives its use: the thread's own stack is put back before it drops,
-        // and no signal runs on it in between (none is sent).
-        unsafe { set_alt_stack(&stack) }.expect("the stack set");
-        // SAFETY: an all-zero `stack_t` is valid.
+        // SAFETY: a null base and zero size and flags are valid stack_t field values.
         let mut theirs: libc::stack_t = unsafe { core::mem::zeroed() };
-        // SAFETY: a read into a live local.
-        assert_eq!(unsafe { libc::sigaltstack(core::ptr::null(), &mut theirs) }, 0);
+        // SAFETY: memory is private to this thread and left untouched until restoration.
+        // No assertion can unwind while it is installed.
+        unsafe { set_alt_stack(&stack) }.expect("the stack set");
+        // SAFETY: null input queries only, and theirs is exclusively writable for the call.
+        let status = unsafe { libc::sigaltstack(core::ptr::null(), &mut theirs) };
+        let read = alt_stack();
+        // SAFETY: the original stack remains live and reserved for this thread.
+        if let Err(error) = unsafe { set_alt_stack(&before) } {
+            // The kernel may still deliver a signal on this allocation.
+            core::mem::forget(memory);
+            panic!("could not restore the thread's alternate stack: {error:?}");
+        }
+        assert_eq!(status, 0);
         assert_eq!((theirs.ss_sp.cast::<c_void>(), theirs.ss_size), (stack.ss_sp, stack.ss_size));
-        let read = alt_stack().expect("read again");
+        let read = read.expect("read again");
         assert_eq!((read.ss_sp, read.ss_size), (stack.ss_sp, stack.ss_size));
-        // SAFETY: the stack the thread had, as it had it.
-        unsafe { set_alt_stack(&before) }.expect("the thread's own stack put back");
-        drop(memory);
     }
 }
