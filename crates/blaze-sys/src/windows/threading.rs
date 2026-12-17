@@ -915,7 +915,7 @@ fn spawn_with_attributes(
         let mut needed = 0usize;
         // SAFETY: the null-list size probe writes only to the live SIZE_T output.
         let probe = unsafe {
-            InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, core::ptr::addr_of_mut!(needed))
+            InitializeProcThreadAttributeList(core::ptr::null_mut(), count, 0, core::ptr::addr_of_mut!(needed))
         };
         if !probe.is_true() {
             let err = WinError::last();
@@ -930,7 +930,7 @@ fn spawn_with_attributes(
         // SAFETY: the exclusive pointer-aligned array holds at least `needed` bytes
         // and stays in place until the guard deletes the list. The size is a separate in/out.
         super::foundation::check_bool(unsafe {
-            InitializeProcThreadAttributeList(list_ptr, 1, 0, core::ptr::addr_of_mut!(needed))
+            InitializeProcThreadAttributeList(list_ptr, count, 0, core::ptr::addr_of_mut!(needed))
         })?;
         _attr_guard = Some(AttrListGuard(list_ptr));
         // SAFETY: `list_ptr` has at least one slot and `spec.inherit_handles`
@@ -956,7 +956,7 @@ fn spawn_with_attributes(
                     list_ptr,
                     0,
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                    core::ptr::from_ref(job).cast(),
+                    core::ptr::addr_of!(*job).cast(),
                     size_of::<Handle>(),
                     core::ptr::null_mut(),
                     core::ptr::null(),
@@ -965,7 +965,7 @@ fn spawn_with_attributes(
                     list_ptr,
                     0,
                     PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                    core::ptr::from_ref(&opt_out).cast(),
+                    core::ptr::addr_of!(opt_out).cast(),
                     size_of::<u32>(),
                     core::ptr::null_mut(),
                     core::ptr::null(),
@@ -1119,7 +1119,7 @@ pub fn peak_working_set(process: Handle) -> Result<usize, WinError> {
     let mut counters = ProcessMemoryCounters { cb: BYTES, page_faults: 0, peak_working_set: 0, remaining: [0; 7] };
     // SAFETY: the live output has the 64-bit PROCESS_MEMORY_COUNTERS layout and
     // capacity checked above. The kernel checks the handle and retains no pointer.
-    unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, BYTES) }.ok()?;
+    unsafe { K32GetProcessMemoryInfo(process, core::ptr::addr_of_mut!(counters), BYTES) }.ok()?;
     Ok(counters.peak_working_set)
 }
 

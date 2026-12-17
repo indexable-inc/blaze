@@ -436,16 +436,14 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
             return;
         }
         let range = args.stream.peel_invisible(piece);
-        bytes = if args.bracketed(&range).is_some() {
-            bytes_array(args, tree, range, &mut value)
-        } else {
-            match args.atom(range) {
-                Atom::Lit { kind, text, suffix_len, negative: false, at } => {
-                    literal::bytes_piece(kind, text, suffix_len, &mut value)
-                        .map_err(|error| (error.message(), at_token(args, at)))
-                }
-                Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
-                Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
+        if args.bracketed(&range).is_some() {
+            bytes = bytes_array(args, tree, range, &mut value);
+            return;
+        }
+        bytes = match args.atom(range) {
+            Atom::Lit { kind, text, suffix_len, negative: false, at } => {
+                literal::bytes_piece(kind, text, suffix_len, &mut value)
+                    .map_err(|error| (error.message(), at_token(args, at)))
             }
             Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
             Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),

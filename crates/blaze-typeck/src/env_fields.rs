@@ -202,7 +202,8 @@ impl<'a> Checked<'a> {
         // retaining None for any repeated root, even two identical whole moves.
         let threshold = crate::machine::NAME_HASH_THRESHOLD;
         let unique = (rows.len() > threshold && places.len() > threshold).then(|| {
-            let mut index = blaze_hash::HashMap::new_in(self.types.alloc());
+            let mut index: blaze_hash::HashMap<PatId, Option<usize>, blaze_own::Alloc<'a>> =
+                blaze_hash::HashMap::new_in(self.types.alloc());
             for (j, &base) in places.clone().zip(pl.column::<1>().iter().skip(places.start)) {
                 index.entry(base).and_modify(|slot| *slot = None).or_insert(Some(j));
             }

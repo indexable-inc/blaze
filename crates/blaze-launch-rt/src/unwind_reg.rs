@@ -494,7 +494,9 @@ impl<'r> Writer<'r> {
         *spare_state = next_state;
         registry.current.store(spare, Ordering::SeqCst);
         if matches!(next_state, SpareState::Behind(PendingEdit::Remove(_))) {
-            // A removed entry cannot be deregistered until pre-flip readers finish.
+            // A removed entry's storage cannot be released until pre-flip readers
+            // finish. DWARF deregistration follows this drain. ARM64's OS lookup
+            // is independent of these readers, which only copy Span values.
             drain(side_of(&registry.readers, live));
         }
         Ok(out)

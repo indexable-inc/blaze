@@ -637,7 +637,7 @@ where
                 if test.is_some() {
                     // SAFETY: for tests control sends Ready only after the SEH
                     // wrapper has been registered. The guest argv remains live.
-                    return unsafe { super::arm64_seh::call_test(thunk, argc, entry_args.argv) };
+                    return Ok(unsafe { super::arm64_seh::call_test(thunk, argc, entry_args.argv) });
                 }
                 call_entry_with(thunk, resolved_handed, argc, entry_args.argv)
             });

@@ -529,7 +529,7 @@ fn prepare_placing<'p>(
         if count != 0 {
             let reserved = memory.reserve(bytes.len(), 8)?;
             if reserved != table { return Err(error(PeEmitError::UnwindOutOfBounds)); }
-            placing.arm64 = Some(Arm64Table { at: table, count, bytes });
+            placing.arm64 = Some(Arm64Table { at: table, count, bytes: bytes.as_slice() });
         }
         return Ok(placing);
     }
@@ -540,7 +540,7 @@ fn prepare_placing<'p>(
         eh::entry(unwind, Placed { entry_at: 0, code_at, personality }, &mut (&mut *bytes, alloc)).map_err(error)?;
         let entry_at = memory.reserve(bytes.len(), 8)?;
         let parts = eh::entry(unwind, Placed { entry_at, code_at, personality }, &mut (&mut *bytes, alloc)).map_err(error)?;
-        placing.entry = Some((entry_at, bytes, parts));
+        placing.entry = Some((entry_at, bytes.as_slice(), parts));
     }
     Ok(placing)
 }
@@ -2915,14 +2915,6 @@ impl<'a> RunMode<'a> {
                     };
                     Some((entry_at, parts))
                 }
-            };
-            let placing = Placing {
-                slot: local,
-                code_at,
-                code: &code,
-                relro_at,
-                relro: &relro,
-                entry: entry.map(|(at, parts)| (at, entry_bytes.as_slice(), parts)),
             };
             // Exact `code_unwind` ordering: Copy -> Flush -> Register before ANY slot store.
             let _ = plant;

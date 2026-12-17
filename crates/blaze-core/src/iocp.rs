@@ -2578,21 +2578,19 @@ impl Driver for Iocp {
             // together end one poll. A late packet by itself ends no poll.
             let external = self.external.get();
             let asked = external.is_some_and(|wake| wake.asked.swap(false, Ordering::AcqRel));
-            // A busy external queue must not starve already posted I/O.
-            if asked && !waited && self.in_flight != 0 && out.len() == before {
-                self.wait(Some(Deadline::PASSED));
-                self.gather(out);
-            }
-            if out.len() > before || asked || (self.in_flight == 0 && external.is_none())
-                || (waited && until.passed(clock.now()))
+            if out.len() > before || (self.in_flight == 0 && (external.is_none() || asked))
+                || (waited && (asked || until.passed(clock.now())))
             {
                 break;
             }
-            // The caller's deadline or the next timer's, whichever is sooner.
-            let wait = self
-                .timers
-                .next_deadline()
-                .map_or(until, |due| until.min(Deadline::at(Duration::from_nanos(due))));
+            // A busy external queue must not starve already posted I/O. For a
+            // wake seen on entry, take one nonblocking batch before returning.
+            let wait = if asked {
+                Deadline::PASSED
+            } else {
+                self.timers.next_deadline()
+                    .map_or(until, |due| until.min(Deadline::at(Duration::from_nanos(due))))
+            };
             if let Err(error) = self.wait(wait.finite()) {
                 // Poll has no error channel. The kernel still owns pending buffers,
                 // so report the fault and leave them in flight for the next poll.
@@ -2601,10 +2599,11 @@ impl Driver for Iocp {
                 self.gather(out);
                 break;
             }
-            self.gather(out);
-            if out.len() > before || until.passed(clock.now()) {
+            if asked {
+                self.gather(out);
                 break;
             }
+            waited = true;
         }
         let ended = out
             .iter()
