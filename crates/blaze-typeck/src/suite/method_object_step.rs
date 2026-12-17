@@ -180,7 +180,7 @@ fn cyclic_bounds_normalize_the_method_projection_on_replay() {
     let root = b.block(&[stmt], None);
     let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
     assert!(c.diags.is_empty(), "{:?}", c.diags);
-    assert_eq!(c.types.view().node(c.expr_ty[call.0 as usize]).expect("method result"), PNode::Uint(crate::ids::UintTy::U8));
+    assert_eq!(c.types.view().node(c.expr_ty[call.ix()]).expect("method result"), PNode::Uint(crate::ids::UintTy::U8));
 }
 
 /// `show`: `r.fmt()` with `Display` in scope is `Display::fmt::<Report>`, picked by value at the

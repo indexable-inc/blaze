@@ -1949,8 +1949,9 @@ mod tests {
     ) -> Result<Vec<DiagCode>, CheckError> {
         let byte = fx.ty(PNode::Uint(UintTy::U8));
         let owner = fx.func("test_match", 0, &[input], byte, Vec::new());
-        let values = [("MIN", 0), ("MID", 127), ("MAX", 255)].map(|(name, value)| {
-            let key = fx.func(&std::format!("{name}_storage"), 0, &[], byte, Vec::new());
+        let values = [("MIN", "MIN_storage", 0), ("MID", "MID_storage", 127), ("MAX", "MAX_storage", 255)];
+        let values = values.map(|(name, storage, value)| {
+            let key = fx.func(storage, 0, &[], byte, Vec::new());
             fx.use_path(name, Def::Const(key));
             (key, value)
         });

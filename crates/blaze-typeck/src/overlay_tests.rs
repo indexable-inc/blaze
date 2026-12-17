@@ -26,7 +26,7 @@ enum Op {
 
 /// A node over ids below `len`, or a leaf. `Infer` is a body's own (the base never draws it).
 fn draw_node(tape: &Tape, len: u32, lists: &[List], body: bool) -> PNode {
-    let id = |tape: &Tape| PTy(tape.below(u64::from(len.max(1)), "child") as u32);
+    let id = |tape: &Tape| PTy(u32::try_from(tape.below(u64::from(len.max(1)), "child")).expect("bounded draw"));
     let list = |tape: &Tape| match lists.len() {
         0 => List::EMPTY,
         n => lists[tape.index(n, "list")],
@@ -35,7 +35,7 @@ fn draw_node(tape: &Tape, len: u32, lists: &[List], body: bool) -> PNode {
     match tape.below(if len == 0 { 3 } else { kinds }, "node kind") {
         0 => PNode::Bool,
         1 => PNode::Int([IntTy::I8, IntTy::I32, IntTy::Isize][tape.index(3, "int")]),
-        2 => PNode::Param(tape.below(4, "param") as u32),
+        2 => PNode::Param(u32::try_from(tape.below(4, "param")).expect("bounded draw")),
         3 => PNode::Ref(if tape.coin("mut") { Mutbl::Mut } else { Mutbl::Not }, id(tape)),
         4 => PNode::Slice(id(tape)),
         5 => PNode::Tuple(list(tape)),
@@ -49,12 +49,12 @@ fn draw_node(tape: &Tape, len: u32, lists: &[List], body: bool) -> PNode {
 fn grow(tape: &Tape, t: &mut PortableTys<'_>, n: usize, body: bool, ops: &mut Vec<Op, TestHeap>) -> Result<(), CheckError> {
     let mut lists: Vec<List, TestHeap> = Vec::new_in(TestHeap);
     for _ in 0..n {
-        let len = t.len() as u32;
+        let len = crate::table_index(t.len())?;
         if len > 0 && tape.one_in(3, "a list") {
-            let k = tape.range(1..4, "list len") as usize;
+            let k = 1 + tape.index(3, "list len");
             let mut kids = [PTy(0); 3];
             for kid in kids.iter_mut().take(k) {
-                *kid = PTy(tape.below(u64::from(len), "list child") as u32);
+                *kid = PTy(u32::try_from(tape.below(u64::from(len), "list child")).expect("bounded draw"));
             }
             lists.push(t.intern_list(&kids[..k])?);
             ops.push(Op::List(kids, k));
@@ -78,7 +78,7 @@ fn same(got: PTys<'_>, want: PTys<'_>, what: &str) -> Result<(), Broke> {
     if got.len() != want.len() || got.lists_len() != want.lists_len() {
         return Err(Broke::Oracle(format!("{what} differs: {} nodes, {} list entries; the copy has {}, {}", got.len(), got.lists_len(), want.len(), want.lists_len())));
     }
-    for i in 0..want.len() as u32 {
+    for i in 0..crate::fixture::ordinal(want.len()) {
         if got.get(PTy(i)) != want.get(PTy(i)) {
             return Err(Broke::Oracle(format!("{what} differs at node {i}: {:?}, the copy {:?}", got.get(PTy(i)), want.get(PTy(i)))));
         }
@@ -112,7 +112,7 @@ fn overlay_property(tape: &Tape, read: Read) -> Result<(), Broke> {
     let harness = |e: CheckError| Broke::Harness(format!("{e:?}"));
     let mut base = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let mut scratch: Vec<Op, TestHeap> = Vec::new_in(TestHeap);
-    grow(tape, &mut base, tape.range(0..40, "base size") as usize, false, &mut scratch).map_err(harness)?;
+    grow(tape, &mut base, tape.index(40, "base size"), false, &mut scratch).map_err(harness)?;
     let base_len = base.len();
     let mut fork = base.fork_in(blaze_own::testing::heap().alloc()).map_err(harness)?;
     let (kept, body_ids) = {
@@ -121,7 +121,7 @@ fn overlay_property(tape: &Tape, read: Read) -> Result<(), Broke> {
         let mut ops: Vec<Op, TestHeap> = Vec::new_in(TestHeap);
         let first = over.intern(PNode::Infer).map_err(harness)?;
         ops.push(Op::Node(PNode::Infer));
-        grow(tape, &mut over, tape.range(0..30, "body size") as usize, true, &mut ops).map_err(harness)?;
+        grow(tape, &mut over, tape.index(30, "body size"), true, &mut ops).map_err(harness)?;
         // The same interns into the copy: each answer equal.
         let mut replay = PortableTys::over(&base, blaze_own::testing::heap().alloc()).map_err(harness)?;
         for op in ops.iter() {
@@ -134,7 +134,7 @@ fn overlay_property(tape: &Tape, read: Read) -> Result<(), Broke> {
             }
         }
         same(over.view(), fork.view(), "the overlay")?;
-        if first.0 as usize != base_len {
+        if crate::u32_to_usize(first.0) != base_len {
             return Err(Broke::Oracle(format!("the body's first own type is {} where the base has {base_len} nodes", first.0)));
         }
         // A body-only id is not the record table's: refused there.
@@ -156,7 +156,7 @@ fn overlay_property(tape: &Tape, read: Read) -> Result<(), Broke> {
     // The shared table gains types after the body began (one at least): the kept body still
     // reads what it read.
     base.intern(PNode::Param(1_000)).map_err(harness)?;
-    grow(tape, &mut base, tape.range(0..20, "base growth") as usize, true, &mut scratch).map_err(harness)?;
+    grow(tape, &mut base, tape.index(20, "base growth"), true, &mut scratch).map_err(harness)?;
     let again = kept_view(&kept, &base, read).map_err(harness)?;
     same(again, fork.view(), "the kept body read over a grown base")
 }
@@ -215,7 +215,6 @@ fn an_overlay_costs_nothing_of_its_base() {
     };
     let (made_small, bytes_small, live_small) = own_cost(10);
     let (made_big, bytes_big, live_big) = own_cost(20_000);
-    std::println!("overlay: made with {made_big} allocations; own types {bytes_small} bytes over 10 base nodes, {bytes_big} over 20,000");
     assert_eq!((made_small, made_big), (0, 0), "making an overlay allocated");
     assert_eq!(bytes_small, bytes_big, "an overlay's own types cost more over a bigger base");
     assert_eq!((live_small, live_big), (0, 0), "an overlay left blocks live");

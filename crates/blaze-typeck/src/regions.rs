@@ -751,16 +751,16 @@ mod tests {
     }
 
     /// The node order of each slot of `ty`: which node laid it.
-    fn slot_nodes(t: &PortableTys<'_>, ty: PTy) -> std::vec::Vec<PTy> {
-        let mut out = std::vec::Vec::new();
+    fn assert_slot_nodes(t: &PortableTys<'_>, ty: PTy, expected: &[PTy]) {
+        let mut slots = expected.iter().copied();
         each_slot_node(t.view(), ty, &Toy, blaze_own::testing::heap().alloc(), &mut |n, _, own| {
             for _ in 0..own {
-                out.push(n);
+                assert_eq!(slots.next(), Some(n));
             }
             Ok(())
         })
         .unwrap();
-        out
+        assert_eq!(slots.next(), None);
     }
 
     /// `&'a Foo<'b, 'c, T>`: three slots, the reference's then Foo's two.
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(region_arity(foo, PNode::Adt(FOO, args), &Toy), Ok(2));
         assert_eq!(region_arity(p, PNode::Param(0), &Toy), Ok(0));
         assert_eq!(slots(t.view(), r, &Toy, blaze_own::testing::heap().alloc()), Ok(3));
-        assert_eq!(slot_nodes(&t, r), [r, foo, foo]);
+        assert_slot_nodes(&t, r, &[r, foo, foo]);
         let (a, b, c) = (Region::Param(0), Region::Param(1), Region::Param(2));
         let col = lay(&t, r, &[a, b, c]).unwrap();
         assert_eq!(col.own(), [a]);
@@ -793,7 +793,7 @@ mod tests {
         let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
         assert_eq!(region_arity(f, PNode::FnPtr(io, FnPtrHeader::RUST), &Toy), Ok(0));
         assert_eq!(slots(t.view(), f, &Toy, blaze_own::testing::heap().alloc()), Ok(2));
-        assert_eq!(slot_nodes(&t, f), [r, r]);
+        assert_slot_nodes(&t, f, &[r, r]);
         let late = Region::Late { binder: 0, var: 0 };
         let col = lay(&t, f, &[late, late]).unwrap();
         assert!(col.own().is_empty());
@@ -809,7 +809,7 @@ mod tests {
         let principal = t.intern(PNode::ExTrait(TR, List::EMPTY)).unwrap();
         let d = t.dynamic(&[principal]).unwrap();
         assert_eq!(slots(t.view(), d, &Toy, blaze_own::testing::heap().alloc()), Ok(1));
-        assert_eq!(slot_nodes(&t, d), [d]);
+        assert_slot_nodes(&t, d, &[d]);
         assert_eq!(lay(&t, d, &[Region::Param(0)]).unwrap().own(), [Region::Param(0)]);
     }
 
@@ -824,7 +824,7 @@ mod tests {
         let l = t.intern_list(&[ra, rb]).unwrap();
         let tup = t.intern(PNode::Tuple(l)).unwrap();
         assert_eq!(slots(t.view(), tup, &Toy, blaze_own::testing::heap().alloc()), Ok(2));
-        assert_eq!(slot_nodes(&t, tup), [ra, rb]);
+        assert_slot_nodes(&t, tup, &[ra, rb]);
         let (a, b) = (Region::Param(0), Region::Param(1));
         let col = lay(&t, tup, &[a, b]).unwrap();
         assert_eq!(col.child(0), Some(&[a][..]));

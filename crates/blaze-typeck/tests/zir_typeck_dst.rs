@@ -10,6 +10,7 @@ use blaze_expand::{
     IncludeAs, Included, LocalInner, MacroDefinition, Place, PlaceOf, ProcCall, Produced,
     TokenStream,
 };
+use blaze_own::blaze_int::{Narrowed, idx, len32};
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
 use blaze_sim::{Broken, Config, Planted, Tape, check, controls, plants};
 use blaze_surface::{ContentId, CrateItemKey};
@@ -32,6 +33,7 @@ use blaze_zir::{
 #[derive(Debug)]
 enum Failure {
     Parse(&'static str),
+    ItemIndex(&'static str, Narrowed),
     Lower(&'static str),
     Convert(&'static str, Refused),
     Expr,
@@ -48,6 +50,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(path) => write!(out, "parse or materialize {path}"),
+            Self::ItemIndex(path, cause) => write!(out, "{path} item index: {cause:?}"),
             Self::Lower(path) => write!(out, "lower {path}"),
             Self::Convert(path, error) => write!(out, "convert {path}: {error:?}"),
             Self::Structure(column) => write!(out, "different body column {column}"),
@@ -264,6 +267,10 @@ fn cursor<'a>(
     }
 }
 
+fn compare_column<T: PartialEq>(name: &'static str, expected: T, actual: T) -> Result<(), Failure> {
+    if expected == actual { Ok(()) } else { Err(Failure::Structure(name)) }
+}
+
 fn compare(expected: BodyView<'_>, actual: BodyView<'_>, domain: Domain, source: &str) -> Result<(), Failure> {
     if expected.params != actual.params || expected.with_stmts != actual.with_stmts
         || expected.with_blocks != actual.with_blocks
@@ -279,29 +286,61 @@ fn compare(expected: BodyView<'_>, actual: BodyView<'_>, domain: Domain, source:
     if expected.expr_ranges != actual.expr_ranges || expected.pat_ranges != actual.pat_ranges
         || actual.expr_ranges.len() != actual.exprs.len() || actual.pat_ranges.len() != actual.pats.len()
         || actual.expr_ranges.iter().chain(actual.pat_ranges).any(|r| {
-            source.get(r.start as usize..r.end as usize).is_none()
+            source.get(idx(r.start)..idx(r.end)).is_none()
         })
     {
         return Err(Failure::Span);
     }
-    macro_rules! columns {
-        ($($field:ident),* $(,)?) => {$(
-            if expected.$field != actual.$field {
-                return Err(Failure::Structure(stringify!($field)));
-            }
-        )*};
-    }
-    columns!(
-        owner, fn_mode, edition, blaze_edition, root, source_exprs, source_pats,
-        stmts, expr_lists, pat_lists, stmt_lists, arms, field_inits,
-        field_pats, paths, segments, segment_ranges, type_lists, type_list_ranges,
-        method_name_ranges, opt_types, fmt_uses, coroutine, super_lets, ghost_lets, ghost_blocks,
-        proof_blocks, asm_pieces, asm_operands,
-        asm_clobbers, asm_text, call_arg_ints, legacy_args, unsafe_blocks, synthetic_matches, expr_editions,
-        pat_editions, record_expr_schemas, closure_param_regions, loop_marks, for_indices_loops,
-        mut_method_bases, requires, decreases, recommends, ensures, ensures_ret,
-        region_stmts, pat_regions, expr_regions,
-    );
+    compare_column("owner", expected.owner, actual.owner)?;
+    compare_column("fn_mode", expected.fn_mode, actual.fn_mode)?;
+    compare_column("edition", expected.edition, actual.edition)?;
+    compare_column("blaze_edition", expected.blaze_edition, actual.blaze_edition)?;
+    compare_column("root", expected.root, actual.root)?;
+    compare_column("source_exprs", expected.source_exprs, actual.source_exprs)?;
+    compare_column("source_pats", expected.source_pats, actual.source_pats)?;
+    compare_column("stmts", expected.stmts, actual.stmts)?;
+    compare_column("expr_lists", expected.expr_lists, actual.expr_lists)?;
+    compare_column("pat_lists", expected.pat_lists, actual.pat_lists)?;
+    compare_column("stmt_lists", expected.stmt_lists, actual.stmt_lists)?;
+    compare_column("arms", expected.arms, actual.arms)?;
+    compare_column("field_inits", expected.field_inits, actual.field_inits)?;
+    compare_column("field_pats", expected.field_pats, actual.field_pats)?;
+    compare_column("paths", expected.paths, actual.paths)?;
+    compare_column("segments", expected.segments, actual.segments)?;
+    compare_column("segment_ranges", expected.segment_ranges, actual.segment_ranges)?;
+    compare_column("type_lists", expected.type_lists, actual.type_lists)?;
+    compare_column("type_list_ranges", expected.type_list_ranges, actual.type_list_ranges)?;
+    compare_column("method_name_ranges", expected.method_name_ranges, actual.method_name_ranges)?;
+    compare_column("opt_types", expected.opt_types, actual.opt_types)?;
+    compare_column("fmt_uses", expected.fmt_uses, actual.fmt_uses)?;
+    compare_column("coroutine", expected.coroutine, actual.coroutine)?;
+    compare_column("super_lets", expected.super_lets, actual.super_lets)?;
+    compare_column("ghost_lets", expected.ghost_lets, actual.ghost_lets)?;
+    compare_column("ghost_blocks", expected.ghost_blocks, actual.ghost_blocks)?;
+    compare_column("proof_blocks", expected.proof_blocks, actual.proof_blocks)?;
+    compare_column("asm_pieces", expected.asm_pieces, actual.asm_pieces)?;
+    compare_column("asm_operands", expected.asm_operands, actual.asm_operands)?;
+    compare_column("asm_clobbers", expected.asm_clobbers, actual.asm_clobbers)?;
+    compare_column("asm_text", expected.asm_text, actual.asm_text)?;
+    compare_column("call_arg_ints", expected.call_arg_ints, actual.call_arg_ints)?;
+    compare_column("legacy_args", expected.legacy_args, actual.legacy_args)?;
+    compare_column("unsafe_blocks", expected.unsafe_blocks, actual.unsafe_blocks)?;
+    compare_column("synthetic_matches", expected.synthetic_matches, actual.synthetic_matches)?;
+    compare_column("expr_editions", expected.expr_editions, actual.expr_editions)?;
+    compare_column("pat_editions", expected.pat_editions, actual.pat_editions)?;
+    compare_column("record_expr_schemas", expected.record_expr_schemas, actual.record_expr_schemas)?;
+    compare_column("closure_param_regions", expected.closure_param_regions, actual.closure_param_regions)?;
+    compare_column("loop_marks", expected.loop_marks, actual.loop_marks)?;
+    compare_column("for_indices_loops", expected.for_indices_loops, actual.for_indices_loops)?;
+    compare_column("mut_method_bases", expected.mut_method_bases, actual.mut_method_bases)?;
+    compare_column("requires", expected.requires, actual.requires)?;
+    compare_column("decreases", expected.decreases, actual.decreases)?;
+    compare_column("recommends", expected.recommends, actual.recommends)?;
+    compare_column("ensures", expected.ensures, actual.ensures)?;
+    compare_column("ensures_ret", expected.ensures_ret, actual.ensures_ret)?;
+    compare_column("region_stmts", expected.region_stmts, actual.region_stmts)?;
+    compare_column("pat_regions", expected.pat_regions, actual.pat_regions)?;
+    compare_column("expr_regions", expected.expr_regions, actual.expr_regions)?;
     if expected.types.nodes().ne(actual.types.nodes()) || expected.types.lists().ne(actual.types.lists()) {
         return Err(Failure::Structure("written types"));
     }
@@ -393,7 +432,7 @@ fn exercise(source: &str, domain: Domain, plant: Plant) -> Result<(), Failure> {
     }
     if plant.has(Plant::MoveSpan) {
         ranges = guarded(with alloc = alloc { blaze_own::cap::Vec::from_slice(observed.expr_ranges) }, alloc);
-        ranges[observed.root.0 as usize].start += 1;
+        ranges[observed.root.ix()].start += 1;
         observed.expr_ranges = &ranges;
     }
 
@@ -401,15 +440,17 @@ fn exercise(source: &str, domain: Domain, plant: Plant) -> Result<(), Failure> {
     let lazy_body = cursor(lazy.view(), lazy_index, domain, owner, false, &mut lazy_types, alloc)?;
     // The independently materialized slab is a block. Restore its signature so the
     // checker sees the same parameter scope and item-relative coordinates.
-    let slab = with alloc = alloc { lazy.lower_body(ItemIdx(lazy_index as u32)) }
+    let lazy_item = ItemIdx(len32(lazy_index).map_err(|cause| Failure::ItemIndex("lazy", cause))?);
+    let slab = with alloc = alloc { lazy.lower_body(lazy_item) }
         .map_err(|_| Failure::Parse("lazy body slab"))?;
     let slab = guarded(slab, alloc);
     let eager_view = eager.view();
-    let block_range = eager_view.outline().item(ItemIdx(eager_index as u32))
+    let eager_item = ItemIdx(len32(eager_index).map_err(|cause| Failure::ItemIndex("eager", cause))?);
+    let block_range = eager_view.outline().item(eager_item)
         .and_then(|item| item.body()).ok_or(Failure::Parse("eager body range"))?;
     let slab_view = slab.view();
     let block = slab_view.outline().source();
-    let body_inst = eager_view.item_body_range[eager_index].start as usize;
+    let body_inst = idx(eager_view.item_body_range[eager_index].start);
     let tokens = eager_view.inst_tokens[body_inst].as_range();
     if file_text.get(block_range.as_range()) != Some(block)
         || eager_view.raw_tokens.get(tokens) != Some(slab_view.raw_tokens)
@@ -514,8 +555,8 @@ fn only_written_matches_survive_the_synthetic_match_filter() {
         let mut types = PortableTys::new_in(alloc);
         let body = direct(source, Domain::Macro, owner, &mut types, alloc).unwrap();
         let view = body.view(types.view());
-        let ids = view.exprs.iter().enumerate().filter_map(|(i, expr)| {
-            matches!(expr, Expr::Match { .. }).then_some(blaze_typeck::ExprId(i as u32))
+        let ids = (0..=u32::MAX).zip(view.exprs.iter()).filter_map(|(i, expr)| {
+            matches!(expr, Expr::Match { .. }).then_some(blaze_typeck::ExprId(i))
         });
         assert_eq!(ids.clone().count(), matches, "{source}");
         assert!(ids.take(synthetic).eq(view.synthetic_matches.iter().copied()), "{source}");
@@ -537,7 +578,7 @@ fn macro_written_match_inside_an_item_keeps_its_mark() {
         local_inner: false,
         hygiene: 1,
     };
-    let marked = [(text.find("match").unwrap() as u32, mark)];
+    let marked = [(len32(text.find("match").unwrap()).expect("match offset fits u32"), mark)];
     let bytes = guarded(with alloc = alloc { column_of_copy(text, &marked).unwrap() }, alloc);
     let (column, _) = OriginsRef::open(&bytes).unwrap();
     let item = ItemMarks::of(text, TextMarks { text, column }).unwrap();
@@ -547,7 +588,8 @@ fn macro_written_match_inside_an_item_keeps_its_mark() {
     let mut types = PortableTys::new_in(alloc);
     let body = with alloc = alloc { to_typeck(&zir.view(), owner, &mut types, &mut WrittenTypes) }.unwrap();
     let first = body.exprs.iter().position(|e| matches!(e, Expr::Match { .. })).unwrap();
-    assert_eq!(&body.synthetic_matches[..], &[blaze_typeck::ExprId(first as u32)]);
+    let first = blaze_typeck::ExprId(len32(first).expect("test expression id fits u32"));
+    assert_eq!(&body.synthetic_matches[..], &[first]);
 }
 
 #[test]
@@ -591,7 +633,7 @@ fn both_bridges_refuse_recovered_syntax_at_the_item_offset() {
             &mut types, &mut WrittenTypes,
         )
     };
-    let offset = (source.find("2u32").unwrap() + "2u32".len()) as u32;
+    let offset = len32(source.find("2u32").unwrap() + "2u32".len()).expect("test offset fits u32");
     for result in [plain, expanded] {
         let Err(ZirTypeckError::LoweringDiag { kind: DiagKind::Syntax, range }) = result else {
             panic!("a recovered parser error must refuse conversion");
@@ -620,7 +662,7 @@ fn expanding_bridge_preserves_macro_refusals() {
     let Err(ZirTypeckError::Unhandled { syntax: blaze_zir::SyntaxKind::MACRO_CALL, why: Why::NotExpanded, range }) = result else {
         panic!("a missing macro definition must refuse conversion");
     };
-    assert_eq!(&source[range.start as usize..range.end as usize], "missing!()");
+    assert_eq!(&source[idx(range.start)..idx(range.end)], "missing!()");
 }
 
 #[test]

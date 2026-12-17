@@ -1245,6 +1245,7 @@ pub fn check_body_rcap_classifier(
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Write;
     use super::*;
     use crate::fixture::Fx;
 
@@ -2423,7 +2424,9 @@ mod tests {
         fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
         let mut inner = Fx::adt(&mut fx, cap, &[]);
         for i in 0..=MAX_WALK_DEPTH {
-            let layer = fx.strukt(&std::format!("Layer{i}"), 0, &[("inside", inner)]);
+            let mut name = blaze_own::FixedString::<32>::new();
+            write!(name, "Layer{i}").expect("layer name");
+            let layer = fx.strukt(&name, 0, &[("inside", inner)]);
             inner = Fx::adt(&mut fx, layer, &[]);
         }
         let root = fx.strukt("State", 0, &[("data", inner)]);
@@ -2441,13 +2444,16 @@ mod tests {
         let mut fx = Fx::new();
         let cap = fx.strukt("Net", 0, &[]);
         fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
-        let mut fields = std::vec![fx.u8(); MAX_WALK_STEPS - 1];
-        fields.push(Fx::adt(&mut fx, cap, &[]));
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fields = crate::scratch_vec(alloc);
+        with alloc = alloc {
+            fields.resize(MAX_WALK_STEPS - 1, fx.u8());
+            fields.push(Fx::adt(&mut fx, cap, &[]));
+        }
         let tuple = fx.tuple(&fields);
         let root = fx.strukt("State", 0, &[("data", tuple)]);
         fx.set_attrs(root, TypeAttrs(TypeAttrs::SANS_IO));
         fx.finish();
-        let alloc = blaze_own::testing::heap().alloc();
         assert_eq!(
             check_adt_capabilities_strict(&fx, root, 0, alloc).map(|rows| crate::guard_nested_vec(rows, alloc)).err(),
             Some(CheckError::Limit(Limit::Steps)),
@@ -2463,7 +2469,9 @@ mod tests {
         let mut root = cap;
         for i in 0..MAX_SUPERTRAIT_STEPS {
             let parent = fx.bound(root, &[param]);
-            root = fx.tr(&std::format!("Sub{i}"), 1, [parent].into(), &[]);
+            let mut name = blaze_own::FixedString::<32>::new();
+            write!(name, "Sub{i}").expect("supertrait name");
+            root = fx.tr(&name, 1, [parent].into(), &[]);
         }
         fx.finish();
         let alloc = blaze_own::testing::heap().alloc();

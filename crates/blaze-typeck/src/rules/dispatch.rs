@@ -12,110 +12,229 @@ use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
 use crate::world::{Def, World};
 
-// Keep each rule, bit and registry name in one declaration. The enum prevents duplicate slots.
-macro_rules! lint_bits {
-    ($($slot:literal: $bit:ident => $name:literal),+ $(,)?) => {
-        #[repr(u8)]
-        #[derive(Clone, Copy)]
-        pub(super) enum Rule { $($bit = $slot),+ }
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub(super) enum Rule {
+    PathStatements, NoopMethodCall, UnusedVariables, UnusedAssignments, UnreachableCode, EqOp, ErasingOp,
+    AbsurdExtremeComparisons, NeverLoop, SelfAssignment, IneffectiveBitMask, OutOfBoundsIndexing,
+    CastAbsToUnsigned, MisrefactoredAssignOp, BoolComparison, UnnecessaryCast, CloneOnCopy,
+    RedundantPatternMatching, MatchBool, SingleMatch, OrThenUnwrap, SingleCharPattern, IterNth, IterCount,
+    OrFunCall, ExpectFunCall, LenZero, EquatableIfLet, AlmostCompleteRange, OptionIfLetElse, ManualMemcpy,
+    UselessVec, CmpOwned, ManualStrip, RedundantClone, SignificantDropInScrutinee, CollectionIsNeverRead,
+    CastSliceDifferentSizes, ImpossibleComparisons, RedundantComparisons, InvertedSaturatingSub,
+    PanickingUnwrap, ZstOffset, ConstIsEmpty, OptionZipNone, RedundantLocals, SingleRangeInVecInit,
+    ZeroRepeatSideEffects, ManualContains, AsPtrCastMut, IterOnEmptyCollections, IterOnSingleItems,
+    SearchIsSome, UnnecessaryStructInitialization, UnusedResults, TrivialNumericCasts, TrivialCasts,
+    UnconditionalPanic, AmbiguousWidePointerComparisons, UnpredictableFunctionPointerComparisons,
+    IterNextLoop, CharIndicesAsByteIndices, InfiniteIter, LetUnderscoreLock, NotUnsafePtrArgDeref,
+    ReadLineWithoutTrim, SizeOfInElementCount, UninitVec, UnitReturnExpectingOrd, UnsoundCollectionTransmute,
+    UnusedIoAmount, IfLetMutex, FunctionItemReferences, ForgettingReferences, DroppingReferences,
+    ForgettingCopyTypes, DroppingCopyTypes, WhileImmutableCondition,
+}
 
-        impl Rule {
-            const ALL: &[Self] = &[$(Self::$bit),+];
-            pub(super) const fn bit(self) -> u128 {
-                match self { $(Self::$bit => 1u128 << $slot),+ }
-            }
-            const fn id(self) -> LintId {
-                match self { $(Self::$bit => LintId::named($name)),+ }
-            }
+impl Rule {
+    const ALL: &[Self] = &[
+        Self::PathStatements, Self::NoopMethodCall, Self::UnusedVariables, Self::UnusedAssignments,
+        Self::UnreachableCode, Self::EqOp, Self::ErasingOp, Self::AbsurdExtremeComparisons, Self::NeverLoop,
+        Self::SelfAssignment, Self::IneffectiveBitMask, Self::OutOfBoundsIndexing, Self::CastAbsToUnsigned,
+        Self::MisrefactoredAssignOp, Self::BoolComparison, Self::UnnecessaryCast, Self::CloneOnCopy,
+        Self::RedundantPatternMatching, Self::MatchBool, Self::SingleMatch, Self::OrThenUnwrap,
+        Self::SingleCharPattern, Self::IterNth, Self::IterCount, Self::OrFunCall, Self::ExpectFunCall,
+        Self::LenZero, Self::EquatableIfLet, Self::AlmostCompleteRange, Self::OptionIfLetElse,
+        Self::ManualMemcpy, Self::UselessVec, Self::CmpOwned, Self::ManualStrip, Self::RedundantClone,
+        Self::SignificantDropInScrutinee, Self::CollectionIsNeverRead, Self::CastSliceDifferentSizes,
+        Self::ImpossibleComparisons, Self::RedundantComparisons, Self::InvertedSaturatingSub,
+        Self::PanickingUnwrap, Self::ZstOffset, Self::ConstIsEmpty, Self::OptionZipNone,
+        Self::RedundantLocals, Self::SingleRangeInVecInit, Self::ZeroRepeatSideEffects, Self::ManualContains,
+        Self::AsPtrCastMut, Self::IterOnEmptyCollections, Self::IterOnSingleItems, Self::SearchIsSome,
+        Self::UnnecessaryStructInitialization, Self::UnusedResults, Self::TrivialNumericCasts,
+        Self::TrivialCasts, Self::UnconditionalPanic, Self::AmbiguousWidePointerComparisons,
+        Self::UnpredictableFunctionPointerComparisons, Self::IterNextLoop, Self::CharIndicesAsByteIndices,
+        Self::InfiniteIter, Self::LetUnderscoreLock, Self::NotUnsafePtrArgDeref, Self::ReadLineWithoutTrim,
+        Self::SizeOfInElementCount, Self::UninitVec, Self::UnitReturnExpectingOrd,
+        Self::UnsoundCollectionTransmute, Self::UnusedIoAmount, Self::IfLetMutex,
+        Self::FunctionItemReferences, Self::ForgettingReferences, Self::DroppingReferences,
+        Self::ForgettingCopyTypes, Self::DroppingCopyTypes, Self::WhileImmutableCondition,
+    ];
+
+    pub(super) const fn bit(self) -> u128 {
+        match self {
+            Self::PathStatements => 1u128 << 0,
+            Self::NoopMethodCall => 1u128 << 1,
+            Self::UnusedVariables => 1u128 << 2,
+            Self::UnusedAssignments => 1u128 << 3,
+            Self::UnreachableCode => 1u128 << 4,
+            Self::EqOp => 1u128 << 5,
+            Self::ErasingOp => 1u128 << 6,
+            Self::AbsurdExtremeComparisons => 1u128 << 7,
+            Self::NeverLoop => 1u128 << 8,
+            Self::SelfAssignment => 1u128 << 9,
+            Self::IneffectiveBitMask => 1u128 << 10,
+            Self::OutOfBoundsIndexing => 1u128 << 11,
+            Self::CastAbsToUnsigned => 1u128 << 12,
+            Self::MisrefactoredAssignOp => 1u128 << 13,
+            Self::BoolComparison => 1u128 << 14,
+            Self::UnnecessaryCast => 1u128 << 15,
+            Self::CloneOnCopy => 1u128 << 16,
+            Self::RedundantPatternMatching => 1u128 << 17,
+            Self::MatchBool => 1u128 << 18,
+            Self::SingleMatch => 1u128 << 19,
+            Self::OrThenUnwrap => 1u128 << 20,
+            Self::SingleCharPattern => 1u128 << 21,
+            Self::IterNth => 1u128 << 22,
+            Self::IterCount => 1u128 << 23,
+            Self::OrFunCall => 1u128 << 24,
+            Self::ExpectFunCall => 1u128 << 25,
+            Self::LenZero => 1u128 << 26,
+            Self::EquatableIfLet => 1u128 << 27,
+            Self::AlmostCompleteRange => 1u128 << 28,
+            Self::OptionIfLetElse => 1u128 << 29,
+            Self::ManualMemcpy => 1u128 << 30,
+            Self::UselessVec => 1u128 << 31,
+            Self::CmpOwned => 1u128 << 32,
+            Self::ManualStrip => 1u128 << 33,
+            Self::RedundantClone => 1u128 << 34,
+            Self::SignificantDropInScrutinee => 1u128 << 35,
+            Self::CollectionIsNeverRead => 1u128 << 36,
+            Self::CastSliceDifferentSizes => 1u128 << 37,
+            Self::ImpossibleComparisons => 1u128 << 38,
+            Self::RedundantComparisons => 1u128 << 39,
+            Self::InvertedSaturatingSub => 1u128 << 40,
+            Self::PanickingUnwrap => 1u128 << 41,
+            Self::ZstOffset => 1u128 << 42,
+            Self::ConstIsEmpty => 1u128 << 43,
+            Self::OptionZipNone => 1u128 << 44,
+            Self::RedundantLocals => 1u128 << 45,
+            Self::SingleRangeInVecInit => 1u128 << 46,
+            Self::ZeroRepeatSideEffects => 1u128 << 47,
+            Self::ManualContains => 1u128 << 48,
+            Self::AsPtrCastMut => 1u128 << 49,
+            Self::IterOnEmptyCollections => 1u128 << 50,
+            Self::IterOnSingleItems => 1u128 << 51,
+            Self::SearchIsSome => 1u128 << 52,
+            Self::UnnecessaryStructInitialization => 1u128 << 53,
+            Self::UnusedResults => 1u128 << 54,
+            Self::TrivialNumericCasts => 1u128 << 55,
+            Self::TrivialCasts => 1u128 << 56,
+            Self::UnconditionalPanic => 1u128 << 57,
+            Self::AmbiguousWidePointerComparisons => 1u128 << 58,
+            Self::UnpredictableFunctionPointerComparisons => 1u128 << 59,
+            Self::IterNextLoop => 1u128 << 60,
+            Self::CharIndicesAsByteIndices => 1u128 << 61,
+            Self::InfiniteIter => 1u128 << 62,
+            Self::LetUnderscoreLock => 1u128 << 63,
+            Self::NotUnsafePtrArgDeref => 1u128 << 64,
+            Self::ReadLineWithoutTrim => 1u128 << 65,
+            Self::SizeOfInElementCount => 1u128 << 66,
+            Self::UninitVec => 1u128 << 67,
+            Self::UnitReturnExpectingOrd => 1u128 << 68,
+            Self::UnsoundCollectionTransmute => 1u128 << 69,
+            Self::UnusedIoAmount => 1u128 << 70,
+            Self::IfLetMutex => 1u128 << 71,
+            Self::FunctionItemReferences => 1u128 << 72,
+            Self::ForgettingReferences => 1u128 << 73,
+            Self::DroppingReferences => 1u128 << 74,
+            Self::ForgettingCopyTypes => 1u128 << 75,
+            Self::DroppingCopyTypes => 1u128 << 76,
+            Self::WhileImmutableCondition => 1u128 << 77,
         }
+    }
 
-        const _: () = {
-            assert!(Rule::ALL.len() <= idx(u128::BITS));
-            $(assert!($slot < Rule::ALL.len());)+
-        };
-    };
+    const fn id(self) -> LintId {
+        match self {
+            Self::PathStatements => LintId::named("path_statements"),
+            Self::NoopMethodCall => LintId::named("noop_method_call"),
+            Self::UnusedVariables => LintId::named("unused_variables"),
+            Self::UnusedAssignments => LintId::named("unused_assignments"),
+            Self::UnreachableCode => LintId::named("unreachable_code"),
+            Self::EqOp => LintId::named("clippy::eq_op"),
+            Self::ErasingOp => LintId::named("clippy::erasing_op"),
+            Self::AbsurdExtremeComparisons => LintId::named("clippy::absurd_extreme_comparisons"),
+            Self::NeverLoop => LintId::named("clippy::never_loop"),
+            Self::SelfAssignment => LintId::named("clippy::self_assignment"),
+            Self::IneffectiveBitMask => LintId::named("clippy::ineffective_bit_mask"),
+            Self::OutOfBoundsIndexing => LintId::named("clippy::out_of_bounds_indexing"),
+            Self::CastAbsToUnsigned => LintId::named("clippy::cast_abs_to_unsigned"),
+            Self::MisrefactoredAssignOp => LintId::named("clippy::misrefactored_assign_op"),
+            Self::BoolComparison => LintId::named("clippy::bool_comparison"),
+            Self::UnnecessaryCast => LintId::named("clippy::unnecessary_cast"),
+            Self::CloneOnCopy => LintId::named("clippy::clone_on_copy"),
+            Self::RedundantPatternMatching => LintId::named("clippy::redundant_pattern_matching"),
+            Self::MatchBool => LintId::named("clippy::match_bool"),
+            Self::SingleMatch => LintId::named("clippy::single_match"),
+            Self::OrThenUnwrap => LintId::named("clippy::or_then_unwrap"),
+            Self::SingleCharPattern => LintId::named("clippy::single_char_pattern"),
+            Self::IterNth => LintId::named("clippy::iter_nth"),
+            Self::IterCount => LintId::named("clippy::iter_count"),
+            Self::OrFunCall => LintId::named("clippy::or_fun_call"),
+            Self::ExpectFunCall => LintId::named("clippy::expect_fun_call"),
+            Self::LenZero => LintId::named("clippy::len_zero"),
+            Self::EquatableIfLet => LintId::named("clippy::equatable_if_let"),
+            Self::AlmostCompleteRange => LintId::named("clippy::almost_complete_range"),
+            Self::OptionIfLetElse => LintId::named("clippy::option_if_let_else"),
+            Self::ManualMemcpy => LintId::named("clippy::manual_memcpy"),
+            Self::UselessVec => LintId::named("clippy::useless_vec"),
+            Self::CmpOwned => LintId::named("clippy::cmp_owned"),
+            Self::ManualStrip => LintId::named("clippy::manual_strip"),
+            Self::RedundantClone => LintId::named("clippy::redundant_clone"),
+            Self::SignificantDropInScrutinee => LintId::named("clippy::significant_drop_in_scrutinee"),
+            Self::CollectionIsNeverRead => LintId::named("clippy::collection_is_never_read"),
+            Self::CastSliceDifferentSizes => LintId::named("clippy::cast_slice_different_sizes"),
+            Self::ImpossibleComparisons => LintId::named("clippy::impossible_comparisons"),
+            Self::RedundantComparisons => LintId::named("clippy::redundant_comparisons"),
+            Self::InvertedSaturatingSub => LintId::named("clippy::inverted_saturating_sub"),
+            Self::PanickingUnwrap => LintId::named("clippy::panicking_unwrap"),
+            Self::ZstOffset => LintId::named("clippy::zst_offset"),
+            Self::ConstIsEmpty => LintId::named("clippy::const_is_empty"),
+            Self::OptionZipNone => LintId::named("clippy::option_zip_none"),
+            Self::RedundantLocals => LintId::named("clippy::redundant_locals"),
+            Self::SingleRangeInVecInit => LintId::named("clippy::single_range_in_vec_init"),
+            Self::ZeroRepeatSideEffects => LintId::named("clippy::zero_repeat_side_effects"),
+            Self::ManualContains => LintId::named("clippy::manual_contains"),
+            Self::AsPtrCastMut => LintId::named("clippy::as_ptr_cast_mut"),
+            Self::IterOnEmptyCollections => LintId::named("clippy::iter_on_empty_collections"),
+            Self::IterOnSingleItems => LintId::named("clippy::iter_on_single_items"),
+            Self::SearchIsSome => LintId::named("clippy::search_is_some"),
+            Self::UnnecessaryStructInitialization => LintId::named("clippy::unnecessary_struct_initialization"),
+            Self::UnusedResults => LintId::named("unused_results"),
+            Self::TrivialNumericCasts => LintId::named("trivial_numeric_casts"),
+            Self::TrivialCasts => LintId::named("trivial_casts"),
+            Self::UnconditionalPanic => LintId::named("unconditional_panic"),
+            Self::AmbiguousWidePointerComparisons => LintId::named("ambiguous_wide_pointer_comparisons"),
+            Self::UnpredictableFunctionPointerComparisons => LintId::named("unpredictable_function_pointer_comparisons"),
+            Self::IterNextLoop => LintId::named("clippy::iter_next_loop"),
+            Self::CharIndicesAsByteIndices => LintId::named("clippy::char_indices_as_byte_indices"),
+            Self::InfiniteIter => LintId::named("clippy::infinite_iter"),
+            Self::LetUnderscoreLock => LintId::named("clippy::let_underscore_lock"),
+            Self::NotUnsafePtrArgDeref => LintId::named("clippy::not_unsafe_ptr_arg_deref"),
+            Self::ReadLineWithoutTrim => LintId::named("clippy::read_line_without_trim"),
+            Self::SizeOfInElementCount => LintId::named("clippy::size_of_in_element_count"),
+            Self::UninitVec => LintId::named("clippy::uninit_vec"),
+            Self::UnitReturnExpectingOrd => LintId::named("clippy::unit_return_expecting_ord"),
+            Self::UnsoundCollectionTransmute => LintId::named("clippy::unsound_collection_transmute"),
+            Self::UnusedIoAmount => LintId::named("clippy::unused_io_amount"),
+            Self::IfLetMutex => LintId::named("clippy::if_let_mutex"),
+            Self::FunctionItemReferences => LintId::named("function_item_references"),
+            Self::ForgettingReferences => LintId::named("forgetting_references"),
+            Self::DroppingReferences => LintId::named("dropping_references"),
+            Self::ForgettingCopyTypes => LintId::named("forgetting_copy_types"),
+            Self::DroppingCopyTypes => LintId::named("dropping_copy_types"),
+            Self::WhileImmutableCondition => LintId::named("clippy::while_immutable_condition"),
+        }
+    }
 }
 
-lint_bits! {
-    0: PathStatements => "path_statements",
-    1: NoopMethodCall => "noop_method_call",
-    2: UnusedVariables => "unused_variables",
-    3: UnusedAssignments => "unused_assignments",
-    4: UnreachableCode => "unreachable_code",
-    5: EqOp => "clippy::eq_op",
-    6: ErasingOp => "clippy::erasing_op",
-    7: AbsurdExtremeComparisons => "clippy::absurd_extreme_comparisons",
-    8: NeverLoop => "clippy::never_loop",
-    9: SelfAssignment => "clippy::self_assignment",
-    10: IneffectiveBitMask => "clippy::ineffective_bit_mask",
-    11: OutOfBoundsIndexing => "clippy::out_of_bounds_indexing",
-    12: CastAbsToUnsigned => "clippy::cast_abs_to_unsigned",
-    13: MisrefactoredAssignOp => "clippy::misrefactored_assign_op",
-    14: BoolComparison => "clippy::bool_comparison",
-    15: UnnecessaryCast => "clippy::unnecessary_cast",
-    16: CloneOnCopy => "clippy::clone_on_copy",
-    17: RedundantPatternMatching => "clippy::redundant_pattern_matching",
-    18: MatchBool => "clippy::match_bool",
-    19: SingleMatch => "clippy::single_match",
-    20: OrThenUnwrap => "clippy::or_then_unwrap",
-    21: SingleCharPattern => "clippy::single_char_pattern",
-    22: IterNth => "clippy::iter_nth",
-    23: IterCount => "clippy::iter_count",
-    24: OrFunCall => "clippy::or_fun_call",
-    25: ExpectFunCall => "clippy::expect_fun_call",
-    26: LenZero => "clippy::len_zero",
-    27: EquatableIfLet => "clippy::equatable_if_let",
-    28: AlmostCompleteRange => "clippy::almost_complete_range",
-    29: OptionIfLetElse => "clippy::option_if_let_else",
-    30: ManualMemcpy => "clippy::manual_memcpy",
-    31: UselessVec => "clippy::useless_vec",
-    32: CmpOwned => "clippy::cmp_owned",
-    33: ManualStrip => "clippy::manual_strip",
-    34: RedundantClone => "clippy::redundant_clone",
-    35: SignificantDropInScrutinee => "clippy::significant_drop_in_scrutinee",
-    36: CollectionIsNeverRead => "clippy::collection_is_never_read",
-    37: CastSliceDifferentSizes => "clippy::cast_slice_different_sizes",
-    38: ImpossibleComparisons => "clippy::impossible_comparisons",
-    39: RedundantComparisons => "clippy::redundant_comparisons",
-    40: InvertedSaturatingSub => "clippy::inverted_saturating_sub",
-    41: PanickingUnwrap => "clippy::panicking_unwrap",
-    42: ZstOffset => "clippy::zst_offset",
-    43: ConstIsEmpty => "clippy::const_is_empty",
-    44: OptionZipNone => "clippy::option_zip_none",
-    45: RedundantLocals => "clippy::redundant_locals",
-    46: SingleRangeInVecInit => "clippy::single_range_in_vec_init",
-    47: ZeroRepeatSideEffects => "clippy::zero_repeat_side_effects",
-    48: ManualContains => "clippy::manual_contains",
-    49: AsPtrCastMut => "clippy::as_ptr_cast_mut",
-    50: IterOnEmptyCollections => "clippy::iter_on_empty_collections",
-    51: IterOnSingleItems => "clippy::iter_on_single_items",
-    52: SearchIsSome => "clippy::search_is_some",
-    53: UnnecessaryStructInitialization => "clippy::unnecessary_struct_initialization",
-    54: UnusedResults => "unused_results",
-    55: TrivialNumericCasts => "trivial_numeric_casts",
-    56: TrivialCasts => "trivial_casts",
-    57: UnconditionalPanic => "unconditional_panic",
-    58: AmbiguousWidePointerComparisons => "ambiguous_wide_pointer_comparisons",
-    59: UnpredictableFunctionPointerComparisons => "unpredictable_function_pointer_comparisons",
-    60: IterNextLoop => "clippy::iter_next_loop",
-    61: CharIndicesAsByteIndices => "clippy::char_indices_as_byte_indices",
-    62: InfiniteIter => "clippy::infinite_iter",
-    63: LetUnderscoreLock => "clippy::let_underscore_lock",
-    64: NotUnsafePtrArgDeref => "clippy::not_unsafe_ptr_arg_deref",
-    65: ReadLineWithoutTrim => "clippy::read_line_without_trim",
-    66: SizeOfInElementCount => "clippy::size_of_in_element_count",
-    67: UninitVec => "clippy::uninit_vec",
-    68: UnitReturnExpectingOrd => "clippy::unit_return_expecting_ord",
-    69: UnsoundCollectionTransmute => "clippy::unsound_collection_transmute",
-    70: UnusedIoAmount => "clippy::unused_io_amount",
-    71: IfLetMutex => "clippy::if_let_mutex",
-    72: FunctionItemReferences => "function_item_references",
-    73: ForgettingReferences => "forgetting_references",
-    74: DroppingReferences => "dropping_references",
-    75: ForgettingCopyTypes => "forgetting_copy_types",
-    76: DroppingCopyTypes => "dropping_copy_types",
-    77: WhileImmutableCondition => "clippy::while_immutable_condition",
-}
+// The masks below use contiguous runs of bits. Keep the registry in bit order.
+const _: () = {
+    assert!(Rule::ALL.len() <= idx(u128::BITS));
+    let mut rules = Rule::ALL;
+    let mut slot = 0;
+    while let Some((&rule, rest)) = rules.split_first() {
+        assert!(rule.bit() == 1u128 << slot);
+        slot += 1;
+        rules = rest;
+    }
+};
 
 /// One bit per lint implemented by the late body pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -258,47 +377,109 @@ impl ActiveLintMask {
     }
 }
 
-// Generate the tag enum and all parallel perfect-hash columns from the same ordered rows.
-macro_rules! methods {
-    ($($tag:ident : $name:literal => $mask:expr),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u8)]
-        pub(super) enum MethodTag { $($tag),+ }
-        const METHOD_TAG_COUNT: usize = [$(stringify!($tag)),+].len();
-        pub(super) const METHOD_NAMES: [&str; METHOD_TAG_COUNT] = [$($name),+];
-        const METHOD_IDS: [u64; METHOD_TAG_COUNT] = [$(Name::of($name).0),+];
-        const METHOD_TAGS: [MethodTag; METHOD_TAG_COUNT] = [$(MethodTag::$tag),+];
-        impl MethodTag {
-            const fn mask(self) -> u128 {
-                match self { $(Self::$tag => $mask),+ }
-            }
-        }
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum MethodTag {
+    Clone, Nth, Len, IsEmpty, Push, Insert, Remove, Unwrap, Expect, UnwrapOr, OkOr, MapOr, MapOrElse,
+    Contains, StartsWith, EndsWith, Find, Rfind, Split, Rsplit, TrimStartMatches, TrimEndMatches, Count,
+    Iter, IntoIter, ToString, ToOwned, Deref, Borrow, Abs, Lock, Read, Write, Or, Zip, Any, IsSome, IsNone,
+    AsPtr, Offset, WrappingOffset, Add, Sub, WrappingAdd, WrappingSub, Last, SetLen, SortByKey,
 }
 
-methods! {
-    Clone: "clone" => CLONE_RULES, Nth: "nth" => IterNth.bit(), Len: "len" => 0,
-    IsEmpty: "is_empty" => ConstIsEmpty.bit(), Push: "push" => 0, Insert: "insert" => 0,
-    Remove: "remove" => 0, Unwrap: "unwrap" => OrThenUnwrap.bit() | PanickingUnwrap.bit(),
-    Expect: "expect" => ExpectFunCall.bit() | PanickingUnwrap.bit(),
-    UnwrapOr: "unwrap_or" => OrFunCall.bit(), OkOr: "ok_or" => OrFunCall.bit(), MapOr: "map_or" => 0,
-    MapOrElse: "map_or_else" => 0, Contains: "contains" => STRING_PATTERNS, StartsWith: "starts_with" => STRING_PATTERNS,
-    EndsWith: "ends_with" => STRING_PATTERNS, Find: "find" => STRING_PATTERNS, Rfind: "rfind" => STRING_PATTERNS,
-    Split: "split" => STRING_PATTERNS, Rsplit: "rsplit" => STRING_PATTERNS,
-    TrimStartMatches: "trim_start_matches" => STRING_PATTERNS, TrimEndMatches: "trim_end_matches" => STRING_PATTERNS,
-    Count: "count" => IterCount.bit() | InfiniteIter.bit(), Iter: "iter" => IterOnEmptyCollections.bit() | IterOnSingleItems.bit(),
-    IntoIter: "into_iter" => 0, ToString: "to_string" => 0, ToOwned: "to_owned" => 0,
-    Deref: "deref" => 0, Borrow: "borrow" => 0, Abs: "abs" => 0, Lock: "lock" => 0,
-    Read: "read" => 0, Write: "write" => 0, Or: "or" => 0,
-    Zip: "zip" => OptionZipNone.bit(), Any: "any" => ManualContains.bit(),
-    IsSome: "is_some" => SearchIsSome.bit(), IsNone: "is_none" => SearchIsSome.bit(),
-    AsPtr: "as_ptr" => 0,
-    Offset: "offset" => ZstOffset.bit(), WrappingOffset: "wrapping_offset" => ZstOffset.bit(),
-    Add: "add" => ZstOffset.bit(), Sub: "sub" => ZstOffset.bit(),
-    WrappingAdd: "wrapping_add" => ZstOffset.bit(), WrappingSub: "wrapping_sub" => ZstOffset.bit(),
-    Last: "last" => InfiniteIter.bit(),
-    SetLen: "set_len" => UninitVec.bit(), SortByKey: "sort_by_key" => UnitReturnExpectingOrd.bit(),
+impl MethodTag {
+    const fn mask(self) -> u128 {
+        match self {
+            Self::Clone => CLONE_RULES,
+            Self::Nth => IterNth.bit(),
+            Self::Len | Self::Push | Self::Insert | Self::Remove | Self::MapOr
+            | Self::MapOrElse | Self::IntoIter | Self::ToString | Self::ToOwned | Self::Deref
+            | Self::Borrow | Self::Abs | Self::Lock | Self::Read | Self::Write | Self::Or
+            | Self::AsPtr => 0,
+            Self::IsEmpty => ConstIsEmpty.bit(),
+            Self::Unwrap => OrThenUnwrap.bit() | PanickingUnwrap.bit(),
+            Self::Expect => ExpectFunCall.bit() | PanickingUnwrap.bit(),
+            Self::UnwrapOr | Self::OkOr => OrFunCall.bit(),
+            Self::Contains | Self::StartsWith | Self::EndsWith | Self::Find | Self::Rfind
+            | Self::Split | Self::Rsplit | Self::TrimStartMatches | Self::TrimEndMatches => STRING_PATTERNS,
+            Self::Count => IterCount.bit() | InfiniteIter.bit(),
+            Self::Iter => IterOnEmptyCollections.bit() | IterOnSingleItems.bit(),
+            Self::Zip => OptionZipNone.bit(),
+            Self::Any => ManualContains.bit(),
+            Self::IsSome | Self::IsNone => SearchIsSome.bit(),
+            Self::Offset | Self::WrappingOffset | Self::Add | Self::Sub | Self::WrappingAdd
+            | Self::WrappingSub => ZstOffset.bit(),
+            Self::Last => InfiniteIter.bit(),
+            Self::SetLen => UninitVec.bit(),
+            Self::SortByKey => UnitReturnExpectingOrd.bit(),
+        }
+    }
 }
+
+// Keep each spelling beside its tag. Hash the spellings only at compile time.
+pub(super) const METHODS: &[(MethodTag, &str)] = &[
+    (MethodTag::Clone, "clone"),
+    (MethodTag::Nth, "nth"),
+    (MethodTag::Len, "len"),
+    (MethodTag::IsEmpty, "is_empty"),
+    (MethodTag::Push, "push"),
+    (MethodTag::Insert, "insert"),
+    (MethodTag::Remove, "remove"),
+    (MethodTag::Unwrap, "unwrap"),
+    (MethodTag::Expect, "expect"),
+    (MethodTag::UnwrapOr, "unwrap_or"),
+    (MethodTag::OkOr, "ok_or"),
+    (MethodTag::MapOr, "map_or"),
+    (MethodTag::MapOrElse, "map_or_else"),
+    (MethodTag::Contains, "contains"),
+    (MethodTag::StartsWith, "starts_with"),
+    (MethodTag::EndsWith, "ends_with"),
+    (MethodTag::Find, "find"),
+    (MethodTag::Rfind, "rfind"),
+    (MethodTag::Split, "split"),
+    (MethodTag::Rsplit, "rsplit"),
+    (MethodTag::TrimStartMatches, "trim_start_matches"),
+    (MethodTag::TrimEndMatches, "trim_end_matches"),
+    (MethodTag::Count, "count"),
+    (MethodTag::Iter, "iter"),
+    (MethodTag::IntoIter, "into_iter"),
+    (MethodTag::ToString, "to_string"),
+    (MethodTag::ToOwned, "to_owned"),
+    (MethodTag::Deref, "deref"),
+    (MethodTag::Borrow, "borrow"),
+    (MethodTag::Abs, "abs"),
+    (MethodTag::Lock, "lock"),
+    (MethodTag::Read, "read"),
+    (MethodTag::Write, "write"),
+    (MethodTag::Or, "or"),
+    (MethodTag::Zip, "zip"),
+    (MethodTag::Any, "any"),
+    (MethodTag::IsSome, "is_some"),
+    (MethodTag::IsNone, "is_none"),
+    (MethodTag::AsPtr, "as_ptr"),
+    (MethodTag::Offset, "offset"),
+    (MethodTag::WrappingOffset, "wrapping_offset"),
+    (MethodTag::Add, "add"),
+    (MethodTag::Sub, "sub"),
+    (MethodTag::WrappingAdd, "wrapping_add"),
+    (MethodTag::WrappingSub, "wrapping_sub"),
+    (MethodTag::Last, "last"),
+    (MethodTag::SetLen, "set_len"),
+    (MethodTag::SortByKey, "sort_by_key"),
+];
+
+const METHOD_ROWS: [(u64, MethodTag); METHODS.len()] = {
+    let mut rows = [(0, MethodTag::Clone); METHODS.len()];
+    let mut slots: &mut [(u64, MethodTag)] = &mut rows;
+    let mut methods = METHODS;
+    while let (Some((slot, tail)), Some((&(tag, spelling), rest))) =
+        (slots.split_first_mut(), methods.split_first())
+    {
+        *slot = (Name::of(spelling).0, tag);
+        slots = tail;
+        methods = rest;
+    }
+    rows
+};
 
 // Lowering preserves the identifier hash. Build a pointer-free perfect hash over those
 // integers and verify the full ID on lookup, including for names outside the vocabulary.
@@ -315,8 +496,8 @@ const METHOD_NAME_PHF: (u64, [u8; 256]) = {
         let mut slots = [0; 256];
         // Each occupied slot stores the one-based method index.
         let mut i = 0u8;
-        let mut ids: &[u64] = &METHOD_IDS;
-        while let Some((&id, rest)) = ids.split_first() {
+        let mut rows: &[(u64, MethodTag)] = &METHOD_ROWS;
+        while let Some((&(id, _), rest)) = rows.split_first() {
             let slot = method_slot(id, multiplier);
             if slot >= slots.len() {
                 break;
@@ -328,9 +509,9 @@ const METHOD_NAME_PHF: (u64, [u8; 256]) = {
             }
             i += 1;
             *entry = i;
-            ids = rest;
+            rows = rest;
         }
-        if ids.is_empty() {
+        if rows.is_empty() {
             break (multiplier, slots);
         }
         attempt += 1;
@@ -341,7 +522,8 @@ const METHOD_NAME_PHF: (u64, [u8; 256]) = {
 pub(super) fn method_tag(name: Name) -> Option<MethodTag> {
     let index = METHOD_NAME_PHF.1.get(method_slot(name.0, METHOD_NAME_PHF.0))?;
     let i = usize::from(index.checked_sub(1)?);
-    (*METHOD_IDS.get(i)? == name.0).then_some(*METHOD_TAGS.get(i)?)
+    let &(id, tag) = METHOD_ROWS.get(i)?;
+    (id == name.0).then_some(tag)
 }
 
 pub(crate) struct LintRun<'s> {

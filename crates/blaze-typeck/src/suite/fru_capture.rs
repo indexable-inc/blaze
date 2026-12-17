@@ -112,7 +112,7 @@ fn repeated_reverse_order_field_reads_merge_at_the_packed_boundary() {
             assert_eq!(f.len, if packed { 1 } else { 2 });
             assert_eq!(f.proj(&c, 0).map(|(p, _)| p), Some(CaptureProj::Field { variant: 0, field: 0 }));
             if !packed {
-                assert_eq!(f.proj(&c, 1).map(|(p, _)| p), Some(CaptureProj::Field { variant: 0, field: i as u32 }));
+                assert_eq!(f.proj(&c, 1).map(|(p, _)| p), Some(CaptureProj::Field { variant: 0, field: crate::fixture::ordinal(i) }));
             }
         }
     }

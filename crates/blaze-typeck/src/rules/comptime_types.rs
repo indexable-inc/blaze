@@ -100,7 +100,6 @@ pub enum ComptimeEvalFailure {
     ExpectedString { index: usize },
     ExpectedInteger { index: usize },
     InvalidDiscriminant { index: usize, value: i128 },
-    StringTooLong { index: usize, len: usize },
 }
 
 impl From<TypeSynthesisError> for ComptimeEvalFailure {
@@ -175,8 +174,7 @@ pub fn comptime_call_key(
                 h.update(&[2, u8::from(b)]);
             }
             ComptimeTypeArg::Str(s) => {
-                let len = u64::try_from(s.len())
-                    .map_err(|_| ComptimeEvalFailure::StringTooLong { index, len: s.len() })?;
+                let len = blaze_own::blaze_int::Cast::<usize, u64>::widen(s.len());
                 h.update(&[3]).update(&len.to_le_bytes()).update(s.as_bytes());
             }
         }
@@ -271,6 +269,7 @@ pub struct BlanketAssocType {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ComptimeTypeError {
     Evaluation(ComptimeEvalFailure),
+    AliasCycle { name: TextHead<64> },
     /// Feature requires a Blaze edition (`blaze-2026.11` / `blaze-2027`) or Blaze extensions.
     RequiresBlazeEdition,
     /// Item is not a comptime structural type alias (`type Alias = ComptimeFn(Arg);`).
@@ -334,6 +333,7 @@ impl From<ImplForError> for ComptimeTypeError {
 impl fmt::Display for ComptimeTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::AliasCycle { name } => write!(f, "cyclic comptime type alias `{}`", name.kept()),
             Self::Evaluation(error) => write!(f, "comptime type evaluation failed: {error:?}"),
             Self::RequiresBlazeEdition => f.write_str(
                 "comptime structural types and `comptime for` in `impl` blocks require a Blaze edition",
@@ -953,9 +953,7 @@ impl ComptimeTypeResolver {
         let transform = self.lookup_registered_fn(fn_name).ok_or_else(|| {
             ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(fn_name) }
         })?;
-        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
-            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
-        })?;
+        let target_ty = self.alias_target(alias_name, target_name)?;
 
         let hits_before = self.arena.cache_hits();
         let synth_ty = self.apply_struct_transform(transform, target_ty)?;
@@ -1000,9 +998,7 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(edition, extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
-            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
-        })?;
+        let target_ty = self.alias_target(alias_name, target_name)?;
         let hits_before = self.arena.cache_hits();
         let synth_ty = synthesize_pick(&mut self.arena, target_ty, keys)?;
         self.record_call(synth_ty, target_ty, keys)?;
@@ -1022,9 +1018,7 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(edition, extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
-            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
-        })?;
+        let target_ty = self.alias_target(alias_name, target_name)?;
         let hits_before = self.arena.cache_hits();
         let synth_ty = synthesize_omit(&mut self.arena, target_ty, keys)?;
         self.record_call(synth_ty, target_ty, keys)?;
@@ -1055,9 +1049,7 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(edition, extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
-            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
-        })?;
+        let target_ty = self.alias_target(alias_name, target_name)?;
         let hits_before = self.arena.cache_hits();
         let synth_ty = synthesize_borrowed(&mut self.arena, target_ty, lifetime)?;
         self.record_call(synth_ty, target_ty, &[])?;
@@ -1079,9 +1071,7 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(edition, extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
-            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
-        })?;
+        let target_ty = self.alias_target(alias_name, target_name)?;
         let hits_before = self.arena.cache_hits();
         let synth_ty =
             synthesize_borrowed_except(&mut self.arena, target_ty, lifetime, owned_keys)?;
@@ -1226,7 +1216,7 @@ impl ComptimeTypeResolver {
             let key_name = parse_quoted_key(index_expr).ok_or_else(|| {
                 ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
             })?;
-            let target_ty = self.eval_nested_ty(cx, base_expr, 1)?;
+            let target_ty = self.eval_nested_ty(cx, alias_name, base_expr, 1)?;
             let field = self.eval_field_type_ty(target_ty, key_name)?;
             if record_non_struct_alias {
                 self.register_alias(alias_name, field.ty)?;
@@ -1239,11 +1229,7 @@ impl ComptimeTypeResolver {
             return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
         };
         let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
-        normalize_path_head(cx, head, &mut compact_head)?;
-        let norm_head = core::str::from_utf8(compact_head.as_slice())
-            .map_err(|e| ComptimeTypeError::InvalidUtf8 {
-                expr: TextHead::of(head), valid_up_to: e.valid_up_to(), error_len: e.error_len(),
-            })?;
+        let norm_head = normalize_path_head(cx, head, &mut compact_head)?;
         let short = canonical_builtin_head(norm_head);
 
         let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
@@ -1254,7 +1240,7 @@ impl ComptimeTypeResolver {
                 let [target] = args.as_slice() else {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 };
-                let target_ty = self.eval_nested_ty(cx, target, 1)?;
+                let target_ty = self.eval_nested_ty(cx, alias_name, target, 1)?;
                 let resolved = self.eval_key_of_ty(target_ty)?;
                 if record_non_struct_alias {
                     self.register_alias(alias_name, resolved.ty)?;
@@ -1265,7 +1251,7 @@ impl ComptimeTypeResolver {
                 let [target, key] = args.as_slice() else {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 };
-                let target_ty = self.eval_nested_ty(cx, target, 1)?;
+                let target_ty = self.eval_nested_ty(cx, alias_name, target, 1)?;
                 let key_name = parse_quoted_key(key).ok_or_else(|| {
                     ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
                 })?;
@@ -1285,7 +1271,7 @@ impl ComptimeTypeResolver {
                         });
                     }
                 };
-                let target_ty = self.eval_nested_ty(cx, target_expr, 1)?;
+                let target_ty = self.eval_nested_ty(cx, alias_name, target_expr, 1)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = synthesize_borrowed(&mut self.arena, target_ty, lifetime)?;
                 self.record_call(synth_ty, target_ty, &[])?;
@@ -1294,7 +1280,7 @@ impl ComptimeTypeResolver {
             Some(BuiltinHead::BorrowedExcept) => {
                 let (lifetime, target_expr, key_args) =
                     borrowed_except_args(args.as_slice(), trimmed)?;
-                let target_ty = self.eval_nested_ty(cx, target_expr, 1)?;
+                let target_ty = self.eval_nested_ty(cx, alias_name, target_expr, 1)?;
                 let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
                 parse_key_args(cx, key_args, trimmed, &mut keys)?;
                 let hits_before = self.arena.cache_hits();
@@ -1315,7 +1301,7 @@ impl ComptimeTypeResolver {
                 if key_args.is_empty() {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
-                let target_ty = self.eval_nested_ty(cx, target, 1)?;
+                let target_ty = self.eval_nested_ty(cx, alias_name, target, 1)?;
                 let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
                 parse_key_args(cx, key_args, trimmed, &mut keys)?;
                 let hits_before = self.arena.cache_hits();
@@ -1334,7 +1320,7 @@ impl ComptimeTypeResolver {
                 let [target] = args.as_slice() else {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 };
-                let target_ty = self.eval_nested_ty(cx, target, 1)?;
+                let target_ty = self.eval_nested_ty(cx, alias_name, target, 1)?;
                 if let ComptimeStructTransform::WrapGeneric { fn_key, repr, ctor_key, ctor_name } = transform {
                     let result = self.eval_comptime_fn_call(
                         &mut MappedFields::new(repr, ctor_key, ctor_name)?,
@@ -1366,6 +1352,7 @@ impl ComptimeTypeResolver {
     fn eval_nested_ty(
         &mut self,
         cx: &BrandedAlloc<'_, Alloc<'_>>,
+        alias_name: &str,
         expr: &str,
         depth: usize,
     ) -> Result<ComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
@@ -1383,17 +1370,13 @@ impl ComptimeTypeResolver {
             let key_name = parse_quoted_key(index_expr).ok_or_else(|| {
                 ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
             })?;
-            let base_ty = self.eval_nested_ty(cx, base_expr, depth + 1)?;
+            let base_ty = self.eval_nested_ty(cx, alias_name, base_expr, depth + 1)?;
             return Ok(self.arena.field_type(base_ty, key_name)?);
         }
 
         if let Some((head, inner)) = split_type_app(trimmed) {
             let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
-            normalize_path_head(cx, head, &mut compact_head)?;
-            let norm_head = core::str::from_utf8(compact_head.as_slice())
-                .map_err(|e| ComptimeTypeError::InvalidUtf8 {
-                expr: TextHead::of(head), valid_up_to: e.valid_up_to(), error_len: e.error_len(),
-            })?;
+            let norm_head = normalize_path_head(cx, head, &mut compact_head)?;
             let short = canonical_builtin_head(norm_head);
             let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
             split_top_level_commas(cx, inner, &mut args)?;
@@ -1404,7 +1387,7 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     };
-                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, alias_name, target, depth + 1)?;
                     let ty = synthesize_key_of(&mut self.arena, target_ty)?;
                     self.record_call(ty, target_ty, &[])
                 }
@@ -1414,7 +1397,7 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     };
-                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, alias_name, target, depth + 1)?;
                     let key_name = parse_quoted_key(key).ok_or_else(|| {
                         ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
                     })?;
@@ -1430,14 +1413,14 @@ impl ComptimeTypeResolver {
                             });
                         }
                     };
-                    let target_ty = self.eval_nested_ty(cx, target_expr, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, alias_name, target_expr, depth + 1)?;
                     let ty = synthesize_borrowed(&mut self.arena, target_ty, lifetime)?;
                     self.record_call(ty, target_ty, &[])
                 }
                 Some(BuiltinHead::BorrowedExcept) => {
                     let (lifetime, target_expr, key_args) =
                         borrowed_except_args(args.as_slice(), trimmed)?;
-                    let target_ty = self.eval_nested_ty(cx, target_expr, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, alias_name, target_expr, depth + 1)?;
                     let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
                     parse_key_args(cx, key_args, trimmed, &mut keys)?;
                     let ty = synthesize_borrowed_except(
@@ -1459,7 +1442,7 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, alias_name, target, depth + 1)?;
                     let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
                     parse_key_args(cx, key_args, trimmed, &mut keys)?;
                     if matches!(parse_builtin_head(short), Some(BuiltinHead::Pick)) {
@@ -1479,14 +1462,63 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     };
-                    let target_ty = self.eval_nested_ty(cx, target, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, alias_name, target, depth + 1)?;
                     self.apply_struct_transform(transform, target_ty)
                 }
             };
         }
 
-        self.lookup_target_ty(trimmed).ok_or_else(|| {
-            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(trimmed) }
+        self.alias_target(alias_name, trimmed)
+    }
+
+    // A previous successful definition must never satisfy its own replacement.
+    fn alias_target(&self, alias: &str, target: &str) -> Result<ComptimeType, ComptimeTypeError> {
+        if !alias.is_empty() && alias == target {
+            return Err(ComptimeTypeError::AliasCycle { name: TextHead::of(alias) });
+        }
+        self.lookup_target_ty(target).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target) }
+        })
+    }
+
+    // Each supported constructor has one type operand. Follow that spine before
+    // consulting completed aliases, even when a previous revision populated them.
+    // ZIR siblings share a namespace here. Never follow an ident into another impl.
+    fn guard_alias_chain(
+        &self,
+        view: ZirView<'_>,
+        mut item: ItemIdx,
+    ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+        let parent = view.item_parent.get(crate::u32_to_usize(item.0));
+        let mut active = blaze_own::FixedVec::<ItemIdx, { blaze_comptime::MAX_CYCLE_DEPTH }>::new();
+        BrandedAlloc::scope(alloc, |cx| {
+            while let Some((name, rhs)) = extract_type_alias_rhs(view, item) {
+                if active.as_slice().contains(&item) {
+                    return Err(ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
+                }
+                active.push(item).map_err(|full| TypeSynthesisError::DepthLimitExceeded {
+                    max_depth: full.cap,
+                })?;
+                let mut clean = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+                strip_rust_comments(cx, rhs, &mut clean)?;
+                let expr = core::str::from_utf8(clean.as_slice()).map_err(|e| ComptimeTypeError::InvalidUtf8 {
+                    expr: TextHead::of(rhs), valid_up_to: e.valid_up_to(), error_len: e.error_len(),
+                })?;
+                let target = alias_operand(cx, expr)?;
+                if target == name {
+                    return Err(ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
+                }
+                if self.arena.source_struct_by_name(target).is_some() {
+                    break;
+                }
+                let Some((index, _)) = view.item_kind.iter().enumerate().find(|&(i, &kind)| {
+                    ItemKind::from_byte(kind) == Some(ItemKind::Type)
+                        && view.item_parent.get(i) == parent
+                        && view.item_name_text(i) == target
+                }) else { break };
+                item = ItemIdx(u32::try_from(index).or(Err(ComptimeTypeError::ZirRegistrationFailed))?);
+            }
+            Ok(())
         })
     }
 
@@ -1510,11 +1542,7 @@ impl ComptimeTypeResolver {
                 return Ok(false);
             };
             let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
-            normalize_path_head(cx, head, &mut compact_head)?;
-            let norm_head = core::str::from_utf8(compact_head.as_slice())
-                .map_err(|e| ComptimeTypeError::InvalidUtf8 {
-                expr: TextHead::of(head), valid_up_to: e.valid_up_to(), error_len: e.error_len(),
-            })?;
+            let norm_head = normalize_path_head(cx, head, &mut compact_head)?;
             let short = canonical_builtin_head(norm_head);
             Ok(parse_builtin_head(short).is_some() || self.lookup_registered_fn(norm_head).is_some())
         })
@@ -1531,6 +1559,7 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(view.edition, view.extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
+        self.guard_alias_chain(view, alias_item)?;
         let Some((alias_name, rhs)) = extract_type_alias_rhs(view, alias_item) else {
             return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
         };
@@ -1554,6 +1583,7 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(view.edition, view.extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
+        self.guard_alias_chain(view, alias_item)?;
         if let Some(call) = extract_comptime_type_alias(view, alias_item) {
             let short = canonical_builtin_head(call.fn_name);
             let is_simple_single_arg = parse_builtin_head(short).is_none()
@@ -1821,18 +1851,20 @@ fn strip_rust_comments<'id>(
 
 /// Normalizes optional whitespace around `::` in a type constructor path head
 /// (`blaze :: comptime :: Partial` -> `blaze::comptime::Partial`).
-fn normalize_path_head<'id>(
+fn normalize_path_head<'id, 'out>(
     cx: &BrandedAlloc<'id, Alloc<'_>>,
     head: &str,
-    out: &mut BrandedVecIdx<'id, u8, usize>,
-) -> Result<(), ComptimeTypeError> {
+    out: &'out mut BrandedVecIdx<'id, u8, usize>,
+) -> Result<&'out str, ComptimeTypeError> {
     for (idx, seg) in head.split("::").enumerate() {
         if idx > 0 {
             out.try_extend_from_slice(cx, b"::")?;
         }
         out.try_extend_from_slice(cx, seg.trim().as_bytes())?;
     }
-    Ok(())
+    core::str::from_utf8(out.as_slice()).map_err(|e| ComptimeTypeError::InvalidUtf8 {
+        expr: TextHead::of(head), valid_up_to: e.valid_up_to(), error_len: e.error_len(),
+    })
 }
 
 /// Returns `true` when `head` is a syntactically valid Rust path head (supports `::`, optional
@@ -2094,6 +2126,34 @@ fn split_top_level_commas<'a, 'id>(
     Ok(())
 }
 
+/// Strip applications and projections without evaluating or publishing any of them.
+fn alias_operand<'a, 'id>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+    expr: &'a str,
+) -> Result<&'a str, ComptimeTypeError> {
+    let mut target = expr.trim();
+    for _ in 0..=MAX_TYPE_EXPR_DEPTH {
+        if let Some((base, _)) = split_indexed_access(target) {
+            target = base.trim();
+        } else if let Some((head, inner)) = split_type_app(target) {
+            let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+            split_top_level_commas(cx, inner, &mut args)?;
+            let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+            let norm_head = normalize_path_head(cx, head, &mut compact_head)?;
+            let borrowed = matches!(parse_builtin_head(canonical_builtin_head(norm_head)),
+                Some(BuiltinHead::Borrowed | BuiltinHead::BorrowedExcept));
+            target = match args.as_slice() {
+                [lt, ty, ..] if borrowed && lt.starts_with('\'') => ty.trim(),
+                [ty, ..] => ty.trim(),
+                [] => return Ok(target),
+            };
+        } else {
+            return Ok(target);
+        }
+    }
+    Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_TYPE_EXPR_DEPTH }.into())
+}
+
 /// Split the optional lifetime and target while requiring at least one key argument.
 fn borrowed_except_args<'a, 'b>(
     args: &'b [&'a str],
@@ -2286,6 +2346,54 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn direct_cycle_cannot_read_an_older_alias_binding() {
+        let alloc = test_alloc();
+        let ext = Extensions::ALL_BLAZE;
+        let edition = Edition::Edition2024;
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            let flag = resolver.arena.prim(PrimType::Bool).unwrap();
+            let source = resolver.arena.register_source_struct(
+                "Source", TypeKey::of_named("Source"), StructRepr::Rust,
+                &[FieldDesc::pub_field("flag", flag)],
+            ).unwrap();
+            resolver.register_alias("A", source).unwrap();
+            let file = lower_file(b"type A = Partial(A);", edition, ext).unwrap();
+            let cycle = ComptimeTypeError::AliasCycle { name: TextHead::of("A") };
+            assert_eq!(resolver.resolve_type_alias(file.view(), ItemIdx(0)).unwrap_err(), cycle);
+            assert_eq!(resolver.eval_type_expr("A", "Required<Partial<A>>", edition, ext).unwrap_err(), cycle);
+            assert_eq!(resolver.lookup_target_ty("A"), Some(source));
+            let valid = resolver.eval_type_expr("A", "Partial<Source>", edition, ext).unwrap();
+            assert!(matches!(&valid, ResolvedComptimeType::Struct(s) if !s.cache_hit));
+            valid.drop_with(alloc);
+            file.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn mutual_alias_cycles_fail_before_any_synthesis() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            for src in [
+                b"type A = B; type B = A;".as_slice(),
+                b"type A = Partial<B>; type B = Required</* target */ A>;",
+                b"type A = bstd :: ownership :: Borrowed<'static, B>; type B = Partial<A>;",
+            ] {
+                let file = lower_file(src, Edition::Edition2024, Extensions::ALL_BLAZE).unwrap();
+                for (item, name) in [(ItemIdx(0), "A"), (ItemIdx(1), "B")] {
+                    let error = resolver.resolve_type_expr_alias(file.view(), item).unwrap_err();
+                    assert_eq!(error, ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
+                    assert!(resolver.lookup_target_ty(name).is_none());
+                }
+                file.drop_with(alloc);
+            }
+        }
     }
 
     struct Branch;

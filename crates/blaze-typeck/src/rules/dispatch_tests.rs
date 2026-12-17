@@ -6,7 +6,7 @@ use crate::ids::{Edition, ExprId, IntTy, ItemKey, LangItem, Mutbl, Name, PatId, 
 use crate::portable::{PTy, PNode};
 use crate::{ActiveLintMask, InferCtx, Needs, Outcome, TypedLintFinding, check_with_typed_lints};
 
-use super::dispatch::{METHOD_NAMES, Node, method_tag, visit};
+use super::dispatch::{METHODS, Node, method_tag, visit};
 
 fn pointer_comparison_case(lint: &'static str, make: impl Fn(&mut Fx, bool) -> PTy) {
     for positive in [false, true] {
@@ -119,9 +119,10 @@ fn pair_with_text(
         let mut ranges = view.expr_ranges.to_vec();
         let mut source = std::string::String::new();
         for (expr, text) in text {
-            let start = source.len() as u32;
+            let start = u32::try_from(source.len()).expect("fixture start fits a source range");
             source.push_str(text);
-            ranges[expr.ix()] = Range { start, end: source.len() as u32 };
+            let end = u32::try_from(source.len()).expect("fixture end fits a source range");
+            ranges[expr.ix()] = Range { start, end };
         }
         view.expr_ranges = &ranges;
         let source = (!source.is_empty()).then_some(source.as_str());
@@ -584,10 +585,10 @@ fn match_bool() {
 
 #[test]
 fn method_hash_matches_linear_search() {
-    for &spelling in METHOD_NAMES.iter().chain(&["", "Clone", "clone_", "unknown", "iter_mut"]) {
-        let name = Name::of(spelling);
-        let linear = METHOD_NAMES.iter().position(|&candidate| candidate == spelling);
-        assert_eq!(method_tag(name).map(|tag| tag as usize), linear, "{spelling:?}");
+    let spellings = METHODS.iter().map(|&(_, spelling)| spelling);
+    for spelling in spellings.chain(["", "Clone", "clone_", "unknown", "iter_mut"]) {
+        let linear = METHODS.iter().find_map(|&(tag, candidate)| (candidate == spelling).then_some(tag));
+        assert_eq!(method_tag(Name::of(spelling)), linear, "{spelling:?}");
     }
 }
 

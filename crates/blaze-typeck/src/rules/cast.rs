@@ -264,7 +264,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
+    use core::fmt::Write;
 
     use super::{DiagCode, LangItem, Mutbl, PTy};
     use crate::body::Expr;
@@ -277,32 +277,34 @@ mod tests {
 
     // Give each cast its own argument. Compare diagnostic locations too, so an extra
     // rejection of a valid cast cannot cancel a missed rejection in the same body.
-    fn check(mut fx: Fx, cases: &[(PTy, PTy, bool)]) {
-        let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    fn check<const N: usize>(mut fx: Fx, cases: &[(PTy, PTy, bool); N]) {
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
         fx.lang(LangItem::Sized, sized);
         let unit = fx.unit();
-        let inputs: Vec<PTy> = cases.iter().map(|&(src, _, _)| src).collect();
-        let owner = fx.func("casts", 4, &inputs, unit, Vec::new());
+        let inputs = cases.map(|(src, _, _)| src);
+        let owner = fx.func("casts", 4, &inputs, unit, [].into());
         fx.unsized_fn_param(owner, 1);
         fx.unsized_fn_param(owner, 2);
         fx.finish();
         let mut b = Bb::new();
-        let mut stmts = Vec::new();
-        let mut expected = Vec::new();
-        for (i, &(_, dst, valid)) in cases.iter().enumerate() {
-            let param = b.param(&std::format!("x{i}"));
+        let casts: [_; N] = core::array::from_fn(|index| {
+            let (_, dst, valid) = cases[index];
+            let mut name = blaze_own::FixedString::<24>::new();
+            write!(name, "x{index}").expect("cast parameter name");
+            let param = b.param(&name);
             let operand = b.local(param);
             let ty = b.t.copy_from(fx.t.view(), dst, None).expect("cast target");
             let cast = b.e(Expr::Cast { operand, ty });
-            stmts.push(b.semi(cast));
-            if !valid {
-                expected.push((DiagCode::InvalidCast, cast.0));
-            }
-        }
+            (b.semi(cast), (!valid).then_some((DiagCode::InvalidCast, cast.0)))
+        });
+        let stmts = casts.map(|(stmt, _)| stmt);
         let root = b.block(&stmts, None);
         let (checked, _) = check_body_by(&fx, &b, owner, root, Plant::None, InferPlant::None, false);
-        let got: Vec<_> = checked.diags.iter().map(|d| (d.code, d.at.start)).collect();
-        assert_eq!(got, expected);
+        let mut got = checked.diags.iter().map(|d| (d.code, d.at.start));
+        for expected in casts.into_iter().filter_map(|(_, diag)| diag) {
+            assert_eq!(got.next(), Some(expected));
+        }
+        assert_eq!(got.next(), None);
     }
 
     #[test]
@@ -344,7 +346,7 @@ mod tests {
         let array = fx.array(byte, 4);
         let array_ptr = fx.ty(PNode::Ptr(Mutbl::Not, array));
         let object = |fx: &mut Fx, name: &str| {
-            let tr = fx.tr(name, 1, Vec::new(), &[]);
+            let tr = fx.tr(name, 1, [].into(), &[]);
             let pred = fx.ty(PNode::ExTrait(tr, List::EMPTY));
             fx.t.dynamic(&[pred]).expect("dyn trait")
         };

@@ -476,10 +476,13 @@ mod tests {
 
     /// An unread names its item and its cause.
     #[test]
-    fn unread_names_the_item() {
+    fn unread_names_the_item() -> core::fmt::Result {
+        use core::fmt::Write;
         let u = RegionsUnread { item: ItemKey(0xab), why: UnreadWhy::RecordForm { found: 21 } };
-        let text = std::format!("{u}");
+        let mut text = blaze_own::FixedString::<256>::new();
+        write!(text, "{u}")?;
         assert!(text.contains("0x000000000000000000000000000000ab"), "{text}");
         assert!(text.contains("form 21"), "{text}");
+        Ok(())
     }
 }

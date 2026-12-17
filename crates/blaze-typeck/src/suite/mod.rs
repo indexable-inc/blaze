@@ -375,7 +375,7 @@ fn differences(fx: &Fx, b: &Bb, c: &Checked<'_>, want: &Want<'_>) -> Vec<String>
     let mut out = Vec::new();
     let types = c.types.view();
     for i in 0..b.exprs.len() {
-        let e = ExprId(i as u32);
+        let e = ExprId(crate::fixture::ordinal(i));
         let got = show(fx, types, c.expr_ty[i]);
         match want.exprs.iter().find(|(x, _)| *x == e) {
             Some((_, w)) if *w == got => {}
@@ -384,7 +384,7 @@ fn differences(fx: &Fx, b: &Bb, c: &Checked<'_>, want: &Want<'_>) -> Vec<String>
         }
     }
     for &(p, w) in want.pats {
-        let got = show(fx, types, c.local_ty[p.0 as usize]);
+        let got = show(fx, types, c.local_ty[p.ix()]);
         if got != w {
             out.push(format!("binding {}: want {w}, got {got}", p.0));
         }

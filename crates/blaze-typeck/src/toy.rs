@@ -9,7 +9,7 @@ use crate::error::CheckError;
 use crate::ids::{ItemKey, LangItem, List, Name, PathIdx, ScopeId};
 use crate::portable::{PNode, PTy, PTys, PortableTys};
 use crate::world::{
-    Adt, AdtKind, AssocItem, CtorKind, Def, Fetch, Field, FnSig, Hidden, ImplHeader, Missing, PClause, PathRes,
+    Adt, AdtKind, AssocItem, CtorKind, Def, Fetch, Field, FnSig, Hidden, ImplHeader, Missing, PathRes,
     Predicates, Question, Seal, Shape, TypeAttrs, Variant, World,
 };
 
@@ -178,7 +178,7 @@ impl World for ToyWorld {
 
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
         self.held(Question::Predicates(item))?;
-        Ok(Predicates { clauses: &[] as &[PClause], types: PTys::EMPTY, regions: None })
+        Ok(Predicates { clauses: &[], types: PTys::EMPTY, regions: None })
     }
 
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {

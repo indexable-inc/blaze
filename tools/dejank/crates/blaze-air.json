@@ -6,6 +6,17 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H483",
+      "severity": "P1",
+      "summary": "Expand all ten internal macros without changing the AIR API or record format.",
+      "mechanism": "Spell out eight ID codecs, 18 tagged enums, ten wire structs, the Stage A body and record, LIR metadata and opcode decoding. Preserve 145 wire tags, 11 body columns, 26 LIR columns, 54 opcode positions, record versions and per-column teardown.",
+      "files": [
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/record.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H281",
       "severity": "P1",
       "summary": "Bind the order verification bitmap to its scratch allocator.",
@@ -61,6 +72,13 @@
     "H307 limits record size, nesting and cumulative validation work. Static review only.",
     "H374 keeps declaration order and rejects conflicting results for one call key. Source review only.",
     "H420 static audit found no stored-allocator Vec, String or Box in lib.rs, record.rs or comptime_type.rs. AIR columns and nominal tables already use cap containers. No public signatures changed. PortableTys::{push,push_list,push_const} use fallible growth and poison verification on refusal. blaze-build/src/body_lower/types.rs consumes the existing handles and ranges.",
-    "H420 external callers block two changes. VerifiedLowering::with_tys still panics on scratch allocation failure because blaze-build/src/lower_lir.rs expects the callback result directly. encode_air_record and its LirMetaRecord::write helper use infallible blaze-format Writer operations. blaze-ladder/src/front2/borrows.rs and blaze-cli/src/engine_body_record.rs expect a buffer. Direct unwrap, expect and unchecked indexing sites are in tests."
+    "H420 external callers block two changes. VerifiedLowering::with_tys still panics on scratch allocation failure because blaze-build/src/lower_lir.rs expects the callback result directly. encode_air_record and its LirMetaRecord::write helper use infallible blaze-format Writer operations. blaze-ladder/src/front2/borrows.rs and blaze-cli/src/engine_body_record.rs expect a buffer. Direct unwrap, expect and unchecked indexing sites are in tests.",
+    "H483 The shared record and field macros are invocations. The expansion preserves the existing production allocation failure behavior.",
+    "H483 PR #4314 static audit found no caller or ownership defect. VerifiedLowering::with_tys still borrows owned types or guards all three copied columns for blaze-build. The record writer still returns the buffer expected by blaze-ladder and blaze-cli. Existing allocation failure behavior is unchanged. No build or test ran."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "VerifiedLowering::with_tys panics if scratch allocation fails while copying wire columns. Propagating failure requires updating blaze-build/src/lower_lir.rs.",
+    "encode_air_record and LirMetaRecord::write use infallible Writer operations. Returning allocation errors requires coordinated changes in blaze-ladder and blaze-cli."
   ]
 }

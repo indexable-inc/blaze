@@ -47,7 +47,7 @@ fn case(field: &str) -> (Vec<Finding>, ExprId, std::string::String) {
     let s = b.let_(x, None, e);
     let root = b.block(&[s], None);
     let c = check_body(&fx, &b, f, root, Plant::None, InferPlant::None);
-    let shown = show(&fx, c.types.view(), c.expr_ty[e.0 as usize]);
+    let shown = show(&fx, c.types.view(), c.expr_ty[e.ix()]);
     (c.diags.iter().map(|d| (d.code, d.node, d.name)).collect(), e, shown)
 }
 
@@ -287,7 +287,7 @@ fn inherent_path_case(hide_u8: bool, hide_u16: bool, hide_u32: bool) -> (Vec<Fin
     let arg = b.local(v);
     let call = b.call(callee, &[arg]);
     let c = check_body(&fx, &b, f, call, Plant::None, InferPlant::None);
-    let shown = show(&fx, c.types.view(), c.expr_ty[call.0 as usize]);
+    let shown = show(&fx, c.types.view(), c.expr_ty[call.ix()]);
     (c.diags.iter().map(|d| (d.code, d.node, d.name)).collect(), shown)
 }
 

@@ -70,7 +70,7 @@ fn case(first: &str, second: &str, plant: Plant) -> Got {
         diags: c.diags.iter().map(|d| (d.code, d.at.start)).collect(),
         first: adjusts(&fx, &c, a0),
         second: adjusts(&fx, &c, a1),
-        f: show(&fx, c.types.view(), c.local_ty[f.0 as usize]),
+        f: show(&fx, c.types.view(), c.local_ty[f.ix()]),
     }
 }
 

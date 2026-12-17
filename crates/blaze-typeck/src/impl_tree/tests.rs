@@ -157,7 +157,7 @@ fn identical_impl_keys_with_changed_headers_do_not_reuse_a_tree() -> Result<(), 
         let args = cx.mk_list(&[ty])?;
         let mut out = crate::scratch_vec(alloc);
         cx.prefilter_impls(tr, Shape::Slice, bucket, args, &mut reads, &mut out)?;
-        assert_eq!(&out[..], &[ids[chosen as usize]]);
+        assert_eq!(&out[..], &[ids[usize::try_from(chosen).expect("chosen fixture row")]]);
         let direct = reads.finish(alloc).0;
         assert!(direct.holds(&Question::ImplHeader(ids[0])));
         facts = cx.into_facts();
@@ -205,20 +205,20 @@ fn sparse_probes_visit_only_matching_rows_in_source_order() -> Result<(), crate:
                     // The first deep byte collides on every row.
                     prefilter::write_deep_bytes(&mut fp, Some(u64::from(i % 251) << 16));
                 } else {
-                    fp[4] = 1 + (i % 251) as u8;
+                    fp[4] = 1 + u8::try_from(i % 251).expect("byte remainder");
                     // A sparse deep lane must not hide the selective shallow one.
                     if i < 16 {
                         prefilter::write_deep_bytes(&mut fp, Some(u64::from(i)));
                     }
                 }
                 // Same branch, different trait arguments.
-                fp[8] = 1 + (i % 2) as u8;
+                fp[8] = 1 + u8::try_from(i % 2).expect("byte remainder");
             }
             fps.push(fp);
         }
         let mut bytes = Vec::new_in(alloc);
         let stride = prefilter::columns_of(&fps, &mut bytes);
-        let columns = Columns { bytes: &bytes, stride, len: fps.len() as u32 };
+        let columns = Columns { bytes: &bytes, stride, len: crate::table_index(fps.len())? };
         let tree = super::ImplTree::compile(columns, alloc)?;
         for &goal in &fps[..16] {
             if goal[0] != 0 {

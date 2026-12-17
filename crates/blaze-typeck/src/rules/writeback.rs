@@ -496,8 +496,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(self.expr_buckets.closure_ordinal(e))
     }
 
-    /// Marks every node in `0..=top` reachable from `top` and returns `Some(reached)` iff at
-    /// least one `PNode::Future` is reachable.
+    /// Marks reachable nodes in the caller's bitmap, stopping at each `PNode::Future`
+    /// that will be replaced. Returns whether any such node was found.
     #[inline(never)]
     fn mark_reachable_futures(&self, out: &PortableTys<'a>, top: usize, reached: &mut [bool]) -> Result<bool, CheckError> {
         if let Some(slot) = reached.get_mut(top) {
