@@ -155,17 +155,10 @@ pub(super) const fn enabled(mask: u128, rule: Rule) -> bool {
 }
 
 macro_rules! tags {
-    ($node:ident, $tag:ident, $count:ident, $table:ident; $($kind:ident [$($shape:tt)*] => $mask:expr),+ $(,)?) => {
-        #[derive(Clone, Copy)]
-        #[repr(u8)]
-        enum $tag { $($kind),+ }
-        const $count: usize = [$(stringify!($kind)),+].len();
-        const $table: [u128; $count] = [$($mask),+];
-        impl $tag {
-            #[inline]
-            const fn index(node: $node) -> usize {
-                match node { $($node::$kind $($shape)* => Self::$kind as usize),+ }
-            }
+    ($node:ident, $select:ident; $($kind:ident [$($shape:tt)*] => $mask:expr),+ $(,)?) => {
+        #[inline]
+        const fn $select(node: $node) -> u128 {
+            match node { $($node::$kind $($shape)* => $mask),+ }
         }
     };
 }
@@ -197,7 +190,7 @@ const WAVE2_CALL_RULES: u128 = SizeOfInElementCount.bit() | UnsoundCollectionTra
     | ForgettingReferences.bit() | ForgettingCopyTypes.bit() | DroppingReferences.bit() | DroppingCopyTypes.bit();
 const WAVE2_NEIGHBOR_RULES: u128 = ReadLineWithoutTrim.bit() | CharIndicesAsByteIndices.bit() | IfLetMutex.bit();
 
-tags!(Expr, ExprTag, EXPR_TAG_COUNT, EXPR_DISPATCH_MASK;
+tags!(Expr, expr_mask;
     Missing [] => 0, Lit [(..)] => 0, Local [(..)] => LOCAL_RULES,
     Path [(..)] => 0, Paren [(..)] => 0,
     Block [{ .. }] => BLOCK_RULES,
@@ -223,21 +216,21 @@ tags!(Expr, ExprTag, EXPR_TAG_COUNT, EXPR_DISPATCH_MASK;
     RawRef [{ .. }] => 0, OutRef [{ .. }] => 0, ConstBlock [{ .. }] => BLOCK_RULES, Asm [{ .. }] => 0,
 );
 
-tags!(Pat, PatTag, PAT_TAG_COUNT, PAT_DISPATCH_MASK;
+tags!(Pat, pat_mask;
     Missing [] => 0, Wild [] => 0, Bind [{ .. }] => UnusedVariables.bit(), Tuple [{ .. }] => 0,
     Ref [{ .. }] => 0, Lit [(..)] => 0, NegLit [(..)] => 0, Path [(..)] => 0, TupleStruct [{ .. }] => 0,
     Struct [{ .. }] => 0, Record [{ .. }] => 0, Or [{ .. }] => UnusedVariables.bit(),
     Slice [{ .. }] => 0, Range [{ .. }] => 0, Regex [{ .. }] => 0,
 );
 
-tags!(Stmt, StmtTag, STMT_TAG_COUNT, STMT_DISPATCH_MASK;
+tags!(Stmt, stmt_mask;
     Let [{ .. }] => RedundantLocals.bit() | LetUnderscoreLock.bit(),
     Expr [{ .. }] => PathStatements.bit() | UnusedResults.bit() | UnusedIoAmount.bit(),
     Item [] => 0,
 );
 
 // `Def` is the item-head vocabulary visible to this crate. Body lints have no head handlers.
-tags!(Def, ItemTag, ITEM_TAG_COUNT, ITEM_DISPATCH_MASK;
+tags!(Def, item_mask;
     Fn [(..)] => 0, Const [(..)] => 0, Static [(..)] => 0, Ctor [{ .. }] => 0, Adt [(..)] => 0,
     Trait [(..)] => 0, TyParam [(..)] => 0, Prim [(..)] => 0, SelfTy [] => 0, Alias [(..)] => 0,
 );
@@ -245,7 +238,7 @@ tags!(Def, ItemTag, ITEM_TAG_COUNT, ITEM_DISPATCH_MASK;
 impl ActiveLintMask {
     /// Whether this pass has work for a resolved item head.
     pub const fn dispatches_item(self, head: Def) -> bool {
-        ITEM_DISPATCH_MASK[ItemTag::index(head)] & self.0 != 0
+        item_mask(head) & self.0 != 0
     }
 }
 
@@ -258,7 +251,11 @@ macro_rules! methods {
         pub(super) const METHOD_NAMES: [&str; METHOD_TAG_COUNT] = [$($name),+];
         const METHOD_IDS: [u64; METHOD_TAG_COUNT] = [$(Name::of($name).0),+];
         const METHOD_TAGS: [MethodTag; METHOD_TAG_COUNT] = [$(MethodTag::$tag),+];
-        const METHOD_DISPATCH_MASK: [u128; METHOD_TAG_COUNT] = [$($mask),+];
+        impl MethodTag {
+            const fn mask(self) -> u128 {
+                match self { $(Self::$tag => $mask),+ }
+            }
+        }
     };
 }
 
@@ -298,16 +295,24 @@ const METHOD_NAME_PHF: (u64, [u8; 256]) = {
         assert!(attempt < 65536, "method names must admit a collision-free hash");
         let multiplier = attempt.wrapping_mul(0x9e3779b97f4a7c15) | 1;
         let mut slots = [0; 256];
-        let mut i = 0;
-        while i < METHOD_TAG_COUNT {
-            let slot = method_slot(METHOD_IDS[i], multiplier);
-            if slots[slot] != 0 {
+        // Each occupied slot stores the one-based method index.
+        let mut i = 0u8;
+        let mut ids: &[u64] = &METHOD_IDS;
+        while let Some((&id, rest)) = ids.split_first() {
+            let slot = method_slot(id, multiplier);
+            if slot >= slots.len() {
                 break;
             }
-            slots[slot] = (i + 1) as u8;
+            let (_, tail) = slots.split_at_mut(slot);
+            let Some(entry) = tail.first_mut() else { break };
+            if *entry != 0 {
+                break;
+            }
             i += 1;
+            *entry = i;
+            ids = rest;
         }
-        if i == METHOD_TAG_COUNT {
+        if ids.is_empty() {
             break (multiplier, slots);
         }
         attempt += 1;
@@ -316,9 +321,9 @@ const METHOD_NAME_PHF: (u64, [u8; 256]) = {
 
 #[inline]
 pub(super) fn method_tag(name: Name) -> Option<MethodTag> {
-    let index = METHOD_NAME_PHF.1[method_slot(name.0, METHOD_NAME_PHF.0)];
+    let index = METHOD_NAME_PHF.1.get(method_slot(name.0, METHOD_NAME_PHF.0))?;
     let i = usize::from(index.checked_sub(1)?);
-    (METHOD_IDS[i] == name.0).then_some(METHOD_TAGS[i])
+    (*METHOD_IDS.get(i)? == name.0).then_some(*METHOD_TAGS.get(i)?)
 }
 
 pub(crate) struct LintRun<'s, 'a> {
@@ -344,26 +349,26 @@ pub(super) fn visit<E>(
     if active.is_empty() {
         return Ok(());
     }
-    for (i, &expr) in body.exprs.iter().enumerate() {
-        let node = Node::Expr(ExprId(i as u32), expr);
+    for (i, &expr) in (0..=u32::MAX).zip(body.exprs.iter()) {
+        let node = Node::Expr(ExprId(i), expr);
         observe(node);
-        let mask = EXPR_DISPATCH_MASK[ExprTag::index(expr)] & active.0;
+        let mask = expr_mask(expr) & active.0;
         if mask != 0 {
             dispatch(node, mask)?;
         }
     }
-    for (i, &pat) in body.pats.iter().enumerate() {
-        let node = Node::Pat(PatId(i as u32), pat);
+    for (i, &pat) in (0..=u32::MAX).zip(body.pats.iter()) {
+        let node = Node::Pat(PatId(i), pat);
         observe(node);
-        let mask = PAT_DISPATCH_MASK[PatTag::index(pat)] & active.0;
+        let mask = pat_mask(pat) & active.0;
         if mask != 0 {
             dispatch(node, mask)?;
         }
     }
-    for (i, &stmt) in body.stmts.iter().enumerate() {
-        let node = Node::Stmt(StmtId(i as u32), stmt);
+    for (i, &stmt) in (0..=u32::MAX).zip(body.stmts.iter()) {
+        let node = Node::Stmt(StmtId(i), stmt);
         observe(node);
-        let mask = STMT_DISPATCH_MASK[StmtTag::index(stmt)] & active.0;
+        let mask = stmt_mask(stmt) & active.0;
         if mask != 0 {
             dispatch(node, mask)?;
         }
@@ -379,6 +384,10 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
         return Ok(());
     }
     let body = machine.body;
+    // visit() pairs each column with representable item-relative identifiers.
+    if body.exprs.len().max(body.pats.len()).max(body.stmts.len()) > u32::MAX as usize {
+        return Err(CheckError::Limit(Limit::Table).into());
+    }
     let alloc = machine.alloc;
     let mut pass = Pass {
         machine,
@@ -428,8 +437,8 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     visit(body, lints.active, |_| {}, |node, mask| pass.dispatch(node, mask))?;
     // Blocks can precede their children in the columns. Their whole-body use counts are
     // available once the expression walk finishes.
-    for i in 0..pass.pending_blocks.len() {
-        let (stmts, tail, mask) = pass.pending_blocks[i];
+    let blocks = core::mem::replace(&mut pass.pending_blocks, Vec::new_in(alloc));
+    for (stmts, tail, mask) in blocks {
         pass.lint_local_block(stmts, tail, mask)?;
     }
     // Alternate arms may store one binding more than once. The lowering resolves uses to one
@@ -454,7 +463,7 @@ impl LintRow {
         if index >= u32::MAX as usize {
             return Err(CheckError::Limit(Limit::Table));
         }
-        Ok(Self(index as u32))
+        Ok(Self(u32::try_from(index).map_err(|_| CheckError::Limit(Limit::Table))?))
     }
 
     fn get<T>(self, rows: &[T]) -> Option<&T> {
@@ -505,12 +514,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             Node::Expr(_, Expr::Local(p)) => {
                 if let Some(used) = self.used.get_mut(p.ix()) {
-                    *used += 1;
+                    *used = used.saturating_add(1);
                 }
             }
             Node::Expr(e, Expr::MethodCall { receiver, name, .. }) => {
                 if let Some(tag) = method_tag(name) {
-                    let methods = METHOD_DISPATCH_MASK[tag as usize] & mask;
+                    let methods = tag.mask() & mask;
                     if methods != 0 {
                         if let Some(callee) = self.callee(e) {
                             self.dispatch_method(e, receiver, callee, tag, methods)?;
@@ -590,20 +599,20 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             (10, text)
         };
         let mut value = 0u128;
-        let mut count = 0;
+        let mut saw_digit = false;
         let mut suffix = "";
         for (i, c) in digits.char_indices() {
             if c == '_' {
                 continue;
             }
             let Some(digit) = c.to_digit(radix) else {
-                suffix = &digits[i..];
+                suffix = digits.get(i..)?;
                 break;
             };
-            count += 1;
+            saw_digit = true;
             value = value.checked_mul(u128::from(radix))?.checked_add(u128::from(digit))?;
         }
-        (count != 0 && matches!(suffix, "" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        (saw_digit && matches!(suffix, "" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
             | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")).then_some(value)
     }
 }

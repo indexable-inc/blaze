@@ -8,7 +8,7 @@ use super::args_inline::TypedFinding;
 use crate::body::{Expr, Pat};
 use crate::columns::UnionPat;
 use crate::diag::At;
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
@@ -25,21 +25,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut pending = Vec::new_in(self.alloc);
         'matches: for (ix, &expr) in body.exprs.iter().enumerate() {
             let Expr::Match { scrutinee, arms } = expr else { continue };
-            let match_expr = ExprId(ix as u32);
+            let match_expr = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
             if body.synthetic_matches.binary_search(&match_expr).is_ok()
                 || errors.contains(&At::Expr(match_expr))
                 || errors.contains(&At::Expr(scrutinee))
             {
                 continue;
             }
-            let Some(&raw) = self.expr_ty.get(scrutinee.ix()) else { continue };
-            let peeled = self.peel_refs_resolved(raw);
+            let &raw = self.expr_ty.get(scrutinee.ix())
+                .ok_or(CheckError::Malformed(crate::Malformed::Expr(scrutinee)))?;
+            let peeled = self.peel_refs_resolved(raw)?;
             let TyView::Adt(key, _) = self.view(peeled) else { continue };
             let arms = body.arm_list(arms)?;
+            let mut remaining = super::match_exhaust::MAX_CELLS;
             for arm in arms {
                 if errors.contains(&At::Expr(arm.body))
                     || arm.guard.is_some_and(|g| errors.contains(&At::Expr(g)))
-                    || self.pat_contains_missing(arm.pat, &mut pending, |p| errors.contains(&At::Pat(p)))?
+                    || self.pat_contains_missing(arm.pat, &mut pending, &mut remaining, |p| errors.contains(&At::Pat(p)))?
                 {
                     continue 'matches;
                 }
@@ -93,7 +95,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn resolved_variant_pats(&self) -> Set<PatId, FixedState, Alloc<'a>> {
         let mut ids = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
         for &(at, def) in self.defs.iter() {
-            if let (At::Pat(id), Def::Ctor { .. }) = (at, def) {
+            if let (At::Pat(id), Def::Ctor { .. } | Def::Const(_)) = (at, def) {
                 ids.insert(id);
             }
         }

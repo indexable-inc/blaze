@@ -28,8 +28,7 @@ pub fn async_ordinal(body: &BodyView<'_>, e: ExprId) -> Option<u32> {
         return None;
     }
     let before = body.exprs.get(..at)?;
-    // A body's expression count fits a `u32` (an `ExprId` is one), so the count does too.
-    Some(before.iter().filter(|x| matches!(x, Expr::AsyncBlock { .. })).count() as u32)
+    before.iter().filter(|x| matches!(x, Expr::AsyncBlock { .. })).try_fold(0u32, |n, _| n.checked_add(1))
 }
 
 /// The ordinal base of an async closure's coroutine (ASYNC.md D-A9): the coroutine an
@@ -52,9 +51,7 @@ pub fn coroutine_ordinal(body: &BodyView<'_>, e: ExprId) -> Option<u32> {
     }
     let Expr::Closure { is_async: true, .. } = expression else { return None };
     let before = body.exprs.get(..at)?;
-    // A body's expression count fits a `u32` (an `ExprId` is one), so the count does too.
-    let n = before.iter().filter(|x| matches!(x, Expr::Closure { .. })).count() as u32;
-    if n >= CLOSURE_BASE { None } else { Some(CLOSURE_BASE + n) }
+    before.iter().filter(|x| matches!(x, Expr::Closure { .. })).try_fold(CLOSURE_BASE, |n, _| n.checked_add(1))
 }
 
 /// The solver's def of coroutine `ordinal` of `owner`: a hash of the identity alone, so two

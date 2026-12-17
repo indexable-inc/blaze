@@ -420,6 +420,9 @@ pub trait TypeCtx {
         ref_traits: [Option<ItemKey>; 4],
     ) -> bool;
 
+    /// Supply the solver with field names for structural row predicates.
+    fn remember_schema(&mut self, schema: RecordSchema, names: &[Name]);
+
     /// Constructs a structural record type carrying an optional owner-scoped `defaults` tag
     /// (0 = anonymous / untagged; ignored by structural equality and unification).
     fn mk_record_with_defaults(&mut self, schema: RecordSchema, defaults: u64, fields: TyList) -> Result<Ty, CheckError> {

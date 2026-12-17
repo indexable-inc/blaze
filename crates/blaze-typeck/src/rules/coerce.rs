@@ -145,7 +145,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // An ordinary deref coercion can reach the target even when unsizing the
         // original pointee fails one of its associated-type equalities.
         if self.commit_if(|m| m.coerce_without_unsizing(a, b, two_phase, cause))?.is_none() {
-            self.errors += 1;
+            self.errors = self.errors.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
             self.diags.push(mismatch);
         }
         Ok(Some(()))
@@ -455,8 +455,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let mut facing_dyn = blaze_hash::HashSet::new_in(self.alloc);
         let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         let mut visited = blaze_hash::HashSet::new_in(self.alloc);
-        for i in 0..self.deferred_dyn_unsizes.len() {
-            let (a, b) = self.deferred_dyn_unsizes[i];
+        let mut i = 0;
+        while let Some(&(a, b)) = self.deferred_dyn_unsizes.get(i) {
+            i += 1;
             work.clear();
             visited.clear();
             let root = (self.ty.shallow_resolve(a), self.ty.shallow_resolve(b));
@@ -679,7 +680,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 return Err(CheckError::Malformed(Malformed::ObjectPreds { node: row.0 }).into());
             };
             let term = self.ty.list_get(args_term, last);
-            let mut args = blaze_own::Vec::with_capacity_in(len as usize, self.alloc);
+            let mut args = blaze_own::Vec::new_in(self.alloc);
             args.push(source);
             for j in 0..last {
                 args.push(self.ty.list_get(args_term, j));
@@ -760,11 +761,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if ma == Mutbl::Not && mb == Mutbl::Mut {
             return Ok(None);
         }
-        let (steps, _limit) = self.autoderef(a, false)?;
-        for (i, step) in steps.iter().enumerate().skip(1) {
+        let (steps, limit) = self.autoderef(a, false)?;
+        for (previous, step) in steps.iter().zip(steps.iter().skip(1)) {
             // Each edge must support the requested loan. In particular &mut &T
             // cannot yield &mut T, and an output place is not initialized for reads.
-            let source = steps[i - 1].ty;
+            let source = previous.ty;
             if step.overloaded {
                 if mb == Mutbl::Mut {
                     let Some(tr) = self.lang(LangItem::DerefMut)? else { return Ok(None) };
@@ -785,6 +786,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 self.adj_scratch.push((AdjustKind::Borrow { mutbl: mb, two_phase, raw: false }, b));
                 return Ok(Some(()));
             }
+        }
+        if limit {
+            return Err(CheckError::Limit(Limit::Steps).into());
         }
         Ok(None)
     }
@@ -818,13 +822,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Coercion into a structural union `b = Union(lb)`:
     /// 1. If `a` is `Union(la)`: exact unification when arities match; otherwise sub-union
     ///    widening (`A | B -> A | B | C`) when every member of `la` unifies with a unique member
-    ///    of `lb` (`AdjustKind::UnionWiden`).
+    ///    of `lb` and distinct source tags keep distinct target tags (`AdjustKind::UnionWiden`).
     /// 2. If `a` is not a union: member injection (`A -> A | B`) when `a` unifies with a unique
     ///    member `v` of `lb` (`AdjustKind::UnionInject { variant: v }`).
     fn coerce_to_union(&mut self, a: Ty, b: Ty, lb: TyList) -> Result<Option<()>, Stop> {
         let nb = self.ty.list_len(lb);
         if let TyView::Union(la) = self.view(a) {
             let na = self.ty.list_len(la);
+            if na > nb {
+                return Ok(None);
+            }
             if na == nb && self.commit_if(|m| m.unify_some(a, b))?.is_some() {
                 return Ok(Some(()));
             }
@@ -840,9 +847,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         break;
                     }
                 }
+                let mut claimed = blaze_hash::HashSet::new_in(m.alloc);
                 for i in 0..na {
                     let ma = m.ty.list_get(la, i);
-                    let candidates = if nominal.len() == nb as usize {
+                    let candidates = if u32::try_from(nominal.len()) == Ok(nb) {
                         if let TyView::Adt(key, _) = m.view(ma) {
                             let Some(&j) = nominal.get(&key) else { return Ok(None) };
                             j..j + 1
@@ -862,6 +870,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         }
                     }
                     let Some(j) = matched else { return Ok(None) };
+                    // Probe even previously claimed tags so ambiguity cannot disappear
+                    // by source order. Inference can make two sources select the same tag.
+                    if !claimed.insert(j) {
+                        return Ok(None);
+                    }
                     let mb = m.ty.list_get(lb, j);
                     if !m.unify(ma, mb)? {
                         return Ok(None);
@@ -912,30 +925,19 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if src_len <= dst_len {
             return Ok(None);
         }
-        let mut pairs: blaze_own::Vec<(Ty, Ty), _> =
-            blaze_own::Vec::with_capacity_in(usize::try_from(dst_len).unwrap_or(0), self.alloc);
         let Some(src_name_len) = self.record_names(src_schema).map(|ns| ns.len()) else { return Ok(None) };
         let Some(dst_name_len) = self.record_names(dst_schema).map(|ns| ns.len()) else { return Ok(None) };
-        if src_name_len != usize::try_from(src_len).unwrap_or(usize::MAX)
-            || dst_name_len != usize::try_from(dst_len).unwrap_or(usize::MAX)
-        {
+        if u32::try_from(src_name_len) != Ok(src_len) || u32::try_from(dst_name_len) != Ok(dst_len) {
             return Ok(None);
         }
-        let mut dst_copy: blaze_own::Vec<crate::ids::Name, _> =
-            blaze_own::Vec::with_capacity_in(dst_name_len, self.alloc);
-        if let Some(dst_names) = self.record_names(dst_schema) {
-            dst_copy.extend_from_slice(dst_names);
-        }
-        for (di, &nm) in dst_copy.iter().enumerate() {
-            let Some(si_u32) = self.record_field_index(src_schema, nm) else {
-                return Ok(None);
-            };
-            let Ok(di_u32) = u32::try_from(di) else { return Ok(None) };
-            pairs.push((self.ty.list_get(src_tys, si_u32), self.ty.list_get(dst_tys, di_u32)));
-        }
         let projected = self.commit_if(|m| -> Result<Option<()>, Stop> {
-            for &(st, dt) in pairs.iter() {
-                if !m.unify(st, dt)? {
+            for di in 0..dst_len {
+                let index = usize::try_from(di).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let Some(&name) = m.record_names(dst_schema).and_then(|names| names.get(index)) else {
+                    return Ok(None);
+                };
+                let Some(si) = m.record_field_index(src_schema, name) else { return Ok(None) };
+                if si >= src_len || !m.unify(m.ty.list_get(src_tys, si), m.ty.list_get(dst_tys, di))? {
                     return Ok(None);
                 }
             }

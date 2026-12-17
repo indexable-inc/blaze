@@ -13,11 +13,10 @@
 //! initializer coercible to the declared type, then the pattern against it, then the `else`
 //! block, which must be `!`; the divergence of the `else` is dropped.
 //!
-//! Omitted for now: a `let` whose pattern has a top-level `ref` binding checks the initializer
-//! by equality rather than coercion in rustc (`check_decl_initializer`'s `ref_bindings`); here
-//! it is always a coercion.
+//! A top-level `ref` binding borrows the initializer's place, so it requires equality
+//! (`check_decl_initializer`'s `ref_bindings`).
 
-use crate::body::Stmt;
+use crate::body::{BindAnn, Pat, Stmt};
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
 use crate::ids::{ExprId, List, StmtId};
@@ -39,7 +38,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             f.state = 1;
         }
         if f.state == 1 {
-            if let Some(&s) = list.get(f.b as usize) {
+            if let Some(&s) = list.get(blaze_own::blaze_int::idx(f.b)) {
                 f.b += 1;
                 self.resume(f, 1)?;
                 self.push_stmt(s)?;
@@ -124,7 +123,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             };
             if let Some(init) = init {
                 self.resume(*f, 1)?;
-                self.push_coercible(init, f.t)?;
+                if matches!(self.body.pat(pat)?, Pat::Bind { ann: BindAnn { by_ref: Some(_), .. }, .. }) {
+                    self.push_has_type(init, f.t)?;
+                } else {
+                    self.push_coercible(init, f.t)?;
+                }
                 return Ok(false);
             }
             f.state = 1;

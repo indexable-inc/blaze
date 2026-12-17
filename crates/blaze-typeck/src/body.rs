@@ -744,7 +744,7 @@ impl<'b> BodyView<'b> {
     /// The cost mark of loop `e` ([`BodyView::loop_marks`]), or [`LoopCost::Normal`] when unmarked.
     pub(crate) fn loop_cost(&self, e: ExprId) -> LoopCost {
         match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
-            Ok(i) => self.loop_marks[i].1,
+            Ok(i) => self.loop_marks.get(i).map_or(LoopCost::Normal, |row| row.1),
             Err(_) => LoopCost::Normal,
         }
     }
@@ -784,7 +784,7 @@ impl<'b> BodyView<'b> {
     pub fn pat_regions_of(&self, p: PatId) -> &'b [(PatId, Name)] {
         let lo = self.pat_regions.partition_point(|&(x, _)| x < p);
         let hi = self.pat_regions.partition_point(|&(x, _)| x <= p);
-        &self.pat_regions[lo..hi]
+        self.pat_regions.get(lo..hi).unwrap_or_default()
     }
 
     /// Explicit `T in r` region tags recorded for expression `e`.
@@ -792,7 +792,7 @@ impl<'b> BodyView<'b> {
     pub fn expr_regions_of(&self, e: ExprId) -> &'b [(ExprId, Name)] {
         let lo = self.expr_regions.partition_point(|&(x, _)| x < e);
         let hi = self.expr_regions.partition_point(|&(x, _)| x <= e);
-        &self.expr_regions[lo..hi]
+        self.expr_regions.get(lo..hi).unwrap_or_default()
     }
 
     /// The edition the expression `e`'s first word was written in ([`BodyView::expr_editions`]):

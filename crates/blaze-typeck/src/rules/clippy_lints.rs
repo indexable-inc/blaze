@@ -2,7 +2,7 @@
 
 use crate::body::{BinOp, Expr, Lit, Pat, Stmt, StructBase, UnOp};
 use crate::columns::AdjustKind;
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, UintTy};
 use crate::ty::{TyView, TypeCtx};
 use crate::world::{AdtKind, Def, Shape, World};
@@ -200,8 +200,8 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let (left_ty, right_ty) = (self.view(lhs), self.view(rhs));
         if enabled(mask, Rule::CmpOwned)
             && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-            && ((self.is_str(rhs) && self.owned_string_conversion(lhs)?)
-                || (self.is_str(lhs) && self.owned_string_conversion(rhs)?))
+            && ((self.is_str(rhs)? && self.owned_string_conversion(lhs)?)
+                || (self.is_str(lhs)? && self.owned_string_conversion(rhs)?))
         {
             self.report_expr(Rule::CmpOwned, e);
         }
@@ -322,8 +322,8 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                 {
                     continue;
                 }
-                let mut writes = 0;
-                for &stmt in &stmts[i + 1..] {
+                let mut writes = 0u32;
+                for &stmt in stmts.iter().skip(i + 1) {
                     let Stmt::Expr { expr, semi: true } = body.stmt(stmt)? else { break };
                     let Expr::MethodCall { receiver, name, args, .. } = body.expr(expr)? else { break };
                     if name != Name::of("push") || args.len != 1
@@ -333,7 +333,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                     {
                         break;
                     }
-                    writes += 1;
+                    writes = writes.checked_add(1).ok_or(CheckError::Limit(Limit::Steps))?;
                 }
                 if writes != 0 && self.used.get(pat.ix()) == Some(&writes) {
                     self.report(Rule::CollectionIsNeverRead, body.pat_range(pat));
@@ -351,26 +351,28 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     fn named_adt(&mut self, e: ExprId, name: &str) -> Result<bool, Stop> {
-        let TyView::Adt(item, _) = self.peel_refs(e) else { return Ok(false) };
+        let TyView::Adt(item, _) = self.peel_refs(e)? else { return Ok(false) };
         Ok(self.machine.reads.adt_header(item)?.is_some_and(|adt| {
             adt.kind == AdtKind::Struct && adt.variants.contains(Name::of(name))
         }))
     }
 
-    fn is_str(&mut self, e: ExprId) -> bool {
-        matches!(self.peel_refs(e), TyView::Str)
+    fn is_str(&mut self, e: ExprId) -> Result<bool, Stop> {
+        Ok(matches!(self.peel_refs(e)?, TyView::Str))
     }
 
-    pub(super) fn peel_refs(&mut self, e: ExprId) -> TyView {
+    pub(super) fn peel_refs(&mut self, e: ExprId) -> Result<TyView, Stop> {
         let mut ty = self.view(e);
-        while let TyView::Ref(_, inner) = ty {
+        // A remaining reference fails the concrete type matches in these lints.
+        for _ in 0..crate::machine::RECURSION_LIMIT {
+            let TyView::Ref(_, inner) = ty else { break };
             ty = self.machine.view(inner);
         }
-        ty
+        Ok(ty)
     }
 
     fn inherent_on_adt(&mut self, receiver: ExprId, name: Name, call: ExprId) -> Result<bool, Stop> {
-        let (TyView::Adt(item, _), Some(callee)) = (self.peel_refs(receiver), self.callee(call)) else {
+        let (TyView::Adt(item, _), Some(callee)) = (self.peel_refs(receiver)?, self.callee(call)) else {
             return Ok(false);
         };
         self.inherent_method(Shape::Adt(item), name, callee)
@@ -381,14 +383,18 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let Expr::MethodCall { receiver, name, args, .. } = body.expr(e)? else { return Ok(false) };
         Ok(args.len == 0 && self.callee(e).is_some()
             && matches!(method_tag(name), Some(MethodTag::ToString | MethodTag::ToOwned))
-            && self.is_str(receiver) && self.named_adt(e, "String")?)
+            && self.is_str(receiver)? && self.named_adt(e, "String")?)
     }
 
     fn adjusted_to_slice(&mut self, e: ExprId) -> bool {
         let adjust = &self.machine.adjust;
         let rows = adjust.column::<2>();
-        let slice = adjust.rows_rev(e).find_map(|i| {
-            matches!(adjust.column::<1>()[i], AdjustKind::Deref { overloaded: Some(_) }).then_some(rows[i])
+        let slice = adjust.rows_rev(e).take(rows.len()).find_map(|i| {
+            if matches!(adjust.column::<1>().get(i)?, AdjustKind::Deref { overloaded: Some(_) }) {
+                rows.get(i).copied()
+            } else {
+                None
+            }
         });
         slice.is_some_and(|ty| matches!(self.machine.view(ty), TyView::Slice(_)))
     }
@@ -411,7 +417,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     fn lock_temporary(&mut self, scrutinee: ExprId) -> Result<bool, Stop> {
         let body = self.machine.body;
         let mut e = scrutinee;
-        loop {
+        for _ in 0..body.exprs.len() {
             match body.expr(e)? {
                 Expr::Paren(inner) | Expr::Unary { op: UnOp::Deref, operand: inner }
                 | Expr::Field { base: inner, .. } | Expr::TupleField { base: inner, .. } => e = inner,
@@ -436,6 +442,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                 | Expr::Asm { .. } => return Ok(false),
             }
         }
+        Err(CheckError::Limit(Limit::Steps).into())
     }
 
     fn manual_strip(&mut self, cond: ExprId, then: ExprId) -> Result<bool, Stop> {
@@ -591,7 +598,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     pub(super) fn primitive_method(
         &mut self, receiver: ExprId, name: Name, callee: ItemKey, str_only: bool,
     ) -> Result<bool, Stop> {
-        let receiver_ty = self.peel_refs(receiver);
+        let receiver_ty = self.peel_refs(receiver)?;
         let shape = if matches!(receiver_ty, TyView::Str) {
             Shape::Str
         } else if !str_only && matches!(receiver_ty, TyView::Array(..) | TyView::Slice(_)) {
@@ -717,18 +724,10 @@ fn extreme(op: BinOp, ty: TyView, rhs: Option<u128>) -> bool {
         return true;
     }
     let max = match ty {
-        TyView::Int(IntTy::I8) => i8::MAX as u128,
-        TyView::Int(IntTy::I16) => i16::MAX as u128,
-        TyView::Int(IntTy::I32) => i32::MAX as u128,
-        TyView::Int(IntTy::I64) => i64::MAX as u128,
-        TyView::Int(IntTy::I128) => i128::MAX as u128,
-        TyView::Int(IntTy::Bits(w)) => IntTy::Bits(w).max_value_u128(64),
-        TyView::Uint(UintTy::U8) => u8::MAX as u128,
-        TyView::Uint(UintTy::U16) => u16::MAX as u128,
-        TyView::Uint(UintTy::U32) => u32::MAX as u128,
-        TyView::Uint(UintTy::U64) => u64::MAX as u128,
-        TyView::Uint(UintTy::U128) => u128::MAX,
-        TyView::Uint(UintTy::Bits(w)) => UintTy::Bits(w).max_value_u128(64),
+        TyView::Int(kind @ (IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Bits(_))) =>
+            kind.max_value_u128(64),
+        TyView::Uint(kind @ (UintTy::U8 | UintTy::U16 | UintTy::U32 | UintTy::U64 | UintTy::U128 | UintTy::Bits(_))) =>
+            kind.max_value_u128(64),
         TyView::Int(IntTy::Isize) | TyView::Uint(UintTy::Usize)
         | TyView::Bool | TyView::Char | TyView::Float(..) | TyView::Str | TyView::Never | TyView::Tuple(..)
         | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..) | TyView::Ptr(..)

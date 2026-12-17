@@ -165,8 +165,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// `check_casts`: every deferred cast, in the order the walk met them.
     pub(crate) fn check_casts(&mut self) -> Result<(), Stop> {
         let mut i = 0;
-        while i < self.casts.len() {
-            let c = self.casts[i];
+        while let Some(&c) = self.casts.get(i) {
             i += 1;
             // rustc's `CastCheck::check` first `structurally_resolve_type`s both sides: a cast
             // decides its kind on known types only. A side whose head is still a type variable
@@ -243,11 +242,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         })?.ok_or(DiagCode::InvalidCast)
                     }
                 }
-                (Kind::Other, _) | (_, Kind::Other) => Err(DiagCode::NonPrimitiveCast),
-                // A fn pointer is no cast target past a coercion (rustc's `do_check`,
-                // `(_, Int(CEnum) | FnPtr) => NonScalar`).
-                (_, Kind::FnPtr) => Err(DiagCode::NonPrimitiveCast),
-                (_, Kind::RefArray(..) | Kind::IntLike)
+                // A fn pointer is no cast target past a coercion.
+                (Kind::Other, Kind::Other | Kind::Int(_) | Kind::IntLike | Kind::Float | Kind::Char
+                    | Kind::FnPtr | Kind::Ptr(..) | Kind::RefArray(..))
+                | (Kind::Int(_) | Kind::Float | Kind::IntLike | Kind::Char | Kind::Ptr(..)
+                    | Kind::FnPtr | Kind::RefArray(..), Kind::Other | Kind::FnPtr) => Err(DiagCode::NonPrimitiveCast),
+                (Kind::Int(_) | Kind::Float | Kind::IntLike | Kind::Char | Kind::Ptr(..)
+                    | Kind::FnPtr | Kind::RefArray(..), Kind::RefArray(..) | Kind::IntLike)
                 | (Kind::RefArray(..), Kind::Int(_))
                 | (Kind::IntLike | Kind::Char | Kind::Ptr(..) | Kind::FnPtr | Kind::RefArray(..), Kind::Float)
                 | (Kind::Float | Kind::IntLike | Kind::Char | Kind::Ptr(..) | Kind::FnPtr | Kind::RefArray(..), Kind::Char)

@@ -232,7 +232,7 @@ fn class_named(arch: AsmArch, name: &str) -> RegLookup {
             return RegLookup::Unported("an `asm!` register class that needs a target feature beyond the base set");
         }
         // Clobber-only classes ("Only clobbers") and every other name: no operand class.
-        _ => return RegLookup::Unknown,
+        (AsmArch::Aarch64 | AsmArch::X86_64, _) => return RegLookup::Unknown,
     };
     RegLookup::Class(class, None)
 }
@@ -441,7 +441,9 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             match lookup(&self.body, arch, reg)? {
                 RegLookup::Class(_, None) => {}
                 RegLookup::Class(_, Some((bank, number))) => {
-                    let slot = &mut occupied[usize::from(bank)][usize::from(number)];
+                    let slot = occupied.get_mut(usize::from(bank))
+                        .and_then(|row| row.get_mut(usize::from(number)))
+                        .ok_or(CheckError::Malformed(crate::error::Malformed::Expr(o.expr)))?;
                     let early = o.kind.is_input() || o.kind == AsmKind::Out;
                     let phases = u8::from(early) | (u8::from(o.kind.is_output()) << 1);
                     if *slot & phases != 0 {
@@ -463,8 +465,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// Every deferred `asm!` check, in the order the walk met them (after fallback, as casts).
     pub(crate) fn check_asms(&mut self) -> Result<(), Stop> {
         let mut i = 0;
-        while i < self.asms.len() {
-            let c = self.asms[i];
+        while let Some(&c) = self.asms.get(i) {
             i += 1;
             match c {
                 AsmCheck::Const { expr, ty } => {
@@ -514,8 +515,8 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         }
         // `repr(simd)`: one array field (blaze-build layout.rs `ReprAttrs::simd`).
         let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
-        let Some(v) = adt.variants.first() else { return Ok(None) };
-        let Some(&field) = adt.checked_fields(v)?.first() else { return Ok(None) };
+        let [v] = adt.variants else { return Ok(None) };
+        let [field] = adt.checked_fields(v)? else { return Ok(None) };
         let ft = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))?;
         let ft = self.ty.resolve(ft)?;
         let TyView::Array(elem, len) = self.view(ft) else { return Ok(None) };

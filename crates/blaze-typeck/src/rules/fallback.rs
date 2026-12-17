@@ -16,7 +16,7 @@
 //! unresolved after it becomes the error type at writeback, which reports E0282 only when the
 //! body has no other error.
 
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx, Var, VarKind};
 use crate::world::World;
@@ -30,14 +30,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         self.settle_logical_reads()?;
         let mut any = false;
         for i in 0..self.diverging.len() {
-            let t = self.ty.shallow_resolve(self.diverging[i]);
+            let &var = self.diverging.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            let t = self.ty.shallow_resolve(var);
             if matches!(self.ty.view(t), TyView::Infer(Var { kind: VarKind::Ty, .. })) {
                 self.unify(t, self.common.never)?;
                 any = true;
             }
         }
         for i in 0..self.numeric.len() {
-            let t = self.ty.shallow_resolve(self.numeric[i]);
+            let &var = self.numeric.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            let t = self.ty.shallow_resolve(var);
             let TyView::Infer(var) = self.ty.view(t) else { continue };
             let to = match var.kind {
                 VarKind::Int => self.common.i32_,

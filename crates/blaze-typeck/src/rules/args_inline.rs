@@ -188,7 +188,7 @@ impl TypedFinding {
             TypedFinding::LocalBorrowAcrossDo { at, .. } => (at.start, at.end, 4, 0),
             TypedFinding::SuspendInSansIo { at, .. } => (at.start, at.end, 5, 0),
             TypedFinding::CoarseKeyInItemQuery { param_index, at, .. } => {
-                let sub = if param_index > u8::MAX as u32 { u8::MAX } else { param_index as u8 };
+                let sub = blaze_own::blaze_int::Cast::<u32, u8>::saturate(param_index);
                 (at.start, at.end, 6, sub)
             }
             TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, kind as u8),
@@ -205,14 +205,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let alloc = self.alloc;
         // Which expressions are directly an argument of a call or method call, and which
         // patterns are parameters (the fn's, and each closure's).
-        let mut is_arg: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(body.exprs.len(), alloc);
+        let mut is_arg: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
         is_arg.resize(body.exprs.len(), false);
-        let mut is_param: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(body.pats.len(), alloc);
+        let mut is_param: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
         is_param.resize(body.pats.len(), false);
         for &p in body.params {
-            if let Some(slot) = is_param.get_mut(p.ix()) {
-                *slot = true;
-            }
+            *is_param.get_mut(p.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Pat(p)))? = true;
         }
         use crate::expr_buckets::ExprArchetype;
         let mut args: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
@@ -229,9 +227,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } = body.expr(e)? {
                 for &a in body.expr_list(list)? {
                     let a = self.unparen(a)?;
-                    if let Some(slot) = is_arg.get_mut(a.ix()) {
-                        *slot = true;
-                    }
+                    *is_arg.get_mut(a.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Expr(a)))? = true;
                     args.push(a);
                 }
             }
@@ -239,9 +235,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for &e in self.expr_buckets.of(ExprArchetype::Closure) {
             if let Expr::Closure { params, .. } = body.expr(e)? {
                 for &p in body.pat_list(params)? {
-                    if let Some(slot) = is_param.get_mut(p.ix()) {
-                        *slot = true;
-                    }
+                    *is_param.get_mut(p.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Pat(p)))? = true;
                 }
             }
         }
@@ -280,7 +274,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !matches!(pat, Pat::Bind { .. }) || is_param.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let p = PatId(i as u32);
+            let p = PatId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
             let t = self.checked_local_ty(p)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Bound, adt, At::Pat(p));

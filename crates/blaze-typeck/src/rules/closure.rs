@@ -30,7 +30,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{BinOp, Capture, Expr, Pat, Stmt, UnOp};
 use crate::columns::{CaptureKind, SigFrom, SupertraitOrigin, UsingPassMode};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PatId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, PendingClosure, Then};
 use crate::portable::{PNode, PTy, PTys};
@@ -43,21 +43,20 @@ pub(super) const USE_MOVE: u8 = 2;
 /// Generation-stamped `PatId` set with `O(1)` clear across closures/owners (eliminating
 /// `O(C * P)` per-closure `Vec<bool>` resets in closure capture analysis and coroutine witnesses).
 pub(crate) struct PatEpochSet<'a> {
-    epochs: Vec<u32, Alloc<'a>>,
+    epochs: blaze_hash::HashMap<PatId, u32, Alloc<'a>>,
+    len: usize,
     epoch: u32,
 }
 
 impl<'a> PatEpochSet<'a> {
     pub(crate) fn new_in(len: usize, alloc: Alloc<'a>) -> Self {
-        let mut epochs = Vec::with_capacity_in(len, alloc);
-        epochs.resize(len, 0u32);
-        Self { epochs, epoch: 1 }
+        Self { epochs: blaze_hash::HashMap::new_in(alloc), len, epoch: 1 }
     }
 
     #[inline]
     pub(crate) fn clear(&mut self) {
         if self.epoch == u32::MAX {
-            self.epochs.fill(0);
+            self.epochs.clear();
             self.epoch = 1;
         } else {
             self.epoch += 1;
@@ -66,15 +65,13 @@ impl<'a> PatEpochSet<'a> {
 
     #[inline]
     pub(crate) fn insert(&mut self, p: PatId) {
-        if let Some(slot) = self.epochs.get_mut(p.ix()) {
-            *slot = self.epoch;
-        }
+        let _ = self.insert_checked(p);
     }
 
     #[inline]
     pub(crate) fn insert_checked(&mut self, p: PatId) -> bool {
-        if let Some(slot) = self.epochs.get_mut(p.ix()) {
-            *slot = self.epoch;
+        if p.ix() < self.len {
+            let _ = self.epochs.insert(p, self.epoch);
             true
         } else {
             false
@@ -83,12 +80,12 @@ impl<'a> PatEpochSet<'a> {
 
     #[inline]
     pub(crate) fn contains(&self, p: PatId) -> bool {
-        self.epochs.get(p.ix()).is_some_and(|&g| g == self.epoch)
+        self.epochs.get(&p) == Some(&self.epoch)
     }
 
     #[inline]
     pub(crate) fn contains_or_oob(&self, p: PatId) -> bool {
-        self.epochs.get(p.ix()).map_or(true, |&g| g == self.epoch)
+        p.ix() >= self.len || self.contains(p)
     }
 }
 
@@ -244,6 +241,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         fn_traits: [ItemKey; 3],
         output: Name,
     ) -> Result<Option<Expected>, Stop> {
+        let [_, _, once_trait] = fn_traits;
         match self.ty.closure_hint(var, fn_traits, output)? {
             Some(((inputs, ic, kind), Some((o, oc)))) => Ok(Some(Expected {
                 inputs,
@@ -262,7 +260,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     (SigFrom::Clause { expr, nth, .. }, Some(o)) => {
                         let out_nth = self.trait_clause_nth(
                             o.owner,
-                            TraitClauseTarget::Projection { proj_trait: fn_traits[2], name: output, occ: o.occ },
+                            TraitClauseTarget::Projection { proj_trait: once_trait, name: output, occ: o.occ },
                         )?;
                         if out_nth.is_some() {
                             self.record_supertrait_selections(expr, o.owner, o.owner_args, o.term_pt)?;
@@ -296,7 +294,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Some(o) => (Some(o.ty), Some(o)),
                     None => (self.matching_proj_output(&direct_projs, sfn.inputs)?, None),
                 };
-                let from = self.supertrait_sig_from(sfn, out_prov, fn_traits[2], output, SigFrom::Inferred)?;
+                let from = self.supertrait_sig_from(sfn, out_prov, once_trait, output, SigFrom::Inferred)?;
                 Ok(Some(Expected {
                     inputs: sfn.inputs,
                     output: out,
@@ -388,49 +386,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > MAX_NODES {
                 return Err(CheckError::Limit(Limit::Supertraits).into());
             }
-            match types.node(pt)? {
-                PNode::Alias { trait_, name, args } => {
-                    let raw = types.list(args)?;
-                    let mut lowered: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(raw.len(), self.alloc);
-                    for &a in raw {
-                        lowered.push(self.lower(types, a, Lower::NormalizedArgs(cur_args), Cause::Body)?);
-                        stack.push(a);
-                    }
-                    let list = self.mk_list(&lowered)?;
-                    self.projected.push((expr, trait_, Some(name), list));
+            let node = types.node(pt)?;
+            // Bound pending edges separately: many arguments can share one type.
+            let remaining = (MAX_NODES * MAX_NODES).saturating_sub(stack.len());
+            super::async_fn::bounded_portable_children(types, node, &mut stack, remaining, Limit::Supertraits)?;
+            if let PNode::Alias { trait_, name, args } = node {
+                let mut lowered: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+                for &a in types.list(args)? {
+                    lowered.push(self.lower(types, a, Lower::NormalizedArgs(cur_args), Cause::Body)?);
                 }
-                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) => {
-                    stack.push(inner);
-                }
-                PNode::Pat(inner, list) => {
-                    stack.push(inner);
-                    for &child in types.list(list)? {
-                        stack.push(child);
-                    }
-                }
-                PNode::Tuple(list)
-                | PNode::Record(_, list)
-                | PNode::Union(list)
-                | PNode::Adt(_, list)
-                | PNode::FnDef(_, list)
-                | PNode::FnPtr(list, _)
-                | PNode::Opaque(_, list)
-                | PNode::Dynamic(list)
-                | PNode::ExTrait(_, list) => {
-                    for &child in types.list(list)? {
-                        stack.push(child);
-                    }
-                }
-                PNode::ExProj { args, term, .. } => {
-                    for &child in types.list(args)? {
-                        stack.push(child);
-                    }
-                    stack.push(term);
-                }
-                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
-                | PNode::Str | PNode::Never | PNode::Closure { .. } | PNode::Coroutine { .. }
-                | PNode::Future(..) | PNode::Param(_) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
-                | PNode::ConstParam(_) | PNode::ExAuto(_) | PNode::Foreign(_) => {}
+                let list = self.mk_list(&lowered)?;
+                self.projected.push((expr, trait_, Some(name), list));
             }
         }
         Ok(())
@@ -446,18 +412,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 (TraitClauseTarget::Trait { super_trait, .. }, PClause::Trait { trait_, args })
                     if trait_ == super_trait =>
                 {
-                    preds.types.list(args)?.first().copied().is_some_and(|first| {
-                        matches!(preds.types.node(first), Ok(PNode::Param(0)))
-                    })
+                    match preds.types.list(args)?.first() {
+                        Some(&first) => preds.types.node(first)? == PNode::Param(0),
+                        None => false,
+                    }
                 }
                 (TraitClauseTarget::Projection { proj_trait, name, .. }, PClause::Projection { trait_, args, name: n, .. })
                     if trait_ == proj_trait && n == name =>
                 {
-                    preds.types.list(args)?.first().copied().is_some_and(|first| {
-                        matches!(preds.types.node(first), Ok(PNode::Param(0)))
-                    })
+                    match preds.types.list(args)?.first() {
+                        Some(&first) => preds.types.node(first)? == PNode::Param(0),
+                        None => false,
+                    }
                 }
-                (_, PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. }
+                (TraitClauseTarget::Trait { .. } | TraitClauseTarget::Projection { .. },
+                    PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. }
                     | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
                     | PClause::ForFields { .. } | PClause::RowLacks { .. }) => false,
             };
@@ -468,9 +437,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TraitClauseTarget::Trait { occ, .. } | TraitClauseTarget::Projection { occ, .. } => occ,
             };
             if seen == want_occ {
-                return Ok(u32::try_from(nth).ok());
+                return Ok(Some(u32::try_from(nth).map_err(|_| CheckError::Limit(Limit::Table))?));
             }
-            seen = seen.saturating_add(1);
+            seen = seen.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
         }
         Ok(None)
     }
@@ -485,7 +454,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         output: Name,
     ) -> Result<(Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>>, Vec<(TyList, Ty), Alloc<'a>>), Stop> {
         let sized = self.lang(LangItem::Sized)?;
-        let once_trait = fn_traits[2];
+        let [_, _, once_trait] = fn_traits;
         let mut obs: Vec<Obligation, Alloc<'a>> = Vec::new_in(self.alloc);
         self.ty.pending_obligations(&mut obs);
         let mut seeds: Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>> = Vec::new_in(self.alloc);
@@ -540,7 +509,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<(Option<SupertraitFn>, Option<SupertraitOut>), Stop> {
         const MAX_SUPERTRAITS: usize = 64;
         let sized = self.lang(LangItem::Sized)?;
-        let once_trait = fn_traits[2];
+        let [_, _, once_trait] = fn_traits;
         let mut work: Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         for &(tr, args, origin) in seeds {
@@ -575,10 +544,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             continue;
                         }
                         if let Some(ti) = fn_traits.iter().position(|&k| k == st) {
-                            let occ = fn_occs.get(ti).copied().unwrap_or(0);
-                            if let Some(slot) = fn_occs.get_mut(ti) {
-                                *slot = slot.saturating_add(1);
-                            }
+                            let slot = fn_occs.get_mut(ti).ok_or(CheckError::Limit(Limit::Supertraits))?;
+                            let occ = *slot;
+                            *slot = occ.checked_add(1).ok_or(CheckError::Limit(Limit::Supertraits))?;
                             if let (&[_, arg_pt], None) = (raw, want_inputs) {
                                 let arg_ty = self.lower(def.types, arg_pt, Lower::NormalizedArgs(cur_args), Cause::Body)?;
                                 let arg_ty = self.ty.shallow_resolve(arg_ty);
@@ -612,7 +580,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if sized == Some(st) {
                             continue;
                         }
-                        let mut lowered: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(raw.len(), self.alloc);
+                        let mut lowered: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
                         for &pt in raw {
                             lowered.push(self.lower(def.types, pt, Lower::NormalizedArgs(cur_args), Cause::Body)?);
                         }
@@ -633,7 +601,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             continue;
                         }
                         let occ = proj_occ;
-                        proj_occ = proj_occ.saturating_add(1);
+                        proj_occ = proj_occ.checked_add(1).ok_or(CheckError::Limit(Limit::Supertraits))?;
                         let &[_, arg_pt] = raw else { continue };
                         let arg_ty = self.lower(def.types, arg_pt, Lower::NormalizedArgs(cur_args), Cause::Body)?;
                         let arg_ty = self.ty.shallow_resolve(arg_ty);
@@ -736,7 +704,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if let (Some(ti), 1) = (fn_traits.iter().position(|&f| f == k), self.ty.list_len(args)) {
                     let a = self.ty.shallow_resolve(self.ty.list_get(args, 0));
                     if let TyView::Tuple(inputs) = self.view(a) {
-                        let kind = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce][ti];
+                        let kind = match ti {
+                            0 => ClosureKind::Fn,
+                            1 => ClosureKind::FnMut,
+                            _ => ClosureKind::FnOnce,
+                        };
                         from_principal = Some((inputs, kind));
                     }
                 } else if other_principal.is_none() {
@@ -806,7 +778,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     from: match x.from {
                         SigFrom::Clause { expr, nth, .. } => SigFrom::Clause { expr, nth, output: None, output_trait: None },
                         SigFrom::Supertrait { origin, trait_, nth, .. } => SigFrom::Supertrait { origin, trait_, nth, output: None },
-                        other => other,
+                        SigFrom::Written | SigFrom::Inferred | SigFrom::Object | SigFrom::FnPtr => x.from,
                     },
                     ..x
                 }),
@@ -855,8 +827,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.resume(f, 1)?;
             let body_expect = if hinted_output.is_some() { Expectation::None } else { Expectation::HasType(output) };
             self.push_expr(body, body_expect, Then::CoerceMany(f.a))?;
-            for (i, &p) in pats.iter().enumerate().rev() {
-                self.push_pat(p, inputs[i], 0)?;
+            for (&p, &input) in pats.iter().zip(inputs.iter()).rev() {
+                self.push_pat(p, input, 0)?;
             }
             return Ok(Flow::Wait);
         }
@@ -874,7 +846,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// A closure's parameter types: the written one (unified with the expected one when the
-    /// arity matches), else the expected one, else a fresh variable. Capacity for the output.
+    /// arity matches), else the expected one, else a fresh variable.
     fn closure_inputs(
         &mut self,
         closure: ExprId,
@@ -884,21 +856,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Vec<Ty, Alloc<'a>>, Stop> {
         let written = self.body.opt_type_list(param_tys)?;
         let arity_ok = expected.is_some_and(|(l, _)| self.ty.list_len(l) as usize == pats.len());
-        let mut inputs: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(pats.len() + 1, self.alloc);
-        for i in 0..pats.len() {
+        let mut inputs: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        for (i, &pat) in pats.iter().enumerate() {
+            let index = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
             let exp = match expected {
-                Some((l, _)) if arity_ok => Some(self.ty.list_get(l, i as u32)),
+                Some((l, _)) if arity_ok => Some(self.ty.list_get(l, index)),
                 Some(_) | None => None,
             };
             let t = match (written.get(i).copied().flatten(), exp) {
                 (Some(w), Some(x)) => {
-                    let w = self.lower_body_ty(w, At::Pat(pats[i]))?;
-                    self.demand_eq(At::Pat(pats[i]), x, w)?;
+                    let w = self.lower_body_ty(w, At::Pat(pat))?;
+                    self.demand_eq(At::Pat(pat), x, w)?;
                     w
                 }
-                (Some(w), None) => self.lower_body_ty(w, At::Pat(pats[i]))?,
+                (Some(w), None) => self.lower_body_ty(w, At::Pat(pat))?,
                 (None, Some(x)) => x,
-                (None, None) => self.fresh_from(crate::diag::VarOrigin::ClosureParam { closure, index: i as u32 })?,
+                (None, None) => self.fresh_from(crate::diag::VarOrigin::ClosureParam { closure, index })?,
             };
             inputs.push(t);
         }
@@ -952,8 +925,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.record_closure(PendingClosure { expr: e, sig_from, expected_kind });
         self.resume(f, 1)?;
         self.push_expr(body, Expectation::HasType(body_out), Then::CoerceMany(f.a))?;
-        for (i, &p) in pats.iter().enumerate().rev() {
-            self.push_pat(p, inputs[i], 0)?;
+        for (&p, &input) in pats.iter().zip(inputs.iter()).rev() {
+            self.push_pat(p, input, 0)?;
         }
         Ok(Flow::Wait)
     }
@@ -963,7 +936,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut pending = blaze_hash::HashSet::new_in(self.alloc);
         pending.extend(self.closures.iter().map(|c| c.expr));
         pending.extend(self.futures.iter().map(|f| f.expr));
-        let mut order = Vec::with_capacity_in(pending.len(), self.alloc);
+        let mut order = Vec::new_in(self.alloc);
         let mut places = Vec::new_in(self.alloc);
         let mut pats = Vec::new_in(self.alloc);
         places.push(self.body.root);
@@ -976,7 +949,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut steps = 0;
         while let Some(e) = places.pop() {
             steps += 1;
-            if steps > self.body.exprs.len() {
+            if steps > self.body.exprs.len() || places.len() > self.body.exprs.len().saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             if pending.remove(&e) {
@@ -995,7 +968,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(order)
     }
 
-    /// Allocate the body-sized pattern table only once, even when every
+    /// Reuse the sparse pattern table even when every
     /// expression of an array reifies a different closure to a fn pointer.
     fn take_capture_bound(&mut self) -> PatEpochSet<'a> {
         self.capture_bound.take().unwrap_or_else(|| PatEpochSet::new_in(self.body.pats.len(), self.alloc))
@@ -1017,6 +990,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Also sorts call_using_args for capture_using_args_at_call below.
         let mut places_cx = self.capture_places_new()?;
         for owner in order {
+            let malformed = CheckError::Malformed(Malformed::Expr(owner));
             let node = self.body.expr(owner)?;
             let (body, params) = if let Expr::Closure { body, params, .. } = node {
                 (body, Some(params))
@@ -1061,12 +1035,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut steps = 0;
             while let Some((e, usage)) = exprs.pop() {
                 steps += 1;
-                if steps > self.body.exprs.len() {
+                if steps > self.body.exprs.len() || exprs.len() > self.body.exprs.len().saturating_sub(steps) {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 if let Some(child) = children.get(&e).filter(|child| child.whole) {
                     for i in child.rows.clone() {
-                        let (_, p, child_mode) = self.captures[i];
+                        let &(_, p, child_mode) = self.captures.get(i).ok_or(malformed)?;
                         if bound.contains(p) {
                             continue;
                         }
@@ -1093,7 +1067,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some(child) = children.get(&e) {
                         let moves_into_child = params.is_none() && capture == Capture::Ref && self.captures_by_move(e)?;
                         for i in child.rows.clone() {
-                            let (_, p, _) = self.captures[i];
+                            let &(_, p, _) = self.captures.get(i).ok_or(malformed)?;
                             if !bound.contains(p) {
                                 unknown_child = true;
                                 // Keep the block's conservative move row when the
@@ -1111,7 +1085,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.visit_for_captures(owner, e, usage, &mut exprs, &mut pats, &mut bound)?;
                 }
             }
-            self.captures[first..].sort_unstable_by_key(|&(_, p, k)| (p, core::cmp::Reverse(k)));
+            self.captures.get_mut(first..).ok_or(malformed)?.sort_unstable_by_key(|&(_, p, k)| (p, core::cmp::Reverse(k)));
             self.captures.dedup_range_by(first.., |a, b| a.1 == b.1);
             // The captured places (capture_places.rs, RFC 2229) decide the rows, the kind and
             // the environment. Where they are a gap, the whole-binding proof below still
@@ -1139,7 +1113,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     } else {
                         self.whole_capture_witness(body, capture, &rows, &inherited, &mut places, &mut pats, &mut bound)?
                     };
-                    let kind = self.capture_uses[first_use..].iter().map(|r| r.1).max().unwrap_or(crate::ty::ClosureKind::Fn);
+                    let kind = self.capture_uses.get(first_use..).ok_or(malformed)?
+                        .iter().map(|r| r.1).max().unwrap_or(crate::ty::ClosureKind::Fn);
                     let upvars = if suspends.is_some() {
                         fields.clear();
                         for i in rows.clone() {
@@ -1194,7 +1169,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // `CapturesUnknown`, a named gap) until each call future has its own identity.
                 let borrows_alike = decided
                     && params.is_some()
-                    && self.captures[rows.clone()].iter().all(|&(_, _, mode)| mode != CaptureKind::ByValue);
+                    && self.captures.get(rows.clone()).ok_or(malformed)?.iter().all(|&(_, _, mode)| mode != CaptureKind::ByValue);
                 if let Some(suspends) = suspends.filter(|_| owns_environment || borrows_alike) {
                     // The exact interior's readers take the captures from the PLACES
                     // (borrow lowering coroutine.rs `parts_with`, blaze-ladder front2
@@ -1203,7 +1178,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // are the same under either layout. A decided owner's places are known, an
                     // undecided one's are its whole-binding rows: the flow's saved locals are
                     // all that is missing either way.
-                    self.futures[fi].witness = if !suspends {
+                    let future = self.futures.get_mut(fi).ok_or(malformed)?;
+                    future.witness = if !suspends {
                         crate::CoroutineWitness::Complete
                     } else {
                         crate::CoroutineWitness::NeedsSavedLocals
@@ -1211,7 +1187,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // The places' environment: async_fn.rs `analyze_coroutine_captures` holds it
                     // in the unpolled state in place of the whole-binding rows.
                     if decided {
-                        self.futures[fi].initial = upvars;
+                        future.initial = upvars;
                     }
                 }
             }
@@ -1241,10 +1217,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `USE_MOVE` taken by value (the closure's result is returned: by value).
         exprs.push((body, USE_MOVE));
         let mut steps = 0usize;
-        let bound_steps = self.body.exprs.len() + self.body.stmts.len() + 1;
+        let bound_steps = self.body.exprs.len().saturating_add(self.body.stmts.len()).saturating_add(1);
         while let Some((x, usage)) = exprs.pop() {
             steps += 1;
-            if steps > bound_steps {
+            if steps > bound_steps || exprs.len() > bound_steps.saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             self.visit_for_captures(closure, x, usage, exprs, pats, bound)?;
@@ -1267,11 +1243,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let first = self.call_using_args.partition_point(|row| row.0 < call);
         let is_move = self.captures_by_move(closure)?;
         for i in first..self.call_using_args.len() {
-            let (c, _, binding, pass, _) = self.call_using_args[i];
+            let &(c, _, binding, pass, _) = self.call_using_args.get(i).ok_or(CheckError::Malformed(Malformed::Expr(call)))?;
             if c != call {
                 break;
             }
-            if bound.contains_or_oob(binding) {
+            if !matches!(pass, UsingPassMode::CanonicalDefault { .. }) {
+                self.body.pat(binding)?;
+            }
+            if bound.contains(binding) {
                 continue;
             }
             let needs = match pass {
@@ -1349,7 +1328,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let el = |l: List| bv.expr_list(l);
         match self.body.expr(x)? {
             Expr::Local(p) => {
-                if !bound.contains_or_oob(p) {
+                self.body.pat(p)?;
+                if !bound.contains(p) {
                     // The Reference, "Closure types", "Capture modes": a `move` closure captures
                     // every place by value; otherwise by the least mode its uses need, a value
                     // moved out (not `Copy`) by value.
@@ -1571,8 +1551,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// lang item in the world no type is known `Copy`-free, so nothing moves.
     pub(super) fn moved_out(&mut self, x: ExprId) -> Result<bool, Stop> {
         let kinds = self.adjust.column::<1>();
-        if self.adjust.rows_rev(x).any(|i| matches!(kinds[i], crate::columns::AdjustKind::Borrow { .. })) {
-            return Ok(false);
+        for i in self.adjust.rows_rev(x) {
+            let kind = kinds.get(i).ok_or(CheckError::Malformed(Malformed::Expr(x)))?;
+            if matches!(kind, crate::columns::AdjustKind::Borrow { .. }) {
+                return Ok(false);
+            }
         }
         // A by-value method may autoderef to a Copy receiver. The value taken
         // is that adjusted value, while the pointer used to reach it stays put.
@@ -1619,7 +1602,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.adjust
             .rows_rev(receiver)
             .find_map(|i| {
-                let crate::columns::AdjustKind::Borrow { mutbl, .. } = kinds[i] else { return None };
+                let &crate::columns::AdjustKind::Borrow { mutbl, .. } = kinds.get(i)? else { return None };
                 Some(u8::from(mutbl == Mutbl::Mut))
             })
             .unwrap_or(USE_MOVE)
@@ -1630,10 +1613,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut steps = 0usize;
         while let Some(p) = stack.pop() {
             steps += 1;
-            if steps > self.body.pats.len() + 1 {
+            let budget = self.body.pats.len().saturating_add(1);
+            if steps > budget || stack.len() > budget.saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            bound.insert(p);
+            if !bound.insert_checked(p) {
+                return Err(CheckError::Malformed(Malformed::Pat(p)).into());
+            }
             match self.body.pat(p)? {
                 Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => stack.push(s),
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Or { alts: elems } | Pat::Slice { elems, .. } => {

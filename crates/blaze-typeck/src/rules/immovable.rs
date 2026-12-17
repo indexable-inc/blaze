@@ -80,7 +80,11 @@ fn push_adt_fields<'w>(
     depth: u8,
 ) -> Result<(), CheckError> {
     for v in adt.variants {
-        for f in adt.checked_fields(v)? {
+        let fields = adt.checked_fields(v)?;
+        if fields.len() > MAX_WALK_STEPS.saturating_sub(work.len()) {
+            return Err(CheckError::Limit(Limit::Steps));
+        }
+        for f in fields {
             work.push(TyWork::Portable { owner, tys: adt.types, ty: f.ty, env, depth });
         }
     }
@@ -167,11 +171,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             return Ok(false);
         };
         let segs = self.body.segment_list(self.body.path(pidx)?.segments)?;
-        if segs.len() < 2 {
-            return Ok(false);
-        }
-        let prev = segs[segs.len() - 2].name;
-        let last = segs[segs.len() - 1].name;
+        let [.., prev, last] = segs else { return Ok(false) };
+        let (prev, last) = (prev.name, last.name);
         Ok(prev == Name::of("mem")
             && (last == Name::of("swap") || last == Name::of("replace") || last == Name::of("take")))
     }
@@ -225,13 +226,11 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         // Check by-value closure/async-block captures of immovable places.
         let capture_count = self.captures.len();
         for idx in 0..capture_count {
-            let (closure_expr, pat, kind) = self.captures[idx];
+            let &(closure_expr, pat, kind) = self.captures.get(idx).ok_or(CheckError::Limit(Limit::Table))?;
             if kind != CaptureKind::ByValue {
                 continue;
             }
-            let Some(&raw_ty) = self.local_ty.get(pat.ix()) else {
-                continue;
-            };
+            let raw_ty = self.checked_local_ty(pat)?;
             let ty = self.ty.shallow_resolve(raw_ty);
             if self.is_ty_immovable(ty, &mut cache)? {
                 self.diag(DiagCode::ImmovableMove, At::Expr(closure_expr), About::found(ty));
@@ -245,7 +244,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let mut steps = 0usize;
         while let Some(task) = tasks.pop() {
             steps += 1;
-            if steps > MAX_BODY_STEPS {
+            if steps > MAX_BODY_STEPS || tasks.len() > MAX_BODY_STEPS - steps {
                 return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
             }
             match task {
@@ -253,9 +252,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                     self.check_pat_against_place(pat, scrutinee, top_level, &mut cache, &mut tasks)?;
                 }
                 AstTask::Expr(e, ctx) => {
-                    let Some(&node) = self.body.exprs.get(e.ix()) else {
-                        continue;
-                    };
+                    let node = self.body.expr(e)?;
                     match node {
                         Expr::Paren(inner) => {
                             tasks.push(AstTask::Expr(inner, ctx));
@@ -411,10 +408,14 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             }
                             // `&self` / `&mut self` methods apply an `AdjustKind::Borrow` to the
                             // receiver; only by-value `self` methods move the receiver.
-                            let borrowed = self
-                                .adjust
-                                .rows_rev(receiver)
-                                .any(|i| matches!(self.adjust.column::<1>()[i], AdjustKind::Borrow { .. }));
+                            let mut borrowed = false;
+                            for i in self.adjust.rows_rev(receiver) {
+                                let kind = self.adjust.column::<1>().get(i).ok_or(CheckError::Limit(Limit::Table))?;
+                                if matches!(kind, AdjustKind::Borrow { .. }) {
+                                    borrowed = true;
+                                    break;
+                                }
+                            }
                             tasks.push(AstTask::Expr(
                                 receiver,
                                 if borrowed { UseCtx::Place } else { UseCtx::Move },
@@ -458,8 +459,20 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 tasks.push(AstTask::Expr(a, UseCtx::Place));
                             }
                         }
-                        Expr::Asm { .. }
-                        | Expr::Missing
+                        Expr::Asm { operands, .. } => {
+                            for operand in self.body.asm_operand_list(operands)?.iter().rev() {
+                                if let Some(out) = operand.out_expr {
+                                    tasks.push(AstTask::Expr(out, UseCtx::Place));
+                                }
+                                let ctx = if operand.kind.is_output() && !operand.kind.is_input() {
+                                    UseCtx::Place
+                                } else {
+                                    UseCtx::Move
+                                };
+                                tasks.push(AstTask::Expr(operand.expr, ctx));
+                            }
+                        }
+                        Expr::Missing
                         | Expr::Lit(_)
                         | Expr::Path(_)
                         | Expr::Continue { .. }
@@ -483,9 +496,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         e: ExprId,
         cache: &mut ImmovableCache<'a>,
     ) -> Result<(), Stop> {
-        let Some(&raw_ty) = self.expr_ty.get(e.ix()) else {
-            return Ok(());
-        };
+        let raw_ty = self.checked_expr_ty(e)?;
         let ty = self.ty.shallow_resolve(raw_ty);
         if self.is_ty_immovable(ty, cache)? {
             self.diag(DiagCode::ImmovableMove, At::Expr(e), About::found(ty));
@@ -507,12 +518,11 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         cache: &mut ImmovableCache<'a>,
         tasks: &mut Vec<AstTask, Alloc<'a>>,
     ) -> Result<(), Stop> {
-        let Some(&node) = self.body.pats.get(pat.ix()) else {
-            return Ok(());
-        };
+        let node = self.body.pat(pat)?;
         match node {
             Pat::Bind { sub, .. } => {
-                if let Some(&raw_ty) = self.local_ty.get(pat.ix()) {
+                {
+                    let raw_ty = self.checked_local_ty(pat)?;
                     let ty = self.ty.shallow_resolve(raw_ty);
                     if self.is_ty_immovable(ty, cache)? {
                         let at = if top_level { At::Expr(scrutinee) } else { At::Pat(pat) };
@@ -584,7 +594,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     ) -> Result<(), Stop> {
         let mut moves_mut = self.is_mem_swap_or_replace_path(callee)?;
         let mut fn_args = None;
-        if let Some(&raw_callee_ty) = self.expr_ty.get(callee.ix()) {
+        {
+            let raw_callee_ty = self.checked_expr_ty(callee)?;
             let callee_ty = self.ty.shallow_resolve(raw_callee_ty);
             if let TyView::FnDef(callee_key, args) = self.view(callee_ty) {
                 fn_args = Some(args);
@@ -609,9 +620,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         }
         // Also check `&mut T` arguments directly (e.g. non-generic helper stubs).
         for &a in arg_ids {
-            let Some(&raw_ty) = self.expr_ty.get(a.ix()) else {
-                continue;
-            };
+            let raw_ty = self.checked_expr_ty(a)?;
             let ty = self.ty.shallow_resolve(raw_ty);
             if let TyView::Ref(Mutbl::Mut, inner) = self.view(ty) {
                 let inner = self.ty.shallow_resolve(inner);
@@ -640,20 +649,21 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             for &imp in impls {
                 if self.reads.impl_header(imp)?.is_some_and(|h| matches!(h.polarity, ImplPolarity::Positive)) {
                     // Build once on the diagnostic path, keeping the first expression for each ADT.
-                    let index = anchors.get_or_insert_with(|| {
+                    if anchors.is_none() {
                         let mut index = blaze_hash::HashMap::new_in(self.alloc);
-                        for ix in 0..self.expr_ty.len() {
-                            let t = self.ty.shallow_resolve(self.expr_ty[ix]);
+                        for (ix, &raw) in self.expr_ty.iter().enumerate() {
+                            let t = self.ty.shallow_resolve(raw);
                             if let TyView::Adt(k, _) = self.view(t) {
-                                index.entry(k).or_insert((ExprId(ix as u32), t));
+                                let id = u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?;
+                                index.entry(k).or_insert((ExprId(id), t));
                             }
                         }
-                        index
-                    });
-                    if let Some(&(expr, ty)) = index.get(&adt_key) {
+                        anchors = Some(index);
+                    }
+                    if let Some(&(expr, ty)) = anchors.as_ref().and_then(|index| index.get(&adt_key)) {
                         self.diag(DiagCode::ImmovableMove, At::Expr(expr), About::found(ty));
                     } else {
-                        let root_ty = self.expr_ty.get(self.body.root.ix()).copied().unwrap_or(self.common.unit);
+                        let root_ty = self.checked_expr_ty(self.body.root)?;
                         self.diag(DiagCode::ImmovableMove, At::Expr(self.body.root), About::found(root_ty));
                     }
                     break;
@@ -746,7 +756,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
 
         while let Some(item) = work.pop() {
             steps += 1;
-            if steps > MAX_WALK_STEPS {
+            if steps > MAX_WALK_STEPS || work.len() > MAX_WALK_STEPS - steps {
                 return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
             }
             match item {
@@ -794,7 +804,10 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             let env_id = if n_args > 0 {
                                 let start = env_index(envs.len())?;
                                 let id = env_index(env_ranges.len())?;
-                                start.checked_add(n_args).ok_or(CheckError::Limit(Limit::Steps))?;
+                                let count = usize::try_from(n_args).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                                if count > MAX_WALK_STEPS.saturating_sub(envs.len()) {
+                                    return Err(CheckError::Limit(Limit::Steps).into());
+                                }
                                 for i in 0..n_args {
                                     envs.push(EnvEntry::Live(self.ty.list_get(args, i)));
                                 }
@@ -807,6 +820,10 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         }
                         TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
                             let n = self.ty.list_len(l);
+                            let count = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                            if count > MAX_WALK_STEPS.saturating_sub(work.len()) {
+                                return Err(CheckError::Limit(Limit::Steps).into());
+                            }
                             for i in 0..n {
                                 work.push(TyWork::Live(self.ty.list_get(l, i), depth + 1));
                             }
@@ -857,7 +874,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         PNode::Param(ix) => {
                             let entry = env.and_then(|eid| env_ranges.get(eid as usize))
                                 .filter(|&&(_, len)| ix < len)
-                                .and_then(|&(start, _)| envs.get((start + ix) as usize));
+                                .and_then(|&(start, _)| start.checked_add(ix).and_then(|slot| envs.get(slot as usize)));
                             if let Some(&entry) = entry {
                                 match entry {
                                     EnvEntry::Live(t) => work.push(TyWork::Live(t, depth)),
@@ -902,7 +919,9 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             let child_env = if !arg_slice.is_empty() {
                                 let start = env_index(envs.len())?;
                                 let id = env_index(env_ranges.len())?;
-                                start.checked_add(args.len).ok_or(CheckError::Limit(Limit::Steps))?;
+                                if arg_slice.len() > MAX_WALK_STEPS.saturating_sub(envs.len()) {
+                                    return Err(CheckError::Limit(Limit::Steps).into());
+                                }
                                 for &a in arg_slice {
                                     envs.push(EnvEntry::Portable { owner, tys, ty: a, env });
                                 }
@@ -915,6 +934,9 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         }
                         PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                             let elems = tys.list(l)?;
+                            if elems.len() > MAX_WALK_STEPS.saturating_sub(work.len()) {
+                                return Err(CheckError::Limit(Limit::Steps).into());
+                            }
                             for &el in elems {
                                 work.push(TyWork::Portable { owner, tys, ty: el, env, depth: depth + 1 });
                             }

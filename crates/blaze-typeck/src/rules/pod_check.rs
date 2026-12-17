@@ -19,7 +19,7 @@ use blaze_ty::pod_ty::{
 };
 
 use crate::diag::At;
-use crate::error::{CheckError, Stop};
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Range, UintTy};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -462,7 +462,7 @@ fn build_layout_iter<'a, 'w, W: World>(
                     let _ = substs.pop();
                 }
                 let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
-                    match Vec::try_with_capacity_in(built.len(), alloc) {
+                    match Vec::try_with_capacity_in(built.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                         Ok(v) => v,
                         Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
                     };
@@ -496,7 +496,7 @@ fn build_layout_iter<'a, 'w, W: World>(
             }
             BuildFrame::Tuple { built, .. } => {
                 let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
-                    match Vec::try_with_capacity_in(built.len(), alloc) {
+                    match Vec::try_with_capacity_in(built.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                         Ok(v) => v,
                         Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
                     };
@@ -638,7 +638,7 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                let built = match Vec::try_with_capacity_in(elems.len(), alloc) {
+                let built = match Vec::try_with_capacity_in(elems.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                     Ok(v) => v,
                     Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
                 };
@@ -804,7 +804,7 @@ fn open_adt_node<'a, 'w, W: World>(
             } else {
                 (None, false)
             };
-            let built = match Vec::try_with_capacity_in(fields.len(), alloc) {
+            let built = match Vec::try_with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                 Ok(v) => v,
                 Err(_) => {
                     let _ = active_adts.pop();
@@ -1032,8 +1032,9 @@ fn apply_pat_ranges<'a>(
         let mut covers_all = false;
         let mut exact_nonzero = false;
         for pair in items.chunks_exact(2) {
+            let &[lo_item, hi_item] = pair else { return Err(invalid()) };
             let (Ok(PNode::ConstValue { bits: lo, .. }), Ok(PNode::ConstValue { bits: hi, .. })) =
-                (types.node(pair[0]), types.node(pair[1]))
+                (types.node(lo_item), types.node(hi_item))
             else {
                 return Err(invalid());
             };
@@ -1091,7 +1092,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // 2. Check ADTs appearing as expression types (struct literals, tuple ctors, locals, returns).
         for i in 0..self.body.exprs.len() {
-            let e = ExprId(i as u32);
+            let e = ExprId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
             let t = self.checked_expr_ty(e)?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
@@ -1146,7 +1147,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 }
 
 #[inline]
-const fn uint_size_align(u: UintTy) -> (u32, u32) {
+fn uint_size_align(u: UintTy) -> (u32, u32) {
     match u {
         UintTy::U8 => (1, 1),
         UintTy::U16 => (2, 2),
@@ -1155,14 +1156,14 @@ const fn uint_size_align(u: UintTy) -> (u32, u32) {
         UintTy::U128 => (16, 16),
         UintTy::Usize => (TARGET_PTR_SIZE, TARGET_PTR_SIZE),
         UintTy::Bits(w) => {
-            let b = UintTy::Bits(w).storage_bytes(64) as u32;
+            let b = u32::from(UintTy::Bits(w).storage_bytes(64));
             (b, b)
         }
     }
 }
 
 #[inline]
-const fn int_size_align(i: IntTy) -> (u32, u32) {
+fn int_size_align(i: IntTy) -> (u32, u32) {
     match i {
         IntTy::I8 => (1, 1),
         IntTy::I16 => (2, 2),
@@ -1171,7 +1172,7 @@ const fn int_size_align(i: IntTy) -> (u32, u32) {
         IntTy::I128 => (16, 16),
         IntTy::Isize => (TARGET_PTR_SIZE, TARGET_PTR_SIZE),
         IntTy::Bits(w) => {
-            let b = IntTy::Bits(w).storage_bytes(64) as u32;
+            let b = u32::from(IntTy::Bits(w).storage_bytes(64));
             (b, b)
         }
     }

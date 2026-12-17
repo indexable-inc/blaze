@@ -22,7 +22,7 @@ use blaze_own::Alloc;
 
 use crate::body::{BinOp, Expr, UnOp};
 use crate::diag::{About, At, Because, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, IntTy, LangItem, Mutbl, Name, UintTy};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PNode;
@@ -337,7 +337,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(false);
             }
         }
-        Ok(false)
+        Err(CheckError::Malformed(Malformed::Expr(e)).into())
     }
 
     /// `check_overloaded_binop` and the builtin fast path. `f.t` holds the left type, `f.u` the
@@ -505,7 +505,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 UnOp::Deref => Expectation::None,
                 UnOp::Neg | UnOp::Not => match f.expect {
                     Expectation::Castable(_) => Expectation::None,
-                    other => other,
+                    Expectation::None | Expectation::HasType(_) | Expectation::RvalueLikeUnsized(_) => f.expect,
                 },
             };
             self.resume(f, 1)?;
@@ -611,10 +611,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// field whose bit offset is not byte-aligned or whose bit width is narrower than its storage
     /// integer (`DiagCode::UnalignedBitfieldRef`, E0793).
     fn check_bitfield_borrow(&mut self, borrow_expr: ExprId, operand: ExprId) -> Result<(), Stop> {
-        let mut cur = operand;
-        while let Expr::Paren(inner) = self.body.expr(cur)? {
-            cur = inner;
-        }
+        let cur = self.unparen(operand)?;
         let node = self.body.expr(cur)?;
         let (base, field_name) = if let Expr::Field { base, name } = node {
             (base, name)
@@ -623,12 +620,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         } else {
             return Ok(());
         };
-        let Some(&base_ty) = self.expr_ty.get(base.ix()) else {
-            return Ok(());
-        };
+        let &base_ty = self.expr_ty.get(base.ix()).ok_or(CheckError::Malformed(Malformed::Expr(base)))?;
         let mut owner = self.try_structurally_resolve(base_ty)?;
-        for _ in 0..8 {
-            let (TyView::Ref(_, inner) | TyView::Ptr(_, inner) | TyView::OutRef(inner)) = self.view(owner) else { break };
+        let mut budget = crate::machine::RECURSION_LIMIT;
+        while let TyView::Ref(_, inner) | TyView::Ptr(_, inner) | TyView::OutRef(inner) = self.view(owner) {
+            budget = budget.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             owner = self.try_structurally_resolve(inner)?;
         }
         let TyView::Adt(adt_key, _) = self.view(owner) else {
@@ -657,14 +653,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !has_bit_int {
             return Ok(());
         }
-        let mut bit_cursor: u32 = 0;
+        // Only the offset within the current byte affects alignment.
+        let mut bit_offset: u32 = 0;
         for f in fields {
             let (width, storage_bits): (u32, u32) = match adt.types.get(f.ty).copied() {
                 Some(PNode::Bool) => (1, 8),
                 Some(PNode::Int(i)) => (u32::from(i.bit_width(64)), u32::from(i.storage_bits(64))),
                 Some(PNode::Uint(u)) => (u32::from(u.bit_width(64)), u32::from(u.storage_bits(64))),
                 Some(_) | None => {
-                    bit_cursor = (bit_cursor + 7) & !7;
+                    bit_offset = 0;
                     if f.name == field_name {
                         return Ok(());
                     }
@@ -672,7 +669,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             };
             if f.name == field_name {
-                if bit_cursor % 8 != 0 || width != storage_bits {
+                if bit_offset != 0 || width != storage_bits {
                     self.diag(
                         DiagCode::UnalignedBitfieldRef,
                         At::Expr(borrow_expr),
@@ -681,7 +678,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 return Ok(());
             }
-            bit_cursor = bit_cursor.saturating_add(width);
+            bit_offset = (bit_offset + (width % 8)) % 8;
         }
         Ok(())
     }
@@ -736,7 +733,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Ok(Flow::Wait)
                 }
                 _ => {
-                    self.expr_ty[lhs.ix()] = self.ret;
+                    *self.expr_ty.get_mut(lhs.ix()).ok_or(CheckError::Malformed(Malformed::Expr(lhs)))? = self.ret;
                     Ok(Flow::Done(self.common.unit))
                 }
             };
@@ -787,7 +784,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Ok(());
                 }
                 let segs = self.body.segment_list(bp.segments)?;
-                let mut names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(segs.len(), self.alloc);
+                let mut names: blaze_own::Vec<Name, Alloc<'a>> =
+                    blaze_own::Vec::with_capacity_in(segs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
                 for s in segs {
                     names.push(s.name);
                 }
@@ -801,6 +799,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             }
         }
-        Err(crate::error::CheckError::Malformed(crate::error::Malformed::Expr(lhs)).into())
+        Err(CheckError::Malformed(Malformed::Expr(lhs)).into())
     }
 }

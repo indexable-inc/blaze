@@ -20,11 +20,18 @@ use blaze_zir::FnMode;
 
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, List, Name};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
+
+fn missing_row(column: &'static str, row: usize) -> CheckError {
+    match u32::try_from(row) {
+        Ok(start) => CheckError::Malformed(Malformed::List { column, start, len: 1 }),
+        Err(_) => CheckError::Limit(Limit::Table),
+    }
+}
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Calls, including implicit calls, are checked at their use site. A pointer
@@ -60,7 +67,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// for example, can have a provisional Add::add row until numeric fallback.
     pub(super) fn check_logical_operations(&mut self) -> Result<(), Stop> {
         for i in 0..self.callees.len() {
-            let (e, item, args) = self.callees[i];
+            let &(e, item, args) = self.callees.get(i).ok_or_else(|| missing_row("callees", i))?;
             if matches!(self.body.expr(e)?, crate::body::Expr::Binary { .. }
                 | crate::body::Expr::Unary { .. } | crate::body::Expr::AssignOp { .. })
                 && !self.operator_settled_builtin(e, args)?
@@ -72,7 +79,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Check the actual method even in an ordinary executable body: its
         // trait may come from another file that enables verification.
         for i in 0..self.projected.len() {
-            let (e, tr, name, _) = self.projected[i];
+            let &(e, tr, name, _) = self.projected.get(i).ok_or_else(|| missing_row("projections", i))?;
             if name == Some(Name::of("Output")) && matches!(self.body.expr(e)?, crate::body::Expr::Index { .. })
                 && self.lang(LangItem::Index)? == Some(tr)
             {
@@ -87,8 +94,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // Includes automatic receiver borrows and coercion reborrows.
         for i in 0..self.adjust.len() {
-            let e = self.adjust.column::<0>()[i];
-            if let AdjustKind::Deref { overloaded: Some(mutbl) } = self.adjust.column::<1>()[i] {
+            let (&e, &kind, _) = self.adjust.get(i).ok_or_else(|| missing_row("adjustments", i))?;
+            if let AdjustKind::Deref { overloaded: Some(mutbl) } = kind {
                 let (lang, name) = match mutbl {
                     crate::Mutbl::Not => (LangItem::Deref, "deref"),
                     crate::Mutbl::Mut => (LangItem::DerefMut, "deref_mut"),
@@ -98,7 +105,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             if self.has_logical_code() && self.expr_mode(e) != FnMode::Exec
-                && matches!(self.adjust.column::<1>()[i], AdjustKind::Borrow { mutbl: crate::Mutbl::Mut, .. })
+                && matches!(kind, AdjustKind::Borrow { mutbl: crate::Mutbl::Mut, .. })
             {
                 self.diag(DiagCode::ModeMutation, At::Expr(e), About::found(self.checked_expr_ty(e)?));
             }
@@ -124,7 +131,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn fn_def_sig(&mut self, k: ItemKey, args: TyList, cause: Cause) -> Result<Option<(TyList, Ty)>, Stop> {
         let Some(sig) = self.reads.fn_sig(k)? else { return Ok(None) };
         let first_row = self.projected.len();
-        let mut inputs: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        let mut inputs: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(sig.inputs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for &t in sig.inputs {
             inputs.push(self.lower(sig.types, t, Lower::Args(args), cause)?);
         }
@@ -188,7 +195,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// A fn pointer's (or a closure signature's) inputs and output.
     pub(crate) fn fn_ptr_sig(&mut self, l: TyList) -> Result<(TyList, Ty), Stop> {
         let mut all = self.list(l);
-        let output = all.pop().unwrap_or(self.common.unit);
+        let output = all.pop().ok_or_else(|| missing_row("function pointer output", 0))?;
         Ok((self.mk_list(&all)?, output))
     }
 
@@ -200,12 +207,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         for i in 0..self.adjust.len() {
-            if self.adjust.column::<1>()[i] != AdjustKind::ClosureFnPointer {
+            let (&expr, &kind, &target) = self.adjust.get(i).ok_or_else(|| missing_row("adjustments", i))?;
+            if kind != AdjustKind::ClosureFnPointer {
                 continue;
             }
-            let expr = self.adjust.column::<0>()[i];
-            let source = self.adjust.rows_rev(expr).find(|&row| row < i)
-                .map_or(self.checked_expr_ty(expr)?, |row| self.adjust.column::<2>()[row]);
+            let source = match self.adjust.rows_rev(expr).find(|&row| row < i) {
+                Some(row) => *self.adjust.column::<2>().get(row).ok_or_else(|| missing_row("adjustments", row))?,
+                None => self.checked_expr_ty(expr)?,
+            };
             // Coercion can see a closure behind an associated type while expr_ty
             // still records the projection. Replay only that normalization in a
             // probe: keep the expression id, never a speculative type or obligation.
@@ -225,7 +234,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             // A committed closure adjustment must still identify a capture-free owner.
             if owner.map_or(true, |id| self.captures.binary_search_by_key(&id, |row| row.0).is_ok()) {
-                let target = self.adjust.column::<2>()[i];
                 self.diag(DiagCode::Mismatch, At::Expr(expr), About::types(target, source));
             }
         }
@@ -332,7 +340,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             // The count is checked here, as E0057 (the caller passes no count check on).
             if self.ty.list_len(inputs) as usize != n {
-                self.diag(DiagCode::FnTraitArgCount, At::Expr(e), About::Count { expected: self.ty.list_len(inputs), got: n as u32, found: Some(t) });
+                self.diag(DiagCode::FnTraitArgCount, At::Expr(e), About::Count { expected: self.ty.list_len(inputs), got: u32::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))?, found: Some(t) });
                 return Ok(Some((self.err_list(n)?, self.common.err)));
             }
             return Ok(Some((inputs, output)));
@@ -378,10 +386,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let using_len = self.check_item_call(e, k)?;
                                 let inputs = if using_len > 0 {
                                     let all = self.list(inputs);
-                                    let explicit_end = all.len().saturating_sub(using_len);
-                                    let using_tys = self.mk_list(&all[explicit_end..])?;
+                                    let explicit_end = all.len().checked_sub(using_len)
+                                        .ok_or_else(|| missing_row("using inputs", all.len()))?;
+                                    let (explicit, using) = all.split_at(explicit_end);
+                                    let using_tys = self.mk_list(using)?;
                                     self.record_pending_using_call(e, k, using_tys);
-                                    self.mk_list(&all[..explicit_end])?
+                                    self.mk_list(explicit)?
                                 } else {
                                     inputs
                                 };
@@ -418,7 +428,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // wrong count is the Fn-trait call's E0057, not a fn item's E0061.
                                 if self.ty.list_len(inputs) as usize != arg_ids.len() {
                                     self.adjust_autoderef(callee, &steps, i);
-                                    let count = About::Count { expected: self.ty.list_len(inputs), got: arg_ids.len() as u32, found: Some(callee_ty) };
+                                    let count = About::Count { expected: self.ty.list_len(inputs), got: args.len, found: Some(callee_ty) };
                                     self.diag(DiagCode::FnTraitArgCount, At::Expr(e), count);
                                     return self.start_args(f, e, arg_ids, inputs, output, 2, false);
                                 }

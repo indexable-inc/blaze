@@ -10,14 +10,14 @@
 //!   lexical region outlives containment.
 //! - Delegates transitive type walks and budget verdicts to [`blaze_ty::region_ty::RegionAnalysis`]
 //!   and emits [`RegionLoweringHint::PromoteToStack`] (`<= STACK_PROMOTE_CAP`) or
-//!   [`RegionLoweringHint::BumpFrameNoAlias`] for `blaze-lir`.
+//!   a bump-frame hint that preserves the alias verdict for `blaze-lir`.
 
 use core::fmt;
 
 use blaze_own::{Alloc, Vec};
 use blaze_ty::region_ty::{
     EscapeReason, EscapeVerdict, LexicalRegionId, RegionAnalysis, RegionAnalysisError, RegionScope,
-    RegionTyId, RegionUseSite,
+    RegionTyId,
 };
 
 use crate::ids::{ExprId, Name};
@@ -34,6 +34,8 @@ pub enum RegionLoweringHint {
     /// Non-escaping region that is dynamically sized or exceeds `STACK_PROMOTE_CAP`:
     /// LIR lowers to a task `Frame` bump region with `noalias` pointer metadata and O(1) bulk reset.
     BumpFrameNoAlias,
+    /// Non-escaping bump region whose pointers may alias. Do not emit noalias metadata.
+    BumpFrame,
 }
 
 /// A local binding or mutable place tracked in [`RegionEnv`].
@@ -184,7 +186,6 @@ pub struct RegionEnv<'a> {
     pub analysis: RegionAnalysis<'a>,
     active_stack: Vec<LexicalRegionId, Alloc<'a>>,
     bindings: Vec<RegionBinding, Alloc<'a>>,
-    alloc: Alloc<'a>,
 }
 
 impl<'a> RegionEnv<'a> {
@@ -194,7 +195,6 @@ impl<'a> RegionEnv<'a> {
             analysis: RegionAnalysis::new_in(alloc),
             active_stack: Vec::new_in(alloc),
             bindings: Vec::new_in(alloc),
-            alloc,
         }
     }
 
@@ -311,11 +311,6 @@ fn check_active_region_block(
         }
     }
 
-    env.analysis.update_scope_budget(block.region, total_static_bytes, no_alias)?;
-
-    let mut use_sites: Vec<RegionUseSite, Alloc<'_>> =
-        Vec::with_capacity_in(block.ops.len() + 1, env.alloc);
-
     for &op in block.ops {
         match op {
             RegionBlockOp::AssignToBinding { expr, target, value_ty } => {
@@ -333,10 +328,6 @@ fn check_active_region_block(
                         target: Some(target),
                     });
                 }
-                use_sites.push(RegionUseSite::OuterPlaceStore {
-                    ty: value_ty,
-                    target_scope: binding.owner_region,
-                });
             }
             RegionBlockOp::CaptureInClosure { expr, closure_ty, target_region } => {
                 if env.analysis.escapes_to_target(closure_ty, block.region, target_region)? {
@@ -347,13 +338,9 @@ fn check_active_region_block(
                         target: None,
                     });
                 }
-                use_sites.push(RegionUseSite::ClosureCapture {
-                    closure_ty,
-                    closure_scope: target_region,
-                });
             }
             RegionBlockOp::SendAcrossThread { expr, value_ty } => {
-                if env.analysis.escapes_scope(value_ty, block.region)? {
+                if env.analysis.escapes_to_target(value_ty, block.region, None)? {
                     return Err(RegionEscapeError::Escape {
                         expr,
                         region: block.region,
@@ -361,7 +348,6 @@ fn check_active_region_block(
                         target: None,
                     });
                 }
-                use_sites.push(RegionUseSite::ThreadSend { ty: value_ty });
             }
         }
     }
@@ -375,13 +361,16 @@ fn check_active_region_block(
                 target: None,
             });
         }
-        use_sites.push(RegionUseSite::BlockReturn { ty: ret_ty });
     }
 
-    let verdict = env.analysis.analyze_region(block.region, use_sites.as_slice())?;
+    // All sites were checked above at their own spans. Commit the budget only on
+    // success and ask the analyzer for its layout decision without walking them twice.
+    env.analysis.update_scope_budget(block.region, total_static_bytes, no_alias)?;
+    let verdict = env.analysis.analyze_region(block.region, &[])?;
     let lowering_hint = match verdict {
         EscapeVerdict::StackPromotable { max_bytes } => RegionLoweringHint::PromoteToStack(max_bytes),
-        EscapeVerdict::BumpResettable { .. } => RegionLoweringHint::BumpFrameNoAlias,
+        EscapeVerdict::BumpResettable { no_alias: true } => RegionLoweringHint::BumpFrameNoAlias,
+        EscapeVerdict::BumpResettable { no_alias: false } => RegionLoweringHint::BumpFrame,
         EscapeVerdict::Escapes { reason } => {
             return Err(RegionEscapeError::Escape {
                 expr: block.expr,

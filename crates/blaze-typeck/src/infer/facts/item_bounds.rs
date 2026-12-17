@@ -32,7 +32,7 @@
 use blaze_own::Vec;
 use blaze_solve::term::{AliasKind as SAlias, Def as SDef, List as SList, Polarity, Pred, Rigid, Ty as STy, TyKind as K};
 
-use super::{Conv, FactCache, assoc_def, digest};
+use super::{Conv, FactCache, INITIAL_ARGS, assoc_def, digest, table_index};
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::hash::StableHasher;
 use crate::ids::ItemKey;
@@ -46,7 +46,7 @@ const MAX_ELABORATED: usize = 4096;
 /// The memo table number of a supertrait clause being instantiated: no record table has it
 /// (`FactCache::table` numbers them from 0 by count), and its entries are removed when the
 /// instance is done, since another instance of the same table has other arguments.
-const INSTANCE_TAB: u32 = u32::MAX;
+const INSTANCE_TAB: usize = usize::MAX;
 
 impl<'a> FactCache<'a> {
     /// The item bounds at `self.preds[start..]` of the synthetic associated type `assoc` whose
@@ -62,24 +62,25 @@ impl<'a> FactCache<'a> {
     /// answered "not a future" (a false E0277). A bound whose `Self` is anything else is kept.
     pub(super) fn opaque_self_as_projection(&mut self, start: usize, opaque: ItemKey, assoc: SDef) -> Result<(), Stop> {
         for i in start..self.preds.len() {
-            match self.preds[i] {
+            let pred = *self.preds.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            match pred {
                 Pred::Trait { trait_, args, polarity } => {
                     if let Some(args) = self.self_swapped(args, opaque, assoc)? {
-                        self.preds[i] = Pred::Trait { trait_, args, polarity };
+                        *self.preds.get_mut(i).ok_or(CheckError::Limit(Limit::Table))? = Pred::Trait { trait_, args, polarity };
                     }
                 }
                 Pred::HostEffect { trait_, args, constness } => {
                     if let Some(args) = self.self_swapped(args, opaque, assoc)? {
-                        self.preds[i] = Pred::HostEffect { trait_, args, constness };
+                        *self.preds.get_mut(i).ok_or(CheckError::Limit(Limit::Table))? = Pred::HostEffect { trait_, args, constness };
                     }
                 }
                 Pred::Projection { alias, term } => {
                     let node = *self.nodes.get(alias.0 as usize).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: alias.0, child: alias.0 }))?;
                     let K::Alias(rigid, SAlias::Projection, def, l) = node else { continue };
                     if let Some(l) = self.self_swapped(l, opaque, assoc)? {
-                        let alias = STy(self.nodes.len() as u32);
+                        let alias = STy(table_index(self.nodes.len())?);
                         self.nodes.push(K::Alias(rigid, SAlias::Projection, def, l));
-                        self.preds[i] = Pred::Projection { alias, term };
+                        *self.preds.get_mut(i).ok_or(CheckError::Limit(Limit::Table))? = Pred::Projection { alias, term };
                     }
                 }
                 Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
@@ -107,9 +108,9 @@ impl<'a> FactCache<'a> {
         if def != SDef(opaque.0) {
             return Ok(None);
         }
-        let projection = STy(self.nodes.len() as u32);
+        let projection = STy(table_index(self.nodes.len())?);
         self.nodes.push(K::Alias(rigid, SAlias::Projection, assoc, args));
-        let start = self.lists.len() as u32;
+        let start = table_index(self.lists.len())?;
         self.lists.push(projection);
         for j in l.start as usize + 1..end {
             let t = *self.lists.get(j).ok_or_else(malformed)?;
@@ -123,6 +124,9 @@ impl<'a> FactCache<'a> {
     /// clauses with `Tr`'s parameters replaced by `X, args`, each trait bound once. Returns a
     /// digest of the trait definitions read, for the row's digest.
     pub(super) fn elaborate_item_bounds<W: World>(&mut self, start: usize, reads: &mut Reads<'_, '_, W>) -> Result<u64, Stop> {
+        if self.preds.len().checked_sub(start).ok_or(CheckError::Limit(Limit::Table))? > MAX_ELABORATED {
+            return Err(CheckError::Limit(Limit::Supertraits).into());
+        }
         let mut read = 0u64;
         let mut put: Vec<u32, blaze_own::Alloc<'a>> = Vec::new_in(self.alloc);
         let mut with: Vec<STy, blaze_own::Alloc<'a>> = Vec::new_in(self.alloc);
@@ -130,7 +134,7 @@ impl<'a> FactCache<'a> {
         let mut indexed = start;
         let mut i = start;
         while i < self.preds.len() {
-            let p = self.preds[i];
+            let p = *self.preds.get(i).ok_or(CheckError::Limit(Limit::Table))?;
             i += 1;
             let Pred::Trait { trait_, args, polarity: Polarity::Positive } = p else { continue };
             let k = ItemKey(trait_.0);
@@ -147,19 +151,24 @@ impl<'a> FactCache<'a> {
             with.extend_from_slice(terms);
             let c = Conv { q, tab: INSTANCE_TAB, t: t.types };
             put.clear();
-            for cl in t.supertraits {
-                let Some(sp) = self.instantiate(c, k, *cl, &with, &mut put)? else { continue };
-                if self.bound_listed(start, sp, &mut seen, &mut indexed)? {
-                    continue;
+            // A failed substitution must not leave arguments in the next instance's memo.
+            let result = (|| -> Result<(), Stop> {
+                for cl in t.supertraits {
+                    let Some(sp) = self.instantiate(c, k, *cl, &with, &mut put)? else { continue };
+                    if self.bound_listed(start, sp, &mut seen, &mut indexed)? {
+                        continue;
+                    }
+                    if self.preds.len() - start >= MAX_ELABORATED {
+                        return Err(CheckError::Limit(Limit::Supertraits).into());
+                    }
+                    self.preds.push(sp);
                 }
-                if self.preds.len() - start >= MAX_ELABORATED {
-                    return Err(CheckError::Limit(Limit::Supertraits).into());
-                }
-                self.preds.push(sp);
-            }
+                Ok(())
+            })();
             for n in put.iter() {
                 self.memo.remove(&(INSTANCE_TAB, *n));
             }
+            result?;
         }
         Ok(read)
     }
@@ -169,7 +178,7 @@ impl<'a> FactCache<'a> {
     /// terms are made anew): it is listed again, which changes no answer.
     fn bound_listed(&self, from: usize, p: Pred, seen: &mut ListIndex<'a>, indexed: &mut usize) -> Result<bool, CheckError> {
         let Pred::Trait { trait_, args, polarity } = p else { return Ok(false) };
-        let listed = self.preds.get(from..).unwrap_or(&[]);
+        let listed = self.preds.get(from..).ok_or(CheckError::Limit(Limit::Table))?;
         let terms = |l: SList| l.start.checked_add(l.len)
             .and_then(|end| self.lists.get(l.start as usize..end as usize));
         let Some(query) = terms(args) else { return Ok(false) };
@@ -191,7 +200,7 @@ impl<'a> FactCache<'a> {
             // `from`. A partially written list can change as terms are appended. Keep the
             // linear comparison until the whole prefix and the query have stable hashes.
             while *indexed < self.preds.len() {
-                let Some(hash) = self.bound_hash(self.preds[*indexed]) else { break };
+                let Some(hash) = self.bound_hash(*self.preds.get(*indexed).ok_or(CheckError::Limit(Limit::Table))?) else { break };
                 seen.push(hash)?;
                 *indexed += 1;
             }
@@ -236,10 +245,10 @@ impl<'a> FactCache<'a> {
             PClause::Projection { trait_, args, name, term } => {
                 let site = crate::error::ParamSite::Supertrait { of, super_: trait_ };
                 let d = assoc_def(trait_, name);
-                self.names.insert(d, (trait_, name));
+                self.record_name(d, trait_, name);
                 let args = self.instance_list(c, args, with, put, site)?;
                 let term = self.instance_ty(c, term, with, put, site)?;
-                let alias = self.nodes.len() as u32;
+                let alias = table_index(self.nodes.len())?;
                 self.nodes.push(K::Alias(Rigid::No, SAlias::Projection, SDef(d), args));
                 Pred::Projection { alias: STy(alias), term }
             }
@@ -276,11 +285,11 @@ impl<'a> FactCache<'a> {
         site: crate::error::ParamSite,
     ) -> Result<SList, Stop> {
         let items = c.t.list(l)?;
-        let mut terms: Vec<STy, blaze_own::Alloc<'a>> = Vec::with_capacity_in(items.len(), self.alloc);
+        let mut terms: Vec<STy, blaze_own::Alloc<'a>> = Vec::with_capacity_in(items.len().min(INITIAL_ARGS), self.alloc);
         for &p in items {
             terms.push(self.instance_ty(c, p, with, put, site)?);
         }
-        let start = self.lists.len() as u32;
+        let start = table_index(self.lists.len())?;
         self.lists.extend_from_slice(&terms);
         Ok(SList { start, len: l.len })
     }
@@ -306,7 +315,7 @@ impl<'a> FactCache<'a> {
             let node = c.t.node(PTy(n)).map_err(Stop::from)?;
             if let PNode::Param(i) | PNode::ConstParam(i) = node {
                 let Some(&s) = with.get(i as usize) else {
-                    return Err(CheckError::Malformed(Malformed::Param { index: i, args: with.len() as u32, site }).into());
+                    return Err(CheckError::Malformed(Malformed::Param { index: i, args: table_index(with.len())?, site }).into());
                 };
                 self.memo.insert((c.tab, n), s);
                 put.push(n);
@@ -325,7 +334,7 @@ impl<'a> FactCache<'a> {
                 continue;
             }
             let k = self.convert(c, PTy(n), node)?;
-            let s = STy(self.nodes.len() as u32);
+            let s = STy(table_index(self.nodes.len())?);
             self.nodes.push(k);
             self.memo.insert((c.tab, n), s);
             put.push(n);

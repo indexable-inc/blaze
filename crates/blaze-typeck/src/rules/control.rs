@@ -18,15 +18,19 @@
 //! `!`.
 
 use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
 
 use crate::body::{CoroutineKind, Pat};
 use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, LangItem, List, Mutbl, PatId};
 use crate::machine::{BreakCtx, Expectation, Flow, Frame, Lower, Machine, MatchNarrow, Source, Then};
+use crate::selected::TypeStack;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
 use crate::world::{PClause, World};
+
+use super::MAX_INITIAL_CAPACITY;
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `check_fn`'s start: the owner's where-clauses become assumptions, the return site is
@@ -60,7 +64,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 PClause::RowLacks { row, field } => {
                     let row_ty = self.lower(preds.types, row, Lower::Assumed, Cause::Body)?;
                     self.assumed_row_lacks.push((row_ty, field));
-                    continue;
+                    Goal::ConstHolds { cond: crate::world::row_condition(field), args: self.mk_list(&[row_ty])? }
                 }
                 // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
                 PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
@@ -73,7 +77,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let (inputs, output, rust_call) = match self.reads.fn_sig(owner)? {
             Some(sig) => {
-                self.own_params = sig.parent_count + sig.own_count;
+                self.own_params = sig.parent_count.checked_add(sig.own_count).ok_or(CheckError::Limit(Limit::Table))?;
                 // A projection's well-formedness at each signature type that mentions one: the
                 // type AS WRITTEN (an alias kept, not normalized: `Lower::Assumed`) is a
                 // `WellFormed` obligation of the body, its where-clauses assumed above. What it
@@ -87,23 +91,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let n_inputs = sig.inputs.len();
                 for (k, &t) in sig.inputs.iter().chain(core::iter::once(&sig.output)).enumerate() {
                     // Whether `t` mentions an alias: a work list over its nodes, bounded (rule 18).
-                    let mut todo: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-                    todo.push(t.0);
+                    let mut todo = TypeStack::new(&[t], self.alloc)?;
                     let mut alias = false;
-                    let mut steps = 0u32;
-                    while let Some(i) = todo.pop() {
-                        steps += 1;
-                        if steps > 1 << 16 {
-                            return Err(CheckError::Limit(crate::error::Limit::Table).into());
-                        }
-                        let Some(&n) = sig.types.get(crate::PTy(i)) else {
-                            return Err(CheckError::Malformed(Malformed::TypeOrder { node: i, child: i }).into());
-                        };
+                    while let Some(current) = todo.pop() {
+                        let n = sig.types.node(current)?;
                         if matches!(n, crate::PNode::Alias { .. }) {
                             alias = true;
                             break;
                         }
-                        crate::portable::node_children(sig.types, n, &mut todo)?;
+                        if !matches!(n, crate::PNode::Future(..)) {
+                            todo.children(sig.types, current, n)?;
+                        }
                     }
                     if !alias {
                         continue;
@@ -114,7 +112,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let w = self.lower(sig.types, t, Lower::Assumed, cause)?;
                     self.ty.register(crate::ty::Obligation { goal: Goal::WellFormed(w), cause })?;
                 }
-                let mut inputs: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+                let mut inputs: blaze_own::Vec<Ty, Alloc<'a>> =
+                    blaze_own::Vec::with_capacity_in(n_inputs.min(MAX_INITIAL_CAPACITY), self.alloc);
                 // The signature's projections are rows at the body's root while it is lowered
                 // (machine.rs `sig_rows`); an early return stops the whole check.
                 self.sig_rows = true;
@@ -125,13 +124,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let has_output_infer = Self::ptys_has_infer(sig.types, sig.output, self.alloc)?;
                 let output_kind = sig.types.node(sig.output)?;
                 let is_result_err_infer = if let crate::PNode::Adt(k, args) = output_kind {
-                    let list = sig.types.list(args)?;
-                    list.len() == 2
-                        && matches!(sig.types.node(list[1])?, crate::PNode::Infer)
+                    matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
                         && self.is_result_adt(k)?
                 } else if let crate::PNode::Union(args) = output_kind {
-                    let list = sig.types.list(args)?;
-                    list.len() == 2 && matches!(sig.types.node(list[1])?, crate::PNode::Infer)
+                    matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
                 } else {
                     false
                 };
@@ -174,8 +170,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // A C-variadic fn definition (`unsafe extern "C" fn f(x: c_int, mut args: ...)`):
                 // its external signature carries only the fixed parameters (`sig.c_variadic`),
                 // while inside the body the trailing `...` parameter has type `core::ffi::VaList<'_>`.
-                if sig.c_variadic && self.body.params.len() == inputs.len() + 1 {
-                    let va_pat = self.body.params[inputs.len()];
+                if sig.c_variadic && self.body.params.len().checked_sub(1) == Some(inputs.len()) {
+                    let &va_pat = self.body.params.last().ok_or(CheckError::Limit(Limit::Table))?;
                     let va_ty = match self.need_lang(LangItem::VaList, At::Pat(va_pat))? {
                         Some(va) => {
                             let none = self.mk_list(&[])?;
@@ -211,7 +207,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let async_root = self.async_root()?;
         let output = match self.body.coroutine {
             Some(CoroutineKind::Async { output }) if !async_root => self.lower_body_ty(output, At::Body)?,
-            Some(_) | None => output,
+            Some(CoroutineKind::Async { .. }) | None => output,
         };
         // The signature's projections are settled in the param env before the body runs
         // (rustc's `check_fn` takes the signature normalized): lowering `X::A` gave a variable
@@ -306,21 +302,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether any node reachable from `root` in `types` is `PNode::Infer`.
     pub(crate) fn ptys_has_infer(types: crate::portable::PTys<'_>, root: crate::PTy, alloc: Alloc<'a>) -> Result<bool, Stop> {
-        let mut todo: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
-        todo.push(root.0);
-        let mut steps = 0u32;
-        while let Some(i) = todo.pop() {
-            steps += 1;
-            if steps > 1 << 16 {
-                return Err(CheckError::Limit(crate::error::Limit::Table).into());
-            }
-            let Some(&n) = types.get(crate::PTy(i)) else {
-                return Err(CheckError::Malformed(Malformed::TypeOrder { node: i, child: i }).into());
-            };
+        let mut todo = TypeStack::new(&[root], alloc)?;
+        while let Some(current) = todo.pop() {
+            let n = types.node(current)?;
             if matches!(n, crate::PNode::Infer) {
                 return Ok(true);
             }
-            crate::portable::node_children(types, n, &mut todo)?;
+            if !matches!(n, crate::PNode::Future(..)) {
+                todo.children(types, current, n)?;
+            }
         }
         Ok(false)
     }
@@ -328,13 +318,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether `k` is a `Result`-shaped enum (two variants named `Ok` and `Err`).
     fn is_result_adt(&mut self, k: crate::ids::ItemKey) -> Result<bool, Stop> {
         let Some(adt) = self.reads.adt(k)? else { return Ok(false) };
-        if adt.kind != crate::world::AdtKind::Enum || adt.variants.len() != 2 {
+        if adt.kind != crate::world::AdtKind::Enum {
             return Ok(false);
         }
         let ok = crate::ids::Name::of("Ok");
         let err = crate::ids::Name::of("Err");
-        let v0 = adt.variants[0].name;
-        let v1 = adt.variants[1].name;
+        let [first, second] = adt.variants else { return Ok(false) };
+        let (v0, v1) = (first.name, second.name);
         Ok((v0 == ok && v1 == err) || (v0 == err && v1 == ok))
     }
 
@@ -371,15 +361,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
             }
-            let ty = match members.len() {
-                0 => self.common.never,
-                1 => members[0],
-                _ => {
+            let ty = match members.as_slice() {
+                [] => self.common.never,
+                [only] => *only,
+                [_, _, ..] => {
                     let list = self.mk_list(&members)?;
                     self.mk(TyView::Union(list))?
                 }
             };
-            self.unify(ev_res, ty)?;
+            self.demand_eq(At::Expr(self.body.root), ev_res, ty)?;
             ty
         } else {
             ev_res
@@ -417,6 +407,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Never | TyView::Error | TyView::Infer(_) | TyView::ConstInfer(_) => {}
                 TyView::Union(list) => {
                     let n = self.ty.list_len(list);
+                    if stack.len().saturating_add(idx(n)) > idx(1024 - steps) {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     for i in (0..n).rev() {
                         stack.push(self.ty.list_get(list, i));
                     }
@@ -446,7 +439,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn lower_body_list(&mut self, types: crate::portable::PTys<'_>, l: List) -> Result<crate::ty::TyList, Stop> {
         let src = types.list(l)?;
-        let mut v: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(src.len(), self.alloc);
+        let mut v: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(src.len().min(MAX_INITIAL_CAPACITY), self.alloc);
         for &t in src {
             v.push(self.lower(types, t, Lower::Assumed, Cause::Body)?);
         }
@@ -542,24 +535,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `if_fallback_coercion`: an `if` without `else` is `()`; otherwise E0317.
     fn if_fallback(&mut self, e: ExprId, site: u32) -> Result<(), Stop> {
-        let Some(&cm) = self.coerce_many.get(site as usize) else {
-            return Ok(());
-        };
+        let cm = self.checked_coerce_site(site)?;
         let merged = cm.final_ty.unwrap_or(cm.expected);
         if self.is_err(merged) {
             return Ok(());
         }
         let unit = self.common.unit;
-        if self.unify(merged, unit)? {
-            if let Some(entry) = self.coerce_many.get_mut(site as usize) {
-                entry.final_ty = Some(unit);
-                entry.pushed += 1;
-            }
-        } else {
+        let matches = self.unify(merged, unit)?;
+        if !matches {
             self.diag(DiagCode::IfWithoutElse, At::Expr(e), About::types(merged, unit));
-            if let Some(entry) = self.coerce_many.get_mut(site as usize) {
-                entry.final_ty = Some(self.common.err);
-            }
+        }
+        let entry = self.coerce_many.get_mut(idx(site)).ok_or(CheckError::Malformed(Malformed::List {
+            column: "coerce_many", start: site, len: 1,
+        }))?;
+        if matches {
+            entry.pushed = entry.pushed.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
+            entry.final_ty = Some(unit);
+        } else {
+            entry.final_ty = Some(self.common.err);
         }
         Ok(())
     }
@@ -592,8 +585,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.match_pats(f, e, arm_list)
             }
             2 => {
-                let prev = f.a.checked_sub(1).and_then(|idx| usize::try_from(idx).ok()).and_then(|i| arm_list.get(i));
-                if let (true, Some(prev_arm)) = (f.c & 4 != 0, prev) {
+                if f.c & 4 != 0 {
+                    let prev_arm = f.a.checked_sub(1).and_then(|i| arm_list.get(idx(i)))
+                        .ok_or(CheckError::Malformed(Malformed::List { column: "arms", start: arms.start, len: arms.len }))?;
                     let unguarded = prev_arm.guard.is_none();
                     let pat = self.body.pat(prev_arm.pat)?;
                     match pat {
@@ -609,7 +603,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let mut all_typed = !alt_pats.is_empty();
                             let mut has_catchall = false;
                             let mut matched_vs: blaze_own::Vec<u32, Alloc<'a>> =
-                                blaze_own::Vec::with_capacity_in(alt_pats.len(), self.alloc);
+                                blaze_own::Vec::with_capacity_in(alt_pats.len().min(MAX_INITIAL_CAPACITY), self.alloc);
                             for &ap in alt_pats {
                                 let alt_kind = self.body.pat(ap)?;
                                 if matches!(alt_kind, Pat::Wild | Pat::Bind { sub: None, ty: None, .. }) {
@@ -696,7 +690,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             3 => {
                 // The arm's guard is done (or there was none): its body.
-                let &arm = arm_list.get(f.a as usize).ok_or(CheckError::Malformed(Malformed::List {
+                let &arm = arm_list.get(idx(f.a)).ok_or(CheckError::Malformed(Malformed::List {
                     column: "arms", start: arms.start, len: arms.len,
                 }))?;
                 self.diverges = false;
@@ -735,7 +729,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::Union(orig_members) => {
                     let n = self.ty.list_len(orig_members);
-                    let mut remaining = blaze_own::Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
+                    // Structural union tags are u16, including tag 65535.
+                    if n > u32::from(u16::MAX) + 1 {
+                        return Err(CheckError::Limit(Limit::Table).into());
+                    }
+                    let mut remaining = blaze_own::Vec::with_capacity_in(idx(n).min(MAX_INITIAL_CAPACITY), self.alloc);
                     for i in 0..n {
                         remaining.push(i);
                     }
@@ -752,32 +750,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::ExAuto(..) | TyView::Foreign(..) => return Ok(false),
             }
         }
-        Ok(false)
+        Err(CheckError::Limit(Limit::Steps).into())
     }
 
     /// The patterns of every arm, in order, then the first arm.
     fn match_pats(&mut self, mut f: Frame, e: ExprId, arms: &[crate::body::Arm]) -> Result<Flow, Stop> {
-        if let Some(arm) = arms.get(f.a as usize) {
+        if let Some(arm) = arms.get(idx(f.a)) {
             f.a += 1;
             self.resume(f, 2)?;
             let narrowing = f.c & 4 != 0 && matches!(self.body.pat(arm.pat)?, Pat::Bind { ty: None, .. });
             if let (true, Some(narrow)) = (narrowing, self.match_narrow.last()) {
                 let orig_members = narrow.orig_members;
-                let orig_len = usize::try_from(self.ty.list_len(orig_members)).unwrap_or(usize::MAX);
+                let orig_len = idx(self.ty.list_len(orig_members));
                 let rem_len = narrow.remaining.len();
                 let mode = narrow.peeled_mode;
                 if rem_len < orig_len {
                     if rem_len == 0 {
                         self.push_pat(arm.pat, self.common.never, mode)?;
                         return Ok(Flow::Wait);
-                    } else if rem_len == 1 {
-                        let rem_v = narrow.remaining[0];
+                    } else if let [rem_v] = narrow.remaining.as_slice() {
+                        let rem_v = *rem_v;
                         let member_ty = self.ty.list_get(orig_members, rem_v);
                         self.union_pats.push((arm.pat, UnionPat::Variant(rem_v)));
                         self.push_pat(arm.pat, member_ty, mode)?;
                         return Ok(Flow::Wait);
                     } else {
-                        let mut rem_tys: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(rem_len, self.alloc);
+                        let mut rem_tys: blaze_own::Vec<Ty, Alloc<'a>> =
+                            blaze_own::Vec::with_capacity_in(rem_len.min(MAX_INITIAL_CAPACITY), self.alloc);
                         for &idx in narrow.remaining.iter() {
                             rem_tys.push(self.ty.list_get(orig_members, idx));
                         }
@@ -808,7 +807,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Arm `f.a`'s guard, or the end of the match.
     fn match_arm(&mut self, f: Frame, arms: &[crate::body::Arm]) -> Result<Flow, Stop> {
-        let Some(arm) = arms.get(f.a as usize) else {
+        let Some(arm) = arms.get(idx(f.a)) else {
             if self.in_device_body {
                 self.uniformity.leave_scope();
             }
@@ -861,8 +860,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_break(&mut self, mut f: Frame, e: ExprId, value: Option<ExprId>, target: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
             let i = self.find_break(target)?;
-            f.a = i as u32;
-            let Some(site) = self.breaks[i].coerce else {
+            f.a = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let Some(site) = self.breaks.get(i).and_then(|ctx| ctx.coerce) else {
                 return Err(CheckError::Malformed(Malformed::BreakTarget(target)).into());
             };
             match value {
@@ -879,7 +878,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.uniformity.taint_enclosing_on_early_exit(e, false);
         }
         if !self.diverges {
-            let context = self.breaks.get_mut(f.a as usize).ok_or(CheckError::Malformed(Malformed::BreakTarget(target)))?;
+            let context = self.breaks.get_mut(idx(f.a)).ok_or(CheckError::Malformed(Malformed::BreakTarget(target)))?;
             context.may_break = true;
         }
         Ok(Flow::Done(self.common.never))

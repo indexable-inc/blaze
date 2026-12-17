@@ -42,7 +42,7 @@ use crate::rules::uniformity::Uniformity;
 /// `MAX_NUMERIC_SCOPE_DEPTH - 1` nested `with numeric(...)` blocks may be active at once.
 pub const MAX_NUMERIC_SCOPE_DEPTH: u8 = 32;
 
-const MAX_NUMERIC_STACK: usize = MAX_NUMERIC_SCOPE_DEPTH as usize;
+const MAX_NUMERIC_STACK: usize = MAX_NUMERIC_SCOPE_DEPTH as usize - 1;
 
 /// Typed diagnostic emitted by [`ComputeContractChecker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +113,7 @@ pub struct ComputeContractChecker {
     closed_effects_default: bool,
     declared_effects: EffectSet,
     device_mode: Option<DeviceMode>,
+    current_numeric: NumericContract,
     numeric_stack: [NumericContract; MAX_NUMERIC_STACK],
     numeric_depth: u8,
     ctrl_uniformity: Uniformity,
@@ -139,6 +140,7 @@ impl ComputeContractChecker {
             closed_effects_default,
             declared_effects,
             device_mode,
+            current_numeric: NumericContract::STRICT,
             numeric_stack: [NumericContract::STRICT; MAX_NUMERIC_STACK],
             numeric_depth: 1,
             ctrl_uniformity: Uniformity::Uniform,
@@ -198,11 +200,7 @@ impl ComputeContractChecker {
     /// Active [`NumericContract`] at the top of the lexical scope stack.
     #[inline]
     pub const fn current_numeric(&self) -> NumericContract {
-        if self.numeric_depth == 0 {
-            NumericContract::STRICT
-        } else {
-            self.numeric_stack[(self.numeric_depth - 1) as usize]
-        }
+        self.current_numeric
     }
 
     /// Enters a nested lexical `with numeric(inner)` scope.
@@ -214,12 +212,12 @@ impl ComputeContractChecker {
         &mut self,
         inner: NumericContract,
     ) -> Result<(), ComputeContractDiag> {
-        if self.numeric_depth >= MAX_NUMERIC_SCOPE_DEPTH {
-            return Err(ComputeContractDiag::NumericStackOverflow {
+        let slot = self.numeric_depth.checked_sub(1)
+            .and_then(|idx| self.numeric_stack.get_mut(usize::from(idx)))
+            .ok_or(ComputeContractDiag::NumericStackOverflow {
                 max_depth: MAX_NUMERIC_SCOPE_DEPTH,
-            });
-        }
-        self.numeric_stack[self.numeric_depth as usize] = inner;
+            })?;
+        *slot = core::mem::replace(&mut self.current_numeric, inner);
         self.numeric_depth += 1;
         Ok(())
     }
@@ -229,14 +227,11 @@ impl ComputeContractChecker {
     /// Returns `None` when already at the root [`NumericContract::STRICT`] frame (depth `1`).
     #[inline]
     pub fn pop_numeric_scope(&mut self) -> Option<NumericContract> {
-        if self.numeric_depth <= 1 {
-            return None;
-        }
+        let idx = usize::from(self.numeric_depth.checked_sub(2)?);
+        let slot = self.numeric_stack.get_mut(idx)?;
+        let parent = core::mem::replace(slot, NumericContract::STRICT);
         self.numeric_depth -= 1;
-        let idx = self.numeric_depth as usize;
-        let popped = self.numeric_stack[idx];
-        self.numeric_stack[idx] = NumericContract::STRICT;
-        Some(popped)
+        Some(core::mem::replace(&mut self.current_numeric, parent))
     }
 
     /// Verifies the body's observed `actual` [`EffectSet`] against both GPU device eligibility

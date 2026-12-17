@@ -276,9 +276,9 @@ pub const fn resolve_drop_with_planted(
     plant: DropWithPlant,
 ) -> Result<ResolvedContext, DropWithResolveError> {
     let mut candidate: Option<ScopeBinding> = None;
-    let mut i: usize = 0;
-    while i < bindings.len() {
-        let binding = bindings[i];
+    let mut remaining = bindings;
+    while let Some((&binding, rest)) = remaining.split_first() {
+        remaining = rest;
         if can_supply(&binding, need) {
             match candidate {
                 None => candidate = Some(binding),
@@ -294,7 +294,6 @@ pub const fn resolve_drop_with_planted(
                 },
             }
         }
-        i += 1;
     }
 
     let Some(sole) = candidate else {
@@ -490,7 +489,8 @@ pub fn plan_drop_with(
     let Ok(args) = tys.list(list) else { return Preserve };
     let index = |ty| matches!(tys.node(ty), Ok(PNode::Uint(_)));
     let plain = |ty| {
-        if let Ok(PNode::Adt(k, fields)) = tys.node(ty) {
+        let Ok(node) = tys.node(ty) else { return false };
+        if let PNode::Adt(k, fields) = node {
             return item(k) == DropItem::FixedState && matches!(tys.list(fields), Ok([]));
         }
         no_glue(ty)

@@ -412,14 +412,14 @@ impl<'a> Checked<'a> {
     /// for a constant with no generics or an expression that names no constant.
     pub fn const_args_of(&self, e: ExprId) -> Option<List> {
         let at = self.const_args.column::<0>().binary_search(&e).ok()?;
-        Some(self.const_args.column::<1>()[at])
+        self.const_args.column::<1>().get(at).copied()
     }
 
     /// The generic arguments the constant pattern `p` is read at (a list of `types`), or
     /// `None` for a constant with no generics or a pattern that names no constant.
     pub fn pat_const_args_of(&self, p: PatId) -> Option<List> {
         let at = self.pat_const_args.column::<0>().binary_search(&p).ok()?;
-        Some(self.pat_const_args.column::<1>()[at])
+        self.pat_const_args.column::<1>().get(at).copied()
     }
 
     /// The future the `.await` at `e` holds while suspended (`<E as IntoFuture>::IntoFuture`,
@@ -427,7 +427,7 @@ impl<'a> Checked<'a> {
     /// is not wholly known.
     pub fn awaited_of(&self, e: ExprId) -> Option<PTy> {
         let at = self.awaited.binary_search_by_key(&e, |r| r.0).ok()?;
-        Some(self.awaited[at].1)
+        self.awaited.get(at).map(|row| row.1)
     }
 
     /// The steps of the why-chain `w` (a finding's [`Diag::why`]), root first; `None` when
@@ -438,21 +438,21 @@ impl<'a> Checked<'a> {
 
     pub fn coroutine_witness(&self, block: ExprId) -> Option<CoroutineWitness> {
         let row = self.coroutine_witnesses.binary_search_by_key(&block, |r| r.0).ok()?;
-        Some(self.coroutine_witnesses[row].1)
+        self.coroutine_witnesses.get(row).map(|r| r.1)
     }
 
     /// The projections the callee's signature named at the call `e`, in lowering order (row
     /// `i` has `at == i`); empty for an expression that is no call or whose callee names none.
     pub fn selected_at(&self, e: ExprId) -> &[crate::selected::Projected] {
         let rows = self.call_selections(e);
-        &rows[..rows.partition_point(|r| r.name.is_some())]
+        rows.get(..rows.partition_point(|r| r.name.is_some())).unwrap_or_default()
     }
 
     /// The projections in signature order, followed by the callee's lifetime-bearing trait bounds.
     pub fn call_selections(&self, e: ExprId) -> &[crate::selected::Projected] {
         let lo = self.selected.partition_point(|r| r.expr < e);
         let hi = self.selected.partition_point(|r| r.expr <= e);
-        &self.selected[lo..hi]
+        self.selected.get(lo..hi).unwrap_or_default()
     }
 
     /// The rows of [`Checked::capture_places`] of the closure or async block `e`, its
@@ -471,7 +471,9 @@ impl<'a> Checked<'a> {
         let col = self.fru_fields.column::<0>();
         let lo = col.partition_point(|&x| x < e);
         let hi = col.partition_point(|&x| x <= e);
-        (&self.fru_fields.column::<1>()[lo..hi], &self.fru_fields.column::<2>()[lo..hi])
+        let fields = self.fru_fields.column::<1>().get(lo..hi);
+        let types = self.fru_fields.column::<2>().get(lo..hi);
+        fields.zip(types).unwrap_or_default()
     }
 
     /// The fields the base-less struct expression at `e` takes from its defaults, as
@@ -480,7 +482,9 @@ impl<'a> Checked<'a> {
         let col = self.default_fields.column::<0>();
         let lo = col.partition_point(|&x| x < e);
         let hi = col.partition_point(|&x| x <= e);
-        (&self.default_fields.column::<1>()[lo..hi], &self.default_fields.column::<2>()[lo..hi])
+        let fields = self.default_fields.column::<1>().get(lo..hi);
+        let keys = self.default_fields.column::<2>().get(lo..hi);
+        fields.zip(keys).unwrap_or_default()
     }
 
     /// Whether overloaded index expression `e` calls `IndexMut::index_mut` (a mutable place),
@@ -501,7 +505,7 @@ impl<'a> Checked<'a> {
     pub fn call_using_args_of(&self, e: ExprId) -> &[ResolvedUsingArg] {
         let lo = self.call_using_args.partition_point(|a| a.call < e);
         let hi = self.call_using_args.partition_point(|a| a.call <= e);
-        &self.call_using_args[lo..hi]
+        self.call_using_args.get(lo..hi).unwrap_or_default()
     }
 
     /// The owning region/allocator binding `PatId` for local binding `p` (from `T in r` or
@@ -509,7 +513,7 @@ impl<'a> Checked<'a> {
     #[inline]
     pub fn local_region_owner_of(&self, p: PatId) -> Option<PatId> {
         let idx = self.local_region_owners.binary_search_by_key(&p, |&(k, _)| k).ok()?;
-        Some(self.local_region_owners[idx].1)
+        self.local_region_owners.get(idx).map(|row| row.1)
     }
 
     /// How pattern `p` matches or narrows a structural union, if applicable.
@@ -549,6 +553,7 @@ impl<'a> Checked<'a> {
             && self.closures.column::<3>() == other.closures.column::<3>()
             && self.closures.column::<4>() == other.closures.column::<4>()
             && self.diags == other.diags
+            && self.why == other.why
             && self.suggests == other.suggests
             && self.hidden == other.hidden
             && self.promoted == other.promoted

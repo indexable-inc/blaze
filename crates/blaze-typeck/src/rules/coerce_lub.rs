@@ -49,7 +49,7 @@
 
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::{ExprId, FnPtrHeader, Safety};
 use crate::machine::Machine;
 use crate::rules::reify::Reify;
@@ -105,7 +105,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let cause = Cause::Expr(e);
         // The site's side is named at its first source, the new side at `e`.
-        let cause_a = Cause::Expr(self.first_source(site).unwrap_or(e));
+        let first = self.checked_coerce_site(site)?.first_source;
+        let cause_a = Cause::Expr(self.lub_source(first)?.0);
         let (pa, ga) = match self.side_ptr(merged, a, b, cause_a)? {
             Reify::Ptr { ty, gated, .. } => (ty, gated),
             Reify::NoSig => return Ok(FnLub::Mismatch),
@@ -134,9 +135,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Every earlier source of this site had the merged type with no adjustment of its own
         // (a `!` source keeps its `NeverToAny` and is not listed: rustc's `apply_adjustments`
         // keeps a `NeverToAny`); each now reifies to the pointer.
-        let mut cur = self.checked_coerce_site(site)?.first_source;
+        let mut cur = first;
         while cur != u32::MAX {
-            let (src, next) = self.checked_coerce_source(cur)?;
+            let (src, next) = self.lub_source(cur)?;
             self.adjust.push((src, ka, pa));
             cur = next;
         }
@@ -185,10 +186,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
     }
 
-    /// The first source of site `site` that is listed (not `!`), if any.
-    fn first_source(&self, site: u32) -> Option<ExprId> {
-        let head = self.coerce_many.get(site as usize)?.first_source;
-        self.coerce_sources.get(head as usize).map(|row| row.0)
+    /// Ordinary sources are appended in order. Reject cycles before replaying adjustments.
+    fn lub_source(&self, index: u32) -> Result<(ExprId, u32), CheckError> {
+        let (src, next) = self.checked_coerce_source(index)?;
+        if next <= index {
+            return Err(CheckError::Malformed(Malformed::List { column: "coerce_sources", start: index, len: 1 }));
+        }
+        Ok((src, next))
     }
 
     /// Whether the `unsafe` fn pointer `gated` would unify with `other` were it safe (asked in a
@@ -202,25 +206,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Earlier source `src`'s adjustments so far (the module doc): none, a noop reborrow (its
     /// two rows), or any other. O(1) via `AdjustLog::rows_rev`.
     fn earlier_adjust(&mut self, src: ExprId) -> Result<Earlier, Stop> {
-        let mut rev_rows = [0usize; 2];
-        let mut n = 0usize;
-        for i in self.adjust.rows_rev(src) {
-            if n == 2 {
-                return Ok(Earlier::Other);
-            }
-            rev_rows[n] = i;
-            n += 1;
+        let mut rows = self.adjust.rows_rev(src);
+        let Some(r1) = rows.next() else { return Ok(Earlier::Plain) };
+        let Some(r0) = rows.next() else { return Ok(Earlier::Other) };
+        if rows.next().is_some() {
+            return Ok(Earlier::Other);
         }
-        match n {
-            0 => return Ok(Earlier::Plain),
-            2 => {}
-            _ => return Ok(Earlier::Other),
-        }
-        // `rows_rev` yields most recent first, so `rev_rows[1]` is the earlier row (Deref)
-        // and `rev_rows[0]` is the later row (Borrow).
-        let (r0, r1) = (rev_rows[1], rev_rows[0]);
         let ks = self.adjust.column::<1>();
-        let (k0, k1) = (ks[r0], ks[r1]);
+        let (Some(&k0), Some(&k1)) = (ks.get(r0), ks.get(r1)) else {
+            return Err(CheckError::Malformed(Malformed::Expr(src)).into());
+        };
         let AdjustKind::Deref { overloaded: None } = k0 else { return Ok(Earlier::Other) };
         let AdjustKind::Borrow { mutbl, raw: false, .. } = k1 else { return Ok(Earlier::Other) };
         let source_ty = self.checked_expr_ty(src)?;
@@ -251,7 +246,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let mut cur = cm.first_source;
         let mut expressions = 0;
         while cur != u32::MAX {
-            let (src, next) = self.checked_coerce_source(cur)?;
+            let (src, next) = self.lub_source(cur)?;
             expressions += 1;
             match self.earlier_adjust(src)? {
                 Earlier::Plain => {}
@@ -279,9 +274,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 return Ok(None);
             }
             // A reborrow is replaced only by adjustments that begin with its own deref.
-            if reborrows
-                && (m.adj_scratch.len() < 2
-                    || !matches!(m.adj_scratch[0].0, AdjustKind::Deref { overloaded: None }))
+            if reborrows && !matches!(
+                m.adj_scratch.as_slice(),
+                [(AdjustKind::Deref { overloaded: None }, _), _, ..]
+            )
             {
                 return Ok(None);
             }
@@ -291,21 +287,22 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             self.adj_scratch.clear();
             return Ok(None);
         }
-        let n = self.adj_scratch.len();
         let mut cur = self.checked_coerce_site(site)?.first_source;
         while cur != u32::MAX {
-            let (src, next) = self.checked_coerce_source(cur)?;
-            let mut from = 0;
-            if let Earlier::Reborrow(d, b) = self.earlier_adjust(src)? {
+            let (src, next) = self.lub_source(cur)?;
+            let earlier = self.earlier_adjust(src)?;
+            let mut adjustments = self.adj_scratch.iter().copied();
+            if let Earlier::Reborrow(d, b) = earlier {
                 // The two rows are overwritten in place (the module doc says why that is sound).
-                let (k0, t0) = self.adj_scratch[0];
-                let (k1, t1) = self.adj_scratch[1];
+                let (Some((k0, t0)), Some((k1, t1))) = (adjustments.next(), adjustments.next()) else {
+                    return Err(CheckError::Malformed(Malformed::List {
+                        column: "adj_scratch", start: 0, len: 2,
+                    }).into());
+                };
                 self.adjust.set_kind_ty(d, k0, t0);
                 self.adjust.set_kind_ty(b, k1, t1);
-                from = 2;
             }
-            for j in from..n {
-                let (kind, target) = self.adj_scratch[j];
+            for (kind, target) in adjustments {
                 self.adjust.push((src, kind, target));
             }
             cur = next;
@@ -338,7 +335,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if ua < target_u {
             let mut cur = self.checked_coerce_site(site)?.first_source;
             while cur != u32::MAX {
-                let (src, next) = self.checked_coerce_source(cur)?;
+                let (src, next) = self.lub_source(cur)?;
                 self.adjust.push((src, AdjustKind::UniformityWiden, target_ty));
                 cur = next;
             }

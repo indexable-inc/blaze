@@ -35,7 +35,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_ty::lit_union::{LiteralAtom, LiteralUnionSet};
 
 use crate::body::{BinOp, Expr, Pat, UnOp};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, Mutbl, Name, PatId};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
@@ -227,14 +227,37 @@ pub enum PlaceDomain<'a, 's> {
 impl<'a, 's> PlaceDomain<'a, 's> {
     /// Constructs a structural union domain, deduplicating members in deterministic ascending order.
     pub fn union(members: &[Ty], alloc: Alloc<'a>) -> Self {
-        let mut out = Vec::with_capacity_in(members.len(), alloc);
+        let mut out = Vec::with_capacity_in(members.len().min(MAX_COND_STEPS), alloc);
         out.extend_from_slice(members);
         out.sort_unstable();
         out.dedup();
-        if out.len() == 1 {
-            Self::Other(out[0])
+        if let [only] = out.as_slice() {
+            Self::Other(*only)
         } else {
             Self::Union(out)
+        }
+    }
+
+    /// Check the payload and sorted-set invariant of caller-supplied facts.
+    fn accepts(&self, fact: &NarrowFact<'_, 's>) -> bool {
+        match fact {
+            NarrowFact::Never => true,
+            NarrowFact::Exact(t) => matches!(self, Self::Union(m) if m.binary_search(t).is_ok())
+                || matches!(self, Self::Other(ty) if ty == t),
+            NarrowFact::UnionResidual(rem) => matches!(self, Self::Union(m)
+                if rem.len() >= 2
+                    && rem.iter().zip(rem.iter().skip(1)).all(|(a, b)| a < b)
+                    && rem.iter().all(|t| m.binary_search(t).is_ok())),
+            NarrowFact::OptionSome { option_ty, inner_ty } => matches!(self,
+                Self::Option { option_ty: o, inner_ty: i } if o == option_ty && i == inner_ty),
+            NarrowFact::OptionNone { option_ty } => matches!(self,
+                Self::Option { option_ty: o, .. } if o == option_ty),
+            NarrowFact::ResultOk { result_ty, ok_ty, err_ty }
+            | NarrowFact::ResultErr { result_ty, ok_ty, err_ty } => matches!(self,
+                Self::Result { result_ty: r, ok_ty: o, err_ty: e }
+                    if r == result_ty && o == ok_ty && e == err_ty),
+            NarrowFact::LiteralUnion(rem) => matches!(self,
+                Self::LiteralUnion(set) if !rem.is_empty() && rem.is_subset_of(set)),
         }
     }
 
@@ -290,7 +313,7 @@ impl<'a, 's> NarrowFact<'a, 's> {
         match self {
             Self::Exact(t) => NarrowFact::Exact(*t),
             Self::UnionResidual(members) => {
-                let mut out = Vec::with_capacity_in(members.len(), alloc);
+                let mut out = Vec::with_capacity_in(members.len().min(MAX_COND_STEPS), alloc);
                 out.extend_from_slice(members.as_slice());
                 NarrowFact::UnionResidual(out)
             }
@@ -428,10 +451,16 @@ impl<'a, 's> CondArena<'a, 's> {
         Self { nodes: Vec::new_in(alloc) }
     }
 
-    /// Pushes one [`CondNode`] and returns its [`CondId`].
+    /// Pushes one [`CondNode`]. Beyond the budget the returned ID reads as unknown.
     #[inline]
     pub fn push(&mut self, node: CondNode<'s>) -> CondId {
-        let idx = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        // Reserve an out-of-range ID for conditions beyond the evaluation budget.
+        if self.nodes.len() >= MAX_COND_STEPS {
+            return CondId(u32::MAX);
+        }
+        let Ok(idx) = u32::try_from(self.nodes.len()) else {
+            return CondId(u32::MAX);
+        };
         self.nodes.push(node);
         CondId(idx)
     }
@@ -473,7 +502,7 @@ impl<'a, 's> NarrowMap<'a, 's> {
     }
 
     fn clone_in<'b>(&self, alloc: Alloc<'b>) -> NarrowMap<'b, 's> {
-        let mut entries = Vec::with_capacity_in(self.entries.len(), alloc);
+        let mut entries = Vec::with_capacity_in(self.entries.len().min(MAX_COND_STEPS), alloc);
         for entry in self.entries.iter() {
             entries.push(NarrowEntry {
                 place: entry.place,
@@ -491,14 +520,12 @@ impl<'a, 's> NarrowMap<'a, 's> {
 
     fn set(&mut self, place: PlaceKey, fact: NarrowFact<'a, 's>) {
         match self.entries.binary_search_by_key(&place, |e| e.place) {
-            Ok(idx) => self.entries[idx].fact = fact,
+            Ok(idx) => {
+                if let Some(entry) = self.entries.get_mut(idx) {
+                    entry.fact = fact;
+                }
+            }
             Err(idx) => self.entries.insert_shift(idx, NarrowEntry { place, fact }),
-        }
-    }
-
-    fn remove(&mut self, place: PlaceKey) {
-        if let Ok(idx) = self.entries.binary_search_by_key(&place, |e| e.place) {
-            self.entries.remove_shift(idx);
         }
     }
 
@@ -516,7 +543,7 @@ impl<'a, 's> NarrowMap<'a, 's> {
             return;
         }
         let old = core::mem::replace(&mut self.entries, Vec::new_in(self.alloc));
-        let mut merged = Vec::with_capacity_in(old.len().saturating_add(delta.entries.len()), self.alloc);
+        let mut merged = Vec::with_capacity_in(old.len().saturating_add(delta.entries.len()).min(MAX_COND_STEPS), self.alloc);
         let mut old_iter = old.into_iter().peekable();
         let mut j = 0usize;
         while let Some(d) = delta.entries.get(j) {
@@ -640,8 +667,9 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                         exit.kill_root(root);
                     }
                 }
-                self.places[idx].eligibility = eligibility;
-                self.places[idx].domain = domain;
+                if let Some(meta) = self.places.get_mut(idx) {
+                    *meta = PlaceMeta { place, eligibility, domain };
+                }
             }
             Err(idx) => {
                 self.places.insert_shift(idx, PlaceMeta { place, eligibility, domain });
@@ -688,16 +716,19 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         fact: NarrowFact<'a, 's>,
     ) -> Result<(), NarrowRefusal> {
-        let Some(idx) = self.place_index(place) else {
+        let Some(meta) = self.place_index(place).and_then(|idx| self.places.get(idx)) else {
             self.refusals.push((place, NarrowRefusal::UnknownPlace));
             return Err(NarrowRefusal::UnknownPlace);
         };
-        if let Err(refusal) = self.places[idx].eligibility.check() {
+        if let Err(refusal) = meta.eligibility.check() {
             self.refusals.push((place, refusal));
             return Err(refusal);
         }
-        if self.places[idx].domain.covers_whole_domain(&fact) {
-            self.active.remove(place);
+        if !meta.domain.accepts(&fact) {
+            self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
+            return Err(NarrowRefusal::IncompatibleNarrowing);
+        }
+        if meta.domain.covers_whole_domain(&fact) {
             return Ok(());
         }
         if let Some(existing) = self.active.get(place) {
@@ -759,9 +790,12 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         if map.entries.is_empty() || mark.locals == self.kills.len() {
             return;
         }
-        let killed = &self.kills[mark.locals..];
-        if killed.len() == 1 {
-            map.kill_root(killed[0].0);
+        let Some(killed) = self.kills.get(mark.locals..) else {
+            map.entries.clear();
+            return;
+        };
+        if let [(root, _)] = killed {
+            map.kill_root(*root);
             return;
         }
         let mut roots = blaze_hash::HashSet::new_in(self.alloc);
@@ -776,11 +810,12 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// and saves a loop-exit frame for `break` joining.
     pub fn enter_loop(&mut self) {
         let mut to_kill: Vec<LocalId, Alloc<'a>> =
-            Vec::with_capacity_in(self.active.entries.len(), self.alloc);
+            Vec::with_capacity_in(self.active.entries.len().min(MAX_COND_STEPS), self.alloc);
         for entry in self.active.entries.iter() {
             let survives = self
                 .place_index(entry.place)
-                .is_some_and(|i| self.places[i].eligibility.survives_loop_backedge());
+                .and_then(|i| self.places.get(i))
+                .is_some_and(|meta| meta.eligibility.survives_loop_backedge());
             if !survives {
                 to_kill.push(entry.place.root_local());
             }
@@ -1031,17 +1066,17 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         }
     }
 
-    fn check_eligible_place(&mut self, place: PlaceKey) -> Option<usize> {
-        let Some(idx) = self.place_index(place) else {
+    fn check_eligible_place(&mut self, place: PlaceKey) -> Option<&PlaceMeta<'a, 's>> {
+        let Some(meta) = self.place_index(place).and_then(|idx| self.places.get(idx)) else {
             self.refusals.push((place, NarrowRefusal::UnknownPlace));
             return None;
         };
-        let eligibility = self.places[idx].eligibility;
+        let eligibility = meta.eligibility;
         if let Err(refusal) = eligibility.check() {
             self.refusals.push((place, refusal));
             return None;
         }
-        Some(idx)
+        Some(meta)
     }
 
     fn eval_is_type(
@@ -1050,14 +1085,15 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         target_ty: Ty,
     ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
-        let mut when_true = NarrowMap::new_in(self.alloc);
-        let mut when_false = NarrowMap::new_in(self.alloc);
-        let Some(meta_idx) = self.check_eligible_place(place) else {
+        let alloc = self.alloc;
+        let mut when_true = NarrowMap::new_in(alloc);
+        let mut when_false = NarrowMap::new_in(alloc);
+        let Some(meta) = self.check_eligible_place(place) else {
             return (when_true, when_false);
         };
 
         // Determine current candidate member list from active narrowing or declared domain.
-        let mut current: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut current: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
         match base.get(place) {
             Some(NarrowFact::UnionResidual(members)) => {
                 current.extend_from_slice(members.as_slice());
@@ -1077,7 +1113,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 | NarrowFact::ResultErr { .. }
                 | NarrowFact::LiteralUnion(_),
             )
-            | None => match &self.places[meta_idx].domain {
+            | None => match &meta.domain {
                 PlaceDomain::Union(members) => current.extend_from_slice(members.as_slice()),
                 PlaceDomain::Other(t) => current.push(*t),
                 PlaceDomain::Option { option_ty, .. } => current.push(*option_ty),
@@ -1098,18 +1134,18 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             when_true.set(place, NarrowFact::Never);
         }
 
-        let mut residual: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(current.len(), self.alloc);
+        let mut residual: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(current.len().min(MAX_COND_STEPS), alloc);
         for &m in current.iter() {
             if m != target_ty {
                 residual.push(m);
             }
         }
-        let complement = match residual.len() {
-            0 => NarrowFact::Never,
-            1 => NarrowFact::Exact(residual[0]),
-            _ => NarrowFact::UnionResidual(residual),
+        let complement = match residual.as_slice() {
+            [] => NarrowFact::Never,
+            [only] => NarrowFact::Exact(*only),
+            [_, _, ..] => NarrowFact::UnionResidual(residual),
         };
-        if !self.places[meta_idx].domain.covers_whole_domain(&complement) {
+        if !meta.domain.covers_whole_domain(&complement) {
             when_false.set(place, complement);
         }
         (when_true, when_false)
@@ -1121,12 +1157,13 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         positive_is_some: bool,
     ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
-        let mut when_true = NarrowMap::new_in(self.alloc);
-        let mut when_false = NarrowMap::new_in(self.alloc);
-        let Some(meta_idx) = self.check_eligible_place(place) else {
+        let alloc = self.alloc;
+        let mut when_true = NarrowMap::new_in(alloc);
+        let mut when_false = NarrowMap::new_in(alloc);
+        let Some(meta) = self.check_eligible_place(place) else {
             return (when_true, when_false);
         };
-        let PlaceDomain::Option { option_ty, inner_ty } = self.places[meta_idx].domain else {
+        let PlaceDomain::Option { option_ty, inner_ty } = meta.domain else {
             self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
             return (when_true, when_false);
         };
@@ -1148,12 +1185,13 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         positive_is_ok: bool,
     ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
-        let mut when_true = NarrowMap::new_in(self.alloc);
-        let mut when_false = NarrowMap::new_in(self.alloc);
-        let Some(meta_idx) = self.check_eligible_place(place) else {
+        let alloc = self.alloc;
+        let mut when_true = NarrowMap::new_in(alloc);
+        let mut when_false = NarrowMap::new_in(alloc);
+        let Some(meta) = self.check_eligible_place(place) else {
             return (when_true, when_false);
         };
-        let PlaceDomain::Result { result_ty, ok_ty, err_ty } = self.places[meta_idx].domain else {
+        let PlaceDomain::Result { result_ty, ok_ty, err_ty } = meta.domain else {
             self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
             return (when_true, when_false);
         };
@@ -1176,14 +1214,15 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         atom: LiteralAtom<'s>,
         is_eq: bool,
     ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
-        let mut when_true = NarrowMap::new_in(self.alloc);
-        let mut when_false = NarrowMap::new_in(self.alloc);
-        let Some(meta_idx) = self.check_eligible_place(place) else {
+        let alloc = self.alloc;
+        let mut when_true = NarrowMap::new_in(alloc);
+        let mut when_false = NarrowMap::new_in(alloc);
+        let Some(meta) = self.check_eligible_place(place) else {
             return (when_true, when_false);
         };
 
         let current_set = match base.get(place) {
-            Some(NarrowFact::LiteralUnion(set)) => set.clone_in(self.alloc),
+            Some(NarrowFact::LiteralUnion(set)) => set.clone_in(alloc),
             Some(NarrowFact::Never) => {
                 when_true.set(place, NarrowFact::Never);
                 when_false.set(place, NarrowFact::Never);
@@ -1197,8 +1236,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 | NarrowFact::ResultOk { .. }
                 | NarrowFact::ResultErr { .. },
             )
-            | None => match &self.places[meta_idx].domain {
-                PlaceDomain::LiteralUnion(set) => set.clone_in(self.alloc),
+            | None => match &meta.domain {
+                PlaceDomain::LiteralUnion(set) => set.clone_in(alloc),
                 PlaceDomain::Union(_)
                 | PlaceDomain::Option { .. }
                 | PlaceDomain::Result { .. }
@@ -1210,11 +1249,11 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         };
 
         let eq_fact = if current_set.contains(atom) {
-            NarrowFact::LiteralUnion(LiteralUnionSet::singleton(atom, self.alloc))
+            NarrowFact::LiteralUnion(LiteralUnionSet::singleton(atom, alloc))
         } else {
             NarrowFact::Never
         };
-        let remaining = current_set.subtract_atom(atom, self.alloc);
+        let remaining = current_set.subtract_atom(atom, alloc);
         let ne_fact = if remaining.is_empty() {
             NarrowFact::Never
         } else {
@@ -1223,11 +1262,11 @@ impl<'a, 's> NarrowEnv<'a, 's> {
 
         if is_eq {
             when_true.set(place, eq_fact);
-            if !self.places[meta_idx].domain.covers_whole_domain(&ne_fact) {
+            if !meta.domain.covers_whole_domain(&ne_fact) {
                 when_false.set(place, ne_fact);
             }
         } else {
-            if !self.places[meta_idx].domain.covers_whole_domain(&ne_fact) {
+            if !meta.domain.covers_whole_domain(&ne_fact) {
                 when_true.set(place, ne_fact);
             }
             when_false.set(place, eq_fact);
@@ -1246,7 +1285,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             !places
                 .binary_search_by_key(&entry.place, |m| m.place)
                 .ok()
-                .is_some_and(|idx| places[idx].domain.covers_whole_domain(&entry.fact))
+                .and_then(|idx| places.get(idx))
+                .is_some_and(|meta| meta.domain.covers_whole_domain(&entry.fact))
         });
     }
 
@@ -1257,7 +1297,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// declared domain. Runs in O(|lhs| + |rhs|) sorted merge.
     fn join_maps(&self, lhs: &NarrowMap<'a, 's>, rhs: &NarrowMap<'a, 's>) -> NarrowMap<'a, 's> {
         let mut entries =
-            Vec::with_capacity_in(lhs.entries.len().min(rhs.entries.len()), self.alloc);
+            Vec::with_capacity_in(lhs.entries.len().min(rhs.entries.len()).min(MAX_COND_STEPS), self.alloc);
         let (mut i, mut j) = (0usize, 0usize);
         while let (Some(le), Some(re)) = (lhs.entries.get(i), rhs.entries.get(j)) {
             match le.place.cmp(&re.place) {
@@ -1267,7 +1307,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                     if let Some(merged) = join_facts(&le.fact, &re.fact, self.alloc) {
                         let covers_all = self
                             .place_index(le.place)
-                            .is_some_and(|idx| self.places[idx].domain.covers_whole_domain(&merged));
+                            .and_then(|idx| self.places.get(idx))
+                            .is_some_and(|meta| meta.domain.covers_whole_domain(&merged));
                         if !covers_all {
                             entries.push(NarrowEntry { place: le.place, fact: merged });
                         }
@@ -1317,7 +1358,7 @@ fn meet_facts<'a, 's>(
             if rem.binary_search(t).is_ok() { NarrowFact::Exact(*t) } else { NarrowFact::Never }
         }
         (NarrowFact::UnionResidual(m1), NarrowFact::UnionResidual(m2)) => {
-            let mut inter = Vec::with_capacity_in(m1.len().min(m2.len()), alloc);
+            let mut inter = Vec::with_capacity_in(m1.len().min(m2.len()).min(MAX_COND_STEPS), alloc);
             let (mut i, mut j) = (0usize, 0usize);
             while let (Some(&t1), Some(&t2)) = (m1.get(i), m2.get(j)) {
                 match t1.cmp(&t2) {
@@ -1330,10 +1371,10 @@ fn meet_facts<'a, 's>(
                     }
                 }
             }
-            match inter.len() {
-                0 => NarrowFact::Never,
-                1 => NarrowFact::Exact(inter[0]),
-                _ => NarrowFact::UnionResidual(inter),
+            match inter.as_slice() {
+                [] => NarrowFact::Never,
+                [only] => NarrowFact::Exact(*only),
+                [_, _, ..] => NarrowFact::UnionResidual(inter),
             }
         }
         (
@@ -1425,12 +1466,12 @@ fn join_facts<'a, 'b, 's>(
         | (NarrowFact::UnionResidual(rem), NarrowFact::Exact(t)) => {
             match rem.binary_search(t) {
                 Ok(_) => {
-                    let mut merged = Vec::with_capacity_in(rem.len(), alloc);
+                    let mut merged = Vec::with_capacity_in(rem.len().min(MAX_COND_STEPS), alloc);
                     merged.extend_from_slice(rem.as_slice());
                     Some(NarrowFact::UnionResidual(merged))
                 }
                 Err(pos) => {
-                    let mut merged = Vec::with_capacity_in(rem.len() + 1, alloc);
+                    let mut merged = Vec::with_capacity_in(rem.len().saturating_add(1).min(MAX_COND_STEPS), alloc);
                     if let Some(head) = rem.get(..pos) {
                         merged.extend_from_slice(head);
                     }
@@ -1443,7 +1484,7 @@ fn join_facts<'a, 'b, 's>(
             }
         }
         (NarrowFact::UnionResidual(m1), NarrowFact::UnionResidual(m2)) => {
-            let mut merged = Vec::with_capacity_in(m1.len() + m2.len(), alloc);
+            let mut merged = Vec::with_capacity_in(m1.len().saturating_add(m2.len()).min(MAX_COND_STEPS), alloc);
             let (mut i, mut j) = (0usize, 0usize);
             while let (Some(&t1), Some(&t2)) = (m1.get(i), m2.get(j)) {
                 match t1.cmp(&t2) {
@@ -1799,11 +1840,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let root = place.root_local();
-        let root_ty = self.local_ty.get(root.ix()).copied().unwrap_or(self.common.err);
+        let root_ty = self.local_ty.get(root.ix()).copied()
+            .ok_or(CheckError::Malformed(Malformed::Pat(root)))?;
         let place_ty = match place {
             PlaceKey::Local(_) => root_ty,
             PlaceKey::Field { .. } | PlaceKey::TupleField { .. } => {
-                self.expr_ty.get(expr.ix()).copied().unwrap_or(root_ty)
+                self.expr_ty.get(expr.ix()).copied()
+                    .ok_or(CheckError::Malformed(Malformed::Expr(expr)))?
             }
         };
         let eligibility = self.classify_place_eligibility(root, root_ty, place_ty)?;
@@ -1951,7 +1994,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match self.view(cur) {
             TyView::Union(list) => {
                 let n = self.ty.list_len(list);
-                let mut members = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
+                let count = usize::try_from(n)
+                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                if count > MAX_COND_STEPS {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
+                let mut members = Vec::with_capacity_in(count, self.alloc);
                 for i in 0..n {
                     members.push(self.ty.list_get(list, i));
                 }
@@ -1961,14 +2009,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Some(adt) = self.reads.adt(k)? else {
                     return Ok(PlaceDomain::Other(cur));
                 };
-                if adt.kind == AdtKind::Enum && adt.variants.len() == 2 {
+                if let (AdtKind::Enum, &[v0, v1]) = (adt.kind, adt.variants) {
                     if self.reads.attrs(k)?.0 & crate::world::TypeAttrs::NON_EXHAUSTIVE != 0
                         && !self.reads.same_crate(self.body.owner, k)?
                     {
                         return Ok(PlaceDomain::Other(cur));
                     }
-                    let v0 = adt.variants[0];
-                    let v1 = adt.variants[1];
                     let some_n = Name::of("Some");
                     let none_n = Name::of("None");
                     if (v0.name == some_n && v1.name == none_n)
@@ -1977,10 +2023,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let (some_v, none_v) = if v0.name == some_n { (v0, v1) } else { (v1, v0) };
                         let some_fields = adt.checked_fields(&some_v)?;
                         let none_fields = adt.checked_fields(&none_v)?;
-                        if some_fields.len() == 1 && none_fields.is_empty() {
+                        if let ([some], []) = (some_fields, none_fields) {
                             let inner_ty = self.lower(
                                 adt.types,
-                                some_fields[0].ty,
+                                some.ty,
                                 Lower::Args(args),
                                 Cause::Body,
                             )?;
@@ -1995,16 +2041,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let (ok_v, err_v) = if v0.name == ok_n { (v0, v1) } else { (v1, v0) };
                         let ok_fields = adt.checked_fields(&ok_v)?;
                         let err_fields = adt.checked_fields(&err_v)?;
-                        if ok_fields.len() == 1 && err_fields.len() == 1 {
+                        if let ([ok], [err]) = (ok_fields, err_fields) {
                             let ok_ty = self.lower(
                                 adt.types,
-                                ok_fields[0].ty,
+                                ok.ty,
                                 Lower::Args(args),
                                 Cause::Body,
                             )?;
                             let err_ty = self.lower(
                                 adt.types,
-                                err_fields[0].ty,
+                                err.ty,
                                 Lower::Args(args),
                                 Cause::Body,
                             )?;
@@ -2248,6 +2294,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let Some(Def::Ctor { adt: key, variant, .. }) = ctor else {
                             return Ok(arena.push(CondNode::Unknown));
                         };
+                        // A same-named constructor from another enum proves nothing.
+                        let Some(meta) = self.smartcast_env.place_index(place)
+                            .and_then(|idx| self.smartcast_env.places.get(idx)) else {
+                            return Ok(arena.push(CondNode::Unknown));
+                        };
+                        let declared = match &meta.domain {
+                            PlaceDomain::Option { option_ty, .. } => *option_ty,
+                            PlaceDomain::Result { result_ty, .. } => *result_ty,
+                            PlaceDomain::Union(_) | PlaceDomain::LiteralUnion(_) | PlaceDomain::Other(_) => {
+                                return Ok(arena.push(CondNode::Unknown));
+                            }
+                        };
+                        if !matches!(self.view(declared), TyView::Adt(k, _) if k == key) {
+                            return Ok(arena.push(CondNode::Unknown));
+                        }
                         let Some(adt) = self.reads.adt(key)? else {
                             return Ok(arena.push(CondNode::Unknown));
                         };

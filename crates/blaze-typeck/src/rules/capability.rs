@@ -136,7 +136,7 @@ pub(crate) fn check_adt_capabilities_in<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<CapabilityFinding<'a>, Alloc<'a>>, Stop> {
     let strict = check_adt_capabilities_strict_in(reads, adt, 0, alloc)?;
-    let mut out: Vec<CapabilityFinding<'a>, Alloc<'a>> = Vec::with_capacity_in(strict.len(), alloc);
+    let mut out: Vec<CapabilityFinding<'a>, Alloc<'a>> = Vec::with_capacity_in(strict.len().min(64), alloc);
     for finding in strict {
         match finding.kind {
             CapabilityFindingKind::ConcreteCapability(capability) => {
@@ -275,6 +275,9 @@ fn is_capability_trait_in<'a, W: World>(
                     PClause::Trait { trait_: super_tr, args } => {
                         let self_is_param0 = trait_self_node(def.types, args)? == PNode::Param(0);
                         if self_is_param0 && !visited.contains(&super_tr) {
+                            if work.len() >= MAX_SUPERTRAIT_STEPS - steps {
+                                return Err(CheckError::Limit(Limit::Supertraits).into());
+                            }
                             work.push(super_tr);
                         }
                     }
@@ -651,9 +654,7 @@ pub(crate) fn check_item_query_params_in<'a, W: World>(
     let mut path_buf: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
 
     for (idx, &param_ty) in sig.inputs.iter().enumerate() {
-        let Ok(param_index) = u32::try_from(idx) else {
-            continue;
-        };
+        let param_index = u32::try_from(idx).map_err(|_| CheckError::Limit(Limit::Table))?;
         visited.clear();
         path_buf.clear();
         let mut hit: Option<Hit> = None;
@@ -751,7 +752,9 @@ fn walk_pty<'a, 't, W: World>(
     // not later siblings. At most one skip per visit, bounded by MAX_WALK_STEPS.
     let mut skipped = 0usize;
     let mut work: Vec<WalkStep<'t>, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
-    let mut steps: usize = 0;
+    // Charge visits when scheduled. Every queued visit has at most two field
+    // markers and one ADT exit marker, so even a wide list has bounded storage.
+    let mut remaining = MAX_WALK_STEPS - 1;
     work.push(WalkStep::Visit {
         types: root_types,
         ty: root_ty,
@@ -775,10 +778,9 @@ fn walk_pty<'a, 't, W: World>(
                 }
             }
             WalkStep::Visit { types, ty, subst, depth, borrowed, via_adt } => {
-                if depth >= MAX_WALK_DEPTH || steps >= MAX_WALK_STEPS {
+                if depth >= MAX_WALK_DEPTH {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                steps += 1;
                 // A node or list the table cannot read fails the walk by name: skipping it could
                 // miss a target ADT or capability parameter under it.
                 let node = types.node(ty)?;
@@ -794,6 +796,7 @@ fn walk_pty<'a, 't, W: World>(
                                     site: crate::ParamSite::PortableSubstitution { root: root_ty, node: ty },
                                 }).into());
                             };
+                            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
                             work.push(WalkStep::Visit {
                                 types: s.caller_types,
                                 ty: arg_ty,
@@ -815,6 +818,7 @@ fn walk_pty<'a, 't, W: World>(
                         }
                     }
                     PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
+                        remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
                         work.push(WalkStep::Visit {
                             types,
                             ty: inner,
@@ -825,6 +829,7 @@ fn walk_pty<'a, 't, W: World>(
                         });
                     }
                     PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => {
+                        remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
                         work.push(WalkStep::Visit {
                             types,
                             ty: elem,
@@ -835,7 +840,9 @@ fn walk_pty<'a, 't, W: World>(
                         });
                     }
                     PNode::Tuple(list) | PNode::Record(_, list) | PNode::Union(list) => {
-                        for &elem in types.list(list)?.iter().rev() {
+                        let elems = types.list(list)?;
+                        remaining = remaining.checked_sub(elems.len()).ok_or(CheckError::Limit(Limit::Steps))?;
+                        for &elem in elems.iter().rev() {
                             work.push(WalkStep::Visit {
                                 types,
                                 ty: elem,
@@ -857,11 +864,7 @@ fn walk_pty<'a, 't, W: World>(
                             WalkTarget::Capability { classifier, cap_classes, .. } => {
                                 if inner_attrs.is_capability() {
                                     let cap_class = lookup_cap_class(inner_adt, cap_classes);
-                                    let witness = RcapSet::single(ReachCap::through_container(
-                                        (inner_adt.0 & 0xffff_ffff) as u32,
-                                        cap_class,
-                                    ));
-                                    rcap_filter_check(&witness, &classifier).is_err()
+                                    !classifier.admits(cap_class)
                                 } else {
                                     false
                                 }
@@ -877,6 +880,7 @@ fn walk_pty<'a, 't, W: World>(
                             break;
                         }
                         let arg_slice = types.list(args_list)?;
+                        remaining = remaining.checked_sub(arg_slice.len()).ok_or(CheckError::Limit(Limit::Steps))?;
                         let next_via = via_adt.or(Some(inner_adt));
                         // 2. Queued first (runs after field walk): scan generic type arguments
                         //    directly for opaque/external wrappers whose bodies aren't populated
@@ -912,6 +916,7 @@ fn walk_pty<'a, 't, W: World>(
                             });
                             for variant in inner_def.variants.iter().rev() {
                                 let fields = variant_fields(inner_def.fields, variant.fields)?;
+                                remaining = remaining.checked_sub(fields.len()).ok_or(CheckError::Limit(Limit::Steps))?;
                                 for field in fields.iter().rev() {
                                     work.push(WalkStep::PopField);
                                     work.push(WalkStep::Visit {
@@ -1038,9 +1043,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let alloc = self.alloc;
         let findings = check_item_query_params_in(&mut self.reads, owner, alloc)?;
         for f in findings {
-            let param_pat = usize::try_from(f.param_index)
-                .ok()
-                .and_then(|ix| self.body.params.get(ix).copied());
+            let index = usize::try_from(f.param_index).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let param_pat = self.body.params.get(index).copied();
             let (param, at) = match param_pat {
                 Some(pat_id) => {
                     let name = if let Pat::Bind { name, .. } = self.body.pat(pat_id)? {

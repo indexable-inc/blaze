@@ -291,7 +291,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         match goal {
                             Some((goal, leaf)) => {
                                 let at = self.body.method_name_range(e).map_or(At::Expr(e), At::Written);
-                                self.errors += 1;
+                                self.errors = self.errors.saturating_add(1);
                                 self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, leaf).with_name(Some(name)));
                             }
                             None => self.diag(code, At::Expr(e), About::found_named(recv, name)),
@@ -479,8 +479,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut seen = HashSet::new_in(self.alloc);
         let mut bounds: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut inh_buf: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
-        for i in 0..steps.len() {
-            let step = steps[i];
+        for &step in steps.iter() {
             if let Some(shape) = self.shape(step.ty) {
                 inh_buf.clear();
                 self.ty.inherent_into(shape, name, &mut self.reads, &mut inh_buf)?;
@@ -570,7 +569,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The impl's arguments with its self type unified with `self_ty`, or `None`.
     pub(crate) fn impl_args(&mut self, imp: ItemKey, self_ty: Ty, cause: Cause) -> Result<Option<TyList>, Stop> {
         let Some(header) = self.reads.impl_header(imp)? else { return Ok(None) };
-        let args = self.fresh_generic_args(imp, 0, header.generics)?;
+        let args = self.explicit_args(At::of(cause), None, imp, 0, header.generics)?;
         let impl_self = self.lower(header.types, header.self_ty, Lower::Args(args), cause)?;
         Ok(if self.unify(impl_self, self_ty)? { Some(args) } else { None })
     }
@@ -613,7 +612,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(sig) = sig else { return Ok(None) };
         let own = match seg {
             Some((at, s)) => self.explicit_fn_args(at, Some(s), c.item, &sig)?,
-            None => self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?,
+            None => self.explicit_fn_args(At::Body, None, c.item, &sig)?,
         };
         let args = self.concat(parent, own)?;
         let Some(&first) = sig.inputs.first() else { return Ok(None) };
@@ -743,7 +742,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `ConfirmContext::confirm`: the inputs after `self` and the output.
     fn confirm(&mut self, e: ExprId, receiver: ExprId, pick: &Pick<'a>, seg: Segment) -> Result<Option<(TyList, Ty)>, Stop> {
-        let step_ty = pick.steps[pick.step].ty;
+        let bad_receiver = CheckError::Malformed(Malformed::Expr(receiver));
+        let step_ty = pick.steps.get(pick.step).ok_or(bad_receiver)?.ty;
         let Some(adjusted) = self.autoref_ty(step_ty, pick.autoref, pick.unsize)? else {
             // The probe picked it only where `autoref_ty` gave a type.
             return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(receiver))));
@@ -753,7 +753,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         // The receiver's adjustments: derefs to the step (to the array before an unsize), the
         // autoref, the unsize.
-        let last_deref = if pick.unsize { pick.step - 1 } else { pick.step };
+        let last_deref = if pick.unsize { pick.step.checked_sub(1).ok_or(bad_receiver)? } else { pick.step };
         self.adjust_autoderef(receiver, &pick.steps, last_deref);
         // A by-value pick at a `&T` or `&mut T` step reborrows: one more deref and the borrow
         // again (probe.rs `pick_by_value_method`; Relax's `pick_all_method`, adjustment 0).
@@ -768,7 +768,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.adjust.push((receiver, AdjustKind::MutToConstPointer, adjusted));
         }
         if let Autoref::Ref(m) = pick.autoref {
-            let base = pick.steps[last_deref].ty;
+            let base = pick.steps.get(last_deref).ok_or(bad_receiver)?.ty;
             let borrowed = self.mk(TyView::Ref(m, base))?;
             let kind = AdjustKind::Borrow { mutbl: m, two_phase: m == Mutbl::Mut, raw: false };
             self.adjust.push((receiver, kind, borrowed));
@@ -791,12 +791,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some((all, output)) = self.fn_def_sig(pick.cand.item, args, Cause::Expr(e))? else { return Ok(None) };
         let all = self.list(all);
         let using_len = self.check_item_call(e, pick.cand.item)?;
-        let explicit_end = all.len().saturating_sub(using_len);
+        let bad_call = CheckError::Malformed(Malformed::Expr(e));
+        let explicit_end = all.len().checked_sub(using_len).ok_or(bad_call)?;
+        let rest = all.get(1..explicit_end).ok_or(bad_call)?;
         if using_len > 0 {
-            let using_tys = self.mk_list(&all[explicit_end..])?;
+            let using_tys = self.mk_list(all.get(explicit_end..).ok_or(bad_call)?)?;
             self.record_pending_using_call(e, pick.cand.item, using_tys);
         }
-        let rest = self.mk_list(all.get(1..explicit_end).unwrap_or(&[]))?;
+        let rest = self.mk_list(rest)?;
         Ok(Some((rest, output)))
     }
 }

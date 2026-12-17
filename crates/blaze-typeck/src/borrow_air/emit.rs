@@ -62,7 +62,18 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<EmittedBorrowAir<A>, FlowError> {
     let args = u32::try_from(body.params.len()).map_err(|_| INVALID)?;
+    // Bound both the call stack and expansion of shared or cyclic input graphs.
+    let nodes = body.exprs.len().saturating_add(body.pats.len()).saturating_add(body.stmts.len());
+    if nodes > crate::machine::MAX_BODY_NODES || body.params.len() > body.pats.len() {
+        return Err(INVALID);
+    }
+    let steps = nodes.saturating_mul(16).saturating_add(1024);
     let mut lower = Lower {
+        depth: 0,
+        steps,
+        // Allow repeated returns even in small bodies, but bound the total
+        // work of copying cleanups across every control-flow exit.
+        exit_budget: Some(1 << 20),
         body,
         ck,
         facts,
@@ -83,7 +94,7 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
     let entry = lower.builder.block();
     lower.start(entry);
     for (index, &pat) in body.params.iter().enumerate() {
-        let local = Local(index as u32 + 1);
+        let local = Local(u32::try_from(index).map_err(|_| INVALID)?.checked_add(1).ok_or(INVALID)?);
         let ty = lower.pat_ty(pat)?;
         if matches!(lower.node(ty)?, PNode::OutRef(_)) {
             lower.builder.mark_out_param(local);
@@ -100,10 +111,10 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
                 return Err(INVALID);
             };
             let inputs = heads.list(list).map_err(|_| INVALID)?;
-            if !sig.well_formed() || sig.inputs() != args || inputs.len() != body.params.len() + 1 {
+            if !sig.well_formed() || sig.inputs() != args || inputs.len().checked_sub(1) != Some(body.params.len()) {
                 return Err(INVALID);
             }
-            let mut input = inputs[index];
+            let mut input = *inputs.get(index).ok_or(INVALID)?;
             while let PNode::Ref(mutbl, inner) = heads.node(input).map_err(|_| INVALID)? {
                 if inner.0 >= input.0 {
                     return Err(INVALID);
@@ -158,6 +169,9 @@ struct Lower<'a, 'b, 'c, A: Allocator + Copy, F: Facts> {
     cleanup: Vec<Cleanup, A>,
     loops: Vec<LoopTarget, A>,
     open: bool,
+    depth: u32,
+    steps: usize,
+    exit_budget: Option<usize>,
 }
 
 impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
@@ -251,7 +265,11 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             if !self.open {
                 break;
             }
-            match self.cleanup[index] {
+            // Local drops and already-running defers never call enter().
+            if self.exit_budget.is_none() {
+                self.steps = self.steps.checked_sub(1).ok_or(INVALID)?;
+            }
+            match *self.cleanup.get(index).ok_or(INVALID)? {
                 Cleanup::Local(local, span, storage) => {
                     self.builder.stmt(StmtKind::Drop(self.builder.local(local.0)), span);
                     if storage {
@@ -260,10 +278,15 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 }
                 Cleanup::Defer(e) => {
                     let mark = self.cleanup.len();
-                    self.cleanup[index] = Cleanup::RunningDefer;
-                    self.discard(e)?;
+                    *self.cleanup.get_mut(index).ok_or(INVALID)? = Cleanup::RunningDefer;
+                    // A defer can register another defer whose cleanup runs
+                    // after expr returns. Keep this frame charged through leave.
+                    self.enter()?;
+                    let result = self.discard(e);
+                    self.depth -= 1;
+                    result?;
                     self.cleanup.truncate(mark);
-                    self.cleanup[index] = Cleanup::Defer(e);
+                    *self.cleanup.get_mut(index).ok_or(INVALID)? = Cleanup::Defer(e);
                 }
                 Cleanup::RunningDefer => {}
             }
@@ -277,8 +300,20 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
+    // While exit_budget is None, steps holds the shared cleanup balance.
+    // Nested exits spend it directly. Only the outer exit restores the body walk.
+    fn clean_exit(&mut self, mark: usize) -> Emit<()> {
+        let Some(budget) = self.exit_budget.take() else {
+            return self.clean(mark);
+        };
+        let remaining = core::mem::replace(&mut self.steps, budget);
+        let result = self.clean(mark);
+        self.exit_budget = Some(core::mem::replace(&mut self.steps, remaining));
+        result
+    }
+
     fn return_(&mut self, span: Span) -> Emit<()> {
-        self.clean(0)?;
+        self.clean_exit(0)?;
         if self.open {
             self.builder.ret(span);
             self.open = false;
@@ -328,21 +363,23 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         let ids = self.ck.expr_defs.column::<0>();
         ids.binary_search(&e)
             .ok()
-            .is_some_and(|row| matches!(self.ck.expr_defs.column::<1>()[row], Def::Static(..)))
+            .and_then(|row| self.ck.expr_defs.column::<1>().get(row))
+            .is_some_and(|def| matches!(def, Def::Static(..)))
     }
 
     fn base_place(&mut self, e: ExprId) -> Emit<Option<(Place, PTy)>> {
         let ty = self.expr_ty(e)?;
-        let place = match *self.body.exprs.get(e.ix()).ok_or(INVALID)? {
+        let expr = *self.body.exprs.get(e.ix()).ok_or(INVALID)?;
+        let place = match expr {
             Expr::Local(p) => self.binding(p)?,
             Expr::Paren(inner) => return self.place(inner),
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
                 let Some((place, base_ty)) = self.place(base)? else { return Ok(None) };
-                let field = if let Expr::TupleField { index, .. } = self.body.exprs[e.ix()] {
+                let field = if let Expr::TupleField { index, .. } = expr {
                     index
                 } else {
                     let row = self.ck.fields.column::<0>().binary_search(&e).map_err(|_| INVALID)?;
-                    self.ck.fields.column::<2>()[row]
+                    *self.ck.fields.column::<2>().get(row).ok_or(INVALID)?
                 };
                 self.field(place, base_ty, field)?
             }
@@ -388,12 +425,24 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         ids.partition_point(|id| *id < e)..ids.partition_point(|id| *id <= e)
     }
 
+    fn enter(&mut self) -> Emit<()> {
+        if self.depth >= crate::machine::RECURSION_LIMIT {
+            return Err(INVALID);
+        }
+        self.steps = self.steps.checked_sub(1).ok_or(INVALID)?;
+        self.depth += 1;
+        Ok(())
+    }
+
     fn place(&mut self, e: ExprId) -> Emit<Option<(Place, PTy)>> {
-        let Some((mut place, mut ty)) = self.base_place(e)? else { return Ok(None) };
+        self.enter()?;
+        let base = self.base_place(e);
+        self.depth -= 1;
+        let Some((mut place, mut ty)) = base? else { return Ok(None) };
         let span = self.expr_span(e);
         for row in self.adjust_rows(e) {
-            let out = self.ck.adjusts.column::<2>()[row];
-            place = match self.ck.adjusts.column::<1>()[row] {
+            let out = *self.ck.adjusts.column::<2>().get(row).ok_or(INVALID)?;
+            place = match *self.ck.adjusts.column::<1>().get(row).ok_or(INVALID)? {
                 AdjustKind::Deref { .. } => self.deref(place, ty)?,
                 AdjustKind::Borrow { mutbl, raw, .. } => {
                     let dest = self.temp(e, Role::Borrow);
@@ -440,7 +489,10 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             }
             return Ok(());
         }
-        self.raw_expr(e, dest)
+        self.enter()?;
+        let result = self.raw_expr(e, dest);
+        self.depth -= 1;
+        result
     }
 
     fn discard(&mut self, e: ExprId) -> Emit<()> {
@@ -520,6 +572,10 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         let incoming = root_source.map_or(self.pat_ty(root)?, |s| s.1);
         work.push(Task::Bind(root, root_source.map(|s| s.0), incoming));
         while let Some(task) = work.pop() {
+            self.steps = self.steps.checked_sub(1).ok_or(INVALID)?;
+            if work.len() > self.steps {
+                return Err(INVALID);
+            }
             let (p, source, incoming) = match task {
                 Task::Bind(p, source, incoming) => (p, source, incoming),
                 Task::Start(block) => {
@@ -541,7 +597,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                             local
                         }
                         None => {
-                            let local = if let Some(local) = self.bindings[p.ix()] {
+                            let local = if let Some(local) = *self.bindings.get(p.ix()).ok_or(INVALID)? {
                                 self.builder.stmt(StmtKind::StorageLive(local), span);
                                 self.cleanup.push(Cleanup::Local(local, span, true));
                                 local
@@ -554,8 +610,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                             local
                         }
                     };
-                    if self.bindings[p.ix()].is_none() {
-                        self.bindings[p.ix()] = Some(local);
+                    let slot = self.bindings.get_mut(p.ix()).ok_or(INVALID)?;
+                    if slot.is_none() {
+                        *slot = Some(local);
                         self.locals_by_pat.push((p, local));
                     }
                     let dest = self.builder.local(local.0);
@@ -603,23 +660,30 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     };
                     let elems = self.body.pat_list(elems).map_err(|_| INVALID)?;
                     let base = work.len();
+                    if elems.len() > self.steps.saturating_sub(base) {
+                        return Err(INVALID);
+                    }
                     for (i, &child) in elems.iter().enumerate() {
-                        let mut field = i as u32;
+                        let mut field = u32::try_from(i).map_err(|_| INVALID)?;
                         if rest.is_some_and(|rest| field >= rest) {
-                            field += count.checked_sub(elems.len() as u32).ok_or(INVALID)?;
+                            let len = u32::try_from(elems.len()).map_err(|_| INVALID)?;
+                            field = field.checked_add(count.checked_sub(len).ok_or(INVALID)?).ok_or(INVALID)?;
                         }
                         let place =
                             source.map(|place| self.field(place, ty, field)).transpose()?;
                         let field_ty = self.field_pat_ty(ty, variant, field, child)?;
                         work.push(Task::Bind(child, place, field_ty));
                     }
-                    work[base..].reverse();
+                    work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
                     let (source, variant) = self.variant(p, source, ty)?;
                     let fields = self.body.field_pat_list(fields).map_err(|_| INVALID)?;
                     let base = work.len();
+                    if fields.len() > self.steps.saturating_sub(base) {
+                        return Err(INVALID);
+                    }
                     for field in fields {
                         let index = if let PNode::Adt(key, _) = self.node(ty)? {
                             self.facts.field(key, variant, field.name)
@@ -633,7 +697,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let field_ty = self.field_pat_ty(ty, variant, index, field.pat)?;
                         work.push(Task::Bind(field.pat, place, field_ty));
                     }
-                    work[base..].reverse();
+                    work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Slice { elems, rest } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
@@ -642,13 +706,19 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         return Err(INVALID);
                     };
                     let elems = self.body.pat_list(elems).map_err(|_| INVALID)?;
-                    let len = elems.len() as u32;
+                    let len = u32::try_from(elems.len()).map_err(|_| INVALID)?;
+                    if rest.is_some_and(|r| r >= len) {
+                        return Err(INVALID);
+                    }
                     let min_length =
                         len.checked_sub(u32::from(rest.is_some())).ok_or(INVALID)?;
                     let mark = if slice { PlaceMark::SliceElement } else { PlaceMark::None };
                     let base = work.len();
+                    if elems.len() > self.steps.saturating_sub(base) {
+                        return Err(INVALID);
+                    }
                     for (i, &child) in elems.iter().enumerate() {
-                        let i = i as u32;
+                        let i = u32::try_from(i).map_err(|_| INVALID)?;
                         let proj = match rest {
                             Some(rest) if i == rest => {
                                 Proj::Subslice { from: i, to: len - i - 1, from_end: true }
@@ -663,17 +733,17 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let ty = if rest == Some(i) { self.pat_ty(child)? } else { element };
                         work.push(Task::Bind(child, place, ty));
                     }
-                    work[base..].reverse();
+                    work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Or { alts } => {
                     alternatives = true;
                     let alts = self.body.pat_list(alts).map_err(|_| INVALID)?;
                     let on = source.ok_or(INVALID)?;
-                    if alts.is_empty() {
+                    if alts.is_empty() || alts.len() > self.steps.saturating_sub(work.len()).saturating_sub(1) / 3 {
                         return Err(INVALID);
                     }
                     let join = self.builder.block();
-                    let mut targets = Vec::with_capacity_in(alts.len(), self.alloc);
+                    let mut targets = Vec::new_in(self.alloc);
                     for _ in alts {
                         targets.push(self.builder.block());
                     }
@@ -746,7 +816,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         if let PNode::Adt(key, _) = self.node(ty)? {
             if self.facts.adt(key).ok_or(INVALID)?.is_enum {
                 let row = self.ck.pat_defs.column::<0>().binary_search(&pat).map_err(|_| INVALID)?;
-                let Def::Ctor { adt, variant, .. } = self.ck.pat_defs.column::<1>()[row] else {
+                let Def::Ctor { adt, variant, .. } = *self.ck.pat_defs.column::<1>().get(row).ok_or(INVALID)? else {
                     return Err(INVALID);
                 };
                 if adt != key {
@@ -949,7 +1019,8 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
 
     fn raw_expr(&mut self, e: ExprId, dest: Place) -> Emit<()> {
         let span = self.expr_span(e);
-        match *self.body.exprs.get(e.ix()).ok_or(INVALID)? {
+        let expr = *self.body.exprs.get(e.ix()).ok_or(INVALID)?;
+        match expr {
             Expr::Block { stmts, tail, .. } => self.block(stmts, tail, dest, span)?,
             Expr::Paren(inner) => self.expr(inner, dest)?,
             Expr::If { cond, then, else_ } => self.if_expr(cond, then, else_, dest, span)?,
@@ -957,21 +1028,21 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             Expr::Loop { body } => self.loop_expr(e, body, dest, span)?,
             Expr::Break { value, target } => {
                 let index = self.loops.iter().rposition(|t| t.expr == target).ok_or(INVALID)?;
-                let target = self.loops[index];
+                let target = *self.loops.get(index).ok_or(INVALID)?;
                 match value {
                     Some(value) => self.expr(value, target.dest)?,
                     None => {
                         self.builder.assign(target.dest, Operand::Const, span);
                     }
                 }
-                self.clean(target.scope)?;
+                self.clean_exit(target.scope)?;
                 let reached_exit = self.goto(target.exit, span);
-                self.loops[index].has_break |= reached_exit;
+                self.loops.get_mut(index).ok_or(INVALID)?.has_break |= reached_exit;
             }
             Expr::Continue { target } => {
                 let target =
                     self.loops.iter().rfind(|t| t.expr == target).copied().ok_or(INVALID)?;
-                self.clean(target.scope)?;
+                self.clean_exit(target.scope)?;
                 self.goto(target.head, span);
             }
             Expr::Return { value } => {
@@ -994,9 +1065,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             }
             Expr::Ref { operand, .. } | Expr::OutRef { operand } | Expr::RawRef { operand, .. } => {
                 let Some((place, _)) = self.place(operand)? else { return Ok(()) };
-                if let Expr::Ref { mutbl, .. } = self.body.exprs[e.ix()] {
+                if let Expr::Ref { mutbl, .. } = expr {
                     self.borrow(dest, place, borrow_kind(mutbl), span);
-                } else if matches!(self.body.exprs[e.ix()], Expr::OutRef { .. }) {
+                } else if matches!(expr, Expr::OutRef { .. }) {
                     self.borrow(dest, place, BorrowKind::Out, span);
                 } else {
                     self.builder.mention(place, span);
@@ -1017,7 +1088,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     return Ok(());
                 }
                 let Some((lhs, _)) = self.place(lhs)? else { return Ok(()) };
-                if matches!(self.body.exprs[e.ix()], Expr::AssignOp { .. }) {
+                if matches!(expr, Expr::AssignOp { .. }) {
                     self.builder.aggregate(
                         lhs,
                         &[Operand::Copy(lhs), Operand::Move(rhs_place)],

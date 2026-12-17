@@ -30,7 +30,7 @@ use blaze_ty::soa_ty::{SoaColStorage, SoaFieldDesc, SoaLayoutPlan};
 use crate::body::{BinOp, Expr, Lit, Pat, UnOp};
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, PatId, RecordSchema, UintTy};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
@@ -352,6 +352,9 @@ impl<'a> SoaLenEnv<'a> {
     /// Returns the canonical [`SymLen`] of `container`, or `None` if untracked.
     pub fn len_of(&self, container: ContainerRef) -> Option<SymLen> {
         let raw = self.containers.iter().find(|(c, _)| *c == container).map(|(_, s)| *s)?;
+        // u32::MAX denotes failure to allocate a fresh class. Two exhausted
+        // registrations must never establish equal lengths.
+        self.parents.get(Cast::<u32, usize>::widen(raw.0))?;
         Some(self.canonical_len(raw))
     }
 
@@ -398,18 +401,23 @@ impl<'a> SoaLenEnv<'a> {
         let base = mark.0.min(self.narrowings.len());
         let mut write = base;
         for read in base..self.narrowings.len() {
-            let entry = self.narrowings[read];
+            let Some(&entry) = self.narrowings.get(read) else {
+                self.narrowings.clear();
+                return;
+            };
             if entry.binding.is_none() {
-                let outer_has_binding = self.narrowings[..base]
-                    .iter()
+                let outer_has_binding = self.narrowings.iter().take(base)
                     .rev()
                     .find(|e| e.local == entry.local)
                     .is_some_and(|e| e.binding.is_some());
-                let already_invalidated = self.narrowings[base..write]
-                    .iter()
+                let already_invalidated = self.narrowings.iter().take(write).skip(base)
                     .any(|e| e.local == entry.local);
                 if outer_has_binding && !already_invalidated {
-                    self.narrowings[write] = entry;
+                    let Some(slot) = self.narrowings.get_mut(write) else {
+                        self.narrowings.clear();
+                        return;
+                    };
+                    *slot = entry;
                     write += 1;
                 }
             }
@@ -869,7 +877,7 @@ impl SoaSplitBorrowCheck {
             }
         }
         let mut staged: Vec<BoundsCheckElided, Alloc<'a>> =
-            Vec::with_capacity_in(accesses.len(), alloc);
+            Vec::with_capacity_in(accesses.len().min(super::MAX_INITIAL_CAPACITY), alloc);
         for &acc in accesses {
             let w = verify_soa_column_index(
                 env,
@@ -1022,7 +1030,7 @@ fn decode_pat_bound(bits: u128, bit_width: u8, signed: bool) -> Option<i128> {
         if domain.contains(raw) {
             return Some(raw);
         }
-        if bit_width < 128 {
+        if bit_width > 0 && bit_width < 128 && bits < (1u128 << bit_width) {
             let shift = 128u32.saturating_sub(u32::from(bit_width));
             let extended = (raw << shift) >> shift;
             if domain.contains(extended) {
@@ -1105,7 +1113,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Decodes a [`LenRefinedIdx`] interned as `TyView::Pat(base, [ConstValue { ty: u32, bits }])`.
     pub(crate) fn decode_len_refined_idx(&mut self, ty: Ty) -> Option<LenRefinedIdx> {
         let ty = self.ty.shallow_resolve(ty);
-        let TyView::Pat(base, list) = self.view(ty) else {
+        let TyView::Pat(_, list) = self.view(ty) else {
             return None;
         };
         if self.ty.list_len(list) != 1 {
@@ -1118,15 +1126,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !matches!(self.view(ct_ty), TyView::Uint(crate::ids::UintTy::U32)) {
             return None;
         }
-        let resolved_base = self.ty.shallow_resolve(base);
-        let view = self.view(resolved_base);
-        let base_int = if let TyView::Uint(u) = view {
-            idx_int_from_uint(u)
-        } else if let TyView::Int(i) = view {
-            idx_int_from_int(i)
-        } else {
-            return None;
-        };
+        let base_int = self.idx_int_ty_of(ty)?;
         let sym = u32::try_from(bits).ok()?;
         Some(LenRefinedIdx::new(base_int, SymLen(sym)))
     }
@@ -1135,26 +1135,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `TyView::Pat(base, [lo_0, hi_0, lo_1, hi_1, ...])` with even length `>= 2`.
     pub(crate) fn decode_int_pat_ty(&mut self, ty: Ty) -> Option<IntPatTy<'a>> {
         let ty = self.ty.shallow_resolve(ty);
-        let TyView::Pat(base, list) = self.view(ty) else {
+        let TyView::Pat(_, list) = self.view(ty) else {
             return None;
         };
         let n = self.ty.list_len(list);
         if n < 2 || n % 2 != 0 {
             return None;
         }
-        let resolved_base = self.ty.shallow_resolve(base);
-        let view = self.view(resolved_base);
-        let base_int = if let TyView::Uint(u) = view {
-            idx_int_from_uint(u)
-        } else if let TyView::Int(i) = view {
-            idx_int_from_int(i)
-        } else {
-            return None;
-        };
+        let base_int = self.idx_int_ty_of(ty)?;
         let bit_width = base_int.bit_width();
         let signed = base_int.is_signed();
         let pair_count = Cast::<u32, usize>::widen(n / 2);
-        let mut ranges: Vec<IntInterval, Alloc<'a>> = Vec::with_capacity_in(pair_count, self.alloc);
+        let mut ranges: Vec<IntInterval, Alloc<'a>> = Vec::with_capacity_in(pair_count.min(super::MAX_INITIAL_CAPACITY), self.alloc);
         let mut i = 0u32;
         while i < n {
             let lo_elem = self.ty.list_get(list, i);
@@ -1225,6 +1217,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             ty
         };
         let view = self.view(base);
+        // IdxIntTy has no arbitrary-width variant. Rounding a cast destination
+        // up to its storage width would wrongly preserve bounds across truncation.
+        if matches!(view, TyView::Uint(UintTy::Bits(_)) | TyView::Int(IntTy::Bits(_))) {
+            return None;
+        }
         if let TyView::Uint(u) = view {
             Some(idx_int_from_uint(u))
         } else if let TyView::Int(i) = view {
@@ -1271,7 +1268,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// A missing layout disqualifies the entire row from layout-based elision.
     fn soa_field_layout(&mut self, root_ty: Ty) -> Result<Option<(u32, u32, bool, bool)>, Stop> {
         fn aligned(offset: u32, align: u32) -> Option<u32> {
-            let rem = offset % align;
+            let rem = offset.checked_rem(align)?;
             offset.checked_add(if rem == 0 { 0 } else { align - rem })
         }
 
@@ -1282,6 +1279,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         let mut stack: Vec<Frame, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut pending: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        // Depth alone does not bound repeated expansion of a shared aggregate.
+        let mut remaining = usize::from(u16::MAX) + 1;
         let mut cur = (root_ty, 0u32);
         let mut resolved: Option<(u32, u32, bool, bool)> = None;
 
@@ -1340,6 +1339,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if depth >= 16 {
                 return Ok(None);
             }
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
 
             let start = pending.len();
             let view = self.view(ty);
@@ -1375,6 +1375,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::FnPtr(..) => resolved = Some((8, 8, false, false)),
                 TyView::Tuple(l) | TyView::Record(_, l) => {
+                    if blaze_own::blaze_int::idx(self.ty.list_len(l)) > remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     for i in 0..self.ty.list_len(l) {
                         pending.push(self.ty.list_get(l, i));
                     }
@@ -1405,6 +1408,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(None);
                     };
                     let fields = adt.checked_fields(v)?;
+                    if fields.len() > remaining {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
                     for &field in fields {
                         pending.push(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?);
                     }
@@ -1462,11 +1468,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let fields = adt.checked_fields(v)?;
-        if fields.is_empty() {
+        if fields.is_empty() || fields.len() > usize::from(u16::MAX) + 1 {
             return Ok(None);
         }
-        let mut descs: Vec<SoaFieldDesc, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
-        let mut info: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
+        let mut descs: Vec<SoaFieldDesc, Alloc<'a>> = Vec::with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut info: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for (idx, &field) in fields.iter().enumerate() {
             let Ok(field_id) = u16::try_from(idx) else {
                 return Ok(None);
@@ -1493,11 +1499,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         field_tys: TyList,
     ) -> Result<Option<(SoaLayoutPlan<Alloc<'a>>, Vec<(Name, Ty), Alloc<'a>>)>, Stop> {
         let n = self.ty.list_len(field_tys);
-        if n == 0 {
+        if n == 0 || n > u32::from(u16::MAX) + 1 {
             return Ok(None);
         }
         let n_usize = blaze_own::blaze_int::idx(n);
-        let mut names_copy: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(n_usize, self.alloc);
+        let mut names_copy: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(n_usize.min(super::MAX_INITIAL_CAPACITY), self.alloc);
         {
             let Some(names) = self.record_names(schema) else {
                 return Ok(None);
@@ -1509,8 +1515,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 names_copy.push(nm);
             }
         }
-        let mut descs: Vec<SoaFieldDesc, Alloc<'a>> = Vec::with_capacity_in(names_copy.len(), self.alloc);
-        let mut info: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(names_copy.len(), self.alloc);
+        let mut descs: Vec<SoaFieldDesc, Alloc<'a>> = Vec::with_capacity_in(names_copy.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut info: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(names_copy.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for (idx, &name) in names_copy.as_slice().iter().enumerate() {
             let Ok(field_id) = u16::try_from(idx) else {
                 return Ok(None);
@@ -1734,7 +1740,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         if self.soa_len_env.len_of(ContainerRef::Local(soa_pat)).is_none() {
             if let Some((plan, fields)) = self.soa_layout_for_row(row)? {
-                let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
+                let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
                 for &(n, _) in fields.as_slice() {
                     names.push(n);
                 }
@@ -1951,7 +1957,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut matched: Option<(u16, Name, Ty, bool)> = None;
         for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
             if fname == name {
-                matched = Some((idx as u16, fname, fty, false));
+                let field = u16::try_from(idx).map_err(|_| CheckError::Limit(Limit::Table))?;
+                matched = Some((field, fname, fty, false));
                 break;
             }
         }
@@ -1959,7 +1966,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some(base_name) = self.body.mut_method_base(e) {
                 for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
                     if fname == base_name {
-                        matched = Some((idx as u16, fname, fty, true));
+                        let field = u16::try_from(idx).map_err(|_| CheckError::Limit(Limit::Table))?;
+                        matched = Some((field, fname, fty, true));
                         break;
                     }
                 }
@@ -1969,6 +1977,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let mutbl = if is_mut { Mutbl::Mut } else { Mutbl::Not };
+        if is_mut {
+            // A shared reference anywhere in the receiver chain prevents a mutable reborrow.
+            let mut ty = recv_ty;
+            for _ in 0..8 {
+                let TyView::Ref(permission, inner) = self.view(ty) else { break };
+                if permission == Mutbl::Not {
+                    return Ok(None);
+                }
+                ty = self.ty.shallow_resolve(inner);
+            }
+        }
         if !matches!(self.view(recv_ty), TyView::Ref(..)) {
             let ref_ty = self.mk(TyView::Ref(mutbl, recv_ty))?;
             self.adjust.push((receiver, AdjustKind::Borrow { mutbl, two_phase: false, raw: false }, ref_ty));
@@ -2281,7 +2300,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let elem_bty = self.lower_prim_to_blaze_ty(elem);
                 let resolved_len = self.ty.shallow_resolve(len_ty);
                 if let TyView::ConstValue { bits, .. } = self.view(resolved_len) {
-                    let arr_bty = tys.array_n(elem_bty, u64::try_from(bits).unwrap_or(u64::MAX));
+                    let Ok(count) = u64::try_from(bits) else { return Ok(false) };
+                    let arr_bty = tys.array_n(elem_bty, count);
                     (AssocRefinement::array(trait_def, arr_bty, sym_len, bits), elem_bty)
                 } else {
                     (AssocRefinement::slice(trait_def, tys.slice(elem_bty), sym_len), elem_bty)

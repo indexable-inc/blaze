@@ -48,18 +48,7 @@ fn cook(text: &str, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
                 if chars.next()? != '{' {
                     return None;
                 }
-                let mut v = 0u32;
-                loop {
-                    let d = chars.next()?;
-                    if d == '}' {
-                        break;
-                    }
-                    if d == '_' {
-                        continue;
-                    }
-                    v = v.checked_mul(16)?.checked_add(d.to_digit(16)?)?;
-                }
-                out.push(char::from_u32(v)?);
+                out.push(super::unicode_escape(&mut chars)?);
             }
             '\n' => while chars.next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r')).is_some() {},
             '\r' if chars.next_if_eq(&'\n').is_some() => {
@@ -112,7 +101,10 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                     tc::AsmPiece::Text { first, len: len(self.out.asm_text.len())? - first }
                 }
-                AsmPiece::Operand { index, modifier, .. } => {
+                AsmPiece::Operand { index, modifier, at } => {
+                    if index >= form.operands.len {
+                        return self.refuse("an `asm!` placeholder past its operand list", at);
+                    }
                     tc::AsmPiece::Operand { index, modifier }
                 }
                 AsmPiece::Line => tc::AsmPiece::Line,

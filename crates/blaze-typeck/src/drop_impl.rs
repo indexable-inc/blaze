@@ -76,7 +76,7 @@ pub fn drop_with_impls<'a, W: World>(
     if let Some(q) = reads.first_hole() {
         return Err(ResolveError::Missing(q));
     }
-    let mut out = blaze_own::Vec::with_capacity_in(impls.len(), alloc);
+    let mut out = blaze_own::Vec::new_in(alloc);
     for &imp in impls {
         let h = checked_header(&mut reads, imp)?;
         if h.trait_ != Some(drop_with_trait) || h.polarity != ImplPolarity::Positive {

@@ -141,6 +141,7 @@ impl core::fmt::Display for RegionsUnread {
 
 /// What a [`ColView`] reads of a [`RegionCol`] of any allocator.
 trait ColRead {
+    fn len(&self) -> u32;
     fn ty(&self) -> PTy;
     fn slots(&self) -> &[Region];
     fn own(&self) -> &[Region];
@@ -149,6 +150,9 @@ trait ColRead {
 }
 
 impl<A: Allocator> ColRead for RegionCol<A> {
+    fn len(&self) -> u32 {
+        RegionCol::len(self)
+    }
     fn ty(&self) -> PTy {
         RegionCol::ty(self)
     }
@@ -185,7 +189,7 @@ impl<'a> ColView<'a> {
 
     /// The number of slots.
     pub fn len(&self) -> u32 {
-        self.col.slots().len() as u32
+        self.col.len()
     }
 
     pub fn is_empty(&self) -> bool {

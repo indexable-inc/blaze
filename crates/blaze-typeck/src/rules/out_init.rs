@@ -30,9 +30,10 @@ use blaze_ty::out_ref_ty::{
     transition_write_full, transition_write_slice_prefix,
 };
 
+use crate::asm::AsmKind;
 use crate::body::{Expr, Pat, RhsEvaluation, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, Name, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
@@ -230,7 +231,7 @@ pub enum OutInitDiagnostic {
     UnknownParam { expr: ExprId, param: OutParamId },
     /// Two parameters in [`OutFlowBody::params`] shared the same [`OutParamId`].
     DuplicateParam { param: OutParamId },
-    /// Branch or entry referenced an out-of-range [`OutBlockId`].
+    /// Invalid entry, branch, or jump outside the enclosing scopes of this block.
     InvalidBlock { block: OutBlockId },
     /// Exceeded [`MAX_FLOW_DEPTH`] nested branches (Rule 18).
     DepthLimit(FlowDepthLimit),
@@ -356,7 +357,7 @@ fn validate_block(
     blocks: &[OutFlowBlock<'_>],
     block: OutBlockId,
 ) -> Result<usize, OutInitDiagnostic> {
-    let idx = usize::try_from(block.0).unwrap_or(usize::MAX);
+    let idx = usize::try_from(block.0).map_err(|_| OutInitDiagnostic::InvalidBlock { block })?;
     if idx < blocks.len() {
         Ok(idx)
     } else {
@@ -434,7 +435,7 @@ pub fn check_out_ref_flow<'a>(
         return Err(ParamCountLimit { count: param_count, max_params: MAX_OUT_PARAMS }.into());
     }
     for (i, p) in body.params.iter().enumerate() {
-        for q in body.params.get(i + 1..).unwrap_or(&[]) {
+        for q in body.params.iter().skip(i + 1) {
             if p.id == q.id {
                 return Err(OutInitDiagnostic::DuplicateParam { param: p.id });
             }
@@ -526,8 +527,9 @@ pub fn check_out_ref_flow<'a>(
                         else {
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
+                        let shape = fields.get_mut(ix).ok_or(OutInitDiagnostic::UnknownParam { expr, param })?;
                         let was_init = matches!(slot.normalize(), InitState::Init);
-                        let next = if !fields[ix].observe(field, Some(field_count)) {
+                        let next = if !shape.observe(field, Some(field_count)) {
                             Err(OutRefError::DoubleInitWithoutDrop)
                         } else if matches!(op, OutFlowOp::WriteField { .. }) {
                             transition_write_field(param_info.ty, *slot, field, field_count)
@@ -542,7 +544,7 @@ pub fn check_out_ref_flow<'a>(
                         })?;
                         *slot = next;
                         if !was_init {
-                            fields[ix].piecewise_count = Some(field_count);
+                            shape.piecewise_count = Some(field_count);
                         }
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
@@ -553,8 +555,9 @@ pub fn check_out_ref_flow<'a>(
                         else {
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
+                        let shape = fields.get_mut(ix).ok_or(OutInitDiagnostic::UnknownParam { expr, param })?;
                         param_info.single_access(expr, || {
-                            if !fields[ix].observe(field, None) {
+                            if !shape.observe(field, None) {
                                 return Err(OutRefError::ReadBeforeInit);
                             }
                             check_read_field(state, field)
@@ -568,8 +571,9 @@ pub fn check_out_ref_flow<'a>(
                         else {
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
+                        let shape = fields.get_mut(ix).ok_or(OutInitDiagnostic::UnknownParam { expr, param })?;
                         *slot = param_info.single_access(expr, || {
-                            if !fields[ix].observe(field, Some(field_count)) {
+                            if !shape.observe(field, Some(field_count)) {
                                 return Err(OutRefError::ReadBeforeInit);
                             }
                             transition_move_out_field(*slot, field, field_count)
@@ -752,7 +756,7 @@ pub fn check_out_ref_flow<'a>(
                                 sf.break_states_start = Some(start);
                             }
                         } else {
-                            verify_normal_exit(body.params, states.as_slice(), expr)?;
+                            return Err(OutInitDiagnostic::InvalidBlock { block });
                         }
                         live = false;
                     }
@@ -778,6 +782,8 @@ pub fn check_out_ref_flow<'a>(
                                     }
                                 })?;
                             }
+                        } else {
+                            return Err(OutInitDiagnostic::InvalidBlock { block });
                         }
                         live = false;
                     }
@@ -941,7 +947,11 @@ pub fn check_out_ref_flow<'a>(
     let mut placements: Vec<(OutParamId, PlacementProof), Alloc<'a>> =
         Vec::with_capacity_in(param_count, alloc);
     for (ix, param) in body.params.iter().enumerate() {
-        let proof = match fields[ix].piecewise_count.and_then(FieldInitMask::all) {
+        let shape = fields.get(ix).ok_or(OutInitDiagnostic::UnknownParam {
+            expr: body.exit_expr,
+            param: param.id,
+        })?;
+        let proof = match shape.piecewise_count.and_then(FieldInitMask::all) {
             Some(full_mask) if param.ty.is_single() => {
                 PlacementProof::certify_piecewise(param.ty, full_mask)
             }
@@ -956,7 +966,8 @@ pub fn check_out_ref_flow<'a>(
         placements.push((param.id, proof));
     }
 
-    let checked_params = u32::try_from(param_count).unwrap_or(u32::MAX);
+    let checked_params = u32::try_from(param_count)
+        .map_err(|_| ParamCountLimit { count: param_count, max_params: MAX_OUT_PARAMS })?;
     Ok(InitProof {
         checked_params,
         normal_exits_verified,
@@ -1031,22 +1042,6 @@ fn deref_out_param(
     }
 }
 
-fn index_out_param(
-    body: &crate::body::BodyView<'_>,
-    map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
-    expr: ExprId,
-) -> Option<(OutParamId, ExprId)> {
-    let e = strip_parens(body, expr);
-    match body.exprs.get(e.ix()) {
-        Some(&Expr::Index { base, index }) => {
-            direct_out_param(body, map, base)
-                .or_else(|| deref_out_param(body, map, base))
-                .map(|p| (p, index))
-        }
-        Some(_) | None => None,
-    }
-}
-
 /// Recognizes a direct field projection `dst.a`, `(*dst).a`, `dst.0`, or `(*dst).0` on a tracked
 /// struct/tuple/record `&out` parameter, returning `(param, field_idx, total_field_count)`.
 fn field_of_out_param(
@@ -1097,7 +1092,7 @@ fn collect_out_params_in_subtree(
     let mut steps = 0usize;
     while let Some(e) = stack.pop() {
         steps += 1;
-        if steps > MAX_FLOW_STEPS {
+        if steps > MAX_FLOW_STEPS || stack.len() > MAX_FLOW_STEPS - steps {
             return Err(CheckError::Limit(Limit::Steps));
         }
         let node = body.expr(e)?;
@@ -1121,9 +1116,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut param_field_counts: Vec<Option<u8>, Alloc<'a>> = Vec::new_in(self.alloc);
 
         for &pat in self.body.params {
-            let Some(&raw_ty) = self.local_ty.get(pat.ix()) else {
-                continue;
-            };
+            let raw_ty = self.checked_local_ty(pat)?;
             let ty = self.ty.shallow_resolve(raw_ty);
             let TyView::OutRef(inner) = self.view(ty) else {
                 continue;
@@ -1154,7 +1147,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(&Pat::Bind { name, .. }) => name,
                 Some(_) | None => Name::of("_out"),
             };
-            let id = OutParamId(u32::try_from(params.len()).unwrap_or(u32::MAX));
+            if params.len() >= MAX_OUT_PARAMS {
+                self.diag(
+                    DiagCode::OutRefInit,
+                    At::Pat(pat),
+                    About::Rule {
+                        rule: "blaze.out_ref.param_limit",
+                        says: "function exceeded maximum number of `&out` parameters",
+                    },
+                );
+                return Ok(());
+            }
+            let id = OutParamId(u32::try_from(params.len()).map_err(|_| CheckError::Limit(Limit::Table))?);
             params.push(OutParam { id, name, ty: out_ty });
             pat_map.entry(pat).or_insert(id);
             param_field_counts.push(field_count);
@@ -1178,7 +1182,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Pre-scan break targets via the body's `ExprArchetype::Break` bucket (zero full-body scan).
         let mut break_targets = blaze_hash::HashSet::new_in(self.alloc);
         for &e in self.expr_buckets.of(crate::expr_buckets::ExprArchetype::Break) {
-            if let Expr::Break { target, .. } = self.body.exprs[e.ix()] {
+            if let Expr::Break { target, .. } = self.body.expr(e)? {
                 break_targets.insert(target);
             }
         }
@@ -1188,10 +1192,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut tasks: Vec<LowerTask, Alloc<'a>> = Vec::with_capacity_in(32, self.alloc);
         tasks.push(LowerTask::Expr { block: entry, expr: self.body.root });
 
+        let mut evaluate: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut steps = 0usize;
         while let Some(task) = tasks.pop() {
             steps += 1;
-            if steps > MAX_FLOW_STEPS {
+            if steps > MAX_FLOW_STEPS || tasks.len() > MAX_FLOW_STEPS - steps {
                 self.diag(
                     DiagCode::OutRefInit,
                     At::Expr(self.body.root),
@@ -1213,20 +1218,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 LowerTask::Op { block, op } => {
-                    if let Some(ops) = block_ops.get_mut(block.0 as usize) {
-                        ops.push(op);
-                    }
+                    let ops = block_ops.get_mut(block.0 as usize).ok_or(CheckError::Malformed(
+                        Malformed::List { column: "out blocks", start: block.0, len: 1 },
+                    ))?;
+                    ops.push(op);
                 }
                 LowerTask::Expr { block, expr } => {
-                    let Some(&node) = self.body.exprs.get(expr.ix()) else {
-                        continue;
+                    let node = self.body.expr(expr)?;
+                    let raw = self.checked_expr_ty(expr)?;
+                    let expr_ty = self.ty.shallow_resolve(raw);
+                    let is_never = matches!(self.view(expr_ty), TyView::Never);
+                    let mut new_block = || -> Result<OutBlockId, CheckError> {
+                        if block_ops.len() >= MAX_FLOW_STEPS {
+                            return Err(CheckError::Limit(Limit::Steps));
+                        }
+                        let id = u32::try_from(block_ops.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+                        block_ops.push(Vec::new_in(self.alloc));
+                        Ok(OutBlockId(id))
                     };
-                    let expr_ty = self
-                        .expr_ty
-                        .get(expr.ix())
-                        .copied()
-                        .map(|t| self.ty.shallow_resolve(t));
-                    let is_never = expr_ty.is_some_and(|t| matches!(self.view(t), TyView::Never));
+
+                    // Both surface assignment and register outputs write a place. For
+                    // untracked projections, evaluate the address conservatively instead.
+                    let assignment = |lhs: ExprId| -> Option<OutFlowOp> {
+                        if let Some(param) = deref_out_param(&self.body, &pat_map, lhs) {
+                            return Some(OutFlowOp::Assign { expr, param });
+                        }
+                        let (param, field, field_count) = field_of_out_param(
+                            &self.body,
+                            &resolved_fields,
+                            &pat_map,
+                            param_field_counts.as_slice(),
+                            lhs,
+                        )?;
+                        Some(OutFlowOp::AssignField { expr, param, field, field_count })
+                    };
 
                     match node {
                         Expr::Paren(inner) => {
@@ -1235,8 +1260,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::Block { stmts, tail, .. } => {
                             let is_break_target = break_targets.contains(&expr);
                             let blk = if is_break_target {
-                                let sub = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                                block_ops.push(Vec::new_in(self.alloc));
+                                let sub = new_block()?;
                                 tasks.push(LowerTask::Op {
                                     block,
                                     op: OutFlowOp::LabeledBlock { expr, body: sub },
@@ -1256,10 +1280,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 match self.body.stmt(sid)? {
                                     Stmt::Let { init, else_, .. } => {
                                         if let Some(else_e) = else_ {
-                                            let then_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                                            block_ops.push(Vec::new_in(self.alloc));
-                                            let else_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                                            block_ops.push(Vec::new_in(self.alloc));
+                                            let then_blk = new_block()?;
+                                            let else_blk = new_block()?;
                                             tasks.push(LowerTask::Op {
                                                 block: blk,
                                                 op: OutFlowOp::Branch {
@@ -1286,10 +1308,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::If { cond, then, else_ } => {
-                            let then_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                            block_ops.push(Vec::new_in(self.alloc));
-                            let else_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                            block_ops.push(Vec::new_in(self.alloc));
+                            let then_blk = new_block()?;
+                            let else_blk = new_block()?;
                             tasks.push(LowerTask::Op {
                                 block,
                                 op: OutFlowOp::Branch {
@@ -1311,8 +1331,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     block,
                                     op: OutFlowOp::DivergeUnwind { expr },
                                 });
-                            } else if arm_slice.len() == 1 {
-                                let arm = arm_slice[0];
+                            } else if let [arm] = arm_slice {
                                 tasks.push(LowerTask::Expr { block, expr: arm.body });
                                 if let Some(g) = arm.guard {
                                     tasks.push(LowerTask::Expr { block, expr: g });
@@ -1328,10 +1347,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                             tasks.push(LowerTask::Expr { block: cur_blk, expr: g });
                                         }
                                     } else {
-                                        let arm_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                                        block_ops.push(Vec::new_in(self.alloc));
-                                        let rest_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                                        block_ops.push(Vec::new_in(self.alloc));
+                                        let arm_blk = new_block()?;
+                                        let rest_blk = new_block()?;
                                         tasks.push(LowerTask::Op {
                                             block: cur_blk,
                                             op: OutFlowOp::Branch {
@@ -1357,37 +1374,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::Assign { lhs, rhs } => {
-                            if let Some(param) = deref_out_param(&self.body, &pat_map, lhs) {
-                                // Evaluate RHS first so `*dst = *dst` reads before writing.
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Assign { expr, param } });
-                                tasks.push(LowerTask::Expr { block, expr: rhs });
-                            } else if let Some((param, field, field_count)) = field_of_out_param(
-                                &self.body,
-                                &resolved_fields,
-                                &pat_map,
-                                param_field_counts.as_slice(),
-                                lhs,
-                            ) {
-                                // Surface field assignment (`dst.a = x` / `(*dst).a = x` / `dst.0 = x`):
-                                // piecewise init when uninit/partial, or normal `&mut` field overwrite
-                                // once `dst` is already fully initialized. Evaluate RHS first so
-                                // `dst.a = dst.a` catches uninit read.
-                                tasks.push(LowerTask::Op {
-                                    block,
-                                    op: OutFlowOp::AssignField { expr, param, field, field_count },
-                                });
-                                tasks.push(LowerTask::Expr { block, expr: rhs });
-                            } else if let Some((param, idx_e)) = index_out_param(&self.body, &pat_map, lhs) {
-                                tasks.push(LowerTask::Op {
-                                    block,
-                                    op: OutFlowOp::WriteSlicePrefix { expr, param, count: 1 },
-                                });
-                                tasks.push(LowerTask::Expr { block, expr: idx_e });
-                                tasks.push(LowerTask::Expr { block, expr: rhs });
+                            if let Some(op) = assignment(lhs) {
+                                tasks.push(LowerTask::Op { block, op });
                             } else {
                                 tasks.push(LowerTask::Expr { block, expr: lhs });
-                                tasks.push(LowerTask::Expr { block, expr: rhs });
                             }
+                            // Evaluate RHS first so `*dst = *dst` reads before writing.
+                            tasks.push(LowerTask::Expr { block, expr: rhs });
                         }
                         Expr::AssignOp { lhs, rhs, .. } => {
                             // Compound assignment reads the target before writing it.
@@ -1491,199 +1484,75 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 .or_else(|| deref_out_param(&self.body, &pat_map, base))
                             {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
+                                tasks.push(LowerTask::Expr { block, expr: index });
                             } else {
+                                tasks.push(LowerTask::Expr { block, expr: index });
                                 tasks.push(LowerTask::Expr { block, expr: base });
                             }
-                            tasks.push(LowerTask::Expr { block, expr: index });
                         }
-                        Expr::Call { callee, args } => {
+                        Expr::Call { callee: head, args }
+                        | Expr::MethodCall { receiver: head, args, .. } => {
                             let arg_ids = self.body.expr_list(args)?;
-                            if is_never {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
-                            } else {
-                                // Any `&out` param or `&out dst.field` projection forwarded
-                                // directly to a callee taking `&out` is initialized upon normal
-                                // return of the call (while `UnwindEdge` captures pre-call state).
-                                for &a in arg_ids.iter().rev() {
-                                    let stripped = strip_parens(&self.body, a);
-                                    let a_ty = self
-                                        .expr_ty
-                                        .get(a.ix())
-                                        .copied()
-                                        .map(|t| self.ty.shallow_resolve(t));
-                                    let is_out_ty =
-                                        a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_)));
-                                    let forwarded_field = if let Expr::OutRef { operand } = self.body.expr(stripped)? {
-                                        field_of_out_param(
-                                            &self.body,
-                                            &resolved_fields,
-                                            &pat_map,
-                                            param_field_counts.as_slice(),
-                                            operand,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    if let Some((param, field, field_count)) = forwarded_field {
-                                        if is_out_ty {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::WriteField {
-                                                    expr,
-                                                    param,
-                                                    field,
-                                                    field_count,
-                                                },
-                                            });
-                                        } else {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::ReadField { expr: a, param, field },
-                                            });
-                                        }
-                                    } else if let Some(param) = direct_out_param(&self.body, &pat_map, a)
-                                        .or_else(|| match self.body.exprs.get(stripped.ix()) {
-                                            Some(&Expr::OutRef { operand }) => {
-                                                deref_out_param(&self.body, &pat_map, operand)
-                                                    .or_else(|| direct_out_param(&self.body, &pat_map, operand))
-                                            }
-                                            Some(_) | None => None,
-                                        })
-                                    {
-                                        if is_out_ty {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::Assign { expr, param },
-                                            });
-                                        } else {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::Read { expr: a, param },
-                                            });
-                                        }
-                                    }
-                                }
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::UnwindEdge { expr } });
+                            if arg_ids.len() > MAX_FLOW_STEPS {
+                                return Err(CheckError::Limit(Limit::Steps).into());
                             }
+                            // Ordinary arguments run before the unwind edge. Only an actual
+                            // out-reference after adjustments can initialize on normal return.
+                            evaluate.clear();
                             for &a in arg_ids.iter().rev() {
-                                let stripped = strip_parens(&self.body, a);
-                                let is_forwarded_out = direct_out_param(&self.body, &pat_map, a).is_some()
-                                    || matches!(
-                                        self.body.exprs.get(stripped.ix()),
-                                        Some(&Expr::OutRef { operand })
-                                            if deref_out_param(&self.body, &pat_map, operand).is_some()
-                                                || direct_out_param(&self.body, &pat_map, operand).is_some()
-                                                || field_of_out_param(
-                                                    &self.body,
-                                                    &resolved_fields,
-                                                    &pat_map,
-                                                    param_field_counts.as_slice(),
-                                                    operand,
-                                                )
-                                                .is_some()
-                                    );
-                                if !is_forwarded_out {
-                                    tasks.push(LowerTask::Expr { block, expr: a });
-                                }
-                            }
-                            tasks.push(LowerTask::Expr { block, expr: callee });
-                        }
-                        Expr::MethodCall { receiver, name, args, .. } => {
-                            let arg_ids = self.body.expr_list(args)?;
-                            if is_never {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
-                            } else {
-                                for &a in arg_ids.iter().rev() {
-                                    let stripped = strip_parens(&self.body, a);
-                                    let a_ty = self
-                                        .expr_ty
-                                        .get(a.ix())
-                                        .copied()
-                                        .map(|t| self.ty.shallow_resolve(t));
-                                    let is_out_ty =
-                                        a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_)));
-                                    let forwarded_field = if let Expr::OutRef { operand } = self.body.expr(stripped)? {
-                                        field_of_out_param(
-                                            &self.body,
-                                            &resolved_fields,
-                                            &pat_map,
-                                            param_field_counts.as_slice(),
-                                            operand,
-                                        )
+                                let stripped = self.unparen(a)?;
+                                let raw = self.adjust.last_ty(a).unwrap_or(self.checked_expr_ty(a)?);
+                                let ty = self.ty.shallow_resolve(raw);
+                                let write = if !matches!(self.view(ty), TyView::OutRef(_)) {
+                                    None
+                                } else if let Expr::OutRef { operand } = self.body.expr(stripped)? {
+                                    if let Some((param, field, field_count)) = field_of_out_param(
+                                        &self.body,
+                                        &resolved_fields,
+                                        &pat_map,
+                                        param_field_counts.as_slice(),
+                                        operand,
+                                    ) {
+                                        Some(OutFlowOp::WriteField { expr, param, field, field_count })
                                     } else {
-                                        None
-                                    };
-                                    if let Some((param, field, field_count)) = forwarded_field {
-                                        if is_out_ty {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::WriteField {
-                                                    expr,
-                                                    param,
-                                                    field,
-                                                    field_count,
-                                                },
-                                            });
-                                        } else {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::ReadField { expr: a, param, field },
-                                            });
-                                        }
-                                    } else if let Some(param) = direct_out_param(&self.body, &pat_map, a)
-                                        .or_else(|| match self.body.exprs.get(stripped.ix()) {
-                                            Some(&Expr::OutRef { operand }) => {
-                                                deref_out_param(&self.body, &pat_map, operand)
-                                                    .or_else(|| direct_out_param(&self.body, &pat_map, operand))
-                                            }
-                                            Some(_) | None => None,
-                                        })
-                                    {
-                                        if is_out_ty {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::Assign { expr, param },
-                                            });
-                                        } else {
-                                            tasks.push(LowerTask::Op {
-                                                block,
-                                                op: OutFlowOp::Read { expr: a, param },
-                                            });
-                                        }
+                                        // `&out dst` exposes the binding itself (escape below).
+                                        // Only `&out *dst` forwards the original destination.
+                                        deref_out_param(&self.body, &pat_map, operand)
+                                            .map(|param| OutFlowOp::WriteFull { expr, param })
                                     }
-                                }
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::UnwindEdge { expr } });
-                            }
-                            for &a in arg_ids.iter().rev() {
-                                let stripped = strip_parens(&self.body, a);
-                                let is_forwarded_out = direct_out_param(&self.body, &pat_map, a).is_some()
-                                    || matches!(
-                                        self.body.exprs.get(stripped.ix()),
-                                        Some(&Expr::OutRef { operand })
-                                            if deref_out_param(&self.body, &pat_map, operand).is_some()
-                                                || direct_out_param(&self.body, &pat_map, operand).is_some()
-                                                || field_of_out_param(
-                                                    &self.body,
-                                                    &resolved_fields,
-                                                    &pat_map,
-                                                    param_field_counts.as_slice(),
-                                                    operand,
-                                                )
-                                                .is_some()
-                                    );
-                                if !is_forwarded_out {
-                                    tasks.push(LowerTask::Expr { block, expr: a });
+                                } else {
+                                    direct_out_param(&self.body, &pat_map, stripped)
+                                        .map(|param| OutFlowOp::WriteFull { expr, param })
+                                };
+                                if let Some(op) = write {
+                                    if !is_never {
+                                        tasks.push(LowerTask::Op { block, op });
+                                    }
+                                } else {
+                                    evaluate.push(a);
                                 }
                             }
-                            // Reading metadata `.len()` on `&out [T]` does not read uninit elements.
-                            let is_slice_len = name == Name::of("len") && arg_ids.is_empty();
-                            if let Some(param) = direct_out_param(&self.body, &pat_map, receiver) {
-                                if !is_slice_len {
-                                    tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
-                                }
+                            let op = if is_never {
+                                OutFlowOp::DivergeUnwind { expr }
                             } else {
-                                tasks.push(LowerTask::Expr { block, expr: receiver });
+                                OutFlowOp::UnwindEdge { expr }
+                            };
+                            tasks.push(LowerTask::Op { block, op });
+                            for &arg in evaluate.iter() {
+                                tasks.push(LowerTask::Expr { block, expr: arg });
                             }
+                            // Only slice metadata can be read without initializing the pointee.
+                            if let Expr::MethodCall { name, .. } = node {
+                                if let Some(param) = direct_out_param(&self.body, &pat_map, head) {
+                                    let is_slice_len = name == Name::of("len") && arg_ids.is_empty()
+                                        && matches!(params.get(param.0 as usize).map(|p| p.ty), Some(OutRefTy::Slice(_)));
+                                    if !is_slice_len {
+                                        tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
+                                    }
+                                    continue;
+                                }
+                            }
+                            tasks.push(LowerTask::Expr { block, expr: head });
                         }
                         Expr::Binary { op, lhs, rhs } => {
                             match crate::body::rhs_evaluation(op) {
@@ -1691,12 +1560,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     tasks.push(LowerTask::Expr { block, expr: rhs });
                                 }
                                 when @ (RhsEvaluation::WhenTrue | RhsEvaluation::WhenFalse) => {
-                                    let mut new_block = || -> Result<OutBlockId, CheckError> {
-                                        let id = u32::try_from(block_ops.len())
-                                            .map_err(|_| CheckError::Limit(Limit::Table))?;
-                                        block_ops.push(Vec::new_in(self.alloc));
-                                        Ok(OutBlockId(id))
-                                    };
                                     let eval_blk = new_block()?;
                                     let skip_blk = new_block()?;
                                     let (then_block, else_block) = if when == RhsEvaluation::WhenTrue {
@@ -1713,7 +1576,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                             tasks.push(LowerTask::Expr { block, expr: lhs });
                         }
-                        Expr::Tuple { elems } | Expr::Array { elems } => {
+                        Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                             let elem_ids = self.body.expr_list(elems)?;
                             for &el in elem_ids.iter().rev() {
                                 tasks.push(LowerTask::Expr { block, expr: el });
@@ -1732,8 +1595,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::Loop { body: loop_body } => {
-                            let loop_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
-                            block_ops.push(Vec::new_in(self.alloc));
+                            let loop_blk = new_block()?;
                             tasks.push(LowerTask::Op {
                                 block,
                                 op: OutFlowOp::Loop { expr, body: loop_blk },
@@ -1745,9 +1607,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Break { value, target } => {
                             let depth = levels.get(&target)
-                                .map(|&level| active_scopes.len() - 1 - level)
-                                .and_then(|d| u32::try_from(d).ok())
-                                .unwrap_or(0);
+                                .and_then(|&level| active_scopes.len().checked_sub(level))
+                                .and_then(|n| n.checked_sub(1))
+                                .ok_or(CheckError::Malformed(Malformed::Expr(target)))?;
+                            let depth = u32::try_from(depth).map_err(|_| CheckError::Limit(Limit::Table))?;
                             // LIFO order: push `Break` first, then `value`, so `value` (e.g.
                             // `break *dst`) is checked BEFORE control exits the loop!
                             tasks.push(LowerTask::Op { block, op: OutFlowOp::Break { expr, depth } });
@@ -1757,12 +1620,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Continue { target } => {
                             let depth = levels.get(&target)
-                                .map(|&level| active_scopes.len() - 1 - level)
-                                .and_then(|d| u32::try_from(d).ok())
-                                .unwrap_or(0);
+                                .and_then(|&level| active_scopes.len().checked_sub(level))
+                                .and_then(|n| n.checked_sub(1))
+                                .ok_or(CheckError::Malformed(Malformed::Expr(target)))?;
+                            let depth = u32::try_from(depth).map_err(|_| CheckError::Limit(Limit::Table))?;
                             tasks.push(LowerTask::Op { block, op: OutFlowOp::Continue { expr, depth } });
                         }
-                        Expr::Closure { body: inner_body, .. } | Expr::AsyncBlock { body: inner_body, .. } => {
+                        // Deferred effects cannot establish initialization at the registration site.
+                        Expr::Closure { body: inner_body, .. } | Expr::AsyncBlock { body: inner_body, .. }
+                        | Expr::Defer(inner_body) => {
                             let mut captured: Vec<OutParamId, Alloc<'a>> = Vec::new_in(self.alloc);
                             collect_out_params_in_subtree(
                                 &self.body,
@@ -1778,12 +1644,67 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 });
                             }
                         }
-                        Expr::Let { init, .. } | Expr::Await(init) | Expr::Do(init) | Expr::Defer(init) => {
+                        Expr::Let { init, .. } | Expr::Await(init) | Expr::Do(init) => {
                             tasks.push(LowerTask::Expr { block, expr: init });
                         }
-                        Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Become { .. }
-                        | Expr::FormatArgs { .. } | Expr::Underscore | Expr::OffsetOf { .. }
-                        | Expr::ConstBlock { .. } | Expr::Asm { .. } => {
+                        Expr::Become { value } => {
+                            tasks.push(LowerTask::Op { block, op: OutFlowOp::EarlyReturn { expr } });
+                            tasks.push(LowerTask::Expr { block, expr: value });
+                        }
+                        Expr::Asm { operands, .. } => {
+                            let ops = self.body.asm_operand_list(operands)?;
+                            if ops.len() > MAX_FLOW_STEPS {
+                                return Err(CheckError::Limit(Limit::Steps).into());
+                            }
+                            // Each label is an alternative exit. Check its reads and returns
+                            // from the post-input state, independently of normal fallthrough.
+                            let mut fallthrough = block;
+                            for operand in ops {
+                                if operand.kind == AsmKind::Label {
+                                    let then_block = new_block()?;
+                                    let else_block = new_block()?;
+                                    tasks.push(LowerTask::Op {
+                                        block: fallthrough,
+                                        op: OutFlowOp::Branch { expr, then_block, else_block },
+                                    });
+                                    tasks.push(LowerTask::Expr { block: then_block, expr: operand.expr });
+                                    fallthrough = else_block;
+                                }
+                            }
+                            if is_never {
+                                tasks.push(LowerTask::Op {
+                                    block: fallthrough,
+                                    op: OutFlowOp::DivergeUnwind { expr },
+                                });
+                            }
+                            // Register writes happen after all inputs and place evaluations.
+                            // An unsplit inout already requires the same place initialized.
+                            evaluate.clear();
+                            for operand in ops.iter().rev() {
+                                let output = match operand.kind {
+                                    AsmKind::Out | AsmKind::LateOut => Some(operand.expr),
+                                    AsmKind::InOut | AsmKind::InLateOut => operand.out_expr,
+                                    AsmKind::In | AsmKind::Const | AsmKind::Sym | AsmKind::Label => None,
+                                };
+                                if let Some(place) = output {
+                                    if let Some(op) = assignment(place) {
+                                        if !is_never {
+                                            tasks.push(LowerTask::Op { block: fallthrough, op });
+                                        }
+                                    } else {
+                                        evaluate.push(place);
+                                    }
+                                }
+                                if operand.kind.is_input() {
+                                    evaluate.push(operand.expr);
+                                }
+                            }
+                            for &input in evaluate.iter() {
+                                tasks.push(LowerTask::Expr { block, expr: input });
+                            }
+                        }
+                        Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Underscore
+                        | Expr::OffsetOf { .. } | Expr::ConstBlock { .. } => {
                             if is_never {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
                             }
@@ -1794,7 +1715,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         let mut blocks_slice: Vec<OutFlowBlock<'_>, Alloc<'a>> =
-            Vec::with_capacity_in(block_ops.len(), self.alloc);
+            Vec::with_capacity_in(block_ops.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for ops in block_ops.iter() {
             blocks_slice.push(OutFlowBlock { ops: ops.as_slice() });
         }

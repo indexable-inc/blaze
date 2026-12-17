@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use blaze_hash::{FixedState, HashMap, Set, SetOpts};
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{Arm, Expr, Lit, Pat};
@@ -30,7 +31,7 @@ const MAX_DEPTH: usize = 16;
 const MAX_STEPS: usize = 4096;
 /// A single specialization may duplicate every wildcard row into every
 /// branch before the next DFS step. Bound total materialized cells too.
-const MAX_CELLS: usize = MAX_STEPS * MAX_DEPTH * MAX_DEPTH;
+pub(super) const MAX_CELLS: usize = MAX_STEPS * MAX_DEPTH * MAX_DEPTH;
 /// Largest slice length enumerated during matrix specialization.
 const MAX_SLICE_LEN_CHECK: usize = 16;
 /// Maximum depth when checking whether a type is uninhabited (Rule 18).
@@ -157,10 +158,11 @@ fn group_rows<'a>(
     }
     for (i, row) in rows.iter().enumerate() {
         match row.first() {
-            Some(Cell::Wild) => groups[count].push(i),
+            Some(Cell::Wild) => groups.last_mut().ok_or(CheckError::Limit(Limit::Table))?.push(i),
             Some(&Cell::Pat(p)) => {
-                if let Some(v) = variant(p).filter(|&v| v < count) {
-                    groups[v].push(i);
+                if let Some(v) = variant(p) {
+                    groups.get_mut(v).filter(|_| v < count)
+                        .ok_or(CheckError::Malformed(crate::Malformed::Pat(p)))?.push(i);
                 }
             }
             None => {}
@@ -175,7 +177,8 @@ fn match_variants<'w>(adt: Adt<'w>) -> Result<&'w [Variant], CheckError> {
         AdtKind::Struct => {
             if adt.variants.len() != 1 {
                 return Err(CheckError::Malformed(crate::Malformed::List {
-                    column: "struct variants", start: 0, len: adt.variants.len() as u32,
+                    column: "struct variants", start: 0,
+                    len: u32::try_from(adt.variants.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
                 }));
             }
             Ok(adt.variants)
@@ -225,6 +228,7 @@ impl<'a> MatrixScratch<'a> {
     fn is_catch_all(&self, p: PatId, pat: Pat) -> bool {
         matches!(pat, Pat::Wild)
             || matches!(pat, Pat::Bind { sub: None, .. })
+                && !matches!(self.defs.get(&p), Some(Def::Ctor { .. } | Def::Const(_)))
                 && !matches!(self.union_pats.get(&p), Some(UnionPat::Variant(_)))
     }
 
@@ -266,13 +270,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Checks exhaustiveness of every `Expr::Match` in the body (including structural unions
     /// `T | U`, both top-level and nested inside compound scrutinees).
     pub(crate) fn check_match_exhaustiveness(&mut self) -> Result<(), Stop> {
-        let mut matches: Vec<(ExprId, ExprId, crate::ids::List), Alloc<'a>> = Vec::new_in(self.alloc);
-        for (ix, &node) in self.body.exprs.iter().enumerate() {
-            if let Expr::Match { scrutinee, arms } = node {
-                matches.push((ExprId(ix as u32), scrutinee, arms));
-            }
-        }
-        if matches.is_empty() {
+        let body = self.body;
+        let mut matches = body.exprs.iter().enumerate().filter_map(|(ix, &node)| {
+            let Expr::Match { scrutinee, arms } = node else { return None };
+            Some((ix, scrutinee, arms))
+        }).peekable();
+        if matches.peek().is_none() {
             return Ok(());
         }
 
@@ -293,19 +296,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut errors = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
         let mut indexed = 0;
         let mut pending: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
-        for (match_expr, scrutinee, arms_list) in matches {
+        for (ix, scrutinee, arms_list) in matches {
+            let match_expr = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
             // Skip if an error was already reported on this match expression or its scrutinee
             // (avoids cascading E0004 on type-broken code).
-            for diag in &self.diags[indexed..] {
+            for diag in self.diags.get(indexed..).ok_or(CheckError::Limit(Limit::Table))? {
                 errors.insert(diag.at);
             }
             indexed = self.diags.len();
             if errors.contains(&At::Expr(match_expr)) || errors.contains(&At::Expr(scrutinee)) {
                 continue;
             }
-            let Some(&raw_ty) = self.expr_ty.get(scrutinee.ix()) else { continue };
+            let &raw_ty = self.expr_ty.get(scrutinee.ix())
+                .ok_or(CheckError::Malformed(crate::Malformed::Expr(scrutinee)))?;
             let scr_ty = self.ty.shallow_resolve(raw_ty);
-            let peeled = self.peel_refs_resolved(scr_ty);
+            let peeled = self.peel_refs_resolved(scr_ty)?;
             if matches!(self.view(peeled), TyView::Error | TyView::Infer(_)) {
                 continue;
             }
@@ -315,6 +320,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             let mut has_error_pat = false;
+            let mut remaining = MAX_CELLS;
             for arm in arms {
                 if errors.contains(&At::Pat(arm.pat)) {
                     has_error_pat = true;
@@ -322,7 +328,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 // ZIR's spare rest nodes are never reachable through an arm.
                 // A reachable hole must not disable the whole proof.
-                if self.pat_contains_missing(arm.pat, &mut pending, |_: PatId| false)? {
+                if self.pat_contains_missing(arm.pat, &mut pending, &mut remaining, |_: PatId| false)? {
                     return Err(CheckError::Malformed(crate::Malformed::Pat(arm.pat)).into());
                 }
             }
@@ -335,7 +341,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // detection and exact exhaustiveness + shortest missing witness generation.
             #[cfg(feature = "regex")]
             if matches!(self.view(peeled), TyView::Str) && self.arms_contain_regex(arms)? {
-                self.check_regex_match_exhaustiveness(match_expr, scr_ty, arms)?;
+                self.check_regex_match_exhaustiveness(match_expr, scr_ty, arms, &scratch)?;
                 continue;
             }
 
@@ -352,7 +358,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Sufficient proofs only. Partial coverage still uses the original DFS order
     /// and budget, including when the omitted variants might be uninhabited.
     fn trivially_covered(&mut self, ty: Ty, arms: &[Arm], scratch: &MatrixScratch<'a>) -> Result<bool, Stop> {
-        let mut bools = [false; 2];
+        let (mut seen_false, mut seen_true) = (false, false);
         for arm in arms {
             if arm.guard.is_some() {
                 continue;
@@ -367,11 +373,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(true);
             }
             if let Pat::Lit(Lit::Bool(b)) = pat {
-                bools[usize::from(b)] = true;
+                seen_false |= !b;
+                seen_true |= b;
             }
         }
         if matches!(self.view(ty), TyView::Bool) {
-            return Ok(bools == [true, true]);
+            return Ok(seen_false && seen_true);
         }
         Ok(false)
     }
@@ -412,7 +419,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | Pat::Tuple { .. } | Pat::Ref { .. } | Pat::Record { .. } | Pat::Or { .. }
                 | Pat::Slice { .. } | Pat::Range { .. } | Pat::Regex { .. } => continue,
             }
-            if let Some(slot) = covered.get_mut(variant as usize) {
+            if let Some(slot) = covered.get_mut(idx(variant)) {
                 *slot = true;
             }
         }
@@ -436,7 +443,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 match self.body.pat(pid)? {
                     Pat::Regex { .. } => return Ok(true),
                     Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => stack.push(s),
-                    Pat::Or { alts } => stack.extend_from_slice(self.body.pat_list(alts)?),
+                    Pat::Or { alts } => {
+                        let list = self.body.pat_list(alts)?;
+                        if list.len().saturating_add(stack.len()) > MAX_STEPS - steps {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
+                        stack.extend_from_slice(list);
+                    }
                     Pat::Missing
                     | Pat::Wild
                     | Pat::Bind { sub: None, .. }
@@ -465,6 +478,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match_expr: ExprId,
         scr_ty: Ty,
         arms: &[Arm],
+        scratch: &MatrixScratch<'a>,
     ) -> Result<(), Stop> {
         let limit = self.body.pats.len().saturating_add(1);
         let mut regex_arms: Vec<RegexArm<'_>, Alloc<'a>> =
@@ -490,24 +504,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 match self.body.pat(pid)? {
-                    Pat::Wild => has_wildcard = true,
-                    Pat::Bind { sub: None, ty: None, .. } => has_wildcard = true,
-                    Pat::Bind { sub: Some(inner), ty: None, .. } | Pat::Ref { inner, .. } => {
+                    pat @ (Pat::Wild | Pat::Bind { sub: None, .. }) => {
+                        has_wildcard |= scratch.is_catch_all(pid, pat);
+                    }
+                    Pat::Bind { sub: Some(inner), .. } | Pat::Ref { inner, .. } => {
                         work.push(inner);
                     }
                     Pat::Or { alts } => {
                         let list = self.body.pat_list(alts)?;
+                        if list.len().saturating_add(work.len()) > MAX_STEPS - steps {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
                         for &alt in list.iter().rev() {
                             work.push(alt);
                         }
                     }
                     Pat::Regex { first, len } => {
+                        if regex_arms.len() >= MAX_STEPS {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
                         let pattern = self.body.regex_text_at(first, len)?;
                         regex_arms.push(RegexArm { pattern });
                         regex_pats.push(pid);
                     }
                     Pat::Missing
-                    | Pat::Bind { ty: Some(_), .. }
                     | Pat::Tuple { .. }
                     | Pat::Lit(_)
                     | Pat::NegLit(_)
@@ -605,13 +625,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Peels `&T` / `&mut T` layers off `ty` after shallow resolution, to the pattern checker's limit.
-    pub(super) fn peel_refs_resolved(&mut self, mut ty: Ty) -> Ty {
-        for _ in 0..crate::machine::RECURSION_LIMIT {
+    pub(super) fn peel_refs_resolved(&mut self, mut ty: Ty) -> Result<Ty, Stop> {
+        for _ in 0..=crate::machine::RECURSION_LIMIT {
             ty = self.ty.shallow_resolve(ty);
-            let TyView::Ref(_, inner) = self.ty.view(ty) else { break };
+            let TyView::Ref(_, inner) = self.ty.view(ty) else { return Ok(ty) };
             ty = inner;
         }
-        ty
+        Err(CheckError::Limit(Limit::Steps).into())
     }
 
     /// Inspect the whole pattern, including payloads. Reuse the stack across arms, so a
@@ -620,18 +640,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         &self,
         root: PatId,
         pending: &mut Vec<PatId, Alloc<'a>>,
+        remaining: &mut usize,
         has_error: impl Fn(PatId) -> bool,
     ) -> Result<bool, Stop> {
         pending.clear();
         pending.push(root);
-        let mut remaining = self.body.pats.len()
+        let mut local = self.body.pats.len()
             .saturating_add(self.body.pat_lists.len())
             .saturating_add(self.body.field_pats.len());
         while let Some(p) = pending.pop() {
-            if remaining == 0 {
+            if local == 0 {
                 return Err(CheckError::Limit(Limit::Table).into());
             }
-            remaining -= 1;
+            local -= 1;
+            *remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            let available = (*remaining).min(local).saturating_sub(pending.len());
             if has_error(p) {
                 return Ok(true);
             }
@@ -641,9 +664,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Pat::Tuple { elems, .. }
                 | Pat::TupleStruct { elems, .. }
                 | Pat::Slice { elems, .. }
-                | Pat::Or { alts: elems } => pending.extend_from_slice(self.body.pat_list(elems)?),
+                | Pat::Or { alts: elems } => {
+                    let children = self.body.pat_list(elems)?;
+                    if children.len() > available {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
+                    pending.extend_from_slice(children);
+                }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                    for fp in self.body.field_pat_list(fields)? {
+                    let children = self.body.field_pat_list(fields)?;
+                    if children.len() > available {
+                        return Err(CheckError::Limit(Limit::Steps).into());
+                    }
+                    for fp in children {
                         pending.push(fp.pat);
                     }
                 }
@@ -706,7 +739,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TyView::Tuple(list) | TyView::Record(_, list) | TyView::Union(list) => {
                 let decisive = !matches!(view, TyView::Union(_));
                 let len = self.ty.list_len(list);
-                if len as usize >= MAX_UNINHAB_STEPS {
+                if idx(len) >= MAX_UNINHAB_STEPS {
                     return None;
                 }
                 for i in 0..len {
@@ -763,7 +796,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Uses an explicit iterative worklist with cycle detection, memoization, and a hard step
     /// budget (zero direct recursion, bounded time & memory per Rule 18).
     fn is_uninhabited(&mut self, ty: Ty, cache: &mut Inhabitation<'a>) -> Result<bool, Stop> {
-        let root = self.peel_refs_resolved(ty);
+        let root = self.peel_refs_resolved(ty)?;
         if let Some(answer) = self.known_uninhabited(root, true) {
             return Ok(answer);
         }
@@ -782,7 +815,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let t = if stack.is_empty() || stack.len() >= MAX_UNINHAB_DEPTH {
                 next
             } else {
-                self.peel_refs_resolved(next)
+                self.peel_refs_resolved(next)?
             };
             let frame = ProductFrame { owner: t, fields: fields.len(), variants: variants.len() };
             let mut empty = if stack.len() >= MAX_UNINHAB_DEPTH {
@@ -799,12 +832,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 match self.view(t) {
                     TyView::Never => {}
                     TyView::Union(members) => {
+                        if idx(self.ty.list_len(members)) > MAX_STEPS {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
                         for i in (0..self.ty.list_len(members)).rev() {
                             variants.push(fields.len());
                             fields.push(self.ty.list_get(members, i));
                         }
                     }
                     TyView::Tuple(elems) | TyView::Record(_, elems) => {
+                        if idx(self.ty.list_len(elems)) > MAX_STEPS {
+                            return Err(CheckError::Limit(Limit::Steps).into());
+                        }
                         variants.push(fields.len());
                         for i in (0..self.ty.list_len(elems)).rev() {
                             fields.push(self.ty.list_get(elems, i));
@@ -830,9 +869,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             {
                                 variants.push(fields.len());
                             } else {
+                                let mut remaining = MAX_STEPS;
                                 for v in cases.iter().rev() {
+                                    let declared = adt.checked_fields(v)?;
+                                    remaining = remaining.checked_sub(declared.len())
+                                        .ok_or(CheckError::Limit(Limit::Steps))?;
                                     variants.push(fields.len());
-                                    for f in adt.checked_fields(v)?.iter().rev() {
+                                    for f in declared.iter().rev() {
                                         fields.push(self.match_field_ty(k, adt, args, f)?);
                                     }
                                 }
@@ -909,11 +952,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     nodes.remove(&parent.owner);
                 }
             }
-            roots.insert(root, empty);
+            if empty || !depth_truncated {
+                roots.insert(root, empty);
+            }
             return Ok(empty);
         }
         // Never publish an unfinished traversal. The next query resets all stacks.
-        Ok(false)
+        Err(CheckError::Limit(Limit::Steps).into())
     }
 
     /// Expands column 0 of `rows` by peeling `Pat::Ref`, `Pat::Bind { sub: Some(..) }`, and
@@ -953,7 +998,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Pat::Or { alts } => {
                             let alternatives = self.body.pat_list(alts)?;
-                            if alternatives.len() + scratch.expand.len() > 256 - expand_steps {
+                            if alternatives.len().saturating_add(scratch.expand.len()) > 256 - expand_steps {
                                 return Err(CheckError::Limit(Limit::Steps).into());
                             }
                             for &a in alternatives.iter().rev() {
@@ -977,7 +1022,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     },
                 };
                 // Only extra or-pattern alternatives need their own row.
-                row[0] = head;
+                *row.first_mut().ok_or(CheckError::Limit(Limit::Table))? = head;
                 if scratch.expand.is_empty() {
                     out.push(row);
                     break;
@@ -1019,6 +1064,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > MAX_STEPS || depth >= MAX_DEPTH {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
+            // A truncated row must never become an unconditional terminal row.
+            if rows.iter().any(|row| row.len() != col_tys.len()) {
+                return Err(CheckError::Limit(Limit::Table).into());
+            }
             if col_tys.is_empty() {
                 if rows.is_empty() {
                     return Ok(Some(witness.unwrap_or(root_ty)));
@@ -1037,7 +1086,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 if !any_uninhab {
                     if witness.is_none() && depth == 0 && col_tys.len() == 1 {
-                        let peeled = self.peel_refs_resolved(col_tys[0]);
+                        let peeled = self.peel_refs_resolved(root_ty)?;
                         if let TyView::Union(members) = self.view(peeled) {
                             let count = self.ty.list_len(members);
                             for vi in 0..count {
@@ -1076,8 +1125,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         witness: Option<Ty>,
         scratch: &mut MatrixScratch<'a>,
     ) -> Result<(), Stop> {
-        let ty0 = self.peel_refs_resolved(col_tys[0]);
-        let rest_tys = &col_tys[1..];
+        let (&first, rest_tys) = col_tys.split_first().ok_or(CheckError::Limit(Limit::Table))?;
+        let ty0 = self.peel_refs_resolved(first)?;
 
         // An unconstrained column has the same continuation for every
         // constructor. Splitting here doubles work per ignored boolean and
@@ -1116,7 +1165,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         };
                         if matched {
                             let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
-                            nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                            nr.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                             sub_bool.push(nr);
                         }
                     }
@@ -1127,16 +1176,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
 
             TyView::Tuple(elems) => {
-                let arity = usize::try_from(self.ty.list_len(elems)).unwrap_or(0);
-                let mut next_tys_tup = scratch.types(arity + rest_tys.len(), self.alloc)?;
-                for i in 0..arity {
-                    next_tys_tup.push(self.ty.list_get(elems, i as u32));
+                let count = self.ty.list_len(elems);
+                let arity = idx(count);
+                let mut next_tys_tup = scratch.types(arity.saturating_add(rest_tys.len()), self.alloc)?;
+                for i in 0..count {
+                    next_tys_tup.push(self.ty.list_get(elems, i));
                 }
                 next_tys_tup.extend_from_slice(rest_tys);
 
                 let mut sub_tup = scratch.matrix(self.alloc);
                 for r in norm {
-                    let mut nr_tup = scratch.row(arity + rest_tys.len(), self.alloc)?;
+                    let mut nr_tup = scratch.row(next_tys_tup.len(), self.alloc)?;
                     match r.first().copied() {
                         Some(Cell::Wild) => {
                             for _ in 0..arity {
@@ -1146,7 +1196,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Some(Cell::Pat(p)) => match self.body.pat(p)? {
                             Pat::Tuple { elems: pe, rest } => {
                                 let pats = self.body.pat_list(pe)?;
-                                self.push_positional_subpats(pats, rest, arity, &mut nr_tup);
+                                if !self.push_positional_subpats(pats, rest, arity, &mut nr_tup) {
+                                    continue;
+                                }
                             }
                             Pat::Path(_)
                             | Pat::Missing
@@ -1165,7 +1217,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         },
                         None => continue,
                     }
-                    nr_tup.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                    nr_tup.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                     sub_tup.push(nr_tup);
                 }
                 scratch.work.push((sub_tup, next_tys_tup, depth + 1, witness));
@@ -1177,7 +1229,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             TyView::Record(_, _) => {
                 let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
-                let Some(flat) = self.flatten_record(ty0, &mut fields) else {
+                let Some(flat) = self.flatten_record(ty0, &mut fields)? else {
                     self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
                     return Ok(());
                 };
@@ -1187,7 +1239,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 let arity = fields.len();
-                let mut next_tys_rec = scratch.types(arity + rest_tys.len(), self.alloc)?;
+                let mut next_tys_rec = scratch.types(arity.saturating_add(rest_tys.len()), self.alloc)?;
                 let mut positions = blaze_hash::HashMap::new_in(self.alloc);
                 for (pos, &(name, fty)) in fields.iter().enumerate() {
                     positions.insert(name, pos);
@@ -1197,7 +1249,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                 let mut sub_rec = scratch.matrix(self.alloc);
                 for r in norm {
-                    let mut nr_rec = scratch.row(arity + rest_tys.len(), self.alloc)?;
+                    let mut nr_rec = scratch.row(next_tys_rec.len(), self.alloc)?;
                     match r.first().copied() {
                         Some(Cell::Wild) => {
                             for _ in 0..arity {
@@ -1213,6 +1265,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let mut unknown_field = false;
                                 for fp in fps {
                                     if let Some(slot) = positions.get(&fp.name).and_then(|&pos| nr_rec.get_mut(pos)) {
+                                        if *slot != Cell::Wild {
+                                            return Err(CheckError::Malformed(crate::Malformed::Pat(p)).into());
+                                        }
                                         *slot = Cell::Pat(fp.pat);
                                     } else {
                                         unknown_field = true;
@@ -1243,7 +1298,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         },
                         None => continue,
                     }
-                    nr_rec.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                    nr_rec.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                     sub_rec.push(nr_rec);
                 }
                 scratch.work.push((sub_rec, next_tys_rec, depth + 1, witness));
@@ -1308,7 +1363,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         };
                         if is_universal {
                             let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
-                            nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                            nr.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                             sub.push(nr);
                         }
                     }
@@ -1330,7 +1385,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     has_slice = true;
                     let len = self.body.pat_list(elems)?.len();
                     if let Some(pos) = rest {
-                        let prefix = pos as usize;
+                        let prefix = idx(pos);
                         if prefix >= len {
                             return Err(CheckError::Malformed(crate::Malformed::Pat(p)).into());
                         }
@@ -1373,7 +1428,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                     let mut sub = scratch.matrix(self.alloc);
                     for r in norm {
-                        let tail = r.get(1..).unwrap_or(&[]);
+                        let tail = r.get(1..).ok_or(CheckError::Limit(Limit::Table))?;
                         match r.first().copied() {
                             Some(Cell::Wild) => {
                                 let mut nr = scratch.row(len + tail.len(), self.alloc)?;
@@ -1399,10 +1454,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     let list = self.body.pat_list(elems)?;
                                     let min_len = list.len().saturating_sub(1);
                                     if min_len <= len {
-                                        // The first pass validated the rest index.
-                                        let rpos_u = rpos as usize;
-                                        let prefix = &list[..rpos_u];
-                                        let suffix = &list[rpos_u + 1..];
+                                        let prefix = list.get(..idx(rpos))
+                                            .ok_or(CheckError::Malformed(crate::Malformed::Pat(p)))?;
+                                        let (&rest_pat, suffix) = list.get(idx(rpos)..).and_then(|s| s.split_first())
+                                            .ok_or(CheckError::Malformed(crate::Malformed::Pat(p)))?;
+                                        // Only an unconstrained rest can justify wildcard gap cells.
+                                        let mut gap_pat = rest_pat;
+                                        if let Pat::Bind { sub: Some(inner), .. } = self.body.pat(rest_pat)? {
+                                            if scratch.union_pats.get(&rest_pat).is_some() {
+                                                continue;
+                                            }
+                                            gap_pat = inner;
+                                        }
+                                        if !scratch.is_catch_all(gap_pat, self.body.pat(gap_pat)?) {
+                                            continue;
+                                        }
                                         let gap = len.saturating_sub(prefix.len() + suffix.len());
                                         let mut nr = scratch.row(len + tail.len(), self.alloc)?;
                                         for &ep in prefix {
@@ -1470,12 +1536,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         scratch: &mut MatrixScratch<'a>,
     ) -> Result<(), Stop> {
         let count = self.ty.list_len(members);
-        let groups = group_rows(norm, count as usize, self.alloc, |p| {
+        let groups = group_rows(norm, idx(count), self.alloc, |p| {
             match scratch.union_pats.get(&p) {
-                Some(UnionPat::Variant(v)) => Some(*v as usize),
+                Some(UnionPat::Variant(v)) => Some(idx(*v)),
                 Some(UnionPat::Residual) | None => None,
             }
         })?;
+        let (defaults, branches) = groups.split_last().ok_or(CheckError::Limit(Limit::Table))?;
         for vi in (0..count).rev() {
             let member_ty = self.ty.list_get(members, vi);
             if self.is_uninhabited(member_ty, &mut scratch.inhabitation)? {
@@ -1486,8 +1553,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             next_tys.extend_from_slice(rest_tys);
 
             let mut sub = scratch.matrix(self.alloc);
-            for &i in groups[vi as usize].iter().chain(groups[count as usize].iter()) {
-                let r = &norm[i];
+            let branch = branches.get(idx(vi)).ok_or(CheckError::Limit(Limit::Table))?;
+            for &i in branch.iter().chain(defaults.iter()) {
+                let r = norm.get(i).ok_or(CheckError::Limit(Limit::Table))?;
                 let payload_cell = match r.first().copied() {
                     Some(Cell::Wild) => Cell::Wild,
                     Some(Cell::Pat(p)) => {
@@ -1501,7 +1569,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 };
                 let mut nr = scratch.row(1 + rest_tys.len(), self.alloc)?;
                 nr.push(payload_cell);
-                nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                nr.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                 sub.push(nr);
             }
             let branch_witness = witness.or_else(|| (depth == 0).then_some(member_ty));
@@ -1589,7 +1657,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for r in norm {
             if matches!(r.first(), Some(Cell::Wild)) {
                 let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
-                nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                nr.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                 sub.push(nr);
             }
         }
@@ -1605,32 +1673,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         rest: Option<u32>,
         arity: usize,
         out: &mut Vec<Cell, Alloc<'a>>,
-    ) {
-        match rest {
-            None => {
-                for i in 0..arity {
-                    match pats.get(i).copied() {
-                        Some(p) => out.push(Cell::Pat(p)),
-                        None => out.push(Cell::Wild),
-                    }
-                }
-            }
-            Some(rpos) => {
-                let prefix = (rpos as usize).min(pats.len()).min(arity);
-                let suffix = pats.len().saturating_sub(prefix).min(arity.saturating_sub(prefix));
-                let gap = arity.saturating_sub(prefix + suffix);
-                for &p in &pats[..prefix] {
-                    out.push(Cell::Pat(p));
-                }
-                for _ in 0..gap {
-                    out.push(Cell::Wild);
-                }
-                let start = pats.len().saturating_sub(suffix);
-                for &p in &pats[start..] {
-                    out.push(Cell::Pat(p));
-                }
-            }
+    ) -> bool {
+        let prefix = rest.map_or(pats.len(), idx);
+        if prefix > pats.len() || pats.len() > arity || (rest.is_none() && pats.len() != arity) {
+            return false;
         }
+        for &p in pats.iter().take(prefix) {
+            out.push(Cell::Pat(p));
+        }
+        for _ in pats.len()..arity {
+            out.push(Cell::Wild);
+        }
+        for &p in pats.iter().skip(prefix) {
+            out.push(Cell::Pat(p));
+        }
+        true
     }
 
     fn push_adt_col0(
@@ -1668,7 +1725,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 };
                 if ok {
                     let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
-                    nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                    nr.extend_from_slice(r.get(1..).ok_or(CheckError::Limit(Limit::Table))?);
                     sub.push(nr);
                 }
             }
@@ -1693,15 +1750,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let groups = group_rows(norm, count, self.alloc, |p| {
             if is_enum {
                 let (owner, v) = scratch.pat_ctor_def(p)?;
-                (owner == adt_key).then_some(v as usize)
+                (owner == adt_key).then_some(idx(v))
             } else {
                 Some(0)
             }
         })?;
+        let (defaults, branches) = groups.split_last().ok_or(CheckError::Limit(Limit::Table))?;
         'variant: for (vi, case) in cases.iter().enumerate().rev() {
-            let variant = vi as u32;
+            let variant = u32::try_from(vi).map_err(|_| CheckError::Limit(Limit::Table))?;
             let declared = adt.checked_fields(case)?;
-            let mut next_tys = scratch.types(declared.len() + rest_tys.len(), self.alloc)?;
+            let mut next_tys = scratch.types(declared.len().saturating_add(rest_tys.len()), self.alloc)?;
             for f in declared {
                 let ft = self.match_field_ty(adt_key, adt, adt_args, f)?;
                 if self.is_uninhabited(ft, &mut scratch.inhabitation)? {
@@ -1713,8 +1771,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let arity = next_tys.len();
             next_tys.extend_from_slice(rest_tys);
             let mut sub = scratch.matrix(self.alloc);
-            for &i in groups[vi].iter().chain(groups[count].iter()) {
-                let r = &norm[i];
+            let branch = branches.get(vi).ok_or(CheckError::Limit(Limit::Table))?;
+            for &i in branch.iter().chain(defaults.iter()) {
+                let r = norm.get(i).ok_or(CheckError::Limit(Limit::Table))?;
                 let Some((&cell, tail)) = r.split_first() else { continue };
                 if let Cell::Pat(p) = cell {
                     // A constant of the ADT is not its constructor.
@@ -1760,8 +1819,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Pat::TupleStruct { elems, rest, .. } => {
                 let pats = self.body.pat_list(elems)?;
-                self.push_positional_subpats(pats, rest, arity, out);
-                Ok(true)
+                Ok(self.push_positional_subpats(pats, rest, arity, out))
             }
             Pat::Struct { fields, .. } => {
                 let base = out.len();
@@ -1770,11 +1828,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 let fps = self.body.field_pat_list(fields)?;
                 for fp in fps {
-                    if let Some(idx) = self.find_adt_field(adt_key, variant, declared, fp.name) {
-                        if let Some(slot) = out.get_mut(base + idx as usize) {
-                            *slot = Cell::Pat(fp.pat);
-                        }
+                    let Some(pos) = self.find_adt_field(adt_key, variant, declared, fp.name) else {
+                        return Ok(false);
+                    };
+                    let Some(slot) = base.checked_add(idx(pos)).and_then(|i| out.get_mut(i)) else {
+                        return Ok(false);
+                    };
+                    if *slot != Cell::Wild {
+                        return Ok(false);
                     }
+                    *slot = Cell::Pat(fp.pat);
                 }
                 Ok(true)
             }

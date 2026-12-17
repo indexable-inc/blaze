@@ -125,7 +125,7 @@ enum LinTerm {
 /// Maps `PatId` bindings in a `BodyView` to dense Octagon `VarId(0..n)` slots.
 struct VarMap {
     pats: [PatId; MAX_CONTRACT_VARS],
-    len: usize,
+    len: u16,
 }
 
 impl VarMap {
@@ -134,37 +134,23 @@ impl VarMap {
     }
 
     fn lookup(&self, pat: PatId) -> Option<VarId> {
-        let mut i = 0usize;
-        while i < self.len {
-            if self.pats[i] == pat {
-                return u16::try_from(i).ok().map(VarId);
-            }
-            i += 1;
-        }
-        None
+        (0..self.len).zip(self.pats.iter())
+            .find_map(|(index, &candidate)| (candidate == pat).then_some(VarId(index)))
     }
 
     fn intern(&mut self, pat: PatId) -> Result<VarId, ContractViolation> {
         if let Some(id) = self.lookup(pat) {
             return Ok(id);
         }
-        if self.len >= MAX_CONTRACT_VARS {
-            return Err(ContractViolation::TooManyVars {
-                count: self.len + 1,
-                max: MAX_CONTRACT_VARS,
-            });
-        }
-        let idx = self.len;
-        self.pats[idx] = pat;
-        self.len += 1;
-        u16::try_from(idx).map(VarId).map_err(|_| ContractViolation::TooManyVars {
-            count: self.len,
+        let overflow = ContractViolation::TooManyVars {
+            count: usize::from(self.len) + 1,
             max: MAX_CONTRACT_VARS,
-        })
-    }
-
-    fn count_u16(&self) -> u16 {
-        u16::try_from(self.len).unwrap_or(u16::MAX)
+        };
+        let id = self.len;
+        let next = id.checked_add(1).ok_or(overflow)?;
+        *self.pats.get_mut(usize::from(id)).ok_or(overflow)? = pat;
+        self.len = next;
+        Ok(VarId(id))
     }
 }
 
@@ -267,9 +253,7 @@ fn extract_lin_term(
 ) -> Option<LinTerm> {
     let mut ops: [LinOp; MAX_WORKLIST_ITEMS] = [LinOp::Neg; MAX_WORKLIST_ITEMS];
     let mut op_len: usize = 1;
-    if let Some(slot) = ops.get_mut(0) {
-        *slot = LinOp::Eval(expr, start_depth);
-    }
+    *ops.first_mut()? = LinOp::Eval(expr, start_depth);
     let mut vals: [LinTerm; MAX_WORKLIST_ITEMS] = [LinTerm::Const(0); MAX_WORKLIST_ITEMS];
     let mut val_len: usize = 0;
 
@@ -525,6 +509,9 @@ fn extract_constraints<'a>(
                     | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
                     | BinOp::Shl | BinOp::Shr => None,
                 };
+                if out.len() >= usize::from(u16::MAX) {
+                    return Err(FormalError::SizeOverflow.into());
+                }
                 out.push((cur, constraint.ok_or(unsupported)?));
             }
             PureExpr::Integer | PureExpr::Local(_) | PureExpr::Neg(_) => return Err(unsupported),
@@ -602,6 +589,9 @@ pub fn verify_contract_clauses<'a>(
         });
     }
 
+    let requires_count = u16::try_from(requires.len()).map_err(|_| FormalError::SizeOverflow)?;
+    let ensures_count = u16::try_from(ensures.len()).map_err(|_| FormalError::SizeOverflow)?;
+    let elided_bounds_checks = u16::try_from(wire_checks.len()).map_err(|_| FormalError::SizeOverflow)?;
     BrandedAlloc::scope(alloc, |ba| {
         let mut oct = LinearGuard::new(Octagon::top(var_count, ba)?, |o: Octagon<'_>| o.drop_with(ba));
 
@@ -620,21 +610,15 @@ pub fn verify_contract_clauses<'a>(
         }
 
         // 3. Discharge all wire/slice offset bounds checks (`0 <= off && off + width <= cap`).
-        let mut elided: u16 = 0;
         for wc in wire_checks {
-            match oct.prove_bounds_check(wc.offset_var, wc.width, wc.cap_var) {
-                Ok(_proof) => {
-                    elided = elided.saturating_add(1);
-                }
-                Err(error) => {
-                    return Err(ContractViolation::WireOffsetOutOfBounds {
-                        expr: wc.expr,
-                        offset_var: wc.offset_var,
-                        width: wc.width,
-                        cap_var: wc.cap_var,
-                        error,
-                    });
-                }
+            if let Err(error) = oct.prove_bounds_check(wc.offset_var, wc.width, wc.cap_var) {
+                return Err(ContractViolation::WireOffsetOutOfBounds {
+                    expr: wc.expr,
+                    offset_var: wc.offset_var,
+                    width: wc.width,
+                    cap_var: wc.cap_var,
+                    error,
+                });
             }
         }
 
@@ -645,9 +629,9 @@ pub fn verify_contract_clauses<'a>(
 
         Ok(ContractProof {
             var_count,
-            requires_count: u16::try_from(requires.len()).unwrap_or(u16::MAX),
-            ensures_count: u16::try_from(ensures.len()).unwrap_or(u16::MAX),
-            elided_bounds_checks: elided,
+            requires_count,
+            ensures_count,
+            elided_bounds_checks,
             octagon_digest: oct.state_digest(),
         })
     })
@@ -777,7 +761,7 @@ pub fn verify_body_contracts<'a>(
     }
 
     verify_contract_clauses(
-        vars.count_u16(),
+        vars.len,
         &req_constraints,
         &assigns,
         extra_wire_checks,

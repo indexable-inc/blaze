@@ -53,7 +53,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{Expr, Pat, Stmt, UnOp};
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId, UintTy};
 use crate::machine::Machine;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
@@ -85,11 +85,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let n = self.body.exprs.len();
-        let mut mutable = Vec::with_capacity_in(n, self.alloc);
+        let mut mutable = Vec::new_in(self.alloc);
         mutable.resize(n, false);
         let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         self.mutable_roots(&mut roots)?;
         while let Some(root) = roots.pop() {
+            self.body.expr(root)?;
             // A rejected logical write must never upgrade the runtime borrow.
             if self.expr_mode(root) != blaze_zir::FnMode::Exec {
                 continue;
@@ -142,9 +143,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // The `DerefMut` lang item, read only when a mutable place meets an overloaded deref.
         let mut deref_mut: Option<Option<ItemKey>> = None;
         for i in 0..self.adjust.len() {
-            let e = self.adjust.column::<0>()[i];
-            let kind = self.adjust.column::<1>()[i];
-            let target = self.adjust.column::<2>()[i];
+            let (&e, &kind, &target) = self.adjust.get(i).ok_or(CheckError::Limit(Limit::Table))?;
             let Some(prev) = last.get_mut(e.ix()) else {
                 return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(e))));
             };
@@ -153,7 +152,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 None => self.checked_expr_ty(e)?,
             };
             *prev = Some(target);
-            if kind != shared_deref || !mutable[e.ix()] {
+            if kind != shared_deref || !*mutable.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? {
                 continue;
             }
             let tr = match deref_mut {
@@ -186,10 +185,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut index_mut: Option<Option<ItemKey>> = None;
         for (ix, &node) in body.exprs.iter().enumerate() {
             let Expr::Index { base, index } = node else { continue };
-            if !mutable[ix] {
+            let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+            if !*mutable.get(ix).ok_or(CheckError::Malformed(Malformed::Expr(e)))? {
                 continue;
             }
-            let e = ExprId(ix as u32);
             let operand_ty = |id: ExprId| match adjusted.get(id.ix()) {
                 Some(Some(ty)) => Ok(*ty),
                 Some(None) => self.checked_expr_ty(id),
@@ -236,9 +235,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn mutable_roots(&mut self, roots: &mut Vec<ExprId, Alloc<'a>>) -> Result<(), Stop> {
         let body = self.body;
         let (es, ks) = (self.adjust.column::<0>(), self.adjust.column::<1>());
-        for i in 0..es.len() {
-            if matches!(ks[i], AdjustKind::Borrow { mutbl: Mutbl::Mut, .. }) {
-                roots.push(es[i]);
+        for (&expr, &kind) in es.iter().zip(ks.iter()) {
+            if matches!(kind, AdjustKind::Borrow { mutbl: Mutbl::Mut, .. }) {
+                roots.push(expr);
             }
         }
         let mut lhs: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
@@ -250,6 +249,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 roots.push(operand);
             } else if let Expr::Assign { lhs: l, .. } | Expr::AssignOp { lhs: l, .. } = node {
                 lhs.push(l);
+            } else if let Expr::Asm { operands, .. } = node {
+                for operand in body.asm_operand_list(operands)? {
+                    if operand.kind.is_output() {
+                        roots.push(operand.out_expr.unwrap_or(operand.expr));
+                    }
+                }
             } else if let Expr::Let { pat, init } = node {
                 if self.binds_ref_mut(pat, &mut pats)? {
                     roots.push(init);
@@ -272,7 +277,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // The left of an assignment: a place, or a destructuring one's places (the Reference,
         // "Destructuring assignments": tuples, slices, tuple structs, structs, `_`).
+        // A shared or cyclic destructuring graph must not expand the same place twice.
+        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
         while let Some(l) = lhs.pop() {
+            if !visited.insert(l) {
+                continue;
+            }
             let node = body.expr(l)?;
             if let Expr::Paren(inner) = node {
                 lhs.push(inner);

@@ -29,7 +29,7 @@ use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, Goal, Ty, TyFlags, TyList, TyView, TypeCtx};
 use crate::world::{AssocKind, PClause, World};
 
-/// Maximum type nodes walked when scanning a trait method's output for RPITIT opaques.
+/// Maximum type nodes visited in one normalization pass.
 const MOST_OUTPUT_NODES: usize = 1 << 16;
 
 /// Maximum normalization rounds for nested associated-type projections when comparing signatures.
@@ -85,7 +85,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             );
             return Ok(());
         }
-        if impl_sig.fn_mode != trait_sig.fn_mode
+        if parent.kind != trait_assoc.kind
+            || impl_sig.self_param != trait_sig.self_param
+            || impl_sig.fn_mode != trait_sig.fn_mode
             || impl_sig.header != trait_sig.header
             || impl_sig.c_variadic != trait_sig.c_variadic
         {
@@ -94,7 +96,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 root_at,
                 About::Rule {
                     rule: "items.impl.trait",
-                    says: "impl method has incompatible mode, safety, ABI, or variadic signature for trait",
+                    says: "impl method has incompatible receiver, mode, safety, ABI, or variadic signature for trait",
                 },
             );
         }
@@ -131,6 +133,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             );
         }
 
+        let impl_total = impl_sig.parent_count.checked_add(impl_sig.own_count)
+            .ok_or(CheckError::Limit(Limit::Table))?;
+        let trait_total = trait_sig.parent_count.checked_add(trait_sig.own_count)
+            .ok_or(CheckError::Limit(Limit::Table))?;
+        if impl_total.max(trait_total) > super::lit_path::MAX_PATH_ARGS {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
         let impl_consts = self.reads.const_params(owner)?;
         let trait_consts = self.reads.const_params(trait_assoc.item)?;
         for j in 0..trait_sig.own_count {
@@ -166,13 +175,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             //    generic parameter indices, and `impl_ident` mapping `owner`'s own indices to
             //    themselves (for `Lower::NormalizedArgs`).
             let header_trait_args = header.types.list(header.trait_args.list())?;
-            let Ok(header_arg_count) = u32::try_from(header_trait_args.len()) else {
-                return Ok(());
-            };
-            if 1u32.saturating_add(header_arg_count) != trait_sig.parent_count {
-                return Ok(());
+            let header_arg_count = u32::try_from(header_trait_args.len())
+                .map_err(|_| CheckError::Limit(Limit::Table))?;
+            if trait_sig.parent_count.checked_sub(1) != Some(header_arg_count) {
+                return Err(CheckError::Malformed(crate::error::Malformed::List {
+                    column: "trait method parent arguments",
+                    start: header.trait_args.list().start,
+                    len: header_arg_count,
+                }).into());
             }
-            let trait_cap = usize::try_from(trait_sig.parent_count.saturating_add(trait_sig.own_count)).unwrap_or(0);
+            let trait_cap = trait_total as usize;
             let mut trait_args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(trait_cap, m.alloc);
             trait_args.push(m.lower(header.types, header.self_ty, Lower::Assumed, Cause::Body)?);
             for &t in header_trait_args {
@@ -189,8 +201,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let trait_subst = m.mk_list(&trait_args)?;
 
-            let impl_total = impl_sig.parent_count + impl_sig.own_count;
-            let impl_cap = usize::try_from(impl_total).unwrap_or(0);
+            let impl_cap = impl_total as usize;
             let mut impl_ident_vec: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(impl_cap, m.alloc);
             for idx in 0..impl_total {
                 let view = if impl_consts.type_of(idx).is_some() {
@@ -215,7 +226,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             //    now normalize via newly assumed projection bounds.
             let mut assumed_goals = blaze_hash::HashSet::new_in(m.alloc);
             for clause in trait_preds.clauses {
-                if Self::is_trait_self_clause(*clause, trait_, trait_sig.parent_count, trait_preds.types) {
+                if Self::is_trait_self_clause(*clause, trait_, trait_sig.parent_count, trait_preds.types)? {
                     continue;
                 }
                 let Some(goal) = m.lower_pclause_normalized(*clause, trait_preds.types, trait_subst)? else {
@@ -228,7 +239,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 assumed_goals.insert(goal);
             }
             for clause in trait_preds.clauses {
-                if Self::is_trait_self_clause(*clause, trait_, trait_sig.parent_count, trait_preds.types) {
+                if Self::is_trait_self_clause(*clause, trait_, trait_sig.parent_count, trait_preds.types)? {
                     continue;
                 }
                 let Some(norm_goal) = m.lower_pclause_normalized(*clause, trait_preds.types, trait_subst)? else {
@@ -302,7 +313,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if m.goal_has_infer(goal) {
                     continue;
                 }
-                if !m.ty.may_hold(goal, &mut m.reads)? {
+                // An impl-only requirement must follow from the trait environment.
+                // Ambiguity can keep a lookup candidate alive but cannot prove entailment.
+                if !m.goal_holds_certain(goal)? {
                     let at = m.impl_clause_place(goal, impl_sig, root_at);
                     match goal {
                         Goal::Trait { trait_, args } => {
@@ -344,11 +357,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.diag(DiagCode::MethodSignatureMismatch, at, About::types(expected, found));
                 }
                 ImplSigFinding::Unmet { at, found, goal } => {
-                    self.errors += 1;
+                    self.errors = self.errors.saturating_add(1);
                     self.diags.push(PendingDiag::unmet(DiagCode::StricterImplRequirement, at, found, goal, None));
                 }
                 ImplSigFinding::UnmetConst { at, cond, found } => {
-                    self.errors += 1;
+                    self.errors = self.errors.saturating_add(1);
                     self.diags.push(PendingDiag::because(
                         DiagCode::StricterImplRequirement,
                         at,
@@ -366,22 +379,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Whether `clause` is the trait's own `Self: trait_<Param(0), Param(1), ..>` self-clause.
-    fn is_trait_self_clause(clause: PClause, trait_: ItemKey, parent_count: u32, types: PTys<'_>) -> bool {
+    fn is_trait_self_clause(clause: PClause, trait_: ItemKey, parent_count: u32, types: PTys<'_>) -> Result<bool, CheckError> {
         let PClause::Trait { trait_: t, args } = clause else {
-            return false;
+            return Ok(false);
         };
         if t != trait_ {
-            return false;
+            return Ok(false);
         }
-        let Ok(list) = types.list(args) else {
-            return false;
-        };
-        if u32::try_from(list.len()) != Ok(parent_count) {
-            return false;
+        let list = types.list(args)?;
+        if list.len() != parent_count as usize {
+            return Ok(false);
         }
-        list.iter().enumerate().all(|(i, &pty)| {
-            matches!(types.node(pty), Ok(PNode::Param(p) | PNode::ConstParam(p)) if u32::try_from(i) == Ok(p))
-        })
+        for (i, &pty) in (0..parent_count).zip(list.iter()) {
+            if !matches!(types.node(pty)?, PNode::Param(p) | PNode::ConstParam(p) if i == p) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Lowers `clause` under `mode` and assumes it into `self.ty`.
@@ -420,7 +434,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<Goal>, Stop> {
         let lower_list = |m: &mut Self, l: crate::ids::List| -> Result<TyList, Stop> {
             let src = types.list(l)?;
-            let mut out: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(src.len(), m.alloc);
+            let mut out: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(src.len().min(super::MAX_INITIAL_CAPACITY), m.alloc);
             for &t in src {
                 out.push(m.lower_fully_normalized(types, t, subst)?);
             }
@@ -446,7 +460,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn lower_list_with(&mut self, types: PTys<'_>, l: crate::ids::List, mode: Lower) -> Result<TyList, Stop> {
         let src = types.list(l)?;
-        let mut out: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(src.len(), self.alloc);
+        let mut out: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(src.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
         for &t in src {
             out.push(self.lower(types, t, mode, Cause::Body)?);
         }
@@ -459,13 +473,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut t = self.lower(types, pty, Lower::NormalizedArgs(subst), Cause::Body)?;
         for _ in 0..MAX_NORM_ROUNDS {
             if !self.ty.ty_flags(t).has(TyFlags::HAS_ALIAS) {
-                break;
+                return Ok(t);
             }
             let next = self.normalize_ty_rigid(t)?;
             if next == t {
-                break;
+                return Ok(t);
             }
             t = next;
+        }
+        if self.ty.ty_flags(t).has(TyFlags::HAS_ALIAS) {
+            return Err(CheckError::Limit(Limit::Steps).into());
         }
         Ok(t)
     }
@@ -495,7 +512,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !expanded {
                 stack.push((t, true));
                 kids.clear();
-                self.ty_children(view, &mut kids);
+                let available = (MOST_OUTPUT_NODES - steps).checked_sub(stack.len())
+                    .ok_or(CheckError::Limit(Limit::Steps))?;
+                self.bounded_ty_children(view, &mut kids, available)?;
                 for &c in kids.iter().rev() {
                     if self.ty.ty_flags(c).has(TyFlags::HAS_ALIAS) && !done.contains_key(&c) {
                         stack.push((c, false));
@@ -678,19 +697,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Vec<(ItemKey, ItemKey, Name), Alloc<'a>>, Stop> {
         let mut rows: Vec<(ItemKey, ItemKey, Name), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut opaques = blaze_hash::HashSet::new_in(self.alloc);
-        let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(output);
-        let mut seen = 0usize;
+        let mut work = crate::selected::TypeStack::new(&[output], self.alloc)?;
         while let Some(t) = work.pop() {
-            seen += 1;
-            if seen > MOST_OUTPUT_NODES {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
             let node = types.node(t)?;
             if let PNode::Opaque(o, _) = node {
                 opaques.insert(o);
             }
-            types.children_of(node, &mut work)?;
+            work.children(types, t, node)?;
         }
         if opaques.is_empty() {
             return Ok(rows);

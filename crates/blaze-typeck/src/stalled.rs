@@ -35,7 +35,7 @@ use crate::infer::{InferCtx, InferCtxIn};
 use crate::instance::{Asked, ClosureSource, Keep, NoClosures, export_as, export_list_as, import, import_list};
 use crate::portable::{PNode, PTy, PTys, PortableTys};
 use crate::ty::{Cause, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx};
-use crate::machine::Plant;
+use crate::machine::{MAX_TYPE_STEPS, Plant};
 use crate::world::{Needs, PClause, Question, ReadList, Reads, World};
 use crate::Outcome;
 
@@ -239,10 +239,63 @@ fn decide<'a, 's, W: World>(
         return Ok(out);
     }
     let record = checked.types.view();
+    // Rows store IDs into both tables. Equal root nodes can still name different
+    // children through the list column. Check only the reachable graph, once.
+    let mut verified = blaze_hash::HashSet::new_in(alloc);
+    let mut pending = Vec::new_in(alloc);
+    let mut children = Vec::new_in(alloc);
+    let mut remaining = MAX_TYPE_STEPS;
     for row in checked.stalled.iter() {
-        let same = row.ty.0 < record.len() as u32 && record.node(row.ty)? == types.node(row.ty)?;
-        if !same {
-            return Err(StalledError::TableNotExtended { ty: row.ty });
+        let mismatch = StalledError::TableNotExtended { ty: row.ty };
+        pending.push(row.ty);
+        if let Some(Because::Unmet { goal, leaf }) = row.diag.because {
+            for g in core::iter::once(goal).chain(leaf) {
+                let args = match g {
+                    UnmetGoal::Trait { args, .. } => args,
+                    UnmetGoal::Projection { args, term, .. } => {
+                        pending.push(term);
+                        args
+                    }
+                };
+                let original = record.list(args)?;
+                if types.list(args).map_err(|_| mismatch)? != original {
+                    return Err(mismatch);
+                }
+                if original.len() > remaining.saturating_sub(pending.len()) {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
+                pending.extend_from_slice(original);
+            }
+        }
+        while let Some(t) = pending.pop() {
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            if !verified.insert(t) {
+                continue;
+            }
+            if t.0 as usize >= record.len() {
+                return Err(mismatch);
+            }
+            let node = record.node(t)?;
+            if types.get(t) != Some(&node) {
+                return Err(mismatch);
+            }
+            if let PNode::Record(schema, _) = node {
+                if record.record_names(schema) != types.record_names(schema)
+                    || record.record_defaults_tag(t) != types.record_defaults_tag(t)
+                {
+                    return Err(mismatch);
+                }
+            }
+            let start = pending.len();
+            record.children_of(node, &mut pending)?;
+            if pending.len() > remaining {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
+            children.clear();
+            types.children_of(node, &mut children).map_err(|_| mismatch)?;
+            if pending.get(start..) != Some(children.as_slice()) || children.iter().any(|c| c.0 >= t.0) {
+                return Err(mismatch);
+            }
         }
     }
     let exact = LocalWitnesses { checked, flow: exact };
@@ -259,6 +312,7 @@ fn decide<'a, 's, W: World>(
                 in_foreign: false,
                 first_superset: None,
                 open_interiors: Vec::new_in(alloc),
+                remaining: MAX_TYPE_STEPS,
             };
             let g = import_row(row, &mut cx, &mut src, record, body.owner)?;
             (g, src.first_superset)
@@ -469,6 +523,7 @@ fn verify_without_superset<'a, W: World>(
         in_foreign: false,
         first_superset: None,
         open_interiors: Vec::new_in(alloc),
+        remaining: MAX_TYPE_STEPS,
     };
     let goal2 = import_row(row, &mut cx2, &mut src, record, body.owner)?;
     let superset_hint = src.first_superset.unwrap_or(fallback);
@@ -517,7 +572,7 @@ fn drop_implied_projections(
             alloc,
             capacity: None,
         });
-    let mut trait_entries: Vec<(crate::ids::List, usize), Alloc<'_>> = Vec::with_capacity_in(len, alloc);
+    let mut trait_entries: Vec<(crate::ids::List, usize), Alloc<'_>> = Vec::new_in(alloc);
     for o in out.iter() {
         if let (
             DiagCode::Unsatisfied,
@@ -541,7 +596,7 @@ fn drop_implied_projections(
                 let proj_args = record.list(args)?;
                 let mut cur = head;
                 while cur != usize::MAX {
-                    let (a2, next) = trait_entries[cur];
+                    let &(a2, next) = trait_entries.get(cur).ok_or(CheckError::Limit(Limit::Table))?;
                     if record.list(a2)? == proj_args {
                         return Ok(true);
                     }
@@ -554,11 +609,11 @@ fn drop_implied_projections(
     let mut write = 0usize;
     let mut dropped_any = false;
     for read in 0..len {
-        let d = out[read];
+        let d = *out.get(read).ok_or(CheckError::Limit(Limit::Table))?;
         if is_implied(d)? {
             dropped_any = true;
         } else {
-            out[write] = d;
+            *out.get_mut(write).ok_or(CheckError::Limit(Limit::Table))? = d;
             write += 1;
         }
     }
@@ -566,9 +621,9 @@ fn drop_implied_projections(
     if dropped_any {
         let mut f_write = 0usize;
         for f_read in 0..fields.len() {
-            let entry = fields[f_read];
+            let entry = *fields.get(f_read).ok_or(CheckError::Limit(Limit::Table))?;
             if !is_implied(entry.0)? {
-                fields[f_write] = entry;
+                *fields.get_mut(f_write).ok_or(CheckError::Limit(Limit::Table))? = entry;
                 f_write += 1;
             }
         }
@@ -591,8 +646,13 @@ impl Stalled {
         let PNode::Tuple(list) = types.node(interior)? else { return Ok(None) };
         let TyView::Future(_, _, stored) = cx.view(cx.list_get(args, 0)) else { return Ok(None) };
         let TyView::Tuple(fields) = cx.view(stored) else { return Ok(None) };
-        for (i, &field) in types.list(list)?.iter().enumerate() {
-            let args = cx.mk_list(&[cx.list_get(fields, i as u32)])?;
+        let stored_types = types.list(list)?;
+        let field_count = cx.list_len(fields);
+        if stored_types.len() != field_count as usize {
+            return Err(StalledError::TableNotExtended { ty: interior });
+        }
+        for (i, &field) in (0..field_count).zip(stored_types.iter()) {
+            let args = cx.mk_list(&[cx.list_get(fields, i)])?;
             let goal = Goal::Trait { trait_, args };
             let matches = if kind == FulfillErrorKind::Ambiguous {
                 ambiguous_interior_goal(cx, reads, Obligation { goal, cause: Cause::Body })?
@@ -621,6 +681,7 @@ impl Stalled {
         let limit = |_| CheckError::Limit(Limit::Steps);
         let start = u32::try_from(c.why.len()).map_err(limit)?;
         let len = u32::try_from(steps.len()).map_err(limit)?;
+        start.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
         for step in steps.iter() {
             let goal = match step.goal {
                 Some((trait_, args)) => export_list_as(&mut cx.exporter(), args, c.table, Keep::Owner, 0)?
@@ -632,7 +693,12 @@ impl Stalled {
                     coroutine: WhyDef::Expr(block),
                     slot: exact.flow_slot(block, slot, goal, c.table.view())?,
                 },
-                r => r,
+                WhyReached::Root | WhyReached::ImplClause { .. } | WhyReached::Field { .. }
+                | WhyReached::AdtArg { .. } | WhyReached::RefTarget | WhyReached::PtrTarget
+                | WhyReached::Element | WhyReached::TupleElement { .. } | WhyReached::Capture { .. }
+                | WhyReached::CoroutineSlot { coroutine: WhyDef::Of { .. }, .. }
+                | WhyReached::Captures { .. } | WhyReached::Interior { .. } | WhyReached::Phantom
+                | WhyReached::Hidden { .. } | WhyReached::Other { .. } => step.reached,
             };
             c.why.push(WhyStep { goal, reached });
         }
@@ -722,6 +788,7 @@ fn unsize_storage<W: World>(
                             in_foreign: false,
                             first_superset: None,
                             open_interiors: Vec::new_in(alloc),
+                            remaining: MAX_TYPE_STEPS,
                         };
                         import(cx, &mut src, types, field, &[], 0)?
                     };
@@ -734,7 +801,13 @@ fn unsize_storage<W: World>(
                 }
             }
             PNode::Opaque(..) | PNode::Coroutine { .. } | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Dynamic(_) => {}
-            n => crate::machine::children(n, types, &mut nodes)?,
+            n @ (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+            | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+            | PNode::Pat(..) | PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_)
+            | PNode::Alias { .. } | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+            | PNode::ConstParam(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+            | PNode::ExAuto(_) | PNode::Foreign(_)) => crate::machine::children(n, types, &mut nodes)?,
         }
     }
     Ok(None)
@@ -972,19 +1045,21 @@ struct Exact<'s, 'r, 'w, 'a, 'b, 'c, 'p, 'o, W: World> {
     /// Memoized open interior variables per `(owner, ordinal, args)` when `superset_open` is true,
     /// so repeated occurrences of the same foreign `Superset` coroutine unify identically.
     open_interiors: Vec<((ItemKey, u32, TyList), Ty), Alloc<'o>>,
+    /// Shared across nested imports, which each have a fresh local worklist.
+    remaining: usize,
 }
 
 impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
     type Error = StalledError;
 
     fn closure_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, StalledError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
         if self.in_foreign || owner != self.body.owner {
             let Some((facts, env)) = self.asked.reads.closure(owner, ordinal)? else {
                 return Err(CheckError::Malformed(Malformed::BodyTypeInRecord(Question::Closure(owner, ordinal))).into());
             };
             let n = cx.list_len(args);
-            let cap = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Steps))?;
-            let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(cap, cx.alloc());
+            let mut subst: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
             for i in 0..n {
                 subst.push(cx.list_get(args, i));
             }
@@ -1007,7 +1082,7 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         for (i, x) in self.body.exprs.iter().enumerate() {
             if matches!(x, Expr::Closure { .. }) {
                 if seen == ordinal {
-                    at = Some(ExprId(i as u32));
+                    at = Some(ExprId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?));
                     break;
                 }
                 seen += 1;
@@ -1018,22 +1093,23 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         let checked = self.exact.checked;
         let rows = checked.closures.column::<0>();
         let Some(row) = rows.iter().position(|&c| c == e) else { return Err(refused.into()) };
-        let kind = checked.closures.column::<1>()[row];
-        let sig = checked.closures.column::<2>()[row];
+        let kind = *checked.closures.column::<1>().get(row).ok_or(refused)?;
+        let sig = *checked.closures.column::<2>().get(row).ok_or(refused)?;
+        let env = *checked.closures.column::<3>().get(row).ok_or(refused)?;
         let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(n as usize, cx.alloc());
+        let mut subst: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
         for i in 0..n {
             subst.push(cx.list_get(args, i));
         }
         // An async closure's result is itself a future of this body.
         let record = checked.types.view();
         let sig = import(cx, self, record, sig, &subst, depth)?;
-        let upvars = checked.closures.column::<3>()[row]
-            .map(|p| import(cx, self, record, p, &subst, depth)).transpose()?;
+        let upvars = env.map(|p| import(cx, self, record, p, &subst, depth)).transpose()?;
         Ok(cx.imported_closure(owner, ordinal, args, sig, kind, upvars)?)
     }
 
     fn future_of(&mut self, cx: &mut InferCtxIn<'_, '_>, types: PTys<'_>, e: ExprId, output: PTy, stored: PTy, subst: &[Ty], depth: u32) -> Result<Ty, StalledError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
         if self.in_foreign {
             return self.asked.future_of(cx, types, e, output, stored, subst, depth).map_err(Into::into);
         }
@@ -1054,13 +1130,14 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
     /// foreign records never consult this body's own locals). The record is read through `Reads`,
     /// so its digest, superset tag included, is in this body's read list (rule 21).
     fn coroutine_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, StalledError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
         let q = Question::Coroutine(owner, ordinal);
         let facts = self.asked.reads.coroutine_record(owner, ordinal)?.ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
         if facts.is == crate::InteriorIs::Superset && self.first_superset.is_none() {
             self.first_superset = Some((owner, ordinal));
         }
         let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(n as usize, cx.alloc());
+        let mut subst: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
         for i in 0..n {
             subst.push(cx.list_get(args, i));
         }

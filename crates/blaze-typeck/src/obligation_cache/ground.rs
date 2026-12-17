@@ -20,7 +20,7 @@ pub(super) struct Ground {
 impl Ground {
     fn append(&mut self, bytes: &[u8]) -> Option<()> {
         let at = usize::from(self.len);
-        let end = at + bytes.len();
+        let end = at.checked_add(bytes.len())?;
         self.bytes.get_mut(at..end)?.copy_from_slice(bytes);
         self.len = u8::try_from(end).ok()?;
         Some(())
@@ -35,21 +35,20 @@ impl Ground {
         if rest.len() >= NODES {
             return None;
         }
-        let mut stack = [first; NODES];
+        let mut stack = [(first, false); NODES];
         // Const values are arguments and array lengths, never Self, the
         // target of a pointer, or an element type.
-        let mut allow_const = [true; NODES];
-        allow_const[rest.len()] = false;
         let mut pending = rest.len() + 1;
         for (slot, &arg) in stack.iter_mut().zip(rest.iter().rev()) {
-            *slot = arg;
+            *slot = (arg, true);
         }
         let mut key = Self { bytes: [0; 128], len: 0, structural: true };
         key.append(&[u8::try_from(pending).ok()?])?;
         for _ in 0..NODES {
             pending -= 1;
-            let node = types.node(stack[pending]).ok()?;
-            if !allow_const[pending] && matches!(node, PNode::ConstValue { .. }) {
+            let &(ty, allow_const) = stack.get(pending)?;
+            let node = types.node(ty).ok()?;
+            if !allow_const && matches!(node, PNode::ConstValue { .. }) {
                 return None;
             }
             if matches!(node, PNode::Int(crate::IntTy::Bits(_)) | PNode::Uint(crate::UintTy::Bits(_))) {
@@ -59,7 +58,7 @@ impl Ground {
             key.append(&[u8::try_from(encoded.tag).ok()?])?;
             match node {
                 PNode::Bool | PNode::Char | PNode::Str | PNode::Never => {}
-                PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => key.append(&encoded.w[0].to_le_bytes())?,
+                PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => key.append(&encoded.w.first()?.to_le_bytes())?,
                 PNode::Tuple(list) | PNode::Adt(_, list) => {
                     if let PNode::Adt(item, _) = node {
                         key.structural = false;
@@ -71,15 +70,16 @@ impl Ground {
                     }
                     key.append(&[u8::try_from(children.len()).ok()?])?;
                     for &child in children.iter().rev() {
-                        stack[pending] = child;
-                        allow_const[pending] = matches!(node, PNode::Adt(..));
+                        if child.0 >= ty.0 { return None; }
+                        *stack.get_mut(pending)? = (child, matches!(node, PNode::Adt(..)));
                         pending += 1;
                     }
                 }
                 PNode::Ref(_, child) | PNode::Ptr(_, child) | PNode::Slice(child) | PNode::OutRef(child)
                 | PNode::ConstValue { ty: child, .. } => {
+                    if child.0 >= ty.0 { return None; }
                     if matches!(node, PNode::Ref(..) | PNode::Ptr(..)) {
-                        key.append(&[u8::try_from(encoded.w[0]).ok()?])?;
+                        key.append(&[u8::try_from(*encoded.w.first()?).ok()?])?;
                     }
                     if let PNode::ConstValue { bits, .. } = node {
                         if !matches!(types.node(child).ok()?, PNode::Bool | PNode::Char | PNode::Int(_)
@@ -89,19 +89,17 @@ impl Ground {
                         }
                         key.append(&bits.to_le_bytes())?;
                     }
-                    stack[pending] = child;
-                    allow_const[pending] = false;
+                    *stack.get_mut(pending)? = (child, false);
                     pending += 1;
                 }
                 PNode::Array(elem, len) => {
+                    if elem.0 >= ty.0 || len.0 >= ty.0 { return None; }
                     let PNode::ConstValue { ty, .. } = types.node(len).ok()? else { return None };
                     if types.node(ty).ok()? != PNode::Uint(crate::UintTy::Usize) {
                         return None;
                     }
-                    stack[pending] = len;
-                    *stack.get_mut(pending + 1)? = elem;
-                    allow_const[pending] = true;
-                    allow_const[pending + 1] = false;
+                    *stack.get_mut(pending)? = (len, true);
+                    *stack.get_mut(pending + 1)? = (elem, false);
                     pending += 2;
                 }
                 PNode::Infer | PNode::Error | PNode::Param(_) | PNode::ConstParam(_) | PNode::Alias { .. }
@@ -130,7 +128,10 @@ impl Ground {
     }
 
     pub(super) fn hash_into(&self, h: &mut StableHasher) {
-        *h = h.bytes(&self.bytes[..usize::from(self.len)]);
+        // Only append advances len, after checking the entire destination.
+        if let Some(bytes) = self.bytes.get(..usize::from(self.len)) {
+            *h = h.bytes(bytes);
+        }
     }
 }
 

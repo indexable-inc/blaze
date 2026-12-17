@@ -30,7 +30,7 @@ use blaze_machine::{
 use crate::hash::StableHasher;
 use crate::ids::Name;
 
-const MACHINE_PROOF_DOMAIN: &str = "blaze.machine_proof.v1";
+const MACHINE_PROOF_DOMAIN: &str = "blaze.machine_proof.v2";
 
 /// Maximum number of distinct event labels interned per machine verification pass.
 pub const MAX_MACHINE_EVENTS: usize = 64;
@@ -133,7 +133,7 @@ pub enum MachineCheckError {
     UnknownTargetState { from: Name, target: Name },
     /// Fairness rule names a state not declared in this machine.
     UnknownFairnessState(Name),
-    /// Fairness rule names an event not present in this machine.
+    /// Fairness rule names an event not present on its source state.
     UnknownFairnessEvent(Name),
     /// `#[cancel]` transition targets `Done`/`Fail`/`Abandon` instead of a cleanup state.
     CancelTransitionNeedsState { from: Name, event: Name },
@@ -225,28 +225,27 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     if spec.states.is_empty() {
         return Err(MachineCheckError::EmptyMachine);
     }
-    if spec.states.len() > MAX_GRAPH_STATES {
-        return Err(MachineCheckError::TooManyStates {
-            count: spec.states.len(),
-            max: MAX_GRAPH_STATES,
-        });
-    }
-
-    // Sort declaration indices so duplicate errors still follow source order,
+    let too_many_states = || MachineCheckError::TooManyStates {
+        count: spec.states.len(),
+        max: MAX_GRAPH_STATES,
+    };
+    // Sort name/index pairs so duplicate errors still follow source order,
     // and every transition and fairness edge reuses the same lookup table.
-    let mut order = [0usize; MAX_GRAPH_STATES];
-    let order = &mut order[..spec.states.len()];
-    for (idx, slot) in order.iter_mut().enumerate() {
-        *slot = idx;
+    let mut order = [(spec.name, StateId(0)); MAX_GRAPH_STATES];
+    let order = order.get_mut(..spec.states.len()).ok_or_else(too_many_states)?;
+    for (idx, (slot, state)) in order.iter_mut().zip(spec.states).enumerate() {
+        *slot = (state.name, StateId(u16::try_from(idx).map_err(|_| too_many_states())?));
     }
-    order.sort_unstable_by_key(|&idx| (spec.states[idx].name, idx));
+    order.sort_unstable();
     let first_duplicate = order.windows(2)
-        .filter(|pair| spec.states[pair[0]].name == spec.states[pair[1]].name)
-        .map(|pair| pair[1])
+        .filter_map(|pair| match pair {
+            [(a, _), (b, id)] if a == b => Some(usize::from(id.0)),
+            [..] => None,
+        })
         .min();
     let find_state = |name: Name| {
-        let pos = order.binary_search_by_key(&name, |&idx| spec.states[idx].name).ok()?;
-        u16::try_from(order[pos]).ok().map(StateId)
+        let Ok(pos) = order.binary_search_by_key(&name, |&(key, _)| key) else { return None };
+        order.get(pos).map(|&(_, id)| id)
     };
     let mut nodes: FixedVec<StateNode, MAX_GRAPH_STATES> = FixedVec::new();
     let mut terminal_states: FixedVec<StateId, MAX_GRAPH_STATES> = FixedVec::new();
@@ -258,10 +257,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
         if first_duplicate == Some(idx) {
             return Err(MachineCheckError::DuplicateState(st.name));
         }
-        let sid = StateId(u16::try_from(idx).map_err(|_| MachineCheckError::TooManyStates {
-            count: spec.states.len(),
-            max: MAX_GRAPH_STATES,
-        })?);
+        let sid = StateId(u16::try_from(idx).map_err(|_| too_many_states())?);
         if st.is_entry {
             if let Some((_, first)) = entry_state {
                 return Err(MachineCheckError::MultipleEntryStates { first, second: st.name });
@@ -269,23 +265,23 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
             entry_state = Some((sid, st.name));
         }
         if st.is_terminal {
-            let _ = terminal_states.push(sid);
+            terminal_states.push(sid).map_err(|_| too_many_states())?;
             if !st.transitions.is_empty() {
                 return Err(MachineCheckError::TransitionLeavingTerminalState { state: st.name });
             }
         }
         if st.is_accepting || st.is_loop {
-            let _ = accepting_states.push(sid);
+            accepting_states.push(sid).map_err(|_| too_many_states())?;
         }
         if !st.is_terminal && !st.is_accepting && !st.is_loop {
-            let _ = request_states.push(sid);
+            request_states.push(sid).map_err(|_| too_many_states())?;
         }
-        let _ = nodes.push(StateNode {
+        nodes.push(StateNode {
             id: sid,
             name: "State",
             loop_state: st.is_loop,
             initial_handles: st.initial_handles,
-        });
+        }).map_err(|_| too_many_states())?;
     }
 
     let entry_id = match entry_state {
@@ -297,8 +293,8 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     let mut events: FixedVec<Name, MAX_MACHINE_EVENTS> = FixedVec::new();
     let mut edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
 
-    for (idx, st) in spec.states.iter().enumerate() {
-        let from_id = StateId(u16::try_from(idx).unwrap_or(0));
+    for (node, st) in nodes.as_slice().iter().zip(spec.states) {
+        let from_id = node.id;
         for tr in st.transitions {
             let label = intern_event_label(&mut events, tr.event)?;
             let kind = match tr.target {
@@ -363,10 +359,12 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
                 let Some(from_id) = find_state(from) else {
                     return Err(MachineCheckError::UnknownFairnessState(from));
                 };
-                let label = match events.as_slice().iter().position(|&e| e == event) {
-                    Some(pos) => EVENT_LABELS.get(pos).copied().unwrap_or("e0"),
-                    None => return Err(MachineCheckError::UnknownFairnessEvent(event)),
-                };
+                let label = events.as_slice().iter().position(|&e| e == event)
+                    .and_then(|pos| EVENT_LABELS.get(pos).copied())
+                    .ok_or(MachineCheckError::UnknownFairnessEvent(event))?;
+                if !edges.as_slice().iter().any(|edge| edge.from == from_id && edge.label == label) {
+                    return Err(MachineCheckError::UnknownFairnessEvent(event));
+                }
                 FairnessRule::StrongEdge { from: from_id, label }
             }
             MachineFairnessSpec::WeakState { state } => {
@@ -376,7 +374,10 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
                 FairnessRule::WeakState { state: sid }
             }
         };
-        let _ = fairness_rules.push(converted);
+        fairness_rules.push(converted).map_err(|_| MachineCheckError::Buchi(BuchiError::SpecCountOverflow {
+            accepting: accepting_states.len(),
+            fairness: spec.fairness.len(),
+        }))?;
     }
 
     let graph = MachineGraph {
@@ -398,7 +399,16 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
                 let name = spec.states.get(usize::from(id.0)).map_or(spec.name, |state| state.name);
                 MachineCheckError::DeadNonTerminalState { state: name }
             }
-            other => MachineCheckError::Graph(other),
+            other @ (GraphError::TooManyStates { .. } | GraphError::DuplicateStateId(_)
+            | GraphError::InvalidEntry(_) | GraphError::InvalidEdgeSource(_)
+            | GraphError::InvalidEdgeTarget { .. } | GraphError::InvalidHandleSlot { .. }
+            | GraphError::UnreachableState(_) | GraphError::UnmarkedCycle(_)
+            | GraphError::HandleLeakedOnDone { .. } | GraphError::HandleLeakedOnFail { .. }
+            | GraphError::DoubleClose { .. } | GraphError::DoubleOpen { .. }
+            | GraphError::HandleMaskConflict { .. } | GraphError::UnboundedCancelCleanup { .. }
+            | GraphError::InvalidTerminalState(_) | GraphError::HandleLeakedOnTerminal { .. }) => {
+                MachineCheckError::Graph(other)
+            }
         });
     }
 
@@ -426,7 +436,13 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
             let name = spec.states.get(usize::from(id.0)).map_or(spec.name, |state| state.name);
             MachineCheckError::TransitionLeavingTerminalState { state: name }
         }
-        other => MachineCheckError::Buchi(other),
+        other @ (BuchiError::TooManyStates { .. } | BuchiError::DuplicateStateId(_)
+        | BuchiError::InvalidEntry(_) | BuchiError::InvalidEdgeSource(_)
+        | BuchiError::InvalidEdgeTarget { .. } | BuchiError::InvalidSpecState(_)
+        | BuchiError::InvalidTerminalState(_) | BuchiError::WitnessLimit
+        | BuchiError::SpecCountOverflow { .. } | BuchiError::LivenessViolation(_)) => {
+            MachineCheckError::Buchi(other)
+        }
     })?;
 
     // Mint deterministic Rule-74 proof witness digest.
@@ -436,9 +452,52 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     h.u32(u32::from(minimized.proof.original_states()));
     h.u32(u32::from(minimized.proof.minimized_states()));
     h.u32(u32::from(liveness.states_explored()));
-    let state_count = u16::try_from(spec.states.len()).unwrap_or(u16::MAX);
-    let terminal_count = u16::try_from(terminal_states.len()).unwrap_or(u16::MAX);
+    let state_count = u16::try_from(spec.states.len()).map_err(|_| too_many_states())?;
+    let terminal_count = u16::try_from(terminal_states.len()).map_err(|_| too_many_states())?;
     h.u32(u32::from(terminal_count));
+    // Counts alone cannot distinguish different machines with equal proof sizes.
+    h.u32(u32::from(entry_id.0));
+    for state in spec.states {
+        h.u64(state.name.0);
+        h.tag(u8::from(state.is_loop));
+        h.tag(u8::from(state.is_terminal));
+        h.tag(u8::from(state.is_accepting));
+        h.u32(state.initial_handles);
+        for transition in state.transitions {
+            h.tag(1);
+            h.u64(transition.event.0);
+            h.tag(u8::from(transition.is_cancel));
+            match transition.target {
+                TransitionTarget::State(name) => {
+                    h.tag(0);
+                    h.u64(name.0);
+                }
+                TransitionTarget::Done => h.tag(1),
+                TransitionTarget::Fail => h.tag(2),
+                TransitionTarget::Abandon => h.tag(3),
+            }
+            match transition.handle_op {
+                HandleOp::None => h.tag(0),
+                HandleOp::Open(slot) => { h.tag(1); h.tag(slot.0); }
+                HandleOp::Close(slot) => { h.tag(2); h.tag(slot.0); }
+                HandleOp::TransferOut(slot) => { h.tag(3); h.tag(slot.0); }
+            }
+        }
+        h.tag(0);
+    }
+    for rule in spec.fairness {
+        match rule {
+            MachineFairnessSpec::StrongEdge { from, event } => {
+                h.tag(0);
+                h.u64(from.0);
+                h.u64(event.0);
+            }
+            MachineFairnessSpec::WeakState { state } => {
+                h.tag(1);
+                h.u64(state.0);
+            }
+        }
+    }
 
     Ok(VerifiedMachine {
         name: spec.name,

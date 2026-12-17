@@ -23,7 +23,7 @@ use crate::diag::{About, At, ConstCallOp, DiagCode};
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey};
 use crate::machine::Machine;
-use crate::ty::{Ty, TyList, TyView, TypeCtx};
+use crate::ty::{Ty, TyView, TypeCtx};
 use crate::world::{ConstCallStatus, Def, World};
 
 /// Maximum reference-peeling steps when checking indirect callees (rule 18).
@@ -51,11 +51,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         let alloc = self.alloc;
-        let mut callees: Vec<(ExprId, ItemKey, TyList), Alloc<'a>> =
-            Vec::with_capacity_in(self.callees.len(), alloc);
-        callees.extend(self.callees.iter().copied());
-        callees.sort_unstable_by_key(|c| c.0);
-
         let mut ctor_exprs: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
         for &(at, def) in self.defs.iter() {
             if let (At::Expr(e), Def::Ctor { .. }) = (at, def) {
@@ -69,26 +64,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
         stack.push((body.root, owner_is_const));
 
-        let mut steps: usize = 0;
-        let max_steps = 4 * body.exprs.len() + 64;
+        let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
         while let Some((e, in_const)) = stack.pop() {
-            steps += 1;
-            if steps > max_steps {
-                return Err(CheckError::Limit(Limit::Steps).into());
-            }
+            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            let x = body.expr(e)?;
             if self.expr_mode(e) != blaze_zir::FnMode::Exec {
                 // Logical calls are erased even inside a runtime const context.
                 continue;
             }
-            let x = body.expr(e)?;
             let ctx = in_const || matches!(x, Expr::ConstBlock { .. });
             if ctx {
                 if let Expr::Call { callee, .. } = x {
                     if ctor_exprs.binary_search(&callee).is_ok() {
                         // Tuple struct and tuple variant constructors are always const.
-                    } else if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
-                        self.check_const_callee(e, callees[i].1)?;
-                    } else if let Some(ty) = self.expr_ty.get(callee.ix()).copied() {
+                    } else if let Some((item, _)) = self.last_callee(e) {
+                        self.check_const_callee(e, item)?;
+                    } else {
+                        let ty = self.checked_expr_ty(callee)?;
                         if self.is_non_const_indirect_callee(ty)? {
                             self.diag(
                                 DiagCode::NonConstCall,
@@ -98,8 +90,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                 } else if matches!(x, Expr::MethodCall { .. } | Expr::Binary { .. } | Expr::Unary { .. } | Expr::AssignOp { .. }) {
-                    if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
-                        let (_, k, args) = callees[i];
+                    if let Some((k, args)) = self.last_callee(e) {
                         if matches!(x, Expr::MethodCall { .. }) || !self.operator_settled_builtin(e, args)? {
                             self.check_const_callee(e, k)?;
                         }
@@ -120,6 +111,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             } else {
                 kids.clear();
                 body.children(x, &mut kids)?;
+                if kids.len() > remaining.saturating_sub(stack.len()) {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
                 for &k in kids.iter().rev() {
                     stack.push((k, ctx));
                 }

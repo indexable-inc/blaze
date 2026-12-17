@@ -29,6 +29,9 @@ use crate::world::{ImplHeader, Question, Reads, Shape, World};
 
 /// The deepest portable type imported or exported (rule 18).
 const MAX_DEPTH: u32 = 256;
+// A shared subtree can occur exponentially many times even below MAX_DEPTH.
+const MAX_INSTANCE_STEPS: u32 = 1 << 20;
+const INITIAL_CAPACITY_LIMIT: usize = 1024;
 
 /// The body a call runs and its generic arguments, in the caller's ground table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +141,7 @@ impl<W: World> ClosureSource for Asked<'_, '_, '_, W> {
             return Err(CheckError::Malformed(Malformed::BodyTypeInRecord(Question::Closure(owner, ordinal))).into());
         };
         let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(n as usize, cx.alloc());
+        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in((n as usize).min(INITIAL_CAPACITY_LIMIT), cx.alloc());
         for i in 0..n {
             subst.push(cx.list_get(args, i));
         }
@@ -189,7 +192,7 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
             return Err(CheckError::Malformed(Malformed::BodyTypeInRecord(Question::Closure(owner, ordinal))).into());
         };
         let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(n as usize, cx.alloc());
+        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in((n as usize).min(INITIAL_CAPACITY_LIMIT), cx.alloc());
         for i in 0..n {
             subst.push(cx.list_get(args, i));
         }
@@ -252,7 +255,7 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
             return self.asked.coroutine_of(cx, owner, ordinal, args, depth);
         };
         let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), cx.alloc());
+        let mut subst: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in((n as usize).min(INITIAL_CAPACITY_LIMIT), cx.alloc());
         for i in 0..n {
             subst.push(cx.list_get(args, i));
         }
@@ -462,19 +465,19 @@ fn import_iter<S: ClosureSource>(
                 return Ok(Ty(ty.node().bits()));
             }
             Kind::Ptr(m) => {
-                let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
+                let Some(&p) = slice.first() else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
                 TyView::Ptr(m, p)
             }
             Kind::Array => {
-                let [e, n] = *slice else { return Ok(cx.mk(TyView::Error)?) };
+                let [e, n] = *slice else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
                 TyView::Array(e, n)
             }
             Kind::Slice => {
-                let Some(&e) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
+                let Some(&e) = slice.first() else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
                 TyView::Slice(e)
             }
             Kind::Pat => {
-                let Some((&b, rest)) = slice.split_first() else { return Ok(cx.mk(TyView::Error)?) };
+                let Some((&b, rest)) = slice.split_first() else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
                 TyView::Pat(b, cx.mk_list(rest)?)
             }
             Kind::Adt(k) => TyView::Adt(k, cx.mk_list(slice)?),
@@ -483,7 +486,7 @@ fn import_iter<S: ClosureSource>(
             Kind::Alias { trait_, name } => TyView::Alias { trait_, name, args: cx.mk_list(slice)? },
             Kind::Opaque(k) => TyView::Opaque(k, cx.mk_list(slice)?),
             Kind::ConstValue { bits } => {
-                let Some(&ty) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
+                let Some(&ty) = slice.first() else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
                 TyView::ConstValue { ty, bits }
             }
             // A trait object's rows keep their order: substitution changes no sort key.
@@ -513,7 +516,9 @@ fn import_iter<S: ClosureSource>(
     let mut cur_d = depth;
     let mut binder_depth = 0;
     let mut const_depth: Option<u32> = None;
+    let mut budget = MAX_INSTANCE_STEPS;
     loop {
+        budget = budget.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
         if cur_d > MAX_DEPTH {
             return Err(CheckError::Limit(Limit::InstanceImportDepth { node: cur_t, depth: cur_d, limit: MAX_DEPTH }).into());
         }
@@ -547,11 +552,13 @@ fn import_iter<S: ClosureSource>(
             PNode::ExAuto(k) => cx.mk(TyView::ExAuto(k))?,
             PNode::Foreign(k) => cx.mk(TyView::Foreign(k))?,
             PNode::Param(i) => match subst.get(i as usize) {
-                Some(&s) => s,
+                Some(&s) if cx.terms.cx.tys.node_at(s.0).and_then(|n| n.as_ty()).is_some() => s,
+                Some(&s) => return Err(CheckError::Malformed(Malformed::Sort { node: s.0 }).into()),
                 None => cx.mk(TyView::Param(i))?,
             },
             PNode::ConstParam(i) => match subst.get(i as usize) {
-                Some(&s) => s,
+                Some(&s) if cx.terms.cx.tys.node_at(s.0).and_then(|n| n.as_const()).is_some() => s,
+                Some(&s) => return Err(CheckError::Malformed(Malformed::Sort { node: s.0 }).into()),
                 None => cx.mk(TyView::ConstParam(i))?,
             },
             PNode::Future(e, output, interior) => src.future_of(cx, types, e, output, interior, subst, d)?,
@@ -602,7 +609,6 @@ fn import_iter<S: ClosureSource>(
                 binder_depth += 1;
                 let items = types.list(args)?;
                 if let Some(&first) = items.first() {
-                    values.reserve(args.len as usize + 1);
                     frames.push(Frame {
                         kind: Kind::ExProj { trait_, name },
                         depth: d,
@@ -629,7 +635,12 @@ fn import_iter<S: ClosureSource>(
             | PNode::ExTrait(..) | PNode::Closure { .. } | PNode::Coroutine { .. } => {
                 let (kind, l) = match node {
                     PNode::Tuple(l) => (Kind::Tuple, l),
-                    PNode::Record(s, l) => (Kind::Record(s, types.record_defaults_tag(cur_t)), l),
+                    PNode::Record(s, l) => {
+                        if let Some(names) = types.record_names(s) {
+                            cx.facts.remember_schema(s, names);
+                        }
+                        (Kind::Record(s, types.record_defaults_tag(cur_t)), l)
+                    }
                     PNode::Union(l) => (Kind::Union, l),
                     PNode::Adt(k, l) => (Kind::Adt(k), l),
                     PNode::FnDef(k, l) => (Kind::FnDef(k), l),
@@ -707,7 +718,7 @@ pub(crate) fn import_list<S: ClosureSource>(
     depth: u32,
 ) -> Result<crate::ty::TyList, S::Error> {
     let items = types.list(l)?;
-    let mut v: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(items.len(), cx.alloc());
+    let mut v: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(items.len().min(INITIAL_CAPACITY_LIMIT), cx.alloc());
     for &p in items {
         v.push(import(cx, src, types,p, subst, depth)?);
     }
@@ -766,18 +777,25 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
         list: Option<(crate::ty::TyList, u32, u32)>,
         extra: Option<Ty>,
     }
-    fn finish(ground: &mut PortableTys<'_>, kind: Kind, slice: &[PTy]) -> Result<Option<PTy>, CheckError> {
-        if let Kind::Record(s, d) = kind {
-            let l = ground.intern_list(slice)?;
-            return Ok(Some(ground.intern_record_with_defaults(s, l, d)?));
-        }
+    fn finish(
+        cx: &Exporter<'_, '_, '_>,
+        ground: &mut PortableTys<'_>,
+        kind: Kind,
+        slice: &[PTy],
+    ) -> Result<Option<PTy>, CheckError> {
         let n = match kind {
             Kind::Future(e) => {
                 let [o, i] = *slice else { return Ok(None) };
                 PNode::Future(e, o, i)
             }
             Kind::Tuple => PNode::Tuple(ground.intern_list(slice)?),
-            Kind::Record(s, _) => PNode::Record(s, ground.intern_list(slice)?),
+            Kind::Record(s, d) => {
+                if let Some(names) = cx.record_names(s) {
+                    ground.register_record_schema(s, names).map_err(|_| CheckError::Limit(Limit::Table))?;
+                }
+                let l = ground.intern_list(slice)?;
+                return Ok(Some(ground.intern_record_with_defaults(s, l, d)?));
+            }
             Kind::Union => PNode::Union(ground.intern_list(slice)?),
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(None) };
@@ -829,7 +847,9 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
     let mut values: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.alloc());
     let mut cur_t = t;
     let mut cur_d = depth;
+    let mut budget = MAX_INSTANCE_STEPS;
     loop {
+        budget = budget.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
         if cur_d > MAX_DEPTH {
             return Err(CheckError::Limit(Limit::InstanceExportDepth { node: cur_t, depth: cur_d, limit: MAX_DEPTH }));
         }
@@ -928,14 +948,13 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
                 };
                 let n = cx.list_len(l);
                 if n > 0 {
-                    values.reserve(n as usize);
                     let first = cx.list_get(l, 0);
                     frames.push(Frame { kind, depth: d, val_base: values.len(), list: Some((l, 1, n)), extra: None });
                     cur_t = first;
                     cur_d = d;
                     continue;
                 }
-                match finish(ground, kind, &[])? {
+                match finish(cx, ground, kind, &[])? {
                     Some(p) => p,
                     None => return Ok(None),
                 }
@@ -965,7 +984,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
                 return Ok(Some(val));
             };
             let Some(slice) = values.get(frame.val_base..) else { return Ok(None) };
-            val = match finish(ground, frame.kind, slice)? {
+            val = match finish(cx, ground, frame.kind, slice)? {
                 Some(p) => p,
                 None => return Ok(None),
             };
@@ -992,7 +1011,7 @@ pub(crate) fn export_list_as(
     depth: u32,
 ) -> Result<Option<List>, CheckError> {
     let n = cx.list_len(l);
-    let mut v: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(n as usize, cx.alloc());
+    let mut v: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in((n as usize).min(INITIAL_CAPACITY_LIMIT), cx.alloc());
     for i in 0..n {
         let t = cx.list_get(l, i);
         match export_as(cx, t, ground, keep, depth)? {
@@ -1010,9 +1029,9 @@ pub(crate) fn unique_impls<'a>(
     earlier: &'a [ItemKey],
     alloc: Alloc<'a>,
 ) -> impl Iterator<Item = ItemKey> + 'a {
-    let len = earlier.len() + items.len();
+    let len = earlier.len().saturating_add(items.len());
     let mut seen = (!items.is_empty() && len > crate::machine::NAME_HASH_THRESHOLD).then(|| {
-        let mut set = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(len) });
+        let mut set = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(len.min(INITIAL_CAPACITY_LIMIT)) });
         for &imp in earlier {
             set.insert(imp);
         }
@@ -1021,7 +1040,7 @@ pub(crate) fn unique_impls<'a>(
     items.iter().enumerate().filter_map(move |(i, &imp)| {
         let first = match &mut seen {
             Some(set) => set.insert(imp),
-            None => !earlier.contains(&imp) && !items[..i].contains(&imp),
+            None => !earlier.contains(&imp) && items.get(..i).is_some_and(|prior| !prior.contains(&imp)),
         };
         first.then_some(imp)
     })
@@ -1036,16 +1055,17 @@ pub(crate) fn header_args<'a>(
     mut params: Option<&mut FreshRegions<'a>>,
 ) -> Result<Vec<Ty, Alloc<'a>>, CheckError> {
     let rest = h.types.list(h.trait_args.list())?;
-    let mut args = Vec::with_capacity_in(rest.len() + 1, cx.alloc());
+    let mut args = Vec::with_capacity_in(rest.len().min(INITIAL_CAPACITY_LIMIT) + 1, cx.alloc());
     let mut path = BinderPath::new(0, cx.alloc());
     let columns = crate::regions::HeaderRegions::read(h)?;
     for (i, p) in core::iter::once(h.self_ty).chain(rest.iter().copied()).enumerate() {
+        let i = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
         let ty = match &columns {
-            Some(cols) if cols.repeats_self(i as u32, p)? => *args.first().ok_or(
+            Some(cols) if cols.repeats_self(i, p)? => *args.first().ok_or(
                 CheckError::Malformed(Malformed::RegionColumn { root: h.self_ty, why: RegionColumnWhy::Unbalanced }),
             )?,
             Some(cols) => import_with_regions(
-                cx, h.types, p, subst, cols.slots(i as u32)?, cols.arity, 0, None, &mut path, params.as_deref_mut(),
+                cx, h.types, p, subst, cols.slots(i)?, cols.arity, 0, None, &mut path, params.as_deref_mut(),
             )?,
             None => import(cx, &mut NoClosures, h.types, p, subst, 0)?,
         };
@@ -1063,21 +1083,22 @@ pub(crate) fn unify_header<'a>(
     args: crate::ty::TyList,
 ) -> Result<Option<(Vec<Ty, Alloc<'a>>, FreshRegions<'a>)>, CheckError> {
     let rest = h.types.list(h.trait_args.list())?;
-    if cx.list_len(args).checked_sub(1) != Some(rest.len() as u32) {
+    if cx.list_len(args).checked_sub(1) != Some(u32::try_from(rest.len()).map_err(|_| CheckError::Limit(Limit::Table))?) {
         return Ok(None);
     }
     let alloc = cx.alloc();
-    let mut fresh: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(h.generics as usize, alloc);
     // A const parameter's argument is a const (the Reference, "Generic parameters"): each
     // generic gets a variable of the kind its header uses it as (walk AJ P1).
     let kinds = crate::impl_kinds::impl_var_kinds(h, alloc)?;
+    let mut fresh: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(kinds.len().min(INITIAL_CAPACITY_LIMIT), alloc);
     for &k in kinds.iter() {
         fresh.push(cx.fresh(k)?);
     }
     let mut params = FreshRegions::new(cx);
     let header = header_args(cx, h, &fresh, Some(&mut params))?;
     for (i, &t) in header.iter().enumerate() {
-        if !cx.unify(t, cx.list_get(args, i as u32))? {
+        let i = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+        if !cx.unify(t, cx.list_get(args, i))? {
             return Ok(None);
         }
     }
@@ -1138,7 +1159,7 @@ pub(crate) fn register_impl_clauses<'a>(
                 import_with_regions(cx, wc.types, p, subst, slots, arity, binders, universe, &mut path, params.as_deref_mut())
             };
             let items = wc.types.list(args)?;
-            let mut tys = Vec::with_capacity_in(items.len(), cx.alloc());
+            let mut tys = Vec::with_capacity_in(items.len().min(INITIAL_CAPACITY_LIMIT), cx.alloc());
             for (k, &p) in items.iter().enumerate() {
                 tys.push(child(cx, u32::try_from(k).map_err(|_| unbalanced())?, p)?);
             }
@@ -1277,7 +1298,7 @@ fn select_in<W: World>(
     proof: Option<Probe>,
 ) -> Result<Option<(ItemKey, List)>, ResolveError> {
     let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, false, proof)? else { return Ok(None) };
-    let (imp, impl_args) = (h.impls[h.chosen], h.args[h.chosen]);
+    let (imp, impl_args) = h.selected(trait_)?;
     match export_list(&mut cx.exporter(), impl_args, ground, 0)? {
         Some(l) => Ok(Some((imp, l))),
         None => Err(ResolveError::NotGround { item: imp }),
@@ -1303,7 +1324,7 @@ pub(crate) fn select_owning_owner<W: World>(
         let preds = reads.predicates(owner)?;
         register_impl_clauses(cx, owner, &preds, ClauseRole::Assume)?;
         let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, true, None)? else { return Ok(None) };
-        let (imp, impl_args) = (h.impls[h.chosen], h.args[h.chosen]);
+        let (imp, impl_args) = h.selected(trait_)?;
         match export_list_as(&mut cx.exporter(), impl_args, ground, Keep::Owner, 0)? {
             Some(l) => Ok(Some((imp, l))),
             None => Err(ResolveError::NotGround { item: imp }),
@@ -1324,6 +1345,14 @@ struct Holding<'x> {
     chosen: usize,
 }
 
+impl Holding<'_> {
+    fn selected(&self, trait_: ItemKey) -> Result<(ItemKey, crate::ty::TyList), ResolveError> {
+        let imp = self.impls.get(self.chosen).copied().ok_or(ResolveError::NotGround { item: trait_ })?;
+        let args = self.args.get(self.chosen).copied().ok_or(ResolveError::NotGround { item: imp })?;
+        Ok((imp, args))
+    }
+}
+
 /// [`Holding`] at `args` (self first, in `ground`); `None` when no impl holds. When
 /// `allow_param` is true, parameters and unresolved aliases search only blanket impls.
 fn holding_owning<'x, W: World>(
@@ -1332,14 +1361,14 @@ fn holding_owning<'x, W: World>(
     own: Option<OwnClosures<'_>>,
     trait_: ItemKey,
     args: &[PTy],
-    ground: &mut PortableTys<'_>,
+    ground: &PortableTys<'_>,
     allow_param: bool,
     mut proof: Option<Probe>,
 ) -> Result<Option<Holding<'x>>, ResolveError> {
     if args.is_empty() {
         return Err(ResolveError::NotGround { item: trait_ });
     }
-    let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len(), cx.alloc());
+    let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len().min(INITIAL_CAPACITY_LIMIT), cx.alloc());
     for &p in args {
         // A closure of another body among the arguments is imported through `Question::Closure`.
         let types = ground.view();
@@ -1385,10 +1414,11 @@ fn holding_owning<'x, W: World>(
         return Ok(None);
     }
     let chosen = crate::specialize::most_specific(cx, reads, trait_, &holding)?;
+    let result = Holding { impls: holding, args: holding_args, chosen };
     if let Some(proof) = proof {
-        proof.publish(cx, reads, shape, Some(holding[chosen]));
+        proof.publish(cx, reads, shape, Some(result.selected(trait_)?.0));
     }
-    Ok(Some(Holding { impls: holding, args: holding_args, chosen }))
+    Ok(Some(result))
 }
 
 /// The projection `<args[0] as trait_<args[1..]>>::name` at the ground `args` (self first, in
@@ -1422,7 +1452,7 @@ fn normalize_in<W: World>(
         return Err(ResolveError::NotGround { item: trait_ });
     }
     let mut cx = InferCtx::post_analysis_in(alloc);
-    let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len(), alloc);
+    let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len().min(INITIAL_CAPACITY_LIMIT), alloc);
     for &p in args {
         let mut src = Asked { reads: &mut *reads };
         tys.push(import(&mut cx, &mut src, ground.view(), p, &[], 0)?);
@@ -1460,7 +1490,7 @@ fn holds_in<W: World>(reads: &mut Reads<'_, '_, W>, trait_: ItemKey, args: &[PTy
         return Err(ResolveError::NotGround { item: trait_ });
     }
     let mut cx = InferCtx::post_analysis_in(alloc);
-    let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len(), alloc);
+    let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len().min(INITIAL_CAPACITY_LIMIT), alloc);
     for &p in args {
         let mut src = Asked { reads };
         tys.push(import(&mut cx, &mut src, ground.view(), p, &[], 0)?);
@@ -1500,18 +1530,13 @@ fn resolve_in<W: World>(
     let Some(parent) = reads.assoc_parent(item)? else { return Ok(Resolved { item, args }) };
     let Some(t) = reads.trait_def(parent.container)? else { return Ok(Resolved { item, args }) };
     let trait_ = parent.container;
-    let all: Vec<PTy, Alloc<'_>> = {
-        let s = ground.view().list(args)?;
-        let mut v = Vec::with_capacity_in(s.len(), alloc);
-        v.extend_from_slice(s);
-        v
-    };
     let n = t.generics as usize;
-    if all.len() < n || n == 0 {
+    if n == 0 {
         return Err(ResolveError::NotGround { item });
     }
+    let trait_args = ground.view().list(args)?.get(..n).ok_or(ResolveError::NotGround { item })?;
     let mut cx = InferCtx::post_analysis_in(alloc);
-    let Some(h) = holding_owning(&mut cx, reads, None, trait_, &all[..n], ground, false, None)? else {
+    let Some(h) = holding_owning(&mut cx, reads, None, trait_, trait_args, ground, false, None)? else {
         return Err(ResolveError::NoImpl { trait_, item });
     };
     // The item's definition: the selected impl's, else the nearest specialization ancestor's
@@ -1549,13 +1574,21 @@ fn resolve_in<W: World>(
         1 => 0,
         _ => crate::specialize::most_specific(&mut cx, reads, trait_, &keys)?,
     };
-    let Some(impl_args) = export_list(&mut cx.exporter(), h.args[defining[at]], ground, 0)? else {
-        return Err(ResolveError::NotGround { item: keys[at] });
+    let &key = keys.get(at).ok_or(ResolveError::NotGround { item })?;
+    let &member = members.get(at).ok_or(ResolveError::NotGround { item: key })?;
+    let &matched = defining.get(at).and_then(|&i| h.args.get(i)).ok_or(ResolveError::NotGround { item: key })?;
+    let Some(impl_args) = export_list(&mut cx.exporter(), matched, ground, 0)? else {
+        return Err(ResolveError::NotGround { item: key });
     };
-    let mut v: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(all.len(), alloc);
+    // Export can move the table's storage. Read the suffix again from the new view.
+    let method_args = ground.view().list(args)?.get(n..).ok_or(ResolveError::NotGround { item })?;
+    if method_args.is_empty() {
+        return Ok(Resolved { item: member, args: impl_args });
+    }
+    let mut v: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in((args.len as usize).min(INITIAL_CAPACITY_LIMIT), alloc);
     v.extend_from_slice(ground.view().list(impl_args)?);
-    v.extend_from_slice(&all[n..]);
-    Ok(Resolved { item: members[at], args: ground.intern_list(&v)? })
+    v.extend_from_slice(method_args);
+    Ok(Resolved { item: member, args: ground.intern_list(&v)? })
 }
 
 #[cfg(test)]
@@ -1781,6 +1814,27 @@ mod tests {
             export(&mut cx.exporter(), value, &mut table, MAX_DEPTH),
             Err(CheckError::Limit(Limit::InstanceExportDepth { node: child, depth: MAX_DEPTH + 1, limit: MAX_DEPTH })),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ground_export_carries_record_names_into_a_fresh_table() -> Result<(), CheckError> {
+        use crate::ids::{Name, RecordSchema};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut source = PortableTys::new_in(alloc);
+        let names = [Name::of("field")];
+        let schema = RecordSchema::of_sorted_names(&names);
+        source.register_record_schema(schema, &names).expect("source schema");
+        let boolean = source.intern(PNode::Bool)?;
+        let fields = source.intern_list(&[boolean])?;
+        let record = source.intern_record_with_defaults(schema, fields, 7)?;
+        let mut cx = InferCtx::post_analysis_in(alloc);
+        let value = import(&mut cx, &mut NoClosures, source.view(), record, &[], 0)?;
+        let mut ground = PortableTys::new_in(alloc);
+        let exported = export(&mut cx.exporter(), value, &mut ground, 0)?.expect("ground record");
+        assert_eq!(ground.view().record_names(schema), Some(&names[..]));
+        assert_eq!(ground.view().record_defaults_tag(exported), 7);
         Ok(())
     }
 

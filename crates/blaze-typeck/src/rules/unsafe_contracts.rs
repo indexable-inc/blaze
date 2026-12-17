@@ -498,7 +498,7 @@ pub fn discharge_safety_contract<'a, A: Allocator>(
 ) -> Result<ContractDischargeReport<'a>, UnsafeContractError> {
     let obligations = contract.obligations();
     let mut discharges: Vec<ObligationDischarge, Alloc<'a>> =
-        Vec::with_capacity_in(obligations.len(), alloc);
+        Vec::with_capacity_in(obligations.len().min(64), alloc);
     let mut tier1_caps = UnsafeCapSet::NONE;
     let mut non_tier1_caps = UnsafeCapSet::NONE;
     let mut overall_tier = DischargeTier::TypeSystem;

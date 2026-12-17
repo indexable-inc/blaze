@@ -8,12 +8,15 @@ use blaze_zir::FnMode;
 
 use crate::body::Expr;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, Mutbl};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PNode;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::{ImplPolarity, Reads, Shape, World};
+
+/// Cap speculative reservations from input sizes. Vectors may grow as elements are validated.
+pub(super) const MAX_INITIAL_CAPACITY: usize = 1024;
 
 pub(crate) mod adt;
 pub(crate) mod alias_path;
@@ -338,15 +341,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let formals = self.ty.list_len(f.l);
         // Two passes over the arguments at most.
         for _ in 0..2 {
-            while (f.a as usize) < args.len() {
-                let i = f.a as usize;
-                let arg = args[i];
-                f.a += 1;
+            while let Some(&arg) = args.get(blaze_own::blaze_int::idx(f.a)) {
+                let i = f.a;
+                f.a = i.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
                 let is_closure = matches!(self.body.expr(arg)?, Expr::Closure { .. });
                 if is_closure != (f.b == 1) {
                     continue;
                 }
-                let formal = if (i as u32) < formals { self.ty.list_get(f.l, i as u32) } else { self.common.err };
+                let formal = if i < formals { self.ty.list_get(f.l, i) } else { self.common.err };
                 // An unsized input the call's expected type gave is the argument's hint; it is
                 // still coerced to the formal (rustc `check_argument_types`: `coerced_ty =
                 // expectation.only_has_type().unwrap_or(formal_input_ty)`).
@@ -380,8 +382,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         state: u8,
         count_checked: bool,
     ) -> Result<Flow, Stop> {
-        if count_checked && self.ty.list_len(inputs) as usize != args.len() {
-            let count = crate::diag::About::Count { expected: self.ty.list_len(inputs), got: args.len() as u32, found: None };
+        let got = u32::try_from(args.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+        if count_checked && self.ty.list_len(inputs) != got {
+            let count = crate::diag::About::Count { expected: self.ty.list_len(inputs), got, found: None };
             self.diag(crate::diag::DiagCode::ArgCount, crate::diag::At::Expr(e), count);
         }
         f.l = inputs;
@@ -393,7 +396,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The types of a list's elements, all the error type: the inputs of a callee that failed.
     pub(crate) fn err_list(&mut self, n: usize) -> Result<TyList, Stop> {
-        let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
+        if u32::try_from(n).is_err() {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
+        let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(n.min(MAX_INITIAL_CAPACITY), self.alloc);
         v.resize(n, self.common.err);
         self.mk_list(&v)
     }

@@ -66,7 +66,8 @@ impl<'a> BinderPath<'a> {
     pub(crate) fn distance(&self, depth: u32, binder: u32) -> Option<u32> {
         let active = self.open.get(..depth as usize)?;
         let Ok(index) = active.binary_search(&binder) else { return None };
-        Some(depth - 1 - index as u32)
+        let Ok(index) = u32::try_from(index) else { return None };
+        depth.checked_sub(1)?.checked_sub(index)
     }
 }
 
@@ -334,6 +335,17 @@ enum Kids<'a> {
     ManyThen(&'a [PTy], PTy),
 }
 
+impl Kids<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Kids::None => 0,
+            Kids::One(_) => 1,
+            Kids::Many(l) => l.len(),
+            Kids::ManyThen(l, _) => l.len().saturating_add(1),
+        }
+    }
+}
+
 /// The children [`slots`] walks under `node`: every type child in declaration order. An array's
 /// length, a pattern type's ranges and a const value are const terms, no type positions.
 fn kids<'a>(tys: &PTys<'a>, t: PTy, node: &PNode) -> Result<Kids<'a>, RegionError> {
@@ -378,9 +390,8 @@ where
     V: FnMut(PTy, PNode, u32) -> Result<(), RegionError>,
 {
     const INLINE: usize = 32;
-    let mut inline = [PTy(0); INLINE];
+    let mut inline = [ty; INLINE];
     let mut inline_len = 1usize;
-    inline[0] = ty;
     let mut overflow: Option<Vec<PTy, A>> = None;
     let mut alloc = Some(alloc);
     let push = |t: PTy, inline: &mut [PTy; INLINE], inline_len: &mut usize, overflow: &mut Option<Vec<PTy, A>>, alloc: &mut Option<A>| {
@@ -407,7 +418,7 @@ where
             break;
         } else {
             inline_len -= 1;
-            inline[inline_len]
+            *inline.get(inline_len).ok_or(RegionError::Bound { ty, limit: MOST_REGION_STEPS })?
         };
         if *budget == 0 {
             return Err(RegionError::Bound { ty, limit: MOST_REGION_STEPS });
@@ -416,6 +427,11 @@ where
         let node = tys.region_node(t)?;
         let own = region_arity(t, *node, facts)?;
         let children = kids(tys, t, node)?;
+        // Charge pending siblings too, before growing the worklist.
+        let pending = overflow.as_ref().map_or(inline_len, |v| v.len());
+        if pending.saturating_add(children.len()) > *budget as usize {
+            return Err(RegionError::Bound { ty, limit: MOST_REGION_STEPS });
+        }
         visit(t, *node, own)?;
         total = total.checked_add(own).ok_or_else(|| RegionError::Overflow { ty })?;
         // Reversed onto the stack, so the first child is popped (and laid) first.
@@ -480,12 +496,10 @@ impl<A: Allocator + Clone> RegionCol<A> {
         let mut budget = MOST_REGION_STEPS - 1;
         let own = region_arity(ty, *root, facts)?;
         let children = kids(tys, ty, root)?;
-        let starts_cap = match children {
-            Kids::None => 1,
-            Kids::One(_) => 2,
-            Kids::Many(l) => 1 + l.len(),
-            Kids::ManyThen(l, _) => 2 + l.len(),
-        };
+        if children.len() > budget as usize {
+            return Err(RegionError::Bound { ty, limit: MOST_REGION_STEPS });
+        }
+        let starts_cap = children.len() + 1;
         let mut starts: Vec<u32, A> = Vec::with_capacity_in(starts_cap, alloc.clone());
         starts.push(own);
         let mut total = own;
@@ -550,14 +564,14 @@ impl<A: Allocator> RegionCol<A> {
     /// The number of the root's children (a fn signature laid as a fn pointer: its inputs,
     /// then its output).
     pub fn children(&self) -> u32 {
-        (self.kids.len() as u32).saturating_sub(1)
+        u32::try_from(self.kids.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
     /// The slots of the root's child `k`, in slot order; `None` past its children.
     pub fn child(&self, k: u32) -> Option<&[Region]> {
         let k = k as usize;
         let start = *self.kids.get(k)? as usize;
-        let end = *self.kids.get(k + 1)? as usize;
+        let end = *self.kids.get(k.checked_add(1)?)? as usize;
         self.slots.get(start..end)
     }
 }
@@ -614,17 +628,15 @@ impl Numbering {
 #[derive(Debug)]
 pub struct LifetimeParams<A: Allocator> {
     count: u32,
-    /// One bit per parameter, `Param(i)` at bit `i % 64` of word `i / 64`.
-    late: Vec<u64, A>,
+    /// Sorted late parameter indices. A declared count alone allocates nothing.
+    late: Vec<u32, A>,
     outlives: Vec<(Region, Region), A>,
 }
 
 impl<A: Allocator + Clone> LifetimeParams<A> {
     /// `count` parameters, all early-bound, no outlives clause.
     pub fn new_in(count: u32, alloc: A) -> LifetimeParams<A> {
-        let bits = count as usize;
-        let words = bits / 64 + usize::from(bits % 64 != 0);
-        LifetimeParams { count, late: Vec::from_elem_in(0u64, words, alloc.clone()), outlives: Vec::new_in(alloc) }
+        LifetimeParams { count, late: Vec::new_in(alloc.clone()), outlives: Vec::new_in(alloc) }
     }
 }
 
@@ -637,8 +649,8 @@ impl<A: Allocator> LifetimeParams<A> {
     /// Marks `Param(i)` late-bound.
     pub fn set_late(&mut self, i: u32) -> Result<(), RegionError> {
         self.check(i)?;
-        if let Some(w) = self.late.get_mut((i / 64) as usize) {
-            *w |= 1u64 << (i % 64);
+        if let Err(at) = self.late.binary_search(&i) {
+            self.late.insert_shift(at, i);
         }
         Ok(())
     }
@@ -646,7 +658,7 @@ impl<A: Allocator> LifetimeParams<A> {
     /// Whether `Param(i)` is late-bound.
     pub fn is_late(&self, i: u32) -> Result<bool, RegionError> {
         self.check(i)?;
-        Ok(self.late.get((i / 64) as usize).is_some_and(|w| w & (1u64 << (i % 64)) != 0))
+        Ok(self.late.binary_search(&i).is_ok())
     }
 
     /// Adds the clause `longer: shorter`; each a `Param` of this item, `'static`, or a `Late`.
