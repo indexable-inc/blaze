@@ -46,6 +46,7 @@
     "FIFO lifecycle, atomic record writes, receipt verification, and regular-file checks were hardened in H39 (#3920).",
     "--target --print=cfg probes are answered canonically from pinned tables matching blaze-proc-macro/src/script.rs (#3881) in H86 (#3966).",
     "Zero open P0/P1 issues remain after Wave-2 and cross-crate seam audit (#3966).",
-    "H218 static review covered all three source files. Files are RAII-owned, the shim starts no child processes, and there are no shared-memory atomics or listed stage-0 constructs in production."
+    "H218 static review covered all three source files. Files are RAII-owned, the shim starts no child processes, and there are no shared-memory atomics or listed stage-0 constructs in production.",
+    "H264 static audit. Reviewed all three source files against origin/main, including fact pins, probe RPCs, allocator guards, digest formatting and platform-specific FIFO and wait APIs. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran."
   ]
 }

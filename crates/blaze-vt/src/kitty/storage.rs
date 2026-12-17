@@ -50,6 +50,14 @@ impl Grid {
     }
 }
 
+/// Cells covered along one axis, or zero when the cell size is unknown.
+pub(super) fn cells_for_pixels(pixels: u32, cell: u32) -> u32 {
+    if cell == 0 {
+        return 0;
+    }
+    pixels / cell + u32::from(pixels % cell != 0)
+}
+
 /// The screen could not track the cursor's pin (ghostty's `trackPin` out of memory).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TrackFailed;
@@ -199,10 +207,9 @@ impl Placement {
         }
         let px = self.pixel_size(image, grid);
         let (cell_w, cell_h) = grid.cell_px();
-        let div_ceil = |n: u32, d: u32| if d == 0 { 0 } else { n.div_ceil(d) };
         GridSize {
-            cols: div_ceil(px.width.saturating_add(self.x_offset), cell_w),
-            rows: div_ceil(px.height.saturating_add(self.y_offset), cell_h),
+            cols: cells_for_pixels(px.width.saturating_add(self.x_offset), cell_w),
+            rows: cells_for_pixels(px.height.saturating_add(self.y_offset), cell_h),
         }
     }
 
@@ -588,7 +595,7 @@ impl<'a> ImageStorage<'a> {
             return;
         };
         self.remove_placements(screen, free, |s, img, _, p| {
-            p.rect(img, s).is_some_and(|r| r.contains(target)) && z.is_none_or(|z| p.z == z)
+            p.rect(img, s).is_some_and(|r| r.contains(target)) && z.map_or(true, |z| p.z == z)
         });
     }
 

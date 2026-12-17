@@ -50,6 +50,15 @@
         "crates/blaze-launcher/src/comptime.rs",
         "crates/blaze-launcher/src/unix.rs"
       ]
+    },
+    {
+      "lane": "H264",
+      "severity": "P1",
+      "summary": "Remove Stage-0 dependencies from bootstrap page counting and alignment checks.",
+      "mechanism": "Use the exact slice chunk count for 16 KiB pages. Cast three raw byte pointers to usize in the alignment calculation and two inline assertions, preserving wrapping negation and the page mask.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap_stream.rs"
+      ]
     }
   ],
   "open": [],
@@ -63,6 +72,7 @@
     "Additive completion-v1 NormalReturn/PanicPayload signaling and pre-opened O_NOFOLLOW marker files are ready for blaze-cli opt-in without breaking legacy callers (#3966).",
     "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt found zero remaining framing, FD, version, or signal mismatches (#3966).",
     "Miri-grade line-by-line unsafe audit verified all 32 launcher sites (2 eliminated, 1 split for null-environ safety, 0 remaining findings) with explicit // SAFETY: invariants (#3987).",
-    "H218 statically reviewed descriptor ownership and close-on-exec, process handling and sandbox setup. The relaxed nonce counter publishes no payload. No build or test execution."
+    "H218 statically reviewed descriptor ownership and close-on-exec, process handling and sandbox setup. The relaxed nonce counter publishes no payload. No build or test execution.",
+    "H264 static audit. Reviewed all five source files against origin/main, including bootstrap decoding, Unix launch and bundle APIs, hosted execution, comptime transport, telemetry and inline tests. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran."
   ]
 }

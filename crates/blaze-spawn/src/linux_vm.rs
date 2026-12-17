@@ -355,7 +355,7 @@ impl<'a> GuestAddressSpace<'a> {
             return;
         }
         let p_start = start >> PAGE_SHIFT;
-        let p_end = end.div_ceil(LINUX_PAGE_SIZE);
+        let p_end = ((end - 1) >> PAGE_SHIFT) + 1;
         self.pages.retain(|&page_no, _| page_no < p_start || page_no >= p_end);
     }
 
@@ -451,7 +451,7 @@ impl<'a> GuestAddressSpace<'a> {
         }
         // One frame at most per touched page. Only count holes when the budget is tight.
         let first = va >> PAGE_SHIFT;
-        let past_last = end.div_ceil(LINUX_PAGE_SIZE);
+        let past_last = ((end - 1) >> PAGE_SHIFT) + 1;
         let mut available = self.max_resident_pages.saturating_sub(self.pages.len());
         if u64::try_from(available).map_err(|_| ENOMEM)? < past_last.checked_sub(first).ok_or(EFAULT)? {
             for page in first..past_last {

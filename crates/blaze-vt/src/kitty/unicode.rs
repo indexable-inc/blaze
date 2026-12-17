@@ -10,7 +10,7 @@ use crate::style::Color;
 
 use super::image::Image;
 use super::num::round_u32;
-use super::storage::{ImageStorage, Location, PlacementKey, ScreenPoint};
+use super::storage::{ImageStorage, Location, PlacementKey, ScreenPoint, cells_for_pixels};
 
 /// The placeholder code point.
 pub const PLACEHOLDER: char = '\u{10EEEE}';
@@ -212,9 +212,9 @@ impl Incomplete {
         let Some(col) = self.col else { return false };
         let fits = self.image_id_low == other.image_id_low
             && self.placement_id == other.placement_id
-            && other.row.is_none_or(|r| Some(r) == self.row)
-            && other.col.is_none_or(|c| c == col.wrapping_add(self.width))
-            && other.image_id_high.is_none_or(|h| Some(h) == self.image_id_high);
+            && other.row.map_or(true, |r| Some(r) == self.row)
+            && other.col.map_or(true, |c| c == col.wrapping_add(self.width))
+            && other.image_id_high.map_or(true, |h| Some(h) == self.image_id_high);
         if fits {
             self.width += 1;
         }
@@ -277,10 +277,10 @@ impl VirtualPlacement {
             return Err(VirtualError::GridOutOfBounds);
         }
         if rows == 0 {
-            rows = image.height.div_ceil(cell_height);
+            rows = cells_for_pixels(image.height, cell_height);
         }
         if columns == 0 {
-            columns = image.width.div_ceil(cell_width);
+            columns = cells_for_pixels(image.width, cell_width);
         }
         if rows > u32::from(u16::MAX) || columns > u32::from(u16::MAX) {
             return Err(VirtualError::GridOutOfBounds);

@@ -168,6 +168,14 @@ fn pool_allocation(cause: blaze_own::AllocFailure) -> PlaceError {
     }
 }
 
+fn padded_code_len(record: &Record<'_>) -> Result<u64, PlaceError> {
+    crate::bundle_archive::padded_len(record.bytes.len()).map(|len| len as u64).ok_or(PlaceError {
+        at: None,
+        what: "padded code size overflow",
+        value: record.size,
+    })
+}
+
 /// Lays out the pool of `record`, a function's: one entry for each distinct thing a fixup
 /// reaches through a word that is not a function's slot word, in the order of the fixups.
 pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<A>, PlaceError> {
@@ -186,7 +194,7 @@ pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<
     let mut pool = Pool {
         entries: blaze_own::Vec::new_in(alloc.clone()),
         indices: blaze_own::Vec::new_in(alloc),
-        len: record.size.next_multiple_of(8),
+        len: padded_code_len(record)?,
     };
     for (ordinal, fixup) in record.fixups.iter().enumerate() {
         let through = fixup.kind.through();
@@ -352,7 +360,7 @@ pub fn place<A: Allocator, O: Bytes>(
     if record.what != What::Code || record.size != record.bytes.len() as u64 {
         return Err(PlaceError { at: None, what: "expected a complete code record", value: record.size });
     }
-    let code_end = record.size.next_multiple_of(8);
+    let code_end = padded_code_len(record)?;
     let pool_start = pool.entries.first().map_or(pool.len, |entry| entry.at);
     let pool_end = pool.entries.last().map_or(code_end, |entry| entry.at + entry.width());
     if pool_start != code_end || pool_end != pool.len {

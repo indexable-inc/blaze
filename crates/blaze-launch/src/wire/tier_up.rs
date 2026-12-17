@@ -225,7 +225,7 @@ impl<'a> TierUpUp<'a> {
                 from.key("entries")?;
                 let entries_at = from.at();
                 let entries = from.bytes()?;
-                if !entries.len().is_multiple_of(HEAT_ENTRY_LEN) || entries.len() > MAX_HEAT_BYTES {
+                if entries.len() % HEAT_ENTRY_LEN != 0 || entries.len() > MAX_HEAT_BYTES {
                     return Err(WireError::Range {
                         at: entries_at,
                         what: "tier-up heat entries must be a bounded multiple of 8 bytes",

@@ -38,6 +38,7 @@
   "conclusions": [
     "Read-list base validation, checked lengths/counts, iterator completeness, and lookup tallies were hardened in H39 (#3920).",
     "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
-    "H218 static audit found no shared publication or process I/O. Relaxed atomic increments and swaps count independent statistics on ARM64. Read-list decoding allocates nothing and consumes at least four bytes per name, including empty names. Public signatures and valid wire bytes are unchanged."
+    "H218 static audit found no shared publication or process I/O. Relaxed atomic increments and swaps count independent statistics on ARM64. Read-list decoding allocates nothing and consumes at least four bytes per name, including empty names. Public signatures and valid wire bytes are unchanged.",
+    "H264 static audit. Reviewed all five source files against origin/main, including ContentId, Hasher, allocator-backed vector operations, the test heap and SplitMix64. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran."
   ]
 }

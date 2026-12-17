@@ -88,6 +88,21 @@
         "crates/blaze-launch/src/wire/cbor.rs",
         "crates/blaze-launch/src/wire/run.rs"
       ]
+    },
+    {
+      "lane": "H264",
+      "severity": "P1",
+      "summary": "Replace eleven Stage-0 calls in page accounting, placement, image layout, unwind validation and wire decoding.",
+      "mechanism": "Count pages by quotient and remainder. Reuse checked eight-byte padding for code pools, compute power-of-two padding for capacity errors and preserve arbitrary image page sizes. Use map_or for optional bounds and remainder checks for whole wire entries.",
+      "files": [
+        "crates/blaze-launch/src/area.rs",
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/place.rs",
+        "crates/blaze-launch/src/record.rs",
+        "crates/blaze-launch/src/wire/run.rs",
+        "crates/blaze-launch/src/wire/tier_up.rs"
+      ]
     }
   ],
   "open": [],
@@ -101,6 +116,7 @@
     "Additive TestCompletion and PanicPayload framing distinguishes normal test return from premature exit(0) and carries bounded UTF-8 panic payloads without scraping stderr (#3966).",
     "Cross-crate seam audit confirmed framing/version alignment with blaze-launcher and blaze-launch-rt with zero remaining P0/P1 issues (#3966).",
     "Miri-grade unsafe audit upgraded crate root to #![forbid(unsafe_code)] and verified all 4 macro FFI sites in wire/run.rs with explicit // SAFETY: invariants (#3987).",
-    "H218 statically checked wire and image bounds, slot publication order and page accounting. Added an undeclared-slot regression test. No build or test execution."
+    "H218 statically checked wire and image bounds, slot publication order and page accounting. Added an undeclared-slot regression test. No build or test execution.",
+    "H264 static review against origin/main found no signature mismatches with blaze-own, blaze-cbor, blaze-leb128, blaze-hex, blaze-blake3 or blaze-sim. Replaced one div_ceil, five next_multiple_of, three is_none_or and two is_multiple_of calls. No requested Stage-0 constructs remain. No builds or tests ran."
   ]
 }

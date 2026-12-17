@@ -79,7 +79,7 @@ impl<A: Allocator> Area<A> {
         if end < self.end || end > self.limit {
             return Err(Error::Config { what: "page counts requested outside the remaining area", value: end });
         }
-        let pages = end.div_ceil(self.page);
+        let pages = end / self.page + u64::from(end % self.page != 0);
         let additional = pages as usize - self.live.len();
         self.live.try_reserve(additional).map_err(|cause| Error::Config {
             what: match cause {

@@ -83,9 +83,12 @@ impl Geometry {
             Arch::Aarch64 => (8, 16),
             Arch::X86_64 => (16, 8),
         };
-        let stubs = (Geometry::SLOTS * 8).next_multiple_of(16);
+        let stubs = Geometry::SLOTS * 8; // An even slot count gives 16-byte alignment.
         let thunks = stubs + Geometry::STUB_HEAD + Geometry::SLOTS * stub;
-        let area = (thunks + Geometry::SLOTS * thunk).next_multiple_of(page.max(1));
+        let end = thunks + Geometry::SLOTS * thunk;
+        let page = page.max(1);
+        // A page larger than end gives exactly page. Otherwise the sum is below 2 * end.
+        let area = end + (page - end % page) % page;
         Geometry { thunks, thunk, area }
     }
 }
@@ -1534,7 +1537,7 @@ impl Image {
         for fix in &self.fixes {
             fix.base.check_index(bases.outside.len(), bases.tls.len())?;
             let len = if fix.data { self.data.len() } else { self.area.len() };
-            if fix.at.checked_add(8).is_none_or(|end| end > len as u64) {
+            if fix.at.checked_add(8).map_or(true, |end| end > len as u64) {
                 return Err(ImageError::FixPastBytes { at: fix.at });
             }
         }
