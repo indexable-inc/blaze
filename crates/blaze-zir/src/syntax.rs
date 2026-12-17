@@ -1,7 +1,110 @@
 //! Source syntax and stable token-place queries shared by ZIR and its consumers.
 
 use blaze_surface::Edition;
+use blaze_own::cap::Vec;
+use crate::scratch::Guarded;
 use parser::{Extensions, SyntaxKind, VerificationEnabled};
+
+pub(crate) fn item_tokens<'t>(
+    words: &'t [u32], fragments: bool, extensions: Extensions, scratch: &'t mut Guarded<'_, Vec<u32>>,
+) -> parser::Tokens<'t> {
+    metatype_tokens(parser::Tokens::new(words, fragments), words, fragments, extensions, false, scratch)
+}
+
+/// The Rust grammar accepts a path, but reserves the spelling `type` for
+/// declarations. Give it an identifier only in metatype positions. Keep the
+/// original words for macro input, diagnostics, spans and token fingerprints.
+/// The parser's scratch input is populated only on the first substitution.
+pub(crate) fn metatype_tokens<'t>(
+    tokens: parser::Tokens<'t>,
+    words: &[u32],
+    fragments: bool,
+    extensions: Extensions,
+    in_comptime: bool,
+    scratch: &'t mut Guarded<'_, Vec<u32>>,
+) -> parser::Tokens<'t> {
+    use SyntaxKind::*;
+    scratch.clear();
+    let mut scope = None;
+    let mut depth = 0usize;
+    let mut opaque = 0usize;
+    let mut prev = EOF;
+    // Every caller supplies the same words as the parser view, with optional EOF padding.
+    let words = words.split_at(words.len().min(tokens.len())).0;
+    for (i, &word) in words.iter().enumerate() {
+        let kind = tokens.kind(i);
+        if kind == L_CURLY && tokens.contextual_kind(i) == LAZY_BODY {
+            // The outline lexer includes the matching close in this token.
+            if opaque == 0 && scope == Some(depth) {
+                scope = None;
+            }
+        } else if matches!(kind, L_PAREN | L_BRACK | L_CURLY)
+            && (opaque != 0 || prev == POUND
+                // A never return type and unary negation also end in a bang.
+                || (prev == BANG && i >= 2 && matches!(tokens.kind(i - 2), IDENT | POUND))
+                || (prev == IDENT && i >= 3 && tokens.kind(i - 2) == BANG
+                    && tokens.contextual_kind(i - 3) == MACRO_RULES_KW))
+        {
+            opaque += 1;
+        } else if opaque != 0 {
+            if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+                opaque -= 1;
+            }
+        } else if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+            depth += 1;
+        } else if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+            depth = depth.saturating_sub(1);
+            // A braced const argument in the header is followed by ',' or '>'.
+            if kind == R_CURLY && scope.is_some_and(|base| depth <= base)
+                && !matches!(tokens.kind(i + 1), COMMA | R_ANGLE)
+            {
+                scope = None;
+            } else if scope.is_some_and(|base| depth < base) {
+                // A parameter qualifier starts inside the function's parentheses.
+                scope = Some(depth);
+            }
+        } else if kind == SEMICOLON && scope == Some(depth) {
+            scope = None;
+        } else if scope.is_none() && kind == IDENT && tokens.contextual_kind(i) == COMPTIME_KW
+            && matches!(tokens.kind(i + 1), FN_KW | IDENT | MUT_KW | UNSAFE_KW | CONST_KW
+                | ASYNC_KW | EXTERN_KW | FINAL_KW | GEN_KW)
+        {
+            // An explicitly qualified item can also be parsed in isolation, without
+            // the enclosing crate's extension set. Do not affect the following item.
+            scope = Some(depth);
+        } else if kind == TYPE_KW && (in_comptime || scope.is_some() || !extensions.is_none()
+            || matches!(parser::token_word(word), Err(parser::WordRefused::Extensions)))
+        {
+            let next = tokens.kind(i + 1);
+            // Leave `type Name = ...`, `type const ...` and associated types alone.
+            let annotation = prev == COLON
+                || (prev == R_ANGLE && i >= 2 && tokens.kind(i - 2) == MINUS);
+            let value = matches!(next, COMMA | R_PAREN | R_BRACK | R_CURLY | SEMICOLON)
+                || (next == COLON && tokens.kind(i + 2) == COLON);
+            if !matches!(next, IDENT | CONST_KW) && (annotation || value) {
+                if scratch.is_empty() {
+                    // Token records omit the parser padding from their public word slice.
+                    with alloc = scratch.alloc() {
+                        scratch.reserve(words.len() + parser::Tokens::PAD);
+                        scratch.extend_from_slice(words);
+                        scratch.extend_from_slice(&[parser::Tokens::EOF_WORD; parser::Tokens::PAD]);
+                    }
+                }
+                let (_, contextual, edition, _, _) = tokens.token(i);
+                // Change just the two kinds, retaining jointness, fragment and extension marks.
+                if let Some(slot) = scratch.get_mut(i) {
+                    *slot ^= parser::word(TYPE_KW, contextual, edition) ^ parser::word(IDENT, IDENT, edition);
+                }
+            }
+        }
+        prev = kind;
+    }
+    if scratch.is_empty() {
+        tokens.with_extensions(extensions)
+    } else {
+        parser::Tokens::new(scratch.as_slice(), fragments).with_extensions(extensions)
+    }
+}
 
 /// Convert a ZIR offset to a slice index without wrapping on narrower targets.
 pub(crate) fn wide(at: u32) -> usize {

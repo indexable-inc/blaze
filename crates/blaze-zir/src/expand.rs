@@ -71,13 +71,13 @@ fn append_metadata(
                 return Err(ParseError::BadExpansion("invalid expansion literal suffix"));
             }
         }
-        file.token_contexts.push(token.ctx.raw());
+        file.token_contexts.try_push(token.ctx.raw()).map_err(ParseError::refused)?;
     }
     for (index, node) in stream.contexts().iter().enumerate() {
         let row = node.record(index).ok_or(ParseError::BadExpansion("invalid expansion context parent"))?;
-        file.hygiene.push(row);
+        file.hygiene.try_push(row).map_err(ParseError::refused)?;
     }
-    file.origin_map.extend_from_iter(expansion.origins.iter().copied().map(Origin::from_token_origin));
+    file.origin_map.try_extend_from_iter(expansion.origins.iter().copied().map(Origin::from_token_origin)).map_err(ParseError::allocation)?;
     Ok(())
 }
 
@@ -101,7 +101,7 @@ fn append_expansion_tokens(
         let source = tokens.get(range.clone()).ok_or_else(invalid_range)?;
         let first = source.first().ok_or_else(invalid_range)?;
         if previous.is_some_and(|kind| !blaze_expand::glued_in_text(kind, first.kind)) {
-            file.strings.push(b' ');
+            file.strings.try_push(b' ').map_err(ParseError::refused)?;
         }
         let spelling_start = file.strings.len();
         let lo = u32::try_from(spelling_start).map_err(ParseError::size_limit)?;
@@ -114,10 +114,16 @@ fn append_expansion_tokens(
             let edition = crate::parser_edition(stream.edition_of(tokens.get(keyword.start).ok_or_else(invalid_range)?.ctx));
             let fragment = (word | word_before(keyword.end)?) & parser::FRAGMENT;
             word = parser::word(K::IDENT, K::IDENT, edition) | fragment;
-            file.strings.extend_from_slice(b"$crate");
+            file.strings.try_extend_from_slice(b"$crate").map_err(ParseError::allocation)?;
         } else {
             for token in source {
-                spell_token(stream, token, &mut |piece| file.strings.extend_from_slice(piece.as_bytes()));
+                let mut written = Ok(());
+                spell_token(stream, token, &mut |piece| {
+                    if written.is_ok() {
+                        written = file.strings.try_extend_from_slice(piece.as_bytes());
+                    }
+                });
+                written.map_err(ParseError::allocation)?;
             }
         }
         let hi = u32::try_from(file.strings.len()).map_err(ParseError::size_limit)?;
@@ -140,14 +146,14 @@ fn append_expansion_tokens(
             // reads the unary minus separately, with the same origin as the number.
             let edition = crate::parser_edition(stream.edition_of(first.ctx));
             let minus = parser::word(K::MINUS, K::EOF, edition) | (word & parser::FRAGMENT);
-            file.raw_tokens.push(minus);
-            file.token_ranges.push(RangeU32 { start: lo, end: start });
-            file.token_inputs.push(input);
+            file.raw_tokens.try_push(minus).map_err(ParseError::refused)?;
+            file.token_ranges.try_push(RangeU32 { start: lo, end: start }).map_err(ParseError::refused)?;
+            file.token_inputs.try_push(input).map_err(ParseError::refused)?;
             word &= !parser::FRAGMENT;
         }
-        file.raw_tokens.push(word);
-        file.token_ranges.push(RangeU32 { start, end: hi });
-        file.token_inputs.push(input);
+        file.raw_tokens.try_push(word).map_err(ParseError::refused)?;
+        file.token_ranges.try_push(RangeU32 { start, end: hi }).map_err(ParseError::refused)?;
+        file.token_inputs.try_push(input).map_err(ParseError::refused)?;
         previous = Some(tokens.get(range.clone()).and_then(|slice| slice.last()).ok_or_else(invalid_range)?.kind);
         end = range.end;
     }
@@ -167,13 +173,14 @@ fn parse_rendered_items(
     file.rendered_expansion = true;
     let lexed = {
         file.source_len = u32::try_from(items.text.len()).map_err(ParseError::size_limit)?;
-        file.strings.extend_from_slice(items.text.as_bytes());
+        file.strings.try_extend_from_slice(items.text.as_bytes()).map_err(ParseError::allocation)?;
         let lexed = match items.columns {
             Some(columns) => {
                 file_items::copy_rendered_tokens(&mut file, items.text, columns, &mut items.scratch.surface)
                     .map_err(|error| {
                         use crate::file_items::TokensRefused;
                         match error {
+                            TokensRefused::Allocation(cause) => ParseError::allocation(cause),
                             TokensRefused::TextTooLong { .. } => ParseError::TooLarge,
                             TokensRefused::Empty { .. } => ParseError::BadExpansion("empty rendered token"),
                             TokensRefused::Overlaps { .. } => ParseError::BadExpansion("overlapping rendered tokens"),
@@ -187,7 +194,7 @@ fn parse_rendered_items(
             }
             None => {
                 let lexed = parser::LexedStr::new(file.edition, items.text);
-                lower::append_lexed_tokens(&mut file, &lexed);
+                lower::append_lexed_tokens(&mut file, &lexed)?;
                 Some(lexed)
             }
         };
@@ -195,7 +202,7 @@ fn parse_rendered_items(
         lexed
     };
     lower::lower_tokens_in::<SideBySide, ByTokens>(
-        LinearGuard::dismiss(file), parser::TopEntryPoint::SourceFile, true, true, lexed.as_ref(), items.scratch,
+        LinearGuard::dismiss(file), parser::TopEntryPoint::SourceFile, true, true, lexed.as_ref(), false, items.scratch,
     )
 }
 
@@ -239,7 +246,7 @@ fn map_rendered_inputs(
         let folded_root = stream.dollar_crate_len(index(last_token)?) == Some(2)
             && places.get(last + 1).map_or(true, |&(_, _, token)| token != next_token);
         let end = next_token.checked_add(u32::from(folded_root)).ok_or(ParseError::TooLarge)?;
-        file.token_inputs.push(RangeU32 { start, end });
+        file.token_inputs.try_push(RangeU32 { start, end }).map_err(ParseError::refused)?;
 
         // Match ZirView::token_context even for a lifetime or folded `$crate`.
         // Both the renderer and the source lexer can have used the call's edition.
@@ -300,7 +307,7 @@ using alloc: Alloc<'_> {
         {
             return Err(invalid());
         }
-        file.holes.push(Hole::new(u32::try_from(word).map_err(ParseError::size_limit)?, hole.of));
+        file.holes.try_push(Hole::new(u32::try_from(word).map_err(ParseError::size_limit)?, hole.of)).map_err(ParseError::refused)?;
     }
     if file.token_inputs.len() == file.origin_map.len()
         && file.token_inputs.iter().enumerate().all(|(word, range)| {

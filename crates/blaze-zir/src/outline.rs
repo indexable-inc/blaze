@@ -605,11 +605,12 @@ impl OutlineScratch<'_> {
         let mut file = LinearGuard::new(ZirFile::empty(edition, extensions), |file: ZirFile| file.drop_with(alloc));
         file.verification = detect_verification_enabled(text);
         file.source_len = source_len;
-        file.strings.extend_from_slice(text.as_bytes());
-        file.raw_tokens.extend_from_slice(words);
-        file.token_ranges.extend_from_slice(ranges);
+        let allocation = |cause| TokensRefused::Parse(ParseError::allocation(cause));
+        file.strings.try_extend_from_slice(text.as_bytes()).map_err(allocation)?;
+        file.raw_tokens.try_extend_from_slice(words).map_err(allocation)?;
+        file.token_ranges.try_extend_from_slice(ranges).map_err(allocation)?;
         crate::lower::lower_tokens_in::<SideBySide, ByTokens>(
-            LinearGuard::dismiss(file), TopEntryPoint::SourceFile, true, true, None, self,
+            LinearGuard::dismiss(file), TopEntryPoint::SourceFile, true, true, None, false, self,
         ).map_err(TokensRefused::Parse)
     }
 }

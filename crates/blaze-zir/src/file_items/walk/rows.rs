@@ -78,6 +78,8 @@ struct Frame {
 /// `outline_tokens`): the token, counted from 0, and the rule it breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokensRefused {
+    /// Storage for the token words or their source ranges could not grow.
+    Allocation(blaze_own::AllocFailure),
     /// A token holds no byte: `end` is not after `start`.
     Empty { token: u32, start: u32, end: u32 },
     /// A token starts before the one given before it ends: tokens are given in the order of
@@ -99,6 +101,7 @@ pub enum TokensRefused {
 impl core::fmt::Display for TokensRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
+            TokensRefused::Allocation(cause) => write!(f, "allocating token columns: {cause}"),
             TokensRefused::Empty { token, start, end } => {
                 write!(f, "token {token} is bytes {start}..{end} of its text: a token holds at least one byte")
             }
@@ -221,8 +224,8 @@ impl<'a> TokenColumns<'a> {
             return Err(TokensRefused::NotAToken { token, syntax: u16::from(kind) });
         }
         with alloc = self.words.alloc() {
-            self.words.reserve(1);
-            self.ranges.reserve(1);
+            self.words.try_reserve(1).map_err(TokensRefused::Allocation)?;
+            self.ranges.try_reserve(1).map_err(TokensRefused::Allocation)?;
             self.words.push(word);
             self.ranges.push(RangeU32 { start, end });
         }
@@ -350,8 +353,8 @@ impl<'a> TokenColumns<'a> {
             }
             // Commit the expansion as one unit even if growing either column fails.
             with alloc = self.words.alloc() {
-                self.words.reserve(2);
-                self.ranges.reserve(2);
+                self.words.try_reserve(2).map_err(TokensRefused::Allocation)?;
+                self.ranges.try_reserve(2).map_err(TokensRefused::Allocation)?;
             }
             self.push(parser::word(DOLLAR, EOF, ed), start, dollar_end)?;
             self.push(parser::word(CRATE_KW, EOF, ed), dollar_end, end)
@@ -429,6 +432,9 @@ impl<'a> Columns<'a> {
         let Ok(len) = u32::try_from(text.len()) else {
             return Err(TokensRefused::TextTooLong { len: text.len() });
         };
+        with alloc = words.alloc() {
+            words.try_reserve(tokens.len().saturating_add(Tokens::PAD)).map_err(TokensRefused::Allocation)?;
+        }
         let mut joiner = Joiner::new();
         let mut before = 0;
         for (at, (&word, &RangeU32 { start, end })) in tokens.words.iter().zip(tokens.ranges.iter()).enumerate() {
@@ -460,8 +466,8 @@ pub(crate) fn copy_rendered_tokens(
 ) -> Result<(), TokensRefused> using alloc: Alloc<'_> {
     let columns = &mut scratch.working.columns;
     columns.mark(text, tokens)?;
-    file.raw_tokens.reserve(tokens.len());
-    file.token_ranges.reserve(tokens.len());
+    file.raw_tokens.try_reserve(tokens.len()).map_err(TokensRefused::Allocation)?;
+    file.token_ranges.try_reserve(tokens.len()).map_err(TokensRefused::Allocation)?;
     if let Some(words) = columns.words.get(..tokens.len()) {
         file.raw_tokens.extend_from_slice(words);
     } else {
@@ -668,10 +674,13 @@ fn sink_rows<'a, R>(
     } else {
         (&[Tokens::EOF_WORD; Tokens::PAD], &[])
     };
-    let tokens = Tokens::new(words, fragments).with_extensions(out.extensions)
-        .with_verification(out.verification);
+    let mut adapted = crate::scratch::vector::<u32>(out.errors.alloc());
+    let raw = Tokens::new(words, fragments);
+    let tokens = crate::syntax::metatype_tokens(
+        raw, words, fragments, out.extensions, false, &mut adapted,
+    ).with_verification(out.verification);
     stacks.clear();
-    let rows = Rows { failed: !valid, text, words, tokens, ranges, fragments, scan: Scan::new(), scanned: 0, s: stacks, out };
+    let rows = Rows { failed: !valid, text, words, raw, tokens, ranges, fragments, scan: Scan::new(), scanned: 0, s: stacks, out };
     let (result, mut rows) = drive(tokens, rows);
     if rows.failed || !rows.s.frames.is_empty() {
         rows.out.items.clear();
@@ -845,9 +854,10 @@ struct Facts {
 struct Rows<'t, 'o, 'a> {
     failed: bool,
     text: &'t str,
-    /// The token columns ([`Columns`]): the words with their pad, the same as `tokens`, and
+    /// The token columns ([`Columns`]): the words with their pad, the same as `raw`, and
     /// each token's start and end in `text`.
     words: &'t [u32],
+    raw: Tokens<'t>,
     tokens: Tokens<'t>,
     ranges: &'t [RangeU32],
     fragments: bool,
@@ -1446,6 +1456,16 @@ impl Sink for Rows<'_, '_, '_> {
             with alloc = body.alloc() {
                 body.extend_from_slice(span);
                 body.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+            }
+            // The isolated block no longer has its enclosing comptime signature.
+            // Replay the file parser's exact kind changes, preserving word marks.
+            for (index, word) in (from..wide(end)).zip(body.iter_mut()) {
+                let original = self.raw.kind(index);
+                if self.tokens.kind(index) != original {
+                    let (kind, contextual, edition, _, _) = self.tokens.token(index);
+                    *word ^= parser::word(original, self.raw.contextual_kind(index), edition)
+                        ^ parser::word(kind, contextual, edition);
+                }
             }
             let tokens = Tokens::new(body, self.fragments).with_extensions(self.out.extensions)
                 .with_verification(self.out.verification);

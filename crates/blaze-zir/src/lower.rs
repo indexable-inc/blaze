@@ -127,16 +127,18 @@ pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
     file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
     // The string pool begins with the original source. Every token range points into it:
     // macros retain exact source spelling while normalized hashes read lexemes only.
-    append_lexed_tokens(&mut file, &lexed);
-    lower_tokens_in::<C, F>(LinearGuard::dismiss(file), entry, outline, recover, Some(&lexed), scratch)
+    append_lexed_tokens(&mut file, &lexed)?;
+    lower_tokens_in::<C, F>(LinearGuard::dismiss(file), entry, outline, recover, Some(&lexed), false, scratch)
 }
 
-pub(crate) fn append_lexed_tokens(file: &mut ZirFile, lexed: &LexedStr<'_>) using alloc: Alloc<'_> {
+pub(crate) fn append_lexed_tokens(
+    file: &mut ZirFile, lexed: &LexedStr<'_>,
+) -> Result<(), ParseError> using alloc: Alloc<'_> {
     // Upper bound on non-trivia tokens (+ 4 EOF pad words for parsing): avoids interleaved
     // bump-arena doubling reallocations on `raw_tokens` and `token_ranges`.
     let est = lexed.len();
-    file.raw_tokens.reserve(est.saturating_add(Tokens::PAD));
-    file.token_ranges.reserve(est);
+    file.raw_tokens.try_reserve(est.saturating_add(Tokens::PAD)).map_err(ParseError::allocation)?;
+    file.token_ranges.try_reserve(est).map_err(ParseError::allocation)?;
     lexed.each_input_token(file.edition, &mut parser::Joiner::new(), |word, range, joint| {
         // LexedStr guarantees every endpoint fits in its u32 source coordinate space.
         let (Ok(start), Ok(end)) = (u32::try_from(range.start), u32::try_from(range.end)) else {
@@ -151,20 +153,22 @@ pub(crate) fn append_lexed_tokens(file: &mut ZirFile, lexed: &LexedStr<'_>) usin
         file.raw_tokens.push(word);
         file.token_ranges.push(RangeU32 { start, end });
     });
+    Ok(())
 }
 
 /// Lower a slab holding spellings and parser words, before any parser events are consumed.
 pub(crate) fn lower_tokens(
-    #[blaze::consumes] file: ZirFile, entry: TopEntryPoint, outline: bool,
+    #[blaze::consumes] file: ZirFile, entry: TopEntryPoint, in_comptime: bool,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
     lower_tokens_in::<SideBySide, ByTokens>(
-        file, entry, outline, entry == TopEntryPoint::MacroItems, None, &mut OutlineScratch::new_in(alloc),
+        file, entry, false, entry == TopEntryPoint::MacroItems, None, in_comptime, &mut OutlineScratch::new_in(alloc),
     )
 }
 
 pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     #[blaze::consumes] file: ZirFile, entry: TopEntryPoint, outline: bool, recover: bool,
     lexed: Option<&LexedStr<'_>>,
+    in_comptime: bool,
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
     let mut owner = LinearGuard::new(file, move |f: ZirFile| f.drop_with(alloc));
@@ -196,7 +200,11 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     let mut lines: Result<(), ParseError> = Ok(());
     for_each_newline(source, |newline| {
         match offset(newline.saturating_add(1)) {
-            Ok(start) => line_starts.push(start),
+            Ok(start) => {
+                if lines.is_ok() {
+                    lines = line_starts.try_push(start).map_err(ParseError::refused);
+                }
+            }
             Err(err) => lines = Err(err),
         }
     });
@@ -205,7 +213,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         at.checked_add(count).filter(|&end| end <= token_limit)
             .ok_or(ParseError::BadExpansion("parser event exceeds token stream"))
     };
-    file.raw_tokens.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+    file.raw_tokens.try_extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]).map_err(ParseError::allocation)?;
     let (output, surface) = if matches!(entry, TopEntryPoint::SourceFile | TopEntryPoint::MacroItems) {
         let bodies = if outline { crate::Bodies::Skipped } else { crate::Bodies::Parsed };
         let (output, surface) = crate::file_items::project::<C, F>(file, entry, bodies, lexed, &mut scratch.surface);
@@ -214,8 +222,11 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         // A direct expansion is one parser stream. A block sliced out of a source
         // or rendered item keeps the fragment boundaries of its enclosing parse.
         let fragments = file.rendered_expansion || file.token_contexts.is_empty();
-        let tokens = Tokens::new(&file.raw_tokens, fragments).with_extensions(file.extensions)
-            .with_verification(file.verification);
+        let mut adapted = crate::scratch::vector::<u32>(scratch.spans.alloc());
+        let tokens = crate::syntax::metatype_tokens(
+            Tokens::new(&file.raw_tokens, fragments), &file.raw_tokens, fragments,
+            file.extensions, in_comptime, &mut adapted,
+        ).with_verification(file.verification);
         let output = if outline { entry.parse_outline(tokens) } else { entry.parse(tokens) };
         (output, None)
     };
@@ -255,7 +266,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     let root_exit = matches!(event, Step::Exit) && stack.last().is_some_and(|frame| frame.inst != NONE);
                     if !root_exit {
                         with alloc = scratch_alloc {
-                            OpaqueEvent::push(opaque_events, event, file.raw_tokens.get(wide(at)).copied());
+                            OpaqueEvent::push(opaque_events, event, file.raw_tokens.get(wide(at)).copied()).map_err(ParseError::allocation)?;
                         }
                     }
                 }
@@ -360,6 +371,10 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                                     | K::IMPL | K::EXTERN_BLOCK | K::STATIC)
                             {
                                 flags::UNSAFE
+                            } else if kind == K::COMPTIME_KW && matches!(frame.kind, K::FN | K::PARAM) {
+                                flags::COMPTIME
+                            } else if kind == K::PURE_KW && frame.kind == K::FN {
+                                flags::PURE
                             } else if kind == K::CONST_KW
                                 && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST)
                             {
@@ -395,13 +410,13 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         // an opaque root. The machine skips that value as a unit.
                         if record_opaque {
                             with alloc = scratch_alloc {
-                                OpaqueEvent::push(opaque_events, &Step::Enter { kind }, None);
+                                OpaqueEvent::push(opaque_events, &Step::Enter { kind }, None).map_err(ParseError::allocation)?;
                                 for t in at..end {
                                     let raw = *file.raw_tokens.get(wide(t)).ok_or(INVALID_ROW)?;
                                     let token = Step::Token { kind: parser::word_kind(raw), n_input_tokens: 1 };
-                                    OpaqueEvent::push(opaque_events, &token, Some(raw));
+                                    OpaqueEvent::push(opaque_events, &token, Some(raw)).map_err(ParseError::allocation)?;
                                 }
-                                OpaqueEvent::push(opaque_events, &Step::Exit, None);
+                                OpaqueEvent::push(opaque_events, &Step::Exit, None).map_err(ParseError::allocation)?;
                             }
                         }
                         at = end;
@@ -419,8 +434,11 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         let kind = parser::word_kind(*file.raw_tokens.get(wide(t)).ok_or(INVALID_ROW)?);
                         // Derive conservative outline flags from the same raw token.
                         if current_item != NONE {
-                            if matches!(kind, K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW
-                                | K::MOD_KW | K::TRAIT_KW | K::CONST_KW | K::STATIC_KW | K::TYPE_KW)
+                            // A metatype path or tail value starts no local declaration.
+                            let alias = kind == K::TYPE_KW && file.raw_tokens.get(wide(t + 1))
+                                .is_some_and(|&next| matches!(parser::word_kind(next), K::IDENT | K::CONST_KW));
+                            if alias || matches!(kind, K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW
+                                | K::MOD_KW | K::TRAIT_KW | K::CONST_KW | K::STATIC_KW)
                             {
                                 lazy_flags |= item_flags::HAS_INNER_ITEMS;
                             } else if kind == K::BANG {
@@ -466,7 +484,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
             return Err(ParseError::BadExpansion("parser did not consume the complete token stream"));
         }
         let tree = topology.finish().map_err(ParseError::topology)?;
-        file.item_bp_bytes.extend_from_slice(tree.as_bytes());
+        file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
     }
     // Rendered expansions hand the projected rows from this scratch directly to their
     // consumer. Persisting a second copy of those same rows would do no work for that path.
@@ -511,11 +529,15 @@ fn push_inst(file: &mut ZirFile, spans: &mut Guarded<'_, Vec<ItemSpan>>, tag: Zi
     data: u64, tokens: RangeU32, item: u32) -> Result<u32, ParseError> using alloc: Alloc<'_> {
     let inst = offset(file.tags.len())?;
     if inst == NONE { return Err(ParseError::TooLarge); }
-    file.tags.push(tag.byte()); file.flags.push(flag); file.data.push(data);
-    file.inst_tokens.push(tokens); file.inst_item.push(item);
+    file.tags.try_push(tag.byte()).map_err(ParseError::refused)?;
+    file.flags.try_push(flag).map_err(ParseError::refused)?;
+    file.data.try_push(data).map_err(ParseError::refused)?;
+    file.inst_tokens.try_push(tokens).map_err(ParseError::refused)?;
+    file.inst_item.try_push(item).map_err(ParseError::refused)?;
     with alloc = spans.alloc() {
-        spans.push(ItemSpan { lo: token_start(file, tokens.start),
-            hi: if tokens.is_empty() { token_start(file, tokens.start) } else { token_end(file, tokens.end) } });
+        spans.try_push(ItemSpan { lo: token_start(file, tokens.start),
+            hi: if tokens.is_empty() { token_start(file, tokens.start) } else { token_end(file, tokens.end) } })
+            .map_err(ParseError::refused)?;
     }
     Ok(inst)
 }
@@ -544,6 +566,7 @@ fn add_item(file: &mut ZirFile, kind: ItemKind, parent: u32, token: u32) -> Resu
     let name = offset(file.extra.len())?;
     name.checked_add(2).ok_or(ParseError::TooLarge)?;
     // item_name is an index of an offset+length pair in the shared extra pool.
+    reserve_items(file, 1)?;
     file.extra.extend_from_slice(&[0, 0]);
     file.item_kind.push(kind.byte()); file.item_flags.push(0); file.item_parent.push(parent);
     file.item_metadata.push(ItemMetadata::default());
@@ -666,8 +689,9 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
             MacroPlace::Pattern => 3, MacroPlace::Type => 4, MacroPlace::Attribute => 5,
             MacroPlace::Derive => 6,
         };
-        file.extra.extend_from_slice(&[frame.inst, place, delim, input.start, input.len(), ctx]);
-        file.extra.extend_from_slice(opaque_events);
+        file.extra.try_extend_from_slice(&[frame.inst, place, delim, input.start, input.len(), ctx])
+            .map_err(ParseError::allocation)?;
+        file.extra.try_extend_from_slice(opaque_events).map_err(ParseError::allocation)?;
         *file.data.get_mut(i).ok_or(INVALID_ROW)? = u64::from(extra) | (u64::from(event_count) << 32);
     } else {
         // A structural row packs exact syntax kind and its subtree's instruction count.
@@ -702,8 +726,9 @@ fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) -> Result<(), ParseError
             ]);
         } else {
             file.inst_span_delta.extend_from_slice(&[u16::MAX, u16::MAX]);
-            file.span_overflow_inst.push(offset(i)?);
-            file.span_overflow.push(ItemSpan { lo, hi: lo.checked_add(len).ok_or(ParseError::TooLarge)? });
+            file.span_overflow_inst.try_push(offset(i)?).map_err(ParseError::refused)?;
+            file.span_overflow.try_push(ItemSpan { lo, hi: lo.checked_add(len).ok_or(ParseError::TooLarge)? })
+                .map_err(ParseError::refused)?;
         }
     }
     Ok(())

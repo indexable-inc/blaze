@@ -1046,6 +1046,10 @@ impl<C: ExpandCx> ExpandCx for BodyCx<'_, '_, '_, C> {
         self.cfg.borrow().cfg_version_enabled()
     }
 
+    fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
+        self.host.blaze_edition()
+    }
+
     fn include(&self, path: &str, how: blaze_expand::IncludeAs) -> Result<blaze_expand::Included<'_>, blaze_expand::HostError> {
         self.host.include(path, how)
     }

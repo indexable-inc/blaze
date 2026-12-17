@@ -121,7 +121,13 @@ fn lower_type<'a, 't>(
     if (0..lexed.len()).all(|i| lexed.kind(i).is_trivia()) {
         return Err(TypeTextRefused::Empty);
     }
-    let input = lexed.to_input(pe);
+    let mut input = lexed.to_input(pe);
+    // A standalone metatype has no surrounding function or extension marks.
+    // Keep the ordinary parser's trailing-token and error handling for other inputs.
+    if input.tokens().len() == 1 && input.tokens().kind(0) == SyntaxKind::TYPE_KW {
+        input.clear();
+        input.push_ident(SyntaxKind::IDENT, pe);
+    }
     let output = parser::TopEntryPoint::Type.parse(input.tokens().with_verification(super::verification(text, cfg)));
     // The entry wraps a type with tokens after it in one `ERROR` node; a token directly in
     // that node is the first after the type. An error step names the token it stands before.

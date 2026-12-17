@@ -266,8 +266,10 @@ fn run_events<'s>(
                 if request.fragment == blaze_expand::Fragment::Expr && out.non_local {
                     strip_trailing_expr_semis(&mut out.words.parser, &mut ranges);
                 }
-                let tokens = parser::Tokens::new(&out.words.parser.words, true)
-                    .with_verification(m.verification());
+                let mut adapted = crate::scratch::vector::<u32>(scratch);
+                let tokens = crate::syntax::item_tokens(
+                    &out.words.parser.words, true, parser::Extensions::NONE, &mut adapted,
+                ).with_verification(m.verification());
                 let output = request.fragment.entry().parse(tokens);
                 let Ok(end) = u32::try_from(m.text().len()) else {
                     m.parse_error();
@@ -611,9 +613,12 @@ impl<'z> ZirFeed<'z, '_> {
                         words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
                         words
                     };
-                    let input = Tokens::new(&words, true)
-                        .with_extensions(self.zir.extensions)
-                        .with_verification(m.verification());
+                    let mut adapted = crate::scratch::vector::<u32>(scratch);
+                    let comptime = self.zir.extensions.is_none()
+                        && crate::fingerprint::has_comptime_qualifier(self.zir, usize::try_from(self.item).ok()?);
+                    let input = crate::syntax::metatype_tokens(
+                        Tokens::new(&words, true), &words, true, self.zir.extensions, comptime, &mut adapted,
+                    ).with_verification(m.verification());
                     let output = Reparser::for_node(kind, None, None)?.parse(input);
                     self.replay = Some(Replay::Lazy { output, at: 0, tokens: Toks::Zir(tokens) });
                 }

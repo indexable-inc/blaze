@@ -369,7 +369,7 @@ struct Skip {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lead {
     None,
-    /// `unsafe`, `default`, `async`, `auto`, `safe`: an item only if an item keyword follows.
+    /// A modifier such as `unsafe` or `comptime`: an item only if an item keyword follows.
     Qualifier,
     /// `extern`, then perhaps an ABI string: `crate`, `fn`, or a block.
     Extern,
@@ -413,7 +413,8 @@ fn item_word(word: &str) -> Option<NestedKind> {
 
 fn lead_word(word: &str) -> Lead {
     match word {
-        "unsafe" | "default" | "async" | "gen" | "auto" | "safe" => Lead::Qualifier,
+        "unsafe" | "default" | "async" | "gen" | "auto" | "safe"
+        | "comptime" | "pure" | "spec" | "proof" => Lead::Qualifier,
         "extern" => Lead::Extern,
         "const" => Lead::Const,
         "static" => Lead::Static,
@@ -3274,6 +3275,14 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     lead = Lead::None;
                     continue;
                 }
+                // A contextual modifier after `const` may also be the constant's name.
+                // Only another word can continue a modifier sequence towards `fn`.
+                if lead == Lead::Const && word.is_some_and(|w| lead_word(w) == Lead::Qualifier) {
+                    let mut peek = at;
+                    if matches!(next_non_trivia(text, &mut peek), Some((TokenKind::Ident, ..))) {
+                        lead = Lead::Qualifier;
+                    }
+                }
                 // What `word` makes of the statement: an item, more keywords, or neither.
                 let item = match (lead, word) {
                     (Lead::Union, Some(_) | None) => Some(NestedKind::Union),
@@ -3283,10 +3292,18 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     (Lead::Const, Some("fn")) => Some(NestedKind::Fn),
                     (Lead::Const, Some("trait")) => Some(NestedKind::Trait),
                     (Lead::Const, Some("impl")) => Some(NestedKind::Impl),
-                    (Lead::Const, Some("unsafe" | "async" | "extern" | "safe" | "auto")) => None,
+                    (Lead::Const, Some("extern")) => None,
                     (Lead::Const, Some(_) | None) => Some(NestedKind::Const),
                     (Lead::Extern, Some("crate")) => Some(NestedKind::ExternCrate),
                     (Lead::None, Some("pub")) => None,
+                    (Lead::None, Some("type")) => {
+                        // A local alias requires a name. A metatype expression such
+                        // as `type::struct_from(...)` must not consume the next item.
+                        let mut peek = at;
+                        matches!(next_non_trivia(text, &mut peek),
+                            Some((TokenKind::Ident | TokenKind::RawIdent, ..)))
+                            .then_some(NestedKind::TypeAlias)
+                    }
                     (Lead::None | Lead::Qualifier | Lead::Extern, name) => name.and_then(item_word),
                 };
                 if let Some(kind) = item {
@@ -3312,7 +3329,6 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         stmt_start = Some(begin);
                         continue;
                     }
-                    (Lead::Const, Some("unsafe" | "async" | "safe" | "auto")) => Lead::Const,
                     (Lead::Const, Some("extern")) => Lead::Extern,
                     (Lead::None | Lead::Qualifier, name) => name.map_or(Lead::None, lead_word),
                     (
@@ -5103,6 +5119,36 @@ mod tests {
     }
 
     #[test]
+    fn nested_comptime_functions_keep_their_modifiers() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn outer() {
+            #[inline] pub comptime fn Id(T: type) -> type { T }
+            const comptime /* gap */ fn Other(U: type) -> type { U }
+            type::struct_from(.{ value: T });
+            const comptime: usize = 0;
+            const safe: usize = 1;
+            const auto: usize = 2;
+            type Alias = usize;
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        let mut items = out.items.iter().map(|item| (item.kind, item.range.of(text)));
+        assert_eq!(
+            items.next(),
+            Some((super::NestedKind::Fn, "#[inline] pub comptime fn Id(T: type) -> type { T }"))
+        );
+        assert_eq!(
+            items.next(),
+            Some((super::NestedKind::Fn, "const comptime /* gap */ fn Other(U: type) -> type { U }"))
+        );
+        assert_eq!(items.next(), Some((super::NestedKind::Const, "const comptime: usize = 0;")));
+        assert_eq!(items.next(), Some((super::NestedKind::Const, "const safe: usize = 1;")));
+        assert_eq!(items.next(), Some((super::NestedKind::Const, "const auto: usize = 2;")));
+        assert_eq!(items.next(), Some((super::NestedKind::TypeAlias, "type Alias = usize;")));
+        assert_eq!(items.next(), None);
+    }
+
+    #[test]
     fn braced_type_macros_belong_to_the_item_header() {
         let heap = blaze_own::testing::heap();
         let text = "fn f() {
@@ -5406,21 +5452,20 @@ mod tests {
             let e = usize::try_from(r.end).unwrap_or(usize::MAX);
             text.get(s..e).unwrap_or("")
         };
-        let items: std::vec::Vec<_> = nested
-            .items
-            .iter()
-            .map(|it| (it.kind, slice_of(it.range)))
-            .collect();
+        let items = &nested.items;
+        let contains = |kind: super::NestedKind, name: &str| {
+            items.iter().any(|it| it.kind == kind && slice_of(it.range).contains(name))
+        };
         assert!(
-            items.iter().any(|(k, s)| *k == super::NestedKind::Const && s.contains("INNER_A")),
+            contains(super::NestedKind::Const, "INNER_A"),
             "const inside `with alloc = alloc {{ .. }}` must be scanned, got: {items:?}"
         );
         assert!(
-            items.iter().any(|(k, s)| *k == super::NestedKind::Struct && s.contains("LocalS")),
+            contains(super::NestedKind::Struct, "LocalS"),
             "struct inside `with alloc = alloc {{ .. }}` must be scanned, got: {items:?}"
         );
         assert!(
-            items.iter().any(|(k, s)| *k == super::NestedKind::Use && s.contains("size_of")),
+            contains(super::NestedKind::Use, "size_of"),
             "use inside `guard(with mut alloc = alloc {{ .. }}, alloc)` must be scanned, got: {items:?}"
         );
 

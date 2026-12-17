@@ -42,6 +42,7 @@
     "H299 static review passed all six safe-by-default rules. COFF table walks are bounded by verified byte ranges and relocation writes use checked fields. All four wildcard arms reject unknown integer codes. Production uses core only and forbids unsafe code. No source changes, compilation or tests.",
     "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. All six occurrences are in comments. No source changes, compilation or tests.",
     "H344 static audit. Reused checked offsets and handled relocation narrowing explicitly with the existing field-specific errors. Section-number validation propagates errors directly. Production remains allocation-free. No compilation or tests.",
-    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests."
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests.",
+    "H412 static audit. Object, import and archive readers borrow input. Relocations use checked fields and return CoffError. Only test fixtures use vectors, already blaze_own::cap::Vec. No reachable production panic sites found. No API changes or caller-blocked migrations. No builds or tests."
   ]
 }
