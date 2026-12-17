@@ -8,8 +8,7 @@
 //! - Token-budget truncation & lossless `blaze-tab` round-trip/formatting
 //! - Incremental BLAKE3 cache reuse & deterministic `blaze-cbor` round-trip + schema version refusal
 
-use blaze_own::Alloc;
-use blaze_tool_rt::guarded::guard;
+use blaze_own::{Alloc, DropWith};
 
 use crate::{
     AREA_KB_BUDGET_TOKENS, AREA_KB_MAX_ENTRIES, AreaOpts, CacheError, CrateSnapshot, CrateStatus, CtxIndex,
@@ -243,10 +242,10 @@ fn tokenizer_splits_identifiers_camel_snake_kebab_and_paths() {
     ];
     assert!(toks.as_slice().iter().map(Text::as_str).eq(expected));
 
-    let tris = with alloc = a { guard(extract_trigrams(toks.as_slice()), a) };
-    assert!(tris.0.contains(b"ref"));
-    assert!(tris.0.contains(b"ser"));
-    assert!(tris.0.contains(b"bla"));
+    let tris = with alloc = a { extract_trigrams(toks.as_slice()) };
+    let found = [b"ref", b"ser", b"bla"].map(|tri| tris.contains(tri));
+    tris.drop_with(a);
+    assert_eq!(found, [true; 3]);
 }
 
 #[test]
@@ -811,8 +810,10 @@ fn unicode_queries_and_close_dense_scores_survive_cache_round_trip() {
     let parts = tokenize("數據庫", a);
     assert_eq!(parts[0].as_str(), "数据");
     with alloc = a {
-        let tris = guard(extract_trigrams(parts.as_slice()), a);
-        assert!(tris.0.is_empty());
+        let tris = extract_trigrams(parts.as_slice());
+        let empty = tris.is_empty();
+        tris.drop_with(a);
+        assert!(empty);
     }
 
     let mut opts = QueryOpts::new("", 2000);
@@ -920,8 +921,10 @@ pub fn match_value() {
         assert!(ok(search(&index, &QueryOpts::new(query, 1024), a)).hits.is_empty());
     }
     assert!(matches!(search(&index, &QueryOpts::new("", 1024), a), Err(SearchError::EmptyQuery)));
-    let empty = with alloc = a { guard(extract_trigrams(&[]), a) };
-    assert!(empty.0.is_empty());
+    let tris = with alloc = a { extract_trigrams(&[]) };
+    let empty = tris.is_empty();
+    tris.drop_with(a);
+    assert!(empty);
 }
 
 #[test]

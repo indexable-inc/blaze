@@ -7,6 +7,20 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove 21 direct LinearGuard constructions and 13 crate::scoped calls.",
+      "mechanism": "Grow maps inside the guarded Canon and keep temporary buffers guarded across string growth and nested calls. LinearGuard references went from 109 to 79, constructors from 83 to 62 and crate::scoped calls from 101 to 88. Static review only.",
+      "files": [
+        "crates/blaze-c/src/canon.rs",
+        "crates/blaze-c/src/front/aro/pp.rs",
+        "crates/blaze-c/src/front/aro/source.rs",
+        "crates/blaze-c/src/front/aro/tests.rs",
+        "crates/blaze-c/src/render.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H546",
       "severity": "P2",
       "summary": "Compact the C grammar, lexer, AST checkpoints and preprocessing state.",

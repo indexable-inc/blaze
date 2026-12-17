@@ -726,6 +726,7 @@ fn put_coord(out: &mut Bytes<'_, '_>, v: f64) {
 mod tests {
     use super::{BlueprintOpts, BlueprintUnit, Limits, blueprint};
     use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check};
+    use blaze_own::DropWith;
     use crate::tests::heap;
 
     #[test]
@@ -765,6 +766,10 @@ mod tests {
                 Err(err) => panic!("tetrahedron blueprint failed: {err:?}"),
             }
         };
-        assert_eq!(crate::guard(draw(4), heap()).as_slice(), crate::guard(draw(5), heap()).as_slice());
+        let base = crate::guard(draw(4), heap());
+        let extra = draw(5);
+        let identical = base.as_slice() == extra.as_slice();
+        extra.drop_with(heap());
+        assert!(identical, "unused vertex changed the blueprint");
     }
 }

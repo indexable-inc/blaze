@@ -574,18 +574,11 @@ impl<'id> CodeDb<'id> {
         }
         callees.as_mut_slice().sort_unstable();
 
-        let mut callee_specs =
-            LinearGuard::new(CompactVec::new(), move |v: CompactVec<SpecDigest>| {
-                v.drop_with(*alloc.alloc());
-            });
-
-        for &(_, digest) in callees.as_slice() {
-            with alloc = *alloc.alloc() { callee_specs.try_push(digest) }
-                .map_err(|_| CodeDbError::AllocFailure)?;
-        }
-
-        let key = ProofKey::derive(
-            record.body_digest, record.spec_digest, callee_specs.as_slice(), unfolded_specs,
+        let key = ProofKey::derive_from_callees(
+            record.body_digest,
+            record.spec_digest,
+            callees.as_slice().iter().map(|(_, digest)| digest),
+            unfolded_specs,
         );
         let idx = usize::try_from(item_id.0).map_err(|_| CodeDbError::UncheckedProof)?;
         let slot = self.current_keys.as_slice().get(idx).ok_or(CodeDbError::UncheckedProof)?;

@@ -657,8 +657,7 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
     let mut rows = with alloc = scratch {
         LinearGuard::new(cap::Vec::with_capacity(initial), move |v| v.drop_with(scratch))
     };
-    for (i, (input, node)) in inputs.iter().zip(nodes.iter()).enumerate() {
-        let Ok(task_idx) = u32::try_from(i) else { return invalid() };
+    for (task_idx, (input, node)) in (0..count).zip(inputs.iter().zip(nodes.iter())) {
         let Some(root) = inputs.get(node.root_idx.widen_to::<usize>()) else { return invalid() };
         let row = CausalRow {
             task_idx,

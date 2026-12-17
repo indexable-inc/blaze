@@ -115,7 +115,6 @@ fn ensure_avatar_index() -> &'static Mutex<HashMap<String, AvatarIndexEntry>> {
             if let Ok(raw) = crate::prompt::read_text_limited(dir.join("index.tsv"), MAX_AVATAR_INDEX_BYTES) {
                 let alloc = Alloc::global();
                 let rows = with alloc = alloc { parse_avatar_index_in(&raw) };
-                let rows = LinearGuard::new(rows, |v| v.drop_with_alloc_elems(alloc));
                 for row in rows.as_slice().iter().take(MAX_AVATAR_ENTRIES) {
                     map.insert(
                         row.email_key.as_str().to_owned(),
@@ -126,6 +125,7 @@ fn ensure_avatar_index() -> &'static Mutex<HashMap<String, AvatarIndexEntry>> {
                         },
                     );
                 }
+                rows.drop_with_alloc_elems(alloc);
             }
         }
         Mutex::new(map)
@@ -283,7 +283,6 @@ fn run_dir_commit_scan(dir: &Path) {
     let raw = String::from_utf8_lossy(&log_out.stdout);
     let alloc = Alloc::global();
     let parsed = with alloc = alloc { parse_dir_commits_in(&raw, &rel_dir, 256) };
-    let parsed = LinearGuard::new(parsed, |v| v.drop_with_alloc_elems(alloc));
 
     let mut entries = HashMap::with_capacity(parsed.len().min(256));
     let mut unique_authors: Vec<(String, String)> = Vec::new();
@@ -308,6 +307,7 @@ fn run_dir_commit_scan(dir: &Path) {
         );
     }
 
+    parsed.drop_with_alloc_elems(alloc);
     let snap = Arc::new(DirCommitSnapshot {
         github_repo: github_repo.clone(),
         entries,

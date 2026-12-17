@@ -895,7 +895,7 @@ where
 /// Parse an SVG 2D path string `d="..."` into flattened [`SvgSegment`] chords in `alloc`
 /// (bounded by [`MAX_SVG_SEGMENTS`] = 2048, rule 18).
 pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelError> {
-    let mut segments = VecGuard::new(alloc);
+    let mut segments = Vec::new();
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -905,15 +905,14 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelE
         function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
     };
     let mut closed_subpaths = [0u64; 1024]; // one bit per possible u16 subpath
-    walk_svg_path(
+    if let Err(error) = walk_svg_path(
         d,
         |a, b, subpath, closed| {
             min_x = min_x.min(a.x).min(b.x);
             min_y = min_y.min(a.y).min(b.y);
             max_x = max_x.max(a.x).max(b.x);
             max_y = max_y.max(a.y).max(b.y);
-            segments
-                .try_push(SvgSegment { a, b, subpath, closed })
+            with alloc = alloc { segments.try_push(SvgSegment { a, b, subpath, closed }) }
                 .map_err(crate::push_failure("parsed SVG path segments"))
         },
         |subpath| {
@@ -921,11 +920,18 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelE
             *closed_subpaths.get_mut(idx / 64).ok_or(invalid_subpath)? |= 1u64 << (idx % 64);
             Ok(())
         },
-    )?;
+    ) {
+        segments.drop_with(alloc);
+        return Err(error);
+    }
 
     for seg in segments.as_mut_slice().iter_mut() {
         let idx = usize::from(seg.subpath);
-        if (*closed_subpaths.get(idx / 64).ok_or(invalid_subpath)? & (1u64 << (idx % 64))) != 0 {
+        let Some(&word) = closed_subpaths.get(idx / 64) else {
+            segments.drop_with(alloc);
+            return Err(invalid_subpath);
+        };
+        if (word & (1u64 << (idx % 64))) != 0 {
             seg.closed = true;
         }
     }
@@ -938,7 +944,7 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelE
     }
 
     Ok(SvgPath2D {
-        segments: segments.into_vec(),
+        segments,
         min: Vec2::new(min_x, min_y),
         max: Vec2::new(max_x, max_y),
     })

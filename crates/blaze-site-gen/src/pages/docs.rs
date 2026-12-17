@@ -245,56 +245,47 @@ fn render_page_meta<'a>(
     let mut status_kind: Option<StatusKind> = None;
     if let Some(rel) = status_rel {
         with alloc = alloc {
-            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
-            if let Some(&t) = targets.as_slice().first() {
+            let targets = sw.world.targets_of(page_ent, rel)?;
+            let first = targets.as_slice().first().copied();
+            targets.drop_with(alloc);
+            if let Some(t) = first {
                 status_kind = sw.world.get::<StatusKind>(t)?.copied();
             }
         }
     }
 
-    let mut deps = LinearGuard::new(Vec::new(), move |v: Vec<(&'static str, &'static str)>| {
-        v.drop_with(alloc)
-    });
-    if let Some(rel) = dep_rel {
-        with alloc = alloc {
-            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
-            for &t in targets.as_slice() {
-                if let (Some(r), Some(ti)) = (sw.world.get::<PageRoute>(t)?, sw.world.get::<Title>(t)?) {
-                    deps.try_push((r.url, ti.text)).map_err(|r| r.why)?;
-                }
-            }
-        }
-    }
-
-    if status_kind.is_none() && deps.is_empty() {
-        return Ok(());
-    }
-
-    out.push_str("<p class=\"meta\">");
     if let Some(st) = status_kind {
-        out.push_str("<span class=\"status ");
+        out.push_str("<p class=\"meta\"><span class=\"status ");
         write_escaped(out, st.css_class);
         out.push_str("\">");
         write_escaped(out, st.label);
         out.push_str("</span>");
     }
-    if !deps.is_empty() {
-        if status_kind.is_some() {
-            out.push_str(" &middot; ");
-        }
-        out.push_str("<span>Depends on </span>");
-        for (i, &(url, label)) in deps.as_slice().iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
+    let mut has_deps = false;
+    if let Some(rel) = dep_rel {
+        with alloc = alloc {
+            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
+            for &t in targets.as_slice() {
+                if let (Some(route), Some(title)) = (sw.world.get::<PageRoute>(t)?, sw.world.get::<Title>(t)?) {
+                    if has_deps {
+                        out.push_str(", ");
+                    } else {
+                        out.push_str(if status_kind.is_some() { " &middot; " } else { "<p class=\"meta\">" });
+                        out.push_str("<span>Depends on </span>");
+                        has_deps = true;
+                    }
+                    out.push_str("<a href=\"");
+                    write_href(out, served, route.url);
+                    out.push_str("\">");
+                    write_escaped(out, title.text);
+                    out.push_str("</a>");
+                }
             }
-            out.push_str("<a href=\"");
-            write_href(out, served, url);
-            out.push_str("\">");
-            write_escaped(out, label);
-            out.push_str("</a>");
         }
     }
-    out.push_str("</p>\n");
+    if status_kind.is_some() || has_deps {
+        out.push_str("</p>\n");
+    }
     Ok(())
 }
 

@@ -76,7 +76,7 @@ pub(crate) fn trunc_i64(value: f64) -> i64 {
 mod tests {
     use blaze_math::Vec3;
     use blaze_own::testing::heap;
-    use blaze_own::{DropWith, LinearGuard};
+    use blaze_own::DropWith;
 
     use super::{
         Cc0PackView, DenoiseOpts, GBufferPixel, PostProcessOpts, ProceduralKind, SmartMaterial, SurfaceMasks, SurfacePbr,
@@ -243,14 +243,19 @@ mod tests {
             ..opts_on
         };
         let render = |opts| match post_process_hdr(&hdr, 32, 32, opts, h, h) {
-            Ok(pixels) => LinearGuard::new(pixels, move |pixels| pixels.drop_with(h)),
+            Ok(pixels) => {
+                let frame = <[u8; 32 * 32 * 4]>::try_from(pixels.as_slice());
+                pixels.drop_with(h);
+                let Ok(frame) = frame else { panic!("expected a 32 × 32 RGBA frame") };
+                frame
+            }
             Err(error) => panic!("HDR post-processing failed: {error:?}"),
         };
         let out_bloom = render(opts_on);
         let out_bloom2 = render(opts_on);
         let out_none = render(opts_off);
 
-        assert_eq!(out_bloom.as_slice(), out_bloom2.as_slice(), "HDR bloom must be bit-identical across runs");
+        assert_eq!(out_bloom, out_bloom2, "HDR bloom must be bit-identical across runs");
         // Pixel (19, 15) is 2px outside the emissive block: bloom must brighten its cyan channels!
         let idx = (15 * 32 + 19) * 4;
         assert!(

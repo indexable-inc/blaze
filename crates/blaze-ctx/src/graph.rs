@@ -8,7 +8,7 @@
 //! - `references_doc`: `doc -> doc`
 
 use blaze_own::cap::{BTreeMap, BTreeSet};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith};
 use blaze_tool_rt::guarded::Scratch;
 
 use crate::Text;
@@ -99,17 +99,17 @@ pub(crate) fn build_edges<'a, 'nodes>(
     notes: &'nodes [AgentNoteNode<'_>],
 ) -> Scratch<'a, GraphEdge<'a>> using alloc: Alloc<'a> {
     // Borrow IDs through deduplication. Only the surviving edges need their own text.
-    let mut crate_ids = LinearGuard::new(BTreeMap::new(), |v| v.drop_with(alloc));
+    let mut crate_ids = BTreeMap::new();
     for c in crates {
         crate_ids.insert(c.name.as_str(), c.id.as_str());
     }
-    let mut doc_ids = LinearGuard::new(BTreeMap::new(), |v| v.drop_with(alloc));
+    let mut doc_ids = BTreeMap::new();
     for d in docs {
         doc_ids.insert(d.path.as_str(), d.id.as_str());
     }
 
     // Deduplicate using a sorted set of (from, to, kind).
-    let mut seen = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+    let mut seen = BTreeSet::new();
     let mut add = |from: &'nodes str, to: &'nodes str, kind: EdgeKind| with alloc = alloc {
         if from != to {
             seen.insert((from, to, kind));
@@ -183,10 +183,13 @@ pub(crate) fn build_edges<'a, 'nodes>(
         }
     }
 
+    doc_ids.drop_with(alloc);
+    crate_ids.drop_with(alloc);
     let mut edges = Scratch::with_capacity(seen.len().min(crate::tree::MAX_CACHE_RESERVE));
     for &(from, to, kind) in seen.iter() {
         edges.push(GraphEdge { from: Text::from_str(from), to: Text::from_str(to), kind });
     }
+    seen.drop_with(alloc);
     edges
 }
 
@@ -205,7 +208,7 @@ pub fn expand_1hop<'a, 'edges>(
         return with alloc = alloc { Scratch::new() };
     }
 
-    let mut seed_scores = LinearGuard::new(BTreeMap::<&str, f64>::new(), |v| v.drop_with(alloc));
+    let mut seed_scores = BTreeMap::<&str, f64>::new();
     for &(id, score) in seeds {
         if let Some(prev) = seed_scores.get_mut(id) {
             if score.is_finite() && (!prev.is_finite() || score > *prev) {
@@ -217,7 +220,7 @@ pub fn expand_1hop<'a, 'edges>(
     }
 
     // Best candidate per non-seed neighbor ID: (score, edge_kind, via).
-    let mut best = LinearGuard::new(BTreeMap::<&'edges str, (f64, EdgeKind, Text<'a>)>::new(), |v| v.drop_with(alloc));
+    let mut best = BTreeMap::<&'edges str, (f64, EdgeKind, Text<'a>)>::new();
 
     let mut consider = |neighbor: &'edges str, seed_id: &str, seed_score: f64, kind: EdgeKind, dir_label: &str| {
         if !seed_score.is_finite() || seed_scores.contains_key(neighbor) {
@@ -258,6 +261,8 @@ pub fn expand_1hop<'a, 'edges>(
         while let Some((node_id, (score, edge_kind, via))) = best.pop_first() {
             out.push(ExpandedNeighbor { node_id: Text::from_str(node_id), score, edge_kind, via });
         }
+        best.drop_with(alloc);
+        seed_scores.drop_with(alloc);
         out.as_mut_slice().sort_unstable_by(|a, b| {
             b.score
                 .total_cmp(&a.score)

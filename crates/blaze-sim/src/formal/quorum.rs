@@ -13,7 +13,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
+use blaze_own::{Alloc, DropWith, cap::CompactVec};
 
 /// Maximum number of replica nodes representable in one [`NodeSet`] (`u128` bitmask).
 pub const MAX_NODES: u8 = 128;
@@ -350,19 +350,16 @@ impl QuorumSystem {
         read: &[NodeSet],
         write: &[NodeSet],
     ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
-        let r_vec = LinearGuard::new(
-            CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        let w_vec = LinearGuard::new(
-            CompactVec::try_from_slice(write).map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        Ok(QuorumSystem {
-            nodes,
-            read_quorums: LinearGuard::dismiss(r_vec),
-            write_quorums: LinearGuard::dismiss(w_vec),
-        })
+        let read_quorums =
+            CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?;
+        let write_quorums = match CompactVec::try_from_slice(write) {
+            Ok(quorums) => quorums,
+            Err(_) => {
+                read_quorums.drop_with(alloc);
+                return Err(QuorumError::AllocFailure);
+            }
+        };
+        Ok(QuorumSystem { nodes, read_quorums, write_quorums })
     }
 
     /// Builds a threshold read/write quorum system over `n` nodes where read quorums are all
@@ -399,21 +396,16 @@ impl QuorumSystem {
                 return Err(QuorumError::AllocFailure);
             }
         }
-        let mut read_quorums = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        generate_k_subsets(n, r, &mut read_quorums)?;
-        let mut write_quorums = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        generate_k_subsets(n, w, &mut write_quorums)?;
-        Ok(QuorumSystem {
-            nodes,
-            read_quorums: LinearGuard::dismiss(read_quorums),
-            write_quorums: LinearGuard::dismiss(write_quorums),
-        })
+        let mut system = QuorumSystem::new(nodes);
+        if let Err(err) = generate_k_subsets(n, r, &mut system.read_quorums) {
+            system.drop_with(alloc);
+            return Err(err);
+        }
+        if let Err(err) = generate_k_subsets(n, w, &mut system.write_quorums) {
+            system.drop_with(alloc);
+            return Err(err);
+        }
+        Ok(system)
     }
 
     /// Builds a strict majority quorum system (`r = w = floor(n/2) + 1`) over `n` nodes.
@@ -443,23 +435,21 @@ impl QuorumSystem {
             Some(_) | None => return Err(QuorumError::InvalidGrid { rows, cols }),
         };
         let nodes = NodeSet::all_first(total)?;
-        let mut read_quorums = LinearGuard::new(
-            CompactVec::try_with_capacity(usize::from(cols))
-                .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        let mut write_quorums = LinearGuard::new(
-            CompactVec::try_with_capacity(usize::from(total))
-                .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
+        let mut system = QuorumSystem::new(nodes);
+        if system.read_quorums.try_reserve_exact(usize::from(cols)).is_err()
+            || system.write_quorums.try_reserve_exact(usize::from(total)).is_err()
+        {
+            system.drop_with(alloc);
+            return Err(QuorumError::AllocFailure);
+        }
 
         let mut c = 0u8;
         while c < cols {
             let col_mask = grid_col_mask(rows, cols, c);
-            read_quorums
-                .try_push(col_mask)
-                .map_err(|_| QuorumError::AllocFailure)?;
+            if system.read_quorums.try_push(col_mask).is_err() {
+                system.drop_with(alloc);
+                return Err(QuorumError::AllocFailure);
+            }
             c += 1;
         }
 
@@ -469,19 +459,16 @@ impl QuorumSystem {
             let mut c2 = 0u8;
             while c2 < cols {
                 let col_mask = grid_col_mask(rows, cols, c2);
-                write_quorums
-                    .try_push(row_mask.union(col_mask))
-                    .map_err(|_| QuorumError::AllocFailure)?;
+                if system.write_quorums.try_push(row_mask.union(col_mask)).is_err() {
+                    system.drop_with(alloc);
+                    return Err(QuorumError::AllocFailure);
+                }
                 c2 += 1;
             }
             r += 1;
         }
 
-        Ok(QuorumSystem {
-            nodes,
-            read_quorums: LinearGuard::dismiss(read_quorums),
-            write_quorums: LinearGuard::dismiss(write_quorums),
-        })
+        Ok(system)
     }
 
     /// Builds a Malkhi-Reiter Byzantine dissemination quorum system of size `q = n - f` over `n`
@@ -674,8 +661,8 @@ impl<'a> DropWith<Alloc<'a>> for QuorumSystem {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let QuorumSystem { nodes: _, read_quorums, write_quorums } = self;
-        let _w_guard = LinearGuard::new(write_quorums, move |v| v.drop_with(alloc));
         read_quorums.drop_with(alloc);
+        write_quorums.drop_with(alloc);
     }
 }
 
@@ -1106,8 +1093,9 @@ fn threshold_preflights_both_tables_and_witness_uses_verified_bounds() {
         heap.fail_at(usize::MAX);
         let system = QuorumSystem::read_write_threshold(128, 128, 128, 1)
             .unwrap_or_else(|_| panic!("one full quorum fits"));
-        let system = LinearGuard::new(system, move |v| v.drop_with(alloc));
-        let quorum = system.verify_intersection().unwrap_or_else(|_| panic!("full overlap"));
+        let intersection = system.verify_intersection();
+        system.drop_with(alloc);
+        let quorum = intersection.unwrap_or_else(|_| panic!("full overlap"));
         let gst = GstBound { gst_ticks: 100, max_message_delay_ticks: 10 };
         let claim = LivenessClaim {
             id: 1,

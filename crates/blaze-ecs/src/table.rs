@@ -28,11 +28,7 @@ pub(crate) struct ArchetypeKey(pub(crate) cap::Vec<Id>);
 
 impl ArchetypeKey {
     pub(crate) fn from_slice(ids: &[Id]) -> Result<Self, EcsError> using alloc: Alloc<'_> {
-        let mut v = guard(cap::Vec::try_with_capacity(ids.len())?, alloc);
-        for &id in ids {
-            v.0.try_push(id).map_err(|r| EcsError::Alloc(r.why))?;
-        }
-        Ok(Self(dismiss(v)))
+        Ok(Self(cap::Vec::try_from_slice(ids)?))
     }
 }
 

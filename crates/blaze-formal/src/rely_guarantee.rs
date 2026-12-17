@@ -271,12 +271,9 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
                 return Err(RgError::StepViolatesGuarantee { thread: tid, step: step_id });
             }
 
-            let raw_next = LinearGuard::new(
-                project_post(&step_rel, n, alloc).map_err(RgError::Domain)?,
-                move |o: Octagon<'id>| o.drop_with(alloc),
-            );
+            let raw_next = project_post(&step_rel, n, alloc).map_err(RgError::Domain)?;
             let stable_next =
-                stabilize_under_rely(&raw_next, &rely_oct, n, alloc).map_err(RgError::Domain)?;
+                stabilize_under_rely(raw_next, &rely_oct, n, alloc).map_err(RgError::Domain)?;
             let old = blaze_own::replace_linear(&mut *cur, stable_next);
             old.drop_with(alloc);
 
@@ -302,14 +299,15 @@ fn build_state_oct<'id, A: Allocator>(
     constraints: &[OctConstraint],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut oct = LinearGuard::new(Octagon::top(n, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
+    let mut oct = Octagon::top(n, alloc)?;
     for &c in constraints {
-        oct.add_constraint(c)?;
+        if let Err(error) = oct.add_constraint(c) {
+            oct.drop_with(alloc);
+            return Err(error);
+        }
     }
     oct.close();
-    Ok(LinearGuard::dismiss(oct))
+    Ok(oct)
 }
 
 fn shift_constraint(c: OctConstraint, offset: u16) -> Result<OctConstraint, FormalError> {
@@ -360,17 +358,19 @@ fn build_relation_oct<'id, A: Allocator>(
     rel: &[RelationConstraint],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut oct = LinearGuard::new(Octagon::top(two_n, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
+    let mut oct = Octagon::top(two_n, alloc)?;
     for &rc in rel {
-        match relation_atom(n, rc)? {
-            RelationAtom::State(c) => oct.add_constraint(c)?,
-            RelationAtom::Difference { lhs, rhs, bound } => oct.add_diff(lhs, rhs, bound)?,
+        let added = relation_atom(n, rc).and_then(|atom| match atom {
+            RelationAtom::State(c) => oct.add_constraint(c),
+            RelationAtom::Difference { lhs, rhs, bound } => oct.add_diff(lhs, rhs, bound),
+        });
+        if let Err(error) = added {
+            oct.drop_with(alloc);
+            return Err(error);
         }
     }
     oct.close();
-    Ok(LinearGuard::dismiss(oct))
+    Ok(oct)
 }
 
 /// Normalize once for both relation construction and implication. Negating
@@ -450,12 +450,13 @@ fn project_post<'id, A: Allocator>(
     n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut out = LinearGuard::new(Octagon::top(n, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
-    out.intersect_block(0, rel, n, n)?;
+    let mut out = Octagon::top(n, alloc)?;
+    if let Err(error) = out.intersect_block(0, rel, n, n) {
+        out.drop_with(alloc);
+        return Err(error);
+    }
     out.close();
-    Ok(LinearGuard::dismiss(out))
+    Ok(out)
 }
 
 /// Restrict the pre-state of the rely relation and take its post-image.
@@ -480,11 +481,10 @@ fn is_stable<'id, A: Allocator>(
     n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<bool, FormalError> {
-    let post = LinearGuard::new(
-        interference_post(assertion, rely, n, alloc)?,
-        move |o: Octagon<'id>| o.drop_with(alloc),
-    );
-    post.leq_integer(assertion)
+    let post = interference_post(assertion, rely, n, alloc)?;
+    let stable = post.leq_integer(assertion);
+    post.drop_with(alloc);
+    stable
 }
 
 /// Builds the exact 2-state relation `cur(s) /\ guard(s) /\ [[updates]](s, s')`.
@@ -524,12 +524,12 @@ fn build_step_relation<'id, A: Allocator>(
 /// Computes a stable over-approximation of `state` under `rely` using widening so
 /// subsequent steps are proved under arbitrary environment interleavings.
 fn stabilize_under_rely<'id, A: Allocator>(
-    state: &Octagon<'id>,
+    state: Octagon<'id>,
     rely: &Octagon<'id>,
     n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut cur = LinearGuard::new(state.clone_in(alloc)?, move |o: Octagon<'id>| {
+    let mut cur = LinearGuard::new(state, move |o: Octagon<'id>| {
         o.drop_with(alloc);
     });
     let mut iter = 0u32;

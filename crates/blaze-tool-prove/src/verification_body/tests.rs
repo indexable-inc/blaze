@@ -1,15 +1,16 @@
 //! Exercise the typed producer boundary without source text or parsing.
 
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
-use blaze_verify::{BodyDigest, CmpOp, ProofDb, ProofDbLimits, ProveBudget, VcKind};
+use blaze_own::{Alloc, DropWith, Erased};
+use blaze_verify::{BodyDigest, CmpOp, ProveBudget, VcKind};
 use bstd::iter::zip_exact;
+use crate::guarded::guard;
 
 use super::{
     FnMode, ObligationReport, VerificationBody, VerificationExpr as Expr, VerificationModule,
     VerificationOutcome as Outcome, VerificationParam, VerificationPred as Pred,
     VerificationSort as Sort, VerificationSpecFn, VerificationStmt as Stmt,
-    VerificationError, prove_verification_body, prove_verification_module,
+    VerificationError, prove_verification_body, prove_verification_module, with_test_db,
 };
 
 const N: Expr<'static> = Expr::Var("n");
@@ -30,21 +31,20 @@ fn check_module<'src>(
     check: impl FnOnce(&[ObligationReport<'src>]),
 ) {
     let heap = Erased::new(Counting::new(TestHeap));
-    BrandedAlloc::scope(Alloc::of(&heap), |alloc| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(alloc);
-        });
-        let Ok(reports) = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, alloc) else {
+    with_test_db(Alloc::of(&heap), |alloc, db| {
+        let Ok(reports) = prove_verification_module(&module, db, ProveBudget::DEFAULT, alloc) else {
             panic!("well-formed typed module");
         };
-        for (report, body) in zip_exact(reports.as_slice(), module.bodies) {
+        let reports = guard(reports, *alloc.alloc());
+        for (report, body) in zip_exact(reports.0.as_slice(), module.bodies) {
             assert_eq!(report.name, body.name);
         }
-        check(reports.as_slice());
-        let Ok(replay) = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, alloc) else {
+        check(reports.0.as_slice());
+        let Ok(replay) = prove_verification_module(&module, db, ProveBudget::DEFAULT, alloc) else {
             panic!("repeat verification with a populated proof database");
         };
-        for (first, second) in zip_exact(reports.as_slice(), replay.as_slice()) {
+        let replay = guard(replay, *alloc.alloc());
+        for (first, second) in zip_exact(reports.0.as_slice(), replay.0.as_slice()) {
             assert_eq!(first.key, second.key);
             let expected = match first.outcome {
                 Outcome::Verified | Outcome::Cached => Outcome::Cached,
@@ -53,8 +53,6 @@ fn check_module<'src>(
             assert_eq!(second.outcome, expected);
             assert_eq!(second.failing_vc, first.failing_vc);
         }
-        replay.drop_with(*alloc.alloc());
-        reports.drop_with(*alloc.alloc());
     });
     heap.inner().assert_empty();
 }
@@ -97,10 +95,7 @@ fn cached_spec_dependency_walk_respects_the_requested_step_limit() {
         ..CHECK_DOUBLE
     };
     let module = VerificationModule { specs: &[DOUBLE], bodies: &[body] };
-    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(a);
-        });
+    with_test_db(blaze_own::testing::heap().alloc(), |a, db| {
         let tight = ProveBudget::new(64, 17, 0);
         let exhausted = Outcome::Unknown(blaze_verify::ProofHint::fuel_exhausted(64, 64, 0, 17, body.name));
         for (budget, expected) in [
@@ -109,12 +104,13 @@ fn cached_spec_dependency_walk_respects_the_requested_step_limit() {
             (tight, exhausted),
             (ProveBudget::DEFAULT, Outcome::Cached),
         ] {
-            let Ok(reports) = prove_verification_module(&module, &mut db, budget, a) else {
+            let Ok(reports) = prove_verification_module(&module, db, budget, a) else {
                 panic!("valid module");
             };
-            let [report] = reports.as_slice() else { panic!("expected one verification report") };
-            assert_eq!(report.outcome, expected);
+            let single = <[ObligationReport<'_>; 1]>::try_from(reports.as_slice());
             reports.drop_with(*a.alloc());
+            let Ok([report]) = single else { panic!("expected one verification report") };
+            assert_eq!(report.outcome, expected);
         }
     });
 }
@@ -153,13 +149,11 @@ fn word_spec_termination_checks_the_wrapping_branch() {
         },
         decreases: Some(N),
     };
-    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(a);
-        });
+    with_test_db(blaze_own::testing::heap().alloc(), |a, db| {
         let module = VerificationModule { specs: &[spec], bodies: &[] };
         assert!(matches!(
-            prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, a),
+            prove_verification_module(&module, db, ProveBudget::DEFAULT, a)
+                .map(|reports| reports.drop_with(*a.alloc())),
             Err(VerificationError::Termination { outcome: Outcome::Counterexample, .. })
         ));
         assert!(db.is_empty());
@@ -168,10 +162,7 @@ fn word_spec_termination_checks_the_wrapping_branch() {
 
 #[test]
 fn spec_call_requires_the_same_arithmetic_domain() {
-    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(a);
-        });
+    with_test_db(blaze_own::testing::heap().alloc(), |a, db| {
         let word_double = VerificationSpecFn {
             params: &[VerificationParam { name: "x", sort: BYTE }], result_sort: BYTE, ..DOUBLE
         };
@@ -181,7 +172,8 @@ fn spec_call_requires_the_same_arithmetic_domain() {
         ] {
             let module = VerificationModule { specs: &[spec], bodies: &[body] };
             assert!(matches!(
-                prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, a),
+                prove_verification_module(&module, db, ProveBudget::DEFAULT, a)
+                    .map(|reports| reports.drop_with(*a.alloc())),
                 Err(VerificationError::InvalidCall(_))
             ));
             assert!(db.is_empty());
@@ -212,22 +204,19 @@ fn caller_cache_tracks_unfolded_definitions_and_ignores_private_proof_edits() {
     const CHANGED: VerificationSpecFn<'static> = VerificationSpecFn {
         body: Expr::Add(&DOUBLE.body, &ZERO), ..DOUBLE
     };
-    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(a);
-        });
+    with_test_db(blaze_own::testing::heap().alloc(), |a, db| {
         let mut run = |spec: VerificationSpecFn<'static>, proof: VerificationBody<'static>| {
             let specs: [VerificationSpecFn<'static>; 1] = [spec];
             let bodies: [VerificationBody<'static>; 2] = [proof, caller];
             let module = VerificationModule { specs: &specs, bodies: &bodies };
-            let Ok(reports) = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, a) else {
+            let Ok(reports) = prove_verification_module(&module, db, ProveBudget::DEFAULT, a) else {
                 panic!("valid double module");
             };
-            let [proof, caller] = reports.as_slice() else { panic!("expected lemma and caller reports") };
-            assert_eq!(proof.outcome, Outcome::Verified);
-            let result = (proof.key, caller.key, caller.outcome);
+            let pair = <[ObligationReport<'_>; 2]>::try_from(reports.as_slice());
             reports.drop_with(*a.alloc());
-            result
+            let Ok([proof, caller]) = pair else { panic!("expected lemma and caller reports") };
+            assert_eq!(proof.outcome, Outcome::Verified);
+            (proof.key, caller.key, caller.outcome)
         };
         let (original_proof, original_caller, outcome) = run(DOUBLE, lemma);
         assert_eq!(outcome, Outcome::Verified);
@@ -355,10 +344,7 @@ fn unchanged_argument_refutes_strict_recursive_decrease() {
 
 #[test]
 fn lemmas_cannot_change_the_argument_or_diverge_to_establish_a_postcondition() {
-    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(a);
-        });
+    with_test_db(blaze_own::testing::heap().alloc(), |a, db| {
         let proof = VerificationBody {
             name: "all_zero",
             mode: FnMode::Proof,
@@ -370,7 +356,7 @@ fn lemmas_cannot_change_the_argument_or_diverge_to_establish_a_postcondition() {
             body_digest: BodyDigest([7; 32]),
         };
         assert!(matches!(
-            prove_verification_body(&proof, &mut db, ProveBudget::DEFAULT, a),
+            prove_verification_body(&proof, db, ProveBudget::DEFAULT, a),
             Err(VerificationError::MutableProofParameter(_))
         ));
         let diverging = VerificationBody {
@@ -379,7 +365,7 @@ fn lemmas_cannot_change_the_argument_or_diverge_to_establish_a_postcondition() {
             ..proof
         };
         assert!(matches!(
-            prove_verification_body(&diverging, &mut db, ProveBudget::DEFAULT, a),
+            prove_verification_body(&diverging, db, ProveBudget::DEFAULT, a),
             Err(VerificationError::UnmeasuredProofLoop)
         ));
         assert!(db.is_empty());
@@ -388,10 +374,7 @@ fn lemmas_cannot_change_the_argument_or_diverge_to_establish_a_postcondition() {
 
 #[test]
 fn an_integer_cache_hit_does_not_prove_wrapping_arithmetic() {
-    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
-        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(a);
-        });
+    with_test_db(blaze_own::testing::heap().alloc(), |a, db| {
         let integer = VerificationBody {
             name: "successor",
             mode: FnMode::Exec,
@@ -406,18 +389,18 @@ fn an_integer_cache_hit_does_not_prove_wrapping_arithmetic() {
             params: &[VerificationParam { name: "n", sort: Sort::Bv { width: 8, signed: false } }],
             ..integer
         };
-        let Ok(first) = prove_verification_body(&integer, &mut db, ProveBudget::DEFAULT, a) else {
+        let Ok(first) = prove_verification_body(&integer, db, ProveBudget::DEFAULT, a) else {
             panic!("integer certificate");
         };
         assert_eq!(first.outcome, Outcome::Verified);
         let tight = ProveBudget::new(64, 17, 0);
-        let Ok(replay) = prove_verification_body(&word, &mut db, tight, a) else {
+        let Ok(replay) = prove_verification_body(&word, db, tight, a) else {
             panic!("bounded wrapping replay");
         };
         assert_eq!(replay.outcome, Outcome::Unknown(
             blaze_verify::ProofHint::fuel_exhausted(64, 64, 0, 17, word.name),
         ));
-        let Ok(second) = prove_verification_body(&word, &mut db, ProveBudget::DEFAULT, a) else {
+        let Ok(second) = prove_verification_body(&word, db, ProveBudget::DEFAULT, a) else {
             panic!("check wrapping arithmetic");
         };
         assert_eq!(second.outcome, Outcome::Counterexample);

@@ -116,6 +116,16 @@
         "crates/blaze-sort/src/tests.rs",
         "crates/blaze-sort/examples/cost.rs"
       ]
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Use ordinary DropWith teardown for Copy benchmark keys.",
+      "mechanism": "Retain unwind guards for sort callbacks and benchmark allocation failures. Copy keys need no per-element teardown callback.",
+      "files": [
+        "crates/blaze-sort/examples/cost.rs"
+      ],
+      "verification": "Static audit only."
     }
   ],
   "verification": [

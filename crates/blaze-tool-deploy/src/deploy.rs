@@ -2734,7 +2734,7 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use blaze_core::{lock::Lock, temp::TempDir};
-    use blaze_own::{Arc, BTreeMap, Vec, testing::TestHeap, text::format};
+    use blaze_own::{Arc, BTreeMap, Vec, testing::TestHeap};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -3006,8 +3006,8 @@ mod tests {
             )
             .err()
             .ok_or(DeployError::Usage("expected BuildRefused"))?;
-        let msg = format(TestHeap, format_args!("{err}"));
-        assert!(msg.contains("incompatible schema migration: missing field balance"), "{msg}");
+        let msg = format_scratch(alloc, format_args!("{err}"));
+        assert!(msg.as_str().contains("incompatible schema migration: missing field balance"), "{msg}");
 
         // Case 4: Server asks for a digest not in our snapshot -> loud Protocol error.
         let mut proto3 = DeployProtocol::new(app, domain, &snap, alloc);
@@ -3081,11 +3081,11 @@ mod tests {
         let alloc = heap.alloc();
         for url in ["https://host?secret", "http://host#secret", "https://secret@host", "https://host/../secret", "https://host\r\n"] {
             assert!(ServerUrl::parse_in(url, alloc).is_err_and(|error| {
-                !format(TestHeap, format_args!("{error:?}")).contains("secret")
+                !format_scratch(alloc, format_args!("{error:?}")).as_str().contains("secret")
             }));
         }
         let text = core::str::from_utf8(&[b'a'; MAX_TOKEN_BYTES + 1])?;
-        let url = format(TestHeap, format_args!("https://host/{text}"));
+        let url = format_scratch(alloc, format_args!("https://host/{text}"));
         assert!(ServerUrl::parse_in(url.as_str(), alloc).is_err());
         assert!(DeployToken::parse_in(text, alloc).is_err());
         assert!(!is_valid_relative_posix_path("C:/file"));
@@ -3335,10 +3335,12 @@ mod tests {
         };
         assert_eq!(status, Status::OK);
 
-        let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8") };
+        let bytes = captured.lock();
+        let Ok(text) = core::str::from_utf8(bytes.as_slice()) else { panic!("invalid UTF-8") };
         assert!(text.contains("dry-run: binary game-srv (8 B, 8 B)"), "{text}");
         assert!(text.contains("port 25565 | supervisor false"), "{text}");
 
+        drop(bytes);
         for argv in [
             ["blaze", "deploy", "game_srv.ixa64", "--domain", "app.ix.dev"],
             ["blaze", "deploy", "--status", "--port", "8080"],
@@ -3410,14 +3412,15 @@ mod tests {
                         "dry-run-observed-error: deploy dry-run error formatted before test panic"
                     }
                 }
-                let msg = format(TestHeap, format_args!("{err}"));
+                let msg = format_scratch(heap.alloc(), format_args!("{err}"));
                 bstd::error::ignored(err, DryRunObservedError);
                 panic!("dry-run must succeed without net capability: {msg}");
             }
         };
         assert_eq!(status, Status::OK);
 
-        let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8") };
+        let bytes = captured.lock();
+        let Ok(text) = core::str::from_utf8(bytes.as_slice()) else { panic!("invalid UTF-8") };
         assert!(text.contains("dry-run: https://dry-run-app.app.ix.dev"), "{text}");
         assert!(text.contains("2 files"), "{text}");
         assert!(text.contains("manifest "), "{text}");
@@ -3727,9 +3730,9 @@ mod tests {
             let Ok(_) = fs.root().remove(&cx, &path, Durable::No) else { panic!("remove alias") };
         }
 
-        let server_url = format(TestHeap, format_args!("http://{addr}"));
+        let server_url = format_scratch(heap.alloc(), format_args!("http://{addr}"));
 
-        let run_deploy_with = |extra_args: &[&str], env_opt: Option<&Env>| -> Result<OwnString<TestHeap>, OwnString<TestHeap>> {
+        let run_deploy_with = |extra_args: &[&str], env_opt: Option<&Env>| {
             let Ok(io) = bstd::test::native(proj_dir.path()) else { panic!("native io over temp proj") };
             let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
             let Ok(fs) = io.need_fs() else { panic!("fs") };
@@ -3754,11 +3757,12 @@ mod tests {
             match command(&cx, &args, &fs, env_opt, net.as_ref(), &clock, &out, heap) {
                 Ok(status) => {
                     assert_eq!(status, Status::OK);
-                    let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8 output") };
-                    Ok(text)
+                    let bytes = captured.lock();
+                    let Ok(text) = core::str::from_utf8(bytes.as_slice()) else { panic!("invalid UTF-8 output") };
+                    Ok(diagnostic(heap.alloc(), text))
                 }
                 Err(err) => {
-                    let msg = format(TestHeap, format_args!("{err}"));
+                    let msg = format_scratch(heap.alloc(), format_args!("{err}"));
                     bstd::error::ignored(err, TestObservedError);
                     Err(msg)
                 }
@@ -3771,8 +3775,8 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("deploy 1 must succeed: {err}"),
         };
-        assert!(out1.contains("synced 4/4 files"), "{out1}");
-        assert!(out1.contains("https://demo-app.app.ix.dev [gen #1, 0 migrated]"), "{out1}");
+        assert!(out1.as_str().contains("synced 4/4 files"), "{out1}");
+        assert!(out1.as_str().contains("https://demo-app.app.ix.dev [gen #1, 0 migrated]"), "{out1}");
         {
             let st = state.lock();
             assert_eq!(st.negotiate_calls, 1);
@@ -3792,8 +3796,8 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("deploy 2 must succeed: {err}"),
         };
-        assert!(out2.contains("synced 0/4 files (0 B)"), "{out2}");
-        assert!(out2.contains("https://demo-app.app.ix.dev [gen #2, 2 migrated]"), "{out2}");
+        assert!(out2.as_str().contains("synced 0/4 files (0 B)"), "{out2}");
+        assert!(out2.as_str().contains("https://demo-app.app.ix.dev [gen #2, 2 migrated]"), "{out2}");
         {
             let st = state.lock();
             assert_eq!(st.negotiate_calls, 2);
@@ -3808,8 +3812,8 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("deploy 3 must succeed: {err}"),
         };
-        assert!(out3.contains("synced 1/4 files"), "{out3}");
-        assert!(out3.contains("https://demo-app.app.ix.dev [gen #3, 2 migrated]"), "{out3}");
+        assert!(out3.as_str().contains("synced 1/4 files"), "{out3}");
+        assert!(out3.as_str().contains("https://demo-app.app.ix.dev [gen #3, 2 migrated]"), "{out3}");
         {
             let st = state.lock();
             assert_eq!(st.negotiate_calls, 3);
@@ -3826,7 +3830,7 @@ mod tests {
         // Deploy 4: introduce `unsafe { }` -> server refuses loudly, CLI returns typed DeployError.
         publish_fixture(&proj_dir, "src/main.rs", b"fn main() { unsafe { } }\n");
         let Err(err4) = run_deploy() else { panic!("unsafe code must be refused loudly by server") };
-        assert!(err4.contains("unsafe code violation"), "{err4}");
+        assert!(err4.as_str().contains("unsafe code violation"), "{err4}");
 
         // Deploy 5-9: enforce Bearer token authentication on `/_deploy/{negotiate,upload,build}`!
         {
@@ -3837,19 +3841,19 @@ mod tests {
 
         // 5. Missing token -> server refuses 401 cleanly on `/_deploy/negotiate`.
         let Err(err5) = run_deploy_with(&[], None) else { panic!("missing token must fail with 401") };
-        assert!(err5.contains("HTTP 401") && err5.contains("unauthorized"), "{err5}");
+        assert!(err5.as_str().contains("HTTP 401") && err5.as_str().contains("unauthorized"), "{err5}");
 
         // 6. Wrong `--token` -> server refuses 401 cleanly and error NEVER echoes the secret.
         let wrong = "wrong-secret-never-echoed";
         let Err(err6) = run_deploy_with(&["--token", wrong], None) else { panic!("wrong token must fail with 401") };
-        assert!(err6.contains("HTTP 401") && !err6.contains(wrong), "{err6}");
+        assert!(err6.as_str().contains("HTTP 401") && !err6.as_str().contains(wrong), "{err6}");
 
         // 7. Valid `--token` -> sends `Authorization: Bearer <secret>` on negotiate, upload, AND build.
         let out7 = match run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN], None) {
             Ok(out) => out,
             Err(err) => panic!("deploy with valid --token must succeed: {err}"),
         };
-        assert!(out7.contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.contains(MOCK_DEPLOY_TOKEN), "{out7}");
+        assert!(out7.as_str().contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.as_str().contains(MOCK_DEPLOY_TOKEN), "{out7}");
         {
             let st = state.lock();
             assert_eq!(st.authenticated, [
@@ -3865,7 +3869,7 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("deploy with explicit BLAZE_DEPLOY_TOKEN must succeed: {err}"),
         };
-        assert!(out8.contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.contains(MOCK_DEPLOY_TOKEN), "{out8}");
+        assert!(out8.as_str().contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.as_str().contains(MOCK_DEPLOY_TOKEN), "{out8}");
         {
             let st = state.lock();
             assert_eq!(st.authenticated, [
@@ -3878,7 +3882,7 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("dry-run with token must succeed: {err}"),
         };
-        assert!(out9.contains("dry-run: https://demo-app.app.ix.dev") && !out9.contains(MOCK_DEPLOY_TOKEN), "{out9}");
+        assert!(out9.as_str().contains("dry-run: https://demo-app.app.ix.dev") && !out9.as_str().contains(MOCK_DEPLOY_TOKEN), "{out9}");
 
         // Clean up mock server and temp project directory.
         stop.store(true, Ordering::Relaxed);
@@ -4062,14 +4066,14 @@ mod tests {
         let bin_v2 = [0x20u8, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
         publish_fixture(&proj_dir, "my_game.ixa64", &bin_v1);
 
-        let server_url = format(TestHeap, format_args!("http://{addr}"));
+        let server_url = format_scratch(heap.alloc(), format_args!("http://{addr}"));
         let vars = bstd::env::Vars::from_pairs_in(
             &[(IX_HOST, server_url.as_str()), (IX_TOKEN, MOCK_DEPLOY_TOKEN)],
             heap.shared(),
         );
         let env = Env::from_vars(vars);
 
-        let run_cli = |cli_args: &[&str]| -> Result<OwnString<TestHeap>, OwnString<TestHeap>> {
+        let run_cli = |cli_args: &[&str]| {
             let Ok(io) = bstd::test::native(proj_dir.path()) else { panic!("native io") };
             let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
             let Ok(fs) = io.need_fs() else { panic!("fs") };
@@ -4087,11 +4091,12 @@ mod tests {
             match command(&cx, &args, &fs, Some(&env), net.as_ref(), &clock, &out, heap) {
                 Ok(status) => {
                     assert_eq!(status, Status::OK);
-                    let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8 output") };
-                    Ok(text)
+                    let bytes = captured.lock();
+                    let Ok(text) = core::str::from_utf8(bytes.as_slice()) else { panic!("invalid UTF-8 output") };
+                    Ok(diagnostic(heap.alloc(), text))
                 }
                 Err(err) => {
-                    let msg = format(TestHeap, format_args!("{err}"));
+                    let msg = format_scratch(heap.alloc(), format_args!("{err}"));
                     bstd::error::ignored(err, TestObservedError);
                     Err(msg)
                 }
@@ -4103,8 +4108,8 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("v1 deploy 1: {err}"),
         };
-        assert!(out1.contains("deployed my-game (8 B) -> 127.0.0.1:8080 [live, epoch #1"), "{out1}");
-        assert!(!out1.contains(MOCK_DEPLOY_TOKEN));
+        assert!(out1.as_str().contains("deployed my-game (8 B) -> 127.0.0.1:8080 [live, epoch #1"), "{out1}");
+        assert!(!out1.as_str().contains(MOCK_DEPLOY_TOKEN));
         {
             let st = state.lock();
             assert_eq!(st.last_query, "service=my-game&port=8080&supervisor=true");
@@ -4118,7 +4123,7 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("v1 deploy 2: {err}"),
         };
-        assert!(out2.contains("deployed my-game (8 B) -> 127.0.0.1:8080 [reloaded, epoch #2"), "{out2}");
+        assert!(out2.as_str().contains("deployed my-game (8 B) -> 127.0.0.1:8080 [reloaded, epoch #2"), "{out2}");
         assert_eq!(state.lock().last_query, "service=my-game&port=0&supervisor=false");
 
         // 3. `--status` lists active service and runtime stats.
@@ -4126,8 +4131,8 @@ mod tests {
             Ok(out) => out,
             Err(err) => panic!("v1 status: {err}"),
         };
-        assert!(out3.contains("my-game -> 127.0.0.1:8080 [epoch #2, deploys=2"), "{out3}");
-        assert!(out3.contains("stats: turns=12 p50=15us p99=40us missed_50ms=0"), "{out3}");
+        assert!(out3.as_str().contains("my-game -> 127.0.0.1:8080 [epoch #2, deploys=2"), "{out3}");
+        assert!(out3.as_str().contains("stats: turns=12 p50=15us p99=40us missed_50ms=0"), "{out3}");
 
         // 4. `--rollback` rolls back to v1 hash.
         let out4 = match run_cli(&["blaze", "deploy", "--rollback", "--app", "my-game"]) {
@@ -4137,13 +4142,14 @@ mod tests {
         let v1_hex_arr = FileDigest::hash_bytes(&bin_v1).to_hex_array();
         let Ok(digest) = core::str::from_utf8(&v1_hex_arr) else { panic!("hexadecimal digest") };
         let Some(v1_short) = digest.get(..12) else { panic!("digest prefix") };
-        assert!(out4.contains(format(TestHeap, format_args!("rolled back my-game -> code {v1_short} [epoch #3]")).as_str()), "{out4}");
+        let expected = format_scratch(heap.alloc(), format_args!("rolled back my-game -> code {v1_short} [epoch #3]"));
+        assert!(out4.as_str().contains(expected.as_str()), "{out4}");
 
         // 5. Server verification rejection returns error + detail without leaking token.
         state.lock().reject_next = true;
         let Err(err5) = run_cli(&["blaze", "deploy", "my_game.ixa64"]) else { panic!("verification failure") };
-        assert!(err5.contains("verification_failed: SVC instruction forbidden"), "{err5}");
-        assert!(!err5.contains(MOCK_DEPLOY_TOKEN));
+        assert!(err5.as_str().contains("verification_failed: SVC instruction forbidden"), "{err5}");
+        assert!(!err5.as_str().contains(MOCK_DEPLOY_TOKEN));
 
         stop.store(true, Ordering::Relaxed);
         let Ok(_) = TcpStream::connect(addr) else { panic!("mock deploy I/O") };

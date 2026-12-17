@@ -6,6 +6,18 @@
   "fixed": [
     {
       "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Release cloth panel names and test results explicitly.",
+      "mechanism": "Drop the name on host allocation failure and preserve nested teardown on failed insertion. Release GLB, metadata, pose and strain results before assertions and guard values borrowed across calls.",
+      "files": [
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-cloth/src/tests.rs"
+      ],
+      "verification": "Static review only. No builds or tests ran."
+    },
+    {
+      "pr": 0,
       "lane": "H520",
       "severity": "P2",
       "summary": "Check fallible cloth test operations explicitly.",

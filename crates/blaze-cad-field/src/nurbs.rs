@@ -8,7 +8,7 @@
 #![blaze::sans_io]
 
 use blaze_math::Vec3;
-use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_units::Length;
 
 use crate::error::{CadError, NodeKind, Value, positive};
@@ -284,17 +284,16 @@ pub fn clamped_uniform_knots<'a>(
     let Ok(interior) = u32::try_from(num_ctrl - degree) else {
         return Err(bad("num_ctrl", Value::Count(crate::wide(num_ctrl)), "span count fits in u32"));
     };
-    let mut knots = with alloc = alloc { crate::work_vec(m)? };
-    for _ in 0..=degree {
-        with alloc = alloc { knots.try_push(0.0).map_err(|refused| refused.why)? };
+    let mut knots = with alloc = alloc { Vec::try_with_capacity(m)? };
+    let values = (0..=degree).map(|_| 0.0)
+        .chain((1..interior).map(|step| f64::from(step) / f64::from(interior)))
+        .chain((0..=degree).map(|_| 1.0));
+    let result = with alloc = alloc { knots.try_extend_from_iter(values) };
+    if let Err(error) = result {
+        knots.drop_with(alloc);
+        return Err(error.into());
     }
-    for step in 1..interior {
-        with alloc = alloc { knots.try_push(f64::from(step) / f64::from(interior)).map_err(|refused| refused.why)? };
-    }
-    for _ in 0..=degree {
-        with alloc = alloc { knots.try_push(1.0).map_err(|refused| refused.why)? };
-    }
-    Ok(LinearGuard::dismiss(knots))
+    Ok(knots)
 }
 
 impl<'s> NurbsCurve3<'s> {

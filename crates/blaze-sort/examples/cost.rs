@@ -17,7 +17,7 @@ use core::hint::black_box;
 // standard library's stable `sort_by`, the column it is measured against).
 use std::time::{Duration, Instant};
 
-use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_rng::SplitMix64 as Rng;
 use blaze_sort::RadixKey;
 
@@ -112,7 +112,8 @@ fn buffer<T: Copy>(
     alloc: Alloc<'static>,
     items: impl Iterator<Item = T>,
 ) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>)> {
-    let mut data = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(alloc, drop));
+    // A later allocation or sort can panic while earlier buffers are still live.
+    let mut data = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     with alloc = alloc {
         if let Err(error) = data.try_extend_from_iter(items) {
             panic!("benchmark buffer allocation failed: {error:?}");

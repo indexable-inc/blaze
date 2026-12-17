@@ -9,6 +9,23 @@
   ],
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove stored allocator copies from GLB scene bindings and share heap setup across three searches.",
+      "mechanism": "Group three capability vectors in GlbSceneBindings under DropWith. Guard scene bindings and loaded scenes during rendering and the heap during search. Release duplicate STL and SVG outputs and the budget vector before assertions.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P1",

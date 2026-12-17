@@ -109,6 +109,17 @@
         "crates/blaze-tool-prove/src/verification_body/tests.rs"
       ],
       "verification": "Static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H556",
+      "summary": "Share a guarded proof database fixture and release single-body reports explicitly.",
+      "mechanism": "Use one branded ProofDb fixture at eight test call sites. Copy the first report before releasing the vector and consume unexpected success results in error tests.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/tests.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
     }
   ],
   "open": [],

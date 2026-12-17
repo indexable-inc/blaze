@@ -57,19 +57,23 @@ fn the_matcher_finds_stds_print_macros_and_nothing_else() {
 
 /// The control: a crate that gains one of std's print macros is over its row.
 #[test]
-fn no_crate_has_more_of_stds_print_macros() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates/");
-    let table = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/prints.txt")).unwrap();
+fn no_crate_has_more_of_stds_print_macros() -> std::io::Result<()> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Some(crates) = manifest.parent() else { panic!("missing crates directory for {manifest:?}") };
+    let table = fs::read_to_string(manifest.join("tests/prints.txt"))?;
     let allowed: BTreeMap<&str, u32> = table
         .lines()
         .filter(|it| !it.starts_with('#') && !it.is_empty())
         .map(|it| {
-            let (name, n) = it.split_once(' ').expect("a crate and its number");
-            (name, n.parse().expect("a number"))
+            let Some((name, n)) = it.split_once(' ') else { panic!("invalid prints.txt row {it:?}") };
+            let Ok(limit) = n.parse::<u32>() else { panic!("invalid print limit in {it:?}") };
+            (name, limit)
         })
         .collect();
     let mut wrong = Vec::new();
-    let mut names: Vec<_> = fs::read_dir(crates).unwrap().flatten().map(|it| it.file_name()).collect();
+    let mut names = fs::read_dir(crates)?
+        .map(|entry| entry.map(|it| it.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
     names.sort();
     for name in names {
         let name = name.to_string_lossy().into_owned();
@@ -89,4 +93,5 @@ fn no_crate_has_more_of_stds_print_macros() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
 }

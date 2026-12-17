@@ -66,7 +66,7 @@ use blaze_cad_mesh::geom::{Aabb, P3, narrow, plus_zero, plus_zeros, round_even, 
 use blaze_cad_mesh::{Columns, Dequantize, MaterialRole, MeshView, QuantError, QuantOpts, ShapeError, Within, quantize_positions};
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap};
 use blaze_text::Put;
 use blaze_units::Length;
 
@@ -1103,8 +1103,9 @@ fn write_glb<'a>(
                     NoPlant,
                 )
                 .map_err(|error| GlbError::EncodePng { image, error })?;
-                let encoded = crate::guard(encoded, s);
-                bin.put(&encoded)?;
+                let result = bin.put(&encoded);
+                encoded.drop_with(s);
+                result?;
                 "image/png"
             }
         };
@@ -1152,7 +1153,8 @@ fn write_glb<'a>(
     // At most `most_glb_bytes`, a `u32`.
     let total32: u32 = crate::checked_int(total, GlbError::TooLarge { bytes: total, most })?;
     let json32: u32 = crate::checked_int(json_padded, GlbError::TooLarge { bytes: json_padded, most })?;
-    let mut bytes = crate::work_vec(idx(total32), opts.alloc)?;
+    let bin32 = count32(bin_len)?;
+    let mut bytes = with alloc = opts.alloc { cap::Vec::try_with_capacity(idx(total32))? };
     let mut out = Bytes::new(&mut bytes, opts.alloc);
     out.raw(b"glTF");
     out.raw(&2u32.to_le_bytes());
@@ -1164,12 +1166,15 @@ fn write_glb<'a>(
         out.raw(b" ");
     }
     if bin_len > 0 {
-        out.raw(&count32(bin_len)?.to_le_bytes());
+        out.raw(&bin32.to_le_bytes());
         out.raw(b"BIN\0");
         out.raw(&bin.bytes);
     }
-    out.finish()?;
-    Ok(LinearGuard::dismiss(bytes))
+    if let Err(error) = out.finish() {
+        bytes.drop_with(opts.alloc);
+        return Err(error.into());
+    }
+    Ok(bytes)
 }
 
 /// What the JSON chunk is written from.

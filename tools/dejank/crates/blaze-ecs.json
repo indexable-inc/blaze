@@ -7,6 +7,19 @@
   "last_pr": 4098,
   "fixed": [
     {
+      "lane": "H556",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove 19 guard calls in relation walks, table construction and query compilation.",
+      "mechanism": "Visit relation targets by iterator, copy slices directly and release temporary query state before propagating results. Retain Value::List vectors and trait-object boxes.",
+      "files": [
+        "crates/blaze-ecs/src/query_dsl.rs",
+        "crates/blaze-ecs/src/table.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ],
+      "verification": "Static source review only. No builds or tests ran."
+    },
+    {
       "pr": 0,
       "lane": "H520",
       "severity": "P2",

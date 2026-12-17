@@ -247,8 +247,10 @@ fn simulate_weld_clearance_determinism_glb_and_preview() {
 
     // Export deterministic GLB and read it back via our own sans-IO reader!
     let glb1 = guarded(must_succeed(write_skinned_glb(&garment, &patterns.get().fabrics, &[], &[], &[], alloc, alloc)), alloc);
-    let glb2 = guarded(must_succeed(write_skinned_glb(&garment, &patterns.get().fabrics, &[], &[], &[], alloc, alloc)), alloc);
-    assert_eq!(glb1.as_slice(), glb2.as_slice(), "GLB export must be byte-identical");
+    let glb2 = must_succeed(write_skinned_glb(&garment, &patterns.get().fabrics, &[], &[], &[], alloc, alloc));
+    let identical = glb1.as_slice() == glb2.as_slice();
+    glb2.drop_with(alloc);
+    assert!(identical, "GLB export must be byte-identical");
 
     let parsed = must_succeed(read_glb_skeleton_mesh(&glb1, Some(0), alloc, alloc));
     assert!(parsed.get().positions.len() >= garment.get().positions.len());
@@ -610,7 +612,8 @@ fn cloth_readers_reject_incompatible_asset_inside_glb_v2() {
     };
     glb[start + version.len() - 4] = b'1';
     assert!(matches!(read_glb_skeleton_mesh(&glb, None, alloc, alloc), Err(crate::GltfIoError::BadHeader)));
-    assert!(matches!(read_glb_panel_metadata(&glb, alloc, alloc).map(|map| guarded(map, alloc)), Err(crate::GltfIoError::BadHeader)));
+    let metadata = read_glb_panel_metadata(&glb, alloc, alloc).map(|map| map.drop_with(alloc));
+    assert!(matches!(metadata, Err(crate::GltfIoError::BadHeader)));
 }
 
 #[test]
@@ -699,11 +702,14 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         )), alloc)
     };
     let planted = |motion: SweepMotion, deltas: &[Vec3], plant: PoseSweepPlant| {
-        guarded(must_succeed(pose_sweep_check_planted(
+        let report = must_succeed(pose_sweep_check_planted(
             &garment, &weights, &body, &[(deltas, 1.0)],
             PoseSweepOpts { motions: &[motion], frames_per_motion: 8, alloc, scratch: alloc, .. },
             plant,
-        )), alloc)
+        ));
+        let passed = report.passed;
+        report.drop_with(alloc);
+        passed
     };
     let clean = sweep(&motions, &[]);
     assert!(clean.passed, "clean garment failed sweep: {:?}", clean.first_failure);
@@ -769,7 +775,7 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     }
     // Plant control: IgnoreLayerBreakthrough MUST miss this planted breakthrough!
     let planted_bt = planted(SweepMotion::Sitting, bt_deltas.as_slice(), PoseSweepPlant::IgnoreLayerBreakthrough);
-    assert!(planted_bt.passed, "IgnoreLayerBreakthrough control should mask breakthrough");
+    assert!(planted_bt, "IgnoreLayerBreakthrough control should mask breakthrough");
 
     // 3. Planted pocket pull-away: pocket pulls outward -Z by 9.6 mm * phase
     //    (max_pocket_pull_away = 2.5 mm -> frame 2 = 2.4 mm clean, frame 3 = 3.6 mm fails!).
@@ -797,7 +803,7 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     }
     // Plant control: IgnorePocketPullAway MUST miss this planted pull-away!
     let planted_pk = planted(SweepMotion::Reaching, pk_deltas.as_slice(), PoseSweepPlant::IgnorePocketPullAway);
-    assert!(planted_pk.passed, "IgnorePocketPullAway control should mask pull-away");
+    assert!(planted_pk, "IgnorePocketPullAway control should mask pull-away");
 
     // 4. Planted body penetration: inner undershirt pushes inward +Z by 28 mm * phase
     //    (12 mm clearance -> frame 3 = 10.5 mm clean, frame 4 = 14.0 mm -> 2.0 mm penetration!).
@@ -813,7 +819,7 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     ));
     // Plant control: IgnoreBodyPenetration MUST miss this planted penetration!
     let planted_pen = planted(SweepMotion::Crouching, pen_deltas.as_slice(), PoseSweepPlant::IgnoreBodyPenetration);
-    assert!(planted_pen.passed, "IgnoreBodyPenetration control should mask body penetration");
+    assert!(planted_pen, "IgnoreBodyPenetration control should mask body penetration");
 }
 
 #[test]
@@ -1026,19 +1032,21 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     }
 
     // 3. Planted-bug control: `GrainPlant::UseTextureUvsInsteadOfRest` MUST be caught!
-    let rep_planted = guarded(must_succeed(measure_cloth_strain_planted(
+    let rep_planted = must_succeed(measure_cloth_strain_planted(
         &garment,
         Some(bent_pos.as_slice()),
         1.03,
         0.95,
         alloc,
         GrainPlant::UseTextureUvsInsteadOfRest,
-    )), alloc);
+    ));
+    let planted_stretch = rep_planted.max_warp_stretch;
+    rep_planted.drop_with(alloc);
     assert!(
-        (rep_planted.max_warp_stretch - rep1.max_warp_stretch).abs() > 0.25,
+        (planted_stretch - rep1.max_warp_stretch).abs() > 0.25,
         "planted UV bug must dramatically corrupt strain: clean={}, planted={}",
         rep1.max_warp_stretch,
-        rep_planted.max_warp_stretch
+        planted_stretch
     );
 
     // 4. Verify `_REST_POS_M` is emitted in exported `.glb` JSON!

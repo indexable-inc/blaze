@@ -1179,9 +1179,14 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
 /// Like [`read_glb`], retaining anisotropy, sheen, transmission, IOR and volume factors.
 /// Release the result with `drop_with(opts.alloc)` to free both the scene and the extra factors.
 pub fn read_glb_with_materials<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<GlbWithMaterials<'a>, GlbReadError> {
-    let mut factors = crate::work_vec(0, opts.alloc)?;
-    let scene = decode_glb(bytes, opts, Some(&mut factors))?;
-    Ok(GlbWithMaterials { scene, factors: LinearGuard::dismiss(factors) })
+    let mut factors = cap::Vec::new();
+    match decode_glb(bytes, opts, Some(&mut factors)) {
+        Ok(scene) => Ok(GlbWithMaterials { scene, factors }),
+        Err(error) => {
+            factors.drop_with(opts.alloc);
+            Err(error)
+        }
+    }
 }
 
 fn decode_glb<'a>(

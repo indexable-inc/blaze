@@ -20,7 +20,7 @@ use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::wide;
 use blaze_deflate::{DeflateError, Level, crc32, deflate};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::Limits;
@@ -176,8 +176,11 @@ pub fn threemf<'a>(
         return Err(ThreeMfError::TooManyParts { parts: parts.len(), most: opts.limits.most_parts });
     }
 
-    let mut model_xml = crate::work_vec::<u8>(0, opts.scratch)?;
-    build_model_xml(parts, opts.title, opts.unit, opts.scratch, &mut model_xml)?;
+    let mut model_xml = Vec::new();
+    if let Err(error) = build_model_xml(parts, opts.title, opts.unit, opts.scratch, &mut model_xml) {
+        model_xml.drop_with(opts.scratch);
+        return Err(error);
+    }
 
     let entries: [(&[u8], &[u8]); 3] = [
         (b"[Content_Types].xml", CONTENT_TYPES_XML),
@@ -185,7 +188,9 @@ pub fn threemf<'a>(
         (b"3D/3dmodel.model", model_xml.as_slice()),
     ];
 
-    write_deterministic_zip(&entries, opts.compression, opts.max_bytes, opts.alloc, opts.scratch)
+    let archive = write_deterministic_zip(&entries, opts.compression, opts.max_bytes, opts.alloc, opts.scratch);
+    model_xml.drop_with(opts.scratch);
+    archive
 }
 
 fn build_model_xml(

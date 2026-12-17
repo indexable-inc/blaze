@@ -323,14 +323,14 @@ pub fn read_stl_welded<'a>(
         bytes,
         StlReadOpts { unit: opts.unit, limits: opts.limits, max_triangles: opts.max_triangles, alloc: scratch },
     )?;
-    let loaded = crate::guard(loaded, scratch);
     let mut mlimits = MeshLimits::SHIPPED;
     mlimits.most_triangles = opts.max_triangles;
-    weld(
+    let result = weld(
         loaded.as_soup(),
         WeldOpts { twins: Twins::Keep, limits: mlimits, alloc: opts.alloc, scratch },
-    )
-    .map_err(StlReadError::Weld)
+    );
+    loaded.drop_with(scratch);
+    result.map_err(StlReadError::Weld)
 }
 
 fn check_byte_limit(bytes: &[u8], limits: Limits) -> Result<(), StlReadError> {

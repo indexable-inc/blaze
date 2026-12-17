@@ -22,7 +22,7 @@ use std::os::unix::fs::FileExt as _;
 use std::os::windows::fs::FileExt as _;
 use std::{env, fs::File, io};
 
-use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
+use blaze_own::{DropWith, cap::Vec as CapVec};
 
 use crate::board::{
     self, BoardError, CaseOrigin, Declared, Ending, Page, PageError, Plan, Seeds, Shape, Tally,
@@ -1102,20 +1102,22 @@ fn report_not_a_function(
     first: &Failure,
     again: &Ended,
 ) -> String {
-    let mut tape_text = blaze_own::String::new_in(Root::default());
-    text::write_tape_in(&mut tape_text, tape);
+    let alloc = crate::root_alloc();
+    let tape_text = with alloc = alloc { text::tape_text(tape) };
     let tape = tape_text.as_str();
     let found = match seed {
         Some(seed) => format!(" {}", as_found(seed)),
         None => String::new(),
     };
-    format!(
+    let report = format!(
         "blaze-sim: `{place}` is not a function of its tape: its least tape failed with `{}` ({}), and run once more it {}\n\
          it reads something outside its tape (a counter, a clock, a global); the tape: {TAPE}='{tape}'{found}",
         first.text,
         origin(&first.origin),
         ended(again),
-    )
+    );
+    tape_text.drop_with(alloc);
+    report
 }
 
 /// The report of a search whose passing cases never reached the points `missing`.
@@ -1136,21 +1138,22 @@ fn report_unreached(place: &str, cases: u32, missing: &[&'static str]) -> String
 /// notes, and the line that replays it.
 fn report_failed(failed: &Failed, place: &str, at: &Location<'_>) -> String {
     let alloc = crate::root_alloc();
-    let mut values = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut values = CapVec::new();
     with alloc = alloc {
         failed.least.values_cap(&mut values);
     }
-    let mut tape_text = blaze_own::String::new_in(Root::default());
-    text::write_tape_in(&mut tape_text, &values);
+    let tape_text = with alloc = alloc { text::tape_text(&values) };
     let tape = tape_text.as_str();
     let mut out = failed_what(failed, place);
     failed_tape(&mut out, failed, tape);
     failed_not_calm(&mut out, &failed.least);
     failed_notes(&mut out, &failed.least);
     failed_replay(&mut out, tape, failed.seed);
+    tape_text.drop_with(alloc);
     if let Err(error) = crate::kept::keep_lines(&mut out, failed, &values, place, at) {
         out.push_str(&format!("\nblaze-sim: could not format the kept tape: {error}"));
     }
+    values.drop_with(alloc);
     out
 }
 

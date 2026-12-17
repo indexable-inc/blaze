@@ -414,21 +414,28 @@ mod tests {
         let optimized = with alloc = alloc {
             plan.superoptimize_mugraph(&graph, SuperoptBudget::RELEASE_DEFAULT)
         }?;
-        let optimized = LinearGuard::new(optimized, move |v: crate::VerifiedMuGraph| v.drop_with(alloc));
-        assert_eq!(*optimized.target(), target);
-        assert_eq!(optimized.stats().global_mem_roundtrips_saved, 1);
-        assert!(optimized.stats().verified_equivalences > 0);
-        assert_eq!(optimized.stats().rejected_inequivalences, 0);
-        let cert = optimized.cert().ok_or("missing certificate")?;
+        let actual_target = *optimized.target();
+        let stats = optimized.stats();
+        let cert = optimized.cert();
+        let fused = optimized.graph();
+        let output = fused.output().map(|id| {
+            (fused.ops().get(crate::usize_from_u32(id.0)).copied(), fused.layout(id))
+        });
+        optimized.drop_with(alloc);
+
+        assert_eq!(actual_target, target);
+        assert_eq!(stats.global_mem_roundtrips_saved, 1);
+        assert!(stats.verified_equivalences > 0);
+        assert_eq!(stats.rejected_inequivalences, 0);
+        let cert = cert.ok_or("missing certificate")?;
         assert_eq!(cert.trials, 3);
         assert_eq!(cert.sound_bits(), u16::MAX);
-        let fused = optimized.graph();
-        let output = fused.output().ok_or("missing output")?;
+        let (op, layout) = output.ok_or("missing output")?;
         assert!(matches!(
-            fused.ops()[crate::usize_from_u32(output.0)],
-            MuOp::OnlineSoftMaxMatMul { tile_k, .. } if tile_k == config.tile_k
+            op,
+            Some(MuOp::OnlineSoftMaxMatMul { tile_k, .. }) if tile_k == config.tile_k
         ));
-        let layout = fused.layout(output).ok_or("missing output layout")?;
+        let layout = layout.ok_or("missing output layout")?;
         assert_eq!(layout.swizzle, swizzle);
         assert!(layout.check_bank_conflicts(config.elem_bytes, target.bank_config()).is_ok());
         Ok(())

@@ -12,12 +12,12 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as Ow
 
 use crate::codedb::{
     AddItemOpts, CodeDb, CodeDbError, CodeDbLimits, HotUnverifiedResult, ItemProofStatus,
-    ProofCoverageSummary, SpecChange, SpecImpactResult, UnprovenUnsafeResult,
+    ProofCoverageSummary, SpecChange, UnprovenUnsafeResult,
 };
 use crate::ir::{FuncArity, IntSort, VerifyError, VerifyIr, VerifyLimits};
 use crate::proof_db::{
     BodyDigest, BoundsWitnessData, DigestComponent, InductiveInvariantWitnessData, InsertOutcome,
-    ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert, ProofDb, ProofDbError,
+    ItemId, KernelReject, ObligationDigest, ObligationKind, ProofDb, ProofDbError,
     ProofDbLimits, ProofKernel, ProofKey, ProofObligation, ProofWitness, QueryDigest,
     RefinementWitnessData, SmtUnsatCoreWitnessData, SpecDigest, UnsafeDischargeWitnessData,
     compute_smt_unsat_commitment, rule_bits, witness_tags,
@@ -26,8 +26,8 @@ use crate::smtlib2::{SmtLogic, emit_smtlib2};
 use crate::solver::{ProofDigest, Verdict, prove_pred};
 use crate::tests::{some, success};
 use crate::unsafe_prove::{
-    AxiomReasonDigest, RefinementOutcome, RefinementSpec, UnsafeDischargeOutcome, UnsafeObligation,
-    UnsafeObligationKind, UnsafeProofStatus, UnsafeProveError, check_refinement,
+    AxiomReasonDigest, RefinementOutcome, RefinementSpec, UnsafeObligation,
+    UnsafeObligationKind, UnsafeProveError, check_refinement,
     write_unproven_diagnostic,
 };
 
@@ -133,22 +133,17 @@ fn proof_key_independent_of_callee_body_edits_and_sensitive_to_spec_and_order() 
         assert!(key_v1 != key_body_changed, "caller body change must invalidate ProofKey");
 
         let budget = crate::ProveBudget::DEFAULT;
-        let standalone = LinearGuard::new(
-            crate::prove_pred_with_specs(&mut ir, goal, &env, budget, alloc)?,
-            |v: crate::SpecVerdict<'_>| v.free(alloc),
-        );
-        assert!(standalone.verdict.is_proved());
-        assert!(matches!(
-            ProofKernel::check_contract(caller_body, &[], &standalone),
-            Err(KernelReject::MissingSolverProof)
-        ));
-        let verified = LinearGuard::new(
-            crate::verify_contract_with_specs(&mut ir, &caller, &env, budget, alloc)?,
-            |v: crate::SpecVerdict<'_>| v.free(alloc),
-        );
+        let standalone = crate::prove_pred_with_specs(&mut ir, goal, &env, budget, alloc)?;
+        let proved = standalone.verdict.is_proved();
+        let rejected = ProofKernel::check_contract(caller_body, &[], &standalone);
+        standalone.free(alloc);
+        assert!(proved);
+        assert!(matches!(rejected, Err(KernelReject::MissingSolverProof)));
+        let verified = crate::verify_contract_with_specs(&mut ir, &caller, &env, budget, alloc)?;
         let certificate = ProofKernel::check_contract(
             caller_body, &[callee_a_spec, callee_b_spec], &verified,
         );
+        verified.free(alloc);
         let Ok(cert) = certificate else {
             return Ok(false);
         };
@@ -190,19 +185,15 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
         let p_exit_rhs = success(ir.le(ne, xe, alloc));
         let p_exit = success(ir.implies(p_exit_lhs, p_exit_rhs, alloc));
 
-        let v_base = LinearGuard::new(prove_pred(&ir, p_base, alloc), |v: Verdict<'_>| {
-            v.free(alloc);
+        let [base, step, exit] = [p_base, p_step, p_exit].map(|goal| {
+            let verdict = prove_pred(&ir, goal, alloc);
+            let proof = verdict.proof().copied();
+            verdict.free(alloc);
+            proof
         });
-        let v_step = LinearGuard::new(prove_pred(&ir, p_step, alloc), |v: Verdict<'_>| {
-            v.free(alloc);
-        });
-        let v_exit = LinearGuard::new(prove_pred(&ir, p_exit, alloc), |v: Verdict<'_>| {
-            v.free(alloc);
-        });
-
-        let base_proof = *v_base.proof().unwrap_or_else(|| panic!("base must prove"));
-        let step_proof = *v_step.proof().unwrap_or_else(|| panic!("step must prove"));
-        let exit_proof = *v_exit.proof().unwrap_or_else(|| panic!("exit must prove"));
+        let base_proof = base.unwrap_or_else(|| panic!("base must prove"));
+        let step_proof = step.unwrap_or_else(|| panic!("step must prove"));
+        let exit_proof = exit.unwrap_or_else(|| panic!("exit must prove"));
 
         let pk1 = ProofKey::derive(
             BodyDigest::from_bytes(b"k1"),
@@ -878,11 +869,10 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             impl_output_var: out,
             impl_body: fast_body_stmt,
         };
-        let ref_out = LinearGuard::new(
-            discharged(check_refinement(&mut ir, &ref_spec, alloc)),
-            |o: RefinementOutcome<'_>| o.free(alloc),
-        );
-        let fast_cert = ref_out.cert().unwrap_or_else(|| panic!("fast_hash must refine spec_hash"));
+        let ref_out = discharged(check_refinement(&mut ir, &ref_spec, alloc));
+        let fast_cert = ref_out.cert();
+        ref_out.free(alloc);
+        let fast_cert = fast_cert.unwrap_or_else(|| panic!("fast_hash must refine spec_hash"));
         assert!(proof_db.insert(fast_cert, alloc) == Ok(InsertOutcome::Inserted));
         assert!(code_db.attach_proof_cert(id_fast_hash, fast_cert, fast_pk).is_ok());
 
@@ -1006,10 +996,10 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // Discharge `slice_get_unchecked` with `BoundsWitness` + solver proof via `ProofKernel`!
         let slice_pk = code_db.compute_item_proof_key(id_slice_get, &[], alloc)?;
-        let slice_bounds_verdict =
-            LinearGuard::new(prove_pred(&ir, bounds_pre, alloc), |v: Verdict<'_>| v.free(alloc));
-        let slice_solver_proof = *slice_bounds_verdict
-            .proof()
+        let slice_bounds_verdict = prove_pred(&ir, bounds_pre, alloc);
+        let slice_solver_proof = slice_bounds_verdict.proof().copied();
+        slice_bounds_verdict.free(alloc);
+        let slice_solver_proof = slice_solver_proof
             .unwrap_or_else(|| panic!("0 <= idx <= 31 && 32 <= len must prove bounds"));
         let slice_proof_ob = ProofObligation {
             proof_key: slice_pk,
@@ -1049,11 +1039,10 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         // Also test `prove_and_discharge` directly on a standalone `UnsafeObligation`.
         let mut standalone_ob =
             UnsafeObligation::new(id_slice_get, 48, UnsafeObligationKind::PtrInBounds, bounds_pre);
-        let standalone_out = LinearGuard::new(
-            discharged(standalone_ob.prove_and_discharge(&ir, slice_pk, alloc)),
-            |o: UnsafeDischargeOutcome<'_>| o.free(alloc),
-        );
-        assert!(standalone_out.cert().is_some());
+        let standalone_out = discharged(standalone_ob.prove_and_discharge(&ir, slice_pk, alloc));
+        let has_cert = standalone_out.cert().is_some();
+        standalone_out.free(alloc);
+        assert!(has_cert);
         assert!(standalone_ob.status.is_proved());
         // Empty axiom reason must be refused loudly.
         assert!(
@@ -1137,11 +1126,10 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // 1) Body-only edit to `fast_hash`: 0 callers affected AND `pipeline_run`'s ProofKey is
         //    100% unchanged and still cached!
-        let impact_body = LinearGuard::new(
-            code_db.query_spec_impact(id_fast_hash, SpecChange::BodyOnly, alloc)?,
-            |r: SpecImpactResult<'_>| r.free(alloc),
-        );
-        assert_eq!(impact_body.len(), 0);
+        let impact_body = code_db.query_spec_impact(id_fast_hash, SpecChange::BodyOnly, alloc)?;
+        let affected = impact_body.len();
+        impact_body.free(alloc);
+        assert_eq!(affected, 0);
 
         let new_fast_body = BodyDigest::from_bytes(b"neon_simd_fast_hash_v2");
         assert!(code_db.update_item_body(id_fast_hash, new_fast_body).is_ok());
@@ -1152,12 +1140,11 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // 2) Spec edit to `fast_hash`: exact transitive callers `[id_pipeline, id_cli]` affected,
         //    AND `pipeline_run`'s ProofKey changes!
-        let impact_spec = LinearGuard::new(
-            code_db
-                .query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)?,
-            |r: SpecImpactResult<'_>| r.free(alloc),
-        );
-        assert!(impact_spec.affected_callers() == [id_pipeline, id_cli]);
+        let impact_spec = code_db
+            .query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)?;
+        let expected_callers = impact_spec.affected_callers() == [id_pipeline, id_cli];
+        impact_spec.free(alloc);
+        assert!(expected_callers);
 
         let new_fast_spec = SpecDigest::from_bytes(b"requires(0 <= x <= 2048) ensures(ret >= 0)");
         assert!(code_db.update_item_spec(id_fast_hash, new_fast_spec).is_ok());
@@ -1190,12 +1177,11 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         // A cycle and a second path to the same caller must not duplicate callers or the root.
         assert!(code_db.add_call_edge(id_fast_hash, id_cli, alloc).is_ok());
         assert!(code_db.add_call_edge(id_cli, id_fast_hash, alloc).is_ok());
-        let cyclic = LinearGuard::new(
-            code_db.query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)
-                .unwrap_or_else(|_| panic!("cyclic caller query failed")),
-            |r: SpecImpactResult<'_>| r.free(alloc),
-        );
-        assert!(cyclic.affected_callers() == [id_pipeline, id_cli]);
+        let cyclic = code_db.query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)
+            .unwrap_or_else(|_| panic!("cyclic caller query failed"));
+        let expected_callers = cyclic.affected_callers() == [id_pipeline, id_cli];
+        cyclic.free(alloc);
+        assert!(expected_callers);
         Ok::<_, CodeDbError>(())
     });
     assert!(checked.is_ok());
@@ -1304,19 +1290,21 @@ fn zero_offset_deref_requires_an_element_even_when_the_slice_is_live() {
         let ob = access.into_obligation(ItemId(1), 12);
         assert!(ob.kind == UnsafeObligationKind::PtrInBounds);
         let goal = ir.implies(entry, ob.precondition, alloc)?;
-        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
-        let Verdict::Counterexample { model, .. } = &*verdict else {
-            panic!("a live slice may be empty");
-        };
-        assert_eq!(model.var_value(len), Some(0));
+        let verdict = prove_pred(&ir, goal, alloc);
+        let empty = matches!(&verdict, Verdict::Counterexample { model, .. }
+            if model.var_value(len) == Some(0));
+        verdict.free(alloc);
+        assert!(empty, "a live slice may be empty");
 
         let zero = ir.const_int(0, alloc)?;
         let length = ir.var(len, alloc)?;
         let nonempty = ir.lt(zero, length, alloc)?;
         let guarded = ir.and(entry, nonempty, alloc)?;
         let goal = ir.implies(guarded, access.predicate(), alloc)?;
-        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(verdict.is_proved());
+        let verdict = prove_pred(&ir, goal, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved);
 
         let reference = EntryParamFacts {
             kind: EntryParamKind::SharedRef { align: 1, is_zst: false },
@@ -1326,8 +1314,10 @@ fn zero_offset_deref_requires_an_element_even_when_the_slice_is_live() {
         let entry = synthesize_valid_entry_assumptions(&mut ir, &[reference], alloc)?;
         let access = some(DerefAccess::zero_offset_element(&mut ir, reference, alloc)?);
         let goal = ir.implies(entry, access.predicate(), alloc)?;
-        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(verdict.is_proved());
+        let verdict = prove_pred(&ir, goal, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved);
 
         let raw = EntryParamFacts { kind: EntryParamKind::RawPtr { is_mut: false }, ..reference };
         assert!(DerefAccess::zero_offset_element(&mut ir, raw, alloc)?.is_none());
@@ -1406,25 +1396,32 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         );
         let mut ob_safe = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
         let first = discharged(prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc));
-        assert!(matches!(first, UnsafeCachedDischarge::ProvedAndCached { .. }));
+        let cached = matches!(first, UnsafeCachedDischarge::ProvedAndCached { .. });
         first.free(alloc);
+        assert!(cached);
         assert!(ob_safe.status.is_proved());
 
         // Second discharge with identical modular ProofKey hits ProofDb cache!
         let mut ob_safe_2 = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
         let second = discharged(prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc));
-        assert!(second.is_cache_hit());
+        let hit = second.is_cache_hit();
         second.free(alloc);
+        assert!(hit);
         assert!(ob_safe_2.status.is_proved());
 
         // A different provable predicate under the same key must neither hit nor replace it.
         let original = some(db.get(key));
         ob_safe.precondition = success(ir.pred_true(alloc));
+        let Err(error) = prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc)
+            .map(|outcome| outcome.free(alloc))
+        else {
+            panic!("a different predicate must conflict with the cached certificate");
+        };
         assert!(matches!(
-            prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc),
-            Err(UnsafeProveError::ProofDbError(ProofDbError::ConflictingCertForKey {
+            error,
+            UnsafeProveError::ProofDbError(ProofDbError::ConflictingCertForKey {
                 key: conflict, existing, ..
-            })) if conflict == key && existing == original.cert_digest()
+            }) if conflict == key && existing == original.cert_digest()
         ));
         assert!(ob_safe.status.is_unproven());
         assert_eq!(db.get(key), Some(original));
@@ -1436,14 +1433,16 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         // Same item, offset, key and rule, but the actual predicate has changed.
         ob_safe_2.precondition = raw_imp;
         let stale = discharged(prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc));
-        assert!(matches!(stale, UnsafeCachedDischarge::Counterexample { .. }));
+        let refuted = matches!(stale, UnsafeCachedDischarge::Counterexample { .. });
         stale.free(alloc);
+        assert!(refuted);
         assert!(ob_safe_2.status.is_unproven());
         let raw_key = ProofKey::derive(BodyDigest::from_bytes(b"raw_deref"), SpecDigest::from_bytes(b"fn(*const u32)"), &[], &[]);
         let mut ob_raw = UnsafeObligation::new(ItemId(2), 4, UnsafeObligationKind::PtrNonNull, raw_imp);
         let raw_out = discharged(prove_or_reuse_unsafe_obligation(&mut ob_raw, &ir, raw_key, &mut db, alloc));
-        assert!(matches!(raw_out, UnsafeCachedDischarge::Counterexample { .. }));
+        let refuted = matches!(raw_out, UnsafeCachedDischarge::Counterexample { .. });
         raw_out.free(alloc);
+        assert!(refuted);
         assert!(ob_raw.status.is_unproven());
 
         // 3. `&UnsafeCell<T>` is non-null, but does NOT imply `no_mut_alias == 1`!
@@ -1453,8 +1452,9 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         let cell_key = ProofKey::derive(BodyDigest::from_bytes(b"cell_mut"), SpecDigest::from_bytes(b"fn(&UnsafeCell<u32>)"), &[], &[]);
         let mut ob_cell = UnsafeObligation::new(ItemId(3), 8, UnsafeObligationKind::NoMutableAlias, cell_imp);
         let cell_out = discharged(prove_or_reuse_unsafe_obligation(&mut ob_cell, &ir, cell_key, &mut db, alloc));
-        assert!(matches!(cell_out, UnsafeCachedDischarge::Counterexample { .. }));
+        let refuted = matches!(cell_out, UnsafeCachedDischarge::Counterexample { .. });
         cell_out.free(alloc);
+        assert!(refuted);
         assert!(ob_cell.status.is_unproven());
     });
 }
@@ -1479,15 +1479,16 @@ fn unsafe_digest_fuel_exhaustion_keeps_the_goal_open() {
             BodyDigest::from_bytes(b"identity"), SpecDigest::from_bytes(b"x == x"), &[], &[],
         );
         let mut ob = UnsafeObligation::new(ItemId(1), 3, UnsafeObligationKind::CustomInvariant, goal);
-        let Ok(UnsafeCachedDischarge::Unknown {
+        let outcome = discharged(prove_or_reuse_unsafe_obligation(&mut ob, &ir, key, &mut db, alloc));
+        let exhausted = matches!(outcome, UnsafeCachedDischarge::Unknown {
             reason: UnknownReason::IrError(VerifyError::StepBudgetExhausted { used: 1, limit: 1 }),
             hint: ProofHint::FuelExhausted {
                 used_steps: 1, limit_steps: 1, used_conflicts: 0, limit_conflicts: 1, ..
             },
             steps_used: 1,
-        }) = prove_or_reuse_unsafe_obligation(&mut ob, &ir, key, &mut db, alloc) else {
-            panic!("digest exhaustion must preserve the fuel hint");
-        };
+        });
+        outcome.free(alloc);
+        assert!(exhausted, "digest exhaustion must preserve the fuel hint");
         assert!(ob.status.is_unproven());
         assert!(db.is_empty());
     });
@@ -1521,12 +1522,14 @@ fn unsafe_discharge_preserves_unknown_hint_without_caching_a_proof() {
             panic!("expected nonlinear goal to remain open");
         };
         assert!(matches!(hint, ProofHint::OpaqueOperation { .. }));
-        let Ok(UnsafeCachedDischarge::Unknown { reason: r, hint: h, steps_used: s }) =
-            prove_or_reuse_unsafe_obligation(&mut ob, &ir, key, &mut db, alloc)
-        else {
+        let outcome = discharged(prove_or_reuse_unsafe_obligation(&mut ob, &ir, key, &mut db, alloc));
+        let UnsafeCachedDischarge::Unknown { reason: r, hint: h, steps_used: s } = &outcome else {
+            outcome.free(alloc);
             panic!("unsafe discharge must preserve solver uncertainty");
         };
-        assert_eq!((r, h, s), (*reason, *hint, *steps_used));
+        let actual = (*r, *h, *s);
+        outcome.free(alloc);
+        assert_eq!(actual, (*reason, *hint, *steps_used));
         assert!(ob.status.is_unproven());
         assert!(db.get(key).is_none());
     });

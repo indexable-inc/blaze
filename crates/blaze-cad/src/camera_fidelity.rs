@@ -949,10 +949,6 @@ impl GameCameraRig {
         let aspect = f64::from(width) / f64::from(height);
         let z_up = [0.0, 0.0, 1.0];
 
-        let mut out = VecGuard::new(alloc);
-        out.try_reserve(6)
-            .map_err(crate::allocation("standard game camera views"))?;
-
         // 1. Aiming: close low-angle foreshortened FPS view (fov = 38°, front-left shoulder).
         let aiming_target = center + Vec3::new(-raw_half.x * 0.15, -raw_half.y * 0.10, raw_half.z * 0.10);
         let aiming_view = perspective_view(
@@ -966,8 +962,6 @@ impl GameCameraRig {
             width,
             height,
         )?;
-        out.try_push((GameCameraPreset::Aiming, NamedCamera::new(GameCameraPreset::Aiming.name(), aiming_view)))
-            .map_err(crate::push_failure("standard game camera views"))?;
 
         // 2. Carried: mid-distance 3/4 carried-prop view (fov = 45°, elevated right-front).
         let carried_view = perspective_view(
@@ -981,8 +975,6 @@ impl GameCameraRig {
             width,
             height,
         )?;
-        out.try_push((GameCameraPreset::Carried, NamedCamera::new(GameCameraPreset::Carried.name(), carried_view)))
-            .map_err(crate::push_failure("standard game camera views"))?;
 
         // 3. Inspect: tight hero close-up inspection view (fov = 34°, primary front/shoulder face).
         let inspect_target = center + Vec3::new(0.0, -raw_half.y * 0.15, raw_half.z * 0.05);
@@ -997,8 +989,6 @@ impl GameCameraRig {
             width,
             height,
         )?;
-        out.try_push((GameCameraPreset::Inspect, NamedCamera::new(GameCameraPreset::Inspect.name(), inspect_view)))
-            .map_err(crate::push_failure("standard game camera views"))?;
 
         // 4. HeroThreeQuarter: classic studio 3/4 turnaround view (fov = 40°).
         let hero_view = perspective_view(
@@ -1012,11 +1002,6 @@ impl GameCameraRig {
             width,
             height,
         )?;
-        out.try_push((
-            GameCameraPreset::HeroThreeQuarter,
-            NamedCamera::new(GameCameraPreset::HeroThreeQuarter.name(), hero_view),
-        ))
-        .map_err(crate::push_failure("standard game camera views"))?;
 
         // 5. TopOrthographic: orthographic top-down plan view (looking down -Z with +Y up).
         let span_x = (2.0 * raw_half.x).max(1e-4);
@@ -1032,11 +1017,6 @@ impl GameCameraRig {
             height,
         };
         let _cam = Camera::new(&top_view)?;
-        out.try_push((
-            GameCameraPreset::TopOrthographic,
-            NamedCamera::new(GameCameraPreset::TopOrthographic.name(), top_view),
-        ))
-        .map_err(crate::push_failure("standard game camera views"))?;
 
         // 6. ZebraInspect: close oblique inspection angle for Class-A zebra reflection evaluation.
         let zebra_view = perspective_view(
@@ -1050,10 +1030,17 @@ impl GameCameraRig {
             width,
             height,
         )?;
-        out.try_push((GameCameraPreset::ZebraInspect, NamedCamera::new(GameCameraPreset::ZebraInspect.name(), zebra_view)))
-            .map_err(crate::push_failure("standard game camera views"))?;
-
-        Ok(Owned::new(out.into_vec(), alloc))
+        let views = [
+            (GameCameraPreset::Aiming, aiming_view),
+            (GameCameraPreset::Carried, carried_view),
+            (GameCameraPreset::Inspect, inspect_view),
+            (GameCameraPreset::HeroThreeQuarter, hero_view),
+            (GameCameraPreset::TopOrthographic, top_view),
+            (GameCameraPreset::ZebraInspect, zebra_view),
+        ].map(|(preset, view)| (preset, NamedCamera::new(preset.name(), view)));
+        let out = with alloc = alloc { cap::Vec::try_from_slice(&views) }
+            .map_err(crate::allocation("standard game camera views"))?;
+        Ok(Owned::new(out, alloc))
     }
 }
 
@@ -1073,6 +1060,26 @@ pub struct GlbPreviewOpts<'a, 's> {
 }
 
 impl<'a> GlbPreviewOpts<'a, '_> {
+    fn sheet<'p>(
+        &self,
+        panels: impl core::iter::ExactSizeIterator<Item = &'p Picture<'a>>,
+        columns: u32,
+        what: &'static str,
+    ) -> Result<Picture<'a>, ModelError> where 'a: 'p {
+        let mut refs = with alloc = self.scratch { cap::Vec::try_with_capacity(panels.len()) }
+            .map_err(crate::allocation(what))?;
+        for panel in panels {
+            let pushed = with alloc = self.scratch { refs.try_push(panel) };
+            if let Err(failure) = pushed {
+                refs.drop_with(self.scratch);
+                return Err(crate::push_failure(what)(failure));
+            }
+        }
+        let sheet = compose_grid(refs.as_slice(), columns, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, self.alloc);
+        refs.drop_with(self.scratch);
+        sheet.map_err(ModelError::Picture)
+    }
+
     fn encode(&self, picture: &Picture<'_>) -> Result<Owned<'a, cap::Vec<u8>>, ModelError> {
         let opts = PngOpts {
             level: blaze_deflate::Level::Fast,
@@ -1121,21 +1128,50 @@ pub struct GlbRevisionComparison<'a> {
 }
 
 /// Borrowed mesh parts, scalar materials, and decoded texture maps bound to a [`GlbWithMaterials`].
-struct GlbSceneBindings<'m, 's> {
-    parts: VecGuard<'s, MeshScenePart<'m>>,
-    materials: VecGuard<'s, Material<'m>>,
-    material_maps: VecGuard<'s, MaterialMaps<'m>>,
+#[blaze::linear]
+struct GlbSceneBindings<'m> {
+    parts: cap::Vec<MeshScenePart<'m>>,
+    materials: cap::Vec<Material<'m>>,
+    material_maps: cap::Vec<MaterialMaps<'m>>,
 }
 
-fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc<'s>) -> Result<GlbSceneBindings<'m, 's>, ModelError> {
+impl DropWith<Alloc<'_>> for GlbSceneBindings<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.parts.drop_with(alloc);
+        self.materials.drop_with(alloc);
+        self.material_maps.drop_with(alloc);
+    }
+}
+
+fn with_scene_bindings<T>(
+    source: &GlbWithMaterials<'_>,
+    scratch: Alloc<'_>,
+    render: impl FnOnce(&GlbSceneBindings<'_>) -> Result<T, ModelError>,
+) -> Result<T, ModelError> {
+    let bindings = GlbSceneBindings {
+        parts: cap::Vec::new(),
+        materials: cap::Vec::new(),
+        material_maps: cap::Vec::new(),
+    };
+    let mut bindings = LinearGuard::new(bindings, |scene| scene.drop_with(scratch));
+    let mut worlds = LinearGuard::new(cap::Vec::new(), |worlds| worlds.drop_with(scratch));
+    with alloc = scratch { build_scene_bindings(source, &mut bindings, &mut worlds) }?;
+    drop(worlds);
+    render(&bindings)
+}
+
+fn build_scene_bindings<'m>(
+    source: &'m GlbWithMaterials<'_>,
+    bindings: &mut GlbSceneBindings<'m>,
+    worlds: &mut cap::Vec<Matrix>,
+) -> Result<(), ModelError> using alloc: Alloc<'_> {
     let loaded = source.scene();
-    let mut parts: VecGuard<'s, MeshScenePart<'m>> = VecGuard::new(scratch);
-    parts
+    bindings.parts
         .try_reserve(loaded.parts.len())
         .map_err(crate::allocation("glb preview scene parts"))?;
     // The reader guarantees parent-before-child order, including empty groups.
     // Compose each ancestor once even in a deeply nested scene.
-    let mut worlds: VecGuard<'s, Matrix> = VecGuard::new(scratch);
     worlds.try_reserve(loaded.parts.len()).map_err(crate::allocation("glb world matrices"))?;
     for part in loaded.parts.iter() {
         let local = part.local_matrix();
@@ -1161,17 +1197,15 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
             continue;
         };
         let world = Transform::Matrix(matrix);
-        parts
+        bindings.parts
             .try_push(MeshScenePart { mesh: mesh.view(), parent: None, transform: world, tint_override: None })
             .map_err(crate::push_failure("glb preview scene parts"))?;
     }
 
-    let mut materials: VecGuard<'s, Material<'m>> = VecGuard::new(scratch);
-    materials
+    bindings.materials
         .try_reserve(loaded.materials.len())
         .map_err(crate::allocation("glb preview materials"))?;
-    let mut material_maps: VecGuard<'s, MaterialMaps<'m>> = VecGuard::new(scratch);
-    material_maps
+    bindings.material_maps
         .try_reserve(loaded.materials.len())
         .map_err(crate::allocation("glb preview material maps"))?;
 
@@ -1192,10 +1226,10 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
         Ok(Some(TextureMap { width: img.width, height: img.height, rgba: &img.rgba }))
     };
     for (mat, scalar) in loaded.materials.iter().zip(source.materials()) {
-        materials
+        bindings.materials
             .try_push(scalar)
             .map_err(crate::push_failure("glb preview materials"))?;
-        material_maps
+        bindings.material_maps
             .try_push(MaterialMaps {
                 base_colour: tex_of(mat.textures.base_colour)?,
                 metallic_roughness: tex_of(mat.textures.metallic_roughness)?,
@@ -1205,7 +1239,7 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
             .map_err(crate::push_failure("glb preview material maps"))?;
     }
 
-    Ok(GlbSceneBindings { parts, materials, material_maps })
+    Ok(())
 }
 
 /// Parse actual `.glb` bytes with [`read_glb_with_materials`], render every requested camera with
@@ -1228,7 +1262,14 @@ pub fn render_glb_views<'a>(
     let loaded = read_glb_with_materials(glb_bytes, preview_read_opts(&o))
         .map_err(|cause| ModelError::GlbRead { function: "render_glb_views", cause })?;
     let loaded = LinearGuard::new(loaded, |scene| scene.drop_with(o.scratch));
-    let bindings = build_scene_bindings(&loaded, o.scratch)?;
+    with_scene_bindings(&loaded, o.scratch, |bindings| render_bound_views(bindings, views, o))
+}
+
+fn render_bound_views<'a>(
+    bindings: &GlbSceneBindings<'_>,
+    views: &[(Option<GameCameraPreset>, NamedCamera)],
+    o: GlbPreviewOpts<'a, '_>,
+) -> Result<GlbRenderSet<'a>, ModelError> {
     let shading = effective_shading(&o.shading, &o.strip_lights);
 
     let mut rendered = VecGuard::try_with_capacity(views.len(), o.alloc)
@@ -1256,17 +1297,7 @@ pub fn render_glb_views<'a>(
             .map_err(crate::push_failure("glb rendered views"))?;
     }
 
-    let mut panel_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
-    panel_refs
-        .try_reserve(rendered.as_slice().len())
-        .map_err(crate::allocation("glb contact sheet panels"))?;
-    for v in rendered.as_slice().iter() {
-        panel_refs
-            .try_push(&v.picture)
-            .map_err(crate::push_failure("glb contact sheet panels"))?;
-    }
-    let contact_sheet = compose_grid(panel_refs.as_slice(), 2, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
-    drop(panel_refs);
+    let contact_sheet = o.sheet(rendered.as_slice().iter().map(|v| &v.picture), 2, "glb contact sheet panels")?;
     let contact_sheet_png = o.encode(&contact_sheet)?;
 
     Ok(GlbRenderSet { views: Owned::new(rendered.into_vec(), o.alloc), contact_sheet, contact_sheet_png })
@@ -1295,8 +1326,19 @@ pub fn compare_glb_revisions<'a>(
     let curr_loaded = read_glb_with_materials(current_glb, preview_read_opts(&o))
         .map_err(|cause| ModelError::GlbRead { function: "compare_glb_revisions", cause })?;
     let curr_loaded = LinearGuard::new(curr_loaded, |scene| scene.drop_with(o.scratch));
-    let prev_scene = build_scene_bindings(&prev_loaded, o.scratch)?;
-    let curr_scene = build_scene_bindings(&curr_loaded, o.scratch)?;
+    with_scene_bindings(&prev_loaded, o.scratch, |prev_scene| {
+        with_scene_bindings(&curr_loaded, o.scratch, |curr_scene| {
+            compare_bound_views(prev_scene, curr_scene, views, o)
+        })
+    })
+}
+
+fn compare_bound_views<'a>(
+    prev_scene: &GlbSceneBindings<'_>,
+    curr_scene: &GlbSceneBindings<'_>,
+    views: &[(Option<GameCameraPreset>, NamedCamera)],
+    o: GlbPreviewOpts<'a, '_>,
+) -> Result<GlbRevisionComparison<'a>, ModelError> {
     let shading = effective_shading(&o.shading, &o.strip_lights);
 
     let mut compared = VecGuard::try_with_capacity(views.len(), o.alloc)
@@ -1353,17 +1395,7 @@ pub fn compare_glb_revisions<'a>(
             .map_err(crate::push_failure("glb revision comparison views"))?;
     }
 
-    let mut row_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
-    row_refs
-        .try_reserve(compared.as_slice().len())
-        .map_err(crate::allocation("glb revision comparison sheet panels"))?;
-    for v in compared.as_slice().iter() {
-        row_refs
-            .try_push(&v.side_by_side)
-            .map_err(crate::push_failure("glb revision comparison sheet panels"))?;
-    }
-    let sheet = compose_grid(row_refs.as_slice(), 1, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
-    drop(row_refs);
+    let sheet = o.sheet(compared.as_slice().iter().map(|v| &v.side_by_side), 1, "glb revision comparison sheet panels")?;
     let sheet_png = o.encode(&sheet)?;
 
     Ok(GlbRevisionComparison { views: Owned::new(compared.into_vec(), o.alloc), sheet, sheet_png })

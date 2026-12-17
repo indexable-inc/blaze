@@ -5,8 +5,9 @@ use blaze_cad_mesh::geom::P3;
 use blaze_cad_mesh::{
     CheckOpts, MaterialRole, Mesh, MeshLimits, PartId, Soup, Twins, Verified, WeldOpts, check, mass_properties, weld,
 };
-use blaze_deflate::{Level, Limits as InflateLimits, MAX_RATIO, crc32, inflate};
-use blaze_own::Alloc;
+use blaze_deflate::{InflateInto, Level, Limits as InflateLimits, MAX_RATIO, crc32};
+use blaze_int::Int;
+use blaze_own::{DropWith, LinearGuard, cap};
 
 use crate::tests::{checked, discard, heap};
 use crate::{
@@ -371,13 +372,13 @@ fn step_refuses_invalid_inputs() {
 // 2. 3MF OPC ZIP + XML (Multi-Part & AMS Colors)
 // =========================================================================
 
-struct ZipDecodedEntry<'a> {
+struct GuardedDecodedEntry<'a, F: FnOnce(cap::Vec<u8>)> {
     name: &'a str,
-    data: blaze_own::Vec<u8, Alloc<'static>>,
+    data: LinearGuard<cap::Vec<u8>, F>,
 }
 
 /// Independent strict ZIP reader verifying LFH, CDH, EOCD, fixed DOS timestamps == 0, and CRC-32.
-fn parse_and_verify_zip(zip: &[u8]) -> [ZipDecodedEntry<'_>; 3] {
+fn parse_and_verify_zip(zip: &[u8]) -> [GuardedDecodedEntry<'_, impl FnOnce(cap::Vec<u8>)>; 3] {
     assert!(zip.len() >= 22, "ZIP too short for EOCD");
     let eocd = zip.len() - 22;
     assert_eq!(u32::from_le_bytes([zip[eocd], zip[eocd + 1], zip[eocd + 2], zip[eocd + 3]]), 0x0605_4b50);
@@ -411,22 +412,28 @@ fn parse_and_verify_zip(zip: &[u8]) -> [ZipDecodedEntry<'_>; 3] {
         assert_eq!(&zip[lfh_off + 30..lfh_off + 30 + lfh_name_len], name.as_bytes());
         let payload = &zip[lfh_off + 30 + lfh_name_len..lfh_off + 30 + lfh_name_len + comp_len];
 
-        let mut decoded = blaze_own::Vec::new_in(heap());
-        match method {
-            0 => checked(decoded.try_extend_from_slice(payload), "copy ZIP entry"),
+        let decoded = match method {
+            0 => crate::guard(checked(with alloc = heap() { cap::Vec::try_from_slice(payload) }, "copy ZIP entry"), heap()),
             8 => {
-                checked(inflate(
-                    payload,
-                    InflateLimits { most_out: 1 << 24, most_ratio: MAX_RATIO, most_header: 0 },
+                let limits = InflateLimits { most_out: 1 << 24, most_ratio: MAX_RATIO, most_header: 0 };
+                assert!(uncomp_len.widen_to::<u64>() <= limits.most_out);
+                let mut data = crate::guard(
+                    checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, uncomp_len) }, "ZIP entry"),
                     heap(),
-                    &mut decoded,
-                ), "inflate ZIP entry");
+                );
+                let mut decoder = InflateInto::new(limits);
+                let fed = checked(decoder.feed(payload, &mut data), "inflate ZIP entry");
+                checked(decoder.finish(), "finish ZIP entry");
+                assert_eq!(fed.consumed, payload.len(), "trailing ZIP bytes");
+                assert!(decoder.tail().is_empty(), "trailing ZIP bytes in decoder");
+                assert_eq!(decoder.written(), uncomp_len.widen_to::<u64>());
+                data
             }
             other => panic!("unexpected ZIP compression method {other}"),
         };
         assert_eq!(decoded.len(), uncomp_len, "uncompressed length mismatch for {name}");
         assert_eq!(crc32(&decoded), want_crc, "CRC-32 mismatch for {name}");
-        ZipDecodedEntry { name, data: decoded }
+        GuardedDecodedEntry { name, data: decoded }
     });
     assert_eq!(cd_pos, eocd, "extra bytes in CD");
     out
@@ -545,9 +552,10 @@ fn obj_roundtrip_verified_mesh_and_materials() {
         assert!(text.contains("usemtl anodized_black\n"));
         assert!(text.contains("usemtl brushed_steel\n"));
 
-        let loaded = crate::guard(checked(read_obj(&bytes_a, obj_read_opts(unit)), "obj read"), heap());
-        assert_eq!(loaded.corners.len(), 12);
-        assert_eq!(loaded.role_count, 2);
+        let loaded = checked(read_obj(&bytes_a, obj_read_opts(unit)), "obj read");
+        let counts = (loaded.corners.len(), loaded.role_count);
+        loaded.drop_with(heap());
+        assert_eq!(counts, (12, 2));
 
         let welded = checked(read_obj_welded(&bytes_a, obj_read_opts(unit)), "obj read welded");
         let round_v = verify(&welded.mesh);
@@ -619,9 +627,10 @@ fn stl_binary_and_ascii_roundtrip() {
             &cube_v,
             StlOpts { title: "cube", unit, limits: Limits::SHIPPED, alloc: heap() },
         ), "binary stl write"), heap());
-        let loaded = crate::guard(checked(read_stl(&bin, stl_read_opts(unit)), "binary stl read"), heap());
-        assert_eq!(loaded.format, StlFormat::Binary);
-        assert_eq!(loaded.corners.len(), 12);
+        let loaded = checked(read_stl(&bin, stl_read_opts(unit)), "binary stl read");
+        let details = (loaded.format, loaded.corners.len());
+        loaded.drop_with(heap());
+        assert_eq!(details, (StlFormat::Binary, 12));
 
         let welded = checked(read_stl_welded(&bin, stl_read_opts(unit), heap()), "binary stl weld");
         let round_v = verify(&welded.mesh);
@@ -635,9 +644,10 @@ fn stl_binary_and_ascii_roundtrip() {
         StlOpts { title: "tricky", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() },
     ), "stl write"), heap());
     tricky_bin[0..6].copy_from_slice(b"solid ");
-    let loaded_tricky = crate::guard(checked(read_stl(&tricky_bin, stl_read_opts(StlUnit::Metres)), "tricky binary stl"), heap());
-    assert_eq!(loaded_tricky.format, StlFormat::Binary);
-    assert_eq!(loaded_tricky.corners.len(), 12);
+    let loaded_tricky = checked(read_stl(&tricky_bin, stl_read_opts(StlUnit::Metres)), "tricky binary stl");
+    let tricky_details = (loaded_tricky.format, loaded_tricky.corners.len());
+    loaded_tricky.drop_with(heap());
+    assert_eq!(tricky_details, (StlFormat::Binary, 12));
 
     // ASCII STL round-trip of a tetrahedron (with scientific notation + leading '+' + CRLF).
     let ascii = b"solid tetra\r\n\
@@ -671,9 +681,10 @@ fn stl_binary_and_ascii_roundtrip() {
   endfacet\r\n\
 endsolid tetra\r\n";
 
-    let loaded_ascii = crate::guard(checked(read_stl(ascii, stl_read_opts(StlUnit::Millimetres)), "ascii stl read"), heap());
-    assert_eq!(loaded_ascii.format, StlFormat::Ascii);
-    assert_eq!(loaded_ascii.corners.len(), 4);
+    let loaded_ascii = checked(read_stl(ascii, stl_read_opts(StlUnit::Millimetres)), "ascii stl read");
+    let ascii_details = (loaded_ascii.format, loaded_ascii.corners.len());
+    loaded_ascii.drop_with(heap());
+    assert_eq!(ascii_details, (StlFormat::Ascii, 4));
 
     let welded_ascii = checked(read_stl_welded(ascii, stl_read_opts(StlUnit::Millimetres), heap()), "ascii stl weld");
     let v_ascii = verify(&welded_ascii.mesh);

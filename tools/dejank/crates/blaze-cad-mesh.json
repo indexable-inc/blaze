@@ -5,6 +5,19 @@
   "last_pr": 4083,
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Shorten mesh scratch lifetimes and remove redundant test guards.",
+      "mechanism": "Release measurement scratch and components after use, dispose of rejected hulls and transfer normals directly into the fixture. Release normal maps before assertions.",
+      "files": [
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/tests.rs"
+      ],
+      "verification": "Static review only. No builds or tests ran."
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P0",

@@ -2041,11 +2041,9 @@ using alloc: Alloc<'_> {
     if matches!(written, "crate" | "self" | "Self" | "super" | "_") {
         out.try_extend_from_slice(b"_comp")?;
     } else if is_rust_keyword(written) {
-        let mut tmp = query_guard(cap::Vec::<u8>::new(), alloc);
-        tmp.try_extend_from_slice(b"r#")?;
-        tmp.try_extend_from_slice(written.as_bytes())?;
-        out.truncate(start);
-        out.try_extend_from_slice(tmp.as_slice())?;
+        out.try_reserve(2)?;
+        out.try_insert_shift(start, b'#')?;
+        out.try_insert_shift(start, b'r')?;
     }
     Ok(())
 }
@@ -2970,8 +2968,10 @@ pub fn compile_ecs_query(
 ) -> Result<CompiledEcsQuery, EcsQueryError>
 using alloc: Alloc<'_> {
     let schema = query_guard(EcsSchema::from_world(world)?, alloc);
-    let ast = query_guard(parse_ecs_query(dsl)?, alloc);
-    compile_parsed_ecs_query(world, &schema, &ast)
+    let ast = parse_ecs_query(dsl)?;
+    let result = compile_parsed_ecs_query(world, &schema, &ast);
+    ast.drop_with(alloc);
+    result
 }
 
 /// Parses, validates, synthesizes the typed iteration row struct into `arena` via
@@ -3692,19 +3692,19 @@ impl<'a> World<'a> {
     pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError>
     using alloc: Alloc<'_> {
         let compiled = compile_ecs_query(self, dsl)?;
-        let mut cached = query_guard(
-            CachedDslQuery {
-                compiled,
-                matched_tables: cap::Vec::new(),
-                last_table_count: 0,
-                restore_epoch: Some(self.restore_epoch),
-                last_exec_tick: 0,
-                table_sync_hits: 0,
-            },
-            alloc,
-        );
-        cached.sync(self)?;
-        Ok(LinearGuard::dismiss(cached))
+        let mut cached = CachedDslQuery {
+            compiled,
+            matched_tables: cap::Vec::new(),
+            last_table_count: 0,
+            restore_epoch: Some(self.restore_epoch),
+            last_exec_tick: 0,
+            table_sync_hits: 0,
+        };
+        if let Err(err) = cached.sync(self) {
+            cached.drop_with(alloc);
+            return Err(err);
+        }
+        Ok(cached)
     }
 
     /// Execute a Flecs 4.2 query DSL string against this world, compiling once and invoking `f`
@@ -4511,8 +4511,7 @@ using alloc: Alloc<'_> {
     };
 
     if let (true, CompiledPairElem::Concrete(rel_ent)) = (rel_is_sparse, rel_elem) {
-        let targets = query_guard(world.targets_of(subject, rel_ent)?, alloc);
-        for &t in targets.as_slice() {
+        for t in world.relation_targets(subject, rel_ent)? {
             if try_emit_pair(rel_ent, t, emitted)? {
                 emitted += 1;
                 if any_only {
@@ -4584,8 +4583,7 @@ using alloc: Alloc<'_> {
                 return Ok(Some(cur));
             }
         }
-        let targets = query_guard(world.targets_of(cur, rel)?, alloc);
-        for &next in targets.as_slice() {
+        for next in world.relation_targets(cur, rel)? {
             if visited.try_insert(next).map_err(|r| EcsError::Alloc(r.why))? {
                 queue.try_push(next)?;
             }

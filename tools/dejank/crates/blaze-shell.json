@@ -549,6 +549,18 @@
         "crates/blaze-shell/src/ui_widgets.rs"
       ],
       "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove 8 linear guards from Git metadata, prompt and terminal operations.",
+      "mechanism": "Release parsed avatar index, directory commit, numstat and log rows after copying their data. Drop JSON responses and OSC outcomes after copying replies, and drop symbol registration and entity binding errors after formatting them.",
+      "files": [
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/prompt.rs",
+        "crates/blaze-shell/src/term_server.rs"
+      ],
+      "verification": "Static audit only. Crate-wide LinearGuard references fell from 28 to 20 and constructors from 19 to 11. No builds or tests ran."
     }
   ],
   "open": [],

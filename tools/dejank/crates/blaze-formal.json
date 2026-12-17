@@ -7,6 +7,19 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove 22 direct LinearGuard constructions from formal analyses.",
+      "mechanism": "Release temporary octagons and validation buffers on success and failure. Share one guarded term buffer implementation across arithmetic operations and guard both environments during CFG lowering. LinearGuard references went from 118 to 84 and constructors from 94 to 72. Static review only.",
+      "files": [
+        "crates/blaze-formal/src/cegar.rs",
+        "crates/blaze-formal/src/octagon.rs",
+        "crates/blaze-formal/src/rely_guarantee.rs",
+        "crates/blaze-formal/src/tv.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H546",
       "severity": "P2",
       "summary": "Compact CEGAR, size-change termination, stuttering and symbolic validation records.",

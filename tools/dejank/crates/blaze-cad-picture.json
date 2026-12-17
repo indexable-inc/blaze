@@ -6,6 +6,17 @@
   "fixed": [
     {
       "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Reuse three render planes across two test renders.",
+      "mechanism": "Guard each plane as it is allocated, reset the three planes between renders and release them before checking the results.",
+      "files": [
+        "crates/blaze-cad-picture/src/tests.rs"
+      ],
+      "verification": "Static review only. No builds or tests ran."
+    },
+    {
+      "pr": 0,
       "lane": "H520",
       "severity": "P2",
       "summary": "Name rendering test dependencies and handle fallible setup explicitly.",

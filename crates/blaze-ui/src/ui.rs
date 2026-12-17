@@ -4,9 +4,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_ecs::guarded::{dismiss_in, guard_in};
+use blaze_ecs::guarded::{CapStringWriter, dismiss_in, guard, guard_in};
 use blaze_ecs::{ChildOf, Entity, IsA, Memo, ReactiveGraph, ReadCx, Signal, World};
-use blaze_own::cap::Vec;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, BTreeSet, DropWith, Erased, String as OwnString};
 
 use crate::components::{
@@ -22,6 +22,27 @@ use crate::input::{CursorHint, InputEvent, InputState, UiEvent};
 use crate::layout::{LayoutEngine, is_layout_boundary};
 use crate::style::{Align, Direction, LayoutStyle, PaintStyle, Sizing, StylePrefabs};
 use crate::types::{Edges, Rect, Theme, ThemeKind};
+
+pub(crate) fn write_text(out: &mut String, args: core::fmt::Arguments<'_>) -> Result<(), UiError>
+using alloc: Alloc<'_> {
+    let mut writer = CapStringWriter::new(out, alloc);
+    let result = core::fmt::write(&mut writer, args);
+    writer.finish()?;
+    Ok(result?)
+}
+
+pub(crate) fn spawn_ordered<'a>(world: &mut World<'a>, name: &str, order: u32) -> Result<Entity, UiError>
+using alloc: Alloc<'a> {
+    if world.entity_by_name(name).is_none() {
+        return Ok(world.spawn_named(name)?);
+    }
+    // Reserve the separator and all ten decimal digits of a u32.
+    let mut unique = String::try_with_capacity(name.len().saturating_add(11))?;
+    let result = write_text(&mut unique, format_args!("{name}#{order}"))
+        .and_then(|()| world.spawn_named(unique.as_str()).map_err(UiError::from));
+    unique.drop_with(alloc);
+    result
+}
 
 #[derive(Clone, Copy)]
 enum BindingMemo<A: Allocator + Copy + 'static> {
@@ -382,11 +403,12 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
     fn attach_binding(&mut self, entity: Entity, memo: BindingMemo<A>) -> Result<(), UiError>
     using alloc: Alloc<'a> {
-        let mut scratch = OwnString::new_in(self.alloc);
+        let mut scratch = String::new();
         let storage = Erased::new(self.alloc);
         let reserved = with alloc = storage.handle() { self.bindings.try_reserve(1) };
         let result = reserved.map_err(UiError::Alloc)
             .and_then(|()| self.apply_binding(entity, memo, &mut scratch));
+        scratch.drop_with(alloc);
         if let Err(err) = result {
             self.reactive.dispose(memo.node_id());
             self.mark_full_dirty();
@@ -406,7 +428,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         &mut self,
         entity: Entity,
         memo: BindingMemo<A>,
-        scratch: &mut OwnString<A>,
+        scratch: &mut String,
     ) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         if !self.world.is_alive(entity) {
@@ -448,7 +470,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         let before = self.reactive.memo_evals;
         let _ = self.reactive.flush()?;
         let cur_epoch = self.reactive.epoch();
-        let mut scratch = OwnString::new_in(self.alloc);
+        let mut scratch = guard(String::new(), alloc);
         let world = &self.world;
         let reactive = &mut self.reactive;
         self.bindings.retain_mut(|binding| {
@@ -462,7 +484,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             let &binding = self.bindings.get(i).ok_or(UiError::CapacityExceeded)?;
             if binding.last_epoch != cur_epoch {
                 // An error must leave this binding eligible for retry, even without a signal change.
-                if let Err(err) = self.apply_binding(binding.entity, binding.memo, &mut scratch) {
+                if let Err(err) = self.apply_binding(binding.entity, binding.memo, &mut scratch.0) {
                     self.mark_full_dirty();
                     return Err(err);
                 }
@@ -505,15 +527,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     using alloc: Alloc<'a> {
         let ord = ChildOrder(self.next_order);
         self.next_order = self.next_order.checked_add(1).ok_or(UiError::CapacityExceeded)?;
-        let e = if self.world.entity_by_name(name).is_none() {
-            self.world.spawn_named(name)?
-        } else {
-            let mut uniq = OwnString::new_in(self.alloc);
-            // Reserve the separator and all ten decimal digits of a u32 before fmt::Write.
-            uniq.try_reserve(name.len().saturating_add(11))?;
-            core::fmt::write(&mut uniq, format_args!("{name}#{}", ord.0))?;
-            self.world.spawn_named(uniq.as_str())?
-        };
+        let e = spawn_ordered(&mut self.world, name, ord.0)?;
         self.world.set_copy(e, kind)?;
         self.world.set_copy(e, layout)?;
         self.world.set_copy(e, ord)?;

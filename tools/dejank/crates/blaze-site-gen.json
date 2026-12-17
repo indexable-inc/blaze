@@ -7,6 +7,16 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove the temporary dependency list and two guards from documentation metadata rendering.",
+      "mechanism": "Copy the first status target and release the vector before lookup. Render dependency links directly in target order while a LinearGuard protects the target vector. Static review only.",
+      "files": [
+        "crates/blaze-site-gen/src/pages/docs.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H546",
       "severity": "P2",
       "summary": "Shrink each render buffer by 32 bytes and halve citation order storage on 64-bit targets.",

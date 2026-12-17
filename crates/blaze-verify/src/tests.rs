@@ -1070,8 +1070,10 @@ fn congruence_closure_and_disequality_rules() {
         let ab = ir.eq(a_e, b_e, alloc)?;
         let fafb = ir.eq(fa, fb, alloc)?;
         let p1 = ir.implies(ab, fafb, alloc)?;
-        let v1 = LinearGuard::new(prove_pred(&ir, p1, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(v1.is_proved(), "a == b ==> f(a) == f(b) must be proved");
+        let verdict = prove_pred(&ir, p1, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved, "a == b ==> f(a) == f(b) must be proved");
 
         // 2. Compound shifted argument: `b == a + 1 ==> f(b) == f(a + 1)`
         let a_plus_1 = ir.add(a_e, one, alloc)?;
@@ -1079,8 +1081,10 @@ fn congruence_closure_and_disequality_rules() {
         let b_eq_ap1 = ir.eq(b_e, a_plus_1, alloc)?;
         let fb_eq_fap1 = ir.eq(fb, f_ap1, alloc)?;
         let p2 = ir.implies(b_eq_ap1, fb_eq_fap1, alloc)?;
-        let v2 = LinearGuard::new(prove_pred(&ir, p2, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(v2.is_proved(), "b == a + 1 ==> f(b) == f(a + 1) must be proved");
+        let verdict = prove_pred(&ir, p2, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved, "b == a + 1 ==> f(b) == f(a + 1) must be proved");
 
         // 3. Transitive `len` congruence: `a == b && b == c && len(a) > 0 ==> len(c) > 0`
         let bc = ir.eq(b_e, c_e, alloc)?;
@@ -1091,8 +1095,10 @@ fn congruence_closure_and_disequality_rules() {
         let prem1 = ir.and(ab, bc, alloc)?;
         let prem = ir.and(prem1, la_pos, alloc)?;
         let p3 = ir.implies(prem, lc_pos, alloc)?;
-        let v3 = LinearGuard::new(prove_pred(&ir, p3, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(v3.is_proved(), "transitive len congruence must be proved");
+        let verdict = prove_pred(&ir, p3, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved, "transitive len congruence must be proved");
 
         // 4. Binary congruence: `a == b && c == d ==> g(a, c) == g(b, d)`
         let cd = ir.eq(c_e, d_e, alloc)?;
@@ -1101,8 +1107,10 @@ fn congruence_closure_and_disequality_rules() {
         let ab_cd = ir.and(ab, cd, alloc)?;
         let g_eq = ir.eq(gac, gbd, alloc)?;
         let p4 = ir.implies(ab_cd, g_eq, alloc)?;
-        let v4 = LinearGuard::new(prove_pred(&ir, p4, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(v4.is_proved(), "binary congruence must be proved");
+        let verdict = prove_pred(&ir, p4, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved, "binary congruence must be proved");
 
         // 5. Disequality + inequality: `a != b && a <= b ==> a < b`
         let a_ne_b = ir.ne(a_e, b_e, alloc)?;
@@ -1110,8 +1118,10 @@ fn congruence_closure_and_disequality_rules() {
         let a_lt_b = ir.lt(a_e, b_e, alloc)?;
         let diseq_prem = ir.and(a_ne_b, a_le_b, alloc)?;
         let p5 = ir.implies(diseq_prem, a_lt_b, alloc)?;
-        let v5 = LinearGuard::new(prove_pred(&ir, p5, alloc), |v: Verdict<'_>| v.free(alloc));
-        assert!(v5.is_proved(), "a != b && a <= b ==> a < b must be proved");
+        let verdict = prove_pred(&ir, p5, alloc);
+        let proved = verdict.is_proved();
+        verdict.free(alloc);
+        assert!(proved, "a != b && a <= b ==> a < b must be proved");
 
         // 6. Negative congruence test: `a != b ==> f(a) == f(b)` MUST give counterexample!
         let p6 = ir.implies(a_ne_b, fafb, alloc)?;
@@ -1281,13 +1291,17 @@ fn smtlib2_emitter_valid_deterministic_and_bounded() {
         // 3. Buffer cap enforcement (`bounded-progress`).
         let mut small_limits = VerifyLimits::SHIPPED;
         small_limits.max_smtlib_bytes = 32;
-        let mut ir_small =
-            LinearGuard::new(VerifyIr::new(small_limits), |x: VerifyIr<'_>| x.free(alloc));
-        let x = ir_small.add_var("x", IntSort::Int, alloc)?;
-        let xe = ir_small.var(x, alloc)?;
-        let eq = ir_small.eq(xe, xe, alloc)?;
-        let mut tiny = OwnString::new_in(*alloc.alloc());
-        let result = emit_smtlib2(&ir_small, eq, "cap_test", None, SmtLogic::QfLia, &mut tiny, *alloc.alloc());
+        let result = (|| {
+            let mut ir_small =
+                LinearGuard::new(VerifyIr::new(small_limits), |x: VerifyIr<'_>| x.free(alloc));
+            let x = ir_small.add_var("x", IntSort::Int, alloc)?;
+            let xe = ir_small.var(x, alloc)?;
+            let eq = ir_small.eq(xe, xe, alloc)?;
+            let mut tiny = OwnString::new_in(*alloc.alloc());
+            Ok::<_, VerifyError>(emit_smtlib2(
+                &ir_small, eq, "cap_test", None, SmtLogic::QfLia, &mut tiny, *alloc.alloc(),
+            ))
+        })()?;
         assert_eq!(result, Err(SmtEmitError::BufferLimitExceeded { limit: 32 }));
         Ok::<_, VerifyError>(())
     });
@@ -1576,18 +1590,16 @@ fn the_oracle_catches_planted_drop_loop_inductive_step_and_skip_congruence() {
         let body = ir.seq(&[init, wh], alloc)?;
         let contract = ir.make_contract("non_inductive", req, ens, body, alloc)?;
 
-        let real_v = LinearGuard::new(
-            verify_contract_planted(&mut ir, &contract, alloc, VerifyPlant::None)?,
-            |v: Verdict<'_>| v.free(alloc),
-        );
-        assert!(real_v.is_counterexample(), "real verifier must catch non-inductive invariant");
+        let real_v = verify_contract_planted(&mut ir, &contract, alloc, VerifyPlant::None)?;
+        let refuted = real_v.is_counterexample();
+        real_v.free(alloc);
+        assert!(refuted, "real verifier must catch non-inductive invariant");
 
-        let planted_v = LinearGuard::new(
-            verify_contract_planted(&mut ir, &contract, alloc, VerifyPlant::DropLoopInductiveStep)?,
-            |v: Verdict<'_>| v.free(alloc),
-        );
+        let planted_v = verify_contract_planted(&mut ir, &contract, alloc, VerifyPlant::DropLoopInductiveStep)?;
+        let proved = planted_v.is_proved();
+        planted_v.free(alloc);
         assert!(
-            planted_v.is_proved(),
+            proved,
             "planted DropLoopInductiveStep escapes detection, confirming the test catches it"
         );
 
@@ -1604,17 +1616,15 @@ fn the_oracle_catches_planted_drop_loop_inductive_step_and_skip_congruence() {
         let fafb = ir.eq(fa, fb, alloc)?;
         let cong = ir.implies(ab, fafb, alloc)?;
 
-        let c_real = LinearGuard::new(
-            prove_pred_planted(&ir, cong, alloc, VerifyPlant::None),
-            |v: Verdict<'_>| v.free(alloc),
-        );
-        assert!(c_real.is_proved());
+        let c_real = prove_pred_planted(&ir, cong, alloc, VerifyPlant::None);
+        let proved = c_real.is_proved();
+        c_real.free(alloc);
+        assert!(proved);
 
-        let c_planted = LinearGuard::new(
-            prove_pred_planted(&ir, cong, alloc, VerifyPlant::SkipCongruencePropagation),
-            |v: Verdict<'_>| v.free(alloc),
-        );
-        assert!(!c_planted.is_proved(), "planted SkipCongruencePropagation must fail congruence");
+        let c_planted = prove_pred_planted(&ir, cong, alloc, VerifyPlant::SkipCongruencePropagation);
+        let proved = c_planted.is_proved();
+        c_planted.free(alloc);
+        assert!(!proved, "planted SkipCongruencePropagation must fail congruence");
         Ok::<_, VerifyError>(())
     });
     assert_eq!(checked, Ok(()));
@@ -1764,8 +1774,9 @@ fn verus_unreachable_context_pruning_preserves_verdicts_and_isolates_nonlinear()
         let trans_formula = ir.implies(chain_with_noise, goal_x7, alloc)?;
 
         let (tv, t_stats, t_slice) = prove_pred_with_stats(&ir, trans_formula, alloc);
-        let tv_guard = LinearGuard::new(tv, |v: Verdict<'_>| v.free(alloc));
-        assert!(tv_guard.is_proved(), "transitive chain must verify");
+        let proved = tv.is_proved();
+        tv.free(alloc);
+        assert!(proved, "transitive chain must verify");
         assert_eq!(t_slice, TheorySlice::LinearInt);
         assert_eq!(t_stats.kept_assumptions, 3);
         assert_eq!(t_stats.pruned_assumptions, 1);
@@ -1792,9 +1803,10 @@ fn verus_unreachable_context_pruning_preserves_verdicts_and_isolates_nonlinear()
         let contra_prem = ir.and(contra, weak_rel, alloc)?;
         let contra_formula = ir.implies(contra_prem, h_rel, alloc)?;
         let (cv, c_stats, _) = prove_pred_with_stats(&ir, contra_formula, alloc);
-        let cv_guard = LinearGuard::new(cv, |v: Verdict<'_>| v.free(alloc));
+        let proved = cv.is_proved();
+        cv.free(alloc);
         assert_eq!(c_stats.pruned_assumptions, 2);
-        assert!(cv_guard.is_proved(), "contradictory unrelated premise must still prove valid");
+        assert!(proved, "contradictory unrelated premise must still prove valid");
         Ok::<_, VerifyError>(())
     });
     assert_eq!(checked, Ok(()));
@@ -2074,13 +2086,16 @@ fn thrust_prophecy_variable_mut_borrow_proves_post_mutation_bounds_and_rejects_o
             let c_ok = success(ir.make_contract("double_advance_ok", req_ok, ens, nop, alloc));
             let vcs_ok =
                 success(generate_vcs_with_prophecies(&mut ir, &c_ok, &[b1, b2], alloc));
-            let vcs_ok_g = LinearGuard::new(vcs_ok, |v: crate::vc::VcSet<'_>| v.free(alloc));
-            assert_eq!(vcs_ok_g.obligations().len(), 1);
-            let v_ok = LinearGuard::new(
-                prove_pred(&ir, vcs_ok_g.obligations()[0].pred, alloc),
-                |v: Verdict<'_>| v.free(alloc),
-            );
-            assert!(v_ok.is_proved(), "chained +1/+1 prophecy must prove idx < len(xs)");
+            let [only] = vcs_ok.obligations() else {
+                vcs_ok.free(alloc);
+                panic!("double_advance_ok must generate exactly one obligation");
+            };
+            let pred = only.pred;
+            vcs_ok.free(alloc);
+            let v_ok = prove_pred(&ir, pred, alloc);
+            let proved = v_ok.is_proved();
+            v_ok.free(alloc);
+            assert!(proved, "chained +1/+1 prophecy must prove idx < len(xs)");
 
             // Negative control: `idx + 1 < len(xs)` is insufficient after two +1 mutations!
             let idx_plus_1 = success(ir.add(idx_e, one, alloc));
@@ -2088,12 +2103,16 @@ fn thrust_prophecy_variable_mut_borrow_proves_post_mutation_bounds_and_rejects_o
             let c_bad = success(ir.make_contract("double_advance_bad", req_bad, ens, nop, alloc));
             let vcs_bad =
                 success(generate_vcs_with_prophecies(&mut ir, &c_bad, &[b1, b2], alloc));
-            let vcs_bad_g = LinearGuard::new(vcs_bad, |v: crate::vc::VcSet<'_>| v.free(alloc));
-            let v_bad = LinearGuard::new(
-                prove_pred(&ir, vcs_bad_g.obligations()[0].pred, alloc),
-                |v: Verdict<'_>| v.free(alloc),
-            );
-            assert!(v_bad.is_counterexample(), "chained +1/+1 prophecy must catch OOB");
+            let [only] = vcs_bad.obligations() else {
+                vcs_bad.free(alloc);
+                panic!("double_advance_bad must generate exactly one obligation");
+            };
+            let pred = only.pred;
+            vcs_bad.free(alloc);
+            let v_bad = prove_pred(&ir, pred, alloc);
+            let refuted = v_bad.is_counterexample();
+            v_bad.free(alloc);
+            assert!(refuted, "chained +1/+1 prophecy must catch OOB");
         }
     });
 }
@@ -2348,23 +2367,24 @@ fn proof_hint_missing_callee_contract_names_callee() {
         let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
             v.free(alloc);
         });
-        let x = success(ir.add_var("x", IntSort::Int, alloc));
-        let x = success(ir.var(x, alloc));
+        let x = ir.add_var("x", IntSort::Int, alloc)?;
+        let x = ir.var(x, alloc)?;
         let helper = ir.add_func("helper", FuncArity::UNARY, alloc)?;
-        let result = success(ir.app(helper, x, alloc));
+        let result = ir.app(helper, x, alloc)?;
         // True for every integer result, but outside the difference-logic fragment.
-        let square = success(ir.mul(result, result, alloc));
-        let goal = success(ir.ge(square, result, alloc));
-        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
-        let Some(ProofHint::MissingCalleeContract { callee, suggested_ensures }) = verdict.proof_hint()
-        else {
-            panic!("expected callee hint, got {:?}", &*verdict);
-        };
-        assert_eq!(callee.kept(), "helper");
-        assert!(suggested_ensures.kept().contains("ensures("));
-        Ok::<_, VerifyError>(())
+        let square = ir.mul(result, result, alloc)?;
+        let goal = ir.ge(square, result, alloc)?;
+        let verdict = prove_pred(&ir, goal, alloc);
+        let hint = verdict.proof_hint().copied();
+        verdict.free(alloc);
+        Ok::<_, VerifyError>(hint)
     });
-    assert_eq!(checked, Ok(()));
+    let Some(ProofHint::MissingCalleeContract { callee, suggested_ensures }) = success(checked)
+    else {
+        panic!("expected callee hint, got {checked:?}");
+    };
+    assert_eq!(callee.kept(), "helper");
+    assert!(suggested_ensures.kept().contains("ensures("));
 }
 
 #[test]

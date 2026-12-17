@@ -6,6 +6,19 @@
   "last_pr": 3885,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove 31 direct LinearGuard constructions from proof key generation and tests.",
+      "mechanism": "Hash callee digests directly from sorted records without allocating a second vector. Release temporary proof data before test assertions and check singleton obligations. LinearGuard references went from 220 to 189 and constructors from 187 to 156. Static review only.",
+      "files": [
+        "crates/blaze-verify/src/codedb.rs",
+        "crates/blaze-verify/src/proof_db.rs",
+        "crates/blaze-verify/src/tests.rs",
+        "crates/blaze-verify/src/tests_2040.rs"
+      ]
+    },
+    {
       "pr": 3870,
       "lane": "H7A",
       "severity": "P0",

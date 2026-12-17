@@ -1659,11 +1659,12 @@ fn field_allocations_propagate_each_refusal_and_release_partial_buffers() -> Res
         eval_grad(&tape, Vec3::ZERO, &mut scratch)?;
         let (_, choices) = eval_box(&tape, &tape.aabb(), &mut scratch)?;
         assert!(!choices.as_slice().is_empty());
-        let mut bytes = with alloc = alloc { crate::work_vec::<u8>(0)? };
-        with alloc = alloc { bytes.try_push(7).map_err(|err| err.why)? };
+        let mut bytes = with alloc = alloc { Vec::try_from_slice(&[7u8])? };
         let encoded = with alloc = alloc { tape.encode(&mut bytes) };
+        let unchanged = bytes.as_slice() == &[7];
+        bytes.drop_with(alloc);
         if encoded.is_err() {
-            assert_eq!(bytes.as_slice(), &[7]);
+            assert!(unchanged, "failed encode changed the output buffer");
         }
         encoded
     });
@@ -2759,22 +2760,20 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
 fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
     let r = 0.050; // 50 mm radius quarter-circle helical arc
-    let n = 9usize;
-    let mut frames = with alloc = alloc() { ok(crate::work_vec(n)) };
-    for k in 0..n {
-        let u = f64::from(ok(u32::try_from(k))) / f64::from(ok(u32::try_from(n - 1)));
+    const N: usize = 9;
+    let frames: [SweepFrame; N] = core::array::from_fn(|k| {
+        let u = f64::from(ok(u32::try_from(k))) / f64::from(ok(u32::try_from(N - 1)));
         let th = core::f64::consts::FRAC_PI_2 * u;
         let (s, c) = blaze_math::sin_cos(th);
         let z = 0.010 * u;
-        let frame = SweepFrame {
+        SweepFrame {
             point: [Length::mm(r * c * 1e3), Length::mm(r * s * 1e3), Length::mm(z * 1e3)],
             tangent: [-r * s * core::f64::consts::FRAC_PI_2, r * c * core::f64::consts::FRAC_PI_2, 0.010],
             normal: [c, s, 0.0],
             width: Length::mm(4.0 + 6.0 * u), // 4 mm -> 10 mm
             depth: Length::mm(2.0 + 4.0 * u), // 2 mm -> 6 mm
-        };
-        with alloc = alloc() { frames.push(frame) };
-    }
+        }
+    });
 
     let channel = ok(g
         .sweep_frames(SweepFramesOpts { frames: &frames, section: SweepCrossSection::Channel, closed: false, .. }));
@@ -2783,15 +2782,15 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
 
     // Endpoints of an open sweep sit on the end caps (`f ≈ 0`); every interior frame and segment
     // midpoint is strictly inside the swept channel.
-    for i in 0..n {
+    for i in 0..N {
         let p = Vec3::new(frames[i].point[0].as_m(), frames[i].point[1].as_m(), frames[i].point[2].as_m());
         let fp = ok(eval_point(&t_chan, p, &mut sc));
-        if i == 0 || i + 1 == n {
+        if i == 0 || i + 1 == N {
             assert!(fp.abs() < 1e-6, "frame {i} endpoint should sit on end cap: fp={fp}");
         } else {
             assert!(fp < 0.0, "frame {i} point not inside swept channel: fp={fp}");
         }
-        if i + 1 < n {
+        if i + 1 < N {
             let q = Vec3::new(frames[i + 1].point[0].as_m(), frames[i + 1].point[1].as_m(), frames[i + 1].point[2].as_m());
             let mid = (p + q) * 0.5;
             assert!(ok(eval_point(&t_chan, mid, &mut sc)) < 0.0, "segment {i} midpoint not inside swept channel");
@@ -2822,20 +2821,18 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
     check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)), &mut sc)?;
 
     // Closed circular bead with smooth joins around a 6-frame ring.
-    let mut ring = with alloc = alloc() { ok(crate::work_vec(6)) };
-    for k in 0..6 {
-        let th = 2.0 * core::f64::consts::PI * f64::from(k) / 6.0;
+    let ring: [SweepFrame; 6] = core::array::from_fn(|k| {
+        let th = 2.0 * core::f64::consts::PI * f64::from(ok(u32::try_from(k))) / 6.0;
         let (s, c) = blaze_math::sin_cos(th);
         let d = if k % 2 == 0 { 4.0 } else { 6.0 };
-        let frame = SweepFrame {
+        SweepFrame {
             point: [Length::mm(30.0 * c), Length::mm(30.0 * s), Length::ZERO],
             tangent: [-s, c, 0.0],
             normal: [0.0, 0.0, 1.0],
             width: Length::mm(d),
             depth: Length::mm(d),
-        };
-        with alloc = alloc() { ring.push(frame) };
-    }
+        }
+    });
     let bead = ok(g
         .sweep_frames(SweepFramesOpts {
             frames: &ring,

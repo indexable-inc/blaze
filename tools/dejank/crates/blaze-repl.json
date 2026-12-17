@@ -7,6 +7,16 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Add two LinearGuard constructions to the struct redefinition test.",
+      "mechanism": "Guard the staged cell until commit takes ownership and guard the commit result across eviction assertions. Release the state error before asserting the saved layout comparison. Static review only.",
+      "files": [
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H546",
       "severity": "P2",
       "summary": "Shrink REPL tokens, parser state, action records, graph nodes and profile spans.",

@@ -548,17 +548,17 @@ impl<'id> Octagon<'id> {
         let (dim, cells) = dbm_len(var_count)?;
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let mut matrix = LinearGuard::new(
-            with alloc = handle { alloc_vec(cells) }?,
-            move |v: CompactVec<i128>| v.drop_with(handle),
-        );
+        let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let mut r = 0usize;
         while r < dim {
             let mut c = 0usize;
             while c < dim {
                 let entry = if r == c { 0 } else { INF };
-                with alloc = handle { matrix.try_push(entry) }
-                    .map_err(|_| FormalError::AllocFailure)?;
+                let pushed = with alloc = handle { matrix.try_push(entry) };
+                if pushed.is_err() {
+                    matrix.drop_with(handle);
+                    return Err(FormalError::AllocFailure);
+                }
                 c += 1;
             }
             r += 1;
@@ -568,7 +568,7 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: true,
             history: MachineHistory::Exact,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
             _brand: alloc.brand(),
         })
     }
@@ -1221,10 +1221,7 @@ impl<'id> Octagon<'id> {
         let (_, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let mut matrix = LinearGuard::new(
-            with alloc = handle { alloc_vec(cells) }?,
-            move |v: CompactVec<i128>| v.drop_with(handle),
-        );
+        let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let a_slice = self.matrix.as_slice();
         let b_slice = other.matrix.as_slice();
         let mut i = 0usize;
@@ -1237,8 +1234,11 @@ impl<'id> Octagon<'id> {
                 Some(&v) => v,
                 None => INF,
             };
-            with alloc = handle { matrix.try_push(a.max(b)) }
-                .map_err(|_| FormalError::AllocFailure)?;
+            let pushed = with alloc = handle { matrix.try_push(a.max(b)) };
+            if pushed.is_err() {
+                matrix.drop_with(handle);
+                return Err(FormalError::AllocFailure);
+            }
             i += 1;
         }
         // Pointwise maxima preserve tight closure.
@@ -1247,7 +1247,7 @@ impl<'id> Octagon<'id> {
             history: self.history.max(other.history),
             bottom: false,
             closed: true,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
             _brand: alloc.brand(),
         })
     }
@@ -1282,10 +1282,7 @@ impl<'id> Octagon<'id> {
         let (_, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let mut matrix = LinearGuard::new(
-            with alloc = handle { alloc_vec(cells) }?,
-            move |v: CompactVec<i128>| v.drop_with(handle),
-        );
+        let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let a_slice = self.matrix.as_slice();
         let b_slice = other.matrix.as_slice();
         let mut i = 0usize;
@@ -1298,8 +1295,11 @@ impl<'id> Octagon<'id> {
                 Some(&v) => v,
                 None => INF,
             };
-            with alloc = handle { matrix.try_push(a.min(b)) }
-                .map_err(|_| FormalError::AllocFailure)?;
+            let pushed = with alloc = handle { matrix.try_push(a.min(b)) };
+            if pushed.is_err() {
+                matrix.drop_with(handle);
+                return Err(FormalError::AllocFailure);
+            }
             i += 1;
         }
         let mut out = Octagon {
@@ -1307,7 +1307,7 @@ impl<'id> Octagon<'id> {
             history: self.history.max(other.history),
             bottom: false,
             closed: false,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
             _brand: alloc.brand(),
         };
         out.close_planted(plant);
@@ -1351,10 +1351,7 @@ impl<'id> Octagon<'id> {
         let (dim, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let mut matrix = LinearGuard::new(
-            with alloc = handle { alloc_vec(cells) }?,
-            move |v: CompactVec<i128>| v.drop_with(handle),
-        );
+        let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let mut r = 0usize;
         while r < dim {
             let mut c = 0usize;
@@ -1375,8 +1372,11 @@ impl<'id> Octagon<'id> {
                     }
                     chosen
                 };
-                with alloc = handle { matrix.try_push(out_b) }
-                    .map_err(|_| FormalError::AllocFailure)?;
+                let pushed = with alloc = handle { matrix.try_push(out_b) };
+                if pushed.is_err() {
+                    matrix.drop_with(handle);
+                    return Err(FormalError::AllocFailure);
+                }
                 c += 1;
             }
             r += 1;
@@ -1386,7 +1386,7 @@ impl<'id> Octagon<'id> {
             history: self.history.max(next.history),
             bottom: false,
             closed: false,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
             _brand: alloc.brand(),
         })
     }
@@ -1413,10 +1413,7 @@ impl<'id> Octagon<'id> {
         let (_, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let mut matrix = LinearGuard::new(
-            with alloc = handle { alloc_vec(cells) }?,
-            move |v: CompactVec<i128>| v.drop_with(handle),
-        );
+        let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let a_slice = self.matrix.as_slice();
         let b_slice = next.matrix.as_slice();
         let mut i = 0usize;
@@ -1430,8 +1427,11 @@ impl<'id> Octagon<'id> {
                 None => INF,
             };
             let chosen = if a == INF { b } else { a.max(b) };
-            with alloc = handle { matrix.try_push(chosen) }
-                .map_err(|_| FormalError::AllocFailure)?;
+            let pushed = with alloc = handle { matrix.try_push(chosen) };
+            if pushed.is_err() {
+                matrix.drop_with(handle);
+                return Err(FormalError::AllocFailure);
+            }
             i += 1;
         }
         let mut out = Octagon {
@@ -1439,7 +1439,7 @@ impl<'id> Octagon<'id> {
             history: self.history.max(next.history),
             bottom: false,
             closed: false,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
             _brand: alloc.brand(),
         };
         out.close();
@@ -1494,10 +1494,7 @@ impl<'id> Octagon<'id> {
         }
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let mut matrix = LinearGuard::new(
-            with alloc = handle { alloc_vec(cells) }?,
-            move |v: CompactVec<i128>| v.drop_with(handle),
-        );
+        let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let mut r = 0usize;
         while r < dim {
             let mut c = 0usize;
@@ -1520,8 +1517,11 @@ impl<'id> Octagon<'id> {
                     Some(d) => d,
                     None => INF,
                 };
-                with alloc = handle { matrix.try_push(entry) }
-                    .map_err(|_| FormalError::AllocFailure)?;
+                let pushed = with alloc = handle { matrix.try_push(entry) };
+                if pushed.is_err() {
+                    matrix.drop_with(handle);
+                    return Err(FormalError::AllocFailure);
+                }
                 c += 1;
             }
             r += 1;
@@ -1531,7 +1531,7 @@ impl<'id> Octagon<'id> {
             history: MachineHistory::Exact,
             bottom: false,
             closed: false,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
             _brand: alloc.brand(),
         };
         out.close();

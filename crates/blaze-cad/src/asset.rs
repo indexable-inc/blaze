@@ -1254,7 +1254,6 @@ pub fn allocate_budgets<'a>(
     min_part_triangles: u32,
     alloc: Alloc<'a>,
 ) -> Result<Vec<u32>, ModelError> {
-    let mut out = VecGuard::new(alloc);
     let n = inputs.len();
     if u32::try_from(n).is_err() {
         return Err(ModelError::TooManyParts { most: u32::MAX });
@@ -1262,23 +1261,36 @@ pub fn allocate_budgets<'a>(
     if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
         return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite and positive" });
     }
-    out.try_reserve(n).map_err(crate::allocation("budget allocation"))?;
+    let mut out = with alloc = alloc { Vec::try_from_elem(0u32, n) }
+        .map_err(crate::allocation("budget allocation"))?;
+    if let Err(err) = distribute_budgets(inputs, total_budget, min_part_triangles, out.as_mut_slice()) {
+        out.drop_with(alloc);
+        return Err(err);
+    }
+    Ok(out)
+}
 
+fn distribute_budgets(
+    inputs: &[BudgetInput],
+    total_budget: u32,
+    min_part_triangles: u32,
+    out: &mut [u32],
+) -> Result<(), ModelError> {
     let mut fixed_sum = 0u64;
     let mut auto_natural_sum = 0u64;
-    for inp in inputs {
+    for (inp, count) in inputs.iter().zip(out.iter_mut()) {
         if let Some(cap) = inp.explicit_cap {
             let take = inp.natural_triangles.min(cap);
-            out.try_push(take).map_err(crate::push_failure("budget allocation"))?;
+            *count = take;
             fixed_sum += u64::from(take);
         } else {
-            out.try_push(inp.natural_triangles).map_err(crate::push_failure("budget allocation"))?;
+            *count = inp.natural_triangles;
             auto_natural_sum += u64::from(inp.natural_triangles);
         }
     }
 
     if fixed_sum + auto_natural_sum <= u64::from(total_budget) {
-        return Ok(out.into_vec());
+        return Ok(());
     }
 
     let remaining = total_budget.saturating_sub(u32::try_from(fixed_sum).unwrap_or(u32::MAX));
@@ -1291,7 +1303,7 @@ pub fn allocate_budgets<'a>(
     }
     // The sum of the individually rounded-down floors cannot exceed remaining.
     let mut assigned = 0u32;
-    for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+    for (inp, count) in inputs.iter().zip(out.iter_mut()) {
         if inp.explicit_cap.is_none() {
             let floor = inp.natural_triangles.min(min_part_triangles);
             // Both factors fit in u32, and scaling down cannot exceed the floor.
@@ -1312,7 +1324,7 @@ pub fn allocate_budgets<'a>(
     while assigned < remaining {
         let mut surplus = remaining - assigned;
         let mut weight_sum = 0.0f64;
-        for (inp, count) in inputs.iter().zip(out.as_slice().iter()) {
+        for (inp, count) in inputs.iter().zip(out.iter()) {
             if inp.explicit_cap.is_none() && *count < inp.natural_triangles {
                 let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
@@ -1327,7 +1339,7 @@ pub fn allocate_budgets<'a>(
         }
         let mut added_any = false;
         let pool = f64::from(surplus);
-        for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+        for (inp, count) in inputs.iter().zip(out.iter_mut()) {
             if inp.explicit_cap.is_none() && *count < inp.natural_triangles {
                 let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
@@ -1349,7 +1361,7 @@ pub fn allocate_budgets<'a>(
         }
         if !added_any {
             // Distribute remaining fractional triangles deterministically (+1 each in part order).
-            for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+            for (inp, count) in inputs.iter().zip(out.iter_mut()) {
                 if surplus == 0 {
                     break;
                 }
@@ -1361,7 +1373,7 @@ pub fn allocate_budgets<'a>(
             break;
         }
     }
-    Ok(out.into_vec())
+    Ok(())
 }
 
 // Keep source order within each part, including overlapping decals and region rules.
@@ -1477,6 +1489,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
         }
     }
+    drop(feature_names);
     let features = part_index(o.features, |f| f.part, s)?;
     let regions = part_index(o.material_regions, |r| r.part, s)?;
     let decals = part_index(o.decals, |d| d.part, s)?;
@@ -1912,12 +1925,11 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 },
                 s,
             )?;
-            let rep = LinearGuard::new(rep, |report| report.drop_with(s));
             let fc = rep.checked;
             if !matches!(fc.verdict, Verdict::Pass) {
                 all_fidelity_ok = false;
             }
-            for fr in rep.features.iter() {
+            let collected = rep.features.iter().try_for_each(|fr| {
                 feature_reports
                     .try_push(PartFeatureReport { part: part.name, report: *fr })
                     .map_err(crate::push_failure("asset feature reports"))?;
@@ -1930,8 +1942,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 if fr.missed() {
                     missed_highlights.try_push(hl).map_err(crate::push_failure("asset missed highlights"))?;
                 }
-                all_highlights.try_push(hl).map_err(crate::push_failure("asset all highlights"))?;
-            }
+                all_highlights.try_push(hl).map_err(crate::push_failure("asset all highlights"))
+            });
+            rep.drop_with(s);
+            collected?;
             (Some(fc), fc.metrics.holes)
         } else {
             let topo = topology(&opt_mesh.view(), s).map_err(crate::allocation("asset part topology"))?;
@@ -2031,6 +2045,18 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             .map_err(crate::push_failure("asset glb nodes"))?;
     }
 
+    let checked_features = u32::try_from(feature_reports.as_slice().len()).map_err(mesh_range)?;
+    let passed_features = u32::try_from(
+        feature_reports.as_slice()
+            .iter()
+            .filter(|pf| matches!(pf.report.verdict, Verdict::Pass))
+            .count(),
+    )
+    .map_err(mesh_range)?;
+    if checked_features != requested_features || passed_features != requested_features {
+        all_fidelity_ok = false;
+    }
+
     let has_any_baked = exported_parts.as_slice().iter().any(|ep| ep.baked.is_some());
     let glb_bytes = if has_any_baked {
         let mut all_mats: VecGuard<'_, Material<'_>> = VecGuard::new(s);
@@ -2075,7 +2101,6 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             .map_err(ModelError::Glb)?
     };
 
-    let glb_bytes = LinearGuard::new(glb_bytes, |bytes| bytes.drop_with(o.alloc));
     drop(nodes);
 
     let total_budget_u32 = o.total_budget.map(|b| b.0);
@@ -2083,19 +2108,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         all_budgets_ok = false;
     }
 
-    let checked_features = u32::try_from(feature_reports.as_slice().len()).map_err(mesh_range)?;
-    let passed_features = u32::try_from(
-        feature_reports.as_slice()
-            .iter()
-            .filter(|pf| matches!(pf.report.verdict, Verdict::Pass))
-            .count(),
-    )
-    .map_err(mesh_range)?;
-    if checked_features != requested_features || passed_features != requested_features {
-        all_fidelity_ok = false;
-    }
-
-    let glb_len = u64::try_from(glb_bytes.len()).map_err(mesh_range)?;
+    let glb_len = match u64::try_from(glb_bytes.len()) {
+        Ok(len) => len,
+        Err(err) => {
+            glb_bytes.drop_with(o.alloc);
+            return Err(mesh_range(err).into());
+        }
+    };
     let report = AssetReport {
         parts: part_reports.into_vec(),
         features: feature_reports.into_vec(),
@@ -2112,7 +2131,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     };
 
     let data = GameAssetData {
-        glb: LinearGuard::dismiss(glb_bytes),
+        glb: glb_bytes,
         report,
         parts: exported_parts.into_vec(),
         missed_highlights: missed_highlights.into_vec(),

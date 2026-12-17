@@ -8,7 +8,7 @@
 //! - Snapshotting closure environments and parallel stages with zero deep copies.
 
 use blaze_own::cap::Vec;
-use blaze_own::{ARc, Alloc, DropWith, LinearGuard, Rc, Share};
+use blaze_own::{ARc, Alloc, DropWith, Rc, Share};
 
 use crate::Scoped;
 use crate::ast::{Block, ParamDef};
@@ -138,10 +138,9 @@ impl<'a> EngineState<'a> {
     /// any inherited LAST_EXIT string without exporting a synthetic child variable.
     pub fn env_record(&self) -> Record<'a> {
         let alloc = self.alloc;
-        let mut pairs = LinearGuard::new(
-            with alloc = alloc { Vec::with_capacity(self.env.len().saturating_add(1).min(crate::MAX_ITEMS)) },
-            |v| v.drop_with(alloc),
-        );
+        let mut pairs = with alloc = alloc {
+            Vec::with_capacity(self.env.len().saturating_add(1).min(crate::MAX_ITEMS))
+        };
         self.env.for_each(&mut |k, v| {
             if k.as_ref() != "LAST_EXIT" {
                 with alloc = alloc { pairs.push((k.share(), Value::String(v.share()))); }
@@ -156,6 +155,7 @@ impl<'a> EngineState<'a> {
         while let Some((k, v)) = pairs.pop() {
             rec.insert(k, v);
         }
+        pairs.drop_with(alloc);
         rec
     }
 

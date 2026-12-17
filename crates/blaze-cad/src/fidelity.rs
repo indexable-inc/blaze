@@ -37,7 +37,7 @@ use crate::region::{checked_m, checked_point};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use crate::VecGuard;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
@@ -603,8 +603,9 @@ pub fn check_mesh_fidelity_planted<K: Ex, P: Planted<CadPlant>>(
     plant: impl Planted<FidelityPlant>,
 ) -> Result<FidelityChecked, ModelError> {
     let report = check_mesh_fidelity_report_planted(g, part, mesh, reference, o, o.scratch, plant)?;
-    let report = LinearGuard::new(report, |report| report.drop_with(o.scratch));
-    Ok(report.checked)
+    let checked = report.checked;
+    report.drop_with(o.scratch);
+    Ok(checked)
 }
 
 /// Like [`check_mesh_fidelity`], additionally returning a per-feature [`FeatureReport`] for every

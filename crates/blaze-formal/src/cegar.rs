@@ -207,19 +207,20 @@ fn verify_branded<'id>(
     // Even dead transitions must be well formed. Bottom validates operands
     // without allocating a matrix or computing the transition's image.
     {
-        let mut domain = LinearGuard::new(
-            Octagon::bottom(system.var_count, branded).map_err(CegarError::Domain)?,
-            move |o: Octagon<'id>| o.drop_with(branded),
-        );
+        let mut domain = Octagon::bottom(system.var_count, branded).map_err(CegarError::Domain)?;
         for (index, tr) in system.transitions.iter().enumerate() {
-            u16::try_from(index).map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
-            for &guard in tr.guard {
-                domain.add_constraint(guard).map_err(CegarError::Domain)?;
+            if u16::try_from(index).is_err() {
+                domain.drop_with(branded);
+                return Err(CegarError::Domain(FormalError::SizeOverflow));
             }
-            for &op in tr.updates {
-                domain.assign(op).map_err(CegarError::Domain)?;
+            let valid = tr.guard.iter().try_for_each(|&guard| domain.add_constraint(guard))
+                .and_then(|()| tr.updates.iter().try_for_each(|&op| domain.assign(op)));
+            if let Err(err) = valid {
+                domain.drop_with(branded);
+                return Err(CegarError::Domain(err));
             }
         }
+        domain.drop_with(branded);
     }
     let init_oct = LinearGuard::new(
         build_conjunction(system.var_count, system.init, branded).map_err(CegarError::Domain)?,
@@ -290,11 +291,10 @@ fn verify_branded<'id>(
                 move |o: Octagon<'id>| o.drop_with(branded),
             );
             if !cur_oct.is_bottom() {
-                let bad_hit = LinearGuard::new(
-                    cur_oct.meet(&bad_oct, branded).map_err(CegarError::Domain)?,
-                    move |o: Octagon<'id>| o.drop_with(branded),
-                );
-                if !bad_hit.is_bottom() {
+                let bad_hit = cur_oct.meet(&bad_oct, branded).map_err(CegarError::Domain)?;
+                let reached_bad = !bad_hit.is_bottom();
+                bad_hit.drop_with(branded);
+                if reached_bad {
                     bad_node_idx = Some(cursor);
                     break;
                 }
@@ -302,50 +302,50 @@ fn verify_branded<'id>(
                 // The boundary still has to be inductive. Only an already
                 // discovered successor can be discharged without another node.
                 for (t_idx, tr) in system.transitions.iter().enumerate() {
-                    let post = LinearGuard::new(
-                        apply_transition(&cur_oct, tr, branded).map_err(CegarError::Domain)?,
-                        move |o: Octagon<'id>| o.drop_with(branded),
-                    );
-                    if !post.is_bottom() {
-                        let next_cube = abstract_cube(&post, preds.as_slice())
-                            .map_err(CegarError::Domain)?;
-                        if !seen.contains(&next_cube) {
-                            if depth >= system.config.max_trace_len {
-                                if truncated_limit.is_none() {
-                                    truncated_limit = Some(CegarError::Domain(
-                                        FormalError::LimitExceeded {
-                                            limit: system.config.max_trace_len,
-                                        },
-                                    ));
-                                }
-                                continue;
+                    let post = apply_transition(&cur_oct, tr, branded).map_err(CegarError::Domain)?;
+                    if post.is_bottom() {
+                        post.drop_with(branded);
+                        continue;
+                    }
+                    let successor = abstract_cube(&post, preds.as_slice());
+                    post.drop_with(branded);
+                    let next_cube = successor.map_err(CegarError::Domain)?;
+                    if !seen.contains(&next_cube) {
+                        if depth >= system.config.max_trace_len {
+                            if truncated_limit.is_none() {
+                                truncated_limit = Some(CegarError::Domain(
+                                    FormalError::LimitExceeded {
+                                        limit: system.config.max_trace_len,
+                                    },
+                                ));
                             }
-                            if u32::try_from(nodes.len())
-                                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?
-                                >= system.config.max_abstract_states
-                            {
-                                if truncated_limit.is_none() {
-                                    truncated_limit = Some(CegarError::StateLimitExceeded {
-                                        limit: system.config.max_abstract_states,
-                                    });
-                                }
-                                continue;
-                            }
-                            let parent_id = u32::try_from(cursor)
-                                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?
-                                .checked_add(1)
-                                .and_then(NonZeroU32::new)
-                                .ok_or(CegarError::Domain(FormalError::SizeOverflow))?;
-                            let tr_id = u16::try_from(t_idx)
-                                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
-                            seen.try_insert(next_cube)
-                                .map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
-                            nodes.try_push(BfsNode {
-                                cube: next_cube,
-                                parent: Some(parent_id),
-                                via_transition: tr_id,
-                            }).map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
+                            continue;
                         }
+                        if u32::try_from(nodes.len())
+                            .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?
+                            >= system.config.max_abstract_states
+                        {
+                            if truncated_limit.is_none() {
+                                truncated_limit = Some(CegarError::StateLimitExceeded {
+                                    limit: system.config.max_abstract_states,
+                                });
+                            }
+                            continue;
+                        }
+                        let parent_id = u32::try_from(cursor)
+                            .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?
+                            .checked_add(1)
+                            .and_then(NonZeroU32::new)
+                            .ok_or(CegarError::Domain(FormalError::SizeOverflow))?;
+                        let tr_id = u16::try_from(t_idx)
+                            .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
+                        seen.try_insert(next_cube)
+                            .map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
+                        nodes.try_push(BfsNode {
+                            cube: next_cube,
+                            parent: Some(parent_id),
+                            via_transition: tr_id,
+                        }).map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
                     }
                 }
             }
@@ -480,23 +480,27 @@ fn apply_transition<'id, A: Allocator>(
     tr: &CegarTransition<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut next = LinearGuard::new(state.clone_in(alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
+    let mut next = state.clone_in(alloc)?;
     for &g in tr.guard {
-        next.add_constraint(g)?;
+        if let Err(err) = next.add_constraint(g) {
+            next.drop_with(alloc);
+            return Err(err);
+        }
     }
     next.close();
     if next.is_bottom() {
-        return Ok(LinearGuard::dismiss(next));
+        return Ok(next);
     }
     for &u in tr.updates {
-        next.assign(u)?;
+        if let Err(err) = next.assign(u) {
+            next.drop_with(alloc);
+            return Err(err);
+        }
         if next.is_bottom() {
             break;
         }
     }
-    Ok(LinearGuard::dismiss(next))
+    Ok(next)
 }
 
 fn abstract_cube(oct: &Octagon<'_>, preds: &[OctConstraint]) -> Result<AbstractCube, FormalError> {
@@ -524,23 +528,31 @@ fn concretize_cube<'id, A: Allocator>(
     preds: &[OctConstraint],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut oct = LinearGuard::new(Octagon::top(var_count, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
+    let mut oct = Octagon::top(var_count, alloc)?;
     if preds.len() > MAX_CEGAR_PREDICATES {
+        oct.drop_with(alloc);
         return Err(FormalError::LimitExceeded { limit: u32::BITS });
     }
     for (i, &p) in preds.iter().enumerate() {
         let bit = 1u32 << i;
-        if (cube.pos & bit) != 0 {
-            oct.add_constraint(p)?;
+        let constraint = if (cube.pos & bit) != 0 {
+            p
         } else if (cube.neg & bit) != 0 {
-            let np = p.negate().ok_or(FormalError::SizeOverflow)?;
-            oct.add_constraint(np)?;
+            let Some(negated) = p.negate() else {
+                oct.drop_with(alloc);
+                return Err(FormalError::SizeOverflow);
+            };
+            negated
+        } else {
+            continue;
+        };
+        if let Err(err) = oct.add_constraint(constraint) {
+            oct.drop_with(alloc);
+            return Err(err);
         }
     }
     oct.close();
-    Ok(LinearGuard::dismiss(oct))
+    Ok(oct)
 }
 
 /// Craig-style relational interpolant discovery: extracts atomic Octagon inequalities entailed by

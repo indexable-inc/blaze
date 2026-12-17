@@ -5,6 +5,17 @@
   "last_pr": 4192,
   "fixed": [
     {
+      "lane": "H556",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Borrow simulated stdout and use capability strings for oversized completion inputs.",
+      "mechanism": "Check UTF-8 output during Io::script. Guard line and path buffers throughout growth and simulated input setup, then release them before assertions. Candidate, CompletionCacheEntry and HTTP Request require the remaining allocator-bearing fields.",
+      "files": [
+        "crates/blaze-tool-shell/src/lib.rs"
+      ],
+      "verification": "Static audit and jq validation only."
+    },
+    {
       "pr": 3924,
       "lane": "H41",
       "severity": "P1",

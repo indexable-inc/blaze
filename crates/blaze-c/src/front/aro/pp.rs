@@ -230,14 +230,12 @@ impl Interner {
     }
 
     fn rehash(&mut self, new_cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let symbols = compact_len(self.spans.len(), "Interner symbols")?;
         let mut next = LinearGuard::new(
-            CompactVec::try_with_capacity(new_cap)?,
+            CompactVec::try_from_elem(0u32, new_cap)?,
             move |v: CompactVec<u32>| v.drop_with(alloc),
         );
-        for _ in 0..new_cap {
-            next.try_push(0).map_err(|r| r.why)?;
-        }
-        for sym_idx in 0..compact_len(self.spans.len(), "Interner symbols")? {
+        for sym_idx in 0..symbols {
             // CompactVec lengths are u32, so every index is below NONE.
             let sym = Sym(sym_idx);
             Self::insert_bucket(next.as_mut_slice(), self.get_bytes(sym), sym.0)?;
@@ -1911,7 +1909,11 @@ impl Preprocessor {
             // Directive line: `#` at start of logical line.
             if rt.kind == TokenKind::Hash && rt.flags.contains(TokenFlags::START_OF_LINE) {
                 let line_start_offset = start_pos;
-                let action = self.handle_directive(header, rt, line_start_offset)?;
+                let mut line = LinearGuard::new(
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
+                );
+                let action = self.handle_directive(header, rt, line_start_offset, &mut line)?;
                 match action {
                     FrameStep::Continue => continue,
                     FrameStep::YieldRead | FrameStep::FinishedFrame => return Ok(action),
@@ -1948,17 +1950,10 @@ impl Preprocessor {
                 && self.macros.is_defined(pp_tok.sym)
             {
                 let mut stream = LinearGuard::new(
-                    CompactVec::new(),
+                    CompactVec::try_from_slice(&[ExpToken { tok: pp_tok, hide: HideSetId::EMPTY }])?,
                     move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                 );
-                stream.try_push(ExpToken { tok: pp_tok, hide: HideSetId::EMPTY })?;
-                self.expand_top_level(header, &mut stream)?;
-                if stream.len() > MAX_EXPANDED_TOKENS.saturating_sub(self.output.len()) {
-                    return Err(PpError::ExpansionLimitExceeded { span: pp_tok.span });
-                }
-                for et in stream.as_slice() {
-                    self.output.try_push(et.tok)?;
-                }
+                self.expand_top_level(header, pp_tok.span, &mut stream)?;
             } else {
                 if self.output.len() >= MAX_EXPANDED_TOKENS {
                     return Err(PpError::ExpansionLimitExceeded { span: pp_tok.span });
@@ -2006,6 +2001,7 @@ impl Preprocessor {
         header: HeaderId,
         hash_rt: RawToken,
         line_start_offset: u32,
+        rest: &mut CompactVec<PpToken>,
     ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         let hash_span = self.sources.map_span(header, hash_rt.start, hash_rt.end());
 
@@ -2035,11 +2031,7 @@ impl Preprocessor {
             if self.is_active_branch() {
                 return Err(PpError::MalformedDirective { span: dir_tok.span });
             }
-            let mut rest = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<PpToken>| v.drop_with(alloc),
-            );
-            self.read_directive_line(header, &mut rest)?;
+            self.read_directive_line(header, rest)?;
             return Ok(FrameStep::Continue);
         }
 
@@ -2089,11 +2081,7 @@ impl Preprocessor {
         // Conditional directives are processed even inside inactive branches.
         match dir_kind {
             DirKind::If | DirKind::Ifdef | DirKind::Ifndef => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let parent_active = self.is_active_branch();
                 if cond_depth >= MAX_COND_DEPTH {
                     return Err(PpError::CondDepthExceeded { span: hash_span });
@@ -2144,11 +2132,7 @@ impl Preprocessor {
                 return Ok(FrameStep::Continue);
             }
             DirKind::Elif | DirKind::Elifdef | DirKind::Elifndef => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let base = self.frames.last().map_or(0, |f| at(f.cond_base));
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
@@ -2180,11 +2164,7 @@ impl Preprocessor {
                 return Ok(FrameStep::Continue);
             }
             DirKind::Else => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let base = self.frames.last().map_or(0, |f| at(f.cond_base));
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
@@ -2203,11 +2183,7 @@ impl Preprocessor {
                 return Ok(FrameStep::Continue);
             }
             DirKind::Endif => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let base = self.frames.last().map_or(0, |f| at(f.cond_base));
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
@@ -2236,26 +2212,19 @@ impl Preprocessor {
 
         // Skip all non-conditional directives inside inactive branches.
         if !self.is_active_branch() {
-            let mut rest = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<PpToken>| v.drop_with(alloc),
-            );
-            self.read_directive_line(header, &mut rest)?;
+            self.read_directive_line(header, rest)?;
             return Ok(FrameStep::Continue);
         }
 
         // Handle active non-conditional directives.
         match dir_kind {
             DirKind::Define => {
-                self.handle_define(header, hash_span)?;
+                self.read_directive_line(header, rest)?;
+                self.handle_define(hash_span, rest.as_mut_slice())?;
                 Ok(FrameStep::Continue)
             }
             DirKind::Undef => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let [name_tok] = rest.as_slice() else {
                     return Err(PpError::MalformedDirective { span: hash_span });
                 };
@@ -2267,42 +2236,26 @@ impl Preprocessor {
             }
             DirKind::Include | DirKind::IncludeNext => {
                 let is_next = matches!(dir_kind, DirKind::IncludeNext);
-                self.handle_include(header, hash_span, is_next)
+                self.handle_include(header, hash_span, is_next, rest)
             }
             DirKind::Pragma => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 self.handle_pragma(hash_span, rest.as_slice())?;
                 Ok(FrameStep::Continue)
             }
             DirKind::Error => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let msg = self.stringify_raw_slice(rest.as_slice())?;
                 Err(PpError::ErrorDirective { span: hash_span, message: msg })
             }
             DirKind::Warning => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let msg = self.stringify_raw_slice(rest.as_slice())?;
                 self.warnings.try_push(PpWarning { span: hash_span, message: msg })?;
                 Ok(FrameStep::Continue)
             }
             DirKind::Line => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
+                self.read_directive_line(header, rest)?;
                 let mut expanded = LinearGuard::new(
                     CompactVec::new(),
                     move |v: CompactVec<ExpToken>| v.drop_with(alloc),
@@ -2375,14 +2328,9 @@ impl Preprocessor {
 
     fn handle_define(
         &mut self,
-        header: HeaderId,
         hash_span: Span,
+        line: &mut [PpToken],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let mut line = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<PpToken>| v.drop_with(alloc),
-        );
-        self.read_directive_line(header, &mut line)?;
         let Some(&name_tok) = line.first() else {
             return Err(PpError::MalformedDirective { span: hash_span });
         };
@@ -2473,15 +2421,13 @@ impl Preprocessor {
         }
 
         // Remaining tokens form the replacement list; strip `LEADING_SPACE` on first body token.
-        let mut body = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<PpToken>| v.drop_with(alloc),
-        );
-        let replacement = line.as_slice().get(idx..)
+        let replacement = line.get_mut(idx..)
             .ok_or(PpError::MalformedDirective { span: hash_span })?;
-        for (k, &tok) in replacement.iter().enumerate() {
+        let mut previous = None;
+        let mut tokens = replacement.iter_mut().peekable();
+        while let Some(tok) = tokens.next() {
             if is_fn && tok.kind == TokenKind::Hash
-                && !replacement.get(k + 1).is_some_and(|target| {
+                && !tokens.peek().is_some_and(|target| {
                     target.kind == TokenKind::Ident
                         && (Some(target.sym) == variadic || params.as_slice().contains(&target.sym))
                 })
@@ -2489,22 +2435,21 @@ impl Preprocessor {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
             if tok.kind == TokenKind::HashHash
-                && (k == 0 || k + 1 == replacement.len()
-                    || body.last().is_some_and(|t| t.kind == TokenKind::HashHash))
+                && (previous.is_none() || tokens.peek().is_none()
+                    || previous == Some(TokenKind::HashHash))
             {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
             if variadic.is_some() && tok.kind == TokenKind::Ident && tok.sym == self.sym_va_opt
-                && replacement.get(k + 1).map(|t| t.kind) != Some(TokenKind::LParen)
+                && tokens.peek().map(|t| t.kind) != Some(TokenKind::LParen)
             {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
-            let mut t = tok;
-            t.flags = t.flags.without(TokenFlags::START_OF_LINE);
-            if k == 0 {
-                t.flags = t.flags.without(TokenFlags::LEADING_SPACE);
+            tok.flags = tok.flags.without(TokenFlags::START_OF_LINE);
+            if previous.is_none() {
+                tok.flags = tok.flags.without(TokenFlags::LEADING_SPACE);
             }
-            body.try_push(t)?;
+            previous = Some(tok.kind);
         }
 
         self.macros.define(
@@ -2513,7 +2458,7 @@ impl Preprocessor {
             is_fn,
             params.as_slice(),
             variadic,
-            body.as_slice(),
+            replacement,
         )?;
         Ok(())
     }
@@ -2523,6 +2468,7 @@ impl Preprocessor {
         header: HeaderId,
         hash_span: Span,
         is_next: bool,
+        rest: &mut CompactVec<PpToken>,
     ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         // First lex using header-name mode so `<foo/bar.h>` or `"foo.h"` lexes as one token.
         let (pos, at_ls) = {
@@ -2544,11 +2490,7 @@ impl Preprocessor {
         }
 
         let first_tok = self.materialize_raw_token(header, first_rt)?;
-        let mut rest = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<PpToken>| v.drop_with(alloc),
-        );
-        self.read_directive_line(header, &mut rest)?;
+        self.read_directive_line(header, rest)?;
 
         let mut header_name_buf = LinearGuard::new(
             CompactString::new(),
@@ -2935,14 +2877,22 @@ impl Preprocessor {
     // Macro Expansion (Prosser hide-set blue-paint, `#`, `##`, `__VA_ARGS__`, `__VA_OPT__`)
     // -----------------------------------------------------------------------------------------
 
-    /// Expands a top-level macro token in `stream`, pulling additional tokens from the active
+    /// Expands a top-level macro token into the output, pulling additional tokens from the active
     /// source file if a function-like macro invocation spans across lines.
     fn expand_top_level(
         &mut self,
         header: HeaderId,
+        span: Span,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        self.expand_loop(header, stream, true, 0)
+        self.expand_loop(header, stream, true, 0)?;
+        if stream.len() > MAX_EXPANDED_TOKENS.saturating_sub(self.output.len()) {
+            return Err(PpError::ExpansionLimitExceeded { span });
+        }
+        for et in stream.as_slice() {
+            self.output.try_push(et.tok)?;
+        }
+        Ok(())
     }
 
     /// Expands a self-contained token list (e.g., `#if` expression or computed `#include`).
@@ -2971,18 +2921,14 @@ impl Preprocessor {
             self.hides.elems.clear();
             self.hides.ranges.clear();
         }
-        let mut out = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-        );
-        // Reverse `stream` into a work stack so popping from the back is O(1).
+        // Reuse the input allocation as the work stack. The caller owns the
+        // output even on error and discards any partial expansion.
         let mut pending = LinearGuard::new(
-            CompactVec::try_with_capacity(stream.len())?,
+            blaze_own::replace_linear(stream, CompactVec::new()),
             move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
-        while let Some(t) = stream.pop() {
-            pending.try_push(t)?;
-        }
+        pending.as_mut_slice().reverse();
+        let out = stream;
 
         while let Some(mut cur) = pending.pop() {
             Self::charge(&mut self.expansion_left, 1, cur.tok.span)?;
@@ -3006,23 +2952,20 @@ impl Preprocessor {
                 continue;
             }
 
+            let mut rep = LinearGuard::new(
+                CompactVec::new(),
+                move |v: CompactVec<ExpToken>| v.drop_with(alloc),
+            );
             match def.kind {
                 MacroKind::Builtin(b) => {
                     let expanded = self.expand_builtin_macro(b, cur.tok.span, cur.tok.flags)?;
                     out.try_push(ExpToken { tok: expanded, hide: cur.hide })?;
+                    continue;
                 }
                 MacroKind::Object => {
                     Self::charge(&mut self.expansion_left, at(def.body_len), cur.tok.span)?;
                     let next_hide = self.hides.insert(cur.hide, def.name, cur.tok.span)?;
-                    let mut rep = LinearGuard::new(
-                        CompactVec::new(),
-                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-                    );
                     self.substitute_object_body(&def, cur.tok.span, cur.tok.flags, next_hide, &mut rep)?;
-                    // Push replacement onto pending stack in reverse order for rescanning.
-                    while let Some(t) = rep.pop() {
-                        pending.try_push(t)?;
-                    }
                 }
                 MacroKind::Function { params_start, params_len, variadic } => {
                     // Check if next non-newline token is `(`.
@@ -3095,10 +3038,6 @@ impl Preprocessor {
                     let inter = self.hides.intersect(cur.hide, rparen_hide, cur.tok.span)?;
                     let next_hide = self.hides.insert(inter, def.name, cur.tok.span)?;
 
-                    let mut rep = LinearGuard::new(
-                        CompactVec::new(),
-                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-                    );
                     self.substitute_fn_body(
                         header,
                         &def,
@@ -3113,18 +3052,13 @@ impl Preprocessor {
                         depth + 1,
                         &mut rep,
                     )?;
-
-                    // Push substituted tokens in reverse order onto `pending` for rescanning!
-                    while let Some(t) = rep.pop() {
-                        pending.try_push(t)?;
-                    }
                 }
             }
+            // The pending stack rescans replacement tokens in source order.
+            rep.as_mut_slice().reverse();
+            pending.try_extend_from_slice(rep.as_slice())?;
         }
 
-        let finished = LinearGuard::dismiss(out);
-        let old = blaze_own::replace_linear(stream, finished);
-        old.free();
         Ok(())
     }
 
@@ -3626,13 +3560,12 @@ impl Preprocessor {
                             let (start, end) = match *slot {
                                 Some(range) => range,
                                 None => {
+                                    let start = compact_len(cache.len(), "argument start")?;
                                     let mut expanded_arg = LinearGuard::new(
-                                        CompactVec::new(),
+                                        CompactVec::try_from_slice(positional(idx)?)?,
                                         move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                                     );
-                                    expanded_arg.try_extend_from_slice(positional(idx)?)?;
                                     self.expand_loop(header, &mut expanded_arg, false, prescan_depth)?;
-                                    let start = compact_len(cache.len(), "argument start")?;
                                     cache.try_extend_from_slice(expanded_arg.as_slice())?;
                                     let range = (start, compact_len(cache.len(), "argument end")?);
                                     *slot = Some(range);
@@ -4049,15 +3982,8 @@ impl Preprocessor {
         let sym = if rt.kind.punct_str().is_some() {
             Sym::NONE
         } else {
-            let mut copy = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<u8>| v.drop_with(alloc),
-            );
-            {
-                let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
-                copy.try_extend_from_slice(rt.bytes(sf.spliced_bytes()))?;
-            }
-            self.interner.intern(copy.as_slice())?
+            let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
+            self.interner.intern(rt.bytes(sf.spliced_bytes()))?
         };
         Ok(PpToken::new(rt.kind, span, sym, rt.flags))
     }
