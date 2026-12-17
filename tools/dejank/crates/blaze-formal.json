@@ -44,6 +44,19 @@
         "crates/blaze-formal/src/stutter.rs",
         "crates/blaze-formal/src/tv.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P0",
+      "summary": "Prevent bounds certificates after potentially wrapping signed assignments and reject truncated proof searches.",
+      "mechanism": "Track i64 representability across octagon transfers, lattice operations and proof digests. Preserve mathematical inclusion for rely-guarantee. Reject incomplete CEGAR frontiers and excessive depth in translation validation. No Stage-0 replacements. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-formal/src/cegar.rs",
+        "crates/blaze-formal/src/octagon.rs",
+        "crates/blaze-formal/src/rely_guarantee.rs",
+        "crates/blaze-formal/src/tests.rs",
+        "crates/blaze-formal/src/tv.rs"
+      ]
     }
   ],
   "open": [],

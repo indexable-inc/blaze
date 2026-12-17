@@ -20,7 +20,7 @@ use crate::error::{FormalError, ProofDigest, alloc_vec};
 use crate::plant::FormalPlant;
 
 const DOMAIN_BOUNDS_PROOF: &str = "blaze-formal v1 bounds-check-elided";
-const DOMAIN_OCTAGON_STATE: &str = "blaze-formal v2 octagon-state";
+const DOMAIN_OCTAGON_STATE: &str = "blaze-formal v3 octagon-state";
 
 /// Identifier of an integer variable inside an [`Octagon`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
@@ -428,6 +428,8 @@ impl BoundsCheckElidedProof {
 /// Why [`Octagon::prove_bounds_check`] refused to emit a [`BoundsCheckElidedProof`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BoundsProofError {
+    /// An earlier mathematical assignment may have overflowed its machine value.
+    AssignmentMayWrap,
     /// Access width was negative.
     NegativeWidth { width: i64 },
     /// Variable index out of range for this octagon.
@@ -443,6 +445,9 @@ pub enum BoundsProofError {
 impl Show for BoundsProofError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            BoundsProofError::AssignmentMayWrap => {
+                out.str("cannot elide bounds check after a potentially overflowing assignment");
+            }
             BoundsProofError::NegativeWidth { width } => {
                 out.str("negative access width ").int(width);
             }
@@ -492,6 +497,14 @@ fn strengthened_bound(a: i128, b: i128) -> i128 {
     }
 }
 
+// The DBM models mathematical integers. Only an exact i64 assignment history
+// can justify removing a machine bounds check, even on a path later deemed empty.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MachineHistory {
+    Exact,
+    MayWrap,
+}
+
 /// Octagon abstract element over `var_count` signed integer variables (`2 * var_count` DBM dims).
 ///
 /// Stores zero allocators; release with [`DropWith::drop_with`] passing `&BrandedAlloc<'id, A>`.
@@ -500,6 +513,7 @@ pub struct Octagon<'id> {
     var_count: u16,
     bottom: bool,
     closed: bool,
+    history: MachineHistory,
     /// Flat row-major `(2n) x (2n)` matrix: `matrix[r * 2n + c]` bounds `x_c - x_r`.
     matrix: CompactVec<i128>,
     // Preserve the allocator identity at the public type-checker boundary.
@@ -553,6 +567,7 @@ impl<'id> Octagon<'id> {
             var_count,
             bottom: false,
             closed: true,
+            history: MachineHistory::Exact,
             matrix: LinearGuard::dismiss(matrix),
             _brand: alloc.brand(),
         })
@@ -567,6 +582,7 @@ impl<'id> Octagon<'id> {
             var_count,
             bottom: true,
             closed: true,
+            history: MachineHistory::Exact,
             matrix: CompactVec::new(),
             _brand: alloc.brand(),
         })
@@ -584,6 +600,7 @@ impl<'id> Octagon<'id> {
             var_count: self.var_count,
             bottom: self.bottom,
             closed: self.closed,
+            history: self.history,
             matrix,
             _brand: alloc.brand(),
         })
@@ -681,6 +698,7 @@ impl<'id> Octagon<'id> {
                 return Err(FormalError::DimensionMismatch { lhs: size, rhs: end });
             }
         }
+        self.history = self.history.max(src.history);
         if self.bottom || src.bottom {
             self.set_bottom();
             return Ok(());
@@ -979,6 +997,25 @@ impl<'id> Octagon<'id> {
         // This permutation commutes with bar, preserving tight closure.
     }
 
+    // A signed node x has unary bound 2x, or a difference x - y where
+    // y is another signed i64 node. The latter proves i + 1 safe from i < n
+    // without imposing machine limits on mathematical transition systems.
+    fn record_shift(&mut self, node: usize, delta: i64) {
+        let min = i128::from(i64::MIN);
+        let max = i128::from(i64::MAX);
+        let delta = i128::from(delta);
+        let upper = |y: usize| if y & 1 == 0 { max } else { -min };
+        for (x, limit) in [(node, max - delta), (bar(node), delta - min)] {
+            if upper(x) > limit
+                && self.raw(bar(x), x) > 2 * limit
+                && !(0..self.dim()).any(|y| self.raw(y, x) <= limit - upper(y))
+            {
+                self.history = MachineHistory::MayWrap;
+                return;
+            }
+        }
+    }
+
     /// Applies an exact octagonal assignment transfer function (`v = c`, `v = w + c`,
     /// `v = -w + c`, or havoc `v = *`).
     pub fn assign(&mut self, op: OctAssign) -> Result<(), FormalError> {
@@ -1002,6 +1039,7 @@ impl<'id> Octagon<'id> {
                 if self.bottom {
                     return Ok(());
                 }
+                self.record_shift(src.pos_idx(), delta);
                 if dst == src {
                     self.shift_in_place(dst, delta);
                     self.close();
@@ -1022,6 +1060,7 @@ impl<'id> Octagon<'id> {
                 if self.bottom {
                     return Ok(());
                 }
+                self.record_shift(src.neg_idx(), delta);
                 if dst == src {
                     self.negate_in_place(dst);
                     self.shift_in_place(dst, delta);
@@ -1118,8 +1157,14 @@ impl<'id> Octagon<'id> {
         }
     }
 
-    /// Partial order `self <= other` (`gamma(self) <= gamma(other)`) on closed octagons.
+    /// Compare closed states including assignment history. A fixpoint that lost
+    /// the no-wrap guarantee must not reuse the previous bounds proof.
     pub fn leq(&self, other: &Octagon<'_>) -> Result<bool, FormalError> {
+        Ok(self.leq_integer(other)? && self.history <= other.history)
+    }
+
+    /// Mathematical inclusion for integer transition systems without machine checks.
+    pub(crate) fn leq_integer(&self, other: &Octagon<'_>) -> Result<bool, FormalError> {
         if self.var_count != other.var_count {
             return Err(FormalError::DimensionMismatch {
                 lhs: self.var_count,
@@ -1133,6 +1178,17 @@ impl<'id> Octagon<'id> {
             return Ok(false);
         }
         Ok(self.matrix.as_slice().iter().zip(other.matrix.as_slice()).all(|(a, b)| a <= b))
+    }
+
+    // A mathematically empty branch can still be reachable under wrapping arithmetic.
+    fn clone_with_history<'dst, A: Allocator>(
+        &self,
+        other: &Octagon<'_>,
+        alloc: &BrandedAlloc<'dst, A>,
+    ) -> Result<Octagon<'dst>, FormalError> {
+        let mut out = self.clone_in(alloc)?;
+        out.history = self.history.max(other.history);
+        Ok(out)
     }
 
     /// Lattice join (`self ⊔ other`), returning the least closed octagon containing both inputs.
@@ -1157,10 +1213,10 @@ impl<'id> Octagon<'id> {
             return lhs.join(&rhs, alloc);
         }
         if self.bottom {
-            return other.clone_in(alloc);
+            return other.clone_with_history(self, alloc);
         }
         if other.bottom {
-            return self.clone_in(alloc);
+            return self.clone_with_history(other, alloc);
         }
         let (_, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
@@ -1188,6 +1244,7 @@ impl<'id> Octagon<'id> {
         // Pointwise maxima preserve tight closure.
         Ok(Octagon {
             var_count: self.var_count,
+            history: self.history.max(other.history),
             bottom: false,
             closed: true,
             matrix: LinearGuard::dismiss(matrix),
@@ -1218,7 +1275,9 @@ impl<'id> Octagon<'id> {
             });
         }
         if self.bottom || other.bottom {
-            return Octagon::bottom(self.var_count, alloc);
+            let mut out = Octagon::bottom(self.var_count, alloc)?;
+            out.history = self.history.max(other.history);
+            return Ok(out);
         }
         let (_, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
@@ -1245,6 +1304,7 @@ impl<'id> Octagon<'id> {
         }
         let mut out = Octagon {
             var_count: self.var_count,
+            history: self.history.max(other.history),
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
@@ -1283,10 +1343,10 @@ impl<'id> Octagon<'id> {
             });
         }
         if self.bottom {
-            return next.clone_in(alloc);
+            return next.clone_with_history(self, alloc);
         }
         if next.bottom {
-            return self.clone_in(alloc);
+            return self.clone_with_history(next, alloc);
         }
         let (dim, cells) = dbm_len(self.var_count)?;
         let erased = Erased::new(alloc.alloc());
@@ -1323,6 +1383,7 @@ impl<'id> Octagon<'id> {
         }
         Ok(Octagon {
             var_count: self.var_count,
+            history: self.history.max(next.history),
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
@@ -1345,7 +1406,7 @@ impl<'id> Octagon<'id> {
             });
         }
         if self.bottom || next.bottom {
-            let mut out = next.clone_in(alloc)?;
+            let mut out = next.clone_with_history(self, alloc)?;
             out.close();
             return Ok(out);
         }
@@ -1375,6 +1436,7 @@ impl<'id> Octagon<'id> {
         }
         let mut out = Octagon {
             var_count: self.var_count,
+            history: self.history.max(next.history),
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
@@ -1466,6 +1528,7 @@ impl<'id> Octagon<'id> {
         }
         let mut out = Octagon {
             var_count,
+            history: MachineHistory::Exact,
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
@@ -1534,7 +1597,7 @@ impl<'id> Octagon<'id> {
     pub fn state_digest(&self) -> ProofDigest {
         let mut h = Hasher::new_derive_key(DOMAIN_OCTAGON_STATE);
         h.update(&self.var_count.to_le_bytes());
-        h.update(&[u8::from(self.bottom)]);
+        h.update(&[u8::from(self.bottom), u8::from(self.history == MachineHistory::MayWrap)]);
         if !self.bottom {
             for &b in self.matrix.as_slice() {
                 h.update(&b.to_le_bytes());
@@ -1565,6 +1628,9 @@ impl<'id> Octagon<'id> {
         }
         let neg_width = width.checked_neg().ok_or(BoundsProofError::WidthOverflow { width })?;
 
+        if self.history == MachineHistory::MayWrap {
+            return Err(BoundsProofError::AssignmentMayWrap);
+        }
         if self.bottom {
             let digest = seal_bounds_proof(idx, width, len, true, self.state_digest());
             return Ok(BoundsCheckElidedProof { idx, width, len, vacuous: true, digest });

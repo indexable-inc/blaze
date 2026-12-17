@@ -69,6 +69,16 @@
         "crates/blaze-pqc/src/mceliece.rs",
         "crates/blaze-pqc/src/rsa.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P1",
+      "summary": "Decode fixed hybrid key and ciphertext components with Stage-0 slice operations.",
+      "mechanism": "Replace two split_last_chunk calls with splits at ML-KEM lengths and checked array borrows. Split the verified hybrid key at the Ed25519 length and copy its prefix. Preserve error handling and randomness cleanup. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-pqc/src/hybrid.rs",
+        "crates/blaze-pqc/src/hybrid_sig.rs"
+      ]
     }
   ],
   "open": [],

@@ -200,7 +200,7 @@ fn write_bytes(
 ) {
     match shape {
         ByteShape::Empty => {}
-        ByteShape::Repeated(byte) => out.extend(core::iter::repeat_n(byte, len)),
+        ByteShape::Repeated(byte) => out.extend(core::iter::repeat(byte).take(len)),
         ByteShape::Ascending => out.extend((0..=u8::MAX).cycle().take(len)),
         ByteShape::Pattern => {
             let long = 2 + tape.index(PATTERN_LONGEST - 1, label);
@@ -337,7 +337,7 @@ pub(crate) fn text(
         TextShape::Empty => {}
         TextShape::Repeated => {
             let c = tape.char(label);
-            out.extend(core::iter::repeat_n(c, len));
+            out.extend(core::iter::repeat(c).take(len));
         }
         TextShape::CrLf => out.extend(['\r', '\n'].into_iter().cycle().take(len)),
         TextShape::Composed => {

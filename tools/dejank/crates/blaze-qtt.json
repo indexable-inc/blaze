@@ -34,6 +34,16 @@
       "files": [
         "crates/blaze-qtt/src/refine.rs"
       ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P0",
+      "summary": "Propagate power-of-two scaling overflow through disjunctions.",
+      "mechanism": "Use checked remainder, division and scaling and flag arithmetic exhaustion for external proof. Added regressions for repeated usage, truncated bodies, the highest recursion bit and overflow masked by a proved disjunct. No Stage-0 replacements. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-qtt/src/refine.rs",
+        "crates/blaze-qtt/src/tests.rs"
+      ]
     }
   ],
   "open": [],

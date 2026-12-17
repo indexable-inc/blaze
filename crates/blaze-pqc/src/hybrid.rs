@@ -139,7 +139,8 @@ impl XWingPublicKey {
     /// Encapsulate a fresh hybrid shared secret using explicit 64-byte randomness `rand`
     /// (`rand[0..32]` -> ML-KEM-768 `m`, `rand[32..64]` -> X25519 ephemeral scalar `ek_x`).
     pub fn encapsulate(&self, mut rand: [u8; 64]) -> Result<(XWingCiphertext, SharedSecret), XWingError> {
-        let Some((ek_slice, pk_x)) = self.bytes.split_last_chunk::<32>() else {
+        let (ek_slice, tail) = self.bytes.split_at(MLKEM768_EK_LEN);
+        let Ok(pk_x) = <&[u8; 32]>::try_from(tail) else {
             zeroize_bytes(&mut rand);
             return Err(XWingError::InvalidMlKemKey);
         };
@@ -184,7 +185,8 @@ impl XWingSecretKey {
     /// Decapsulate an X-Wing ciphertext, combining ML-KEM-768 implicit rejection with checked
     /// X25519 agreement.
     pub fn decapsulate(&self, ct: &XWingCiphertext) -> Result<SharedSecret, XWingError> {
-        let (ct_m_slice, ct_x) = ct.bytes.split_last_chunk::<32>().ok_or(
+        let (ct_m_slice, tail) = ct.bytes.split_at(MLKEM768_CT_LEN);
+        let ct_x = <&[u8; 32]>::try_from(tail).map_err(|_|
             XWingError::InvalidLength { expected: XWING_CT_LEN, got: ct.bytes.len() },
         )?;
         let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice).map_err(|_| {

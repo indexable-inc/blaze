@@ -242,7 +242,7 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
         );
 
         // 2a. Global init entails P_i.
-        if init_oct.is_bottom() || !init_oct.leq(&pre_oct).map_err(RgError::Domain)? {
+        if init_oct.is_bottom() || !init_oct.leq_integer(&pre_oct).map_err(RgError::Domain)? {
             return Err(RgError::InitViolatesPrecondition { thread: tid });
         }
 
@@ -267,7 +267,7 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
             );
 
             // A disabled step cannot witness a guarantee or count as verified.
-            if step_rel.is_bottom() || !step_rel.leq(&guar_oct).map_err(RgError::Domain)? {
+            if step_rel.is_bottom() || !step_rel.leq_integer(&guar_oct).map_err(RgError::Domain)? {
                 return Err(RgError::StepViolatesGuarantee { thread: tid, step: step_id });
             }
 
@@ -284,7 +284,7 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
         }
 
         // 2d. Final stabilized state must entail postcondition Q_i.
-        if !cur.leq(&post_oct).map_err(RgError::Domain)? {
+        if !cur.leq_integer(&post_oct).map_err(RgError::Domain)? {
             return Err(RgError::PostconditionNotEntailed { thread: tid });
         }
     }
@@ -484,7 +484,7 @@ fn is_stable<'id, A: Allocator>(
         interference_post(assertion, rely, n, alloc)?,
         move |o: Octagon<'id>| o.drop_with(alloc),
     );
-    post.leq(assertion)
+    post.leq_integer(assertion)
 }
 
 /// Builds the exact 2-state relation `cur(s) /\ guard(s) /\ [[updates]](s, s')`.
@@ -538,7 +538,7 @@ fn stabilize_under_rely<'id, A: Allocator>(
             interference_post(&cur, rely, n, alloc)?,
             move |o: Octagon<'id>| o.drop_with(alloc),
         );
-        if post.leq(&cur)? {
+        if post.leq_integer(&cur)? {
             cur.close();
             return Ok(LinearGuard::dismiss(cur));
         }

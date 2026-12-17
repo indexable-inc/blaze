@@ -545,7 +545,7 @@ impl Member {
     /// `limit` says: each pass is one step; a pass that leaves the thread asleep ends its step
     /// at the same wait. Bounded by the schedule: every pass takes a step or ends the run.
     fn wait(&self, word: &core::sync::atomic::AtomicU32, expected: u32, limit: Limit) -> Woke {
-        let (who, cell) = (self.who, word.as_ptr().addr());
+        let (who, cell) = (self.who, word.as_ptr() as usize);
         let me = (who, cell);
         loop {
             let mut baton = self.run.arrive(who, Pending::Wait);
@@ -620,7 +620,7 @@ impl Member {
     /// A wake of one sleeper of `word` (`World.step`'s `.wake`, not `all`): the one of number
     /// `pick` among the word's sleepers, the first where there is none of that number.
     fn wake(&self, word: &core::sync::atomic::AtomicU32) -> bool {
-        let (who, cell) = (self.who, word.as_ptr().addr());
+        let (who, cell) = (self.who, word.as_ptr() as usize);
         self.op_with_world(Some(cell), |baton, pick| {
             if let Some(weakly) = baton.weakly.as_mut() {
                 let woke = weakly.step(who, word, |world, who, cell| world.wake(who, usize::from(pick), cell, false))?;
@@ -1248,7 +1248,7 @@ macro_rules! real {
         $(
             impl Real for core::sync::atomic::$atomic {
                 fn address(&self) -> usize {
-                    self.as_ptr().addr()
+                    self.as_ptr() as usize
                 }
 
                 fn read(&self) -> u64 {

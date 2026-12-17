@@ -82,14 +82,14 @@ fn push_arg(line: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {
             slashes += 1;
         } else {
             if unit == QUOTE {
-                line.extend(core::iter::repeat_n(SLASH, slashes + 1));
+                line.extend(core::iter::repeat(SLASH).take(slashes + 1));
             }
             slashes = 0;
         }
         line.push(unit);
     }
     if quoted {
-        line.extend(core::iter::repeat_n(SLASH, slashes));
+        line.extend(core::iter::repeat(SLASH).take(slashes));
         line.push(QUOTE);
     }
     Ok(())
@@ -196,13 +196,13 @@ mod tests {
             if unit == SLASH {
                 let n = rest[at..].iter().take_while(|&&it| it == SLASH).count();
                 if rest.get(at + n) == Some(&QUOTE) {
-                    arg.extend(core::iter::repeat_n(SLASH, n / 2));
+                    arg.extend(core::iter::repeat(SLASH).take(n / 2));
                     if n % 2 == 1 {
                         arg.push(QUOTE);
                         at += 1;
                     }
                 } else {
-                    arg.extend(core::iter::repeat_n(SLASH, n));
+                    arg.extend(core::iter::repeat(SLASH).take(n));
                 }
                 at += n;
                 started = true;
@@ -244,13 +244,13 @@ mod tests {
                     backslashes += 1;
                 } else {
                     if c == QUOTE {
-                        line.extend(core::iter::repeat_n(SLASH, backslashes + 1));
+                        line.extend(core::iter::repeat(SLASH).take(backslashes + 1));
                     }
                     backslashes = 0;
                 }
                 line.push(c);
             }
-            line.extend(core::iter::repeat_n(SLASH, backslashes));
+            line.extend(core::iter::repeat(SLASH).take(backslashes));
             line.push(QUOTE);
         }
         let mut line = Vec::new();

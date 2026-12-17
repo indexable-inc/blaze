@@ -305,19 +305,22 @@ struct Ids {
 impl Ids {
     fn reserve(owners: &mut Owners, spawn: SpawnId, input: bool) -> io::Result<Self> {
         let stdout = owners.own(Owner::Output { spawn, err: false })?;
-        let stderr = owners.own(Owner::Output { spawn, err: true }).inspect_err(|_| {
+        let stderr = owners.own(Owner::Output { spawn, err: true }).map_err(|error| {
             owners.disown(stdout);
+            error
         })?;
-        let exit = owners.own(Owner::Exit(spawn)).inspect_err(|_| {
+        let exit = owners.own(Owner::Exit(spawn)).map_err(|error| {
             owners.disown(stdout);
             owners.disown(stderr);
+            error
         })?;
         let mut ids = Self { stdout, stderr, stdin: None, exit };
         if input {
-            ids.stdin = Some(owners.own(Owner::Input(spawn)).inspect_err(|_| {
+            ids.stdin = Some(owners.own(Owner::Input(spawn)).map_err(|error| {
                 for id in ids.iter() {
                     owners.disown(id);
                 }
+                error
             })?);
         }
         Ok(ids)
@@ -1022,8 +1025,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         // Reserve every watch before the child can run. As in process::start, only a
         // command with input gets a stdin pipe.
         let spawn = self.spawns.try_insert(None).map_err(no_slab)?;
-        let ids = Ids::reserve(&mut self.owners, spawn, !command.stdin.is_empty()).inspect_err(|_| {
+        let ids = Ids::reserve(&mut self.owners, spawn, !command.stdin.is_empty()).map_err(|error| {
             self.spawns.remove(spawn);
+            error
         })?;
         let process::Started { pid, stdin, stdout, stderr, finish } =
             match process::start(&self.spawn_dirs, command, self.confine.as_ref()) {
@@ -1195,8 +1199,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let fd = listener.fd() as usize;
         let listen = self.listens.try_insert(Listening { tag, listener, id: TRIGGER }).map_err(no_slab)?;
         let id = self.register(Owner::Listen(listen), fd, Filter::READ.0, KeventFlags::ADD.bits(), 0)
-            .inspect_err(|_| {
+            .map_err(|error| {
                 self.listens.remove(listen);
+                error
             })?;
         self.listens.get_mut(listen).expect("inserted above").id = id;
         // A listen of `tag` already ends, as the one it is replaced by begins.
@@ -1281,12 +1286,14 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             read: TRIGGER,
             write: TRIGGER,
         }).map_err(no_slab)?;
-        let read = self.owners.own(Owner::Read(conn)).inspect_err(|_| {
+        let read = self.owners.own(Owner::Read(conn)).map_err(|error| {
             self.conns.remove(conn);
+            error
         })?;
-        let write = self.owners.own(Owner::Write(conn)).inspect_err(|_| {
+        let write = self.owners.own(Owner::Write(conn)).map_err(|error| {
             self.owners.disown(read);
             self.conns.remove(conn);
+            error
         })?;
         let connection = self.conns.get_mut(conn).expect("inserted above");
         connection.read = read;
@@ -1314,8 +1321,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
         let connecting = self.connecting.try_insert(Connecting { tag, fd, at, unix }).map_err(no_slab)?;
         self.register(Owner::Connecting(connecting), ident, Filter::WRITE.0, flags, 0)
-            .inspect_err(|_| {
+            .map_err(|error| {
                 self.connecting.remove(connecting);
+                error
             })?;
         Ok(())
     }

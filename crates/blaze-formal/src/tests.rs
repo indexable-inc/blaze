@@ -146,6 +146,55 @@ fn octagon_extreme_bounds_transfers_and_witnesses() {
 }
 
 #[test]
+fn octagon_wrapped_length_cannot_authorize_bounds_elision() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        let idx = VarId(0);
+        let len = VarId(1);
+        for (value, op) in [
+            (i64::MAX, OctAssign::AddConst { dst: len, src: len, delta: 1 }),
+            (i64::MIN, OctAssign::NegAddConst { dst: len, src: len, delta: 0 }),
+        ] {
+            let mut oct = LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
+            oct.assign(OctAssign::Const { dst: idx, value: 0 }).expect("index");
+            oct.assign(OctAssign::Const { dst: len, value }).expect("length");
+            oct.assign(op).expect("integer transfer");
+            // Both produce 2^63 over integers, but i64::MIN on a wrapping machine.
+            assert!(oct.entails(OctConstraint::Lower { var: len, bound: 1 }).expect("integer"));
+            let refused = Err(BoundsProofError::AssignmentMayWrap);
+            assert_eq!(oct.prove_bounds_check(idx, 1, len), refused);
+            oct.add_constraint(OctConstraint::Upper { var: len, bound: 0 }).expect("guard");
+            oct.close();
+            assert!(oct.is_bottom());
+            assert_eq!(oct.prove_bounds_check(idx, 1, len), refused);
+
+            let safe = LinearGuard::new(
+                Octagon::abstract_points(2, &[&[0, 1]], alloc).expect("safe"),
+                |o| o.drop_with(alloc),
+            );
+            assert!(safe.prove_bounds_check(idx, 1, len).is_ok());
+            let joined = LinearGuard::new(oct.join(&safe, alloc).expect("join"), |o| o.drop_with(alloc));
+            assert_eq!(joined.prove_bounds_check(idx, 1, len), refused);
+            assert!(!joined.leq(&safe).expect("fixpoint"));
+            assert_ne!(joined.state_digest(), safe.state_digest());
+        }
+
+        // A lower bound alone cannot exclude MAX + 1. A strict relational
+        // upper bound is sufficient even if neither endpoint is constant.
+        let mut oct = LinearGuard::new(Octagon::top(3, alloc).expect("top"), |o| o.drop_with(alloc));
+        oct.add_constraint(OctConstraint::Lower { var: idx, bound: 0 }).expect("nonnegative");
+        let op = OctAssign::AddConst { dst: len, src: idx, delta: 1 };
+        let mut possible = LinearGuard::new(oct.clone_in(alloc).expect("clone"), |o| o.drop_with(alloc));
+        possible.assign(op).expect("integer transfer");
+        assert_eq!(possible.prove_bounds_check(idx, 1, len), Err(BoundsProofError::AssignmentMayWrap));
+        oct.add_constraint(OctConstraint::Diff { lhs: idx, rhs: VarId(2), bound: -1 }).expect("headroom");
+        oct.assign(op).expect("safe transfer");
+        assert!(oct.prove_bounds_check(idx, 1, len).is_ok());
+    });
+    counting.assert_empty();
+}
+
+#[test]
 fn octagon_negative_odd_closure_join_and_narrowing() {
     let counting = Counting::new(TestHeap);
     BrandedAlloc::scope(&counting, |alloc| {
@@ -582,6 +631,21 @@ fn tv_rejects_redefinition_bad_dead_edges_and_exhausted_walks() {
         layers[0].inst_len = 20;
         let wide = FuncIr { param_count: 20, insts: &params, blocks: &layers, entry: BlockId(0) };
         assert_eq!(validate_transform(&wide, &wide), Err(TvRejection::DepthExceeded));
+
+        // One block can still exhaust the recursive linear normalizer.
+        // Each distinct parameter adds a level to the canonical sum.
+        let mut sum = [IrOp::Const(0); 67];
+        for (i, op) in (0u16..67).zip(sum.iter_mut()) {
+            *op = if i < 34 {
+                IrOp::Param(i)
+            } else {
+                let prev = if i == 34 { 0 } else { i - 1 };
+                IrOp::Add(ValId(prev), ValId(i - 33))
+            };
+        }
+        let block = [IrBlock { inst_start: 0, inst_len: 67, term: Terminator::Return(ValId(66)) }];
+        let deep = FuncIr { param_count: 34, insts: &sum, blocks: &block, entry: BlockId(0) };
+        assert_eq!(validate_transform(&deep, &deep), Err(TvRejection::DepthExceeded));
     }
     counting.assert_empty();
 }
@@ -732,6 +796,22 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
         assert_eq!(eval_ir(&licm_src, &[10, 0]), EvalOutcome::Value(0));
         assert_eq!(eval_ir(&licm_bad, &[10, 0]), EvalOutcome::Ub);
 
+        // Even an unused result must preserve signed division and shift safety.
+        let zero = [IrOp::Const(0)];
+        let total = FuncIr { param_count: 0, insts: &zero, ..db_after };
+        let block = [IrBlock { inst_start: 0, inst_len: 4, term: Terminator::Return(ValId(0)) }];
+        for (rhs, op) in [
+            (-1, IrOp::SDiv(ValId(1), ValId(2))),
+            (0, IrOp::SDiv(ValId(1), ValId(2))),
+            (-1, IrOp::Shl(ValId(1), ValId(2))),
+            (64, IrOp::AShr(ValId(1), ValId(2))),
+        ] {
+            let ops = [IrOp::Const(0), IrOp::Const(i64::MIN), IrOp::Const(rhs), op];
+            let target = FuncIr { insts: &ops, blocks: &block, ..total };
+            assert_eq!(eval_ir(&target, &[]), EvalOutcome::Ub);
+            assert_eq!(validate_transform(&total, &target), Err(TvRejection::IntroducedUb));
+        }
+
         // (e) Value mismatch rewrite (`x * 3` -> `x << 2`) MUST be caught!
         let mul3_insts = [IrOp::Param(0), IrOp::Const(3), IrOp::Mul(ValId(0), ValId(1))];
         let shl2_insts = [IrOp::Param(0), IrOp::Const(2), IrOp::Shl(ValId(0), ValId(1))];
@@ -878,6 +958,33 @@ fn cegar_binds_transitions_and_validates_unreachable_operands() {
                     cex.drop_with(handle);
                     panic!("unexpected counterexample");
                 }
+            }
+        }
+
+        // With only x <= 1 tracked, the increment reaches an unknown cube
+        // and the assignment reaches x >= 2, exceeding the two-state cap.
+        // The queued cube's spurious hit must not reset this limit.
+        let y = VarId(1);
+        let start = [init[0], OctConstraint::EqConst { var: y, value: 0 }];
+        let disabled = [OctConstraint::Lower { var: y, bound: 1 }];
+        let increment = [OctAssign::AddConst { dst: x, src: x, delta: 1 }];
+        let assign = [OctAssign::Const { dst: x, value: 2 }];
+        let choices = [
+            CegarTransition { guard: &disabled, updates: &increment },
+            CegarTransition { guard: &disabled, updates: &assign },
+        ];
+        let capped = CegarSystem {
+            var_count: 2,
+            init: &start,
+            transitions: &choices,
+            bad: &bad,
+            config: CegarConfig { max_abstract_states: 2, ..CegarConfig::DEFAULT },
+        };
+        match verify_cegar(&capped) {
+            Err(err) => assert_eq!(err, crate::CegarError::StateLimitExceeded { limit: 2 }),
+            Ok(result) => {
+                result.drop_with(handle);
+                panic!("spurious witness masked a truncated frontier");
             }
         }
 

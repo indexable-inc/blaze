@@ -348,16 +348,14 @@ impl SymPool {
         scale: i64,
         const_acc: &mut i64,
         terms: &mut CompactVec<LinearTerm>,
-        depth: u8,
+        depth: u16,
     ) -> Result<(), TvRejection> using alloc: Alloc<'_> {
+        if depth >= MAX_CFG_DEPTH {
+            return Err(TvRejection::DepthExceeded);
+        }
         self.charge(1 + terms.len())?;
         if scale == 0 {
             return Ok(());
-        }
-        // Treat deeper subexpressions as opaque atoms, retaining their exact
-        // identity and coefficient. No instruction or UB obligation is skipped.
-        if depth > 12 {
-            return add_linear_term(terms, id, scale);
         }
         match self.get(id) {
             Some(SymNode::Const(c)) => {

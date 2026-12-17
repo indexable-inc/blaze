@@ -494,7 +494,7 @@ mod native {
         // lock-free reads of `pthread_t` warmed up at `FaultReport::install`.
         let (top, size) = unsafe {
             (
-                u64::try_from(blaze_sys::posix::thread::pthread_get_stackaddr_np(me).addr()).ok()?,
+                blaze_sys::posix::thread::pthread_get_stackaddr_np(me) as u64,
                 u64::try_from(blaze_sys::posix::thread::pthread_get_stacksize_np(me)).ok()?,
             )
         };
@@ -505,7 +505,7 @@ mod native {
     #[cfg(target_os = "macos")]
     fn read_stack_word(at: u64) -> Option<u64> {
         let addr = usize::try_from(at).ok()?;
-        let ptr = core::ptr::with_exposed_provenance::<u64>(addr);
+        let ptr = addr as *const u64;
         // SAFETY: `walk_fault_frames` only calls `read_stack_word` inside `stack_bounds`
         // (`sp..top` of the calling thread's mapped stack) at 8-byte aligned addresses.
         Some(unsafe { core::ptr::read_volatile(ptr) })
@@ -522,7 +522,7 @@ mod native {
             #[cfg(target_os = "macos")]
             let word = {
                 let addr = usize::try_from(pc).ok()?;
-                let ptr = core::ptr::with_exposed_provenance::<u32>(addr);
+                let ptr = addr as *const u32;
                 // SAFETY: `SIGTRAP` on AArch64 was just delivered by executing the instruction
                 // at `pc`, `pc >= 0x1000`, and `pc` is 4-byte aligned, so the instruction word
                 // is mapped and readable.
@@ -583,7 +583,7 @@ mod native {
             0
         } else {
             // SAFETY: kernel passes a live `siginfo_t` to an `SA_SIGINFO` handler.
-            u64::try_from(unsafe { (*info).si_addr() }.addr()).unwrap_or(0)
+            unsafe { (*info).si_addr() as u64 }
         };
         // SAFETY: kernel passes a live `ucontext_t` to an `SA_SIGINFO` handler.
         let regs = unsafe { extract_regs(ctx) };

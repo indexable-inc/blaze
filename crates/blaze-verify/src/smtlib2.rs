@@ -683,7 +683,16 @@ fn walk_pred<'a>(
                         if !bv || !is_builtin_smt_bv_op(name) || args_len != builtin_arity {
                             return Err(invalid);
                         }
-                        if matches!(name, "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem") {
+                        if matches!(name, "bvshl" | "bvlshr" | "bvashr") {
+                            // SMT defines oversized shifts. This slice has exactly
+                            // BV64 operands and carries no dynamic count proof.
+                            let Expr::Const(count) = ir.expr(args[1]).map_err(map_verify_err)? else {
+                                return Err(invalid);
+                            };
+                            if count < 0 || count >= i128::from(u64::BITS) {
+                                return Err(invalid);
+                            }
+                        } else if matches!(name, "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem") {
                             // SMT totalizes division. Without a definedness obligation
                             // only accept divisors that exclude zero and MIN / -1.
                             let Expr::Const(divisor) = ir.expr(args[1]).map_err(map_verify_err)? else {
@@ -888,4 +897,57 @@ fn bv_order_preserves_the_high_unsigned_bit() {
         }
     });
     erased.inner().assert_empty();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{Erased, String as OwnString};
+    use crate::ir::{FuncArity, VerifyLimits};
+
+    #[test]
+    fn bv_totalization_cannot_hide_an_undefined_operation() {
+        let erased = Erased::new(Counting::new(TestHeap));
+        let scratch = Alloc::of(&erased);
+        BrandedAlloc::scope(scratch, |alloc| {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let lhs = ir.const_int(i128::from(i64::MIN), alloc).unwrap();
+            let var = ir.add_var("count", IntSort::I64, alloc).unwrap();
+            let dynamic = ir.var(var, alloc).unwrap();
+            let zero = ir.const_int(0, alloc).unwrap();
+            let minus_one = ir.const_int(-1, alloc).unwrap();
+            let all_ones = ir.const_int(i128::from(u64::MAX), alloc).unwrap();
+            let last = ir.const_int(63, alloc).unwrap();
+            let width = ir.const_int(64, alloc).unwrap();
+            for name in ["bvshl", "bvlshr", "bvashr", "bvudiv", "bvurem", "bvsdiv", "bvsrem"] {
+                let func = ir.add_func(name, FuncArity::BINARY, alloc).unwrap();
+                let shift = matches!(name, "bvshl" | "bvlshr" | "bvashr");
+                let unsigned_div = matches!(name, "bvudiv" | "bvurem");
+                for (rhs, valid) in [
+                    (dynamic, false), (zero, shift), (minus_one, unsigned_div),
+                    (all_ones, unsigned_div), (last, true), (width, !shift),
+                ] {
+                    let word = ir.app2(func, lhs, rhs, alloc).unwrap();
+                    let goal = ir.eq(word, word, alloc).unwrap();
+                    let mut out = OwnString::new_in(scratch);
+                    let result = emit_smtlib2(&ir, goal, name, None, SmtLogic::QfBv64, &mut out, scratch);
+                    if valid {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(result, Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
+                            expr: word, count: ir.expr_count(),
+                        })));
+                        assert!(out.as_str().is_empty());
+                        let verdict = crate::solver::prove_pred(&ir, goal, alloc);
+                        assert!(verdict.is_unknown());
+                        verdict.free(alloc);
+                    }
+                }
+            }
+        });
+        erased.inner().assert_empty();
+    }
 }
