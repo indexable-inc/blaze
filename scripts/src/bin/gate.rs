@@ -19,14 +19,19 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
     blaze run -q -p scripts --bin gate -- '{"command": "run", "scripts": "<dir>", "base": "<sha>"}'
     blaze run -q -p scripts --bin gate -- '{"command": "check"}'
     blaze run -q -p scripts --bin gate -- '{"command": "stage1_subset"}'
+    blaze run -q -p scripts --bin gate -- '{"command": "sync_stage1_graph", "root": "<dir>"}'
+    blaze run -q -p scripts --bin gate -- --sync-stage1-graph [--root <dir> | --root=<dir>]
+    blaze run -q -p scripts --bin gate -- --write-stage1-graph [--root <dir> | --root=<dir>]
     blaze run -q -p scripts --bin gate -- selftest
 
     command   run    `check`, then every row of tools/gate.txt in order, each under its timeout:
                      one line a row (`ok` or `FAIL`, its name, its seconds; a failure's last lines
                      after it); exits 1 naming each row that failed
-              check  stage1_subset passes, the list parses, blaze.yaml's `ci` job runs this runner exactly once and no
+              check  stage1_subset passes, bootstrap and CLI stage inputs agree and resolve, the list parses,
+                     blaze.yaml's `ci` job runs this runner exactly once and no
                      other step runs an unlisted check (script, Python, bun, cargo) outside
                      `CI_ONLY_STEPS`, and no job calls a script outside `CI_ONLY_SCRIPTS`
+              sync_stage1_graph  rewrite the fixture from manifests (--sync-stage1-graph or --write-stage1-graph)
               stage1_subset  check only the Stage-1 graph, manifests and production syntax for mblaze
     scripts   the built scripts' directory, `$BLAZE_SCRIPTS` in each row (required by `run`)
     base      a commit (hex): added as `"base"` to each `base` row's JSON (null)
@@ -52,6 +57,9 @@ use blaze_script::{
     run_within,
     toml::{self, Value},
 };
+
+const BOOTSTRAP_GRAPH: &str = "crates/blaze-bootstrap/src/graph.rs";
+const CLI_GRAPH: &str = "crates/blaze-cli/src/build_id_graph.rs";
 
 const SCRIPT: &str = "gate";
 /// The list, from the root.
@@ -426,24 +434,290 @@ fn stage1_edition_error(pkg: &str, edition: &str) -> Option<String> {
         ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Subset,
+    Sync,
+    Cli,
+}
+
+struct Stage1Manifest {
+    text: String,
+    doc: toml::Table,
+}
+
+impl Stage1Manifest {
+    fn parse(path: &Path, text: String, walk: Walk) -> Result<Self, GateError> {
+        let doc = toml::with_read(&text, |doc| -> Result<toml::Table, GateError> {
+            // mblaze dispatches by section. Lowering loses the distinction between
+            // [features], features.default = [...] and features = { ... }.
+            if matches!(walk, Walk::Subset | Walk::Sync) {
+                let root = doc.root();
+                for key in [
+                    "package", "lib", "bin", "features", "dependencies", "build-dependencies",
+                    "dev-dependencies", "target", "workspace",
+                ] {
+                    if let Some(node) = root.get(key) {
+                        let header = text.get(..node.key_span().start)
+                            .is_some_and(|prefix| prefix.trim_end_matches([' ', '\t']).ends_with('['));
+                        let valid = if key == "bin" { node.is_array() } else { node.is_table() };
+                        if !header || !valid {
+                            let section = if key == "bin" { "[[bin]]".to_owned() } else { format!("[{key}]") };
+                            return Err(stage1_error(path, node.line_col().0,
+                                format!("use a {section} section for Stage-1")));
+                        }
+                    }
+                }
+                if let Some(package) = root.get("package") {
+                    for field in package.children() {
+                        // Any deeper header creates a table at its first component,
+                        // even when that parent is implicit. Only inheritance can
+                        // end here outside metadata, with a boolean leaf.
+                        let key = field.key();
+                        let inherited = field.len() == 1
+                            && field.get("workspace").and_then(|node| node.as_bool()) == Some(true);
+                        if key != "metadata" && (field.origin() == root.origin() || (field.is_table() && !inherited))
+                        {
+                            return Err(stage1_error(path, field.line_col().0,
+                                format!("write {key} under [package] instead of [package.{key}] for Stage-1")));
+                        }
+                    }
+                }
+                if let Some(workspace) = root.get("workspace") {
+                    for key in ["package", "dependencies"] {
+                        if let Some(node) = workspace.get(key) {
+                            // The root has header origin. An implicit parent of
+                            // [workspace.dependencies.foo] has only header children.
+                            let header = root.origin();
+                            let implicit = !node.is_empty() && node.children().all(|child| child.origin() == header);
+                            if !node.is_table() || (node.origin() != header && !implicit) {
+                                return Err(stage1_error(path, node.line_col().0,
+                                    format!("use a [workspace.{key}] section for Stage-1")));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(doc.to_map_in(Default::default()))
+        }).map_err(|e| stage1_error(path, e.line_col(&text).0, e.display(&text).to_string()))??;
+        Ok(Self { text, doc })
+    }
+}
+
+#[derive(Default)]
+struct FeatureRequest {
+    defaults: bool,
+    explicit: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct FeatureEffects {
+    enabled: BTreeSet<String>,
+    forwarded: Dependencies,
+}
+
+fn feature_names(value: &Value) -> Result<Vec<&str>, &'static str> {
+    value.as_list().ok_or("expected an array of features")?.iter()
+        .map(|item| item.as_str().ok_or("expected string feature names")).collect()
+}
+
+/// Mirror mblaze's local feature closure and optional-dependency activation. A weak
+/// forward is retained, but takes effect only if another request enables the edge.
+fn feature_effects(
+    doc: &toml::Table,
+    requested: &FeatureRequest,
+    refuse: &impl Fn(&[&str], &str) -> GateError,
+) -> Result<FeatureEffects, GateError> {
+    let mut effects = FeatureEffects::default();
+    let mut definitions = BTreeMap::new();
+    let mut suppressed = BTreeSet::<&str>::new();
+    if let Some(table) = doc.get("features") {
+        let table = table.as_map().ok_or_else(|| refuse(&["features"], "expected a feature table"))?;
+        for (name, value) in table.iter() {
+            let items = feature_names(value).map_err(|why| refuse(&["features", name], why))?;
+            suppressed.extend(items.iter().filter_map(|&item| item.strip_prefix("dep:")));
+            definitions.insert(name, items);
+        }
+    }
+    let mut pending: Vec<_> = requested.explicit.iter().map(String::as_str).collect();
+    if requested.defaults && definitions.contains_key("default") {
+        pending.push("default");
+    }
+    let mut active = BTreeSet::new();
+    while let Some(feature) = pending.pop() {
+        if !active.insert(feature) {
+            continue;
+        }
+        if !suppressed.contains(feature) {
+            effects.enabled.insert(feature.to_owned());
+        }
+        if let Some(items) = definitions.get(feature) {
+            for &item in items {
+                if let Some(dep) = item.strip_prefix("dep:") {
+                    effects.enabled.insert(dep.to_owned());
+                } else if let Some((alias, child)) = item.split_once('/') {
+                    let dep = alias.strip_suffix('?').unwrap_or(alias);
+                    if dep == alias {
+                        effects.enabled.insert(dep.to_owned());
+                    }
+                    effects.forwarded.entry(dep.to_owned()).or_default().insert(child.to_owned());
+                } else if definitions.contains_key(item) {
+                    pending.push(item);
+                } else {
+                    effects.enabled.insert(item.to_owned());
+                }
+            }
+        }
+    }
+    Ok(effects)
+}
+
 /// The workspace has no package name here. Resolve source positions only on rejection.
 fn check_stage1_manifest(
     path: &Path,
-    text: &str,
+    manifest: &Stage1Manifest,
     member: Option<(&str, &toml::Table)>,
-    graph: &Stage1Graph<'_>,
-) -> Result<toml::Table, GateError> {
-    let invalid = |e: toml::Error| stage1_error(path, e.line_col(text).0, e.display(text).to_string());
-    let doc = toml::parse(text).map_err(invalid)?;
+    walk: Walk,
+    requested: &FeatureRequest,
+) -> Result<BTreeMap<String, FeatureRequest>, GateError> {
+    let Stage1Manifest { text, doc } = manifest;
     let refuse = |keys: &[&str], why: &str| {
         let location = toml::with_read(text, |doc| {
             keys.iter().try_fold(doc.root(), |node, key| node.get(key)).map_or(1, |node| node.line_col().0)
         });
         match location {
             Ok(line) => stage1_error(path, line, why),
-            Err(e) => invalid(e),
+            Err(e) => stage1_error(path, e.line_col(text).0, e.display(text).to_string()),
         }
     };
+    let mut edges = BTreeMap::<String, FeatureRequest>::new();
+    for key in ["patch", "replace"] {
+        if doc.get(key).is_some() {
+            return Err(refuse(&[key], &format!("stage graphs do not support [{key}] overrides")));
+        }
+    }
+    if walk == Walk::Subset {
+        check_stage1_policy(doc, member.map(|(pkg, _)| pkg), &refuse)?;
+    }
+    let Some((pkg, workspace)) = member else {
+        return Ok(edges);
+    };
+    if doc.get("package").and_then(|p| p.get("name")).and_then(Value::as_str) != Some(pkg) {
+        return Err(refuse(&["package", "name"], &format!("expected package.name = {pkg:?}")));
+    }
+    let inherited = workspace.get("workspace").and_then(|ws| ws.get("dependencies"));
+    let effects = match walk {
+        Walk::Cli => FeatureEffects::default(),
+        Walk::Subset | Walk::Sync => feature_effects(doc, requested, &refuse)?,
+    };
+    let mut check_deps = |cfg: Option<&str>, section: &str, deps: &toml::Table| {
+        for (key, dep) in deps.iter() {
+            let reject = |why: &str| match cfg {
+                Some(target) => refuse(&["target", target, section, key], why),
+                None => refuse(&[section, key], why),
+            };
+            let from_workspace = dep.get("workspace").and_then(Value::as_bool) == Some(true);
+            let spec = if from_workspace {
+                if dep.get("package").is_some() || dep.get("path").is_some() {
+                    return Err(reject("cannot override an inherited dependency package or path"));
+                }
+                inherited.and_then(|deps| deps.get(key)).ok_or_else(|| {
+                    reject(&format!("missing [workspace.dependencies].{key}"))
+                })?
+            } else {
+                dep
+            };
+            let relative = spec.get("path").and_then(Value::as_str);
+            if relative.is_some_and(|p| Path::new(p).is_absolute()) {
+                return Err(reject("dependency paths must be relative"));
+            }
+            if walk != Walk::Cli {
+                if let Some(target) = cfg {
+                    return Err(reject(&format!(
+                        "target-specific dependency {key} under {target} cannot be represented in the platform-independent Stage-1 graph"
+                    )));
+                }
+                if dep.get("optional").and_then(Value::as_bool) == Some(true) && !effects.enabled.contains(key) {
+                    continue;
+                }
+            }
+            let name = spec.get("package").and_then(Value::as_str).unwrap_or(key);
+            if walk == Walk::Cli && spec.get("path").is_none() {
+                continue;
+            }
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return Err(reject(&format!("invalid crate name {name:?}")));
+            }
+            if [dep, spec].iter().any(|d| d.get("git").is_some() || d.get("registry").is_some()) {
+                return Err(reject("Stage-1 dependencies cannot use git or a registry"));
+            }
+            let relative = relative
+                .ok_or_else(|| reject(&format!("dependency {key} requires a local path to crates/{name}")))?;
+            let dir = path.parent().ok_or_else(|| reject("missing manifest directory"))?;
+            let root = dir.parent().and_then(Path::parent).ok_or_else(|| reject("expected crates/<pkg>/Cargo.toml"))?;
+            let base = if from_workspace { root } else { dir };
+            let candidate = base.join(relative);
+            if normalized(&candidate) != root.join("crates").join(name) {
+                return Err(reject(&format!("dependency {key} must point to crates/{name}, found {relative:?}")));
+            }
+            // A symlink followed by .. can change the meaning of a lexical cancellation.
+            if Path::new(relative).components().skip_while(|c| *c == std::path::Component::ParentDir)
+                .any(|c| c == std::path::Component::ParentDir)
+                && !stage1_kind(root, &candidate)?.is_some_and(|kind| kind.is_dir())
+            {
+                return Err(reject(&format!("expected a dependency directory at {relative:?}")));
+            }
+            let request = edges.entry(name.to_owned()).or_default();
+            if walk != Walk::Cli {
+                let defaults = |d: &Value| d.get("default-features").or_else(|| d.get("default_features"))
+                    .and_then(Value::as_bool);
+                request.defaults |= defaults(dep).or_else(|| defaults(spec)).unwrap_or(true);
+                for source in [Some(dep), from_workspace.then_some(spec)].into_iter().flatten() {
+                    if let Some(features) = source.get("features") {
+                        let names = feature_names(features).map_err(reject)?;
+                        request.explicit.extend(names.into_iter().map(str::to_owned));
+                    }
+                }
+                if let Some(forwarded) = effects.forwarded.get(key) {
+                    request.explicit.extend(forwarded.iter().cloned());
+                }
+            }
+        }
+        Ok(())
+    };
+    for section in ["dependencies", "build-dependencies", "build_dependencies"] {
+        if walk != Walk::Cli && section != "dependencies" {
+            continue;
+        }
+        if let Some(deps) = doc.get(section).and_then(Value::as_map) {
+            check_deps(None, section, deps)?;
+        }
+        if let Some(targets) = doc.get("target").and_then(Value::as_map) {
+            for (cfg, target) in targets.iter() {
+                // C isspace also accepts a vertical tab. Skip whitespace only
+                // between whole tokens, never comments or split identifiers.
+                let space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+                if walk != Walk::Cli
+                    && ["cfg", "(", "blaze_check", ")"].into_iter()
+                        .try_fold(cfg, |rest, token| rest.trim_start_matches(space).strip_prefix(token))
+                        .is_some_and(|rest| rest.trim_start_matches(space).is_empty())
+                {
+                    continue;
+                }
+                if let Some(deps) = target.get(section).and_then(Value::as_map) {
+                    check_deps(Some(cfg), section, deps)?;
+                }
+            }
+        }
+    }
+    Ok(edges)
+}
+
+fn check_stage1_policy(
+    doc: &toml::Table,
+    member: Option<&str>,
+    refuse: &impl Fn(&[&str], &str) -> GateError,
+) -> Result<(), GateError> {
     for key in ["build-dependencies", "build_dependencies"] {
         if doc.get(key).and_then(Value::as_map).is_some_and(|deps| !deps.is_empty()) {
             return Err(refuse(&[key], "remove build dependencies"));
@@ -456,19 +730,16 @@ fn check_stage1_manifest(
             }
         }
     }
-    let Some((pkg, workspace)) = member else {
+    let Some(pkg) = member else {
         let edition = doc.get("workspace").and_then(|ws| ws.get("package"))
             .and_then(|p| p.get("edition")).and_then(Value::as_str);
         if edition.is_some_and(|s| s.starts_with("blaze-")) {
             return Err(refuse(&["workspace", "package", "edition"], "keep the inherited workspace edition on Rust"));
         }
-        return Ok(doc);
+        return Ok(());
     };
     let package = doc.get("package").and_then(Value::as_map)
-        .ok_or_else(|| stage1_error(path, 1, "missing [package] table"))?;
-    if package.get("name").and_then(Value::as_str) != Some(pkg) {
-        return Err(refuse(&["package", "name"], &format!("expected package.name = {pkg:?}")));
-    }
+        .ok_or_else(|| refuse(&["package"], "missing [package] table"))?;
     if package.get("build").is_some_and(|v| !matches!(v, Value::Bool(false))) {
         return Err(refuse(&["package", "build"], "remove the build script or set build = false"));
     }
@@ -491,72 +762,7 @@ fn check_stage1_manifest(
     {
         return Err(refuse(&["package", "edition"], &why));
     }
-    let inherited = workspace.get("workspace").and_then(|ws| ws.get("dependencies"));
-    let check_deps = |cfg: Option<&str>, deps: &toml::Table| {
-        for (key, dep) in deps.iter() {
-            // tools/mblaze/tests/stage1_graph.awk verifies optional feature activation.
-            if dep.get("optional").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let reject = |why: &str| match cfg {
-                Some(target) => refuse(&["target", target, "dependencies", key], why),
-                None => refuse(&["dependencies", key], why),
-            };
-            let from_workspace = dep.get("workspace").and_then(Value::as_bool) == Some(true);
-            let spec = if from_workspace {
-                if dep.get("path").is_some() {
-                    return Err(reject("cannot override an inherited dependency path"));
-                }
-                inherited.and_then(|deps| deps.get(key)).ok_or_else(|| {
-                    reject(&format!("missing [workspace.dependencies].{key}"))
-                })?
-            } else {
-                dep
-            };
-            let name = spec.get("package").and_then(Value::as_str).unwrap_or(key);
-            // Non-bootstrap rows omit some direct edges, so enforce closure membership there.
-            if !graph.contains_key(name)
-                || (pkg == BOOTSTRAP && !graph.get(pkg).is_some_and(|(_, edges)| edges.contains(name)))
-            {
-                return Err(reject(&format!("add required dependency {pkg} -> {name} to {STAGE1_GRAPH}")));
-            }
-            if [dep, spec].iter().any(|d| d.get("git").is_some() || d.get("registry").is_some()) {
-                return Err(reject("Stage-1 dependencies cannot use git or a registry"));
-            }
-            let relative = spec.get("path").and_then(Value::as_str)
-                .ok_or_else(|| reject(&format!("dependency {key} requires a local path to crates/{name}")))?;
-            let dir = path.parent().ok_or_else(|| reject("missing manifest directory"))?;
-            let root = dir.parent().and_then(Path::parent).ok_or_else(|| reject("expected crates/<pkg>/Cargo.toml"))?;
-            let base = if from_workspace { root } else { dir };
-            let candidate = base.join(relative);
-            if normalized(&candidate) != root.join("crates").join(name) {
-                return Err(reject(&format!("dependency {key} must point to crates/{name}, found {relative:?}")));
-            }
-            // A symlink followed by .. can change the meaning of a lexical cancellation.
-            if Path::new(relative).components().skip_while(|c| *c == std::path::Component::ParentDir)
-                .any(|c| c == std::path::Component::ParentDir)
-                && !stage1_kind(root, &candidate)?.is_some_and(|kind| kind.is_dir())
-            {
-                return Err(reject(&format!("expected a dependency directory at {relative:?}")));
-            }
-        }
-        Ok(())
-    };
-    if let Some(deps) = doc.get("dependencies").and_then(Value::as_map) {
-        check_deps(None, deps)?;
-    }
-    if let Some(targets) = doc.get("target").and_then(Value::as_map) {
-        for (cfg, target) in targets.iter() {
-            // Only the model checker enables blaze_check.
-            let tokens = stage1_tokens(path, cfg)?;
-            if !tokens.iter().map(|t| t.syntax()).eq(["cfg", "(", "blaze_check", ")"])
-                && let Some(deps) = target.get("dependencies").and_then(Value::as_map)
-            {
-                check_deps(Some(cfg), deps)?;
-            }
-        }
-    }
-    Ok(doc)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1460,29 +1666,312 @@ fn check_stage1_roots(dir: &Path, manifest: &toml::Table, workspace: &toml::Tabl
     Ok(())
 }
 
-fn check_stage1_subset(root: &Path) -> Result<usize, GateError> {
-    let checked_read = |path: &Path| {
-        if !stage1_kind(root, path)?.is_some_and(|kind| kind.is_file()) {
-            return Err(stage1_error(path, 1, "expected a regular file"));
+type Dependencies = BTreeMap<String, BTreeSet<String>>;
+
+fn checked_read(root: &Path, path: &Path) -> Result<String, GateError> {
+    if !stage1_kind(root, path)?.is_some_and(|kind| kind.is_file()) {
+        return Err(stage1_error(path, 1, "expected a regular file"));
+    }
+    read_regular(path)
+}
+
+/// The CLI script loader confines modules to its package. Compare the two actual
+/// sources in the requested checkout, including whitespace and line endings.
+fn shared<'a>(path: &Path, source: &'a str, section: &str) -> Result<(&'a str, usize), GateError> {
+    let begin = format!("// BEGIN SHARED {section}");
+    let end = format!("// END SHARED {section}");
+    let invalid = || stage1_error(path, 1, format!("expected one nonempty {begin} ... {end} section"));
+    if source.matches(begin.as_str()).count() != 1 || source.matches(end.as_str()).count() != 1 {
+        return Err(invalid());
+    }
+    let (prefix, rest) = source.split_once(begin.as_str()).ok_or_else(invalid)?;
+    let (body, _) = rest.split_once(end.as_str()).ok_or_else(invalid)?;
+    if body.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok((body, prefix.bytes().filter(|&b| b == b'\n').count() + 1))
+}
+
+fn stage_parity<'a>(root: &Path, bootstrap: &'a str, cli: &str) -> Result<(&'a str, usize), GateError> {
+    let compare = |section: &str| {
+        let path = root.join(CLI_GRAPH);
+        let (left, a) = shared(&root.join(BOOTSTRAP_GRAPH), bootstrap, section)?;
+        let (right, b) = shared(&path, cli, section)?;
+        // A sentinel distinguishes an extra final line from an equal prefix.
+        let lhs = left.split_inclusive('\n').chain([""]);
+        let rhs = right.split_inclusive('\n').chain([""]);
+        for (offset, (x, y)) in lhs.zip(rhs).enumerate() {
+            if x != y {
+                return Err(stage1_error(&path, b + offset, format!(
+                    "copy {section} from {BOOTSTRAP_GRAPH}:{} into {CLI_GRAPH}\n- {y:?}\n+ {x:?}",
+                    a + offset,
+                )));
+            }
         }
-        read_regular(path)
+        Ok((left, a))
     };
-    let rows = checked_read(&root.join(STAGE1_GRAPH))?;
-    let graph = parse_stage1_graph(&rows)?;
-    let workspace = root.join("Cargo.toml");
-    let workspace = check_stage1_manifest(&workspace, &checked_read(&workspace)?, None, &graph)?;
-    for &pkg in graph.keys() {
-        let dir = root.join("crates").join(pkg);
-        let manifest = dir.join("Cargo.toml");
-        // Checking the manifest from the canonical root also verifies every parent of dir.
-        let doc = check_stage1_manifest(&manifest, &checked_read(&manifest)?, Some((pkg, &workspace)), &graph)?;
-        let build = dir.join("build.rs");
-        if !matches!(doc.get("package").and_then(|p| p.get("build")), Some(Value::Bool(false)))
-            && stage1_kind(&dir, &build)?.is_some()
-        {
-            return Err(stage1_error(&build, 1, "remove build.rs from the mblaze closure"));
+    compare("STAGE_INPUTS")?;
+    compare("STAGE_SPECS")
+}
+
+// Accept only literal stage definitions. Unknown expressions must fail the
+// gate instead of quietly omitting a root or a driver from the walk.
+struct SpecTokens<'a> {
+    path: &'a Path,
+    rest: &'a [Stage1Token<'a>],
+    start: usize,
+}
+
+impl SpecTokens<'_> {
+    fn error(&self, why: impl Into<String>) -> GateError {
+        let line = self.rest.first().map_or(1, |tok| tok.line);
+        stage1_error(self.path, self.start + line - 1, why)
+    }
+
+    fn eat(&mut self, word: &str) -> bool {
+        if let Some((head, tail)) = self.rest.split_first() && head.syntax() == word {
+            self.rest = tail;
+            return true;
         }
-        check_stage1_roots(&dir, &doc, &workspace)?;
+        false
+    }
+
+    fn require(&mut self, words: &[&str]) -> Result<(), GateError> {
+        for word in words {
+            if !self.eat(word) {
+                return Err(self.error(format!("expected {word:?} in shared stage specifications")));
+            }
+        }
+        Ok(())
+    }
+
+    fn literal(&mut self) -> Result<String, GateError> {
+        let Some((token, rest)) = self.rest.split_first() else {
+            return Err(self.error("missing stage literal"));
+        };
+        let value = stage1_path_literal(self.path, *token)
+            .map_err(|_| self.error("expected a nonempty stage string literal"))?;
+        self.rest = rest;
+        Ok(value)
+    }
+
+    fn list(&mut self) -> Result<Vec<String>, GateError> {
+        self.require(&["&", "["])?;
+        let mut values = Vec::new();
+        while !self.eat("]") {
+            values.push(self.literal()?);
+            if !self.eat(",") {
+                self.require(&["]"])?;
+                break;
+            }
+        }
+        Ok(values)
+    }
+}
+
+fn stage_roots(root: &Path, workspace: &toml::Table) -> Result<BTreeSet<String>, GateError> {
+    let spec_path = root.join(BOOTSTRAP_GRAPH);
+    let bootstrap = checked_read(root, &spec_path)?;
+    let cli = checked_read(root, &root.join(CLI_GRAPH))?;
+    let (specs, start) = stage_parity(root, &bootstrap, &cli)?;
+    let tokens = stage1_tokens(&spec_path, specs)?;
+    let mut input = SpecTokens { path: &spec_path, rest: &tokens, start };
+    while !input.eat("const") {
+        let Some((_, rest)) = input.rest.split_first() else {
+            return Err(input.error("missing stage constants"));
+        };
+        input.rest = rest;
+    }
+    input.require(&["SCRIPT_FILES", ":", "&", "[", "&", "str", "]", "="])?;
+    let scripts = input.list()?;
+    input.require(&[";", "pub", "const", "SPECS", ":", "&", "[", "StageSpec", "]", "=", "&", "["])?;
+    let path = root.join("Cargo.toml");
+    let deps = workspace.get("workspace").and_then(|ws| ws.get("dependencies")).and_then(Value::as_map)
+        .ok_or_else(|| stage1_error(&path, 1, "missing [workspace.dependencies]"))?;
+    let mut indexed = BTreeMap::new();
+    for (alias, spec) in deps.iter() {
+        if let Some(dir) = spec.get("path").and_then(Value::as_str) {
+            let name = spec.get("package").and_then(Value::as_str).unwrap_or(alias);
+            if indexed.insert(name, Path::new(dir)).is_some_and(|old| old != Path::new(dir)) {
+                return Err(stage1_error(&path, 1, format!("conflicting workspace paths for {name}")));
+            }
+        }
+    }
+    let mut roots = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut vars = BTreeSet::new();
+    let mut domains = BTreeSet::new();
+    let mut drivers = BTreeSet::new();
+    while !input.eat("]") {
+        input.require(&["StageSpec", "{", "name", ":"])?;
+        let stage = input.literal()?;
+        input.require(&[",", "env_var", ":"])?;
+        let var = input.literal()?;
+        input.require(&[",", "domain_tag", ":"])?;
+        let domain = input.literal()?;
+        input.require(&[",", "root_crates", ":"])?;
+        let packages = input.list()?;
+        input.require(&[",", "cli_driver_files", ":"])?;
+        let files = if input.eat("SCRIPT_FILES") { scripts.clone() } else { input.list()? };
+        if packages.is_empty() || !names.insert(stage.clone()) || !vars.insert(var) || !domains.insert(domain) {
+            return Err(input.error(format!("empty roots or duplicate CLI stage identity for {stage}")));
+        }
+        for name in packages {
+            let expected = Path::new("crates").join(&name);
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || indexed.get(name.as_str()).copied() != Some(expected.as_path())
+            {
+                return Err(input.error(format!("CLI stage {stage} requires {name} at crates/{name}")));
+            }
+            roots.insert(name);
+        }
+        for file in files {
+            let driver = root.join(&file);
+            if drivers.insert(file) && !stage1_kind(root, &driver)?.is_some_and(|kind| kind.is_file()) {
+                return Err(stage1_error(&driver, 1, format!("missing CLI stage {stage} driver")));
+            }
+        }
+        input.require(&[",", "}", ","])?;
+    }
+    input.require(&[";"])?;
+    if roots.is_empty() || !input.rest.is_empty() || !drivers.contains(CLI_GRAPH) {
+        return Err(input.error("expected complete stage specifications watching the CLI build graph"));
+    }
+    Ok(roots)
+}
+
+/// Parse each manifest once. Revisit a package only when another incoming edge
+/// adds a feature request. Both the reachable set and the feature sets only grow.
+fn derive_graph(root: &Path, walk: Walk) -> Result<Dependencies, GateError> {
+    let path = root.join("Cargo.toml");
+    let workspace = Stage1Manifest::parse(&path, checked_read(root, &path)?, walk)?;
+    check_stage1_manifest(&path, &workspace, None, walk, &FeatureRequest::default())?;
+    let workspace = workspace.doc;
+    let mut pending = match walk {
+        Walk::Subset | Walk::Sync => BTreeSet::from([BOOTSTRAP.to_owned()]),
+        Walk::Cli => stage_roots(root, &workspace)?,
+    };
+    let mut requests = BTreeMap::<String, FeatureRequest>::new();
+    if walk != Walk::Cli {
+        requests.entry(BOOTSTRAP.to_owned()).or_default().defaults = true;
+    }
+    let mut graph = Dependencies::new();
+    let mut manifests = BTreeMap::new();
+    while let Some(pkg) = pending.pop_first() {
+        let dir = root.join("crates").join(&pkg);
+        let path = dir.join("Cargo.toml");
+        let manifest = match manifests.entry(pkg.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(Stage1Manifest::parse(&path, checked_read(root, &path)?, walk)?)
+            }
+        };
+        let requested = requests.entry(pkg.clone()).or_default();
+        let edges = check_stage1_manifest(&path, manifest, Some((&pkg, &workspace)), walk, requested)?;
+        let direct = graph.entry(pkg).or_default();
+        for (name, edge) in edges {
+            direct.insert(name.clone());
+            let target = requests.entry(name.clone()).or_default();
+            let count = target.explicit.len();
+            let new_defaults = edge.defaults && !target.defaults;
+            target.defaults |= edge.defaults;
+            target.explicit.extend(edge.explicit);
+            if !manifests.contains_key(&name) || new_defaults || target.explicit.len() != count {
+                pending.insert(name);
+            }
+        }
+    }
+    if walk == Walk::Subset {
+        check_graph_text(&graph, &checked_read(root, &root.join(STAGE1_GRAPH))?)?;
+        for (pkg, manifest) in manifests {
+            let dir = root.join("crates").join(pkg);
+            let doc = manifest.doc;
+            let build = dir.join("build.rs");
+            if !matches!(doc.get("package").and_then(|p| p.get("build")), Some(Value::Bool(false)))
+                && stage1_kind(&dir, &build)?.is_some()
+            {
+                return Err(stage1_error(&build, 1, "remove build.rs from the mblaze closure"));
+            }
+            check_stage1_roots(&dir, &doc, &workspace)?;
+        }
+    }
+    Ok(graph)
+}
+
+fn render_graph(graph: &Dependencies) -> String {
+    let mut text = String::new();
+    for (pkg, deps) in graph {
+        text.push_str(pkg);
+        for dep in deps {
+            text.push(' ');
+            text.push_str(dep);
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn check_graph_text(expected: &Dependencies, text: &str) -> Result<(), GateError> {
+    let canonical = render_graph(expected);
+    parse_stage1_graph(&canonical)?;
+    if text == canonical {
+        return Ok(());
+    }
+    // Even a dangling edge or unreachable row must not hide the rest of the diff.
+    let mut actual = Dependencies::new();
+    for row in text.lines() {
+        let mut names = row.split_whitespace();
+        if let Some(pkg) = names.next() {
+            actual.entry(pkg.to_owned()).or_default().extend(names.map(str::to_owned));
+        }
+    }
+    let mut why = String::from("Stage-1 graph drift");
+    for (left, right, label, sign) in [(expected, &actual, "missing", '+'), (&actual, expected, "extra", '-')] {
+        for (pkg, deps) in left {
+            if !right.contains_key(pkg) {
+                why.push_str(&format!("\n{label} package: {pkg}"));
+            }
+            for dep in deps {
+                if !right.get(pkg).is_some_and(|row| row.contains(dep)) {
+                    why.push_str(&format!("\n{sign} {pkg} -> {dep}"));
+                }
+            }
+        }
+    }
+    if text != render_graph(&actual) {
+        why.push_str("\nformatting drift: sort unique rows and dependencies, use single spaces and a final newline");
+    }
+    why.push_str("\nrun gate --sync-stage1-graph or {\"command\":\"sync_stage1_graph\"}");
+    Err(stage1_error(Path::new(STAGE1_GRAPH), 1, why))
+}
+
+fn check_stage1_subset(root: &Path) -> Result<usize, GateError> {
+    let path = root.join(STAGE1_GRAPH);
+    match stage1_kind(root, &path)? {
+        None => return Err(stage1_error(&path, 1, "missing fixture, run gate --sync-stage1-graph")),
+        Some(kind) if !kind.is_file() => return Err(stage1_error(&path, 1, "expected a regular file")),
+        Some(_) => {}
+    }
+    Ok(derive_graph(root, Walk::Subset)?.len())
+}
+
+fn sync_stage1_graph(root: &Path) -> Result<usize, GateError> {
+    use std::io::Write;
+    let graph = derive_graph(root, Walk::Sync)?;
+    let text = render_graph(&graph);
+    parse_stage1_graph(&text)?;
+    let path = root.join(STAGE1_GRAPH);
+    if stage1_kind(root, &path)?.is_some_and(|kind| !kind.is_file()) {
+        return Err(stage1_error(&path, 1, "expected a regular file"));
+    }
+    // Never open the destination for writing, even if it is replaced after inspection.
+    let temp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&temp).map_err(|e| unread(&temp, e))?;
+    let write = file.write_all(text.as_bytes());
+    drop(file);
+    if let Err(e) = write.and_then(|()| std::fs::rename(&temp, &path)) {
+        std::fs::remove_file(&temp).map_err(|cleanup| stage1_error(&temp, 1, format!("{e}, cleanup failed: {cleanup}")))?;
+        return Err(unread(&path, e));
     }
     Ok(graph.len())
 }
@@ -1492,6 +1981,7 @@ fn checked(root: &Path) -> Result<Vec<Row>, GateError> {
     let rows = parse_list(&read(&root.join(LIST))?)?;
     check_workflow(&read(&root.join(WORKFLOW))?)?;
     check_stage1_subset(root)?;
+    derive_graph(root, Walk::Cli)?;
     Ok(rows)
 }
 
@@ -1507,7 +1997,7 @@ impl Input for Args {
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
         Ok(Args {
-            command: f.one_of("command", &["run", "check", "stage1_subset"], None)?,
+            command: f.one_of("command", &["run", "check", "stage1_subset", "sync_stage1_graph"], None)?,
             scripts: f.str_or_null("scripts")?,
             base: f.str_or_null("base")?,
             root: f.str("root", Some("."))?,
@@ -1518,6 +2008,11 @@ impl Input for Args {
 fn main_with(it: &Args) {
     let root: PathBuf =
         std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("workspace {}: {e}", it.root)));
+    if it.command == "sync_stage1_graph" {
+        let count = sync_stage1_graph(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        println!("{SCRIPT}: wrote {STAGE1_GRAPH} ({count} crates)");
+        return;
+    }
     if it.command == "stage1_subset" {
         let count = check_stage1_subset(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         println!("{SCRIPT}: stage1_subset ok ({count} crates)");
@@ -1621,7 +2116,7 @@ fn stage1_tree_selftest() -> std::io::Result<()> {
     expect(matches!(check_stage1_subset(&root), Err(GateError::Stage1 { path, why, .. })
         if path == graph && why == "expected a regular file"), "reject a directory in place of the graph");
     fs::remove_dir(&graph)?;
-    fs::write(graph, BOOTSTRAP)?;
+    fs::write(graph, format!("{BOOTSTRAP}\n"))?;
     fs::write(root.join("Cargo.toml"), "[workspace]")?;
     fs::create_dir_all(dir.join("src/bin/tool"))?;
     let manifest = |fields: &str| fs::write(dir.join("Cargo.toml"),
@@ -1718,7 +2213,208 @@ fn stage1_tree_selftest() -> std::io::Result<()> {
     Ok(())
 }
 
+fn graph_selftest() -> std::io::Result<()> {
+    use std::fs;
+
+    let args = input::parse::<Args>(r#"{"command":"sync_stage1_graph"}"#, SCRIPT);
+    expect(args.command == "sync_stage1_graph", "accept graph sync JSON");
+    let tmp = blaze_script::TempDir::new("gate-graph-")?;
+    let root = tmp.path().canonicalize()?;
+    let graph = root.join(STAGE1_GRAPH);
+    fs::create_dir_all(root.join("tools/mblaze/tests"))?;
+    fs::write(root.join("Cargo.toml"), r#"
+[workspace.dependencies]
+short = { package = "middle", path = "crates/middle" }
+leaf.path = "crates/leaf"
+orphan.path = "crates/orphan"
+"#)?;
+    let member = |name: &str, deps: &str| -> std::io::Result<()> {
+        let dir = root.join("crates").join(name);
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join("src/lib.rs"), "")?;
+        fs::write(dir.join("Cargo.toml"), format!("[package]\nname = '{name}'\n{deps}"))
+    };
+    member(BOOTSTRAP, r#"
+[dependencies]
+short.workspace = true
+opt = { optional = true, path = "../absent" }
+other = { package = "leaf", path = "../leaf" }
+[target.'cfg( blaze_check )'.dependencies]
+checker = "1"
+[dev-dependencies]
+dev = "1"
+"#)?;
+    member("middle", "[dependencies]\nleaf.workspace = true")?;
+    member("leaf", "[build-dependencies]\nbuilder = '1'")?;
+    member("orphan", "")?;
+    let canonical = "blaze-bootstrap leaf middle\nleaf\nmiddle leaf\n";
+    expect(sync_stage1_graph(&root) == Ok(3), "sync ignores build, disabled optional, dev and checker dependencies");
+    expect(fs::read_to_string(&graph)? == canonical, "aliases form sorted direct edges");
+    expect(matches!(check_stage1_subset(&root), Err(GateError::Stage1 { why, .. })
+        if why == "remove build dependencies"), "subset still rejects build dependencies");
+    member("leaf", "edition.workspace = true\n[package.metadata.blaze]\nproducer = ['lowering']")?;
+    expect(check_stage1_subset(&root) == Ok(3), "synced fixture passes");
+    for (relative, invalid, section) in [
+        ("crates/leaf/Cargo.toml", "[package]\nname = 'leaf'\n[package.edition]\nworkspace = true", "[package.edition]"),
+        ("crates/leaf/Cargo.toml", "[package]\nname = 'leaf'\n[package.edition.extra]\nworkspace = true", "[package.edition]"),
+        ("crates/leaf/Cargo.toml", "[package]\nname = 'leaf'\nedition.workspace = true\n[package.edition.extra.deep]", "[package.edition]"),
+        ("crates/leaf/Cargo.toml", "[package]\nname = 'leaf'\nedition.extra.deep = true", "[package.edition]"),
+        ("crates/leaf/Cargo.toml", "lib.path = \"alternate.rs\"\n[package]\nname = 'leaf'", "[lib]"),
+        ("crates/leaf/Cargo.toml", "bin = [{ name = 'leaf' }]\n[package]\nname = 'leaf'", "[[bin]]"),
+        ("Cargo.toml", "[workspace]\ndependencies.leaf.path = \"crates/leaf\"", "[workspace.dependencies]"),
+        ("Cargo.toml", "[workspace]\ndependencies = { leaf = { path = 'crates/leaf' } }", "[workspace.dependencies]"),
+    ] {
+        let path = root.join(relative);
+        let original = fs::read(&path)?;
+        fs::write(&path, invalid)?;
+        for result in [check_stage1_subset(&root), sync_stage1_graph(&root)] {
+            expect(matches!(result, Err(GateError::Stage1 { path: at, why, .. })
+                if at == path && why.contains(section)), invalid);
+        }
+        expect(fs::read_to_string(&graph)? == canonical, "invalid section never rewrites the fixture");
+        fs::write(&path, original)?;
+    }
+    fs::write(&graph, "blaze-bootstrap leaf stale\nleaf\nstale middle\n")?;
+    expect(matches!(check_stage1_subset(&root), Err(GateError::Stage1 { why, .. })
+        if why == concat!("Stage-1 graph drift\n+ blaze-bootstrap -> middle\nmissing package: middle",
+            "\n+ middle -> leaf\n- blaze-bootstrap -> stale\nextra package: stale\n- stale -> middle",
+            "\nrun gate --sync-stage1-graph or {\"command\":\"sync_stage1_graph\"}")),
+        "report every changed package and edge, including dangling edges");
+    fs::write(&graph, "blaze-bootstrap leaf middle\nleaf\nmiddle\n")?;
+    expect(matches!(check_stage1_subset(&root), Err(GateError::Stage1 { why, .. })
+        if why.contains("+ middle -> leaf")), "detect a missing transitive direct edge without package drift");
+    for bad in [
+        "leaf\nblaze-bootstrap leaf middle\nmiddle leaf\n",
+        "blaze-bootstrap middle leaf\nleaf\nmiddle leaf\n",
+        "blaze-bootstrap  leaf middle\nleaf\nmiddle leaf\n",
+        "blaze-bootstrap leaf leaf middle\nleaf\nmiddle leaf\n",
+        canonical.trim_end(),
+    ] {
+        fs::write(&graph, bad)?;
+        expect(matches!(check_stage1_subset(&root), Err(GateError::Stage1 { why, .. })
+            if why.contains("formatting drift") && why.contains("--sync-stage1-graph")), bad);
+    }
+    expect(sync_stage1_graph(&root) == Ok(3) && sync_stage1_graph(&root) == Ok(3)
+        && fs::read_to_string(&graph)? == canonical, "sync is idempotent");
+    member("leaf", "[dependencies]\nmiddle.path = '../middle'")?;
+    expect(sync_stage1_graph(&root).is_err() && fs::read_to_string(&graph)? == canonical,
+        "cycles never overwrite the fixture");
+    member("leaf", "")?;
+    member("middle", r#"
+[target.'cfg(unix)'.dependencies]
+leaf.workspace = true
+[target.'cfg(windows)'.dependencies]
+orphan.workspace = true
+"#)?;
+    expect(matches!(sync_stage1_graph(&root), Err(GateError::Stage1 { why, .. })
+        if why.contains("target-specific dependency") && why.contains("cfg("))
+        && fs::read_to_string(&graph)? == canonical, "never merge mutually exclusive targets");
+    fs::write(root.join("Cargo.toml"), r#"
+[workspace.dependencies]
+short = { package = "middle", path = "crates/middle", features = ["inherited"], default-features = false }
+"#)?;
+    member(BOOTSTRAP, r#"
+[features]
+default = ["start"]
+start = ["dep:short", "short?/weak", "absent?/weak", "z/strong"]
+[dependencies]
+short = { workspace = true, optional = true, features = ["explicit"] }
+absent = { optional = true, path = "../absent" }
+z = { optional = true, path = "../z" }
+"#)?;
+    member("middle", r#"
+[features]
+default = ["dep:disabled"]
+explicit = ["dep:leaf"]
+inherited = ["dep:orphan"]
+weak = ["dep:weak-child"]
+late = ["dep:late-child"]
+[dependencies]
+disabled = { optional = true, path = "../disabled" }
+leaf = { optional = true, path = "../leaf" }
+orphan = { optional = true, path = "../orphan" }
+weak-child = { optional = true, path = "../weak-child" }
+late-child = { optional = true, path = "../late-child" }
+"#)?;
+    member("z", r#"
+[features]
+default = ["leaf"]
+strong = ["short/late"]
+[dependencies]
+leaf = { optional = true, path = "../leaf" }
+short = { workspace = true, optional = true }
+"#)?;
+    member("weak-child", "")?;
+    member("late-child", "")?;
+    expect(sync_stage1_graph(&root) == Ok(7) && fs::read_to_string(&graph)? == concat!(
+        "blaze-bootstrap middle z\nlate-child\nleaf\nmiddle late-child leaf orphan weak-child\n",
+        "orphan\nweak-child\nz leaf middle\n"
+    ) && check_stage1_subset(&root) == Ok(7),
+        "unify explicit, inherited, weak and late requests without activating disabled optional dependencies");
+    #[cfg(unix)]
+    for path in [&graph, &root.join("tools/mblaze/tests")] {
+        let saved = path.with_extension("saved");
+        fs::rename(path, &saved)?;
+        std::os::unix::fs::symlink(&saved, path)?;
+        expect(matches!(sync_stage1_graph(&root), Err(GateError::Stage1 { why, .. })
+            if why.contains("symlink")), "refuse linked graph or parent");
+        fs::remove_file(path)?;
+        fs::rename(saved, path)?;
+    }
+    Ok(())
+}
+
+fn parity_selftest() -> std::io::Result<()> {
+    use std::fs;
+    expect(sync_root(&[]) == Some("."), "sync defaults to cwd");
+    expect(sync_root(&["--root".into(), "a b".into()]) == Some("a b"), "separate root");
+    expect(sync_root(&["--root=a b".into()]) == Some("a b"), "inline root");
+    expect(sync_root(&["--root".into()]).is_none() && sync_root(&["--root=".into()]).is_none(), "missing root");
+
+    let tmp = blaze_script::TempDir::new("gate-parity-")?;
+    let root = tmp.path().canonicalize()?;
+    let cli = root.join(CLI_GRAPH);
+    let bootstrap = root.join(BOOTSTRAP_GRAPH);
+    for dir in ["crates/blaze-cli/src", "crates/blaze-bootstrap/src", "crates/leaf"] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    fs::write(root.join("Cargo.toml"), "[workspace.dependencies]\nleaf.path = 'crates/leaf'\n")?;
+    let manifest = root.join("crates/leaf/Cargo.toml");
+    fs::write(&manifest, "[package]\nname = 'leaf'\n")?;
+    let source = r#"// BEGIN SHARED STAGE_SPECS
+const SCRIPT_FILES: &[&str] = &["crates/blaze-cli/src/build_id_graph.rs", "driver.rs"];
+pub const SPECS: &[StageSpec] = &[
+    StageSpec {
+        name: "script", env_var: "ENV", domain_tag: "tag",
+        root_crates: &["leaf"], cli_driver_files: SCRIPT_FILES,
+    },
+];
+// END SHARED STAGE_SPECS
+// BEGIN SHARED STAGE_INPUTS
+fn parse() {}
+// END SHARED STAGE_INPUTS
+"#;
+    fs::write(&bootstrap, source)?;
+    fs::write(&cli, source)?;
+    let walk = || derive_graph(&root, Walk::Cli);
+    expect(matches!(walk(), Err(GateError::Stage1 { why, .. }) if why.contains("missing CLI stage")),
+        "missing driver rejected");
+    fs::write(root.join("driver.rs"), "")?;
+    expect(walk() == Ok(BTreeMap::from([("leaf".to_owned(), BTreeSet::new())])), "live CLI roots resolved");
+    for (section, token) in [("STAGE_SPECS", "tag"), ("STAGE_INPUTS", "parse")] {
+        fs::write(&cli, source.replace(token, &format!("{token} ")))?;
+        expect(matches!(walk(), Err(GateError::Stage1 { why, .. })
+            if why.contains(section) && why.contains("\n- ") && why.contains("\n+ ")), "diff shared bytes");
+    }
+    fs::write(&cli, source)?;
+    fs::remove_file(&manifest)?;
+    expect(matches!(walk(), Err(GateError::Stage1 { path, .. }) if path == manifest), "missing stage root rejected");
+    Ok(())
+}
+
 fn selftest() {
+    graph_selftest().unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    parity_selftest().unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     stage1_tree_selftest().unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let graph = parse_stage1_graph("blaze-bootstrap blaze-id\nblaze-id leaf\nleaf\n")
         .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
@@ -1743,21 +2439,50 @@ fn selftest() {
     expect(matches!(parse_stage1_graph("blaze-bootstrap dep\ndep\nblaze-bootstrap"), Err(GateError::Stage1 { line: 3, .. })),
         "duplicate graph row refused at the second occurrence");
 
+    let tmp = blaze_script::TempDir::new("gate-manifest-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let manifest = |member: Option<(&str, &toml::Table)>, text: &str| {
         let dir = member.map_or_else(PathBuf::new, |(pkg, _)| Path::new("crates").join(pkg));
-        check_stage1_manifest(&dir.join("Cargo.toml"), text, member, &graph)
+        let path = tmp.path().join(dir).join("Cargo.toml");
+        let manifest = Stage1Manifest::parse(&path, text.to_owned(), Walk::Subset)?;
+        check_stage1_manifest(&path, &manifest, member, Walk::Subset, &FeatureRequest::default())
+            .map(|_| manifest.doc)
     };
     let workspace = manifest(None, "[workspace.dependencies]\nid.package = 'blaze-id'\nid.path = 'crates/blaze-id'\nblaze-id.package = 'missing'\nleaf.path = 'other/leaf'")
         .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let crate_manifest = |pkg, fields: &str| manifest(Some((pkg, &workspace)), &format!("[package]\nname = '{pkg}'\n{fields}\n"));
     expect(manifest(Some(("blaze-id", &workspace)), "[package]\nname = 'new'\nedition = 'blaze-2026.11'").is_err(),
         "renamed packages cannot inherit edition allowances");
-    expect(crate_manifest("leaf", "[target.'cfg(unix)'.dependencies]\nid.workspace = true").is_ok(),
-        "inherited target dependency in closure needs no non-bootstrap direct edge");
+    expect(crate_manifest("leaf", "[target.'cfg(unix)'.dependencies]\nid.workspace = true").is_err(),
+        "reject platform-specific inherited dependencies on transitive packages");
     expect(crate_manifest("blaze-id", "[target.\"cfg(blaze_check)\".dependencies]\nblaze-check = '1'").is_ok(),
         "model checker dependencies are outside Stage-1");
     expect(crate_manifest(BOOTSTRAP, "[dependencies]\nid.workspace = true").is_ok(),
         "resolve inherited renamed dependency");
+    for assignment in [
+        r#"lib = { path = "alternate.rs" }"#,
+        "build-dependencies = {}",
+        "dev-dependencies.id.workspace = true",
+        "workspace.dependencies.leaf.path = 'crates/leaf'",
+        "workspace = {}",
+        r#"features.default = ["dep:leaf"]"#,
+        r#"features = { default = [] }"#,
+        r#""dependencies" = { id = { workspace = true } }"#,
+        "dependencies.id.workspace = true",
+        "target.'cfg(blaze_check)'.dependencies.checker = '1'",
+        "target = {}",
+    ] {
+        let text = format!("{assignment}\n[package]\nname = '{BOOTSTRAP}'");
+        expect(manifest(Some((BOOTSTRAP, &workspace)), &text).is_err(), assignment);
+    }
+    for text in ["package.name = 'leaf'", "package = { name = 'leaf' }"] {
+        expect(manifest(Some(("leaf", &workspace)), text).is_err(), text);
+    }
+    let absolute = tmp.path().join("crates/blaze-id");
+    expect(crate_manifest(BOOTSTRAP, &format!("[dependencies]\nblaze-id.path = '{}'", absolute.display())).is_err(),
+        "reject even an absolute path to the expected dependency");
+    expect(crate_manifest(BOOTSTRAP, &format!(
+        "[dependencies]\nblaze-id = {{ optional = true, path = '{}' }}", absolute.display()
+    )).is_err(), "reject absolute paths even on inactive dependencies");
     expect(crate_manifest("leaf", "[target.'cfg( blaze_check )'.dependencies]\nmissing = '1'").is_ok(),
         "model checker target ignores whitespace");
     expect(crate_manifest(BOOTSTRAP, "[dependencies]\nid = { package = 'blaze-id', path = '.././blaze-id' }").is_ok(),
@@ -1784,11 +2509,16 @@ fn selftest() {
         (BOOTSTRAP, "[dependencies]\nblaze-id.path = '../../other/blaze-id'"),
         (BOOTSTRAP, "[dependencies]\nblaze-id.path = 'missing/../../blaze-id'"),
         (BOOTSTRAP, "[target.'cfg( blaze_check_extra )'.dependencies]\nmissing = '1'"),
+        (BOOTSTRAP, "[target.'cfg(blaze_check/*x*/)'.dependencies]\nmissing = '1'"),
+        (BOOTSTRAP, "[target.'cfg(blaze_ check)'.dependencies]\nmissing = '1'"),
         ("blaze-id", "[target.\"cfg(unix)\".dependencies]\nmissing = '1'"),
         ("blaze-id", "[target.'cfg(unix)'.dependencies]\nblaze-id.workspace = true"),
         (BOOTSTRAP, "[dependencies]\nleaf = '1'"),
         (BOOTSTRAP, "[target.'cfg(unix)'.dependencies]\nleaf = '1'"),
         (BOOTSTRAP, "[dependencies]\nblaze-id.workspace = true"),
+        (BOOTSTRAP, "[dependencies]\nother = { workspace = true, package = 'id' }"),
+        (BOOTSTRAP, "[dependencies]\nid = { workspace = true, path = '../blaze-id' }"),
+        (BOOTSTRAP, "[dependencies]\nid = { workspace = true, optional = true, package = 'id' }"),
         (BOOTSTRAP, "[dependencies]\nid = { package = 'missing' }"),
         (BOOTSTRAP, "[dependencies]\nmissing.workspace = true"),
     ] {
@@ -1798,6 +2528,9 @@ fn selftest() {
         "resolve dependency aliases and omit optional edges");
     expect(matches!(manifest(None, "[workspace.package]\nedition = 'blaze-2026.11'"), Err(GateError::Stage1 { line: 2, .. })),
         "workspace edition cannot change to Blaze");
+    for table in ["[patch.crates-io]", "[replace]"] {
+        expect(manifest(None, table).is_err(), "refuse unsupported stage graph overrides");
+    }
 
     let source = |text: &str| check_stage1_source(&Stage1Source::root(PathBuf::from("src/lib.rs")), text, &|_| Ok(false));
     expect(source(r##"
@@ -2063,12 +2796,27 @@ fn selftest() {
     println!("{SCRIPT} selftest: ok");
 }
 
+fn sync_root(args: &[String]) -> Option<&str> {
+    match args {
+        [] => Some("."),
+        [one] => one.strip_prefix("--root=").filter(|root| !root.is_empty()),
+        [flag, root] if flag == "--root" && !root.is_empty() => Some(root.as_str()),
+        [_, _, ..] => None,
+    }
+}
+
 pub(crate) fn run_cli(args: &[String]) {
     match args {
         [one] if one == "selftest" => selftest(),
+        [flag, tail @ ..] if matches!(flag.as_str(), "--sync-stage1-graph" | "--write-stage1-graph") => {
+            let Some(root) = sync_root(tail) else { fail(SCRIPT, DOC) };
+            main_with(&Args {
+                command: "sync_stage1_graph".to_owned(), scripts: None, base: None, root: root.to_owned(),
+            });
+        }
         [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
         _ => {
-            eprintln!("usage: {SCRIPT} '<json>' | selftest\n\n{DOC}");
+            eprintln!("usage: {SCRIPT} '<json>' | selftest | (--sync-stage1-graph | --write-stage1-graph) [--root <dir> | --root=<dir>]\n\n{DOC}");
             std::process::exit(1);
         }
     }

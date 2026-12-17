@@ -610,16 +610,29 @@ mod tests {
     }
 
     #[test]
-    fn stage_manifest_matches_workspace_and_bootstrap_specs() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let graph = std::fs::read_to_string(root.join("crates/blaze-bootstrap/src/graph.rs")).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
-        let cli = include_str!("build_id_graph.rs");
-        let start = cli.find("const SCRIPT_FILES:").unwrap_or_else(|| panic!("missing stage specification"));
-        let specs = &cli[start..cli.find("pub struct WorkspaceGraph").unwrap_or_else(|| panic!("missing stage specification"))];
-        let end = specs.rfind("];").unwrap_or_else(|| panic!("missing stage specification")) + 2;
-        assert!(graph.contains(&specs[..end]), "bootstrap stage specs drifted from the CLI");
+    fn stage_manifest_matches_workspace_and_bootstrap_specs() -> std::io::Result<()> {
+        fn section<'a>(source: &'a str, name: &str) -> std::io::Result<&'a str> {
+            let begin = std::format!("// BEGIN SHARED {name}\n");
+            let end = std::format!("// END SHARED {name}\n");
+            assert_eq!(source.matches(begin.as_str()).count(), 1, "{begin}");
+            assert_eq!(source.matches(end.as_str()).count(), 1, "{end}");
+            source.split_once(begin.as_str())
+                .and_then(|(_, rest)| rest.split_once(end.as_str()))
+                .map(|(body, _)| body)
+                .filter(|body| !body.trim().is_empty())
+                .ok_or_else(|| std::io::Error::other(std::format!("invalid shared section {name}")))
+        }
 
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bootstrap = std::fs::read_to_string(root.join("crates/blaze-bootstrap/src/graph.rs"))?;
+        let driver = "crates/blaze-cli/src/build_id_graph.rs";
+        let cli = std::fs::read_to_string(root.join(driver))?;
+        for name in ["STAGE_SPECS", "STAGE_INPUTS"] {
+            assert_eq!(section(&bootstrap, name)?, section(&cli, name)?, "{name}");
+        }
         let outputs = super::build_id_graph::compute_all_stage_digests(&root).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
+        assert!(outputs.watches.contains(Path::new(driver)), "unwatched stage source {driver}");
+        assert!(outputs.watches.contains(Path::new("crates/blaze-cli/RELEASE")), "unwatched blaze-tool-rt release");
         let live = manifest_from(|spec| {
             outputs.digests.iter().find(|(s, _)| s.env_var == spec.env_var).unwrap_or_else(|| panic!("missing stage specification")).1
         });
@@ -635,6 +648,283 @@ mod tests {
         if let Some(compiled) = StageManifest::compiled().unwrap_or_else(|why| panic!("producer inputs: {why}")) {
             assert_eq!(compiled, &live);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_digest_matches_independent_sha256_vector() -> std::io::Result<()> {
+        use super::build_id_graph::{StageSpec, compute_stage_digests};
+        use std::fs;
+        use std::io::Error;
+
+        const FIXTURE: &[StageSpec] = &[StageSpec {
+            name: "fixture",
+            env_var: "BLAZE_STAGE_FIXTURE_DIGEST",
+            domain_tag: "blaze-cli stage fixture",
+            root_crates: &["app"],
+            cli_driver_files: &["crates/blaze-cli/src/driver.rs"],
+        }];
+
+        let root = blaze_core::temp::TempDir::new("blaze-stage-digest-")?;
+        for name in ["app", "blaze-fetch", "blaze-cli"] {
+            fs::create_dir_all(root.join("crates").join(name).join("src"))?;
+        }
+        fs::write(root.join("Cargo.toml"), concat!(
+            "[workspace.dependencies]\n",
+            "app = { path = \"crates/app\" }\n",
+            "blaze-fetch = { path = \"crates/blaze-fetch\" }\n",
+        ))?;
+        fs::write(root.join("crates/blaze-cli/Cargo.toml"), "[package]\nname = \"blaze-cli\"\n")?;
+        fs::write(root.join("crates/blaze-cli/src/driver.rs"), "fn drive() {}")?;
+        fs::write(root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nblaze-fetch.workspace = true\n")?;
+        fs::write(root.join("crates/app/src/lib.rs"), "pub fn app() {}")?;
+        fs::write(root.join("crates/blaze-fetch/Cargo.toml"), "[package]\nname = \"blaze-fetch\"\n")?;
+        fs::write(root.join("crates/blaze-fetch/src/lib.rs"), "pub fn fetch() {}")?;
+        fs::write(root.join("crates/blaze-fetch/corrections.json"), "{}")?;
+
+        // OpenSSL SHA-256 over u64 big-endian length-prefixed parts at each
+        // level. The transitive crate includes corrections.json before src.
+        for _ in 0..2 {
+            let output = compute_stage_digests(root.path(), FIXTURE)
+                .map_err(|e| Error::other(std::format!("{e:?}")))?;
+            let [(spec, digest)] = output.digests.as_slice() else {
+                return Err(Error::other("expected exactly one fixture stage"));
+            };
+            assert_eq!(spec.name, "fixture");
+            assert_eq!(
+                std::format!("{}", blaze_hex::Hex(digest)),
+                "e26c53c7591129f5a28432840f10cbc15671b85379222d1bcf80307a71f88662",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_stage_watches_and_hashes_embedded_answers() -> std::io::Result<()> {
+        use super::build_id_graph::{StageSpec, compute_stage_digests};
+        use std::fs;
+        use std::io::Error;
+
+        // Isolate the reader so blaze-pins cannot supply the watch or digest.
+        const FIXTURE: &[StageSpec] = &[StageSpec {
+            name: "scripts",
+            env_var: "BLAZE_STAGE_SCRIPTS_DIGEST",
+            domain_tag: "blaze-cli scripts fixture",
+            root_crates: &["blaze-build-script"],
+            cli_driver_files: &[],
+        }];
+        let root = blaze_core::temp::TempDir::new("blaze-script-answers-")?;
+        fs::create_dir_all(root.join("crates/blaze-cli"))?;
+        fs::create_dir_all(root.join("crates/blaze-build-script/src"))?;
+        fs::create_dir_all(root.join("pins/answers"))?;
+        fs::write(root.join("Cargo.toml"),
+            "[workspace.dependencies]\nblaze-build-script = { path = \"crates/blaze-build-script\" }\n")?;
+        fs::write(root.join("crates/blaze-cli/Cargo.toml"), "[package]\nname = \"blaze-cli\"\n")?;
+        fs::write(root.join("crates/blaze-build-script/Cargo.toml"), "[package]\nname = \"blaze-build-script\"\n")?;
+        fs::write(root.join("crates/blaze-build-script/src/lib.rs"), "")?;
+        let answers = ["pins/answers/rustc.json", "pins/answers/own_targets.json"];
+        for path in answers {
+            fs::write(root.join(path), "{}")?;
+        }
+        let digest = || {
+            let output = compute_stage_digests(root.path(), FIXTURE)
+                .map_err(|e| Error::other(std::format!("{e:?}")))?;
+            for path in answers {
+                assert!(output.watches.contains(Path::new(path)), "missing watch for {path}");
+            }
+            let [(_, value)] = output.digests.as_slice() else {
+                return Err(Error::other("expected exactly one scripts stage"));
+            };
+            Ok(*value)
+        };
+        let baseline = digest()?;
+        for path in answers {
+            fs::write(root.join(path), r#"{"changed":true}"#)?;
+            assert_ne!(baseline, digest()?, "missing digest input {path}");
+            fs::write(root.join(path), "{}")?;
+            assert_eq!(baseline, digest()?, "restoring {path} changed the digest");
+        }
+        Ok(())
+    }
+
+    /// Use the full TOML reader independently of the build script's manifest subset.
+    /// Matching all reachable adjacency lists checks both the roots and their transitive inputs.
+    #[test]
+    fn stage_edges_match_workspace_manifests() -> std::io::Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::io::Error;
+        use blaze_toml::{Document, Item, Limits};
+
+        fn read<R>(dir: &Path, visit: impl FnOnce(&Document<'_, '_>) -> R) -> std::io::Result<R> {
+            let path = dir.join("Cargo.toml");
+            let text = std::fs::read_to_string(&path)?;
+            Document::with_parsed(&text, Limits::CARGO, blaze_own::testing::heap().alloc(), visit)
+                .map_err(|e| Error::other(std::format!("{}: {}", path.display(), e.display(&text))))
+        }
+
+        fn is_check_target(key: &str) -> bool {
+            // Match C isspace around and between tokens, including vertical tab.
+            let space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+            key.trim_matches(space).strip_prefix("cfg")
+                .and_then(|rest| rest.trim_start_matches(space).strip_prefix('('))
+                .and_then(|rest| rest.trim_start_matches(space).strip_prefix("blaze_check"))
+                .is_some_and(|rest| rest.trim_start_matches(space) == ")")
+        }
+
+        assert!(is_check_target("cfg(blaze_check)"));
+        assert!(is_check_target(" cfg(blaze_check) "));
+        assert!(is_check_target("cfg \t( blaze_check )"));
+        assert!(!is_check_target("cfg(blaze_ check)"));
+        assert!(!is_check_target("cfg(blaze_check/*x*/)"));
+        assert!(!is_check_target("c fg(blaze_check)"));
+        assert!(!is_check_target("cfg(\u{a0}blaze_check)"));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
+        let mut inherited = BTreeMap::new();
+        let mut roots = BTreeMap::new();
+        read(&root, |doc| {
+            if let Some(deps) = doc.root().get("workspace").and_then(|ws| ws.get("dependencies")) {
+                for dep in deps.children() {
+                    let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(dep.key());
+                    let dir = dep.get("path").and_then(|p| p.as_str()).map(|p| root.join(p));
+                    if let Some(path) = &dir {
+                        roots.insert(name.to_owned(), path.clone());
+                    }
+                    inherited.insert(dep.key().to_owned(), (name.to_owned(), dir));
+                }
+            }
+        })?;
+        let graph = WorkspaceGraph::load(&root).map_err(|e| Error::other(std::format!("{e:?}")))?;
+        // Gate derives active features. This independent walk uses the feature
+        // oracle mblaze checks, so optional edges are neither assumed off nor
+        // inferred from the adjacency list we are trying to verify.
+        let oracle = std::fs::read_to_string(root.join("tools/mblaze/tests/stage1_graph.awk"))?;
+        let mut features = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for line in oracle.lines() {
+            let Some(key) = line.trim().strip_prefix("expected[\"") else { continue };
+            let (pkg, feature) = key.strip_suffix("\"] = 1").and_then(|s| s.split_once('/'))
+                .ok_or_else(|| Error::other(std::format!("invalid Stage-1 feature row {line}")))?;
+            assert!(features.entry(pkg).or_default().insert(feature), "{line}");
+        }
+        assert!(!features.is_empty(), "missing Stage-1 feature oracle");
+        for bootstrap in [true, false] {
+            let mut pending = Vec::new();
+            let mut add_root = |name: &str| -> std::io::Result<()> {
+                let dir = roots.get(name).ok_or_else(|| Error::other(std::format!("missing stage root {name}")))?;
+                pending.push((name.to_owned(), dir.clone()));
+                Ok(())
+            };
+            if bootstrap {
+                add_root("blaze-bootstrap")?;
+            } else {
+                for spec in SPECS {
+                    assert!(!spec.root_crates.is_empty(), "{}", spec.name);
+                    for &name in spec.root_crates {
+                        add_root(name)?;
+                    }
+                }
+            }
+            let mut dirs = BTreeMap::new();
+            let mut edges = BTreeMap::new();
+            while let Some((name, path)) = pending.pop() {
+                let dir = path.canonicalize()?;
+                let relative = dir.strip_prefix(&root).map_err(Error::other)?.to_path_buf();
+                if let Some(previous) = dirs.insert(name.clone(), relative.clone()) {
+                    assert_eq!(previous, relative, "{name}");
+                    continue;
+                }
+                let mut direct = BTreeSet::new();
+                read(&dir, |doc| -> std::io::Result<()> {
+                    let package = doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str());
+                    assert_eq!(package, Some(name.as_str()), "{}", dir.display());
+                    let mut enabled = BTreeSet::new();
+                    if bootstrap {
+                        let definitions = doc.root().get("features");
+                        let explicit: BTreeSet<_> = definitions.into_iter()
+                            .flat_map(|table| table.children())
+                            .flat_map(|list| list.children())
+                            .filter_map(|item| item.as_str()?.strip_prefix("dep:"))
+                            .collect();
+                        for feature in features.remove(name.as_str()).unwrap_or_default() {
+                            // A dep: entry anywhere suppresses implicit activation
+                            // by an active feature with the dependency's name.
+                            if !explicit.contains(feature) {
+                                enabled.insert(feature);
+                            }
+                            let Some(list) = definitions.and_then(|t| t.get(feature)) else { continue };
+                            for entry in list.children() {
+                                let value = entry.as_str().ok_or_else(|| Error::other("invalid feature entry"))?;
+                                if let Some(alias) = value.strip_prefix("dep:") {
+                                    enabled.insert(alias);
+                                } else if let Some((alias, _)) = value.split_once('/') {
+                                    if !alias.ends_with('?') {
+                                        enabled.insert(alias);
+                                    }
+                                } else if definitions.and_then(|t| t.get(value)).is_none() {
+                                    enabled.insert(value);
+                                }
+                            }
+                        }
+                    }
+                    let mut collect = |table: Item<'_, '_, '_>| -> std::io::Result<()> {
+                        for key in ["dependencies", "build-dependencies", "build_dependencies"] {
+                            if bootstrap && key != "dependencies" {
+                                continue;
+                            }
+                            let Some(deps) = table.get(key) else { continue };
+                            for dep in deps.children() {
+                                if bootstrap && dep.get("optional").and_then(|v| v.as_bool()) == Some(true)
+                                    && !enabled.contains(dep.key())
+                                {
+                                    continue;
+                                }
+                                let (target, path) = if dep.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+                                    inherited.get(dep.key()).ok_or_else(|| {
+                                        Error::other(std::format!("{name}: missing workspace dependency {}", dep.key()))
+                                    })?.clone()
+                                } else {
+                                    let target = dep.get("package").and_then(|v| v.as_str()).unwrap_or(dep.key());
+                                    (target.to_owned(), dep.get("path").and_then(|v| v.as_str()).map(|p| dir.join(p)))
+                                };
+                                if let Some(path) = path {
+                                    direct.insert(target.clone());
+                                    pending.push((target, path));
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    collect(doc.root())?;
+                    if let Some(targets) = doc.root().get("target") {
+                        for target in targets.children() {
+                            if !bootstrap || !is_check_target(target.key()) {
+                                collect(target)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })??;
+                edges.insert(name, direct);
+            }
+            if bootstrap {
+                assert!(features.is_empty(), "unreachable Stage-1 features {features:?}");
+                let mut rows = String::new();
+                for (name, deps) in edges {
+                    rows.push_str(&name);
+                    for dep in deps {
+                        rows.push(' ');
+                        rows.push_str(&dep);
+                    }
+                    rows.push('\n');
+                }
+                assert_eq!(rows, std::fs::read_to_string(root.join("tools/mblaze/tests/stage1_graph.txt"))?);
+            } else {
+                assert_eq!(dirs, graph.dirs);
+                assert_eq!(edges, graph.deps);
+            }
+        }
+        Ok(())
     }
 
     fn workspace_inputs<'a>(root: &Path, graph: &'a WorkspaceGraph) -> Inputs<'a> {
