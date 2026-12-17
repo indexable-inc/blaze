@@ -26,6 +26,10 @@ impl SyntaxError {
         self.1
     }
 
+    pub(crate) fn message(&self) -> &str {
+        &self.0
+    }
+
     pub fn with_range(mut self, range: TextRange) -> Self {
         self.1 = range;
         self

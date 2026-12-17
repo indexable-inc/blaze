@@ -18,9 +18,7 @@
 //!   one below the least subnormal is zero, as IEEE rounding says.
 //! - `char` is the text's first character, raw.
 
-use core::alloc::Allocator;
-
-use blaze_own::{ParseIn, Vec};
+use blaze_own::{Alloc, ParseIn, cap::Vec};
 
 use crate::float::parse::{EXP_CLAMP, Number};
 use crate::float::Float;
@@ -250,11 +248,11 @@ macro_rules! parse_ints {
                     Err(_) => return Err($over),
                 },
             },
-            _ => checked_digits!($u $bytes $start $syntax $over),
+            _ => checked_digits($bytes, $start, $syntax, $over, $u::checked_mul, $u::checked_add)?,
         }
     }};
     (@digits wide $u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        checked_digits!($u $bytes $start $syntax $over)
+        checked_digits($bytes, $start, $syntax, $over, $u::checked_mul, $u::checked_add)?
     }};
     (@sign true $t:ident $acc:ident $negative:ident $over:ident) => {{
         let zero: $t = 0;
@@ -274,23 +272,26 @@ macro_rules! parse_ints {
 }
 
 /// Digits in any radix, each step checked: `(value, end)`.
-macro_rules! checked_digits {
-    ($u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        let radix = $u::from($syntax.radix);
-        let mut acc: $u = 0;
-        let mut i = $start;
-        while let Some(d) = $bytes.get(i).and_then(|&b| digit_value(b, $syntax.radix)) {
-            acc = match acc.checked_mul(radix).and_then(|it| it.checked_add($u::from(d))) {
-                Some(it) => it,
-                None => return Err($over),
-            };
-            i += 1;
-        }
-        if i == $start {
-            return Err(ParseError { at: $start, expected: "a digit" });
-        }
-        (acc, i)
-    }};
+#[inline]
+fn checked_digits<U: Copy + From<u8>>(
+    bytes: &[u8],
+    start: usize,
+    syntax: IntSyntax,
+    over: ParseError,
+    mul: impl Fn(U, U) -> Option<U>,
+    add: impl Fn(U, U) -> Option<U>,
+) -> Result<(U, usize), ParseError> {
+    let radix = U::from(syntax.radix);
+    let mut acc = U::from(0);
+    let mut i = start;
+    while let Some(d) = bytes.get(i).and_then(|&b| digit_value(b, syntax.radix)) {
+        acc = mul(acc, radix).and_then(|it| add(it, U::from(d))).ok_or(over)?;
+        i += 1;
+    }
+    if i == start {
+        return Err(ParseError { at: start, expected: "a digit" });
+    }
+    Ok((acc, i))
 }
 
 parse_ints! {
@@ -588,16 +589,16 @@ pub fn opt<'a, T>(
 
 /// Zero or more `item`s separated by `sep`, pushed onto `out`, and the rest. An item that
 /// fails after a separator is the error (at its offset in `text`); an allocator that refuses
-/// the next element is a [`ParseIn::Refused`]. With blaze-own's `Alloc<'_>` handle this takes
-/// `&mut Vec<T, Alloc<'_>>` and is compiled once per `T`, not per allocator.
+/// the next element is a [`ParseIn::Refused`]. Supply the same allocation capability
+/// that owns `out`. Successfully parsed items stay in `out` on error.
 /// An item must return the unconsumed suffix of its input. Each separator and
 /// following item together must consume at least one byte.
-pub fn sep_by<'a, T, A: Allocator>(
+pub fn sep_by<'a, T>(
     text: &'a str,
     sep: &'static str,
-    out: &mut Vec<T, A>,
+    out: &mut Vec<T>,
     mut item: impl FnMut(&'a str) -> Result<(T, &'a str), ParseError>,
-) -> Result<&'a str, ParseIn<ParseError>> {
+) -> Result<&'a str, ParseIn<ParseError>> using alloc: Alloc<'_> {
     // Check identity in constant time so a long list never rescans its tails.
     // A parser may return a literal empty string when it consumes everything.
     let is_suffix = |input: &str, tail: &str| {

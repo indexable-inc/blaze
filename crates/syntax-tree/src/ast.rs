@@ -38,11 +38,11 @@ pub trait AstNode {
 
     fn syntax(&self) -> &SyntaxNode<Self::Language>;
 
-    fn clone_subtree(&self) -> Self
+    fn clone_subtree(&self) -> Option<Self>
     where
         Self: Sized,
     {
-        Self::cast(self.syntax().clone_subtree()).unwrap()
+        Self::cast(self.syntax().clone_subtree())
     }
 }
 
@@ -137,11 +137,6 @@ impl<N: AstNode> AstPtr<N> {
     /// Returns an [`AstPtr`] for the node.
     pub fn new(node: &N) -> Self {
         Self { raw: SyntaxNodePtr::new(node.syntax()) }
-    }
-
-    /// Like `Self::try_to_node` but panics on failure.
-    pub fn to_node(&self, root: &SyntaxNode<N::Language>) -> N {
-        self.try_to_node(root).unwrap_or_else(|| panic!("can't resolve {self:?} with {root:?}"))
     }
 
     /// Given the root node containing the node `n` that `self` is a pointer to,

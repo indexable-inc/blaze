@@ -33,6 +33,10 @@ blaze_format::record! {
     }
 }
 
+type TextualEntryRootOffsets = crate::RecordOffsets<
+    TextualEntryRoot, { blaze_format::declared::Reflected::<TextualEntryRoot>::COUNT },
+>;
+
 /// The writer of a module's [`TextualEntry`]: the `macro_rules!` scope at the module's `mod`
 /// line, with the macros of earlier `#[macro_use]` siblings, in textual order. The order is the
 /// source's, so it fixes the bytes; a later definition of a name shadows an earlier one.
@@ -68,8 +72,8 @@ impl<'a> TextualEntry<'a> {
         let macros = Column::push(&mut out, &self.rows);
         finish_with(out, "TextualEntry", |at| Ok(TextualEntryRoot {
             module: self.module.0,
-            macros: macros.try_slice(at, record_offset!(TextualEntryRoot, macros))?,
-            strings: text.try_slice(at, record_offset!(TextualEntryRoot, strings))?,
+            macros: macros.try_slice(at, const { TextualEntryRootOffsets::field("macros") })?,
+            strings: text.try_slice(at, const { TextualEntryRootOffsets::field("strings") })?,
         }))
     }
 }
@@ -125,6 +129,10 @@ blaze_format::record! {
         pub(crate) strings: Slice<u8>,
     }
 }
+
+type ModuleFileRootOffsets = crate::RecordOffsets<
+    ModuleFileRoot, { blaze_format::declared::Reflected::<ModuleFileRoot>::COUNT },
+>;
 
 /// The writer of a module's [`ModuleFile`]: which file holds its items, and the candidate paths
 /// read and found absent (`foo.rs` against `foo/mod.rs`), so a file added at one of them moves
@@ -182,8 +190,8 @@ impl<'a> ModuleFile<'a> {
             file: self.file,
             path,
             inline: index_word(self.inline),
-            absent: absent.try_slice(at, record_offset!(ModuleFileRoot, absent))?,
-            strings: text.try_slice(at, record_offset!(ModuleFileRoot, strings))?,
+            absent: absent.try_slice(at, const { ModuleFileRootOffsets::field("absent") })?,
+            strings: text.try_slice(at, const { ModuleFileRootOffsets::field("strings") })?,
         }))
     }
 }

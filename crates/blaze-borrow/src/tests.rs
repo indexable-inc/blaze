@@ -614,7 +614,7 @@ fn self_ref_drop_order_and_cycle_witness_use_the_lowest_remaining_index() {
 
     let cycle = [edge(1, 2), edge(2, 1)];
     let cyclic = SelfRefStructSpec { edges: &cycle, ..spec };
-    assert_eq!(verify_self_ref_struct(&cyclic, alloc()), Err(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx(1) }));
+    assert_eq!(verify_self_ref_struct(&cyclic, alloc()).err(), Some(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx(1) }));
 
     // At the field limit each field borrows every lower field, crossing all four words.
     let mut dense = SVec::new_in(alloc());

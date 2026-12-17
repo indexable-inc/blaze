@@ -273,6 +273,10 @@ blaze_format::record! {
     }
 }
 
+type MacroDefRootOffsets = crate::RecordOffsets<
+    MacroDefRoot, { blaze_format::declared::Reflected::<MacroDefRoot>::COUNT },
+>;
+
 /// What a macro definition is, besides its helper attributes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MacroDefHead<'a> {
@@ -359,8 +363,8 @@ impl<'a, 'b> MacroDef<'a, 'b> {
             dollar_crate: head.dollar_crate.map_or(none, |k| k.0),
             name,
             index,
-            helpers: helpers.try_slice(at, record_offset!(MacroDefRoot, helpers))?,
-            strings: text.try_slice(at, record_offset!(MacroDefRoot, strings))?,
+            helpers: helpers.try_slice(at, const { MacroDefRootOffsets::field("helpers") })?,
+            strings: text.try_slice(at, const { MacroDefRootOffsets::field("strings") })?,
             kind,
             which,
             place,
@@ -399,19 +403,19 @@ impl<'a> MacroDefView<'a> {
         let at = at_of_record(blaze_format::Verified::get(root), buffer);
         if root.pad != [0; 3] {
             return Err(FormatError::Invalid {
-                at: field_at(at, record_offset!(MacroDefRoot, pad)),
+                at: field_at(at, const { MacroDefRootOffsets::field("pad") }),
                 what: "a macro definition's padding is not zero",
             });
         }
         if !root.has_dollar_crate && root.dollar_crate != ContentId([0; 32]) {
             return Err(FormatError::Invalid {
-                at: field_at(at, record_offset!(MacroDefRoot, dollar_crate)),
+                at: field_at(at, const { MacroDefRootOffsets::field("dollar_crate") }),
                 what: "an absent dollar_crate override is not zero",
             });
         }
         let kind = MacroKind::from_record(root.kind, root.which, root.krate).ok_or(
             FormatError::Invalid {
-                at: field_at(at, record_offset!(MacroDefRoot, which)),
+                at: field_at(at, const { MacroDefRootOffsets::field("which") }),
                 what: "a macro kind's byte or crate that its kind does not write",
             },
         )?;

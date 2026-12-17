@@ -33,14 +33,17 @@ pub(super) fn now() -> Tag {
 
 /// Runs `f` with the trees it makes counting against `tag`.
 pub(super) fn charging<R>(tag: Tag, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Tag>);
-    impl Drop for Restore {
+    struct Restore<'a>(&'a Cell<Option<Tag>>, Option<Tag>);
+    impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            let _ = CHARGING.try_with(|it| it.set(self.0));
+            self.0.set(self.1);
         }
     }
-    let _restore = Restore(CHARGING.try_with(|it| it.replace(Some(tag))).unwrap_or(None));
-    f()
+    // This const Cell needs no TLS destructor. Keep its borrow through restoration.
+    CHARGING.with(|cell| {
+        let _restore = Restore(cell, cell.replace(Some(tag)));
+        f()
+    })
 }
 
 #[cfg(test)]
@@ -114,7 +117,7 @@ mod tests {
         let tag = Tag::Mir;
         std::thread::spawn(move || {
             let tree = frame::task(tag, |_| {
-                let mut builder = FlatTreeBuilder::sourced("{body}".into());
+                let mut builder = FlatTreeBuilder::sourced("{body}".into()).unwrap();
                 builder.start_node(SyntaxKind(1));
                 builder.lazy(SyntaxKind(3), 6);
                 builder.finish_node();

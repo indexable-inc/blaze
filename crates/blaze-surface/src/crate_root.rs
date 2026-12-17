@@ -234,6 +234,10 @@ blaze_format::record! {
     }
 }
 
+type CrateRootRootOffsets = crate::RecordOffsets<
+    CrateRootRoot, { blaze_format::declared::Reflected::<CrateRootRoot>::COUNT },
+>;
+
 const TABLE: &str = "CrateRoot";
 
 /// The indexes of `rows` in the order of `key` (a name, then a key), an exact repeat kept
@@ -347,15 +351,15 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
             root_module: head.root_module.0,
             root_file: head.root_file,
             prelude: key_word(head.prelude),
-            externs: externs.try_slice(at, record_offset!(CrateRootRoot, externs))?,
-            deps: deps.try_slice(at, record_offset!(CrateRootRoot, deps))?,
-            macro_use: macro_use.try_slice(at, record_offset!(CrateRootRoot, macro_use))?,
-            macro_use_names: macro_use_names.try_slice(at, record_offset!(CrateRootRoot, macro_use_names))?,
-            macro_exports: macro_exports.try_slice(at, record_offset!(CrateRootRoot, macro_exports))?,
-            tools: tools.try_slice(at, record_offset!(CrateRootRoot, tools))?,
-            builtin_attrs: builtin_attrs.try_slice(at, record_offset!(CrateRootRoot, builtin_attrs))?,
-            features: features.try_slice(at, record_offset!(CrateRootRoot, features))?,
-            strings: text.try_slice(at, record_offset!(CrateRootRoot, strings))?,
+            externs: externs.try_slice(at, const { CrateRootRootOffsets::field("externs") })?,
+            deps: deps.try_slice(at, const { CrateRootRootOffsets::field("deps") })?,
+            macro_use: macro_use.try_slice(at, const { CrateRootRootOffsets::field("macro_use") })?,
+            macro_use_names: macro_use_names.try_slice(at, const { CrateRootRootOffsets::field("macro_use_names") })?,
+            macro_exports: macro_exports.try_slice(at, const { CrateRootRootOffsets::field("macro_exports") })?,
+            tools: tools.try_slice(at, const { CrateRootRootOffsets::field("tools") })?,
+            builtin_attrs: builtin_attrs.try_slice(at, const { CrateRootRootOffsets::field("builtin_attrs") })?,
+            features: features.try_slice(at, const { CrateRootRootOffsets::field("features") })?,
+            strings: text.try_slice(at, const { CrateRootRootOffsets::field("strings") })?,
             edition: head.edition,
             no_std: head.no_std,
             no_core: head.no_core,

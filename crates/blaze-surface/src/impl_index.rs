@@ -290,6 +290,10 @@ blaze_format::record! {
     }
 }
 
+type BucketRootOffsets = crate::RecordOffsets<
+    BucketRoot, { blaze_format::declared::Reflected::<BucketRoot>::COUNT },
+>;
+
 blaze_format::record! {
     #[derive(Clone, Copy, Debug)]
     struct DirEntry: 1 {
@@ -308,6 +312,10 @@ blaze_format::record! {
     }
 }
 
+type DirectoryRootOffsets = crate::RecordOffsets<
+    DirectoryRoot, { blaze_format::declared::Reflected::<DirectoryRoot>::COUNT },
+>;
+
 blaze_format::record! {
     #[derive(Clone, Copy)]
     struct NoImplsRoot: 2 {
@@ -321,6 +329,10 @@ blaze_format::record! {
         blind: u32,
     }
 }
+
+type NoImplsRootOffsets = crate::RecordOffsets<
+    NoImplsRoot, { blaze_format::declared::Reflected::<NoImplsRoot>::COUNT },
+>;
 
 /// The schema of an impl bucket's buffer. Version 2 (lane BK, 2026-11-17): the bucket kinds
 /// [`BucketKey::UnreadTrait`] and [`BucketKey::Blind`], inherent rows under
@@ -702,7 +714,7 @@ fn write_bucket<'a>(hash: BucketHash, key: BucketKey, rows: &[StoredRow], alloc:
         trait_: ContentId(trait_),
         shape,
         kind,
-        rows: slice_field(at, record_offset!(BucketRoot, rows), rows_at, rows.len()),
+        rows: slice_field(at, const { BucketRootOffsets::field("rows") }, rows_at, rows.len()),
     };
     let written = out.push(&root);
     debug_assert_eq!(written, at);
@@ -715,7 +727,7 @@ fn write_directory<'a>(krate: CrateItemKey, entries: &[DirEntry], alloc: Alloc<'
     let at = out.next::<DirectoryRoot>();
     let root = DirectoryRoot {
         krate: krate.0,
-        entries: slice_field(at, record_offset!(DirectoryRoot, entries), entries_at, entries.len()),
+        entries: slice_field(at, const { DirectoryRootOffsets::field("entries") }, entries_at, entries.len()),
     };
     let written = out.push(&root);
     debug_assert_eq!(written, at);
@@ -736,8 +748,8 @@ fn write_no_impls<'a>(krate: CrateItemKey, traits: &[u64], buckets: &[u64], unre
     let at = out.next::<NoImplsRoot>();
     let root = NoImplsRoot {
         krate: krate.0,
-        traits: slice_field(at, record_offset!(NoImplsRoot, traits), traits_at, traits.len()),
-        buckets: slice_field(at, record_offset!(NoImplsRoot, buckets), buckets_at, buckets.len()),
+        traits: slice_field(at, const { NoImplsRootOffsets::field("traits") }, traits_at, traits.len()),
+        buckets: slice_field(at, const { NoImplsRootOffsets::field("buckets") }, buckets_at, buckets.len()),
         unread_trait: unread.trait_,
         blind: unread.blind,
     };

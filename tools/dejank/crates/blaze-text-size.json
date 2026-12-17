@@ -42,6 +42,7 @@
     "H183 static review found no remaining P0 or P1 issues. Infallible constructors, conversions, operators and indexing preserve their documented bounds. No compilation or tests ran.",
     "H215 rechecked overflow, inverted bounds, UTF-8 slicing and Stage-0 syntax. No source change needed. Static review only.",
     "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found.",
-    "H351 Static review found no production casts targeted by blaze_edition_as_cast, stored allocator vectors or listed Stage-0 traps. No source changes, compilation or tests."
+    "H351 Static review found no production casts targeted by blaze_edition_as_cast, stored allocator vectors or listed Stage-0 traps. No source changes, compilation or tests.",
+    "H391 P2. In lib.rs TextLen measures native byte lengths and TextSize::of returns Result<TextSize, TryFromIntError>. Removed TextRange::at in favor of checked_at and range translation. The affected callers found across crates were in syntax, syntax-tree and the local tests. Retained TextRange::new for external callers including test-utils and preserved operator and indexing contracts. No macros or vectors found. Static review only. No compilation or tests."
   ]
 }

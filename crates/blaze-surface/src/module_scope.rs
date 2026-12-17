@@ -493,6 +493,10 @@ blaze_format::record! {
     }
 }
 
+type ModuleScopeRootOffsets = crate::RecordOffsets<
+    ModuleScopeRoot, { blaze_format::declared::Reflected::<ModuleScopeRoot>::COUNT },
+>;
+
 const TABLE: &str = "ModuleScope";
 const ZERO: ContentId = ContentId([0; 32]);
 
@@ -822,17 +826,17 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
         let vis_keys = Column::push(&mut out, &vis_keys);
         *buf = finish_with(out, "ModuleScopeRoot", |at| Ok(ModuleScopeRoot {
             module: self.module.0,
-            bindings: bindings.try_slice(at, record_offset!(ModuleScopeRoot, bindings))?,
-            globs: globs.try_slice(at, record_offset!(ModuleScopeRoot, globs))?,
-            errors: errors.try_slice(at, record_offset!(ModuleScopeRoot, errors))?,
-            textual: textual.try_slice(at, record_offset!(ModuleScopeRoot, textual))?,
-            marks: marks.try_slice(at, record_offset!(ModuleScopeRoot, marks))?,
-            traits: traits.try_slice(at, record_offset!(ModuleScopeRoot, traits))?,
-            macro_exports: macro_exports.try_slice(at, record_offset!(ModuleScopeRoot, macro_exports))?,
-            paths: path_rows.try_slice(at, record_offset!(ModuleScopeRoot, paths))?,
-            segments: segments.try_slice(at, record_offset!(ModuleScopeRoot, segments))?,
-            strings: text.try_slice(at, record_offset!(ModuleScopeRoot, strings))?,
-            vis_keys: vis_keys.try_slice(at, record_offset!(ModuleScopeRoot, vis_keys))?,
+            bindings: bindings.try_slice(at, const { ModuleScopeRootOffsets::field("bindings") })?,
+            globs: globs.try_slice(at, const { ModuleScopeRootOffsets::field("globs") })?,
+            errors: errors.try_slice(at, const { ModuleScopeRootOffsets::field("errors") })?,
+            textual: textual.try_slice(at, const { ModuleScopeRootOffsets::field("textual") })?,
+            marks: marks.try_slice(at, const { ModuleScopeRootOffsets::field("marks") })?,
+            traits: traits.try_slice(at, const { ModuleScopeRootOffsets::field("traits") })?,
+            macro_exports: macro_exports.try_slice(at, const { ModuleScopeRootOffsets::field("macro_exports") })?,
+            paths: path_rows.try_slice(at, const { ModuleScopeRootOffsets::field("paths") })?,
+            segments: segments.try_slice(at, const { ModuleScopeRootOffsets::field("segments") })?,
+            strings: text.try_slice(at, const { ModuleScopeRootOffsets::field("strings") })?,
+            vis_keys: vis_keys.try_slice(at, const { ModuleScopeRootOffsets::field("vis_keys") })?,
         }))?;
         Ok(())
     }

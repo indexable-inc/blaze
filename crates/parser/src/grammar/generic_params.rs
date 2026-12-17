@@ -332,6 +332,7 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
             types::at_record_type_arg(p)
         } else {
             kind != T![impl] && types::TYPE_FIRST.contains(kind)
+                && (kind != T![type] || !verify::at_type_item(p))
         }
     }
 }

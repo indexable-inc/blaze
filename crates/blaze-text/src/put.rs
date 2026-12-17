@@ -149,7 +149,9 @@ impl<const N: usize> Put for FixedString<N> {
     #[inline]
     fn put_str(&mut self, text: &str) {
         // The refusal and the count are kept inside; `text()` reports them.
-        let _ = self.try_push_str(text);
+        if self.try_push_str(text).is_err() {
+            debug_assert!(self.is_refused());
+        }
     }
 }
 

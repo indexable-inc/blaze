@@ -50,11 +50,6 @@ impl SyntaxText {
         self.as_str().get(usize::from(offset)..)?.chars().next()
     }
 
-    /// Panics for inverted or out-of-bounds ranges or endpoints inside a UTF-8 scalar.
-    pub fn slice<R: private::SyntaxTextRange>(&self, range: R) -> SyntaxText {
-        self.try_slice(range).expect("invalid syntax text range or UTF-8 boundary")
-    }
-
     /// Checks both relative byte offsets before constructing the absolute range.
     pub fn try_slice<R: private::SyntaxTextRange>(&self, range: R) -> Option<SyntaxText> {
         let (start, end) = range.bounds();
@@ -219,7 +214,7 @@ mod tests {
     #[test]
     fn byte_offsets_in_nested_utf8_slices() {
         let text = build_tree(&["xé", "🦀", "yz"]).text();
-        let inner = text.slice(TextSize::from(1)..TextSize::from(8));
+        let inner = text.try_slice(TextSize::from(1)..TextSize::from(8)).unwrap();
         assert_eq!(inner, "é🦀y");
         assert_eq!(inner.char_at(0.into()), Some('é'));
         assert_eq!(inner.char_at(1.into()), None);

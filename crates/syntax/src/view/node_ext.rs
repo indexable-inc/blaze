@@ -7,8 +7,8 @@ use crate::ast::token_ext::marked_comment_contents;
 use crate::{
     NodeOrToken, SyntaxKind, T, TextSize, WalkEvent,
     ast::node_ext::{
-        block_head, is_slice_prefix, item_variants, meta_path, node_variants, range_pat_op, range_pattern,
-        second_or_first, segment_kind, token_tree_next, visibility_kind,
+        block_head, item_variants, meta_path, node_variants, range_pat_op, range_pattern,
+        second_or_first, segment_kind, split_slice_pats, token_tree_next, visibility_kind,
     },
     view::{
         self as ast, AstChildren, AstNode, AstToken, ChildrenWithTokens, Element, HasAttrs,
@@ -171,7 +171,12 @@ impl<'t> ast::Meta<'t> {
     }
 
     pub fn path(self) -> Option<ast::Path<'t>> {
-        meta_path!(self)
+        meta_path(
+            self,
+            |m| m.syntax().kind(),
+            |m| support::child(m.syntax()),
+            |m| support::child(m.syntax()),
+        )
     }
 
     /// This meta, or for a `cfg_attr` the metas it holds, nested `cfg_attr`s included (without
@@ -252,11 +257,12 @@ impl<'t> ast::DocComment<'t> {
         AttrKind::from_inner(self.inner_doc_comment_token().is_some())
     }
 
-    pub fn token(self) -> ast::AnyComment<'t> {
+    /// Reports the malformed document comment if its token is missing.
+    pub fn token(self) -> Result<ast::AnyComment<'t>, SyntaxKind> {
         self.syntax
             .first_token()
             .and_then(ast::AnyComment::cast)
-            .expect("`ast::DocComment` must have a comment token")
+            .ok_or(SyntaxKind::DOC_COMMENT)
     }
 
     pub fn shape(self) -> ast::CommentShape {
@@ -303,8 +309,9 @@ pub enum PathSegmentKind<'t> {
 }
 
 impl<'t> ast::PathSegment<'t> {
-    pub fn parent_path(self) -> ast::Path<'t> {
-        self.syntax.parent().and_then(ast::Path::cast).expect("segments are always nested in paths")
+    /// Returns the expected ancestor kind on malformed or detached syntax.
+    pub fn parent_path(self) -> Result<ast::Path<'t>, SyntaxKind> {
+        self.syntax.parent().and_then(ast::Path::cast).ok_or(SyntaxKind::PATH)
     }
 
     pub fn crate_token(self) -> Option<Token<'t>> {
@@ -415,11 +422,12 @@ impl<'t> ast::UseTree<'t> {
 }
 
 impl<'t> ast::UseTreeList<'t> {
-    pub fn parent_use_tree(self) -> ast::UseTree<'t> {
+    /// Returns the expected ancestor kind on malformed or detached syntax.
+    pub fn parent_use_tree(self) -> Result<ast::UseTree<'t>, SyntaxKind> {
         self.syntax
             .parent()
             .and_then(ast::UseTree::cast)
-            .expect("UseTreeLists are always nested in UseTrees")
+            .ok_or(SyntaxKind::USE_TREE)
     }
 
     pub fn has_inner_comment(self) -> bool {
@@ -643,11 +651,12 @@ impl<'t> ast::RecordPatField<'t> {
         }
     }
 
-    pub fn parent_record_pat(self) -> ast::RecordPat<'t> {
+    /// Returns the expected ancestor kind on malformed or detached syntax.
+    pub fn parent_record_pat(self) -> Result<ast::RecordPat<'t>, SyntaxKind> {
         self.syntax
             .ancestors()
             .find_map(ast::RecordPat::cast)
-            .expect("a RecordPatField is always nested in a RecordPat")
+            .ok_or(SyntaxKind::RECORD_PAT)
     }
 
     /// Deals with field init shorthand
@@ -665,12 +674,13 @@ impl<'t> ast::RecordPatField<'t> {
 }
 
 impl<'t> ast::Variant<'t> {
-    pub fn parent_enum(self) -> ast::Enum<'t> {
+    /// Returns the expected ancestor kind on malformed or detached syntax.
+    pub fn parent_enum(self) -> Result<ast::Enum<'t>, SyntaxKind> {
         self.syntax
             .parent()
             .and_then(|it| it.parent())
             .and_then(ast::Enum::cast)
-            .expect("EnumVariants are always nested in Enums")
+            .ok_or(SyntaxKind::ENUM)
     }
 
     pub fn kind(self) -> StructKind<'t> {
@@ -728,17 +738,15 @@ impl<'t> ast::FieldExpr<'t> {
 pub struct SlicePatComponents<'t> {
     pub prefix: iter::Take<AstChildren<'t, ast::Pat<'t>>>,
     pub slice: Option<ast::Pat<'t>>,
-    pub suffix: iter::Skip<AstChildren<'t, ast::Pat<'t>>>,
+    pub suffix: AstChildren<'t, ast::Pat<'t>>,
 }
 
 impl<'t> ast::SlicePat<'t> {
     pub fn components(self) -> SlicePatComponents<'t> {
-        let prefix = self.pats().take_while(|p| is_slice_prefix!(p)).count();
-        SlicePatComponents {
-            prefix: self.pats().take(prefix),
-            slice: self.pats().nth(prefix),
-            suffix: self.pats().skip(prefix + 1),
-        }
+        let (prefix, slice, suffix) = split_slice_pats(
+            self.pats(), |p| p.syntax().kind(), |p| support::child(p.syntax()),
+        );
+        SlicePatComponents { prefix, slice, suffix }
     }
 }
 
@@ -981,12 +989,13 @@ impl<'t> ast::MatchGuard<'t> {
 }
 
 impl<'t> ast::MatchArm<'t> {
-    pub fn parent_match(self) -> ast::MatchExpr<'t> {
+    /// Returns the expected ancestor kind on malformed or detached syntax.
+    pub fn parent_match(self) -> Result<ast::MatchExpr<'t>, SyntaxKind> {
         self.syntax
             .parent()
             .and_then(|it| it.parent())
             .and_then(ast::MatchExpr::cast)
-            .expect("MatchArms are always nested in MatchExprs")
+            .ok_or(SyntaxKind::MATCH_EXPR)
     }
 }
 
@@ -1051,5 +1060,8 @@ impl<'t> TokenTreeChildren<'t> {
 impl<'t> Iterator for TokenTreeChildren<'t> {
     type Item = NodeOrToken<ast::TokenTree<'t>, Token<'t>>;
 
-    token_tree_next!();
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        token_tree_next(&mut self.iter, ast::TokenTree::cast, |token| token.kind())
+    }
 }

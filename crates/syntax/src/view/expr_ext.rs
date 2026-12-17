@@ -2,6 +2,7 @@
 //! about an expression's own syntax.
 
 use crate::{
+    SyntaxError,
     SyntaxKind::{self, *},
     T,
     ast::expr_ext::{
@@ -20,7 +21,7 @@ impl<'t> HasAttrs<'t> for ast::Expr<'t> {}
 
 impl<'t> ast::Expr<'t> {
     pub fn is_block_like(self) -> bool {
-        is_block_like!(self)
+        is_block_like(self.syntax().kind(), || self.precedence())
     }
 
     /// The expression inside every pair of parentheses around `self` (rustc's `peel_parens`:
@@ -105,18 +106,23 @@ impl<'t> ast::PrefixExpr<'t> {
     }
 
     pub fn op_token(self) -> Option<Token<'t>> {
-        leading_token!(self.syntax)
+        leading_token(self.syntax.children_with_tokens(), |e| e.kind())
     }
 }
 
 impl<'t> ast::BinExpr<'t> {
     /// Whether the pipe target has a direct `_` argument, excluding nested calls.
     pub fn has_placeholder(self) -> bool {
-        pipe_has_placeholder!(self)
+        pipe_has_placeholder(
+            self.op_kind(),
+            || self.syntax.children(),
+            |node: &Node<'t>| node.kind(),
+            |node| node.children(),
+        )
     }
 
     pub fn op_details(self) -> Option<(Token<'t>, BinaryOp)> {
-        binary_details!(self.syntax)
+        binary_details(self.syntax.children_with_tokens(), |token| token.kind())
     }
 
     pub fn op_kind(self) -> Option<BinaryOp> {
@@ -142,7 +148,7 @@ impl<'t> ast::BinExpr<'t> {
 
 impl<'t> ast::RangeExpr<'t> {
     fn op_details(self) -> Option<(usize, Token<'t>, RangeOp)> {
-        range_details!(self.syntax)
+        range_details(self.syntax.children_with_tokens(), |token| token.kind())
     }
 
     pub fn is_range_full(self) -> bool {
@@ -228,20 +234,22 @@ pub enum LiteralKind<'t> {
 }
 
 impl<'t> ast::Literal<'t> {
-    pub fn token(self) -> Token<'t> {
-        leading_token!(self.syntax).expect("a literal holds its token")
-    }
-
     /// # Panics
     ///
-    /// When the literal's token is not a literal, which the parser never makes.
-    pub fn kind(self) -> LiteralKind<'t> {
-        let token = self.token();
+    /// If a manually constructed tree omits the literal token.
+    pub fn token(self) -> Token<'t> {
+        leading_token(self.syntax.children_with_tokens(), |e| e.kind())
+            .expect("a literal holds its token")
+    }
 
-        literal_kind!(
-            token,
-            panic!("a literal at {:?} holds a {:?}", token.text_range(), token.kind())
-        )
+    pub fn kind(self) -> Result<LiteralKind<'t>, SyntaxError> {
+        self.literal_details().map(|(_, kind)| kind)
+    }
+
+    pub(crate) fn literal_details(self) -> Result<(Token<'t>, LiteralKind<'t>), SyntaxError> {
+        let token = leading_token(self.syntax.children_with_tokens(), |e| e.kind())
+            .ok_or_else(|| SyntaxError::new("Missing literal token", self.syntax.text_range()))?;
+        Ok((token, literal_kind!(token)))
     }
 }
 
@@ -285,16 +293,19 @@ impl<'t> ast::BlockExpr<'t> {
     /// const FOO: () = { stand_alone };
     /// ```
     pub fn is_standalone(self) -> bool {
-        standalone_block!(&self.syntax)
+        standalone_block(
+            &self.syntax,
+            self.syntax.parent(),
+            |node| node.kind(),
+            |node| node.children(),
+        )
     }
 }
 
 impl<'t> ast::RecordExprField<'t> {
-    pub fn parent_record_lit(self) -> ast::RecordExpr<'t> {
-        self.syntax
-            .ancestors()
-            .find_map(ast::RecordExpr::cast)
-            .expect("a RecordExprField is always nested in a RecordExpr")
+    /// Returns the expected ancestor kind if the field is detached from its record.
+    pub fn parent_record_lit(self) -> Result<ast::RecordExpr<'t>, SyntaxKind> {
+        self.syntax.ancestors().find_map(ast::RecordExpr::cast).ok_or(RECORD_EXPR)
     }
 }
 

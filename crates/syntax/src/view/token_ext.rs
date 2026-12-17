@@ -21,8 +21,8 @@ use crate::ast::{
     AttrKind,
     token_ext::{
         any_string_methods, byte_string_value, c_string_value, character_contents, comment_contents,
-        decoded_value, from_utf8, marked_comment_contents, split_integer, split_number, string_ranges,
-        string_value,
+        from_utf8, marked_comment_contents, split_integer, split_number, string_contents,
+        string_ranges, string_value,
     },
 };
 
@@ -137,7 +137,9 @@ impl<'t> IsString<'t> for ast::String<'t> {
 }
 
 impl<'t> ast::String<'t> {
-    decoded_value!(string_value, Cow<'t, str>);
+    pub fn value(self) -> Result<Cow<'t, str>, EscapeError> {
+        string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 impl<'t> IsString<'t> for ast::ByteString<'t> {
@@ -150,7 +152,9 @@ impl<'t> IsString<'t> for ast::ByteString<'t> {
 }
 
 impl<'t> ast::ByteString<'t> {
-    decoded_value!(byte_string_value, Cow<'t, [u8]>);
+    pub fn value(self) -> Result<Cow<'t, [u8]>, EscapeError> {
+        byte_string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 impl<'t> IsString<'t> for ast::CString<'t> {
@@ -163,7 +167,9 @@ impl<'t> IsString<'t> for ast::CString<'t> {
 }
 
 impl<'t> ast::CString<'t> {
-    decoded_value!(c_string_value, Cow<'t, [u8]>);
+    pub fn value(self) -> Result<Cow<'t, [u8]>, EscapeError> {
+        c_string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 impl<'t> ast::IntNumber<'t> {

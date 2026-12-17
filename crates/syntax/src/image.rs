@@ -34,7 +34,8 @@ use crate::{
 /// 4: under `#![blaze::error_unions]`, a generic argument that starts with a name goes on to
 /// an error union (`Result<(), A | B>`), which was a syntax error.
 /// 5: verification qualifiers and ghost bindings, with optional verification blocks.
-pub const TREE_VERSION: u32 = 5;
+/// 6: lowercase `type` in type position forms a path type.
+pub const TREE_VERSION: u32 = 6;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"bzp1");
 const HEAD: usize = 12;
@@ -46,44 +47,64 @@ const ERROR: usize = 4;
 /// which is where in `out` it is. The record keeps the syntax extensions the parse was made
 /// under beside the file's edition, and [`read`] takes a record only under the extensions
 /// it was made under, so one made under an extension never reads back as one made under
-/// another set or none.
-pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
-    pad(out);
-    let start = out.len();
-    let header_end = start.checked_add(HEAD * 4).expect("parse header exceeds address space");
+/// another set or none. An error leaves the previous contents of `out` intact.
+pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Result<Range<usize>, ImageError> {
+    let original = out.len();
+    let result = append(parse, out);
+    if result.is_err() {
+        out.truncate(original);
+    }
+    result
+}
+
+fn append(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Result<Range<usize>, ImageError> {
+    let start = aligned_end(out.len())
+        .ok_or(ImageError { at: out.len(), what: "parse padding exceeds address space" })?;
+    let wrong = |what| ImageError { at: start, what };
+    let size = |n: usize| match u32::try_from(n) {
+        Ok(word) => Ok(word),
+        Err(_) => Err(wrong("parse record exceeds u32")),
+    };
+    let header_end = start.checked_add(HEAD * 4).ok_or(wrong("parse header overflow"))?;
+    if out.try_reserve(header_end - out.len()).is_err() {
+        return Err(wrong("cannot reserve parse header"));
+    }
     out.resize(header_end, 0);
     let mut head = [0u32; HEAD];
     let errors = parse.errors.as_deref().unwrap_or(&[]);
-    // alloc: the errors' messages, once per parse stored
-    let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
-    head[5] = offset(out, start);
+    head[5] = size(out.len() - start)?;
+    let rows = errors.len().checked_mul(ERROR * 4).ok_or(wrong("parse error rows overflow"))?;
+    head[6] = head[5].checked_add(size(rows)?).ok_or(wrong("parse error rows exceed u32"))?;
+    out.try_reserve(rows).map_err(|_| wrong("cannot reserve parse error rows"))?;
     let mut message = 0u32;
-    for (error, text) in errors.iter().zip(&messages) {
+    for error in errors {
         let range = error.range();
-        let len = to_u32(text.len());
+        let len = size(error.message().len())?;
         for word in [range.start().into(), range.end().into(), message, len] {
             out.extend_from_slice(&u32::to_le_bytes(word));
         }
-        message = message.checked_add(len).expect("parse error messages must fit in a record");
+        message = message.checked_add(len).ok_or(wrong("parse error messages exceed u32"))?;
     }
-    head[6] = offset(out, start);
     head[7] = message;
-    for text in &messages {
-        out.extend_from_slice(text.as_bytes());
+    head[6].checked_add(message).ok_or(wrong("parse diagnostics exceed u32"))?;
+    let bytes = usize::try_from(message).map_err(|_| wrong("parse messages exceed address space"))?;
+    out.try_reserve(bytes).map_err(|_| wrong("cannot reserve parse error messages"))?;
+    for error in errors {
+        out.extend_from_slice(error.message().as_bytes());
     }
-    let tree = parse.tree.as_ref().expect("a parse holds its tree").flat().write_image(out);
-    pad(out);
+    let tree = parse.tree.as_ref().ok_or(wrong("missing parse tree"))?.flat().write_image(out)?;
     head[0] = MAGIC;
-    head[1] = offset(out, start);
+    head[1] = size(out.len() - start)?;
     head[2] = TREE_VERSION;
     head[3] = kind_word(parse.edition, parse.outline, parse.extensions, parse.verification);
-    head[4] = to_u32(errors.len());
-    head[8] = to_u32(tree.start - start);
-    head[9] = to_u32(tree.len());
-    for (slot, word) in out[start..header_end].chunks_exact_mut(4).zip(head) {
+    head[4] = size(errors.len())?;
+    head[8] = size(tree.start - start)?;
+    head[9] = size(tree.len())?;
+    let header = out.get_mut(start..header_end).ok_or(wrong("missing parse header"))?;
+    for (slot, word) in header.chunks_exact_mut(4).zip(head) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
-    start..out.len()
+    Ok(start..out.len())
 }
 
 /// Keep the outline encoding. Old full parses recorded no edition and cannot be reused.
@@ -341,19 +362,6 @@ fn aligned_end(len: usize) -> Option<usize> {
     len.checked_add(7).map(|end| end & !7)
 }
 
-fn pad(out: &mut Vec<u8>) {
-    let end = aligned_end(out.len()).expect("parse padding exceeds address space");
-    out.resize(end, 0);
-}
-
-fn to_u32(n: usize) -> u32 {
-    u32::try_from(n).expect("a parse record of under 4 GiB")
-}
-
-fn offset(out: &[u8], start: usize) -> u32 {
-    to_u32(out.len() - start)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -404,8 +412,18 @@ mod tests {
 
     fn stored(parse: &Parse<SourceFile>) -> (Bytes, usize) {
         let mut out = vec![0; 8];
-        let at = write(parse, &mut out).start;
+        let at = write(parse, &mut out).unwrap().start;
         (Bytes::from(Arc::<[u8]>::from(out)), at)
+    }
+
+    #[test]
+    fn failed_write_preserves_the_unaligned_prefix() {
+        let mut parse = SourceFile::parse("fn", Edition::CURRENT);
+        parse.tree = None;
+        let mut out = vec![1, 2, 3];
+        let error = write(&parse, &mut out).unwrap_err();
+        assert_eq!((error.at, error.what), (8, "missing parse tree"));
+        assert_eq!(out.as_slice(), &[1, 2, 3]);
     }
 
     /// Every file of the parser's test data, parsed in full and as an outline with some bodies
@@ -481,7 +499,7 @@ mod tests {
         use crate::{SyntaxKind, SyntaxTreeBuilder, TextRange, TextSize, Tree, VerificationEnabled};
 
         let text = Text::from("{}");
-        let len = TextSize::of(text.as_str());
+        let len = TextSize::of(text.as_str()).unwrap();
         let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), TextRange::up_to(len));
         builder.start_node(SyntaxKind::SOURCE_FILE);
         builder.lazy(SyntaxKind::BLOCK_EXPR, len);

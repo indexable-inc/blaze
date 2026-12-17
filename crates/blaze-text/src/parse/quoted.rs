@@ -125,11 +125,16 @@ using alloc: Alloc<'_>
                 if hex.is_empty() || hex.len() > 6 {
                     return Err(bad(i));
                 }
-                let (code, rest) = parse_int::<u32>(hex, IntSyntax::HEX).map_err(|_| bad(i))?;
-                let c = match rest.is_empty() {
-                    true => char::from_u32(code).ok_or_else(|| bad(i))?,
-                    false => return Err(bad(i)),
-                };
+                let (code, rest) = parse_int::<u32>(hex, IntSyntax::HEX).map_err(|error| {
+                    ParseIn::Invalid(error.after(i + 3))
+                })?;
+                if !rest.is_empty() {
+                    return Err(ParseIn::Invalid(ParseError {
+                        at: i + 3 + (hex.len() - rest.len()),
+                        expected: "a hexadecimal digit",
+                    }));
+                }
+                let c = char::from_u32(code).ok_or_else(|| bad(i))?;
                 out.try_push(c).map_err(ParseIn::Refused)?;
                 i = body.len() - tail.len();
             }

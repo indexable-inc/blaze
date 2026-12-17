@@ -171,7 +171,7 @@ fn tree(seed: u64) -> Arc<FlatTree> {
         }
     }
     let source = Text::from(text);
-    let mut builder = FlatTreeBuilder::sourced(source.clone());
+    let mut builder = FlatTreeBuilder::sourced(source.clone()).unwrap();
     builder.expand_with(expand, 0);
     builder.start_node(ROOT);
     let mut lazy = || rng.below(3) == 0;

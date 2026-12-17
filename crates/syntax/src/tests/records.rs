@@ -230,7 +230,7 @@ fn an_edit_that_makes_a_block_a_record_is_the_whole_parse() {
     assert_eq!(pathless(&edited, SyntaxKind::RECORD_EXPR), 1);
     // And back: the `,` deleted.
     let comma = TextSize::from(after.find(", }").unwrap() as u32);
-    let back = on(after).reparse_onto(TextRange::at(comma, TextSize::of(',')), before, Edition::CURRENT);
+    let back = on(after).reparse_onto(TextRange::checked_at(comma, TextSize::of(',').unwrap()).unwrap(), before, Edition::CURRENT);
     assert_eq!(tree(&back), tree(&on(before)));
     assert_eq!(pathless(&back, SyntaxKind::RECORD_EXPR), 0);
     // An edit past the tokens that decide leaves a record value a record value.

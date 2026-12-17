@@ -1275,13 +1275,13 @@ mod tests {
                         );
                     } else {
                         if was_joint {
-                            expected.was_joint();
+                            assert_eq!(expected.was_joint(), Ok(()));
                         }
                         expected.push(kind, edition);
                         if kind != FLOAT_NUMBER {
                             was_joint = true;
                         } else if !text.ends_with('.') {
-                            expected.was_joint();
+                            assert_eq!(expected.was_joint(), Ok(()));
                         } else {
                             was_joint = false;
                         }

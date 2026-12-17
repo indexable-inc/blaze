@@ -20,6 +20,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use crate::bits::BitWorklist;
+use crate::guarded;
 use crate::flow::{
     BorrowKind, Flow, Loan, Local, Operand, Origin, Place, Proj, Stmt, StmtKind, Value,
 };
@@ -225,6 +226,8 @@ impl FlowSafetyProof {
 /// Failure from the untrusted witness emitter.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EmitWitnessError {
+    /// A packed matrix failed validation during subset closure.
+    Matrix(crate::Bound),
     /// The flow has a move, borrow, or linear safety violation.
     UnsafeFlow,
     /// A fixed-point loop exhausted its deterministic work bound.
@@ -236,6 +239,7 @@ pub enum EmitWitnessError {
 impl fmt::Display for EmitWitnessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Matrix(cause) => write!(f, "subset closure: {cause:?}"),
             Self::UnsafeFlow => f.write_str("flow failed move, borrow, or linear safety check"),
             Self::BoundExceeded { what, limit } => write!(f, "{what} exceeded bound of {limit}"),
             Self::EmptyFlow => f.write_str("flow has no statements or blocks"),
@@ -1323,19 +1327,16 @@ fn union_slice(dst: &mut [u64], src: &[u64]) -> bool {
     changed
 }
 
-// Guard each column as it is allocated, then guard the complete witness during verification
-// and in callers. No error or early exit has to reconstruct which buffers are live.
-fn guarded<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
-) -> LinearGuard<T, impl FnOnce(T) + 'a>
-using alloc: Alloc<'a> {
-    LinearGuard::new(value, move |value| value.drop_with(alloc))
-}
-
 #[derive(Debug)]
 enum CandidateError {
     Emit(EmitWitnessError),
     Overwrite { point: u32, local: u32 },
+}
+
+impl From<crate::Bound> for CandidateError {
+    fn from(cause: crate::Bound) -> Self {
+        Self::Emit(EmitWitnessError::Matrix(cause))
+    }
 }
 
 fn build_candidate_witness<'a, F: Allocator>(
@@ -1814,21 +1815,21 @@ using alloc: Alloc<'a> {
             }
             let mut squared = None;
             if s_subs.len() >= min_subset_edges && (2..=256).contains(&num_origins) {
-                let mut adjacency_data = scratch_words(bit_matrix_words(num_origins, num_origins), alloc);
-                let mut adjacency = BitMatrixMut::new(num_origins, num_origins, &mut adjacency_data);
+                let mut adjacency_data = guarded(scratch_words(bit_matrix_words(num_origins, num_origins))?);
+                let mut adjacency = BitMatrixMut::new(num_origins, num_origins, &mut adjacency_data)?;
                 for &(from, into) in s_subs {
                     if from.index() < num_origins && into.index() < num_origins {
-                        adjacency.set(into.index(), from.index());
+                        adjacency.set(into.index(), from.index())?;
                     }
                 }
-                let (closure, stats) = reflexive_transitive_closure(adjacency.as_view(), alloc);
+                let (closure, stats) = reflexive_transitive_closure(adjacency.as_view())?;
+                let closure = guarded(closure);
                 debug_assert!(stats.squaring_steps > 0);
-                squared = Some(apply_closure_to_rows(
-                    BitMatrixView::new(num_origins, num_origins, &closure),
+                squared = Some(guarded(apply_closure_to_rows(
+                    BitMatrixView::new(num_origins, num_origins, &closure)?,
                     &post_ol,
                     lw_loan,
-                    alloc,
-                ));
+                )?));
                 subset_closures = subset_closures.saturating_add(1);
             } else if !s_subs.is_empty() {
                 sub_next.clear();
@@ -1885,7 +1886,7 @@ using alloc: Alloc<'a> {
                 }
             }
 
-            let closed = squared.as_deref().unwrap_or(post_ol.as_slice());
+            let closed = squared.as_ref().map(|rows| rows.as_slice()).unwrap_or(post_ol.as_slice());
             flow.for_each_succ(s, |q| {
                 let qi = q.index();
                 cur_gen = cur_gen.wrapping_add(1);

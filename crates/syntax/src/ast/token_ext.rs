@@ -300,23 +300,16 @@ impl IsString for ast::String {
     }
 }
 
-// Handles borrow their text from &self, views borrow it from the tree.
-macro_rules! decoded_value {
-    ($decode:ident, $value:ty $(, $borrow:tt)?) => {
-        pub fn value($($borrow)? self) -> Result<$value, EscapeError> {
-            let text = self.text();
-            let range = self.text_range_between_quotes().ok_or(EscapeError::LoneSlash)?;
-            let contents = range.checked_sub(self.syntax.text_range().start())
-                .and_then(|relative| relative.checked_slice(text))
-                .ok_or(EscapeError::LoneSlash)?;
-            $decode(contents, self.is_raw())
-        }
-    };
+// Decoding only needs token-relative offsets, independent of the tree position.
+pub(crate) fn string_contents(text: &str) -> Result<&str, EscapeError> {
+    let offsets = QuoteOffsets::new(text).ok_or(EscapeError::LoneSlash)?;
+    offsets.contents.checked_slice(text).ok_or(EscapeError::LoneSlash)
 }
-pub(crate) use decoded_value;
 
 impl ast::String {
-    decoded_value!(string_value, Cow<'_, str>, &);
+    pub fn value(&self) -> Result<Cow<'_, str>, EscapeError> {
+        string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 pub(crate) fn string_value(text: &str, raw: bool) -> Result<Cow<'_, str>, EscapeError> {
@@ -364,7 +357,9 @@ impl IsString for ast::ByteString {
 }
 
 impl ast::ByteString {
-    decoded_value!(byte_string_value, Cow<'_, [u8]>, &);
+    pub fn value(&self) -> Result<Cow<'_, [u8]>, EscapeError> {
+        byte_string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 pub(crate) fn byte_string_value(text: &str, raw: bool) -> Result<Cow<'_, [u8]>, EscapeError> {
@@ -414,7 +409,9 @@ impl IsString for ast::CString {
 }
 
 impl ast::CString {
-    decoded_value!(c_string_value, Cow<'_, [u8]>, &);
+    pub fn value(&self) -> Result<Cow<'_, [u8]>, EscapeError> {
+        c_string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 pub(crate) fn split_integer(text: &str) -> (&str, &str, &str) {

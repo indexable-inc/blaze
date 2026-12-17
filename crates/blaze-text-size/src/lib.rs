@@ -37,11 +37,10 @@ impl TextSize {
         TextSize { raw }
     }
 
-    /// The length of `text` in bytes. Panics past `u32::MAX`, as no source file blaze reads is
-    /// that long.
+    /// The length of `text` in bytes, or a conversion error past `u32::MAX`.
     #[inline]
-    pub fn of<T: TextLen>(text: T) -> TextSize {
-        text.text_len()
+    pub fn of<T: TextLen>(text: T) -> Result<TextSize, TryFromIntError> {
+        Self::try_from(text.text_len())
     }
 
     #[inline]
@@ -181,34 +180,30 @@ mod sealed {
 
 /// What has a length in bytes of text, for [`TextSize::of`].
 pub trait TextLen: Copy + sealed::Sealed {
-    fn text_len(self) -> TextSize;
+    fn text_len(self) -> usize;
 }
 
 impl sealed::Sealed for &'_ str {}
 impl TextLen for &'_ str {
     #[inline]
-    fn text_len(self) -> TextSize {
-        match TextSize::try_from(self.len()) {
-            Ok(size) => size,
-            Err(_) => panic!("a text of {} bytes is longer than a `TextSize` holds", self.len()),
-        }
+    fn text_len(self) -> usize {
+        self.len()
     }
 }
 
 impl sealed::Sealed for &'_ String {}
 impl TextLen for &'_ String {
     #[inline]
-    fn text_len(self) -> TextSize {
-        self.as_str().text_len()
+    fn text_len(self) -> usize {
+        self.len()
     }
 }
 
 impl sealed::Sealed for char {}
 impl TextLen for char {
     #[inline]
-    fn text_len(self) -> TextSize {
-        // `len_utf8` is at most 4.
-        TextSize::new(u32::try_from(self.len_utf8()).expect("UTF-8 character length fits in u32"))
+    fn text_len(self) -> usize {
+        self.len_utf8()
     }
 }
 
@@ -241,16 +236,7 @@ impl TextRange {
         if start.raw <= end.raw { Some(TextRange { start, end }) } else { None }
     }
 
-    /// `offset..offset + len`. Panics if the end exceeds `u32::MAX`.
-    #[inline]
-    pub const fn at(offset: TextSize, len: TextSize) -> TextRange {
-        match Self::checked_at(offset, len) {
-            Some(range) => range,
-            None => panic!("TextRange end exceeds u32::MAX"),
-        }
-    }
-
-    /// Returns `None` if the end exceeds `u32::MAX`.
+    /// `offset..offset + len`. Returns `None` if the end exceeds `u32::MAX`.
     #[inline]
     pub const fn checked_at(offset: TextSize, len: TextSize) -> Option<TextRange> {
         match offset.checked_add(len) {
@@ -502,7 +488,7 @@ mod tests {
         let max = TextSize::new(u32::MAX);
         let one = TextSize::new(1);
         let text = "é🦀";
-        let relative = TextRange::new(TextSize::of('é'), TextSize::of(text));
+        let relative = TextRange::new(TextSize::of('é').unwrap(), TextSize::of(text).unwrap());
         let base = max - relative.end();
         let absolute = relative.checked_add(base).unwrap();
         assert_eq!(absolute.end(), max);

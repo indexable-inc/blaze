@@ -61,6 +61,7 @@
     "H183 static review found no remaining P0 or P1 issues. Composition writes stay inside the already read prefix. No compilation or tests ran.",
     "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found.",
     "H351 Use a matches! guard for the range lookup so a missing interval still returns false. Static review found no production casts targeted by blaze_edition_as_cast or stored allocator vectors. No compilation or tests.",
-    "H351 P2 files under crates/blaze-unicode/src include lib.rs."
+    "H351 P2 files under crates/blaze-unicode/src include lib.rs.",
+    "H391 Static review found no macro_rules helpers, production vectors, ignored fallible results or public panic sites to migrate. Only the test oracles use alloc vectors. This crate has no production dependencies. No source changes, compilation or tests."
   ]
 }

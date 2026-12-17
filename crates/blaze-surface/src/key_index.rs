@@ -32,6 +32,10 @@ blaze_format::record! {
     }
 }
 
+type KeyIndexRootOffsets = crate::RecordOffsets<
+    KeyIndexRoot, { blaze_format::declared::Reflected::<KeyIndexRoot>::COUNT },
+>;
+
 /// Where an item of a key index page is, and the item it is in. The parent is here because a
 /// place cannot give it back: two modules whose files have equal bytes share one `FileItems`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -81,7 +85,7 @@ impl<'a> KeyIndex<'a> {
         let rows = Column::push(&mut out, &self.rows);
         finish_with(out, "KeyIndex", |at| Ok(KeyIndexRoot {
             module: self.module.0,
-            rows: rows.try_slice(at, record_offset!(KeyIndexRoot, rows))?,
+            rows: rows.try_slice(at, const { KeyIndexRootOffsets::field("rows") })?,
         }))
     }
 }

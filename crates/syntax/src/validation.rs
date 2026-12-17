@@ -171,21 +171,14 @@ fn rustc_unescape_error_to_string(err: &EscapeError) -> (&'static str, bool) {
 }
 
 fn validate_literal(literal: ast::Literal<'_>, acc: &mut Vec<SyntaxError>) {
-    use crate::SyntaxKind::{
-        BYTE, BYTE_STRING, CHAR, C_STRING, FALSE_KW, FLOAT_NUMBER, F_STRING, REGEX_STRING,
-        STRING, TRUE_KW,
-    };
-    use crate::ast::expr_ext::{leading_token, literal_kind};
-
     // Public tree builders may supply nodes without the parser's shape guarantees.
-    let Some(token) = leading_token!(literal.syntax()) else {
-        acc.push(SyntaxError::new("Missing literal token", literal.syntax().text_range()));
-        return;
+    let (token, kind) = match literal.literal_details() {
+        Ok(details) => details,
+        Err(error) => {
+            acc.push(error);
+            return;
+        }
     };
-    let kind = literal_kind!(token, {
-        acc.push(SyntaxError::new("Invalid literal token", token.text_range()));
-        return;
-    });
     let mode = match kind {
         LiteralKind::String(s) if s.is_raw() => Mode::RawStr,
         LiteralKind::ByteString(s) if s.is_raw() => Mode::RawByteStr,

@@ -197,12 +197,14 @@ fn prefix_start(text: &str, floor: usize, at: usize) -> usize {
 impl LexedStr<'_> {
     /// Collect half-open UTF-8 byte ranges of balanced outermost bodies, including
     /// both braces, without constructing a token stream. Uses the current edition.
-    pub fn scan_top_level_body_spans(text: &str) -> Vec<Range<u32>> {
+    #[cfg(test)]
+    fn scan_top_level_body_spans(text: &str) -> Vec<Range<u32>> {
         Self::scan_top_level_body_spans_for(Edition::CURRENT, text)
     }
 
     /// Collect outermost body ranges using the source edition's literal syntax.
-    pub fn scan_top_level_body_spans_for(edition: Edition, text: &str) -> Vec<Range<u32>> {
+    #[cfg(test)]
+    fn scan_top_level_body_spans_for(edition: Edition, text: &str) -> Vec<Range<u32>> {
         let mut spans = Vec::new();
         Self::for_each_top_level_body_span_for(edition, text, |span| spans.push(span));
         spans

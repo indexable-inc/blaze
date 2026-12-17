@@ -59,9 +59,8 @@ impl<N: AstNode> AstPtr<N> {
         AstPtr { raw: SyntaxNodePtr::new(node.syntax()), _ty: PhantomData }
     }
 
-    pub fn to_node(&self, root: &SyntaxNode) -> N {
-        let syntax_node = self.raw.to_node(root);
-        N::cast(syntax_node).unwrap()
+    pub fn try_to_node(&self, root: &SyntaxNode) -> Option<N> {
+        N::cast(self.raw.try_to_node(root)?)
     }
 
     pub fn syntax_node_ptr(&self) -> SyntaxNodePtr {
@@ -122,7 +121,10 @@ fn test_local_syntax_ptr() {
 
     let file = SourceFile::parse("struct Foo { f: u32, }", parser::Edition::CURRENT).ok().unwrap();
     let field = file.syntax().descendants().find_map(ast::RecordField::cast).unwrap();
-    let ptr = SyntaxNodePtr::new(field.syntax());
+    let typed = AstPtr::new(&field);
+    assert_eq!(typed.try_to_node(file.syntax()).as_ref(), Some(&field));
+    assert!(typed.try_to_node(field.syntax()).is_none());
+    let ptr = typed.syntax_node_ptr();
     let field_syntax = ptr.to_node(file.syntax());
     assert_eq!(field.syntax(), &field_syntax);
 }

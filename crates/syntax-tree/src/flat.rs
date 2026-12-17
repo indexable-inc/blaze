@@ -356,7 +356,7 @@ struct Buffers {
     splicing: Splicing,
 }
 
-/// Where [`FlatTree::splice_all`] works out an edit.
+/// Where [`FlatTree::try_splice_all`] works out an edit.
 #[derive(Debug)]
 struct Splicing {
     /// The splices, placed.
@@ -420,14 +420,20 @@ impl Buffers {
         self.splicing.placed.clear();
         self.splicing.ancestors.clear();
         self.splicing.patches.clear();
-        // A thread that is ending: they are freed.
-        let _ = BUFFERS.try_with(|shelf| {
+        match BUFFERS.try_with(|shelf| {
             let held = shelf.take();
-            shelf.set(match held.packer.words.capacity() > self.packer.words.capacity() {
-                true => held,
-                false => self,
-            });
-        });
+            if held.packer.words.capacity() > self.packer.words.capacity() {
+                shelf.set(held);
+                self
+            } else {
+                shelf.set(self);
+                held
+            }
+        }) {
+            Ok(smaller) => drop(smaller),
+            // During TLS teardown the shelf is gone. Dropping the closure frees its buffers.
+            Err(_) => (),
+        }
     }
 }
 
@@ -463,9 +469,7 @@ struct Part {
 impl Part {
     /// This part with its text at `to` in `source` instead of at `from`.
     fn moved(&self, source: &Text, from: u32, to: u32) -> Part {
-        let moved = |range: TextRange| {
-            TextRange::at((u32::from(range.start()) - from + to).into(), range.len())
-        };
+        let moved = |range: TextRange| range - TextSize::new(from) + TextSize::new(to);
         Part {
             // clone: a parsed part kept across an edit, copied to move its marks, once per edit
             tree: Arc::new(FlatTree::clone(&self.tree).moved(source.clone(), from, to)),
@@ -745,14 +749,13 @@ fn in_range<T>(table: &[(u32, T)], lo: u32, hi: u32) -> &[(u32, T)] {
 /// `part`, parsed or not, as the part of a lazy node whose text moved from `from` to `to`,
 /// in `source`.
 fn moved_part(part: &OnceLock<Part>, source: &Text, from: u32, to: u32) -> OnceLock<Part> {
-    let moved = OnceLock::new();
-    if let Some(part) = part.get() {
-        let _ = moved.set(part.moved(source, from, to));
+    match part.get() {
+        Some(part) => OnceLock::from(part.moved(source, from, to)),
+        None => OnceLock::new(),
     }
-    moved
 }
 
-/// What [`FlatTree::splice_all`] puts in place of an element.
+/// What [`FlatTree::try_splice_all`] puts in place of an element.
 #[derive(Debug, Clone, Copy)]
 pub enum Splice<'a> {
     /// A node's subtree, by this tree's, whose root is a node of its kind
@@ -762,7 +765,7 @@ pub enum Splice<'a> {
     Token(&'a str),
 }
 
-/// A splice of [`FlatTree::splice_all`], placed: the old elements `lo..hi` it replaces, over
+/// A splice of [`FlatTree::try_splice_all`], placed: the old elements `lo..hi` it replaces, over
 /// `start..end` of the old text, and the `added` elements it puts in their place, from `new_lo`
 /// on, over `new_start..new_end` of the new.
 #[derive(Debug, Clone, Copy)]
@@ -1497,8 +1500,8 @@ impl FlatTree {
     /// stay lazy and those of `with` come along; the parts already parsed of either are kept,
     /// moved to `source` (their text did not change, only where it is). A tree has one
     /// expander, so when both keep lazy nodes they must share its function and `data`.
-    pub fn replace_subtree(&self, at: u32, with: &FlatTree, source: Text) -> FlatTree {
-        self.splice_all(&[(at, Splice::Subtree(with))], source)
+    pub fn replace_subtree(&self, at: u32, with: &FlatTree, source: Text) -> Option<FlatTree> {
+        self.try_splice_all(&[(at, Splice::Subtree(with))], source)
     }
 
     /// The tree with each of `splices` made at once, over `source`, the new whole text: each
@@ -1507,12 +1510,7 @@ impl FlatTree {
     /// is in another's subtree. The tree is the one those replacements made one after another
     /// give, made in one pass: its columns are written into its block as they are made, the
     /// copies around the splices with them, and the words that change after.
-    pub fn splice_all(&self, splices: &[(u32, Splice<'_>)], source: Text) -> FlatTree {
-        self.try_splice_all(splices, source)
-            .expect("invalid splices or the new text is not the old one with the splices given made")
-    }
-
-    /// Like [`Self::splice_all`], returning `None` for invalid edits, incompatible lazy
+    /// Returns `None` for invalid edits, incompatible lazy
     /// expanders, mismatched source bytes or a result outside the packed tree's limits.
     pub fn try_splice_all(&self, splices: &[(u32, Splice<'_>)], source: Text) -> Option<FlatTree> {
         let mut buffers = Buffers::take();
@@ -1715,7 +1713,7 @@ impl FlatTree {
         }
     }
 
-    /// [`Self::splice_all`] of tokens alone (`buffers.splicing.placed`): no element but the tokens
+    /// [`Self::try_splice_all`] of tokens alone (`buffers.splicing.placed`): no element but the tokens
     /// changes, so the tree's columns are copied as they are, and only the tokens' words and
     /// the starts kept after the first are written.
     fn splice_tokens(
@@ -1765,7 +1763,7 @@ impl FlatTree {
         tree
     }
 
-    /// [`Self::splice_all`] with a subtree among `splices` (`buffers.splicing`), of `len`
+    /// [`Self::try_splice_all`] with a subtree among `splices` (`buffers.splicing`), of `len`
     /// elements: the copies between the splices and the splices' own columns are written into
     /// the block one after another, numbered as they are made; the tables are merged in
     /// order; the ancestors' words, and those of the leaves under them after a splice, are
@@ -1983,8 +1981,8 @@ impl FlatTree {
     /// is as it was around it. No element but the token changes, so only its length and the
     /// starts kept after it are written: every lazy node stays lazy and every part already
     /// parsed is kept, those after the token moved to `source`.
-    pub fn replace_token(&self, at: u32, text: &str, source: Text) -> FlatTree {
-        self.splice_all(&[(at, Splice::Token(text))], source)
+    pub fn replace_token(&self, at: u32, text: &str, source: Text) -> Option<FlatTree> {
+        self.try_splice_all(&[(at, Splice::Token(text))], source)
     }
 
     /// The lazy nodes, in preorder.
@@ -2143,9 +2141,10 @@ impl FlatTreeBuilder {
     /// A builder whose tokens are consecutive slices of `source`, which the tree keeps instead
     /// of a copy: `token` checks its text is the next bytes of `source` and moves past them,
     /// and `finish` checks every byte was reached.
-    pub fn sourced(source: Text) -> FlatTreeBuilder {
-        let range = TextRange::up_to(TextSize::of(&*source));
-        FlatTreeBuilder::sourced_range(source, range)
+    /// Returns an error if the source length exceeds the tree's 32-bit offsets.
+    pub fn sourced(source: Text) -> Result<FlatTreeBuilder, core::num::TryFromIntError> {
+        let range = TextRange::up_to(TextSize::of(&*source)?);
+        Ok(FlatTreeBuilder::sourced_range(source, range))
     }
 
     /// A sourced builder ([`Self::sourced`]) of a tree over `range` of `source` only: its first
@@ -2775,7 +2774,7 @@ mod tests {
             true => {
                 let mut text = String::new();
                 text_of(shape, &mut text);
-                FlatTreeBuilder::sourced(text.into())
+                FlatTreeBuilder::sourced(text.into()).unwrap()
             }
             false => FlatTreeBuilder::new(),
         };
@@ -2787,7 +2786,7 @@ mod tests {
     pub(super) fn build_outline(shape: &Shape, expand: Expand) -> Arc<FlatTree> {
         let mut text = String::new();
         text_of(shape, &mut text);
-        let mut builder = FlatTreeBuilder::sourced(text.into());
+        let mut builder = FlatTreeBuilder::sourced(text.into()).unwrap();
         to_flat(shape, &mut builder, true);
         builder.expand_with(expand, DATA);
         Arc::new(builder.finish())
@@ -3077,21 +3076,21 @@ mod tests {
                 (tree.kind(at), tree.end(at), tree.parent(at)),
                 (SyntaxKind(101), at + 100, Some(0))
             );
-            assert_eq!(tree.range(at), TextRange::at((row * 198).into(), 198.into()));
+            assert_eq!(tree.range(at), TextRange::checked_at((row * 198).into(), 198.into()).unwrap());
             assert_eq!(tree.parent(at + 99), Some(at));
-            assert_eq!(tree.range(at + 99), TextRange::at((row * 198 + 196).into(), 2.into()));
+            assert_eq!(tree.range(at + 99), TextRange::checked_at((row * 198 + 196).into(), 2.into()).unwrap());
         }
         let last = tree.len() - 1;
-        assert_eq!(tree.range(last), TextRange::at((ROWS * 198).into(), (5u32 << 20).into()));
+        assert_eq!(tree.range(last), TextRange::checked_at((ROWS * 198).into(), (5u32 << 20).into()).unwrap());
         assert_eq!(tree.token_text(last), long);
-        assert_eq!(tree.range(0).end(), TextSize::of(tree.text()));
+        assert_eq!(tree.range(0).end(), TextSize::of(tree.text()).unwrap());
         let root = SyntaxNode::new_flat_root(Arc::new(tree));
-        let found = root.covering_element(TextRange::at((12_345 * 198 + 3).into(), 1.into()));
-        assert_eq!(found.text_range(), TextRange::at((12_345 * 198 + 2).into(), 2.into()));
+        let found = root.covering_element(TextRange::checked_at((12_345 * 198 + 3).into(), 1.into()).unwrap());
+        assert_eq!(found.text_range(), TextRange::checked_at((12_345 * 198 + 2).into(), 2.into()).unwrap());
         let row = found.parent().unwrap();
-        assert_eq!(row.text_range(), TextRange::at((12_345 * 198).into(), 198.into()));
+        assert_eq!(row.text_range(), TextRange::checked_at((12_345 * 198).into(), 198.into()).unwrap());
         assert_eq!(row.index(), 12_345);
-        let in_long = TextRange::at((ROWS * 198 + 1_000_000).into(), 5.into());
+        let in_long = TextRange::checked_at((ROWS * 198 + 1_000_000).into(), 5.into()).unwrap();
         assert_eq!(root.covering_element(in_long).kind(), SyntaxKind(2));
         let alone = row.clone_subtree();
         assert_eq!(alone.text_range(), TextRange::up_to(198.into()));
@@ -3214,13 +3213,13 @@ mod tests {
         let mut text = String::new();
         text_of(&shape, &mut text);
         let source = Text::from(text);
-        let mut builder = FlatTreeBuilder::sourced(source.clone());
+        let mut builder = FlatTreeBuilder::sourced(source.clone()).unwrap();
         to_flat(&shape, &mut builder, true);
         builder.expand_with(expand, DATA);
         let tree = Arc::new(builder.finish());
         assert!(tree.source().ptr_eq(&source));
         let at = tree.lazies().next().unwrap();
-        let mut builder = FlatTreeBuilder::sourced(source.clone());
+        let mut builder = FlatTreeBuilder::sourced(source.clone()).unwrap();
         to_flat(&shape, &mut builder, false);
         let full = builder.finish();
         assert!(full.source().ptr_eq(&source));
@@ -3232,7 +3231,7 @@ mod tests {
         let token = body.last_token().unwrap();
         assert!(!body.is_lazy());
         assert_eq!(token.text(), " }");
-        assert_eq!(token.text_range().end(), TextSize::of(&*source));
+        assert_eq!(token.text_range().end(), TextSize::of(&*source).unwrap());
         assert_eq!(token.parent(), Some(body));
         let (of, n) = token.parent().unwrap().flat().map(|(it, n)| (Arc::clone(it), n)).unwrap();
         assert!(Arc::ptr_eq(&of, &tree) && n == at);
@@ -3242,7 +3241,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is not the source's next bytes")]
     fn a_sourced_builder_takes_only_its_source() {
-        let mut builder = FlatTreeBuilder::sourced("ab".into());
+        let mut builder = FlatTreeBuilder::sourced("ab".into()).unwrap();
         builder.start_node(SyntaxKind(100));
         builder.token(SyntaxKind(1), "b");
     }
@@ -3303,7 +3302,7 @@ mod tests {
             builder.finish_node();
             (builder.finish(), Vec::new())
         }
-        let mut builder = FlatTreeBuilder::sourced("{x}".into());
+        let mut builder = FlatTreeBuilder::sourced("{x}".into()).unwrap();
         builder.start_node(SyntaxKind(100));
         builder.lazy(SyntaxKind(101), 3);
         builder.finish_node();
@@ -3363,7 +3362,7 @@ mod tests {
             let (lo, hi) = (at, tree.end(at));
             let carried =
                 tree.lazies().filter(|&it| (it < lo || it >= hi) && tree.is_parsed(it)).count();
-            let spliced = tree.replace_subtree(at, &build_outline(&with, expand), text.into());
+            let spliced = tree.replace_subtree(at, &build_outline(&with, expand), text.into()).unwrap();
             let built = build_outline(&edited, expand);
             same_arrays(&spliced, &built, seed);
             for it in 0..built.len() {
@@ -3444,7 +3443,7 @@ mod tests {
                 let mut source = String::new();
                 text_of(&edited, &mut source);
                 let parsed: Vec<u32> = tree.lazies().filter(|&it| tree.is_parsed(it)).collect();
-                let new = tree.replace_token(at, &text, source.into());
+                let new = tree.replace_token(at, &text, source.into()).unwrap();
                 let built = match outline {
                     true => build_outline(&edited, expand),
                     false => Arc::new(build_flat(&edited, false)),
@@ -3480,8 +3479,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(debug_assertions), ignore = "the text is compared under debug assertions")]
-    #[should_panic(expected = "is not the old one")]
     fn a_token_is_replaced_only_by_its_text() {
         let shape = Shape::Node(
             SyntaxKind(100),
@@ -3489,8 +3486,8 @@ mod tests {
             None,
         );
         let tree = build_flat(&shape, false);
-        let _ = tree.replace_token(1, "zz", "zzc".into());
-        let _ = tree.replace_token(1, "zz", tree.source().clone());
+        assert!(tree.replace_token(1, "zz", "zzc".into()).is_some());
+        assert!(tree.replace_token(1, "zz", tree.source().clone()).is_none());
     }
 
     #[test]
@@ -3507,7 +3504,7 @@ mod tests {
             let edited = replaced(&shape, row, &with, &mut 0);
             let mut text = String::new();
             text_of(&edited, &mut text);
-            let spliced = tree.replace_subtree(row, &build_flat(&with, false), text.into());
+            let spliced = tree.replace_subtree(row, &build_flat(&with, false), text.into()).unwrap();
             let built = build_flat(&edited, true);
             same_arrays(&spliced, &built, seed);
             assert!((0..built.len()).all(|it| spliced.parent(it) == built.parent(it)));
@@ -3541,7 +3538,7 @@ mod tests {
                 }
             }
             // Each pick past the subtree of the one before, the first maybe the root: always one,
-            // as `splice_all` refuses none.
+            // as `try_splice_all` refuses none.
             let (mut picks, mut next) = (Vec::new(), (rng.below(3) as u32).min(tree.len() - 1));
             while next < tree.len() && picks.len() < 6 {
                 picks.push(next);
@@ -3584,7 +3581,7 @@ mod tests {
             }
             let mut text = String::new();
             text_of(&edited, &mut text);
-            let at_once = tree.splice_all(&splices, text.into());
+            let at_once = tree.try_splice_all(&splices, text.into()).unwrap();
             let built = match outline {
                 true => build_outline(&edited, expand),
                 false => Arc::new(build_flat(&edited, false)),
@@ -3609,8 +3606,8 @@ mod tests {
                 let mut text = String::new();
                 text_of(&step, &mut text);
                 stepped = Arc::new(match splice {
-                    Splice::Subtree(with) => stepped.replace_subtree(at, with, text.into()),
-                    Splice::Token(with) => stepped.replace_token(at, with, text.into()),
+                    Splice::Subtree(with) => stepped.replace_subtree(at, with, text.into()).unwrap(),
+                    Splice::Token(with) => stepped.replace_token(at, with, text.into()).unwrap(),
                 });
             }
             same_arrays(&at_once, &stepped, seed);
@@ -3838,7 +3835,7 @@ mod tests {
             let mut edited = replaced(&shape, at, &with, &mut 0);
             let mut text = String::new();
             text_of(&edited, &mut text);
-            let mut spliced = tree.replace_subtree(at, &with_tree, text.into());
+            let mut spliced = tree.replace_subtree(at, &with_tree, text.into()).unwrap();
             let ancestors = ancestors_in(&tree, at);
             let (lo, hi) = (at, tree.end(at));
             for &it in tree.kept.elements.iter() {
@@ -3874,7 +3871,7 @@ mod tests {
                 let mut source = String::new();
                 text_of(&edited, &mut source);
                 let ancestors = ancestors_in(&spliced, at);
-                let new = spliced.replace_token(at, &text, source.into());
+                let new = spliced.replace_token(at, &text, source.into()).unwrap();
                 for &it in spliced.kept.elements.iter() {
                     let carried = !ancestors.contains(&it);
                     assert_eq!(made(&new, it), carried, "seed {seed}, step {step}, element {it}");
@@ -3937,7 +3934,7 @@ mod tests {
                 &text[..usize::from(range.start())],
                 &text[usize::from(range.end())..]
             );
-            copy = copy.replace_subtree(it, &empty.finish(), text.into());
+            copy = copy.replace_subtree(it, &empty.finish(), text.into()).unwrap();
         }
         copy
     }
@@ -4073,7 +4070,7 @@ mod tests {
             text_of(&shape, &mut text);
             let source = Text::from(text.as_str());
             let build = || {
-                let mut builder = FlatTreeBuilder::sourced(source.clone());
+                let mut builder = FlatTreeBuilder::sourced(source.clone()).unwrap();
                 to_flat(&shape, &mut builder, false);
                 builder.finish()
             };
@@ -4092,17 +4089,17 @@ mod tests {
             );
             same_arrays(&again, &copy, seed);
 
-            let spliced = tree.replace_subtree(at, &copy, source.clone());
+            let spliced = tree.replace_subtree(at, &copy, source.clone()).unwrap();
             let (again, used) =
-                blaze_alloc_count::measure(|| tree.replace_subtree(at, &copy, source.clone()));
+                blaze_alloc_count::measure(|| tree.replace_subtree(at, &copy, source.clone()).unwrap());
             assert_eq!(used.allocations, 0, "seed {seed}: a warm splice, {} bytes", used.bytes);
             same_arrays(&again, &spliced, seed);
             same_arrays(&again, &tree, seed);
 
             if let Some(token) = (0..tree.len()).find(|&it| tree.is_token(it)) {
-                let replaced = tree.replace_token(token, tree.token_text(token), source.clone());
+                let replaced = tree.replace_token(token, tree.token_text(token), source.clone()).unwrap();
                 let (again, used) = blaze_alloc_count::measure(|| {
-                    tree.replace_token(token, tree.token_text(token), source.clone())
+                    tree.replace_token(token, tree.token_text(token), source.clone()).unwrap()
                 });
                 assert_eq!(used.allocations, 0, "seed {seed}: a warm token, {} bytes", used.bytes);
                 same_arrays(&again, &replaced, seed);

@@ -144,37 +144,12 @@ pub(crate) fn table(upper: bool) -> &'static [u8; 16] {
     }
 }
 
-/// The value as a `u64`: itself for `u64`, a widening for the rest (`blaze_int` has no
-/// widening of a type to itself).
-trait To64: Copy {
-    fn to64(self) -> u64;
-}
-
-macro_rules! to64 {
-    ($($t:ident)*) => {$(
-        impl To64 for $t {
-            #[inline(always)]
-            fn to64(self) -> u64 {
-                self.widen_to::<u64>()
-            }
-        }
-    )*};
-}
-
-to64!(u8 u16 u32 usize);
-
-impl To64 for u64 {
-    #[inline(always)]
-    fn to64(self) -> u64 {
-        self
-    }
-}
-
-macro_rules! small_unsigned {
-    ($($t:ident)*) => {$(
-        impl sealed::Sealed for $t {}
-        impl Integer for $t {
-            const BITS: u32 = $t::BITS;
+// Each signed integer uses its unsigned partner's widening for the decimal path.
+macro_rules! small_integers {
+    ($($u:ident, $t:ident, $widen:path;)*) => {$(
+        impl sealed::Sealed for $u {}
+        impl Integer for $u {
+            const BITS: u32 = $u::BITS;
             #[inline(always)]
             fn negative(self) -> bool {
                 false
@@ -189,14 +164,10 @@ macro_rules! small_unsigned {
             }
             #[inline(always)]
             fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {
-                u64_into_planted(self.to64(), out, plant);
+                u64_into_planted($widen(self), out, plant);
             }
         }
-    )*};
-}
 
-macro_rules! small_signed {
-    ($($t:ident => $u:ident),*) => {$(
         impl sealed::Sealed for $t {}
         impl Integer for $t {
             const BITS: u32 = $t::BITS;
@@ -214,14 +185,19 @@ macro_rules! small_signed {
             }
             #[inline(always)]
             fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {
-                u64_into_planted(self.unsigned_abs().to64(), out, plant);
+                u64_into_planted($widen(self.unsigned_abs()), out, plant);
             }
         }
     )*};
 }
 
-small_unsigned!(u8 u16 u32 u64 usize);
-small_signed!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, isize => usize);
+small_integers! {
+    u8, i8, u64::from;
+    u16, i16, u64::from;
+    u32, i32, u64::from;
+    u64, i64, u64::from;
+    usize, isize, blaze_int::Cast::<usize, u64>::widen;
+}
 
 impl sealed::Sealed for u128 {}
 impl Integer for u128 {

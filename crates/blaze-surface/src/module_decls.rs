@@ -304,6 +304,10 @@ blaze_format::record! {
     }
 }
 
+type ModuleDeclsRootOffsets = crate::RecordOffsets<
+    ModuleDeclsRoot, { blaze_format::declared::Reflected::<ModuleDeclsRoot>::COUNT },
+>;
+
 const TABLE: &str = "ModuleDecls";
 
 /// No text: what a row holds where its value has none, so two builders write equal bytes.
@@ -471,16 +475,16 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
             krate: info.krate.0,
             parent: key_word(info.parent),
             name,
-            items: items.try_slice(at, record_offset!(ModuleDeclsRoot, items))?,
-            mods: mods.try_slice(at, record_offset!(ModuleDeclsRoot, mods))?,
-            uses: uses.try_slice(at, record_offset!(ModuleDeclsRoot, uses))?,
-            externs: externs.try_slice(at, record_offset!(ModuleDeclsRoot, externs))?,
-            rules: rules.try_slice(at, record_offset!(ModuleDeclsRoot, rules))?,
-            calls: calls.try_slice(at, record_offset!(ModuleDeclsRoot, calls))?,
-            paths: path_rows.try_slice(at, record_offset!(ModuleDeclsRoot, paths))?,
-            segments: segments.try_slice(at, record_offset!(ModuleDeclsRoot, segments))?,
-            macro_use_names: macro_use_names.try_slice(at, record_offset!(ModuleDeclsRoot, macro_use_names))?,
-            strings: text.try_slice(at, record_offset!(ModuleDeclsRoot, strings))?,
+            items: items.try_slice(at, const { ModuleDeclsRootOffsets::field("items") })?,
+            mods: mods.try_slice(at, const { ModuleDeclsRootOffsets::field("mods") })?,
+            uses: uses.try_slice(at, const { ModuleDeclsRootOffsets::field("uses") })?,
+            externs: externs.try_slice(at, const { ModuleDeclsRootOffsets::field("externs") })?,
+            rules: rules.try_slice(at, const { ModuleDeclsRootOffsets::field("rules") })?,
+            calls: calls.try_slice(at, const { ModuleDeclsRootOffsets::field("calls") })?,
+            paths: path_rows.try_slice(at, const { ModuleDeclsRootOffsets::field("paths") })?,
+            segments: segments.try_slice(at, const { ModuleDeclsRootOffsets::field("segments") })?,
+            macro_use_names: macro_use_names.try_slice(at, const { ModuleDeclsRootOffsets::field("macro_use_names") })?,
+            strings: text.try_slice(at, const { ModuleDeclsRootOffsets::field("strings") })?,
             has_name: info.name.is_some(),
             no_implicit_prelude: info.no_implicit_prelude,
             pad: 0,

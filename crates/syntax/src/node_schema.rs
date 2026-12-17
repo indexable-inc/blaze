@@ -299,6 +299,7 @@ macro_rules! syntax_nodes {
             children spec_clauses: SpecClause;
             token semicolon_token: [;];
             token async_token: [async];
+            token comptime_token: [comptime];
             token const_token: [const];
             token default_token: [default];
             token fn_token: [fn];
@@ -313,6 +314,7 @@ macro_rules! syntax_nodes {
             child param_list: ParamList;
             child ret_type: RetType;
             token async_token: [async];
+            token comptime_token: [comptime];
             token const_token: [const];
             token fn_token: [fn];
             token unsafe_token: [unsafe];
@@ -553,6 +555,7 @@ macro_rules! syntax_nodes {
         $node! { Param PARAM [HasAttrs]
             child pat: Pat;
             child ty: Type;
+            token comptime_token: [comptime];
             token dotdotdot_token: [...];
             token colon_token: [:];
         }

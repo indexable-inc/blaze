@@ -11,6 +11,7 @@ pub(super) const TYPE_FIRST: TokenSet = paths::PATH_FIRST.union(TokenSet::new(&[
     T![&],
     T![_],
     T![fn],
+    T![type],
     T![unsafe],
     T![extern],
     T![for],
@@ -65,12 +66,17 @@ pub(super) fn type_maybe_refined<S: Sink>(p: &mut Parser<'_, S>) {
     }
 }
 
-/// Whether a contextual `pure` token starts a `pure fn(...)` pointer type.
-fn is_fn_ptr_after_pure<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.nth(1) == T![fn]
+/// Keep `pure` and `comptime` as ordinary type names unless a function pointer follows.
+pub(super) fn fn_ptr_modifier<S: Sink>(p: &Parser<'_, S>) -> Option<SyntaxKind> {
+    let modifier = p.contextual_fn_modifier(0)?;
+    if !matches!(modifier, T![pure] | T![comptime]) {
+        return None;
+    }
+    let before_fn = p.nth(1) == T![fn]
         || (p.nth(1) == T![unsafe] && matches!(p.nth(2), T![fn] | T![extern]))
         || (p.nth(1) == T![extern]
-            && (p.nth(2) == T![fn] || (p.nth(2) == STRING && p.nth(3) == T![fn])))
+            && (p.nth(2) == T![fn] || (p.nth(2) == STRING && p.nth(3) == T![fn])));
+    before_fn.then_some(modifier)
 }
 
 /// Optional Blaze 2040 effect row (`! {Alloc, Fs, Net, Panic}`, `! {Alloc | E}`, `! {}`, or `! E`)
@@ -171,10 +177,9 @@ fn union_members<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     }
 }
 
-/// Whether the parser is at the `|` between two members of an error union: a lone `|`, not
-/// the first of `||` or `|=`, that a crate with the extension wrote.
+/// A union bar is a lone `|` from a crate with the extension. Leave composite operators intact.
 fn at_union_bar<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(T![|]) && !p.at(T![||]) && !p.at(T![|=]) && p.union_bar_gate()
+    p.at(T![|]) && !p.at(T![||]) && !p.at(T![|=]) && !p.at(T![|>]) && p.union_bar_gate()
 }
 
 fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
@@ -213,10 +218,19 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
         ref_type(p);
     } else if kind == T![_] {
         infer_type(p);
+    } else if kind == T![type] {
+        // The comptime metatype is a single name. Remap only here so name readers see
+        // an ordinary identifier while item headers retain their TYPE_KW.
+        let name = p.start();
+        p.bump_remap(IDENT);
+        let segment = name.complete(p, NAME_REF).precede(p).complete(p, PATH_SEGMENT);
+        let path = segment.precede(p).complete(p, PATH);
+        let ty = path.precede(p).complete(p, PATH_TYPE);
+        finish_path_type(p, ty, allow_bounds);
     } else if kind == T![unsafe] && p.nth_at(1, T![<]) {
         unsafe_binder_type(p);
     } else if matches!(kind, T![fn] | T![unsafe] | T![extern])
-        || (kind == IDENT && p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p))
+        || (kind == IDENT && fn_ptr_modifier(p).is_some())
     {
         return fn_ptr_type(p);
     } else if kind == T![for] {
@@ -495,12 +509,12 @@ fn infer_type<S: Sink>(p: &mut Parser<'_, S>) {
 // type D = extern "C" fn ( u8 , ... ) -> u8;
 fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
-    if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) {
-        p.bump_remap(T![pure]);
+    if let Some(modifier) = fn_ptr_modifier(p) {
+        p.bump_remap(modifier);
     }
     p.eat(T![unsafe]);
-    if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) {
-        p.bump_remap(T![pure]);
+    if let Some(modifier) = fn_ptr_modifier(p) {
+        p.bump_remap(modifier);
     }
     if p.at(T![extern]) {
         abi(p);

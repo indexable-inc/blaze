@@ -34,41 +34,7 @@ fn starts_next_clause<S: Sink>(p: &Parser<'_, S>, angles: &mut ClauseAngles) -> 
     }
     // A qualified path starts a predicate, but `ensures < 5` continues one.
     if p.nth(1) == T![<] {
-        let open = p.token_index() + 1;
-        if let Some(&qualified) = angles.qualified.get(open - angles.base) {
-            return qualified;
-        }
-        angles.base = open;
-        angles.qualified.clear();
-        angles.qualified.push(false);
-        let mut nested = Vec::new();
-        let mut offset = 2usize;
-        loop {
-            let kind = p.peek_kind(offset);
-            if matches!(kind, EOF | T!['{'] | T!['}'] | T![;]) {
-                return false;
-            }
-            angles.qualified.push(false);
-            if kind == T![<] {
-                nested.push(Some(offset - 1));
-            } else if kind == T![,] {
-                // The comma rules out only its innermost opener. Keep its depth
-                // so the corresponding close cannot match an enclosing opener.
-                let Some(inner) = nested.last_mut() else { return false };
-                *inner = None;
-            } else if kind == T![>] && !p.nth_at(offset - 1, T![->]) {
-                let qualified = p.nth_at(offset + 1, T![::]);
-                match nested.pop() {
-                    Some(Some(index)) => angles.qualified[index] = qualified,
-                    Some(None) => {}
-                    None => {
-                        angles.qualified[0] = qualified;
-                        return qualified;
-                    }
-                }
-            }
-            offset += 1;
-        }
+        return qualified_clause_path(p, 1, angles);
     }
     // Raw leading tokens also cover ==, >=, >> and ||.
     !matches!(
@@ -76,6 +42,48 @@ fn starts_next_clause<S: Sink>(p: &Parser<'_, S>, angles: &mut ClauseAngles) -> 
         EOF | T!['{'] | T![;] | T!['}'] | T![,] | T![.] | T![+] | T![/] | T![%]
             | T![^] | T![|] | T![?] | T![as] | T![=] | T![>]
     ) && !p.nth_at(1, T![!=]) && !p.nth_at(1, T![&&])
+}
+
+fn qualified_clause_path<S: Sink>(
+    p: &Parser<'_, S>,
+    start: usize,
+    angles: &mut ClauseAngles,
+) -> bool {
+    let open = p.token_index() + start;
+    if let Some(&qualified) = angles.qualified.get(open - angles.base) {
+        return qualified;
+    }
+    angles.base = open;
+    angles.qualified.clear();
+    angles.qualified.push(false);
+    let mut nested = Vec::new();
+    let mut offset = start + 1;
+    loop {
+        let kind = p.peek_kind(offset);
+        if matches!(kind, EOF | T!['{'] | T!['}'] | T![;]) {
+            return false;
+        }
+        angles.qualified.push(false);
+        if kind == T![<] {
+            nested.push(Some(offset - start));
+        } else if kind == T![,] {
+            // The comma rules out only its innermost opener. Keep its depth
+            // so the corresponding close cannot match an enclosing opener.
+            let Some(inner) = nested.last_mut() else { return false };
+            *inner = None;
+        } else if kind == T![>] && !p.nth_at(offset - 1, T![->]) {
+            let qualified = p.nth_at(offset + 1, T![::]);
+            match nested.pop() {
+                Some(Some(index)) => angles.qualified[index] = qualified,
+                Some(None) => {}
+                None => {
+                    angles.qualified[0] = qualified;
+                    return qualified;
+                }
+            }
+        }
+        offset += 1;
+    }
 }
 
 #[test]
@@ -224,6 +232,24 @@ fn at_named_ret_type<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at(T!['(']) && p.nth_at(1, IDENT) && p.nth_at(2, T![:]) && !p.nth_at(2, T![::])
 }
 
+/// Preserve a type item following an incomplete signature. A metatype return
+/// may instead introduce a contract such as `-> type ensures <T as Tr>::OK`.
+pub(super) fn at_type_item<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.at(T![type]) {
+        return false;
+    }
+    if !p.nth_at(1, IDENT) {
+        return p.nth_at(1, T![const]);
+    }
+    if at_clause_kw(p, 1)
+        && (p.nth_at(2, T![::])
+            || (p.nth_at(2, T![<]) && qualified_clause_path(p, 2, &mut ClauseAngles::default())))
+    {
+        return false;
+    }
+    matches!(p.nth(2), T![=] | T![<] | T![;] | T![:] | T![where])
+}
+
 /// A function's return type, named or not. The name is looked for after `->` is bumped: the
 /// parser's positions count raw tokens, and `->` is two of them (`-`, `>`).
 pub(super) fn fn_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
@@ -239,6 +265,10 @@ pub(super) fn fn_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         types::type_no_bounds(p);
         opt_refinement_clause(p);
         p.expect(T![')']);
+    } else if at_type_item(p) {
+        // Leave a following type item for its enclosing item list. In particular,
+        // `-> type {` starts a body, while `-> type Foo =` is missing a return type.
+        p.error("expected type");
     } else {
         p.with_ret_type(types::type_no_bounds);
     }

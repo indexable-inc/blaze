@@ -1094,7 +1094,7 @@ mod tests {
     /// `Arc`, so the counts show which roots live).
     #[test]
     fn a_cursor_into_a_part_keeps_its_file_and_the_last_frees_both() {
-        let mut builder = FlatTreeBuilder::sourced(String::from("ab{cd}").into());
+        let mut builder = FlatTreeBuilder::sourced(String::from("ab{cd}").into()).unwrap();
         builder.start_node(FILE);
         builder.token(WORD, "ab");
         builder.lazy(BODY, 4);

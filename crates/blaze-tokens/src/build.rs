@@ -342,10 +342,10 @@ impl<'b> TokensBuilder<'b> {
     fn lexeme(&mut self, arena: Arena<'b>, text: &str) -> Result<u32, BuildError> {
         let hash = FixedState.hash_one(text.as_bytes());
         let mut seen = self.lexeme_heads.get(&hash).copied();
-        while let Some(k) = seen {
-            let k = crate::form::at(k);
+        while let Some(index) = seen {
+            let k = crate::form::at(index);
             if &self.lexeme_bytes[lexeme_span(&self.lexeme_ends, k)] == text.as_bytes() {
-                return u32::try_from(k).map_err(|_| BuildError::TooLarge { what: "lexemes" });
+                return Ok(index);
             }
             seen = match self.chain[k] {
                 NO_LEXEME => None,
