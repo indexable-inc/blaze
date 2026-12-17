@@ -1,30 +1,24 @@
 //! Context meter popover native templates (ported from `scene/widgets/context.flecs`).
 
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, Overlay, Padding, Size, Sizing};
 use harness_native_ui_look_api::{Fill, Shape, TextStyle};
 use harness_native_ui_motion_api::Pose;
 use harness_native_ui_text_api::{Text, Vector};
 
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
-
 fn context_ink(w: WorldRef<'_>, ink: &str) -> Fill {
     match ink {
-        "s1" => w.var::<Fill>("tone_series1"),
-        "s2" => w.var::<Fill>("tone_series2"),
-        "s3" => w.var::<Fill>("tone_series3"),
-        "s4" => w.var::<Fill>("tone_series4"),
-        "s5" => w.var::<Fill>("tone_series5"),
-        "s6" => w.var::<Fill>("tone_series6"),
-        "s7" => w.var::<Fill>("tone_series7"),
-        "s8" => w.var::<Fill>("tone_series8"),
-        "rest" => w.var::<Fill>("tone_ink_faint"),
-        _ => w.var::<Fill>("tone_clear"),
+        "s1" => tone(w, "tone_series1"),
+        "s2" => tone(w, "tone_series2"),
+        "s3" => tone(w, "tone_series3"),
+        "s4" => tone(w, "tone_series4"),
+        "s5" => tone(w, "tone_series5"),
+        "s6" => tone(w, "tone_series6"),
+        "s7" => tone(w, "tone_series7"),
+        "s8" => tone(w, "tone_series8"),
+        "rest" => tone(w, "tone_ink_faint"),
+        _ => tone(w, "tone_clear"),
     }
 }
 
@@ -144,8 +138,8 @@ fn apply_row(e: EntityView<'_>, props: &PropValues) {
     let split = props.bool("split");
     let estimate = props.bool("estimate");
 
-    let name_fill = if split { w.var::<Fill>("tone_ink_muted") } else { w.var::<Fill>("tone_ink_strong") };
-    let tokens_fill = if split { w.var::<Fill>("tone_ink_muted") } else { w.var::<Fill>("tone_ink") };
+    let name_fill = if split { tone(w, "tone_ink_muted") } else { tone(w, "tone_ink_strong") };
+    let tokens_fill = if split { tone(w, "tone_ink_muted") } else { tone(w, "tone_ink") };
     let tokens_text = if estimate {
         ScriptString::from(format!("\u{2248} {tokens_str}"))
     } else {

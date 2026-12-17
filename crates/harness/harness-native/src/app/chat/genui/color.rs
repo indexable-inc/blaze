@@ -66,9 +66,9 @@ struct Swatch {
 }
 
 /// Colour `c` (sRGB, 0 to 1) as `#rrggbb`.
-fn hex(c: [f32; 3]) -> String {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", b(c[0]), b(c[1]), b(c[2]))
+fn hex([r, g, b]: [f32; 3]) -> String {
+    let byte = |v: f32| crate::app::whole((v.clamp(0.0, 1.0) * 255.0).round());
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
 }
 
 /// Whether `v`'s words are drawn dark (the nearest `Scheme` above it says; the chat's pane and the gallery set one).
@@ -107,8 +107,8 @@ fn swatches(world: WorldRef<'_>, node: &Value, dark: bool) -> Vec<Swatch> {
 }
 
 fn swatch(world: WorldRef<'_>, s: &str, dark: bool) -> Option<Swatch> {
-    if let Some(c) = parse_hex(s) {
-        let c = Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 };
+    if let Some([r, g, b]) = parse_hex(s) {
+        let c = Rgba { r, g, b, a: 1.0 };
         return Some(Swatch { hex: hex([c.r, c.g, c.b]), fill: Fill { dark: c, light: c } });
     }
     let fill = media::fill_of(world, &format!("hn.GenTone.{s}"))?;
@@ -189,7 +189,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         view::for_each_of(sw, parts.iter().map(|(k, p)| (*k, *p, *k)), |part, k, _| match k {
             "dot" => media::filled(part, s.map(|s| s.fill)),
             "custom" => {
-                let c = custom.as_deref().and_then(parse_hex).map(|c| Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 });
+                let c = custom.as_deref().and_then(parse_hex).map(|[r, g, b]| Rgba { r, g, b, a: 1.0 });
                 media::filled(part, c.map(|c| Fill { dark: c, light: c }));
             }
             "wheel" => wedges(part, wheel),
@@ -206,9 +206,9 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
 /// The well's wheel: a wedge of each of `wheel`'s hues, from twelve o'clock round, each a little past its turn so no
 /// seam shows between them.
 fn wedges(v: View<'_>, wheel: Option<EntityView<'_>>) {
-    let turn = core::f32::consts::TAU / WEDGES as f32;
+    let turn = core::f32::consts::TAU / crate::app::count(WEDGES);
     view::for_each_of(v, (0..WEDGES).map(|i| (format!("w{i}"), "hn.GenShape", i)), |w, i, _| {
-        let a0 = -core::f32::consts::FRAC_PI_2 + turn * i as f32;
+        let a0 = -core::f32::consts::FRAC_PI_2 + turn * crate::app::count(i);
         let a1 = a0 + turn * 1.08;
         let d = format!("M0 0L{} {}A1 1 0 0 1 {} {}Z", a0.cos(), a0.sin(), a1.cos(), a1.sin());
         let want = Vector { d: d.as_str().into(), view_x: -1.0, view_y: -1.0, view_w: 2.0, view_h: 2.0, fit: VectorFit::Meet, ..Vector::default() };
@@ -266,7 +266,7 @@ impl App {
     pub(crate) fn genui_color_panel(&mut self, rgb: [f64; 3]) {
         let w = self.world.world_ref();
         let now = w.try_get::<&harness_native_api::Clock>(|c| c.time).unwrap_or(0.0);
-        let at = hex(rgb.map(|c| c as f32));
+        let at = hex(rgb.map(crate::app::scalar));
         let mut out = None;
         {
             let mut live = self.genui.borrow_mut();

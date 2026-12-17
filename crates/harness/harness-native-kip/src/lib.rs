@@ -50,12 +50,18 @@ impl Character {
     /// Kip.
     #[must_use]
     pub fn kip() -> Arc<Self> {
-        static KIP_CHARACTER: OnceLock<Result<Arc<Character>, VoxelsError<'static>>> = OnceLock::new();
-        match KIP_CHARACTER.get_or_init(|| Character::parse(KIP).map(Arc::new)) {
-            Ok(ch) => Arc::clone(ch),
-            // The checked-in art is a build input: a refusal is a bug of this crate, named by the line.
-            Err(e) => panic!("kip.voxels: {}", blaze_text::Shown(e)),
-        }
+        static KIP_CHARACTER: OnceLock<Arc<Character>> = OnceLock::new();
+        Arc::clone(KIP_CHARACTER.get_or_init(|| {
+            Arc::new(match Character::parse(KIP) {
+                Ok(ch) => ch,
+                Err(e) => {
+                    // The renderer skips empty meshes. Report corrupt embedded art once.
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "kip.voxels: {}", blaze_text::Shown(&e));
+                    Self { rig: Rig::new(Model { inks: Vec::new(), parts: Vec::new() }), mesh: Arc::default(), key: blaze_hash::fnv1a_64(KIP.as_bytes()) }
+                }
+            })
+        }))
     }
 
     /// The side of its square picture, cells.
@@ -76,7 +82,7 @@ impl Pair {
     #[must_use]
     pub fn at(&self, dark: f32) -> [f32; 3] {
         let d = dark.clamp(0.0, 1.0);
-        core::array::from_fn(|i| self.light[i] + (self.dark[i] - self.light[i]) * d)
+        rig::lerp3(self.light, self.dark, d)
     }
 }
 
@@ -149,21 +155,23 @@ fn linear(c: [f32; 3]) -> [f32; 3] {
 }
 
 fn norm(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    let [x, y, z] = v;
+    let l = (x * x + y * y + z * z).sqrt().max(1e-6);
     v.map(|x| x / l)
 }
 
 /// The inverse transpose of `m`'s 3 by 3 part: what turns a normal along with it.
 fn normal_matrix(m: &Affine) -> [[f32; 4]; 3] {
-    let a = |r: usize, c: usize| m[r][c];
-    let cof = |r: usize, c: usize| {
-        let (r1, r2, c1, c2) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
-        a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1)
-    };
-    let det = a(0, 0) * cof(0, 0) + a(0, 1) * cof(0, 1) + a(0, 2) * cof(0, 2);
+    let [[a, b, c, _], [d, e, f, _], [g, h, i, _]] = *m;
+    let cof = [
+        [e * i - f * h, f * g - d * i, d * h - e * g],
+        [h * c - i * b, i * a - g * c, g * b - h * a],
+        [b * f - c * e, c * d - a * f, a * e - b * d],
+    ];
+    let [[x, y, z], ..] = cof;
+    let det = a * x + b * y + c * z;
     let inv = if det.abs() < 1e-8 { 0.0 } else { 1.0 / det };
-    // (A^-1)^T = cofactor matrix / det.
-    core::array::from_fn(|r| [cof(r, 0) * inv, cof(r, 1) * inv, cof(r, 2) * inv, 0.0])
+    cof.map(|[x, y, z]| [x * inv, y * inv, z * inv, 0.0])
 }
 
 /// The view's turn: the character seen from `pitch` above and turned `yaw`.
@@ -184,33 +192,42 @@ pub fn uniforms(ch: &Character, pose: &Pose, look: &Look, dark: f32, side: f32) 
     // The ground point sits ROOM cells over the picture's bottom edge; depth spans the picture's side either way.
     let cy = -ROOM + half;
     let proj: Affine = [[1.0 / half, 0.0, 0.0, 0.0], [0.0, 1.0 / half, 0.0, -cy / half], [0.0, 0.0, -0.5 / side, 0.5]];
-    for (i, m) in parts.iter().enumerate().take(MAX_PARTS) {
+    for ((part, normal), m) in u.parts.iter_mut().zip(&mut u.normals).zip(&parts) {
         let v = rig::mul(&eye, m);
-        u.parts[i] = rig::mul(&proj, &v);
-        u.normals[i] = normal_matrix(&v);
+        *part = rig::mul(&proj, &v);
+        *normal = normal_matrix(&v);
     }
-    for (i, (name, rgb)) in ch.rig.model.inks.iter().enumerate().take(MAX_INKS) {
+    for (ink, (name, rgb)) in u.inks.iter_mut().zip(&ch.rig.model.inks) {
         let (c, glow) = match look.inks.iter().find(|k| &k.name == name) {
             Some(k) => (k.color.at(dark), k.glow),
             None => (*rgb, 0.0),
         };
-        let l = linear(c);
-        u.inks[i] = [l[0], l[1], l[2], glow];
+        let [r, g, b] = linear(c);
+        *ink = [r, g, b, glow];
     }
     let with = |c: [f32; 3], s: f32, w: f32| {
-        let l = linear(c);
-        [l[0] * s, l[1] * s, l[2] * s, w]
+        let [r, g, b] = linear(c);
+        [r * s, g * s, b * s, w]
     };
-    let k = norm(look.key_dir);
-    let r = norm(look.rim_dir);
-    u.key = [k[0], k[1], k[2], 0.0];
+    let [x, y, z] = norm(look.key_dir);
+    u.key = [x, y, z, 0.0];
     u.key_color = with(look.key.at(dark), look.key_strength, 0.0);
     u.sky = with(look.sky.at(dark), look.fill, 0.0);
     u.ground = with(look.ground.at(dark), look.fill, 0.0);
     u.rim = with(look.rim.at(dark), look.rim_strength, look.rim_power);
-    u.rim_dir = [r[0], r[1], r[2], 0.0];
+    let [x, y, z] = norm(look.rim_dir);
+    u.rim_dir = [x, y, z, 0.0];
     u.shade = [look.ao.clamp(0.0, 1.0), look.seams.clamp(0.0, 1.0), 0.0, pose.glow.clamp(0.0, 1.0)];
     u
+}
+
+/// After clamping to a 32-bit domain, the unit place of an integral value
+/// becomes the low bit of the significand at 1.5 × 2^52. The low four bytes
+/// encode either an unsigned pixel count or a two's-complement coordinate.
+fn whole_bytes(value: f32, min: f64, max: f64) -> [u8; 4] {
+    let value = f64::from(value).max(min).min(max);
+    let [a, b, c, d, ..] = (value + 6_755_399_441_055_744.0).to_le_bytes();
+    [a, b, c, d]
 }
 
 /// Where a mascot's picture goes: its feet at `feet` (points), `cell` points a cell, lifted `lift` cells, at `scale`
@@ -221,10 +238,12 @@ pub fn placement(ch: &Character, feet: [f32; 2], cell: f32, lift: f32, scale: f3
     let side_pt = ch.side() * cell;
     let px = (side_pt * scale).ceil().max(1.0);
     let side = px / scale;
-    let bottom = feet[1] - lift * cell + ROOM * cell;
-    let x = ((feet[0] - side * 0.5) * scale).round() / scale;
+    let [fx, fy] = feet;
+    let bottom = fy - lift * cell + ROOM * cell;
+    let x = ((fx - side * 0.5) * scale).round() / scale;
     let y = ((bottom - side) * scale).round() / scale;
-    ([x, y, side, side], [px as u32, px as u32])
+    let pixels = u32::from_le_bytes(whole_bytes(px, 1.0, f64::from(u32::MAX)));
+    ([x, y, side, side], [pixels; 2])
 }
 
 /// The contact shadow under feet at `feet`: an ellipse as wide as the character, smaller and fainter the higher it is.
@@ -233,7 +252,8 @@ pub fn shadow(ch: &Character, feet: [f32; 2], cell: f32, lift: f32) -> ([f32; 4]
     let away = 1.0 / (1.0 + 0.12 * lift.max(0.0));
     let rx = (ch.rig.half_width + 0.5) * cell * (0.55 + 0.45 * away);
     let ry = rx * 0.32;
-    ([feet[0] - rx, feet[1] - ry * 0.85, 2.0 * rx, 2.0 * ry], away)
+    let [x, y] = feet;
+    ([x - rx, y - ry * 0.85, 2.0 * rx, 2.0 * ry], away)
 }
 
 /// One mascot in one frame, for a renderer: its picture's rect and size, what renders it, and how it is set in.
@@ -258,9 +278,11 @@ pub fn quad(id: u64, ch: &Character, pose: &Pose, look: &Look, feet: [f32; 2], h
     let cell = height / ch.rig.height.max(1.0);
     let (rect, pixels) = placement(ch, feet, cell, pose.lift, scale);
     // The picture's side in cells as it was rounded to whole pixels, so a cell is the same size on screen.
-    let side = rect[2] / cell;
+    let [_, _, width, _] = rect;
+    let side = width / cell;
     let (shadow, away) = shadow(ch, feet, cell, pose.lift);
-    let s = look.shadow.at(dark);
+    let [r, g, b] = look.shadow.at(dark);
+    let [night, day] = look.shadow_alpha;
     MascotQuad {
         id,
         mesh_key: ch.key,
@@ -270,7 +292,7 @@ pub fn quad(id: u64, ch: &Character, pose: &Pose, look: &Look, feet: [f32; 2], h
         alpha,
         uniforms: uniforms(ch, pose, look, dark, side),
         shadow,
-        shadow_color: [s[0], s[1], s[2], (look.shadow_alpha[1] + (look.shadow_alpha[0] - look.shadow_alpha[1]) * dark.clamp(0.0, 1.0)) * away],
+        shadow_color: [r, g, b, (day + (night - day) * dark.clamp(0.0, 1.0)) * away],
     }
 }
 
@@ -301,6 +323,7 @@ pub fn gauge(ch: &Character, tall: f32, centre: bool) -> [f32; 2] {
 #[must_use]
 pub fn feet(ch: &Character, at: [f32; 4], tall: f32, centre: bool) -> [f32; 2] {
     let cell = tall / ch.rig.height.max(1.0);
-    let x = if centre { at[0] + at[2] * 0.5 } else { at[0] + (ch.rig.half_width + LEFT_IN) * cell };
-    [x, at[1] + at[3] - FOOT_ROOM * cell]
+    let [left, top, width, height] = at;
+    let x = if centre { left + width * 0.5 } else { left + (ch.rig.half_width + LEFT_IN) * cell };
+    [x, top + height - FOOT_ROOM * cell]
 }

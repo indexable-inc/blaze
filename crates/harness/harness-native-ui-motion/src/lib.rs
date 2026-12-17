@@ -8,9 +8,9 @@
 //! (`ScrollerState`), and its parts' fade.
 //!
 //! A driver over the flecs C API (its systems are flecs callbacks). The `Matched` system's per-frame table of ids is
-//! std's `HashMap` of std `String`s and stays so until the module entry hands the module an allocator
+//! ordered by id so that holder creation and updates run in a stable order. It uses std collections until the module entry hands the module an allocator
 //! (`harness_native_api::module!`'s `install(world)` takes none, so a system closure has no frame to make it in).
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use harness_native_api::{Clock, moving, reduced, settle};
 use harness_native_flecs::prelude::*;
@@ -280,7 +280,7 @@ pub fn install(world: WorldRef<'_>) {
         let now = w.try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
         let still_motion = reduced(w);
         // Per id, its newest live node and that node's Laid (None: made this frame, layout has not reached it yet).
-        let mut by: HashMap<String, (u64, Option<Laid>, f32)> = HashMap::new();
+        let mut by: BTreeMap<String, (u64, Option<Laid>, f32)> = BTreeMap::new();
         w.new_query::<&MatchedGeometry>().each_entity(|e, m| {
             if e.has(Leaving::id()) || e.has(Hidden::id()) {
                 return;

@@ -3,8 +3,17 @@
 //! drawings (icons/files: IntelliJ's New UI file icons, in their own colours). An inline `<Path>` and `<FileRef>`, a path's
 //! hover card and its folder's entries, a cell's `File`, `FileRef` and `Icon` and a step's file chip all draw through it.
 
-/// The file kinds and the drawing each is shown with (a drawing's name is its file's stem under icons/files).
-pub const KINDS: [(&str, &str); 40] = [
+macro_rules! file_kinds {
+    ($(($kind:literal, $drawing:literal)),+ $(,)?) => {
+        /// The file kinds and the drawing each is shown with (a drawing's name is its file's stem under icons/files).
+        pub const KINDS: [(&str, &str); 40] = [$(($kind, $drawing)),+];
+
+        /// The kinds' names, in [`KINDS`]'s order (an error lists them).
+        pub const KIND_NAMES: [&str; KINDS.len()] = [$($kind),+];
+    };
+}
+
+file_kinds! {
     ("rust", "rust"),
     ("typescript", "typeScript"),
     ("tsx", "typeScript"),
@@ -46,18 +55,7 @@ pub const KINDS: [(&str, &str); 40] = [
     ("text", "text"),
     // A licence reads as plain text (IntelliJ's own way); named apart so a cell can say it.
     ("license", "text"),
-];
-
-/// The kinds' names, in [`KINDS`]'s order (an error lists them).
-pub const KIND_NAMES: [&str; KINDS.len()] = {
-    let mut out = [""; KINDS.len()];
-    let mut i = 0;
-    while i < KINDS.len() {
-        out[i] = KINDS[i].0;
-        i += 1;
-    }
-    out
-};
+}
 
 /// The drawing kind `kind` is shown with (plain text's for a kind not in [`KINDS`]).
 #[must_use]

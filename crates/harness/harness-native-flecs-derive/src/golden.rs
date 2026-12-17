@@ -123,7 +123,8 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
         Some(other) => return Err(syn::Error::new_spanned(other, "version must be an integer")),
         None => 1,
     };
-    // (name, type text, offset-or-value expression, field tokens for offset_of)
+    // These are const expressions. Field offsets are bounded by isize::MAX
+    // and enum tags fit in a 64-bit slot (checked in layout).
     let (kind, items): (&str, Vec<(String, String, T2)>) = match &di.data {
         Data::Struct(s) => (
             "struct",
@@ -131,11 +132,10 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
                 Fields::Named(f) => f
                     .named
                     .iter()
-                    .map(|f| {
-                        let id = f.ident.as_ref().expect("named");
+                    .map(|f| f.ident.as_ref().map(|id| {
                         (id.to_string(), ty_text(&f.ty), quote!(::core::mem::offset_of!(#name, #id) as i64))
-                    })
-                    .collect(),
+                    }).ok_or_else(|| syn::Error::new_spanned(f, "missing field name")))
+                    .collect::<syn::Result<_>>()?,
                 Fields::Unnamed(f) => f
                     .unnamed
                     .iter()
@@ -197,8 +197,8 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
     }
     let fix = format!(
         "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (harness_native_flecs::migration!), then run `uv run tools/layouts.py` to update layouts.lock",
-        version + 1,
-        version + 1
+        u64::from(version) + 1,
+        u64::from(version) + 1
     );
     let g = match golden_of(&key) {
         Ok(g) => g,

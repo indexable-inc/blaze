@@ -185,7 +185,7 @@ fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
         }
     }
     found.sort();
-    let mut out = Vec::with_capacity(found.len());
+    let mut out = Vec::with_capacity(found.len().min(256));
     for (name, path) in found {
         if path.to_str().is_none() {
             bail!("skill {path:?}: path must be UTF-8 for HARNESS_SKILLS");
@@ -254,8 +254,8 @@ fn front_matter(text: &str, a: H) -> Result<FrontMatter, String> {
     }
     match (name, description) {
         (Some(name), Some(description)) => Ok(FrontMatter { name, description }),
-        (None, _) => Err("its front matter has no `name:`".into()),
-        (_, None) => Err("its front matter has no `description:` (one line: what it covers and when to read it)".into()),
+        (None, Some(_) | None) => Err("its front matter has no `name:`".into()),
+        (Some(_), None) => Err("its front matter has no `description:` (one line: what it covers and when to read it)".into()),
     }
 }
 

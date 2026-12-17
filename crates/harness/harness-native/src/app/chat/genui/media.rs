@@ -125,7 +125,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             }
         }
         "Skeleton" => {
-            let n = prop(node, "lines").as_u64().unwrap_or(3).clamp(1, 20) as usize;
+            let n = prop(node, "lines").as_u64().unwrap_or(3).clamp(1, 20);
             let bones = (0..n).map(|i| (format!("b{i}"), if n > 1 && i + 1 == n { "hn.GenBoneShort" } else { "hn.GenBone" }, ()));
             // Its breath, under its wait to show: each bone fades by both.
             let breath = BREATH_FADE * 0.5 * (1.0 - (core::f32::consts::TAU * b.now / BREATH).cos());
@@ -155,7 +155,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             // What it plays is set once, as it first shows: live (its agent at work) it plays its moods in turn, from history
             // it stands in its last. A tree redrawn later keeps that, so a reply that grows does not replay it.
             let had = v.entity().try_cloned::<&Kip>();
-            let size = control::number(node, "size").filter(|s| props::KIP_SIZES.contains(s)).unwrap_or(64.0) as f32;
+            let size = control::number(node, "size").filter(|s| props::KIP_SIZES.contains(s)).map_or(64.0, crate::app::scalar);
             let settle = had.as_ref().map_or(!b.playing, |k| k.settle);
             let kip = Kip { mood: words(node, "mood").as_str().into(), size, centre: false, settle };
             if had.as_ref() != Some(&kip) {
@@ -259,7 +259,7 @@ fn pending(v: View<'_>, b: &mut Budget<'_, '_>) -> f32 {
 fn progress(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let world = v.entity().world();
     let max = control::number(node, "max").filter(|m| *m > 0.0).unwrap_or(1.0);
-    let frac = control::number(node, "value").map(|x| (x / max).clamp(0.0, 1.0) as f32);
+    let frac = control::number(node, "value").map(|x| crate::app::scalar((x / max).clamp(0.0, 1.0)));
     let Some(track) = control::labelled(v, &words(node, "label"), "hn.GenProgressTrack", None) else { return };
     let f = frac.unwrap_or(0.0);
     // A Grow of 0 counts as 1: the empty side keeps a sliver of weight instead.
@@ -323,7 +323,7 @@ fn image(v: View<'_>, node: &Value) {
     let src = words(node, "src");
     let Ok((nw, nh)) = photo_size(&src) else { return };
     let Some(pic) = v.part("pic") else { return };
-    let (nw, nh) = (nw as f32, nh as f32);
+    let (nw, nh) = (crate::app::scalar(f64::from(nw)), crate::app::scalar(f64::from(nh)));
     let aspect = nw / nh;
     let cap = view::prefab(v.entity().world(), "hn.GenImage").and_then(|p| p.try_cloned::<&Size>()).map_or(0.0, |s| s.h.max);
     let cover = prop(node, "fit").as_str() == Some("cover");

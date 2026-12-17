@@ -376,19 +376,22 @@ impl<A: Allocator + Copy> Index<A> {
     fn patch_metadata(&mut self, metadata: &Metadata<A>) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let mut patched: HashSet<String<A>, A> = HashSet::new_in(alloc); // descriptors matched by both their key and provider identity
-        for key in metadata.keys() {
+        let mut keys: Vec<&str, A> = Vec::new_in(alloc);
+        keys.extend(metadata.keys().map(|key| key.as_str()));
+        keys.sort_unstable();
+        for &key in keys.iter() {
             let mut rows: Vec<(String<A>, Vec<u8, A>), A> = Vec::new_in(alloc);
             {
                 let doing = || Doing::PatchMetadata { source: self.s(key) };
                 let mut query = self
                     .db
-                    .prepare("SELECT path,session FROM documents WHERE session_key=?1 OR identity=?1")
+                    .prepare("SELECT path,session FROM documents WHERE session_key=?1 OR identity=?1 ORDER BY path")
                     .map_err(|e| sql(&self.path, doing(), e))?;
-                let mut found = query.query([key.as_str()]).map_err(|e| sql(&self.path, doing(), e))?;
+                let mut found = query.query([key]).map_err(|e| sql(&self.path, doing(), e))?;
                 while let Some(r) = found.next().map_err(|e| sql(&self.path, doing(), e))? {
                     let path = text_at(r, 0).map_err(|e| sql(&self.path, doing(), e))?;
                     let bytes = r.get_ref(1).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| sql(&self.path, doing(), e))?;
-                    let mut held = Vec::with_capacity_in(bytes.len(), alloc);
+                    let mut held = Vec::with_capacity_in(bytes.len().min(64 << 10), alloc);
                     held.extend_from_slice(bytes);
                     rows.push((self.s(path), held));
                 }
@@ -471,9 +474,12 @@ impl<A: Allocator + Copy> Index<A> {
         }
         if !old.is_empty() && !self.keep_removed() {
             let index = &self.path;
+            let mut paths: Vec<&str, A> = Vec::new_in(self.alloc);
+            paths.extend(old.keys().map(|path| path.as_str()));
+            paths.sort_unstable();
             let tx = self.db.transaction().map_err(|e| sql(index, Doing::RemoveDisappeared, e))?;
-            for path in old.keys() {
-                tx.execute("DELETE FROM documents WHERE path=?1", [path.as_str()])
+            for &path in paths.iter() {
+                tx.execute("DELETE FROM documents WHERE path=?1", [path])
                     .map_err(|e| sql(index, Doing::Delete { source: String::from_str_in(path, self.alloc) }, e))?;
             }
             tx.commit().map_err(|e| sql(index, Doing::RemoveDisappeared, e))?;
@@ -596,6 +602,7 @@ impl<A: Allocator + Copy> Index<A> {
             return Err(fail(&self.path, IndexWhy::QueryTooLong { most: MAX_QUERY_CHARS }));
         }
         let limit = limit.min(MAX_HITS);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let query = fold_in(query.trim(), alloc);
         let mut out = Vec::with_capacity_in(limit, alloc); // returned search result page
         let mut seen: HashSet<String<A>, A> = HashSet::new_in(alloc); // one page's keys, preserving SQL rank across stages
@@ -607,7 +614,7 @@ impl<A: Allocator + Copy> Index<A> {
                     .str("\n                ORDER BY d.updated_ms DESC,d.session_key,d.path LIMIT ?1")
             });
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
-            let mut rows = q.query([limit as i64]).map_err(|e| error(e.into()))?;
+            let mut rows = q.query([sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
                 self.append_hit(&mut out, &mut seen, r)?;
             }
@@ -625,7 +632,7 @@ impl<A: Allocator + Copy> Index<A> {
         });
         {
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
-            let mut rows = q.query(params![query.as_str(), prefix.as_str(), limit as i64]).map_err(|e| error(e.into()))?;
+            let mut rows = q.query(params![query.as_str(), prefix.as_str(), sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
                 self.append_hit(&mut out, &mut seen, r)?;
             }
@@ -646,7 +653,7 @@ impl<A: Allocator + Copy> Index<A> {
             }
             let expression = if title_only { text_in(alloc, |o| o.str("title : (").str(&terms).byte(b')')) } else { self.s(&terms) };
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
-            let mut rows = q.query(params![expression.as_str(), limit as i64]).map_err(|e| error(e.into()))?;
+            let mut rows = q.query(params![expression.as_str(), sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
                 if out.len() >= limit {
                     break;
@@ -671,7 +678,7 @@ impl<A: Allocator + Copy> Index<A> {
         seen.insert(self.s(&session.key));
         let excerpt = excerpt.trim();
         let end = excerpt.char_indices().nth(SNIPPET_CHARS).map_or(excerpt.len(), |(i, _)| i);
-        out.push(Hit { session, snippet: self.s(&excerpt[..end]) }); // bounded result excerpt
+        out.push(Hit { session, snippet: self.s(excerpt.get(..end).unwrap_or(excerpt)) }); // bounded result excerpt
         Ok(())
     }
 
@@ -711,7 +718,7 @@ fn sql_u64<A: Allocator + Copy>(index: &String<A>, n: u64, what: &'static str, s
 /// `s` lowercased character by character (`char::to_lowercase`; `str::to_lowercase`'s final-sigma rule is not
 /// applied), the one fold both the stored columns and the query take.
 fn fold_in<A: Allocator>(s: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(s.len(), alloc);
+    let mut out = String::with_capacity_in(s.len().min(4096), alloc);
     for c in s.chars().flat_map(char::to_lowercase) {
         out.push(c);
     }
@@ -720,7 +727,7 @@ fn fold_in<A: Allocator>(s: &str, alloc: A) -> String<A> {
 
 /// `s` as a `LIKE` prefix: its `%`, `_` and `\` escaped, then `%`.
 fn like_prefix_in<A: Allocator>(s: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(s.len() + 1, alloc); // one bound SQL prefix
+    let mut out = String::with_capacity_in(s.len().min(4096) + 1, alloc); // one bound SQL prefix
     for c in s.chars() {
         if matches!(c, '%' | '_' | '\\') {
             out.push('\\');

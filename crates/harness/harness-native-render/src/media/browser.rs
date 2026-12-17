@@ -10,7 +10,7 @@
 //!
 //! Threading: the main thread only, like the rest of Media (the app's Mach source drains on the main queue).
 use core::cell::Cell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use harness_mach::iosurface::Surface;
@@ -78,13 +78,13 @@ struct View {
 
 pub(crate) struct Browsers {
     dev: Dev,
-    views: HashMap<u64, View>,
+    views: BTreeMap<u64, View>,
     latch: Option<LatchSink>,
 }
 
 impl Browsers {
     pub(crate) fn new(dev: &Dev) -> Self {
-        Self { dev: dev.clone(), views: HashMap::new(), latch: None }
+        Self { dev: dev.clone(), views: BTreeMap::new(), latch: None }
     }
 
     pub(crate) fn set_latch(&mut self, sink: LatchSink) {
@@ -164,7 +164,7 @@ impl Browsers {
         }
         for (&view, v) in &mut self.views {
             let Some(slot) = v.pending else { continue };
-            let free = v.shown.map_or(true, |s| v.slots[usize::from(s)].sampled.get() <= done);
+            let free = v.shown.map_or(true, |s| v.slots.get(usize::from(s)).is_some_and(|slot| slot.sampled.get() <= done));
             if !free {
                 continue;
             }
@@ -180,7 +180,7 @@ impl Browsers {
     /// The slot `key`'s view shows now, marked drawn by window frame `serial`.
     pub(crate) fn front(&self, key: u64, serial: u64) -> Option<&Tex> {
         let v = self.views.get(&view_of(key)?)?;
-        let s = &v.slots[usize::from(v.shown?)];
+        let s = v.slots.get(usize::from(v.shown?))?;
         s.sampled.set(serial);
         Some(&s.tex)
     }
@@ -202,7 +202,7 @@ fn wrap(dev: &Dev, s: Surface) -> Option<Slot> {
     let id = s.packed_bgra_id()?;
     let (w, h) = s.size();
     let surf = s.as_ptr().cast::<IOSurfaceOpaque>();
-    let d = crate::gpu::texture_2d(MTLPixelFormat::BGRA8Unorm, w as usize, h as usize);
+    let d = crate::gpu::texture_2d(MTLPixelFormat::BGRA8Unorm, usize::try_from(w).ok()?, usize::try_from(h).ok()?);
     d.setUsage(MTLTextureUsage::ShaderRead);
     d.setStorageMode(MTLStorageMode::Shared);
     let dev: &ProtocolObject<dyn objc2_metal::MTLDevice> = dev;

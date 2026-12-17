@@ -73,51 +73,37 @@ impl Forms {
 /// address that goes on past the format by a path (`/pull/7652/files`) still reads. None when it does not fit.
 #[must_use]
 pub fn unformat(fmt: &str, url: &str) -> Option<Vec<(String, String)>> {
-    // The format's pieces: literals and prop names, alternating from a literal (maybe empty).
-    let mut lits: Vec<&str> = Vec::new();
-    let mut names: Vec<&str> = Vec::new();
-    let mut rest = fmt;
-    loop {
-        match rest.find('{') {
-            Some(i) => {
-                let close = rest[i..].find('}')? + i;
-                lits.push(&rest[..i]);
-                names.push(&rest[i + 1..close]);
-                rest = &rest[close + 1..];
-            }
-            None => {
-                lits.push(rest);
-                break;
-            }
-        }
-    }
-    if names.is_empty() || fmt.contains("{{") {
+    if fmt.contains("{{") {
         return None;
     }
+    let (prefix, mut rest) = fmt.split_once('{')?;
     let url = url.split(['?', '#']).next().unwrap_or(url);
-    let mut at = url.strip_prefix(lits[0])?;
+    let mut at = url.strip_prefix(prefix)?;
     let mut props = Vec::new();
-    for (k, name) in names.iter().enumerate() {
-        let next = lits[k + 1];
+    loop {
+        let (name, suffix) = rest.split_once('}')?;
+        let following = suffix.split_once('{');
+        let next = following.map_or(suffix, |(literal, _)| literal);
         let value = if next.is_empty() {
             // The last prop: to the end, or to a path that goes on past the format.
             let v = at.split('/').next().unwrap_or(at);
-            at = &at[v.len()..];
+            at = at.strip_prefix(v)?;
             v
         } else {
-            let i = at.find(next)?;
-            let v = &at[..i];
+            let (v, after) = at.split_once(next)?;
             // At most two path parts (`owner/name`), so a longer path is no fit.
             if v.matches('/').count() > 1 {
                 return None;
             }
-            at = &at[i + next.len()..];
+            at = after;
             v
         };
         if value.is_empty() {
             return None;
         }
-        props.push(((*name).to_owned(), value.to_owned()));
+        props.push((name.to_owned(), value.to_owned()));
+        let Some((_, tail)) = following else { break };
+        rest = tail;
     }
     (at.is_empty() || at.starts_with('/')).then_some(props)
 }
@@ -161,9 +147,12 @@ fn display_address(url: &str) -> (&str, &str) {
         Some(_) | None => url.strip_prefix("//").unwrap_or(url),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = host.strip_prefix("www.").unwrap_or(host);
-    (host, &rest[authority.len() - host.len()..])
+    let address = match authority.rsplit_once('@') {
+        Some((user, _)) => rest.strip_prefix(user).and_then(|s| s.strip_prefix('@')).unwrap_or(""),
+        None => rest,
+    };
+    let address = address.strip_prefix("www.").unwrap_or(address);
+    (address.split(['/', '?', '#']).next().unwrap_or(address), address)
 }
 
 /// Host and optional port as shown by a table's URL cell.
@@ -203,19 +192,21 @@ fn as_link(forms: &Forms, mut tag: Tag, form: &Form, own_words: bool) -> Tag {
 pub fn format(fmt: &str, tag: &Tag) -> Result<String, Refused> {
     let mut out = String::new(); // alloc: the formatted words outlive this call.
     let mut rest = fmt;
+    let unmatched = || Refused::UnmatchedBrace { tag: tag.name.clone(), fmt: fmt.to_owned() };
     while let Some(i) = rest.find(['{', '}']) {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        if tail.starts_with("{{") || tail.starts_with("}}") {
-            out.push_str(&tail[..1]);
-            rest = &tail[2..];
-            continue;
+        out.push_str(rest.get(..i).ok_or_else(unmatched)?);
+        let tail = rest.get(i..).ok_or_else(unmatched)?;
+        if let Some(after) = tail.strip_prefix("{{") {
+            out.push('{');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("}}") {
+            out.push('}');
+            rest = after;
+        } else {
+            let (name, after) = tail.strip_prefix('{').and_then(|s| s.split_once('}')).ok_or_else(unmatched)?;
+            out.push_str(&tag.prop(name)?);
+            rest = after;
         }
-        let Some(end) = tail.find('}').filter(|_| tail.starts_with('{')) else {
-            return Err(Refused::UnmatchedBrace { tag: tag.name.clone(), fmt: fmt.to_owned() });
-        };
-        out.push_str(&tag.prop(&tail[1..end])?);
-        rest = &tail[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
@@ -297,17 +288,19 @@ impl Tag {
 
     /// Prop `name` as a line number, when there is one.
     pub fn line(&self, name: &str) -> Result<Option<u32>, Refused> {
-        match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
-            None => Ok(None),
-            Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => Ok(Some(*n as u32)),
-            Some(Prop::Text(s)) if s.parse::<u32>().is_ok_and(|n| n >= 1) => Ok(s.parse().ok()),
-            Some(_) => Err(Refused::NotALine { tag: self.name.clone(), prop: name.to_owned() }),
-        }
+        let invalid = || Refused::NotALine { tag: self.name.clone(), prop: name.to_owned() };
+        let line = match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
+            None => return Ok(None),
+            Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => fmt_number(*n).parse::<u32>(),
+            Some(Prop::Text(s)) => s.parse::<u32>(),
+            Some(Prop::Number(_) | Prop::Expr(_)) => return Err(invalid()),
+        }.map_err(|_| invalid())?;
+        if line == 0 { Err(invalid()) } else { Ok(Some(line)) }
     }
 }
 
 fn fmt_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { n.to_string() }
+    if n == 0.0 { "0".to_owned() } else { n.to_string() }
 }
 
 impl Forms {
@@ -370,12 +363,15 @@ fn read_tag(forms: &Forms, chars: &[char], at: usize) -> Option<(Tag, usize)> {
     // Words up to `</Name>`, on this paragraph, with no other tag inside.
     let close: Vec<char> = format!("</{name}>").chars().collect();
     let start = i;
-    while i < chars.len() {
-        if chars[i] == '\n' || (chars[i] == '<' && !chars[i..].starts_with(&close)) {
+    while let Some(&ch) = chars.get(i) {
+        if ch == '\n' {
             return None;
         }
-        if chars[i..].starts_with(&close) {
-            let label: String = chars[start..i].iter().collect::<String>().trim().to_owned();
+        if ch == '<' {
+            if !chars.get(i..)?.starts_with(&close) {
+                return None;
+            }
+            let label = chars.get(start..i)?.iter().collect::<String>().trim().to_owned();
             if label.is_empty() {
                 return None;
             }
@@ -400,7 +396,7 @@ fn ident(chars: &[char], i: &mut usize) -> Option<String> {
     while chars.get(*i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-') {
         *i += 1;
     }
-    (*i > start).then(|| chars[start..*i].iter().collect())
+    if *i == start { None } else { Some(chars.get(start..*i)?.iter().collect()) }
 }
 
 fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
@@ -408,8 +404,8 @@ fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
     if !matches!(q, '"' | '\'' | '`') {
         return None;
     }
-    let end = (*i + 1..chars.len()).find(|&j| chars[j] == q && chars[j - 1] != '\\')?;
-    let s: String = chars[*i + 1..end].iter().collect();
+    let end = *i + 1 + chars.get(*i..)?.windows(2).position(|pair| matches!(pair, [prev, ch] if *ch == q && *prev != '\\'))?;
+    let s: String = chars.get(*i + 1..end)?.iter().collect();
     *i = end + 1;
     Some(s.replace(&format!("\\{q}"), &q.to_string()))
 }
@@ -417,8 +413,9 @@ fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
 fn value(chars: &[char], i: &mut usize) -> Option<Prop> {
     match chars.get(*i)? {
         '{' => {
-            let end = (*i + 1..chars.len()).find(|&j| chars[j] == '}')?;
-            let inner: String = chars[*i + 1..end].iter().collect::<String>().trim().to_owned();
+            let start = *i + 1;
+            let end = start + chars.get(start..)?.iter().position(|&ch| ch == '}')?;
+            let inner = chars.get(start..end)?.iter().collect::<String>().trim().to_owned();
             *i = end + 1;
             let ic: Vec<char> = inner.chars().collect();
             let mut k = 0;
@@ -433,7 +430,7 @@ fn value(chars: &[char], i: &mut usize) -> Option<Prop> {
             while chars.get(*i).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
                 *i += 1;
             }
-            chars[start..*i].iter().collect::<String>().parse().ok().map(Prop::Number)
+            chars.get(start..*i)?.iter().collect::<String>().parse().ok().map(Prop::Number)
         }
         _ => None,
     }

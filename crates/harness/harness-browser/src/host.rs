@@ -29,7 +29,7 @@ use objc2_metal::MTLTexture;
 
 use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
 use crate::disk::StdDisk;
-use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS, Tex};
+use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, Slot, Tex};
 use crate::slots::{After, LatchError};
 use crate::ui::Origin;
 use crate::{handlers, kernel, manage};
@@ -250,6 +250,7 @@ pub enum PaintError {
     Format { view: u64, format: Text },
     NoSurface { view: u64 },
     NoRing { view: u64 },
+    BadSlot { view: u64, slot: u8 },
     Gpu { view: u64, doing: &'static str, error: GpuError },
     Port { view: u64, error: harness_mach::Error },
     Ring { view: u64, generation: u32, w: u32, h: u32, error: ToAppError },
@@ -262,6 +263,7 @@ impl Show for PaintError {
             Self::Format { view, format } => out.str("view ").int(*view).str(" painted in ").str(format).str("; the ring takes only BGRA_8888"),
             Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried a null or oversized IOSurface"),
             Self::NoRing { view } => out.str("view ").int(*view).str(" has no ring for its frame"),
+            Self::BadSlot { view, slot } => out.str("view ").int(*view).str(" has no ring slot ").int(*slot),
             Self::Gpu { view, doing, error } => out.str("view ").int(*view).str("'s ").str(doing).str(": ").show(error),
             Self::Port { view, error } => out.str("view ").int(*view).str("'s ring surfaces as ports: ").show(error),
             Self::Ring { view, generation, w, h, error } => out
@@ -492,7 +494,7 @@ impl Host {
     /// Every view's info, in view order. The proto's `ViewInfo` has no `try_clone_in`: `clone` copies in its own
     /// allocator (the report lists it).
     fn views(&self) -> Vec<ViewInfo<Al>, Al> {
-        let mut out = Vec::with_capacity_in(self.pages.len(), self.alloc);
+        let mut out = Vec::with_capacity_in(self.pages.len().min(MAX_VIEWS), self.alloc);
         out.extend(self.pages.values().map(|p| p.info.clone()));
         out
     }
@@ -539,7 +541,7 @@ impl Host {
 
     /// The browser hosts of `views` (those that have one).
     fn hosts_of(&self, views: &[u64]) -> Vec<BrowserHost, Al> {
-        let mut out = Vec::with_capacity_in(views.len(), self.alloc);
+        let mut out = Vec::with_capacity_in(views.len().min(MAX_VIEWS), self.alloc);
         out.extend(views.iter().filter_map(|v| self.browser_host(*v).ok()));
         out
     }
@@ -596,7 +598,7 @@ fn try_start(config: Config) -> Result<(), StartError> {
     let service = harness_proto::browser::service_name(blaze_own::HostPath::from_bytes(&config.home), alloc);
     let daemon_pid = config.daemon_pid;
     HOST.with(|h| {
-        *h.borrow_mut() = Some(Host {
+        *h.try_borrow_mut().map_err(|_| StartError::Borrowed)? = Some(Host {
             config,
             alloc,
             poster: poster.clone(),
@@ -614,7 +616,8 @@ fn try_start(config: Config) -> Result<(), StartError> {
             manage: None,
             _socket: socket,
         });
-    });
+        Ok::<(), StartError>(())
+    })?;
     kernel::serve(listener, poster.clone(), alloc).map_err(StartError::Kernel)?;
     let port = harness_mach::RecvPort::check_in(&service).map_err(|error| StartError::CheckIn { service: service.clone_in(alloc), error })?;
     let handler: harness_mach::Handler = blaze_own::Box::new_in(crate::app_link::on_msg, alloc.local());
@@ -625,7 +628,15 @@ fn try_start(config: Config) -> Result<(), StartError> {
 
 /// After the message loop: drop every view and the Mach source, and remove the socket.
 pub fn teardown() {
-    let Some(host) = HOST.with(|h| h.borrow_mut().take()) else { return };
+    let host = HOST.with(|h| h.try_borrow_mut().map(|mut state| state.take()));
+    let host = match host {
+        Ok(Some(host)) => host,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("harness-browser: host borrowed during teardown: {error}");
+            return;
+        }
+    };
     // The panic path in shutdown_step can bypass Poster::stop_loop.
     host.poster.stop_posting();
     if !host.pages.is_empty() {
@@ -701,11 +712,12 @@ fn no_params(alloc: Al) -> Value<Al> {
 /// CEF takes signed point dimensions and the offscreen Metal texture must fit in pixels.
 fn valid_size([w, h]: [u32; 2], scale: f32) -> bool {
     let fits = |n: u32| {
-        let pixels = n as f64 * f64::from(scale);
-        n <= i32::MAX as u32 && (1.0..=16_384.0).contains(&pixels)
+        let pixels = f64::from(n) * f64::from(scale);
+        i32::try_from(n).is_ok() && (1.0..=16_384.0).contains(&pixels)
     };
     let scaled = |n: u32| (f64::from(n) * f64::from(scale)).ceil();
-    fits(w) && fits(h) && scaled(w) * scaled(h) <= harness_mach::iosurface::MAX_FRAME_PIXELS as f64
+    let max_pixels = u32::try_from(harness_mach::iosurface::MAX_FRAME_PIXELS).unwrap_or(u32::MAX);
+    fits(w) && fits(h) && scaled(w) * scaled(h) <= f64::from(max_pixels)
 }
 
 /// Open a view: the page goes in the table first (CEF asks for its rect while it creates the browser), then the
@@ -725,7 +737,8 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
         return Err(HostError::OpenTooLong);
     }
     if !valid_size(spec.size, DEFAULT_SCALE) {
-        return Err(HostError::InvalidSize { w: spec.size[0], h: spec.size[1], url: spec.url });
+        let [w, h] = spec.size;
+        return Err(HostError::InvalidSize { w, h, url: spec.url });
     }
     let ui = if spec.ui {
         let origin = Origin::of(spec.url.as_str(), alloc).map_err(|e| HostError::UiUrl { shown: blaze_text::text_in(alloc, |out| out.show(&e)) })?;
@@ -1308,13 +1321,16 @@ pub fn popup_requested(opener: u64, url: &str) {
 
 /// The view's rect in points (CEF wants it non-empty).
 pub fn view_rect(view: u64) -> Option<Rect> {
-    with("view_rect", |h| h.pages.get(&view).map(|p| Rect { x: 0, y: 0, width: p.info.size[0].max(1) as i32, height: p.info.size[1].max(1) as i32 })).flatten()
+    screen(view).map(|(_, rect)| rect)
 }
 
 /// The view's scale and rect.
 pub fn screen(view: u64) -> Option<(f32, Rect)> {
     with("screen_info", |h| {
-        h.pages.get(&view).map(|p| (p.info.scale, Rect { x: 0, y: 0, width: p.info.size[0].max(1) as i32, height: p.info.size[1].max(1) as i32 }))
+        let p = h.pages.get(&view)?;
+        let [w, h] = p.info.size;
+        let (Ok(width), Ok(height)) = (i32::try_from(w.max(1)), i32::try_from(h.max(1))) else { return None };
+        Some((p.info.scale, Rect { x: 0, y: 0, width, height }))
     })
     .flatten()
 }
@@ -1339,6 +1355,33 @@ pub fn cursor(view: u64, shape: &str) {
     });
 }
 
+/// CEF uses signed integer coordinates. Truncate within range and saturate at either edge.
+pub(crate) fn cef_coordinate(value: f64) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    if value <= f64::from(i32::MIN) {
+        return i32::MIN;
+    }
+    if value >= f64::from(i32::MAX) {
+        return i32::MAX;
+    }
+    // At 2^52 the spacing of f64 values is one, so the fraction bits hold the exact magnitude.
+    const BASE: f64 = 4_503_599_627_370_496.0;
+    let bits = (BASE + value.abs().trunc()).to_bits() - BASE.to_bits();
+    let magnitude = i32::try_from(bits).unwrap_or(i32::MAX);
+    if value < 0.0 { -magnitude } else { magnitude }
+}
+
+// A span of three signed coordinates fits in 34 bits. Accumulate exact
+// 16-bit limbs so rounding to wire precision happens only on the last addition.
+fn points(v: i64) -> f32 {
+    let [a, b, c, d, e, f, g, h] = v.to_be_bytes();
+    let high = f32::from(i16::from_be_bytes([a, b])) * 65_536.0 + f32::from(u16::from_be_bytes([c, d]));
+    let mid = high * 65_536.0 + f32::from(u16::from_be_bytes([e, f]));
+    mid * 65_536.0 + f32::from(u16::from_be_bytes([g, h]))
+}
+
 pub fn ime_rect(view: u64, bounds: &[Rect]) {
     let Some(first) = bounds.first() else { return };
     // Both the far edges and the span between opposite signed coordinates can exceed i32.
@@ -1352,7 +1395,8 @@ pub fn ime_rect(view: u64, bounds: &[Rect]) {
     }
     with("an IME range change", |h| {
         if h.pages.get(&view).is_some_and(|p| p.watched) {
-            h.to_app(&AppDown::ImeRect { view, x: x0 as f32, y: y0 as f32, w: (x1 - i64::from(x0)) as f32, h: (y1 - i64::from(y0)) as f32 });
+            let (x, y) = (i64::from(x0), i64::from(y0));
+            h.to_app(&AppDown::ImeRect { view, x: points(x), y: points(y), w: points(x1 - x), h: points(y1 - y) });
         }
     });
 }
@@ -1379,8 +1423,8 @@ pub fn popup_size(view: u64, r: &Rect) {
     with("a popup's size", |h| {
         if let Some(p) = h.pages.get_mut(&view) {
             let s = p.info.scale;
-            let px = |v: i32| (v as f32 * s).round() as i32;
-            p.frames.popup.rect = (px(r.x), px(r.y), px(r.width).max(0) as u32, px(r.height).max(0) as u32);
+            let px = |v: i32| cef_coordinate(f64::from((points(i64::from(v)) * s).round()));
+            p.frames.popup.rect = (px(r.x), px(r.y), px(r.width).max(0).unsigned_abs(), px(r.height).max(0).unsigned_abs());
         }
     });
 }
@@ -1477,11 +1521,12 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import:
         let generation = f.next_generation;
         f.next_generation = f.next_generation.wrapping_add(1);
         let ring = Ring::new(gpu, generation, w, h).map_err(gpu_err("new ring"))?;
-        // SLOTS is three (ring.rs asserts it): the ports are inline, as the slots are.
-        let port = |i: usize| ring.slots[i].surface.to_port().map_err(|error| PaintError::Port { view, error });
-        let ports = [port(0)?, port(1)?, port(2)?];
-        let refs = [&ports[0], &ports[1], &ports[2]];
-        link.send(&AppDown::Ring { view, generation, w, h, slots: SLOTS as u8 }, &refs).map_err(|error| PaintError::Ring { view, generation, w, h, error })?;
+        let port = |slot: &Slot| slot.surface.to_port().map_err(|error| PaintError::Port { view, error });
+        let [a, b, c] = &ring.slots;
+        let [first, second, third] = [port(a)?, port(b)?, port(c)?];
+        let refs = [&first, &second, &third];
+        link.send(&AppDown::Ring { view, generation, w, h, slots: 3 }, &refs)
+            .map_err(|error| PaintError::Ring { view, generation, w, h, error })?;
         f.ring = Some(ring);
     }
     // No slot the app cannot sample: this paint is dropped, and the latch that frees one asks for it again.
@@ -1489,7 +1534,7 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import:
     let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
     let src = import().map_err(gpu_err("paint"))?;
     let ring = f.ring.as_ref().ok_or(PaintError::NoRing { view })?;
-    let dst = &ring.slots[slot as usize].tex;
+    let dst = &ring.slots.get(usize::from(slot)).ok_or(PaintError::BadSlot { view, slot })?.tex;
     let main = Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) };
     match f.popup_copy(dst) {
         Some(popup) => gpu.blit(&[main, popup]),
@@ -1505,7 +1550,7 @@ fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import
     {
         // Neither a fresh texture nor a reused one is safe to sample after a failed blit.
         let dst = match f.popup.tex.take() {
-            Some(t) if (t.width(), t.height()) == (w as usize, h as usize) => t,
+            Some(t) if (Ok(t.width()), Ok(t.height())) == (usize::try_from(w), usize::try_from(h)) => t,
             Some(_) | None => gpu.private(w, h).map_err(gpu_err("popup texture"))?,
         };
         let src = import().map_err(gpu_err("popup paint"))?;
@@ -1518,8 +1563,9 @@ fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import
     let Some(newest) = ring.state.newest() else { return Ok(After::Nothing) };
     let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
     let ring = f.ring.as_ref().ok_or(PaintError::NoRing { view })?;
-    let dst = &ring.slots[slot as usize].tex;
-    let under = Blit { src: &ring.slots[newest as usize].tex, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) };
+    let dst = &ring.slots.get(usize::from(slot)).ok_or(PaintError::BadSlot { view, slot })?.tex;
+    let src = &ring.slots.get(usize::from(newest)).ok_or(PaintError::BadSlot { view, slot: newest })?.tex;
+    let under = Blit { src, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) };
     match f.popup_copy(dst) {
         Some(popup) => gpu.blit(&[under, popup]),
         None => gpu.blit(&[under]),

@@ -10,7 +10,7 @@
 #![deny(blaze::std_use)]
 
 use harness_native_flecs::prelude::*;
-use harness_native_ui_node_api::Level;
+use harness_native_ui_node_api::{Level, trunc_i64};
 
 /// What a painted node draws.
 #[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -80,7 +80,7 @@ impl Painted {
         match self.scheme {
             1 => true,
             2 => false,
-            _ => window_dark,
+            0 | 3..=u8::MAX => window_dark,
         }
     }
 
@@ -95,7 +95,7 @@ impl Painted {
     /// The key nodes are drawn in, low first.
     #[must_use]
     pub fn key(&self) -> (Level, i64, u32, u32) {
-        (self.level, (self.z * 1024.0) as i64, self.root, self.seq)
+        (self.level, trunc_i64(f64::from(self.z) * 1024.0), self.root, self.seq)
     }
 }
 

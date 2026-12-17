@@ -1,6 +1,7 @@
 //! Learn home and course path prefabs (`hn::Learn*`, `hn::SideNew`, `hn::SideCourse*`, ported from `scene/widgets/learn.flecs`).
 
 use crate::look::HoverShow;
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Pointer, Pressable, Tooltip};
 use harness_native_ui_layout_api::{
@@ -9,20 +10,6 @@ use harness_native_ui_layout_api::{
 use harness_native_ui_look_api::{Edge, Fill, HoverLook, PressLook, Shape, Stroke, TextStyle};
 use harness_native_ui_node_api::ClipFade;
 use harness_native_ui_text_api::{Icon, Text, TextEdit, Vector};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
-
-fn tok_i32(w: WorldRef<'_>, name: &str) -> i32 {
-    w.try_var::<i32>(name)
-        .or_else(|| w.try_var::<f32>(name).map(|v| v as i32))
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as i32))
-        .unwrap_or_else(|| panic!("missing integer token {name}"))
-}
 
 fn edge_of(f: Fill) -> Edge {
     Edge { dark: f.dark, light: f.light }
@@ -41,26 +28,26 @@ fn press_of(f: Fill) -> PressLook {
 }
 
 pub fn build(w: WorldRef<'_>) {
-    let tone_ground = w.var::<Fill>("tone_ground");
-    let tone_card = w.var::<Fill>("tone_card");
-    let tone_well = w.var::<Fill>("tone_well");
-    let tone_wash = w.var::<Fill>("tone_wash");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_selection = w.var::<Fill>("tone_selection");
-    let tone_selection_focus = w.var::<Fill>("tone_selection_focus");
-    let tone_line = w.var::<Fill>("tone_line");
-    let tone_line_strong = w.var::<Fill>("tone_line_strong");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_code_ink = w.var::<Fill>("tone_code_ink");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_error_wash = w.var::<Fill>("tone_error_wash");
-    let tone_success = w.var::<Fill>("tone_success");
-    let tone_success_wash = w.var::<Fill>("tone_success_wash");
+    let tone_ground = tone(w, "tone_ground");
+    let tone_card = tone(w, "tone_card");
+    let tone_well = tone(w, "tone_well");
+    let tone_wash = tone(w, "tone_wash");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_selection = tone(w, "tone_selection");
+    let tone_selection_focus = tone(w, "tone_selection_focus");
+    let tone_line = tone(w, "tone_line");
+    let tone_line_strong = tone(w, "tone_line_strong");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_code_ink = tone(w, "tone_code_ink");
+    let tone_error = tone(w, "tone_error");
+    let tone_error_wash = tone(w, "tone_error_wash");
+    let tone_success = tone(w, "tone_success");
+    let tone_success_wash = tone(w, "tone_success_wash");
 
     let size_learn_display = tok(w, "size_learn_display");
     let line_learn_display = tok(w, "line_learn_display");

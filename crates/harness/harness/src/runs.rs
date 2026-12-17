@@ -22,7 +22,7 @@ use crate::proto::{self, H, Map, RunReq, Value};
 use crate::sync::Mutex;
 use crate::{archive, db, paths};
 use blaze_data::{ToValue, value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,7 +57,7 @@ impl RunInput {
 
 struct Store {
     last: Mutex<Option<u64>>,
-    live: Mutex<HashMap<String, Arc<Live>>>,
+    live: Mutex<BTreeMap<String, Arc<Live>>>,
 }
 
 fn dir() -> PathBuf { paths::home().join("runs") }
@@ -67,7 +67,7 @@ pub fn any_live() -> bool { !store().live.lock().is_empty() }
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
-    S.get_or_init(|| Store { last: Mutex::new(None), live: Mutex::new(HashMap::new()) })
+    S.get_or_init(|| Store { last: Mutex::new(None), live: Mutex::new(BTreeMap::new()) })
 }
 
 fn visit_run_ids(root: &Path, mut visit: impl FnMut(u64)) -> Result<()> {
@@ -116,10 +116,12 @@ fn create_run_dir(st: &Store) -> Result<(String, PathBuf)> {
     }
 }
 
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+pub fn now_ms() -> u64 {
+    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
+}
 
 fn run_dir(id: &str) -> Result<PathBuf> {
-    if !id.starts_with('r') || id.len() < 2 || !id[1..].bytes().all(|b| b.is_ascii_digit()) {
+    if !id.strip_prefix('r').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
         bail!("bad run id {id:?} (want r<N>)");
     }
     let d = dir().join(id);
@@ -173,14 +175,13 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
         stages.push(t.to_string());
         Some(())
     };
-    while i < b.len() {
-        let c = b[i];
+    while let Some(&c) = b.get(i) {
         let next = b.get(i + 1).copied();
         match stack.last() {
             Some(Ctx::Dq) => {
                 match (c, next) {
-                    (b'\\', _) => i += 1,
-                    (b'"', _) => {
+                    (b'\\', Some(_) | None) => i += 1,
+                    (b'"', Some(_) | None) => {
                         stack.pop();
                     }
                     (b'$', Some(b'(')) => {
@@ -191,7 +192,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                         stack.push(Ctx::Brace);
                         i += 1;
                     }
-                    (b'`', _) => stack.push(Ctx::Bt),
+                    (b'`', Some(_) | None) => stack.push(Ctx::Bt),
                     (_, Some(_) | None) => {}
                 }
                 i += 1;
@@ -210,14 +211,14 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
             }
             Some(Ctx::Paren | Ctx::Brace) | None => {}
         }
-        let word_start = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
+        let word_start = i == 0 || matches!(*b.get(i - 1)?, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
         match c {
             b'\\' => {
                 i += 2;
                 continue;
             }
             b'\'' => {
-                i = i + 1 + cmd[i + 1..].find('\'')?;
+                i = i + 1 + cmd.get(i + 1..)?.find('\'')?;
             }
             b'"' => stack.push(Ctx::Dq),
             b'`' => stack.push(Ctx::Bt),
@@ -240,21 +241,21 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                 let (kind, len) = match (c, next) {
                     (b'|', Some(b'|')) => (Some(Op::Or), 2),
                     (b'|', Some(b'&')) => return None,
-                    (b'|', _) => (None, 1),
+                    (b'|', Some(_) | None) => (None, 1),
                     (b'&', Some(b'&')) => (Some(Op::And), 2),
                     (b'&', Some(b'>')) => {
                         i += 1;
                         continue;
                     }
-                    (b'&', _) if i > 0 && matches!(b[i - 1], b'>' | b'<') => {
+                    (b'&', Some(_) | None) if i > 0 && matches!(*b.get(i - 1)?, b'>' | b'<') => {
                         i += 1;
                         continue;
                     }
-                    (b'&', _) => return None, // background job
+                    (b'&', Some(_) | None) => return None, // background job
                     (b';', Some(b';' | b'&')) => return None, // case
                     (_, Some(_) | None) => (Some(Op::Seq), 1),
                 };
-                let text = &cmd[start..i];
+                let text = cmd.get(start..i)?;
                 if c == b'\n' && text.trim().is_empty() {
                     // newline right after `|`, `&&`, `||` or another separator continues the command
                     i += 1;
@@ -287,7 +288,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
     if !stack.is_empty() {
         return None;
     }
-    let rest = &cmd[start..];
+    let rest = cmd.get(start..)?;
     if rest.trim().is_empty() {
         if !stages.is_empty() || op != Op::Seq {
             return None; // dangling `|`, `&&` or `||`
@@ -354,7 +355,7 @@ pub fn spawn(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
-    let _g = tokio::runtime::Handle::current().enter();
+    tokio::runtime::Handle::try_current().context("run spawn requires a Tokio runtime")?;
     start(cmd, cwd, env, clear_env, session, parent, stdin, name, live_stdin, a)
 }
 
@@ -469,7 +470,7 @@ fn start(
     drop(c);
     let pid = child.id().context("spawned run has no process ID")?;
     let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
-    let split_flag = parts.len() > 1 || parts[0].1.len() > 1;
+    let split_flag = parts.len() > 1 || parts.first().is_some_and(|(_, stages)| stages.len() > 1);
     let meta = value!(in a; {
         "id": id, "cmd": cmd, "name": name, "cwd": cwd, "session": session, "parent": parent, "repl": env.get("HARNESS_REPL"), "pid": pid, "start_ms": now_ms(),
         "end_ms": null, "exit_code": null, "signal": null, "split": split_flag,
@@ -494,7 +495,11 @@ fn start(
                     break;
                 }
                 Ok(n) => {
-                    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut f, &buf[..n]).await {
+                    let Some(chunk) = buf.get(..n) else {
+                        eprintln!("read run {pid} stderr exceeded buffer");
+                        break;
+                    };
+                    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut f, chunk).await {
                         eprintln!("write {}: {e}", stderr_path.display());
                         break;
                     }
@@ -609,7 +614,8 @@ fn read_meta(d: &Path, a: H) -> Result<Option<Value>> {
 }
 
 fn mtime_ms(p: &Path) -> Option<u64> {
-    Some(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+    let age = std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(age.as_millis()).ok()
 }
 
 fn size(p: &Path) -> u64 { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
@@ -657,8 +663,7 @@ fn overlay(d: &Path, m: &mut Value, live: bool, a: H) {
 fn index(id: &str, a: H) {
     match (run_dir(id), status(id, false, a)) {
         (Ok(d), Ok(m)) => db::upsert_run(&m, &d, a),
-        (_, Err(e)) => eprintln!("index {id}: {e:#}"),
-        (Err(e), Ok(_)) => eprintln!("index {id}: {e:#}"),
+        (Ok(_) | Err(_), Err(e)) | (Err(e), Ok(_)) => eprintln!("index {id}: {e:#}"),
     }
 }
 
@@ -686,7 +691,7 @@ fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>
     let Some(mut m) = read_meta(d, a)? else { return Ok(None) };
     let live = store().live.lock().get(id).cloned();
     overlay(d, &mut m, live.is_some(), a);
-    let final_out: u64 = terminal_files(&m, d).iter().map(|p| size(p)).sum();
+    let final_out = terminal_files(&m, d).iter().map(|p| size(p)).fold(0u64, u64::saturating_add);
     json::set(&mut m, "final_out_bytes", &final_out, a);
     json::set(&mut m, "final_err_bytes", &size(&d.join("final.err")), a);
     if let (Some(l), true) = (live, with_procs) {
@@ -796,13 +801,13 @@ fn read_concat(files: &[PathBuf], mut offset: u64, max: usize) -> Result<(Vec<u8
         }
         let mut fh = std::fs::File::open(f)?;
         fh.seek(SeekFrom::Start(offset))?;
-        let want = (max - data.len()).min((len - offset) as usize);
+        let want = (max - data.len()).min(usize::try_from(len - offset).unwrap_or(usize::MAX));
         let start = data.len();
         data.try_reserve(want).context("reserve run output buffer")?;
         // want is bounded by max - start, and read returns at most want.
         data.resize(start + want, 0);
         let n = loop {
-            match fh.read(&mut data[start..]) {
+            match fh.read(data.get_mut(start..).context("invalid run output buffer offset")?) {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 result => break result?,
             }
@@ -869,7 +874,8 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
     let terminal: Vec<usize> = match stage {
         Some(k) if k >= n => bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1)),
         Some(k) => vec![k],
-        None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64()).map(|k| k as usize).collect(),
+        None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64())
+            .map(usize::try_from).collect::<Result<Vec<_>, _>>()?,
     };
     let stages: Vec<usize> = stage.map_or_else(|| (0..n).collect(), |k| vec![k]);
     if !stages.iter().any(|k| d.join(format!("s{k}.idx")).exists()) && jm.k("end_ms").u64().is_some() {
@@ -903,13 +909,14 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
                 break;
             }
             let skip = offset.saturating_sub(pos);
-            let want = ((len - skip) as usize).min(max - taken);
+            let want = usize::try_from(len - skip).unwrap_or(usize::MAX).min(max - taken);
             let path = d.join(format!("s{k}.{}", if c.err { "err" } else { "out" }));
             let start = c.offset.checked_add(skip).context("run chunk offset overflow")?;
             let (bytes, _) = read_concat(&[path], start, want)?;
-            let short = (bytes.len() as u64) < len - skip;
+            let count = u64::try_from(bytes.len())?;
+            let short = count < len - skip;
             taken += bytes.len();
-            pos += skip + bytes.len() as u64;
+            pos += skip + count;
             match out.last_mut() {
                 Some((e, b)) if *e == c.err => b.extend_from_slice(&bytes),
                 Some(_) | None => out.push((c.err, bytes)),
@@ -918,7 +925,7 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
                 break; // the file is shorter than its index says (still being written): read the rest next time
             }
         }
-        let next = offset + taken as u64;
+        let next = offset.checked_add(u64::try_from(taken)?).context("merged output offset overflow")?;
         let eof = next >= total;
         if taken > 0 || done || Instant::now() >= deadline {
             let chunks: Vec<Value> = out
@@ -945,7 +952,7 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         (Some(k), "err" | "stderr") => vec![d.join(format!("s{k}.err"))],
         (None, "out" | "stdout" | "final") => terminal_files(&m, &d),
         (None, "err" | "stderr") => vec![d.join("final.err")],
-        (_, s) => bail!("bad stream {s:?} (out | err | final)"),
+        (Some(_) | None, s) => bail!("bad stream {s:?} (out | err | final)"),
     };
     if let Some(k) = stage {
         let n = J::of(&m).k("stages").list().len();
@@ -959,13 +966,14 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         let done = !store().live.lock().contains_key(id);
         let (mut data, total) = read_concat(&files, offset, max)?;
         // Don't split a UTF-8 character across reads.
+        let end = offset.checked_add(u64::try_from(data.len())?).context("run output offset overflow")?;
         let keep = match core::str::from_utf8(&data) {
             Ok(_) => data.len(),
-            Err(e) if e.error_len().is_none() && !(done && offset + data.len() as u64 >= total) => e.valid_up_to(),
+            Err(e) if e.error_len().is_none() && !(done && end >= total) => e.valid_up_to(),
             Err(_) => data.len(),
         };
         data.truncate(keep);
-        let next = offset + data.len() as u64;
+        let next = offset.checked_add(u64::try_from(keep)?).context("run output offset overflow")?;
         let eof = next >= total;
         if !data.is_empty() || done || Instant::now() >= deadline {
             let text: &str = &String::from_utf8_lossy(&data);
@@ -1030,8 +1038,7 @@ fn handle_value(req: RunReq, a: H) -> Result<Value> {
             if let Some(r) = repl {
                 env.insert("HARNESS_REPL".into(), proto::owned(&r));
             }
-            let _g = tokio::runtime::Handle::current().enter();
-            start(
+            spawn(
                 proto::owned(&cmd),
                 cwd.as_ref().map(proto::owned),
                 env,
@@ -1063,14 +1070,14 @@ pub fn run_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Valu
 
 /// `run_kill`: TERM the run's process group, KILL it 3 s later if it still runs. Call inside the runtime's blocking pool.
 pub fn run_kill(id: &str, a: H) -> Result<Value> {
-    let _g = tokio::runtime::Handle::current().enter();
+    tokio::runtime::Handle::try_current().context("run kill requires a Tokio runtime")?;
     kill(id, a)
 }
 
 /// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
 /// pool.
 pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
-    tokio::runtime::Handle::current().block_on(wait(id, timeout_ms, a))
+    tokio::runtime::Handle::try_current().context("run wait requires a Tokio runtime")?.block_on(wait(id, timeout_ms, a))
 }
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`
@@ -1099,17 +1106,19 @@ pub fn tee(path: &str) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
-        f.write_all(&buf[..n])?;
+        let chunk = buf.get(..n).context("tee read exceeded buffer")?;
+        f.write_all(chunk)?;
         if let Some((ix, stream)) = idx.as_mut() {
             let mut rec = [0u8; IDX_REC];
-            rec[0..8].copy_from_slice(&now_ms().to_le_bytes());
-            rec[8..16].copy_from_slice(&at.to_le_bytes());
-            rec[16..20].copy_from_slice(&(n as u32).to_le_bytes());
-            rec[20] = *stream;
+            let mut record = rec.as_mut_slice();
+            record.write_all(&now_ms().to_le_bytes())?;
+            record.write_all(&at.to_le_bytes())?;
+            record.write_all(&u32::try_from(n)?.to_le_bytes())?;
+            record.write_all(&[*stream])?;
             ix.write_all(&rec)?;
         }
-        at += n as u64;
-        if pass && (stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err()) {
+        at = at.checked_add(u64::try_from(n)?).context("tee offset overflow")?;
+        if pass && (stdout.write_all(chunk).is_err() || stdout.flush().is_err()) {
             pass = false;
         }
     }

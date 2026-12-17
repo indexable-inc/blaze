@@ -2,16 +2,16 @@
 
 use crate::app::script::ClickAct;
 use crate::look::Disclose;
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Focusable, Hoverable, Pressable};
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, Overlay, Padding, Size, Sizing};
-use harness_native_ui_look_api::Fill;
 use harness_native_ui_text_api::{Icon, Mark};
 
 /// Where a tree row's chevron gutter starts: in by its depth.
 #[must_use]
 pub(crate) fn indent(depth: i32, pad: f32, step: f32) -> f32 {
-    pad + depth as f32 * step
+    pad + crate::signed_f32(i64::from(depth)) * step
 }
 
 static HANG_PROPS: &[PropDef] = &[
@@ -32,18 +32,18 @@ fn ensure_is_a(e: EntityView<'_>, base: EntityView<'_>) {
 
 fn apply_hang(e: EntityView<'_>, props: &PropValues) {
     let w = e.world();
-    let tree_pad = w.var::<f32>("tree_pad");
-    let tree_guides = w.var::<i32>("tree_guides");
-    let indent_step = w.var::<f32>("indent_step");
-    let tree_guide_w = w.var::<f32>("tree_guide_w");
-    let tree_gutter = w.var::<f32>("tree_gutter");
-    let tree_chevron = w.var::<f32>("tree_chevron");
-    let tree_mark = w.var::<f32>("tree_mark");
+    let tree_pad = tok(w, "tree_pad");
+    let tree_guides = tok_i32(w, "tree_guides");
+    let indent_step = tok(w, "indent_step");
+    let tree_guide_w = tok(w, "tree_guide_w");
+    let tree_gutter = tok(w, "tree_gutter");
+    let tree_chevron = tok(w, "tree_chevron");
+    let tree_mark = tok(w, "tree_mark");
 
-    let tone_guide = w.var::<Fill>("tone_guide");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_error = w.var::<Fill>("tone_error");
+    let tone_guide = tone(w, "tone_guide");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_error = tone(w, "tone_error");
 
     let ui_row = w.lookup("ui::Row");
     let ui_node = w.lookup("ui::Node");

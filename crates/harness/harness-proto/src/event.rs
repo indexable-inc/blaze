@@ -409,8 +409,9 @@ impl<A: Allocator + Clone> Event<A> {
                 effort: non_empty("effort"),
             },
             "models" => {
-                let mut models = Vec::with_capacity_in(o.list("models").len(), a());
-                for m in o.list("models") {
+                let list = o.list("models");
+                let mut models = Vec::with_capacity_in(list.len().min(wire::INITIAL_ENTRIES), a());
+                for m in list {
                     let m = Old::of(m);
                     let mut efforts = Vec::new_in(a());
                     for e in m.list("efforts").iter().filter_map(Value::as_str) {
@@ -488,7 +489,7 @@ impl<A: Allocator + Clone> Effect<A> {
     }
 
     fn list_from_json<B: Allocator>(list: &[Value<B>], alloc: A) -> Vec<Self, A> {
-        let mut out = Vec::with_capacity_in(list.len(), alloc.clone());
+        let mut out = Vec::with_capacity_in(list.len().min(wire::INITIAL_ENTRIES), alloc.clone());
         for e in list {
             out.push(Self::from_json(e, alloc.clone()));
         }

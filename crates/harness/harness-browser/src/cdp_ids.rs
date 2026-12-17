@@ -295,7 +295,7 @@ impl<A: Allocator + Clone> CdpIds<A> {
 
     /// A fresh host id: the next of 1..=max not pending. Bounded: at most `max` steps.
     fn take_id(&mut self) -> Result<i32, IdsPending> {
-        if self.pending.len() >= self.max as usize {
+        if self.pending.len() >= usize::try_from(self.max).map_err(|_| IdsPending { max: self.max })? {
             return Err(IdsPending { max: self.max });
         }
         for _ in 0..self.max {

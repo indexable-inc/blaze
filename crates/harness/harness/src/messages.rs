@@ -10,7 +10,7 @@
 //!
 //! The daemon polls running agents every 2s and appends new turns; on its first pass after a start it
 //! rebuilds each messages file from the whole transcript, so the stream is a pure function of it.
-use crate::err::{Result, bail};
+use crate::err::{Context, Result, bail};
 use crate::json::{self, J};
 use crate::proto::{H, Value};
 use crate::sync::Mutex;
@@ -37,8 +37,10 @@ fn iso_ms(s: &str) -> Option<i64> {
     let (y, mo, d, h, mi, sec) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
     let mut ms = 0;
     if b.get(19) == Some(&b'.') {
-        let frac: String = s[20..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        ms = format!("{frac:0<3}")[..3].parse().ok()?;
+        let mut digits = s.get(20..)?.bytes().take_while(u8::is_ascii_digit);
+        for _ in 0..3 {
+            ms = ms * 10 + i64::from(digits.next().unwrap_or(b'0') - b'0');
+        }
     }
     // days from civil (Howard Hinnant)
     let y2 = if mo <= 2 { y - 1 } else { y };
@@ -174,6 +176,14 @@ fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf], a: H) -> Optio
     let mut files = vec![];
     walk(&paths::home().join("codex-home/sessions"), &mut files);
     files.sort();
+    let limit = harness_proto::frame::MAX_FRAME;
+    let read_limit = match u64::try_from(limit) {
+        Ok(bytes) => bytes + 1,
+        Err(e) => {
+            eprintln!("invalid transcript header limit {limit}: {e}");
+            return None;
+        }
+    };
     let found = files.into_iter().filter(|f| !claimed.contains(f)).find(|f| {
         let fh = match std::fs::File::open(f) {
             Ok(fh) => fh,
@@ -183,8 +193,7 @@ fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf], a: H) -> Optio
             }
         };
         let mut first = String::new();
-        let limit = harness_proto::frame::MAX_FRAME;
-        match std::io::BufReader::new(fh).take(limit as u64 + 1).read_line(&mut first) {
+        match std::io::BufReader::new(fh).take(read_limit).read_line(&mut first) {
             Ok(n) if n > limit => {
                 eprintln!("{}: transcript header exceeds {limit} bytes", f.display());
                 return false;
@@ -266,18 +275,19 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
     loop {
         line.clear();
         let limit = harness_proto::frame::MAX_FRAME;
-        let n = (&mut r).take(limit as u64 + 1).read_until(b'\n', &mut line)?;
+        let n = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut line)?;
         if n > limit {
             bail!("{} at byte {}: transcript line exceeds {limit} bytes", src.display(), c.offset);
         }
         if n == 0 || line.last() != Some(&b'\n') {
             break; // a partial line waits for the next pass
         }
-        c.offset += n as u64;
+        let start = c.offset;
+        c.offset = start.checked_add(u64::try_from(n)?).context("transcript offset overflow")?;
         let o = match json::read_bytes(&line, a) {
             Ok(o) => o,
             Err(e) => {
-                eprintln!("{} at byte {}: malformed transcript record: {e}", src.display(), c.offset - n as u64);
+                eprintln!("{} at byte {start}: malformed transcript record: {e}", src.display());
                 continue;
             }
         };

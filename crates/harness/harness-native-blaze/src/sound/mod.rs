@@ -10,6 +10,7 @@ mod fire;
 use core::f32::consts::{PI, TAU};
 
 use crate::mark as blaze;
+use crate::numeric::{to_f32, to_i16, to_u32, to_usize};
 
 /// Risset's bell: partial ratios, loudness and how long each rings.
 const BELL: [(f32, f32, f32); 9] = [
@@ -40,7 +41,7 @@ impl Rng {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        to_f32(self.0 >> 40) / 16_777_216.0
     }
 
     fn range(&mut self, a: f32, b: f32) -> f32 {
@@ -94,7 +95,7 @@ struct Track {
 
 impl Track {
     fn at(&self, t: f32) -> usize {
-        (t.max(0.0) * self.sr) as usize
+        to_usize(t.max(0.0) * self.sr)
     }
 
     /// Adds `f(seconds since start)` for `dur` seconds from `t0`, placed by ear ([`binaural`]): it moves from `pan.0` to
@@ -109,14 +110,15 @@ impl Track {
     ) {
         let (a, n) = (self.at(t0), self.at(dur));
         let n = n.min(self.dry.len().saturating_sub(a));
-        let mut mono = Vec::with_capacity(n);
-        for i in 0..n {
-            let v = f(i as f32 / self.sr, &mut self.rng);
-            self.send[a + i] += v * send;
+        let Some(feed) = self.send.get_mut(a..) else { return };
+        let mut mono = Vec::with_capacity(n.min(MAX_MIX_FRAMES));
+        for (i, sample) in feed.iter_mut().take(n).enumerate() {
+            let v = f(to_f32(i) / self.sr, &mut self.rng);
+            *sample += v * send;
             mono.push(v);
         }
-        let step = (pan.1 - pan.0) / n.max(1) as f32;
-        binaural(&mut self.dry, a, &mono, self.sr, |i| pan.0 + step * i as f32);
+        let step = (pan.1 - pan.0) / to_f32(n.max(1));
+        binaural(&mut self.dry, a, &mono, self.sr, |i| pan.0 + step * to_f32(i));
     }
 
     fn note(&mut self, n: &Note) {
@@ -221,11 +223,11 @@ impl Track {
     /// it climbs, so a line of them sounds like one gesture over the low A rather than a row of separate notes.
     fn glints(&mut self, at: &[f32]) {
         const STEPS: [f32; 5] = [0.0, 2.0, 4.0, 7.0, 9.0];
-        let n = at.len().max(2) as f32 - 1.0;
-        for (i, &t) in at.iter().enumerate() {
-            let semis = 12.0 * (i / STEPS.len()) as f32 + STEPS[i % STEPS.len()];
+        let n = to_f32(at.len().max(2)) - 1.0;
+        for (i, (&t, step)) in at.iter().zip(STEPS.into_iter().cycle()).enumerate() {
+            let semis = 12.0 * to_f32(i / STEPS.len()) + step;
             let freq = 880.0 * 2f32.powf(semis / 12.0);
-            let k = i as f32 / n;
+            let k = to_f32(i) / n;
             let amp = 0.1 * (1.0 - 0.5 * k) * self.rng.range(0.9, 1.1);
             let t = t + self.rng.range(-0.004, 0.004);
             self.bell(t, freq, amp, 1.6 - 0.6 * k, -0.45 + 0.9 * k);
@@ -268,23 +270,21 @@ impl Track {
     /// burn so the chord rings over it, and dies down at the end.
     fn fire(&mut self, t0: f32, catch: f32, dur: f32) {
         const GAIN: f32 = 0.6 * FIRE_GAIN;
-        let (catch, dur) = (catch as f64, dur as f64);
-        let seed = (self.rng.next() * u32::MAX as f32) as u32;
+        let frames = self.at(dur);
+        let (catch, dur) = (f64::from(catch), f64::from(dur));
+        let seed = to_u32(self.rng.next() * to_f32(u32::MAX));
         let taper = move |t: f64| 0.3 + 0.7 * (-(t - catch).max(0.0) / 0.8).exp();
         let intensity = move |t: f64| {
             (0.15 + 0.85 * (t / catch).min(1.0)) * taper(t) * ((dur - t) / 1.5).clamp(0.0, 1.0)
         };
-        let mut fire = fire::Fire::new(self.sr as f64, seed, catch, intensity);
+        let mut fire = fire::Fire::new(f64::from(self.sr), seed, catch, intensity);
         fire.flare(0.6);
         fire.gust(0.0, 0.5, 1.2);
         fire.pop(catch * 0.8);
         let a = self.at(t0);
-        let (dry, wet) = fire.render(self.at(dur as f32));
-        for (i, (d, w)) in dry.iter().zip(&wet).enumerate() {
-            let Some(o) = self.dry.get_mut(a + i) else { break };
-            o[0] += GAIN * d[0];
-            o[1] += GAIN * d[1];
-            self.send[a + i] += GAIN * w;
+        let end = a.saturating_add(frames).min(self.dry.len());
+        if let (Some(dry), Some(wet)) = (self.dry.get_mut(a..end), self.send.get_mut(a..end)) {
+            fire.render(dry, wet, GAIN);
         }
     }
 
@@ -324,19 +324,16 @@ impl Track {
     fn burn_out(&mut self, dur: f32) {
         let pan = self.rng.range(-0.2, 0.2);
         self.whoosh(0.0, 0.7, 0.05, (pan, -pan), |p| 500.0 + 3500.0 * (PI * p).sin());
-        let seed = (self.rng.next() * u32::MAX as f32) as u32;
-        let d = dur as f64;
+        let seed = to_u32(self.rng.next() * to_f32(u32::MAX));
+        let d = f64::from(dur);
         let intensity = move |t: f64| (1.0 - t / d).clamp(0.0, 1.0).powf(1.5);
-        let mut fire = fire::Fire::new(self.sr as f64, seed, 0.01, intensity);
+        let mut fire = fire::Fire::new(f64::from(self.sr), seed, 0.01, intensity);
         fire.flare(1.6);
         fire.gust(0.3, 0.8, 1.0);
         fire.pop(0.6);
-        let (dry, wet) = fire.render(self.at(dur));
-        for (i, (d, w)) in dry.iter().zip(&wet).enumerate() {
-            let Some(o) = self.dry.get_mut(i) else { break };
-            o[0] += FIRE_GAIN * d[0];
-            o[1] += FIRE_GAIN * d[1];
-            self.send[i] += FIRE_GAIN * w;
+        let end = self.at(dur).min(self.dry.len());
+        if let (Some(dry), Some(wet)) = (self.dry.get_mut(..end), self.send.get_mut(..end)) {
+            fire.render(dry, wet, FIRE_GAIN);
         }
         let mut t = 0.7;
         while t < 2.4 {
@@ -373,9 +370,9 @@ impl Track {
             });
         }
         for (k, f) in [1760.0, 2217.46, 1975.53, 2637.02, 2959.96].into_iter().enumerate() {
-            let at = BURNT - 0.2 + 0.45 * k as f32 + self.rng.range(-0.1, 0.1);
+            let at = BURNT - 0.2 + 0.45 * to_f32(k) + self.rng.range(-0.1, 0.1);
             let pan = self.rng.range(-0.5, 0.5);
-            self.bell(at, f, 0.018 * (1.0 - 0.15 * k as f32), 1.4, pan);
+            self.bell(at, f, 0.018 * (1.0 - 0.15 * to_f32(k)), 1.4, pan);
         }
     }
 }
@@ -404,25 +401,25 @@ fn binaural(out: &mut [[f32; 2]], at: usize, mono: &[f32], sr: f32, pan: impl Fn
     let mut state = [[0.0f32; 2]; 2];
     for (i, &x) in mono.iter().enumerate() {
         let az = pan(i).clamp(-1.0, 1.0) * EDGE_DEG.to_radians();
-        for (ch, ear) in [-PI / 2.0, PI / 2.0].into_iter().enumerate() {
+        for (ch, (history, ear)) in state.iter_mut().zip([-PI / 2.0, PI / 2.0]).enumerate() {
             // The angle between the source and this ear's axis, 0 facing it, pi behind the head from it.
             let incidence = (az - ear).abs().min(PI);
             let alpha = shadow(incidence);
             let (b0, b1, a1) = ((1.0 + alpha * k) / (1.0 + k), (1.0 - alpha * k) / (1.0 + k), (1.0 - k) / (1.0 + k));
-            let [x1, y1] = state[ch];
+            let [x1, y1] = *history;
             let y = b0 * x + b1 * x1 - a1 * y1;
-            state[ch] = [x, y];
+            *history = [x, y];
             // Woodworth's path to the ear, offset so the nearest an ear can be is no delay.
             let path = if incidence < PI / 2.0 { -incidence.cos() } else { incidence - PI / 2.0 };
             let delay = (path + 1.0) * HEAD / SOUND * sr;
             // Splat at the fractional delay, linear between the two frames it falls between.
-            let (whole, frac) = (delay.floor() as usize, delay.fract());
-            let j = at + i + whole;
-            if let Some(o) = out.get_mut(j) {
-                o[ch] += y * (1.0 - frac);
+            let (whole, frac) = (to_usize(delay.floor()), delay.fract());
+            let j = at.saturating_add(i).saturating_add(whole);
+            if let Some(o) = out.get_mut(j).and_then(|frame| frame.get_mut(ch)) {
+                *o += y * (1.0 - frac);
             }
-            if let Some(o) = out.get_mut(j + 1) {
-                o[ch] += y * frac;
+            if let Some(o) = out.get_mut(j.saturating_add(1)).and_then(|frame| frame.get_mut(ch)) {
+                *o += y * frac;
             }
         }
     }
@@ -435,30 +432,36 @@ fn reverb(input: &[f32], sr: f32) -> Vec<[f32; 2]> {
     const ALLPASSES: [usize; 4] = [556, 441, 341, 225];
     const ROOM: f32 = 0.86;
     const DAMP: f32 = 0.3;
-    let len = |n: usize| ((n as f32 * sr / 44100.0) as usize).max(1);
+    let len = |n: usize| to_usize(to_f32(n) * sr / 44100.0).max(1);
     let mut out = vec![[0.0f32; 2]; input.len()];
     for (ch, spread) in [0, 23].into_iter().enumerate() {
         let mut combs: Vec<(Vec<f32>, usize, f32)> =
             COMBS.iter().map(|&n| (vec![0.0; len(n + spread)], 0, 0.0)).collect();
         let mut passes: Vec<(Vec<f32>, usize)> =
             ALLPASSES.iter().map(|&n| (vec![0.0; len(n + spread)], 0)).collect();
-        for (i, &x) in input.iter().enumerate() {
+        for (frame, &x) in out.iter_mut().zip(input) {
             let x = x * 0.015;
             let mut y = 0.0;
             for (buf, pos, store) in &mut combs {
-                let o = buf[*pos];
-                *store = o * (1.0 - DAMP) + *store * DAMP;
-                buf[*pos] = x + *store * ROOM;
-                *pos = (*pos + 1) % buf.len();
-                y += o;
+                if let Some(slot) = buf.get_mut(*pos) {
+                    let o = *slot;
+                    *store = o * (1.0 - DAMP) + *store * DAMP;
+                    *slot = x + *store * ROOM;
+                    *pos = (*pos + 1) % buf.len();
+                    y += o;
+                }
             }
             for (buf, pos) in &mut passes {
-                let b = buf[*pos];
-                buf[*pos] = y + b * 0.5;
-                y = b - y;
-                *pos = (*pos + 1) % buf.len();
+                if let Some(slot) = buf.get_mut(*pos) {
+                    let b = *slot;
+                    *slot = y + b * 0.5;
+                    y = b - y;
+                    *pos = (*pos + 1) % buf.len();
+                }
             }
-            out[i][ch] = y * 3.0;
+            if let Some(sample) = frame.get_mut(ch) {
+                *sample = y * 3.0;
+            }
         }
     }
     out
@@ -481,7 +484,7 @@ impl Track {
         self.dry
             .iter()
             .zip(&wet)
-            .map(|(d, w)| [d[0] + w[0], d[1] + w[1]].map(|s| (s * 1.4).tanh() / 1.4))
+            .map(|(&[dl, dr], &[wl, wr])| [dl + wl, dr + wr].map(|s| (s * 1.4).tanh() / 1.4))
             .collect()
     }
 }
@@ -491,22 +494,18 @@ fn score(tr: &mut Track, seconds: f32, start: f32, exit: Option<f32>, glints: &[
     let off = start;
     // The letters fall in left to right, climbing A B C# E to the leading tone G# over an E pedal, each a little louder:
     // a V that hangs unresolved until the fire catches on the I, A major, with a high A ringing over it as the peak.
-    for (i, &start) in blaze::DROP_START.iter().enumerate() {
-        let pan = -0.5 + 0.25 * i as f32;
+    let pitches = [440.0, 493.88, 554.37, 659.25, 830.61];
+    for (i, (start, pitch)) in blaze::DROP_START.into_iter().zip(pitches).enumerate() {
+        let pan = -0.5 + 0.25 * to_f32(i);
         let land = off + start + blaze::DROP_DUR + tr.rng.range(-0.004, 0.004);
         let last = i == 4;
         tr.whoosh(off + start, blaze::DROP_DUR, 0.022, (pan, pan), |p| 300.0 + 1800.0 * p);
         tr.thud(land, if last { 0.5 } else { 0.25 });
-        let amp = (0.05 + 0.008 * i as f32) * tr.rng.range(0.92, 1.08);
-        tr.mallet(
-            land,
-            [440.0, 493.88, 554.37, 659.25, 830.61][i],
-            amp,
-            if last { 1.2 } else { 1.8 },
-            pan,
-        );
+        let amp = (0.05 + 0.008 * to_f32(i)) * tr.rng.range(0.92, 1.08);
+        tr.mallet(land, pitch, amp, if last { 1.2 } else { 1.8 }, pan);
     }
-    let first = off + blaze::DROP_START[0] + blaze::DROP_DUR;
+    let [first_start, ..] = blaze::DROP_START;
+    let first = off + first_start + blaze::DROP_DUR;
     let lit = off + blaze::IGNITE_AT;
     tr.bass(first, 82.41, 0.07, lit - first + 0.08);
     // The fire burns on until the exit takes over (or the end).
@@ -516,10 +515,13 @@ fn score(tr: &mut Track, seconds: f32, start: f32, exit: Option<f32>, glints: &[
     tr.glints(glints);
 }
 
+// Match harness-video's offline mix budget (128 MiB of dry stereo frames).
+const MAX_MIX_FRAMES: usize = 1 << 24;
+
 /// A scene's soundtrack, `seconds` long at `sr` Hz: the mark's score when there is one (`mark`: its letters start falling
 /// at `start` seconds and, with an exit, burn away from then; `glints` ring as words arrive), and the scene's own `notes`,
 /// all in one room. Stereo frames placed binaurally, peaking under 0.75, the last fifth of a second faded out so the
-/// video ends clean.
+/// video ends clean. Returns no frames for invalid durations, rates outside 1..=384000 Hz or mixes over 2^24 frames.
 #[must_use]
 pub fn soundtrack(
     sr: u32,
@@ -530,9 +532,13 @@ pub fn soundtrack(
     seed: u64,
 ) -> Vec<[f32; 2]> {
     let mut rng = Rng(seed | 1);
-    let len = (seconds * sr as f32) as usize;
+    let rate = to_f32(sr);
+    let len = to_usize(seconds * rate);
+    if !(1..=384_000).contains(&sr) || !seconds.is_finite() || len == 0 || len > MAX_MIX_FRAMES {
+        return Vec::new();
+    }
     let mut tr =
-        Track { sr: sr as f32, dry: vec![[0.0; 2]; len], send: vec![0.0; len], rng: rng.fork() };
+        Track { sr: rate, dry: vec![[0.0; 2]; len], send: vec![0.0; len], rng: rng.fork() };
     let exit = mark.and_then(|(_, e)| e);
     if let Some((start, _)) = mark {
         score(&mut tr, seconds, start, exit, glints);
@@ -543,32 +549,36 @@ pub fn soundtrack(
     let (mut out, gain) = tr.mix();
     if let Some(at) = exit {
         // The exit as anim plays it: its own track through the same room, at the soundtrack's scale.
-        let n = (END * sr as f32) as usize;
+        let n = to_usize(END * rate);
         let mut ex =
-            Track { sr: sr as f32, dry: vec![[0.0; 2]; n], send: vec![0.0; n], rng: rng.fork() };
+            Track { sr: rate, dry: vec![[0.0; 2]; n], send: vec![0.0; n], rng: rng.fork() };
         ex.burn_out(3.2);
-        let wet = reverb(&ex.send, sr as f32);
-        let from = (at * sr as f32) as usize;
-        for (i, (d, w)) in ex.dry.iter().zip(&wet).enumerate() {
-            let Some(o) = out.get_mut(from + i) else { break };
-            o[0] += gain * (d[0] + 0.5 * w[0]);
-            o[1] += gain * (d[1] + 0.5 * w[1]);
+        let wet = reverb(&ex.send, rate);
+        let from = to_usize(at * rate);
+        for (([left, right], &[dl, dr]), &[wl, wr]) in out.iter_mut().skip(from).zip(&ex.dry).zip(&wet) {
+            *left += gain * (dl + 0.5 * wl);
+            *right += gain * (dr + 0.5 * wr);
         }
     }
-    let tail = (0.6 * sr as f32) as usize;
+    let tail = to_usize(0.6 * rate);
     let n = out.len();
     for (i, o) in out.iter_mut().enumerate() {
         let left = n - i;
-        let fade = if left < tail { left as f32 / tail as f32 } else { 1.0 };
+        let fade = if left < tail { to_f32(left) / to_f32(tail) } else { 1.0 };
         *o = o.map(|s| 0.9 * (s * 1.2).tanh() / 1.2 * fade);
     }
     out
 }
 
-/// The 44-byte header of `frames` as 16-bit stereo PCM WAV.
+// RIFF sizes and PCM byte rates are 32-bit fields.
+const MAX_WAV_FRAMES: usize = (4_294_967_295 - 36) / 4;
+
+/// The 44-byte header of `frames` as 16-bit stereo PCM WAV. Sizes and rates saturate at RIFF limits.
 #[must_use]
 pub fn wav_header(sr: u32, frames: &[[f32; 2]]) -> [u8; 44] {
-    let data = (frames.len() * 4) as u32;
+    let count = u32::try_from(frames.len().min(MAX_WAV_FRAMES)).unwrap_or((u32::MAX - 36) / 4);
+    let data = count * 4;
+    let sr = sr.min(u32::MAX / 4);
     let mut h = [0u8; 44];
     let words: [[u8; 4]; 11] = [
         *b"RIFF",
@@ -591,15 +601,15 @@ pub fn wav_header(sr: u32, frames: &[[f32; 2]]) -> [u8; 44] {
 
 /// One sample as the WAV's 16-bit little-endian PCM.
 fn pcm(s: f32) -> [u8; 2] {
-    ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()
+    to_i16(s.clamp(-1.0, 1.0) * 32767.0).to_le_bytes()
 }
 
 /// `frames` as 16-bit stereo PCM WAV bytes, in `alloc`.
 #[must_use]
 pub fn wav_in(sr: u32, frames: &[[f32; 2]]) -> blaze_own::cap::Vec<u8> using alloc: blaze_own::Alloc<'_> {
-    let mut b = blaze_own::cap::Vec::with_capacity(44 + frames.len() * 4);
+    let mut b = blaze_own::cap::Vec::with_capacity(44 + frames.len().min(MAX_MIX_FRAMES) * 4);
     b.extend_from_slice(&wav_header(sr, frames));
-    for &s in frames.iter().flatten() {
+    for &s in frames.iter().take(MAX_WAV_FRAMES).flatten() {
         b.extend_from_slice(&pcm(s));
     }
     b
@@ -608,9 +618,9 @@ pub fn wav_in(sr: u32, frames: &[[f32; 2]]) -> blaze_own::cap::Vec<u8> using all
 /// Standard-library form for callers without an allocator capability.
 #[must_use]
 pub fn wav(sr: u32, frames: &[[f32; 2]]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(44 + frames.len() * 4);
+    let mut b = Vec::with_capacity(44 + frames.len().min(MAX_MIX_FRAMES) * 4);
     b.extend_from_slice(&wav_header(sr, frames));
-    for &s in frames.iter().flatten() {
+    for &s in frames.iter().take(MAX_WAV_FRAMES).flatten() {
         b.extend_from_slice(&pcm(s));
     }
     b
@@ -618,6 +628,32 @@ pub fn wav(sr: u32, frames: &[[f32; 2]]) -> Vec<u8> {
 
 #[cfg(test)]
 mod wav_tests {
+    #[test]
+    fn invalid_mix_sizes_are_rejected_before_allocating() {
+        for (sr, seconds) in [(0, 1.0), (48_000, f32::NAN), (48_000, f32::INFINITY), (48_000, 3600.0)] {
+            assert!(super::soundtrack(sr, seconds, None, &[], &[], 7).is_empty());
+        }
+    }
+
+    #[test]
+    fn fire_only_renders_the_audible_interval() {
+        let mut fire = super::Note {
+            voice: super::Voice::Fire,
+            at: 0.0,
+            dur: f32::MAX,
+            freq: 0.0,
+            amp: 1.0,
+            pan: 0.0,
+            sweep: 0.0,
+        };
+        let mix = |note| super::soundtrack(48_000, 0.125, None, &[], &[note], 7);
+        let frames = mix(fire);
+        assert_eq!(frames.len(), 6_000);
+        assert!(frames.iter().flatten().all(|s| s.is_finite()));
+        fire.at = f32::MAX;
+        assert!(mix(fire).iter().flatten().all(|&s| s == 0.0));
+    }
+
     /// The two forms write the same bytes, and the header says what a reader needs.
     #[test]
     fn wav_forms_agree() {

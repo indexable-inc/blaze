@@ -92,7 +92,11 @@ impl Mini {
     /// The item for chat `sid`, shown at the top right of `window`'s screen; `timer` steps it.
     pub fn show(mtm: MainThreadMarker, window: &NSWindow, sid: u64, timer: Retained<NSTimer>, now: f64) -> Option<Self> {
         let timer = StepTimer(timer);
-        let side = block::SIDE as f64 * TEXEL + PAD * 2.0;
+        let Ok(edge) = u32::try_from(block::SIDE) else {
+            eprintln!("harness-native: mini: picture edge exceeds u32");
+            return None;
+        };
+        let side = f64::from(edge) * TEXEL + PAD * 2.0;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -153,12 +157,12 @@ impl Mini {
             (true, Some(_)) => self.ended = None,
             (false, Some(_)) | (true, None) => {}
         }
-        let at = ((now - self.since) * HZ) as u64;
+        let at = crate::whole((now - self.since) * HZ);
         if self.drawn == Some((at, face)) {
             return;
         }
         self.drawn = Some((at, face));
-        let k = self.ended.map(|e| ((now - e) * HZ) as usize);
+        let k = self.ended.map(|e| usize::try_from(crate::whole((now - e) * HZ)).unwrap_or(usize::MAX));
         let (dx, dy) = match (k, face) {
             (Some(k), "fail") => (SHAKE.get(k).copied().unwrap_or(0.0), 0.0),
             (Some(k), _) => (0.0, HOP.get(k).copied().unwrap_or(0.0)),
@@ -181,7 +185,7 @@ impl Mini {
         let _commit = Commit;
         CATransaction::setDisableActions(true);
         self.plate.setBorderColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(edge.0, edge.1, edge.2, edge.3).CGColor()));
-        self.draw(&block::picture(face, (now - self.since) as f32));
+        self.draw(&block::picture(face, crate::narrow(now - self.since)));
     }
 
     /// `texels` (the item's side squared, straight RGBA) as the art layer's image.
@@ -192,13 +196,15 @@ impl Mini {
             eprintln!("harness-native: mini: expected {n} by {n} RGBA8 texels, got {} bytes", texels.len());
             return;
         }
-        let buf: Vec<u8> = texels // alloc: one small picture a step
-            .chunks_exact(4)
-            .flat_map(|p| {
-                let a = u16::from(p[3]);
-                [(u16::from(p[0]) * a / 255) as u8, (u16::from(p[1]) * a / 255) as u8, (u16::from(p[2]) * a / 255) as u8, p[3]]
-            })
-            .collect();
+        let mut buf = texels.to_vec(); // alloc: one small picture a step
+        for pixel in buf.chunks_exact_mut(4) {
+            if let [r, g, b, alpha] = pixel {
+                let a = u16::from(*alpha);
+                for channel in [r, g, b] {
+                    *channel = u8::try_from(u16::from(*channel) * a / 255).unwrap_or(u8::MAX);
+                }
+            }
+        }
         let Some(space) = CGColorSpace::new_device_rgb() else { return };
         let data = CFData::from_bytes(&buf);
         let Some(provider) = CGDataProvider::with_cf_data(Some(&data)) else { return };

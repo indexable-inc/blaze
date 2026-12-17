@@ -19,7 +19,7 @@ pub struct TableIter<'a, 'i> {
 impl<'a> TableIter<'a, '_> {
     #[must_use]
     pub fn entity(&self, row: usize) -> EntityView<'a> {
-        EntityView::new(self.core, self.entities[row])
+        EntityView::new(self.core, self.entities.get(row).copied().unwrap_or(EcsEntity::NULL))
     }
 
     #[must_use]
@@ -291,7 +291,7 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
         };
         let yield_existing = self.yield_existing;
         let existing = yield_existing.then(|| core_mut.query_entities(&fetched, &filters));
-        let first_event = events[0];
+        let first_event = events.first().copied().unwrap_or(Event::OnSet);
 
         let callback = RefCell::new(f);
         let runner: Rc<ObserverRunner> = Rc::new(move |core, delivery| {

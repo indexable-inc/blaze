@@ -275,8 +275,8 @@ fn sidebar_control(w: WorldRef<'_>, sid: u64, page: Pick) -> Option<View<'_>> {
 /// A token count as the meter's popover says it: 950, 46.2k, 258k, 1M.
 pub(super) fn tokens(n: u64) -> String {
     let (v, unit) = match n {
-        1_000_000.. => (n as f64 / 1e6, "M"),
-        1_000.. => (n as f64 / 1e3, "k"),
+        1_000_000.. => (crate::app::wide(n) / 1e6, "M"),
+        1_000.. => (crate::app::wide(n) / 1e3, "k"),
         _ => return n.to_string(),
     };
     let s = if v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
@@ -382,7 +382,7 @@ fn sidebar_meter(slot: View<'_>, sid: u64, context: Option<&super::wire::Context
             v.entity().remove(harness_native_ui_input_api::Pressable::id());
             v.action("");
         }
-        let tip = context.map_or_else(|| "Context\nUsage has not arrived yet".to_owned(), |c| format!("Context · {:.0}% used\n{} of {} tokens\nClick for breakdown", c.used as f64 * 100.0 / c.window as f64, tokens(c.used), tokens(c.window)));
+        let tip = context.map_or_else(|| "Context\nUsage has not arrived yet".to_owned(), |c| format!("Context · {:.0}% used\n{} of {} tokens\nClick for breakdown", crate::app::wide(c.used) * 100.0 / crate::app::wide(c.window.max(1)), tokens(c.used), tokens(c.window)));
         v.set(Tooltip { text: tip.as_str().into() });
     });
 }
@@ -732,8 +732,9 @@ impl App {
             }
             let Some(slider) = st.pick_nav.slider.filter(|s| pressed == Some(*s)) else { continue };
             let n = st.pick_nav.efforts.len();
-            if let Some(at) = level::stop_at(View::of(w.entity_from_id(slider)), self.pointer.x, n) {
-                moves.push((*sid, st.pick_nav.efforts[at].clone()));
+            let at = level::stop_at(View::of(w.entity_from_id(slider)), self.pointer.x, n);
+            if let Some(effort) = at.and_then(|i| st.pick_nav.efforts.get(i)) {
+                moves.push((*sid, effort.clone()));
             }
         }
         for (sid, e) in moves {
@@ -817,17 +818,18 @@ impl App {
             let shown = self.chat.borrow().get(&sid).map(|st| st.effort.shown.clone()).unwrap_or_default();
             (efforts, shown)
         };
-        let n = efforts.len() as i32;
+        let n = i64::try_from(efforts.len()).ok()?;
         if n == 0 {
             return None;
         }
-        let at = efforts.iter().position(|e| *e == shown).map(|i| i as i32);
-        let to = match at {
-            Some(i) if round => (i + by).rem_euclid(n),
-            Some(i) => (i + by).clamp(0, n - 1),
+        let to = match efforts.iter().position(|e| *e == shown) {
+            Some(i) => {
+                let next = i64::try_from(i).ok()?.checked_add(i64::from(by))?;
+                if round { next.rem_euclid(n) } else { next.clamp(0, n - 1) }
+            }
             None => 0,
         };
-        Some(self.chat_effort_to(sid, &efforts[to as usize], held, pulse))
+        Some(self.chat_effort_to(sid, efforts.get(usize::try_from(to).ok()?)?, held, pulse))
     }
 
     /// A wheel event: a sideways two-finger swipe over a chat's picker control (or its open menu's slider) steps its
@@ -934,7 +936,7 @@ impl App {
         match op {
             "up" | "down" => {
                 let picks = &n.picks;
-                n.search.nav.step(op == "down", picks.len(), |i| picks[i].is_some());
+                n.search.nav.step(op == "down", picks.len(), |i| picks.get(i).is_some_and(Option::is_some));
                 drop(states);
                 self.poke();
                 true
@@ -947,13 +949,15 @@ impl App {
             "send" | "submit" => {
                 let pick = n.search.nav.hot.and_then(|i| n.picks.get(i).cloned().flatten());
                 drop(states);
-                match pick.as_deref() {
-                    Some(a) if a.starts_with("chat:set:") => self.chat_pick_set(&a["chat:set:".len()..]),
-                    Some(a) if a.starts_with("chat:spawn:") => self.chat_pick_spawn(&a["chat:spawn:".len()..]),
-                    Some(a) if a.starts_with("chat:older:") => self.chat_pick_older(&a["chat:older:".len()..]),
-                    Some(_) | None => {
-                        self.chat_pick_close();
-                    }
+                let action = pick.as_deref().unwrap_or("");
+                if let Some(rest) = action.strip_prefix("chat:set:") {
+                    self.chat_pick_set(rest);
+                } else if let Some(rest) = action.strip_prefix("chat:spawn:") {
+                    self.chat_pick_spawn(rest);
+                } else if let Some(rest) = action.strip_prefix("chat:older:") {
+                    self.chat_pick_older(rest);
+                } else {
+                    self.chat_pick_close();
                 }
                 true
             }
@@ -985,7 +989,7 @@ pub(in crate::app) fn effort_meter(m: View<'_>, level: Option<(usize, usize)>, l
     let (tall, short) = (bar.h.value, bar.h.min);
     let (at, n) = level.unwrap_or((0, 0));
     view::for_each_of(m, (0..n).map(|i| (i.to_string(), "hn.ChatEffortBar", i)), |b, i, _| {
-        let share = if n > 1 { i as f32 / (n - 1) as f32 } else { 1.0 };
+        let share = if n > 1 { crate::app::count(i) / crate::app::count(n - 1) } else { 1.0 };
         let size = Size { w: bar.w, h: Sizing::fixed(short + (tall - short) * share) };
         if b.entity().try_cloned::<&Size>() != Some(size) {
             b.set(size);
@@ -1029,7 +1033,7 @@ fn breathe(v: View<'_>, working: bool) {
 
 fn meter(v: View<'_>, (used, window): (u64, u64), ink: Fill) {
     let w = v.entity().world();
-    let f = used as f64 / window as f64;
+    let f = crate::app::wide(used) / crate::app::wide(window.max(1));
     let tone = fill_of(w, if f >= FULL { "hn.ChatContextTone.full" } else if f >= WARN { "hn.ChatContextTone.warn" } else { "hn.ChatContextTone.ok" });
     let Some(ring) = v.part("ring") else { return };
     if let Some(track) = ring.part("track") {
@@ -1169,9 +1173,14 @@ fn newer(a: &str, b: &str) -> bool {
 /// Visible generations first, then older ones. Within each, strongest known capability tier first; equal and
 /// unranked models retain the provider's order. The running older model stays among visible generations.
 fn model_order(models: &[ModelChoice], words: &[(String, String, String)], running: Option<&str>) -> Vec<usize> {
-    let older = |i: usize| words.iter().any(|(f, v, _)| *f == words[i].0 && newer(v, &words[i].1));
     let mut order: Vec<usize> = (0..models.len()).collect(); // alloc: indices of one open menu's models
-    order.sort_by_cached_key(|&i| (older(i) && running != Some(models[i].id.as_str()), core::cmp::Reverse(Capability::of(&models[i]))));
+    order.sort_by_cached_key(|&i| {
+        let model = models.get(i);
+        let older = words.get(i).is_some_and(|(family, version, _)| {
+            words.iter().any(|(f, v, _)| f == family && newer(v, version))
+        });
+        (older && running != model.map(|m| m.id.as_str()), core::cmp::Reverse(model.and_then(Capability::of)))
+    });
     order
 }
 
@@ -1179,7 +1188,7 @@ fn model_order(models: &[ModelChoice], words: &[(String, String, String)], runni
 /// first, filtered by what is typed; what cannot be chosen says why instead. The highlight goes where the pointer (on
 /// `hovered`) or the keys put it (`nav`); the line about the highlighted model (else the chat's own) shows under them.
 fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<EntityView<'_>>, nav: &mut PickNav) {
-    let mut rows: Vec<Entry<Choice>> = Vec::with_capacity(c.own.len() + 16); // alloc: the open menu's rows, once a frame
+    let mut rows: Vec<Entry<Choice>> = Vec::with_capacity(c.own.len().min(256) + 16); // alloc: the open menu's rows, once a frame
     let mut marks: BTreeMap<String, &'static str> = BTreeMap::new(); // alloc: a mark per head, once a frame
     let others = c.kept.iter().filter(|(k, _)| k.as_str() != c.kind).map(|(k, m)| (k.as_str(), m.as_slice()));
     let mut own_detail = String::new();
@@ -1199,15 +1208,17 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
         // A model with a newer version of its family in the list is older: folded behind one quiet row until that row is
         // pressed (or anything is typed: search finds every model), unless the chat runs it.
         let searching = !nav.search.query.trim().is_empty();
-        let older = |i: usize| words.iter().any(|(f, v, _)| *f == words[i].0 && newer(v, &words[i].1));
+        let older = |family: &str, version: &str| words.iter().any(|(f, v, _)| f == family && newer(v, version));
         let runs = |m: &ModelChoice| own && c.cur.is_some_and(|x| x.id == m.id);
         let fold = !searching && !nav.older.iter().any(|k| k == kind);
-        let folded: Vec<bool> = (0..models.len()).map(|i| fold && older(i) && !runs(&models[i])).collect(); // alloc: per model
+        let folded: Vec<bool> = models.iter().zip(&words).map(|(m, (family, version, _))| fold && older(family, version) && !runs(m)).collect(); // alloc: per model
         let hidden = folded.iter().filter(|f| **f).count();
         // Newest generations first, strongest tier first; provider order breaks ties. The fold and selected tick
         // still follow model identity, so sorting never changes which model the chat runs.
         let order = model_order(models, &words, c.cur.filter(|_| own).map(|m| m.id.as_str()));
-        let shown: Vec<(&ModelChoice, &(String, String, String))> = order.iter().filter(|&&i| !folded[i]).map(|&i| (&models[i], &words[i])).collect(); // alloc: per model
+        let shown: Vec<(&ModelChoice, &(String, String, String))> = order.iter().filter_map(|&i| {
+            if *folded.get(i)? { None } else { Some((models.get(i)?, words.get(i)?)) }
+        }).collect(); // alloc: per model
         rows.extend(shown.into_iter().map(|(m, (label, meta, about))| {
             let (label, meta, about) = (label.clone(), meta.clone(), about.clone());
             let on = runs(m);
@@ -1276,7 +1287,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
         }
     }
     let picks = &nav.picks;
-    nav.search.first(picks.len(), |i| picks[i].is_some());
+    nav.search.first(picks.len(), |i| picks.get(i).is_some_and(Option::is_some));
     search::show(list, &nav.search.query, "Search models");
     let Some(items) = list.part("items") else { return };
     // The row the pointer is on (one of the items' children, or inside one), if it can be chosen.
@@ -1350,7 +1361,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
 fn effort_section(slot: View<'_>, c: &MenuCtx<'_>, page: Pick, nav: &mut PickNav) {
     let efforts: &[super::wire::Str] = c.cur.map_or(&[], |m| m.efforts.as_slice());
     let note = match c.cur {
-        _ if page == Pick::Model => None,
+        Some(_) | None if page == Pick::Model => None,
         Some(_) if !efforts.is_empty() => None,
         Some(_) => Some(format!("{} has no effort levels.", c.name)),
         None if c.own.is_empty() => Some(format!("Model list arrives when a {} chat starts.", kind_title(c.titles, c.kind))),
@@ -1377,7 +1388,8 @@ fn effort_section(slot: View<'_>, c: &MenuCtx<'_>, page: Pick, nav: &mut PickNav
         .position(|e| e == c.effort)
         .or_else(|| c.cur.and_then(|m| m.effort.as_ref()).and_then(|d| efforts.iter().position(|e| e == d)))
         .unwrap_or(0);
-    let value = if c.effort.is_empty() { effort_word(&efforts[at]) } else { effort_word(c.effort) };
+    let Some(default) = efforts.get(at) else { return };
+    let value = if c.effort.is_empty() { effort_word(default) } else { effort_word(c.effort) };
     level::show(s, at, efforts.len(), level::Words { label: "Effort", value: &value, lo: FASTER, hi: SMARTER });
 }
 

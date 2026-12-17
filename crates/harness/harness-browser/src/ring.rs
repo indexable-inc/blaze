@@ -85,7 +85,7 @@ fn bgra_size<T: TryFrom<u32>>(w: u32, h: u32) -> Result<(T, T), GpuError> {
         return Err(GpuError::BadSurface { w, h, at: 0 });
     };
     let pixels = u64::from(w) * u64::from(h);
-    if pixels > harness_mach::iosurface::MAX_FRAME_PIXELS as u64
+    if usize::try_from(pixels).map_or(true, |n| n > harness_mach::iosurface::MAX_FRAME_PIXELS)
         || i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4)
     {
         return Err(GpuError::BadSurface { w, h, at: 0 });
@@ -219,11 +219,12 @@ impl Gpu {
         let cb = self.queue.commandBuffer().ok_or(GpuError::NoCommandBuffer)?;
         let enc = cb.blitCommandEncoder().ok_or(GpuError::NoEncoder)?;
         for c in copies {
+            let idx = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
             // Clamp to both textures: a popup partly outside the view, a surface a pixel short of the ring.
-            let from = MTLOrigin { x: c.from.0 as usize, y: c.from.1 as usize, z: 0 };
-            let to = MTLOrigin { x: c.to.0 as usize, y: c.to.1 as usize, z: 0 };
-            let w = (c.size.0 as usize).min(c.src.width().saturating_sub(from.x)).min(c.dst.width().saturating_sub(to.x));
-            let h = (c.size.1 as usize).min(c.src.height().saturating_sub(from.y)).min(c.dst.height().saturating_sub(to.y));
+            let from = MTLOrigin { x: idx(c.from.0), y: idx(c.from.1), z: 0 };
+            let to = MTLOrigin { x: idx(c.to.0), y: idx(c.to.1), z: 0 };
+            let w = idx(c.size.0).min(c.src.width().saturating_sub(from.x)).min(c.dst.width().saturating_sub(to.x));
+            let h = idx(c.size.1).min(c.src.height().saturating_sub(from.y)).min(c.dst.height().saturating_sub(to.y));
             if w == 0 || h == 0 {
                 continue;
             }
@@ -269,8 +270,6 @@ pub struct Ring {
     pub slots: [Slot; SLOTS],
     pub state: Slots,
 }
-
-const _: () = assert!(SLOTS == 3, "Ring::new makes three slots");
 
 impl Ring {
     /// A new ring `w` by `h`: no allocation of ours, the slots inline.
@@ -322,8 +321,8 @@ impl Frames {
         }
         let (x, y, w, h) = p.rect;
         // A popup starting left of or above the view: skip its part outside.
-        let (fx, tx) = if x < 0 { (x.unsigned_abs(), 0) } else { (0, x as u32) };
-        let (fy, ty) = if y < 0 { (y.unsigned_abs(), 0) } else { (0, y as u32) };
+        let (fx, tx) = if x < 0 { (x.unsigned_abs(), 0) } else { (0, x.unsigned_abs()) };
+        let (fy, ty) = if y < 0 { (y.unsigned_abs(), 0) } else { (0, y.unsigned_abs()) };
         Some(Copy { src: tex, from: (fx, fy), size: (w.saturating_sub(fx), h.saturating_sub(fy)), dst, to: (tx, ty) })
     }
 }

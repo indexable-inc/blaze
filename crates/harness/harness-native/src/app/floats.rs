@@ -41,8 +41,8 @@ impl App {
 
     /// The frame's `Screen` at zoom `z`, written when it changed (before layout runs).
     pub(super) fn sync_screen(&mut self, z: f32) {
-        let Some(r) = self.screen else { return };
-        let s = Screen { x: r[0] / z, y: r[1] / z, w: r[2] / z, h: r[3] / z };
+        let Some([x, y, w, h]) = self.screen else { return };
+        let s = Screen { x: x / z, y: y / z, w: w / z, h: h / z };
         if self.world.world_ref().try_get::<&Screen>(|v| *v) != Some(s) {
             self.world.set(s);
         }
@@ -78,14 +78,20 @@ pub(super) fn target<'d>(main: &'d mut Draw, floats: &'d mut Vec<(u64, Draw)>, w
             floats.len() - 1
         }
     };
-    &mut floats[at].1
+    match floats.get_mut(at) {
+        Some((_, draw)) => draw,
+        None => {
+            eprintln!("harness-native: missing overlay {window} at slot {at}, drawing in the main window");
+            main
+        }
+    }
 }
 
 /// The floats' draws as their windows show them: each over its `Windowed` node's `Laid`, out to whole device pixels at
 /// scale `sc` (so a plate snapped to the main view's pixels lands on the window's), its frame's `view` that rect's size
 /// and `place` its corner. A float whose node has no place (deleted mid-frame) is dropped with an error naming it.
 pub(super) fn finish(w: WorldRef<'_>, floats: Vec<(u64, Draw)>, sc: f32) -> Vec<Float> {
-    let mut out = Vec::with_capacity(floats.len()); // alloc: the frame's windowed overlays, none or one or two
+    let mut out = Vec::with_capacity(floats.len().min(16)); // alloc: the frame's windowed overlays, none or one or two
     for (id, mut draw) in floats {
         let Some(l) = w.entity_from_id(id).try_cloned::<&Laid>() else {
             eprintln!("harness-native: windowed overlay {id} was drawn but has no Laid: its window is not shown this frame");
@@ -93,15 +99,16 @@ pub(super) fn finish(w: WorldRef<'_>, floats: Vec<(u64, Draw)>, sc: f32) -> Vec<
         };
         let (x0, y0) = ((l.x * sc).floor() / sc, (l.y * sc).floor() / sc);
         let (x1, y1) = (((l.x + l.w) * sc).ceil() / sc, ((l.y + l.h) * sc).ceil() / sc);
-        let rect = [x0, y0, (x1 - x0).max(1.0 / sc), (y1 - y0).max(1.0 / sc)];
-        draw.frame.view = [rect[2], rect[3]];
-        draw.frame.place = [rect[0], rect[1], 0.0, 0.0];
+        let (width, height) = ((x1 - x0).max(1.0 / sc), (y1 - y0).max(1.0 / sc));
+        let rect = [x0, y0, width, height];
+        draw.frame.view = [width, height];
+        draw.frame.place = [x0, y0, 0.0, 0.0];
         let node = w.entity_from_id(id);
         let glass = node.has(harness_native_ui_look_api::Frost::id());
         // Where the draw pass put the plate this frame (moved and scaled by its transition) and how shown it is.
         let painted = node.try_cloned::<&harness_native_ui_draw_api::Painted>();
-        let (plate, alpha, scale) = painted.map_or(([l.x - rect[0], l.y - rect[1], l.w, l.h], 1.0, 1.0), |p| {
-            ([p.x - rect[0], p.y - rect[1], p.w * p.scale, p.h * p.scale], p.alpha.clamp(0.0, 1.0), p.scale)
+        let (plate, alpha, scale) = painted.map_or(([l.x - x0, l.y - y0, l.w, l.h], 1.0, 1.0), |p| {
+            ([p.x - x0, p.y - y0, p.w * p.scale, p.h * p.scale], p.alpha.clamp(0.0, 1.0), p.scale)
         });
         let radius = node.try_cloned::<&harness_native_ui_look_api::Shape>().map_or(0.0, |s| s.radius) * scale;
         let ignores_mouse = view::prefab(w, "hn.HoverHelp")

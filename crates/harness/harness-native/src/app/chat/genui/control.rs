@@ -152,7 +152,7 @@ pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) 
     match events {
         [(h, v)] => send(cell, h, v.clone(), a),
         _ => {
-            let mut list = crate::proto::List::with_capacity_in(events.len(), a);
+            let mut list = crate::proto::List::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
             for (h, v) in events {
                 list.push(blaze_data::value!(in a; [cell, h, v]));
             }
@@ -164,7 +164,7 @@ pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) 
 /// The Action of a press that does more than send `events` (handler, value) to `cell`: opens `open` first (an `open:`
 /// target, src/open.rs; Option shows it in the Finder), and shuts the context menu `shut` here.
 pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, shut: Option<u64>, a: crate::proto::H) -> String {
-    let mut send = crate::proto::List::with_capacity_in(events.len(), a);
+    let mut send = crate::proto::List::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
     for (h, v) in events {
         send.push(blaze_data::value!(in a; [cell, h, v]));
     }
@@ -405,9 +405,9 @@ pub(super) fn check(node: &Value) -> Option<String> {
         }
         "Slider" | "NumberField" => {
             let mut got = [None; 4];
-            for (i, name) in ["value", "min", "max", "step"].into_iter().enumerate() {
+            for (slot, name) in got.iter_mut().zip(["value", "min", "max", "step"]) {
                 match number(name) {
-                    Ok(v) => got[i] = v,
+                    Ok(v) => *slot = v,
                     Err(e) => return e,
                 }
             }
@@ -506,9 +506,9 @@ pub(super) fn number(node: &Value, name: &str) -> Option<f64> {
 }
 
 /// Decimal places that show `x` (up to 6).
-fn places(x: f64) -> usize {
+fn places(x: f64) -> u8 {
     (0..=6).find(|&d| {
-        let s = x * 10f64.powi(d as i32);
+        let s = x * 10f64.powi(i32::from(d));
         (s - s.round()).abs() < 1e-7 * s.abs().max(1.0)
     })
     .unwrap_or(6)
@@ -520,21 +520,21 @@ fn snap(x: f64, min: f64, max: f64, step: f64) -> f64 {
     let base = if min.is_finite() { min } else { 0.0 };
     let v = if step > 0.0 { base + ((x - base) / step).round() * step } else { x };
     let v = v.clamp(min, max);
-    let p = 10f64.powi(places(step).max(places(base)) as i32);
+    let p = 10f64.powi(i32::from(places(step).max(places(base))));
     (v * p).round() / p
 }
 
 /// `x` bounded and rounded to `step`'s places (a stepper's sign moves the value by a step from where it is, off the grid
 /// or not).
 fn bounded(x: f64, min: f64, max: f64, step: f64) -> f64 {
-    let p = 10f64.powi(places(step).max(places(x).min(6)) as i32);
+    let p = 10f64.powi(i32::from(places(step).max(places(x))));
     ((x.clamp(min, max)) * p).round() / p
 }
 
 /// A number as the kernel reads it back: an integer when it is one.
 fn num_value(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 9.0e15 {
-        Value::Int(blaze_data::Int::from_i64(v as i64))
+        Value::Int(blaze_data::Int::from_i64(crate::app::signed(v)))
     } else if v.is_finite() {
         Value::Float(v)
     } else {
@@ -544,12 +544,13 @@ fn num_value(v: f64) -> Value {
 
 /// A number as shown: with its step's places, or its own when it has more.
 fn fmt_num(v: f64, step: f64) -> String {
-    format!("{v:.*}", places(step).max(places(v)))
+    format!("{v:.*}", usize::from(places(step).max(places(v))))
 }
 
 /// A slider's step when it names none: two places below its range's (100 wide steps by 1, 1 wide by 0.01).
 fn slider_step(min: f64, max: f64) -> f64 {
-    10f64.powi(((max - min).log10().floor() as i32) - 2)
+    let exponent = (max - min).log10().floor().clamp(-321.0, 308.0);
+    10f64.powi(i32::try_from(crate::app::signed(exponent)).unwrap_or(0) - 2)
 }
 
 // ---- Drawing ----
@@ -658,7 +659,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             gap(v, if kind == "Toggle" { "hn.GenToggle" } else { "hn.GenCheckbox" }, &label);
             // Beside others in a row, the longer label gives up room first (wrapping), as SwiftUI gives the least
             // flexible view its size first: a short label never truncates for a long neighbour's sake.
-            let rank = LayoutPriority { value: -(label.chars().count() as f32) };
+            let rank = LayoutPriority { value: -crate::app::count(label.chars().count()) };
             if v.entity().try_cloned::<&LayoutPriority>() != Some(rank) {
                 v.set(rank);
             }
@@ -716,7 +717,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             let Some(bx) = labelled(v, &label, body, None) else { return };
             if area {
                 // Room for `lines` lines (3 when it says none) before it grows with its words.
-                let lines = number(node, "lines").unwrap_or(3.0).min(40.0) as f32;
+                let lines = crate::app::scalar(number(node, "lines").unwrap_or(3.0).min(40.0));
                 let base = view::prefab(v.entity().world(), body).and_then(|p| p.try_cloned::<&Size>()).unwrap_or_default();
                 let pad = view::prefab(v.entity().world(), body).and_then(|p| p.try_cloned::<&Padding>()).unwrap_or_default();
                 let line = bx.part("text").and_then(|t| t.entity().try_cloned::<&TextStyle>()).map_or(19.0, |s| s.line);
@@ -751,7 +752,7 @@ fn slider(v: View<'_>, node: &Value, label: &str, b: &mut Budget<'_, '_>) {
     }
     inert(v, spec.change.is_none());
     let Some(body) = labelled(v, label, "hn.GenSliderBody", None) else { return };
-    let frac = ((value - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let frac = crate::app::scalar(((value - min) / (max - min)).clamp(0.0, 1.0));
     if let Some(rail) = body.part("rail") {
         // A Grow of 0 counts as 1: the empty side keeps a sliver of weight instead.
         for (part, w) in [("fill", frac), ("rest", 1.0 - frac)] {
@@ -792,7 +793,8 @@ pub(super) fn split(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b:
         }
     }
     let down = v.entity().try_cloned::<&Flex>().is_some_and(|f| f.axis == harness_native_ui_layout_api::FlexAxis::Column);
-    for (part, share) in [("a", ratio as f32), ("b", 1.0 - ratio as f32)] {
+    let ratio = crate::app::scalar(ratio);
+    for (part, share) in [("a", ratio), ("b", 1.0 - ratio)] {
         let Some(p) = v.part(part) else { continue };
         let mut s = p.entity().try_cloned::<&Size>().unwrap_or_default();
         let axis = if down { &mut s.h } else { &mut s.w };
@@ -906,7 +908,8 @@ fn field(bx: View<'_>, edged: View<'_>, spec: &Spec, value: String, placeholder:
                     l.w - pad.l - pad.r
                 });
                 let style = t.entity().try_cloned::<&TextStyle>().unwrap_or_default();
-                let at = (*b.measure)(&shown[..byte_of(&shown, caret as usize)], &style, false);
+                let end = byte_of(&shown, usize::try_from(caret).unwrap_or(usize::MAX));
+                let at = (*b.measure)(shown.get(..end).unwrap_or(&shown), &style, false);
                 let len = (*b.measure)(&shown, &style, false);
                 let x = if room > 0.0 { keep_in_view(from.x, at, room, len) } else { 0.0 };
                 scroll_quietly(e, ScrollState { x, y: 0.0 });
@@ -1005,18 +1008,18 @@ impl App {
     pub(in crate::app) fn genui_action(&mut self, payload: &str) {
         let parsed = crate::proto::parse_json(payload, self.shared);
         match parsed.as_ref() {
-            Ok(Value::List(a)) if a.len() == 3 && a[0].as_str().is_some() => {
-                let (Some(cell), Some(handler)) = (a[0].as_str(), a[1].as_str()) else {
+            Ok(Value::List(a)) if a.len() == 3 && a.as_slice().first().and_then(Value::as_str).is_some() => {
+                let [Value::Text(cell), Value::Text(handler), value] = a.as_slice() else {
                     eprintln!("harness-native: genui: a press's event names no cell and handler: {payload}");
                     return;
                 };
-                self.link.ui_event(cell, handler, a[2].clone());
+                self.link.ui_event(cell.as_str(), handler.as_str(), value.clone());
                 self.genui.borrow_mut().open = None;
             }
             // Events sent in order (an Accordion's close-then-open, a Menu's pick-then-close): each [cell, handler,
             // value], checked all before any is sent.
             Ok(Value::List(all)) if !all.is_empty() && all.iter().all(|e| e.as_list().is_some()) => {
-                let mut out = Vec::with_capacity(all.len());
+                let mut out = Vec::with_capacity(all.len().min(MAX_ELEMENTS));
                 for e in all.iter() {
                     match e.as_list() {
                         Some([cell, handler, value]) if cell.as_str().is_some() && handler.as_str().is_some() => out.push(Out {
@@ -1262,7 +1265,8 @@ impl App {
         {
             let mut live = self.genui.borrow_mut();
             live.now = now;
-            live.blink = self.focused && self.look.themes[usize::from(self.dark)].blink;
+            let [light, dark] = &self.look.themes;
+            live.blink = self.focused && if self.dark { dark.blink } else { light.blink };
             // Focus went elsewhere: the field lets go of the keys and sends its words. Not while a press is new (this
             // frame's input pass moves focus to what it pressed, after this step): a field pressed took the keys at the
             // press (`genui_pointer_down`), before focus reaches it.

@@ -167,12 +167,15 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
         let hit = part.and_then(|t| t.try_cloned::<&ScrollerPart>())
             .and_then(|part| geom(part.axis).map(|ax| (part, ax)));
         if let Some((part, ax)) = hit {
-            let along = [p.x, p.y][part.axis.index()];
+            let [_, _, width, height] = ax.knob;
+            let (along, now, length) = match part.axis {
+                ScrollAxis::X => (p.x, s.x, width),
+                ScrollAxis::Y => (p.y, s.y, height),
+            };
             let knob = ax.knob_at(part.axis);
             g.page = 0;
-            if part.track && !(along >= knob && along <= knob + ax.knob[2 + part.axis.index()]) {
+            if part.track && !(along >= knob && along <= knob + length) {
                 let page = (ax.view - c.keep).max(ax.view * 0.5);
-                let now = at[part.axis.index()];
                 g.page = axis_bit(part.axis);
                 g.goal = (if along < knob { now - page } else { now + page }).clamp(0.0, ax.max);
                 g.glide = Spring::at(now);
@@ -184,16 +187,19 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
     }
     let mut next = s;
     for a in axes {
-        let i = a.index();
+        let (along, now, target) = match a {
+            ScrollAxis::X => (p.x, s.x, &mut next.x),
+            ScrollAxis::Y => (p.y, s.y, &mut next.y),
+        };
         let drag = if g.drag == axis_bit(a) { geom(a) } else { None };
         if let Some(ax) = drag {
-            let to = ax.scroll_for([p.x, p.y][i] - g.grab);
-            if (to - at[i]).abs() > 0.01 {
-                if i == 0 { next.x = to } else { next.y = to }
+            let to = ax.scroll_for(along - g.grab);
+            if (to - now).abs() > 0.01 {
+                *target = to;
             }
         } else if g.page == axis_bit(a) {
             // Moved by someone else (a wheel) since the glide's last step: the glide lets go.
-            if (at[i] - g.glide.x).abs() > 0.5 {
+            if (now - g.glide.x).abs() > 0.5 {
                 g.page = 0;
                 continue;
             }
@@ -207,7 +213,7 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
                 g.glide = Spring::at(g.goal);
                 g.page = 0;
             }
-            if i == 0 { next.x = g.glide.x } else { next.y = g.glide.x }
+            *target = g.glide.x;
         }
     }
     if next != s {

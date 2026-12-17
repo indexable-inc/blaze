@@ -97,7 +97,7 @@ fn unescaped(s: &str) -> impl Iterator<Item = u8> + '_ {
         if c == b'%' {
             if let (Some(hi), Some(lo)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
                 i += 3;
-                return Some((hi * 16 + lo) as u8);
+                return Some(u8::try_from(hi * 16 + lo).unwrap_or(c));
             }
         }
         i += 1;
@@ -112,7 +112,9 @@ fn read(url: &str) -> Result<Read<'_>, OriginError<'_>> {
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     if scheme.eq_ignore_ascii_case("file") {
         // file:///p, or file://localhost/p: no other host names a file here.
-        let (host, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+        let i = rest.find('/').unwrap_or(rest.len());
+        let host = rest.get(..i).ok_or(bad(Why::NoPath))?;
+        let path = rest.get(i..).ok_or(bad(Why::NoPath))?;
         if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
             return Err(bad(Why::FileHost(host)));
         }

@@ -9,6 +9,7 @@ use crate::draw::Draw;
 use crate::pack::{GlyphInst, PanelInst, SpriteInst};
 use crate::text::nerd_rules::{Constraint, Metrics, Rect as GRect};
 use crate::text::{AtlasGlyph, FontId, Fonts, GlyphCache, RunGlyph, SUBPX};
+use crate::{pixel, signed_f32, unsigned_f32, whole};
 use blaze_hash::{BuildKeyHasher, Fnv1a64, Map};
 use blaze_own::{Alloc, Rc};
 
@@ -37,15 +38,6 @@ pub struct Theme {
     pub select_fg: Option<Rgba>,
 }
 
-const fn hex(v: u32) -> Rgba {
-    [
-        ((v >> 16) & 0xff) as f32 / 255.0,
-        ((v >> 8) & 0xff) as f32 / 255.0,
-        (v & 0xff) as f32 / 255.0,
-        1.0,
-    ]
-}
-
 /// A Ghostty colour as the shaders take it.
 #[must_use]
 pub fn rgb([r, g, b]: [u8; 3]) -> Rgba {
@@ -61,9 +53,9 @@ impl Theme {
             fg: rgb(b.fg),
             bg: rgb(b.bg),
             palette: b.palette.map(rgb),
-            cursor: hex(0xd0d0ff),
+            cursor: rgb([0xd0, 0xd0, 0xff]),
             cursor_text: None,
-            accent: hex(0x8b9cff),
+            accent: rgb([0x8b, 0x9c, 0xff]),
             blink: false,
             select: None,
             select_fg: None,
@@ -89,18 +81,11 @@ impl Theme {
     }
 }
 
-/// The 256-colour palette's colour `i`.
-fn idx(theme: &Theme, i: u8) -> Rgba {
-    theme.palette[usize::from(i)]
-}
-
 fn colour(theme: &Theme, c: harness_vt::Color, fg: bool) -> Option<Rgba> {
     match c {
         harness_vt::Color::Default => fg.then_some(theme.fg),
-        harness_vt::Color::Idx(i) => Some(idx(theme, i)),
-        harness_vt::Color::Rgb(r, g, b) => {
-            Some([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0])
-        }
+        harness_vt::Color::Idx(i) => theme.palette.get(usize::from(i)).copied(),
+        harness_vt::Color::Rgb(r, g, b) => Some(rgb([r, g, b])),
     }
 }
 
@@ -184,11 +169,16 @@ impl Sel {
     }
 }
 
+fn cell_number(value: f32) -> u16 {
+    u16::try_from(whole(f64::from(value))).unwrap_or(u16::MAX)
+}
+
 impl Grid {
     pub fn new(fonts: &mut Fonts, size: f32, scale: f32, alloc: Alloc<'static>) -> Self {
         let faces = [(false, false), (true, false), (false, true), (true, true)]
             .map(|(b, i)| fonts.term_font(size, b, i));
-        let fm = fonts.term_metrics(faces[0]);
+        let [regular, ..] = faces;
+        let fm = fonts.term_metrics(regular);
         let s = f64::from(scale);
         let face_w = f64::from(fm.advance) * s;
         let face_h = f64::from(fm.ascent + fm.descent + fm.leading) * s;
@@ -207,21 +197,21 @@ impl Grid {
             icon_h: face_h,
             icon_h1: (2.0 * cap + face_h) / 3.0,
         };
-        let (cwp, chp) = (cwp as i32, chp as i32);
-        let basep = chp - cell_base as i32;
+        let (cwp, chp) = (pixel(cwp), pixel(chp));
+        let basep = chp.saturating_sub(pixel(cell_base));
         // Ghostty: the underline's position rounded from the baseline, its thickness at least a pixel, rounded up.
         let ul_pos = fm.underline_pos.map_or(-f64::from(size) * 0.12 * s, |v| f64::from(v) * s);
-        let ult = fm
+        let ult = pixel(fm
             .underline_thick
             .map_or((f64::from(size) / 13.0 * s).round(), |v| (f64::from(v) * s).ceil())
-            .max(1.0) as i32;
-        let ulp = (f64::from(basep) - ul_pos).round() as i32;
+            .max(1.0));
+        let ulp = pixel((f64::from(basep) - ul_pos).round());
         Self {
             size,
             scale,
-            cw: cwp as f32 / scale,
-            ch: chp as f32 / scale,
-            base: basep as f32 / scale,
+            cw: signed_f32(i64::from(cwp)) / scale,
+            ch: signed_f32(i64::from(chp)) / scale,
+            base: signed_f32(i64::from(basep)) / scale,
             cwp,
             chp,
             basep,
@@ -255,7 +245,17 @@ impl Grid {
     /// Columns and rows that fit in `w` x `h` points.
     #[must_use]
     pub fn fit(&self, w: f32, h: f32) -> (u16, u16) {
-        harness_vt::bounded_grid(((w / self.cw).floor() as u16).max(2), (h / self.ch).floor() as u16)
+        harness_vt::bounded_grid(cell_number(w / self.cw).max(2), cell_number(h / self.ch))
+    }
+
+    fn face(&self, style: u8) -> FontId {
+        let [regular, bold, italic, both] = self.faces;
+        match (style & 1 != 0, style & 2 != 0) {
+            (false, false) => regular,
+            (true, false) => bold,
+            (false, true) => italic,
+            (true, true) => both,
+        }
     }
 
     /// The font chain for `text` in `style`: primary, Nerd symbols, Apple Color Emoji for emoji presentation, then
@@ -265,7 +265,7 @@ impl Grid {
         if let Some(p) = self.picks.get(&key) {
             return *p;
         }
-        let primary = self.faces[usize::from(style)];
+        let primary = self.face(style);
         let emoji = crate::text::emoji_presentation(text);
         let mut chars = text.chars();
         let single = chars.next().filter(|_| chars.next().is_none());
@@ -461,10 +461,20 @@ pub fn draw(
     upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
 ) {
     let sc = p.scale;
-    let pt = |v: i32| v as f32 / sc;
+    let coord = |v: i32| signed_f32(i64::from(v));
+    let pt = |v: i32| coord(v) / sc;
+    let snap_pixel = |v: f32| pixel(f64::from(v.round()));
     // Every cell sits on a whole device pixel: the origin is snapped, cells are whole pixels.
-    let (ox, oy) = ((p.origin.0 * sc).round() as i32, (p.origin.1 * sc).round() as i32);
+    let (ox, oy) = (snap_pixel(p.origin.0 * sc), snap_pixel(p.origin.1 * sc));
     let (cw, ch) = (grid.cwp, grid.chp);
+    // Leave room for a full u16 grid plus the cursor and baseline in device pixels.
+    let fits = |origin: i32, step: i32| {
+        step > 0 && step.checked_mul(i32::from(u16::MAX) + 2).and_then(|span| origin.checked_add(span)).is_some()
+    };
+    if !fits(ox, cw) || !fits(oy, ch) {
+        eprintln!("harness-native: terminal grid exceeds device pixel bounds");
+        return;
+    }
     let theme = p.theme;
     let cursor = snap.cursor;
     let marked = p.marked.filter(|m| !m.is_empty() && p.scroll == 0);
@@ -488,28 +498,30 @@ pub fn draw(
     let mut jobs: Vec<Job> = Vec::new();
     // A copy's pulse is playing: text runs break at the selection's edges, so the selected glyphs can grow with their plate.
     let flashing = p.sel.is_some() && p.flash.is_some_and(|f| f.live());
-    let selected = |r: u16, c: u16| p.sel.is_some_and(|s| s.holds(i64::from(r) - p.scroll as i64, c));
+    let scroll = i64::try_from(p.scroll).unwrap_or(i64::MAX);
+    let selected = |r: u16, c: u16| p.sel.is_some_and(|s| s.holds(i64::from(r) - scroll, c));
     let ink_at = |cell: &Cell, r: u16, c: u16| {
         let mut ink = match theme.select_fg {
-            Some(f) if p.sel.is_some_and(|s| s.holds(i64::from(r) - p.scroll as i64, c)) => f,
+            Some(f) if selected(r, c) => f,
             Some(_) | None => cell.fg,
         };
         if cell.dim {
-            ink[3] *= 0.6;
+            let [.., opacity] = &mut ink;
+            *opacity *= 0.6;
         }
         if inverts && (r, c) == cursor {
             // The glyph under a block cursor in the cursor-text colour (else the ground's), as solid as the cursor is.
             let under = theme.cursor_text.unwrap_or(theme.bg);
-            for k in 0..3 {
-                ink[k] += (under[k] - ink[k]) * alpha;
+            for (channel, target) in ink.iter_mut().zip(under).take(3) {
+                *channel += (target - *channel) * alpha;
             }
         }
         ink
     };
-    for (r, row) in snap.rows.iter().enumerate() {
-        let r = r as u16;
+    let nrows = u16::try_from(snap.rows.len()).unwrap_or(u16::MAX);
+    for (r, row) in (0..nrows).zip(&snap.rows) {
         let y = oy + i32::from(r) * ch;
-        let srow = i64::from(r) - p.scroll as i64;
+        let cols = u16::try_from(row.len()).unwrap_or(u16::MAX);
         // Backgrounds: runs of one colour along the row, one panel each.
         let mut run: Option<(u16, Rgba)> = None;
         let flush = |d: &mut Draw, run: &mut Option<(u16, Rgba)>, end: u16| {
@@ -518,8 +530,7 @@ pub fn draw(
                 d.panel(rect_panel([pt(x0), pt(y), pt(i32::from(end - start) * cw), pt(ch)], c));
             }
         };
-        for (c, cell) in row.iter().enumerate() {
-            let c = c as u16;
+        for (c, cell) in (0..cols).zip(row) {
             // The selection is a plate over the grounds (after the rows), not a part of them.
             let bg = cell.bg;
             if run.map(|r| r.1) != bg {
@@ -531,32 +542,29 @@ pub fn draw(
             if cell.underline && !cell.cont {
                 let w = if cell.wide { 2 * cw } else { cw };
                 d.panel(rect_panel(
-                    [pt(ox + i32::from(c) * cw), pt(y + grid.ulp), pt(w), pt(grid.ult)],
+                    [pt(ox + i32::from(c) * cw), pt(y.saturating_add(grid.ulp)), pt(w), pt(grid.ult)],
                     cell.fg,
                 ));
             }
         }
-        flush(d, &mut run, row.len() as u16);
+        flush(d, &mut run, cols);
 
         // Text: runs of one style and ink, broken at the cursor, at wide cells and at anything not in the primary face.
-        let mut c = 0usize;
-        while c < row.len() {
-            let cell = &row[c];
-            let cu = c as u16;
+        let mut c = 0u16;
+        while c < cols {
+            let Some(cell) = row.get(usize::from(c)) else { break };
+            let cu = c;
             if cell.cont || cell.blank() || in_marked(r, cu) {
                 c += 1;
                 continue;
             }
-            let x = ox + c as i32 * cw;
+            let x = ox + i32::from(c) * cw;
             let w = if cell.wide { 2 * cw } else { cw };
             let ink = ink_at(cell, r, cu);
             if let Some(sh) = cell.procedural() {
                 // Its own ground under it, except under the cursor, whose plate shows instead. A ground of its own hides the
                 // selection's plate drawn before it, so a selected one takes the plate's colour over it.
-                let bg = match cell.bg {
-                    Some(g) if p.sel.is_some_and(|s| s.holds(srow, cu)) => Some(blend(g, p.select_ink)),
-                    g => g,
-                };
+                let bg = cell.bg.map(|g| if selected(r, cu) { blend(g, p.select_ink) } else { g });
                 let under_cursor = show_cursor && (r, cu) == cursor;
                 sprites.push(SpriteInst {
                     rect: [x, y, w, ch],
@@ -571,19 +579,18 @@ pub fn draw(
             let at_cursor = show_cursor && (r, cu) == cursor;
             match grid.pick(fonts, &cell.text, style) {
                 Pick::Primary => {
-                    let start = c;
                     let mut texts = vec![cell.text.as_str()];
                     c += 1;
                     if !cell.wide && !at_cursor {
-                        while c < row.len() {
-                            let n = &row[c];
-                            let nu = c as u16;
+                        while c < cols {
+                            let Some(n) = row.get(usize::from(c)) else { break };
+                            let nu = c;
                             if n.cont
                                 || n.wide
                                 || (show_cursor && (r, nu) == cursor)
                                 || n.procedural().is_some()
                                 || in_marked(r, nu)
-                                || (flashing && selected(r, nu) != selected(r, start as u16))
+                                || (flashing && selected(r, nu) != selected(r, cu))
                             {
                                 break;
                             }
@@ -601,11 +608,11 @@ pub fn draw(
                     while texts.last() == Some(&" ") {
                         texts.pop();
                     }
-                    let font = grid.faces[usize::from(style)];
+                    let font = grid.face(style);
                     let glyphs = grid.shaped(fonts, font, &texts);
                     jobs.push(Job::Run {
-                        x: ox + start as i32 * cw,
-                        base: y + grid.basep,
+                        x,
+                        base: y.saturating_add(grid.basep),
                         font,
                         glyphs,
                         ink,
@@ -614,7 +621,7 @@ pub fn draw(
                 Pick::Nerd(font, con) => {
                     // Two cells free when the next one is blank (Ghostty's constraint width).
                     let width =
-                        if row.get(c + 1).is_some_and(|n| n.blank() && !n.cont) { 2 } else { 1 };
+                        if row.get(usize::from(c) + 1).is_some_and(|n| n.blank() && !n.cont) { 2 } else { 1 };
                     if let Some(g) = grid.shaped(fonts, font, &[cell.text.as_str()]).first() {
                         jobs.push(Job::Placed {
                             x,
@@ -645,7 +652,7 @@ pub fn draw(
                 }
                 Pick::Fallback(font) => {
                     let glyphs = grid.shaped(fonts, font, &[cell.text.as_str()]);
-                    jobs.push(Job::Centred { x, base: y + grid.basep, span: w, font, glyphs, ink });
+                    jobs.push(Job::Centred { x, base: y.saturating_add(grid.basep), span: w, font, glyphs, ink });
                     c += 1;
                 }
             }
@@ -657,16 +664,16 @@ pub fn draw(
     let mut pulse = harness_native_render::select::Pulse::default();
     if let Some(sel) = p.sel {
         let ((r0, c0), (r1, c1)) = sel.ordered();
-        let cols = snap.rows.first().map_or(0, Vec::len) as i32;
-        let plates: Vec<harness_native_render::select::Plate> = (0..snap.rows.len() as i64)
+        let cols = u16::try_from(snap.rows.first().map_or(0, Vec::len)).unwrap_or(u16::MAX);
+        let plates: Vec<harness_native_render::select::Plate> = (0..nrows)
             .filter_map(|r| {
-                let srow = r - p.scroll as i64;
+                let srow = i64::from(r) - scroll;
                 if srow < r0 || srow > r1 {
                     return None;
                 }
                 let a = if srow == r0 { i32::from(c0) } else { 0 };
-                let b = if srow == r1 { i32::from(c1) + 1 } else { cols };
-                let y = oy + r as i32 * ch;
+                let b = if srow == r1 { i32::from(c1) + 1 } else { i32::from(cols) };
+                let y = oy + i32::from(r) * ch;
                 (b > a).then(|| harness_native_render::select::Plate::of(pt(ox + a * cw), pt(y), pt((b - a) * cw), pt(ch)))
             })
             .collect();
@@ -677,23 +684,23 @@ pub fn draw(
         // Marked text inline at the cursor on the ground colour, underlined, with a bar caret after it.
         let (x, y, w) = (ox + i32::from(a) * cw, oy + i32::from(r) * ch, i32::from(b - a) * cw);
         d.panel(rect_panel([pt(x), pt(y), pt(w), pt(ch)], theme.bg));
-        let font = grid.faces[0];
+        let [font, ..] = grid.faces;
         let mut cx = x;
         for t in bstd::unicode::graphemes(m) {
-            let span = cw * columns(t) as i32;
+            let span = cw.saturating_mul(i32::try_from(columns(t)).unwrap_or(i32::MAX));
             let glyphs = grid.shaped(fonts, font, &[t]);
             jobs.push(Job::Centred {
                 x: cx,
-                base: y + grid.basep,
+                base: y.saturating_add(grid.basep),
                 span,
                 font,
                 glyphs,
                 ink: theme.fg,
             });
-            cx += span;
+            cx = cx.saturating_add(span);
         }
-        d.panel(rect_panel([pt(x), pt(y + grid.ulp), pt(w), pt(grid.ult)], theme.fg));
-        let thick = ((1.5 * sc).round() as i32).max(1);
+        d.panel(rect_panel([pt(x), pt(y.saturating_add(grid.ulp)), pt(w), pt(grid.ult)], theme.fg));
+        let thick = snap_pixel(1.5 * sc).max(1);
         d.panel(rect_panel([pt(x + w), pt(y), pt(thick), pt(ch)], theme.cursor));
     }
     if show_cursor && alpha > 0.0 {
@@ -707,24 +714,25 @@ pub fn draw(
         let y = oy + i32::from(r) * ch;
         let w = cw * if wide { 2 } else { 1 };
         // A bar or underline about 1.5 points thick, whole pixels.
-        let thick = ((1.5 * sc).round() as i32).max(1);
-        let hair = (sc.round() as i32).max(1);
+        let thick = snap_pixel(1.5 * sc).max(1);
+        let hair = snap_pixel(sc).clamp(1, ch);
         let mut ink = cursor_ink;
-        ink[3] *= alpha;
+        let [.., opacity] = &mut ink;
+        *opacity *= alpha;
         if !p.focused && shape != harness_vt::CursorShape::Block {
-            ink[3] *= 0.45;
+            *opacity *= 0.45;
         }
         let rects: Vec<[i32; 4]> = match (shape, p.focused) {
             (harness_vt::CursorShape::Block, true) => vec![[x, y, w, ch]],
             // Unfocused: a hollow box.
             (harness_vt::CursorShape::Block, false) => vec![
                 [x, y, w, hair],
-                [x, y + ch - hair, w, hair],
+                [x, y + (ch - hair), w, hair],
                 [x, y + hair, hair, ch - 2 * hair],
-                [x + w - hair, y + hair, hair, ch - 2 * hair],
+                [(x + w).saturating_sub(hair), y + hair, hair, ch - 2 * hair],
             ],
-            (harness_vt::CursorShape::Bar, _) => vec![[x, y, thick, ch]],
-            (harness_vt::CursorShape::Underline, _) => vec![[x, y + ch - thick, w, thick]],
+            (harness_vt::CursorShape::Bar, true | false) => vec![[x, y, thick, ch]],
+            (harness_vt::CursorShape::Underline, true | false) => vec![[x, (y + ch).saturating_sub(thick), w, thick]],
         };
         for [rx, ry, rw, rh] in rects {
             d.panel(rect_panel([pt(rx), pt(ry), pt(rw), pt(rh)], ink));
@@ -732,21 +740,23 @@ pub fn draw(
     }
     let thick = crate::boxdraw::thickness(fonts, grid.size, sc);
     for mut s in sprites {
-        s.shape[3] = thick;
+        let [.., thickness] = &mut s.shape;
+        *thickness = thick;
         d.sprite(s);
     }
-    let asz = cache.size as f32;
+    let texel = |v: u32| unsigned_f32(u64::from(v));
+    let asz = texel(cache.size);
     let put = |d: &mut Draw, e: AtlasGlyph, left: f32, top: f32, ink: Rgba| {
         if e.w == 0 {
             return;
         }
         d.glyph(GlyphInst {
-            rect: [left / sc, top / sc, e.w as f32 / sc, e.h as f32 / sc],
+            rect: [left / sc, top / sc, texel(e.w) / sc, texel(e.h) / sc],
             uv: [
-                e.x as f32 / asz,
-                e.y as f32 / asz,
-                (e.x + e.w) as f32 / asz,
-                (e.y + e.h) as f32 / asz,
+                texel(e.x) / asz,
+                texel(e.y) / asz,
+                texel(e.x.saturating_add(e.w)) / asz,
+                texel(e.y.saturating_add(e.h)) / asz,
             ],
             col_d: ink,
             col_l: ink,
@@ -772,26 +782,27 @@ pub fn draw(
                 cluster = g.cell;
                 cluster_pen = pen;
             }
-            let cell_x = if cells { g.cell as f32 * cw as f32 } else { cluster_pen * sc };
+            let cell_x = if cells { texel(g.cell) * coord(cw) } else { cluster_pen * sc };
             let xp = x0 + cell_x + (pen - cluster_pen + g.dx) * sc;
             pen += g.adv;
             let ix = xp.floor();
-            let sub = (((xp - ix) * SUBPX as f32).floor() as u32).min(SUBPX - 1);
+            let phase = whole(f64::from((xp - ix) * texel(SUBPX)));
+            let sub = u32::try_from(phase).unwrap_or(u32::MAX).min(SUBPX - 1);
             let Some(e) = cache.get(fonts, font, g.id, sc, sub, upload) else { continue };
-            let base_px = base as f32 - (g.dy * sc).round();
-            put(d, e, ix + e.left as f32, base_px - e.top as f32, ink);
+            let base_px = coord(base) - (g.dy * sc).round();
+            put(d, e, ix + coord(e.left), base_px - coord(e.top), ink);
         }
     };
     let first_glyph = d.glyphs.len();
     for job in jobs {
         match job {
             Job::Run { x, base, font, glyphs, ink } => {
-                set_run(d, cache, upload, fonts, x as f32, base, font, &glyphs, ink, true)
+                set_run(d, cache, upload, fonts, coord(x), base, font, &glyphs, ink, true)
             }
             Job::Centred { x, base, span, font, glyphs, ink } => {
                 let adv: f32 = glyphs.iter().map(|g| g.adv).sum::<f32>() * sc;
-                let off = ((span as f32 - adv) / 2.0).max(0.0).round();
-                set_run(d, cache, upload, fonts, x as f32 + off, base, font, &glyphs, ink, false);
+                let off = ((coord(span) - adv) / 2.0).max(0.0).round();
+                set_run(d, cache, upload, fonts, coord(x) + off, base, font, &glyphs, ink, false);
             }
             Job::Placed { x, bottom, font, glyph, con, width, ink } => {
                 let [bx, by, bw, bh] = fonts.glyph_bounds(font, glyph);
@@ -799,7 +810,7 @@ pub fn draw(
                     continue;
                 }
                 let s = f64::from(sc);
-                let base_up = f64::from(grid.chp - grid.basep);
+                let base_up = f64::from(grid.chp) - f64::from(grid.basep);
                 let out = con.constrain(
                     GRect { w: bw * s, h: bh * s, x: bx * s, y: by * s + base_up },
                     &grid.m,
@@ -818,17 +829,18 @@ pub fn draw(
                 ) else {
                     continue;
                 };
-                put(d, e, (x + e.left) as f32, (bottom - e.top) as f32, ink);
+                put(d, e, coord(x.saturating_add(e.left)), coord(bottom.saturating_sub(e.top)), ink);
             }
         }
     }
     // Under a copy's pulse, the glyphs whose cell (the one under their middle) is selected grow with the plate and catch
     // its light.
     if pulse.live() {
-        let cell = |v: f32, o: i32, step: i32| ((v * sc - o as f32) / step as f32).floor();
-        for gi in &mut d.glyphs[first_glyph..] {
-            let (col, row) = (cell(gi.rect[0] + gi.rect[2] * 0.5, ox, cw), cell(gi.rect[1] + gi.rect[3] * 0.5, oy, ch));
-            if row >= 0.0 && col >= 0.0 && selected(row as u16, col as u16) {
+        let cell = |v: f32, o: i32, step: i32| ((v * sc - coord(o)) / coord(step)).floor();
+        for gi in d.glyphs.iter_mut().skip(first_glyph) {
+            let [x, y, w, h] = gi.rect;
+            let (col, row) = (cell(x + w * 0.5, ox, cw), cell(y + h * 0.5, oy, ch));
+            if row >= 0.0 && col >= 0.0 && selected(cell_number(row), cell_number(col)) {
                 if let Some(g) = pulse.grow {
                     gi.rect = g.rect(gi.rect);
                 }
@@ -839,13 +851,9 @@ pub fn draw(
 }
 
 fn blend(under: Rgba, over: Rgba) -> Rgba {
-    let a = over[3];
-    [
-        under[0] * (1.0 - a) + over[0] * a,
-        under[1] * (1.0 - a) + over[1] * a,
-        under[2] * (1.0 - a) + over[2] * a,
-        1.0,
-    ]
+    let [r, g, b, _] = under;
+    let [red, green, blue, a] = over;
+    [r * (1.0 - a) + red * a, g * (1.0 - a) + green * a, b * (1.0 - a) + blue * a, 1.0]
 }
 
 /// A plain square plate of colour `c`.
@@ -926,6 +934,12 @@ impl Keys {
 
     /// The bytes `k` sends to a program in `modes`.
     pub fn encode(&mut self, k: &KeyIn<'_>, modes: &harness_vt::Modes) -> Vec<u8> {
+        // A single key or IME commit can expand fourfold in the kitty protocol. Paste has its own path.
+        const MAX_KEY_BYTES: usize = 1024 * 1024;
+        if k.text.len() > MAX_KEY_BYTES {
+            eprintln!("harness-native: dropping key event with more than {MAX_KEY_BYTES} bytes of text");
+            return Vec::new();
+        }
         let text: String = k
             .text
             .chars()
@@ -1005,135 +1019,35 @@ pub const UP: u16 = 126;
 #[must_use]
 pub fn key_of(code: u16) -> Key {
     use Key as K;
-    const TABLE: [Key; 127] = {
-        let mut t = [K::Unidentified; 127];
-        let pairs: &[(usize, Key)] = &[
-            (0, K::KeyA),
-            (1, K::KeyS),
-            (2, K::KeyD),
-            (3, K::KeyF),
-            (4, K::KeyH),
-            (5, K::KeyG),
-            (6, K::KeyZ),
-            (7, K::KeyX),
-            (8, K::KeyC),
-            (9, K::KeyV),
-            (10, K::IntlBackslash),
-            (11, K::KeyB),
-            (12, K::KeyQ),
-            (13, K::KeyW),
-            (14, K::KeyE),
-            (15, K::KeyR),
-            (16, K::KeyY),
-            (17, K::KeyT),
-            (18, K::Digit1),
-            (19, K::Digit2),
-            (20, K::Digit3),
-            (21, K::Digit4),
-            (22, K::Digit6),
-            (23, K::Digit5),
-            (24, K::Equal),
-            (25, K::Digit9),
-            (26, K::Digit7),
-            (27, K::Minus),
-            (28, K::Digit8),
-            (29, K::Digit0),
-            (30, K::BracketRight),
-            (31, K::KeyO),
-            (32, K::KeyU),
-            (33, K::BracketLeft),
-            (34, K::KeyI),
-            (35, K::KeyP),
-            (36, K::Enter),
-            (37, K::KeyL),
-            (38, K::KeyJ),
-            (39, K::Quote),
-            (40, K::KeyK),
-            (41, K::Semicolon),
-            (42, K::Backslash),
-            (43, K::Comma),
-            (44, K::Slash),
-            (45, K::KeyN),
-            (46, K::KeyM),
-            (47, K::Period),
-            (48, K::Tab),
-            (49, K::Space),
-            (50, K::Backquote),
-            (51, K::Backspace),
-            (53, K::Escape),
-            (54, K::MetaRight),
-            (55, K::MetaLeft),
-            (56, K::ShiftLeft),
-            (57, K::CapsLock),
-            (58, K::AltLeft),
-            (59, K::ControlLeft),
-            (60, K::ShiftRight),
-            (61, K::AltRight),
-            (62, K::ControlRight),
-            // 63, Fn: blaze-vt's keys have no Fn (it sends nothing alone either way): left Unidentified.
-            (64, K::F17),
-            (65, K::NumpadDecimal),
-            (67, K::NumpadMultiply),
-            (69, K::NumpadAdd),
-            (71, K::NumLock),
-            (72, K::AudioVolumeUp),
-            (73, K::AudioVolumeDown),
-            (74, K::AudioVolumeMute),
-            (75, K::NumpadDivide),
-            (76, K::NumpadEnter),
-            (78, K::NumpadSubtract),
-            (79, K::F18),
-            (80, K::F19),
-            (81, K::NumpadEqual),
-            (82, K::Numpad0),
-            (83, K::Numpad1),
-            (84, K::Numpad2),
-            (85, K::Numpad3),
-            (86, K::Numpad4),
-            (87, K::Numpad5),
-            (88, K::Numpad6),
-            (89, K::Numpad7),
-            (90, K::F20),
-            (91, K::Numpad8),
-            (92, K::Numpad9),
-            (93, K::IntlYen),
-            (94, K::IntlRo),
-            (95, K::NumpadComma),
-            (96, K::F5),
-            (97, K::F6),
-            (98, K::F7),
-            (99, K::F3),
-            (100, K::F8),
-            (101, K::F9),
-            (103, K::F11),
-            (105, K::F13),
-            (106, K::F16),
-            (107, K::F14),
-            (109, K::F10),
-            (110, K::ContextMenu),
-            (111, K::F12),
-            (113, K::F15),
-            (114, K::Insert),
-            (115, K::Home),
-            (116, K::PageUp),
-            (117, K::Delete),
-            (118, K::F4),
-            (119, K::End),
-            (120, K::F2),
-            (121, K::PageDown),
-            (122, K::F1),
-            (123, K::ArrowLeft),
-            (124, K::ArrowRight),
-            (125, K::ArrowDown),
-            (126, K::ArrowUp),
-        ];
-        let mut i = 0;
-        while i < pairs.len() {
-            t[pairs[i].0] = pairs[i].1;
-            i += 1;
-        }
-        t
-    };
+    // Fn (63) and unassigned codes have no physical equivalent in blaze-vt.
+    const TABLE: [Key; 127] = [
+        /*   0 */ K::KeyA, K::KeyS, K::KeyD, K::KeyF, K::KeyH,
+        /*   5 */ K::KeyG, K::KeyZ, K::KeyX, K::KeyC, K::KeyV,
+        /*  10 */ K::IntlBackslash, K::KeyB, K::KeyQ, K::KeyW, K::KeyE,
+        /*  15 */ K::KeyR, K::KeyY, K::KeyT, K::Digit1, K::Digit2,
+        /*  20 */ K::Digit3, K::Digit4, K::Digit6, K::Digit5, K::Equal,
+        /*  25 */ K::Digit9, K::Digit7, K::Minus, K::Digit8, K::Digit0,
+        /*  30 */ K::BracketRight, K::KeyO, K::KeyU, K::BracketLeft, K::KeyI,
+        /*  35 */ K::KeyP, K::Enter, K::KeyL, K::KeyJ, K::Quote,
+        /*  40 */ K::KeyK, K::Semicolon, K::Backslash, K::Comma, K::Slash,
+        /*  45 */ K::KeyN, K::KeyM, K::Period, K::Tab, K::Space,
+        /*  50 */ K::Backquote, K::Backspace, K::Unidentified, K::Escape, K::MetaRight,
+        /*  55 */ K::MetaLeft, K::ShiftLeft, K::CapsLock, K::AltLeft, K::ControlLeft,
+        /*  60 */ K::ShiftRight, K::AltRight, K::ControlRight, K::Unidentified, K::F17,
+        /*  65 */ K::NumpadDecimal, K::Unidentified, K::NumpadMultiply, K::Unidentified, K::NumpadAdd,
+        /*  70 */ K::Unidentified, K::NumLock, K::AudioVolumeUp, K::AudioVolumeDown, K::AudioVolumeMute,
+        /*  75 */ K::NumpadDivide, K::NumpadEnter, K::Unidentified, K::NumpadSubtract, K::F18,
+        /*  80 */ K::F19, K::NumpadEqual, K::Numpad0, K::Numpad1, K::Numpad2,
+        /*  85 */ K::Numpad3, K::Numpad4, K::Numpad5, K::Numpad6, K::Numpad7,
+        /*  90 */ K::F20, K::Numpad8, K::Numpad9, K::IntlYen, K::IntlRo,
+        /*  95 */ K::NumpadComma, K::F5, K::F6, K::F7, K::F3,
+        /* 100 */ K::F8, K::F9, K::Unidentified, K::F11, K::Unidentified,
+        /* 105 */ K::F13, K::F16, K::F14, K::Unidentified, K::F10,
+        /* 110 */ K::ContextMenu, K::F12, K::Unidentified, K::F15, K::Insert,
+        /* 115 */ K::Home, K::PageUp, K::Delete, K::F4, K::End,
+        /* 120 */ K::F2, K::PageDown, K::F1, K::ArrowLeft, K::ArrowRight,
+        /* 125 */ K::ArrowDown, K::ArrowUp,
+    ];
     TABLE.get(usize::from(code)).copied().unwrap_or(K::Unidentified)
 }
 
@@ -1205,7 +1119,7 @@ pub(crate) fn mouse(
         size: vt::Size { screen, cell: vt::Pixels { width, height }, padding: vt::Padding::default() },
         any_button_pressed: matches!(b, Button::Left | Button::Middle | Button::Right),
     };
-    let pos = vt::SurfacePos { x: x * width as f32, y: y * height as f32 };
+    let pos = vt::SurfacePos { x: x * unsigned_f32(u64::from(width)), y: y * unsigned_f32(u64::from(height)) };
     let event = vt::MouseEvent { action, button, mods: mods.vt(), pos };
     let mut last = reported.map(|(x, y)| vt::Cell { x, y });
     let mut out = [0; vt::MAX_LEN];
@@ -1228,9 +1142,12 @@ pub fn word_span(cells: &[&str], col: usize) -> (usize, usize) {
         return (0, 0);
     }
     // A wide character's right half belongs to its left half.
-    let part = |i: usize| i > 0 && cells[i].is_empty() && wide_char(cells[i - 1]);
+    let part = |i: usize| {
+        cells.get(i).is_some_and(|s| s.is_empty())
+            && i.checked_sub(1).and_then(|j| cells.get(j)).is_some_and(|s| wide_char(s))
+    };
     let stop = |i: usize| {
-        !part(i) && (cells[i].is_empty() || cells[i].chars().all(|c| WORD_STOPS.contains(c)))
+        !part(i) && cells.get(i).map_or(true, |s| s.chars().all(|c| WORD_STOPS.contains(c)))
     };
     let col = col.min(cells.len() - 1);
     let col = if part(col) { col - 1 } else { col };

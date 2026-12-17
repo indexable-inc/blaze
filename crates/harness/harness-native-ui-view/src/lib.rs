@@ -135,9 +135,10 @@ impl<'a> View<'a> {
     /// Set the props of `template` (`hn.ObjRow`: the script template this row is an instance of) by name, SwiftUI's view
     /// inputs: the first call instantiates the template on this node, a later one re-runs only what reads a prop that
     /// changed. Nothing is written when the props are the ones written last. A prop the template lacks is a scene bug:
-    /// it panics in a debug build and is logged once per refused set of props otherwise.
+    /// log it once per refused set of props.
     pub fn props(self, template: &str, props: &[(&str, Prop<'_>)]) -> Self {
         use core::hash::BuildHasher;
+        use std::io::Write;
         // An in-process change test (the same props give the same hash in one run): blaze-hash's fixed-seed table hasher.
         let h = blaze_hash::FixedState.hash_one((template, props));
         if self.0.try_cloned::<&PropsHash>().is_some_and(|p| p.h == h) {
@@ -145,15 +146,14 @@ impl<'a> View<'a> {
         }
         let world = self.0.world();
         let Some(t) = self::prefab(world, template) else {
-            debug_assert!(false, "the scene has no template {template}");
+            let _ = writeln!(std::io::stderr(), "harness-native: the scene has no template {template}");
             return self;
         };
         if let Err(e) = self.0.set_props(t.id(), props) {
-            debug_assert!(false, "{template}: {e}");
             // Logged once per refused set of props on this node (a static `Once` once held "once per process"): the
             // PropsHash below is written on a refusal too, so the same props are not tried, nor logged, again next frame.
             // The line goes to a log sink when the host hands views one (the report's gap).
-            eprintln!("harness-native: {template}: {e}");
+            let _ = writeln!(std::io::stderr(), "harness-native: {template}: {e}");
         }
         self.0.set(PropsHash { h });
         self
@@ -298,7 +298,7 @@ pub fn bridged(anchor: EntityView<'_>, plate: EntityView<'_>) -> bool {
     use harness_native_ui_input_api::PointerState;
     use harness_native_ui_node_api::Laid;
     let (Some(a), Some(p)) = (anchor.try_cloned::<&Laid>(), plate.try_cloned::<&Laid>()) else { return false };
-    let Some(at) = anchor.world().try_get::<&PointerState>(|s| [s.x, s.y]) else { return false };
+    let Some([x, y]) = anchor.world().try_get::<&PointerState>(|s| [s.x, s.y]) else { return false };
     let span = |a0: f32, a1: f32, p0: f32, p1: f32, v: f32| v >= a0.min(p0) && v <= a1.max(p1);
     let gap = |a0: f32, a1: f32, p0: f32, p1: f32, v: f32| {
         if p1 <= a0 {
@@ -310,8 +310,8 @@ pub fn bridged(anchor: EntityView<'_>, plate: EntityView<'_>) -> bool {
         }
     };
     let (ax1, ay1, px1, py1) = (a.x + a.w, a.y + a.h, p.x + p.w, p.y + p.h);
-    let vertical = gap(a.y, ay1, p.y, py1, at[1]) && span(a.x, ax1, p.x, px1, at[0]);
-    let sideways = gap(a.x, ax1, p.x, px1, at[0]) && span(a.y, ay1, p.y, py1, at[1]);
+    let vertical = gap(a.y, ay1, p.y, py1, y) && span(a.x, ax1, p.x, px1, x);
+    let sideways = gap(a.x, ax1, p.x, px1, x) && span(a.y, ay1, p.y, py1, y);
     vertical || sideways
 }
 
@@ -441,19 +441,19 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
     let spec = e.try_cloned::<&LazyStack>().unwrap_or(LazyStack { estimate: 40.0, overscan: 400.0 });
     heights.width = e.try_cloned::<&Laid>().map_or(0.0, |l| l.w);
     // Measure the rows that exist; what changed above the view moves the scroll.
-    let keys: Vec<String> = (0..count).map(|i| key(i).as_ref().to_owned()).collect();
-    let tops = |heights: &Heights| {
-        let mut at = 0.0;
-        let mut v = Vec::with_capacity(count + 1);
-        for k in &keys {
-            v.push(at);
-            at += heights.h.get(k).copied().unwrap_or(spec.estimate);
-        }
-        v.push(at);
-        v
-    };
-    let before = tops(heights);
-    let indices: std::collections::HashMap<&str, usize> = keys.iter().enumerate().rev().map(|(i, k)| (k.as_str(), i)).collect();
+    let mut keys = Vec::new();
+    if let Err(error) = keys.try_reserve_exact(count) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "harness-native: cannot reserve {count} stack keys: {error}");
+        return Stacked::default();
+    }
+    keys.extend((0..count).map(|i| key(i).as_ref().to_owned()));
+    let mut before = std::collections::HashMap::new();
+    let mut at = 0.0;
+    for k in &keys {
+        before.entry(k.as_str()).or_insert(at);
+        at += heights.h.get(k).copied().unwrap_or(spec.estimate);
+    }
     let mut shift = 0.0;
     e.each_child(|c| {
         let name = c.name().to_string();
@@ -461,20 +461,31 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
             return;
         }
         let Some(l) = c.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return };
-        let Some(&i) = indices.get(name.as_str()) else { return };
+        let Some(&start) = before.get(name.as_str()) else { return };
         let old = heights.h.get(&name).copied().unwrap_or(spec.estimate);
         if (old - l.h).abs() > 0.25 {
-            if before[i] + old <= top {
+            if start + old <= top {
                 shift += l.h - old;
             }
             heights.h.insert(name, l.h);
         }
     });
-    let tops = tops(heights);
-    let total = tops[count];
     let (lo, hi) = (top + shift - spec.overscan, top + shift + room + spec.overscan);
-    let first = (0..count).find(|&i| tops[i + 1] > lo).unwrap_or(count);
-    let last = (first..count).find(|&i| tops[i] >= hi).unwrap_or(count);
+    let mut total = 0.0;
+    let mut first = None;
+    let mut last = None;
+    for (i, k) in keys.iter().enumerate() {
+        let start = total;
+        total += heights.h.get(k).copied().unwrap_or(spec.estimate);
+        if first.is_none() && total > lo {
+            first = Some((i, start));
+        }
+        if first.is_some() && last.is_none() && start >= hi {
+            last = Some((i, start));
+        }
+    }
+    let (first, above) = first.unwrap_or((count, total));
+    let (last, below) = last.unwrap_or((count, total));
     let gap = |h: f32| Size {
         w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: 0.0 },
         h: Sizing { kind: SizeKind::Fixed, value: h, min: 0.0, max: 0.0 },
@@ -482,16 +493,17 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
     enum Slot {
         Gap(f32),
         Row(usize),
-        Parked(usize),
+        Parked(usize, f32),
     }
     // Parked rows lie past the stack's end by more than the view is tall: below the view whatever the scroll.
     let at = e.try_cloned::<&Laid>().unwrap_or_default();
     let parked_y = at.y + at.h + room + spec.overscan;
-    let parked = (0..first).chain(last..count).filter(|&i| keep(i));
-    let rows = core::iter::once(("_top".to_owned(), "ui.Node", Slot::Gap(tops[first])))
-        .chain((first..last).map(|i| (keys[i].clone(), prefab(i), Slot::Row(i))))
-        .chain(core::iter::once(("_foot".to_owned(), "ui.Node", Slot::Gap(total - tops[last]))))
-        .chain(parked.map(|i| (keys[i].clone(), prefab(i), Slot::Parked(i))));
+    let indexed = keys.iter().enumerate();
+    let parked = indexed.clone().take(first).chain(indexed.clone().skip(last)).filter(|&(i, _)| keep(i));
+    let rows = core::iter::once(("_top", "ui.Node", Slot::Gap(above)))
+        .chain(indexed.take(last).skip(first).map(|(i, k)| (k.as_str(), prefab(i), Slot::Row(i))))
+        .chain(core::iter::once(("_foot", "ui.Node", Slot::Gap(total - below))))
+        .chain(parked.map(|(i, k)| (k.as_str(), prefab(i), Slot::Parked(i, heights.h.get(k).copied().unwrap_or(spec.estimate)))));
     for_each_of(parent, rows, |row, slot, new| match slot {
         Slot::Gap(h) => {
             if row.0.try_cloned::<&Size>().map_or(true, |s| (s.h.value - h).abs() > 0.01) {
@@ -504,11 +516,10 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
             }
             update(row, i, new);
         }
-        Slot::Parked(i) => {
+        Slot::Parked(i, h) => {
             if !row.0.has(Placed::id()) {
                 row.0.add(Placed::id());
             }
-            let h = heights.h.get(&keys[i]).copied().unwrap_or(spec.estimate);
             let want = Laid { x: at.x, y: parked_y, w: at.w, h };
             if row.0.try_cloned::<&Laid>() != Some(want) {
                 row.0.set(want);

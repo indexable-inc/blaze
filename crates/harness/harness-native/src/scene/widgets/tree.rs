@@ -1,31 +1,32 @@
 //! Sidebar tree leaf part prefabs in module `hn::tree` (ported from `scene/widgets/tree.flecs`).
 
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Cursor, Pointer};
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, LayoutPriority, Padding, Size, SizeKind, Sizing};
-use harness_native_ui_look_api::{Fill, HoverLook, Shape, TextStyle};
+use harness_native_ui_look_api::{HoverLook, Shape, TextStyle};
 use harness_native_ui_text_api::{Icon, TextEdit, Truncate, TruncateMode};
 
 pub fn build(w: WorldRef<'_>) {
     let _ = w.module("hn::tree");
 
-    let tree_kind = w.var::<f32>("tree_kind");
-    let tree_kind_gap = w.var::<f32>("tree_kind_gap");
-    let size_row = w.var::<f32>("size_row");
-    let line_row = w.var::<f32>("line_row");
-    let weight_tree = w.var::<i32>("weight_tree");
-    let size_run = w.var::<f32>("size_run");
-    let tree_trail_max = w.var::<f32>("tree_trail_max");
-    let size_caption = w.var::<f32>("size_caption");
-    let chat_pick_radius = w.var::<f32>("chat_pick_radius");
-    let chat_pick_h = w.var::<f32>("chat_pick_h");
+    let tree_kind = tok(w, "tree_kind");
+    let tree_kind_gap = tok(w, "tree_kind_gap");
+    let size_row = tok(w, "size_row");
+    let line_row = tok(w, "line_row");
+    let weight_tree = tok_i32(w, "weight_tree");
+    let size_run = tok(w, "size_run");
+    let tree_trail_max = tok(w, "tree_trail_max");
+    let size_caption = tok(w, "size_caption");
+    let chat_pick_radius = tok(w, "chat_pick_radius");
+    let chat_pick_h = tok(w, "chat_pick_h");
 
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
 
     let ui_symbol = w.lookup("ui::Symbol");
     let ui_lead = w.lookup("ui::Lead");

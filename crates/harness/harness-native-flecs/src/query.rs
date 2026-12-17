@@ -86,11 +86,12 @@ macro_rules! tuple {
                 let mut seen: Vec<(core::any::TypeId, bool)> = Vec::new();
                 $(
                     let tid = core::any::TypeId::of::<$a::C>();
-                    assert!(
-                        !seen.iter().any(|&(other, other_mut)| other == tid && ($a::MUT || other_mut)),
-                        "query tuple has conflicting borrows of {}",
-                        core::any::type_name::<$a::C>()
-                    );
+                    if seen.iter().any(|&(other, other_mut)| other == tid && ($a::MUT || other_mut)) {
+                        crate::checked::record_error(-1, &format!(
+                            "query tuple has conflicting borrows of {}", core::any::type_name::<$a::C>()
+                        ));
+                        return None;
+                    }
                     seen.push((tid, $a::MUT));
                     let id = $a::resolved(core);
                     if id == ResolvedId::Null {
@@ -264,13 +265,16 @@ pub(crate) struct DeferScope<'a> {
 }
 
 impl<'a> DeferScope<'a> {
-    pub(crate) fn enter(core: &'a RefCell<WorldCore>) -> Self {
+    pub(crate) fn enter(core: &'a RefCell<WorldCore>) -> Option<Self> {
         let mut world = core.borrow_mut();
         // defer_begin saturates. An unmatched end could flush an outer row.
-        assert!(world.ecs().defer_depth() < u32::MAX, "query defer depth exhausted");
+        if world.ecs().defer_depth() == u32::MAX {
+            crate::checked::record_error(-1, "query defer depth exhausted");
+            return None;
+        }
         world.ecs_mut().defer_begin();
         let saved_borrows = world.active_borrows.len();
-        Self { core, saved_borrows, flushed: false }
+        Some(Self { core, saved_borrows, flushed: false })
     }
 
     fn flush_defer(&mut self) {
@@ -359,7 +363,11 @@ impl Drop for DeferScope<'_> {
 pub(crate) fn with_row<Q: QueryTuple, R>(
     core: &RefCell<WorldCore>, entity: EcsEntity, f: impl FnOnce(Q::Out<'_>) -> R,
 ) -> Option<R> {
-    let defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(core));
+    let defer = if Q::BORROWS_STORAGE {
+        Some(DeferScope::enter(core)?)
+    } else {
+        None
+    };
     // SAFETY: builders resolved tuple terms. Single accesses resolve on lookup.
     // Sealed implementations reserve storage through the callback, even on unwind. The
     // higher-ranked callback cannot retain the row beyond that scope.

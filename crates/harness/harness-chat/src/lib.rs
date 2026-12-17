@@ -168,7 +168,7 @@ impl<A: Allocator + Copy> DefaultIn<A> for Effect<A> {
 impl<A: Allocator + Copy> Detail<A> {
     /// The event's detail copied into `alloc`, its values shared from here on.
     fn of<B: Allocator>(d: &ev::Detail<B>, alloc: A) -> Self {
-        let mut effects = Vec::with_capacity_in(d.effects.len(), alloc);
+        let mut effects = Vec::with_capacity_in(d.effects.len().min(256), alloc);
         effects.extend(d.effects.iter().map(|e| Effect {
             kind: e.kind.clone_in(alloc),
             doing: e.doing.clone_in(alloc),
@@ -413,15 +413,13 @@ impl<A: Allocator + Copy> Transcript<A> {
             // Validate the header before copying payload bytes. An attach may replay many frames in one slice.
             if self.buf.len() < frame::HEAD {
                 let take = (frame::HEAD - self.buf.len()).min(bytes.len());
-                self.buf.extend_from_slice(&bytes[..take]);
-                bytes = &bytes[take..];
-                if self.buf.len() < frame::HEAD {
-                    break;
-                }
+                let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
+                self.buf.extend_from_slice(part);
+                bytes = rest;
             }
-            let mut header = [0; frame::HEAD];
-            header.copy_from_slice(&self.buf[..frame::HEAD]);
-            let (t, len) = match frame::check(&header) {
+            let Some(prefix) = self.buf.get(..frame::HEAD) else { break };
+            let Ok(header) = <&[u8; frame::HEAD]>::try_from(prefix) else { break };
+            let (t, len) = match frame::check(header) {
                 Ok(head) => head,
                 Err(e) => {
                     fed.dropped = Some(e);
@@ -431,13 +429,15 @@ impl<A: Allocator + Copy> Transcript<A> {
             };
             let needed = frame::HEAD + len - self.buf.len();
             let take = needed.min(bytes.len());
-            self.buf.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
+            let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
+            self.buf.extend_from_slice(part);
+            bytes = rest;
             if take < needed {
                 break;
             }
             if t == frame::T_EVENT {
-                match cbor::decode::<Event<A>, A>(&self.buf[frame::HEAD..], self.alloc) {
+                let Some(payload) = self.buf.get(frame::HEAD..) else { break };
+                match cbor::decode::<Event<A>, A>(payload, self.alloc) {
                     Ok(e) => self.apply(&e),
                     Err(e) => fed.skipped.push(e),
                 }
@@ -545,8 +545,8 @@ impl<A: Allocator + Copy> Transcript<A> {
                     Kind::Thinking => Item::Thinking { block: block.clone_in(a), text: text.clone_in(a), done: true },
                     Kind::Text => Item::Text { block: block.clone_in(a), text: text.clone_in(a), done: true },
                 };
-                match self.at.get(block.as_str()).copied() {
-                    Some(i) => self.items[i] = item,
+                match self.get(block) {
+                    Some(slot) => *slot = item,
                     None => self.push(block, item),
                 }
             }

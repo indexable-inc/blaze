@@ -270,7 +270,9 @@ fn refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Liv
 fn own_refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>, fx: super::InlineCx<'_>) -> Option<String> {
     let kind = at(node, "type").as_str().unwrap_or("");
     match kind {
-        k if props::TIER3.contains(&k) => props::check(node, within, fx.shared()).or_else(|| surface::failed(node, live)),
+        k if props::PROPS.iter().any(|(name, _)| *name == k) => {
+            props::check(node, within, fx.shared()).or_else(|| surface::failed(node, live))
+        }
         "Question" => question::check(node),
         "Chart" => chart::check(world, node),
         "Canvas" => canvas::check(world, node, fx.alloc()),
@@ -321,7 +323,7 @@ fn words(node: &Value, name: &str) -> String {
 }
 
 fn points(node: &Value, name: &str) -> Option<f32> {
-    prop(node, name).as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as f32)
+    prop(node, name).as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(crate::app::scalar)
 }
 
 /// Keep `parent`'s children in step with `nodes`: child `i` keyed `g<i>` and made from its type's prefab.
@@ -514,7 +516,12 @@ fn table(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let on_select = control::handler(node, "onSelect");
     let presses: Option<Vec<String>> = on_select
         .as_deref()
-        .map(|h| kept.iter().map(|&r| control::send(b.cell, h, Value::Int(blaze_data::Int::from_u64(r as u64)), a)).collect());
+        .map(|h| {
+            kept.iter().map(|&r| {
+                let index = blaze_data::Int::from_u64(u64::try_from(r).unwrap_or(u64::MAX));
+                control::send(b.cell, h, Value::Int(index), a)
+            }).collect()
+        });
     if let Some(grid) = v.part("card").and_then(|c| c.part("grid")) {
         let opts = view::table::Opts { look: "hn.ChatTable", shown, presses: presses.as_deref(), find: query, ..view::table::Opts::default() };
         view::table(grid, &data, opts, &mut *b.measure);
@@ -541,6 +548,7 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
         .as_list()
         .into_iter()
         .flatten()
+        .take(MAX_COLS)
         .map(|c| match c {
             Value::Text(s) => (s.as_str().to_owned(), s.as_str().to_owned()),
             c => {
@@ -552,16 +560,22 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
         .collect();
     if cols.is_empty() {
         for r in rows {
+            if cols.len() == MAX_COLS {
+                break;
+            }
             match r {
                 Value::Map(o) => {
                     for (k, _) in o.iter() {
+                        if cols.len() == MAX_COLS {
+                            break;
+                        }
                         if !cols.iter().any(|(_, key)| key == k) {
                             cols.push((k.to_owned(), k.to_owned()));
                         }
                     }
                 }
                 Value::List(a) => {
-                    while cols.len() < a.len() {
+                    while cols.len() < a.len().min(MAX_COLS) {
                         let n = cols.len().to_string();
                         cols.push((n.clone(), n));
                     }
@@ -570,16 +584,6 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
             }
         }
     }
-    cols.truncate(MAX_COLS);
-    let cell = |r: usize, c: usize| -> &Value {
-        match &rows[r] {
-            Value::Map(o) => o.get(&cols[c].1).unwrap_or(&NULL_VALUE),
-            Value::List(a) => a.get(c).unwrap_or(&NULL_VALUE),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
-                if c == 0 { &rows[r] } else { &NULL_VALUE }
-            }
-        }
-    };
     // A cell `{text, open}`: its words, and a press that sends `open` to onOpen.
     let on_open = control::handler(node, "onOpen");
     let made = |x: &Value| match x {
@@ -592,19 +596,37 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
         }
         x => super::value_cell(x, ""),
     };
-    let built: Vec<Vec<view::table::Cell>> = (0..rows.len()).map(|r| (0..cols.len()).map(|c| made(cell(r, c))).collect()).collect();
     // `query` keeps the rows with a cell that has it (as the cell shows), each match marked; rows keep their own index.
     let query = words(node, "query");
     let query = query.trim();
-    let kept: Vec<usize> =
-        (0..rows.len()).filter(|&r| query.is_empty() || built[r].iter().any(|c| view::table::find(&c.shown(), query).is_some())).collect();
-    let total = kept.len();
-    let mut kept = kept;
-    kept.truncate(MAX_ROWS);
-    let mut built = built;
+    let mut kept = Vec::new();
+    let mut shown = Vec::new();
+    let mut total = 0;
+    for (r, row) in rows.iter().enumerate() {
+        if query.is_empty() && kept.len() == MAX_ROWS {
+            total = rows.len();
+            break;
+        }
+        let cells: Vec<_> = cols.iter().enumerate().map(|(c, (_, key))| {
+            made(match row {
+                Value::Map(o) => o.get(key).unwrap_or(&NULL_VALUE),
+                Value::List(a) => a.get(c).unwrap_or(&NULL_VALUE),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                    if c == 0 { row } else { &NULL_VALUE }
+                }
+            })
+        }).collect();
+        if query.is_empty() || cells.iter().any(|c| view::table::find(&c.shown(), query).is_some()) {
+            total += 1;
+            if kept.len() < MAX_ROWS {
+                kept.push(r);
+                shown.push(cells);
+            }
+        }
+    }
     let data = view::table::Table {
         cols: cols.iter().map(|(title, _)| view::table::Column { name: title.clone(), align: view::table::Align::Auto }).collect(),
-        rows: kept.iter().map(|&r| core::mem::take(&mut built[r])).collect(),
+        rows: shown,
         head: true,
     };
     (data, kept, total)

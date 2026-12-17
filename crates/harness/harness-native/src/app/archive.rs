@@ -123,8 +123,8 @@ fn fmt_when(ms: u64, today: u64) -> String {
     match section(ms, today) {
         "Today" => hm,
         "Yesterday" => format!("Yest. {hm}"),
-        "This week" => format!("{} {hm}", DAYS[tm.tm_wday.clamp(0, 6) as usize]),
-        _ => format!("{} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday),
+        "This week" => format!("{} {hm}", DAYS.get(usize::try_from(tm.tm_wday).unwrap_or(7)).copied().unwrap_or("?")),
+        _ => format!("{} {}", MONTHS.get(usize::try_from(tm.tm_mon).unwrap_or(12)).copied().unwrap_or("?"), tm.tm_mday),
     }
 }
 
@@ -305,7 +305,7 @@ impl App {
                 last = Some(sec);
                 out.push((format!("sec:{sec}"), "hn.ArchSection", ARow::Section(sec)));
             }
-            let under = kids.get(&e).map_or(&[][..], Vec::as_slice);
+            let under = kids.get(&e).map(Vec::as_slice).unwrap_or_default();
             out.push((
                 format!("a{e}"),
                 "hn.ArchRow",
@@ -356,7 +356,7 @@ impl App {
                 for_each(
                     list,
                     "hn.Chip",
-                    CHIPS.iter().enumerate().map(|(i, c)| (format!("c{i}"), (i as u8, *c))),
+                    (0u8..).zip(CHIPS).map(|(i, c)| (format!("c{i}"), (i, c))),
                     |row, (i, label), new| {
                         if new {
                             row.set(HoverAmt::default());
@@ -394,16 +394,18 @@ impl App {
                 }
             });
         }
+        let row_at = |i: u32| rows.get(usize::try_from(i).unwrap_or(usize::MAX));
         view::lazy_for_each_of(
             lazy,
-            rows.len() as u32,
-            |i| rows[i as usize].0.as_str(),
-            |i| rows[i as usize].1,
+            u32::try_from(rows.len()).unwrap_or(u32::MAX),
+            |i| row_at(i).map_or("", |r| r.0.as_str()),
+            |i| row_at(i).map_or("", |r| r.1),
             |row, i, fresh| {
                 if fresh {
                     row.set(HoverAmt::default());
                 }
-                match rows[i as usize].2 {
+                let Some((_, _, kind)) = row_at(i) else { return };
+                match *kind {
                     ARow::Section(s) => {
                         if let Some(p) = row.part("label") {
                             p.text(s);
@@ -447,7 +449,7 @@ impl App {
         row.action(&format!("arch:open:{e}"));
         set_if(row, looks.clear);
         if let Some(p) = row.part("indent") {
-            let s = Size { w: Sizing::fixed(depth as f32 * step), h: Sizing::fixed(1.0) };
+            let s = Size { w: Sizing::fixed(super::count(depth) * step), h: Sizing::fixed(1.0) };
             if p.entity().try_cloned::<&Size>() != Some(s) {
                 p.set(s);
             }
@@ -555,7 +557,7 @@ impl App {
         let shown =
             self.archive_rows().0.iter().filter(|(_, _, r)| matches!(r, ARow::Item { .. })).count();
         let what =
-            if chip == 0 { "matching".to_owned() } else { CHIPS[usize::from(chip)].to_lowercase() };
+            if chip == 0 { "matching".to_owned() } else { CHIPS.get(usize::from(chip)).copied().unwrap_or("matching").to_lowercase() };
         format!("{all}  \u{00B7}  {shown} {what}")
     }
 
@@ -624,7 +626,7 @@ impl App {
         let t = self.arch_scroll.clock.elapsed().as_secs_f64();
         self.arch_scroll.engine.configure(sidebar::config(r.w, r.h, content, self.arch_scroll.y, self.arch_scroll.rev, 1.0 / f64::from(self.grid.scale.max(0.5))));
         self.arch_scroll.engine.advance(t);
-        let y = self.arch_scroll.engine.report().y as f32;
+        let y = super::scalar(self.arch_scroll.engine.report().y);
         self.arch_scroll.y = y;
         self.archive_scroll_to(y);
         if self.arch_scroll.engine.needs_frame() {

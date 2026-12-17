@@ -795,7 +795,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         });
     w.on_var_changed("tone_text_selection", |w| {
         if let Some(e) = w.try_lookup("ui::selection") {
-            e.set(w.var::<Fill>("tone_text_selection"));
+            e.set(fill(w, "tone_text_selection"));
         }
     });
 

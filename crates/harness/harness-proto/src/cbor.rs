@@ -83,8 +83,8 @@ pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Val
                 out.truncate(start);
                 return;
             }
-            Visit::StartList(list) => write::array(out, list.len() as u64),
-            Visit::StartMap(map) => write::map(out, map.len() as u64),
+            Visit::StartList(list) => write::array(out, u64::try_from(list.len()).unwrap_or(u64::MAX)),
+            Visit::StartMap(map) => write::map(out, u64::try_from(map.len()).unwrap_or(u64::MAX)),
             Visit::Key(_, key) => write::text(out, key),
             Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
         }
@@ -110,21 +110,32 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Value<A>, Err
 
 /// dCBOR's numeric reduction: a float with an integral value a 64-bit integer holds is that integer (`-0.0` is `0`).
 fn reduce(f: f64) -> Option<Int> {
-    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
-    const TWO_64: f64 = 18_446_744_073_709_551_616.0;
-    if !f.is_finite() {
+    if f == 0.0 {
+        return Some(Int::from_u64(0));
+    }
+    // Only normal binary64 values with exponents 0..=63 can be nonzero 64-bit integers.
+    let bits = f.to_bits();
+    let biased = (bits >> 52) & 0x7ff;
+    if !(1023..=1086).contains(&biased) {
         return None;
     }
-    if (0.0..TWO_64).contains(&f) {
-        // In range, so the cast truncates toward zero exactly; integral when it comes back equal.
-        let n = f as u64;
-        return (n as f64 == f).then(|| Int::from_u64(n));
+    let exp = biased - 1023;
+    let significand = (1 << 52) | (bits & ((1 << 52) - 1));
+    let magnitude = if exp < 52 {
+        let shift = 52 - exp;
+        if significand & ((1 << shift) - 1) != 0 {
+            return None;
+        }
+        significand >> shift
+    } else {
+        significand << (exp - 52)
+    };
+    if f.is_sign_negative() {
+        let Ok(n) = i64::try_from(-i128::from(magnitude)) else { return None };
+        Some(Int::from_i64(n))
+    } else {
+        Some(Int::from_u64(magnitude))
     }
-    if (-TWO_63..0.0).contains(&f) {
-        let n = f as i64;
-        return (n as f64 == f).then(|| Int::from_i64(n));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -133,6 +144,24 @@ mod tests {
     use blaze_data::Map;
     use blaze_own::String;
     use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn reduction_requires_exact_in_range_integers() {
+        for (x, expected) in [
+            (-0.0, Some(0)),
+            (-1.0, Some(-1)),
+            (-9_223_372_036_854_775_808.0, Some(i128::from(i64::MIN))),
+            (-9_223_372_036_854_777_856.0, None),
+            (18_446_744_073_709_549_568.0, Some(18_446_744_073_709_549_568)),
+            (18_446_744_073_709_551_616.0, None),
+            (1.5, None),
+            (f64::from_bits(1), None),
+            (f64::INFINITY, None),
+            (f64::NAN, None),
+        ] {
+            assert_eq!(reduce(x).map(|n| n.as_i128()), expected);
+        }
+    }
 
     /// The canonical form, by example: keys shorter-first then bytewise (not the fields' order, not alphabetical),
     /// shortest ints, floats reduced to integers or the shortest exact width.

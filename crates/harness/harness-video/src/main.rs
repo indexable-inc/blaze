@@ -153,7 +153,39 @@ const USAGE: &str = "usage: harness-video SCENE OUT.mp4 | OUT.png AT | DIR/ EVER
 // Each stereo f32 track can occupy 128 MiB. The mixer keeps multiple tracks live.
 // This also keeps the WAV size (36 + 4 * frames) within the RIFF u32 field.
 #[cfg(target_os = "macos")]
-const MAX_MIX_FRAMES: usize = 1 << 24;
+const MAX_MIX_FRAMES: u32 = 1 << 24;
+
+/// Round a nonnegative frame count or timestamp, saturating oversized requests.
+/// The binary64 significand has 52 stored bits plus the implicit leading one.
+#[cfg(target_os = "macos")]
+fn rounded_count(value: f64) -> u64 {
+    let rounded = value.round();
+    if rounded.is_nan() || rounded < 1.0 {
+        return 0;
+    }
+    if !rounded.is_finite() {
+        return u64::MAX;
+    }
+    let bits = rounded.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= 64 {
+        return u64::MAX;
+    }
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    if exponent <= 52 { mantissa >> (52 - exponent) } else { mantissa << (exponent - 52) }
+}
+
+#[cfg(target_os = "macos")]
+fn frame_index(seconds: f32, fps: f32) -> u32 {
+    u32::try_from(rounded_count(f64::from(seconds * fps))).unwrap_or(u32::MAX)
+}
+
+/// Round only once at the timeline's f32 precision.
+#[cfg(target_os = "macos")]
+fn timeline_number(value: u32) -> f32 {
+    let [a, b, c, d] = value.to_le_bytes();
+    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+}
 
 #[cfg(target_os = "macos")]
 impl Show for VideoError<'_> {
@@ -230,6 +262,7 @@ struct Stage {
     world: World,
     painter: Painter,
     video: Video,
+    pixels: (u16, u16),
     /// The entity that carries the Video: the frame, and what the soundtrack's sounds are under.
     root: u64,
     /// The heap `main` was granted: the stage's lists and its errors' text.
@@ -264,7 +297,7 @@ impl Stage {
             [(_, v)] => *v,
             [] => return Err(VideoError::NoVideo { scene }),
             _ => {
-                let mut paths = OwnVec::with_capacity_in(videos.len(), alloc);
+                let mut paths = OwnVec::with_capacity_in(videos.len().min(4096), alloc);
                 for (p, _) in videos {
                     paths.push(p);
                 }
@@ -275,16 +308,22 @@ impl Stage {
         let timescale = (f64::from(video.fps) * 1000.0).round();
         if values.iter().any(|&x| !x.is_finite() || x <= 0.0)
             || !(1.0..=f64::from(i32::MAX)).contains(&timescale)
-            || (video.seconds * video.fps).round() >= u32::MAX as f32
+            || frame_index(video.seconds, video.fps) == u32::MAX
         {
             return Err(VideoError::BadVideo { scene, video });
         }
         let (pw, ph) = (video.width * video.scale, video.height * video.scale);
         // Match harness-native-render's crate-private gpu::TEXTURE_EDGE before allocating audio.
-        if [pw, ph].iter().any(|&x| !(2.0..=16_384.0).contains(&x) || x.fract() != 0.0 || x as u32 % 2 != 0)
-            || (pw as usize).checked_mul(ph as usize).map_or(true, |n| n > MAX_FRAME_PIXELS)
-        {
-            return Err(VideoError::OddPixels { scene, video, pw, ph });
+        let invalid = || VideoError::OddPixels { scene, video, pw, ph };
+        let side = |x: f32| {
+            if !(2.0..=16_384.0).contains(&x) || x % 2.0 != 0.0 {
+                return Err(invalid());
+            }
+            u16::try_from(rounded_count(f64::from(x))).map_err(|_| invalid())
+        };
+        let pixels = (side(pw)?, side(ph)?);
+        if usize::from(pixels.0) * usize::from(pixels.1) > MAX_FRAME_PIXELS {
+            return Err(invalid());
         }
         let mut painter = Painter::new(PainterOpts {
             look: TypeLook { code_scale: 1.0, plain: true, ..TypeLook::default() },
@@ -292,7 +331,7 @@ impl Stage {
             alloc,
         });
         painter.media = Some(dir.to_path_buf());
-        Ok(Self { world, painter, video, root, alloc })
+        Ok(Self { world, painter, video, pixels, root, alloc })
     }
 
     /// The soundtrack at `sr` Hz: the one `BlazeMark`'s score (if any) and every `Sound` the scene declares, or None for
@@ -312,7 +351,7 @@ impl Stage {
         self.world.new_query::<(&GlyphsIn, &Text)>().each(|(g, t)| {
             let n = t.s.as_str().chars().filter(|c| !c.is_whitespace()).count();
             for i in 0..n {
-                glints.push(g.at + g.per * i as f32);
+                glints.push(g.at + g.per * timeline_number(u32::try_from(i).unwrap_or(u32::MAX)));
             }
         });
         // Equal times are the same number, so an unstable sort gives the same order every run.
@@ -358,7 +397,7 @@ impl Stage {
         }
         // Paths are unique, so (time, path) is a total order and an unstable sort gives the same mix every run.
         notes.sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.as_str().cmp(b.0.as_str())));
-        let mut played = OwnVec::with_capacity_in(notes.len(), alloc);
+        let mut played = OwnVec::with_capacity_in(notes.len().min(4096), alloc);
         for (_, n) in notes {
             played.push(n);
         }
@@ -377,7 +416,7 @@ impl Stage {
                 Some((m.start, exit))
             }
             _ => {
-                let mut paths = OwnVec::with_capacity_in(marks.len(), alloc);
+                let mut paths = OwnVec::with_capacity_in(marks.len().min(4096), alloc);
                 for (p, _) in marks {
                     paths.push(p);
                 }
@@ -388,21 +427,17 @@ impl Stage {
             return Ok(None);
         }
         // Match soundtrack's conversion for both movie audio and standalone WAV.
-        if (self.video.seconds * sr as f32) as usize > MAX_MIX_FRAMES {
+        if self.video.seconds * timeline_number(sr) > timeline_number(MAX_MIX_FRAMES) {
             return Err(VideoError::MixTooLong { seconds: self.video.seconds, rate: sr });
         }
         let glints: &[f32] = if mark.is_some() { &glints } else { &[] };
         Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, glints, &played, 7)))
     }
 
-    fn pixels(&self) -> (u32, u32) {
-        ((self.video.width * self.video.scale) as u32, (self.video.height * self.video.scale) as u32)
-    }
-
     /// Step the world to frame `i` (`dt` since the last step) and flatten it into a Draw.
     fn frame(&mut self, i: u32, dt: f32, upload: &mut Upload<'_>) -> Result<Draw, VideoError<'static>> {
         let v = self.video;
-        let time = i as f32 / v.fps;
+        let time = timeline_number(i) / v.fps;
         let w = self.world.world_ref();
         self.world.set(Viewport { w: v.width, h: v.height });
         let next = w.try_get::<&Paint>(|p| p.frame).unwrap_or(0).wrapping_add(1);
@@ -491,8 +526,8 @@ fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, Want<'a>), VideoError<'a>> {
 /// RGBA8 as read back, over black (the video has no alpha).
 #[cfg(target_os = "macos")]
 fn opaque(px: &mut [u8]) {
-    for c in px.chunks_exact_mut(4) {
-        c[3] = 255;
+    for alpha in px.iter_mut().skip(3).step_by(4) {
+        *alpha = 255;
     }
 }
 
@@ -579,10 +614,10 @@ fn publish_movie<'a>(
 ) -> Result<f32, VideoError<'a>> {
     let fail = |why| VideoError::Write { path: OwnString::from_str_in(out, alloc), why };
     let Place { dir, leaf } = place(cx, fs, out).map_err(fail)?;
+    let prefix = out.strip_suffix(leaf.as_str()).ok_or_else(|| fail(WriteWhy::NoName))?;
     let temp = dir.temp_dir(cx, "harness-video", Unsynced::No).map_err(|e| fail(WriteWhy::Stage(e)))?;
     let staged = temp.path().join(&leaf);
     // Preserve the same absolute or working-directory-relative prefix that place opened.
-    let prefix = &out[..out.len() - leaf.as_str().len()];
     let host = blaze_text::text_in(alloc, |o| o.str(prefix).str(staged.as_str()));
     let result = encode(host.as_str()).and_then(|peak| {
         dir.rename_replacing_unsynced(cx, &staged, &leaf, Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
@@ -601,7 +636,7 @@ fn publish_movie<'a>(
 /// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by bstd in `alloc`.
 #[cfg(target_os = "macos")]
 fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
-    let mut pixels = OwnVec::with_capacity_in(px.len(), alloc);
+    let mut pixels = OwnVec::with_capacity_in(px.len().min(MAX_FRAME_PIXELS * 4), alloc);
     pixels.extend_from_slice(px);
     let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels).and_then(|image| bstd::image::encode(&image, alloc));
     let bytes = match bytes {
@@ -700,19 +735,20 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
             return Ok(());
         }
     };
-    let total = (v.seconds * v.fps).round() as u32;
+    let total = frame_index(v.seconds, v.fps);
     let end = total.checked_sub(1).ok_or(VideoError::NoFrames)?;
-    let (pw, ph) = stage.pixels();
+    let (width, height) = stage.pixels;
+    let (pw, ph) = (u32::from(width), u32::from(height));
     let mut renderer = Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
         .map_err(VideoError::Renderer)?;
-    let tex = renderer.offscreen(pw as usize, ph as usize);
+    let tex = renderer.offscreen(usize::from(width), usize::from(height));
     let dt = 1.0 / v.fps;
     // Which frames to write: every one, one, or one every so often. Every frame before the last wanted one is stepped,
     // so springs and transitions are where they would be in the video.
     let (first, step) = match want {
         Frames::Video(_) => (0, 1),
-        Frames::Still(_, at) => (((at * v.fps).round() as u32).min(end), total),
-        Frames::Sheet(_, every) => (0, ((every * v.fps).round() as u32).max(1)),
+        Frames::Still(_, at) => (frame_index(at, v.fps).min(end), total),
+        Frames::Sheet(_, every) => (0, frame_index(every, v.fps).max(1)),
     };
     let count = (end - first) / step + 1;
     let last = first + (count - 1) * step;
@@ -758,10 +794,10 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                         let path = blaze_text::text_in(alloc, |o| {
                             o.str(dir);
                             if f64::from(step) * 1000.0 < f64::from(v.fps) {
-                                let ns = (ms * 1_000_000.0).round() as u64;
+                                let ns = rounded_count(ms * 1_000_000.0);
                                 o.int_zeros(ns / 1_000_000, 5).byte(b'.').int_zeros(ns % 1_000_000, 6);
                             } else {
-                                o.int_zeros(ms.round() as u64, 5);
+                                o.int_zeros(rounded_count(ms), 5);
                             }
                             o.str(".png")
                         });
@@ -790,7 +826,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 o.str(p).str(" (").int(total).str(" frames, ").int(pw).byte(b'x').int(ph).str(" at ").float(v.fps);
                 o.str(" fps, HDR10, brightest pixel ").float_fixed(peak, 0).str(" nits)");
             }
-            Frames::Still(p, _) => _ = o.str(p).str(" (at ").float(first as f32 / v.fps).str(" s)"),
+            Frames::Still(p, _) => _ = o.str(p).str(" (at ").float(timeline_number(first) / v.fps).str(" s)"),
             Frames::Sheet(d, _) => _ = o.str(d).str(" (").int(count).str(" frames)"),
         }
     })?;
@@ -800,6 +836,19 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_rounds_half_up_and_saturates() {
+        assert_eq!(rounded_count(f64::NAN), 0);
+        assert_eq!(rounded_count(-1.0), 0);
+        assert_eq!(rounded_count(0.5), 1);
+        assert_eq!(rounded_count(9_007_199_254_740_994.0), (1 << 53) + 2);
+        assert_eq!(rounded_count(18_446_744_073_709_551_616.0), u64::MAX);
+        assert_eq!(frame_index(f32::MAX, 60.0), u32::MAX);
+        assert_eq!(frame_index(0.25, 10.0), 3);
+        assert_eq!(timeline_number(65_537), 65_537.0);
+        assert_eq!(timeline_number(u32::MAX), 4_294_967_296.0);
+    }
 
     /// The test heap (blaze-own's `testing`), in place of the grant `main` is handed.
     fn heap() -> Alloc<'static> {

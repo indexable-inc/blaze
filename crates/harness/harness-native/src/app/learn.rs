@@ -178,7 +178,8 @@ fn today() -> harness_learn::Day {
             0
         }
     };
-    ((now as i64 + off as i64).max(0) / 86_400) as harness_learn::Day
+    let local = i128::from(now) + i128::from(off);
+    harness_learn::Day::try_from(local.max(0) / 86_400).unwrap_or(harness_learn::Day::MAX)
 }
 
 impl Learn {
@@ -388,7 +389,12 @@ impl App {
                                 course.id = proto::text(&format!("{base}-{n}"), a);
                                 n += 1;
                             }
-                            let (cid, first) = (owned(&course.id), owned(&course.lessons[0].id));
+                            let Some(lesson) = course.lessons.first() else {
+                                l.note = "The course has no lessons.".to_owned();
+                                l.screen = Screen::Home;
+                                continue;
+                            };
+                            let (cid, first) = (owned(&course.id), owned(&lesson.id));
                             l.saved.courses.insert_shift(0, course);
                             l.draft = Draft::default();
                             l.save();
@@ -667,7 +673,7 @@ impl App {
             "Understanding what was done in the conversation below, well enough to explain it and do it again without \
 help: the ideas it relied on, why each decision was made, and what would have gone wrong otherwise. Teach the ideas, \
 not the transcript.\n\nThe conversation:\n{}",
-            &said[from..]
+            said.get(from..).unwrap_or(&said)
         );
         self.learn_teach(&topic);
     }
@@ -983,16 +989,20 @@ not the transcript.\n\nThe conversation:\n{}",
 fn field_text(field: View<'_>, d: &Draft) -> u64 {
     use harness_native_ui_text_api::TextEdit;
     let Some(t) = field.part("text") else { return 0 };
-    let units = |b: usize| d.text.get(..b).map_or(0, |s| s.encode_utf16().count()) as u32;
+    let utf16_len = |s: &str| u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX);
+    let units = |b: usize| d.text.get(..b).map_or(0, utf16_len);
     let marked = d.marked.as_deref().unwrap_or("");
     let shown = if marked.is_empty() {
         std::borrow::Cow::Borrowed(d.text.as_str())
+    } else if let (Some(before), Some(after)) = (d.text.get(..d.caret), d.text.get(d.caret..)) {
+        std::borrow::Cow::Owned(format!("{before}{marked}{after}"))
     } else {
-        std::borrow::Cow::Owned(format!("{}{marked}{}", &d.text[..d.caret], &d.text[d.caret..])) // alloc: one field's words while an input method composes
+        eprintln!("harness-native: learn: invalid composition offset {}", d.caret);
+        return 0;
     };
     t.text(&shown);
     let caret = units(d.caret);
-    let mark_hi = caret + marked.encode_utf16().count() as u32;
+    let mark_hi = caret.saturating_add(utf16_len(marked));
     let was = t.entity().try_cloned::<&TextEdit>().unwrap_or_default();
     let next = TextEdit { caret: if marked.is_empty() { caret } else { mark_hi }, anchor: units(d.anchor), mark_lo: caret, mark_hi, focused: true, ..was };
     if next != was {
@@ -1198,7 +1208,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
                     (format!("{item}:{look}"), look, (at, item))
                 });
                 view::for_each_of(list, rows, |row, (at, item), _| {
-                    set_text(row, "words", &items[item]);
+                    set_text(row, "words", items.get(item).map_or("Missing item", |s| s.as_str()));
                     if let Some(k) = row.part("key") {
                         set_text(k, "label", &(at + 1).to_string());
                     }
@@ -1271,7 +1281,8 @@ impl App {
         let day = today();
         let mut p = Progress::default_in(a);
         let walk = |run: &mut Run, p: &mut Progress, inputs: &[Input<'_>]| inputs.iter().for_each(|i| run.step(*i, p, day));
-        let mut run = Run::lesson(&course, &course.lessons[0], 7, a).ok_or("the demo's first lesson has no steps")?;
+        let first = course.lessons.first().ok_or("the demo has no lessons")?;
+        let mut run = Run::lesson(&course, first, 7, a).ok_or("the demo's first lesson has no steps")?;
         let to_choice = [Input::Next];
         let to_fill = [Input::Next, Input::Choose(2), Input::Submit, Input::Next];
         match screen {

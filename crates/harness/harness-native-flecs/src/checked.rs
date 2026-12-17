@@ -47,10 +47,16 @@ impl core::error::Error for FlecsError {}
 #[thread_local]
 static LAST_ERROR: Cell<Option<FlecsError>> = Cell::new(None);
 
+impl FlecsError {
+    pub(crate) fn new(code: i32, msg: &str) -> Self {
+        let mut message = FixedString::new();
+        message.put_str(msg);
+        Self { code, message }
+    }
+}
+
 pub(crate) fn record_error(code: i32, msg: &str) {
-    let mut message = FixedString::new();
-    message.put_str(msg);
-    LAST_ERROR.set(Some(FlecsError { code, message }));
+    LAST_ERROR.set(Some(FlecsError::new(code, msg)));
 }
 
 /// Clear any previously recorded ECS error on this thread.

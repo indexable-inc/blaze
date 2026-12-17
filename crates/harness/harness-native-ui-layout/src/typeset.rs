@@ -2,7 +2,7 @@
 //! shape text) finds each text's size in the world. Wrapping depends on the width layout gives, so a text is measured at
 //! the width it was last laid out at; [`typeset`] says how many changed so the host runs one more frame until none do.
 use harness_native_flecs::prelude::*;
-use harness_native_ui_layout_api::{Intrinsic, Padding};
+use harness_native_ui_layout_api::{Intrinsic, Padding, count_f32, floor_usize};
 use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_text_api::{MarkdownText, OneLine, Text, Truncate, TruncateMode};
@@ -34,13 +34,13 @@ impl Estimate {
 
 impl Measure for Estimate {
     fn width(&mut self, _: u64, text: &str, style: &TextStyle) -> f32 {
-        text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * Self::em(style) * 0.55
+        count_f32(text.lines().map(|l| l.chars().count()).max().unwrap_or(0)) * Self::em(style) * 0.55
     }
 
     fn height(&mut self, _: u64, text: &str, style: &TextStyle, width: f32) -> f32 {
-        let per = (width / (Self::em(style) * 0.55)).floor().max(1.0) as usize;
+        let per = floor_usize(width / (Self::em(style) * 0.55)).max(1);
         let rows: usize = text.split('\n').map(|l| l.chars().count().saturating_sub(1) / per + 1).sum();
-        rows as f32 * Self::line(style)
+        count_f32(rows) * Self::line(style)
     }
 
     fn baselines(&mut self, node: u64, text: &str, style: &TextStyle, width: f32) -> [f32; 2] {
@@ -139,13 +139,14 @@ pub fn elide(text: &str, mode: TruncateMode, room: f32, mut width: impl FnMut(&s
     let chars: Vec<char> = text.chars().collect();
     let cut = |keep: usize| -> String {
         let keep = keep.min(chars.len());
-        let s = |r: &[char]| r.iter().collect::<String>();
+        let prefix = |n| chars.iter().take(n).collect::<String>();
+        let suffix = |n| chars.iter().skip(chars.len().saturating_sub(n)).collect::<String>();
         match mode {
-            TruncateMode::Tail => format!("{}\u{2026}", s(&chars[..keep]).trim_end()),
-            TruncateMode::Head => format!("\u{2026}{}", s(&chars[chars.len() - keep..]).trim_start()),
+            TruncateMode::Tail => format!("{}\u{2026}", prefix(keep).trim_end()),
+            TruncateMode::Head => format!("\u{2026}{}", suffix(keep).trim_start()),
             TruncateMode::Middle => {
                 let front = keep - keep / 2;
-                format!("{}\u{2026}{}", s(&chars[..front]).trim_end(), s(&chars[chars.len() - (keep - front)..]).trim_start())
+                format!("{}\u{2026}{}", prefix(front).trim_end(), suffix(keep - front).trim_start())
             }
         }
     };

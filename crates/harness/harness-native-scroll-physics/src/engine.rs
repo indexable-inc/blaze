@@ -63,8 +63,9 @@ fn geometry(config: &SurfaceConfig) -> Geometry {
     // A non-scrolling axis gets content == viewport, so the animator has no
     // range on it; the removed NSScrollView driver sized its document the same
     // way (`contentSize = horizontal ? contentWidth : width`).
-    let extent = |axis: usize, viewport: f64, content: f64| {
-        if config.axes[axis] {
+    let [horizontal, vertical] = config.axes;
+    let extent = |enabled: bool, viewport: f64, content: f64| {
+        if enabled {
             content.max(viewport)
         } else {
             viewport
@@ -74,8 +75,8 @@ fn geometry(config: &SurfaceConfig) -> Geometry {
         scrollable_frame: Rect {
             origin: Vec2::ZERO,
             size: Vec2::new(
-                extent(0, config.viewport.x, config.content.x),
-                extent(1, config.viewport.y, config.content.y),
+                extent(horizontal, config.viewport.x, config.content.x),
+                extent(vertical, config.viewport.y, config.content.y),
             ),
         },
         clip_size: config.viewport,
@@ -85,8 +86,8 @@ fn geometry(config: &SurfaceConfig) -> Geometry {
             1.
         },
         flipped: true,
-        allows_horizontal_stretching: config.axes[0],
-        allows_vertical_stretching: config.axes[1],
+        allows_horizontal_stretching: horizontal,
+        allows_vertical_stretching: vertical,
         line_scroll: Vec2::new(10., 10.),
         axis_mode: if config.predominant_axis {
             AxisModePolicy::Predominant

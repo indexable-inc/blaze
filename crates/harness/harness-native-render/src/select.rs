@@ -45,15 +45,17 @@ impl Plate {
 /// square when the row above or below touches this one and reaches at least as far out on that side.
 pub fn join(plates: &mut [Plate]) {
     let touches = |a: &Plate, b: &Plate| (a.y1 - b.y0).abs() < 0.5;
-    for i in 0..plates.len() {
-        let row = plates[i];
-        let above = (i > 0 && touches(&plates[i - 1], &row)).then(|| plates[i - 1]);
-        let below = plates.get(i + 1).filter(|b| touches(&row, b)).copied();
+    let mut previous = None;
+    let mut rows = plates.iter_mut().peekable();
+    while let Some(row) = rows.next() {
+        let above = previous.filter(|a| touches(a, row));
+        let below = rows.peek().map(|b| **b).filter(|b| touches(row, b));
         let covers = |n: Option<Plate>, left: bool| n.is_some_and(|n| if left { n.x0 <= row.x0 + 0.5 } else { n.x1 >= row.x1 - 0.5 });
-        plates[i].square = u8::from(covers(above, true))
+        row.square = u8::from(covers(above, true))
             | u8::from(covers(above, false)) << 1
             | u8::from(covers(below, false)) << 2
             | u8::from(covers(below, true)) << 3;
+        previous = Some(*row);
     }
 }
 
@@ -124,7 +126,8 @@ impl Grow {
     /// Rect `[x, y, w, h]` (points) grown about the middle.
     #[must_use]
     pub fn rect(&self, r: [f32; 4]) -> [f32; 4] {
-        [self.cx + (r[0] - self.cx) * self.scale, self.cy + (r[1] - self.cy) * self.scale, r[2] * self.scale, r[3] * self.scale]
+        let [x, y, w, h] = r;
+        [self.cx + (x - self.cx) * self.scale, self.cy + (y - self.cy) * self.scale, w * self.scale, h * self.scale]
     }
 
     /// Where a grown point `(x, y)` was before the grow.
@@ -177,11 +180,11 @@ impl Pulse {
         let Some(f) = flash.filter(CopyFlash::live).filter(|_| !plates.is_empty()) else { return Self::default() };
         let c = &look.copy;
         let (x0, y0, x1, y1) = bounds(plates);
-        let colour = rgba(if dark { c.dark } else { c.light });
+        let [r, g, b, alpha] = rgba(if dark { c.dark } else { c.light });
         let lit_by = |now: f32, x: f32, band: f32, tilt: f32| {
             (now > 0.0).then_some(Light {
-                rgb: [colour[0], colour[1], colour[2]],
-                a: colour[3] * now,
+                rgb: [r, g, b],
+                a: alpha * now,
                 now,
                 add: if dark { c.add_dark } else { c.add_light },
                 ink: c.ink,
@@ -221,7 +224,8 @@ impl Pulse {
             return;
         }
         for g in glyphs {
-            let at = (g.rect[0] + g.rect[2] * 0.5, g.rect[1] + g.rect[3] * 0.5);
+            let [x, y, w, h] = g.rect;
+            let at = (x + w * 0.5, y + h * 0.5);
             let was = self.grow.map_or(at, |gr| gr.back(at));
             if plates.iter().any(|p| p.holds(was)) {
                 self.light_glyph(g);
@@ -231,8 +235,10 @@ impl Pulse {
 
     /// One glyph (as drawn) catches the light at its middle.
     pub fn light_glyph(&self, g: &mut GlyphInst) {
-        let Some(l) = self.light.filter(|_| g.kind[0] < 0.5) else { return };
-        let k = l.ink * l.now * l.at((g.rect[0] + g.rect[2] * 0.5, g.rect[1] + g.rect[3] * 0.5));
+        let [kind, ..] = g.kind;
+        let Some(l) = self.light.filter(|_| kind < 0.5) else { return };
+        let [x, y, w, h] = g.rect;
+        let k = l.ink * l.now * l.at((x + w * 0.5, y + h * 0.5));
         for col in [&mut g.col_d, &mut g.col_l] {
             for (c, to) in col.iter_mut().zip(l.rgb) {
                 *c += (to - *c) * k;
@@ -262,15 +268,19 @@ pub fn emit(d: &mut Draw, plates: &[Plate], look: &Look, colour: [f32; 4], pulse
         };
         let shape = Shape { radius: look.shape.radius.min(h / 4.0) * scale, ..look.shape };
         let mut pi = panel_from(colour, [0.0; 4], shape, rect, alpha);
-        pi.fx2[3] = f32::from(p.square);
+        let [_, _, _, corners] = &mut pi.fx2;
+        *corners = f32::from(p.square);
         d.panel(pi);
         if let Some(l) = pulse.light {
             // The light (`harness-native-shaders::harness` kind 5): the band in view points, so every row's piece is one band.
-            let fill = [l.rgb[0], l.rgb[1], l.rgb[2], l.a];
+            let [r, g, b] = l.rgb;
+            let fill = [r, g, b, l.a];
             pi.fill_d = fill;
             pi.fill_l = fill;
-            pi.fx[3] = LIGHT_KIND;
-            pi.fx2[2] = l.add;
+            let [_, _, _, kind] = &mut pi.fx;
+            *kind = LIGHT_KIND;
+            let [_, _, add, _] = &mut pi.fx2;
+            *add = l.add;
             pi.lens = [l.x, l.y, l.band, l.tilt];
             d.panel(pi);
         }

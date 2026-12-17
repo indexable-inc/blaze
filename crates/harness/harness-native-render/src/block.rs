@@ -17,6 +17,7 @@
 //! away and the new one rises in over `turn` seconds. It moves only while it is painted; the host draws it at its calm
 //! rate.
 use crate::draw::Draw;
+use crate::numeric::{to_i32, to_u32, to_usize};
 use crate::pack::ImageInst;
 use harness_native_ui_text_api::PixelBlock;
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::rc::Rc;
 /// The picture's side in texels.
 const CANVAS: usize = 16;
 /// Steps of an item's own motion a second.
-const FPS: f32 = 6.0;
+const FPS: u8 = 6;
 /// Seconds a bob up and down takes.
 const BOB: f32 = 1.8;
 
@@ -39,22 +40,26 @@ struct Canvas(Vec<u8>);
 
 impl Canvas {
     fn new() -> Self {
-        Self(vec![0; CANVAS * CANVAS * 4]) // alloc: one small picture a step of the clock
+        Self(vec![0; SIDE * SIDE * 4]) // alloc: one small picture a step of the clock
     }
 
     fn put(&mut self, x: i32, y: i32, c: Rgb, a: u8) {
-        if (0..CANVAS as i32).contains(&x) && (0..CANVAS as i32).contains(&y) {
-            let at = (y as usize * CANVAS + x as usize) * 4;
-            self.0[at..at + 4].copy_from_slice(&[c[0], c[1], c[2], a]);
+        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else { return };
+        if x < SIDE && y < SIDE {
+            let at = (y * SIDE + x) * 4;
+            let [r, g, b] = c;
+            if let Some(pixel) = self.0.get_mut(at..at + 4) {
+                pixel.copy_from_slice(&[r, g, b, a]);
+            }
         }
     }
 
     /// `sprite` in `pal`, its corner at (`x`, `y`).
     fn blit(&mut self, sprite: Sprite, pal: Palette, x: i32, y: i32) {
-        for (j, row) in sprite.iter().enumerate() {
-            for (i, ch) in row.bytes().enumerate() {
+        for (py, row) in (y..).zip(sprite.iter()) {
+            for (px, ch) in (x..).zip(row.bytes()) {
                 if let Some(&(_, c)) = pal.iter().find(|(k, _)| *k == ch) {
-                    self.put(x + i as i32, y + j as i32, c, 255);
+                    self.put(px, py, c, 255);
                 }
             }
         }
@@ -270,7 +275,7 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
         "exec" => {
             c.blit(TERM, TERM_PAL, 2, y);
             // The cursor after the prompt, on for half of each second.
-            if n % FPS as usize * 2 < FPS as usize {
+            if n % usize::from(FPS) * 2 < usize::from(FPS) {
                 c.put(6, y + 5, [112, 224, 122], 255);
                 c.put(7, y + 5, [112, 224, 122], 255);
             }
@@ -288,14 +293,15 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
         "edit" => {
             c.blit(PAPER, PAPER_PAL, 2, y + 1);
             // The line the pencil has written so far, then the pencil at its end; a new line every pass.
-            let k = (n % 7) as i32;
-            for row in 0..=((n / 7) % 3) as i32 {
-                let done = if row == ((n / 7) % 3) as i32 { k } else { 6 };
+            let k = i32::try_from(n % 7).unwrap_or(0);
+            let line = i32::try_from((n / 7) % 3).unwrap_or(0);
+            for row in 0..=line {
+                let done = if row == line { k } else { 6 };
                 for x in 0..done {
                     c.put(4 + x, y + 4 + row * 2, [130, 134, 146], 255);
                 }
             }
-            c.blit(PENCIL, PENCIL_PAL, 4 + k, y - 2 + ((n / 7) % 3) as i32 * 2);
+            c.blit(PENCIL, PENCIL_PAL, 4 + k, y - 2 + line * 2);
         }
         "search" => {
             c.blit(PAPER, PAPER_PAL, 2, y + 1);
@@ -305,15 +311,17 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
                 }
             }
             // The lens goes round over the lines.
-            let (dx, dy) = [(0, 0), (1, 0), (2, 1), (2, 2), (1, 3), (0, 3), (-1, 2), (-1, 1)][n % 8];
-            c.blit(LENS, LENS_PAL, 5 + dx, y + 1 + dy);
+            let orbit = [(0, 0), (1, 0), (2, 1), (2, 2), (1, 3), (0, 3), (-1, 2), (-1, 1)];
+            if let Some(&(dx, dy)) = orbit.get(n % orbit.len()) {
+                c.blit(LENS, LENS_PAL, 5 + dx, y + 1 + dy);
+            }
         }
         "net" => {
             // The disc, its land read from where the world has turned to; darker toward the limb it turns away from.
-            for (j, half) in DISC.iter().enumerate() {
+            for (j, (half, row)) in (0_i32..).zip(DISC.iter().zip(LAND)) {
                 for i in -half..*half {
-                    let u = ((i + 5) as usize + n % 24) % 24;
-                    let land = LAND[j].as_bytes()[u] == b'#';
+                    let u = (usize::try_from(i + 5).unwrap_or(0) + n % 24) % 24;
+                    let land = row.as_bytes().get(u) == Some(&b'#');
                     let rim = i == -half || i + 1 == *half;
                     let col: Rgb = match (land, rim) {
                         (true, false) => [98, 178, 84],
@@ -321,7 +329,7 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
                         (false, false) => [62, 120, 200],
                         (false, true) => [44, 96, 174],
                     };
-                    c.put(8 + i, y + 1 + j as i32, col, 255);
+                    c.put(8 + i, y + 1 + j, col, 255);
                 }
             }
         }
@@ -333,19 +341,19 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
         "done" => {
             c.blit(&CUP, CUP_PAL, 3, y + 4);
             // Steam: two wisps rising, one a step behind the other.
-            c.put(5, y + 2 - (n % 3) as i32, [222, 226, 234], 150);
-            c.put(8, y + 2 - ((n % 3 + 1) % 3) as i32, [222, 226, 234], 150);
+            c.put(5, y + 2 - i32::try_from(n % 3).unwrap_or(0), [222, 226, 234], 150);
+            c.put(8, y + 2 - i32::try_from((n % 3 + 1) % 3).unwrap_or(0), [222, 226, 234], 150);
         }
         "fail" => c.blit(&CROSS, CROSS_PAL, 4, y + 3),
         "wait" => {
             c.blit(GLASS, GLASS_PAL, 4, y + 1);
             // A grain falls through the neck into the lower bulb.
-            c.put(7 + (n % 2) as i32, y + 5 + (n % 4) as i32, [232, 200, 120], 255);
+            c.put(7 + i32::try_from(n % 2).unwrap_or(0), y + 5 + i32::try_from(n % 4).unwrap_or(0), [232, 200, 120], 255);
         }
         "sql" => {
             c.blit(DRUM, DRUM_PAL, 4, y + 1);
             // A row lights, one after the next, down the drum.
-            let row = y + 3 + (n % 4) as i32 * 2;
+            let row = y + 3 + i32::try_from(n % 4).unwrap_or(0) * 2;
             for x in 5..11 {
                 c.put(x, row, [226, 234, 252], 255);
             }
@@ -353,7 +361,7 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
         "think" => {
             c.blit(GEM, GEM_PAL, 4, y + 1);
             // A glint crosses the crystal's face, then rests.
-            let k = (n % 10) as i32;
+            let k = i32::try_from(n % 10).unwrap_or(0);
             if k < 5 {
                 c.put(6 + k, y + 3 + k, [244, 236, 255], 255);
                 c.put(7 + k, y + 3 + k, [244, 236, 255], 255);
@@ -376,14 +384,14 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
 fn shadow(c: &mut Canvas, lift: i32) {
     let half = if lift > 0 { 3 } else { 4 };
     for x in 8 - half..8 + half {
-        c.put(x, CANVAS as i32 - 1, [0, 0, 0], 90);
+        c.put(x, i32::try_from(SIDE - 1).unwrap_or(0), [0, 0, 0], 90);
     }
 }
 
 /// The picture at `time` seconds: item `to`, or `turn` of the way (0 to 1) from item `from` to it (the old one sinking
 /// away through the first half, the new one rising in through the second).
 fn render(from: &str, to: &str, turn: f32, time: f32) -> Vec<u8> {
-    let n = (time.max(0.0) * FPS) as usize;
+    let n = to_usize(time.max(0.0) * f32::from(FPS));
     let bob = i32::from((time * core::f32::consts::TAU / BOB).sin() > 0.3);
     let mut c = Canvas::new();
     if turn >= 1.0 || from == to {
@@ -391,26 +399,24 @@ fn render(from: &str, to: &str, turn: f32, time: f32) -> Vec<u8> {
         draw(&mut c, to, n, bob);
     } else if turn < 0.5 {
         // Sinking: down a texel every sixth of the turn, cut off at the ground.
-        let down = (turn * 12.0) as i32;
+        let down = to_i32(turn * 12.0);
         shadow(&mut c, -1);
         draw(&mut c, from, n, -down);
-        clear_below(&mut c, CANVAS as i32 - 1 - down / 2);
+        clear_below(&mut c, i32::try_from(SIDE - 1).unwrap_or(0) - down / 2);
     } else {
-        let down = ((1.0 - turn) * 12.0) as i32;
+        let down = to_i32((1.0 - turn) * 12.0);
         shadow(&mut c, -1);
         draw(&mut c, to, n, -down);
-        clear_below(&mut c, CANVAS as i32 - 1 - down / 2);
+        clear_below(&mut c, i32::try_from(SIDE - 1).unwrap_or(0) - down / 2);
     }
     c.0
 }
 
 /// Clear the rows from `y` down but the shadow's (an item sinking away is cut at the ground).
 fn clear_below(c: &mut Canvas, y: i32) {
-    for row in y.max(0)..CANVAS as i32 - 1 {
-        for x in 0..CANVAS {
-            let at = (row as usize * CANVAS + x) * 4;
-            c.0[at..at + 4].copy_from_slice(&[0; 4]);
-        }
+    let start = usize::try_from(y.max(0)).unwrap_or(SIDE);
+    for row in c.0.chunks_exact_mut(SIDE * 4).take(SIDE - 1).skip(start) {
+        row.fill(0);
     }
 }
 
@@ -444,7 +450,7 @@ impl Blocks {
         }
         let p = if b.turn > 0.0 { ((time - turn.began) / b.turn).clamp(0.0, 1.0) } else { 1.0 };
         // A step of the clock: the item's own motion, and through a change every twelfth of it.
-        let step = (time.max(0.0) * FPS * 4.0) as u32 ^ ((p * 12.0) as u32) << 24;
+        let step = to_u32(time.max(0.0) * f32::from(FPS) * 4.0) ^ to_u32(p * 12.0) << 24;
         let texels = match self.last.get(&id) {
             Some((s, px)) if *s == step => px.clone(),
             Some(_) | None => {
@@ -454,11 +460,13 @@ impl Blocks {
             }
         };
         self.live = true;
-        let px = (rect[2].min(rect[3]) * sc / CANVAS as f32).floor().max(1.0);
-        let side = CANVAS as f32 * px / sc;
+        let [x, y, w, h] = rect;
+        let canvas = crate::numeric::to_f32(SIDE);
+        let px = (w.min(h) * sc / canvas).floor().max(1.0);
+        let side = canvas * px / sc;
         let snap = |v: f32| (v * sc).round() / sc;
-        let at = [snap(rect[0] + (rect[2] - side) * 0.5), snap(rect[1] + (rect[3] - side) * 0.5), side, side];
-        let size = [CANVAS as f32, CANVAS as f32, alpha, 0.0];
+        let at = [snap(x + (w - side) * 0.5), snap(y + (h - side) * 0.5), side, side];
+        let size = [canvas, canvas, alpha, 0.0];
         d.image(ImageInst { rect: at, size, clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] }, texels);
     }
 

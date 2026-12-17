@@ -81,7 +81,7 @@ const AUDIO_CHUNK: usize = 4096;
 const AUDIO_LEAD: f64 = 1.0;
 /// Frames handed to the encoder and not yet back: past this, the caller waits for one (each holds a pool buffer, 100 MB
 /// at 8K).
-const IN_FLIGHT: u32 = 32;
+const IN_FLIGHT: u16 = 32;
 /// The longest any one wait (the encoder, the writer's readiness, the finish) may take before it is an error.
 const WAIT: Duration = Duration::from_secs(120);
 
@@ -139,6 +139,7 @@ pub enum EncodeError {
     FrameLimit { frame: u32, sent: u32 },
     TargetSize { frame: u32, actual: (usize, usize), expected: (usize, usize) },
     InvalidPixelBuffer { format: u32, planes: usize },
+    InvalidTextureUsage,
     InvalidPlane { plane: usize, w: usize, h: usize, stride: usize, expected: (usize, usize) },
     /// A frame the encoder's callback said nothing usable of.
     Lost(Lost),
@@ -252,6 +253,7 @@ impl Show for EncodeError {
                 out.str("frame ").int(*frame).str(" has target size ").int(actual.0).byte(b'x').int(actual.1);
                 out.str(", expected ").int(expected.0).byte(b'x').int(expected.1);
             }
+            EncodeError::InvalidTextureUsage => _ = out.str("Metal texture usage flags exceed the CoreVideo integer range"),
             EncodeError::InvalidPixelBuffer { format, planes } => {
                 out.str("invalid pixel buffer format ").int(*format).str(" with ").int(*planes).str(" planes (expected two-plane x420)");
             }
@@ -403,7 +405,7 @@ pub struct Encoder {
     w: usize,
     h: usize,
     /// A frame is `tick` units of a `timescale`-a-second clock.
-    tick: i64,
+    tick: i32,
     timescale: i32,
     sent: u32,
     received: u32,
@@ -423,11 +425,11 @@ fn status(call: Call, r: i32) -> Result<(), EncodeError> {
 fn mastering_display() -> [u8; 24] {
     let xy: [u16; 8] = [13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450];
     let mut out = [0u8; 24];
-    for (i, v) in xy.iter().enumerate() {
-        out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+    let peak = u32::try_from(crate::rounded_count(f64::from(PEAK_NITS) * 10_000.0)).unwrap_or(u32::MAX);
+    let bytes = xy.into_iter().flat_map(u16::to_be_bytes).chain(peak.to_be_bytes()).chain(1u32.to_be_bytes());
+    for (slot, byte) in out.iter_mut().zip(bytes) {
+        *slot = byte;
     }
-    out[16..20].copy_from_slice(&((PEAK_NITS * 10_000.0) as u32).to_be_bytes());
-    out[20..24].copy_from_slice(&1u32.to_be_bytes());
     out
 }
 
@@ -443,11 +445,15 @@ impl Encoder {
         sound: Option<(u32, Vec<[f32; 2]>)>,
         clock: Clock,
     ) -> Result<Self, EncodeError> {
-        let scale = (f64::from(fps) * 1000.0).round();
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
+        let scale = i32::try_from(crate::rounded_count(f64::from(fps) * 1000.0))
+            .map_err(|_| EncodeError::InvalidFrameRate { fps })?;
+        let invalid = || EncodeError::InvalidDimensions { w, h };
+        let width = i32::try_from(w).map_err(|_| invalid())?;
+        let height = i32::try_from(h).map_err(|_| invalid())?;
+        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
             return Err(EncodeError::InvalidDimensions { w, h });
         }
-        if !(1.0..=f64::from(i32::MAX)).contains(&scale) {
+        if scale == 0 {
             return Err(EncodeError::InvalidFrameRate { fps });
         }
         let audio = match sound {
@@ -461,9 +467,9 @@ impl Encoder {
                 &[CFBoolean::new(true)],
             );
             let (fmt, cw, ch) = (
-                CFNumber::new_i32(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange as i32),
-                CFNumber::new_i32(w as i32),
-                CFNumber::new_i32(h as i32),
+                CFNumber::new_i32(i32::from_ne_bytes(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange.to_ne_bytes())),
+                CFNumber::new_i32(width),
+                CFNumber::new_i32(height),
             );
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
@@ -486,8 +492,8 @@ impl Encoder {
         let r = unsafe {
             VTCompressionSession::create(
                 None,
-                w as i32,
-                h as i32,
+                width,
+                height,
                 kCMVideoCodecType_HEVC,
                 Some(session.0.as_opaque()),
                 Some(session.1.as_opaque()),
@@ -535,10 +541,10 @@ impl Encoder {
             video: None,
             audio,
             pending: VecDeque::new(),
-            w: w as usize,
-            h: h as usize,
+            w: usize::try_from(w).map_err(|_| invalid())?,
+            h: usize::try_from(h).map_err(|_| invalid())?,
             tick: 1000,
-            timescale: scale as i32,
+            timescale: scale,
             last_frame: None,
             sent: 0,
             received: 0,
@@ -554,7 +560,8 @@ impl Encoder {
             let r = unsafe { VTSessionSetProperty(s, key, Some(value)) };
             status(Call::Set(property), r)
         };
-        let gop = (fps / 2.0).round().max(1.0) as i32;
+        let gop = i32::try_from(crate::rounded_count(f64::from(fps) / 2.0).max(1))
+            .map_err(|_| EncodeError::InvalidFrameRate { fps })?;
         let mastering = CFData::from_bytes(&mastering_display());
         // SAFETY: VideoToolbox and CoreVideo string constants, alive for the process.
         unsafe {
@@ -613,7 +620,8 @@ impl Encoder {
                 buf.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
             }
         }
-        let usage = CFNumber::new_i64((MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits() as i64);
+        let flags = (MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits();
+        let usage = CFNumber::new_i64(i64::try_from(flags).map_err(|_| EncodeError::InvalidTextureUsage)?);
         // SAFETY: a CoreVideo string constant, alive for the process.
         let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCVMetalTextureUsage }], &[&usage]);
         let (w, h) = (self.w, self.h);
@@ -630,7 +638,9 @@ impl Encoder {
             let h = CVPixelBufferGetHeightOfPlane(&buf, plane);
             let stride = CVPixelBufferGetBytesPerRowOfPlane(&buf, plane);
             let texel = if plane == 0 { 2 } else { 4 };
-            if (w, h) != (pw, ph) || stride % texel != 0 || stride / texel < pw || stride > isize::MAX as usize / ph {
+            if (w, h) != (pw, ph) || stride % texel != 0 || stride / texel < pw
+                || stride.checked_mul(ph).map_or(true, |n| isize::try_from(n).is_err())
+            {
                 return Err(EncodeError::InvalidPlane { plane, w, h, stride, expected: (pw, ph) });
             }
             // SAFETY: a live cache and checked x420 plane (16-bit luma or 2x16-bit CbCr); the
@@ -678,11 +688,12 @@ impl Encoder {
         if actual != expected {
             return Err(EncodeError::TargetSize { frame: i, actual, expected });
         }
+        let tick = i64::from(self.tick);
         // SAFETY: new checks the positive timescale and fixes tick at 1000, so even
         // the last u32 frame timestamp fits i64.
-        let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * self.tick, self.timescale), CMTime::new(self.tick, self.timescale)) };
+        let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * tick, self.timescale), CMTime::new(tick, self.timescale)) };
         let tx = self.tx.clone();
-        let frame = i as usize;
+        let frame = usize::try_from(i).map_err(|_| EncodeError::FrameLimit { frame: i, sent: self.sent })?;
         let handler = RcBlock::new(move |status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer| {
             callback(|| {
                 let msg = if status != 0 {
@@ -713,7 +724,7 @@ impl Encoder {
         self.last_frame = Some(i);
         self.sent += 1;
         // A bound on the pool buffers held: wait for the encoder once too many frames are in it.
-        while self.sent - self.received > IN_FLIGHT {
+        while self.sent - self.received > u32::from(IN_FLIGHT) {
             match self.rx.recv_timeout(WAIT) {
                 Ok(m) => self.take(m)?,
                 Err(RecvTimeoutError::Timeout) => {
@@ -763,13 +774,13 @@ impl Encoder {
                     key(AVNumberOfChannelsKey, "AVNumberOfChannelsKey")?,
                     key(AVEncoderBitDepthHintKey, "AVEncoderBitDepthHintKey")?,
                 ];
-                let values = [
+                let [codec, rate, channels, bits] = [
                     NSNumber::numberWithUnsignedInt(kAudioFormatAppleLossless),
                     NSNumber::numberWithDouble(f64::from(a.rate)),
                     NSNumber::numberWithInt(2),
                     NSNumber::numberWithInt(AUDIO_BITS),
                 ];
-                let values: [&AnyObject; 4] = [&values[0], &values[1], &values[2], &values[3]];
+                let values: [&AnyObject; 4] = [&codec, &rate, &channels, &bits];
                 let settings = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &values);
                 if !self.writer.canApplyOutputSettings_forMediaType(Some(&settings), audio_type) {
                     return Err(EncodeError::AlacRefused { rate: a.rate });
@@ -826,7 +837,7 @@ impl Encoder {
                     // SAFETY: AVAssetWriter's error getter.
                     return Err(EncodeError::VideoAppend(unsafe { self.writer.error() }));
                 }
-                let end = seconds + self.tick as f64 / f64::from(self.timescale);
+                let end = seconds + f64::from(self.tick) / f64::from(self.timescale);
                 self.video_end = self.video_end.max(end);
                 moved = true;
             }
@@ -843,13 +854,21 @@ impl Encoder {
             if let Some(a) = &mut self.audio {
                 let input = a.input.as_ref().ok_or(EncodeError::NoAudioInput)?;
                 let limit = if video_done { f64::INFINITY } else { self.video_end + AUDIO_LEAD };
-                // SAFETY: AVAssetWriterInput's readiness getter.
-                while a.at < a.frames.len() && (a.at as f64 / f64::from(a.rate)) < limit && unsafe { input.isReadyForMoreMediaData() } {
-                    let end = (a.at + AUDIO_CHUNK).min(a.frames.len());
-                    let s = chunk(&a.format, a.rate, a.at, &a.frames[a.at..end])?;
+                while a.at < a.frames.len() {
+                    let at = i64::try_from(a.at).map_err(|_| EncodeError::InvalidTimestamp)?;
+                    let rate = i32::try_from(a.rate).map_err(|_| EncodeError::InvalidAudioRate { rate: a.rate })?;
+                    // SAFETY: lpcm verified a positive rate and the offset fits CMTimeValue.
+                    let pts = unsafe { CMTime::new(at, rate) };
+                    // SAFETY: a numeric CMTime and a live writer input.
+                    let at_s = unsafe { pts.seconds() };
+                    if at_s >= limit || !unsafe { input.isReadyForMoreMediaData() } {
+                        break;
+                    }
+                    let end = a.at.saturating_add(AUDIO_CHUNK).min(a.frames.len());
+                    let frames = a.frames.get(a.at..end).ok_or(EncodeError::EmptyAudioChunk { at: a.at })?;
+                    let s = chunk(&a.format, pts, a.at, frames)?;
                     // SAFETY: a live LPCM sample buffer in the format the input's settings encode from.
                     if !unsafe { input.appendSampleBuffer(&s) } {
-                        let at_s = a.at as f64 / f64::from(a.rate);
                         // SAFETY: AVAssetWriter's error getter.
                         return Err(EncodeError::AudioAppend { at_s, why: unsafe { self.writer.error() } });
                     }
@@ -864,7 +883,7 @@ impl Encoder {
                 }
             }
             let audio_left = self.audio.is_some();
-            if !final_drain && self.pending.len() < IN_FLIGHT as usize {
+            if !final_drain && self.pending.len() < usize::from(IN_FLIGHT) {
                 return Ok(());
             }
             if video_done && !audio_left {
@@ -926,7 +945,7 @@ impl Drop for Encoder {
 
 /// An LPCM format: interleaved stereo float32 at `rate`.
 fn lpcm(rate: u32) -> Result<CFRetained<CMFormatDescription>, EncodeError> {
-    if rate == 0 || rate > i32::MAX as u32 {
+    if rate == 0 || i32::try_from(rate).is_err() {
         return Err(EncodeError::InvalidAudioRate { rate });
     }
     let asbd = AudioStreamBasicDescription {
@@ -955,10 +974,11 @@ fn lpcm(rate: u32) -> Result<CFRetained<CMFormatDescription>, EncodeError> {
 }
 
 /// One sample buffer of the soundtrack: `frames` from frame `at`, copied into a block buffer.
-fn chunk(format: &CMFormatDescription, rate: u32, at: usize, frames: &[[f32; 2]]) -> Result<CFRetained<CMSampleBuffer>, EncodeError> {
+fn chunk(format: &CMFormatDescription, pts: CMTime, at: usize, frames: &[[f32; 2]]) -> Result<CFRetained<CMSampleBuffer>, EncodeError> {
     if frames.is_empty() {
         return Err(EncodeError::EmptyAudioChunk { at });
     }
+    let count = isize::try_from(frames.len()).map_err(|_| EncodeError::InvalidTimestamp)?;
     let bytes = core::mem::size_of_val(frames);
     let mut block: *mut CMBlockBuffer = core::ptr::null_mut();
     // SAFETY: a block buffer CoreMedia allocates now (null memory block, the default allocator), `bytes` long; `block`
@@ -993,8 +1013,8 @@ fn chunk(format: &CMFormatDescription, rate: u32, at: usize, frames: &[[f32; 2]]
             None,
             &block,
             format,
-            frames.len() as isize,
-            CMTime::new(at as i64, rate as i32),
+            count,
+            pts,
             core::ptr::null(),
             NonNull::from(&mut out),
         )

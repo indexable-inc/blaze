@@ -49,8 +49,11 @@ macro_rules! c_str {
             concat!($text, "\0").as_bytes(),
         ) {
             Ok(name) => name,
-            Err(_) => panic!("interior NUL in C string"),
+            Err(_) => c"",
         };
+        // An interior NUL can only occur in a nonempty literal. Reject that
+        // case during type checking, before the empty name could escape.
+        const _: [(); concat!($text).len()] = [(); NAME.to_bytes().len()];
         NAME
     }};
 }
@@ -128,7 +131,7 @@ impl Show for Kern {
             let words = unsafe { CStr::from_ptr(ptr) };
             out.show(OsStr::from_bytes(words.to_bytes()));
         }
-        out.str(" (0x").hex(self.0 as u32).str(")");
+        out.str(" (0x").hex(u32::from_ne_bytes(self.0.to_ne_bytes())).str(")");
     }
 }
 
@@ -311,12 +314,15 @@ fn name_t(service: &str) -> Result<[u8; BOOTSTRAP_MAX_NAME_LEN], Error> {
         return Err(Error::NameTooLong { len: bytes.len() });
     }
     let mut name = [0u8; BOOTSTRAP_MAX_NAME_LEN];
-    name[..bytes.len()].copy_from_slice(bytes);
+    for (dst, &src) in name.iter_mut().zip(bytes) {
+        *dst = src;
+    }
     Ok(name)
 }
 
 fn set_qlimit(port: MachPort) -> Result<(), Error> {
-    let mut limit = QUEUE_LIMIT as c_int;
+    // The kernel reads this natural_t through an integer_t pointer.
+    let mut limit = c_int::from_ne_bytes(QUEUE_LIMIT.to_ne_bytes());
     // SAFETY: MACH_PORT_LIMITS_INFO takes one natural_t (mach_port_limits_t { mpl_qlimit }).
     let kr = unsafe { mach_port_set_attributes(task(), port, MACH_PORT_LIMITS_INFO, &mut limit, 1) };
     if kr != KERN_SUCCESS {
@@ -386,8 +392,9 @@ impl RecvPort {
     /// Borrow the received bytes from the drain loop's buffer until the next receive.
     pub fn recv_with<'a>(&self, buf: &'a mut codec::RecvBuf, timeout_ms: u32) -> Result<Option<Msg<&'a [u8]>>, Error> {
         let raw = buf.as_mut_ptr();
+        let capacity = u32::try_from(codec::RecvBuf::LEN).unwrap_or(u32::MAX);
         // SAFETY: buf is RecvBuf::LEN bytes, 8-aligned, and the kernel writes at most that (it refuses a larger message).
-        let kr = unsafe { mach_msg(raw, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, codec::RecvBuf::LEN as u32, self.0, timeout_ms, MACH_PORT_NULL) };
+        let kr = unsafe { mach_msg(raw, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, capacity, self.0, timeout_ms, MACH_PORT_NULL) };
         match kr {
             KERN_SUCCESS => {}
             MACH_RCV_TIMED_OUT => return Ok(None),
@@ -462,7 +469,8 @@ impl SendRight {
         let buf = with alloc = alloc { codec::encode(self.0, &names, body) }?;
         let mut buf = LinearGuard::new(buf, move |buf: Vec<u32>| buf.drop_with(alloc));
         // The size mach_msg takes is in bytes; the buffer is words.
-        let size = core::mem::size_of_val(buf.as_slice()) as u32;
+        let size = u32::try_from(core::mem::size_of_val(buf.as_slice()))
+            .map_err(|_| SendError::TooBig { body: body.len(), ports: ports.len() })?;
         // SAFETY: buf is a whole message codec::encode laid out (header, body count, descriptors, bytes), 4-aligned.
         let kr = unsafe { mach_msg(buf.as_mut_ptr().cast(), MACH_SEND_MSG | MACH_SEND_TIMEOUT, size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) };
         match kr {
@@ -577,11 +585,12 @@ impl Source {
         if unsafe { pthread_main_np() } != 1 {
             return Err(Error::OffMainThread { port: raw });
         }
+        let handle = usize::try_from(raw).map_err(|_| Error::DispatchSource { port: raw })?;
         let buf = with alloc = alloc { codec::RecvBuf::new() }.map_err(|why| Error::NoMemory { port: raw, why })?;
         let ctx = Ctx { port, buf: Some(buf), handler, alloc };
         let ctx = Box::try_new_in(ctx, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
         // SAFETY: dispatch's mach-receive source type and main queue are libdispatch statics; `raw` is our receive right.
-        let src = unsafe { dispatch_source_create(&raw const DISPATCH_SOURCE_TYPE_MACH_RECV, raw as usize, 0, &raw const DISPATCH_MAIN_Q) };
+        let src = unsafe { dispatch_source_create(&raw const DISPATCH_SOURCE_TYPE_MACH_RECV, handle, 0, &raw const DISPATCH_MAIN_Q) };
         if src.is_null() {
             return Err(Error::DispatchSource { port: raw });
         }

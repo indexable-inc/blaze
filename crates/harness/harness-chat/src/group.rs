@@ -202,9 +202,11 @@ impl Act {
 
 /// Acts counted by kind, by [`Act::rank`] (each count's index is its act's rank).
 fn counted(acts: impl IntoIterator<Item = Act>) -> [usize; ACTS] {
-    let mut counts = [0; ACTS];
+    let mut counts = [0usize; ACTS];
     for a in acts {
-        counts[a.rank()] += 1;
+        if let Some(count) = counts.get_mut(a.rank()) {
+            *count = count.saturating_add(1);
+        }
     }
     counts
 }
@@ -225,21 +227,21 @@ fn named_words<'n, P: Put + ?Sized>(act: Act, n: usize, names: impl Iterator<Ite
     let mut mine = [""; NAMED];
     let mut distinct = 0;
     for (_, name) in names.filter(|&(a, _)| a == act) {
-        if distinct == NAMED {
-            break;
-        }
-        if !mine[..distinct].contains(&name) {
-            mine[distinct] = name;
+        if !mine.iter().take(distinct).any(|&seen| seen == name) {
+            let Some(slot) = mine.get_mut(distinct) else { break };
+            *slot = name;
             distinct += 1;
+            if distinct == NAMED {
+                break;
+            }
         }
     }
     let (past, _, one, many) = act.parts();
     let named = distinct.min(n);
-    if named == 0 || (named < n && named < NAMED) {
+    let Some(shown) = mine.get(..named).filter(|s| !s.is_empty() && (named == n || named == NAMED)) else {
         act.put_words(n, out);
         return;
-    }
-    let shown = &mine[..named];
+    };
     let rest = n - shown.len();
     out.str(past).char(' ');
     match (shown, rest) {
@@ -310,14 +312,14 @@ pub fn plain<A: Allocator>(s: &str, alloc: A) -> String<A> {
     if let Some(code) = line.strip_prefix("exit ").filter(|c| c.parse::<i64>().is_ok()) {
         return text_in(alloc, |out| out.str("Exited with code ").str(code));
     }
-    let one = line.find(". ").map_or(line, |i| &line[..i]).trim_end_matches('.');
+    let one = line.split_once(". ").map_or(line, |(first, _)| first).trim_end_matches('.');
     cut(one, WHY_CHARS, alloc)
 }
 
 /// `s` in `alloc`, cut to `n` characters with an ellipsis when it is longer.
 fn cut<A: Allocator>(s: &str, n: usize, alloc: A) -> String<A> {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => text_in(alloc, |out| out.str(&s[..i]).char('\u{2026}')),
+    match s.char_indices().nth(n).and_then(|(i, _)| s.get(..i)) {
+        Some(prefix) => text_in(alloc, |out| out.str(prefix).char('\u{2026}')),
         None => String::from_str_in(s, alloc),
     }
 }
@@ -459,8 +461,8 @@ fn name_of<A: Allocator>(act: Act, target: &str, alloc: A) -> Option<String<A>> 
             // Past `cd <dir> &&` and leading VAR=value: the program and its first words.
             let mut rest = t;
             while let Some(after) = rest.strip_prefix("cd ") {
-                match after.find("&&") {
-                    Some(i) => rest = after[i + 2..].trim_start(),
+                match after.split_once("&&") {
+                    Some((_, command)) => rest = command.trim_start(),
                     None => break,
                 }
             }
@@ -562,8 +564,8 @@ fn quiet<A: Allocator>(it: &Item<A>) -> bool {
 /// are two calls or more (the quiet items before its first call and after its last outside it: nothing came after
 /// those yet), else each an item. Leaves both lists empty.
 fn flush<B: Allocator + Copy>(pending: &mut Vec<usize, B>, calls: &mut Vec<(usize, Call<B>), B>, pieces: &mut Vec<Piece<B>, B>, alloc: B) {
-    if calls.len() >= 2 {
-        let (first, last) = (calls[0].0, calls[calls.len() - 1].0);
+    if let [(first, _), .., (last, _)] = calls.as_slice() {
+        let (first, last) = (*first, *last);
         // `pending` is in item order, so it is the items before the run, the run's, then those after it.
         pieces.extend(pending.iter().filter(|&&i| i < first).map(|&i| Piece::Item(i)));
         let mut inside = Vec::new_in(alloc);

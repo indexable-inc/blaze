@@ -192,7 +192,8 @@ impl App {
                 );
                 self.run_keys(None)?;
             }
-            r => r?,
+            Err(e) => return Err(e),
+            Ok(()) => {}
         }
         self.keymap = Keymap::read(self.world.world_ref());
         self.keys_gen += 1;

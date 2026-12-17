@@ -31,7 +31,6 @@ pub(super) fn register(world: &World) {
 /// One map card the main window painted this frame: its node, its box and the part of it to be seen (`[x, y, w, h]`,
 /// view points; `seen` is the box cut by every clip around it), its corner radius (view points), whether it is drawn in
 /// the dark appearance, and its places ([`MapPlaces::spec`]).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapCard {
     pub id: u64,
@@ -74,7 +73,7 @@ fn coords(lat: Option<&Value>, lon: Option<&Value>) -> Option<[f64; 2]> {
 fn point(v: &Value, what: &str) -> Result<[f64; 2], String> {
     v.as_list()
         .filter(|a| a.len() == 2)
-        .and_then(|a| coords(Some(&a[0]), Some(&a[1])))
+        .and_then(|a| coords(a.first(), a.last()))
         .ok_or_else(|| format!("<Map> {what} is {v:?}, not [lat, lon] (a latitude from -90 to 90, a longitude from -180 to 180)"))
 }
 
@@ -133,32 +132,31 @@ impl Places {
     /// (MapKit's region). `center` with its zoom (a town when none is said); with no places, the person's place a few
     /// streets wide; else the places' own box, at the zoom said or fitted with room around it, never nearer than a few
     /// streets.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn region(&self, w: f64, h: f64) -> ([f64; 2], [f64; 2]) {
-        if let Some(c) = self.center {
-            return (c, span_of(self.zoom.unwrap_or(CENTER_ZOOM), w, h, c[0]));
+        if let Some(c @ [lat, _]) = self.center {
+            return (c, span_of(self.zoom.unwrap_or(CENTER_ZOOM), w, h, lat));
         }
         if self.pins.is_empty() {
-            let c = self.here.unwrap_or_default();
-            return (c, span_of(self.zoom.unwrap_or(NEAR_ZOOM), w, h, c[0]));
+            let c @ [lat, _] = self.here.unwrap_or_default();
+            return (c, span_of(self.zoom.unwrap_or(NEAR_ZOOM), w, h, lat));
         }
         let (mut south, mut north, mut west, mut east) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
         for p in &self.pins {
             (south, north) = (south.min(p.lat), north.max(p.lat));
             (west, east) = (west.min(p.lon), east.max(p.lon));
         }
-        let c = [(south + north) / 2.0, (west + east) / 2.0];
+        let lat = (south + north) / 2.0;
+        let c = [lat, (west + east) / 2.0];
         if let Some(z) = self.zoom {
-            return (c, span_of(z, w, h, c[0]));
+            return (c, span_of(z, w, h, lat));
         }
-        let near = span_of(NEAR_ZOOM, w, h, c[0]);
-        (c, [((north - south) * FIT_ROOM).clamp(near[0], 180.0), ((east - west) * FIT_ROOM).clamp(near[1], 360.0)])
+        let [min_lat, min_lon] = span_of(NEAR_ZOOM, w, h, lat);
+        (c, [((north - south) * FIT_ROOM).clamp(min_lat, 180.0), ((east - west) * FIT_ROOM).clamp(min_lon, 360.0)])
     }
 }
 
 impl App {
     /// The map cards the last frame painted in the main window, for the host to cover with its maps.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn take_maps(&mut self) -> Vec<MapCard> {
         core::mem::take(&mut self.maps)
     }
@@ -169,8 +167,9 @@ impl App {
 pub(super) fn card(e: EntityView<'_>, p: &harness_native_ui_draw_api::Painted, rect: [f32; 4], dark: bool) -> Option<MapCard> {
     let places = e.try_cloned::<&MapPlaces>()?;
     let seen = if p.clipped {
-        let (x0, y0) = (rect[0].max(p.clip_x), rect[1].max(p.clip_y));
-        let (x1, y1) = ((rect[0] + rect[2]).min(p.clip_x + p.clip_w), (rect[1] + rect[3]).min(p.clip_y + p.clip_h));
+        let [x, y, width, height] = rect;
+        let (x0, y0) = (x.max(p.clip_x), y.max(p.clip_y));
+        let (x1, y1) = ((x + width).min(p.clip_x + p.clip_w), (y + height).min(p.clip_y + p.clip_h));
         [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
     } else {
         rect

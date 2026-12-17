@@ -265,7 +265,7 @@ impl<'a> EntityView<'a> {
             return None;
         }
         let target_ent = target.into_id(&mut self.core.borrow_mut()).as_entity()?;
-        let scope = crate::query::DeferScope::enter(self.core);
+        let scope = crate::query::DeferScope::enter(self.core)?;
         let ptr = {
             let mut world = self.core.borrow_mut();
             let ptr = core::ptr::from_ref(world.get_component_pair::<T>(self.id, target_ent)?);
@@ -330,13 +330,14 @@ impl<'a> EntityView<'a> {
     /// The `index`th target of relationship `rel` on this entity.
     #[must_use]
     pub fn target(self, rel: impl IntoId, index: i32) -> Option<EntityView<'a>> {
-        if !self.is_alive() || index < 0 {
+        let Ok(index) = usize::try_from(index) else { return None };
+        if !self.is_alive() {
             return None;
         }
         let rel_ent = rel.into_id(&mut self.core.borrow_mut()).as_entity()?;
         let targets = self.core.borrow().targets_of(self.id, rel_ent);
         targets
-            .get(index as usize)
+            .get(index)
             .copied()
             .map(|t| EntityView::new(self.core, t))
     }
@@ -418,7 +419,9 @@ impl<R> Get<R> for EntityView<'_> {
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
         let id = self.id.raw();
-        self.try_get::<Q>(f)
-            .unwrap_or_else(|| panic!("entity {id} does not have {}", core::any::type_name::<Q::C>()))
+        match self.try_get::<Q>(f) {
+            Some(result) => result,
+            None => crate::engine::fatal_error(&format!("entity {id} cannot borrow {}", core::any::type_name::<Q::C>())),
+        }
     }
 }

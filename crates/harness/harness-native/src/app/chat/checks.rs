@@ -11,7 +11,8 @@ use super::wire::{GhCheck, GhCheckState};
 pub(super) fn summary<'a>(checks: &[GhCheck], total: u64, now: i64, alloc: Alloc<'a>) -> String<Alloc<'a>> {
     let count = |s: GhCheckState| checks.iter().filter(|c| c.state == s).count();
     let (failed, running, queued) = (count(GhCheckState::Failed), count(GhCheckState::Running), count(GhCheckState::Queued));
-    let n = total.max(checks.len() as u64);
+    let listed = u64::try_from(checks.len()).unwrap_or(u64::MAX);
+    let n = total.max(listed);
     let lead = |out: &mut String<Alloc<'a>>| {
         if failed > 0 {
             out.int(failed).str(" failed \u{b7} ");
@@ -41,7 +42,7 @@ pub(super) fn summary<'a>(checks: &[GhCheck], total: u64, now: i64, alloc: Alloc
     if checks.is_empty() {
         return String::from_str_in("No checks", alloc);
     }
-    if n > checks.len() as u64 {
+    if n > listed {
         return text_in(alloc, |out| out.int(count(GhCheckState::Passed)).str(" of ").int(n).str(" passed"));
     }
     String::from_str_in("All checks passed", alloc)
@@ -68,7 +69,7 @@ pub(super) fn folded<'a>(checks: &[GhCheck], total: u64, alloc: Alloc<'a>) -> Op
     let passed = checks.iter().filter(|c| c.state == GhCheckState::Passed).count();
     let skipped = checks.iter().filter(|c| c.state == GhCheckState::Skipped).count();
     let queued = checks.iter().filter(|c| c.state == GhCheckState::Queued).count();
-    let more = total.saturating_sub(checks.len() as u64);
+    let more = total.saturating_sub(u64::try_from(checks.len()).unwrap_or(u64::MAX));
     if queued == 0 && passed == 0 && skipped == 0 && more == 0 {
         return None;
     }
@@ -77,7 +78,11 @@ pub(super) fn folded<'a>(checks: &[GhCheck], total: u64, alloc: Alloc<'a>) -> Op
             out.int(queued).str(" queued");
         }
         let mut first = true;
-        for (n, words) in [(passed as u64, " passed"), (skipped as u64, " skipped"), (more, " more not shown")] {
+        for (n, words) in [
+            (u64::try_from(passed).unwrap_or(u64::MAX), " passed"),
+            (u64::try_from(skipped).unwrap_or(u64::MAX), " skipped"),
+            (more, " more not shown"),
+        ] {
             if n == 0 {
                 continue;
             }

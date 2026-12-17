@@ -18,6 +18,21 @@ use crate::course::{Course, Lesson, check_key};
 /// A day, as a count from any fixed epoch the host chooses (it only has to keep choosing the same one).
 pub type Day = u32;
 
+/// Counts used in progress ratios can span many lessons.
+pub(crate) fn count_f32(mut n: usize) -> f32 {
+    if let Ok(small) = u16::try_from(n) {
+        return f32::from(small);
+    }
+    // Reduce wider counts to 32 bits so only the last addition can round.
+    // Fold discarded bits into the low bit so values just above a tie round up.
+    let mut scale = 1.0;
+    while u32::try_from(n).is_err() {
+        n = (n >> 1) | (n & 1);
+        scale *= 2.0;
+    }
+    n.to_be_bytes().iter().fold(0.0, |acc, &byte| acc * 256.0 + f32::from(byte)) * scale
+}
+
 /// The first gap after a check is recalled, in days; each recall after multiplies it by [`GROW`].
 pub const FIRST_GAP: f32 = 1.0;
 /// How much a recalled check's gap grows.
@@ -28,6 +43,16 @@ pub const SHRINK: f32 = 0.35;
 pub const GAP_MAX: f32 = 120.0;
 /// A check counts as learned once its gap reaches this many days (three recalls in a row from new).
 pub const LEARNED_GAP: f32 = 6.0;
+
+/// Round a successful review up at half-day boundaries. Malformed gaps retry tomorrow.
+fn review_days(gap: f32) -> Day {
+    if !gap.is_finite() {
+        return 1;
+    }
+    let gap = gap.clamp(1.0, GAP_MAX);
+    let days = (1..=u8::MAX).find(|&d| gap < f32::from(d) + 0.5).unwrap_or(u8::MAX);
+    Day::from(days)
+}
 
 /// One check's memory: how long it lasts and when it is due.
 #[derive(Clone, Copy, PartialEq)]
@@ -49,7 +74,8 @@ impl Memory {
             // Recalled early (before it was due) grows the gap by the share of it that had passed, so cramming one check
             // ten times in a day does not push it out four months.
             (true, true) => {
-                let waited = was.gap - (was.due.saturating_sub(today)) as f32;
+                let remaining = usize::try_from(was.due.saturating_sub(today)).unwrap_or(usize::MAX);
+                let waited = was.gap - count_f32(remaining);
                 let share = (waited / was.gap).clamp(0.0, 1.0);
                 (was.gap * (1.0 + (GROW - 1.0) * share)).min(GAP_MAX)
             }
@@ -57,7 +83,7 @@ impl Memory {
             (false, _) => was.gap * SHRINK,
         };
         // A missed check is due today again: it comes back in this run, and tomorrow's review has it.
-        let due = if right { today.saturating_add(gap.round().max(1.0) as Day) } else { today };
+        let due = if right { today.saturating_add(review_days(gap)) } else { today };
         Memory {
             gap,
             due,
@@ -192,7 +218,7 @@ impl<A: Allocator + Copy> Progress<A> {
             sum += self.memory(course, &lesson.id, id).map_or(0.0, Memory::strength);
             n += 1;
         }
-        if n == 0 { 0.0 } else { sum / n as f32 }
+        if n == 0 { 0.0 } else { sum / count_f32(n) }
     }
 
     /// A course's mastery, 0 to 1: the share of its lessons finished, each weighted by how well its checks are held
@@ -206,7 +232,7 @@ impl<A: Allocator + Copy> Progress<A> {
             .iter()
             .map(|l| if self.finished(&course.id, &l.id) { 0.5 + 0.5 * self.lesson_mastery(&course.id, l) } else { 0.0 })
             .sum();
-        total / course.lessons.len() as f32
+        total / count_f32(course.lessons.len())
     }
 
     /// The checks of `course` due on `today` or before, most overdue first: a review run's queue, as
@@ -224,7 +250,7 @@ impl<A: Allocator + Copy> Progress<A> {
         }
         // Equal entries are the same check, so an unstable sort orders them as a stable one would.
         due.sort_unstable();
-        let mut out = Vec::with_capacity_in(due.len(), self.alloc());
+        let mut out = Vec::with_capacity_in(due.len().min(256), self.alloc());
         for &(_, l, c) in due.iter() {
             out.push((l, c));
         }
@@ -245,7 +271,7 @@ impl<A: Allocator + Copy> Progress<A> {
             }
         }
         shaky.sort_unstable();
-        let mut out = Vec::with_capacity_in(shaky.len(), self.alloc());
+        let mut out = Vec::with_capacity_in(shaky.len().min(256), self.alloc());
         for &(_, l, c) in shaky.iter() {
             out.push((l, c));
         }
@@ -378,7 +404,7 @@ fn merged<T: ToValue<B>, A: Allocator, B: Allocator + Clone>(
     for (key, value) in ok.iter() {
         sorted.insert(key.as_str(), value.to_value(alloc.clone()));
     }
-    let mut m = Map::with_capacity_in(sorted.len(), alloc.clone());
+    let mut m = Map::with_capacity_in(sorted.len().min(256), alloc.clone());
     for (key, value) in sorted {
         m.insert(String::from_str_in(key, alloc.clone()), value);
     }
@@ -430,6 +456,13 @@ mod tests {
     use bstd::test::assert_eq;
 
     const H: TestHeap = TestHeap;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn large_progress_counts_round_once() {
+        assert_eq!(count_f32(4_294_967_552), 4_294_967_296.0);
+        assert_eq!(count_f32(4_294_967_553), 4_294_967_808.0);
+    }
 
     #[test]
     fn recalls_on_time_space_out_and_a_miss_pulls_back() {

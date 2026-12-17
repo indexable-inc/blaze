@@ -32,7 +32,7 @@ pub const TTL_FAILED: f64 = 15.0;
 /// The most `gh` may take before it is killed and every ref it held fails, naming the wait.
 pub const GH_WAIT: Duration = Duration::from_secs(15);
 /// The most of `gh`'s output read (a hundred refs' answers fit many times over).
-const OUT_MAX: usize = 8 << 20;
+const OUT_MAX: u64 = 8 << 20;
 
 /// The peek types in [`H`].
 pub type GhRef = harness_proto::peek::GhRef<H>;
@@ -60,7 +60,7 @@ pub struct Alias {
 #[must_use]
 pub fn query(refs: &[GhRef]) -> (String, Vec<Option<Alias>>, Vec<(usize, String)>) {
     let mut repos: BTreeMap<(&str, &str), (usize, Vec<String>)> = BTreeMap::new();
-    let mut aliases = Vec::with_capacity(refs.len());
+    let mut aliases = Vec::with_capacity(refs.len().min(1024));
     let mut bad = Vec::new();
     for (j, r) in refs.iter().enumerate() {
         let Some(repo) = owner_name(&r.repo) else {
@@ -121,15 +121,15 @@ pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)],
             if let Some((_, why)) = bad.iter().find(|(b, _)| *b == j) {
                 return GhItem::failed(r, proto::text(why, a));
             }
-            let Some(at) = &aliases[j] else { return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a)) };
+            let Some(Some(at)) = aliases.get(j) else { return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a)) };
             let node = ans.k("data").k(&at.repo).k(&at.item);
             if let Some(n) = node.get().filter(|v| v.as_map().is_some()) {
                 return item(r, n, a);
             }
             let said = errors
                 .iter()
-                .find(|(p, _)| p.len() >= 2 && p[0] == at.repo && p[1] == at.item)
-                .or_else(|| errors.iter().find(|(p, _)| p.len() == 1 && p[0] == at.repo))
+                .find(|(p, _)| p.first() == Some(&at.repo) && p.get(1) == Some(&at.item))
+                .or_else(|| errors.iter().find(|(p, _)| p.len() == 1 && p.first() == Some(&at.repo)))
                 .or_else(|| errors.iter().find(|(p, _)| p.is_empty()))
                 // No data at all: the query itself was refused (its error's path names no ref, e.g. a fragment).
                 .or_else(|| ans.k("data").is_null().then(|| errors.first()).flatten())
@@ -188,7 +188,7 @@ fn cut(s: &str, max: usize) -> &str {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s.get(..end).unwrap_or_default()
 }
 
 /// Answers by ref, each with when (the injected clock's seconds) it was fetched.
@@ -318,8 +318,8 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                 let state = match (n.k("status").str()?, n.k("conclusion").str()) {
                     ("COMPLETED", Some("SUCCESS")) => GhCheckState::Passed,
                     ("COMPLETED", Some("NEUTRAL" | "SKIPPED" | "STALE")) => GhCheckState::Skipped,
-                    ("COMPLETED", _) => GhCheckState::Failed,
-                    ("IN_PROGRESS", _) => GhCheckState::Running,
+                    ("COMPLETED", Some(_) | None) => GhCheckState::Failed,
+                    ("IN_PROGRESS", Some(_) | None) => GhCheckState::Running,
                     (_, Some(_) | None) => GhCheckState::Queued,
                 };
                 let step = (state == GhCheckState::Running)
@@ -356,7 +356,7 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
             _ => None,
         })
         .collect_in(a);
-    let total = contexts.k("totalCount").u64().unwrap_or(0).max(checks.len() as u64);
+    let total = contexts.k("totalCount").u64().unwrap_or(0).max(u64::try_from(checks.len()).unwrap_or(u64::MAX));
     GhChecks { checks, total, ..GhChecks::of(r, a) }
 }
 
@@ -364,7 +364,9 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
 #[must_use]
 pub fn unix(s: &str) -> i64 {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !s.ends_with('Z') {
+    if b.len() < 20 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':') || b.get(16) != Some(&b':') || !s.ends_with('Z')
+    {
         return 0;
     }
     let num = |r: core::ops::Range<usize>| s.get(r).and_then(|t| t.parse::<i64>().ok());
@@ -453,12 +455,12 @@ pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -
     let read = |r: Box<dyn Read + Send>, stream: &str| {
         std::thread::Builder::new().spawn(move || {
             let mut buf = Vec::new(); // alloc: the child's output, returned
-            r.take(OUT_MAX as u64).read_to_end(&mut buf).map(|_| buf)
+            r.take(OUT_MAX).read_to_end(&mut buf).map(|_| buf)
         }).map_err(|e| format!("{what}: starting {stream} reader: {e}"))
     };
     let out = read(Box::new(stdout), "stdout")?;
     let err = read(Box::new(stderr), "stderr")?;
-    let deadline = Instant::now() + wait;
+    let deadline = Instant::now().checked_add(wait).ok_or_else(|| format!("{what}: deadline overflow"))?;
     let code = loop {
         // A helper can exit while a descendant holds its pipes. Keep the leader unreaped
         // until all three threads finish so the group number stays reserved through timeout.

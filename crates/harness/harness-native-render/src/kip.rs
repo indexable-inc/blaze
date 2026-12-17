@@ -147,7 +147,7 @@ impl Mascots {
             return Some(m.clone());
         }
         let bytes: &[u8] = bytemuck::cast_slice::<Vertex, u8>(&q.mesh);
-        if bytes.is_empty() || bytes.len() > self.dev.maxBufferLength() || q.mesh.len() > u32::MAX as usize {
+        if bytes.is_empty() || bytes.len() > self.dev.maxBufferLength() || u32::try_from(q.mesh.len()).is_err() {
             return None;
         }
         // SAFETY: Metal copies the nonempty Pod slice synchronously, within the device limit.
@@ -166,11 +166,12 @@ impl Mascots {
     /// Before a frame that draws `quads`: render each picture whose uniforms changed, in a command buffer of its own on
     /// `queue` committed now (before the frame's).
     pub fn prepare(&mut self, queue: &ProtocolObject<dyn MTLCommandQueue>, quads: &[MascotQuad]) {
-        self.serial += 1;
+        self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
         let mut cmd = None;
         for q in quads {
-            let size = (q.pixels[0] as usize, q.pixels[1] as usize);
+            let [Ok(width), Ok(height)] = q.pixels.map(usize::try_from) else { continue };
+            let size = (width, height);
             let fits = self.pictures.get(&q.id).is_some_and(|p| (p.tex.width(), p.tex.height()) == size);
             if !fits {
                 let (Some(tex), Some(msaa), Some(depth)) = (self.texture(PIXEL_FORMAT, size, 1), self.texture(PIXEL_FORMAT, size, SAMPLES), self.texture(MTLPixelFormat::Depth32Float, size, SAMPLES))
@@ -218,7 +219,7 @@ impl Mascots {
             enc.endEncoding();
             p.shown = Some(requested);
         }
-        self.pictures.retain(|_, p| serial - p.seen < FORGET);
+        self.pictures.retain(|_, p| serial.wrapping_sub(p.seen) < FORGET);
         if let Some(cb) = cmd {
             cb.commit();
         }
@@ -231,7 +232,7 @@ impl Mascots {
             // A failed resize, upload or render can leave the previous picture in this slot.
             let Some(p) = self.pictures.get(&q.id) else { continue };
             if p.shown.as_ref() != Some(&(q.mesh_key, q.uniforms))
-                || (p.tex.width(), p.tex.height()) != (q.pixels[0] as usize, q.pixels[1] as usize)
+                || [p.tex.width(), p.tex.height()].map(u32::try_from) != q.pixels.map(Ok)
             {
                 continue;
             }

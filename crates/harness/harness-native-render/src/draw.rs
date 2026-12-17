@@ -64,15 +64,18 @@ pub struct Draw {
 
 impl Draw {
     fn push_seg(&mut self, kind: SegKind, index: usize) {
+        // The renderer rejects instance arrays too large for Metal's u32 instance IDs.
+        let Ok(first) = u32::try_from(index) else { return };
         if let Some(last) = self.segs.last_mut().filter(|last| {
             last.kind == kind
                 && !matches!(kind, SegKind::Image | SegKind::Surface)
-                && last.first as usize + last.count as usize == index
+                && last.count < u32::MAX
+                && last.first.checked_add(last.count) == Some(first)
         }) {
             last.count += 1;
             return;
         }
-        self.segs.push(Seg { kind, first: index as u32, count: 1 });
+        self.segs.push(Seg { kind, first, count: 1 });
     }
 
     pub fn panel(&mut self, p: PanelInst) {

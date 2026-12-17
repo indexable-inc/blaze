@@ -4,6 +4,7 @@
 //! with deterministic recipe-driven JSON serialization, partial JSON patching, numeric timeline
 //! member writes, and lightweight query-expression evaluation.
 use crate::engine::{FilterTerm, ResolvedId, WorldCore};
+use crate::migrate::{tag_bits, truncated_integer};
 use crate::system::Event;
 use crate::{ScriptString, WorldRef};
 use blaze_data::Value;
@@ -329,6 +330,28 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     dst: Option<*mut u8>,
     val: &Value<A>,
 ) -> bool {
+    macro_rules! patch_integer {
+        ($ty:ty) => {{
+            let number = if let Value::Int(n) = val {
+                n.as_i128()
+            } else {
+                let Some(v) = val.as_f64() else { return false };
+                let Some(n) = truncated_integer(v) else { return false };
+                // Truncation must not admit values just outside the field's range.
+                if (v.fract() < 0.0 && n == i128::from(<$ty>::MIN))
+                    || (v.fract() > 0.0 && n == i128::from(<$ty>::MAX))
+                {
+                    return false;
+                }
+                n
+            };
+            let Ok(number) = <$ty>::try_from(number) else { return false };
+            if let Some(ptr) = dst {
+                ptr.cast::<$ty>().write_unaligned(number);
+            }
+            true
+        }};
+    }
     // SAFETY: proven fields and array elements lie within the destination.
     // Only valid scalar values and declared discriminants are written, and
     // assigning an aligned ScriptString drops the previous owner exactly once.
@@ -344,80 +367,16 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                     }
                     None => false,
                 },
-                Prim::U8 => val
-                    .as_f64()
-                    .and_then(|n| if n >= 0.0 && n <= f64::from(u8::MAX) { Some(n as u8) } else { None })
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            *ptr = v;
-                        }
-                        true
-                    }),
-                Prim::U16 => val
-                    .as_f64()
-                    .and_then(|n| if n >= 0.0 && n <= f64::from(u16::MAX) { Some(n as u16) } else { None })
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            ptr.cast::<u16>().write_unaligned(v);
-                        }
-                        true
-                    }),
-                Prim::U32 => val
-                    .as_f64()
-                    .and_then(|n| if n >= 0.0 && n <= f64::from(u32::MAX) { Some(n as u32) } else { None })
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            ptr.cast::<u32>().write_unaligned(v);
-                        }
-                        true
-                    }),
+                Prim::U8 => patch_integer!(u8),
+                Prim::U16 => patch_integer!(u16),
+                Prim::U32 => patch_integer!(u32),
+                Prim::U64 => patch_integer!(u64),
+                Prim::I8 => patch_integer!(i8),
+                Prim::I16 => patch_integer!(i16),
+                Prim::I32 => patch_integer!(i32),
+                Prim::I64 => patch_integer!(i64),
                 Prim::Ptr => false,
-                Prim::U64 => val
-                    .as_u64()
-                    .or_else(|| val.as_f64().and_then(|n| if n >= 0.0 { Some(n as u64) } else { None }))
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            ptr.cast::<u64>().write_unaligned(v);
-                        }
-                        true
-                    }),
-                Prim::I8 => val
-                    .as_f64()
-                    .and_then(|n| if n >= f64::from(i8::MIN) && n <= f64::from(i8::MAX) { Some(n as i8) } else { None })
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            *ptr.cast::<i8>() = v;
-                        }
-                        true
-                    }),
-                Prim::I16 => val
-                    .as_f64()
-                    .and_then(|n| if n >= f64::from(i16::MIN) && n <= f64::from(i16::MAX) { Some(n as i16) } else { None })
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            ptr.cast::<i16>().write_unaligned(v);
-                        }
-                        true
-                    }),
-                Prim::I32 => val
-                    .as_f64()
-                    .and_then(|n| if n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) { Some(n as i32) } else { None })
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            ptr.cast::<i32>().write_unaligned(v);
-                        }
-                        true
-                    }),
-                Prim::I64 => val
-                    .as_i64()
-                    .or_else(|| val.as_f64().map(|n| n as i64))
-                    .is_some_and(|v| {
-                        if let Some(ptr) = dst {
-                            ptr.cast::<i64>().write_unaligned(v);
-                        }
-                        true
-                    }),
-                Prim::F32 => val.as_f64().map(|n| n as f32).filter(|n| n.is_finite()).is_some_and(|n| {
+                Prim::F32 => val.as_f64().and_then(blaze_ecs::guarded::f64_to_f32_no_cast).is_some_and(|n| {
                     if let Some(ptr) = dst {
                         ptr.cast::<f32>().write_unaligned(n);
                     }
@@ -477,9 +436,18 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                 };
                 match (*size, dst) {
                     (0, _) | (1 | 2 | 4 | 8, None) => {}
-                    (1, Some(ptr)) => *ptr = raw as u8,
-                    (2, Some(ptr)) => ptr.cast::<u16>().write_unaligned(raw as u16),
-                    (4, Some(ptr)) => ptr.cast::<u32>().write_unaligned(raw as u32),
+                    (1, Some(ptr)) => {
+                        let Ok(bits) = tag_bits::<u8>(raw, i64::from(u8::MAX)) else { return false };
+                        ptr.cast::<u8>().write_unaligned(bits);
+                    }
+                    (2, Some(ptr)) => {
+                        let Ok(bits) = tag_bits::<u16>(raw, i64::from(u16::MAX)) else { return false };
+                        ptr.cast::<u16>().write_unaligned(bits);
+                    }
+                    (4, Some(ptr)) => {
+                        let Ok(bits) = tag_bits::<u32>(raw, i64::from(u32::MAX)) else { return false };
+                        ptr.cast::<u32>().write_unaligned(bits);
+                    }
                     (8, Some(ptr)) => ptr.cast::<i64>().write_unaligned(raw),
                     (_, None | Some(_)) => return false,
                 }
@@ -522,6 +490,16 @@ unsafe fn write_numeric_member(
     if matches!(kind, Prim::Bool | Prim::Ptr | Prim::Str) {
         return Err(MemberError::NotANumber);
     }
+    // Cues interpolate through fractional values, saturating at the destination limits.
+    macro_rules! cue {
+        ($ty:ty) => {{
+            let limit = if value.is_sign_negative() { <$ty>::MIN } else { <$ty>::MAX };
+            match truncated_integer(f64::from(value)) {
+                Some(n) => <$ty>::try_from(n).unwrap_or(limit),
+                None => limit,
+            }
+        }};
+    }
     let base = ensure();
     if base.is_null() {
         return Err(MemberError::NoData);
@@ -533,14 +511,14 @@ unsafe fn write_numeric_member(
         match kind {
             Prim::F32 => ptr.cast::<f32>().write_unaligned(value),
             Prim::F64 => ptr.cast::<f64>().write_unaligned(f64::from(value)),
-            Prim::U8 => *ptr = value as u8,
-            Prim::U16 => ptr.cast::<u16>().write_unaligned(value as u16),
-            Prim::U32 => ptr.cast::<u32>().write_unaligned(value as u32),
-            Prim::U64 => ptr.cast::<u64>().write_unaligned(value as u64),
-            Prim::I8 => *ptr.cast::<i8>() = value as i8,
-            Prim::I16 => ptr.cast::<i16>().write_unaligned(value as i16),
-            Prim::I32 => ptr.cast::<i32>().write_unaligned(value as i32),
-            Prim::I64 => ptr.cast::<i64>().write_unaligned(value as i64),
+            Prim::U8 => *ptr = cue!(u8),
+            Prim::U16 => ptr.cast::<u16>().write_unaligned(cue!(u16)),
+            Prim::U32 => ptr.cast::<u32>().write_unaligned(cue!(u32)),
+            Prim::U64 => ptr.cast::<u64>().write_unaligned(cue!(u64)),
+            Prim::I8 => *ptr.cast::<i8>() = cue!(i8),
+            Prim::I16 => ptr.cast::<i16>().write_unaligned(cue!(i16)),
+            Prim::I32 => ptr.cast::<i32>().write_unaligned(cue!(i32)),
+            Prim::I64 => ptr.cast::<i64>().write_unaligned(cue!(i64)),
             Prim::Bool | Prim::Ptr | Prim::Str => return Err(MemberError::NotANumber),
         }
         Ok(())
@@ -556,7 +534,8 @@ fn split_query_terms(expr: &str) -> Vec<&str> {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
-                let s = expr[start..i].trim();
+                let Some(term) = expr.get(start..i) else { return Vec::new() };
+                let s = term.trim();
                 if !s.is_empty() {
                     terms.push(s);
                 }
@@ -565,7 +544,8 @@ fn split_query_terms(expr: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    let tail = expr[start..].trim();
+    let Some(rest) = expr.get(start..) else { return Vec::new() };
+    let tail = rest.trim();
     if !tail.is_empty() {
         terms.push(tail);
     }
@@ -577,15 +557,14 @@ fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     if t == "*" {
         return Some(ResolvedId::Entity(core.ecs().wildcard()));
     }
-    if t.starts_with('(') && t.ends_with(')') {
-        let inner = &t[1..t.len() - 1];
+    if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         let (rel_s, tgt_s) = inner.split_once(',')?;
         let rel = resolve_query_token(core, rel_s)?.as_entity()?;
         let tgt = resolve_query_token(core, tgt_s)?.as_entity()?;
         return Some(ResolvedId::Pair(rel, tgt));
     }
     if let Some(&idx) = core.comps_by_name.get(t) {
-        let c = &core.comps[idx];
+        let c = core.comps.get(idx)?;
         return Some(ResolvedId::Component { cid: c.cid, entity: c.entity });
     }
     let ent = core.lookup_path(t)?;
@@ -616,14 +595,14 @@ impl WorldRef<'_> {
             let Some(&idx) = core_mut.comps_by_name.get(component) else {
                 return Err(MemberError::NoComponent);
             };
-            let size = core_mut.comps[idx].size;
-            if size == 0 || !core_mut.comps[idx].layout_proven || !core_mut.can_borrow(idx, true) {
+            let entry = core_mut.comps.get(idx).ok_or(MemberError::NoComponent)?;
+            if entry.size == 0 || !entry.layout_proven || !core_mut.can_borrow(idx, true) {
                 return Err(MemberError::NoData);
             }
-            let recipe = core_mut.comps[idx].recipe;
-            let ensure_fn = core_mut.comps[idx].ensure_mut_ptr;
-            let cid = core_mut.comps[idx].cid;
-            let comp_entity = core_mut.comps[idx].entity;
+            let recipe = entry.recipe;
+            let ensure_fn = entry.ensure_mut_ptr;
+            let cid = entry.cid;
+            let comp_entity = entry.entity;
             let alloc = core_mut.alloc;
             let ensure = || ensure_fn(core_mut.ecs_mut(), ent, alloc);
             // SAFETY: the proven registration supplies both recipe and getter.
@@ -689,7 +668,8 @@ impl WorldRef<'_> {
         let core = self.core.borrow();
         core.comps_by_name
             .get(name)
-            .is_some_and(|&idx| core.comps[idx].host_owned)
+            .and_then(|&idx| core.comps.get(idx))
+            .is_some_and(|entry| entry.host_owned)
     }
 
     /// Components whose metadata lacks a proof for reading or patching values.
@@ -838,14 +818,15 @@ impl WorldRef<'_> {
             let Some(&idx) = core_mut.comps_by_name.get(component) else {
                 return Err(ReflectError::NoComponent { component });
             };
-            if core_mut.comps[idx].size == 0 {
+            let entry = core_mut.comps.get(idx).ok_or(ReflectError::NoComponent { component })?;
+            if entry.size == 0 {
                 return Err(ReflectError::Tag { path, component });
             }
-            let recipe = core_mut.comps[idx].recipe;
-            let ensure_fn = core_mut.comps[idx].ensure_mut_ptr;
-            let cid = core_mut.comps[idx].cid;
-            let comp_entity = core_mut.comps[idx].entity;
-            if !core_mut.comps[idx].layout_proven || !core_mut.can_borrow(idx, true) {
+            let recipe = entry.recipe;
+            let ensure_fn = entry.ensure_mut_ptr;
+            let cid = entry.cid;
+            let comp_entity = entry.entity;
+            if !entry.layout_proven || !core_mut.can_borrow(idx, true) {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
             // SAFETY: validation has no destination and cannot write.
@@ -884,7 +865,7 @@ impl WorldRef<'_> {
     pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<OwnString<Alloc<'a>>> {
         let core = self.core.borrow();
         let &idx = core.comps_by_name.get(name)?;
-        let c = &core.comps[idx];
+        let c = core.comps.get(idx)?;
         let mut out = OwnString::new_in(alloc);
         if c.size == 0 {
             out.str("null");

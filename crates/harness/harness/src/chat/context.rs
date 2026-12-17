@@ -28,7 +28,7 @@ const REST: &str = ContextPart::REST;
 /// `text`'s tokens under o200k_base.
 #[must_use]
 pub fn count(text: &str) -> u64 {
-    tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len() as u64
+    u64::try_from(tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len()).unwrap_or(u64::MAX)
 }
 
 /// The harness note's topics, each a split of the part `of` (claude's `system_prompt`, codex's `note`), in `a`.

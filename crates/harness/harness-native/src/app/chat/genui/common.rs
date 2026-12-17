@@ -98,7 +98,7 @@ struct Trans {
 }
 
 fn num(v: &Value) -> Option<f32> {
-    v.as_f64().filter(|x| x.is_finite()).map(|x| x as f32)
+    v.as_f64().filter(|x| x.is_finite()).map(crate::app::scalar)
 }
 
 fn trans(v: &Value) -> Option<Trans> {

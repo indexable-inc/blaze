@@ -16,6 +16,10 @@ fn due<T>(event: &mut Option<T>, now: f32, at: impl FnOnce(&T) -> f32) -> Option
     if event.as_ref().is_some_and(|e| now >= at(e)) { event.take() } else { None }
 }
 
+fn nums(s: &str) -> impl Iterator<Item = f32> + '_ {
+    s.split(',').filter_map(|n| n.trim().parse::<f32>().ok())
+}
+
 /// A shot to `path`, of the app on `grants`.
 pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let _main = objc2::MainThreadMarker::new().ok_or("offscreen rendering requires the main thread")?;
@@ -25,7 +29,9 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let backing = cfg.parsed::<f32>(Var::ShotBacking).filter(|b| *b > 0.0).unwrap_or(2.0);
     let (w, h) = (1280.0_f32, 800.0_f32);
     // Reject empty or oversized Metal textures before the renderer tries to allocate them.
-    let (width, height) = ((w * backing) as usize, (h * backing) as usize);
+    let edge = |points: f32| usize::try_from(crate::whole(f64::from(points * backing)))
+        .map_err(|e| format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture edge: {e}"));
+    let (width, height) = (edge(w)?, edge(h)?);
     if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height)
         || width.checked_mul(height).map_or(true, |n| n > MAX_FRAME_PIXELS)
     {
@@ -120,12 +126,13 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     }
     // HARNESS_NATIVE_SHOT_CHROME `strip,title_x`: a title-bar strip as the window would report it (points), so the title
     // bar and its subtitle show; HARNESS_NATIVE_SHOT_UNFOCUSED: drawn as a window that is not key (the title dimmed).
-    if let Some(c) = cfg
-        .get(Var::ShotChrome)
-        .map(|s| s.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect::<Vec<_>>())
-        .filter(|v| v.len() == 2)
-    {
-        app.set_chrome(crate::app::Chrome { strip: c[0], title_x: c[1] });
+    let pair = |s: &str| {
+        let mut v = nums(s);
+        let fields = [v.next()?, v.next()?];
+        v.next().is_none().then_some(fields)
+    };
+    if let Some([strip, title_x]) = cfg.get(Var::ShotChrome).and_then(pair) {
+        app.set_chrome(crate::app::Chrome { strip, title_x });
     }
     if cfg.is_set(Var::ShotUnfocused) {
         app.focused = false;
@@ -145,38 +152,43 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     }
     // Pointer input (window points): clicks `x,y;x,y` one every 0.4 s from 1 s in, and a drag `x0,y0,x1,y1` at 0.8 s (or at
     // `x0,y0,x1,y1,t` seconds): pressed, moved in 8 steps, a frame drawn mid-drag, then let go.
-    let nums =
-        |s: &str| s.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect::<Vec<_>>();
-    let mut clicks: Vec<(f32, f32, f32)> = cfg
+    let triple = |s: &str| {
+        let mut v = nums(s);
+        let fields = (v.next()?, v.next()?, v.next()?, v.next());
+        v.next().is_none().then_some(fields)
+    };
+    let quad = |s: &str| {
+        let mut v = nums(s);
+        let fields = (v.next()?, v.next()?, v.next()?, v.next()?, v.next());
+        v.next().is_none().then_some(fields)
+    };
+    let mut clicks = cfg
         .get(Var::ShotClick)
         .unwrap_or_default()
         .split(';')
-        .map(nums)
-        .filter(|v| v.len() == 2)
+        .filter_map(pair)
         .enumerate()
-        .map(|(i, v)| (1.0 + 0.4 * i as f32, v[0], v[1]))
-        .collect();
-    let mut drag = cfg
-        .get(Var::ShotDrag)
-        .map(nums)
-        .filter(|v| v.len() == 4 || v.len() == 5);
+        .map(|(i, [x, y])| (1.0 + 0.4 * crate::unsigned_f32(u64::try_from(i).unwrap_or(u64::MAX)), x, y))
+        .peekable();
+    let mut drag = cfg.get(Var::ShotDrag).and_then(quad);
     let mut up_next = false;
     // HARNESS_NATIVE_SHOT_HOVER `x,y,t`: the pointer moves to (x, y) at t seconds (a hover mid-spring for a shot just after).
     // Several as `x,y,t;x,y,t`, each logged with the pointer's shape it resolves to a frame later (src/app/pointer.rs).
-    let mut hovers: Vec<Vec<f32>> = cfg
+    let mut hovers = cfg
         .get(Var::ShotHover)
         .unwrap_or_default()
         .split(';')
-        .map(nums)
-        .filter(|v| v.len() == 3)
-        .collect();
+        .filter_map(|s| {
+            let (x, y, t, extra) = triple(s)?;
+            extra.is_none().then_some([x, y, t])
+        })
+        .peekable();
     let mut hovered: Option<(f32, f32)> = None;
     // HARNESS_NATIVE_SHOT_ROW_MENU `x,y,t[,ctrl]`: a right press on the sidebar row at (x, y) (window points) at t seconds
     // (with a fourth value of 1, a control-click instead), handed on as the window hands one: that row's menu opens at the
     // point (src/app/row_menu.rs), and what it offers is logged. HARNESS_NATIVE_SHOT_KEY `none+down,t` then moves its
     // highlight, `none+return,t` runs it, `none+escape,t` closes it.
-    let mut row_menu =
-        cfg.get(Var::ShotRowMenu).map(nums).filter(|v| v.len() == 3 || v.len() == 4);
+    let mut row_menu = cfg.get(Var::ShotRowMenu).and_then(triple);
     // HARNESS_NATIVE_SHOT_KEY `k,t`: Command-k at t seconds, into this offscreen app only (`w,2.4`: archive the selected
     // object, which kills its session). With a `+`, the keys as a binding names them: `cmd+shift+t,1.5`, `none+down,2`
     // (`none+` a key with no modifiers: a tree arrow, the palette's Return), dispatched as the window would.
@@ -187,21 +199,20 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         s.rsplit_once(',').and_then(|(k, t)| Some((k.to_owned(), t.trim().parse::<f32>().ok()?)))
     });
     // Several as `k,t;k,t` (rapid cmd+] presses).
-    let mut keys: Vec<(String, f32)> = cfg
+    let mut keys = cfg
         .get(Var::ShotKey)
         .unwrap_or_default()
         .split(';')
         .filter_map(|s| {
-            s.split_once(',').and_then(|(k, t)| Some((k.to_owned(), t.trim().parse::<f32>().ok()?)))
+            s.split_once(',').and_then(|(k, t)| Some((k, t.trim().parse::<f32>().ok()?)))
         })
-        .collect();
+        .peekable();
     // HARNESS_NATIVE_SHOT_COPY `t`: Command-C at t seconds, as the window's copy: does, into this offscreen app only: what it
     // copies is logged, never put on the pasteboard, and what it took pulses (with HARNESS_NATIVE_SHOT_SEQ, mid-pulse).
     let mut copy_at = cfg.parsed::<f32>(Var::ShotCopy);
     // HARNESS_NATIVE_SHOT_SEQ `t0,t1`: every frame from t0 to t1 seconds also written, as `<path>-<ms>.png` (time is then
     // counted in frames of 1/60 s, so a slow readback does not skip animation).
-    let seq =
-        cfg.get(Var::ShotSeq).map(nums).filter(|v| v.len() == 2);
+    let seq = cfg.get(Var::ShotSeq).and_then(pair);
     let mut frames = 0u32;
     // A replay of explicit live world calls for visual checks (the same typed API as the native window).
     // HARNESS_NATIVE_SHOT_CALLS names JSON [{at: seconds, call: <world_api::Call>}]; these are never journaled.
@@ -209,10 +220,15 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     struct ShotCall { at: f32, call: crate::world_api::Call }
     impl blaze_data::FromValue<crate::proto::H> for ShotCall {
         fn from_value(c: &blaze_data::Cursor<'_, '_, crate::proto::H>) -> Result<Self, blaze_data::ShapeError<crate::proto::H>> {
-            c.fields(|f| Ok::<_, blaze_data::ShapeError<crate::proto::H>>(ShotCall { at: f.cursor("at")?.f64_or_int()? as f32, call: f.take("call")? }))
+            c.fields(|f| {
+                let seconds = f.cursor("at")?.f64_or_int()?;
+                // Keep out-of-range values invalid for the duration check below.
+                let at = if seconds.abs() <= f64::from(f32::MAX) { crate::narrow(seconds) } else { f32::NAN };
+                Ok::<_, blaze_data::ShapeError<crate::proto::H>>(ShotCall { at, call: f.take("call")? })
+            })
         }
     }
-    let mut calls: Vec<ShotCall> = match cfg.get(Var::ShotCalls) {
+    let calls = match cfg.get(Var::ShotCalls) {
         Some(path) => {
             let size = std::fs::metadata(&path).map_err(|e| format!("shot calls {path}: {e}"))?.len();
             if size > 1024 * 1024 { return Err(format!("shot calls {path} exceeds 1 MiB")); }
@@ -227,16 +243,16 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         }
         None => Vec::new(),
     };
+    let mut calls = calls.into_iter().peekable();
     // HARNESS_NATIVE_SHOT_WHEEL `x,y,dy,t[,dx]`: a trackpad swipe of `dy` (and `dx`) points (negative: toward the end)
     // over (x, y) from t seconds, under natural scrolling: a began, changed events over 8 frames, an ended.
     let mut wheel = cfg
         .get(Var::ShotWheel)
-        .map(nums)
-        .filter(|v| v.len() == 4 || v.len() == 5)
+        .and_then(quad)
         .map(|v| (v, 0usize));
     // HARNESS_NATIVE_SHOT_DROP `x,y,t[,t_off]`: Finder files carried over (x, y) (window points) from t seconds, as the
     // window's dragging callbacks report them (a DropZone there lights), and carried off at t_off. No drag is made.
-    let mut carried = cfg.get(Var::ShotDrop).map(nums).filter(|v| v.len() == 3 || v.len() == 4);
+    let mut carried = cfg.get(Var::ShotDrop).and_then(triple);
     let mut at = (0.0f32, 0.0f32);
     let (left, none) = (crate::term::Button::Left, crate::app::KeyMods::default());
     // HARNESS_NATIVE_GENUI_NEXT=<tree.json>,<secs>: the cell's tree changes to that one at that time (a value gliding to
@@ -255,7 +271,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let mut frame = || -> Result<bool, String> {
         // AVFoundation says its players' status and first frames through the main queue, and a shot runs no run loop.
         harness_native_render::media::Media::pump();
-        let t = if seq.is_some() { frames as f32 / 60.0 } else { start.elapsed().as_secs_f32() };
+        let t = if seq.is_some() { crate::unsigned_f32(u64::from(frames)) / 60.0 } else { start.elapsed().as_secs_f32() };
         if next.as_ref().is_some_and(|(secs, _)| t >= *secs) {
             if let (Some((_, tree)), Some((_, now))) = (&mut genui, next.take()) {
                 *tree = now;
@@ -265,27 +281,24 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
             app.fill_genui_gallery(*root, tree);
         }
         frames = frames.checked_add(1).ok_or("offscreen frame count overflow")?;
-        while calls.first().is_some_and(|c| t >= c.at) {
-            let call = calls.remove(0);
+        while let Some(call) = calls.next_if(|c| t >= c.at) {
             app.world_call(call.call).map_err(|e| format!("shot world call at {}s: {e}", call.at))?;
         }
         // The last hover's shape, resolved by the frame after it moved.
         if let Some((x, y)) = hovered.take() {
             eprintln!("harness-native: hover {x},{y} pointer {}", app.pointer_line());
         }
-        if hovers.first().is_some_and(|h| t >= h[2]) {
-            let h = hovers.remove(0);
-            app.pointer_move(h[0], h[1], crate::app::KeyMods::default());
-            hovered = Some((h[0], h[1]));
+        if let Some([x, y, _]) = hovers.next_if(|[_, _, when]| t >= *when) {
+            app.pointer_move(x, y, crate::app::KeyMods::default());
+            hovered = Some((x, y));
         }
-        if let Some((v, n)) = wheel.as_mut().filter(|(v, _)| t >= v[3]) {
+        if let Some(((x, y, down, _, across), n)) = wheel.as_mut().filter(|(v, _)| t >= v.3) {
             if *n == 0 {
-                app.pointer_move(v[0], v[1], none);
+                app.pointer_move(*x, *y, none);
             }
-            let across = v.get(4).copied().unwrap_or(0.0);
             let (phase, dx, dy) = match *n {
                 0 => (1, 0.0, 0.0),
-                1..=8 => (4, across / 8.0, v[2] / 8.0),
+                1..=8 => (4, across.unwrap_or(0.0) / 8.0, *down / 8.0),
                 _ => (8, 0.0, 0.0),
             };
             app.scroll_wheel(
@@ -297,13 +310,13 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
                 wheel = None;
             }
         }
-        if let Some(v) = carried.as_mut() {
-            if v[2] >= 0.0 && t >= v[2] {
-                let lit = app.genui_files_over(Some((v[0], v[1])));
-                eprintln!("harness-native: shot files over {},{} at {t:.3}: a drop zone takes them: {lit}", v[0], v[1]);
-                v[2] = -1.0;
+        if let Some((x, y, on, off)) = carried.as_mut() {
+            if *on >= 0.0 && t >= *on {
+                let lit = app.genui_files_over(Some((*x, *y)));
+                eprintln!("harness-native: shot files over {x},{y} at {t:.3}: a drop zone takes them: {lit}");
+                *on = -1.0;
             }
-            if v.len() == 4 && v[2] < 0.0 && t >= v[3] {
+            if *on < 0.0 && off.is_some_and(|end| t >= end) {
                 app.genui_files_over(None);
                 carried = None;
             }
@@ -315,30 +328,29 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         if let Some((text, _)) = due(&mut typed, t, |k| k.1) {
             app.commit_text(&text);
         }
-        if let Some(v) = due(&mut row_menu, t, |v| v[2]) {
-            let (b, m) = if v.get(3).is_some_and(|c| *c != 0.0) {
+        if let Some((x, y, _, ctrl)) = due(&mut row_menu, t, |v| v.2) {
+            let (b, m) = if ctrl.is_some_and(|c| c != 0.0) {
                 (left, crate::app::KeyMods { ctrl: true, ..none })
             } else {
                 (crate::term::Button::Right, none)
             };
-            app.pointer_move(v[0], v[1], m);
-            app.pointer_down(v[0], v[1], b, 1, m);
-            app.pointer_up(v[0], v[1], b, m);
-            eprintln!("harness-native: shot row menu at {},{}: {}", v[0], v[1], app.row_menu_line());
+            app.pointer_move(x, y, m);
+            app.pointer_down(x, y, b, 1, m);
+            app.pointer_up(x, y, b, m);
+            eprintln!("harness-native: shot row menu at {x},{y}: {}", app.row_menu_line());
         }
-        while keys.first().is_some_and(|k| t >= k.1) {
-            let (k, _) = keys.remove(0);
-            press(&mut app, &k);
+        while let Some((k, _)) = keys.next_if(|k| t >= k.1) {
+            press(&mut app, k);
         }
         if up_next {
             eprintln!("harness-native: drag let go at {:.0} window shift {:.1}", at.0, app.window_shift());
             app.pointer_up(at.0, at.1, left, none);
             up_next = false;
-        } else if let Some(d) = due(&mut drag, t, |d| d.get(4).copied().unwrap_or(0.8)) {
-            app.pointer_down(d[0], d[1], left, 1, none);
-            for k in 1..=8 {
-                let f = k as f32 / 8.0;
-                at = (d[0] + (d[2] - d[0]) * f, d[1] + (d[3] - d[1]) * f);
+        } else if let Some((x, y, end_x, end_y, _)) = due(&mut drag, t, |d| d.4.unwrap_or(0.8)) {
+            app.pointer_down(x, y, left, 1, none);
+            for k in 1u8..=8 {
+                let f = f32::from(k) / 8.0;
+                at = (x + (end_x - x) * f, y + (end_y - y) * f);
                 app.pointer_move(at.0, at.1, none);
                 // The trackpad pulses the drag asked for (window.rs plays them; here they are logged).
                 for h in app.take_haptics() {
@@ -346,8 +358,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
                 }
             }
             up_next = true;
-        } else if clicks.first().is_some_and(|c| t >= c.0) {
-            let (_, x, y) = clicks.remove(0);
+        } else if let Some((_, x, y)) = clicks.next_if(|c| t >= c.0) {
             at = (x, y);
             app.pointer_down(x, y, left, 1, none);
             up_next = true;
@@ -356,7 +367,8 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         let mut draw = app.frame((w, h), backing, 1.0 / 60.0, &mut |x, y, gw, gh, b| {
             r.upload_atlas(x, y, gw, gh, b)
         });
-        let shoot = seq.as_ref().is_some_and(|v| t >= v[0] && t <= v[1]) || t >= secs;
+        let in_sequence = seq.is_some_and(|[from, to]| t >= from && t <= to);
+        let shoot = in_sequence || t >= secs;
         if shoot && !draw.media.is_empty() {
             // Settled, then drawn again with no time passing, so what the cell says of its media (a shader's status, a
             // video's time) is what the settled pictures show.
@@ -367,14 +379,14 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
             renderer.media().borrow_mut().prepare(&draw.media);
         }
         let floats = floats_in_place(&mut app, &draw);
-        if seq.as_ref().is_some_and(|v| t >= v[0] && t <= v[1]) {
+        if in_sequence {
             render(&mut renderer, &draw, &floats, &tex)?;
             write_png(
-                &format!("{path}-{:05}.png", (t * 1000.0).round() as u32),
+                &format!("{path}-{:05}.png", crate::whole(f64::from((t * 1000.0).round()))),
                 &app,
                 renderer.read(&tex),
-                width as u32,
-                height as u32,
+                width,
+                height,
             )?;
             eprintln!("harness-native: seq t={t:.3} {} shift={:.2}", app.probe(), app.window_shift());
         }
@@ -392,7 +404,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     while !objc2::rc::autoreleasepool(|_| frame())? {
         std::thread::sleep(Duration::from_millis(16));
     }
-    write_png(path, &app, renderer.read(&tex), width as u32, height as u32)?;
+    write_png(path, &app, renderer.read(&tex), width, height)?;
     eprintln!("harness-native: wrote {path}");
     // As the window does when the app quits: the chats' drafts are kept for the next launch.
     app.flush_drafts();
@@ -427,7 +439,7 @@ fn floats_in_place(app: &mut App, main: &crate::draw::Draw) -> Vec<crate::draw::
 
 /// The window's draw into `tex`, then each windowed overlay's over it, in one command buffer.
 fn render(renderer: &mut Renderer, draw: &crate::draw::Draw, floats: &[crate::draw::Draw], tex: &crate::gpu::Tex) -> Result<(), String> {
-    let mut passes = Vec::with_capacity(1 + floats.len()); // alloc: a pass per picture, a shot's frame
+    let mut passes = Vec::with_capacity(3); // Main picture and up to two open overlays.
     passes.push(Pass { draw, dest: Dest::Texture(tex.clone()), over: false });
     passes.extend(floats.iter().map(|f| Pass { draw: f, dest: Dest::Texture(tex.clone()), over: true }));
     renderer.render_passes(&passes).map_err(|e| e.to_string())
@@ -443,15 +455,18 @@ fn write_pfm(path: &str, px: &[f32], w: usize, h: usize) -> Result<(), String> {
     let mut out = format!("PF\n{w} {h}\n-1.0\n").into_bytes();
     let bytes = px.len().checked_mul(3).ok_or("PFM byte count overflow")?;
     out.try_reserve_exact(bytes).map_err(|e| format!("{path}: allocating PFM: {e}"))?;
+    let mut top = 0.0f32;
     for row in px.chunks_exact(stride).rev() {
         for p in row.chunks_exact(4) {
-            for c in &p[..3] {
+            for &c in p.iter().take(3) {
                 out.extend_from_slice(&c.to_le_bytes());
+                if c.is_finite() {
+                    top = top.max(c);
+                }
             }
         }
     }
     std::fs::write(path, &out).map_err(|e| format!("{path}: {e}"))?;
-    let top = px.chunks_exact(4).flat_map(|p| p[..3].iter().copied()).filter(|v| v.is_finite()).fold(0.0f32, f32::max);
     eprintln!(
         "harness-native: wrote {path} (brightest {top:.4}, {:.3}x SDR white)",
         harness_native_render::hdr::srgb_decode_ext(top)
@@ -470,21 +485,25 @@ fn settle_media(renderer: &Renderer, draw: &crate::draw::Draw) {
 /// How long a shot waits for its Shaders and Videos to settle.
 const SETTLE: Duration = Duration::from_secs(3);
 
-fn write_png(path: &str, app: &App, mut px: Vec<u8>, w: u32, h: u32) -> Result<(), String> {
-    if px.is_empty() || (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) != Some(px.len()) {
+fn write_png(path: &str, app: &App, mut px: Vec<u8>, w: usize, h: usize) -> Result<(), String> {
+    if px.is_empty() || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(px.len()) {
         return Err(format!("{path}: expected a {w}x{h} RGBA readback, got {} bytes", px.len()));
     }
+    let w = u32::try_from(w).map_err(|e| format!("{path}: PNG width: {e}"))?;
+    let h = u32::try_from(h).map_err(|e| format!("{path}: PNG height: {e}"))?;
     // Where the scene paints nothing the window shows what is under it; offscreen there is nothing, so lay the theme's
     // ground under it.
     let g = crate::look::tone(app.world.world_ref(), "ground");
     let g = if app.dark { g.dark } else { g.light };
     let ground = [g.r, g.g, g.b];
-    for c in px.chunks_exact_mut(4) {
-        let under = 1.0 - f32::from(c[3]) / 255.0;
-        for k in 0..3 {
-            c[k] = (f32::from(c[k]) + ground[k] * 255.0 * under).round().min(255.0) as u8;
+    for pixel in px.chunks_exact_mut(4) {
+        let [r, g, b, alpha] = pixel else { return Err(format!("{path}: incomplete RGBA pixel")) };
+        let under = 1.0 - f32::from(*alpha) / 255.0;
+        for (channel, bg) in [r, g, b].into_iter().zip(ground) {
+            let blended = (f32::from(*channel) + bg * 255.0 * under).round().min(255.0);
+            *channel = u8::try_from(crate::whole(f64::from(blended))).unwrap_or(u8::MAX);
         }
-        c[3] = 255;
+        *alpha = 255;
     }
     let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);

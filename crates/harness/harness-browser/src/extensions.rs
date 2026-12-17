@@ -111,7 +111,7 @@ impl<A: Allocator, E: Show> Show for ListError<A, E> {
 
 /// `base/name`.
 fn join<A: Allocator + Clone>(base: &[u8], name: &[u8], alloc: A) -> Vec<u8, A> {
-    let mut p = Vec::with_capacity_in(base.len() + 1 + name.len(), alloc);
+    let mut p = Vec::with_capacity_in(base.len().saturating_add(1).saturating_add(name.len()).min(4096), alloc);
     p.extend_from_slice(base);
     p.push(b'/');
     p.extend_from_slice(name);
@@ -119,7 +119,7 @@ fn join<A: Allocator + Clone>(base: &[u8], name: &[u8], alloc: A) -> Vec<u8, A> 
 }
 
 fn bytes<A: Allocator>(b: &[u8], alloc: A) -> Vec<u8, A> {
-    let mut v = Vec::with_capacity_in(b.len(), alloc);
+    let mut v = Vec::with_capacity_in(b.len().min(4096), alloc);
     v.extend_from_slice(b);
     v
 }
@@ -271,7 +271,7 @@ pub fn list<A: Allocator + Clone, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A
         let key = id.clone_in(alloc.clone());
         by_id.insert(key, from_manifest(disk, id, root, &manifest, true, "unpacked", alloc.clone())?);
     }
-    let mut out = Vec::with_capacity_in(by_id.len(), alloc);
+    let mut out = Vec::with_capacity_in(by_id.len().min(1024), alloc);
     out.extend(by_id.into_iter().map(|(_, e)| e));
     Ok(out)
 }
@@ -282,7 +282,7 @@ pub fn list<A: Allocator + Clone, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A
 pub fn unpacked_id<A: Allocator>(path: &[u8], alloc: A) -> String<A> {
     let h = blaze_sha256::digest(path);
     let mut id = String::with_capacity_in(32, alloc);
-    for n in h[..16].iter().flat_map(|b| [b >> 4, b & 0xf]) {
+    for n in h.iter().take(16).flat_map(|b| [b >> 4, b & 0xf]) {
         id.push(char::from(b'a' + n));
     }
     id

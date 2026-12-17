@@ -175,22 +175,24 @@ fn host(path: &HostPath) -> &std::path::Path {
 
 /// Reads every file `src` names and its includes and themes; prints each warning to stderr.
 pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveError> {
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     let mut machine = Load::new(src, alloc);
+    let max = u64::try_from(crate::load::MAX_CONFIG_BYTES).map_err(|_| LoadError::TooManyBytes)?;
     while let Some(Need::Read(path)) = machine.next_effect()? {
         // Missing candidates are routine. Preserve Ghostty's skip semantics for
         // unreadable files, but report why an existing layer was skipped.
         // One extra byte lets the machine reject an oversized file without parsing a prefix.
         let bytes = match std::fs::File::open(host(path)).and_then(|file| {
             let mut data = std::vec::Vec::new();
-            file.take(crate::load::MAX_CONFIG_BYTES as u64 + 1).read_to_end(&mut data)?;
+            file.take(max.saturating_add(1)).read_to_end(&mut data)?;
             Ok(data)
         }) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                std::eprintln!("harness-ghostty-config: cannot read {}: {e}", host(path).display());
+                // A closed stderr must not prevent loading the remaining layers.
+                let _ = writeln!(std::io::stderr(), "harness-ghostty-config: cannot read {}: {e}", host(path).display());
                 None
             }
         };
@@ -198,7 +200,7 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
     }
     let Loaded { config, warnings } = machine.finish()?;
     for w in warnings.iter() {
-        std::eprintln!("{}", Shown(w));
+        let _ = writeln!(std::io::stderr(), "{}", Shown(w));
     }
     Ok(config)
 }
@@ -216,7 +218,7 @@ type Prints<'a> = Vec<Option<Stat<'a>>, Alloc<'a>>;
 
 fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, AllocFailure> {
     use std::os::unix::ffi::OsStrExt;
-    let mut out = Vec::try_with_capacity_in(config.watched.len(), alloc)?;
+    let mut out = Vec::try_with_capacity_in(config.watched.len().min(1024), alloc)?;
     for p in config.watched() {
         let stat = match std::fs::canonicalize(host(p)) {
             Ok(real) => match std::fs::metadata(&real).and_then(|m| Ok((m.modified()?, m.len()))) {
@@ -225,7 +227,7 @@ fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, Alloc
             },
             Err(_) => None,
         };
-        out.push(stat);
+        out.try_push(stat).map_err(|r| r.why)?;
     }
     Ok(out)
 }
@@ -471,9 +473,10 @@ mod mac {
             }
             let value = OwnedCF(v);
             let mut buf = [0u8; 5];
+            let capacity = isize::try_from(buf.len()).unwrap_or(0);
             Ok(CFGetTypeID(value.0) == CFStringGetTypeID()
                 && CFStringGetLength(value.0) == 4
-                && CFStringGetCString(value.0, buf.as_mut_ptr().cast(), buf.len() as isize, UTF8) != 0
+                && CFStringGetCString(value.0, buf.as_mut_ptr().cast(), capacity, UTF8) != 0
                 && &buf == b"Dark\0")
         }
     }

@@ -17,13 +17,14 @@ pub(crate) fn mail_of(msg: Msg, alloc: Alloc<'static>) -> Mail {
                 Answer::RunsFound => Mail::RunsFound(rows),
             }
         }
-        other => Mail::Plain(other),
+        plain @ (Msg::Link(_) | Msg::Refused(_) | Msg::RunsPageFailed { .. } | Msg::Data { .. }
+        | Msg::Exit { .. } | Msg::Detached { .. } | Msg::RunData { .. }) => Mail::Plain(plain),
     }
 }
 
 /// The link's records, copied into the inbox's heap.
 fn copied(list: &[Value<SharedAlloc<'static>>], alloc: Alloc<'static>) -> Vec<Record, Alloc<'static>> {
-    let mut out = Vec::with_capacity_in(list.len(), alloc);
+    let mut out = Vec::with_capacity_in(list.len().min(4096), alloc);
     for v in list {
         out.push(v.copy_in(alloc));
     }

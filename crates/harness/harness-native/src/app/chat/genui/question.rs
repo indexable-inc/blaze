@@ -51,7 +51,7 @@ pub(super) fn check(node: &Value) -> Option<String> {
         if !matches!(at(option, "detail"), Value::Null | Value::Text(_)) {
             return Some(format!("<Question> options[{i}].detail must be words"));
         }
-        if options[..i].iter().any(|previous| at(previous, "label") == at(option, "label")) {
+        if options.iter().take(i).any(|previous| at(previous, "label") == at(option, "label")) {
             return Some(format!("<Question> options[{i}].label {label:?} is duplicated"));
         }
     }

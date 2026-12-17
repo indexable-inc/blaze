@@ -21,7 +21,8 @@ impl App {
         let right = w.entity_from_id(self.browser.clip).try_cloned::<&Laid>().map(|c| c.x + c.w);
         let left = self.side_clip().map_or(0.0, |c| c.x + c.w);
         let room = right.or_else(|| w.try_get::<&Viewport>(|v| v.w)).map_or(f32::INFINITY, |r| r - left - t.keep);
-        (t.min, t.max.min(room).max(t.min))
+        let min = t.min.max(0.0);
+        (min, t.max.min(room).max(min))
     }
 
     /// The pane's width (points): as last dragged, else hn.WebPane's, inside the range.
@@ -40,7 +41,7 @@ impl App {
     pub(in crate::app) fn web_restore_width(&mut self) {
         let Some(v) = crate::prefs::get("web_width", self.shared).and_then(|v| v.as_f64()) else { return };
         let s = self.web();
-        self.set_web(WebState { width: v as f32, ..s });
+        self.set_web(WebState { width: crate::app::scalar(v), ..s });
     }
 
     pub(in crate::app) fn web_dragging(&self) -> bool {

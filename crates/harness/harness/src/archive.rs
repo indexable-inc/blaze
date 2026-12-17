@@ -50,7 +50,9 @@ fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result
             3 => {
                 let vals: Vec<i64> = rows.ts_ms.iter().flatten().copied().collect();
                 let defs: Vec<i16> = rows.ts_ms.iter().map(|t| i16::from(t.is_some())).collect();
-                debug_assert_eq!(defs.len(), n);
+                if defs.len() != n {
+                    bail!("archive: expected {n} timestamps, got {}", defs.len());
+                }
                 col.typed::<Int64Type>().write_batch(&vals, Some(&defs), None)?;
             }
             _ => { col.typed::<ByteArrayType>().write_batch(&rows.text, None, None)?; }
@@ -85,7 +87,7 @@ pub fn compact(root: &str) -> Result<()> {
         loop {
             buf.clear();
             let limit = harness_proto::frame::MAX_FRAME;
-            let got = (&mut r).take(limit as u64 + 1).read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            let got = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
             if got > limit {
                 bail!("{} at byte {at}: stream line exceeds {limit} bytes", path.display());
             }
@@ -93,15 +95,16 @@ pub fn compact(root: &str) -> Result<()> {
                 break;
             }
             // The last chunk starting at or before this line's first byte.
-            while ti + 1 < times.len() && times[ti + 1].0 <= at {
+            while times.get(ti + 1).is_some_and(|t| t.0 <= at) {
                 ti += 1;
             }
-            let ts = times.get(ti).filter(|t| t.0 <= at).map(|t| t.1 as i64);
-            at += got as u64;
+            let ts = times.get(ti).filter(|t| t.0 <= at).map(|t| i64::try_from(t.1)).transpose()
+                .with_context(|| format!("{} at byte {at}: invalid chunk timestamp", path.display()))?;
+            at = at.checked_add(u64::try_from(got)?).context("archive stream offset overflow")?;
             if buf.last() == Some(&b'\n') {
                 buf.pop();
             }
-            n += 1;
+            n = n.checked_add(1).context("archive line number overflow")?;
             rows.object.push(ByteArray::from(object.as_str()));
             rows.stream.push(ByteArray::from(stream.as_str()));
             rows.line_no.push(n);

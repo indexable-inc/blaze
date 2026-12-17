@@ -150,7 +150,7 @@ impl App {
         match named {
             Some(dir @ ("up" | "down")) => {
                 let rows = &open.rows;
-                open.nav.step(dir == "down", rows.len(), |i| rows[i].is_some());
+                open.nav.step(dir == "down", rows.len(), |i| rows.get(i).is_some_and(Option::is_some));
                 self.poke();
             }
             Some("return" | "enter") => {
@@ -236,7 +236,8 @@ impl App {
         let w = self.world.world_ref();
         let at = View::of(w.entity_from_id(self.ids.row_menu));
         if let Some(m) = &self.row_menu {
-            let point = Laid { x: m.at[0], y: m.at[1], w: 0.0, h: 0.0 };
+            let [x, y] = m.at;
+            let point = Laid { x, y, w: 0.0, h: 0.0 };
             if at.entity().try_cloned::<&Laid>() != Some(point) {
                 at.set(point);
             }

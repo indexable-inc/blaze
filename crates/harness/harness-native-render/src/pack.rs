@@ -111,7 +111,8 @@ pub struct PathInst {
 
 impl PathInst {
     /// The fill of the closed `rings` (each a polygon in points; the last point joins the first; whether it closed in
-    /// its path data does not matter), each ring's edges appended to `edges`. None when there is nothing to fill.
+    /// its path data does not matter), each ring's edges appended to `edges`. Returns None without changing
+    /// `edges` for an empty fill or a range exceeding the shader's exact binary32 edge offsets.
     #[must_use]
     pub fn fill(
         rings: &[crate::vector::Ring<'_>],
@@ -121,23 +122,29 @@ impl PathInst {
         edges: &mut Vec<[f32; 4]>,
     ) -> Option<Self> {
         let first = edges.len();
-        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-        for ring in rings.iter().map(|r| &r.pts[..]).filter(|r| r.len() >= 3) {
-            for (i, a) in ring.iter().enumerate() {
-                let b = ring[(i + 1) % ring.len()];
-                if *a != b {
-                    edges.push([a[0], a[1], b[0], b[1]]);
+        let [mut left, mut top] = [f32::MAX; 2];
+        let [mut right, mut bottom] = [f32::MIN; 2];
+        for ring in rings.iter().map(|r| r.pts.as_slice()).filter(|r| r.len() >= 3) {
+            for (&[x, y], &[bx, by]) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                if x != bx || y != by {
+                    if edges.len() >= 1 << 24 {
+                        edges.truncate(first);
+                        return None;
+                    }
+                    edges.push([x, y, bx, by]);
                 }
-                lo = [lo[0].min(a[0]), lo[1].min(a[1])];
-                hi = [hi[0].max(a[0]), hi[1].max(a[1])];
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x);
+                bottom = bottom.max(y);
             }
         }
         let count = edges.len() - first;
         (count > 0).then(|| Self {
-            rect: [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]],
+            rect: [left, top, right - left, bottom - top],
             col_d: ink.0,
             col_l: ink.1,
-            shape: [first as f32, count as f32, f32::from(u8::from(even_odd)), alpha],
+            shape: [crate::numeric::to_f32(first), crate::numeric::to_f32(count), f32::from(u8::from(even_odd)), alpha],
             clip: [0.0; 4],
             clipx: [0.0; 4],
         })
@@ -166,10 +173,13 @@ impl LineInst {
         });
         let piece =
             |a: [f32; 2], b: [f32; 2], before: Option<[f32; 2]>, after: Option<[f32; 2]>| {
-                let (prev, next) = (before.unwrap_or(a), after.unwrap_or(b));
+                let [px, py] = before.unwrap_or(a);
+                let [nx, ny] = after.unwrap_or(b);
+                let [ax, ay] = a;
+                let [bx, by] = b;
                 Self {
-                    seg: [a[0], a[1], b[0], b[1]],
-                    around: [prev[0], prev[1], next[0], next[1]],
+                    seg: [ax, ay, bx, by],
+                    around: [px, py, nx, ny],
                     col_d: ink.0,
                     col_l: ink.1,
                     shape: [
@@ -242,7 +252,8 @@ impl ImageInst {
     /// Bytes a texel of its texture: 8 for an HDR picture's half floats, 4 for RGBA8.
     #[must_use]
     pub fn texel_bytes(&self) -> usize {
-        if self.hdr[0] > 0.5 { 8 } else { 4 }
+        let [hdr, ..] = self.hdr;
+        if hdr > 0.5 { 8 } else { 4 }
     }
 }
 

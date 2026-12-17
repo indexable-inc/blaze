@@ -31,6 +31,62 @@ mod ios;
 mod window;
 mod world_api;
 
+/// Keep native coordinates and scene numbers within the finite drawing range.
+fn narrow(value: f64) -> f32 {
+    let limit = f64::from(f32::MAX);
+    blaze_ecs::guarded::f64_to_f32_no_cast(value.clamp(-limit, limit)).unwrap_or(0.0)
+}
+
+/// Convert counters without decimal formatting in the audio and glyph loops.
+/// Two exact 16-bit halves need just one rounding at the final addition.
+fn unsigned_f32(n: u64) -> f32 {
+    let from_word = |small: u32| {
+        let [a, b, c, d] = small.to_le_bytes();
+        f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+    };
+    if let Ok(small) = u32::try_from(n) {
+        return from_word(small);
+    }
+    // Keep 24 significant bits and round the discarded suffix to nearest, ties to even.
+    let shift = 40 - n.leading_zeros();
+    let high = n >> shift;
+    let low = n - (high << shift);
+    let half = 1_u64 << (shift - 1);
+    let rounded = high + u64::from(low > half || (low == half && high & 1 != 0));
+    let scale = f32::from_bits((127 + shift) << 23);
+    from_word(u32::try_from(rounded).unwrap_or(1 << 24)) * scale
+}
+
+fn signed_f32(n: i64) -> f32 {
+    let magnitude = unsigned_f32(n.unsigned_abs());
+    if n < 0 { -magnitude } else { magnitude }
+}
+
+/// Truncate a duration, pixel count or sample index, saturating at both ends.
+fn whole(value: f64) -> u64 {
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    if value >= 18_446_744_073_709_551_616.0 {
+        return u64::MAX;
+    }
+    // The unbiased binary64 exponent is now 0..=63. Move the implicit one
+    // to bit 63, then shift the fractional part out of the word.
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    let significand = (1 << 52) | (bits & ((1 << 52) - 1));
+    (significand << 11) >> (63 - exponent)
+}
+
+fn pixel(value: f64) -> i32 {
+    match i32::try_from(whole(value.abs())) {
+        Ok(n) if value < 0.0 => -n,
+        Ok(n) => n,
+        Err(_) if value < 0.0 => i32::MIN,
+        Err(_) => i32::MAX,
+    }
+}
+
 /// What `main` (src/main.rs) was granted and read, handed to the app whole: the heap its long-lived state is made in and
 /// every environment variable it reads. The app keeps both ([`app::App::alloc`], `App::config`).
 pub struct Grants {

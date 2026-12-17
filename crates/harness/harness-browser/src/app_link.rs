@@ -276,7 +276,8 @@ fn handle(up: AppUp<Al>, m: Msg<&[u8]>, alloc: Al) -> Result<(), LinkError> {
 }
 
 fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), LinkError> {
-    let me = MouseEvent { x: ev.x.round() as i32, y: ev.y.round() as i32, modifiers: ev.mods };
+    let point = |v: f32| host::cef_coordinate(f64::from(v.round()));
+    let me = MouseEvent { x: point(ev.x), y: point(ev.y), modifiers: ev.mods };
     let button = || match ev.button {
         0 => Ok(MouseButtonType::LEFT),
         1 => Ok(MouseButtonType::MIDDLE),
@@ -289,7 +290,7 @@ fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), LinkError> {
         PointerKind::Down => bh.send_mouse_click_event(Some(&me), button()?, 0, i32::from(ev.clicks.max(1))),
         PointerKind::Up => bh.send_mouse_click_event(Some(&me), button()?, 1, i32::from(ev.clicks.max(1))),
         // CEF's wheel deltas are positive up and left; the app's are positive as the page scrolls (down, right).
-        PointerKind::Wheel => bh.send_mouse_wheel_event(Some(&me), (ev.dx.round() as i32).saturating_neg(), (ev.dy.round() as i32).saturating_neg()),
+        PointerKind::Wheel => bh.send_mouse_wheel_event(Some(&me), point(ev.dx).saturating_neg(), point(ev.dy).saturating_neg()),
     }
     Ok(())
 }
@@ -303,8 +304,8 @@ fn range(r: Option<[u32; 2]>) -> Range {
 
 fn ime(bh: &BrowserHost, ev: Ime<Al>) {
     match ev {
-        Ime::Set { text, sel, replace } => {
-            let len = text.as_str().encode_utf16().count() as u32;
+        Ime::Set { text, sel: [from, to], replace } => {
+            let len = u32::try_from(text.as_str().encode_utf16().count()).unwrap_or(u32::MAX);
             let underline = CompositionUnderline {
                 range: Range { from: 0, to: len },
                 color: 0xFF00_0000,
@@ -313,7 +314,7 @@ fn ime(bh: &BrowserHost, ev: Ime<Al>) {
                 style: CompositionUnderlineStyle::SOLID,
                 ..Default::default()
             };
-            bh.ime_set_composition(Some(&CefString::from(text.as_str())), Some(&[underline]), Some(&range(replace)), Some(&Range { from: sel[0], to: sel[1] }));
+            bh.ime_set_composition(Some(&CefString::from(text.as_str())), Some(&[underline]), Some(&range(replace)), Some(&Range { from, to }));
         }
         Ime::Commit { text, replace } => bh.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&range(replace)), 0),
         Ime::Finish => bh.ime_finish_composing_text(0),

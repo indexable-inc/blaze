@@ -162,7 +162,7 @@ impl TreeFold {
         for (i, r) in self.prev.iter().enumerate() {
             if let Some(l) = self.leaving.get(&r.0) {
                 let after =
-                    self.prev[..i].iter().rev().find_map(|p| out.iter().position(|o| o.0 == p.0));
+                    self.prev.iter().take(i).rev().find_map(|p| out.iter().position(|o| o.0 == p.0));
                 let at = after.map_or(0, |a| a + 1);
                 if !out.iter().any(|o| o.0 == l.0) {
                     out.insert(at, l.clone());

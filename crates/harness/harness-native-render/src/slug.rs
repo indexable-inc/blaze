@@ -10,6 +10,7 @@
 //! axis; there one count from the curve count) and in how a point is narrowed to `f32`. Their one home is to be a
 //! small slug crate both call.
 use blaze_own::{Alloc, Vec};
+use crate::numeric::{to_f32, to_f64, to_usize};
 
 /// Largest distance, in ems, a cubic's quadratic replacements may stray from it at the same parameter.
 pub const TOLERANCE: f64 = 1.0 / 1024.0;
@@ -37,47 +38,48 @@ impl Quad {
     /// The control points' least and greatest coordinate on `axis` (0 x, 1 y): the curve lies between them.
     #[must_use]
     pub fn span(&self, axis: usize) -> (f32, f32) {
-        let [a, b, c] = self.0.map(|p| p[axis]);
+        let [a, b, c] = self.0.map(|p| p.get(axis).copied().unwrap_or(0.0));
         (a.min(b).min(c), a.max(b).max(c))
     }
 
     /// Every control point has the same coordinate on `axis`: a line along the other axis.
     #[must_use]
     pub fn flat(&self, axis: usize) -> bool {
-        self.0[0][axis] == self.0[1][axis] && self.0[1][axis] == self.0[2][axis]
+        let [a, b, c] = self.0.map(|p| p.get(axis).copied());
+        a == b && b == c
     }
 
     #[must_use]
     pub fn at(&self, t: f32) -> [f32; 2] {
         let s = 1.0 - t;
-        let [a, b, c] = self.0;
-        [0, 1].map(|i| s * s * a[i] + 2.0 * s * t * b[i] + t * t * c[i])
+        let [[ax, ay], [bx, by], [cx, cy]] = self.0;
+        [(ax, bx, cx), (ay, by, cy)].map(|(a, b, c)| s * s * a + 2.0 * s * t * b + t * t * c)
     }
 
     /// The curve's own bounds (x0, y0, x1, y1): the extremes inside the span, not the control polygon's.
     #[must_use]
     pub fn bounds(&self) -> [f32; 4] {
-        let mut out = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        for axis in 0..2 {
-            let [a, b, c] = self.0.map(|p| p[axis]);
+        let [[ax, ay], [bx, by], [cx, cy]] = self.0;
+        let [(x0, x1), (y0, y1)] = [(ax, bx, cx), (ay, by, cy)].map(|(a, b, c)| {
             let (mut lo, mut hi) = (a.min(c), a.max(c));
             let denom = a - 2.0 * b + c;
             if denom != 0.0 {
                 let t = (a - b) / denom;
                 if t > 0.0 && t < 1.0 {
-                    let v = self.at(t)[axis];
+                    let s = 1.0 - t;
+                    let v = s * s * a + 2.0 * s * t * b + t * t * c;
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
             }
-            out[axis] = lo;
-            out[axis + 2] = hi;
-        }
-        out
+            (lo, hi)
+        });
+        [x0, y0, x1, y1]
     }
 
     fn is_point(&self) -> bool {
-        self.0[0] == self.0[1] && self.0[1] == self.0[2]
+        let [a, b, c] = self.0;
+        a == b && b == c
     }
 
     fn reversed(&self) -> Self {
@@ -90,14 +92,14 @@ impl Quad {
 /// Exact: a quadratic's part of the line integral is (2/3)(p1×p2 + p2×p3) + (1/3) p1×p3.
 #[must_use]
 pub fn signed_area(contour: &[Quad]) -> f64 {
-    let cross = |a: [f32; 2], b: [f32; 2]| {
-        f64::from(a[0]) * f64::from(b[1]) - f64::from(a[1]) * f64::from(b[0])
+    let cross = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| {
+        f64::from(ax) * f64::from(by) - f64::from(ay) * f64::from(bx)
     };
     contour
         .iter()
         .map(|q| {
-            (2.0 / 3.0) * (cross(q.0[0], q.0[1]) + cross(q.0[1], q.0[2]))
-                + cross(q.0[0], q.0[2]) / 3.0
+            let [a, b, c] = q.0;
+            (2.0 / 3.0) * (cross(a, b) + cross(b, c)) + cross(a, c) / 3.0
         })
         .sum::<f64>()
         * 0.5
@@ -109,27 +111,29 @@ pub fn signed_area(contour: &[Quad]) -> f64 {
 /// One quadratic with control point (3(c1 + c2) - (c0 + c3)) / 4 stays within sqrt(3)/36 |c3 - 3 c2 + 3 c1 - c0| of
 /// the cubic (the cubic's t³ term); cutting the parameter range into n equal pieces divides that by n³.
 pub fn cubic_quads(c: [[f64; 2]; 4], tol: f64, mut each: impl FnMut([[f64; 2]; 3])) {
-    let d = [0, 1].map(|i| c[3][i] - 3.0 * c[2][i] + 3.0 * c[1][i] - c[0][i]);
-    let err = 3f64.sqrt() / 36.0 * d[0].hypot(d[1]);
-    let n = ((err / tol).cbrt().ceil() as usize).clamp(1, MAX_CUBIC_PIECES);
+    let [[ax, ay], [bx, by], [cx, cy], [dx, dy]] = c;
+    let [dx, dy] = [(ax, bx, cx, dx), (ay, by, cy, dy)].map(|(a, b, c, d)| d - 3.0 * c + 3.0 * b - a);
+    let err = 3f64.sqrt() / 36.0 * dx.hypot(dy);
+    let n = to_usize((err / tol).cbrt().ceil()).clamp(1, MAX_CUBIC_PIECES);
     // De Casteljau: the cubic cut at `t` into its two halves.
-    let split = |c: [[f64; 2]; 4], t: f64| {
-        let lerp = |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        let (ab, bc, cd) = (lerp(c[0], c[1]), lerp(c[1], c[2]), lerp(c[2], c[3]));
+    let split = |[a, b, c, d]: [[f64; 2]; 4], t: f64| {
+        let lerp = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| [ax + (bx - ax) * t, ay + (by - ay) * t];
+        let (ab, bc, cd) = (lerp(a, b), lerp(b, c), lerp(c, d));
         let (abc, bcd) = (lerp(ab, bc), lerp(bc, cd));
         let mid = lerp(abc, bcd);
-        ([c[0], ab, abc, mid], [mid, bcd, cd, c[3]])
+        ([a, ab, abc, mid], [mid, bcd, cd, d])
     };
     // Each cut computed twice differs in the last bit: the next piece starts exactly where the last ended.
     let mut last_end: Option<[f64; 2]> = None;
     for i in 0..n {
-        let (t0, t1) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+        let (t0, t1) = (to_f64(i) / to_f64(n), to_f64(i + 1) / to_f64(n));
         let rest = if i == 0 { c } else { split(c, t0).1 };
         let piece = if i + 1 == n { rest } else { split(rest, (t1 - t0) / (1.0 - t0)).0 };
-        let q = [0, 1].map(|k| (3.0 * (piece[1][k] + piece[2][k]) - (piece[0][k] + piece[3][k])) * 0.25);
-        let start = last_end.unwrap_or(piece[0]);
-        last_end = Some(piece[3]);
-        each([start, q, piece[3]]);
+        let [[ax, ay], [bx, by], [cx, cy], [dx, dy]] = piece;
+        let q = [(ax, bx, cx, dx), (ay, by, cy, dy)].map(|(a, b, c, d)| (3.0 * (b + c) - (a + d)) * 0.25);
+        let start = last_end.unwrap_or([ax, ay]);
+        last_end = Some([dx, dy]);
+        each([start, q, [dx, dy]]);
     }
 }
 
@@ -144,7 +148,7 @@ pub struct PathBuilder<'a> {
 }
 
 fn narrow(p: [f64; 2]) -> [f32; 2] {
-    [p[0] as f32, p[1] as f32]
+    p.map(to_f32)
 }
 
 impl<'a> PathBuilder<'a> {
@@ -221,8 +225,9 @@ impl<'a> Outline<'a> {
         let bbox = curves
             .iter()
             .map(Quad::bounds)
-            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
-        (bbox[2] > bbox[0] && bbox[3] > bbox[1]).then_some(Self { curves, bbox })
+            .reduce(|[x0, y0, x1, y1], [u0, v0, u1, v1]| [x0.min(u0), y0.min(v0), x1.max(u1), y1.max(v1)])?;
+        let [x0, y0, x1, y1] = bbox;
+        (x1 > x0 && y1 > y0).then_some(Self { curves, bbox })
     }
 }
 
@@ -240,27 +245,25 @@ pub struct Packed {
 /// The curves (by index) whose span on `axis` meets each of `n` equal bands over `lo..hi`, a band's list sorted by the
 /// curves' greatest coordinate on the other axis, descending. A curve flat on `axis` (parallel to the ray) is in none.
 fn assign<'s>(curves: &[Quad], axis: usize, n: usize, lo: f32, hi: f32, scratch: Alloc<'s>) -> Vec<Vec<u32, Alloc<'s>>, Alloc<'s>> {
-    let thick = (hi - lo) / n as f32;
+    let thick = (hi - lo) / to_f32(n);
     let other = 1 - axis;
     let mut bands = Vec::with_capacity_in(n, scratch);
     bands.resize_with(n, || Vec::new_in(scratch));
-    for (k, q) in curves.iter().enumerate().filter(|(_, q)| !q.flat(axis)) {
+    for (k, q) in (0u32..).zip(curves.iter()).filter(|(_, q)| !q.flat(axis)) {
         let (cl, ch) = q.span(axis);
         for (b, list) in bands.iter_mut().enumerate() {
-            let (bl, bh) = (lo + thick * b as f32, lo + thick * (b + 1) as f32);
+            let (bl, bh) = (lo + thick * to_f32(b), lo + thick * to_f32(b + 1));
             if ch >= bl - BAND_EPS && cl <= bh + BAND_EPS {
-                list.push(k as u32);
+                list.push(k);
             }
         }
     }
+    let extent = |index: u32| match usize::try_from(index) {
+        Ok(i) => curves.get(i).map_or(f32::NEG_INFINITY, |q| q.span(other).1),
+        Err(_) => f32::NEG_INFINITY,
+    };
     for list in bands.iter_mut() {
-        list.sort_by(|&a, &b| {
-            curves[b as usize]
-                .span(other)
-                .1
-                .total_cmp(&curves[a as usize].span(other).1)
-                .then(a.cmp(&b))
-        });
+        list.sort_by(|&a, &b| extent(b).total_cmp(&extent(a)).then(a.cmp(&b)));
     }
     bands
 }
@@ -279,30 +282,48 @@ fn bands_along<'s>(curves: &[Quad], axis: usize, lo: f32, hi: f32, scratch: Allo
 }
 
 /// `o` appended to the curve buffer `curves` and the band buffer `bands` (its band lists' curve indices count from the
-/// curve buffer's start); the band lists are worked out in `scratch`.
+/// curve buffer's start); the band lists are worked out in `scratch`. If either buffer would exceed the
+/// shader's 32-bit address space, leave both untouched and return empty bounds.
 pub fn pack_into(o: &Outline<'_>, curves: &mut Vec<[f32; 4], Alloc<'_>>, bands: &mut Vec<u32, Alloc<'_>>, scratch: Alloc<'_>) -> Packed {
     let [x0, y0, x1, y1] = o.bbox;
-    let curve_base = curves.len() as u32;
-    let band_base = bands.len();
+    let empty = Packed { bbox: [0.0; 4], band: [0.0; 4], gdata: [0; 4] };
+    let (Ok(curve_base), Ok(count), Ok(band_base)) =
+        (u32::try_from(curves.len()), u32::try_from(o.curves.len()), u32::try_from(bands.len()))
+    else { return empty };
+    if count > (u32::MAX - curve_base) / CURVE_SLOTS {
+        return empty;
+    }
     let horizontal = bands_along(&o.curves, 1, y0, y1, scratch);
     let vertical = bands_along(&o.curves, 0, x0, x1, scratch);
-    let (nh, nv) = (horizontal.len(), vertical.len());
-    for q in o.curves.iter() {
-        let [a, b, c] = q.0;
-        curves.push([a[0], a[1], b[0], b[1]]);
-        curves.push([c[0], c[1], 0.0, 0.0]);
+    let (Ok(nh), Ok(nv)) = (u32::try_from(horizontal.len()), u32::try_from(vertical.len())) else { return empty };
+    let lists = horizontal.iter().chain(vertical.iter());
+    // Emit the complete header before the indices, rolling back on an unrepresentable offset.
+    let start = bands.len();
+    let mut at = BAND_HEADER * (nh + nv);
+    for list in lists.clone() {
+        let Ok(len) = u32::try_from(list.len()) else {
+            bands.truncate(start);
+            return empty;
+        };
+        if at > u32::MAX - band_base || len > u32::MAX - band_base - at {
+            bands.truncate(start);
+            return empty;
+        }
+        bands.extend_from_slice(&[len, at]);
+        at += len;
     }
-    bands.resize(band_base + BAND_HEADER as usize * (nh + nv), 0);
-    for (i, list) in horizontal.iter().chain(vertical.iter()).enumerate() {
-        let at = (bands.len() - band_base) as u32;
-        bands[band_base + BAND_HEADER as usize * i] = list.len() as u32;
-        bands[band_base + BAND_HEADER as usize * i + 1] = at;
+    for q in o.curves.iter() {
+        let [[ax, ay], [bx, by], [cx, cy]] = q.0;
+        curves.push([ax, ay, bx, by]);
+        curves.push([cx, cy, 0.0, 0.0]);
+    }
+    for list in lists {
         bands.extend(list.iter().map(|&k| curve_base + CURVE_SLOTS * k));
     }
-    let (sx, sy) = (nv as f32 / (x1 - x0), nh as f32 / (y1 - y0));
+    let (sx, sy) = (to_f32(nv) / (x1 - x0), to_f32(nh) / (y1 - y0));
     Packed {
         bbox: o.bbox,
         band: [sx, sy, -x0 * sx, -y0 * sy],
-        gdata: [band_base as u32, nv as u32 - 1, nh as u32 - 1, 0],
+        gdata: [band_base, nv - 1, nh - 1, 0],
     }
 }

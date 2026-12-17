@@ -37,7 +37,7 @@ fn failed(doing: &'static str, p: &[u8], error: std::io::Error) -> DiskError {
 }
 
 fn copy<A: Allocator>(b: &[u8], alloc: A) -> Vec<u8, A> {
-    let mut v = Vec::with_capacity_in(b.len(), alloc);
+    let mut v = Vec::with_capacity_in(b.len().min(64 * 1024), alloc);
     v.extend_from_slice(b);
     v
 }

@@ -98,7 +98,7 @@ impl Highlighter {
             }
         };
         // UTF-16 index of each byte offset, for the layout's glyph indices.
-        let mut u16_at = Vec::with_capacity(text.len() + 1);
+        let mut u16_at = Vec::with_capacity(text.len().min(64 * 1024) + 1);
         let mut u = 0usize;
         for ch in text.chars() {
             for _ in 0..ch.len_utf8() {
@@ -120,7 +120,10 @@ impl Highlighter {
                 }
                 HighlightEvent::Source { start, end } => {
                     if let Some(&name) = stack.last() {
-                        out.push(Span { start: u16_at[start], end: u16_at[end], name });
+                        let (Some(&start), Some(&end)) = (u16_at.get(start), u16_at.get(end)) else {
+                            return Err(format!("Highlight {file:?}: source span {start}..{end} outside text"));
+                        };
+                        out.push(Span { start, end, name });
                     }
                 }
             }

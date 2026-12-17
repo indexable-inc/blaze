@@ -292,17 +292,50 @@ fn problem<'a>(at: &str, why: Why, alloc: Alloc<'a>) -> Problem<'a> {
     Problem { at: String::from_str_in(at, alloc), why }
 }
 
+// Each 32-bit half is exact. Only the addition rounds to binary64.
+pub(crate) fn unsigned_float(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+        + f64::from(u32::from_le_bytes([a, b, c, d]))
+}
+
+pub(crate) fn signed_float(value: i64) -> f64 {
+    let magnitude = unsigned_float(value.unsigned_abs());
+    if value < 0 { -magnitude } else { magnitude }
+}
+
+/// Truncate a finite number with magnitude below 2^64. Preserve the sign in
+/// i128 until the destination width and signedness are known.
+pub(crate) fn truncated_integer(value: f64) -> Option<i128> {
+    if !value.is_finite() || value.abs() >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    if value.abs() < 1.0 {
+        return Some(0);
+    }
+    let bits = value.abs().to_bits();
+    let exponent = (bits >> 52) - 1023;
+    let significand = i128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+    let magnitude = (significand << exponent) >> 52;
+    Some(if value.is_sign_negative() { -magnitude } else { magnitude })
+}
+
+// A signed discriminant and its unsigned storage share the same low bits.
+pub(crate) fn tag_bits<T: TryFrom<i64>>(value: i64, mask: i64) -> Result<T, T::Error> {
+    T::try_from(value & mask)
+}
+
 fn read_num(kind: Prim, b: &[u8]) -> Option<f64> {
     Some(match kind {
         Prim::Bool => f64::from(u8::from(*b.first()? != 0)),
         Prim::U8 => f64::from(*b.first()?),
         Prim::U16 => f64::from(u16::from_ne_bytes(b.get(..2)?.try_into().ok()?)),
         Prim::U32 => f64::from(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
-        Prim::U64 => u64::from_ne_bytes(b.get(..8)?.try_into().ok()?) as f64,
-        Prim::I8 => f64::from(*b.first()? as i8),
+        Prim::U64 => unsigned_float(u64::from_ne_bytes(b.get(..8)?.try_into().ok()?)),
+        Prim::I8 => f64::from(i8::from_ne_bytes([*b.first()?])),
         Prim::I16 => f64::from(i16::from_ne_bytes(b.get(..2)?.try_into().ok()?)),
         Prim::I32 => f64::from(i32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
-        Prim::I64 => i64::from_ne_bytes(b.get(..8)?.try_into().ok()?) as f64,
+        Prim::I64 => signed_float(i64::from_ne_bytes(b.get(..8)?.try_into().ok()?)),
         Prim::F32 => f64::from(f32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
         Prim::F64 => f64::from_ne_bytes(b.get(..8)?.try_into().ok()?),
         Prim::Ptr | Prim::Str => return None,
@@ -331,27 +364,32 @@ fn write_num(kind: Prim, v: f64, exact: Option<i128>, out: &mut [u8]) -> bool {
     if out.len() != width {
         return false;
     }
-    let int = |lo: f64, hi: f64| v.fract() == 0.0 && v >= lo && v <= hi;
+    macro_rules! integer {
+        ($ty:ty) => {{
+            let Some(n) = exact.or_else(|| truncated_integer(v)) else { return false };
+            let Ok(n) = <$ty>::try_from(n) else { return false };
+            if v.fract() != 0.0 {
+                return false;
+            }
+            out.copy_from_slice(&n.to_ne_bytes());
+        }};
+    }
     match kind {
-        Prim::U8 if int(0.0, 255.0) => out[0] = v as u8,
-        Prim::U16 if int(0.0, 65535.0) => out[..2].copy_from_slice(&(v as u16).to_ne_bytes()),
-        Prim::U32 if int(0.0, 4_294_967_295.0) => out[..4].copy_from_slice(&(v as u32).to_ne_bytes()),
-        Prim::U64 if v.fract() == 0.0 => {
-            let Ok(n) = u64::try_from(exact.unwrap_or(v as i128)) else { return false };
+        Prim::U8 => integer!(u8),
+        Prim::U16 => integer!(u16),
+        Prim::U32 => integer!(u32),
+        Prim::U64 => integer!(u64),
+        Prim::I8 => integer!(i8),
+        Prim::I16 => integer!(i16),
+        Prim::I32 => integer!(i32),
+        Prim::I64 => integer!(i64),
+        Prim::F32 => {
+            let Some(n) = blaze_ecs::guarded::f64_to_f32_no_cast(v) else { return false };
             out.copy_from_slice(&n.to_ne_bytes());
         }
-        Prim::I8 if int(-128.0, 127.0) => out[0] = (v as i8) as u8,
-        Prim::I16 if int(-32768.0, 32767.0) => out[..2].copy_from_slice(&(v as i16).to_ne_bytes()),
-        Prim::I32 if int(-2_147_483_648.0, 2_147_483_647.0) => out[..4].copy_from_slice(&(v as i32).to_ne_bytes()),
-        Prim::I64 if v.fract() == 0.0 => {
-            let Ok(n) = i64::try_from(exact.unwrap_or(v as i128)) else { return false };
-            out.copy_from_slice(&n.to_ne_bytes());
-        }
-        Prim::F32 => out[..4].copy_from_slice(&(v as f32).to_ne_bytes()),
-        Prim::F64 => out[..8].copy_from_slice(&v.to_ne_bytes()),
-        Prim::Bool => out[0] = u8::from(v != 0.0),
-        Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64
-        | Prim::Ptr | Prim::Str => return false,
+        Prim::F64 => out.copy_from_slice(&v.to_ne_bytes()),
+        Prim::Bool => out.copy_from_slice(&[u8::from(v != 0.0)]),
+        Prim::Ptr | Prim::Str => return false,
     }
     true
 }
@@ -382,7 +420,10 @@ fn convert_value<'a>(
 ) -> Result<(), Problem<'a>> {
     let (old, new) = layouts;
     if old.size() == new.size() && old.hash() == new.hash() {
-        nb.copy_from_slice(&ob[..old.size()]);
+        if ob.len() != nb.len() {
+            return Err(problem(path, Why::Unreadable, alloc));
+        }
+        nb.copy_from_slice(ob);
         return Ok(());
     }
     if let (Some(a), Some(b)) = (prim_kind(old), prim_kind(new)) {
@@ -431,7 +472,7 @@ fn convert_value<'a>(
         let unreadable = || problem(path, Why::UnreadableTag, alloc);
         let (value, mask) = match ob.len() {
             0 if oc.len() == 1 => (0, 0),
-            1 => (i64::from(ob[0]), i64::from(u8::MAX)),
+            1 => (i64::from(*ob.first().ok_or_else(unreadable)?), i64::from(u8::MAX)),
             2 => (i64::from(u16::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?)), i64::from(u16::MAX)),
             4 => (i64::from(u32::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?)), i64::from(u32::MAX)),
             8 => (i64::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?), -1),
@@ -442,9 +483,9 @@ fn convert_value<'a>(
         let to = nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(path, Why::ChoiceGone { choice: name }, alloc))?;
         match nb.len() {
             0 if nc.len() == 1 => {}
-            1 => nb[0] = to.1 as u8,
-            2 => nb.copy_from_slice(&(to.1 as u16).to_ne_bytes()),
-            4 => nb.copy_from_slice(&(to.1 as u32).to_ne_bytes()),
+            1 => nb.copy_from_slice(&tag_bits::<u8>(to.1, i64::from(u8::MAX)).map_err(|_| unreadable())?.to_ne_bytes()),
+            2 => nb.copy_from_slice(&tag_bits::<u16>(to.1, i64::from(u16::MAX)).map_err(|_| unreadable())?.to_ne_bytes()),
+            4 => nb.copy_from_slice(&tag_bits::<u32>(to.1, i64::from(u32::MAX)).map_err(|_| unreadable())?.to_ne_bytes()),
             8 => nb.copy_from_slice(&to.1.to_ne_bytes()),
             _ => return Err(unreadable()),
         }
@@ -526,7 +567,7 @@ impl NewValue<'_> {
         }
         let mismatch = StepError::Type { field: name };
         let kind = prim_kind(f.ty).ok_or(mismatch)?;
-        let value = &v as &dyn core::any::Any;
+        let value: &dyn core::any::Any = &v;
         let mut store = |src: &[u8]| {
             let bytes = f.offset.checked_add(src.len())
                 .filter(|&end| end <= self.recipe.size())
@@ -560,15 +601,15 @@ pub fn convert<'a>(
     bytes: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<(Vec<u8, Alloc<'a>>, Report<'a>), Problem<'a>> {
-    if bytes.len() < old.size() {
+    let Some(source) = bytes.get(..old.size()) else {
         return Err(problem("", Why::Short { bytes: bytes.len(), layout: old.size() }, alloc));
-    }
-    if default.len() < new.size() {
+    };
+    let Some(initial) = default.get(..new.size()) else {
         return Err(problem("", Why::Short { bytes: default.len(), layout: new.size() }, alloc));
-    }
-    let mut out = Vec::from_slice_in(&default[..new.size()], alloc);
+    };
+    let mut out = Vec::from_slice_in(initial, alloc);
     let mut report = Report::new_in(alloc);
-    convert_value("", (old, new), &bytes[..old.size()], &mut out, renames, &mut report, alloc)?;
+    convert_value("", (old, new), source, &mut out, renames, &mut report, alloc)?;
     for s in steps {
         (s.step)(&OldValue { recipe: old, bytes }, &mut NewValue { recipe: new, bytes: &mut out })
             .map_err(|error| problem("", Why::Step { component: s.component, from: s.from, to: s.to, error }, alloc))?;
@@ -593,7 +634,7 @@ pub fn convert_all<'a, E: Copy>(
     instances: &[(E, &[u8])],
     alloc: Alloc<'a>,
 ) -> Result<(Vec<Converted<'a, E>, Alloc<'a>>, Report<'a>), InstanceProblem<'a>> {
-    let mut out = Vec::with_capacity_in(instances.len(), alloc);
+    let mut out = Vec::with_capacity_in(instances.len().min(4096), alloc);
     let mut report = Report::new_in(alloc);
     for (i, (e, bytes)) in instances.iter().enumerate() {
         let (b, r) = convert(old, new, renames, steps, default, bytes, alloc).map_err(|problem| InstanceProblem { instance: i, problem })?;
@@ -726,8 +767,9 @@ pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'
     }
     lines.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for pair in lines.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(LockError { key: pair[0].0 });
+        let [first, second] = pair else { break };
+        if first.0 == second.0 {
+            return Err(LockError { key: first.0 });
         }
     }
     let mut steps = Vec::new_in(alloc);
@@ -748,6 +790,23 @@ pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_conversions_preserve_wide_values_and_refuse_overflow() {
+        assert_eq!(truncated_integer(-1.75), Some(-1));
+        assert_eq!(truncated_integer(-0.75), Some(0));
+        assert_eq!(truncated_integer(f64::NAN), None);
+        assert_eq!(truncated_integer(f64::INFINITY), None);
+        let mut out = [0; 8];
+        let rounded = unsigned_float(u64::MAX);
+        assert!(!write_num(Prim::U64, rounded, None, &mut out));
+        assert!(write_num(Prim::U64, rounded, Some(i128::from(u64::MAX)), &mut out));
+        assert_eq!(u64::from_ne_bytes(out), u64::MAX);
+        assert!(write_num(Prim::I64, -9_223_372_036_854_775_808.0, None, &mut out));
+        assert_eq!(i64::from_ne_bytes(out), i64::MIN);
+        assert!(!write_num(Prim::I64, 1.5, None, &mut out));
+        assert!(!write_num(Prim::F32, f64::MAX, None, &mut [0; 4]));
+    }
 
     static F32: Recipe = Recipe::Prim { name: "f32", kind: Prim::F32, size: 4, align: 4 };
     static F64: Recipe = Recipe::Prim { name: "f64", kind: Prim::F64, size: 8, align: 8 };

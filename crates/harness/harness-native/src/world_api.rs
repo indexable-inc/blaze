@@ -65,20 +65,21 @@ pub enum Call {
 
 impl Call {
     /// Every `op`, in declaration order.
-    const OPS: &'static [&'static str] = &["emotion", "query", "get", "set", "token", "script", "schema", "saved", "forget"];
+    const OPS: [&'static str; 9] = ["emotion", "query", "get", "set", "token", "script", "schema", "saved", "forget"];
 
     fn op(&self) -> &'static str {
-        Self::OPS[match self {
-            Self::Emotion { .. } => 0,
-            Self::Query { .. } => 1,
-            Self::Get { .. } => 2,
-            Self::Set { .. } => 3,
-            Self::Token { .. } => 4,
-            Self::Script { .. } => 5,
-            Self::Schema { .. } => 6,
-            Self::Saved => 7,
-            Self::Forget { .. } => 8,
-        }]
+        let [emotion, query, get, set, token, script, schema, saved, forget] = Self::OPS;
+        match self {
+            Self::Emotion { .. } => emotion,
+            Self::Query { .. } => query,
+            Self::Get { .. } => get,
+            Self::Set { .. } => set,
+            Self::Token { .. } => token,
+            Self::Script { .. } => script,
+            Self::Schema { .. } => schema,
+            Self::Saved => saved,
+            Self::Forget { .. } => forget,
+        }
     }
 }
 
@@ -99,7 +100,10 @@ fn sorted(v: &Value, a: H) -> Value {
     }
     match build.finish() {
         Some(v) => v,
-        None => unreachable!("a walk closes everything it opens"),
+        None => {
+            eprintln!("harness-native: could not sort journal value, preserving its original key order");
+            v.copy_in(a)
+        }
     }
 }
 
@@ -142,7 +146,7 @@ impl ToValue<H> for Call {
 
 impl FromValue<H> for Call {
     fn from_value(c: &Cursor<'_, '_, H>) -> Result<Call, ShapeError<H>> {
-        let op = c.field("op")?.one_of(Self::OPS)?;
+        let op = c.field("op")?.one_of(&Self::OPS)?;
         // A `#[serde(default)]` field: missing or null is its default.
         let save = |f: &blaze_data::Fields<'_, '_, '_, H>| f.take_opt::<bool>("save").map(Option::unwrap_or_default);
         // The keys not taken (the tag, a newer kernel's field) are skipped, as serde's derive skipped them.
@@ -161,7 +165,8 @@ impl FromValue<H> for Call {
                 5 => Self::Script { code: f.take("code")?, save: save(f)? },
                 6 => Self::Schema { component: f.take_opt("component")? },
                 7 => Self::Saved,
-                _ => Self::Forget { index: f.take_opt("index")? },
+                8 => Self::Forget { index: f.take_opt("index")? },
+                _ => return Err(c.invalid("world operation", &op)),
             })
         })?;
         Ok(call)
@@ -329,7 +334,7 @@ pub fn journal(a: H) -> Result<Vec<Kept>, String> {
 /// The journal as the list `saved` answers and the file holds.
 #[must_use]
 pub fn journal_value(edits: &[Kept], a: H) -> Value {
-    let mut list = proto::List::with_capacity_in(edits.len(), a);
+    let mut list = proto::List::with_capacity_in(edits.len().min(4096), a);
     for e in edits {
         list.push(e.value(a));
     }

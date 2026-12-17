@@ -169,7 +169,7 @@ impl<'a> FirstLine<'a> {
     /// The text as it is shown, in `alloc`.
     #[must_use]
     pub fn text_in(self) -> CapString using alloc: Alloc<'_> {
-        let mut text = CapString::with_capacity(self.line.len() + if self.more { " …".len() } else { 0 });
+        let mut text = CapString::new();
         text.push_str(self.line);
         if self.more {
             text.push_str(" …");

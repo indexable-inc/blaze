@@ -61,7 +61,9 @@ impl Colors {
             "palette" => {
                 if let Some((i, c)) = value.split_once('=') {
                     if let Ok(i) = i.trim().parse::<u8>() {
-                        self.palette[usize::from(i)] = parse_rgb(c);
+                        if let Some(slot) = self.palette.get_mut(usize::from(i)) {
+                            *slot = parse_rgb(c);
+                        }
                     }
                 }
                 return true;
@@ -91,13 +93,13 @@ pub struct Theme {
 #[must_use]
 pub fn xterm_256(i: u8) -> Rgb {
     match i {
-        0..=15 => BUILTIN_ANSI[usize::from(i)],
+        0..=15 => BUILTIN_ANSI.get(usize::from(i)).copied().unwrap_or(BUILTIN_FG),
         16..=231 => {
             let i = i - 16;
             let step = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
             [step(i / 36), step((i / 6) % 6), step(i % 6)]
         }
-        _ => {
+        232..=255 => {
             let v = 8 + 10 * (i - 232);
             [v, v, v]
         }
@@ -130,10 +132,14 @@ pub const BUILTIN_ANSI: [Rgb; 16] = [
 /// The built-in theme as a [`Theme`].
 #[must_use]
 pub fn builtin() -> Theme {
+    let mut palette = [[0; 3]; 256];
+    for (slot, i) in palette.iter_mut().zip(0..=u8::MAX) {
+        *slot = xterm_256(i);
+    }
     Theme {
         fg: BUILTIN_FG,
         bg: BUILTIN_BG,
-        palette: core::array::from_fn(|i| xterm_256(i as u8)),
+        palette,
         cursor: None,
         cursor_text: None,
         selection_bg: None,
@@ -279,11 +285,16 @@ impl<'a> Config<'a> {
     #[must_use]
     pub fn theme(&self, dark: bool) -> Theme {
         let c = self.colors(dark);
-        let b = builtin();
+        let mut b = builtin();
+        for (slot, color) in b.palette.iter_mut().zip(c.palette) {
+            if let Some(rgb) = color {
+                *slot = rgb;
+            }
+        }
         Theme {
             fg: c.foreground.unwrap_or(b.fg),
             bg: c.background.unwrap_or(b.bg),
-            palette: core::array::from_fn(|i| c.palette[i].unwrap_or(b.palette[i])),
+            palette: b.palette,
             cursor: c.cursor_color,
             cursor_text: c.cursor_text,
             selection_bg: c.selection_background,
@@ -351,7 +362,8 @@ pub struct Sources<'a> {
 
 /// `base` joined with `rest` as std's `Path::join` does: `rest` alone when it is rooted.
 pub(crate) fn join_in<'a>(base: &[u8], rest: &[u8], alloc: Alloc<'a>) -> Result<PathBytes<'a>, AllocFailure> {
-    let mut out = Vec::try_with_capacity_in(base.len() + 1 + rest.len(), alloc)?;
+    let hint = base.len().saturating_add(1).saturating_add(rest.len()).min(4096);
+    let mut out = Vec::try_with_capacity_in(hint, alloc)?;
     if rest.first() != Some(&b'/') {
         out.try_extend_from_slice(base)?;
         if !base.is_empty() && base.last() != Some(&b'/') {

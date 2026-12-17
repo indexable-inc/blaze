@@ -17,6 +17,7 @@
 //!
 //! The level follows an intensity curve; a flare and a gust make the catch.
 
+use crate::numeric::{to_f32, to_f64, to_u32, to_usize};
 use core::f64::consts::{PI, TAU};
 
 /// Control-rate interval, samples.
@@ -36,7 +37,7 @@ impl Rng {
     fn new(seed: u32, salt: &str) -> Self {
         let mut h = seed ^ 0x9e37_79b9;
         for c in salt.bytes() {
-            h = (h ^ c as u32).wrapping_mul(0x85eb_ca6b);
+            h = (h ^ u32::from(c)).wrapping_mul(0x85eb_ca6b);
             h ^= h >> 13;
         }
         h = (h ^ (h >> 16)).wrapping_mul(0xc2b2_ae35);
@@ -50,7 +51,7 @@ impl Rng {
         let mut t = self.s;
         t = (t ^ (t >> 15)).wrapping_mul(t | 1);
         t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
-        (t ^ (t >> 14)) as f64 / 4_294_967_296.0
+        f64::from(t ^ (t >> 14)) / 4_294_967_296.0
     }
 
     /// Uniform in [-1, 1).
@@ -136,9 +137,11 @@ impl Biquad {
     }
 
     fn tick(&mut self, x: f64) -> f64 {
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
+        let [b0, b1, b2] = self.b;
+        let [a0, a1] = self.a;
+        let [z0, z1] = self.z;
+        let y = b0 * x + z0;
+        self.z = [b1 * x - a0 * y + z1, b2 * x - a1 * y];
         y
     }
 }
@@ -165,16 +168,18 @@ impl Svf {
     fn set(&mut self, f: f64, q: f64, fs: f64) {
         let g = (PI * f.min(fs * 0.45) / fs).tan();
         self.k = 1.0 / q;
-        self.a[0] = 1.0 / (1.0 + g * (g + self.k));
-        self.a[1] = g * self.a[0];
-        self.a[2] = g * self.a[1];
+        let a0 = 1.0 / (1.0 + g * (g + self.k));
+        let a1 = g * a0;
+        self.a = [a0, a1, g * a1];
     }
 
     fn tick(&mut self, v0: f64) {
-        let v3 = v0 - self.ic[1];
-        let v1 = self.a[0] * self.ic[0] + self.a[1] * v3;
-        let v2 = self.ic[1] + self.a[1] * self.ic[0] + self.a[2] * v3;
-        self.ic = [2.0 * v1 - self.ic[0], 2.0 * v2 - self.ic[1]];
+        let [ic0, ic1] = self.ic;
+        let [a0, a1, a2] = self.a;
+        let v3 = v0 - ic1;
+        let v1 = a0 * ic0 + a1 * v3;
+        let v2 = ic1 + a1 * ic0 + a2 * v3;
+        self.ic = [2.0 * v1 - ic0, 2.0 * v2 - ic1];
         (self.lp, self.bp, self.hp) = (v2, v1, v0 - self.k * v1 - v2);
     }
 }
@@ -207,15 +212,15 @@ struct Pink([f64; 7]);
 
 impl Pink {
     fn tick(&mut self, w: f64) -> f64 {
-        let b = &mut self.0;
-        b[0] = 0.99886 * b[0] + w * 0.0555179;
-        b[1] = 0.99332 * b[1] + w * 0.0750759;
-        b[2] = 0.969 * b[2] + w * 0.153852;
-        b[3] = 0.8665 * b[3] + w * 0.3104856;
-        b[4] = 0.55 * b[4] + w * 0.5329522;
-        b[5] = -0.7616 * b[5] - w * 0.016898;
-        let p = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362;
-        b[6] = w * 0.115926;
+        let [b0, b1, b2, b3, b4, b5, b6] = &mut self.0;
+        *b0 = 0.99886 * *b0 + w * 0.0555179;
+        *b1 = 0.99332 * *b1 + w * 0.0750759;
+        *b2 = 0.969 * *b2 + w * 0.153852;
+        *b3 = 0.8665 * *b3 + w * 0.3104856;
+        *b4 = 0.55 * *b4 + w * 0.5329522;
+        *b5 = -0.7616 * *b5 - w * 0.016898;
+        let p = *b0 + *b1 + *b2 + *b3 + *b4 + *b5 + *b6 + w * 0.5362;
+        *b6 = w * 0.115926;
         p * 0.11
     }
 }
@@ -306,19 +311,21 @@ impl Crackle {
             (true, 0, 0.0, amp, lvl, raw, out);
         self.d = (-1000.0 / (tau_ms * fs)).exp();
         self.svf = Svf::new(fc, q, fs);
-        (self.n_sub, self.si) = (n_sub, 0);
+        (self.n_sub, self.si) = (n_sub.min(self.sub_t.len()), 0);
         let mut tt = 0.0f64;
-        for i in 0..n_sub {
-            self.sub_t[i] = tt.round() as u32;
-            self.sub_a[i] = amp * if i == 0 { 1.0 } else { rng.range(0.25, 0.9) };
+        for (i, (time, level)) in self.sub_t.iter_mut().zip(&mut self.sub_a).take(self.n_sub).enumerate() {
+            *time = to_u32(tt.round());
+            *level = amp * if i == 0 { 1.0 } else { rng.range(0.25, 0.9) };
             tt += rng.range(0.3, 1.0) * gap_ms * fs / 1000.0 + 1.0;
         }
     }
 
     fn tick(&mut self, rng: &mut Rng) -> f64 {
-        if self.si < self.n_sub && self.t == self.sub_t[self.si] {
-            self.env = self.env.max(self.sub_a[self.si]);
-            self.si += 1;
+        if self.si < self.n_sub && self.sub_t.get(self.si) == Some(&self.t) {
+            if let Some(&level) = self.sub_a.get(self.si) {
+                self.env = self.env.max(level);
+                self.si += 1;
+            }
         }
         let x = rng.bi() * self.env;
         self.svf.tick(x);
@@ -349,23 +356,23 @@ impl Modal {
     fn start(&mut self, fs: f64, modes: &[(f64, f64, f64)], out: Out) {
         (self.active, self.n, self.t, self.out) = (true, modes.len(), 0, out);
         let mut max_tau = 0.0f64;
-        for (i, &(f, tau, amp)) in modes.iter().enumerate() {
+        for ((c, y), &(f, tau, amp)) in self.c.iter_mut().zip(&mut self.y).zip(modes) {
             let th = TAU * f.min(fs * 0.45) / fs;
             let r = (-1.0 / (tau * fs)).exp();
-            self.c[i] = [2.0 * r * th.cos(), -r * r];
+            *c = [2.0 * r * th.cos(), -r * r];
             // Starting at phase 0 keeps it click-free.
-            self.y[i] = [amp * r * th.sin(), 0.0];
+            *y = [amp * r * th.sin(), 0.0];
             max_tau = max_tau.max(tau);
         }
-        self.len = (max_tau * 9.2 * fs).ceil() as u32;
+        self.len = to_u32((max_tau * 9.2 * fs).ceil());
     }
 
     fn tick(&mut self) -> f64 {
         let mut out = 0.0;
-        for i in 0..self.n {
-            let [y1, y2] = self.y[i];
+        for (y, &[c0, c1]) in self.y.iter_mut().zip(&self.c).take(self.n) {
+            let [y1, y2] = *y;
             out += y2;
-            self.y[i] = [self.c[i][0] * y1 + self.c[i][1] * y2, y1];
+            *y = [c0 * y1 + c1 * y2, y1];
         }
         self.t += 1;
         if self.t > self.len {
@@ -407,9 +414,9 @@ impl Noise {
     ) {
         (self.active, self.t, self.amp, self.out, self.env) = (true, 0, amp, out, 0.0);
         self.svf = Svf::new(f, q, fs);
-        self.att = ((attack_ms * fs / 1000.0).round() as u32).max(1);
+        self.att = to_u32((attack_ms * fs / 1000.0).round()).max(1);
         self.d = (-1000.0 / (tau_ms * fs)).exp();
-        self.len = self.att + (tau_ms * 9.2 * fs / 1000.0).ceil() as u32;
+        self.len = self.att.saturating_add(to_u32((tau_ms * 9.2 * fs / 1000.0).ceil()));
         self.jit = OnePole::new(40.0, fs);
         self.jd = jitter;
         self.jn = if jitter > 0.0 { 1.0 / one_pole_noise_std(self.jit.a) } else { 0.0 };
@@ -417,7 +424,7 @@ impl Noise {
 
     fn tick(&mut self, rng: &mut Rng) -> f64 {
         let e = if self.t < self.att {
-            self.t as f64 / self.att as f64 * self.amp
+            f64::from(self.t) / f64::from(self.att) * self.amp
         } else {
             self.env = if self.t == self.att { self.amp } else { self.env * self.d };
             self.env
@@ -436,13 +443,14 @@ impl Noise {
 }
 
 /// A free voice, else the next one round-robin.
-fn take<T>(pool: &mut [T], rr: &mut usize, active: impl Fn(&T) -> bool) -> usize {
+fn take<'a, T>(pool: &'a mut [T], rr: &mut usize, active: impl Fn(&T) -> bool) -> Option<&'a mut T> {
     if let Some(i) = pool.iter().position(|v| !active(v)) {
-        return i;
+        return pool.get_mut(i);
     }
-    let i = *rr;
-    *rr = (*rr + 1) % pool.len();
-    i
+    let len = pool.len();
+    let voice = pool.get_mut(*rr)?;
+    *rr = (*rr + 1) % len;
+    Some(voice)
 }
 
 /// Layer levels: the original's mix (dB) times its measured calibration.
@@ -585,7 +593,7 @@ pub struct Fire<I: Fn(f64) -> f64> {
 
 impl<I: Fn(f64) -> f64> Fire<I> {
     pub fn new(fs: f64, seed: u32, catch: f64, intensity: I) -> Self {
-        let fcr = fs / CR as f64;
+        let fcr = fs / to_f64(CR);
         let r_mod = Rng::new(seed, "mod");
         // Puffing frequency of a pool fire of this diameter, metres.
         let diameter = 0.7f64;
@@ -635,7 +643,7 @@ impl<I: Fn(f64) -> f64> Fire<I> {
             gust_lag: 0.0,
             k_gust_lag: 1.0 - (-1.0 / (0.4 * fcr)).exp(),
             hawkes: 0.0,
-            k_hawkes: (-(CR as f64) / (0.07 * fs)).exp(),
+            k_hawkes: (-(to_f64(CR)) / (0.07 * fs)).exp(),
             tick_burst: 0.0,
             k_tick_burst: (-1.0 / (0.25 * fcr)).exp(),
             m_puff: NbMod::new(1.5 / diameter.sqrt(), 2.5, fcr),
@@ -665,7 +673,7 @@ impl<I: Fn(f64) -> f64> Fire<I> {
             gr_buf: [[0.0; 256]; 2],
             gr_idx: 0,
             gr_lp: [OnePole::new(2500.0, fs), OnePole::new(2500.0, fs)],
-            gr_d: [(0.00085 * fs).round() as usize, (0.00105 * fs).round() as usize],
+            gr_d: [to_usize((0.00085 * fs).round()), to_usize((0.00105 * fs).round())],
             crackles: vec![Crackle::default(); 48],
             modals: vec![Modal::default(); 40],
             noises: vec![Noise::default(); 16],
@@ -690,13 +698,13 @@ impl<I: Fn(f64) -> f64> Fire<I> {
     }
 
     fn schedule(&mut self, t: f64, ev: Event) {
-        let n = self.n.max((t * self.fs).round() as usize);
+        let n = self.n.max(to_usize((t * self.fs).round()));
         let i = self.queue.partition_point(|(m, _)| *m <= n);
         self.queue.insert(i, (n, ev));
     }
 
     fn t(&self) -> f64 {
-        self.n as f64 / self.fs
+        to_f64(self.n) / self.fs
     }
 
     /// Pan for something new in the fire: only where it has caught so far.
@@ -750,8 +758,9 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         if (knee - self.last_knee).abs() > 2.0 {
             self.last_knee = knee;
             let a = OnePole::new(knee, self.fs).a;
-            self.roar[0].knee.a = a;
-            self.roar[1].knee.a = a;
+            for channel in &mut self.roar {
+                channel.knee.a = a;
+            }
         }
         // Farnell's hiss surges, z^4, over a steady floor.
         self.hiss_amp =
@@ -769,8 +778,9 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         self.whoosh_amp = self.gust.min(1.5).powf(1.5);
         if self.whoosh_amp > 1e-4 {
             let wf = 280.0 + 750.0 * self.gust.min(1.0);
-            self.whoosh_svf[0].set(wf, 0.9, self.fs);
-            self.whoosh_svf[1].set(wf * 1.12, 0.9, self.fs);
+            let [left, right] = &mut self.whoosh_svf;
+            left.set(wf, 0.9, self.fs);
+            right.set(wf * 1.12, 0.9, self.fs);
         }
         self.whoosh_pan = (self.gust * 0.6 - 0.3).clamp(-1.0, 1.0);
     }
@@ -793,9 +803,10 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         while n_sub < 5 && r.next() < 0.45 {
             n_sub += 1;
         }
-        let i = take(&mut self.crackles, &mut self.rr[0], |v| v.active);
+        let [rr, _, _] = &mut self.rr;
+        let Some(voice) = take(&mut self.crackles, rr, |v| v.active) else { return };
         let out = Out { g: pan_gains(pan), send: SEND_CRACKLES };
-        self.crackles[i].start(
+        voice.start(
             &mut self.r_voice,
             self.fs,
             amp,
@@ -813,8 +824,9 @@ impl<I: Fn(f64) -> f64> Fire<I> {
     }
 
     fn modal(&mut self, modes: &[(f64, f64, f64)], pan: f64, send: f64) {
-        let i = take(&mut self.modals, &mut self.rr[1], |v| v.active);
-        self.modals[i].start(self.fs, modes, Out { g: pan_gains(pan), send });
+        let [_, rr, _] = &mut self.rr;
+        let Some(voice) = take(&mut self.modals, rr, |v| v.active) else { return };
+        voice.start(self.fs, modes, Out { g: pan_gains(pan), send });
     }
 
     fn noise(
@@ -828,8 +840,9 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         pan: f64,
         send: f64,
     ) {
-        let i = take(&mut self.noises, &mut self.rr[2], |v| v.active);
-        self.noises[i].start(
+        let [_, _, rr] = &mut self.rr;
+        let Some(voice) = take(&mut self.noises, rr, |v| v.active) else { return };
+        voice.start(
             self.fs,
             amp,
             f,
@@ -849,8 +862,9 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         let pan = self.lit_pan(pv);
         let (l, send, fs) = (self.mix.pops, SEND_POPS, self.fs);
         // Rupture click: a very short pressure pulse.
-        let i = take(&mut self.crackles, &mut self.rr[0], |v| v.active);
-        self.crackles[i].start(
+        let [rr, _, _] = &mut self.rr;
+        let Some(voice) = take(&mut self.crackles, rr, |v| v.active) else { return };
+        voice.start(
             &mut self.r_voice,
             fs,
             0.5 * l * s.powf(0.8),
@@ -884,7 +898,7 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         }
         // The fracture runs on as a cluster of small crackles.
         let r = &mut self.r_pop;
-        let n_micro = (3.0 + 9.0 * s * r.next()).round() as usize;
+        let n_micro = to_usize((3.0 + 9.0 * s * r.next()).round());
         let mut tt = 0.0;
         let now = self.t();
         for _ in 0..n_micro {
@@ -900,10 +914,9 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         self.hawkes += 35.0 * s;
     }
 
-    /// Renders `n` stereo frames, and the mono feed for a reverb.
-    pub fn render(&mut self, n: usize) -> (Vec<[f32; 2]>, Vec<f32>) {
-        let (mut dry, mut wet) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for _ in 0..n {
+    /// Add the fire directly to the audible part of a track and its mono reverb feed.
+    pub(super) fn render(&mut self, dry: &mut [[f32; 2]], wet: &mut [f32], gain: f32) {
+        for ([left, right], send) in dry.iter_mut().zip(wet) {
             if self.n % CR == 0 {
                 self.control();
             }
@@ -921,18 +934,18 @@ impl<I: Fn(f64) -> f64> Fire<I> {
                 self.fire_pop();
             }
             let (l, r, sl, sr) = self.sample();
-            dry.push([l as f32, r as f32]);
-            wet.push((0.5 * (sl + sr)) as f32);
+            *left += gain * to_f32(l);
+            *right += gain * to_f32(r);
+            *send += gain * to_f32(0.5 * (sl + sr));
             self.n += 1;
         }
-        (dry, wet)
     }
 
     fn sample(&mut self) -> (f64, f64, f64, f64) {
         let m = &self.mix;
         let (mut out, mut send) = ([0.0f64; 2], [0.0f64; 2]);
         // Ticks: independent per side, through two fixed colours.
-        for (c, tk) in self.ticks.iter_mut().enumerate() {
+        for (tk, (o, s)) in self.ticks.iter_mut().zip(out.iter_mut().zip(&mut send)) {
             let rt = &mut self.r_tick;
             if rt.next() < self.p_tick {
                 let a = db(-17.0 + 3.5 * rt.gauss());
@@ -949,60 +962,64 @@ impl<I: Fn(f64) -> f64> Fire<I> {
                 if tk.route < 0.55 { x0 = x } else { x1 = x }
             }
             let y = (tk.hp.tick(x0) + tk.bp.tick(x1) * 1.5) * m.ticks;
-            out[c] += y;
-            send[c] += y * SEND_TICKS;
+            *o += y;
+            *s += y * SEND_TICKS;
         }
         // Roar: correlated stereo, soft-saturated at three times its running RMS.
         let rr = &mut self.r_roar;
         let (mid, side) = (rr.bi(), rr.bi() * 0.45);
-        for (c, ch) in self.roar.iter_mut().enumerate() {
-            let x = ch.pink.tick(if c == 0 { mid + side } else { mid - side });
+        for ((ch, (o, s)), x) in self.roar.iter_mut().zip(out.iter_mut().zip(&mut send)).zip([mid + side, mid - side]) {
+            let x = ch.pink.tick(x);
             let x = ch.breath.tick(ch.body.tick(ch.hp.tick(ch.knee.lp(x))));
             ch.ms += 2e-5 * (x * x - ch.ms);
             let cl = 3.0 * (ch.ms + 1e-12).sqrt();
             let y = cl * (x / cl).tanh() * self.roar_amp * m.roar * 6.0;
-            out[c] += y;
-            send[c] += y * SEND_ROAR;
+            *o += y;
+            *s += y * SEND_ROAR;
         }
         // Lapping: a 30 Hz band driven into tanh, for the flapping harmonics.
         let lb = self.lap_bp.tick(rr.bi() * 1.732_050_8) * self.lap_norm;
-        let l0 = self.lap_hp[0].tick((1.6 * lb).tanh());
-        let ly = self.lap_hp[1].tick(l0) * self.ie.powf(1.2) * (1.0 + 1.2 * self.gust) * m.lapping;
-        out[0] += ly;
-        out[1] += ly;
+        let [first, second] = &mut self.lap_hp;
+        let l0 = first.tick((1.6 * lb).tanh());
+        let ly = second.tick(l0) * self.ie.powf(1.2) * (1.0 + 1.2 * self.gust) * m.lapping;
+        for o in &mut out {
+            *o += ly;
+        }
         // Breath: the flame's mid-band whoosh.
-        for (c, ch) in self.breath.iter_mut().enumerate() {
+        for (ch, (o, s)) in self.breath.iter_mut().zip(out.iter_mut().zip(&mut send)) {
             ch.svf.tick(ch.pink.tick(rr.bi() * 1.732_050_8));
             let y = ch.hp.tick(ch.svf.k * ch.svf.bp) * self.breath_amp * m.breath;
-            out[c] += y;
-            send[c] += y * SEND_ROAR;
+            *o += y;
+            *s += y * SEND_ROAR;
         }
         // Hiss: gas escaping.
-        for (c, (hp, hs)) in self.hiss.iter_mut().enumerate() {
+        for ((hp, hs), (o, s)) in self.hiss.iter_mut().zip(out.iter_mut().zip(&mut send)) {
             let y = hs.tick(hp.tick(self.r_hiss.bi())) * self.hiss_amp * m.hiss * 0.35;
-            out[c] += y;
-            send[c] += y * SEND_HISS;
+            *o += y;
+            *s += y * SEND_HISS;
         }
         // Gust band.
         if self.whoosh_amp > 1e-4 {
             let wa = self.whoosh_amp * m.whoosh;
-            let g = pan_gains(self.whoosh_pan);
+            let [gl, gr] = pan_gains(self.whoosh_pan);
             let mut y = [0.0; 2];
-            for c in 0..2 {
+            for ((s, pink), level) in self.whoosh_svf.iter_mut().zip(&mut self.whoosh_pink).zip(&mut y) {
                 let w = self.r_whoosh.bi() * 1.732_050_8;
-                let s = &mut self.whoosh_svf[c];
-                s.tick(self.whoosh_pink[c].tick(w));
-                y[c] = s.bp * s.k * wa * 2.5;
+                s.tick(pink.tick(w));
+                *level = s.bp * s.k * wa * 2.5;
             }
-            out[0] += y[0] * g[0] * 1.2 + y[1] * 0.3;
-            out[1] += y[1] * g[1] * 1.2 + y[0] * 0.3;
-            send[0] += y[0] * SEND_WHOOSH;
-            send[1] += y[1] * SEND_WHOOSH;
+            let [yl, yr] = y;
+            let [left, right] = &mut out;
+            *left += yl * gl * 1.2 + yr * 0.3;
+            *right += yr * gr * 1.2 + yl * 0.3;
+            for (s, level) in send.iter_mut().zip(y) {
+                *s += level * SEND_WHOOSH;
+            }
         }
         let mut voice = |y: f64, o: Out| {
-            for c in 0..2 {
-                out[c] += y * o.g[c];
-                send[c] += y * o.g[c] * o.send;
+            for ((sample, s), gain) in out.iter_mut().zip(&mut send).zip(o.g) {
+                *sample += y * gain;
+                *s += y * gain * o.send;
             }
         };
         for v in self.crackles.iter_mut().filter(|v| v.active) {
@@ -1016,11 +1033,17 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         }
         // A ground reflection, a millisecond late and dulled.
         let gi = self.gr_idx;
-        for c in 0..2 {
-            self.gr_buf[c][gi & 255] = out[c];
-            out[c] += 0.25 * self.gr_lp[c].lp(self.gr_buf[c][gi.wrapping_sub(self.gr_d[c]) & 255]);
+        for (((buf, lp), delay), sample) in self.gr_buf.iter_mut().zip(&mut self.gr_lp).zip(self.gr_d).zip(&mut out) {
+            if let Some(slot) = buf.get_mut(gi & 255) {
+                *slot = *sample;
+            }
+            if let Some(&echo) = buf.get(gi.wrapping_sub(delay) & 255) {
+                *sample += 0.25 * lp.lp(echo);
+            }
         }
-        self.gr_idx = gi + 1;
-        (out[0], out[1], send[0], send[1])
+        self.gr_idx = gi.wrapping_add(1);
+        let [left, right] = out;
+        let [sl, sr] = send;
+        (left, right, sl, sr)
     }
 }

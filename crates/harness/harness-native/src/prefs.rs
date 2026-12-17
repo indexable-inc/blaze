@@ -90,7 +90,7 @@ pub fn set(key: &str, value: Value, a: H) {
 
 /// `items` as the list of text `key` holds (`closed`, `pinned`; the order the set gives, as serde_json wrote a set).
 pub fn set_keys<'s>(key: &str, items: impl ExactSizeIterator<Item = &'s String>, a: H) {
-    let mut list = proto::List::with_capacity_in(items.len(), a);
+    let mut list = proto::List::with_capacity_in(items.len().min(4096), a);
     for s in items {
         list.push(Value::Text(proto::text(s, a)));
     }

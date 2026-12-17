@@ -36,7 +36,8 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Optio
     if n == 0 {
         return Ok(None);
     }
-    r.read_exact(&mut h[n..]).await?;
+    let rest = h.get_mut(n..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame header read length"))?;
+    r.read_exact(rest).await?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // A peer can send a valid header and then stall. Grow only as the body arrives.
     let mut payload = Bytes::new_in(alloc);
@@ -45,7 +46,8 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Optio
         let chunk = (len - start).min(64 * 1024);
         payload.try_reserve(chunk).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         payload.resize(start + chunk, 0);
-        r.read_exact(&mut payload[start..]).await?;
+        let body = payload.get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame payload offset"))?;
+        r.read_exact(body).await?;
     }
     Ok(Some((t, payload)))
 }

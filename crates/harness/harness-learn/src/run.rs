@@ -12,8 +12,8 @@ use core::alloc::Allocator;
 
 use blaze_own::{CloneIn, String, Vec, VecDeque};
 
-use crate::course::{Course, Lesson, Step, check_key};
-use crate::memory::{Day, Progress};
+use crate::course::{Course, Lesson, STEPS_MAX, Step, check_key};
+use crate::memory::{Day, Progress, count_f32};
 
 /// How many steps later a missed check comes back.
 pub const AGAIN_AFTER: usize = 3;
@@ -115,7 +115,9 @@ fn shuffle_into<A: Allocator>(out: &mut Vec<usize, A>, n: usize, seed: &mut u64)
         out.push(i);
     }
     for i in (1..n).rev() {
-        out.swap(i, (next(seed) % (i as u64 + 1)) as usize);
+        let width = u64::try_from(i + 1).unwrap_or(u64::MAX);
+        let j = usize::try_from(next(seed) % width).unwrap_or(i);
+        out.swap(i, j);
     }
     if n > 1 && out.iter().enumerate().all(|(i, &x)| i == x) {
         out.rotate_left(1);
@@ -146,7 +148,7 @@ impl<A: Allocator + Copy> Run<A> {
         if lesson.steps.is_empty() {
             return None;
         }
-        let mut items = Vec::with_capacity_in(lesson.steps.len(), alloc);
+        let mut items = Vec::with_capacity_in(lesson.steps.len().min(STEPS_MAX), alloc);
         for s in lesson.steps.iter() {
             items.push(Item { lesson: lesson.id.clone_in(alloc), step: s.clone_in(alloc), first: None, passed: false, seen: 0 });
         }
@@ -156,7 +158,7 @@ impl<A: Allocator + Copy> Run<A> {
     /// A review of `due` (from [`Progress::due`]): those checks alone, no reading, held in `alloc`. `None` when
     /// nothing is due.
     pub fn review(course: &Course<A>, due: &[(&str, &str)], seed: u64, alloc: A) -> Option<Run<A>> {
-        let mut items = Vec::with_capacity_in(due.len(), alloc);
+        let mut items = Vec::with_capacity_in(due.len().min(256), alloc);
         for &(l, c) in due {
             let Some(step) = course.lesson(l).and_then(|x| x.steps.iter().find(|s| s.check_id() == Some(c))) else { continue };
             items.push(Item { lesson: String::from_str_in(l, alloc), step: step.clone_in(alloc), first: None, passed: false, seen: 0 });
@@ -168,7 +170,7 @@ impl<A: Allocator + Copy> Run<A> {
     }
 
     fn of(course: &Course<A>, of: Of<A>, items: Vec<Item<A>, A>, seed: u64, alloc: A) -> Run<A> {
-        let mut queue = VecDeque::with_capacity_in(items.len(), alloc);
+        let mut queue = VecDeque::with_capacity_in(items.len().min(256), alloc);
         for i in 0..items.len() {
             queue.push_back(i);
         }
@@ -196,8 +198,9 @@ impl<A: Allocator + Copy> Run<A> {
         self.mark = None;
         self.order.clear();
         if let Some(&i) = self.queue.front() {
-            self.items[i].seen += 1;
-            if let Step::Order { items, .. } = &self.items[i].step {
+            let Some(item) = self.items.get_mut(i) else { return };
+            item.seen = item.seen.saturating_add(1);
+            if let Step::Order { items, .. } = &item.step {
                 shuffle_into(&mut self.order, items.len(), &mut self.seed);
             }
         }
@@ -219,18 +222,19 @@ impl<A: Allocator + Copy> Run<A> {
     /// An input that means nothing now (a choice on a read step, anything after the end) changes nothing.
     pub fn step(&mut self, input: Input<'_>, progress: &mut Progress<A>, today: Day) {
         let Some(&i) = self.queue.front() else { return };
-        let is_read = matches!(self.items[i].step, Step::Read { .. });
+        let Some(item) = self.items.get(i) else { return };
+        let is_read = matches!(item.step, Step::Read { .. });
         match input {
             Input::Next if is_read || self.mark.is_some() => self.leave(i, progress, today),
             Input::Next | Input::Submit => self.submit(i, progress, today),
             Input::Choose(k) if self.mark.is_none() => {
-                if let Step::Choice { options, .. } = &self.items[i].step {
+                if let Step::Choice { options, .. } = &item.step {
                     if k < options.len() {
                         self.picked = Some(k);
                     }
                 }
             }
-            Input::Type(s) if self.mark.is_none() && matches!(self.items[i].step, Step::Fill { .. }) => {
+            Input::Type(s) if self.mark.is_none() && matches!(item.step, Step::Fill { .. }) => {
                 self.typed.clear();
                 self.typed.push_str(s);
             }
@@ -243,14 +247,11 @@ impl<A: Allocator + Copy> Run<A> {
     }
 
     fn submit(&mut self, i: usize, progress: &mut Progress<A>, today: Day) {
-        let can = self.view().is_some_and(|v| v.can_submit);
-        if !can {
-            return;
-        }
-        let right = self.right(&self.items[i].step);
+        let Some(view) = self.view().filter(|v| v.can_submit) else { return };
+        let right = self.right(view.step);
+        let Some(item) = self.items.get_mut(i) else { return };
         let mark = if right { Mark::Right } else { Mark::Wrong };
         self.mark = Some(mark);
-        let item = &mut self.items[i];
         if item.first.is_none() {
             item.first = Some(mark);
             if let Some(id) = item.step.check_id() {
@@ -261,11 +262,12 @@ impl<A: Allocator + Copy> Run<A> {
 
     /// Leave the step at the front: passed if it was read or answered right, else back in the queue a few steps on.
     fn leave(&mut self, i: usize, progress: &mut Progress<A>, today: Day) {
+        let Some(item) = self.items.get_mut(i) else { return };
         self.queue.pop_front();
         if self.mark == Some(Mark::Wrong) {
             self.queue.insert_shift(AGAIN_AFTER.min(self.queue.len()), i);
         } else {
-            self.items[i].passed = true;
+            item.passed = true;
         }
         if self.queue.is_empty() {
             let checks = || self.items.iter().filter(|it| it.step.check_id().is_some());
@@ -310,7 +312,7 @@ impl<A: Allocator> Run<A> {
 
     /// What to draw now; `None` once the run is over ([`Run::summary`] then says how it went).
     pub fn view(&self) -> Option<View<'_, A>> {
-        let item = &self.items[*self.queue.front()?];
+        let item = self.items.get(*self.queue.front()?)?;
         let passed = self.items.iter().filter(|i| i.passed).count();
         let has_answer = match &item.step {
             Step::Read { .. } => false,
@@ -325,7 +327,7 @@ impl<A: Allocator> Run<A> {
             order: &self.order,
             mark: self.mark,
             can_submit: has_answer && self.mark.is_none(),
-            progress: passed as f32 / self.items.len() as f32,
+            progress: count_f32(passed) / count_f32(self.items.len()),
             again: item.seen > 1,
         })
     }

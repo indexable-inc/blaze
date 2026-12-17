@@ -101,8 +101,9 @@ impl<A: Allocator> core::error::Error for ParseError<A> {}
 /// A snapshot past the in-memory limit, or a malformed complete record (named by line or byte).
 pub fn parse<A: Allocator + Copy>(source: &Source<A>, bytes: &[u8], alloc: A) -> Result<Parsed<A>, ParseError<A>> {
     let mut state = State::new(source, alloc);
-    if bytes.len() as u64 > MAX_SNAPSHOT {
-        return Err(state.fail(ParseWhy::SnapshotTooLarge { len: bytes.len() as u64, most: MAX_SNAPSHOT }));
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if len > MAX_SNAPSHOT {
+        return Err(state.fail(ParseWhy::SnapshotTooLarge { len, most: MAX_SNAPSHOT }));
     }
     match source.provider {
         Provider::Harness => state.harness(bytes)?,
@@ -184,8 +185,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
     /// One complete line, or the final non-newline-terminated record at EOF. False means a torn final append.
     pub(super) fn json_line(&mut self, line: &[u8], n: usize) -> Result<bool, ParseError<A>> {
         self.at = Place::Line(n + 1);
-        if line.len() as u64 > MAX_RECORD {
-            return Err(self.fail(ParseWhy::RecordTooLarge { len: line.len() as u64, most: MAX_RECORD }));
+        let len = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        if len > MAX_RECORD {
+            return Err(self.fail(ParseWhy::RecordTooLarge { len, most: MAX_RECORD }));
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(true);
@@ -486,11 +488,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
     fn harness(&mut self, bytes: &[u8]) -> Result<(), ParseError<A>> {
         self.harness_header(bytes.get(..MAGIC.len()).unwrap_or(&[]))?;
         let mut at = MAGIC.len();
-        while at < bytes.len() {
-            self.at = Place::Byte(at as u64);
-            let frame = harness_proto::frame::split(&bytes[at..]).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
+        while let Some(rest) = bytes.get(at..).filter(|s| !s.is_empty()) {
+            let offset = u64::try_from(at).unwrap_or(u64::MAX);
+            self.at = Place::Byte(offset);
+            let frame = harness_proto::frame::split(rest).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
             let Some((ty, payload, used)) = frame else { break };
-            self.harness_event(ty, payload, at as u64)?;
+            self.harness_event(ty, payload, offset)?;
             at += used;
         }
         Ok(())
@@ -505,11 +508,10 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         Ok(())
     }
 
-    /// A frame's header at byte `at`: its payload's length.
-    pub(super) fn harness_head(&mut self, head: &[u8; HEAD], at: u64) -> Result<usize, ParseError<A>> {
+    /// A frame's header at byte `at`: its type and payload length.
+    pub(super) fn harness_head(&mut self, head: &[u8; HEAD], at: u64) -> Result<(u8, usize), ParseError<A>> {
         self.at = Place::Byte(at);
-        let (_, len) = harness_proto::frame::check(head).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
-        Ok(len)
+        harness_proto::frame::check(head).map_err(|e| self.fail(ParseWhy::Frame(e)))
     }
 
     pub(super) fn harness_event(&mut self, ty: u8, payload: &[u8], at: u64) -> Result<(), ParseError<A>> {

@@ -113,7 +113,13 @@ fn refusal(e: &std::io::Error) -> Option<&str> {
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
     let mut pid: libc::pid_t = 0;
-    let size = core::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let size = match libc::socklen_t::try_from(core::mem::size_of::<libc::pid_t>()) {
+        Ok(size) => size,
+        Err(e) => {
+            eprintln!("harness-native: LOCAL_PEERPID option size: {e}");
+            return None;
+        }
+    };
     loop {
         let mut len = size;
         // SAFETY: s keeps the descriptor open. The distinct pid and length slots
@@ -360,12 +366,19 @@ fn follow(
     mut got: impl FnMut(&proto::Value),
     a: H,
 ) -> bool {
+    let stage = match stage.map(usize::try_from).transpose() {
+        Ok(stage) => stage,
+        Err(e) => {
+            eprintln!("harness-native: run_read r{run} stage: {e}");
+            return false;
+        }
+    };
     let mut offset = 0u64;
     while live() {
         let v = match record(
             Request::Runs(RunReq::RunRead {
                 id: text(&format!("r{run}"), a),
-                stage: stage.map(|s| s as usize),
+                stage,
                 stream: text(stream, a),
                 offset,
                 max_bytes: None,
@@ -508,13 +521,13 @@ impl Link {
                     };
                     let state = match listed {
                         Ok(sessions) => {
-                            rtt_us.store(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            rtt_us.store(u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
                             if up != Some(LinkState::Up) {
                                 let p = if let Ok(Ok(Reply::Daemon { pid, .. })) = request(Request::Info, a) { pid } else { 0 };
                                 pid.store(p, Ordering::Relaxed);
                             }
                             // The model reads each row by its fields' names (the schema's SessionInfo).
-                            let mut rows = proto::List::with_capacity_in(sessions.len(), a);
+                            let mut rows = proto::List::with_capacity_in(sessions.len().min(4096), a);
                             for s in sessions.iter() {
                                 rows.push(blaze_data::ToValue::to_value(s, a));
                             }
@@ -612,7 +625,7 @@ impl Link {
     /// The last `list` round trip to the daemon, milliseconds (None before the first answer).
     pub fn rtt_ms(&self) -> Option<f32> {
         let us = self.rtt_us.load(Ordering::Relaxed);
-        (us > 0).then(|| us as f32 / 1000.0)
+        (us > 0).then(|| crate::unsigned_f32(us) / 1000.0)
     }
 
     /// By agent kind, the models it last listed to the daemon (none before the first `list`, or for a kind that never
@@ -700,7 +713,7 @@ impl Link {
                         }
                     }
                     if !events.is_empty() {
-                        counted.fetch_add(events.len() as u64, Ordering::Relaxed);
+                        counted.fetch_add(u64::try_from(events.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
                         if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: core::mem::take(&mut events) }) {
                             break;
                         }
@@ -708,7 +721,7 @@ impl Link {
                     match got {
                         Ok(Some((T_EVENT, _))) => {}
                         Ok(Some((T_DATA, body))) => {
-                            counted.fetch_add(body.len() as u64, Ordering::Relaxed);
+                            counted.fetch_add(u64::try_from(body.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
                             if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: body.to_vec() }) {
                                 break;
                             }
@@ -1075,7 +1088,7 @@ impl Link {
                 let live = || current();
                 let send = |err: bool, data: &str| {
                     if !data.is_empty() {
-                        counted.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        counted.fetch_add(u64::try_from(data.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
                         let msg = Msg::RunData {
                             run,
                             stage,

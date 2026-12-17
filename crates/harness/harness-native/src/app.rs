@@ -23,7 +23,7 @@ use harness_native_ui_look_api::{Fill, Lift, Rgba, Shape};
 use harness_native_ui_node_api::{Laid, Level};
 use harness_native_ui_view::{self as view, View, for_each};
 use harness_vt::MouseTracking;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod archive;
@@ -228,7 +228,7 @@ pub struct App {
     sound_completions: crate::audio::CompletionTracker,
     library: library::Library,
     external: external::External,
-    chat: core::cell::RefCell<HashMap<u64, chat::ChatState>>,
+    chat: core::cell::RefCell<BTreeMap<u64, chat::ChatState>>,
     /// The cells' controls in use (chat/genui/control.rs): a field typed in, a slider dragged, a select open.
     genui: core::cell::RefCell<chat::GenLive>,
     /// A session's name being renamed in its sidebar row (cmd+R, chat/rename.rs).
@@ -373,6 +373,61 @@ fn tone(w: WorldRef<'_>, name: &str) -> Fill {
     crate::look::tone(w, name)
 }
 
+/// Keep layout inputs finite even when a scene supplies an out-of-range number.
+fn scalar(value: f64) -> f32 {
+    let limit = f64::from(f32::MAX);
+    blaze_ecs::guarded::f64_to_f32_no_cast(value.clamp(-limit, limit)).unwrap_or(0.0)
+}
+
+fn count(n: usize) -> f32 {
+    match u16::try_from(n) {
+        Ok(small) => f32::from(small),
+        Err(_) => {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            // Above 2^53, rounding to f64 first can land exactly on an f32
+            // midpoint. Keep the top 52 bits and one sticky bit instead.
+            let rounded = if n > (1 << 53) && n & 0xfff != 0 {
+                (n & !0xfff) | 0x800
+            } else {
+                n
+            };
+            scalar(wide(rounded))
+        }
+    }
+}
+
+/// Both halves are exactly representable. Only the final sum rounds.
+fn wide(n: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0 + f64::from(u32::from_le_bytes([a, b, c, d]))
+}
+
+/// Truncate nonnegative UI quantities, saturating at the unsigned limits.
+fn whole(value: impl Into<f64>) -> u64 {
+    let value = value.into();
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    if value >= 18_446_744_073_709_551_616.0 {
+        return u64::MAX;
+    }
+    // Normal binary64 with unbiased exponent 0..=63. Align its leading one
+    // with bit 63, then discard exactly the fractional bits.
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    (significand << 11) >> (63 - exponent)
+}
+
+fn signed(value: f64) -> i64 {
+    match i64::try_from(whole(value.abs())) {
+        Ok(magnitude) if value < 0.0 => -magnitude,
+        Ok(magnitude) => magnitude,
+        Err(_) if value < 0.0 => i64::MIN,
+        Err(_) => i64::MAX,
+    }
+}
+
 fn rgba(c: Rgba) -> [f32; 4] {
     [c.r, c.g, c.b, c.a]
 }
@@ -385,10 +440,12 @@ enum PalGlyph {
 }
 
 fn clip_text(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
+    if n == 0 {
+        String::new()
+    } else if s.chars().count() <= n {
         s.to_owned()
     } else {
-        format!("{}\u{2026}", s.chars().take(n - 1).collect::<String>())
+        format!("{}\u{2026}", s.chars().take(n.saturating_sub(1)).collect::<String>())
     }
 }
 
@@ -458,11 +515,11 @@ impl App {
         // The rule's delays for a finished run with no session and a past top-level session, from the scene's tokens
         // (seconds).
         world.set(model::ArchiveAfter {
-            ms: (crate::look::width(w, "archive_after").max(0.0) * 1000.0) as u64,
-            done_ms: (crate::look::width(w, "archive_done_after").max(0.0) as f64 * 1000.0) as u64,
+            ms: whole(crate::look::width(w, "archive_after") * 1000.0),
+            done_ms: whole(f64::from(crate::look::width(w, "archive_done_after")) * 1000.0),
         });
         // How long a finished child keeps its row (and its done mark) under a folded node (seconds).
-        world.set(model::Linger { ms: (crate::look::width(w, "tree_linger_for").max(0.0) * 1000.0) as u64 });
+        world.set(model::Linger { ms: whole(crate::look::width(w, "tree_linger_for") * 1000.0) });
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
         harness_native_ui_motion::install(w);
@@ -521,7 +578,7 @@ impl App {
             .and_then(|v| v.as_f64())
             .map(|v| {
                 let t = crate::look::side_drag(w);
-                (v as f32).clamp(t.min, t.max)
+                scalar(v).max(t.min).min(t.max)
             });
         if let Some(w) = side_w {
             set_side_width(side.entity(), w);
@@ -709,7 +766,7 @@ impl App {
     /// monotonic clock the scrolls' springs and the Ghostty config's cadence are stepped on.
     #[must_use]
     pub(crate) fn now_ns(&self) -> u64 {
-        (f64::from(self.time) * 1e9) as u64
+        whole(f64::from(self.time) * 1e9)
     }
 
     /// The wall clock in Unix milliseconds as this frame read it ([`App::frame`] sets it; 0 before the first frame).
@@ -719,7 +776,7 @@ impl App {
     }
 
     pub fn zoom(&self) -> f32 {
-        ZOOMS[self.zoom]
+        ZOOMS.get(self.zoom).copied().unwrap_or(1.0)
     }
 
     /// The system's Reduce Motion (src/window.rs reads it from AppKit): kept as the world's `ReduceMotion`, which the
@@ -820,7 +877,8 @@ impl App {
         let a = self.shared;
         let bytes = std::fs::read(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
         let mut f = blaze_json::read_in(&bytes, blaze_json::Limits::SHIPPED, a).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         rel(&mut f, now);
         // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
         self.restore = None;
@@ -839,6 +897,12 @@ impl App {
                 let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
                     .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
                 bytes.extend_from_slice(&ev.frame(a));
+            }
+            // Reject a bad recording while the fixture loader can still stop the shot.
+            let mut transcript = chat::wire::Transcript::new_in(a);
+            let fed = transcript.feed(&bytes);
+            if !fed.is_clean() {
+                return Err(format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id}: {}", blaze_text::Shown(&fed)));
             }
             self.shot_feed.insert(id, bytes);
         }
@@ -863,7 +927,7 @@ impl App {
         let end = o.try_cloned::<&model::Ended>().map(|c| c.ms);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         Some(fmt_dur(end.unwrap_or(now).saturating_sub(start)))
     }
 
@@ -1096,7 +1160,7 @@ impl App {
         let me = &*self;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         // Each row is a template instance (scene/widgets/rows.flecs): the row's facts as props, written only when one
         // changed (View::props), and flecs re-runs only the parts that read it. A session's row leads with its kind's mark
         // (`kind`); no status dots: how a row stands is in its title's ink (`look`), its mark's ink while it works
@@ -1127,7 +1191,7 @@ impl App {
             let common = [
                 ("obj", Prop::Uint(e)),
                 ("selected", Prop::Bool(selected)),
-                ("depth", Prop::Int(depth as i64)),
+                ("depth", Prop::Int(i64::try_from(depth).unwrap_or(i64::MAX))),
                 ("kids", Prop::Bool(fold::has_kids(o))),
                 ("open", Prop::Bool(!model::folded(o))),
                 ("focus", Prop::Bool(selected && me.tree_focus && me.focused)),
@@ -1143,7 +1207,7 @@ impl App {
                 row.props(
                     "hn.RunRow",
                     &[
-                        &common[..],
+                        common.as_slice(),
                         &[
                             ("name", Prop::Str(&name)),
                             ("busy", Prop::Bool(status == "running" || me.shot_working)),
@@ -1212,7 +1276,7 @@ impl App {
                 row.props(
                     "hn.ObjRow",
                     &[
-                        &common[..],
+                        common.as_slice(),
                         &[
                             ("name", Prop::Str(&name)),
                             ("under", Prop::Str(&under)),
@@ -1778,7 +1842,7 @@ impl App {
             row.props(
                 "hn.PickRow",
                 &[
-                    ("obj", Prop::Uint(i as u64)),
+                    ("obj", Prop::Uint(u64::try_from(i).unwrap_or(u64::MAX))),
                     ("name", Prop::Str(&p.title)),
                     ("selected", Prop::Bool(i == at)),
                     ("kind", Prop::Str(&p.mark)),
@@ -1940,7 +2004,7 @@ impl App {
             return None;
         }
         took.sort_unstable();
-        Some(took[took.len() / 2])
+        took.get(took.len() / 2).copied()
     }
 
     /// The work bar (hn.WorkBar): while the chat in front works, a band along the window's top edge, placed by the
@@ -1976,7 +2040,7 @@ impl App {
         let pad = if !busy {
             Padding { l: whole, r: 0.0, t: 0.0, b: 0.0 }
         } else if let Some((run, est)) = toward {
-            Padding { l: 0.0, r: (whole * (1.0 - run as f32 / est as f32)).max(0.0), t: 0.0, b: 0.0 }
+            Padding { l: 0.0, r: (whole * (1.0 - scalar(wide(run) / wide(est)))).max(0.0), t: 0.0, b: 0.0 }
         } else if still {
             Padding::default()
         } else {
@@ -2065,16 +2129,19 @@ impl App {
             self.step_library(by);
             return;
         }
-        let n = self.entries().len() as i64;
+        let n = i64::try_from(self.entries().len()).unwrap_or(i64::MAX);
         let Some(p) = self.palette.as_mut() else { return };
         if n == 0 {
             return;
         }
-        let at = p.at as i64 + by;
-        p.at = match p.mode {
+        let at = i64::try_from(p.at).unwrap_or(i64::MAX).saturating_add(by);
+        let next = match p.mode {
             Mode::New => at.rem_euclid(n),
             Mode::Commands | Mode::Chats => at.clamp(0, n - 1),
-        } as usize;
+        };
+        if let Ok(index) = usize::try_from(next) {
+            p.at = index;
+        }
     }
 
     /// An entry chosen (Return, or a click): it runs, and the overlay closes. A picker row runs its act.Spawn with the
@@ -2345,7 +2412,8 @@ impl App {
         }
         let bpad = bar.try_cloned::<&Padding>().unwrap_or_default();
         let past_lights = self.chrome.title_x / z * self.corner_x.x.clamp(0.0, 1.0);
-        bar.set(Padding { l: (width + self.look.pad[0]).max(past_lights), ..bpad });
+        let [left, ..] = self.look.pad;
+        bar.set(Padding { l: (width + left).max(past_lights), ..bpad });
     }
 
     /// Step the sidebar's fold spring toward open or folded (cmd+S).
@@ -2399,7 +2467,7 @@ impl App {
 
     /// How long until a finished row's linger runs out (seconds; the window, idle, wakes then and the row folds away).
     pub fn linger_due(&self) -> Option<f64> {
-        model::linger_due(self.world.world_ref()).map(|ms| ms as f64 / 1000.0 + 0.02)
+        model::linger_due(self.world.world_ref()).map(|ms| wide(ms) / 1000.0 + 0.02)
     }
 
     /// A linger ran out while the window slept: a frame lists the tree again.
@@ -2631,9 +2699,11 @@ impl App {
             // window draws, as a menu's does; its own drawn one would be cut at the window's edge, so it is left off.
             if p.window != 0 && e.has(Lift::id()) {
                 if let Some(plate) = d.panels.get_mut(np) {
-                    plate.fx[0] = 0.0;
-                    plate.fx[1] = 0.0;
-                    plate.fx2[0] = 0.0;
+                    let [blur, opacity, ..] = &mut plate.fx;
+                    *blur = 0.0;
+                    *opacity = 0.0;
+                    let [offset, ..] = &mut plate.fx2;
+                    *offset = 0.0;
                 }
             }
             let turn =matches!(p.kind, PaintKind::Icon | PaintKind::Mark).then(|| crate::look::turn(e)).flatten();
@@ -2647,17 +2717,21 @@ impl App {
             }
             // A disclosure chevron turns about its middle.
             if let Some(turn) = turn {
-                for g in &mut d.glyphs[ng..] {
-                    g.clip[2] = turn;
+                for g in d.glyphs.iter_mut().skip(ng) {
+                    let [_, _, angle, _] = &mut g.clip;
+                    *angle = turn;
                 }
             }
             // Cut to its band: soft at an edge with more beyond it (its clip's ClipFade: the tree's, a chat's; not a scroller).
             if p.clipped && !scroller_part && p.fade != [0.0; 2] {
-                for panel in &mut d.panels[np..] {
-                    panel.clip[2..].copy_from_slice(&p.fade);
+                let [top, bottom] = p.fade;
+                for panel in d.panels.iter_mut().skip(np) {
+                    let [lo, hi, ..] = panel.clip;
+                    panel.clip = [lo, hi, top, bottom];
                 }
-                for glyph in &mut d.glyphs[ng..] {
-                    glyph.fade[..2].copy_from_slice(&p.fade);
+                for glyph in d.glyphs.iter_mut().skip(ng) {
+                    let [_, _, c, d] = glyph.fade;
+                    glyph.fade = [top, bottom, c, d];
                 }
             }
             let _ = Level::Base;
@@ -2739,16 +2813,18 @@ impl App {
         if objs.is_empty() {
             return;
         }
-        let n = objs.len() as i64;
+        let n = i64::try_from(objs.len()).unwrap_or(i64::MAX);
         // From an archived (or no) object: the first or the last of the tree.
         let at = self
             .selected()
             .and_then(|s| objs.iter().position(|&e| e == s))
-            .map_or(if by > 0 { -1 } else { n }, |i| i as i64);
+            .map_or(if by > 0 { -1 } else { n }, |i| i64::try_from(i).unwrap_or(i64::MAX));
         // Stops at the first and last rows rather than wrapping round.
-        let to = (at + by).clamp(0, n - 1);
+        let to = at.saturating_add(by).clamp(0, n - 1);
         if to != at {
-            self.select(Some(objs[to as usize]));
+            if let Ok(index) = usize::try_from(to) {
+                self.select(objs.get(index).copied());
+            }
         }
     }
 
@@ -2903,8 +2979,8 @@ fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64,
 /// over 0 and at least the done.
 fn share_in(words: &str) -> Option<(u64, u64)> {
     words.match_indices('/').rev().find_map(|(i, _)| {
-        let done: String = words[..i].chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
-        let total: String = words[i + 1..].chars().take_while(char::is_ascii_digit).collect();
+        let done: String = words.get(..i)?.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+        let total: String = words.get(i + 1..)?.chars().take_while(char::is_ascii_digit).collect();
         let (done, total) = (done.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
         (total > 0 && done <= total).then_some((done, total))
     })
@@ -2938,12 +3014,12 @@ fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
     }
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_owned();
     // A message still queued is not what it is on.
-    let last = (0..t.items.len()).rev().find(|&k| !t.is_queued(k)).map(|k| &t.items[k])?;
+    let (_, last) = t.items.iter().enumerate().rev().find(|(k, _)| !t.is_queued(*k))?;
     Some(match last {
         Item::Thinking { done: false, .. } => Doing { what: "Thinking", detail: String::new() },
         // A harness REPL cell: what its running step does ("blaze check", "Reading chat.rs"), never the tool's name.
         Item::Tool { block, result: None, .. } if t.details.contains_key(block) => {
-            match t.details[block].effects.iter().rev().find(|e| e.status == "running") {
+            match t.details.get(block)?.effects.iter().rev().find(|e| e.status == "running") {
                 Some(e) if e.kind == "exec" => Doing { what: "Running a command", detail: chat::step_words(e) },
                 Some(e) => Doing { what: "Working", detail: chat::step_words(e) },
                 None => Doing { what: "Running code", detail: String::new() },
@@ -3003,8 +3079,8 @@ fn short_cmd(cmd: &str) -> String {
     let mut rest = line;
     // Leading `cd <dir> &&` (or `;`) steps: where it runs is the pane's to say.
     while let Some(after) = rest.strip_prefix("cd ") {
-        match after.find("&&").map(|i| (i, 2)).or_else(|| after.find(';').map(|i| (i, 1))) {
-            Some((i, n)) => rest = after[i + n..].trim_start(),
+        match after.split_once("&&").or_else(|| after.split_once(';')) {
+            Some((_, tail)) => rest = tail.trim_start(),
             None => break,
         }
     }
@@ -3028,7 +3104,7 @@ fn fmt_dur(ms: u64) -> String {
     let s = ms / 1000;
     match ms {
         0..1000 => format!("{ms}ms"),
-        1000..10_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        1000..10_000 => format!("{:.1}s", wide(ms) / 1000.0),
         10_000..60_000 => format!("{s}s"),
         60_000..3_600_000 => format!("{}m{:02}s", s / 60, s % 60),
         _ => format!("{}h{:02}m", s / 3600, (s / 60) % 60),
@@ -3043,16 +3119,19 @@ pub(super) fn seen(p: &harness_native_ui_draw_api::Painted) -> bool {
 
 /// The panels, glyphs and sprites drawn from `from` on (a terminal's cells) at `alpha` of their opacity.
 fn fade_cells(d: &mut Draw, from: (usize, usize, usize), alpha: f32) {
-    for panel in &mut d.panels[from.0..] {
-        panel.fx2[1] *= alpha;
+    for panel in d.panels.iter_mut().skip(from.0) {
+        let [_, opacity, ..] = &mut panel.fx2;
+        *opacity *= alpha;
     }
-    for glyph in &mut d.glyphs[from.1..] {
-        glyph.col_d[3] *= alpha;
-        glyph.col_l[3] *= alpha;
+    for glyph in d.glyphs.iter_mut().skip(from.1) {
+        for [.., opacity] in [&mut glyph.col_d, &mut glyph.col_l] {
+            *opacity *= alpha;
+        }
     }
-    for sprite in &mut d.sprites[from.2..] {
-        sprite.fg[3] *= alpha;
-        sprite.bg[3] *= alpha;
+    for sprite in d.sprites.iter_mut().skip(from.2) {
+        for [.., opacity] in [&mut sprite.fg, &mut sprite.bg] {
+            *opacity *= alpha;
+        }
     }
 }
 
@@ -3202,6 +3281,31 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_numbers_truncate_and_saturate_at_the_integer_limits() {
+        assert_eq!(whole(f64::NAN), 0);
+        assert_eq!(whole(-1.0), 0);
+        assert_eq!(whole(0.99), 0);
+        assert_eq!(whole(1.75), 1);
+        assert_eq!(whole(4_294_967_297.5), 4_294_967_297);
+        assert_eq!(whole(wide(u64::MAX - 2047)), u64::MAX - 2047);
+        assert_eq!(whole(wide(u64::MAX)), u64::MAX);
+        assert_eq!(whole(f64::INFINITY), u64::MAX);
+        assert_eq!(signed(-2.75), -2);
+        assert_eq!(signed(-wide(1u64 << 63)), i64::MIN);
+        assert_eq!(signed(wide(1u64 << 63)), i64::MAX);
+        assert_eq!(scalar(f64::MAX), f32::MAX);
+        assert_eq!(count(65_536), 65_536.0);
+        if let Ok(n) = usize::try_from((1u64 << 53) + (1 << 29) + 1) {
+            assert_eq!(count(n), 9_007_200_328_482_816.0_f32);
+        }
+    }
+
+    #[test]
+    fn clipping_to_zero_leaves_no_room_for_an_ellipsis() {
+        assert_eq!(clip_text("abc", 0), "");
+    }
 
     /// A daemon restart loses a provider process, not the saved conversation. Real exits and lost non-chat work remain visible.
     #[test]

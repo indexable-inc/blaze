@@ -58,7 +58,7 @@ impl Instrument {
             return Err(format!("{at}: an Instrument needs partials as pairs (a ratio and a level each) and a decay over 0"));
         }
         Ok(music::Instrument {
-            partials: flat.chunks_exact(2).map(|c| (c[0], c[1])).collect(),
+            partials: flat.iter().step_by(2).zip(flat.iter().skip(1).step_by(2)).map(|(&ratio, &level)| (ratio, level)).collect(),
             attack: self.attack,
             decay: self.decay,
             hold: self.hold,
@@ -143,7 +143,8 @@ impl Song {
         if scale.is_empty() || chords.is_empty() || self.tempo <= 0.0 || self.bars <= 0 {
             return Err(format!("{at}: a Song needs a tempo and bars over 0, a scale and chords"));
         }
-        Ok(music::Song { name, transpose: self.key, tempo: self.tempo, bars: self.bars as u32, scale, night, chords, bridge, parts })
+        let bars = u32::try_from(self.bars).map_err(|e| format!("{at}: Song bars: {e}"))?;
+        Ok(music::Song { name, transpose: self.key, tempo: self.tempo, bars, scale, night, chords, bridge, parts })
     }
 }
 
@@ -172,10 +173,10 @@ impl Mood {
     }
 }
 
-const SR: u32 = music::SR as u32;
 /// Frames a buffer of the queue holds (about 21 ms).
 const FRAMES: usize = 1024;
-const BUFFER_BYTES: u32 = core::mem::size_of::<[[f32; 2]; FRAMES]>() as u32;
+type QueueFrames = [[f32; 2]; FRAMES];
+const BUFFER_BYTES: usize = core::mem::size_of::<QueueFrames>();
 /// Seconds of nothing sounding before the queue pauses.
 const REST: u64 = 3;
 /// Seconds the music plays on without [`scene`] saying so again (the window stopped drawing).
@@ -300,7 +301,7 @@ impl Mixer {
         if seq != self.last_scene_seq {
             self.last_scene_seq = seq;
             if self.music > 0.0 {
-                let mood_tag = packed.to_le_bytes()[0];
+                let [mood_tag, ..] = packed.to_le_bytes();
                 let night = ((packed >> 8) & 1) != 0;
                 self.night = night;
                 let mood = if usize::from(mood_tag) < LADDER.len() {
@@ -311,7 +312,7 @@ impl Mixer {
                 match mood {
                     Some(mood) => {
                         self.band.set(Some(mood), night);
-                        self.until = self.clock + HOLD * u64::from(SR);
+                        self.until = self.clock.saturating_add(HOLD * crate::whole(f64::from(music::SR)));
                     }
                     None => self.until = 0,
                 }
@@ -319,7 +320,7 @@ impl Mixer {
         }
     }
 
-    fn render(&mut self, out: &mut [[f32; 2]]) {
+    fn render(&mut self, out: &mut QueueFrames) {
         if self.clock >= self.until {
             let rest = if self.music > 0.0 {
                 MOOD_SLOTS.get().and_then(|s| s.get(LADDER.len())).and_then(Option::as_ref)
@@ -329,21 +330,20 @@ impl Mixer {
             self.band.set(rest, self.night);
         }
         let mut band = [[0.0f32; 2]; FRAMES];
-        let n = out.len().min(FRAMES);
-        self.band.render(&mut band[..n]);
+        self.band.render(&mut band);
         self.rain.set(self.ambient * self.level * if self.band.playing() { UNDER } else { 1.0 });
         self.rain.render(out);
-        for (o, b) in out.iter_mut().zip(&band[..n]) {
-            o[0] += b[0] * self.music * self.level;
-            o[1] += b[1] * self.music * self.level;
+        for ([left, right], [l, r]) in out.iter_mut().zip(&band) {
+            *left += *l * self.music * self.level;
+            *right += *r * self.music * self.level;
         }
         let mut any_playing = false;
         for slot in &mut self.playing {
             let finished = if let Some(p) = slot.as_mut() {
                 if let Some(rem) = p.buf.get(p.at..) {
-                    for (o, s) in out.iter_mut().zip(rem) {
-                        o[0] += s[0] * self.level;
-                        o[1] += s[1] * self.level;
+                    for ([left, right], [l, r]) in out.iter_mut().zip(rem) {
+                        *left += *l * self.level;
+                        *right += *r * self.level;
                     }
                 }
                 p.at += out.len();
@@ -368,11 +368,11 @@ impl Mixer {
             Err(_) => u64::MAX,
         };
         self.idle = if !any_playing && !self.band.playing() && !self.rain.playing() {
-            self.idle + frames_u64
+            self.idle.saturating_add(frames_u64)
         } else {
             0
         };
-        self.clock += frames_u64;
+        self.clock = self.clock.saturating_add(frames_u64);
     }
 }
 
@@ -487,9 +487,10 @@ unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
     // SAFETY: read only initialized fields. Allocation sets byte_size to zero,
     // and subsequent calls receive the size written when enqueuing.
     let (capacity, size, frames) = unsafe {
-        ((*buffer).capacity, (*buffer).byte_size, (*buffer).data.cast::<[[f32; 2]; FRAMES]>())
+        ((*buffer).capacity, (*buffer).byte_size, (*buffer).data.cast::<QueueFrames>())
     };
-    if capacity < BUFFER_BYTES || (size != 0 && size != BUFFER_BYTES) || frames.is_null() || !frames.is_aligned() {
+    let Ok(bytes) = u32::try_from(BUFFER_BYTES) else { return -50 };
+    if capacity < bytes || (size != 0 && size != bytes) || frames.is_null() || !frames.is_aligned() {
         return -50;
     }
     // SAFETY: one exclusive, aligned stereo array fits in the validated capacity.
@@ -514,7 +515,7 @@ unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
             m.render(out);
             RT_CLOCK.store(m.clock, Ordering::Relaxed);
             RT_BAND_PLAYING.store(m.band.playing(), Ordering::Relaxed);
-            if m.idle > REST * u64::from(SR) && !PAUSED.load(Ordering::Relaxed) {
+            if m.idle > REST * crate::whole(f64::from(music::SR)) && !PAUSED.load(Ordering::Relaxed) {
                 m.idle = 0;
                 pause_at = Some(wake);
             }
@@ -536,14 +537,14 @@ unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
     }
     // SAFETY: the buffer is this queue's, filled above.
     unsafe {
-        (*buffer).byte_size = BUFFER_BYTES;
+        (*buffer).byte_size = bytes;
         AudioQueueEnqueueBuffer(queue, buffer, 0, core::ptr::null())
     }
 }
 
 /// One sound of the scene with the room tail included in its validated length.
-fn render(notes: &[Note], gain: f32, seconds: f32, seed: u64) -> Buf {
-    soundtrack(SR, seconds, None, &[], notes, seed).into_iter().map(|f| f.map(|s| s * gain)).collect()
+fn render(rate: u32, notes: &[Note], gain: f32, seconds: f32, seed: u64) -> Buf {
+    soundtrack(rate, seconds, None, &[], notes, seed).into_iter().map(|f| f.map(|s| s * gain)).collect()
 }
 
 /// A cue of the scene: its name, its level and its notes.
@@ -585,7 +586,9 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
     // Limit each cached stereo cue to 8 MiB including its reverb tail. The
     // soundtrack renderer allocates from seconds and Fire also allocates from
     // duration, so reject negative offsets and invalid lengths before either.
-    const MAX_SECONDS: f32 = (8 * 1024 * 1024 / core::mem::size_of::<[f32; 2]>()) as f32 / music::SR;
+    const MAX_SECONDS: f32 = 1_048_576.0 / music::SR; // 8 MiB / 8 bytes per stereo frame
+    let rate = u32::try_from(crate::whole(f64::from(music::SR))).map_err(|e| format!("audio sample rate: {e}"))?;
+    let bytes = u32::try_from(BUFFER_BYTES).map_err(|e| format!("audio queue buffer size: {e}"))?;
     let mut pending_cues = [const { None }; 3];
     for (index, Cue(name, gain, notes)) in cues.into_iter().enumerate() {
         if let Some(slot) = cue_index(&name).and_then(|idx| pending_cues.get_mut(idx)) {
@@ -601,21 +604,25 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
                 return Err(format!("audio cue {name}: rendered audio exceeds 8 MiB"));
             }
             if slot.is_none() {
-                *slot = Some((notes, gain, seconds, 7 + index as u64));
+                let index = u64::try_from(index).map_err(|e| format!("audio cue {name}: index: {e}"))?;
+                *slot = Some((notes, gain, seconds, 7_u64.wrapping_add(index)));
             }
         }
     }
     let has_rest_mood = music > 0.0 && moods.contains_key("rest");
+    let [calm, flow, drive, battle] = LADDER.map(|name| moods.remove(name));
     let slots = [
-        moods.remove(LADDER[0]),
-        moods.remove(LADDER[1]),
-        moods.remove(LADDER[2]),
-        moods.remove(LADDER[3]),
+        calm,
+        flow,
+        drive,
+        battle,
         if music > 0.0 { moods.remove("rest") } else { None },
     ];
     HAS_MUSIC.store(music > 0.0, Ordering::Release);
     // The first song differs by launch: the band's seed is the time.
-    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| {
+        d.as_secs().wrapping_mul(1_000_000_000).wrapping_add(u64::from(d.subsec_nanos()))
+    });
     let mut band = Band::new(seed);
     band.set_songs(songs);
     if MIXER
@@ -637,7 +644,7 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
         return Err(String::from("audio mixer already initialized"));
     }
     // 32-bit float, interleaved stereo ('lpcm'; float | packed).
-    let format = Format { sample_rate: f64::from(SR), format_id: 0x6C70_636D, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels_per_frame: 2, bits_per_channel: 32, reserved: 0 };
+    let format = Format { sample_rate: f64::from(rate), format_id: 0x6C70_636D, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels_per_frame: 2, bits_per_channel: 32, reserved: 0 };
     let mut queue = core::ptr::null_mut();
     // SAFETY: a valid format and callback; a null run loop has the queue call back on its own thread.
     let status = unsafe { AudioQueueNewOutput(&format, fill, core::ptr::null_mut(), core::ptr::null(), core::ptr::null(), 0, &mut queue) };
@@ -648,7 +655,7 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
     for _ in 0..3 {
         let mut b = core::ptr::null_mut();
         // SAFETY: the pending queue is live and b is writable for the returned pointer.
-        let status = unsafe { AudioQueueAllocateBuffer(queue, BUFFER_BYTES, &mut b) };
+        let status = unsafe { AudioQueueAllocateBuffer(queue, bytes, &mut b) };
         if status != 0 || b.is_null() {
             return Err(format!("AudioQueueAllocateBuffer: status {status}"));
         }
@@ -677,7 +684,7 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
         .spawn(move || {
             for (slot, cue) in CUE_BUFS.iter().zip(pending_cues) {
                 if let Some((notes, gain, seconds, seed)) = cue {
-                    slot.get_or_init(|| render(&notes, gain, seconds, seed));
+                    slot.get_or_init(|| render(rate, &notes, gain, seconds, seed));
                 }
             }
         })

@@ -14,6 +14,7 @@
 use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Shown, Writes};
 
+use crate::numeric::to_f32;
 use crate::slug::{self, Outline, PathBuilder, Quad};
 use crate::vector::{PathError, Seg};
 
@@ -106,6 +107,9 @@ impl<'a> Marks<'a> {
             let o = Outline::new(contours, scratch).ok_or(fail(MarkWhy::DrawsNothing))?;
             let (centroid, spread) = ink(&o, scratch);
             let p = slug::pack_into(&o, &mut out.curves, &mut out.bands, scratch);
+            if p.bbox == [0.0; 4] {
+                return Err(fail(MarkWhy::DrawsNothing));
+            }
             out.names.push(name);
             out.marks.push(Mark { bbox: p.bbox, band: p.band, gdata: p.gdata, centroid, spread });
         }
@@ -115,7 +119,7 @@ impl<'a> Marks<'a> {
     /// The mark called `name`.
     #[must_use]
     pub fn mark(&self, name: &str) -> Option<&Mark> {
-        self.names.iter().position(|n| *n == name).map(|i| &self.marks[i])
+        self.names.iter().position(|n| *n == name).and_then(|i| self.marks.get(i))
     }
 }
 
@@ -127,55 +131,55 @@ pub fn place(m: &Mark, x: f32, y: f32, side: f32) -> ([f32; 4], [f32; 4]) {
     let s = ((side * SPREAD / m.spread.max(1e-6)) * (side * FILL / long))
         .sqrt()
         .min(side * MAX_FILL / long);
-    let c = [((x0 + x1) * 0.5 + m.centroid[0]) * 0.5, ((y0 + y1) * 0.5 + m.centroid[1]) * 0.5];
+    let [mx, my] = m.centroid;
+    let (mid_x, mid_y) = (((x0 + x1) * 0.5 + mx) * 0.5, ((y0 + y1) * 0.5 + my) * 0.5);
     let (cx, cy) = (x + side * 0.5, y + side * 0.5);
-    let rect = [cx + (x0 - c[0]) * s, cy - (y1 - c[1]) * s, (x1 - x0) * s, (y1 - y0) * s];
+    let rect = [cx + (x0 - mid_x) * s, cy - (y1 - mid_y) * s, (x1 - x0) * s, (y1 - y0) * s];
     (rect, [x0, y1, x1, y0])
 }
 
 /// The `d` of an SVG's first `<path>`.
 fn path_data(svg: &str) -> Option<&str> {
-    let at = svg.find("<path")?;
-    let rest = &svg[at..];
-    let d = rest.find(" d=\"")? + 4;
-    let end = rest[d..].find('"')?;
-    Some(&rest[d..d + end])
+    let (_, rest) = svg.split_once("<path")?;
+    let (_, data) = rest.split_once(" d=\"")?;
+    Some(data.split_once('"')?.0)
 }
 
 /// The covered area's centroid and RMS radius about it (ems), sampled on a grid over the bounds with the nonzero rule;
 /// the edges are cut in `scratch`.
 fn ink(o: &Outline<'_>, scratch: Alloc<'_>) -> ([f32; 2], f32) {
-    const N: usize = 128;
-    let mut segs: Vec<([f32; 2], [f32; 2]), Alloc<'_>> = Vec::with_capacity_in(o.curves.len() * 8, scratch);
-    segs.extend(o.curves.iter().flat_map(|q| (0..8).map(move |i| (q.at(i as f32 / 8.0), q.at((i + 1) as f32 / 8.0)))));
+    const N: u16 = 128;
+    let mut segs: Vec<([f32; 2], [f32; 2]), Alloc<'_>> = Vec::with_capacity_in(o.curves.len().min(4096) * 8, scratch);
+    segs.extend(o.curves.iter().flat_map(|q| (0u8..8).map(move |i| (q.at(f32::from(i) / 8.0), q.at(f32::from(i + 1) / 8.0)))));
     let [x0, y0, x1, y1] = o.bbox;
-    let (dx, dy) = ((x1 - x0) / N as f32, (y1 - y0) / N as f32);
+    let (dx, dy) = ((x1 - x0) / f32::from(N), (y1 - y0) / f32::from(N));
     // The covered cells' count, the sum of their centres and of their squares: the centroid and spread from sums alone.
-    let (mut n, mut sum, mut sq) = (0usize, [0.0f64; 2], 0.0f64);
+    let (mut n, mut sx, mut sy, mut sq) = (0u32, 0.0f64, 0.0f64, 0.0f64);
     for j in 0..N {
-        let py = y0 + (j as f32 + 0.5) * dy;
+        let py = y0 + (f32::from(j) + 0.5) * dy;
         for i in 0..N {
-            let px = x0 + (i as f32 + 0.5) * dx;
-            let mut wind = 0i32;
-            for &(a, b) in segs.iter() {
-                if (a[1] <= py) != (b[1] <= py) {
-                    let t = (py - a[1]) / (b[1] - a[1]);
-                    if a[0] + t * (b[0] - a[0]) > px {
-                        wind += if b[1] > a[1] { 1 } else { -1 };
+            let px = x0 + (f32::from(i) + 0.5) * dx;
+            let mut wind = 0isize;
+            for &([ax, ay], [bx, by]) in segs.iter() {
+                if (ay <= py) != (by <= py) {
+                    let t = (py - ay) / (by - ay);
+                    if ax + t * (bx - ax) > px {
+                        wind += if by > ay { 1 } else { -1 };
                     }
                 }
             }
             if wind != 0 {
                 n += 1;
-                sum = [sum[0] + f64::from(px), sum[1] + f64::from(py)];
+                sx += f64::from(px);
+                sy += f64::from(py);
                 sq += f64::from(px) * f64::from(px) + f64::from(py) * f64::from(py);
             }
         }
     }
-    let count = n.max(1) as f64;
-    let c = [sum[0] / count, sum[1] / count];
-    let r2 = (sq / count - (c[0] * c[0] + c[1] * c[1])).max(0.0);
-    ([c[0] as f32, c[1] as f32], r2.sqrt() as f32)
+    let count = f64::from(n.max(1));
+    let (cx, cy) = (sx / count, sy / count);
+    let r2 = (sq / count - (cx * cx + cy * cy)).max(0.0);
+    ([to_f32(cx), to_f32(cy)], to_f32(r2.sqrt()))
 }
 
 /// SVG path data `d` (viewBox units, y down) as closed contours of quadratics in ems (y up: the viewBox's foot is 0),
@@ -185,7 +189,7 @@ fn ink(o: &Outline<'_>, scratch: Alloc<'_>) -> ([f32; 2], f32) {
 /// The path data does not read ([`PathError`]).
 pub fn parse<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Vec<Quad, Alloc<'a>>, Alloc<'a>>, PathError> {
     let mut pb = PathBuilder::new_in(alloc);
-    let em = |p: [f64; 2]| [p[0] / VIEW, (VIEW - p[1]) / VIEW];
+    let em = |[x, y]: [f64; 2]| [x / VIEW, (VIEW - y) / VIEW];
     for s in crate::vector::segments(d, alloc)?.iter() {
         match *s {
             Seg::Move(p) => pb.move_to(em(p)),

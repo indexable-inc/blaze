@@ -1,16 +1,10 @@
 //! Context meter popover prefabs (`hn::ChatContextPop`, `hn::ChatContextPie`, ported from `scene/widgets/context_plate.flecs`).
 
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, Opens, Overlay, Padding, Side, Size, Sizing};
-use harness_native_ui_look_api::{Fill, TextStyle};
+use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_text_api::{Text, Vector};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
 
 pub fn build(w: WorldRef<'_>) {
     let menu_gap = tok(w, "menu_gap");
@@ -23,7 +17,7 @@ pub fn build(w: WorldRef<'_>) {
     let line_ctx_pct = tok(w, "line_ctx_pct");
     let size_caption = tok(w, "size_caption");
 
-    let tone_line = w.var::<Fill>("tone_line");
+    let tone_line = tone(w, "tone_line");
 
     w.prefab("hn::ChatContextPop")
         .is_a(w.lookup("ui::Menu"))

@@ -2,6 +2,78 @@
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use harness_native_flecs::prelude::*;
 
+/// Round a computed coordinate to binary32, preserving signed zero and overflow.
+/// Include the hidden bit so a rounding carry can promote a subnormal or advance the exponent.
+#[must_use]
+pub fn narrow_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        return f32::NAN;
+    }
+    let sign = if value.is_sign_negative() { 1u32 << 31 } else { 0 };
+    let bits = value.to_bits();
+    let exp = (bits >> 52) & 0x7ff;
+    // 1023 - 150 is half the least subnormal. 1023 + 128 overflows.
+    if exp < 873 {
+        return f32::from_bits(sign);
+    }
+    if exp >= 1151 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1 << 52);
+    let shift = 29 + 897u64.saturating_sub(exp);
+    let half = 1u64 << (shift - 1);
+    let odd = (mantissa >> shift) & 1;
+    let rounded = (mantissa + (half - 1) + odd) >> shift;
+    let base = exp.saturating_sub(897) << 23;
+    f32::from_bits(sign | u32::try_from(base + rounded).unwrap_or(0x7f80_0000))
+}
+
+/// Truncate a scalar toward zero for integral scene values and ordering keys.
+/// NaN maps to zero and out-of-range values saturate in the direction of their sign.
+#[must_use]
+pub fn trunc_i64(value: f64) -> i64 {
+    let bits = value.to_bits();
+    let exp = (bits >> 52) & 0x7ff;
+    if exp < 1023 || value.is_nan() {
+        return 0;
+    }
+    if exp >= 1023 + 63 {
+        return if value.is_sign_negative() { i64::MIN } else { i64::MAX };
+    }
+    // Align the leading bit with bit 62, then shift down by 62 - floor(log2(abs(value))).
+    let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1 << 52);
+    let magnitude = i64::try_from((mantissa << 10) >> (1023 + 62 - exp)).unwrap_or(i64::MAX);
+    if value.is_sign_negative() { -magnitude } else { magnitude }
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::{narrow_f32, trunc_i64};
+
+    #[test]
+    fn rounding_preserves_ties_and_overflow() {
+        let half_step = f64::from(f32::EPSILON) * 0.5;
+        assert_eq!(narrow_f32(1.0 + half_step), 1.0);
+        assert_eq!(narrow_f32(1.0 + 3.0 * half_step), 1.0 + 2.0 * f32::EPSILON);
+        let least = f64::from(f32::from_bits(1));
+        assert_eq!(narrow_f32(-least * 0.5).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(narrow_f32(least).to_bits(), 1);
+        assert_eq!(narrow_f32(f64::from(f32::MAX)), f32::MAX);
+        assert_eq!(narrow_f32(f64::MAX), f32::INFINITY);
+        assert!(narrow_f32(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn truncation_saturates_at_both_integer_limits() {
+        assert_eq!(trunc_i64(-1.75), -1);
+        assert_eq!(trunc_i64(0.75), 0);
+        assert_eq!(trunc_i64(9_223_372_036_854_774_784.0), i64::MAX - 1023);
+        assert_eq!(trunc_i64(9_223_372_036_854_775_808.0), i64::MAX);
+        assert_eq!(trunc_i64(f64::NEG_INFINITY), i64::MIN);
+        assert_eq!(trunc_i64(f64::NAN), 0);
+    }
+}
+
 /// Where a node was drawn last frame (view points) and its opacity: the hit-test truth.
 #[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Rect {

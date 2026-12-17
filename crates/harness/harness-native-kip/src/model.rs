@@ -74,12 +74,23 @@ const FACES: [([i32; 3], [i32; 3], [i32; 3]); 6] = [
     ([0, 0, -1], [0, 1, 0], [1, 0, 0]),
 ];
 
-fn add(a: [i32; 3], b: [i32; 3]) -> Option<[i32; 3]> {
-    Some([a[0].checked_add(b[0])?, a[1].checked_add(b[1])?, a[2].checked_add(b[2])?])
+fn add([x, y, z]: [i32; 3], [dx, dy, dz]: [i32; 3]) -> Option<[i32; 3]> {
+    Some([x.checked_add(dx)?, y.checked_add(dy)?, z.checked_add(dz)?])
 }
 
 fn neg(a: [i32; 3]) -> [i32; 3] {
-    [-a[0], -a[1], -a[2]]
+    a.map(i32::saturating_neg)
+}
+
+/// The high signed half and low unsigned half are both exactly representable.
+/// Their sum rounds once, including at the ends of the coordinate domain.
+pub(super) fn coordinate(value: i32) -> f32 {
+    let [a, b, c, d] = value.to_le_bytes();
+    f32::from(i16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+}
+
+fn bound(value: f32) -> i32 {
+    i32::from_le_bytes(super::whole_bytes(value, f64::from(i32::MIN), f64::from(i32::MAX)))
 }
 
 /// A shape of the file, in a part's cells.
@@ -95,14 +106,11 @@ const MAX_CELL_VISITS: i64 = 65_536;
 impl Shape {
     /// Charge the full bounding box before iterating, including cuts, paints and rejected corners.
     fn cells(self, remaining: &mut i64) -> Option<impl Iterator<Item = [i32; 3]>> {
-        let axes = [0usize, 1, 2].map(|i| match self {
-            Shape::Ellipsoid(c, r) => {
-                let lo = (c[i] - r[i] - 1.0).floor() as i32;
-                let hi = (c[i] + r[i] + 1.0).ceil() as i32;
-                lo..=hi
-            }
-            Shape::Box(a, b) => a[i].min(b[i])..=a[i].max(b[i]),
-        });
+        let axes = match self {
+            Shape::Ellipsoid([x, y, z], [rx, ry, rz]) => [(x, rx), (y, ry), (z, rz)]
+                .map(|(c, r)| bound((c - r - 1.0).floor())..=bound((c + r + 1.0).ceil())),
+            Shape::Box([x, y, z], [u, v, w]) => [(x, u), (y, v), (z, w)].map(|(a, b)| a.min(b)..=a.max(b)),
+        };
         let mut visits = 1i64;
         for axis in &axes {
             let span = i64::from(*axis.end()) - i64::from(*axis.start()) + 1;
@@ -120,10 +128,9 @@ impl Shape {
         });
         Some(candidates.filter(move |p| match self {
             Shape::Box(..) => true,
-            Shape::Ellipsoid(c, r) => {
-                let d = |i: usize| (p[i] as f32 + 0.5 - c[i]) / r[i].max(1e-3);
-                d(0).powi(2) + d(1).powi(2) + d(2).powi(2) <= 1.0 + 1e-4
-            }
+            Shape::Ellipsoid(c, r) => p.iter().zip(c).zip(r)
+                .map(|((&value, center), radius)| ((coordinate(value) + 0.5 - center) / radius.max(1e-3)).powi(2))
+                .sum::<f32>() <= 1.0 + 1e-4,
         }))
     }
 }
@@ -227,7 +234,7 @@ impl Model {
                     return Err(at(VoxelsWhat::TooManyWords { word: full.value }));
                 }
             }
-            let op = words[0];
+            let Some(&op) = words.first() else { continue };
             let num = |i: usize| -> Result<f32, VoxelsError<'a>> {
                 let &w = words.get(i).ok_or_else(|| at(VoxelsWhat::NeedsNumbers { op }))?;
                 match w.parse::<f32>() {
@@ -246,7 +253,7 @@ impl Model {
                 header = true;
                 continue;
             }
-            let ink_of = |name: &str, inks: &[(String, [f32; 3])]| inks.iter().position(|(i, _)| i == name).map(|i| i as u8);
+            let ink_of = |name: &str, inks: &[(String, [f32; 3])]| (0u8..).zip(inks).find_map(|(i, (ink, _))| (ink == name).then_some(i));
             match op {
                 "ink" => {
                     let (Some(&name), Some(&hex)) = (words.get(1), words.get(2)) else { return Err(at(VoxelsWhat::InkLine)) };
@@ -268,8 +275,8 @@ impl Model {
                         return Err(at(VoxelsWhat::TooManyParts));
                     }
                     let (mut parent, mut pivot, mut i) = (None, [0.0; 3], 2);
-                    while i < words.len() {
-                        match words[i] {
+                    while let Some(&word) = words.get(i) {
+                        match word {
                             "parent" => {
                                 let &p = words.get(i + 1).ok_or_else(|| at(VoxelsWhat::ParentNeedsPart))?;
                                 parent = if p == "root" { None } else { Some(parts.iter().position(|q| q.name == p).ok_or_else(|| at(VoxelsWhat::NotAPartAbove { name: p }))?) };
@@ -345,30 +352,34 @@ impl Model {
     #[must_use]
     pub fn mesh(&self) -> Vec<Vertex> {
         let mut out = Vec::new();
-        for (pi, part) in self.parts.iter().enumerate() {
+        for (pi, part) in (0u8..).zip(self.parts.iter().take(MAX_PARTS)) {
             // A neighbour outside the coordinate domain is empty. Never wrap onto the opposite face.
             let filled = |cell: Option<[i32; 3]>| cell.is_some_and(|c| part.cells.contains_key(&c));
             for (&c, &ink) in &part.cells {
-                for (dir, &(n, u, v)) in FACES.iter().enumerate() {
+                for (dir, &(n, u, v)) in (0u32..).zip(&FACES) {
                     let front = add(c, n);
                     if filled(front) {
                         continue;
                     }
-                    let corner = |a: i32, b: i32| -> Vertex {
+                    let corner = |a: i32, b: i32, which: u32| -> Vertex {
                         let su = if a == 1 { u } else { neg(u) };
                         let sv = if b == 1 { v } else { neg(v) };
                         let side = front.and_then(|f| add(f, su));
                         let (s1, s2, k) = (filled(side), filled(front.and_then(|f| add(f, sv))), filled(side.and_then(|s| add(s, sv))));
                         let ao = if s1 && s2 { 0 } else { 3 - u32::from(s1) - u32::from(s2) - u32::from(k) };
-                        let p = |i: usize| (i64::from(c[i]) + i64::from(n[i].max(0) + u[i] * a + v[i] * b)) as f32;
-                        let which = [[0, 3], [1, 2]][a as usize][b as usize];
-                        Vertex { pos: [p(0), p(1), p(2), pi as f32], info: [dir as u32, u32::from(ink), ao, which] }
+                        let [x, y, z] = c;
+                        let [nx, ny, nz] = n;
+                        let [ux, uy, uz] = u;
+                        let [vx, vy, vz] = v;
+                        // At i32::MAX the next unit rounds to the same f32.
+                        let p = |cell: i32, normal: i32, du: i32, dv: i32| coordinate(cell.saturating_add(normal.max(0) + du * a + dv * b));
+                        let pos = [p(x, nx, ux, vx), p(y, ny, uy, vy), p(z, nz, uz, vz), f32::from(pi)];
+                        Vertex { pos, info: [dir, u32::from(ink), ao, which] }
                     };
-                    let q = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
-                    let ao = |i: usize| q[i].info[2];
+                    let [a, b, c0, d] = [corner(0, 0, 0), corner(1, 0, 1), corner(1, 1, 2), corner(0, 1, 3)];
+                    let ao = |Vertex { info: [_, _, shade, _], .. }| shade;
                     // Split along the brighter diagonal, so a dark corner stays a corner.
-                    let tris = if ao(0) + ao(2) >= ao(1) + ao(3) { [0, 1, 2, 0, 2, 3] } else { [1, 2, 3, 1, 3, 0] };
-                    out.extend(tris.iter().map(|&i| q[i]));
+                    out.extend(if ao(a) + ao(c0) >= ao(b) + ao(d) { [a, b, c0, a, c0, d] } else { [b, c0, d, b, d, a] });
                 }
             }
         }
@@ -417,6 +428,19 @@ mod tests {
         assert!(e == VoxelsError { line: 0, what: VoxelsWhat::NoHeader });
         let Err(e) = Model::parse("voxels 1\npart body at x 0 0\n") else { panic!("a word for a number parsed") };
         assert_said(e, "line 2: `x` is not a number");
+    }
+
+    #[test]
+    fn cell_coordinates_and_pixel_sizes_saturate_at_their_own_limits() {
+        for v in [-65_537, -1, 0, 65_535, 16_777_216, i32::MIN, i32::MAX] {
+            assert_eq!(super::bound(super::coordinate(v)), v);
+        }
+        assert_eq!(super::bound(f32::NEG_INFINITY), i32::MIN);
+        assert_eq!(super::bound(f32::INFINITY), i32::MAX);
+        let pixels = |v| u32::from_le_bytes(crate::whole_bytes(v, 1.0, f64::from(u32::MAX)));
+        assert_eq!(pixels(f32::NAN), 1);
+        assert_eq!(pixels(2_147_483_648.0), 1 << 31);
+        assert_eq!(pixels(f32::INFINITY), u32::MAX);
     }
 
     #[test]

@@ -56,7 +56,7 @@ impl Show for NotALog {
             }
             Self::Unknown { head, len } => {
                 out.str("not a harness chat log (it starts ");
-                quoted(&head[..usize::from(*len)], out);
+                quoted(head.get(..usize::from(*len)).unwrap_or(head), out);
                 out.str(", not ");
                 quoted(MAGIC, out);
                 out.str(")");
@@ -123,11 +123,13 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, N
         return Err(if first == Some(b'{') {
             NotALog::Ndjson
         } else {
-            let len = bytes.len().min(SHOWN);
             let mut head = [0u8; SHOWN];
-            head[..len].copy_from_slice(&bytes[..len]);
-            // At most SHOWN (16), so it fits.
-            NotALog::Unknown { head, len: len as u8 }
+            let mut len = 0u8;
+            for (slot, byte) in head.iter_mut().zip(bytes) {
+                *slot = *byte;
+                len = len.saturating_add(1);
+            }
+            NotALog::Unknown { head, len }
         });
     };
     let mut at = MAGIC.len();
@@ -140,7 +142,10 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, N
             torn = Some((at, rest.len()));
             break;
         };
-        let (frame, remaining) = rest.split_at(used);
+        let (Some(frame), Some(remaining)) = (rest.get(..used), rest.get(used..)) else {
+            torn = Some((at, rest.len()));
+            break;
+        };
         let event = crate::cbor::decode::<Event<A>, A>(payload, alloc);
         records.push(Record { n, frame, event });
         at += used;

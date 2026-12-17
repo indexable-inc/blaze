@@ -88,8 +88,8 @@ const fn f(n: i32) -> i32 {
     vk::F1 + n - 1
 }
 
-const fn ch(c: u8) -> i32 {
-    c as i32
+fn ch(c: u8) -> i32 {
+    i32::from(c)
 }
 
 /// The Windows key code for Mac virtual key code `code` (Carbon's `kVK_*`); None for a code no key has.
