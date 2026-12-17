@@ -94,6 +94,7 @@
     "H190 verified SearchEngine::upsert_doc returns Result<DocId, IndexError>. All 19 test call sites match the signature and the repository audit found no broken callers. No P0 or P1 findings remain.",
     "H217 reviewed UTF-8 token boundaries, control separators and Stage-0 syntax. No shell, process or descriptor operations and no source changes. BSG1 still caps encoded event counts at u32::MAX.",
     "H244 static review of src, including tests, found no dependency signature mismatches in hashing, collections, allocator usage, data conversion, JSON and tab rendering, math or Unicode. No targeted Stage-0 constructs were found.",
-    "H267 fixed scorer order and graph cache invalidation. Static review verified ranking ties, facet ordering, term rollback, posting backlinks and isolated BSG1 decoding. No targeted Stage-0 traps found."
+    "H267 fixed scorer order and graph cache invalidation. Static review verified ranking ties, facet ordering, term rollback, posting backlinks and isolated BSG1 decoding. No targeted Stage-0 traps found.",
+    "H302 static review verified checked access to postings and events, bounded reservations and clamping before score conversion."
   ]
 }

@@ -39,6 +39,31 @@ pub mod zoxide;
 
 use blaze_sys::posix::proc::{WaitFlags, wait_pid};
 
+/// Truncate a nonnegative extent, saturating at the machine's index limit.
+pub(crate) fn pixel_count(value: impl Into<f64>) -> usize {
+    let value = value.into();
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else if value >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        value as usize
+    }
+}
+
+/// Keep invalid or overflowing metrics out of the renderer.
+pub(crate) fn finite_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        return 0.0;
+    }
+    value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}
+
+/// All integer coordinates through 2^24 are represented exactly by f32.
+pub(crate) fn count_f32(value: usize) -> f32 {
+    value.min(1 << f32::MANTISSA_DIGITS) as f32
+}
+
 /// The worker closure owns this guard even when thread creation fails and
 /// drops the closure on the caller. Only a terminal status or ECHILD disarms it.
 struct PendingChild(Option<std::process::Child>, ChildScope);
@@ -200,7 +225,7 @@ fn capture_command(
                         progress = true;
                         let max = match limit {
                             CaptureLimit::Complete(max) => {
-                                if n > max - bytes.len() {
+                                if n > max.saturating_sub(bytes.len()) {
                                     return Err(io::Error::new(
                                         ErrorKind::InvalidData,
                                         format!("child output exceeded {max} bytes per stream"),
@@ -210,7 +235,11 @@ fn capture_command(
                             }
                             CaptureLimit::Prefix(max) => max,
                         };
-                        bytes.extend_from_slice(&buf[..n.min(max - bytes.len())]);
+                        let keep = n.min(max.saturating_sub(bytes.len()));
+                        let chunk = buf.get(..keep).ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidData, "invalid child output read length")
+                        })?;
+                        bytes.extend_from_slice(chunk);
                     }
                     Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                     Err(e) => return Err(e),

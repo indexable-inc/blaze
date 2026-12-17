@@ -328,24 +328,24 @@ impl<'a> TokenIter<'a> {
     fn skip_ws_and_comments(&mut self) {
         let b = self.bytes();
         loop {
-            while self.pos < b.len() && b[self.pos].is_ascii_whitespace() {
+            while b.get(self.pos).is_some_and(u8::is_ascii_whitespace) {
                 self.pos += 1;
             }
-            if self.pos + 1 < b.len() && b[self.pos] == b'/' && b[self.pos + 1] == b'/' {
+            if b.get(self.pos..).is_some_and(|rest| rest.starts_with(b"//")) {
                 self.pos += 2;
-                while self.pos < b.len() && b[self.pos] != b'\n' {
+                while b.get(self.pos).is_some_and(|&c| c != b'\n') {
                     self.pos += 1;
                 }
                 continue;
             }
-            if self.pos + 1 < b.len() && b[self.pos] == b'/' && b[self.pos + 1] == b'*' {
+            if b.get(self.pos..).is_some_and(|rest| rest.starts_with(b"/*")) {
                 self.pos += 2;
                 let mut depth = 1usize;
                 while self.pos + 1 < b.len() && depth > 0 {
-                    if b[self.pos] == b'/' && b[self.pos + 1] == b'*' {
+                    if b.get(self.pos..).is_some_and(|rest| rest.starts_with(b"/*")) {
                         depth += 1;
                         self.pos += 2;
-                    } else if b[self.pos] == b'*' && b[self.pos + 1] == b'/' {
+                    } else if b.get(self.pos..).is_some_and(|rest| rest.starts_with(b"*/")) {
                         depth -= 1;
                         self.pos += 2;
                     } else {
@@ -363,12 +363,12 @@ impl<'a> TokenIter<'a> {
 
     fn scan_quoted_string(&mut self, quote: u8) {
         let b = self.bytes();
-        while self.pos < b.len() {
-            if b[self.pos] == b'\\' {
+        while let Some(&byte) = b.get(self.pos) {
+            if byte == b'\\' {
                 self.pos = (self.pos + 2).min(b.len());
                 continue;
             }
-            if b[self.pos] == quote {
+            if byte == quote {
                 self.pos += 1;
                 return;
             }
@@ -379,27 +379,27 @@ impl<'a> TokenIter<'a> {
     fn try_scan_raw_string(&mut self, start: usize) -> Option<Tok<'a>> {
         let b = self.bytes();
         let mut p = self.pos;
-        if p < b.len() && (b[p] == b'b' || b[p] == b'c') {
+        if matches!(b.get(p), Some(b'b' | b'c')) {
             p += 1;
         }
-        if p >= b.len() || b[p] != b'r' {
+        if *b.get(p)? != b'r' {
             return None;
         }
         p += 1;
         let mut hashes = 0usize;
-        while p < b.len() && b[p] == b'#' {
+        while b.get(p) == Some(&b'#') {
             hashes += 1;
             p += 1;
         }
-        if p >= b.len() || b[p] != b'"' {
+        if *b.get(p)? != b'"' {
             return None;
         }
         p += 1;
-        while p < b.len() {
-            if b[p] == b'"' {
+        while let Some(&byte) = b.get(p) {
+            if byte == b'"' {
                 let mut matched = 0usize;
                 let mut q = p + 1;
-                while matched < hashes && q < b.len() && b[q] == b'#' {
+                while matched < hashes && b.get(q) == Some(&b'#') {
                     matched += 1;
                     q += 1;
                 }
@@ -407,7 +407,7 @@ impl<'a> TokenIter<'a> {
                     self.pos = q;
                     return Some(Tok {
                         kind: TokKind::Literal,
-                        text: &self.src[start..q],
+                        text: self.src.get(start..q)?,
                         start,
                     });
                 }
@@ -415,7 +415,7 @@ impl<'a> TokenIter<'a> {
             p += 1;
         }
         self.pos = b.len();
-        Some(Tok { kind: TokKind::Literal, text: &self.src[start..b.len()], start })
+        Some(Tok { kind: TokKind::Literal, text: self.src.get(start..b.len())?, start })
     }
 }
 
@@ -425,46 +425,42 @@ impl<'a> Iterator for TokenIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         self.skip_ws_and_comments();
         let b = self.bytes();
-        if self.pos >= b.len() {
-            return None;
-        }
         let start = self.pos;
-        let ch = b[start];
+        let ch = *b.get(start)?;
 
         if ch == b'r' || ch == b'b' || ch == b'c' {
             if let Some(tok) = self.try_scan_raw_string(start) {
                 return Some(tok);
             }
-            if (ch == b'b' || ch == b'c') && start + 1 < b.len() && b[start + 1] == b'"' {
+            if (ch == b'b' || ch == b'c') && b.get(start + 1) == Some(&b'"') {
                 self.pos = start + 2;
                 self.scan_quoted_string(b'"');
                 return Some(Tok {
                     kind: TokKind::Literal,
-                    text: &self.src[start..self.pos],
+                    text: self.src.get(start..self.pos)?,
                     start,
                 });
             }
-            if ch == b'b' && start + 1 < b.len() && b[start + 1] == b'\'' {
+            if ch == b'b' && b.get(start + 1) == Some(&b'\'') {
                 self.pos = start + 2;
                 self.scan_quoted_string(b'\'');
                 return Some(Tok {
                     kind: TokKind::Literal,
-                    text: &self.src[start..self.pos],
+                    text: self.src.get(start..self.pos)?,
                     start,
                 });
             }
             if ch == b'r'
-                && start + 2 < b.len()
-                && b[start + 1] == b'#'
-                && is_ident_start(b[start + 2])
+                && b.get(start + 1) == Some(&b'#')
+                && b.get(start + 2).copied().is_some_and(is_ident_start)
             {
                 self.pos = start + 3;
-                while self.pos < b.len() && is_ident_continue(b[self.pos]) {
+                while b.get(self.pos).copied().is_some_and(is_ident_continue) {
                     self.pos += 1;
                 }
                 return Some(Tok {
                     kind: TokKind::Ident,
-                    text: &self.src[start..self.pos],
+                    text: self.src.get(start..self.pos)?,
                     start,
                 });
             }
@@ -475,52 +471,52 @@ impl<'a> Iterator for TokenIter<'a> {
             self.scan_quoted_string(b'"');
             return Some(Tok {
                 kind: TokKind::Literal,
-                text: &self.src[start..self.pos],
+                text: self.src.get(start..self.pos)?,
                 start,
             });
         }
 
         if ch == b'\'' {
-            if start + 1 < b.len() && b[start + 1] == b'\\' {
+            if b.get(start + 1) == Some(&b'\\') {
                 self.pos = start + 2;
                 self.scan_quoted_string(b'\'');
                 return Some(Tok {
                     kind: TokKind::Literal,
-                    text: &self.src[start..self.pos],
+                    text: self.src.get(start..self.pos)?,
                     start,
                 });
             }
-            let rest = &self.src[start + 1..];
+            let rest = self.src.get(start + 1..)?;
             if let Some(c) = rest.chars().next() {
                 let after = start + 1 + c.len_utf8();
-                if after < b.len() && b[after] == b'\'' {
+                if b.get(after) == Some(&b'\'') {
                     self.pos = after + 1;
                     return Some(Tok {
                         kind: TokKind::Literal,
-                        text: &self.src[start..self.pos],
+                        text: self.src.get(start..self.pos)?,
                         start,
                     });
                 }
             }
             self.pos = start + 1;
-            while self.pos < b.len() && is_ident_continue(b[self.pos]) {
+            while b.get(self.pos).copied().is_some_and(is_ident_continue) {
                 self.pos += 1;
             }
             return Some(Tok {
                 kind: TokKind::Punct,
-                text: &self.src[start..self.pos],
+                text: self.src.get(start..self.pos)?,
                 start,
             });
         }
 
         if is_ident_start(ch) {
             self.pos = start + 1;
-            while self.pos < b.len() && is_ident_continue(b[self.pos]) {
+            while b.get(self.pos).copied().is_some_and(is_ident_continue) {
                 self.pos += 1;
             }
             return Some(Tok {
                 kind: TokKind::Ident,
-                text: &self.src[start..self.pos],
+                text: self.src.get(start..self.pos)?,
                 start,
             });
         }
@@ -528,19 +524,17 @@ impl<'a> Iterator for TokenIter<'a> {
         if ch.is_ascii_digit() {
             self.pos = start + 1;
             let decimal = ch != b'0' || !matches!(b.get(self.pos), Some(b'x' | b'b' | b'o'));
-            while self.pos < b.len()
-                && (b[self.pos].is_ascii_digit() || b[self.pos] == b'_')
+            while b.get(self.pos).is_some_and(|&c| c.is_ascii_digit() || c == b'_')
             {
                 self.pos += 1;
             }
-            if decimal && self.pos < b.len()
-                && b[self.pos] == b'.'
+            if decimal && b.get(self.pos) == Some(&b'.')
                 && !b.get(self.pos + 1).is_some_and(|&next| {
                     next == b'.' || is_ident_start(next) || !next.is_ascii()
                 })
             {
                 self.pos += 1;
-                while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'_') {
+                while b.get(self.pos).is_some_and(|&c| c.is_ascii_digit() || c == b'_') {
                     self.pos += 1;
                 }
             }
@@ -550,12 +544,12 @@ impl<'a> Iterator for TokenIter<'a> {
                     self.pos += 1;
                 }
             }
-            while self.pos < b.len() && is_ident_continue(b[self.pos]) {
+            while b.get(self.pos).copied().is_some_and(is_ident_continue) {
                 self.pos += 1;
             }
             return Some(Tok {
                 kind: TokKind::Literal,
-                text: &self.src[start..self.pos],
+                text: self.src.get(start..self.pos)?,
                 start,
             });
         }
@@ -564,7 +558,7 @@ impl<'a> Iterator for TokenIter<'a> {
             self.pos = start + 1;
             return Some(Tok {
                 kind: TokKind::OpenDelim,
-                text: &self.src[start..self.pos],
+                text: self.src.get(start..self.pos)?,
                 start,
             });
         }
@@ -572,7 +566,7 @@ impl<'a> Iterator for TokenIter<'a> {
             self.pos = start + 1;
             return Some(Tok {
                 kind: TokKind::CloseDelim,
-                text: &self.src[start..self.pos],
+                text: self.src.get(start..self.pos)?,
                 start,
             });
         }
@@ -606,10 +600,10 @@ impl<'a> Iterator for TokenIter<'a> {
         ) {
             2
         } else {
-            self.src[start..].chars().next().map_or(1, char::len_utf8)
+            self.src.get(start..)?.chars().next()?.len_utf8()
         };
         self.pos = start + len;
-        Some(Tok { kind: TokKind::Punct, text: &self.src[start..self.pos], start })
+        Some(Tok { kind: TokKind::Punct, text: self.src.get(start..self.pos)?, start })
     }
 }
 
@@ -681,7 +675,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
                     let next_is_semi = toks.get(idx + 1).is_some_and(|t| t.text == ";");
                     if !next_is_semi {
                         let end_byte = tok.start + tok.text.len();
-                        let piece = trimmed[unit_start_byte..end_byte].trim();
+                        let piece = trimmed.get(unit_start_byte..end_byte).unwrap_or_default().trim();
                         if !piece.is_empty() {
                             out.push(CompactString::from_str(piece));
                         }
@@ -692,7 +686,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
             }
             TokKind::Punct if depth == 0 && tok.text == ";" => {
                 let end_byte = tok.start + tok.text.len();
-                let piece = trimmed[unit_start_byte..end_byte].trim();
+                let piece = trimmed.get(unit_start_byte..end_byte).unwrap_or_default().trim();
                 if !piece.is_empty() {
                     out.push(CompactString::from_str(piece));
                 }
@@ -704,7 +698,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
     }
 
     if unit_start_byte < trimmed.len() {
-        let tail = trimmed[unit_start_byte..].trim();
+        let tail = trimmed.get(unit_start_byte..).unwrap_or_default().trim();
         if !tail.is_empty() {
             let tail_toks = tokenize(tail);
             let non_empty = !tail_toks.is_empty();
@@ -720,7 +714,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
 }
 
 fn unit_item_head(toks: &[Tok<'_>], offset: usize) -> Option<usize> {
-    let unit_toks = &toks[offset..];
+    let unit_toks = toks.get(offset..)?;
     let start = skip_leading_attrs(unit_toks);
     let idx = skip_item_qualifiers(unit_toks, start);
     let head = unit_toks.get(idx)?;
@@ -772,7 +766,7 @@ pub fn classify_snippet(raw: &str) -> Snippet using alloc: Alloc<'_> {
         }
     }
 
-    if single_stmt && toks[0].kind == TokKind::Ident && toks[0].text == "let" {
+    if single_stmt && toks.first().is_some_and(|t| t.kind == TokKind::Ident && t.text == "let") {
         if let Some(binding) = try_parse_simple_binding(trimmed, toks.as_slice()) {
             toks.free();
             return binding;
@@ -809,11 +803,14 @@ fn parse_meta_command(trimmed: &str) -> MetaCommand using alloc: Alloc<'_> {
 
 fn skip_leading_attrs(toks: &[Tok<'_>]) -> usize {
     let mut i = 0;
-    while i + 1 < toks.len() && toks[i].text == "#" && toks[i + 1].text == "[" {
+    while toks.get(i).is_some_and(|t| t.text == "#")
+        && toks.get(i + 1).is_some_and(|t| t.text == "[")
+    {
         i += 2;
         let mut depth = 1usize;
-        while i < toks.len() && depth > 0 {
-            match toks[i].kind {
+        while depth > 0 {
+            let Some(tok) = toks.get(i) else { break };
+            match tok.kind {
                 TokKind::OpenDelim => depth += 1,
                 TokKind::CloseDelim => depth -= 1,
                 TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
@@ -825,12 +822,12 @@ fn skip_leading_attrs(toks: &[Tok<'_>]) -> usize {
 }
 
 fn skip_item_qualifiers(toks: &[Tok<'_>], mut i: usize) -> usize {
-    if i < toks.len() && toks[i].kind == TokKind::Ident && toks[i].text == "pub" {
+    if toks.get(i).is_some_and(|t| t.kind == TokKind::Ident && t.text == "pub") {
         i += 1;
-        if i < toks.len() && toks[i].text == "(" {
+        if toks.get(i).is_some_and(|t| t.text == "(") {
             let mut depth = 0usize;
-            while i < toks.len() {
-                match toks[i].kind {
+            while let Some(tok) = toks.get(i) {
+                match tok.kind {
                     TokKind::OpenDelim => depth += 1,
                     TokKind::CloseDelim => {
                         depth = depth.saturating_sub(1);
@@ -845,14 +842,11 @@ fn skip_item_qualifiers(toks: &[Tok<'_>], mut i: usize) -> usize {
             }
         }
     }
-    loop {
-        if i >= toks.len() {
-            break;
-        }
-        match toks[i].text {
+    while let Some(tok) = toks.get(i) {
+        match tok.text {
             "async" | "unsafe" | "default" => i += 1,
             "const" => {
-                if i + 1 < toks.len() && matches!(toks[i + 1].text, "fn" | "unsafe" | "extern") {
+                if toks.get(i + 1).is_some_and(|t| matches!(t.text, "fn" | "unsafe" | "extern")) {
                     i += 1;
                 } else {
                     break;
@@ -860,7 +854,7 @@ fn skip_item_qualifiers(toks: &[Tok<'_>], mut i: usize) -> usize {
             }
             "extern" => {
                 i += 1;
-                if i < toks.len() && toks[i].kind == TokKind::Literal {
+                if toks.get(i).is_some_and(|t| t.kind == TokKind::Literal) {
                     i += 1;
                 }
             }
@@ -879,11 +873,12 @@ fn try_classify_item(
         return None;
     }
     let idx = skip_item_qualifiers(toks, start);
-    if idx >= toks.len() || toks[idx].kind != TokKind::Ident {
+    let head = toks.get(idx)?;
+    if head.kind != TokKind::Ident {
         return None;
     }
 
-    let kind = match toks[idx].text {
+    let kind = match head.text {
         "use" => ItemKind::Use,
         "fn" => ItemKind::Fn,
         "struct" => ItemKind::Struct,
@@ -894,7 +889,7 @@ fn try_classify_item(
         "const" => ItemKind::Const,
         "static" => ItemKind::Static,
         "mod" => ItemKind::Mod,
-        "macro_rules" if idx + 1 < toks.len() && toks[idx + 1].text == "!" => ItemKind::MacroRules,
+        "macro_rules" if toks.get(idx + 1)?.text == "!" => ItemKind::MacroRules,
         _ => return None,
     };
 
@@ -910,13 +905,13 @@ fn try_classify_item(
             } else {
                 src.len()
             };
-            canonical_token_text(&src[body_start..body_end])
+            canonical_token_text(src.get(body_start..body_end)?)
         }
         ItemKind::Impl => {
             let header_start = toks.get(idx + 1)?.start;
             let mut depth = 0usize;
             let mut header_end = src.len();
-            for tok in &toks[idx + 1..] {
+            for tok in toks.get(idx + 1..)? {
                 if tok.text == "{" && depth == 0 {
                     header_end = tok.start;
                     break;
@@ -927,7 +922,7 @@ fn try_classify_item(
                     TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
                 }
             }
-            canonical_token_text(&src[header_start..header_end])
+            canonical_token_text(src.get(header_start..header_end)?)
         }
         ItemKind::MacroRules => {
             let name_tok = toks.get(idx + 2)?;
@@ -974,13 +969,13 @@ fn has_trailing_tokens_after_item(toks: &[Tok<'_>], start_idx: usize, kind: Item
             TokKind::CloseDelim => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 && saw_brace_body && tok.text == "}" {
-                    let remaining = &toks[i + 1..];
+                    let remaining = toks.get(i + 1..).unwrap_or_default();
                     if remaining.is_empty() {
                         return false;
                     }
                     if kind == ItemKind::MacroRules
                         && remaining.len() == 1
-                        && remaining[0].text == ";"
+                        && remaining.first().is_some_and(|t| t.text == ";")
                     {
                         return false;
                     }
@@ -1035,8 +1030,8 @@ fn try_parse_simple_binding(
             }
         }
         let eq_i = eq_idx?;
-        let ty_end = toks[eq_i].start;
-        ty_slice = Some(src[ty_start..ty_end].trim());
+        let ty_end = toks.get(eq_i)?.start;
+        ty_slice = Some(src.get(ty_start..ty_end)?.trim());
         i = eq_i;
     }
 
@@ -1049,7 +1044,7 @@ fn try_parse_simple_binding(
     } else {
         src.len()
     };
-    let rhs_slice = src[rhs_start..rhs_end].trim();
+    let rhs_slice = src.get(rhs_start..rhs_end)?.trim();
     if rhs_slice.is_empty() {
         return None;
     }
@@ -1076,12 +1071,9 @@ pub fn infer_rhs_type_hint(
 }
 
 fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &'a str {
-    if toks.is_empty() {
-        return "_";
-    }
+    let Some(t) = toks.first() else { return "_" };
 
     if toks.len() == 1 {
-        let t = toks[0];
         if t.kind == TokKind::Ident && (t.text == "true" || t.text == "false") {
             return "bool";
         }
@@ -1095,8 +1087,8 @@ fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &
         }
     }
 
-    if toks[0].kind == TokKind::Ident {
-        let head = toks[0].text;
+    if t.kind == TokKind::Ident {
+        let head = t.text;
         let is_pascal = head.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
         let is_known = known_type_names.contains(&head);
         if (is_pascal || is_known)
@@ -1192,16 +1184,16 @@ pub fn infer_var_accesses(
     let toks = tokenize(snippet);
     // Link identifiers to their enclosing delimiter and openers to their closer.
     // The openers themselves form the stack until we fill their closing index.
-    let mut links: CompactVec<Option<usize>> = CompactVec::with_capacity(toks.len());
+    let mut links: CompactVec<Option<usize>> =
+        CompactVec::with_capacity(toks.len().min(crate::MAX_PREALLOC));
     let mut enclosing = None;
     for (i, tok) in toks.iter().enumerate() {
         links.push(enclosing);
         match tok.kind {
             TokKind::OpenDelim => enclosing = Some(i),
             TokKind::CloseDelim => {
-                if let Some(open) = enclosing {
-                    enclosing = links[open];
-                    links[open] = Some(i);
+                if let Some(link) = enclosing.and_then(|open| links.get_mut(open)) {
+                    enclosing = link.replace(i);
                 }
             }
             TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
@@ -1235,12 +1227,15 @@ pub fn infer_var_accesses(
 }
 
 fn is_non_value_ident_position(toks: &[Tok<'_>], i: usize) -> bool {
-    if i > 0 {
-        let prev = toks[i - 1].text;
+    let next = toks.get(i + 1).map(|t| t.text);
+    if let Some(prev) = i.checked_sub(1).and_then(|j| toks.get(j)).map(|t| t.text) {
+        if next == Some(":") && matches!(prev, "{" | ",") {
+            return true;
+        }
         if prev == "." || prev == "::" || prev == "let" {
             return true;
         }
-        if prev == "mut" && i >= 2 && toks[i - 2].text == "let" {
+        if prev == "mut" && i >= 2 && toks.get(i - 2).is_some_and(|t| t.text == "let") {
             return true;
         }
         if matches!(prev, "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod")
@@ -1248,14 +1243,7 @@ fn is_non_value_ident_position(toks: &[Tok<'_>], i: usize) -> bool {
             return true;
         }
     }
-    if i + 1 < toks.len() && toks[i + 1].text == ":" && i > 0 && matches!(toks[i - 1].text, "{" | ",")
-    {
-        return true;
-    }
-    if i + 1 < toks.len() && toks[i + 1].text == "::" {
-        return true;
-    }
-    false
+    next == Some("::")
 }
 
 fn classify_occurrence(
@@ -1264,19 +1252,20 @@ fn classify_occurrence(
     i: usize,
     var_mutable: bool,
 ) -> VarAccess {
-    if i >= 2 && toks[i - 1].text == "mut" && toks[i - 2].text == "&" {
+    let prev = i.checked_sub(1).and_then(|j| toks.get(j)).map(|t| t.text);
+    if prev == Some("mut") && i >= 2 && toks.get(i - 2).is_some_and(|t| t.text == "&") {
         return VarAccess::BorrowMut;
     }
-    if i >= 1 && toks[i - 1].text == "&" {
+    if prev == Some("&") {
         return VarAccess::Borrow;
     }
     if is_assignment_target(toks, links, i) {
         return VarAccess::BorrowMut;
     }
-    if is_consuming_method(toks, i) || is_direct_move_call_arg(toks, links[i], i) {
+    if is_consuming_method(toks, i) || is_direct_move_call_arg(toks, links.get(i).copied().flatten(), i) {
         return VarAccess::Move;
     }
-    if i >= 1 && toks[i - 1].text == "=" && (i + 1 >= toks.len() || toks[i + 1].text == ";") {
+    if prev == Some("=") && toks.get(i + 1).map_or(true, |t| t.text == ";") {
         return VarAccess::Move;
     }
     if let Some(method_name) = direct_method_call(toks, i) {
@@ -1290,15 +1279,15 @@ fn classify_occurrence(
 
 fn is_assignment_target(toks: &[Tok<'_>], links: &[Option<usize>], i: usize) -> bool {
     let mut j = i + 1;
-    while j < toks.len() {
-        if toks[j].text == "." && j + 1 < toks.len() && toks[j + 1].kind == TokKind::Ident {
-            if j + 2 < toks.len() && toks[j + 2].text == "(" {
+    while let Some(tok) = toks.get(j) {
+        if tok.text == "." && toks.get(j + 1).is_some_and(|t| t.kind == TokKind::Ident) {
+            if toks.get(j + 2).is_some_and(|t| t.text == "(") {
                 break;
             }
             j += 2;
-        } else if toks[j].text == "[" {
+        } else if tok.text == "[" {
             // An unmatched opener is still linked to its parent.
-            let Some(close) = links[j].filter(|&idx| idx > j) else {
+            let Some(close) = links.get(j).copied().flatten().filter(|&idx| idx > j) else {
                 return false;
             };
             j = close + 1;
@@ -1306,24 +1295,19 @@ fn is_assignment_target(toks: &[Tok<'_>], links: &[Option<usize>], i: usize) -> 
             break;
         }
     }
-    if j >= toks.len() {
-        return false;
-    }
+    let Some(op) = toks.get(j) else { return false };
     matches!(
-        toks[j].text,
+        op.text,
         "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
     )
 }
 
 fn direct_method_call<'a>(toks: &[Tok<'a>], i: usize) -> Option<&'a str> {
-    if i + 3 < toks.len()
-        && toks[i + 1].text == "."
-        && toks[i + 2].kind == TokKind::Ident
-        && (toks[i + 3].text == "(" || toks[i + 3].text == "::")
-    {
-        return Some(toks[i + 2].text);
-    }
-    None
+    let method = toks.get(i + 2)?;
+    (toks.get(i + 1)?.text == "."
+        && method.kind == TokKind::Ident
+        && matches!(toks.get(i + 3)?.text, "(" | "::"))
+    .then_some(method.text)
 }
 
 fn is_consuming_method(toks: &[Tok<'_>], i: usize) -> bool {
@@ -1388,15 +1372,17 @@ fn is_direct_move_call_arg(toks: &[Tok<'_>], open_idx: Option<usize>, i: usize) 
     if i == 0 || i + 1 >= toks.len() {
         return false;
     }
-    if !matches!(toks[i - 1].text, "(" | ",") || !matches!(toks[i + 1].text, "," | ")") {
+    if !toks.get(i - 1).is_some_and(|t| matches!(t.text, "(" | ","))
+        || !toks.get(i + 1).is_some_and(|t| matches!(t.text, "," | ")"))
+    {
         return false;
     }
 
     let Some(open_i) = open_idx else {
         return false;
     };
-    if open_i == 0 || toks[open_i].text != "(" {
+    if open_i == 0 || !toks.get(open_i).is_some_and(|t| t.text == "(") {
         return false;
     }
-    toks[open_i - 1].kind == TokKind::Ident
+    toks.get(open_i - 1).is_some_and(|t| t.kind == TokKind::Ident)
 }

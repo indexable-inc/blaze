@@ -70,18 +70,14 @@ fn strip_leading_attributes(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("#[") {
-            if let Some(end) = rest.find(']') {
-                s = &rest[end + 1..];
+            if let Some((_, tail)) = rest.split_once(']') {
+                s = tail;
                 continue;
             }
         }
         if let Some(rest) = s.strip_prefix("//") {
-            if let Some(nl) = rest.find('\n') {
-                s = &rest[nl + 1..];
-                continue;
-            } else {
-                return "";
-            }
+            s = rest.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
         }
         return s;
     }
@@ -106,8 +102,8 @@ fn __blaze_escape_json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+            c if u32::from(c) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
             }
             c => out.push(c),
         }
@@ -117,67 +113,69 @@ fn __blaze_escape_json_str(s: &str) -> String {
 }
 
 trait __BlazeJsonElem {
-    fn __to_json(&self) -> String;
+    fn __to_json(&self, remaining: u8) -> Option<String>;
 }
 
-impl __BlazeJsonElem for () { fn __to_json(&self) -> String { "null".to_owned() } }
-impl __BlazeJsonElem for bool { fn __to_json(&self) -> String { if *self { "true" } else { "false" }.to_owned() } }
-impl __BlazeJsonElem for i64 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for i32 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for i16 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for i8 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for isize { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for u64 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for u32 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for u16 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for u8 { fn __to_json(&self) -> String { self.to_string() } }
-impl __BlazeJsonElem for usize { fn __to_json(&self) -> String { self.to_string() } }
+impl __BlazeJsonElem for () { fn __to_json(&self, _: u8) -> Option<String> { Some("null".to_owned()) } }
+impl __BlazeJsonElem for bool { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for i64 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for i32 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for i16 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for i8 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for isize { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for u64 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for u32 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for u16 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for u8 { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
+impl __BlazeJsonElem for usize { fn __to_json(&self, _: u8) -> Option<String> { Some(self.to_string()) } }
 impl __BlazeJsonElem for f64 {
-    fn __to_json(&self) -> String {
-        if self.is_finite() { format!("{self:?}") } else { "null".to_owned() }
+    fn __to_json(&self, _: u8) -> Option<String> {
+        Some(if self.is_finite() { format!("{self:?}") } else { "null".to_owned() })
     }
 }
 impl __BlazeJsonElem for f32 {
-    fn __to_json(&self) -> String {
-        if self.is_finite() { format!("{self:?}") } else { "null".to_owned() }
+    fn __to_json(&self, _: u8) -> Option<String> {
+        Some(if self.is_finite() { format!("{self:?}") } else { "null".to_owned() })
     }
 }
-impl __BlazeJsonElem for String { fn __to_json(&self) -> String { __blaze_escape_json_str(self) } }
-impl __BlazeJsonElem for &str { fn __to_json(&self) -> String { __blaze_escape_json_str(self) } }
+impl __BlazeJsonElem for String { fn __to_json(&self, _: u8) -> Option<String> { Some(__blaze_escape_json_str(self)) } }
+impl __BlazeJsonElem for &str { fn __to_json(&self, _: u8) -> Option<String> { Some(__blaze_escape_json_str(self)) } }
 impl<T: __BlazeJsonElem> __BlazeJsonElem for Option<T> {
-    fn __to_json(&self) -> String {
-        match self { Some(v) => v.__to_json(), None => "null".to_owned() }
+    fn __to_json(&self, remaining: u8) -> Option<String> {
+        let next = remaining.checked_sub(1)?;
+        match self { Some(v) => v.__to_json(next), None => Some("null".to_owned()) }
     }
 }
 impl<T: __BlazeJsonElem> __BlazeJsonElem for Vec<T> {
-    fn __to_json(&self) -> String {
+    fn __to_json(&self, remaining: u8) -> Option<String> {
+        let next = remaining.checked_sub(1)?;
         let mut s = String::from("[");
         for (i, item) in self.iter().enumerate() {
             if i > 0 { s.push(','); }
-            s.push_str(&item.__to_json());
+            s.push_str(&item.__to_json(next)?);
         }
         s.push(']');
-        s
+        Some(s)
     }
 }
 
 trait __BlazeEmitJson {
-    fn __blaze_emit(&self) -> String;
+    fn __blaze_emit(&self) -> Option<String>;
 }
 
 impl<T: __BlazeJsonElem> __BlazeEmitJson for &__BlazeWrap<T> {
-    fn __blaze_emit(&self) -> String {
-        self.0.__to_json()
+    fn __blaze_emit(&self) -> Option<String> {
+        self.0.__to_json(64)
     }
 }
 
 trait __BlazeEmitDebug {
-    fn __blaze_emit(&self) -> String;
+    fn __blaze_emit(&self) -> Option<String>;
 }
 
 impl<T: core::fmt::Debug> __BlazeEmitDebug for __BlazeWrap<T> {
-    fn __blaze_emit(&self) -> String {
-        __blaze_escape_json_str(&format!("{:?}", self.0))
+    fn __blaze_emit(&self) -> Option<String> {
+        Some(__blaze_escape_json_str(&format!("{:?}", self.0)))
     }
 }
 
@@ -200,7 +198,7 @@ impl<T: core::fmt::Debug> __BlazeEmitDebug for __BlazeWrap<T> {
         src.push_str("null\");\n}\n");
     } else {
         let escaped_input = format!("{input_json:?}");
-        src.push_str("fn main() {\n");
+        src.push_str("fn main() -> ::std::result::Result<(), &'static str> {\n");
         src.push_str("    let input: &str = ");
         src.push_str(&escaped_input);
         src.push_str(";\n    let _ = input;\n");
@@ -211,11 +209,11 @@ impl<T: core::fmt::Debug> __BlazeEmitDebug for __BlazeWrap<T> {
             src.push('\n');
         }
         src.push_str("    })();\n");
-        src.push_str("    let __blaze_json = (&&__BlazeWrap(__blaze_res)).__blaze_emit();\n");
+        src.push_str("    let __blaze_json = (&&__BlazeWrap(__blaze_res)).__blaze_emit().ok_or(\"cell JSON nesting exceeds 64 levels\")?;\n");
         // Finish any unterminated print! before the structured result line.
         src.push_str("    println!(\"\\n");
         src.push_str(CELL_JSON_SENTINEL);
-        src.push_str("{}\", __blaze_json);\n");
+        src.push_str("{}\", __blaze_json);\n    ::std::result::Result::Ok(())\n");
         src.push_str("}\n");
     }
     src

@@ -199,8 +199,8 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
     }
     let mtime = fs::metadata(cwd).ok().and_then(|m| m.modified().ok());
     CACHE.with(|cell| {
-        if let Some(hit) = cell.borrow().as_ref() {
-            if hit.cwd == cwd && hit.mtime == mtime {
+        if let Ok(cache) = cell.try_borrow() {
+            if let Some(hit) = cache.as_ref().filter(|hit| hit.cwd == cwd && hit.mtime == mtime) {
                 return hit.entries.clone();
             }
         }
@@ -229,11 +229,13 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        *cell.borrow_mut() = Some(Cache {
-            cwd: cwd.to_owned(),
-            mtime,
-            entries: entries.clone(),
-        });
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            *cache = Some(Cache {
+                cwd: cwd.to_owned(),
+                mtime,
+                entries: entries.clone(),
+            });
+        }
         entries
     })
 }
@@ -921,16 +923,16 @@ impl Editor {
             return false;
         }
         self.clamp_cursor();
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         if is_inside_comment_or_quotes(before) {
             return false;
         }
         let token_start = token_start_offset(before);
-        let token = &before[token_start..];
+        let token = before.get(token_start..).unwrap_or_default();
         if token.is_empty() {
             return false;
         }
-        let prev_non_ws = before[..token_start].trim_end();
+        let prev_non_ws = before.get(..token_start).unwrap_or_default().trim_end();
         let at_cmd_pos = prev_non_ws.is_empty()
             || prev_non_ws.ends_with('|')
             || prev_non_ws.ends_with(';')
@@ -1022,7 +1024,7 @@ impl Editor {
     /// `Cmd+X`: cut active selection (or entire line if nothing selected) and return cut text.
     pub fn cut_selection(&mut self) -> Option<String> {
         if let Some((s, e)) = self.selection_range() {
-            let cut = self.text[s..e].to_owned();
+            let cut = self.text.get(s..e)?.to_owned();
             self.push_undo(EditOp::Other);
             self.text.drain(s..e);
             self.cursor = s;
@@ -1139,8 +1141,8 @@ impl Editor {
         }
 
         self.clamp_cursor();
-        let next_ch = self.text[self.cursor..].chars().next();
-        let prev_ch = self.text[..self.cursor].chars().next_back();
+        let next_ch = self.text.get(self.cursor..).unwrap_or_default().chars().next();
+        let prev_ch = self.text.get(..self.cursor).unwrap_or_default().chars().next_back();
 
         // 1b. Smart auto-dot handling right after Tab-drilling into a container (`Cargo.lock.package.`):
         //     - Typing `.` reflexively overtypes the auto-dot instead of producing `..`.
@@ -1201,7 +1203,7 @@ impl Editor {
             return false;
         }
         self.clamp_cursor();
-        let next = self.text[self.cursor..].chars().next();
+        let next = self.text.get(self.cursor..).unwrap_or_default().chars().next();
         if let Some(ch) = next.filter(|&ch| matches!(ch, '}' | ')' | ']' | '"' | '\'')) {
             self.cursor += ch.len_utf8();
             self.last_edit_op = EditOp::Other;
@@ -1214,7 +1216,7 @@ impl Editor {
     pub fn insert_dropped_token(&mut self, raw_token: &str) {
         self.clamp_cursor();
         let start = self.selection_range().map_or(self.cursor, |(s, _)| s);
-        if raw_token.is_empty() || is_inside_comment_or_quotes(&self.text[..start]) {
+        if raw_token.is_empty() || is_inside_comment_or_quotes(self.text.get(..start).unwrap_or_default()) {
             return;
         }
         let quoted = shell_quote_if_needed(raw_token);
@@ -1223,11 +1225,11 @@ impl Editor {
         self.clamp_cursor();
 
         let needs_leading_space = self.cursor > 0
-            && !self.text[..self.cursor]
+            && !self.text.get(..self.cursor).unwrap_or_default()
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '='));
-        let needs_trailing_space = !self.text[self.cursor..].starts_with(' ');
+        let needs_trailing_space = !self.text.get(self.cursor..).unwrap_or_default().starts_with(' ');
 
         let mut ins = String::with_capacity(quoted.len().saturating_add(2).min(MAX_INITIAL_TEXT_BYTES));
         if needs_leading_space {
@@ -1257,8 +1259,8 @@ impl Editor {
         }
         self.push_undo(EditOp::DeleteBack);
         let prev = prev_char_boundary(&self.text, self.cursor);
-        let prev_ch = self.text[prev..self.cursor].chars().next();
-        let next_ch = self.text[self.cursor..].chars().next();
+        let prev_ch = self.text.get(prev..self.cursor).unwrap_or_default().chars().next();
+        let next_ch = self.text.get(self.cursor..).unwrap_or_default().chars().next();
         let delete_end = if matches!(
             (prev_ch, next_ch),
             (Some('{'), Some('}'))
@@ -1366,7 +1368,7 @@ impl Editor {
         } else {
             self.selection_anchor = None;
         }
-        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |p| p + 1);
+        let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
         self.cursor = line_start;
     }
 
@@ -1383,7 +1385,7 @@ impl Editor {
         } else {
             self.selection_anchor = None;
         }
-        let line_end = self.text[self.cursor..]
+        let line_end = self.text.get(self.cursor..).unwrap_or_default()
             .find('\n')
             .map_or(self.text.len(), |rel| self.cursor + rel);
         self.cursor = line_end;
@@ -1422,7 +1424,7 @@ impl Editor {
         let mut e = self.cursor;
         while s > 0 {
             let p = prev_char_boundary(&self.text, s);
-            let ch = self.text[p..s].chars().next().unwrap_or(' ');
+            let ch = self.text.get(p..s).unwrap_or_default().chars().next().unwrap_or(' ');
             if ch.is_whitespace() || is_word_sep(ch) {
                 break;
             }
@@ -1430,7 +1432,7 @@ impl Editor {
         }
         while e < self.text.len() {
             let n = next_char_boundary(&self.text, e);
-            let ch = self.text[e..n].chars().next().unwrap_or(' ');
+            let ch = self.text.get(e..n).unwrap_or_default().chars().next().unwrap_or(' ');
             if ch.is_whitespace() || is_word_sep(ch) {
                 break;
             }
@@ -1457,11 +1459,11 @@ impl Editor {
             return;
         }
         self.clamp_cursor();
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         if let Some(cur_nl) = before.rfind('\n') {
-            let col_chars = before[cur_nl + 1..].chars().count();
-            let prev_start = before[..cur_nl].rfind('\n').map_or(0, |p| p + 1);
-            let prev_line = &self.text[prev_start..cur_nl];
+            let col_chars = before.get(cur_nl + 1..).unwrap_or_default().chars().count();
+            let prev_start = before.get(..cur_nl).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
+            let prev_line = self.text.get(prev_start..cur_nl).unwrap_or_default();
             let offset = nth_char_byte_offset(prev_line, col_chars);
             self.cursor = prev_start + offset;
             self.selection_anchor = None;
@@ -1481,14 +1483,14 @@ impl Editor {
             return;
         }
         self.clamp_cursor();
-        if let Some(rel_nl) = self.text[self.cursor..].find('\n') {
-            let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |p| p + 1);
-            let col_chars = self.text[line_start..self.cursor].chars().count();
+        if let Some(rel_nl) = self.text.get(self.cursor..).unwrap_or_default().find('\n') {
+            let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
+            let col_chars = self.text.get(line_start..self.cursor).unwrap_or_default().chars().count();
             let next_start = self.cursor + rel_nl + 1;
-            let next_end = self.text[next_start..]
+            let next_end = self.text.get(next_start..).unwrap_or_default()
                 .find('\n')
                 .map_or(self.text.len(), |r| next_start + r);
-            let next_line = &self.text[next_start..next_end];
+            let next_line = self.text.get(next_start..next_end).unwrap_or_default();
             let offset = nth_char_byte_offset(next_line, col_chars);
             self.cursor = next_start + offset;
             self.selection_anchor = None;
@@ -1500,7 +1502,7 @@ impl Editor {
     /// `Ctrl+K`: kill from cursor to end of current line.
     pub fn kill_to_end(&mut self) {
         self.clamp_cursor();
-        let end = self.text[self.cursor..]
+        let end = self.text.get(self.cursor..).unwrap_or_default()
             .find('\n')
             .map_or(self.text.len(), |r| self.cursor + r);
         if self.cursor == end && end >= self.text.len() {
@@ -1536,7 +1538,7 @@ impl Editor {
             self.selection_anchor = None;
             return;
         }
-        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |p| p + 1);
+        let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
         self.push_undo(EditOp::Other);
         if self.cursor > line_start {
             self.text.drain(line_start..self.cursor);
@@ -1701,8 +1703,9 @@ impl Editor {
             Some(0) => 0,
             Some(i) => i - 1,
         };
+        let Some(entry) = self.history.get(next_pos) else { return };
         self.history_pos = Some(next_pos);
-        self.text = self.history[next_pos].clone();
+        self.text = entry.clone();
         self.cursor = self.text.len();
         self.selection_anchor = None;
         self.dismiss_completions();
@@ -1713,10 +1716,10 @@ impl Editor {
         let Some(pos) = self.history_pos else {
             return;
         };
-        if pos + 1 < self.history.len() {
-            let next = pos + 1;
+        let next = pos.saturating_add(1);
+        if let Some(entry) = self.history.get(next) {
             self.history_pos = Some(next);
-            self.text = self.history[next].clone();
+            self.text = entry.clone();
         } else {
             self.history_pos = None;
             self.text = core::mem::take(&mut self.history_draft);
@@ -1762,10 +1765,10 @@ impl Editor {
 
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let c = clamp_char_boundary(&self.text, self.cursor);
-        let before = &self.text[..c];
+        let before = self.text.get(..c).unwrap_or_default();
         let line = before.bytes().filter(|&b| b == b'\n').count();
         let line_start = before.rfind('\n').map_or(0, |p| p + 1);
-        let col = before[line_start..].chars().count();
+        let col = before.get(line_start..).unwrap_or_default().chars().count();
         (line, col)
     }
 
@@ -1799,8 +1802,9 @@ impl Editor {
             return false;
         }
         let end = word_right_boundary(&suffix, 0).max(next_char_boundary(&suffix, 0));
-        let piece = &suffix[..end];
-        let rest = &suffix[end..];
+        let (Some(piece), Some(rest)) = (suffix.get(..end), suffix.get(end..)) else {
+            return false;
+        };
         self.push_undo(EditOp::Other);
         self.clamp_cursor();
         self.text.insert_str(self.cursor, piece);
@@ -1933,7 +1937,7 @@ impl Editor {
     fn set_completions(&mut self, start: usize, items: Vec<CompletionItem>) {
         self.completion_replace_start = start;
         self.completion_prefix.clear();
-        self.completion_prefix.push_str(&self.text[start..self.cursor]);
+        self.completion_prefix.push_str(self.text.get(start..self.cursor).unwrap_or_default());
         self.completions = items;
     }
 
@@ -1948,7 +1952,7 @@ impl Editor {
     /// until the user moves to a different token or presses `Tab`.
     pub fn suppress_completions(&mut self) {
         self.clamp_cursor();
-        let tok_start = token_start_offset(&self.text[..self.cursor]);
+        let tok_start = token_start_offset(self.text.get(..self.cursor).unwrap_or_default());
         self.completions_suppressed_token_start = Some(tok_start);
         self.dismiss_completions();
     }
@@ -1967,11 +1971,10 @@ impl Editor {
             return;
         }
         let start = clamp_char_boundary(&self.text, self.completion_replace_start).min(self.cursor);
-        let prefix = &self.text[start..self.cursor];
+        let prefix = self.text.get(start..self.cursor).unwrap_or_default();
         // Require EXACT case match so typing `Car` never synthesizes bogus hybrid ghost text
         // like `Car` + `go-rm` = `Cargo-rm` when a lowercase binary is highlighted.
-        if sel.insert.len() > prefix.len() && sel.insert.starts_with(prefix) {
-            let suffix = &sel.insert[prefix.len()..];
+        if let Some(suffix) = sel.insert.strip_prefix(prefix).filter(|s| !s.is_empty()) {
             // Preserve a richer full-command ghost (e.g. `git log --oneline -n 20` or
             // `ls crates/blaze-sh/src | sort-by size -r`) when it already starts with the
             // selected token followed by whitespace or `/`.
@@ -2006,7 +2009,8 @@ impl Editor {
             return false;
         }
 
-        let prev_non_ws = before[..token_start].trim_end();
+        let Some(prior) = before.get(..token_start) else { return false };
+        let prev_non_ws = prior.trim_end();
         let at_expr_start = prev_non_ws.is_empty()
             || prev_non_ws.ends_with('|')
             || prev_non_ws.ends_with(';')
@@ -2034,12 +2038,11 @@ impl Editor {
             return false;
         }
 
-        let words = completed_words(&before[..token_start]);
-        if words.is_empty() {
+        let words = completed_words(prior);
+        let Some((&first, done_words)) = words.split_first() else {
             return !prefix.is_empty();
-        }
-        let cmd_base = words[0].trim_start_matches('^').rsplit('/').next().unwrap_or(words[0]);
-        let done_words = &words[1..];
+        };
+        let cmd_base = first.trim_start_matches('^').rsplit('/').next().unwrap_or(first);
         let has_done_sub = done_words.iter().any(|w| !w.starts_with('-'));
 
         // Keep exact unique leaf subcommands (`git add`, `bgit wt add `) quiet so the 1-line
@@ -2208,8 +2211,8 @@ impl Editor {
         let at_eol = self.cursor == self.text.len() && !self.text.contains('\n');
         if at_eol {
             for hist in self.history.iter().rev() {
-                if hist.len() > self.text.len() && hist.starts_with(&self.text) {
-                    self.ghost = Some(hist[self.text.len()..].to_owned());
+                if let Some(rest) = hist.strip_prefix(self.text.as_str()).filter(|s| !s.is_empty()) {
+                    self.ghost = Some(rest.to_owned());
                     break;
                 }
             }
@@ -2218,10 +2221,10 @@ impl Editor {
             }
         }
 
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         let token_start = token_start_offset(before);
-        let prefix = before[token_start..].to_owned();
-        let prev_non_ws = before[..token_start].trim_end();
+        let prefix = before.get(token_start..).unwrap_or_default().to_owned();
+        let prev_non_ws = before.get(..token_start).unwrap_or_default().trim_end();
 
         // Moving to a new token clears any previous `Esc` suppression.
         if self.completions_suppressed_token_start.is_some_and(|s| s != token_start) {
@@ -2265,7 +2268,7 @@ impl Editor {
         };
         let items = self.compute_completions(state, recent_cols, token_start, &prefix);
         // Hide popup if the only candidate is already typed verbatim.
-        if items.len() == 1 && items[0].kind != CompletionKind::Hint && items[0].insert == prefix {
+        if matches!(items.as_slice(), [item] if item.kind != CompletionKind::Hint && item.insert == prefix) {
             self.dismiss_completions();
             return;
         }
@@ -2309,9 +2312,9 @@ impl Editor {
             return;
         }
         self.clamp_cursor();
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         let token_start = token_start_offset(before);
-        let prefix = before[token_start..].to_owned();
+        let prefix = before.get(token_start..).unwrap_or_default().to_owned();
         let items = self.compute_completions(state, recent_cols, token_start, &prefix);
         if items.is_empty() {
             self.dismiss_completions();
@@ -2321,7 +2324,7 @@ impl Editor {
         self.completion_selected = 0;
         self.completion_scroll = 0;
 
-        if self.completions.len() == 1 && self.completions[0].kind != CompletionKind::Hint {
+        if matches!(self.completions.as_slice(), [item] if item.kind != CompletionKind::Hint) {
             self.apply_selected_completion();
             return;
         }
@@ -2336,9 +2339,11 @@ impl Editor {
             .filter(|(_, it)| it.fs_meta.as_ref().is_some_and(|f| f.is_direct_child))
             .map(|(i, _)| i)
             .collect();
-        if !prefix.is_empty() && direct_children.len() == 1 {
-            self.apply_completion(direct_children[0]);
-            return;
+        if !prefix.is_empty() {
+            if let [child] = direct_children.as_slice() {
+                self.apply_completion(*child);
+                return;
+            }
         }
 
         // First-Tab longest-common-prefix completion (classic Fish/Zsh/Nushell ergonomics):
@@ -2349,7 +2354,7 @@ impl Editor {
         let lcp = if !direct_children.is_empty() && !prefix.is_empty() {
             let local_items: Vec<CompletionItem> = direct_children
                 .iter()
-                .map(|&i| self.completions[i].clone())
+                .filter_map(|&i| self.completions.get(i).cloned())
                 .collect();
             let local_lcp = longest_common_prefix(&local_items);
             if local_lcp.len() > prefix.len() {
@@ -2380,9 +2385,9 @@ impl Editor {
             if is_exact_candidate {
                 self.dismiss_completions();
             } else {
-                let new_before = &self.text[..self.cursor];
+                let new_before = self.text.get(..self.cursor).unwrap_or_default();
                 let new_tok_start = token_start_offset(new_before);
-                let new_prefix = new_before[new_tok_start..].to_owned();
+                let new_prefix = new_before.get(new_tok_start..).unwrap_or_default().to_owned();
                 let narrowed = self.compute_completions(state, recent_cols, new_tok_start, &new_prefix);
                 if narrowed.is_empty() {
                     self.dismiss_completions();
@@ -2411,14 +2416,14 @@ impl Editor {
 
         // 1. Learned Markov bigram: what command most often followed our last executed command?
         if let Some(prev) = self.history.last() {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for pair in self.history.windows(2) {
-                if pair[0] == *prev && pair[1].len() > cur.len() && pair[1].starts_with(cur) {
-                    *counts.entry(pair[1].as_str()).or_insert(0) += 1;
+            let mut counts = BTreeMap::<&str, usize>::new();
+            for (previous, next) in self.history.iter().zip(self.history.iter().skip(1)) {
+                if previous == prev && next.len() > cur.len() && next.starts_with(cur) {
+                    *counts.entry(next.as_str()).or_insert(0) += 1;
                 }
             }
             if let Some((best, _)) = counts.into_iter().max_by_key(|&(name, n)| (n, core::cmp::Reverse(name))) {
-                return Some(best[cur.len()..].to_owned());
+                return best.strip_prefix(cur).map(str::to_owned);
             }
         }
 
@@ -2427,7 +2432,7 @@ impl Editor {
             let home = state.get_env("HOME").unwrap_or("");
             for (alias, _, _) in collect_ssh_hosts(home) {
                 if alias.len() > rest.len() && alias.starts_with(rest) && is_bare_shell_word(&alias) {
-                    return Some(alias[rest.len()..].to_owned());
+                    return alias.strip_prefix(rest).map(str::to_owned);
                 }
             }
         }
@@ -2445,7 +2450,7 @@ impl Editor {
                     format!("{}:{}", top.host, top.path)
                 };
                 if target.len() > rest.len() && target.starts_with(rest) && is_bare_shell_word(&target) {
-                    return Some(target[rest.len()..].to_owned());
+                    return target.strip_prefix(rest).map(str::to_owned);
                 }
             }
         }
@@ -2473,7 +2478,7 @@ impl Editor {
         ];
         for &cand in PRIORS {
             if cand.len() > cur.len() && cand.starts_with(cur) {
-                return Some(cand[cur.len()..].to_owned());
+                return cand.strip_prefix(cur).map(str::to_owned);
             }
         }
         None
@@ -2489,12 +2494,13 @@ impl Editor {
         if prefix.len() > MAX_MATCH_BYTES {
             return Vec::new();
         }
-        let before = &self.text[..self.cursor];
-        if is_inside_comment_or_quotes(before) || is_inside_comment_or_quotes(&before[..token_start]) {
+        let Some(before) = self.text.get(..self.cursor) else { return Vec::new() };
+        let Some(prior) = before.get(..token_start) else { return Vec::new() };
+        if is_inside_comment_or_quotes(before) || is_inside_comment_or_quotes(prior) {
             return Vec::new();
         }
-        let prev_non_ws = before[..token_start].trim_end();
-        let stage_words = completed_words(&before[..token_start]);
+        let prev_non_ws = prior.trim_end();
+        let stage_words = completed_words(prior);
         let at_cmd_pos = stage_words.is_empty();
         let cmd0 = stage_words.first().copied().unwrap_or("");
         let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
@@ -2534,19 +2540,19 @@ impl Editor {
             && !prefix.starts_with("./")
             && !prefix.starts_with("..")
         {
-            if prev_non_ws.ends_with('|') {
-                let before_pipe = &prev_non_ws[..prev_non_ws.len() - 1];
+            let leaf = prefix.strip_prefix('.').unwrap_or_default();
+            if let Some(before_pipe) = prev_non_ws.strip_suffix('|') {
                 if before_pipe.trim().is_empty() {
                     if let Some(slot) = state.get_var("_") {
-                        collect_value_path_completions(&slot.value, "", &prefix[1..], false, &mut scored);
+                        collect_value_path_completions(&slot.value, "", leaf, false, &mut scored);
                     }
                 } else if let Some(piped_val) = resolve_piped_value_for_dot(before_pipe, state) {
-                    collect_value_path_completions(&piped_val, "", &prefix[1..], false, &mut scored);
+                    collect_value_path_completions(&piped_val, "", leaf, false, &mut scored);
                 } else {
-                    collect_piped_command_schema_dot_completions(before_pipe, &prefix[1..], &mut scored);
+                    collect_piped_command_schema_dot_completions(before_pipe, leaf, &mut scored);
                 }
             } else if let Some(slot) = state.get_var("_") {
-                collect_value_path_completions(&slot.value, "", &prefix[1..], false, &mut scored);
+                collect_value_path_completions(&slot.value, "", leaf, false, &mut scored);
             }
         } else if let Some((file_part, rest_after_dot)) = at_expr_start
             .then(|| split_data_file_dot_prefix(prefix)).flatten()
@@ -2664,7 +2670,7 @@ impl Editor {
                     if let Some((score, idxs)) = fuzzy_match_score(tok, prefix)
                         .filter(|_| seen_flags.insert(tok.to_owned()))
                     {
-                        let rank = (meta.flags.len().saturating_sub(idx)).min(16) as i32;
+                        let rank = i32::try_from(meta.flags.len().saturating_sub(idx)).unwrap_or(16).min(16);
                         scored.push((
                             score + 65 + rank,
                             CompletionKind::Flag.matched(tok.to_owned(), String::new(), desc.to_owned(), idxs),
@@ -2710,7 +2716,7 @@ impl Editor {
                 }
             }
             if cmd_base == "bgit" {
-                let spec = resolve_bgit_spec(&stage_words[1..]);
+                let spec = resolve_bgit_spec(stage_words.get(1..).unwrap_or_default());
                 for f in spec.flags {
                     if f.hidden {
                         continue;
@@ -2915,7 +2921,7 @@ impl Editor {
                     for f in cached_cwd_data_files(state.cwd.as_ref()) {
                         if let Some((score, idxs)) = fuzzy_match_score(&f.name, prefix) {
                             let sz = crate::view::format_value_cell(&blaze_sh::Value::Size(Bytes(
-                                f.size_bytes.min(i64::MAX as u64) as i64,
+                                i64::try_from(f.size_bytes).unwrap_or(i64::MAX),
                             )));
                             let doc = if f.sniff_label.is_empty() || f.sniff_label == "Plain text" {
                                 format!("data · {sz}")
@@ -3026,17 +3032,14 @@ impl Editor {
                 if !prefix.is_empty() {
                     self.ensure_path_bins();
                     if let Some(bins) = &self.path_bins {
-                        let mut ext_matches: Vec<(i32, usize, Vec<usize>)> = Vec::new();
-                        for (idx, (bin, _)) in bins.iter().enumerate() {
+                        let mut ext_matches = Vec::new();
+                        for (bin, dir) in bins.iter() {
                             if let Some((score, idxs)) = fuzzy_match_score(bin, prefix) {
-                                ext_matches.push((score, idx, idxs));
+                                ext_matches.push((score, bin, dir, idxs));
                             }
                         }
-                        ext_matches.sort_by(|a, b| {
-                            b.0.cmp(&a.0).then_with(|| bins[a.1].0.cmp(&bins[b.1].0))
-                        });
-                        for (score, idx, idxs) in ext_matches.into_iter().take(24) {
-                            let (bin, dir) = &bins[idx];
+                        ext_matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+                        for (score, bin, dir, idxs) in ext_matches.into_iter().take(24) {
                             scored.push((
                                 score,
                                 CompletionKind::External.matched(bin.clone(), "bin".to_owned(), dir.clone(), idxs),
@@ -3099,7 +3102,7 @@ impl Editor {
                         if let Some((score, idxs)) = fuzzy_match_score(sub, prefix) {
                             // Preserve curated frequency ordering (`status`, `diff`, `log`, `switch`, …)
                             // on prefix ties so `status` always ranks above `stash` on `git s`/`git st`.
-                            let rank = (GIT_SUBCOMMANDS.len() - idx) as i32;
+                            let rank = i32::try_from(GIT_SUBCOMMANDS.len() - idx).unwrap_or(0);
                             let tie_boost = if prefix.is_empty() { rank } else { rank.min(18) };
                             scored.push((
                                 score + 65 + tie_boost,
@@ -3123,7 +3126,7 @@ impl Editor {
                     }
                 }
             } else if cmd_base == "bgit" {
-                let active_spec = resolve_bgit_spec(&stage_words[1..]);
+                let active_spec = resolve_bgit_spec(stage_words.get(1..).unwrap_or_default());
                 if !active_spec.subcommands.is_empty() {
                     let total_subs = active_spec.subcommands.len();
                     for (idx, sub) in active_spec.subcommands.iter().enumerate() {
@@ -3131,7 +3134,7 @@ impl Editor {
                             continue;
                         }
                         if let Some((score, idxs)) = fuzzy_match_score(sub.name, prefix) {
-                            let rank = (total_subs.saturating_sub(idx)).min(16) as i32;
+                            let rank = i32::try_from(total_subs.saturating_sub(idx)).unwrap_or(16).min(16);
                             scored.push((
                                 score + 70 + rank,
                                 CompletionKind::Subcommand.matched(
@@ -3151,7 +3154,7 @@ impl Editor {
                 for (idx, cmd) in command.subcommands.iter().enumerate().filter(|(_, c)| !c.hidden) {
                     for name in core::iter::once(cmd.name).chain(cmd.aliases.iter().copied()) {
                         if let Some((score, idxs)) = fuzzy_match_score(name, prefix) {
-                            let rank = (command.subcommands.len() - idx).min(16) as i32;
+                            let rank = i32::try_from(command.subcommands.len() - idx).unwrap_or(16).min(16);
                             let mut item = CompletionKind::Subcommand.matched(
                                 name.to_owned(), "blaze".to_owned(), cmd.about.to_owned(), idxs,
                             );
@@ -3362,7 +3365,7 @@ impl Editor {
                         None
                     };
                     let (prefix_dir_part, prefix_leaf) = match prefix.rfind('/') {
-                        Some(idx) => (&prefix[..=idx], &prefix[idx + 1..]),
+                        Some(idx) => (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default()),
                         None => ("", prefix),
                     };
                     let resolved_dir_prefix: Option<String> = if prefix_dir_part.starts_with('/') {
@@ -3395,7 +3398,7 @@ impl Editor {
                                     .get(..dp.len())
                                     .is_some_and(|p| p.eq_ignore_ascii_case(dp))
                             }) {
-                                (dir_insert[dp.len()..].to_owned(), prefix_leaf)
+                                (dir_insert.get(dp.len()..).unwrap_or_default().to_owned(), prefix_leaf)
                             } else {
                                 (
                                     if short == "/" {
@@ -3410,7 +3413,7 @@ impl Editor {
                                 .ok()
                                 .and_then(|m| m.modified().ok())
                                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
                             (
                                 disp_label,
                                 mq,
@@ -3437,11 +3440,17 @@ impl Editor {
                         let match_indices = fuzzy_match_score(&label, match_query)
                             .map(|(_, idxs)| idxs)
                             .unwrap_or_default();
+                        // Keep distant directories below direct children (score >= 60).
+                        let rank = if zm.score.is_nan() || zm.score < 220.0 {
+                            10
+                        } else if zm.score >= 900.0 {
+                            45
+                        } else {
+                            // Finite score in [220, 900). Truncate before dividing into buckets.
+                            (zm.score as i32) / 20
+                        };
                         scored.push((
-                            // Rank distant zoxide directories strictly below direct local children
-                            // (which score >= 60 even on long fuzzy names) so `cd rg` inside a
-                            // folder containing `ripgrep/` always prioritizes the local folder!
-                            ((zm.score as i32) / 20).clamp(10, 45),
+                            rank,
                             CompletionItem {
                                 label,
                                 insert,
@@ -3464,7 +3473,7 @@ impl Editor {
         // Boost candidates by recent command history frequency for the same command prefix,
         // AND ensure any item matching our Fish ghost prediction ranks #1 so ghost text and
         // the highlighted popup row NEVER disagree!
-        let before_tok = &self.text[..token_start.min(self.cursor)];
+        let before_tok = self.text.get(..token_start.min(self.cursor)).unwrap_or_default();
         let ghost_predicted_tok: Option<String> = self.ghost.as_deref().and_then(|g| {
             let mut full = String::with_capacity(prefix.len().saturating_add(g.len()).min(MAX_INITIAL_TEXT_BYTES));
             full.push_str(prefix);
@@ -3475,11 +3484,12 @@ impl Editor {
         if !before_tok.is_empty() && !self.history.is_empty() {
             let total_hist = self.history.len();
             let start_idx = total_hist.saturating_sub(256);
-            for (offset, cmd) in self.history[start_idx..].iter().enumerate() {
+            for (offset, cmd) in self.history.iter().skip(start_idx).enumerate() {
                 if let Some(tok) = cmd.strip_prefix(before_tok)
                     .and_then(|rest| rest.split_whitespace().next())
                 {
-                    let recency = 1 + (offset as i32 * 4) / (total_hist - start_idx).max(1) as i32;
+                    let weight = offset.saturating_mul(4) / (total_hist - start_idx).max(1);
+                    let recency = 1 + i32::try_from(weight).unwrap_or(4);
                     let entry = hist_boosts.entry(tok.to_owned()).or_insert(0);
                     *entry = (*entry + recency).min(45);
                 }
@@ -3541,8 +3551,8 @@ impl Editor {
         let start = self.completion_replace_start;
         if self.text.get(start..self.cursor) != Some(self.completion_prefix.as_str())
             || self.text.get(..self.cursor).map(token_start_offset) != Some(start)
-            || is_inside_comment_or_quotes(&self.text[..start])
-            || is_inside_comment_or_quotes(&self.text[..self.cursor])
+            || is_inside_comment_or_quotes(self.text.get(..start).unwrap_or_default())
+            || is_inside_comment_or_quotes(self.text.get(..self.cursor).unwrap_or_default())
         {
             self.dismiss_completions();
             return false;
@@ -3565,7 +3575,7 @@ impl Editor {
                     | CompletionKind::Column
             )
         {
-            let needs_space = !self.text[self.cursor..].starts_with(' ');
+            let needs_space = !self.text.get(self.cursor..).unwrap_or_default().starts_with(' ');
             if needs_space {
                 insert.push(' ');
             }
@@ -3611,7 +3621,7 @@ fn longest_common_prefix(items: &[CompletionItem]) -> String {
             .take_while(|(a, b)| a == b)
             .map(|(ch, _)| ch.len_utf8())
             .sum::<usize>();
-        prefix = &prefix[..common];
+        prefix = prefix.get(..common).unwrap_or_default();
         if prefix.is_empty() {
             break;
         }
@@ -3645,32 +3655,30 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
             return Some((340, (0..query_chars.len()).collect()));
         }
         let case_bonus = if candidate.starts_with(query) { 60 } else { 15 };
-        let len_penalty = (cand_chars.len() - query_chars.len()).min(40) as i32;
+        let len_penalty = i32::try_from(cand_chars.len() - query_chars.len()).unwrap_or(40).min(40);
         return Some((200 + case_bonus - len_penalty, (0..query_chars.len()).collect()));
     }
 
     // Subsequence match preferring word boundaries and consecutive runs.
-    let mut indices = Vec::with_capacity(query_chars.len());
+    let mut indices = Vec::with_capacity(query_chars.len().min(MAX_MATCH_BYTES));
     let mut score = 80i64;
     let mut qi = 0usize;
     let mut prev_match: Option<usize> = None;
 
     for (ci, &ch) in cand_chars.iter().enumerate() {
-        if qi >= query_chars.len() {
-            break;
-        }
-        if ch.eq_ignore_ascii_case(&query_chars[qi]) {
+        let Some(&target) = query_chars.get(qi) else { break };
+        if ch.eq_ignore_ascii_case(&target) {
             indices.push(ci);
             if prev_match == Some(ci.saturating_sub(1)) {
                 score += 18;
             }
-            let is_boundary = ci == 0
-                || matches!(cand_chars[ci - 1], '-' | '_' | '/' | '.' | ' ')
-                || (ch.is_uppercase() && cand_chars[ci - 1].is_lowercase());
+            let is_boundary = ci == 0 || cand_chars.get(ci - 1).is_some_and(|&prev| {
+                matches!(prev, '-' | '_' | '/' | '.' | ' ') || (ch.is_uppercase() && prev.is_lowercase())
+            });
             if is_boundary {
                 score += 22;
             }
-            if ch == query_chars[qi] {
+            if ch == target {
                 score += 4;
             }
             prev_match = Some(ci);
@@ -3679,10 +3687,10 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
     }
 
     if qi == query_chars.len() {
-        let len_penalty = (cand_chars.len() - query_chars.len()).min(50) as i64;
+        let len_penalty = i64::try_from(cand_chars.len() - query_chars.len()).unwrap_or(50).min(50);
         // Very long pasted queries can exceed i32. Leave room for ranking bonuses.
         let ranked = (score - len_penalty).min(i64::from(i32::MAX - 512));
-        Some((ranked as i32, indices))
+        Some((i32::try_from(ranked).unwrap_or(i32::MAX - 512), indices))
     } else {
         None
     }
@@ -3740,7 +3748,7 @@ fn parse_quoted_str(s: &str) -> Option<(String, &str)> {
         } else if ch == '\\' && open == '"' {
             escaped = true;
         } else if ch == open {
-            return Some((buf, &s[idx + ch.len_utf8()..]));
+            return Some((buf, s.get(idx + ch.len_utf8()..)?));
         } else {
             buf.push(ch);
         }
@@ -3887,8 +3895,7 @@ fn infer_pipeline_columns(
 ) -> Vec<(String, String)> {
     // 1. Live upstream structured value resolution (`Cargo.lock.package | sort `,
     //    `open Cargo.lock | .package | where `, `| sort ` continuing from `$_`)!
-    if let Some(pipe_idx) = before_cursor.rfind('|') {
-        let upstream = &before_cursor[..pipe_idx];
+    if let Some((upstream, _)) = before_cursor.rsplit_once('|') {
         let live_val = if upstream.trim().is_empty() {
             state.get_var("_").and_then(|s| clone_value_global(&s.value))
         } else {
@@ -4028,7 +4035,7 @@ fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
             score += 6;
         }
         // Mild recency preference so recent commands float near the bottom/top cleanly.
-        let recency_bonus = 40 - (rev_rank / 4).min(40) as i32;
+        let recency_bonus = 40 - i32::try_from(rev_rank / 4).unwrap_or(40).min(40);
         scored.push((
             score + recency_bonus,
             rev_rank,
@@ -4089,7 +4096,7 @@ fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
             ("host", blaze_data::Value::Text(s)) => host = s.as_str().to_owned(),
             ("cwd", blaze_data::Value::Text(s)) => cwd = s.as_str().to_owned(),
             ("branch", blaze_data::Value::Text(s)) => git_branch = Some(s.as_str().to_owned()),
-            ("dur", blaze_data::Value::Int(n)) => duration_ms = n.as_i64().unwrap_or(0).max(0) as u64,
+            ("dur", blaze_data::Value::Int(n)) => duration_ms = u64::try_from(n.as_i64().unwrap_or(0)).unwrap_or(0),
             ("exit", blaze_data::Value::Int(n)) => exit_code = i32::try_from(n.as_i64()?).ok()?,
             ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64().unwrap_or(0),
             (_, blaze_data::Value::Null | blaze_data::Value::Bool(_) | blaze_data::Value::Int(_)
@@ -4116,7 +4123,7 @@ fn active_stage_command(before_cursor: &str) -> Option<&str> {
     let stage_start = before_cursor
         .rfind(['|', ';', '\n'])
         .map_or(0, |p| p + 1);
-    before_cursor[stage_start..].split_whitespace().next()
+    before_cursor.get(stage_start..)?.split_whitespace().next()
 }
 
 const GIT_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -4418,16 +4425,15 @@ impl Editor {
             return None;
         }
         let cursor = clamp_char_boundary(&self.text, self.cursor);
-        let before = &self.text[..cursor];
+        let before = self.text.get(..cursor)?;
         if is_inside_comment_or_quotes(before) {
             return None;
         }
         let replace_start = token_start_offset(before);
-        let words = completed_words(&before[..replace_start]);
-        let first = *words.first()?;
+        let words = completed_words(before.get(..replace_start)?);
+        let (&first, done_words) = words.split_first()?;
         let cmd_base = first.trim_start_matches('^').rsplit('/').next().unwrap_or(first);
-        let done_words = &words[1..];
-        let cur_prefix = &before[replace_start..];
+        let cur_prefix = before.get(replace_start..)?;
         let typing_flag = cur_prefix.starts_with('-');
 
         // 1. `bgit` — driven directly from `bgit::cli_spec()` (supports nested `worktree add/list/sync/...`!).
@@ -4795,7 +4801,7 @@ fn collect_path_completions(
     out: &mut Vec<(i32, CompletionItem)>,
 ) {
     let (dir_part, file_prefix) = match prefix.rfind('/') {
-        Some(idx) => (&prefix[..=idx], &prefix[idx + 1..]),
+        Some(idx) => (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default()),
         None => ("", prefix),
     };
     let search_dir = if dir_part.is_empty() {
@@ -4826,7 +4832,7 @@ fn collect_path_completions(
             .as_ref()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
         let size_bytes = if is_dir { None } else { meta.as_ref().map(|m| m.len()) };
         let full_fs_path = entry.path().to_string_lossy().into_owned();
         let kind_str = if is_dir { Some("dir") } else { Some("file") };
@@ -4842,7 +4848,7 @@ fn collect_path_completions(
             "dir".to_owned()
         } else if let Some(sz) = size_bytes {
             crate::view::format_value_cell(&blaze_sh::Value::Size(Bytes(
-                sz.min(i64::MAX as u64) as i64,
+                i64::try_from(sz).unwrap_or(i64::MAX),
             )))
         } else {
             "file".to_owned()
@@ -4893,12 +4899,9 @@ fn collect_path_completions(
             if !show_hidden && trimmed.split('/').any(|seg| seg.starts_with('.')) {
                 continue;
             }
-            let (leaf_byte_off, leaf) = match trimmed.rfind('/') {
-                Some(i) => (i + 1, &trimmed[i + 1..]),
-                None => (0, trimmed),
-            };
+            let (parent_hint, leaf) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
             let matched = if let Some((sc, mut leaf_idxs)) = fuzzy_match_score(leaf, file_prefix) {
-                let char_off = rel[..leaf_byte_off].chars().count();
+                let char_off = trimmed.chars().count().saturating_sub(leaf.chars().count());
                 for ix in &mut leaf_idxs {
                     *ix += char_off;
                 }
@@ -4916,11 +4919,6 @@ fn collect_path_completions(
             let icon = Some(icon_name_for_file(leaf, kind_str));
             let raw_insert = format!("{dir_part}{rel}");
             let insert = shell_quote_if_needed(&raw_insert);
-            let parent_hint = if leaf_byte_off > 0 {
-                &trimmed[..leaf_byte_off - 1]
-            } else {
-                ""
-            };
             let detail = if is_dir {
                 "git dir".to_owned()
             } else if parent_hint.is_empty() {
@@ -4958,7 +4956,7 @@ fn collect_path_completions(
                 .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
             let size_bytes = if item.kind == CompletionKind::Dir {
                 None
             } else {
@@ -4977,12 +4975,12 @@ fn collect_path_completions(
 
 fn word_left_boundary(s: &str, cursor: usize) -> usize {
     let i = clamp_char_boundary(s, cursor);
-    i - word_span(s[..i].chars().rev())
+    i - word_span(s.get(..i).unwrap_or_default().chars().rev())
 }
 
 fn word_right_boundary(s: &str, cursor: usize) -> usize {
     let i = clamp_char_boundary(s, cursor);
-    i + word_span(s[i..].chars())
+    i + word_span(s.get(i..).unwrap_or_default().chars())
 }
 
 /// Count bytes in either direction. Consume only one slash so repeated
@@ -5046,7 +5044,7 @@ fn resolve_piped_value_for_dot(
     state: &EngineState<'_>,
 ) -> Option<Value<'static>> {
     let stmt_start = before_pipe.rfind([';', '\n']).map_or(0, |p| p + 1);
-    let mut stages = before_pipe[stmt_start..]
+    let mut stages = before_pipe.get(stmt_start..)?
         .split('|')
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -5208,7 +5206,7 @@ fn copy_preview_value(val: &Value<'_>, depth: usize, remaining: &mut usize) -> O
             let mut out = blaze_sh::Table::new(cols, alloc);
             let limit = t.nrows().min(128);
             for ri in 0..limit {
-                let mut row_vals = Vec::with_capacity(t.ncols());
+                let mut row_vals = Vec::with_capacity(t.ncols().min(MAX_PREVIEW_FIELDS));
                 for ci in 0..t.ncols() {
                     let cell = copy_preview_value(t.cell(ri, ci)?, child, remaining)?;
                     row_vals.push(cell);
@@ -5273,7 +5271,7 @@ fn split_data_file_dot_prefix(tok: &str) -> Option<(&str, &str)> {
     for &ext in EXTS {
         if let Some(pos) = tok.find(ext) {
             let file_end = pos + ext.len() - 1;
-            return Some((&tok[..file_end], &tok[file_end + 1..]));
+            return Some((tok.get(..file_end)?, tok.get(file_end + 1..)?));
         }
     }
     None
@@ -5313,7 +5311,7 @@ fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
     }
 
     CACHE.with(|cell| {
-        let mut entries = cell.borrow_mut();
+        let Ok(mut entries) = cell.try_borrow_mut() else { return None };
         if let Some((_, cached)) = entries.iter().find(|(k, _)| *k == key) {
             return cached.as_ref().map(Share::share);
         }
@@ -5367,7 +5365,7 @@ fn collect_piped_command_schema_dot_completions(
     for (idx, &(name, ty, doc)) in cols.iter().enumerate() {
         if let Some((score, idxs)) = fuzzy_match_score(name, leaf_prefix) {
             scored.push((
-                score + 80 + (cols.len() - idx) as i32,
+                score + 80 + i32::try_from(cols.len() - idx).unwrap_or(0),
                 CompletionItem {
                     label: name.to_owned(),
                     insert: format!(".{name}"),
@@ -5634,7 +5632,7 @@ fn collect_value_path_completions(
             let total = r.len();
             for (idx, (k, v)) in r.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                 let (detail, doc, is_cont) = preview_val(v);
-                let rank = (total.saturating_sub(idx)).min(24) as i32;
+                let rank = i32::try_from(total.saturating_sub(idx)).unwrap_or(24).min(24);
                 let pv = Some(build_value_preview(v, None));
                 push_field(scored, rank, k, detail, doc, is_cont, pv);
             }
@@ -5662,7 +5660,7 @@ fn collect_value_path_completions(
                 } else {
                     format!("e.g. {sample}")
                 };
-                let rank = (ncols.saturating_sub(ci)).min(24) as i32 + 4;
+                let rank = i32::try_from(ncols.saturating_sub(ci)).unwrap_or(24).min(24) + 4;
                 push_field(scored, rank, cname, col_type, doc, false, col_preview);
             }
             if ncols > MAX_PREVIEW_FIELDS {
@@ -5686,7 +5684,7 @@ fn collect_value_path_completions(
                 let total = first_rec.len();
                 for (idx, (k, v)) in first_rec.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                     let (detail, doc, _) = preview_val(v);
-                    let rank = (total.saturating_sub(idx)).min(24) as i32 + 6;
+                    let rank = i32::try_from(total.saturating_sub(idx)).unwrap_or(24).min(24) + 6;
                     let pv = Some(build_value_preview(v, None));
                     push_field(scored, rank, k, detail, doc, false, pv);
                 }
@@ -5717,7 +5715,8 @@ fn collect_value_path_completions(
             .enumerate()
             {
                 let pv = Some(build_value_preview(&val, None));
-                push_field(scored, (10 - idx as i32).max(0), name, detail.to_owned(), doc, false, pv);
+                let rank = i32::try_from(10usize.saturating_sub(idx)).unwrap_or(0);
+                push_field(scored, rank, name, detail.to_owned(), doc, false, pv);
             }
         }
         Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -5793,7 +5792,7 @@ fn truncate_preview_str(s: &str, max_chars: usize) -> String {
     }
     let keep = max_chars.saturating_sub(1);
     let cut = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
-    let mut out = s[..cut].to_owned();
+    let mut out = s.get(..cut).unwrap_or_default().to_owned();
     out.push('…');
     out
 }
@@ -6024,10 +6023,10 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 let cut = rem.char_indices().nth(38).map(|(i, _)| i).unwrap_or(rem.len());
                 rows.push(PreviewRow {
                     key: String::new(),
-                    cells: vec![rem[..cut].to_owned()],
+                    cells: vec![rem.get(..cut).unwrap_or_default().to_owned()],
                     is_null,
                 });
-                rem = &rem[cut..];
+                rem = rem.get(cut..).unwrap_or_default();
             }
             CompletionPreview {
                 type_tag: val.type_name().to_owned(),

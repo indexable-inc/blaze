@@ -13,12 +13,12 @@ use crate::{Process, Reading, System, Why};
 /// limit as Reading::plus so a large process total cannot roll backwards.
 #[cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), target_os = "macos", test))]
 fn timeval_ns(sec: i64, usec: i64) -> u64 {
-    (sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add((usec.max(0) as u64).saturating_mul(1_000))
+    sec.max(0).unsigned_abs().saturating_mul(1_000_000_000).saturating_add(usec.max(0).unsigned_abs().saturating_mul(1_000))
 }
 
 #[cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), test))]
 fn rss_bytes(kib: i64) -> u64 {
-    (kib.max(0) as u64).saturating_mul(1024)
+    kib.max(0).unsigned_abs().saturating_mul(1024)
 }
 
 #[cfg(target_os = "macos")]
@@ -38,7 +38,7 @@ mod mach {
             TIMEBASE.store(base, Ordering::Relaxed);
         }
         let (numer, denom) = (base >> 32, base & 0xffff_ffff);
-        (u128::from(units) * u128::from(numer) / u128::from(denom)).min(u128::from(u64::MAX)) as u64
+        u64::try_from(u128::from(units) * u128::from(numer) / u128::from(denom)).map_or(u64::MAX, |ns| ns)
     }
 }
 
@@ -72,16 +72,17 @@ pub(crate) fn process() -> Process {
         Err(errno) => Process { system: System::none(Why::Refused(errno.name())), most_resident: Reading::Unavailable(Why::Refused(errno.name())) },
         Ok((usage, info)) => {
             let ns = |t: blaze_sys::macos::Timeval| timeval_ns(t.sec, i64::from(t.usec));
+            let word = |index: usize| info.words.get(index).copied().map_or(Reading::Unavailable(Why::NotOnThisSystem), Reading::Got);
             Process {
                 system: System {
-                    instructions: Reading::Got(info.words[V4::INSTRUCTIONS]),
-                    cycles: Reading::Got(info.words[V4::CYCLES]),
+                    instructions: word(V4::INSTRUCTIONS),
+                    cycles: word(V4::CYCLES),
                     user_ns: Reading::Got(ns(usage.user)),
                     system_ns: Reading::Got(ns(usage.system)),
-                    minor_faults: Reading::Got(usage.minflt.max(0) as u64),
-                    major_faults: Reading::Got(usage.majflt.max(0) as u64),
+                    minor_faults: Reading::Got(usage.minflt.max(0).unsigned_abs()),
+                    major_faults: Reading::Got(usage.majflt.max(0).unsigned_abs()),
                 },
-                most_resident: Reading::Got(info.words[V4::MOST_FOOTPRINT]),
+                most_resident: word(V4::MOST_FOOTPRINT),
             }
         }
     }
@@ -102,13 +103,16 @@ mod perf {
     static GROUP: Cell<Option<Result<PerfCounters, Errno>>> = Cell::new(None);
 
     pub(super) fn read() -> (Reading, Reading) {
-        let group = GROUP.take().unwrap_or_else(|| loop {
-            match perf_counters_open() {
-                Err(Errno::Intr) => {}
-                Err(errno) => break Err(errno),
-                Ok(counters) => break Ok(counters),
-            }
-        });
+        let group = match GROUP.take() {
+            Some(group) => group,
+            None => loop {
+                match perf_counters_open() {
+                    Err(Errno::Intr) => {}
+                    Err(errno) => break Err(errno),
+                    Ok(counters) => break Ok(counters),
+                }
+            },
+        };
         let counts = group.and_then(|counters| loop {
             match perf_counters_read(counters.instructions.fd()) {
                 Err(Errno::Intr) => {}
@@ -134,15 +138,16 @@ mod perf {
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn usage(who: blaze_sys::linux::Who) -> Result<(System, u64), Why> {
     let usage = blaze_sys::linux::getrusage(who).map_err(|errno| Why::Refused(errno.name()))?;
-    let ns = |t: [i64; 2]| timeval_ns(t[0], t[1]);
+    let ns = |[sec, usec]: [i64; 2]| timeval_ns(sec, usec);
     // `rest` is `ru_ixrss` on: `ru_minflt` is its fourth, `ru_majflt` its fifth.
+    let [_, _, _, minor, major, ..] = usage.rest;
     let system = System {
         instructions: Reading::Unavailable(Why::NotOnThisSystem),
         cycles: Reading::Unavailable(Why::NotOnThisSystem),
         user_ns: Reading::Got(ns(usage.user)),
         system_ns: Reading::Got(ns(usage.system)),
-        minor_faults: Reading::Got(usage.rest[3].max(0) as u64),
-        major_faults: Reading::Got(usage.rest[4].max(0) as u64),
+        minor_faults: Reading::Got(minor.max(0).unsigned_abs()),
+        major_faults: Reading::Got(major.max(0).unsigned_abs()),
     };
     Ok((system, rss_bytes(usage.max_rss_kb)))
 }

@@ -21,6 +21,7 @@ use crate::blocks::BlockStore;
 use crate::layout::{TOP_BAR_H, layout_top_bar};
 use crate::prompt::PromptInfo;
 use crate::svg_icons::icon_name_for_file;
+use crate::sysmon_view::{count_f32, layout_count};
 use crate::theme;
 use crate::view::{
     CellMetrics, DirPreviewEntry, HitAction, HitRect, HoverKind, PreviewLine, PreviewSpan, Scene,
@@ -469,12 +470,12 @@ pub fn load_change_preview(
         }
     };
     // Everything before the first hunk is git's header (`diff --git`, `index`, `---`, `+++`).
-    let Some(header_end) = diff.find("\n@@") else {
+    let Some(hunks) = diff.find("\n@@").and_then(|i| diff.get(i + 1..)) else {
         return load_hover_preview(path, name, icon, max_lines);
     };
     let (mut added, mut deleted, mut total) = (0usize, 0usize, 0usize);
     let mut lines = Vec::new();
-    for text in diff[header_end + 1..].lines() {
+    for text in hunks.lines() {
         let color = match text.as_bytes().first() {
             Some(b'+') => {
                 added += 1;
@@ -887,12 +888,12 @@ fn layout_yazi_inner(
     let hdr_icon_s = m.icon_md();
     scene.svg_icon(14.0, hty + (m.ch - hdr_icon_s) * 0.5, hdr_icon_s, "folder_macos", 0);
     let cwd_str = yazi.cwd.to_string_lossy();
-    let max_path_c = ((vw - 280.0) / m.cw).floor().max(16.0) as usize;
+    let max_path_c = layout_count((vw - 280.0) / m.cw).max(16);
     scene.text(14.0 + hdr_icon_s + 7.0, hty, truncate_chars(&cwd_str, max_path_c), theme::INK_1, true, false, 0);
 
     if yazi.filtering || !yazi.filter.is_empty() {
         let flbl = format!("/{}", yazi.filter);
-        let fw = flbl.chars().count() as f32 * m.cw + 14.0;
+        let fw = count_f32(flbl.chars().count()) * m.cw + 14.0;
         let fx0 = vw - 14.0 - fw;
         scene.round_rect(fx0, TOP_BAR_H + 4.0, vw - 14.0, body_top - 4.0, 5.0, theme::BG_CHIP, 1.0, theme::LINE_STRONG, 0);
         scene.text(fx0 + 7.0, hty, flbl, theme::INK_1, false, false, 0);
@@ -914,7 +915,7 @@ fn layout_yazi_inner(
     scene.line(col2_x1, body_top, col2_x1, body_bot, 1.0, theme::LINE_FAINT, 0);
 
     let row_h = m.ch + 6.0;
-    let max_vis_rows = ((body_h - 12.0) / row_h).floor().max(1.0) as usize;
+    let max_vis_rows = layout_count((body_h - 12.0) / row_h).max(1);
     let icon_s = m.icon_md();
 
     // Column 1: Parent directory (muted context; hidden when narrow so file list + preview stay legible).
@@ -922,14 +923,14 @@ fn layout_yazi_inner(
         let clip1 = scene.push_clip(col1_x0, body_top, col1_x1 - 1.0, body_bot, 0.0);
         let p_start = yazi.parent_selected.saturating_sub(max_vis_rows / 2);
         for (slot, entry) in yazi.parent_entries.iter().enumerate().skip(p_start).take(max_vis_rows) {
-            let ry = body_top + 6.0 + slot.saturating_sub(p_start) as f32 * row_h;
+            let ry = body_top + 6.0 + count_f32(slot.saturating_sub(p_start)) * row_h;
             let is_cur = slot == yazi.parent_selected;
             if is_cur {
                 scene.round_rect(col1_x0 + 6.0, ry, col1_x1 - 6.0, ry + row_h, 4.0, theme::BG_CHIP, 0.0, [0.0; 4], clip1);
             }
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.svg_icon_alpha(col1_x0 + 12.0, ty + (m.ch - icon_s) * 0.5, icon_s, entry.icon, 0.65, clip1);
-            let max_c = ((col1_x1 - col1_x0 - 38.0) / m.cw).floor().max(6.0) as usize;
+            let max_c = layout_count((col1_x1 - col1_x0 - 38.0) / m.cw).max(6);
             let col = if is_cur { theme::INK_2 } else { theme::INK_4 };
             scene.text(col1_x0 + 30.0, ty, truncate_chars(&entry.name, max_c), col, false, false, clip1);
         }
@@ -950,8 +951,8 @@ fn layout_yazi_inner(
             yazi.scroll = yazi.selected + 1 - max_vis_rows;
         }
         for (slot, &eidx) in vis.iter().enumerate().skip(yazi.scroll).take(max_vis_rows) {
-            let entry = &yazi.entries[eidx];
-            let ry = body_top + 6.0 + (slot - yazi.scroll) as f32 * row_h;
+            let Some(entry) = yazi.entries.get(eidx) else { break };
+            let ry = body_top + 6.0 + count_f32(slot - yazi.scroll) * row_h;
             let is_sel = slot == yazi.selected;
             if is_sel {
                 scene.round_rect(col2_x0 + 6.0, ry, col2_x1 - 6.0, ry + row_h, 5.0, theme::rgb(0x1e, 0x1e, 0x22), 0.0, [0.0; 4], clip2);
@@ -960,12 +961,12 @@ fn layout_yazi_inner(
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.svg_icon(col2_x0 + 14.0, ty + (m.ch - icon_s) * 0.5, icon_s, entry.icon, clip2);
             let sz_lbl = if entry.is_dir { String::new() } else { format_size_bytes(entry.size) };
-            let sz_w = if sz_lbl.is_empty() { 0.0 } else { sz_lbl.len() as f32 * m.cw + 10.0 };
+            let sz_w = if sz_lbl.is_empty() { 0.0 } else { count_f32(sz_lbl.len()) * m.cw + 10.0 };
             if !sz_lbl.is_empty() {
-                scene.text(col2_x1 - 12.0 - sz_lbl.len() as f32 * m.cw, ty, &sz_lbl, theme::INK_4, false, false, clip2);
+                scene.text(col2_x1 - 12.0 - count_f32(sz_lbl.len()) * m.cw, ty, &sz_lbl, theme::INK_4, false, false, clip2);
             }
             let lbl = if entry.is_dir { format!("{}/", entry.name) } else { entry.name.clone() };
-            let max_c = ((col2_x1 - col2_x0 - 44.0 - sz_w) / m.cw).floor().max(6.0) as usize;
+            let max_c = layout_count((col2_x1 - col2_x0 - 44.0 - sz_w) / m.cw).max(6);
             let col = if is_sel { theme::INK_1 } else if entry.is_dir { theme::INK_2 } else { theme::INK_3 };
             scene.text(col2_x0 + 34.0, ty, truncate_chars(&lbl, max_c), col, is_sel, false, clip2);
         }
@@ -986,7 +987,7 @@ fn layout_yazi_inner(
             scene.ui_small(px, body_top + 8.0, meta.as_str(), theme::INK_4, false, false, clip3);
             scene.line(px, body_top + hdr_h + 2.0, col3_x1 - 14.0, body_top + hdr_h + 2.0, 1.0, theme::LINE_FAINT, clip3);
             let list_top = body_top + hdr_h + 6.0;
-            let dir_vis_rows = ((body_bot - list_top - 6.0) / row_h).floor().max(1.0) as usize;
+            let dir_vis_rows = layout_count((body_bot - list_top - 6.0) / row_h).max(1);
             let max_s = items.len().saturating_sub(dir_vis_rows);
             yazi.preview_max_scroll = max_s;
             let sc = yazi.preview_scroll.min(max_s);
@@ -998,14 +999,14 @@ fn layout_yazi_inner(
                 let show_kind = pw >= 290.0;
                 let kind_col_w = if show_kind { 13.0 * m.cw } else { 0.0 };
                 for (i, sub) in items.iter().skip(sc).take(dir_vis_rows).enumerate() {
-                    let ry = list_top + i as f32 * row_h;
+                    let ry = list_top + count_f32(i) * row_h;
                     let ty = ry + (row_h - m.ch) * 0.5;
                     let (kind_lbl, muted) = entry_kind_label(sub);
                     let alpha = if muted { 0.72 } else { 1.0 };
                     scene.svg_icon_alpha(px, ty + (m.ch - icon_s) * 0.5, icon_s, sub.icon, alpha, clip3);
                     let lbl = if sub.is_dir { format!("{}/", sub.name) } else { sub.name.clone() };
                     let name_w = (pw - 24.0 - sz_col_w - kind_col_w - 8.0).max(8.0 * m.cw);
-                    let max_c = (name_w / m.cw).floor().max(8.0) as usize;
+                    let max_c = layout_count(name_w / m.cw).max(8);
                     let name_col = if muted {
                         theme::INK_4
                     } else if sub.is_dir {
@@ -1020,7 +1021,7 @@ fn layout_yazi_inner(
                     }
                     if !sub.is_dir {
                         let sz = format_size_bytes(sub.size);
-                        let sw = sz.chars().count() as f32 * m.cw;
+                        let sw = count_f32(sz.chars().count()) * m.cw;
                         scene.text(col3_x1 - 18.0 - sw, ty, sz, theme::INK_3, false, false, clip3);
                     }
                 }
@@ -1103,9 +1104,9 @@ fn draw_mini_scrollbar(
     let track_h = y1 - y0;
     let w = 3.5;
     scene.round_rect(x0, y0, x0 + w, y1, 1.75, theme::BG_TRACK, 0.0, [0.0; 4], clip);
-    let frac = (visible as f32 / total.max(1) as f32).clamp(0.10, 1.0);
+    let frac = (count_f32(visible) / count_f32(total.max(1))).clamp(0.10, 1.0);
     let thumb_h = (track_h * frac).max(18.0);
-    let pos_frac = (scroll.min(max_scroll) as f32) / (max_scroll as f32);
+    let pos_frac = count_f32(scroll.min(max_scroll)) / count_f32(max_scroll);
     let ty0 = y0 + (track_h - thumb_h) * pos_frac;
     scene.over_round_rect(x0, ty0, x0 + w, ty0 + thumb_h, 1.75, theme::INK_4, clip);
 }
@@ -1184,12 +1185,12 @@ fn render_rich_preview_scrolled(
         }
         PreviewBody::Markdown { blocks, truncated } => {
             let slice = blocks.as_slice();
-            let est_vis = (((max_y - y0) / (m.ch + 5.0)).floor().max(1.0) as usize).min(slice.len());
+            let est_vis = layout_count((max_y - y0) / (m.ch + 5.0)).max(1).min(slice.len());
             let max_s = slice.len().saturating_sub(est_vis);
             let sc = scroll.min(max_s);
             let end_y = render_preview_markdown(
                 scene,
-                &slice[sc..],
+                slice.get(sc..).unwrap_or_default(),
                 *truncated,
                 base_dir,
                 x0,
@@ -1208,15 +1209,15 @@ fn render_rich_preview_scrolled(
             let mut y = y0;
             scene.text(x0, y, *lang, theme::INK_3, true, false, clip);
             let sz = format_size_bytes(doc.file_size);
-            scene.text(x0 + w - sz.len() as f32 * m.cw, y, sz, theme::INK_4, false, false, clip);
+            scene.text(x0 + w - count_f32(sz.len()) * m.cw, y, sz, theme::INK_4, false, false, clip);
             y += m.ch + 6.0;
             scene.line(x0, y, x0 + w, y, 1.0, theme::LINE_FAINT, clip);
             y += 8.0;
             let slice = lines.as_slice();
-            let vis = (((max_y - y) / (m.ch + 2.0)).floor().max(1.0) as usize).min(slice.len());
+            let vis = layout_count((max_y - y) / (m.ch + 2.0)).max(1).min(slice.len());
             let max_s = slice.len().saturating_sub(vis);
             let sc = scroll.min(max_s);
-            let end_y = render_code_lines(scene, &slice[sc..], x0, y, w - 8.0, max_y, m, clip, true);
+            let end_y = render_code_lines(scene, slice.get(sc..).unwrap_or_default(), x0, y, w - 8.0, max_y, m, clip, true);
             if max_s > 0 {
                 draw_mini_scrollbar(scene, x0 + w + 4.0, y, max_y, sc, max_s, vis, slice.len(), clip);
             }
@@ -1268,7 +1269,7 @@ fn render_preview_table(
     scroll: usize,
 ) -> (f32, usize) {
     scene.text(x0, y, tbl.title.as_str(), theme::INK_1, true, false, clip);
-    let sub_w = tbl.subtitle.chars().count() as f32 * m.cw;
+    let sub_w = count_f32(tbl.subtitle.chars().count()) * m.cw;
     scene.text(x0 + w - sub_w, y, tbl.subtitle.as_str(), theme::INK_4, false, false, clip);
     y += m.ch + 6.0;
     scene.line(x0, y, x0 + w, y, 1.0, theme::LINE_FAINT, clip);
@@ -1279,25 +1280,25 @@ fn render_preview_table(
     let inner_w = (w - idx_w - 8.0).max(80.0);
     let col_gap = 14.0;
     let mut widths = vec![0usize; ncols];
-    for (c, h) in tbl.headers.iter().take(ncols).enumerate() {
-        widths[c] = h.chars().count().max(4);
+    for (width, h) in widths.iter_mut().zip(tbl.headers.iter()) {
+        *width = h.chars().count().max(4);
     }
     for row in tbl.rows.iter().take(128) {
-        for (c, cell) in row.iter().enumerate().take(ncols) {
-            widths[c] = widths[c].max(cell.chars().count().min(32));
+        for (width, cell) in widths.iter_mut().zip(row.iter()) {
+            *width = (*width).max(cell.chars().count().min(32));
         }
     }
-    let total_px: f32 = widths.iter().map(|&n| n as f32 * m.cw + col_gap).sum();
+    let total_px: f32 = widths.iter().map(|&n| count_f32(n) * m.cw + col_gap).sum();
     let scale = if total_px > inner_w && total_px > 0.0 { inner_w / total_px } else { 1.0 };
-    let col_px: Vec<f32> = widths.iter().map(|&n| (n as f32 * m.cw + col_gap) * scale).collect();
+    let col_px: Vec<f32> = widths.iter().map(|&n| (count_f32(n) * m.cw + col_gap) * scale).collect();
 
     // Sticky header row
     scene.text(x0, y, "#", theme::INK_4, false, false, clip);
     let mut cx = x0 + idx_w;
-    for (c, h) in tbl.headers.iter().take(ncols).enumerate() {
-        let max_c = ((col_px[c] - 6.0) / m.cw).floor().max(3.0) as usize;
+    for (h, &width) in tbl.headers.iter().zip(&col_px) {
+        let max_c = layout_count((width - 6.0) / m.cw).max(3);
         scene.text(cx, y, truncate_chars(h.as_str(), max_c), theme::INK_3, false, false, clip);
-        cx += col_px[c];
+        cx += width;
     }
     y += m.ch + 5.0;
     scene.line(x0, y, x0 + w, y, 1.0, theme::LINE, clip);
@@ -1305,18 +1306,18 @@ fn render_preview_table(
 
     let rows_top = y;
     let row_h = m.ch + 5.0;
-    let vis_rows = (((max_y - rows_top) / row_h).floor().max(1.0) as usize).min(tbl.rows.len());
+    let vis_rows = layout_count((max_y - rows_top) / row_h).max(1).min(tbl.rows.len());
     let max_s = tbl.rows.len().saturating_sub(vis_rows);
     let sc = scroll.min(max_s);
 
     for (i, row) in tbl.rows.iter().enumerate().skip(sc).take(vis_rows) {
         scene.text(x0, y + 1.0, format!("{i}"), theme::INK_4, false, false, clip);
         let mut rx = x0 + idx_w;
-        for (c, cell) in row.iter().enumerate().take(ncols) {
-            let max_c = ((col_px[c] - 6.0) / m.cw).floor().max(3.0) as usize;
+        for (c, (cell, &width)) in row.iter().zip(&col_px).enumerate() {
+            let max_c = layout_count((width - 6.0) / m.cw).max(3);
             let col = table_column_color(c);
             scene.text(rx, y + 1.0, truncate_chars(cell.as_str(), max_c), col, false, false, clip);
-            rx += col_px[c];
+            rx += width;
         }
         y += row_h;
     }
@@ -1343,14 +1344,14 @@ fn render_preview_kv(
     scroll: usize,
 ) -> (f32, usize) {
     scene.text(x0, y, kv.title.as_str(), theme::INK_1, true, false, clip);
-    let sub_w = kv.subtitle.chars().count() as f32 * m.cw;
+    let sub_w = count_f32(kv.subtitle.chars().count()) * m.cw;
     scene.text(x0 + w - sub_w, y, kv.subtitle.as_str(), theme::INK_4, false, false, clip);
     y += m.ch + 6.0;
     scene.line(x0, y, x0 + w, y, 1.0, theme::LINE_FAINT, clip);
     y += 8.0;
 
-    let key_w = (kv.pairs.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(8).clamp(8, 20) as f32 + 3.0) * m.cw;
-    let val_max_c = ((w - key_w) / m.cw).floor().max(10.0) as usize;
+    let key_w = (count_f32(kv.pairs.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(8).clamp(8, 20)) + 3.0) * m.cw;
+    let val_max_c = layout_count((w - key_w) / m.cw).max(10);
     for (k, v) in kv.pairs.iter() {
         if y + m.ch > max_y {
             return (y, 0);
@@ -1508,7 +1509,7 @@ fn render_preview_markdown(
                 );
             }
             MdBlock::Bullet { indent, marker, spans } => {
-                let ix = x0 + (*indent as f32) * 16.0;
+                let ix = x0 + f32::from(*indent) * 16.0;
                 let marker_col = if marker.as_str() == "☑" {
                     theme::rgb(0x4a, 0xde, 0x80)
                 } else {
@@ -1564,6 +1565,7 @@ fn render_preview_markdown(
             }
             MdBlock::Alert { kind, spans } => {
                 let accent = alert_accent(*kind);
+                let [red, green, blue, _] = accent;
                 let bg = alert_bg(*kind);
                 let start_y = y;
                 let header_h = m.line_h(TextFace::UiSmall) + 4.0;
@@ -1597,7 +1599,7 @@ fn render_preview_markdown(
                     6.0,
                     bg,
                     1.0,
-                    [accent[0], accent[1], accent[2], 0.25],
+                    [red, green, blue, 0.25],
                     clip,
                 );
                 scene.over_round_rect(
@@ -1613,7 +1615,7 @@ fn render_preview_markdown(
                 y = start_y + box_h + 7.0;
             }
             MdBlock::CodeFence { lang, lines } => {
-                let box_h = (lines.len().max(1) as f32 * (m.ch + 2.0) + 14.0).min((max_y - y).max(20.0));
+                let box_h = (count_f32(lines.len().max(1)) * (m.ch + 2.0) + 14.0).min((max_y - y).max(20.0));
                 scene.round_rect(
                     x0,
                     y,
@@ -1769,12 +1771,13 @@ fn render_md_image(
 
     if let Some(full) = resolved.as_ref().filter(|_| is_supported_img) {
         let probed = crate::image_atlas::probe_image_size(full);
+        let dimension = |px: u32| count_f32(usize::try_from(px).unwrap_or(usize::MAX));
         let (nat_w, nat_h) = match (attr_w, attr_h, probed) {
-            (Some(w), Some(h), _) => (w as f32, h as f32),
-            (Some(w), None, Some((pw, ph))) if pw > 0 => (w as f32, w as f32 * (ph as f32 / pw as f32)),
-            (None, Some(h), Some((pw, ph))) if ph > 0 => (h as f32 * (pw as f32 / ph as f32), h as f32),
-            (_, _, Some((pw, ph))) => (pw as f32, ph as f32),
-            (Some(w), None, None) => (w as f32, (w as f32) * 0.5),
+            (Some(w), Some(h), _) => (dimension(w), dimension(h)),
+            (Some(w), None, Some((pw, ph))) if pw > 0 => (dimension(w), dimension(w) * (dimension(ph) / dimension(pw))),
+            (None, Some(h), Some((pw, ph))) if ph > 0 => (dimension(h) * (dimension(pw) / dimension(ph)), dimension(h)),
+            (_, _, Some((pw, ph))) => (dimension(pw), dimension(ph)),
+            (Some(w), None, None) => (dimension(w), dimension(w) * 0.5),
             (None, _, None) => (320.0, 160.0),
         };
         let mut dw = nat_w.min(max_w);
@@ -1825,7 +1828,7 @@ fn render_md_image(
     );
     let ico_s = m.icon_sm();
     scene.svg_icon(bx + 9.0, y + 2.0 + (badge_h - ico_s) * 0.5, ico_s, "image_dark", clip);
-    let label_max = ((badge_w - 34.0) / m.measure("n", TextFace::UiSmall).max(4.5)).floor().max(8.0) as usize;
+    let label_max = layout_count((badge_w - 34.0) / m.measure("n", TextFace::UiSmall).max(4.5)).max(8);
     let shown = truncate_chars(if alt.len() > 80 { short_src } else { caption }, label_max);
     scene.ui_small(bx + 28.0, y + 9.0, shown, theme::INK_2, false, false, clip);
     y + badge_h + 8.0
@@ -1864,16 +1867,12 @@ fn render_md_table(
         }
         total + 30.0
     };
-    for (ci, h) in tbl.headers.iter().enumerate() {
-        if ci < ncols {
-            col_w[ci] = col_w[ci].max(measure_cell(h.as_slice(), true));
-        }
+    for (width, h) in col_w.iter_mut().zip(tbl.headers.iter()) {
+        *width = (*width).max(measure_cell(h.as_slice(), true));
     }
     for row in tbl.rows.iter() {
-        for (ci, c) in row.iter().enumerate() {
-            if ci < ncols {
-                col_w[ci] = col_w[ci].max(measure_cell(c.as_slice(), false));
-            }
+        for (width, c) in col_w.iter_mut().zip(row.iter()) {
+            *width = (*width).max(measure_cell(c.as_slice(), false));
         }
     }
     let sum_w: f32 = col_w.iter().sum();
@@ -1890,8 +1889,8 @@ fn render_md_table(
     let vis_rows = tbl
         .rows
         .len()
-        .min((((max_y - y0 - if has_hdr { row_h } else { 0.0 }) / row_h).floor().max(0.0)) as usize);
-    let total_h = (if has_hdr { row_h } else { 0.0 }) + (vis_rows as f32) * row_h + 2.0;
+        .min(layout_count((max_y - y0 - if has_hdr { row_h } else { 0.0 }) / row_h));
+    let total_h = (if has_hdr { row_h } else { 0.0 }) + count_f32(vis_rows) * row_h + 2.0;
 
     // Outer table frame.
     scene.round_rect(
@@ -1920,7 +1919,7 @@ fn render_md_table(
             clip,
         );
         let mut cx = x0;
-        for (ci, h) in tbl.headers.iter().enumerate().take(ncols) {
+        for (ci, (h, &width)) in tbl.headers.iter().zip(&col_w).enumerate() {
             let align = tbl.alignments.get(ci).copied().unwrap_or(TextAlign::Left);
             render_md_spans_single_line(
                 scene,
@@ -1928,7 +1927,7 @@ fn render_md_table(
                 base_dir,
                 cx + 10.0,
                 y + (row_h - m.ch) * 0.5,
-                (col_w[ci] - 20.0).max(20.0),
+                (width - 20.0).max(20.0),
                 theme::INK_1,
                 true,
                 TextFace::Ui,
@@ -1936,7 +1935,7 @@ fn render_md_table(
                 m,
                 clip,
             );
-            cx += col_w[ci];
+            cx += width;
         }
         y += row_h;
         scene.line(x0 + 1.0, y, x0 + table_w - 1.0, y, 1.0, theme::LINE, clip);
@@ -1947,7 +1946,7 @@ fn render_md_table(
             scene.line(x0 + 1.0, y, x0 + table_w - 1.0, y, 1.0, theme::LINE_FAINT, clip);
         }
         let mut cx = x0;
-        for (ci, cell) in row.iter().enumerate().take(ncols) {
+        for (ci, (cell, &width)) in row.iter().zip(&col_w).enumerate() {
             let align = tbl.alignments.get(ci).copied().unwrap_or(TextAlign::Left);
             render_md_spans_single_line(
                 scene,
@@ -1955,7 +1954,7 @@ fn render_md_table(
                 base_dir,
                 cx + 10.0,
                 y + (row_h - m.ch) * 0.5,
-                (col_w[ci] - 20.0).max(20.0),
+                (width - 20.0).max(20.0),
                 theme::INK_2,
                 false,
                 TextFace::Ui,
@@ -1963,7 +1962,7 @@ fn render_md_table(
                 m,
                 clip,
             );
-            cx += col_w[ci];
+            cx += width;
         }
         y += row_h;
     }
@@ -2021,15 +2020,13 @@ fn shape_md_spans(
             continue;
         }
         let s = sp.text.as_str();
-        let bytes = s.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            let start = pos;
-            let is_ws = bytes[pos].is_ascii_whitespace();
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() == is_ws {
-                pos += 1;
-            }
-            let piece = &s[start..pos];
+        let mut rest = s;
+        while let Some(first) = rest.as_bytes().first() {
+            let is_ws = first.is_ascii_whitespace();
+            let end = rest.bytes().position(|b| b.is_ascii_whitespace() != is_ws).unwrap_or(rest.len());
+            // ASCII whitespace cannot split a UTF-8 sequence.
+            let (Some(piece), Some(tail)) = (rest.get(..end), rest.get(end..)) else { break };
+            rest = tail;
             let pw = m.measure_styled(piece, face, bold);
             out.push(ShapedToken {
                 text: piece.to_owned(),
@@ -2069,16 +2066,18 @@ fn with_shaped_md_spans<R>(
     };
     let first_len = spans.first().map_or(0, |s| s.text.len());
     let key: ShapeCacheKey = (
-        spans.as_ptr() as usize,
+        spans.as_ptr().addr(),
         spans.len(),
         face_id,
         force_bold,
         m.cw.to_bits(),
-        m.ui_adv[usize::from(b'n') - 32].to_bits(),
+        m.ui_adv.get(usize::from(b'n') - 32).copied().unwrap_or_default().to_bits(),
         first_len,
     );
     CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return f(&shape_md_spans(spans, force_bold, prose_face, m));
+        };
         if map.len() > 2048 {
             map.clear();
         }
@@ -2116,40 +2115,27 @@ fn render_md_spans_wrapped(
         let mut line_start = 0usize;
         let mut line_end = 0usize;
         let mut cur_w = 0.0f32;
-
+        // Keep the end and width at the last non-space token to omit trailing whitespace.
+        let mut trimmed_w = 0.0f32;
         for (i, tok) in tokens.iter().enumerate() {
             if tok.is_ws && cur_w == 0.0 {
                 line_start = i + 1;
-                line_end = i + 1;
                 continue;
             }
             let total = tok.pad_l + tok.width + tok.pad_r;
             if !tok.is_ws && cur_w > 0.0 && cur_w + total > max_w {
-                let mut end = line_end;
-                let mut lw = cur_w;
-                while end > line_start && tokens[end - 1].is_ws {
-                    end -= 1;
-                    lw -= tokens[end].width;
-                }
-                line_ranges.push((line_start, end, lw.max(0.0)));
+                line_ranges.push((line_start, line_end, trimmed_w));
                 line_start = i;
+                cur_w = 0.0;
+            }
+            cur_w += total;
+            if !tok.is_ws {
                 line_end = i + 1;
-                cur_w = total;
-            } else {
-                line_end = i + 1;
-                cur_w += total;
+                trimmed_w = cur_w.max(0.0);
             }
         }
         if line_end > line_start {
-            let mut end = line_end;
-            let mut lw = cur_w;
-            while end > line_start && tokens[end - 1].is_ws {
-                end -= 1;
-                lw -= tokens[end].width;
-            }
-            if end > line_start {
-                line_ranges.push((line_start, end, lw.max(0.0)));
-            }
+            line_ranges.push((line_start, line_end, trimmed_w));
         }
 
         let mut y = y0;
@@ -2166,9 +2152,8 @@ fn render_md_spans_wrapped(
                     TextAlign::Center => x0 + ((max_w - line_w) * 0.5).max(0.0),
                     TextAlign::Right => x0 + (max_w - line_w).max(0.0),
                 };
-                let mut ti = s_idx;
-                while ti < e_idx {
-                    let tok = &tokens[ti];
+                let mut line = tokens.get(s_idx..e_idx).unwrap_or_default().iter().peekable();
+                while let Some(tok) = line.next() {
                     if tok.is_chip {
                         cx += tok.pad_l;
                         draw_styled_md_run(
@@ -2187,7 +2172,6 @@ fn render_md_spans_wrapped(
                             clip,
                         );
                         cx += tok.width + tok.pad_r;
-                        ti += 1;
                     } else {
                         // Coalesce adjacent same-style prose tokens on visible lines into 1 TextRun.
                         coalesced.clear();
@@ -2195,13 +2179,11 @@ fn render_md_spans_wrapped(
                         let mut run_w = tok.width;
                         let style = tok.style;
                         let href = tok.href.as_deref();
-                        ti += 1;
-                        while ti < e_idx {
-                            let nxt = &tokens[ti];
+                        while let Some(&nxt) = line.peek() {
                             if !nxt.is_chip && nxt.style == style && nxt.href.as_deref() == href {
                                 coalesced.push_str(&nxt.text);
                                 run_w += nxt.width;
-                                ti += 1;
+                                let _ = line.next();
                             } else {
                                 break;
                             }
@@ -2229,7 +2211,7 @@ fn render_md_spans_wrapped(
             drawn += 1;
         }
 
-        (drawn.max(1) as f32) * line_h
+        count_f32(drawn.max(1)) * line_h
     })
 }
 
@@ -2274,7 +2256,7 @@ fn render_md_spans_single_line(
             (sp.text.as_str().to_owned(), full_w)
         } else {
             let avg_cw = m.measure("e", face).max(4.0);
-            let max_c = (avail / avg_cw).floor().max(2.0) as usize;
+            let max_c = layout_count(avail / avg_cw).max(2);
             let t = truncate_chars(sp.text.as_str(), max_c);
             let w = m.measure_styled(&t, face, bold);
             (t, w)
@@ -2391,7 +2373,7 @@ fn render_code_lines(
 ) -> f32 {
     let line_step = m.ch + 2.0;
     let gutter_w = if show_gutter { 4.2 * m.cw } else { 0.0 };
-    let max_cols = ((w - gutter_w) / m.cw).floor().max(8.0) as usize;
+    let max_cols = layout_count((w - gutter_w) / m.cw).max(8);
     for line in lines {
         if y + m.ch > max_y {
             break;
@@ -2410,7 +2392,7 @@ fn render_code_lines(
             let len = txt.chars().count();
             let (col, bold, italic) = token_color(sp.kind);
             scene.text(cx, y, &txt, col, bold, italic, clip);
-            cx += len as f32 * m.cw;
+            cx += count_f32(len) * m.cw;
             rem = rem.saturating_sub(len);
         }
         y += line_step;

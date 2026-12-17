@@ -191,7 +191,8 @@ impl<'a> CliSpec<'a> {
         if other.is_empty() {
             return;
         }
-        assert!(self.alloc.same(alloc), "merge must use the destination allocator");
+        // Temporary indexes use the caller's allocator. Destination rows
+        // must grow in the same allocator that will drop them.
         with alloc = alloc {
             let mut longs = BTreeMap::<&str, Option<usize>>::new();
             let mut shorts = BTreeMap::<&str, Option<usize>>::new();
@@ -217,27 +218,35 @@ impl<'a> CliSpec<'a> {
                 } else {
                     flag.short.as_deref().and_then(|key| shorts.get_mut(key))
                 };
-                let i = if let Some(i) = slot.as_deref().copied().flatten() {
-                    let existing = &mut self.flags[i];
-                    if existing.description.is_empty() {
-                        existing.description.push_str(&flag.description);
-                    }
-                    if let Some(h) = flag.value_hint.as_deref() {
-                        fill_missing(&mut existing.value_hint, || String::from_str(h));
-                    }
-                    if let Some(s) = flag.short.as_deref() {
-                        fill_missing(&mut existing.short, || String::from_str(s));
+                let i = if let Some(i) = slot.as_deref().copied().flatten()
+                    && let Some(existing) = self.flags.get_mut(i)
+                {
+                    with alloc = self.alloc {
+                        if existing.description.is_empty() {
+                            existing.description.push_str(&flag.description);
+                        }
+                        if let Some(h) = flag.value_hint.as_deref() {
+                            fill_missing(&mut existing.value_hint, || String::from_str(h));
+                        }
+                        if let Some(s) = flag.short.as_deref() {
+                            fill_missing(&mut existing.short, || String::from_str(s));
+                        }
                     }
                     i
                 } else {
                     let i = self.flags.len();
-                    self.flags.push(flag.clone_in());
+                    with alloc = self.alloc {
+                        self.flags.push(flag.clone_in());
+                    }
                     if let Some(slot) = slot {
                         *slot = Some(i);
                     }
                     i
                 };
-                if let Some(slot) = self.flags[i].short.as_deref().and_then(|key| shorts.get_mut(key)) {
+                if let Some(slot) = self.flags.get(i)
+                    .and_then(|row| row.short.as_deref())
+                    .and_then(|key| shorts.get_mut(key))
+                {
                     *slot = Some(slot.map_or(i, |old| old.min(i)));
                 }
             }
@@ -255,14 +264,19 @@ impl<'a> CliSpec<'a> {
             }
             for sub in other.subcommands.iter() {
                 let key = sub.name.as_str();
-                if let Some(i) = names.get(key).copied().flatten() {
-                    let existing = &mut self.subcommands[i];
+                if let Some(existing) = names.get(key).copied().flatten()
+                    .and_then(|i| self.subcommands.get_mut(i))
+                {
                     if existing.description.is_empty() {
-                        existing.description.push_str(&sub.description);
+                        with alloc = self.alloc {
+                            existing.description.push_str(&sub.description);
+                        }
                     }
                 } else {
                     let _previous = names.insert(key, Some(self.subcommands.len()));
-                    self.subcommands.push(sub.clone_in());
+                    with alloc = self.alloc {
+                        self.subcommands.push(sub.clone_in());
+                    }
                 }
             }
             names.free();

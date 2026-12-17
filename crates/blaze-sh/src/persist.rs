@@ -61,7 +61,7 @@ fn branch_bit(hash: u64, shift: u32) -> u32 {
 
 #[inline]
 fn child_index(bitmap: u32, bit: u32) -> usize {
-    usize::try_from((bitmap & (bit - 1)).count_ones()).expect("at most 31 preceding branches")
+    usize::try_from((bitmap & bit.saturating_sub(1)).count_ones()).unwrap_or(MASK)
 }
 
 // =============================================================================
@@ -231,7 +231,7 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
 
     /// Collect all `(K, V)` pairs into `out` (deterministic by hash/trie traversal order).
     pub fn collect_entries(&self, out: &mut Vec<(K, V)>) using alloc: Alloc<'_> {
-        out.reserve(self.len);
+        out.reserve(self.len.min(crate::MAX_ITEMS));
         self.for_each(&mut |k, v| with alloc = alloc { out.push((k.clone(), v.clone())) });
     }
 
@@ -329,7 +329,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
             let bit = branch_bit(hash, shift);
             let idx = child_index(*bitmap, bit);
             if *bitmap & bit != 0 {
-                insert_node(&mut children[idx], hash, shift + BITS, key, val)
+                insert_node(children.as_mut_slice().get_mut(idx)?, hash, shift + BITS, key, val)
             } else {
                 let leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
                 children.insert_shift(idx, leaf);
@@ -424,12 +424,15 @@ where
             }
             let idx = child_index(*bitmap, bit);
             // Quick existence check before calling make_mut on the branch.
-            if !exists_in_node(&children[idx], hash, shift + BITS, key) {
+            if !children.get(idx).is_some_and(|child| exists_in_node(child, hash, shift + BITS, key)) {
                 return (None, None);
             }
             let node = Rc::make_mut(slot);
             if let MapNode::Branch { bitmap, children } = node {
-                let (val, state) = remove_node(&mut children[idx], hash, shift + BITS, key, alloc);
+                let Some(child) = children.as_mut_slice().get_mut(idx) else {
+                    return (None, None);
+                };
+                let (val, state) = remove_node(child, hash, shift + BITS, key, alloc);
                 if let Some(st) = state {
                     match st {
                         RemoveState::Empty => {
@@ -437,17 +440,16 @@ where
                             *bitmap &= !bit;
                         }
                         RemoveState::Replaced(rep) => {
-                            children[idx] = rep;
+                            *child = rep;
                         }
                     }
                 }
                 if children.is_empty() {
                     return (val, Some(RemoveState::Empty));
                 }
-                if children.len() == 1 {
-                    let only = children[0].share();
+                if let [only] = children.as_slice() {
                     if matches!(only.as_ref(), MapNode::Leaf { .. } | MapNode::Collision { .. }) {
-                        return (val, Some(RemoveState::Replaced(only)));
+                        return (val, Some(RemoveState::Replaced(only.share())));
                     }
                 }
                 (val, None)
@@ -474,7 +476,7 @@ where
                 return false;
             }
             let idx = child_index(*bitmap, bit);
-            exists_in_node(&children[idx], hash, shift + BITS, key)
+            children.get(idx).is_some_and(|child| exists_in_node(child, hash, shift + BITS, key))
         }
     }
 }
@@ -715,7 +717,7 @@ impl<'a, T: Clone> PVec<'a, T> {
             }
             Some(r) => match r.as_ref() {
                 VecNode::Internal(children) if self.shift > BITS && children.len() == 1 => {
-                    self.root = Some(children[0].share());
+                    self.root = Some(children.first()?.share());
                     self.shift -= BITS;
                 }
                 VecNode::Internal(_) | VecNode::Leaf(_) => self.root = Some(r),
@@ -727,7 +729,7 @@ impl<'a, T: Clone> PVec<'a, T> {
     pub fn to_avec(&self) -> Scoped<'a, Vec<T>> {
         let alloc = self.alloc;
         with alloc = alloc {
-            let mut out = Scoped::new(Vec::with_capacity(self.len), alloc);
+            let mut out = Scoped::new(Vec::with_capacity(self.len.min(crate::MAX_ITEMS)), alloc);
             out.extend_from_iter(self.iter().cloned());
             out
         }
@@ -757,13 +759,13 @@ fn push_tail<'a, T: Clone>(
         return;
     };
     if level == BITS {
-        if sub < children.len() {
-            children[sub] = tail;
+        if let Some(child) = children.as_mut_slice().get_mut(sub) {
+            *child = tail;
         } else {
             children.push(tail);
         }
-    } else if sub < children.len() {
-        push_tail(level - BITS, &mut children[sub], len, tail);
+    } else if let Some(child) = children.as_mut_slice().get_mut(sub) {
+        push_tail(level - BITS, child, len, tail);
     } else {
         children.push(new_path(level - BITS, tail));
     }
@@ -805,7 +807,7 @@ fn pop_tail<'a, T: Clone>(
             let VecNode::Internal(children) = Rc::make_mut(parent) else {
                 return None;
             };
-            pop_tail(level - BITS, &mut children[sub], index)
+            pop_tail(level - BITS, children.as_mut_slice().get_mut(sub)?, index)
         };
         let VecNode::Internal(children) = Rc::make_mut(parent) else {
             return None;
@@ -816,7 +818,7 @@ fn pop_tail<'a, T: Clone>(
                 if children.is_empty() { None } else { Some(parent.share()) }
             }
             Some(c) => {
-                children[sub] = c;
+                *children.as_mut_slice().get_mut(sub)? = c;
                 Some(parent.share())
             }
         }

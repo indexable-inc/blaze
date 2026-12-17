@@ -388,14 +388,10 @@ pub fn short_dir_display(cwd: &str, home: &str, work_tree: Option<&Path>) -> Str
                 return root_name.to_owned();
             }
             let comps: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty()).collect();
-            if comps.len() <= 2 {
-                return format!("{root_name}/{}", comps.join("/"));
-            }
-            return format!(
-                "{root_name}/…/{}/{}",
-                comps[comps.len() - 2],
-                comps[comps.len() - 1]
-            );
+            return match comps.as_slice() {
+                [_, .., parent, leaf] => format!("{root_name}/…/{parent}/{leaf}"),
+                _ => format!("{root_name}/{}", comps.join("/")),
+            };
         }
     }
     let abbr = abbreviate_home(cwd, home);
@@ -403,18 +399,10 @@ pub fn short_dir_display(cwd: &str, home: &str, work_tree: Option<&Path>) -> Str
         return abbr;
     }
     let parts: Vec<&str> = abbr.split('/').filter(|s| !s.is_empty()).collect();
-    if abbr.starts_with("~/") {
-        // `parts[0]` is `"~"`, so `parts.len() <= 3` (e.g. `~/Downloads/foo`) has ZERO omitted
-        // segments — never emit a spurious `~/…/` ellipsis!
-        if parts.len() <= 3 {
-            abbr
-        } else {
-            format!("~/…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
-        }
-    } else if parts.len() <= 2 {
-        abbr
-    } else {
-        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    match parts.as_slice() {
+        [_, _, .., parent, leaf] if abbr.starts_with("~/") => format!("~/…/{parent}/{leaf}"),
+        [_, .., parent, leaf] if !abbr.starts_with("~/") => format!("{parent}/{leaf}"),
+        _ => abbr,
     }
 }
 
@@ -558,7 +546,8 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
                 let _ = format_status(&status, &PromptStyle::STARSHIP, &mut full_fmt);
                 let status_badge = full_fmt
                     .rfind(" [")
-                    .map(|idx| full_fmt[idx + 1..].to_owned())
+                    .and_then(|idx| full_fmt.get(idx + 1..))
+                    .map(str::to_owned)
                     .unwrap_or_default();
 
                 // Collect distinct IntelliJ SVG icons and representative file paths for uncommitted files.
@@ -580,7 +569,7 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
                     };
                     changed_files.push((p.to_owned(), icon, tag));
                     if let Some(slot) = changed_icons.iter_mut().find(|(n, _)| *n == icon) {
-                        slot.1 += 1;
+                        slot.1 = slot.1.saturating_add(1);
                     } else {
                         changed_icons.push((icon, 1));
                     }
@@ -696,7 +685,7 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
     } else {
         0
     };
-    let res = blaze_sniff::sniff_file(leaf, &head_buf[..n]);
+    let res = blaze_sniff::sniff_file(leaf, head_buf.get(..n).unwrap_or_default());
     if matches!(res.label, "Plain text" | "Empty") {
         if leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("env")) {
             return "Env";
@@ -761,11 +750,11 @@ fn path_from_cwd(work_tree: &Path, cwd: &Path, tree_rel: &str) -> PathBuf {
     // The last part names the entry itself, so it is never a folder shared with `cwd`.
     let shared = cwd_parts
         .iter()
-        .zip(&parts[..parts.len() - 1])
+        .zip(parts.iter().take(parts.len().saturating_sub(1)))
         .take_while(|(dir, part)| dir.to_str() == Some(**part))
         .count();
     let mut out = "../".repeat(cwd_parts.len() - shared);
-    out.push_str(&parts[shared..].join("/"));
+    out.push_str(&parts.get(shared..).unwrap_or_default().join("/"));
     if out.is_empty() {
         // `tree_rel` is `cwd` itself (an untracked folder listed as `dir/`).
         out.push_str("./");
@@ -1091,7 +1080,7 @@ fn pick_base_branch_ref(
         candidates.push(("origin/master".to_owned(), "refs/remotes/origin/master".to_owned()));
     }
 
-    let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
+    let mut seen: Vec<String> = Vec::with_capacity(8);
     for (display, full_ref) in candidates {
         if (!detached && display == current_branch) || seen.contains(&full_ref) {
             continue;
@@ -1453,7 +1442,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
     {
         return None;
     }
-    let rest = &parts[2..];
+    let rest = parts.get(2..)?;
     let alloc = Alloc::global();
 
     match sub {
@@ -1741,10 +1730,13 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             for r in &rows {
                 let mut st_buf = [0; 4];
                 let st_str = r.status.encode_utf8(&mut st_buf);
-                let total = r.insertions.saturating_add(r.deletions);
-                let scale = if total > 24 { 24.0 / total as f32 } else { 1.0 };
-                let plus_n = ((r.insertions as f32 * scale).round() as usize).min(24);
-                let minus_n = ((r.deletions as f32 * scale).round() as usize).min(24 - plus_n);
+                // Round to the nearest cell without losing precision on large diffs.
+                let added = r.insertions as u128;
+                let removed = r.deletions as u128;
+                let scale = (added + removed).max(24);
+                let cells = |count: u128| usize::try_from((count * 24 + scale / 2) / scale).unwrap_or(24);
+                let plus_n = cells(added).min(24);
+                let minus_n = cells(removed).min(24 - plus_n);
                 let bar = format!("{}{}", "+".repeat(plus_n), "-".repeat(minus_n));
                 tbl.push_row_values(&[
                     blaze_sh::Value::string(st_str, alloc),
@@ -1877,21 +1869,12 @@ fn paths_dir_range(paths: &[String], dir: &str) -> core::ops::Range<usize> {
     if dir.is_empty() {
         return 0..paths.len();
     }
-    let db = dir.as_bytes();
     let start = paths.partition_point(|p| {
-        let pb = p.as_bytes();
-        let n = pb.len().min(db.len());
-        match pb[..n].cmp(&db[..n]) {
-            core::cmp::Ordering::Less => true,
-            core::cmp::Ordering::Greater => false,
-            core::cmp::Ordering::Equal if pb.len() <= db.len() => true,
-            core::cmp::Ordering::Equal => pb[db.len()] < b'/',
-        }
+        p.bytes().cmp(dir.bytes().chain(std::iter::once(b'/'))).is_lt()
     });
     let end = start
-        + paths[start..].partition_point(|p| {
-            let pb = p.as_bytes();
-            pb.len() > db.len() && pb.starts_with(db) && pb[db.len()] == b'/'
+        + paths.get(start..).unwrap_or_default().partition_point(|p| {
+            p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
         });
     start..end
 }
@@ -1906,30 +1889,27 @@ pub fn git_tracked_subpaths(search_dir: &Path, dirs_only: bool, max_results: usi
     let head = read_git_head(dir_str)?;
     let paths = load_cached_index_paths(&head.git_dir)?;
     let rel_dir = repo_relative_dir(&head.work_tree, search_dir)?;
-    let range = paths_dir_range(&paths, &rel_dir);
+    let entries = paths.get(paths_dir_range(&paths, &rel_dir))?;
     let strip_len = if rel_dir.is_empty() { 0 } else { rel_dir.len() + 1 };
 
     let mut out = Vec::new();
     if dirs_only {
         let mut seen = std::collections::HashSet::new();
-        for p in &paths[range] {
+        for p in entries {
             let rel = p.get(strip_len..)?;
             // Collect nested directories (`a/b/`, `a/b/c/`), skipping top-level dirs already from read_dir.
-            let mut search = 0usize;
-            while let Some(slash) = rel[search..].find('/') {
-                let end = search + slash;
-                let sub = &rel[..end];
-                if sub.contains('/') && seen.insert(sub.to_owned()) {
+            for (end, _) in rel.match_indices('/').skip(1) {
+                let sub = rel.get(..end)?;
+                if seen.insert(sub.to_owned()) {
                     out.push(format!("{sub}/"));
                     if out.len() >= max_results {
                         return Some(out);
                     }
                 }
-                search = end + 1;
             }
         }
     } else {
-        for p in &paths[range] {
+        for p in entries {
             let rel = p.get(strip_len..)?;
             if rel.contains('/') {
                 out.push(rel.to_owned());

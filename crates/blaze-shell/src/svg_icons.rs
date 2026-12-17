@@ -513,20 +513,18 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
     let mut layers = LinearGuard::new(cap::Vec::<Layer>::new(), |layers| layers.drop_with_alloc_elems(alloc));
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
-        rest = &rest[at..];
+        rest = rest.get(at..).ok_or(SvgError::UnclosedTag)?;
         if let Some((open, close)) =
             [("<!--", "-->"), ("<?", "?>"), ("</", ">")].into_iter().find(|(o, _)| rest.starts_with(o))
         {
-            let end = rest.find(close).ok_or(SvgError::Unclosed { open })?;
-            rest = &rest[end + close.len()..];
+            rest = rest.split_once(close).ok_or(SvgError::Unclosed { open })?.1;
             continue;
         }
         let end = tag_end(rest).ok_or(SvgError::UnclosedTag)?;
-        let (tag, after) = (&rest[1..end], &rest[end + 1..]);
-        rest = after;
+        let tag = rest.get(1..end).ok_or(SvgError::UnclosedTag)?;
+        rest = rest.get(end + 1..).ok_or(SvgError::UnclosedTag)?;
         let tag = tag.strip_suffix('/').unwrap_or(tag);
-        let name_end = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
-        let (name, attrs) = (&tag[..name_end], &tag[name_end..]);
+        let (name, attrs) = tag.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((tag, ""));
         // A tag's attributes are read where asked for: a walk of the tag's text, no list.
         let attr = |k: &str| -> Result<Option<&'s str>, SvgError<'s>> {
             for found in (Attributes { rest: attrs }) {
@@ -554,8 +552,7 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
             found?;
         }
         if name == "title" {
-            let close = rest.find("</title>").ok_or(SvgError::UnclosedTitle)?;
-            rest = &rest[close + "</title>".len()..];
+            rest = rest.split_once("</title>").ok_or(SvgError::UnclosedTitle)?.1;
             continue;
         }
         if name == "svg" {
@@ -568,10 +565,7 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
             {
                 let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
                     .ok_or(SvgError::ViewBoxNumber { token })?;
-                if found == 4 {
-                    return Err(SvgError::ViewBoxCount { found: 5 });
-                }
-                v[found] = n;
+                *v.get_mut(found).ok_or(SvgError::ViewBoxCount { found: found + 1 })? = n;
                 found += 1;
             }
             if found != 4 {
@@ -628,7 +622,8 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
         let opacity = attr("opacity")?.map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
         let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, SvgError<'s>> {
             let a = attr(k)?.map(|_| num(k)).transpose()?.unwrap_or(1.0) * opacity;
-            Ok(ink.map(|c| [c[0], c[1], c[2], c[3] * a as f32]).filter(|c| c[3] > 0.0))
+            Ok(ink.map(|[r, g, b, alpha]| [r, g, b, alpha * crate::finite_f32(a)])
+                .filter(|[_, _, _, alpha]| *alpha > 0.0))
         };
         let fill = match attr("fill")? {
             Some(f) => parse_color(f)?,
@@ -684,46 +679,49 @@ impl<'s> Iterator for Attributes<'s> {
         }
         // Each error ends the walk: nothing after a malformed attribute is read as one.
         self.rest = "";
-        let Some(eq) = s.find('=') else {
+        let Some((key, value)) = s.split_once('=') else {
             return Some(Err(SvgError::AttrWithoutEquals { rest: s }));
         };
-        let name = s[..eq].trim();
-        let v = s[eq + 1..].trim_start();
+        let name = key.trim();
+        let v = value.trim_start();
         let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
             return Some(Err(SvgError::AttrUnquoted { name }));
         };
-        let Some(end) = v[1..].find(q) else {
+        let Some((value, tail)) = v.strip_prefix(q).and_then(|body| body.split_once(q)) else {
             return Some(Err(SvgError::AttrUnclosed { name }));
         };
-        self.rest = &v[end + 2..];
-        Some(Ok((name, &v[1..1 + end])))
+        self.rest = tail;
+        Some(Ok((name, value)))
     }
 }
 
 fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
     let v = v.trim();
     // One digit (`#abc`'s) or two.
-    let byte = |s: &str| {
-        let digits = s.as_bytes();
+    let byte = |digits: &[u8]| {
         let one = match digits {
             [d] => blaze_hex::nibble(*d),
             _ => blaze_hex::decode_array::<1>(digits).ok().map(|[b]| b),
         };
         one.ok_or(SvgError::BadHex { color: v })
     };
-    let hex = |s: &str| byte(s).map(|b| f32::from(b) / 255.0);
+    let hex = |digits: &[u8]| byte(digits).map(|b| f32::from(b) / 255.0);
     Ok(Some(match v {
         "none" | "transparent" => return Ok(None),
         "white" | "currentColor" | "currentcolor" => [1.0, 1.0, 1.0, 1.0],
         "black" => [0.0, 0.0, 0.0, 1.0],
         _ => match v.strip_prefix('#') {
-            Some(h) if h.len() == 8 && h.is_ascii() => {
-                [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, hex(&h[6..8])?]
+            Some(h) if matches!(h.len(), 6 | 8) && h.is_ascii() => {
+                let mut pairs = h.as_bytes().chunks_exact(2);
+                let mut channel = || hex(pairs.next().ok_or(SvgError::BadHex { color: v })?);
+                [channel()?, channel()?, channel()?, if h.len() == 8 { channel()? } else { 1.0 }]
             }
-            Some(h) if h.len() == 6 && h.is_ascii() => [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, 1.0],
             Some(h) if h.len() == 3 && h.is_ascii() => {
                 // `#abc` is `#aabbcc`: one hex digit `d` is the byte `d * 17`.
-                let d = |i: usize| byte(&h[i..=i]).map(|one| f32::from(one * 17) / 255.0);
+                let d = |i: usize| {
+                    let digit = h.as_bytes().get(i).ok_or(SvgError::BadHex { color: v })?;
+                    byte(core::slice::from_ref(digit)).map(|one| f32::from(one * 17) / 255.0)
+                };
                 [d(0)?, d(1)?, d(2)?, 1.0]
             }
             Some(_) | None => return Err(SvgError::UnsupportedColor { color: v }),
@@ -780,7 +778,7 @@ struct PathLex<'a> {
 
 impl PathLex<'_> {
     fn skip(&mut self) {
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',') {
+        while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace() || *c == b',') {
             self.i += 1;
         }
     }
@@ -822,7 +820,7 @@ impl PathLex<'_> {
             }
         }
         self.i = i;
-        core::str::from_utf8(&self.s[start..i])
+        core::str::from_utf8(self.s.get(start..i).ok_or(SvgError::PathNumber { at: start })?)
             .ok()
             .and_then(|t| t.parse::<f64>().ok())
             .filter(|v| v.is_finite())
@@ -853,12 +851,13 @@ fn parse_path_d(d: &str, out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static
     loop {
         let rel = cmd.is_ascii_lowercase();
         let up = cmd.to_ascii_uppercase();
-        let base = if rel { cur } else { [0.0, 0.0] };
+        let [x0, y0] = cur;
+        let [base_x, base_y] = if rel { cur } else { [0.0, 0.0] };
         let pt = |lx: &mut PathLex<'_>| -> Result<[f64; 2], SvgError<'static>> {
-            Ok([base[0] + lx.number()?, base[1] + lx.number()?])
+            Ok([base_x + lx.number()?, base_y + lx.number()?])
         };
         let reflect = |kind: u8| match last_c {
-            Some((k, c)) if k == kind => [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]],
+            Some((k, [x, y])) if k == kind => [2.0 * x0 - x, 2.0 * y0 - y],
             Some(_) | None => cur,
         };
         match up {
@@ -879,14 +878,12 @@ fn parse_path_d(d: &str, out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static
                 last_c = None;
             }
             b'H' => {
-                let x = lx.number()? + if rel { cur[0] } else { 0.0 };
-                cur = [x, cur[1]];
+                cur = [base_x + lx.number()?, y0];
                 push(out, Seg::Line(cur))?;
                 last_c = None;
             }
             b'V' => {
-                let y = lx.number()? + if rel { cur[1] } else { 0.0 };
-                cur = [cur[0], y];
+                cur = [x0, base_y + lx.number()?];
                 push(out, Seg::Line(cur))?;
                 last_c = None;
             }
@@ -942,7 +939,9 @@ fn arc_cubics(
     b: [f64; 2],
     out: &mut cap::Vec<Seg>,
 ) -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
-    let (mut rx, mut ry) = (r[0].abs(), r[1].abs());
+    let [ax, ay] = a;
+    let [bx, by] = b;
+    let [mut rx, mut ry] = r.map(f64::abs);
     if a == b {
         return Ok(());
     }
@@ -950,7 +949,7 @@ fn arc_cubics(
         return push(out, Seg::Cubic(a, b, b));
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
-    let (hx, hy) = ((a[0] - b[0]) * 0.5, (a[1] - b[1]) * 0.5);
+    let (hx, hy) = ((ax - bx) * 0.5, (ay - by) * 0.5);
     let (x1, y1) = (cs * hx + sn * hy, -sn * hx + cs * hy);
     let lam = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
     if lam > 1.0 {
@@ -966,7 +965,7 @@ fn arc_cubics(
     }
     let (cxp, cyp) = (co * rx * y1 / ry, -co * ry * x1 / rx);
     let (cx, cy) =
-        (cs * cxp - sn * cyp + (a[0] + b[0]) * 0.5, sn * cxp + cs * cyp + (a[1] + b[1]) * 0.5);
+        (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
@@ -975,8 +974,9 @@ fn arc_cubics(
     } else if sweep && dt < 0.0 {
         dt += core::f64::consts::TAU;
     }
-    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0).min(4.0) as usize;
-    let step = dt / n as f64;
+    let turns = dt.abs() / core::f64::consts::FRAC_PI_2;
+    let n = 1 + u8::from(turns > 1.0) + u8::from(turns > 2.0) + u8::from(turns > 3.0);
+    let step = dt / f64::from(n);
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     let at = |t: f64| {
         let (s, c) = t.sin_cos();
@@ -986,15 +986,17 @@ fn arc_cubics(
         let (s, c) = t.sin_cos();
         [-rx * s * cs - ry * c * sn, -rx * s * sn + ry * c * cs]
     };
-    out.try_reserve(n).map_err(SvgError::Alloc)?;
+    out.try_reserve(usize::from(n)).map_err(SvgError::Alloc)?;
     let mut p0 = a;
     for i in 0..n {
-        let (ta, tb) = (t1 + step * i as f64, t1 + step * (i + 1) as f64);
+        let (ta, tb) = (t1 + step * f64::from(i), t1 + step * f64::from(i + 1));
         let p3 = if i + 1 == n { b } else { at(tb) };
-        let (da, db) = (dir(ta), dir(tb));
+        let [x0, y0] = p0;
+        let [x3, y3] = p3;
+        let ([dax, day], [dbx, dby]) = (dir(ta), dir(tb));
         push(
             out,
-            Seg::Cubic([p0[0] + k * da[0], p0[1] + k * da[1]], [p3[0] - k * db[0], p3[1] - k * db[1]], p3),
+            Seg::Cubic([x0 + k * dax, y0 + k * day], [x3 - k * dbx, y3 - k * dby], p3),
         )?;
         p0 = p3;
     }
@@ -1018,14 +1020,14 @@ pub struct IconSlot {
 #[cfg(target_os = "macos")]
 impl IconSlot {
     fn glyph(self, [x, y, w, h]: [f32; 4], color: [f32; 4], clip_id: u32) -> blaze_ui::shaders::GlyphInst {
-        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
+        let inv = 1.0 / crate::count_f32(ICON_ATLAS_SIZE);
         blaze_ui::shaders::GlyphInst {
             rect: [x, y, x + w, y + h],
             uv: [
-                self.x as f32 * inv,
-                self.y as f32 * inv,
-                (self.x + self.w) as f32 * inv,
-                (self.y + self.h) as f32 * inv,
+                crate::count_f32(self.x) * inv,
+                crate::count_f32(self.y) * inv,
+                crate::count_f32(self.x.saturating_add(self.w)) * inv,
+                crate::count_f32(self.y.saturating_add(self.h)) * inv,
             ],
             color,
             clip_info: [clip_id, 0, 0, 0],
@@ -1052,7 +1054,7 @@ pub struct IconAtlas {
 impl IconAtlas {
     /// An empty atlas for a backing `scale`, parsing icons in `alloc` as they are first drawn.
     pub fn new(scale: f64, alloc: Alloc<'static>) -> Self {
-        let cell_px = (16.0 * scale.max(1.0)).round().clamp(16.0, 64.0) as usize;
+        let cell_px = crate::pixel_count((16.0 * scale.max(1.0)).round().clamp(16.0, 64.0));
         Self {
             cell_px,
             slots: HashMap::new(),
@@ -1098,7 +1100,7 @@ impl IconAtlas {
                 continue;
             }
             let aspect = (q.w / q.h).clamp(0.8, 6.0);
-            let w_px = ((self.cell_px as f32) * aspect).round().clamp(16.0, 224.0) as usize;
+            let w_px = crate::pixel_count((crate::count_f32(self.cell_px) * aspect).round().clamp(16.0, 224.0));
             let Some(slot) = self.emoji_slot(&q.text, w_px) else {
                 continue;
             };
@@ -1122,12 +1124,12 @@ impl IconAtlas {
             };
             let h_px = self.cell_px;
             let aspect = (q.w / q.h).clamp(0.5, 4.0);
-            let w_px = ((h_px as f32) * aspect).round().clamp(16.0, 256.0) as usize;
+            let w_px = crate::pixel_count((crate::count_f32(h_px) * aspect).round().clamp(16.0, 256.0));
             let Some(slot) = self.custom_symbol_slot(&sym, w_px, h_px) else {
                 continue;
             };
-            let color = if let Some(t) = q.tint {
-                [t[0], t[1], t[2], t[3] * q.alpha]
+            let color = if let Some([r, g, b, a]) = q.tint {
+                [r, g, b, a * q.alpha]
             } else {
                 [1.0, 1.0, 1.0, q.alpha]
             };
@@ -1230,13 +1232,10 @@ impl IconAtlas {
     fn rasterize(&mut self, name: &'static str) -> Option<IconSlot> {
         let art = match parse_vendored_svg(name, self.alloc)? {
             Ok(art) => art,
-            Err(e @ SvgError::Alloc(_)) => {
-                eprintln!("blaze-shell: cannot allocate icon `{name}`: {}", blaze_text::Shown(e));
+            Err(e) => {
+                eprintln!("blaze-shell: cannot load icon `{name}`: {}", blaze_text::Shown(e));
                 return None;
             }
-            // The binary's own icons: `vendored_svg_icons_parse_and_grid_toggles_to_table`
-            // parses every one, so this is a bug in the vendored data and fails the frame.
-            Err(e) => panic!("vendored SVG icon `{name}` failed to parse: {}", blaze_text::Shown(e)),
         };
         let sz = self.cell_px;
         let buf = rasterize_svg_art_rgba(&art, sz, sz, false)?;
@@ -1260,21 +1259,24 @@ fn rasterize_svg_art_rgba(
     }
 
     use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
+    let width = f64::from(u32::try_from(w_px).ok()?);
+    let height = f64::from(u32::try_from(h_px).ok()?);
     crate::image_atlas::with_rgba_bitmap(w_px, h_px, |ctx| {
         CGContext::set_should_antialias(Some(ctx), true);
         CGContext::set_allows_antialiasing(Some(ctx), true);
         CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
         CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
 
-        let s = (w_px as f64 / vw).min(h_px as f64 / vh);
-        let ox = (w_px as f64 - vw * s) * 0.5 - vx * s;
-        let oy = (h_px as f64 - vh * s) * 0.5 - vy * s;
+        let s = (width / vw).min(height / vh);
+        let ox = (width - vw * s) * 0.5 - vx * s;
+        let oy = (height - vh * s) * 0.5 - vy * s;
         // CoreGraphics origin is bottom-left; SVG y goes down, so flip y into [0, h_px].
-        let map = |p: [f64; 2]| -> (f64, f64) { (ox + p[0] * s, h_px as f64 - (oy + p[1] * s)) };
+        let map = |[x, y]: [f64; 2]| -> (f64, f64) { (ox + x * s, height - (oy + y * s)) };
 
         let color = |ink: [f32; 4]| {
             if monochrome {
-                [1.0, 1.0, 1.0, f64::from(ink[3])]
+                let [_, _, _, alpha] = ink;
+                [1.0, 1.0, 1.0, f64::from(alpha)]
             } else {
                 ink.map(f64::from)
             }
@@ -1409,11 +1411,13 @@ mod tests {
         assert_eq!(art.layers.len(), 2);
         // A half turn is two or three cubics (rounding at the quarter-turn split) between the
         // move and the close.
-        let arc = &art.layers[0].segs;
+        let mut layers = art.layers.iter();
+        let arc = &layers.next().expect("arc layer").segs;
         assert!(arc.len() == 4 || arc.len() == 5, "{} segments", arc.len());
-        assert!(arc[0] == Seg::Move([2.0, 8.0]));
-        assert!(arc[arc.len() - 1] == Seg::Close);
-        assert!(arc[1..arc.len() - 1].iter().all(|s| matches!(s, Seg::Cubic(..))));
-        assert_eq!(art.layers[1].segs.len(), 6);
+        let mut segments = arc.iter();
+        assert!(segments.next() == Some(&Seg::Move([2.0, 8.0])));
+        assert!(segments.next_back() == Some(&Seg::Close));
+        assert!(segments.all(|s| matches!(s, Seg::Cubic(..))));
+        assert_eq!(layers.next().expect("circle layer").segs.len(), 6);
     }
 }

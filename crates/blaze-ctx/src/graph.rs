@@ -186,7 +186,7 @@ pub(crate) fn build_edges<'a, 'nodes>(
     }
 
     with alloc = alloc {
-        let mut edges = Scratch::with_capacity(seen.len());
+        let mut edges = Scratch::with_capacity(seen.len().min(crate::tree::MAX_CACHE_RESERVE));
         for (from, to, kind) in seen {
             edges.push(GraphEdge { from: Text::from_str(from), to: Text::from_str(to), kind });
         }
@@ -258,7 +258,7 @@ pub fn expand_1hop<'a, 'edges>(
     }
 
     with alloc = alloc {
-        let mut out = Scratch::with_capacity(best.len());
+        let mut out = Scratch::with_capacity(best.len().min(crate::tree::MAX_CACHE_RESERVE));
         for (node_id, (score, edge_kind, via)) in best {
             out.push(ExpandedNeighbor { node_id: Text::from_str(node_id), score, edge_kind, via });
         }

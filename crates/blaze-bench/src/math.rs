@@ -23,9 +23,9 @@ const LN_2_LO: f64 = 1.908_214_929_270_587_7e-10;
 /// Converts `u64` to `f64` without `as` casts (exact for all `v < 2^53`).
 #[inline]
 pub fn u64_to_f64(v: u64) -> f64 {
-    let b = v.to_le_bytes();
-    let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let [a, b, c, d, e, f, g, h] = v.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
     f64::from(hi) * TWO_POW_32 + f64::from(lo)
 }
 
@@ -365,15 +365,17 @@ fn sift_down(slice: &mut [f64], mut root: usize, end: usize) {
         if left >= end {
             break;
         }
-        let mut largest = root;
-        if slice[largest].total_cmp(&slice[left]) == Ordering::Less {
-            largest = left;
-        }
+        let (Some(parent), Some(left_value)) = (slice.get(root), slice.get(left)) else {
+            break;
+        };
         let right = left + 1;
-        if right < end && slice[largest].total_cmp(&slice[right]) == Ordering::Less {
-            largest = right;
-        }
-        if largest == root {
+        let (largest, child) = match slice.get(right) {
+            Some(value) if right < end && left_value.total_cmp(value) == Ordering::Less => {
+                (right, value)
+            }
+            Some(_) | None => (left, left_value),
+        };
+        if parent.total_cmp(child) != Ordering::Less {
             break;
         }
         slice.swap(root, largest);
@@ -402,25 +404,21 @@ pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn median_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
     let mid = n / 2;
-    if n % 2 == 1 {
-        sorted[mid]
-    } else {
-        midpoint(sorted[mid - 1], sorted[mid])
+    match sorted.get(n.saturating_sub(1) / 2..=mid) {
+        Some([value]) => *value,
+        Some([lower, upper]) => midpoint(*lower, *upper),
+        Some(_) | None => 0.0,
     }
 }
 
 /// Quantile `p in [0.0, 1.0]` of a non-empty sorted `f64` slice via linear interpolation.
 pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if n == 1 {
-        return sorted[0];
+    match sorted {
+        [] => return 0.0,
+        [only] => return *only,
+        [_, _, ..] => {}
     }
     let p_clamped = p.clamp(0.0, 1.0);
     let pos = p_clamped * usize_to_f64(n - 1);
@@ -429,19 +427,20 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
         Ok(idx) => idx.min(n - 1),
         Err(_) => 0,
     };
-    let hi = (lo + 1).min(n - 1);
+    let Some(&lower) = sorted.get(lo) else { return 0.0 };
+    let Some(&upper) = sorted.get(lo + 1) else { return lower };
     let frac = pos - usize_to_f64(lo);
     // At an exact rank the adjacent value has zero weight, even if infinite.
     if frac == 0.0 {
-        return sorted[lo];
+        return lower;
     }
     if frac == 0.5 {
-        return midpoint(sorted[lo], sorted[hi]);
+        return midpoint(lower, upper);
     }
-    let span = sorted[hi] - sorted[lo];
+    let span = upper - lower;
     if !span.is_finite() {
-        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
+        (1.0 - frac) * lower + frac * upper
     } else {
-        sorted[lo] + frac * span
+        lower + frac * span
     }
 }

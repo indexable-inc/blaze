@@ -396,10 +396,14 @@ fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) ->
     let start = text.len().saturating_sub(TRANSCRIPT_JSON_LIMITS.most_bytes);
     let text = if start == 0 {
         text
-    } else if let Some(offset) = text.as_bytes()[start - 1..].iter().position(|&b| b == b'\n') {
-        &text[start + offset..]
     } else {
-        return Vec::new();
+        let Some(tail) = text.as_bytes().get(start - 1..)
+            .and_then(|bytes| bytes.iter().position(|&b| b == b'\n'))
+            .and_then(|offset| text.get(start.checked_add(offset)?..))
+        else {
+            return Vec::new();
+        };
+        tail
     };
     let mut entries = Vec::new();
     let alloc = Alloc::global();
@@ -489,7 +493,7 @@ fn find_latest_claude_transcript(cwd: &str, home: &str) -> Option<PathBuf> {
     if let Ok(canon) = fs::canonicalize(cwd) {
         if let Some(canon_str) = canon.to_str() {
             let canon_dir = projects_root.join(encode_claude_project_dir(canon_str));
-            if canon_dir != candidate_dirs[0] {
+            if candidate_dirs.first() != Some(&canon_dir) {
                 candidate_dirs.push(canon_dir);
             }
         }
@@ -675,11 +679,11 @@ pub(crate) fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
 
     let read_limit = max_bytes + u64::from(start > 0);
     let cap = usize::try_from(len.min(read_limit)).ok()?;
-    let mut buf = Vec::with_capacity(cap);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
     file.take(read_limit).read_to_end(&mut buf).ok()?;
     let tail = if start > 0 {
         match buf.iter().position(|&b| b == b'\n') {
-            Some(idx) => &buf[idx + 1..],
+            Some(idx) => buf.get(idx.checked_add(1)?..)?,
             None => return Some(String::new()),
         }
     } else {

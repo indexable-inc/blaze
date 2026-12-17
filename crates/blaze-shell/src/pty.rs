@@ -205,6 +205,10 @@ fn pty_reaper() -> io::Result<mpsc::SyncSender<c_int>> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new().name("pty-wait".to_owned()).spawn(move || {
         if let Ok(pid) = receiver.recv() {
+            let Ok(group @ 1..) = u32::try_from(pid) else {
+                let _ = writeln!(io::stderr(), "blaze-shell: invalid PTY child PID {pid}");
+                return;
+            };
             // Closing the master hangs up the terminal. A child that ignores
             // SIGHUP must not keep the reaper blocked forever.
             for _ in 0..20 {
@@ -213,7 +217,7 @@ fn pty_reaper() -> io::Result<mpsc::SyncSender<c_int>> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            if let Err(error) = crate::signal_group(pid as u32, blaze_sys::posix::signal::SIGKILL) {
+            if let Err(error) = crate::signal_group(group, blaze_sys::posix::signal::SIGKILL) {
                 let _ = writeln!(io::stderr(), "blaze-shell: stopping PTY group {pid}: {error:?}");
             }
             // SAFETY: the worker exclusively owns this unreaped child. It may
@@ -245,7 +249,8 @@ fn pump_input(
         let chunk = pending.as_slices().0;
         match send(chunk) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(n) => drop(pending.drain(..n)),
+            Ok(n) if n <= chunk.len() => drop(pending.drain(..n)),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "PTY write exceeded input")),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(e) => return Err(e),
@@ -255,7 +260,7 @@ fn pump_input(
 }
 
 impl Pty {
-    /// Start `argv[0]` (looked up on `PATH`) in `dir` on a new PTY of `cols` x `rows`.
+    /// Start the first argument (looked up on `PATH`) in `dir` on a new PTY of `cols` x `rows`.
     pub fn spawn(
         argv: &[&str],
         dir: &str,
@@ -357,26 +362,28 @@ impl Pty {
         let dir = CString::new(dir).map_err(|_| PtyError::NulInDir)?;
         let mut envp: Vec<*const c_char> = Vec::new();
         let mut shell_argv: Vec<*const c_char> = Vec::new();
-        let program = args[0].as_bytes_with_nul();
+        let program = args.first().ok_or(PtyError::EmptyArgv)?.as_bytes_with_nul();
         // A slash bypasses PATH. One empty prefix executes the exact name.
         let search: &[u8] = if program.contains(&b'/') { &[] } else { path };
         // Reuse one path buffer. Even an enormous PATH of empty components
         // must never multiply the storage for a long program name.
         let start = search.len().checked_add(1).ok_or(too_large)?;
         let len = start.checked_add(program.len()).ok_or(too_large)?;
-        let mut file = vec![0u8; len];
-        file[start..].copy_from_slice(program);
+        let mut file = Vec::new();
+        file.try_reserve_exact(len).map_err(|_| too_large)?;
+        file.resize(search.len(), 0u8);
+        file.push(b'/');
+        file.extend_from_slice(program);
         envp.extend(entries.iter().map(|entry| entry.as_ptr()));
         envp.push(core::ptr::null());
         // execvp's text-file fallback. Reserve the candidate slot and copy
         // the trailing arguments including their terminator before fork.
-        shell_argv.push(b"/bin/sh\0".as_ptr().cast());
+        let shell = b"/bin/sh\0".as_ptr().cast();
+        shell_argv.push(shell);
         shell_argv.push(b"--\0".as_ptr().cast());
         shell_argv.push(core::ptr::null());
-        shell_argv.extend_from_slice(&ptrs[1..]);
-        file[search.len()] = b'/';
+        shell_argv.extend(ptrs.iter().skip(1).copied());
         let file_ptr = file.as_mut_ptr();
-        let shell = shell_argv[0];
         let shell_ptr = shell_argv.as_mut_ptr();
         let prefixes = search.split(|&byte| byte == b':');
         let reaper = pty_reaper().map_err(|e| PtyError::Forkpty {

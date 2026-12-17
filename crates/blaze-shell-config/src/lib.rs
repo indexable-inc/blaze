@@ -410,8 +410,11 @@ impl<'a> UserConfig<'a> {
                     if let Some(value) = v.get("capture_deadline_secs") {
                         // The host adds this duration to a monotonic instant after spawning
                         // the child. Keep headroom even on signed nanosecond clocks.
-                        if let Some(n) = value.as_integer().filter(|s| (1..=i64::from(u32::MAX)).contains(s)) {
-                            cfg.external_capture_deadline_secs = n as u64;
+                        if let Some(n) = value.as_integer()
+                            && let Ok(seconds) = u32::try_from(n)
+                            && seconds != 0
+                        {
+                            cfg.external_capture_deadline_secs = u64::from(seconds);
                         } else {
                             let bad = value.as_str().unwrap_or("<expected whole seconds in 1..=4294967295>");
                             replace_linear(&mut cfg.external_capture_deadline_rejected, Some(String::from_str(bad)))

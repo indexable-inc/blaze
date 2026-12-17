@@ -32,24 +32,26 @@ use crate::{ReplEdition, ReplError};
 
 pub(super) fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
     let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
+    let mut digits = 0;
+    for byte in buf.iter_mut().rev() {
+        *byte = b'0' + u8::try_from(n % 10).unwrap_or_default();
+        digits += 1;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(s);
+    if let Some(bytes) = buf.get(buf.len().saturating_sub(digits)..) {
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            out.push_str(s);
+        }
     }
 }
 
 fn push_hex_byte(out: &mut CompactString, byte: u8) using alloc: Alloc<'_> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let buf = [b'0', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]];
+    let buf = blaze_hex::encode_array::<1, 2>(&[byte]);
     if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str("0x");
         out.push_str(s);
     }
 }
@@ -457,7 +459,9 @@ impl ReplSession {
                 rendered: None,
             }),
             Snippet::Item { key, src } => {
-                let mut cand_items = CompactVec::with_capacity(self.items.len() + 1);
+                let mut cand_items = CompactVec::with_capacity(
+                    self.items.len().saturating_add(1).min(crate::MAX_PREALLOC),
+                );
                 let mut replaced = false;
                 let new_hash = hash_item_tokens(src.as_str());
                 for item in self.items.iter() {
@@ -521,20 +525,7 @@ impl ReplSession {
                 })
             }
             Snippet::Binding { name, mutable, ty_text, rhs, src } => {
-                let uses_idx = infer_var_accesses(rhs.as_str(), self.vars.as_slice());
-                let mut var_uses = CompactVec::with_capacity(uses_idx.len());
-                for u in uses_idx.iter() {
-                    let v = &self.vars[u.var_index];
-                    var_uses.push(
-                        CellVarUse {
-                            name: CompactString::from_str(v.name.as_str()),
-                            ty_text: CompactString::from_str(v.ty_text.as_str()),
-                            layout_hash: v.layout_hash,
-                            access: u.access,
-                        },
-                    );
-                }
-                uses_idx.free();
+                let var_uses = self.cell_var_uses(rhs.as_str());
 
                 let resolved_ty = match &ty_text {
                     Some(explicit) => CompactString::from_str(explicit.as_str()),
@@ -611,17 +602,11 @@ impl ReplSession {
         }
     }
 
-    fn stage_eval_body(
-        &self,
-        next_turn: u64,
-        src: &str,
-        is_expr: bool,
-        opts: RenderOpts<'_>,
-    ) -> (CompactVec<CellVarUse>, RenderedCell) using alloc: Alloc<'_> {
+    fn cell_var_uses(&self, src: &str) -> CompactVec<CellVarUse> using alloc: Alloc<'_> {
         let uses_idx = infer_var_accesses(src, self.vars.as_slice());
-        let mut var_uses = CompactVec::with_capacity(uses_idx.len());
-        for u in uses_idx.iter() {
-            let v = &self.vars[u.var_index];
+        let mut var_uses = CompactVec::with_capacity(uses_idx.len().min(crate::MAX_PREALLOC));
+        // Inference enumerates this same immutable slice.
+        for (u, v) in uses_idx.iter().filter_map(|u| self.vars.get(u.var_index).map(|v| (u, v))) {
             var_uses.push(
                 CellVarUse {
                     name: CompactString::from_str(v.name.as_str()),
@@ -632,7 +617,17 @@ impl ReplSession {
             );
         }
         uses_idx.free();
+        var_uses
+    }
 
+    fn stage_eval_body(
+        &self,
+        next_turn: u64,
+        src: &str,
+        is_expr: bool,
+        opts: RenderOpts<'_>,
+    ) -> (CompactVec<CellVarUse>, RenderedCell) using alloc: Alloc<'_> {
+        let var_uses = self.cell_var_uses(src);
         let dummy_src = CompactString::from_str(src);
         let temp_snippet = if is_expr {
             Snippet::Expr { src: dummy_src }
@@ -716,8 +711,8 @@ impl ReplSession {
                 let self_hash = hash_item_tokens(src.as_str());
                 let entry = ItemEntry { key, src, self_hash, defined_turn: next_turn };
 
-                if let Some(pos) = self.items.iter().position(|it| it.key == entry.key) {
-                    let old = replace_linear(&mut self.items[pos], entry);
+                if let Some(item) = self.items.as_mut_slice().iter_mut().find(|it| it.key == entry.key) {
+                    let old = replace_linear(item, entry);
                     old.free();
                 } else {
                     self.items.push(entry);
@@ -833,8 +828,8 @@ impl ReplSession {
         }
         let mut removed = 0;
         for i in 0..self.vars.len() {
-            if evicted.get(removed).is_some_and(|slot| {
-                slot.name.as_str() == self.vars[i].name.as_str()
+            if evicted.get(removed).zip(self.vars.get(i)).is_some_and(|(slot, var)| {
+                slot.name.as_str() == var.name.as_str()
             }) {
                 removed += 1;
             } else if removed != 0 {
@@ -870,11 +865,11 @@ impl ReplSession {
     /// Deep-clone this session (items, vars, state table, edition, turn) into `alloc` for
     /// transactional multi-unit staging and rollback.
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let mut items = CompactVec::with_capacity(self.items.len());
+        let mut items = CompactVec::with_capacity(self.items.len().min(crate::MAX_PREALLOC));
         for it in self.items.iter() {
             items.push(it.clone_in());
         }
-        let mut vars = CompactVec::with_capacity(self.vars.len());
+        let mut vars = CompactVec::with_capacity(self.vars.len().min(crate::MAX_PREALLOC));
         for v in self.vars.iter() {
             vars.push(v.clone_in());
         }
@@ -1091,12 +1086,17 @@ fn render_state_rt_rs() -> CompactString using alloc: Alloc<'_> {
              slots: ::std::vec::Vec<(&'static str, Slot, ::core::any::TypeId)>,\n\
          }\n\
          pub struct SplitSlot<'a>(&'a mut (&'static str, Slot, ::core::any::TypeId));\n\
+         // Slot access has no valid default. Fail the isolated turn before accessing erased storage.\n\
+         fn check_slot<T: 'static>(slot: &Slot, ty: ::core::any::TypeId, layout_hash: [u8; 32]) {\n\
+             if ty != ::core::any::TypeId::of::<T>() || slot.layout_hash != layout_hash {\n\
+                 crate::__blaze_fail_turn();\n\
+             }\n\
+         }\n\
          impl<'a> SplitSlot<'a> {\n\
              pub fn into_mut<T: 'static>(self, name: &str, layout_hash: [u8; 32]) -> &'a mut T {\n\
                  let (key, slot, ty) = self.0;\n\
-                 ::core::assert_eq!(*key, name);\n\
-                 ::core::assert_eq!(*ty, ::core::any::TypeId::of::<T>());\n\
-                 ::core::assert_eq!(slot.layout_hash, layout_hash, \"stale layout hash for {name}\");\n\
+                 if *key != name { crate::__blaze_fail_turn(); }\n\
+                 check_slot::<T>(slot, *ty, layout_hash);\n\
                  // Each view consumes a unique slot with the checked boxed type.\n\
                  unsafe { &mut *slot.ptr.cast::<T>() }\n\
              }\n\
@@ -1121,32 +1121,32 @@ fn render_state_rt_rs() -> CompactString using alloc: Alloc<'_> {
              }\n\
              pub fn borrow<T: 'static>(&self, name: &str, layout_hash: [u8; 32]) -> &T {\n\
                  let (_, slot, ty) = self.slots.iter().find(|(k, _, _)| *k == name)\n\
-                     .unwrap_or_else(|| ::core::panic!(\"missing REPL slot `{name}`\"));\n\
-                 ::core::assert_eq!(*ty, ::core::any::TypeId::of::<T>());\n\
-                 ::core::assert_eq!(slot.layout_hash, layout_hash, \"stale layout hash for `{name}`\");\n\
+                     .unwrap_or_else(|| crate::__blaze_fail_turn());\n\
+                 check_slot::<T>(slot, *ty, layout_hash);\n\
                  unsafe { &*slot.ptr.cast::<T>() }\n\
              }\n\
              pub fn borrow_mut<T: 'static>(&mut self, name: &str, layout_hash: [u8; 32]) -> &mut T {\n\
                  let entry = self.slots.iter_mut().find(|(k, _, _)| *k == name)\n\
-                     .unwrap_or_else(|| ::core::panic!(\"missing REPL slot `{name}`\"));\n\
+                     .unwrap_or_else(|| crate::__blaze_fail_turn());\n\
                  SplitSlot(entry).into_mut::<T>(name, layout_hash)\n\
              }\n\
              pub fn split_mut<const N: usize>(&mut self, names: [&str; N]) -> [SplitSlot<'_>; N] {\n\
                  let mut order: [usize; N] = ::core::array::from_fn(|i| i);\n\
-                 order.sort_unstable_by_key(|&i| names[i]);\n\
+                 let name_at = |&i: &usize| names.get(i).copied().unwrap_or_else(|| crate::__blaze_fail_turn());\n\
+                 order.sort_unstable_by_key(name_at);\n\
                  let mut views: [::core::option::Option<SplitSlot<'_>>; N] = ::core::array::from_fn(|_| ::core::option::Option::None);\n\
                  for entry in self.slots.iter_mut() {\n\
-                     if let ::core::result::Result::Ok(i) = order.binary_search_by_key(&entry.0, |&i| names[i]) {\n\
-                         views[order[i]] = ::core::option::Option::Some(SplitSlot(entry));\n\
+                     if let ::core::result::Result::Ok(i) = order.binary_search_by_key(&entry.0, name_at) {\n\
+                         let view = order.get(i).and_then(|&j| views.get_mut(j)).unwrap_or_else(|| crate::__blaze_fail_turn());\n\
+                         *view = ::core::option::Option::Some(SplitSlot(entry));\n\
                      }\n\
                  }\n\
-                 views.map(|view| view.expect(\"missing or duplicate REPL slot\"))\n\
+                 views.map(|view| view.unwrap_or_else(|| crate::__blaze_fail_turn()))\n\
              }\n\
              pub fn take<T: 'static>(&mut self, name: &str, layout_hash: [u8; 32]) -> T {\n\
-                 let pos = self.slots.iter().position(|(k, _, _)| *k == name)\n\
-                     .unwrap_or_else(|| ::core::panic!(\"missing REPL slot `{name}`\"));\n\
-                 ::core::assert_eq!(self.slots[pos].1.layout_hash, layout_hash, \"stale layout hash for `{name}`\");\n\
-                 ::core::assert_eq!(self.slots[pos].2, ::core::any::TypeId::of::<T>());\n\
+                 let (pos, (_, slot, ty)) = self.slots.iter().enumerate().find(|(_, entry)| entry.0 == name)\n\
+                     .unwrap_or_else(|| crate::__blaze_fail_turn());\n\
+                 check_slot::<T>(slot, *ty, layout_hash);\n\
                  let (_, slot, _) = self.slots.remove(pos);\n\
                  unsafe { *::std::boxed::Box::from_raw(slot.ptr.cast::<T>()) }\n\
              }\n\
@@ -1317,6 +1317,7 @@ fn render_cell_rs(
 // Keep their generated names separate from user items and their files beside
 // main.rs, where blaze-tool-repl writes both active and replayed cells.
 const CELL_MODULES_START: &str = r#"mod state_rt;
+fn __blaze_fail_turn() -> ! { ::std::process::exit(101) }
 macro_rules! __blaze_declare_cells {
     () => {
 "#;
@@ -1343,7 +1344,7 @@ fn render_main_rs(turn: u64) -> CompactString using alloc: Alloc<'_> {
     out.push_str("    match res {\n");
     out.push_str("        ::core::result::Result::Ok(::core::option::Option::Some(val)) => ::std::println!(\"{val}\"),\n");
     out.push_str("        ::core::result::Result::Ok(::core::option::Option::None) => {}\n");
-    out.push_str("        ::core::result::Result::Err(_) => ::std::process::exit(101),\n");
+    out.push_str("        ::core::result::Result::Err(_) => crate::__blaze_fail_turn(),\n");
     out.push_str("    }\n");
     out.push_str("}\n");
     out
@@ -1416,7 +1417,7 @@ pub fn render_session_main_rs(
     out.push_str("{val}\");\n");
     out.push_str("        }\n");
     out.push_str("        ::core::result::Result::Ok(::core::option::Option::None) => {}\n");
-    out.push_str("        ::core::result::Result::Err(_) => ::std::process::exit(101),\n");
+    out.push_str("        ::core::result::Result::Err(_) => crate::__blaze_fail_turn(),\n");
     out.push_str("    }\n");
     out.push_str("}\n");
     out
@@ -1429,12 +1430,9 @@ pub fn split_repl_output<'a>(
     turn_marker: &str,
     value_marker: &str,
 ) -> (&'a str, Option<&'a str>) {
-    let active = match raw_stdout.rfind(turn_marker) {
-        Some(pos) => &raw_stdout[pos + turn_marker.len()..],
-        None => raw_stdout,
-    };
-    match active.rfind(value_marker) {
-        Some(pos) => (&active[..pos], Some(&active[pos + value_marker.len()..])),
+    let active = raw_stdout.rsplit_once(turn_marker).map_or(raw_stdout, |(_, tail)| tail);
+    match active.rsplit_once(value_marker) {
+        Some((output, value)) => (output, Some(value)),
         None => (active, None),
     }
 }

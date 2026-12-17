@@ -166,9 +166,14 @@ impl PairSchedule {
         if index >= self.len {
             return None;
         }
-        let word = index / 64;
+        let offset = index / 64;
+        if offset >= self.bits.len() {
+            return None;
+        }
+        let (_, words) = self.bits.split_at(offset);
+        let [word, ..] = words else { return None };
         let bit = index % 64;
-        if ((self.bits[word] >> bit) & 1) == 1 {
+        if ((*word >> bit) & 1) == 1 {
             Some(PairOrder::Ba)
         } else {
             Some(PairOrder::Ab)
@@ -196,7 +201,9 @@ impl PairSchedule {
 fn set_bit(bits: &mut [u64; SCHEDULE_WORDS], index: usize) {
     let word = index / 64;
     let bit = index % 64;
-    bits[word] |= 1u64 << bit;
+    if let Some(slot) = bits.get_mut(word) {
+        *slot |= 1u64 << bit;
+    }
 }
 
 /// Complete output of one [`InterleavedBench::run`] execution.
@@ -306,12 +313,13 @@ impl InterleavedBench {
             order: PairOrder::Ab,
         }; MAX_PAIRS];
 
-        let mut i = 0usize;
-        while i < schedule.len() {
-            let order = match schedule.order_at(i) {
-                Some(o) => o,
-                None => PairOrder::Ab,
-            };
+        let samples = samples.get_mut(..schedule.len()).ok_or(BenchError::InvalidConfig {
+            reason: "schedule exceeds sample capacity",
+        })?;
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let order = schedule.order_at(i).ok_or(BenchError::InvalidConfig {
+                reason: "missing pair order in schedule",
+            })?;
             let (baseline_ns, candidate_ns) = match order {
                 PairOrder::Ab => {
                     let a = measure_batch(clock, &mut baseline, batch_iters)?;
@@ -331,12 +339,11 @@ impl InterleavedBench {
                     clock_name: clock.name(),
                 });
             }
-            samples[i] = PairedSample {
+            *sample = PairedSample {
                 baseline_ns,
                 candidate_ns,
                 order,
             };
-            i += 1;
         }
 
         let silicon_delta = match (baseline_silicon, candidate_silicon) {
@@ -347,7 +354,7 @@ impl InterleavedBench {
         };
 
         let stats = analyze_paired_scaled(
-            &samples[..schedule.len()],
+            samples,
             batch_iters,
             self.config.seed,
             &self.config.policy,
@@ -417,7 +424,10 @@ impl InterleavedBench {
             done = done.saturating_add(iters);
 
             if dt_a > 0 && dt_b > 0 {
-                window_ratios[window_pos] = u64_to_f64(dt_b) / u64_to_f64(dt_a);
+                let slot = window_ratios.get_mut(window_pos).ok_or(BenchError::InvalidConfig {
+                    reason: "warmup position exceeds window",
+                })?;
+                *slot = u64_to_f64(dt_b) / u64_to_f64(dt_a);
                 window_pos = (window_pos + 1) % WINDOW;
                 if window_fill < WINDOW {
                     window_fill += 1;
@@ -429,12 +439,7 @@ impl InterleavedBench {
                 sort_f64(&mut sorted);
                 let med = median_sorted(&sorted);
                 if med > 0.0 {
-                    let mut devs = [0.0f64; WINDOW];
-                    let mut k = 0usize;
-                    while k < WINDOW {
-                        devs[k] = fabs(sorted[k] - med);
-                        k += 1;
-                    }
+                    let mut devs = sorted.map(|value| fabs(value - med));
                     sort_f64(&mut devs);
                     let rel_mad_pct = (median_sorted(&devs) / med) * 100.0;
                     if rel_mad_pct <= self.config.warmup_stability_pct {

@@ -17,9 +17,13 @@ impl Span {
 
     #[inline]
     pub const fn from_usize(start: usize, end: usize) -> Span {
-        let s = if start > u32::MAX as usize { u32::MAX } else { start as u32 };
-        let e = if end > u32::MAX as usize { u32::MAX } else { end as u32 };
-        Span::new(s, e)
+        // TryFrom is not const. Saturate if any byte above the low word is set.
+        const fn offset(n: usize) -> u32 {
+            let wide = n as u128;
+            let [a, b, c, d, ..] = wide.to_le_bytes();
+            if wide >> 32 != 0 { u32::MAX } else { u32::from_le_bytes([a, b, c, d]) }
+        }
+        Span::new(offset(start), offset(end))
     }
 
     #[inline]
@@ -53,7 +57,7 @@ impl Span {
         while e < len && !src.is_char_boundary(e) {
             e += 1;
         }
-        &src[s..e]
+        src.get(s..e).unwrap_or_default()
     }
 }
 
@@ -83,11 +87,11 @@ pub fn line_col(src: &str, offset: u32) -> LineCol {
             line_start = i + 1;
         }
     }
-    let line_end = src[line_start..]
-        .find('\n')
+    let line_end = src.get(line_start..)
+        .and_then(|tail| tail.find('\n'))
         .map(|rel| line_start + rel)
         .unwrap_or(src.len());
-    let col = u32::try_from(src[line_start..target].chars().count())
+    let col = u32::try_from(src.get(line_start..target).unwrap_or_default().chars().count())
         .unwrap_or(u32::MAX)
         .saturating_add(1);
     LineCol { line, col, line_start, line_end }

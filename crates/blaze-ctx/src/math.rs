@@ -18,14 +18,14 @@ pub(crate) fn sqrt_f64(x: f64) -> f64 {
     }
     // Scale subnormals up by 2^54 so exponent extraction is exact.
     let (scaled, scale_back) = if x < f64::MIN_POSITIVE {
-        (x * (1u64 << 54) as f64, 1.0 / (1u64 << 27) as f64)
+        (x * 18_014_398_509_481_984.0, 1.0 / 134_217_728.0)
     } else {
         (x, 1.0)
     };
     let bits = scaled.to_bits();
-    let exp = ((bits >> 52) as i64) - 1023;
-    let half_exp = exp >> 1;
-    let guess_bits = (((half_exp + 1023) as u64) << 52) | ((bits & 0x000F_FFFF_FFFF_FFFF) >> 1);
+    // Halve the unbiased exponent and restore the bias in unsigned arithmetic.
+    let biased_half = ((bits >> 52) + 1023) >> 1;
+    let guess_bits = (biased_half << 52) | ((bits & 0x000F_FFFF_FFFF_FFFF) >> 1);
     let mut y = f64::from_bits(guess_bits);
     // Six Newton-Raphson iterations achieve full 53-bit IEEE-754 precision.
     let mut i = 0;
@@ -55,13 +55,14 @@ pub(crate) fn ln_f64(x: f64) -> f64 {
         return 0.0;
     }
 
-    let (norm, exp_bias): (f64, i64) = if x < f64::MIN_POSITIVE {
-        (x * (1u64 << 54) as f64, -54)
+    let (norm, exp_bias): (f64, i32) = if x < f64::MIN_POSITIVE {
+        (x * 18_014_398_509_481_984.0, -54)
     } else {
         (x, 0)
     };
     let bits = norm.to_bits();
-    let mut exp = ((bits >> 52) as i64) - 1023 + exp_bias;
+    let [hi, lo, ..] = bits.to_be_bytes();
+    let mut exp = i32::from(u16::from_be_bytes([hi, lo]) >> 4) - 1023 + exp_bias;
     // Extract mantissa in [1.0, 2.0).
     let mut m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
     // Shift into [sqrt(0.5), sqrt(2)] to minimize |t|.
@@ -84,7 +85,7 @@ pub(crate) fn ln_f64(x: f64) -> f64 {
         k += 2;
     }
 
-    2.0 * sum + (exp as f64) * LN_2
+    2.0 * sum + f64::from(exp) * LN_2
 }
 
 /// Rounds a non-negative finite score to 3 decimal places for compact tabular rendering.
@@ -93,14 +94,22 @@ pub(crate) fn round3(x: f64) -> f64 {
         return 0.0;
     }
     // At 2^43 the spacing between adjacent doubles exceeds 0.001.
-    // Preserve large finite scores instead of saturating the scaled i64.
-    if x.abs() >= (1u64 << 43) as f64 {
+    // Preserve large finite scores without scaling them.
+    if x.abs() >= 8_796_093_022_208.0 {
         return x;
     }
     let scaled = x * 1000.0;
-    #[expect(clippy::cast_possible_truncation, reason = "the scaled magnitude is below 2^53")]
-    let whole = (scaled as i64) as f64;
     // Adding 0.5 directly would move odd integers above 2^52 to their even neighbor.
+    // Clear the fractional mantissa bits without a float-to-integer cast or libm.
+    let exponent = scaled.abs().to_bits() >> 52;
+    let whole = if exponent < 1023 {
+        0.0
+    } else if exponent >= 1023 + 52 {
+        scaled
+    } else {
+        let fractional_bits = 1023 + 52 - exponent;
+        f64::from_bits(scaled.to_bits() & (u64::MAX << fractional_bits))
+    };
     let fraction = scaled - whole;
     let rounded = if fraction >= 0.5 {
         whole + 1.0

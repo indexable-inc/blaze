@@ -45,6 +45,9 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
+// Bound initial reservations from input sizes without truncating accepted data.
+const MAX_PREALLOC: usize = 1024;
+
 pub use pipeline::{
     ActionExecution, CapturedBinding, CompiledClosureRef, PersistedClosure, PipelineBinding,
     PipelineEnv, PipelineError, PipelineHost, PipelineOutcome, PipelineValue, RecordField,
@@ -121,7 +124,7 @@ impl<A: Allocator + Clone> FromValue<A> for ReplEdition {
         match c.one_of(&["blaze-2026.11", "2024"])? {
             0 => Ok(Self::Blaze2026_11),
             1 => Ok(Self::Rust2024),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            _ => Err(c.invalid("edition", &"unknown REPL edition")),
         }
     }
 }
@@ -334,7 +337,7 @@ impl<B: Allocator + Clone> ToValue<B> for EvalResponse {
         put(&mut map, "stdout", self.stdout.as_str(), &alloc);
         put(&mut map, "stderr", self.stderr.as_str(), &alloc);
 
-        let mut diags = WireVec::with_capacity_in(self.diagnostics.len(), alloc.clone());
+        let mut diags = WireVec::with_capacity_in(self.diagnostics.len().min(MAX_PREALLOC), alloc.clone());
         for d in self.diagnostics.iter() {
             diags.push(d.to_value(alloc.clone()));
         }
@@ -376,7 +379,7 @@ fn decode_eval_response<'a>(
         let wall_ms: u64 = f.take("wall_ms")?;
         Ok::<_, ShapeError<Alloc<'a>>>((ok, turn, value, stdout, stderr, api_diags, wall_ms))
     })?;
-    let mut diagnostics = CompactVec::with_capacity(api_diags.len());
+    let mut diagnostics = CompactVec::with_capacity(api_diags.len().min(MAX_PREALLOC));
     for d in api_diags.iter() {
         diagnostics.push(EvalDiagnostic::from_api(d));
     }
@@ -396,7 +399,20 @@ pub fn encode_eval_response_json(response: &EvalResponse) -> CompactString using
     let val = response.to_value(alloc);
     match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => CompactString::from_str(text.as_str()),
-        Err(_) => unreachable!("EvalResponse contains no Value::Bytes or non-finite floats"),
+        Err(err) => {
+            // The infallible wire API must still return a decodable failure for this turn.
+            let reason = match err.what {
+                blaze_json::Unwritable::Bytes => "raw bytes",
+                blaze_json::Unwritable::NonFinite(_) => "a non-finite number",
+            };
+            let failure = blaze_own::format_in!(
+                alloc,
+                r#"{{"diagnostics":[],"ok":false,"stderr":"cannot encode {reason} in evaluation JSON","stdout":"","turn":{},"wall_ms":{}}}"#,
+                response.turn,
+                response.wall_ms,
+            );
+            CompactString::from_str(failure.as_str())
+        }
     }
 }
 

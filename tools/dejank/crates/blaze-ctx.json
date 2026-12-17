@@ -118,6 +118,7 @@
     "H190 covered cache loading, tree construction, embedding validation and search budgets. No P0 or P1 findings remain.",
     "H217 hardened CLI text and argument handling. No raw descriptors, child processes or requested Stage-0 blockers found. Generic CBOR materialization still precedes typed schema validation.",
     "H244 static review found no dependency signature mismatches, including the CLI's bstd walk, stat, read_all and publish calls and blaze-tool-rt Scratch usage. No targeted Stage-0 constructs remain in src, including inline tests.",
-    "H267 verified ordered maps, total score comparisons with stable tie-breakers and H244 Stage-0 compatibility. Cache publication now rejects duplicate node IDs before replacement."
+    "H267 verified ordered maps, total score comparisons with stable tie-breakers and H244 Stage-0 compatibility. Cache publication now rejects duplicate node IDs before replacement.",
+    "H302 static review verified checked cache and source access, direct candidate references and bounded reservations."
   ]
 }

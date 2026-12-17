@@ -221,8 +221,9 @@ impl SysMonState {
             self.engine.toggle_collapse(pid);
             self.clamp_selection(visible_rows);
         } else if depth > 0 {
-            let parent_idx = self.engine.rows()[..self.selected_row]
+            let parent_idx = self.engine.rows()
                 .iter()
+                .take(self.selected_row)
                 .rposition(|r| r.pid == ppid || r.depth < depth);
             if let Some(idx) = parent_idx {
                 self.select_row(idx, visible_rows);
@@ -344,6 +345,30 @@ impl SysMonState {
 // Formatting Helpers
 // =============================================================================
 
+/// Floor a screen-space count, limiting even infinite budgets to 65,535 slots.
+pub(crate) fn layout_count(value: f32) -> usize {
+    let whole = value.max(0.0).min(f32::from(u16::MAX)).floor();
+    // In [2^23, 2^24) adjacent f32 values are exactly one integer apart.
+    const BIAS: f32 = 8_388_608.0;
+    usize::from(u16::try_from((BIAS + whole).to_bits() - BIAS.to_bits()).unwrap_or(u16::MAX))
+}
+
+/// Convert a count to screen coordinates without truncating large scroll offsets.
+pub(crate) fn count_f32(value: usize) -> f32 {
+    value.to_be_bytes().iter().fold(0.0, |acc, &byte| acc * 256.0 + f32::from(byte))
+}
+
+fn byte_count_f64(bytes: u64) -> f64 {
+    bytes.to_be_bytes().iter().fold(0.0, |acc, &byte| acc * 256.0 + f64::from(byte))
+}
+
+fn memory_fraction(bytes: u64, total: u64) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    crate::finite_f32(byte_count_f64(bytes.min(total)) / byte_count_f64(total))
+}
+
 /// Format a byte count in human-readable IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
 pub fn format_iec_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -351,7 +376,7 @@ pub fn format_iec_bytes(bytes: u64) -> String {
     const GIB: f64 = MIB * 1024.0;
     const TIB: f64 = GIB * 1024.0;
 
-    let b = bytes as f64;
+    let b = byte_count_f64(bytes);
     if bytes < 1024 {
         format!("{bytes} B")
     } else if b < MIB {
@@ -393,7 +418,7 @@ pub fn format_count_compact(n: u32) -> String {
     if n < 1_000 {
         format!("{n}")
     } else if n < 100_000 {
-        format!("{:.1}k", n as f32 / 1_000.0)
+        format!("{:.1}k", f64::from(n) / 1_000.0)
     } else {
         format!("{}k", n / 1_000)
     }
@@ -416,7 +441,7 @@ pub fn visible_rows_for_height(
         + FOOTER_GAP
         + FOOTER_H;
     let fixed = fixed_without_inspector + INSPECTOR_GAP + INSPECTOR_H;
-    let default_h = fixed + INLINE_VISIBLE_ROWS as f32 * ROW_H;
+    let default_h = fixed + count_f32(INLINE_VISIBLE_ROWS) * ROW_H;
     let max_h = max_h.filter(|h| h.is_finite());
     let target_h = if fullscreen {
         max_h.unwrap_or(default_h).max(fixed_without_inspector + ROW_H)
@@ -427,7 +452,7 @@ pub fn visible_rows_for_height(
         }
     };
     let eff_fixed = if target_h >= fixed + ROW_H { fixed } else { fixed_without_inspector };
-    (((target_h - eff_fixed) / ROW_H).floor() as usize).max(1)
+    layout_count((target_h - eff_fixed) / ROW_H).max(1)
 }
 
 // =============================================================================
@@ -466,7 +491,7 @@ pub fn layout_sysmon_block(
 
     let max_h = max_h.filter(|h| h.is_finite());
     let visible_rows = visible_rows_for_height(max_h, fullscreen, has_filter_bar);
-    let natural_h = fixed_with_inspector + visible_rows as f32 * ROW_H;
+    let natural_h = fixed_with_inspector + count_f32(visible_rows) * ROW_H;
     let total_h = if fullscreen {
         max_h.unwrap_or(natural_h).max(fixed_without_inspector + ROW_H)
     } else {
@@ -547,7 +572,7 @@ pub fn layout_sysmon_block(
     } else {
         (footer_y0 - FOOTER_GAP).max(min_table_y1)
     };
-    let rows_avail = (((table_y1 - cur_y - TABLE_HEADER_H) / ROW_H).floor() as usize).max(1);
+    let rows_avail = layout_count((table_y1 - cur_y - TABLE_HEADER_H) / ROW_H).max(1);
     let table_visible_rows = if fullscreen { rows_avail } else { visible_rows.min(rows_avail) };
 
     draw_process_table(
@@ -759,18 +784,18 @@ fn draw_header_bar(
 
     // Muted summary strip ("312 procs · 2.1k thr · load 2.14 1.98 · up 4d 12h")
     if lx + 48.0 < left_max_x {
-        let load = state.engine.load_avg().map(|v| {
+        let [one_min, five_min, _] = state.engine.load_avg().map(|v| {
             if v.is_finite() && v >= 0.0 { v } else { 0.0 }
         });
         let summary = format!(
             "{} procs · {} thr · load {:.2} {:.2} · up {}",
             state.engine.process_count(),
             format_count_compact(state.engine.thread_count()),
-            load[0],
-            load[1],
+            one_min,
+            five_min,
             format_uptime(state.engine.uptime_secs()),
         );
-        let max_chars = ((left_max_x - lx) / (m.cw * 0.78).max(4.0)).floor() as usize;
+        let max_chars = layout_count((left_max_x - lx) / (m.cw * 0.78).max(4.0));
         if max_chars >= 6 {
             let shown = truncate_chars(&summary, max_chars);
             let sum_ty = center_text_y(y0, HEADER_H, m.line_h(TextFace::UiSmall));
@@ -880,11 +905,11 @@ fn draw_cpu_card(
     let n = cores.len();
     let strip_w = (ix1 - ix0).max(16.0);
     let bar_gap = if n > 24 { 1.5 } else { 2.5 };
-    let bar_w = ((strip_w - bar_gap * (n.saturating_sub(1) as f32)) / n as f32).max(2.0);
+    let bar_w = ((strip_w - bar_gap * count_f32(n.saturating_sub(1))) / count_f32(n)).max(2.0);
     let bar_h = (strip_y1 - strip_y0).max(6.0);
 
     for (i, &util) in cores.iter().enumerate() {
-        let bx0 = ix0 + i as f32 * (bar_w + bar_gap);
+        let bx0 = ix0 + count_f32(i) * (bar_w + bar_gap);
         let bx1 = (bx0 + bar_w).min(ix1);
         if bx1 <= bx0 {
             break;
@@ -975,7 +1000,7 @@ fn draw_gpu_card(
     let bar_w = (ix1 - ix0).max(16.0);
     scene.round_rect(ix0, bar_y0, ix1, bar_y1, 2.5, theme::BG_TRACK, 0.0, [0.0; 4], cclip);
     if vram_total > 0 && vram_used > 0 {
-        let frac = (vram_used as f64 / vram_total as f64).clamp(0.0, 1.0) as f32;
+        let frac = memory_fraction(vram_used, vram_total);
         let fill_x1 = (ix0 + (bar_w * frac).max(3.0)).min(ix1);
         scene.round_rect(ix0, bar_y0, fill_x1, bar_y1, 2.5, GPU_CYAN, 0.0, [0.0; 4], cclip);
     }
@@ -1003,8 +1028,8 @@ fn draw_mem_card(
     // Activity Monitor "Memory Used" = App + Wired + Compressed
     let used_bytes = mem.used_bytes();
     let total_bytes = mem.total_bytes;
-    let used_gib = used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let total_gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let used_gib = byte_count_f64(used_bytes) / (1024.0 * 1024.0 * 1024.0);
+    let total_gib = byte_count_f64(total_bytes) / (1024.0 * 1024.0 * 1024.0);
     let pct = mem.used_pct();
 
     // Header: "MEM" + "{used} / {total} GiB" + "%"
@@ -1067,7 +1092,7 @@ fn draw_mem_card(
             if bytes == 0 || sx >= ix1 {
                 continue;
             }
-            let sw = (bytes as f64 / total_bytes as f64) as f32 * bar_w;
+            let sw = memory_fraction(bytes, total_bytes) * bar_w;
             let ex = (sx + sw).min(ix1);
             if ex > sx + 0.5 {
                 scene.round_rect(sx, bar_y0, ex, bar_y1, 0.0, col, 0.0, [0.0; 4], bar_clip);
@@ -1191,17 +1216,16 @@ fn draw_sparkline(
     let inner_w = (w - pad_x * 2.0).max(4.0);
     let inner_h = (h - pad_y * 2.0).max(4.0);
     let base_y = y1 - pad_y;
-    let slot_w = inner_w / MAX_SLOTS as f32;
+    let slot_w = inner_w / count_f32(MAX_SLOTS);
     let bar_w = (slot_w - 0.8).max(1.2);
     let denom = max_val.max(0.001);
 
     // Right-align samples so newest sample sits flush at the right edge.
     let offset = MAX_SLOTS - count;
-    for i in 0..count {
-        let v = vals[i];
+    for (i, &v) in vals.iter().take(count).enumerate() {
         let frac = (v / denom).clamp(0.0, 1.0);
         let slot_idx = offset + i;
-        let bx0 = x0 + pad_x + slot_idx as f32 * slot_w;
+        let bx0 = x0 + pad_x + count_f32(slot_idx) * slot_w;
         let bx1 = (bx0 + bar_w).min(x1 - pad_x);
         if bx1 <= bx0 {
             continue;
@@ -1216,23 +1240,22 @@ fn draw_sparkline(
             let bh = (inner_h * frac).max(2.0);
             let top_y = (base_y - bh).max(y0 + pad_y);
             // Translucent shaded body
-            let body_col = [base_col[0], base_col[1], base_col[2], 0.30];
+            let body_col = theme::with_alpha(base_col, 0.30);
             scene.round_rect(bx0, top_y, bx1, base_y, 1.0, body_col, 0.0, [0.0; 4], plot_clip);
             // Luminous 2px top crest
             let cap_y1 = (top_y + 2.0).min(base_y);
-            let cap_col = [base_col[0], base_col[1], base_col[2], 0.94];
+            let cap_col = theme::with_alpha(base_col, 0.94);
             scene.round_rect(bx0, top_y, bx1, cap_y1, 1.0, cap_col, 0.0, [0.0; 4], plot_clip);
         }
 
         // Optional secondary ridge (e.g. GPU Renderer %)
-        if overlay.is_some() {
-            let ov_i = i.saturating_add(ov_count).saturating_sub(count);
-            if ov_i < ov_count {
-                let ov_frac = (ov_vals[ov_i] / denom).clamp(0.0, 1.0);
+        if let Some(ov_i) = ov_count.checked_sub(count - i) {
+            if let Some(&sample) = ov_vals.get(ov_i) {
+                let ov_frac = (sample / denom).clamp(0.0, 1.0);
                 if ov_frac > 0.01 {
                     let oh = (inner_h * ov_frac).max(2.0);
                     let oy = (base_y - oh).max(y0 + pad_y);
-                    let ov_col = [overlay_color[0], overlay_color[1], overlay_color[2], 0.82];
+                    let ov_col = theme::with_alpha(overlay_color, 0.82);
                     scene.round_rect(
                         bx0,
                         oy,
@@ -1293,7 +1316,7 @@ fn draw_filter_bar(
             );
         }
     } else {
-        let max_chars = ((count_x - 10.0 - lx) / m.cw.max(4.0)).floor().max(1.0) as usize;
+        let max_chars = layout_count((count_x - 10.0 - lx) / m.cw.max(4.0)).max(1);
         let shown = truncate_chars(&state.filter_input, max_chars);
         let shown_w = m.measure(&shown, TextFace::Mono);
         scene.text(lx, text_ty, shown, theme::INK_1, false, false, fclip);
@@ -1488,11 +1511,10 @@ fn draw_process_table(
     let total_mem = state.engine.mem().total_bytes;
     let tree_mode = state.engine.tree_mode();
     let start_idx = state.scroll_row.min(total_rows.saturating_sub(1));
-    let end_idx = start_idx.saturating_add(visible_rows).min(total_rows);
 
-    for (vis_i, abs_idx) in (start_idx..end_idx).enumerate() {
-        let row = &rows[abs_idx];
-        let ry0 = rows_y0 + vis_i as f32 * ROW_H;
+    for (vis_i, row) in rows.iter().skip(start_idx).take(visible_rows).enumerate() {
+        let abs_idx = start_idx + vis_i;
+        let ry0 = rows_y0 + count_f32(vis_i) * ROW_H;
         let ry1 = ry0 + ROW_H;
         if ry0 >= y1 {
             break;
@@ -1612,10 +1634,10 @@ fn draw_process_table(
             tclip,
         );
 
-        let vis_frac = (visible_rows as f32 / total_rows as f32).clamp(0.08, 1.0);
+        let vis_frac = (count_f32(visible_rows) / count_f32(total_rows)).clamp(0.08, 1.0);
         let thumb_h = (track_h * vis_frac).max(16.0).min(track_h);
         let max_scroll = total_rows.saturating_sub(visible_rows).max(1);
-        let scroll_frac = (state.scroll_row as f32 / max_scroll as f32).clamp(0.0, 1.0);
+        let scroll_frac = (count_f32(state.scroll_row) / count_f32(max_scroll)).clamp(0.0, 1.0);
         let thumb_y0 = track_y0 + (track_h - thumb_h) * scroll_frac;
 
         scene.round_rect(
@@ -1706,7 +1728,7 @@ fn draw_process_cell(
         let chev_col = if selected { theme::INK_1 } else { theme::INK_2 };
 
         let depth = usize::from(row.depth).min(TREE_MAX_VISUAL_DEPTH);
-        let stem_x = |lvl: usize| (x0 + TREE_BASE_X + lvl as f32 * TREE_INDENT).round();
+        let stem_x = |lvl: usize| (x0 + TREE_BASE_X + count_f32(lvl) * TREE_INDENT).round();
         let cy = (ry0 + ROW_H * 0.5).round();
         let my_x = stem_x(depth);
 
@@ -1842,7 +1864,7 @@ fn draw_process_cell(
 
     let name_avail_w = (x1 - cx - badge_reserve - 2.0).max(16.0);
     let avg_char_w = (m.cw * 0.85).max(4.5);
-    let max_name_chars = (name_avail_w / avg_char_w).floor().max(1.0) as usize;
+    let max_name_chars = layout_count(name_avail_w / avg_char_w).max(1);
     let name_shown = truncate_chars(row.name.as_str(), max_name_chars);
     let is_app = row.app_bundle_path.is_some();
     let name_bold = selected || is_app;
@@ -1936,7 +1958,7 @@ fn draw_metric_cell(
         ProcessMetric::Memory(bytes, total) => {
             let color = if bytes >= 512 * 1024 * 1024 { theme::INK_1 } else { theme::INK_2 };
             // A missing host memory sample gives no denominator for process bars.
-            let frac = if total == 0 { 0.0 } else { (bytes.min(total) as f64 / total as f64) as f32 };
+            let frac = memory_fraction(bytes, total);
             let fill = (frac > 0.001).then_some((frac, 2.0, theme::rgba(0x5b, 0x9b, 0xf8, 0.80)));
             (format_iec_bytes(bytes), color, false, 30.0, fill)
         }
@@ -2020,7 +2042,7 @@ fn draw_selected_inspector(
     }
 
     let name_budget_w = (line1_max_x - lx).clamp(40.0, 220.0);
-    let max_name_chars = (name_budget_w / (m.cw * 0.80).max(4.5)).floor().max(4.0) as usize;
+    let max_name_chars = layout_count(name_budget_w / (m.cw * 0.80).max(4.5)).max(4);
     let name_shown = truncate_chars(row.name.as_str(), max_name_chars);
     let name_w = m.measure_styled(&name_shown, TextFace::UiSmall, true);
     scene.ui_small(lx, l1_ty, name_shown, theme::INK_1, true, false, l1_clip);
@@ -2086,7 +2108,7 @@ fn draw_selected_inspector(
         let prefix = "in ";
         let prefix_w = m.measure(prefix, TextFace::UiSmall);
         let path_budget_w = (cwd_budget_w - prefix_w).max(24.0);
-        let max_cwd_chars = (path_budget_w / avg_small_cw).floor().max(8.0) as usize;
+        let max_cwd_chars = layout_count(path_budget_w / avg_small_cw).max(8);
         let cwd_trunc = truncate_middle(row.cwd.as_str(), max_cwd_chars);
         let cwd_label = format!("{prefix}{cwd_trunc}");
         let cwd_w = m.measure(&cwd_label, TextFace::UiSmall).min(cwd_budget_w);
@@ -2109,7 +2131,7 @@ fn draw_selected_inspector(
     });
     let cmd_avail_w = (cmd_max_x - ix0).max(24.0);
     let cmd_clip = intersect_clip(scene, iclip, ix0, line2_y0, cmd_max_x, line2_y0 + line2_h, 0.0);
-    let cmd_max_chars = ((cmd_avail_w / (m.cw * 0.80).max(4.5)).floor() as usize).max(4);
+    let cmd_max_chars = layout_count(cmd_avail_w / (m.cw * 0.80).max(4.5)).max(4);
     let cmd_shown = truncate_chars(cmd_raw, cmd_max_chars);
     scene.ui_small(ix0, l2_ty, cmd_shown, theme::INK_2, false, false, cmd_clip);
 }
@@ -2139,7 +2161,7 @@ fn draw_footer_bar(
     } else {
         let legend =
             "↑↓ select · ←→ fold · t tree · c cumul · / filter · 1-5 sort · x kill · p pause · ⌘⇧F expand · q close";
-        let max_chars = ((x1 - x0 - 8.0) / (m.cw * 0.78).max(4.0)).floor().max(8.0) as usize;
+        let max_chars = layout_count((x1 - x0 - 8.0) / (m.cw * 0.78).max(4.0)).max(8);
         let shown = truncate_chars(legend, max_chars);
         scene.ui_small(x0 + 4.0, ty, shown, theme::INK_4, false, false, fclip);
     }
@@ -2224,11 +2246,12 @@ fn intersect_clip(
     y1: f32,
     radius: f32,
 ) -> u32 {
-    if let Some(parent) = scene.clips.get(parent_clip as usize) {
-        let cx0 = x0.max(parent.rect[0]);
-        let cy0 = y0.max(parent.rect[1]);
-        let cx1 = x1.min(parent.rect[2]).max(cx0);
-        let cy1 = y1.min(parent.rect[3]).max(cy0);
+    if let Some(parent) = scene.clips.get(usize::try_from(parent_clip).unwrap_or(usize::MAX)) {
+        let [left, top, right, bottom] = parent.rect;
+        let cx0 = x0.max(left);
+        let cy0 = y0.max(top);
+        let cx1 = x1.min(right).max(cx0);
+        let cy1 = y1.min(bottom).max(cy0);
         scene.push_clip(cx0, cy0, cx1, cy1, radius)
     } else {
         scene.push_clip(x0, y0, x1, y1, radius)

@@ -189,7 +189,7 @@ fn strip_ansi_in<'s>(s: &'s str) -> CleanLine<'s> using alloc: Alloc<'_> {
 fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
     let h = haystack.as_bytes();
     let p = prefix.as_bytes();
-    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+    h.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p))
 }
 
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
@@ -276,23 +276,11 @@ fn split_help_item_line(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     // Look for a tab or a run of >= 2 spaces separating the left item token from its description.
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
-    let mut split_at: Option<usize> = None;
-    while i < bytes.len() {
-        if bytes[i] == b'\t' {
-            split_at = Some(i);
-            break;
-        }
-        if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
-            split_at = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    let idx = split_at?;
-    let name = trimmed[..idx].trim();
-    let desc = trimmed[idx..].trim();
+    let idx = trimmed.bytes().enumerate().position(|(i, b)| {
+        b == b'\t' || (b == b' ' && trimmed.as_bytes().get(i + 1) == Some(&b' '))
+    })?;
+    let name = trimmed.get(..idx)?.trim();
+    let desc = trimmed.get(idx..)?.trim();
     if name.is_empty() || desc.is_empty() || name.len() > 42 {
         return None;
     }
@@ -326,9 +314,9 @@ fn parse_section_heading(raw: &str) -> Option<(&str, Option<&str>)> {
         return None;
     }
     // Git-style `(see also: git help tutorial)` heading.
-    if let Some(open) = trimmed.find("(see also:").filter(|_| trimmed.ends_with(')')) {
-        let title = trimmed[..open].trim().trim_end_matches(':');
-        let see = trimmed[open + "(see also:".len()..trimmed.len() - 1].trim();
+    if let Some((heading, suffix)) = trimmed.strip_suffix(')').and_then(|s| s.split_once("(see also:")) {
+        let title = heading.trim().trim_end_matches(':');
+        let see = suffix.trim();
         if !title.is_empty() {
             return Some((title, if see.is_empty() { None } else { Some(see) }));
         }
@@ -372,14 +360,16 @@ fn extract_item_badge(raw_desc: &str) -> (&str, Option<&str>) {
     if let Some(body) = d.strip_suffix(']') {
         let body = body.trim_end();
         let start = body.len().saturating_sub(MAX_BADGE + 1);
-        let Some(offset) = body.as_bytes()[start..].windows(b"[default:".len())
-            .rposition(|bytes| bytes == b"[default:")
-        else {
+        let Some(tail) = body.as_bytes().get(start..) else { return (d, None) };
+        let Some(offset) = tail.windows(b"[default:".len()).rposition(|bytes| bytes == b"[default:") else {
             return (d, None);
         };
         let open = start + offset;
-        let badge = d[open + 1..d.len() - 1].trim();
-        let clean = d[..open].trim_end();
+        let (Some(head), Some(value)) = (body.get(..open), body.get(open + 1..)) else {
+            return (d, None);
+        };
+        let badge = value.trim();
+        let clean = head.trim_end();
         if !clean.is_empty() {
             return (clean, Some(badge));
         }
@@ -406,7 +396,7 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
         return None;
     }
     let explicit_help = is_help_invocation(cmd_source);
-    let mut clean_lines = LinearGuard::new(Vec::<CleanLine<'_>>::with_capacity(raw_lines.len()), move |v| {
+    let mut clean_lines = LinearGuard::new(Vec::<CleanLine<'_>>::with_capacity(raw_lines.len().min(1024)), move |v| {
         v.drop_with_alloc_elems(alloc);
     });
     for &line in raw_lines {
@@ -427,15 +417,12 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
     let mut in_examples = false;
     let mut pending_example_desc: Option<&str> = None;
 
-    let n = clean_lines.len();
-    let mut i = 0usize;
-    while i < n {
-        let raw = clean_lines[i].as_str();
+    for (i, line) in clean_lines.iter().enumerate() {
+        let raw = line.as_str();
         let trimmed = raw.trim();
 
         if trimmed.is_empty() {
             in_usage = false;
-            i += 1;
             continue;
         }
 
@@ -453,12 +440,10 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                     usage.push(String::from_str(r));
                 }
             }
-            i += 1;
             continue;
         }
         if in_usage && (raw.starts_with(' ') || raw.starts_with('\t')) {
             usage.push(String::from_str(trimmed));
-            i += 1;
             continue;
         }
         in_usage = false;
@@ -493,20 +478,18 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                     desc: String::new(),
                 });
             }
-            i += 1;
             continue;
         }
 
         // 3. Section headings (only treat unindented heading as a section if followed by indented
         //    rows or explicitly a known section header like `Options:` / `Commands:` / `Examples:`).
         if let Some((title, see_also)) = parse_section_heading(raw) {
-            let next_nonempty = clean_lines[i + 1..]
+            let next_nonempty = clean_lines.as_slice().get(i + 1..)?
                 .iter()
                 .find(|l| !l.as_str().trim().is_empty());
             if title.eq_ignore_ascii_case("examples") || title.eq_ignore_ascii_case("example") {
                 in_examples = true;
                 pending_example_desc = None;
-                i += 1;
                 continue;
             }
             if let Some(next_line) = next_nonempty.filter(|line| line.as_str().starts_with([' ', '\t'])) {
@@ -526,7 +509,6 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                         see_also: see_also.map(|s| String::from_str(s)),
                         items: Vec::new(),
                     });
-                    i += 1;
                     continue;
                 }
             }
@@ -552,7 +534,6 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                         badge: badge.map(|b| String::from_str(b)),
                     });
                 }
-                i += 1;
                 continue;
             }
             // Wrapped continuation of the previous item's description.
@@ -575,7 +556,6 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                         replace_linear(&mut item.badge, Some(badge_owned)).drop_with(alloc);
                     }
                 }
-                i += 1;
                 continue;
             }
         }
@@ -590,8 +570,9 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
             summary.push_str(trimmed);
         } else {
             // Join consecutive non-blank footer lines into clean paragraphs.
-            let continuation = i > 0
-                && !clean_lines[i - 1].as_str().trim().is_empty()
+            let continuation = i.checked_sub(1)
+                .and_then(|prev| clean_lines.as_slice().get(prev))
+                .is_some_and(|line| !line.as_str().trim().is_empty())
                 && !trimmed.starts_with('\'');
             if let Some(last_note) = last_mut(notes).filter(|_| continuation) {
                 last_note.push(' ');
@@ -600,7 +581,6 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                 notes.push(String::from_str(trimmed));
             }
         }
-        i += 1;
     }
 
     // Drop empty sections that captured no items.
@@ -731,15 +711,12 @@ pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Allo
     with alloc = alloc {
         let root = root_cmd.split_whitespace().next().unwrap_or(root_cmd);
         // Replacing single quotes with backticks preserves the byte length.
-        let mut out = String::with_capacity(text.len());
-        let bytes = text.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\'' {
-                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-                let closing = prev_ok.then(|| text[i + 1..].find('\'')).flatten();
-                if let Some(rel_end) = closing.filter(|len| (1..=48).contains(len)) {
-                    let inner = &text[i + 1..i + 1 + rel_end];
+        let mut out = String::with_capacity(text.len().min(4096));
+        let mut chars = text.chars();
+        let mut prev_alnum = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\'' && !prev_alnum {
+                if let Some((inner, rest)) = chars.as_str().split_once('\'').filter(|(s, _)| (1..=48).contains(&s.len())) {
                     let matches_root = !root.is_empty()
                         && (inner == root
                             || inner
@@ -749,16 +726,13 @@ pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Allo
                         out.push('`');
                         out.push_str(inner);
                         out.push('`');
-                        i = i + 1 + rel_end + 1;
+                        chars = rest.chars();
                         continue;
                     }
                 }
             }
-            let Some(ch) = text[i..].chars().next() else {
-                break;
-            };
             out.push(ch);
-            i += ch.len_utf8();
+            prev_alnum = ch.is_ascii_alphanumeric();
         }
         out
     }

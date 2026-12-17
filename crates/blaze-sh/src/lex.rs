@@ -242,10 +242,10 @@ fn lookup_unit(raw: &str) -> Option<UnitKind> {
         return None;
     }
     let mut lower = [0u8; 4];
-    for (i, b) in raw.bytes().enumerate() {
-        lower[i] = b.to_ascii_lowercase();
+    for (slot, b) in lower.iter_mut().zip(raw.bytes()) {
+        *slot = b.to_ascii_lowercase();
     }
-    match &lower[..raw.len()] {
+    match lower.get(..raw.len())? {
         // Sizes (decimal SI and binary IEC, case-insensitive)
         b"b" => Some(UnitKind::Size(1)),
         b"kb" => Some(UnitKind::Size(1_000)),
@@ -339,7 +339,13 @@ impl<'s> Lexer<'s> {
 
     #[inline]
     fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
+        self.bytes.get(self.pos.checked_add(offset)?).copied()
+    }
+
+    fn text<'a>(&self, start: usize, end: usize, alloc: Alloc<'a>) -> Result<&'s str, ShellError<'a>> {
+        self.src.get(start..end).ok_or_else(|| {
+            ShellError::new(ErrorKind::Lex, Span::from_usize(start, end), "invalid token boundary", alloc)
+        })
     }
 
     #[inline]
@@ -380,15 +386,14 @@ impl<'s> Lexer<'s> {
             // Line continuation: `\` followed by optional horizontal whitespace and newline.
             if b == b'\\' {
                 let mut probe = self.pos + 1;
-                while probe < self.bytes.len()
-                    && (self.bytes[probe] == b' ' || self.bytes[probe] == b'\t')
+                while matches!(self.bytes.get(probe), Some(b' ' | b'\t'))
                 {
                     probe += 1;
                 }
-                if probe < self.bytes.len() && self.bytes[probe] == b'\r' {
+                if probe < self.bytes.len() && self.bytes.get(probe) == Some(&b'\r') {
                     probe += 1;
                 }
-                if probe < self.bytes.len() && self.bytes[probe] == b'\n' {
+                if probe < self.bytes.len() && self.bytes.get(probe) == Some(&b'\n') {
                     self.pos = probe + 1;
                     continue;
                 }
@@ -441,7 +446,7 @@ impl<'s> Lexer<'s> {
                     }
                     self.pos += 1;
                 }
-                let code_slice = self.src[code_start..self.pos].trim();
+                let code_slice = self.text(code_start, self.pos, alloc)?.trim();
                 let code = Scoped::new(String::from_str(code_slice), alloc);
                 tokens.push(Token {
                     kind: TokKind::RustCell(code),
@@ -465,7 +470,7 @@ impl<'s> Lexer<'s> {
     }
 
     fn matches_rs_shorthand(&self) -> bool {
-        if !self.src[self.pos..].starts_with(":rs") {
+        if !self.src.get(self.pos..).is_some_and(|s| s.starts_with(":rs")) {
             return false;
         }
         matches!(self.peek_at(3), Some(b' ' | b'\t'))
@@ -473,7 +478,9 @@ impl<'s> Lexer<'s> {
 
     fn lex_one<'a>(&mut self) -> Result<Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.pos;
-        let b = self.bytes[self.pos];
+        let Some(b) = self.peek() else {
+            return Err(ShellError::new(ErrorKind::Lex, Span::from_usize(start, start), "expected token", alloc));
+        };
 
         // Double-quoted string `"..."`
         if b == b'"' {
@@ -501,7 +508,7 @@ impl<'s> Lexer<'s> {
                         break;
                     }
                 }
-                let name = Rc::from_str_in(&self.src[name_start..self.pos], alloc);
+                let name = Rc::from_str_in(self.text(name_start, self.pos, alloc)?, alloc);
                 return Ok(Token {
                     kind: TokKind::Var(name),
                     span: Span::from_usize(start, self.pos),
@@ -531,7 +538,7 @@ impl<'s> Lexer<'s> {
         }
 
         // Multi-character operators and punctuation
-        let rem = &self.bytes[self.pos..];
+        let rem = self.bytes.get(start..).unwrap_or_default();
         if rem.starts_with(b"...") {
             self.pos += 3;
             return Ok(Token { kind: TokKind::DotDotDot, span: Span::from_usize(start, self.pos) });
@@ -548,8 +555,8 @@ impl<'s> Lexer<'s> {
             self.pos += 3;
             return Ok(Token { kind: TokKind::PlusPlusEq, span: Span::from_usize(start, self.pos) });
         }
-        if rem.len() >= 2 {
-            let two = match (rem[0], rem[1]) {
+        if let &[first, second, ..] = rem {
+            let two = match (first, second) {
                 (b'.', b'.') => Some(TokKind::DotDot),
                 (b'+', b'+') => Some(TokKind::PlusPlus),
                 (b'+', b'=') => Some(TokKind::PlusEq),
@@ -607,7 +614,7 @@ impl<'s> Lexer<'s> {
         }
 
         // Any other UTF-8 char (can appear in unquoted command arguments or paths)
-        let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+        let ch = self.text(self.pos, self.src.len(), alloc)?.chars().next().unwrap_or('\0');
         self.pos += ch.len_utf8();
         if ch.is_control() {
             return Err(ShellError::new(
@@ -626,8 +633,8 @@ impl<'s> Lexer<'s> {
         self.pos += 1; // opening `'`
         let content_start = self.pos;
         while self.pos < self.bytes.len() {
-            if self.bytes[self.pos] == b'\'' {
-                let content = Rc::from_str_in(&self.src[content_start..self.pos], alloc);
+            if self.bytes.get(self.pos) == Some(&b'\'') {
+                let content = Rc::from_str_in(self.text(content_start, self.pos, alloc)?, alloc);
                 self.pos += 1; // closing `'`
                 return Ok(Token {
                     kind: TokKind::Str(content),
@@ -649,7 +656,7 @@ impl<'s> Lexer<'s> {
     {
         let mut hashes = 0usize;
         let mut p = self.pos + 1;
-        while p < self.bytes.len() && self.bytes[p] == b'#' {
+        while p < self.bytes.len() && self.bytes.get(p) == Some(&b'#') {
             hashes += 1;
             p += 1;
             if hashes > MAX_RAW_HASHES {
@@ -661,22 +668,22 @@ impl<'s> Lexer<'s> {
                 ));
             }
         }
-        if hashes == 0 || p >= self.bytes.len() || self.bytes[p] != b'\'' {
+        if hashes == 0 || p >= self.bytes.len() || self.bytes.get(p) != Some(&b'\'') {
             return Ok(None);
         }
         p += 1; // opening `'`
         let content_start = p;
         while p < self.bytes.len() {
-            if self.bytes[p] == b'\'' {
+            if self.bytes.get(p) == Some(&b'\'') {
                 let mut matched = 0usize;
                 while matched < hashes
                     && p + 1 + matched < self.bytes.len()
-                    && self.bytes[p + 1 + matched] == b'#'
+                    && self.bytes.get(p + 1 + matched) == Some(&b'#')
                 {
                     matched += 1;
                 }
                 if matched == hashes {
-                    let content = Rc::from_str_in(&self.src[content_start..p], alloc);
+                    let content = Rc::from_str_in(self.text(content_start, p, alloc)?, alloc);
                     self.pos = p + 1 + hashes;
                     return Ok(Some(Token {
                         kind: TokKind::Str(content),
@@ -711,8 +718,7 @@ impl<'s> Lexer<'s> {
         let mut lit_start = self.pos;
         let mut has_interp = false;
 
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        while let Some(b) = self.peek() {
             if b == b'"' {
                 let lit_end = self.pos;
                 self.pos += 1; // closing `"`
@@ -810,7 +816,7 @@ impl<'s> Lexer<'s> {
             }
 
             // Copy one full UTF-8 character.
-            let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+            let ch = self.text(self.pos, self.src.len(), alloc)?.chars().next().unwrap_or('\0');
             buf.push(ch);
             self.pos += ch.len_utf8();
         }
@@ -825,7 +831,7 @@ impl<'s> Lexer<'s> {
 
     fn lex_number<'a>(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         // Radix prefixes: 0x, 0b (only if followed by binary digits so `0b` = 0 bytes), 0o
-        if let (b'0', Some(prefix)) = (self.bytes[self.pos], self.peek_at(1)) {
+        if let (Some(b'0'), Some(prefix)) = (self.peek(), self.peek_at(1)) {
             let radix = match prefix {
                 b'x' | b'X' => Some(16u32),
                 b'b' | b'B'
@@ -852,7 +858,8 @@ impl<'s> Lexer<'s> {
                         break;
                     }
                 }
-                let val = parse_i64_radix(&self.src[digits_start..self.pos], radix).ok_or_else(
+                let digits = self.text(digits_start, self.pos, alloc)?;
+                let val = parse_i64_radix(digits, radix).ok_or_else(
                     || {
                         ShellError::new(
                             ErrorKind::Lex,
@@ -915,38 +922,36 @@ impl<'s> Lexer<'s> {
         }
 
         let num_end = self.pos;
+        let number = self.text(start, num_end, alloc)?;
 
         // Optional unit suffix (`kb`, `MiB`, `ms`, `sec`, etc.).
         if self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
             let unit_start = self.pos;
             let mut probe = self.pos;
-            while probe < self.bytes.len() && self.bytes[probe].is_ascii_alphabetic() {
+            while self.bytes.get(probe).is_some_and(u8::is_ascii_alphabetic) {
                 probe += 1;
             }
-            let unit_str = &self.src[unit_start..probe];
+            let unit_str = self.text(unit_start, probe, alloc)?;
             if let Some(unit) = lookup_unit(unit_str) {
                 self.pos = probe;
                 let span = Span::from_usize(start, self.pos);
                 let scaled = if is_float {
-                    let f = parse_f64_clean(&self.src[start..num_end]).ok_or_else(|| {
+                    let f = parse_f64_clean(number).ok_or_else(|| {
                         ShellError::new(ErrorKind::Lex, span, "invalid float literal", alloc)
                     })?;
                     let mult = match unit {
-                        UnitKind::Size(m) | UnitKind::Duration(m) => m as f64,
+                        UnitKind::Size(m) | UnitKind::Duration(m) => crate::int_float(m),
                     };
-                    let prod = f * mult;
-                    // i64::MAX rounds up to 2^63 in f64, an exclusive upper bound.
-                    if !prod.is_finite() || prod < i64::MIN as f64 || prod >= -(i64::MIN as f64) {
-                        return Err(ShellError::new(
+                    crate::builtins::checked_integer(f * mult).ok_or_else(|| {
+                        ShellError::new(
                             ErrorKind::Overflow,
                             span,
                             "unit literal overflows 64-bit signed integer",
                             alloc,
-                        ));
-                    }
-                    prod as i64
+                        )
+                    })?
                 } else {
-                    let n = parse_i64_radix(&self.src[start..num_end], 10).ok_or_else(|| {
+                    let n = parse_i64_radix(number, 10).ok_or_else(|| {
                         ShellError::new(ErrorKind::Lex, span, "invalid integer literal", alloc)
                     })?;
                     let mult = match unit {
@@ -971,12 +976,12 @@ impl<'s> Lexer<'s> {
 
         let span = Span::from_usize(start, num_end);
         if is_float {
-            let f = parse_f64_clean(&self.src[start..num_end]).ok_or_else(|| {
+            let f = parse_f64_clean(number).ok_or_else(|| {
                 ShellError::new(ErrorKind::Lex, span, "invalid float literal", alloc)
             })?;
             Ok(Token { kind: TokKind::Float(f), span })
         } else {
-            let n = parse_i64_radix(&self.src[start..num_end], 10).ok_or_else(|| {
+            let n = parse_i64_radix(number, 10).ok_or_else(|| {
                 ShellError::new(ErrorKind::Lex, span, "invalid integer literal", alloc)
             })?;
             Ok(Token { kind: TokKind::Int(n), span })
@@ -997,13 +1002,12 @@ impl<'s> Lexer<'s> {
                 break;
             }
         }
-        let text = &self.src[start..self.pos];
+        let text = self.text(start, self.pos, alloc)?;
         if let Some(kw) = Keyword::from_name(text) {
             if kw == Keyword::Rust {
                 // Check if `rust` is followed by optional horizontal whitespace and `{`.
                 let mut probe = self.pos;
-                while probe < self.bytes.len()
-                    && (self.bytes[probe] == b' ' || self.bytes[probe] == b'\t')
+                while matches!(self.bytes.get(probe), Some(b' ' | b'\t'))
                 {
                     probe += 1;
                 }
@@ -1013,7 +1017,7 @@ impl<'s> Lexer<'s> {
                         RustBlockScan::Closed { body_start, body_end, close_end } => {
                             self.pos = close_end;
                             let code = Scoped::new(
-                                String::from_str(self.src[body_start..body_end].trim()),
+                                String::from_str(self.text(body_start, body_end, alloc)?.trim()),
                                 alloc,
                             );
                             return Ok(Token {
@@ -1052,43 +1056,30 @@ impl<'s> Lexer<'s> {
     }
 }
 
-fn parse_i64_radix(s: &str, radix: u32) -> Option<i64> {
-    let mut buf = [0u8; 128];
+fn clean_number<'a>(s: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     let mut len = 0usize;
     for b in s.bytes() {
         if b == b'_' {
             continue;
         }
-        if len >= buf.len() {
-            return None;
-        }
-        buf[len] = b;
+        *buf.get_mut(len)? = b;
         len += 1;
     }
     if len == 0 {
         return None;
     }
-    let clean = core::str::from_utf8(&buf[..len]).ok()?;
+    core::str::from_utf8(buf.get(..len)?).ok()
+}
+
+fn parse_i64_radix(s: &str, radix: u32) -> Option<i64> {
+    let mut buf = [0u8; 128];
+    let clean = clean_number(s, &mut buf)?;
     i64::from_str_radix(clean, radix).ok()
 }
 
 fn parse_f64_clean(s: &str) -> Option<f64> {
     let mut buf = [0u8; 128];
-    let mut len = 0usize;
-    for b in s.bytes() {
-        if b == b'_' {
-            continue;
-        }
-        if len >= buf.len() {
-            return None;
-        }
-        buf[len] = b;
-        len += 1;
-    }
-    if len == 0 {
-        return None;
-    }
-    let clean = core::str::from_utf8(&buf[..len]).ok()?;
+    let clean = clean_number(s, &mut buf)?;
     let val = clean.parse::<f64>().ok()?;
     if val.is_finite() { Some(val) } else { None }
 }
@@ -1118,13 +1109,12 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
     let mut i = body_start;
     let mut depth: usize = 1;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
 
         // Line comment `// ...`
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes.get(i) != Some(&b'\n') {
                 i += 1;
             }
             continue;
@@ -1135,13 +1125,13 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
             i += 2;
             let mut cdepth: usize = 1;
             while i < bytes.len() && cdepth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
                     if cdepth >= MAX_RUST_BRACE_DEPTH {
                         return RustBlockScan::DepthExceeded(i);
                     }
                     cdepth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
                     cdepth -= 1;
                     i += 2;
                 } else {
@@ -1156,14 +1146,14 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
 
         // Raw Rust string: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
         if (b == b'r' || ((b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r')))
-            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && (i == 0 || !bytes.get(i - 1).copied().is_some_and(is_ident_continue))
         {
             let r_pos = if b == b'r' { i } else { i + 1 };
             let mut p = r_pos + 1;
             let mut hashes = 0usize;
             // Rust permits longer delimiters than shell raw strings. Stopping
             // early would expose braces inside the literal to the shell.
-            while p < bytes.len() && bytes[p] == b'#' {
+            while p < bytes.len() && bytes.get(p) == Some(&b'#') {
                 hashes += 1;
                 p += 1;
             }
@@ -1171,7 +1161,7 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
                 p += 1;
                 let mut closed = false;
                 while p < bytes.len() {
-                    if bytes[p] == b'"' {
+                    if bytes.get(p) == Some(&b'"') {
                         let mut m = 0usize;
                         while m < hashes && bytes.get(p + 1 + m) == Some(&b'#') {
                             m += 1;
@@ -1196,9 +1186,9 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
-                if bytes[i] == b'\\' {
+                if bytes.get(i) == Some(&b'\\') {
                     i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
+                } else if bytes.get(i) == Some(&b'"') {
                     i += 1;
                     closed = true;
                     break;
@@ -1220,13 +1210,13 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
                 let limit = (i + 20).min(bytes.len());
                 let mut found = false;
                 while p < limit {
-                    if bytes[p] == b'\\' {
+                    if bytes.get(p) == Some(&b'\\') {
                         p += 2;
-                    } else if bytes[p] == b'\'' {
+                    } else if bytes.get(p) == Some(&b'\'') {
                         i = p + 1;
                         found = true;
                         break;
-                    } else if bytes[p] == b'\n' {
+                    } else if bytes.get(p) == Some(&b'\n') {
                         break;
                     } else {
                         p += 1;
@@ -1236,10 +1226,10 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
                     continue;
                 }
             } else if i + 1 < bytes.len()
-                && bytes[i + 1] != b'\''
-                && bytes[i + 1] != b'\n'
+                && bytes.get(i + 1) != Some(&b'\'')
+                && bytes.get(i + 1) != Some(&b'\n')
             {
-                if let Some(ch) = src[i + 1..].chars().next() {
+                if let Some(ch) = src.get(i + 1..).and_then(|s| s.chars().next()) {
                     if bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'') {
                         i += ch.len_utf8() + 2;
                         continue;
@@ -1287,7 +1277,7 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
 pub fn is_incomplete(src: &str) -> bool {
     // Once full, the editor must submit the input so the lexer can diagnose it.
     src.len() < MAX_BYTES
-        && matches!(is_incomplete_inner(src, 0, src.len(), 0), IncompleteScan::NeedMore)
+        && matches!(is_incomplete_inner(src, 0, 0), IncompleteScan::NeedMore)
 }
 
 enum IncompleteScan {
@@ -1297,7 +1287,8 @@ enum IncompleteScan {
     Budget,
 }
 
-fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> IncompleteScan {
+fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan {
+    let limit = src.len();
     let bytes = src.as_bytes();
     let mut i = start;
     let mut brace_depth: usize = 0;
@@ -1307,8 +1298,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
     let mut trailing_pipe = false;
     let mut trailing_backslash = false;
 
-    while i < limit {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
 
         // Horizontal whitespace does not clear trailing pipe/backslash state.
         if b == b' ' || b == b'\t' {
@@ -1318,7 +1308,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
 
         // Comment `# ...` to end of line: does not clear trailing `|` before comment.
         if b == b'#' {
-            while i < limit && bytes[i] != b'\n' {
+            while i < limit && bytes.get(i) != Some(&b'\n') {
                 i += 1;
             }
             continue;
@@ -1340,7 +1330,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
         // Trailing backslash check (line continuation if followed by newline, incomplete if at EOF).
         if b == b'\\' {
             let mut probe = i + 1;
-            while probe < limit && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
+            while matches!(bytes.get(probe), Some(b' ' | b'\t')) {
                 probe += 1;
             }
             if probe >= limit {
@@ -1348,10 +1338,10 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
                 i = probe;
                 break;
             }
-            if bytes[probe] == b'\r' {
+            if bytes.get(probe) == Some(&b'\r') {
                 probe += 1;
             }
-            if probe < limit && bytes[probe] == b'\n' {
+            if probe < limit && bytes.get(probe) == Some(&b'\n') {
                 i = probe + 1;
                 trailing_backslash = false;
                 continue;
@@ -1365,10 +1355,10 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
 
         // `:rs ` / `:rs\t` at statement start: consumes to end of line.
         if at_stmt_start
-            && src[i..limit].starts_with(":rs")
+            && src.get(i..).is_some_and(|s| s.starts_with(":rs"))
             && matches!(bytes.get(i + 3), Some(b' ' | b'\t'))
         {
-            while i < limit && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            while i < limit && bytes.get(i) != Some(&b'\n') && bytes.get(i) != Some(&b'\r') {
                 i += 1;
             }
             trailing_pipe = false;
@@ -1385,7 +1375,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
             i += 1;
             let mut closed = false;
             while i < limit {
-                if bytes[i] == b'\'' {
+                if bytes.get(i) == Some(&b'\'') {
                     i += 1;
                     closed = true;
                     break;
@@ -1412,18 +1402,18 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
             i += 1; // opening `"`
             let mut closed = false;
             while i < limit {
-                if bytes[i] == b'\\' {
+                if bytes.get(i) == Some(&b'\\') {
                     if i + 1 >= limit {
                         return IncompleteScan::NeedMore;
                     }
                     i += 2;
-                } else if bytes[i] == b'(' {
-                    match is_incomplete_inner(src, i + 1, limit, depth + 1) {
+                } else if bytes.get(i) == Some(&b'(') {
+                    match is_incomplete_inner(src, i + 1, depth + 1) {
                         IncompleteScan::Complete(end) => i = end + 1,
                         IncompleteScan::NeedMore => return IncompleteScan::NeedMore,
                         IncompleteScan::Budget => return IncompleteScan::Budget,
                     }
-                } else if bytes[i] == b'"' {
+                } else if bytes.get(i) == Some(&b'"') {
                     i += 1;
                     closed = true;
                     break;
@@ -1441,23 +1431,23 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
         if b == b'r' && bytes.get(i + 1) == Some(&b'#') {
             let mut p = i + 1;
             let mut hashes = 0usize;
-            while p < limit && bytes[p] == b'#' && hashes <= MAX_RAW_HASHES {
+            while p < limit && bytes.get(p) == Some(&b'#') && hashes <= MAX_RAW_HASHES {
                 hashes += 1;
                 p += 1;
             }
             if hashes > MAX_RAW_HASHES {
                 return IncompleteScan::Budget;
             }
-            if hashes > 0 && p < limit && bytes[p] == b'\'' {
+            if hashes > 0 && p < limit && bytes.get(p) == Some(&b'\'') {
                 trailing_pipe = false;
                 trailing_backslash = false;
                 at_stmt_start = false;
                 p += 1;
                 let mut closed = false;
                 while p < limit {
-                    if bytes[p] == b'\'' {
+                    if bytes.get(p) == Some(&b'\'') {
                         let mut m = 0usize;
-                        while m < hashes && p + 1 + m < limit && bytes[p + 1 + m] == b'#' {
+                        while m < hashes && p + 1 + m < limit && bytes.get(p + 1 + m) == Some(&b'#') {
                             m += 1;
                         }
                         if m == hashes {
@@ -1480,9 +1470,9 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
             let id_start = i;
             i += 1;
             while i < limit {
-                if is_ident_continue(bytes[i]) {
+                if bytes.get(i).copied().is_some_and(is_ident_continue) {
                     i += 1;
-                } else if bytes[i] == b'-' && bytes.get(i + 1).is_some_and(|&c| is_ident_continue(c))
+                } else if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|&c| is_ident_continue(c))
                 {
                     i += 1;
                 } else {
@@ -1492,13 +1482,13 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
             trailing_pipe = false;
             trailing_backslash = false;
             at_stmt_start = false;
-            if &src[id_start..i] == "rust" {
+            if src.get(id_start..i) == Some("rust") {
                 let mut probe = i;
-                while probe < limit && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
+                while matches!(bytes.get(probe), Some(b' ' | b'\t')) {
                     probe += 1;
                 }
-                if probe < limit && bytes[probe] == b'{' {
-                    match scan_rust_braced_block(&src[..limit], probe) {
+                if probe < limit && bytes.get(probe) == Some(&b'{') {
+                    match scan_rust_braced_block(src, probe) {
                         RustBlockScan::Closed { close_end, .. } => {
                             i = close_end;
                         }
@@ -1602,7 +1592,7 @@ pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> Scoped<'a, Vec<HighlightSpa
         }
         return out;
     }
-    with alloc = alloc { highlight_range(src, 0, src.len(), 0, &mut out); }
+    with alloc = alloc { highlight_range(src, 0, 0, &mut out); }
     // The last segment can emit multiple spans in one iteration.
     while out.len() > MAX_TOKENS {
         let _ = out.pop();
@@ -1613,10 +1603,10 @@ pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> Scoped<'a, Vec<HighlightSpa
 fn highlight_range(
     src: &str,
     start: usize,
-    limit: usize,
     depth: usize,
     out: &mut Vec<HighlightSpan>,
 ) -> usize using alloc: Alloc<'_> {
+    let limit = src.len();
     let bytes = src.as_bytes();
     let mut i = start;
     let mut expect_cmd = true;
@@ -1624,8 +1614,8 @@ fn highlight_range(
     let mut in_cmd_args = false;
     let mut paren_depth: usize = 0;
 
-    while i < limit && out.len() < MAX_TOKENS {
-        let b = bytes[i];
+    while out.len() < MAX_TOKENS {
+        let Some(&b) = bytes.get(i) else { break };
 
         // Horizontal whitespace
         if b == b' ' || b == b'\t' {
@@ -1650,7 +1640,7 @@ fn highlight_range(
         // Comment `# ...`
         if b == b'#' {
             let cstart = i;
-            while i < limit && bytes[i] != b'\n' {
+            while i < limit && bytes.get(i) != Some(&b'\n') {
                 i += 1;
             }
             out.push(HighlightSpan {
@@ -1662,7 +1652,7 @@ fn highlight_range(
 
         // `:rs ` / `:rs\t` at statement start
         if at_stmt_start
-            && src[i..limit].starts_with(":rs")
+            && src.get(i..).is_some_and(|s| s.starts_with(":rs"))
             && matches!(bytes.get(i + 3), Some(b' ' | b'\t'))
         {
             out.push(HighlightSpan {
@@ -1670,11 +1660,11 @@ fn highlight_range(
                 span: Span::from_usize(i, i + 3),
             });
             i += 3;
-            while i < limit && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
                 i += 1;
             }
             let code_start = i;
-            while i < limit && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            while i < limit && bytes.get(i) != Some(&b'\n') && bytes.get(i) != Some(&b'\r') {
                 i += 1;
             }
             if code_start < i {
@@ -1693,8 +1683,7 @@ fn highlight_range(
         if b == b'^' && expect_cmd {
             let cmd_start = i;
             i += 1;
-            while i < limit {
-                let c = bytes[i];
+            while let Some(&c) = bytes.get(i) {
                 if is_ident_continue(c) || c == b'-' || c == b'/' || c == b'.' || c == b'~' {
                     i += 1;
                 } else {
@@ -1717,7 +1706,7 @@ fn highlight_range(
             i += 1;
             let mut closed = false;
             while i < limit {
-                if bytes[i] == b'\'' {
+                if bytes.get(i) == Some(&b'\'') {
                     i += 1;
                     closed = true;
                     break;
@@ -1742,7 +1731,7 @@ fn highlight_range(
                 });
                 return limit;
             }
-            i = highlight_double_string(src, i, limit, depth, out);
+            i = highlight_double_string(src, i, depth, out);
             expect_cmd = false;
             at_stmt_start = false;
             continue;
@@ -1752,7 +1741,7 @@ fn highlight_range(
         if b == b'$' {
             let vstart = i;
             i += 1;
-            while i < limit && is_ident_continue(bytes[i]) {
+            while i < limit && bytes.get(i).copied().is_some_and(is_ident_continue) {
                 i += 1;
             }
             out.push(HighlightSpan {
@@ -1769,7 +1758,7 @@ fn highlight_range(
             let sstart = i;
             let mut p = i + 1;
             let mut hashes = 0usize;
-            while p < limit && bytes[p] == b'#' && hashes <= MAX_RAW_HASHES {
+            while p < limit && bytes.get(p) == Some(&b'#') && hashes <= MAX_RAW_HASHES {
                 hashes += 1;
                 p += 1;
             }
@@ -1780,13 +1769,13 @@ fn highlight_range(
                 });
                 return limit;
             }
-            if hashes > 0 && p < limit && bytes[p] == b'\'' {
+            if hashes > 0 && p < limit && bytes.get(p) == Some(&b'\'') {
                 p += 1;
                 let mut closed = false;
                 while p < limit {
-                    if bytes[p] == b'\'' {
+                    if bytes.get(p) == Some(&b'\'') {
                         let mut m = 0usize;
-                        while m < hashes && p + 1 + m < limit && bytes[p + 1 + m] == b'#' {
+                        while m < hashes && p + 1 + m < limit && bytes.get(p + 1 + m) == Some(&b'#') {
                             m += 1;
                         }
                         if m == hashes {
@@ -1820,11 +1809,10 @@ fn highlight_range(
                     None | Some(_) => false,
                 };
             if is_radix {
-                let prefix = bytes[i + 1];
+                let Some(&prefix) = bytes.get(i + 1) else { break };
                 i += 2;
                 let dstart = i;
-                while i < limit {
-                    let c = bytes[i];
+                while let Some(&c) = bytes.get(i) {
                     let ok = match prefix {
                         b'x' | b'X' => c.is_ascii_hexdigit() || c == b'_',
                         b'b' | b'B' => c == b'0' || c == b'1' || c == b'_',
@@ -1839,26 +1827,26 @@ fn highlight_range(
                 let kind = if i == dstart { HighlightKind::Error } else { HighlightKind::Number };
                 out.push(HighlightSpan { kind, span: Span::from_usize(nstart, i) });
             } else {
-                while i < limit && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                while bytes.get(i).is_some_and(|&c| c.is_ascii_digit() || c == b'_') {
                     i += 1;
                 }
                 if i < limit
-                    && bytes[i] == b'.'
+                    && bytes.get(i) == Some(&b'.')
                     && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit())
                 {
                     i += 1;
-                    while i < limit && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    while bytes.get(i).is_some_and(|&c| c.is_ascii_digit() || c == b'_') {
                         i += 1;
                     }
                 }
-                if i < limit && matches!(bytes[i], b'e' | b'E') {
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
                     let mut p = i + 1;
                     if matches!(bytes.get(p), Some(b'+' | b'-')) {
                         p += 1;
                     }
                     if bytes.get(p).is_some_and(|c| c.is_ascii_digit()) {
                         i = p;
-                        while i < limit && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        while bytes.get(i).is_some_and(|&c| c.is_ascii_digit() || c == b'_') {
                             i += 1;
                         }
                     }
@@ -1868,13 +1856,13 @@ fn highlight_range(
                     kind: HighlightKind::Number,
                     span: Span::from_usize(nstart, num_end),
                 });
-                if i < limit && bytes[i].is_ascii_alphabetic() {
+                if i < limit && bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
                     let ustart = i;
                     let mut p = i;
-                    while p < limit && bytes[p].is_ascii_alphabetic() {
+                    while p < limit && bytes.get(p).is_some_and(u8::is_ascii_alphabetic) {
                         p += 1;
                     }
-                    if lookup_unit(&src[ustart..p]).is_some() {
+                    if src.get(ustart..p).and_then(lookup_unit).is_some() {
                         out.push(HighlightSpan {
                             kind: HighlightKind::Unit,
                             span: Span::from_usize(ustart, p),
@@ -1895,7 +1883,7 @@ fn highlight_range(
                 && bytes.get(i + 2).is_some_and(|&c| is_ident_start(c))
             {
                 i += 2;
-                while i < limit && (is_ident_continue(bytes[i]) || bytes[i] == b'-') {
+                while bytes.get(i).is_some_and(|&c| is_ident_continue(c) || c == b'-') {
                     i += 1;
                 }
                 out.push(HighlightSpan {
@@ -1906,7 +1894,7 @@ fn highlight_range(
             }
             if in_cmd_args && bytes.get(i + 1).is_some_and(|&c| is_ident_start(c)) {
                 i += 1;
-                while i < limit && (is_ident_continue(bytes[i]) || bytes[i] == b'-') {
+                while bytes.get(i).is_some_and(|&c| is_ident_continue(c) || c == b'-') {
                     i += 1;
                 }
                 out.push(HighlightSpan {
@@ -1922,16 +1910,16 @@ fn highlight_range(
             let id_start = i;
             i += 1;
             while i < limit {
-                if is_ident_continue(bytes[i]) {
+                if bytes.get(i).copied().is_some_and(is_ident_continue) {
                     i += 1;
-                } else if bytes[i] == b'-' && bytes.get(i + 1).is_some_and(|&c| is_ident_continue(c))
+                } else if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|&c| is_ident_continue(c))
                 {
                     i += 1;
                 } else {
                     break;
                 }
             }
-            let word = &src[id_start..i];
+            let Some(word) = src.get(id_start..i) else { break };
             if let Some(kw) = Keyword::from_name(word) {
                 out.push(HighlightSpan {
                     kind: HighlightKind::Keyword,
@@ -1939,15 +1927,15 @@ fn highlight_range(
                 });
                 if kw == Keyword::Rust {
                     let mut probe = i;
-                    while probe < limit && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
+                    while matches!(bytes.get(probe), Some(b' ' | b'\t')) {
                         probe += 1;
                     }
-                    if probe < limit && bytes[probe] == b'{' {
+                    if probe < limit && bytes.get(probe) == Some(&b'{') {
                         out.push(HighlightSpan {
                             kind: HighlightKind::Punct,
                             span: Span::from_usize(probe, probe + 1),
                         });
-                        match scan_rust_braced_block(&src[..limit], probe) {
+                        match scan_rust_braced_block(src, probe) {
                             RustBlockScan::Closed { body_start, body_end, close_end } => {
                                 if body_start < body_end {
                                     out.push(HighlightSpan {
@@ -1981,33 +1969,33 @@ fn highlight_range(
                 // `Cargo.toml.package.version`, `data.json[n > 1]`): highlight the filename
                 // as a data-file path (`String`), NEVER as an unknown red command, and highlight
                 // any immediately chained `.field.0` steps cleanly!
-                if let Some(file_end) = scan_structured_data_file_end(&src[..limit], id_start, i) {
+                if let Some(file_end) = scan_structured_data_file_end(src, id_start, i) {
                     out.push(HighlightSpan {
                         kind: HighlightKind::String,
                         span: Span::from_usize(id_start, file_end),
                     });
                     i = file_end;
                     while i < limit && out.len() < MAX_TOKENS
-                        && (bytes[i] == b'.'
-                            || (bytes[i] == b'?' && bytes.get(i + 1) == Some(&b'.')))
+                        && (bytes.get(i) == Some(&b'.')
+                            || (bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.')))
                     {
-                        let sep_len = if bytes[i] == b'?' { 2 } else { 1 };
+                        let sep_len = if bytes.get(i) == Some(&b'?') { 2 } else { 1 };
                         out.push(HighlightSpan {
                             kind: HighlightKind::Punct,
                             span: Span::from_usize(i, i + sep_len),
                         });
                         i += sep_len;
                         let seg_start = i;
-                        if i < limit && bytes[i].is_ascii_digit() {
-                            while i < limit && bytes[i].is_ascii_digit() {
+                        if i < limit && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                            while i < limit && bytes.get(i).is_some_and(u8::is_ascii_digit) {
                                 i += 1;
                             }
                             out.push(HighlightSpan {
                                 kind: HighlightKind::Number,
                                 span: Span::from_usize(seg_start, i),
                             });
-                        } else if i < limit && is_ident_start(bytes[i]) {
-                            while i < limit && (is_ident_continue(bytes[i]) || bytes[i] == b'-') {
+                        } else if i < limit && bytes.get(i).copied().is_some_and(is_ident_start) {
+                            while bytes.get(i).is_some_and(|&c| is_ident_continue(c) || c == b'-') {
                                 i += 1;
                             }
                             out.push(HighlightSpan {
@@ -2017,7 +2005,7 @@ fn highlight_range(
                         } else {
                             break;
                         }
-                        if i < limit && bytes[i] == b'?' && bytes.get(i + 1) != Some(&b'.') {
+                        if i < limit && bytes.get(i) == Some(&b'?') && bytes.get(i + 1) != Some(&b'.') {
                             out.push(HighlightSpan {
                                 kind: HighlightKind::Punct,
                                 span: Span::from_usize(i, i + 1),
@@ -2062,7 +2050,7 @@ fn highlight_range(
         }
 
         // Multi-char operators & punct
-        let rem = &bytes[i..limit];
+        let Some(rem) = bytes.get(i..) else { break };
         if rem.starts_with(b"...") {
             out.push(HighlightSpan {
                 kind: HighlightKind::Punct,
@@ -2083,8 +2071,8 @@ fn highlight_range(
             at_stmt_start = false;
             continue;
         }
-        if rem.len() >= 2 {
-            let two_kind = match (rem[0], rem[1]) {
+        if let &[first, second, ..] = rem {
+            let two_kind = match (first, second) {
                 (b'=', b'>') | (b'?', b'.') => Some(HighlightKind::Punct),
                 (b'.', b'.')
                 | (b'+', b'+')
@@ -2147,25 +2135,25 @@ fn highlight_range(
             b'.' if expect_cmd && bytes.get(i + 1) != Some(&b'/') => {
                 // Leading `.` / `.package.version` implicit-subject cell path!
                 while i < limit && out.len() < MAX_TOKENS
-                    && (bytes[i] == b'.' || (bytes[i] == b'?' && bytes.get(i + 1) == Some(&b'.')))
+                    && (bytes.get(i) == Some(&b'.') || (bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.')))
                 {
-                    let sep_len = if bytes[i] == b'?' { 2 } else { 1 };
+                    let sep_len = if bytes.get(i) == Some(&b'?') { 2 } else { 1 };
                     out.push(HighlightSpan {
                         kind: HighlightKind::Punct,
                         span: Span::from_usize(i, i + sep_len),
                     });
                     i += sep_len;
                     let seg_start = i;
-                    if i < limit && bytes[i].is_ascii_digit() {
-                        while i < limit && bytes[i].is_ascii_digit() {
+                    if i < limit && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                        while i < limit && bytes.get(i).is_some_and(u8::is_ascii_digit) {
                             i += 1;
                         }
                         out.push(HighlightSpan {
                             kind: HighlightKind::Number,
                             span: Span::from_usize(seg_start, i),
                         });
-                    } else if i < limit && is_ident_start(bytes[i]) {
-                        while i < limit && (is_ident_continue(bytes[i]) || bytes[i] == b'-') {
+                    } else if i < limit && bytes.get(i).copied().is_some_and(is_ident_start) {
+                        while bytes.get(i).is_some_and(|&c| is_ident_continue(c) || c == b'-') {
                             i += 1;
                         }
                         out.push(HighlightSpan {
@@ -2175,7 +2163,7 @@ fn highlight_range(
                     } else {
                         break;
                     }
-                    if i < limit && bytes[i] == b'?' && bytes.get(i + 1) != Some(&b'.') {
+                    if i < limit && bytes.get(i) == Some(&b'?') && bytes.get(i + 1) != Some(&b'.') {
                         out.push(HighlightSpan {
                             kind: HighlightKind::Punct,
                             span: Span::from_usize(i, i + 1),
@@ -2213,7 +2201,7 @@ fn highlight_range(
                 i += 1;
             }
             _ => {
-                let ch = src[i..limit].chars().next().unwrap_or('\0');
+                let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or('\0');
                 let next = i + ch.len_utf8();
                 out.push(HighlightSpan {
                     kind: if in_cmd_args && !ch.is_control() {
@@ -2236,20 +2224,20 @@ fn highlight_range(
 fn highlight_double_string(
     src: &str,
     start: usize,
-    limit: usize,
     depth: usize,
     out: &mut Vec<HighlightSpan>,
 ) -> usize using alloc: Alloc<'_> {
+    let limit = src.len();
     let bytes = src.as_bytes();
     let mut i = start;
-    if bytes[i] == b'$' {
+    if bytes.get(i) == Some(&b'$') {
         i += 1;
     }
     i += 1; // opening `"`
     let mut seg_start = start;
 
-    while i < limit && out.len() < MAX_TOKENS {
-        let b = bytes[i];
+    while out.len() < MAX_TOKENS {
+        let Some(&b) = bytes.get(i) else { break };
         if b == b'"' {
             i += 1;
             out.push(HighlightSpan {
@@ -2273,8 +2261,8 @@ fn highlight_double_string(
                 return limit;
             }
             let valid = matches!(
-                bytes[i + 1],
-                b'"' | b'\\' | b'n' | b't' | b'r' | b'(' | b'\'' | b'0' | b'/'
+                bytes.get(i + 1),
+                Some(b'"' | b'\\' | b'n' | b't' | b'r' | b'(' | b'\'' | b'0' | b'/')
             );
             if !valid {
                 if seg_start < i {
@@ -2309,8 +2297,8 @@ fn highlight_double_string(
                 kind: HighlightKind::Punct,
                 span: Span::from_usize(i, i + 1),
             });
-            let after = highlight_range(src, i + 1, limit, depth + 1, out);
-            if after < limit && bytes[after] == b')' {
+            let after = highlight_range(src, i + 1, depth + 1, out);
+            if after < limit && bytes.get(after) == Some(&b')') {
                 out.push(HighlightSpan {
                     kind: HighlightKind::Punct,
                     span: Span::from_usize(after, after + 1),
@@ -2322,7 +2310,7 @@ fn highlight_double_string(
             }
             continue;
         }
-        let ch = src[i..limit].chars().next().unwrap_or('\0');
+        let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or('\0');
         i += ch.len_utf8();
     }
 
@@ -2340,17 +2328,16 @@ fn highlight_double_string(
 fn scan_structured_data_file_end(src: &str, start: usize, first_ident_end: usize) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut p = first_ident_end;
-    while p < bytes.len() {
-        let c = bytes[p];
+    while let Some(&c) = bytes.get(p) {
         if c == b'.' {
             let dot_pos = p;
             p += 1;
             let ext_start = p;
-            while p < bytes.len() && is_ident_continue(bytes[p]) {
+            while p < bytes.len() && bytes.get(p).copied().is_some_and(is_ident_continue) {
                 p += 1;
             }
             if ext_start < p {
-                let ext = &src[ext_start..p];
+                let ext = src.get(ext_start..p)?;
                 let is_data_ext = matches!(
                     ext,
                     "toml" | "lock" | "json" | "jsonl" | "ndjson" | "csv" | "tsv"

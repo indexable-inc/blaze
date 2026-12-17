@@ -74,7 +74,7 @@ pub fn layout_inline_markdown(
     if text.len() > MAX_MARKDOWN_BYTES {
         // Never turn a truncated link or code fragment into a copy target.
         let available = (max_w - first_line_indent - first_line_right_reserve).max(0.0);
-        let cols = (available / m.cw).floor() as usize;
+        let cols = crate::pixel_count((available / m.cw).floor());
         let shown = crate::view::truncate_chars(text, cols.min(256));
         scene.text(x0 + first_line_indent, y0, &shown, base_color, false, false, clip_id);
         return m.ch;
@@ -199,13 +199,13 @@ pub fn layout_inline_markdown(
             }
             Atom::CodeChip { text, is_path } => {
                 let avail_full = (max_w - 8.0).max(60.0);
-                let max_chars = ((avail_full - chip_pad_x * 2.0) / m.cw).floor().max(6.0) as usize;
+                let max_chars = crate::pixel_count(((avail_full - chip_pad_x * 2.0) / m.cw).floor().max(6.0));
                 let shown = if text.chars().count() > max_chars {
                     crate::view::truncate_middle(&text, max_chars)
                 } else {
                     text.clone()
                 };
-                let text_w = shown.chars().count() as f32 * m.cw;
+                let text_w = crate::count_f32(shown.chars().count()) * m.cw;
                 let chip_w = text_w + chip_pad_x * 2.0;
 
                 if !at_line_start && cur_x + chip_w > line_limit(line_idx) {
@@ -246,7 +246,7 @@ pub fn layout_inline_markdown(
                     && text
                         .chars()
                         .all(|c| matches!(c, ':' | ',' | ';' | '.' | ')' | ']' | '!' | '?'));
-                let w = text.chars().count() as f32 * m.cw;
+                let w = crate::count_f32(text.chars().count()) * m.cw;
                 if !at_line_start && !is_attached_punct && cur_x + w > line_limit(line_idx) {
                     line_idx += 1;
                     cur_y += line_h;
@@ -256,18 +256,17 @@ pub fn layout_inline_markdown(
                 if w > max_line_w && w > (max_w - 8.0).max(40.0) {
                     let mut rest = text.as_str();
                     while !rest.is_empty() {
-                        let avail_cols = ((line_limit(line_idx) - cur_x).max(40.0) / m.cw)
-                            .floor()
-                            .max(1.0) as usize;
+                        let width = (line_limit(line_idx) - cur_x).max(40.0);
+                        let avail_cols = crate::pixel_count((width / m.cw).floor()).max(1);
                         let take_b = rest
                             .char_indices()
                             .nth(avail_cols)
                             .map_or(rest.len(), |(bi, _)| bi);
-                        let chunk = &rest[..take_b];
-                        let cw = chunk.chars().count() as f32 * m.cw;
+                        let (Some(chunk), Some(tail)) = (rest.get(..take_b), rest.get(take_b..)) else { break };
+                        let cw = crate::count_f32(chunk.chars().count()) * m.cw;
                         scene.text(cur_x, cur_y, chunk, color, bold, italic, clip_id);
                         cur_x += cw;
-                        rest = &rest[take_b..];
+                        rest = tail;
                         if !rest.is_empty() {
                             line_idx += 1;
                             cur_y += line_h;
@@ -463,14 +462,14 @@ pub fn layout_stderr_diagnostic_group(
                 bh * 0.5,
                 badge_bg,
                 1.0,
-                [rail_col[0], rail_col[1], rail_col[2], 0.40],
+                theme::with_alpha(rail_col, 0.40),
                 clip_id,
             );
             scene.ui_small(inner_x + 6.0, cur_y + 0.5, badge, badge_fg, true, false, clip_id);
             let mut hx = inner_x + bw + 8.0;
 
             if let Some(id) = card.id {
-                let id_w = id.chars().count() as f32 * m.cw + 10.0;
+                let id_w = crate::count_f32(id.chars().count()) * m.cw + 10.0;
                 scene.round_rect(
                     hx,
                     cur_y + 0.5,
@@ -490,9 +489,9 @@ pub fn layout_stderr_diagnostic_group(
 
             if let Some(loc) = card.header_loc {
                 let avail = (x1 - 12.0 - right_reserve - hx).max(40.0);
-                let max_ch = (avail / m.cw).floor().max(8.0) as usize;
+                let max_ch = crate::pixel_count((avail / m.cw).floor().max(8.0));
                 let shown = crate::view::truncate_middle(loc, max_ch);
-                let lw = shown.chars().count() as f32 * m.cw;
+                let lw = crate::count_f32(shown.chars().count()) * m.cw;
                 scene.text(hx, cur_y, &shown, theme::SERIES_BLUE, false, false, clip_id);
                 let hit = HitRect::new(hx, cur_y, hx + lw, cur_y + m.ch);
                 copy_target(scene, hit, clip_id, loc.to_owned(), "click to copy location");
@@ -523,13 +522,13 @@ pub fn layout_stderr_diagnostic_group(
                 CardEntry::Summary { summary, command } => {
                     let mut sx = inner_x;
                     scene.text(sx, cur_y, summary, body_color, true, false, clip_id);
-                    sx += summary.chars().count() as f32 * m.cw;
+                    sx += crate::count_f32(summary.chars().count()) * m.cw;
                     if let Some(cmd) = command {
                         sx += 10.0;
                         let avail = (x1 - 12.0 - reserve - sx - 10.0).max(40.0);
-                        let max_ch = (avail / m.cw).floor().max(8.0) as usize;
+                        let max_ch = crate::pixel_count((avail / m.cw).floor().max(8.0));
                         let shown = crate::view::truncate_middle(cmd, max_ch);
-                        let cw = shown.chars().count() as f32 * m.cw + 10.0;
+                        let cw = crate::count_f32(shown.chars().count()) * m.cw + 10.0;
                         scene.round_rect(
                             sx,
                             cur_y - 1.0,
@@ -549,7 +548,7 @@ pub fn layout_stderr_diagnostic_group(
                 }
                 CardEntry::Verbatim(raw) => {
                     let avail_w = (inner_w - reserve).max(80.0);
-                    let max_cols = (avail_w / m.cw).floor().max(16.0) as usize;
+                    let max_cols = crate::pixel_count((avail_w / m.cw).floor().max(16.0));
                     for seg in crate::view::wrap_lines(raw, max_cols) {
                         scene.text(inner_x, cur_y, seg, body_color, false, false, clip_id);
                         cur_y += m.ch + 2.0;
@@ -571,7 +570,7 @@ pub fn layout_stderr_diagnostic_group(
                     );
                     cur_y += h + 3.0;
                     if let Some(tag) = src_tag {
-                        let tw = tag.chars().count() as f32 * m.cw + 10.0;
+                        let tw = crate::count_f32(tag.chars().count()) * m.cw + 10.0;
                         let tx = (x1 - 12.0 - tw).max(inner_x);
                         let tag_y = cur_y - 1.0;
                         scene.round_rect(
@@ -603,7 +602,7 @@ pub fn layout_stderr_diagnostic_group(
                         bh * 0.5,
                         sbg,
                         1.0,
-                        [sr[0], sr[1], sr[2], 0.35],
+                        theme::with_alpha(sr, 0.35),
                         clip_id,
                     );
                     scene.ui_small(inner_x + 5.0, cur_y + 1.0, badge, sfg, true, false, clip_id);
@@ -624,22 +623,22 @@ pub fn layout_stderr_diagnostic_group(
                 CardEntry::Location(loc) => {
                     scene.text(inner_x, cur_y, "→ ", theme::INK_4, false, false, clip_id);
                     let lx = inner_x + 2.0 * m.cw;
-                    let max_ch = ((inner_w - 2.0 * m.cw) / m.cw).floor().max(10.0) as usize;
+                    let max_ch = crate::pixel_count(((inner_w - 2.0 * m.cw) / m.cw).floor().max(10.0));
                     let shown = crate::view::truncate_middle(loc, max_ch);
-                    let lw = shown.chars().count() as f32 * m.cw;
+                    let lw = crate::count_f32(shown.chars().count()) * m.cw;
                     scene.text(lx, cur_y, &shown, theme::SERIES_BLUE, false, false, clip_id);
                     let hit = HitRect::new(lx, cur_y, lx + lw, cur_y + m.ch);
                     copy_target(scene, hit, clip_id, loc.to_owned(), "click to copy location");
                     cur_y += m.ch + 3.0;
                 }
                 CardEntry::CodeFrame(frame) => {
-                    let max_ch = (inner_w / m.cw).floor().max(16.0) as usize;
+                    let max_ch = crate::pixel_count((inner_w / m.cw).floor().max(16.0));
                     let shown = crate::view::truncate_chars(frame, max_ch);
                     if let Some((gutter, code)) = shown.split_once('|') {
-                        let gw = (gutter.chars().count() + 1) as f32 * m.cw;
+                        let gw = crate::count_f32(gutter.chars().count() + 1) * m.cw;
                         scene.text(inner_x, cur_y, gutter, theme::INK_4, false, false, clip_id);
                         scene.text(
-                            inner_x + gutter.chars().count() as f32 * m.cw,
+                            inner_x + crate::count_f32(gutter.chars().count()) * m.cw,
                             cur_y,
                             "│",
                             theme::LINE_STRONG,
@@ -660,8 +659,8 @@ pub fn layout_stderr_diagnostic_group(
         }
 
         cur_y += 4.0;
-        scene.rects[bg_idx].rect[3] = cur_y;
-        scene.rects[rail_idx].rect[3] = cur_y;
+        scene.set_rect_bottom(bg_idx, cur_y);
+        scene.set_rect_bottom(rail_idx, cur_y);
     }
 
     cur_y - y0

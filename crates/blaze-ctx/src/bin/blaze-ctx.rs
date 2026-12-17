@@ -319,11 +319,11 @@ impl Run<'_> {
         };
 
         let owned = self.collect_repo_files(frame)?;
-        let mut excluded_refs: Scratch<'static, &str> = Scratch::with_capacity(owned.excluded.len());
+        let mut excluded_refs: Scratch<'static, &str> = Scratch::new();
         for e in owned.excluded.iter() {
             excluded_refs.push(e.as_str());
         }
-        let mut crate_snaps: Scratch<'static, CrateSnapshot<'_>> = Scratch::with_capacity(owned.crates.len());
+        let mut crate_snaps: Scratch<'static, CrateSnapshot<'_>> = Scratch::new();
         for c in owned.crates.iter() {
             crate_snaps.push(CrateSnapshot {
                 dir: c.dir.as_str(),
@@ -345,8 +345,7 @@ impl Run<'_> {
             .kb_baselines
             .as_ref()
             .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
-        let mut anchor_refs: Scratch<'static, (&str, [u8; 32])> =
-            Scratch::with_capacity(owned.anchor_sha256.len());
+        let mut anchor_refs: Scratch<'static, (&str, [u8; 32])> = Scratch::new();
         for (path, digest) in owned.anchor_sha256.iter() {
             anchor_refs.push((path.as_str(), *digest));
         }
@@ -386,7 +385,7 @@ impl Run<'_> {
     fn file_snaps<'s>(&self, files: &'s [OwnedFile<'_>]) -> Scratch<'static, FileSnapshot<'s>>
         using alloc: Alloc<'static>
     {
-        let mut snaps = Scratch::with_capacity(files.len());
+        let mut snaps = Scratch::new();
         for f in files {
             snaps.push(FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
         }
@@ -547,8 +546,7 @@ impl Run<'_> {
             }
             collect_kb_anchor_paths(kb_slices.as_slice(), alloc)
         };
-        let mut anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])> =
-            Scratch::with_capacity(anchor_paths.len());
+        let mut anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])> = Scratch::new();
         for raw_path in anchor_paths {
             let Ok(rel) = Path::new(raw_path.as_str()) else {
                 continue;
@@ -660,7 +658,7 @@ impl Run<'_> {
             .map_err(CtxError::Walk)?;
         paths.as_mut_slice().sort_unstable();
 
-        let mut files = Scratch::with_capacity(paths.len());
+        let mut files = Scratch::new();
         for path in paths {
             files.push(self.read_source(frame, path)?);
         }

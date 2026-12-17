@@ -19,7 +19,7 @@ use blaze_data::{Int, Value};
 use blaze_own::cap::{BTreeMap, CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith};
 
-use crate::pipeline_data::{CellValue, TableValue, push_i64, sort_linear_by};
+use crate::pipeline_data::{CellValue, TableValue, push_i64, sort_linear_by, trunc_i64};
 
 const BOCPD_MAX_RUN_LEN: usize = 128;
 const BOCPD_HAZARD: f64 = 1.0 / 40.0;
@@ -163,13 +163,12 @@ pub fn interleaved_schedule_in(
 ) -> CompactVec<bool> using alloc: Alloc<'_> {
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut schedule = CompactVec::with_capacity(pairs.min(MAX_AB_PAIRS));
-    for i in 0..pairs {
-        if i % 2 == 0 {
-            state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
-            schedule.push((state >> 63) == 0);
-        } else {
-            let prev = schedule[i - 1];
-            schedule.push(!prev);
+    for i in (0..pairs).step_by(2) {
+        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
+        let first = (state >> 63) == 0;
+        schedule.push(first);
+        if i + 1 < pairs {
+            schedule.push(!first);
         }
     }
     schedule
@@ -288,7 +287,7 @@ pub fn rank_bottlenecks_table(
         columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = CompactVec::with_capacity(tb.rows.len());
+    let mut rows = CompactVec::with_capacity(tb.rows.len().min(crate::MAX_PREALLOC));
     let default_cores = 16.0_f64;
 
     for r in tb.rows.iter() {
@@ -343,8 +342,8 @@ pub fn rank_bottlenecks_table(
     // Rank by recoverable time and wall time descending, then phase and remaining
     // metrics ascending. Joined tables can contain several rows for one phase.
     sort_linear_by(rows.as_mut_slice(), |a, b| {
-        b[9].cmp_order(&a[9])
-            .then_with(|| b[1].cmp_order(&a[1]))
+        b.as_slice().get(9).cmp(&a.as_slice().get(9))
+            .then_with(|| b.as_slice().get(1).cmp(&a.as_slice().get(1)))
             .then_with(|| a.as_slice().cmp(b.as_slice()))
     });
 
@@ -456,10 +455,10 @@ fn build_bottleneck_table_from_spans(
         columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = CompactVec::with_capacity(spans.len());
+    let mut rows = CompactVec::with_capacity(spans.len().min(crate::MAX_PREALLOC));
     for sp in spans.iter() {
         let m = compute_hill_climbing_metrics(sp.phase.as_str(), sp.wall_ms, sp.cpu_ms, cores);
-        let mut row = CompactVec::with_capacity(columns.len());
+        let mut row = CompactVec::with_capacity(columns.len().min(11));
         row.push(CellValue::Text(CompactString::from_str(sp.phase.as_str())));
         if include_group {
             row.push(CellValue::Text(CompactString::from_str(sp.group)));
@@ -574,7 +573,7 @@ fn parse_all_spans(
                     ("jit_loop_ms", "run.jit_loop"),
                     ("post_boot_image_ms", "run.post_boot_image"),
                 ] {
-                    if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64).filter(|ms| *ms > 0.0) {
+                    if let Some(ms) = parse_kv_u64(rest, key).filter(|&v| v > 0).map(count_f64) {
                         let leak = jit_cold_fast_leak && key == "jit_loop_ms";
                         push_span(&mut spans, label, "run", ms, ms, leak);
                     }
@@ -586,7 +585,7 @@ fn parse_all_spans(
                         ("verify_ms", "jit.verify"),
                         ("serve_ms", "jit.serve"),
                     ] {
-                        if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64).filter(|ms| *ms > 0.0) {
+                        if let Some(ms) = parse_kv_u64(rest, key).filter(|&v| v > 0).map(count_f64) {
                             let leak = jit_cold_fast_leak && key == "make_ms";
                             push_span(&mut spans, label, "jit", ms, ms, leak);
                         }
@@ -669,14 +668,14 @@ fn parse_main_phases_line(
         // Last whitespace-separated token is nanoseconds.
         let Some((name_part, num_part)) = s.rsplit_once(' ') else { continue };
         let name = name_part.trim();
-        let Some(ns) = parse_u64_strict(num_part.trim()) else { continue };
-        if ns == 0 || name.is_empty() {
-            continue;
+        if let Some(ns) = parse_u64_strict(num_part.trim())
+            .filter(|&ns| ns > 0 && !name.is_empty())
+        {
+            let wall_ms = count_f64(ns) / 1_000_000.0;
+            let cpu_ms = lookup_cpu_or_default(phase_cpu, name, wall_ms, beside_cpu_total);
+            let leak = lto_cold_fast_leak && (name.contains("lto") || name.contains("emit"));
+            push_span(spans, name, "phase", wall_ms, cpu_ms, leak);
         }
-        let wall_ms = (ns as f64) / 1_000_000.0;
-        let cpu_ms = lookup_cpu_or_default(phase_cpu, name, wall_ms, beside_cpu_total);
-        let leak = lto_cold_fast_leak && (name.contains("lto") || name.contains("emit"));
-        push_span(spans, name, "phase", wall_ms, cpu_ms, leak);
     }
 }
 
@@ -1118,7 +1117,7 @@ pub fn detect_changepoints_table(
     let stratum_idx = tb.col_index("stratum");
 
     let n = tb.rows.len();
-    let mut values = CompactVec::with_capacity(n);
+    let mut values = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
     for r in tb.rows.iter() {
         let Some(value) = cell_as_f64(r.as_slice().get(val_idx)) else {
             values.free();
@@ -1137,12 +1136,12 @@ pub fn detect_changepoints_table(
     params.push(NigParams::PRIOR);
 
     // Each posterior contributes only to the four most recent candidate positions.
-    let mut p_cps = CompactVec::from_elem(0.0_f64, n);
-    let mut map_lengths = CompactVec::with_capacity(n);
+    let mut p_cps = CompactVec::new();
+    let mut map_lengths = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
 
     for (i, &raw_x) in values.iter().enumerate() {
         let z = (raw_x - mu_init) / sigma_init;
-        let mut log_preds = CompactVec::with_capacity(params.len());
+        let mut log_preds = CompactVec::with_capacity(params.len().min(BOCPD_MAX_RUN_LEN));
         let mut max_lp = f64::NEG_INFINITY;
         for p in params.iter() {
             let lp = p.predictive_log_pdf(z);
@@ -1152,7 +1151,9 @@ pub fn detect_changepoints_table(
             log_preds.push(lp);
         }
 
-        let mut growth = CompactVec::with_capacity(run_probs.len() + 1);
+        let mut growth = CompactVec::with_capacity(
+            run_probs.len().saturating_add(1).min(BOCPD_MAX_RUN_LEN),
+        );
         growth.push(0.0_f64);
         let mut cp_mass = 0.0_f64;
         for (r, (&prob, &lp)) in run_probs.iter().zip(log_preds.iter()).enumerate() {
@@ -1164,7 +1165,9 @@ pub fn detect_changepoints_table(
             }
         }
         log_preds.free();
-        growth.as_mut_slice()[0] = cp_mass;
+        if let Some(first) = growth.as_mut_slice().first_mut() {
+            *first = cp_mass;
+        }
 
         let mut norm = 0.0_f64;
         for &g in growth.iter() {
@@ -1178,7 +1181,9 @@ pub fn detect_changepoints_table(
             for g in growth.as_mut_slice() {
                 *g = 0.0;
             }
-            growth.as_mut_slice()[0] = 1.0;
+            if let Some(first) = growth.as_mut_slice().first_mut() {
+                *first = 1.0;
+            }
         }
 
         let mut map_rl = 0usize;
@@ -1191,15 +1196,15 @@ pub fn detect_changepoints_table(
         }
         map_lengths.push(map_rl);
 
-        for (k, &mass) in growth.iter().take(i.min(4)).enumerate() {
-            let peak = &mut p_cps.as_mut_slice()[i - k];
+        p_cps.push(0.0_f64);
+        for (peak, &mass) in p_cps.as_mut_slice().iter_mut().rev().zip(growth.iter()).take(i.min(4)) {
             *peak = (*peak).max(mass);
         }
 
-        let mut next_params = CompactVec::with_capacity(growth.len());
+        let mut next_params = CompactVec::with_capacity(growth.len().min(BOCPD_MAX_RUN_LEN));
         next_params.push(NigParams::PRIOR);
         let keep_p = params.len().min(BOCPD_MAX_RUN_LEN - 1);
-        for p in &params.as_slice()[..keep_p] {
+        for p in params.iter().take(keep_p) {
             next_params.push(p.update(z));
         }
         run_probs.free();
@@ -1236,7 +1241,7 @@ pub fn detect_changepoints_table(
     let mut overall = Split::default();
     // Save right-hand sums before each observation enters a suffix. Subtracting a
     // large prefix from a running total can erase the remaining small samples.
-    let mut suffixes = CompactVec::with_capacity(n);
+    let mut suffixes = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
     for (i, &value) in values.iter().enumerate().rev() {
         let key = stratum_at(tb, stratum_idx, i);
         if let Some(group) = strata.get_mut(key) {
@@ -1252,18 +1257,22 @@ pub fn detect_changepoints_table(
     }
     let mut total_shared = 0usize;
     let mut weighted_sum = 0.0_f64;
-    let mut rows = CompactVec::with_capacity(n);
-    for i in 0..n {
-        let rev = rev_idx.and_then(|ci| cell_text(tb.rows[i].as_slice().get(ci))).unwrap_or("");
-        let krate = crate_idx.and_then(|ci| cell_text(tb.rows[i].as_slice().get(ci))).unwrap_or("");
+    let mut rows = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
+    let mut previous: Option<(&str, f64)> = None;
+    for (i, (((source, &value), &run_length), &probability)) in tb.rows.iter()
+        .zip(values.iter()).zip(map_lengths.iter()).zip(p_cps.iter()).enumerate()
+    {
+        let rev = rev_idx.and_then(|ci| cell_text(source.as_slice().get(ci))).unwrap_or("");
+        let krate = crate_idx.and_then(|ci| cell_text(source.as_slice().get(ci))).unwrap_or("");
         let stratum = stratum_at(tb, stratum_idx, i);
 
-        let is_alert = p_cps[i] >= BOCPD_ALERT_THRESHOLD
-            && p_cps.as_slice()[i.saturating_sub(2)..i.saturating_add(3).min(n)]
-                .iter().all(|&other| other <= p_cps[i]);
-        let (raw_delta, adjusted_delta, confounded) = if i > 0 {
-            let key = stratum_at(tb, stratum_idx, i - 1);
-            let Some(group) = strata.get_mut(key) else {
+        let is_alert = probability >= BOCPD_ALERT_THRESHOLD
+            && p_cps.as_slice().get(i.saturating_sub(2)..i.saturating_add(3).min(n))
+                .is_some_and(|window| window.iter().all(|&other| other <= probability));
+        let (raw_delta, adjusted_delta, confounded) = if let Some((key, last)) = previous {
+            let (Some(group), Some((group_suffix, overall_suffix))) =
+                (strata.get_mut(key), suffixes.pop())
+            else {
                 TableValue::new(columns, rows).free();
                 suffixes.free();
                 strata.free();
@@ -1274,17 +1283,16 @@ pub fn detect_changepoints_table(
             };
             if group.shared() {
                 total_shared -= group.len();
-                weighted_sum -= group.len() as f64 * group.delta();
+                weighted_sum -= count_f64(group.len()) * group.delta();
                 if total_shared == 0 {
                     weighted_sum = 0.0;
                 }
             }
-            let (group_suffix, overall_suffix) = suffixes[n - i];
-            group.advance(values[i - 1], group_suffix);
-            overall.advance(values[i - 1], overall_suffix);
+            group.advance(last, group_suffix);
+            overall.advance(last, overall_suffix);
             if group.shared() {
                 total_shared += group.len();
-                weighted_sum += group.len() as f64 * group.delta();
+                weighted_sum += count_f64(group.len()) * group.delta();
             }
             pearl_backdoor_split(&overall, total_shared, weighted_sum)
         } else {
@@ -1292,13 +1300,14 @@ pub fn detect_changepoints_table(
         };
 
         let mut row = CompactVec::with_capacity(cols.len());
-        row.push(CellValue::Int(i as i64));
+        previous = Some((stratum, value));
+        row.push(CellValue::Int(i64::try_from(i).unwrap_or(i64::MAX)));
         row.push(CellValue::Text(CompactString::from_str(rev)));
         row.push(CellValue::Text(CompactString::from_str(krate)));
         row.push(CellValue::Text(CompactString::from_str(metric)));
-        row.push(CellValue::Float(values[i]));
-        row.push(CellValue::Int(map_lengths[i] as i64));
-        row.push(CellValue::Float(round3(p_cps[i])));
+        row.push(CellValue::Float(value));
+        row.push(CellValue::Int(i64::try_from(run_length).unwrap_or(i64::MAX)));
+        row.push(CellValue::Float(round3(probability)));
         row.push(CellValue::Bool(is_alert));
         row.push(CellValue::Text(CompactString::from_str(stratum)));
         row.push(CellValue::Float(round2(raw_delta)));
@@ -1320,7 +1329,8 @@ pub fn detect_changepoints_table(
 }
 
 fn stratum_at(tb: &TableValue, column: Option<usize>, index: usize) -> &str {
-    column.and_then(|ci| cell_text(tb.rows[index].as_slice().get(ci))).unwrap_or("default")
+    tb.rows.as_slice().get(index)
+        .and_then(|row| cell_text(row.as_slice().get(column?))).unwrap_or("default")
 }
 
 fn cell_text(cell: Option<&CellValue>) -> Option<&str> {
@@ -1361,7 +1371,7 @@ impl Split {
     }
 
     fn delta(&self) -> f64 {
-        self.right_sum / self.right as f64 - self.left_sum / self.left as f64
+        self.right_sum / count_f64(self.right) - self.left_sum / count_f64(self.left)
     }
 }
 
@@ -1371,10 +1381,10 @@ fn pearl_backdoor_split(
     total_shared: usize,
     weighted_sum: f64,
 ) -> (f64, f64, bool) {
-    let mean_a = overall.left_sum / overall.left as f64;
+    let mean_a = overall.left_sum / count_f64(overall.left);
     let raw_diff = overall.delta();
     let adjusted_diff = if total_shared > 0 {
-        weighted_sum / (total_shared as f64)
+        weighted_sum / count_f64(total_shared)
     } else {
         0.0
     };
@@ -1431,14 +1441,14 @@ fn changepoints_weight_only_shared_strata() {
 
 fn baseline_scale(values: &[f64]) -> (f64, f64) {
     let prefix_len = values.len().min(10);
-    let prefix = &values[..prefix_len];
+    let prefix = values.get(..prefix_len).unwrap_or(values);
     let mean = mean_slice(prefix);
     let mut sum_sq = 0.0_f64;
     for &v in prefix {
         let d = v - mean;
         sum_sq += d * d;
     }
-    let var = if prefix_len > 1 { sum_sq / ((prefix_len - 1) as f64) } else { 0.0 };
+    let var = if prefix_len > 1 { sum_sq / count_f64(prefix_len - 1) } else { 0.0 };
     let std = no_std_sqrt(var.max(0.0));
     let floor = (mean.abs() * 0.02).max(1e-3);
     (mean, std.max(floor))
@@ -1476,16 +1486,16 @@ pub fn analyze_ab_table(
 
     let n = samples.len();
     let mut schedule = CompactString::new();
-    let mut a_vals = CompactVec::with_capacity(n);
-    let mut b_vals = CompactVec::with_capacity(n);
-    let mut diffs = CompactVec::with_capacity(n);
+    let mut a_vals = CompactVec::with_capacity(n.min(MAX_AB_PAIRS));
+    let mut b_vals = CompactVec::with_capacity(n.min(MAX_AB_PAIRS));
+    let mut diffs = CompactVec::with_capacity(n.min(MAX_AB_PAIRS));
     for (i, s) in samples.iter().enumerate() {
         if i > 0 {
             schedule.push(',');
         }
         crate::session::push_u64(
             &mut schedule,
-            u64::try_from(s.pair_index).expect("usize fits in u64 on supported targets"),
+            u64::try_from(s.pair_index).unwrap_or(u64::MAX),
         );
         schedule.push_str(if s.order_ab { ":AB" } else { ":BA" });
         let a = finite_or(s.a_wall_ms, 0.0);
@@ -1502,7 +1512,7 @@ pub fn analyze_ab_table(
     let (bf10, ci_lo, ci_hi) = if n == 0 {
         (1.0, 0.0, 0.0)
     } else {
-        let nf = n as f64;
+        let nf = count_f64(n);
         let mut sq = 0.0_f64;
         for &d in diffs.iter() {
             let delta = d - mean_shift;
@@ -1545,7 +1555,7 @@ pub fn analyze_ab_table(
     row.push(CellValue::Text(CompactString::from_str(req.rev_a.as_str())));
     row.push(CellValue::Text(CompactString::from_str(req.rev_b.as_str())));
     row.push(CellValue::Text(CompactString::from_str(req.cmd.as_str())));
-    row.push(CellValue::Int(n as i64));
+    row.push(CellValue::Int(i64::try_from(n).unwrap_or(i64::MAX)));
     row.push(CellValue::Text(schedule));
     row.push(CellValue::Float(round2(mean_a)));
     row.push(CellValue::Float(round2(mean_b)));
@@ -1599,7 +1609,10 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
             count += neg_rows - neg * pos;
         }
         if neg > 0 && pos > 0 {
-            let nan = 0.5 * (sorted[0] + sorted[sorted.len() - 1]);
+            let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+                return f64::NAN;
+            };
+            let nan = 0.5 * (first + last);
             if nan.total_cmp(&pivot) != Ordering::Greater {
                 count += neg * pos;
             }
@@ -1608,8 +1621,10 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
         // As the row increases, the last qualifying column can only move left.
         // Each probe visits at most n rows and decrements end at most n times.
         let mut end = sorted.len();
-        for i in first_non_neg_inf..sorted.len() {
-            while end > i && (0.5 * (sorted[i] + sorted[end - 1])).total_cmp(&pivot).is_gt() {
+        for (i, &left) in sorted.iter().enumerate().skip(first_non_neg_inf) {
+            while end > i && sorted.get(end - 1)
+                .is_some_and(|&right| (0.5 * (left + right)).total_cmp(&pivot).is_gt())
+            {
                 end -= 1;
             }
             if end <= i {
@@ -1649,6 +1664,13 @@ fn finite_or(v: f64, fallback: f64) -> f64 {
     if v.is_finite() { v } else { fallback }
 }
 
+fn count_f64(n: impl TryInto<u64>) -> f64 {
+    // Each half is exact. Round only the final sum, preserving large profile spans.
+    let [a, b, c, d, e, f, g, h] = n.try_into().unwrap_or(u64::MAX).to_le_bytes();
+    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+        + f64::from(u32::from_le_bytes([a, b, c, d]))
+}
+
 fn mean_slice(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
@@ -1657,41 +1679,27 @@ fn mean_slice(xs: &[f64]) -> f64 {
     for &x in xs {
         sum += x;
     }
-    sum / (xs.len() as f64)
+    sum / count_f64(xs.len())
 }
 
 #[inline]
 fn round2(v: f64) -> f64 {
-    if !v.is_finite() {
-        return v;
-    }
-    let scaled = v * 100.0;
-    if scaled.abs() > 1e15 {
-        return v;
-    }
-    let rounded = if scaled >= 0.0 {
-        (scaled + 0.5) as i64 as f64
-    } else {
-        (scaled - 0.5) as i64 as f64
-    };
-    rounded / 100.0
+    round_scaled(v, 100.0)
 }
 
 #[inline]
 fn round3(v: f64) -> f64 {
-    if !v.is_finite() {
+    round_scaled(v, 1000.0)
+}
+
+fn round_scaled(v: f64, scale: f64) -> f64 {
+    let scaled = v * scale;
+    if !scaled.is_finite() || scaled.abs() > 1e15 {
         return v;
     }
-    let scaled = v * 1000.0;
-    if scaled.abs() > 1e15 {
-        return v;
-    }
-    let rounded = if scaled >= 0.0 {
-        (scaled + 0.5) as i64 as f64
-    } else {
-        (scaled - 0.5) as i64 as f64
-    };
-    rounded / 1000.0
+    trunc_i64(if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 })
+        .and_then(|n| Int::from_i64(n).as_f64_exact())
+        .map_or(v, |rounded| rounded / scale)
 }
 
 /// Pure `#![no_std]` IEEE-754 square root via bit-level initial guess + 6 Newton-Raphson steps.
@@ -1712,7 +1720,7 @@ fn no_std_ln(x: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     let bits = x.to_bits();
-    let mut e = i32::try_from((bits >> 52) & 0x7ff).expect("11-bit exponent fits in i32") - 1023;
+    let mut e = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0x7ff) - 1023;
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     if m > core::f64::consts::SQRT_2 {
         m *= 0.5;
@@ -1728,7 +1736,7 @@ fn no_std_ln(x: f64) -> f64 {
         sum += term / k;
         k += 2.0;
     }
-    2.0 * sum + (e as f64) * LN_2
+    2.0 * sum + f64::from(e) * LN_2
 }
 
 /// Pure `#![no_std]` exponential via range reduction `x = k*ln(2) + r` + degree-14 Taylor series.
@@ -1738,15 +1746,16 @@ fn no_std_exp(x: f64) -> f64 {
     }
     let xc = x.clamp(-700.0, 700.0);
     let kf = xc / LN_2;
-    let k = if kf >= 0.0 { (kf + 0.5) as i32 } else { (kf - 0.5) as i32 };
-    let r = xc - (k as f64) * LN_2;
+    let rounded = trunc_i64(if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 }).unwrap_or(0);
+    let k = i32::try_from(rounded.clamp(-1022, 1023)).unwrap_or(0);
+    let r = xc - f64::from(k) * LN_2;
     let mut term = 1.0_f64;
     let mut sum = 1.0_f64;
     for i in 1..=14 {
-        term *= r / (i as f64);
+        term *= r / f64::from(i);
         sum += term;
     }
-    let pow2 = f64::from_bits(((k + 1023) as u64) << 52);
+    let pow2 = f64::from_bits(u64::try_from(k + 1023).unwrap_or(1023) << 52);
     sum * pow2
 }
 
@@ -1765,9 +1774,9 @@ fn ln_gamma(z: f64) -> f64 {
     ];
     let z = z.max(1e-9);
     let zm1 = z - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        x += c / (zm1 + i as f64);
+    let [mut x, rest @ ..] = COEFFS;
+    for (i, c) in (1..).zip(rest) {
+        x += c / (zm1 + f64::from(i));
     }
     let t = zm1 + 7.5;
     0.5 * no_std_ln(2.0 * PI) + (zm1 + 0.5) * no_std_ln(t) - t + no_std_ln(x)
@@ -1837,7 +1846,7 @@ fn map_i64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<i64> {
     match map.get(key)? {
         Value::Int(n) => n.as_i64(),
         Value::Float(f) => {
-            let n = *f as i64;
+            let n = trunc_i64(*f)?;
             (Int::from_i64(n).as_f64_exact() == Some(*f)).then_some(n)
         }
         Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)

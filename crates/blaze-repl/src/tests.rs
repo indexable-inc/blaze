@@ -2452,8 +2452,8 @@ fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
         for src in ["let a = 1;", "let b = 2;", "let a = 3;"] {
             let staged = stage_ok(&session, src);
             let runtime = staged.rendered.as_ref().unwrap().state_rt_rs.as_str();
-            assert_eq!(runtime.matches("::core::assert_eq!(*ty, ::core::any::TypeId::of::<T>())").count(), 2);
-            assert!(runtime.contains("::core::assert_eq!(self.slots[pos].2, ::core::any::TypeId::of::<T>())"));
+            assert!(runtime.contains("if ty != ::core::any::TypeId::of::<T>() || slot.layout_hash != layout_hash"));
+            assert_eq!(runtime.matches("check_slot::<T>(slot, *ty, layout_hash)").count(), 3);
             session.commit(staged).free();
         }
         let mut oversized = CompactString::new();

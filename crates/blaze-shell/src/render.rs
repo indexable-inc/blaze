@@ -48,6 +48,10 @@ pub struct FrameDraw<'a> {
 
 pub struct Renderer {
     dev: Dev,
+    resources: Option<Resources>,
+}
+
+struct Resources {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     sdf: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     glyph: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -64,17 +68,19 @@ fn pipeline(
     src: &str,
     vs: &str,
     fs: &str,
-) -> Retained<ProtocolObject<dyn MTLRenderPipelineState>> {
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
     let lib = dev
         .newLibraryWithSource_options_error(&NSString::from_str(src), None)
-        .unwrap_or_else(|e| panic!("MSL from blaze-ui does not compile: {e}"));
+        .map_err(|e| format!("MSL for {vs}/{fs} does not compile: {e}"))?;
     let f = |n: &str| {
         lib.newFunctionWithName(&NSString::from_str(n))
-            .unwrap_or_else(|| panic!("missing MSL shader function `{n}`"))
+            .ok_or_else(|| format!("missing MSL shader function `{n}`"))
     };
+    let vertex = f(vs)?;
+    let fragment = f(fs)?;
     let desc = MTLRenderPipelineDescriptor::new();
-    desc.setVertexFunction(Some(&f(vs)));
-    desc.setFragmentFunction(Some(&f(fs)));
+    desc.setVertexFunction(Some(&vertex));
+    desc.setFragmentFunction(Some(&fragment));
     // SAFETY: attachment 0 always exists on a newly created `MTLRenderPipelineDescriptor`.
     let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     att.setPixelFormat(PIXEL_FORMAT);
@@ -85,43 +91,45 @@ fn pipeline(
     att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     dev.newRenderPipelineStateWithDescriptor_error(&desc)
-        .unwrap_or_else(|e| panic!("Metal pipeline {vs}/{fs} failed: {e}"))
+        .map_err(|e| format!("Metal pipeline {vs}/{fs} failed: {e}"))
 }
 
-impl Renderer {
-    pub fn new(dev: Dev) -> Renderer {
+impl Resources {
+    fn new(dev: &Dev) -> Result<Self, String> {
         let mut sdf_src = String::new();
         let mut glyph_src = String::new();
         let mut sprite_src = String::new();
-        blaze_ui::shaders::emit_ui_sdf_msl(&mut sdf_src).expect("emit ui_sdf MSL");
-        blaze_ui::shaders::emit_ui_glyph_msl(&mut glyph_src).expect("emit ui_glyph MSL");
-        blaze_ui::shaders::emit_ui_sprite_msl(&mut sprite_src).expect("emit ui_sprite MSL");
-        let sdf = pipeline(&dev, &sdf_src, "ui_sdf_vs", "ui_sdf_fs");
-        let glyph = pipeline(&dev, &glyph_src, "ui_glyph_vs", "ui_glyph_fs");
-        let sprite = pipeline(&dev, &sprite_src, "ui_glyph_vs", "ui_glyph_fs");
-        let queue = dev.newCommandQueue().expect("Metal command queue");
-        let make_atlas = |format, size, message: &str| {
+        blaze_ui::shaders::emit_ui_sdf_msl(&mut sdf_src)
+            .map_err(|e| format!("emit ui_sdf MSL: {e:?}"))?;
+        blaze_ui::shaders::emit_ui_glyph_msl(&mut glyph_src)
+            .map_err(|e| format!("emit ui_glyph MSL: {e:?}"))?;
+        blaze_ui::shaders::emit_ui_sprite_msl(&mut sprite_src)
+            .map_err(|e| format!("emit ui_sprite MSL: {e:?}"))?;
+        let sdf = pipeline(dev, &sdf_src, "ui_sdf_vs", "ui_sdf_fs")?;
+        let glyph = pipeline(dev, &glyph_src, "ui_glyph_vs", "ui_glyph_fs")?;
+        let sprite = pipeline(dev, &sprite_src, "ui_glyph_vs", "ui_glyph_fs")?;
+        let queue = dev.newCommandQueue().ok_or("Metal command queue")?;
+        let make_atlas = |format, size, message: &'static str| {
             // SAFETY: each caller supplies a valid pixel format and square atlas size.
             let desc = unsafe {
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                     format, size, size, false,
                 )
             };
-            dev.newTextureWithDescriptor(&desc).expect(message)
+            dev.newTextureWithDescriptor(&desc).ok_or(message)
         };
-        let atlas = make_atlas(MTLPixelFormat::A8Unorm, ATLAS, "Metal glyph atlas texture");
-        let icon_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, ICON_ATLAS_SIZE, "Metal icon atlas texture");
-        let image_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, IMAGE_ATLAS_SIZE, "Metal image atlas texture");
+        let atlas = make_atlas(MTLPixelFormat::A8Unorm, ATLAS, "Metal glyph atlas texture")?;
+        let icon_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, ICON_ATLAS_SIZE, "Metal icon atlas texture")?;
+        let image_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, IMAGE_ATLAS_SIZE, "Metal image atlas texture")?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Nearest);
         sd.setMagFilter(MTLSamplerMinMagFilter::Nearest);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("Metal sampler");
+        let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or("Metal sampler")?;
         let lsd = MTLSamplerDescriptor::new();
         lsd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         lsd.setMagFilter(MTLSamplerMinMagFilter::Linear);
-        let linear_sampler = dev.newSamplerStateWithDescriptor(&lsd).expect("Metal linear sampler");
-        Renderer {
-            dev,
+        let linear_sampler = dev.newSamplerStateWithDescriptor(&lsd).ok_or("Metal linear sampler")?;
+        Ok(Self {
             queue,
             sdf,
             glyph,
@@ -131,7 +139,22 @@ impl Renderer {
             image_atlas,
             sampler,
             linear_sampler,
-        }
+        })
+    }
+}
+
+impl Renderer {
+    pub fn new(dev: Dev) -> Renderer {
+        // Keep the device usable even when Metal cannot initialize the full pass.
+        let resources = match Resources::new(&dev) {
+            Ok(resources) => Some(resources),
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: renderer unavailable: {error}");
+                None
+            }
+        };
+        Renderer { dev, resources }
     }
 
     pub fn device(&self) -> &Dev {
@@ -139,15 +162,18 @@ impl Renderer {
     }
 
     pub fn upload(&self, slot: Slot, bytes: &[u8]) {
-        Self::upload_region(&self.atlas, [slot.x, slot.y, slot.w, slot.h], bytes, 1);
+        let Some(resources) = &self.resources else { return };
+        Self::upload_region(&resources.atlas, [slot.x, slot.y, slot.w, slot.h], bytes, 1);
     }
 
     pub fn upload_icon(&self, slot: IconSlot, rgba_bytes: &[u8]) {
-        Self::upload_region(&self.icon_atlas, [slot.x, slot.y, slot.w, slot.h], rgba_bytes, 4);
+        let Some(resources) = &self.resources else { return };
+        Self::upload_region(&resources.icon_atlas, [slot.x, slot.y, slot.w, slot.h], rgba_bytes, 4);
     }
 
     pub fn upload_image(&self, slot: ImageSlot, rgba_bytes: &[u8]) {
-        Self::upload_region(&self.image_atlas, [slot.x, slot.y, slot.w, slot.h], rgba_bytes, 4);
+        let Some(resources) = &self.resources else { return };
+        Self::upload_region(&resources.image_atlas, [slot.x, slot.y, slot.w, slot.h], rgba_bytes, 4);
     }
 
     fn upload_region(
@@ -204,6 +230,7 @@ impl Renderer {
         frame: &FrameDraw<'_>,
     ) -> Result<(), RenderError> {
         use core::mem::size_of_val;
+        let resources = self.resources.as_ref().ok_or(RenderError::RenderEncoder)?;
         let mut remaining = MAX_FRAME_BYTES;
         for bytes in [
             size_of_val(frame.clips),
@@ -223,7 +250,7 @@ impl Renderer {
             rect: [-1.0e6, -1.0e6, 1.0e6, 1.0e6],
             params: [0.0; 4],
         }];
-        let clips = if frame.clips.is_empty() { &fallback_clip[..] } else { frame.clips };
+        let clips = if frame.clips.is_empty() { fallback_clip.as_slice() } else { frame.clips };
         let clip_count = u32::try_from(clips.len()).map_err(|_| RenderError::RenderEncoder)?;
         let (Some(vpb), Some(clipb), Some(frag_sizes)) = (
             self.buffer(&[frame.vp]),
@@ -267,11 +294,11 @@ impl Renderer {
             Ok(())
         };
 
-        let draw_rects = |rects: &[RectInst]| draw_layer(&self.sdf, self.buffer(rects), rects.len(), None);
+        let draw_rects = |rects: &[RectInst]| draw_layer(&resources.sdf, self.buffer(rects), rects.len(), None);
         let draw_content = |icons: &[GlyphInst], images: &[GlyphInst], glyphs: &[GlyphInst]| {
-            draw_layer(&self.sprite, self.buffer(icons), icons.len(), Some((&self.icon_atlas, &self.linear_sampler)))?;
-            draw_layer(&self.sprite, self.buffer(images), images.len(), Some((&self.image_atlas, &self.linear_sampler)))?;
-            draw_layer(&self.glyph, self.buffer(glyphs), glyphs.len(), Some((&self.atlas, &self.sampler)))
+            draw_layer(&resources.sprite, self.buffer(icons), icons.len(), Some((&resources.icon_atlas, &resources.linear_sampler)))?;
+            draw_layer(&resources.sprite, self.buffer(images), images.len(), Some((&resources.image_atlas, &resources.linear_sampler)))?;
+            draw_layer(&resources.glyph, self.buffer(glyphs), glyphs.len(), Some((&resources.atlas, &resources.sampler)))
         };
         draw_rects(frame.rects)?;
         draw_content(frame.icons, frame.images, frame.glyphs)?;
@@ -285,6 +312,7 @@ impl Renderer {
         // `MTLCommandBuffer`, and render encoder on every frame so callers outside an AppKit
         // runloop pool never accumulate drawables or exhaust macOS's 65,535 shared-event table.
         autoreleasepool(|_| {
+            let Some(resources) = &self.resources else { return };
             let Some(drawable) = layer.nextDrawable() else {
                 return;
             };
@@ -298,7 +326,7 @@ impl Renderer {
             // the margin around the content card) stays transparent so the blur behind shows. The
             // blend writes premultiplied alpha, which CoreAnimation composites as-is.
             att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-            let Some(cb) = self.queue.commandBuffer() else {
+            let Some(cb) = resources.queue.commandBuffer() else {
                 return;
             };
             let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
@@ -330,6 +358,7 @@ impl Renderer {
         // Drain autoreleased descriptor, command buffer, and render encoder even when called
         // from headless threads or loops without an outer AppKit autorelease pool.
         autoreleasepool(|_| {
+            let resources = self.resources.as_ref().ok_or(RenderError::RenderEncoder)?;
             let w = width_px.max(1);
             let h = height_px.max(1);
             let target_error = RenderError::OffscreenTarget { width: w, height: h };
@@ -364,14 +393,15 @@ impl Renderer {
             att.setTexture(Some(&tex));
             att.setLoadAction(MTLLoadAction::Clear);
             att.setStoreAction(MTLStoreAction::Store);
+            let [red, green, blue] = frame.clear;
             att.setClearColor(MTLClearColor {
-                red: f64::from(frame.clear[0]),
-                green: f64::from(frame.clear[1]),
-                blue: f64::from(frame.clear[2]),
+                red: f64::from(red),
+                green: f64::from(green),
+                blue: f64::from(blue),
                 alpha: 1.0,
             });
 
-            let cb = self
+            let cb = resources
                 .queue
                 .commandBuffer()
                 .ok_or(RenderError::CommandBuffer)?;
@@ -402,8 +432,9 @@ impl Renderer {
 
             // Convert BGRA8 -> RGBA8.
             for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-                pixel[3] = 0xff;
+                let [blue, _, red, alpha] = pixel else { return Err(target_error) };
+                core::mem::swap(blue, red);
+                *alpha = 0xff;
             }
 
             encode_png_rgba(
@@ -470,18 +501,15 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
         .map_err(|_| error)?;
     zlib.push(0x78); // CMF: deflate, 32K window
     zlib.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let remaining = raw.len() - offset;
-        let chunk_len = remaining.min(65_535);
-        let is_final = offset + chunk_len >= raw.len();
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(chunk) = chunks.next() {
+        let is_final = chunks.peek().is_none();
         zlib.push(if is_final { 0x01 } else { 0x00 });
-        let len_u16 = u16::try_from(chunk_len).map_err(|_| error)?;
+        let len_u16 = u16::try_from(chunk.len()).map_err(|_| error)?;
         let nlen_u16 = !len_u16;
         zlib.extend_from_slice(&len_u16.to_le_bytes());
         zlib.extend_from_slice(&nlen_u16.to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
+        zlib.extend_from_slice(chunk);
     }
     let adler = adler32(&raw);
     zlib.extend_from_slice(&adler.to_be_bytes());
@@ -492,14 +520,10 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
         .map_err(|_| error)?;
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // color type RGBA
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
+    let [w0, w1, w2, w3] = width.to_be_bytes();
+    let [h0, h1, h2, h3] = height.to_be_bytes();
+    // Width, height, 8-bit RGBA, standard compression and filter, no interlace.
+    let ihdr = [w0, w1, w2, w3, h0, h1, h2, h3, 8, 6, 0, 0, 0];
     write_png_chunk(&mut out, b"IHDR", &ihdr).map_err(|_| error)?;
     write_png_chunk(&mut out, b"IDAT", &zlib).map_err(|_| error)?;
     write_png_chunk(&mut out, b"IEND", &[]).map_err(|_| error)?;

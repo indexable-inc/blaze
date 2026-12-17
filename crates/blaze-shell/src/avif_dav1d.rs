@@ -147,6 +147,12 @@ mod imp {
         pub delay_ms: u32,
     }
 
+    impl AvifSample {
+        pub(super) fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
+            bytes.get(self.offset..self.offset.checked_add(self.size)?)
+        }
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct AvifSequence {
         pub width: u32,
@@ -158,17 +164,17 @@ mod imp {
 
     #[inline]
     fn be_u16(b: &[u8], o: usize) -> Option<u16> {
-        Some(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?))
+        Some(u16::from_be_bytes(b.get(o..o.checked_add(2)?)?.try_into().ok()?))
     }
 
     #[inline]
     fn be_u32(b: &[u8], o: usize) -> Option<u32> {
-        Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?))
+        Some(u32::from_be_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
     }
 
     #[inline]
     fn be_u64(b: &[u8], o: usize) -> Option<u64> {
-        Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?))
+        Some(u64::from_be_bytes(b.get(o..o.checked_add(8)?)?.try_into().ok()?))
     }
 
     // Walk sibling boxes lazily. A file full of empty boxes needs no side table.
@@ -278,8 +284,8 @@ mod imp {
             if stsz_s + 12 > stsz_e {
                 continue;
             }
-            let fixed_sz = be_u32(data, stsz_s + 4)? as usize;
-            let count = be_u32(data, stsz_s + 8)? as usize;
+            let fixed_sz = usize::try_from(be_u32(data, stsz_s + 4)?).ok()?;
+            let count = usize::try_from(be_u32(data, stsz_s + 8)?).ok()?;
             if count > 20_000 {
                 return None;
             }
@@ -294,22 +300,22 @@ mod imp {
                     return None;
                 }
                 for i in 0..count {
-                    sizes.push(be_u32(data, stsz_s + 12 + i * 4)? as usize);
+                    sizes.push(usize::try_from(be_u32(data, stsz_s + 12 + i * 4)?).ok()?);
                 }
             }
 
             // 4. `stco` or `co64`: chunk file offsets.
             let mut chunk_offsets: Vec<usize> = Vec::new();
             if let Some((stco_s, stco_e)) = find_box(data, stbl_s, stbl_e, b"stco") {
-                let n = be_u32(data, stco_s + 4)? as usize;
+                let n = usize::try_from(be_u32(data, stco_s + 4)?).ok()?;
                 for i in 0..n.min(count) {
                     if stco_s + 8 + i * 4 + 4 > stco_e {
                         break;
                     }
-                    chunk_offsets.push(be_u32(data, stco_s + 8 + i * 4)? as usize);
+                    chunk_offsets.push(usize::try_from(be_u32(data, stco_s + 8 + i * 4)?).ok()?);
                 }
             } else if let Some((co64_s, co64_e)) = find_box(data, stbl_s, stbl_e, b"co64") {
-                let n = be_u32(data, co64_s + 4)? as usize;
+                let n = usize::try_from(be_u32(data, co64_s + 4)?).ok()?;
                 for i in 0..n.min(count) {
                     if co64_s + 8 + i * 8 + 8 > co64_e {
                         break;
@@ -324,14 +330,14 @@ mod imp {
             // 5. `stsc`: sample-to-chunk runs `(first_chunk_1based, samples_per_chunk)`.
             let mut stsc_runs: Vec<(usize, usize)> = Vec::new();
             if let Some((stsc_s, stsc_e)) = find_box(data, stbl_s, stbl_e, b"stsc") {
-                let n = be_u32(data, stsc_s + 4).unwrap_or(0) as usize;
+                let n = usize::try_from(be_u32(data, stsc_s + 4).unwrap_or(0)).ok()?;
                 for i in 0..n.min(count) {
                     let o = stsc_s + 8 + i * 12;
                     if o + 12 > stsc_e {
                         break;
                     }
-                    let first_chunk = be_u32(data, o)? as usize;
-                    let spc = be_u32(data, o + 4)? as usize;
+                    let first_chunk = usize::try_from(be_u32(data, o)?).ok()?;
+                    let spc = usize::try_from(be_u32(data, o + 4)?).ok()?;
                     if first_chunk >= 1 && spc >= 1 {
                         if stsc_runs.last().is_some_and(|&(last, _)| first_chunk <= last) {
                             return None;
@@ -347,17 +353,16 @@ mod imp {
             // 6. `stts`: decoding time-to-sample -> per-frame delay in ms.
             let mut delays_ms = Vec::with_capacity(count);
             if let Some((stts_s, stts_e)) = find_box(data, stbl_s, stbl_e, b"stts") {
-                let n = be_u32(data, stts_s + 4).unwrap_or(0) as usize;
+                let n = usize::try_from(be_u32(data, stts_s + 4).unwrap_or(0)).ok()?;
                 for i in 0..n.min(count) {
                     let o = stts_s + 8 + i * 8;
                     if o + 8 > stts_e {
                         break;
                     }
-                    let run_cnt = be_u32(data, o)? as usize;
-                    let delta = be_u32(data, o + 4)? as u64;
-                    let ms = ((delta.saturating_mul(1000) + u64::from(timescale) / 2)
-                        / u64::from(timescale))
-                    .clamp(8, 5000) as u32;
+                    let run_cnt = usize::try_from(be_u32(data, o)?).ok()?;
+                    let delta = u64::from(be_u32(data, o + 4)?);
+                    let ms = (delta * 1000 + u64::from(timescale) / 2) / u64::from(timescale);
+                    let ms = u32::try_from(ms.clamp(8, 5000)).ok()?;
                     let take = run_cnt.min(count.saturating_sub(delays_ms.len()));
                     delays_ms.resize(delays_ms.len() + take, ms);
                 }
@@ -378,14 +383,14 @@ mod imp {
                     if sample_idx >= count {
                         break;
                     }
-                    let sz = sizes[sample_idx];
+                    let sz = *sizes.get(sample_idx)?;
                     if sz == 0 || cur_off.checked_add(sz)? > data.len() {
                         return None;
                     }
                     samples.push(AvifSample {
                         offset: cur_off,
                         size: sz,
-                        delay_ms: delays_ms[sample_idx],
+                        delay_ms: *delays_ms.get(sample_idx)?,
                     });
                     cur_off += sz;
                     sample_idx += 1;
@@ -523,9 +528,9 @@ mod imp {
             return false;
         };
         let pitch = stride.unsigned_abs();
-        pitch >= row && pitch.checked_mul(rows - 1)
+        rows > 0 && pitch >= row && pitch.checked_mul(rows - 1)
             .and_then(|offset| offset.checked_add(row))
-            .is_some_and(|span| span <= isize::MAX as usize)
+            .is_some_and(|span| isize::try_from(span).is_ok())
     }
 
     /// Fast fixed-point BT.709 / BT.601 YUV (`I444`/`I422`/`I420`/`I400`, 8/10/12-bit) -> RGBA8
@@ -555,11 +560,12 @@ mod imp {
         {
             return false;
         }
-        let w = pic.width as usize;
-        let h = pic.height as usize;
+        let (Ok(w), Ok(h)) = (usize::try_from(pic.width), usize::try_from(pic.height)) else {
+            return false;
+        };
         let high_bit = bpc > 8;
         let bytes = if high_bit { 2 } else { 1 };
-        let shift = (bpc - 8) as u32;
+        let shift = bpc - 8;
         let ss_x = usize::from(layout == 1 || layout == 2);
         let ss_y = usize::from(layout == 1);
         let mono = layout == 0;
@@ -578,67 +584,61 @@ mod imp {
             (false, false) => (1192, 1634, -400, -833, 2066, 16),
         };
 
-        for (dy, &sy_raw) in y_map.iter().take(dst_h).enumerate() {
-            let sy = sy_raw.min(h - 1);
+        let channel = |v: i32| u8::try_from(v.max(0)).unwrap_or(u8::MAX);
+        let write_pixel = |out: &mut [u8], yv: i32, uv: i32, vv: i32| {
+            let y_scaled = (yv - y_off) * cy;
+            let du = uv - 128;
+            let dv = vv - 128;
+            let r = channel((y_scaled + c_rv * dv + 512) >> 10);
+            let g = channel((y_scaled + c_gu * du + c_gv * dv + 512) >> 10);
+            let b = channel((y_scaled + c_bu * du + 512) >> 10);
+            // The caller passes exactly one four-byte chunk.
+            out.copy_from_slice(&[r, g, b, 255]);
+        };
+        // The destination length check above bounds the nonzero row size.
+        let rows = dst_rgba.chunks_exact_mut(dst_w * 4);
+        for (&sy_raw, row_out) in y_map.iter().take(dst_h).zip(rows) {
+            let Ok(sy) = isize::try_from(sy_raw.min(h - 1)) else {
+                return false;
+            };
             let cy_row = sy >> ss_y;
-            let row_out = &mut dst_rgba[dy * dst_w * 4..(dy + 1) * dst_w * 4];
             // SAFETY: dav1d owns the live planes. valid_plane bounds all signed
             // row offsets and sample widths, including odd subsampled dimensions.
             // The clamped coordinates stay inside those rows. Mono skips chroma.
             unsafe {
-                let y_row = y_ptr.offset(sy as isize * y_stride);
-                let u_row = if mono { core::ptr::null() } else { u_ptr.offset(cy_row as isize * uv_stride) };
-                let v_row = if mono { core::ptr::null() } else { v_ptr.offset(cy_row as isize * uv_stride) };
+                let y_row = y_ptr.offset(sy * y_stride);
+                let u_row = if mono { core::ptr::null() } else { u_ptr.offset(cy_row * uv_stride) };
+                let v_row = if mono { core::ptr::null() } else { v_ptr.offset(cy_row * uv_stride) };
 
                 if high_bit {
                     let y16 = y_row.cast::<u16>();
                     let u16p = u_row.cast::<u16>();
                     let v16p = v_row.cast::<u16>();
-                    for (dx, &sx_raw) in x_map.iter().take(dst_w).enumerate() {
+                    for (out, &sx_raw) in row_out.chunks_exact_mut(4).zip(x_map) {
                         let sx = sx_raw.min(w - 1);
-                        let yv = (y16.add(sx).read_unaligned() >> shift) as i32;
+                        let yv = i32::from(y16.add(sx).read_unaligned() >> shift);
                         let (uv, vv) = if mono {
                             (128, 128)
                         } else {
                             let cx = sx >> ss_x;
                             (
-                                (u16p.add(cx).read_unaligned() >> shift) as i32,
-                                (v16p.add(cx).read_unaligned() >> shift) as i32,
+                                i32::from(u16p.add(cx).read_unaligned() >> shift),
+                                i32::from(v16p.add(cx).read_unaligned() >> shift),
                             )
                         };
-                        let y_scaled = (yv - y_off) * cy;
-                        let du = uv - 128;
-                        let dv = vv - 128;
-                        let r = ((y_scaled + c_rv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let g = ((y_scaled + c_gu * du + c_gv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let b = ((y_scaled + c_bu * du + 512) >> 10).clamp(0, 255) as u8;
-                        let o = dx * 4;
-                        row_out[o] = r;
-                        row_out[o + 1] = g;
-                        row_out[o + 2] = b;
-                        row_out[o + 3] = 255;
+                        write_pixel(out, yv, uv, vv);
                     }
                 } else {
-                    for (dx, &sx_raw) in x_map.iter().take(dst_w).enumerate() {
+                    for (out, &sx_raw) in row_out.chunks_exact_mut(4).zip(x_map) {
                         let sx = sx_raw.min(w - 1);
-                        let yv = *y_row.add(sx) as i32;
+                        let yv = i32::from(*y_row.add(sx));
                         let (uv, vv) = if mono {
                             (128, 128)
                         } else {
                             let cx = sx >> ss_x;
-                            (*u_row.add(cx) as i32, *v_row.add(cx) as i32)
+                            (i32::from(*u_row.add(cx)), i32::from(*v_row.add(cx)))
                         };
-                        let y_scaled = (yv - y_off) * cy;
-                        let du = uv - 128;
-                        let dv = vv - 128;
-                        let r = ((y_scaled + c_rv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let g = ((y_scaled + c_gu * du + c_gv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let b = ((y_scaled + c_bu * du + 512) >> 10).clamp(0, 255) as u8;
-                        let o = dx * 4;
-                        row_out[o] = r;
-                        row_out[o + 1] = g;
-                        row_out[o + 2] = b;
-                        row_out[o + 3] = 255;
+                        write_pixel(out, yv, uv, vv);
                     }
                 }
             }
@@ -693,21 +693,23 @@ mod imp {
             if frame_bytes > 16 * 1024 * 1024 {
                 return None;
             }
+            let src_w = usize::try_from(seq.width).ok()?;
+            let src_h = usize::try_from(seq.height).ok()?;
             let s0 = *seq.samples.first()?;
             for sample in &seq.samples {
-                bytes.get(sample.offset..sample.offset.checked_add(sample.size)?)?;
+                sample.payload(&bytes)?;
             }
             let mut dec = Dav1dDecoder::new(4)?;
             let x_map: Vec<usize> = (0..dst_w)
-                .map(|x| (x * seq.width as usize) / dst_w.max(1))
+                .map(|x| (x * src_w) / dst_w.max(1))
                 .collect();
             let y_map: Vec<usize> = (0..dst_h)
-                .map(|y| (y * seq.height as usize) / dst_h.max(1))
+                .map(|y| (y * src_h) / dst_h.max(1))
                 .collect();
 
             let mut first = vec![0u8; frame_bytes];
             if !dec.decode_into_rgba(
-                &bytes[s0.offset..s0.offset + s0.size],
+                s0.payload(&bytes)?,
                 dst_w,
                 dst_h,
                 &x_map,
@@ -790,9 +792,14 @@ mod imp {
                             break;
                         }
 
-                        let sample = seq.samples[idx];
+                        let Some(sample) = seq.samples.get(idx) else {
+                            break;
+                        };
+                        let Some(payload) = sample.payload(&bytes) else {
+                            break;
+                        };
                         let ok = dec.decode_into_rgba(
-                            &bytes[sample.offset..sample.offset + sample.size],
+                            payload,
                             dst_w,
                             dst_h,
                             &x_map,
@@ -877,7 +884,7 @@ mod tests {
         // Rule 45: verify macOS WebCore's private dav1d API 7.0.0 symbols are present.
         assert!(load_dav1d().is_some(), "macOS WebCore dav1d API 7.x must be loadable");
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("workspace root");
         let avif = root.join("docs/demo.avif");
         if !avif.is_file() {
             return;
@@ -888,20 +895,23 @@ mod tests {
         assert_eq!(seq.height, 1440);
         assert!(seq.samples.len() >= 800, "expected full Game of Life sequence, got {}", seq.samples.len());
         // Verify exact 60fps stts timing (~17ms/frame).
-        assert!(seq.samples[0].delay_ms <= 20, "expected ~17ms 60fps delay, got {}ms", seq.samples[0].delay_ms);
+        let delay = seq.samples.first().expect("first AVIF sample").delay_ms;
+        assert!(delay <= 20, "expected ~17ms 60fps delay, got {delay}ms");
 
         let mut dec = Dav1dDecoder::new(4).expect("dav1d_open");
         let dst_w = 1280usize;
         let dst_h = 720usize;
-        let x_map: Vec<usize> = (0..dst_w).map(|x| (x * seq.width as usize) / dst_w).collect();
-        let y_map: Vec<usize> = (0..dst_h).map(|y| (y * seq.height as usize) / dst_h).collect();
+        let width = usize::try_from(seq.width).expect("source width");
+        let height = usize::try_from(seq.height).expect("source height");
+        let x_map: Vec<usize> = (0..dst_w).map(|x| (x * width) / dst_w).collect();
+        let y_map: Vec<usize> = (0..dst_h).map(|y| (y * height) / dst_h).collect();
         let mut rgba = vec![0u8; dst_w * dst_h * 4];
 
-        let n = 60usize.min(seq.samples.len());
+        let n = 60u16;
         let t0 = Instant::now();
-        for s in &seq.samples[..n] {
+        for s in seq.samples.iter().take(usize::from(n)) {
             let ok = dec.decode_into_rgba(
-                &bytes[s.offset..s.offset + s.size],
+                s.payload(&bytes).expect("AVIF sample within file"),
                 dst_w,
                 dst_h,
                 &x_map,
@@ -912,9 +922,9 @@ mod tests {
             );
             assert!(ok, "dav1d frame decode failed");
         }
-        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
         // Verify non-blank pixels decoded.
-        assert!(rgba.chunks_exact(4).any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
+        assert!(rgba.chunks_exact(4).any(|px| px.iter().take(3).any(|&channel| channel > 20)));
         // Even in debug mode this should beat ImageIO's 141ms/frame by an order of magnitude.
         assert!(ms_per_frame < 40.0, "expected fast dav1d decode+convert, got {ms_per_frame:.2} ms/frame");
     }

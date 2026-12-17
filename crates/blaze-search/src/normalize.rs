@@ -556,7 +556,7 @@ fn fold_char_into(raw: char, mut push: impl FnMut(char)) {
 /// Folds `input` into a normalized lowercase, diacritic-free, Katakana->Hiragana,
 /// Traditional->Simplified Hanzi UTF-8 string in `alloc`.
 pub fn fold_text_in<A: Allocator>(input: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(input.len(), alloc);
+    let mut out = String::with_capacity_in(input.len().min(4096), alloc);
     for ch in input.chars() {
         fold_char_into(ch, |c| out.push(c));
     }
@@ -967,8 +967,12 @@ where
                     if let Some((run_kind, start)) = active_cjk {
                         emit_cjk_run(run_kind, start, &cjk_buf, &mut emit);
                     }
-                    cjk_buf[0] = cjk_buf[MAX_CJK_RUN_CHARS - 1];
-                    cjk_len = 1;
+                    if let Some((last, prefix)) = cjk_buf.split_last_mut() {
+                        if let Some(first) = prefix.first_mut() {
+                            *first = *last;
+                            cjk_len = 1;
+                        }
+                    }
                 }
                 if let Some(slot) = cjk_buf.get_mut(cjk_len) {
                     *slot = (folded, off, ch_end);

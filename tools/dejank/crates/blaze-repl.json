@@ -145,6 +145,7 @@
     "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain.",
     "H217 static review tightened session framing and source validation. No targeted Stage-0 constructs or process and FD handling were found in this sans-IO crate.",
     "H244 static review found no signature mismatches in allocator, data, JSON, TAB, API, BLAKE3 or hex calls. The Stage-0 sweep replaced three is_none_or calls in pipeline budget checks.",
-    "H267 reviewed staging, rollback, snapshots, output order and Stage-0 calls. Delimiter errors now precede dispatch and restore, and tied bottleneck rows have a total ordering."
+    "H267 reviewed staging, rollback, snapshots, output order and Stage-0 calls. Delimiter errors now precede dispatch and restore, and tied bottleneck rows have a total ordering.",
+    "H302 static sweep replaced panic paths, unchecked indexing and narrowing casts with checked access and conversions, capped initial reservations, and reviewed recursion limits, deterministic ordering and Stage-0 compatibility."
   ]
 }

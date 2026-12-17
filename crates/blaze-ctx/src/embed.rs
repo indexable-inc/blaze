@@ -5,13 +5,14 @@
 
 use core::fmt;
 
-use blaze_data::{Int, Map, Value};
+use blaze_data::{Map, ToValue, Value};
 use blaze_own::{ABTreeMap, Alloc, Vec as DataVec};
 use blaze_tool_rt::guarded::Scratch;
 
 use crate::Text;
 use crate::format::DataFields;
 use crate::math::sqrt_f64;
+use crate::tree::MAX_CACHE_RESERVE;
 
 /// Errors returned by [`EmbeddingStore`] operations and cosine scoring.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,7 +112,7 @@ impl<'a> EmbeddingStore<'a> {
     pub fn insert(&mut self, node_id: &str, vec: &[f32]) -> Result<(), EmbedError> {
         self.validate_query(vec)?;
         with alloc = self.alloc {
-            let mut owned = Scratch::with_capacity(vec.len());
+            let mut owned = Scratch::with_capacity(vec.len().min(MAX_CACHE_RESERVE));
             owned.extend_from_slice(vec);
             self.vectors.insert(Text::from_str(node_id), owned);
         }
@@ -153,10 +154,11 @@ impl<'a> EmbeddingStore<'a> {
     /// Serializes this store to a [`blaze_data::Value`] (little-endian `f32` byte blobs for compactness).
     pub fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
         let mut root = Map::with_capacity_in(2, alloc);
-        root.field("dim", Value::Int(Int::from_u64(self.dim as u64)), alloc);
-        let mut vecs = Map::with_capacity_in(self.vectors.len(), alloc);
+        root.field("dim", self.dim.to_value(alloc), alloc);
+        let mut vecs = Map::with_capacity_in(self.vectors.len().min(MAX_CACHE_RESERVE), alloc);
         for (k, v) in self.vectors.iter() {
-            let mut bytes = DataVec::with_capacity_in(core::mem::size_of_val(v.as_slice()), alloc);
+            let byte_len = core::mem::size_of_val(v.as_slice());
+            let mut bytes = DataVec::with_capacity_in(byte_len.min(MAX_CACHE_RESERVE), alloc);
             for &f in v.as_slice() {
                 bytes.extend_from_slice(&f.to_le_bytes());
             }
@@ -195,9 +197,10 @@ impl<'a> EmbeddingStore<'a> {
                 return Err(EmbedError::DimensionMismatch { expected: dim, found });
             }
             with alloc = alloc {
-                let mut floats = Scratch::with_capacity(found.min(crate::tree::MAX_CACHE_RESERVE));
+                let mut floats = Scratch::with_capacity(found.min(MAX_CACHE_RESERVE));
                 for (index, chunk) in raw.as_slice().chunks_exact(4).enumerate() {
-                    let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let bytes = <[u8; 4]>::try_from(chunk).map_err(|_| EmbedError::MalformedCache)?;
+                    let value = f32::from_le_bytes(bytes);
                     if !value.is_finite() {
                         return Err(EmbedError::NonFiniteValue { index });
                     }
@@ -223,7 +226,7 @@ impl<'a> EmbeddingStore<'a> {
         let mut out = EmbeddingStore::with_dim_in(self.dim, alloc);
         with alloc = alloc {
             for (k, v) in self.vectors.iter().filter(|(k, _)| keep(k.as_str())) {
-                let mut owned = Scratch::with_capacity(v.len());
+                let mut owned = Scratch::with_capacity(v.len().min(MAX_CACHE_RESERVE));
                 owned.extend_from_slice(v.as_slice());
                 out.vectors.insert(Text::from_str(k.as_str()), owned);
             }

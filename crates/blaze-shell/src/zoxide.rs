@@ -24,18 +24,21 @@ pub struct FrecencyEntry {
 impl FrecencyEntry {
     /// Zoxide-style recency-weighted frecency score at `now_ns`.
     pub fn frecency(&self, now_ns: i64) -> f64 {
-        let age_ns = now_ns.saturating_sub(self.last_ns).max(0) as f64;
-        let age_hours = age_ns / 3_600_000_000_000.0;
-        let recency = if age_hours < 1.0 {
+        let age_hours = now_ns.saturating_sub(self.last_ns).max(0) / 3_600_000_000_000;
+        let recency = if age_hours < 1 {
             4.0
-        } else if age_hours < 24.0 {
+        } else if age_hours < 24 {
             2.0
-        } else if age_hours < 168.0 {
+        } else if age_hours < 168 {
             0.5
         } else {
             0.25
         };
-        (self.visits.max(1) as f64) * recency
+        // Preserve the full counter range. Only the final sum needs rounding.
+        let [a, b, c, d, e, f, g, h] = self.visits.max(1).to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) * recency
     }
 }
 
@@ -222,7 +225,7 @@ impl FrecencyStore {
                 let mut cursor = 0usize;
                 let mut all_ok = true;
                 for (ti, tok) in tokens.iter().enumerate() {
-                    if let Some(pos) = hay_full[cursor..].find(tok.as_str()) {
+                    if let Some(pos) = hay_full.get(cursor..).and_then(|tail| tail.find(tok.as_str())) {
                         cursor += pos + tok.len();
                         if ti + 1 == tokens.len() {
                             if leaf == tok.as_str() {
@@ -280,67 +283,42 @@ impl FrecencyStore {
 /// Decode zoxide's native bincode v3 database (`db.zo`) directly with zero subprocesses:
 /// `[u32 version == 3][u64 count]([u64 path_len][utf8 path][f64 rank][i64 last_accessed_secs])*`.
 pub fn parse_zoxide_db_v3(bytes: &[u8], host: &str) -> Vec<FrecencyEntry> {
+    use std::io::Read;
+
     let mut out = Vec::new();
-    if bytes.len() < 12 || host.is_empty() {
+    let mut input = bytes;
+    let mut version = [0; 4];
+    let mut word = [0; 8];
+    if host.is_empty()
+        || input.read_exact(&mut version).is_err()
+        || u32::from_le_bytes(version) != 3
+        || input.read_exact(&mut word).is_err()
+    {
         return out;
     }
-    let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    if version != 3 {
-        return out;
-    }
-    let count = u64::from_le_bytes([
-        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-    ])
-    .min(20_000);
-    let mut pos = 12usize;
+    let count = u64::from_le_bytes(word).min(20_000);
     for _ in 0..count {
-        if bytes.len().saturating_sub(pos) < 8 {
+        if input.read_exact(&mut word).is_err() {
             break;
         }
-        let len = u64::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        let Ok(len) = usize::try_from(len) else { break };
-        pos += 8;
-        if len > 4096 || bytes.len().saturating_sub(pos) < len + 16 {
+        let Ok(len) = usize::try_from(u64::from_le_bytes(word)) else { break };
+        if len > 4096 {
             break;
         }
-        let path_bytes = &bytes[pos..pos + len];
-        pos += len;
-        let rank = f64::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        pos += 8;
-        let last_secs = i64::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        pos += 8;
+        let Some(path_bytes) = input.get(..len) else { break };
+        let Some(tail) = input.get(len..) else { break };
+        input = tail;
+        let mut rank_bytes = [0; 8];
+        if input.read_exact(&mut rank_bytes).is_err() || input.read_exact(&mut word).is_err() {
+            break;
+        }
+        let rank = f64::from_le_bytes(rank_bytes);
+        let last_secs = i64::from_le_bytes(word);
         if let Ok(path_str) = core::str::from_utf8(path_bytes) {
             let clean = normalize_dir(path_str);
             if !clean.is_empty() {
                 let visits = if rank.is_finite() && rank > 0.0 {
-                    rank.ceil().min(1_000_000.0) as u64
+                    u64::try_from(crate::pixel_count(rank.ceil().min(1_000_000.0))).unwrap_or(1_000_000)
                 } else {
                     1
                 };
@@ -411,7 +389,7 @@ pub fn detect_local_hostname() -> String {
             .nodename
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c.to_ne_bytes()[0])
+            .map(|&c| u8::from_ne_bytes(c.to_ne_bytes()))
             .collect();
         #[cfg(target_os = "linux")]
         let bytes: Vec<u8> = uts

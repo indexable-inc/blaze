@@ -155,16 +155,16 @@ impl<'a> ShellError<'a> {
             }
             let prefix = if start > lc.line_start { "..." } else { "" };
             let suffix = if end < lc.line_end { "..." } else { "" };
-            let line_text = Escaped(&src[start..end]);
+            let line_text = Escaped(src.get(start..end).ok_or(fmt::Error)?);
             writeln!(out, "  --> line {}:{}", lc.line, lc.col)?;
             writeln!(out, "   |")?;
             writeln!(out, "{:>2} | {prefix}{line_text}{suffix}", lc.line)?;
             write!(out, "   | ")?;
-            let col0 = prefix.len() + Escaped(&src[start..at]).width();
+            let col0 = prefix.len() + Escaped(src.get(start..at).ok_or(fmt::Error)?).width();
             for _ in 0..col0 {
                 out.write_char(' ')?;
             }
-            let caret_len = Escaped(self.span.slice(&src[..end])).width().max(1);
+            let caret_len = Escaped(self.span.slice(src.get(..end).ok_or(fmt::Error)?)).width().max(1);
             for _ in 0..caret_len {
                 out.write_char('^')?;
             }

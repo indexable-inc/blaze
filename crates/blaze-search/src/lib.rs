@@ -38,6 +38,23 @@ pub mod model;
 pub mod normalize;
 pub mod signals;
 
+/// Both halves and the power-of-two scale are exact. Only the sum rounds.
+#[inline]
+#[blaze::pure]
+fn u64_to_f64(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let low = u32::from_le_bytes([a, b, c, d]);
+    let high = u32::from_le_bytes([e, f, g, h]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
+/// Keep scores within the finite f32 range while preserving NaN.
+#[inline]
+#[blaze::pure]
+fn narrow(value: f64) -> f32 {
+    value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}
+
 #[cfg(test)]
 mod tests;
 

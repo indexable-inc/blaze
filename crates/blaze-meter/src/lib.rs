@@ -218,24 +218,24 @@ impl Cells {
     /// The six groups of cells by name, read-only.
     fn groups(&self) -> [(Group, &[u64]); 6] {
         [
-            (Group::Counts, &self.counts[..]),
-            (Group::Sizes, &self.sizes[..]),
-            (Group::FrameBytes, &self.frame_bytes[..]),
-            (Group::FrameResets, &self.frame_resets[..]),
-            (Group::Calls, &self.calls[..]),
-            (Group::CallNs, &self.call_ns[..]),
+            (Group::Counts, &self.counts),
+            (Group::Sizes, &self.sizes),
+            (Group::FrameBytes, &self.frame_bytes),
+            (Group::FrameResets, &self.frame_resets),
+            (Group::Calls, &self.calls),
+            (Group::CallNs, &self.call_ns),
         ]
     }
 
     /// The six groups of cells by name, to write.
     fn groups_mut(&mut self) -> [(Group, &mut [u64]); 6] {
         [
-            (Group::Counts, &mut self.counts[..]),
-            (Group::Sizes, &mut self.sizes[..]),
-            (Group::FrameBytes, &mut self.frame_bytes[..]),
-            (Group::FrameResets, &mut self.frame_resets[..]),
-            (Group::Calls, &mut self.calls[..]),
-            (Group::CallNs, &mut self.call_ns[..]),
+            (Group::Counts, &mut self.counts),
+            (Group::Sizes, &mut self.sizes),
+            (Group::FrameBytes, &mut self.frame_bytes),
+            (Group::FrameResets, &mut self.frame_resets),
+            (Group::Calls, &mut self.calls),
+            (Group::CallNs, &mut self.call_ns),
         ]
     }
 
@@ -387,6 +387,23 @@ pub struct Waited {
     pub generations: [u64; WAIT_ROWS],
 }
 
+// Both fixed tables evict the first minimum only for a strictly longer wait.
+// Return the row to fold into the unnamed totals.
+fn evict<T, const N: usize>(rows: &mut [Option<T>; N], generations: &mut [u64; N], incoming: T, ns: impl Fn(&T) -> u64) -> T {
+    let least = rows
+        .iter_mut()
+        .zip(generations)
+        .filter_map(|(slot, generation)| Some((slot.as_mut()?, generation)))
+        .min_by_key(|(row, _)| ns(row));
+    if let Some((old, generation)) = least {
+        if ns(&incoming) > ns(old) {
+            *generation = generation.wrapping_add(1);
+            return core::mem::replace(old, incoming);
+        }
+    }
+    incoming
+}
+
 impl Waited {
     pub const ZERO: Waited = Waited { rows: [None; WAIT_ROWS], other_count: 0, other_ns: 0, generations: [0; WAIT_ROWS] };
 
@@ -407,26 +424,9 @@ impl Waited {
             *free = Some(WaitRow { on, id, count, ns });
             return;
         }
-        // Full: the row of the least time.
-        let mut least = 0;
-        for at in 1..WAIT_ROWS {
-            if self.rows[at].map_or(0, |row| row.ns) < self.rows[least].map_or(0, |row| row.ns) {
-                least = at;
-            }
-        }
-        match self.rows[least] {
-            Some(row) if ns > row.ns => {
-                let at = least;
-                self.other_count = add(self.other_count, row.count);
-                self.other_ns = add(self.other_ns, row.ns);
-                self.generations[at] = self.generations[at].wrapping_add(1);
-                self.rows[at] = Some(WaitRow { on, id, count, ns });
-            }
-            Some(_) | None => {
-                self.other_count = add(self.other_count, count);
-                self.other_ns = add(self.other_ns, ns);
-            }
-        }
+        let other = evict(&mut self.rows, &mut self.generations, incoming, |row| row.ns);
+        self.other_count = add(self.other_count, other.count);
+        self.other_ns = add(self.other_ns, other.ns);
     }
 
     /// Every wait's count and nanoseconds, saturating each total at u64::MAX.
@@ -450,16 +450,18 @@ impl Waited {
     pub fn since(&self, before: &Waited) -> Waited {
         let mut out = Waited::ZERO;
         let (mut rows_count, mut rows_ns) = (0u64, 0u64);
-        for (at, row) in self.rows.iter().enumerate() {
+        let current = self.rows.iter().zip(&self.generations);
+        let prior = before.rows.iter().zip(&before.generations);
+        for (((row, generation), (old, prior_generation)), slot) in current.zip(prior).zip(&mut out.rows) {
             let Some(row) = row else { continue };
-            let (count, ns) = match before.rows[at] {
-                Some(then) if self.generations[at] == before.generations[at] && then.on == row.on && then.id == row.id => {
+            let (count, ns) = match old {
+                Some(then) if generation == prior_generation && then.on == row.on && then.id == row.id => {
                     (row.count.wrapping_sub(then.count), row.ns.wrapping_sub(then.ns))
                 }
                 Some(_) | None => (row.count, row.ns),
             };
             if count > 0 || ns > 0 {
-                out.rows[at] = Some(WaitRow { count, ns, ..*row });
+                *slot = Some(WaitRow { count, ns, ..*row });
             }
             rows_count = rows_count.wrapping_add(count);
             rows_ns = rows_ns.wrapping_add(ns);
@@ -666,7 +668,7 @@ impl Locks {
     }
 
     fn accumulate(&mut self, row: LockRow, add: fn(u64, u64) -> u64) {
-        for (at, slot) in self.rows.iter_mut().enumerate() {
+        for (slot, holder_generation) in self.rows.iter_mut().zip(&mut self.holder_generations) {
             let Some(have) = slot else { continue };
             if have.lock != row.lock {
                 continue;
@@ -677,31 +679,16 @@ impl Locks {
             have.reads_behind_write = add(have.reads_behind_write, row.reads_behind_write);
             have.writes_behind_read = add(have.writes_behind_read, row.writes_behind_read);
             have.unseen_holder = add(have.unseen_holder, row.unseen_holder);
-            have.top = top_of(have.top, row.top, add, &mut self.holder_generations[at]);
+            have.top = top_of(have.top, row.top, add, holder_generation);
             return;
         }
         if let Some(free) = self.rows.iter_mut().find(|it| it.is_none()) {
             *free = Some(row);
             return;
         }
-        let mut least = 0;
-        for at in 1..LOCK_ROWS {
-            if self.rows[at].map_or(0, |it| it.ns) < self.rows[least].map_or(0, |it| it.ns) {
-                least = at;
-            }
-        }
-        match self.rows[least] {
-            Some(old) if row.ns > old.ns => {
-                self.other_count = add(self.other_count, old.contended);
-                self.other_ns = add(self.other_ns, old.ns);
-                self.generations[least] = self.generations[least].wrapping_add(1);
-                self.rows[least] = Some(row);
-            }
-            Some(_) | None => {
-                self.other_count = add(self.other_count, row.contended);
-                self.other_ns = add(self.other_ns, row.ns);
-            }
-        }
+        let other = evict(&mut self.rows, &mut self.generations, row, |it| it.ns);
+        self.other_count = add(self.other_count, other.contended);
+        self.other_ns = add(self.other_ns, other.ns);
     }
 
     /// Every contended acquire and its nanoseconds, saturating each total at u64::MAX.
@@ -726,10 +713,13 @@ impl Locks {
     pub fn since(&self, before: &Locks) -> Locks {
         let mut out = Locks::ZERO;
         let (mut rows_count, mut rows_ns) = (0u64, 0u64);
-        for (at, row) in self.rows.iter().enumerate() {
+        let current = self.rows.iter().zip(&self.generations);
+        let prior = before.rows.iter().zip(&before.generations);
+        let holders = self.holder_generations.iter().zip(&before.holder_generations);
+        for (((row, generation), (old, prior_generation)), ((holder, prior_holder), slot)) in current.zip(prior).zip(holders.zip(&mut out.rows)) {
             let Some(row) = row else { continue };
             let mut got = *row;
-            let retained = before.rows[at].filter(|it| it.lock == row.lock && self.generations[at] == before.generations[at]);
+            let retained = old.as_ref().filter(|it| it.lock == row.lock && generation == prior_generation);
             if let Some(then) = retained {
                 got.contended = row.contended.wrapping_sub(then.contended);
                 got.ns = row.ns.wrapping_sub(then.ns);
@@ -739,14 +729,14 @@ impl Locks {
                 got.longest_ns = row.longest_ns.min(got.ns);
                 // Even a continuously retained lock can switch A -> B -> A.
                 if let (Some(now), Some(old)) = (row.top, then.top) {
-                    if self.holder_generations[at] == before.holder_generations[at] && now.doing == old.doing {
+                    if holder == prior_holder && now.doing == old.doing {
                         let caused_ns = now.caused_ns.wrapping_sub(old.caused_ns);
                         got.top = (caused_ns > 0).then_some(HolderRow { caused_ns, ..now });
                     }
                 }
             }
             if got.contended > 0 {
-                out.rows[at] = Some(got);
+                *slot = Some(got);
             }
             rows_count = rows_count.wrapping_add(got.contended);
             rows_ns = rows_ns.wrapping_add(got.ns);
@@ -818,30 +808,35 @@ impl Tally {
     /// Adds `by` to `count`.
     #[inline(always)]
     pub fn add(&mut self, count: Count, by: u64) {
-        let cell = &mut self.cells.counts[count as usize];
-        *cell = cell.wrapping_add(by);
+        if let Some(cell) = self.cells.counts.get_mut(count as usize) {
+            *cell = cell.wrapping_add(by);
+        }
     }
 
     /// One `call` made (its time, if any, by [`Tally::call_took`]).
     #[inline(always)]
     pub fn call(&mut self, call: Call) {
-        let cell = &mut self.cells.calls[call as usize];
-        *cell = cell.wrapping_add(1);
+        if let Some(cell) = self.cells.calls.get_mut(call as usize) {
+            *cell = cell.wrapping_add(1);
+        }
     }
 
     /// `ns` of a `call` already counted.
     #[inline(always)]
     pub fn call_took(&mut self, call: Call, ns: u64) {
-        let cell = &mut self.cells.call_ns[call as usize];
-        *cell = cell.wrapping_add(ns);
+        if let Some(cell) = self.cells.call_ns.get_mut(call as usize) {
+            *cell = cell.wrapping_add(ns);
+        }
     }
 
     /// A frame of tag index `tag` was reset after holding at most `peak` bytes.
     #[inline]
     pub fn frame_reset(&mut self, tag: usize, peak: u64) {
         let tag = if tag < TAGS { tag } else { TAGS - 1 };
-        self.cells.frame_bytes[tag] = self.cells.frame_bytes[tag].wrapping_add(peak);
-        self.cells.frame_resets[tag] = self.cells.frame_resets[tag].wrapping_add(1);
+        if let Some((bytes, resets)) = self.cells.frame_bytes.get_mut(tag).zip(self.cells.frame_resets.get_mut(tag)) {
+            *bytes = bytes.wrapping_add(peak);
+            *resets = resets.wrapping_add(1);
+        }
     }
 
     /// What it has counted so far.
@@ -903,8 +898,8 @@ static LOCAL: Local = Local {
 #[inline(never)]
 pub fn lock_waited(lock: &'static str, behind: Behind, ns: u64, holder: Option<LockHolder>) {
     with((), |local| {
-        bump(&local.counts[Count::LockWaits as usize], 1);
-        bump(&local.counts[Count::LockWaitNs as usize], ns);
+        bump(&local.counts, Count::LockWaits as usize, 1);
+        bump(&local.counts, Count::LockWaitNs as usize, ns);
         let mut locks = local.locks.get();
         locks.charge(lock, behind, ns, holder);
         local.locks.set(locks);
@@ -947,29 +942,31 @@ fn with<R>(none: R, f: impl FnOnce(&Local) -> R) -> R {
 }
 
 #[inline(always)]
-fn bump(cell: &Cell<u64>, by: u64) {
-    cell.set(cell.get().wrapping_add(by));
+fn bump(cells: &[Cell<u64>], index: usize, by: u64) {
+    if let Some(cell) = cells.get(index) {
+        cell.set(cell.get().wrapping_add(by));
+    }
 }
 
 /// Adds `by` to this thread's `count`.
 #[inline(always)]
 pub fn add(count: Count, by: u64) {
-    with((), |local| bump(&local.counts[count as usize], by));
+    with((), |local| bump(&local.counts, count as usize, by));
 }
 
 /// The size class of an allocation of `bytes`.
 #[inline(always)]
 fn size_class(bytes: usize) -> usize {
     let class = (usize::BITS - 1).saturating_sub(bytes.leading_zeros());
-    usize::try_from(class).unwrap_or(usize::MAX).min(SIZES - 1)
+    usize::try_from(class).map_or(SIZES - 1, |index| index.min(SIZES - 1))
 }
 
 /// The global heap handed out `bytes` on this thread: two adds.
 #[inline(always)]
 pub fn heap_allocated(bytes: usize) {
     with((), |local| {
-        bump(&local.sizes[size_class(bytes)], 1);
-        bump(&local.counts[Count::HeapBytes as usize], bytes as u64);
+        bump(&local.sizes, size_class(bytes), 1);
+        bump(&local.counts, Count::HeapBytes as usize, u64::try_from(bytes).map_or(u64::MAX, |n| n));
     });
 }
 
@@ -977,8 +974,8 @@ pub fn heap_allocated(bytes: usize) {
 #[inline(always)]
 pub fn heap_freed(bytes: usize) {
     with((), |local| {
-        bump(&local.counts[Count::HeapFrees as usize], 1);
-        bump(&local.counts[Count::HeapFreedBytes as usize], bytes as u64);
+        bump(&local.counts, Count::HeapFrees as usize, 1);
+        bump(&local.counts, Count::HeapFreedBytes as usize, u64::try_from(bytes).map_or(u64::MAX, |n| n));
     });
 }
 
@@ -986,7 +983,10 @@ pub fn heap_freed(bytes: usize) {
 /// allocator folds into its shared counters (`counted.rs`), so the two never differ.
 #[inline(always)]
 pub fn heap_totals() -> (u64, u64) {
-    with((0, 0), |local| (local.counts[Count::HeapBytes as usize].get(), local.counts[Count::HeapFreedBytes as usize].get()))
+    with((0, 0), |local| {
+        let read = |count: Count| local.counts.get(count as usize).map_or(0, Cell::get);
+        (read(Count::HeapBytes), read(Count::HeapFreedBytes))
+    })
 }
 
 /// A task's frame of tag index `tag` was reset after holding at most `peak` bytes.
@@ -994,21 +994,21 @@ pub fn heap_totals() -> (u64, u64) {
 pub fn frame_reset(tag: usize, peak: u64) {
     let tag = if tag < TAGS { tag } else { TAGS - 1 };
     with((), |local| {
-        bump(&local.frame_bytes[tag], peak);
-        bump(&local.frame_resets[tag], 1);
+        bump(&local.frame_bytes, tag, peak);
+        bump(&local.frame_resets, tag, 1);
     });
 }
 
 /// One `call` made on this thread (its time, if any, by [`call_took`]).
 #[inline(always)]
 pub fn call(call: Call) {
-    with((), |local| bump(&local.calls[call as usize], 1));
+    with((), |local| bump(&local.calls, call as usize, 1));
 }
 
 /// `ns` of a `call` already counted.
 #[inline(always)]
 pub fn call_took(call: Call, ns: u64) {
-    with((), |local| bump(&local.call_ns[call as usize], ns));
+    with((), |local| bump(&local.call_ns, call as usize, ns));
 }
 
 /// A copy of this thread's cells.
@@ -1320,8 +1320,18 @@ impl Used {
         Used { cells: Cells::ZERO, system: self.system.zero_like(), waited: Waited::ZERO, locks: Locks::ZERO, overflowed: None }
     }
 
+    // Stage 0 cannot call slice::get in a const fn.
+    const fn counter(cells: &[u64], index: usize) -> u64 {
+        if index < cells.len() {
+            if let [value, ..] = cells.split_at(index).1 {
+                return *value;
+            }
+        }
+        0
+    }
+
     pub const fn count(&self, count: Count) -> u64 {
-        self.cells.counts[count as usize]
+        Self::counter(&self.cells.counts, count as usize)
     }
 
     /// The bytes the global heap handed out less those it took back: signed, as a stretch on
@@ -1362,7 +1372,7 @@ impl Used {
     }
 
     pub const fn calls(&self, call: Call) -> (u64, u64) {
-        (self.cells.calls[call as usize], self.cells.call_ns[call as usize])
+        (Self::counter(&self.cells.calls, call as usize), Self::counter(&self.cells.call_ns, call as usize))
     }
 
     /// Lock waits and parks together, and their nanoseconds.
@@ -1430,7 +1440,7 @@ impl Used {
     pub fn divided(&self, n: u64) -> Used {
         let n = n.max(1);
         let mut cells = self.cells;
-        for slice in [&mut cells.counts[..], &mut cells.sizes[..], &mut cells.frame_bytes[..], &mut cells.frame_resets[..], &mut cells.calls[..], &mut cells.call_ns[..]] {
+        for (_, slice) in cells.groups_mut() {
             for value in slice {
                 *value /= n;
             }
@@ -1568,17 +1578,9 @@ pub mod testing {
     /// either way.
     #[cfg(any(test, feature = "testing"))]
     pub fn stop(stopped: bool) {
-        let next = |state: u64| (((state >> 1) + 1) << 1) | u64::from(stopped);
-        let mut state = STATE.load(core::sync::atomic::Ordering::SeqCst);
-        // Bounded: each failed exchange is another thread's throw landing first, and only the
-        // tests throw it (a handful of times a run).
-        for _ in 0..1_000_000 {
-            match STATE.compare_exchange_weak(state, next(state), core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst) {
-                Ok(_) => return,
-                Err(now) => state = now,
-            }
-        }
-        panic!("blaze-meter testing::stop: the switch was thrown by other threads a million times while this throw waited");
+        use core::sync::atomic::Ordering::SeqCst;
+        // Always propose an update so contention retries with the latest epoch.
+        let _ = STATE.fetch_update(SeqCst, SeqCst, |state| Some((state & !1).wrapping_add(2) | u64::from(stopped)));
     }
 
     /// Whether the readings are stopped, and the epoch: one read.

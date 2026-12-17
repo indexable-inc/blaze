@@ -88,7 +88,7 @@ static REMOTE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<(String, String)>>>>
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs().min(i64::MAX as u64) as i64)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Local persistent disk cache directory for GitHub avatars (`~/Library/Caches/blaze-shell/avatars`).
@@ -624,6 +624,6 @@ fn verify_image_magic(path: &Path) -> bool {
     let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let is_jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
     let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
-    let is_webp = &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_webp = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice());
     is_png || is_jpeg || is_gif || is_webp
 }

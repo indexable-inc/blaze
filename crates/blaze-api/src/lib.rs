@@ -57,6 +57,9 @@ pub use build_spec::{
 /// when `"limit"` is omitted in wire input.
 pub const DEFAULT_WHY_LIMIT: u32 = 20;
 
+// Limit eager allocation only. Larger lists grow as their elements are copied.
+const MAX_INITIAL_ITEMS: usize = 4096;
+
 /// Type alias for [`Target`] over an erased [`Alloc`] handle.
 pub type ATarget<'a> = Target<Alloc<'a>>;
 /// Type alias for [`SafetyPolicy`] over an erased [`Alloc`] handle.
@@ -110,7 +113,7 @@ impl<A: Allocator> Target<A> {
     where
         A: Clone,
     {
-        let mut out = Vec::with_capacity_in(names.len(), alloc.clone());
+        let mut out = Vec::with_capacity_in(names.len().min(MAX_INITIAL_ITEMS), alloc.clone());
         for &name in names {
             out.push(String::from_str_in(name, alloc.clone()));
         }
@@ -145,7 +148,7 @@ impl<A: Allocator> Target<A> {
             Self::Workspace => Target::Workspace,
             Self::Package(name) => Target::Package(String::from_str_in(name.as_str(), alloc)),
             Self::Packages(names) => {
-                let mut out = Vec::with_capacity_in(names.len(), alloc.clone());
+                let mut out = Vec::with_capacity_in(names.len().min(MAX_INITIAL_ITEMS), alloc.clone());
                 for name in names.iter() {
                     out.push(String::from_str_in(name.as_str(), alloc.clone()));
                 }
@@ -435,7 +438,7 @@ impl<A: Allocator> Request<A> {
                 debug: *debug,
             },
             Self::Run { target, args, safety, debug } => {
-                let mut cloned_args = Vec::with_capacity_in(args.len(), alloc.clone());
+                let mut cloned_args = Vec::with_capacity_in(args.len().min(MAX_INITIAL_ITEMS), alloc.clone());
                 for arg in args.iter() {
                     cloned_args.push(String::from_str_in(arg.as_str(), alloc.clone()));
                 }
@@ -1000,7 +1003,7 @@ fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(),
         return Ok(());
     }
     // Sort borrowed names so validation leaves the requested package order intact.
-    let mut sorted = Vec::with_capacity_in(names.len(), names.allocator());
+    let mut sorted = Vec::with_capacity_in(names.len().min(MAX_INITIAL_ITEMS), names.allocator());
     for name in names.iter() {
         sorted.push(name.as_str());
     }
@@ -1037,7 +1040,7 @@ impl<A: Allocator + Clone> FromValue<A> for Target<A> {
                 package: take_optional_text(f, "package")?,
                 filter: take_test_filter(f)?,
             }),
-            _ => unreachable!("`one_of` returns an index into the 5-element slice"),
+            index => Err(c.invalid("Target variant index", &index)),
         })
     }
 }
@@ -1083,7 +1086,7 @@ impl<A: Allocator + Clone> FromValue<A> for CompileMode {
         c.fields(|f| match f.cursor("kind")?.one_of(&["jit", "experimental_aot"])? {
             0 => Ok(CompileMode::Jit { eager: take_bool_or_false(f, "eager")? }),
             1 => Ok(CompileMode::ExperimentalAot { opt_all: take_bool_or_false(f, "opt_all")? }),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("CompileMode variant index", &index)),
         })
     }
 }
@@ -1157,7 +1160,7 @@ impl<A: Allocator + Clone> FromValue<A> for WhyQuery<A> {
                 limit: take_u32_or_default(f, "limit", DEFAULT_WHY_LIMIT)?,
             }),
             3 => Ok(WhyQuery::Target { target: wire_text(&f.cursor("target")?)? }),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            index => Err(c.invalid("WhyQuery variant index", &index)),
         })
     }
 }
@@ -1218,7 +1221,7 @@ impl<A: Allocator + Clone> FromValue<A> for Request<A> {
                 debug: take_debug_or_none(f)?,
             }),
             4 => Ok(Request::Why { query: f.take("query")? }),
-            _ => unreachable!("`one_of` returns an index into the 5-element slice"),
+            index => Err(c.invalid("Request variant index", &index)),
         })
     }
 }
@@ -1272,7 +1275,7 @@ impl<A: Allocator + Clone> FromValue<A> for DiagnosticSeverity {
             1 => Ok(Self::Warning),
             2 => Ok(Self::Note),
             3 => Ok(Self::Help),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            index => Err(c.invalid("DiagnosticSeverity variant index", &index)),
         }
     }
 }
@@ -1387,7 +1390,7 @@ impl<A: Allocator + Clone> FromValue<A> for Response<A> {
                 error: f.take("error")?,
                 diagnostics: take_vec_or_empty(f, "diagnostics", c.alloc().clone())?,
             }),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("Response variant index", &index)),
         })
     }
 }
@@ -1445,15 +1448,27 @@ pub fn decode_request_json<A: Allocator + Clone>(
     from_slice_in::<Request<A>, A>(json.as_bytes(), limits, alloc).map_err(Into::into)
 }
 
+// API values contain neither bytes nor non-finite floats. If that changes, return
+// a diagnostic that cannot be mistaken for a valid request or response.
+fn encode_json<B: Allocator + Clone, T: ToValue<B>>(value: &T, alloc: B) -> String<B> {
+    match to_string_of_in(value, JsonWriteOptions::COMPACT, alloc.clone()) {
+        Ok(text) => text,
+        Err(error) => {
+            let message = match error.what {
+                blaze_json::Unwritable::Bytes => r#""API JSON encoding failed: raw bytes""#,
+                blaze_json::Unwritable::NonFinite(_) => r#""API JSON encoding failed: non-finite float""#,
+            };
+            String::from_str_in(message, alloc)
+        }
+    }
+}
+
 /// Encode `request` as deterministic compact JSON (sorted keys) in `alloc`.
 pub fn encode_request_json<A: Allocator, B: Allocator + Clone>(
     request: &Request<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(request, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("Request contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(request, alloc)
 }
 
 /// Strictly decode a [`CompileMode`] from JSON (used by `blaze build --opts '<json>'`).
@@ -1469,10 +1484,7 @@ pub fn decode_compile_mode_json<A: Allocator + Clone>(
 
 /// Encode `mode` as deterministic compact JSON (sorted keys) in `alloc`.
 pub fn encode_compile_mode_json<B: Allocator + Clone>(mode: CompileMode, alloc: B) -> String<B> {
-    match to_string_of_in(&mode, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("CompileMode contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(&mode, alloc)
 }
 
 /// Strictly decode a canonical JSON [`Response`] in `alloc`.
@@ -1488,10 +1500,7 @@ pub fn encode_response_json<A: Allocator, B: Allocator + Clone>(
     response: &Response<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(response, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("Response contains no Value::Bytes or non-finite floats"),
-    }
+    encode_json(response, alloc)
 }
 
 /// Strictly decode a [`Request`] from at most 1 MiB of compact `blaze-tab` text in `alloc`.
@@ -1520,7 +1529,12 @@ fn decode_tab<'a, T: FromValue<Alloc<'a>>>(
 fn encode_tab<'a, T: ToValue<Alloc<'a>>>(value: &T) -> cap::String using alloc: Alloc<'a> {
     match write_typed(value, alloc) {
         Ok(text) => cap::String::from_str(text.as_str()),
-        Err(_) => unreachable!("API message nesting depth is statically bounded below Limits::MOST_DEPTH"),
+        Err(error) => match error.what {
+            blaze_tab::WriteWhat::TooDeep { most } => {
+                let message = blaze_own::format_in!(alloc, r#""API TAB encoding failed: depth exceeds {most}""#);
+                cap::String::from_str(message.as_str())
+            }
+        },
     }
 }
 

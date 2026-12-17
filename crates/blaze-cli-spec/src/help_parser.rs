@@ -72,8 +72,7 @@ fn parse_help<'a>(command: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a
     }
     let mut i = 0usize;
 
-    while i < lines.len() {
-        let line = lines[i];
+    while let Some(&line) = lines.as_slice().get(i) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             i += 1;
@@ -125,7 +124,7 @@ fn parse_help<'a>(command: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a
 // before compacting so that discarded owners can be consumed in a single pass.
 pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
     let mut seen = BTreeSet::new();
-    let mut keep = Vec::with_capacity(spec.flags.len().max(spec.subcommands.len()));
+    let mut keep = Vec::with_capacity(spec.flags.len().max(spec.subcommands.len()).min(4096));
     for flag in spec.flags.iter() {
         let fresh = seen.insert((flag.long.is_some(), flag.primary()));
         if fresh && flag.long.is_some() {
@@ -136,7 +135,7 @@ pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
         keep.push(fresh);
     }
     seen.free();
-    compact(&mut spec.flags, |i, _| keep[i]);
+    compact(&mut spec.flags, |i, _| keep.as_slice().get(i) == Some(&true));
     keep.clear();
 
     let mut names = BTreeSet::new();
@@ -144,7 +143,7 @@ pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
         keep.push(names.insert(sub.name.as_str()));
     }
     names.free();
-    compact(&mut spec.subcommands, |i, _| keep[i]);
+    compact(&mut spec.subcommands, |i, _| keep.as_slice().get(i) == Some(&true));
     keep.free();
 }
 
@@ -153,11 +152,16 @@ pub(crate) fn compact<'a, T: DropWith<Alloc<'a>>>(
     keep: impl Fn(usize, &T) -> bool,
 ) using alloc: Alloc<'a> {
     let mut end = 0;
-    for i in 0..items.len() {
-        if keep(i, &items[i]) {
-            items.as_mut_slice().swap(end, i);
+    let mut i = 0;
+    while let Some(item) = items.as_slice().get(i) {
+        if keep(i, item) {
+            // end counts kept items, so end <= i and both positions are in bounds.
+            if end != i {
+                items.as_mut_slice().swap(end, i);
+            }
             end += 1;
         }
+        i += 1;
     }
     while items.len() > end {
         let Some(discarded) = items.pop() else { break };
@@ -214,8 +218,7 @@ fn parse_flag_line(
     let (spec_part, mut desc) = split_spec_and_desc(trimmed);
 
     let mut consumed_next = false;
-    if desc.is_empty() && *idx + 1 < lines.len() {
-        let next = lines[*idx + 1];
+    if let Some(&next) = lines.get(*idx + 1).filter(|_| desc.is_empty()) {
         let next_trim = next.trim();
         let next_indent = next.len() - next.trim_start_matches([' ', '\t']).len();
         if !next_trim.is_empty()
@@ -235,30 +238,23 @@ fn parse_flag_line(
 }
 
 fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
     let mut angle_depth = 0usize;
     let mut bracket_depth = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
+    for (i, b) in trimmed.bytes().enumerate() {
+        match b {
             b'<' => angle_depth += 1,
             b'>' => angle_depth = angle_depth.saturating_sub(1),
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'\t' if angle_depth == 0 && bracket_depth == 0 && i > 0 => {
-                return (trimmed[..i].trim_end(), trimmed[i..].trim());
-            }
-            b' ' if angle_depth == 0
-                && bracket_depth == 0
-                && i > 0
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b' ' =>
+            b'\t' | b' ' if i > 0 && angle_depth == 0 && bracket_depth == 0
+                && (b == b'\t' || trimmed.as_bytes().get(i + 1) == Some(&b' ')) =>
             {
-                return (trimmed[..i].trim_end(), trimmed[i..].trim());
+                if let (Some(spec), Some(desc)) = (trimmed.get(..i), trimmed.get(i..)) {
+                    return (spec.trim_end(), desc.trim());
+                }
             }
             _ => {}
         }
-        i += 1;
     }
     (trimmed, "")
 }
@@ -292,8 +288,8 @@ fn parse_flag_spec_chunk(
                 depth = depth.saturating_sub(1);
             }
             b' ' | b',' | b'/' | b'|' if depth == 0 => {
-                if let Some(s) = start.take() {
-                    raw_tokens.push(&spec_part[s..i]);
+                if let Some(token) = start.take().and_then(|s| spec_part.get(s..i)) {
+                    raw_tokens.push(token);
                 }
             }
             _ => {
@@ -303,8 +299,8 @@ fn parse_flag_spec_chunk(
             }
         }
     }
-    if let Some(s) = start {
-        raw_tokens.push(&spec_part[s..]);
+    if let Some(token) = start.and_then(|s| spec_part.get(s..)) {
+        raw_tokens.push(token);
     }
 
     for &tok in raw_tokens.iter() {
@@ -369,9 +365,8 @@ fn parse_flag_spec_chunk(
 }
 
 fn split_inline_value(tok: &str) -> (&str, Option<&str>) {
-    if let Some(pos) = tok.find(['=', '[']) {
-        let name = &tok[..pos];
-        let val = tok[pos..].trim_start_matches('=');
+    if let Some((name, rest)) = tok.find(['=', '[']).and_then(|pos| tok.get(..pos).zip(tok.get(pos..))) {
+        let val = rest.trim_start_matches('=');
         let hint = if val.is_empty() { None } else { Some(val) };
         (name, hint)
     } else {

@@ -73,15 +73,18 @@ impl CellMetrics {
     /// Exact logical width of `text` in `face` with exact CoreText regular vs bold glyph advances.
     pub fn measure_styled(&self, text: &str, face: TextFace, bold: bool) -> f32 {
         if face == TextFace::Mono {
-            return text.chars().count() as f32 * self.cw;
+            return crate::count_f32(text.chars().count()) * self.cw;
         }
         if face == TextFace::MonoSmall {
-            return text.chars().count() as f32 * (self.cw * 0.84);
+            return crate::count_f32(text.chars().count()) * (self.cw * 0.84);
         }
         // Use exact measured CoreText glyph advances when populated (`Fonts::cell_metrics`).
-        let use_bold_table = (bold || face == TextFace::Heading) && self.ui_bold_adv[b'n' as usize - 32] > 0.0;
+        let advance = |table: &[f32; 95], ascii: u8| {
+            table.get(usize::from(ascii.saturating_sub(32))).copied().unwrap_or_default()
+        };
+        let use_bold_table = (bold || face == TextFace::Heading) && advance(&self.ui_bold_adv, b'n') > 0.0;
         let table = if use_bold_table { &self.ui_bold_adv } else { &self.ui_adv };
-        if table[b'n' as usize - 32] > 0.0 {
+        if advance(table, b'n') > 0.0 {
             let ratio = match face {
                 TextFace::Mono | TextFace::MonoSmall => 1.0,
                 TextFace::Ui => 1.0,
@@ -89,16 +92,16 @@ impl CellMetrics {
                 TextFace::Heading => 1.18 / 0.94,
                 TextFace::Chrome => self.chrome_ratio,
             };
-            let fallback_non_ascii = table[b'm' as usize - 32].max(self.cw * 0.85);
+            let fallback_non_ascii = advance(table, b'm').max(self.cw * 0.85);
             let mut sum = 0.0f32;
             for ch in text.chars() {
-                let code = ch as u32;
+                let code = u32::from(ch);
                 if (32..=126).contains(&code) {
-                    sum += table[(code - 32) as usize];
+                    sum += table.get((code - 32) as usize).copied().unwrap_or(fallback_non_ascii);
                 } else if ch == '·' {
-                    sum += table[b'.' as usize - 32] * 1.05;
+                    sum += advance(table, b'.') * 1.05;
                 } else if ch == '—' || ch == '…' {
-                    sum += table[b'M' as usize - 32] * 1.1;
+                    sum += advance(table, b'M') * 1.1;
                 } else {
                     sum += fallback_non_ascii;
                 }
@@ -257,7 +260,7 @@ pub struct CustomSymbolQuad {
 /// Logical display width for a custom emoji / symbol badge of height `h`.
 #[inline]
 pub fn symbol_badge_width(text: &str, h: f32) -> f32 {
-    let clusters = crate::config::symbol_cluster_count(text).clamp(1, 6) as f32;
+    let clusters = crate::count_f32(crate::config::symbol_cluster_count(text).clamp(1, 6));
     (clusters * h * 1.12).max(h)
 }
 
@@ -578,9 +581,9 @@ pub fn extract_visual_lines(runs: &[TextRun], m: CellMetrics, min_y: f32, max_y:
                 chars.push((pe, ' '));
             }
             for (ci, ch) in run.text.chars().enumerate() {
-                chars.push((run.x + ci as f32 * m.cw, ch));
+                chars.push((run.x + crate::count_f32(ci) * m.cw, ch));
             }
-            prev_end_x = Some(run.x + run.text.chars().count() as f32 * m.cw);
+            prev_end_x = Some(run.x + crate::count_f32(run.text.chars().count()) * m.cw);
         }
         if !chars.is_empty() {
             out.push(VisualLine { y: ly, chars });
@@ -595,11 +598,10 @@ pub fn output_nav_geometry(
     m: CellMetrics,
     nav: OutputNav,
 ) -> (Option<[f32; 4]>, Vec<[f32; 4]>, String) {
-    if lines.is_empty() {
+    let li = nav.line.min(lines.len().saturating_sub(1));
+    let Some(row) = lines.get(li) else {
         return (None, Vec::new(), String::new());
-    }
-    let li = nav.line.min(lines.len() - 1);
-    let row = &lines[li];
+    };
     let ci = nav.col.min(row.chars.len().saturating_sub(1));
     let cx = row.chars.get(ci).map(|(x, _)| *x).unwrap_or(0.0);
     let cursor_rect = Some([cx, row.y, cx + m.cw, row.y + m.ch]);
@@ -629,11 +631,11 @@ pub fn output_nav_geometry(
                 (s.min(e), e.max(s))
             }
         };
-        let x0 = line.chars[sc].0;
-        let x1 = line.chars[ec].0 + m.cw;
-        rects.push([x0, line.y, x1, line.y + m.ch]);
-        let s: String = line.chars[sc..=ec].iter().map(|(_, c)| *c).collect();
-        text_lines.push(s);
+        let selected = line.chars.get(sc..=ec).unwrap_or_default();
+        if let (Some(&(x0, _)), Some(&(x1, _))) = (selected.first(), selected.last()) {
+            rects.push([x0, line.y, x1 + m.cw, line.y + m.ch]);
+            text_lines.push(selected.iter().map(|(_, c)| *c).collect::<String>());
+        }
     }
     (cursor_rect, rects, text_lines.join("\n"))
 }
@@ -675,14 +677,11 @@ pub fn compute_text_selection(
     }
 
     // Normalize anchor/head into top-to-bottom, left-to-right order.
-    let same_row = (sel.anchor[1] - sel.head[1]).abs() <= m.ch * 0.55;
-    let (start, end) = if same_row {
-        if sel.anchor[0] <= sel.head[0] {
-            (sel.anchor, sel.head)
-        } else {
-            (sel.head, sel.anchor)
-        }
-    } else if sel.anchor[1] < sel.head[1] {
+    let [ax, ay] = sel.anchor;
+    let [hx, hy] = sel.head;
+    let same_row = (ay - hy).abs() <= m.ch * 0.55;
+    let forward = if same_row { ax <= hx } else { ay < hy };
+    let ([start_x, start_y], [end_x, end_y]) = if forward {
         (sel.anchor, sel.head)
     } else {
         (sel.head, sel.anchor)
@@ -692,10 +691,10 @@ pub fn compute_text_selection(
     let line_for_y = |py: f32| -> Option<usize> {
         lines.iter().position(|(ly, _)| py >= *ly - 2.0 && py <= *ly + m.ch + 2.0)
     };
-    let first_line = line_for_y(start[1])
-        .or_else(|| lines.iter().position(|(ly, _)| *ly + m.ch >= start[1]));
-    let last_line = line_for_y(end[1])
-        .or_else(|| lines.iter().rposition(|(ly, _)| *ly <= end[1]));
+    let first_line = line_for_y(start_y)
+        .or_else(|| lines.iter().position(|(ly, _)| *ly + m.ch >= start_y));
+    let last_line = line_for_y(end_y)
+        .or_else(|| lines.iter().rposition(|(ly, _)| *ly <= end_y));
     let (Some(l0), Some(l1)) = (first_line, last_line) else {
         return (Vec::new(), String::new());
     };
@@ -707,8 +706,8 @@ pub fn compute_text_selection(
     let mut out_lines: Vec<String> = Vec::new();
 
     for (li, (ly, row)) in lines.iter().enumerate().take(l1 + 1).skip(l0) {
-        let row_x0 = if li == l0 { start[0] } else { f32::NEG_INFINITY };
-        let row_x1 = if li == l1 { end[0] } else { f32::INFINITY };
+        let row_x0 = if li == l0 { start_x } else { f32::NEG_INFINITY };
+        let row_x1 = if li == l1 { end_x } else { f32::INFINITY };
 
         let mut line_txt = String::new();
         let mut prev_end_x: Option<f32> = None;
@@ -718,25 +717,25 @@ pub fn compute_text_selection(
         for run in row {
             let nchars = run.text.chars().count();
             let run_x0 = run.x;
-            let run_x1 = run.x + nchars as f32 * m.cw;
+            let run_x1 = run.x + crate::count_f32(nchars) * m.cw;
             if run_x1 <= row_x0 || run_x0 >= row_x1 {
                 continue;
             }
             let c0 = if row_x0 <= run_x0 {
                 0
             } else {
-                (((row_x0 - run_x0) / m.cw).floor().max(0.0) as usize).min(nchars)
+                crate::pixel_count(((row_x0 - run_x0) / m.cw).floor()).min(nchars)
             };
             let c1 = if row_x1 >= run_x1 {
                 nchars
             } else {
-                (((row_x1 - run_x0) / m.cw).ceil().max(0.0) as usize).min(nchars)
+                crate::pixel_count(((row_x1 - run_x0) / m.cw).ceil()).min(nchars)
             };
             if c0 >= c1 {
                 continue;
             }
-            let sx0 = run_x0 + c0 as f32 * m.cw;
-            let sx1 = run_x0 + c1 as f32 * m.cw;
+            let sx0 = run_x0 + crate::count_f32(c0) * m.cw;
+            let sx1 = run_x0 + crate::count_f32(c1) * m.cw;
             if prev_end_x.is_some_and(|pe| sx0 - pe >= m.cw * 0.65) {
                 line_txt.push(' ');
             }
@@ -777,27 +776,27 @@ pub fn select_at_point(
         return None;
     }
     row.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let ly = row[0].y + m.ch * 0.5;
+    let ly = row.first()?.y + m.ch * 0.5;
     if whole_line {
         let min_x = row.first()?.x;
         let last = row.last()?;
-        let max_x = last.x + last.text.chars().count() as f32 * m.cw;
+        let max_x = last.x + crate::count_f32(last.text.chars().count()) * m.cw;
         return Some(TextSelection { anchor: [min_x, ly], head: [max_x, ly] });
     }
     for run in row {
         let count = run.text.chars().count();
-        let run_x1 = run.x + count as f32 * m.cw;
+        let run_x1 = run.x + crate::count_f32(count) * m.cw;
         if x >= run.x - m.cw * 0.25 && x <= run_x1 + m.cw * 0.25 && count > 0 {
-            let idx = (((x - run.x) / m.cw).floor().max(0.0) as usize).min(count - 1);
+            let idx = crate::pixel_count(((x - run.x) / m.cw).floor()).min(count - 1);
             let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';');
             let (byte, ch) = run.text.char_indices().nth(idx)?;
             let want_word = is_word(ch);
             let same = |c: &char| is_word(*c) == want_word;
-            let s = idx - run.text[..byte].chars().rev().take_while(same).count();
-            let e = idx + run.text[byte..].chars().take_while(same).count();
+            let s = idx - run.text.get(..byte)?.chars().rev().take_while(same).count();
+            let e = idx + run.text.get(byte..)?.chars().take_while(same).count();
             return Some(TextSelection {
-                anchor: [run.x + s as f32 * m.cw, ly],
-                head: [run.x + e as f32 * m.cw, ly],
+                anchor: [run.x + crate::count_f32(s) * m.cw, ly],
+                head: [run.x + crate::count_f32(e) * m.cw, ly],
             });
         }
     }
@@ -1037,6 +1036,13 @@ impl Scene {
         id
     }
 
+    // Layout learns the lower edge only after measuring the contents.
+    pub(crate) fn set_rect_bottom(&mut self, idx: usize, bottom: f32) {
+        if let Some(edge) = self.rects.get_mut(idx).and_then(|r| r.rect.last_mut()) {
+            *edge = bottom;
+        }
+    }
+
     rect_methods!(rects, round_rect, shadow);
     rect_methods!(overlay_rects, overlay_round_rect, overlay_shadow);
     line_method!(over_rects, line);
@@ -1177,14 +1183,15 @@ impl Scene {
         let Some(clip) = self.clips.get(clip_id as usize) else {
             return Some(rect);
         };
-        let x0 = rect.x0.max(clip.rect[0]);
-        let y0 = rect.y0.max(clip.rect[1]);
-        let x1 = rect.x1.min(clip.rect[2]);
-        let y1 = rect.y1.min(clip.rect[3]);
+        let [left, top, right, bottom] = clip.rect;
+        let x0 = rect.x0.max(left);
+        let y0 = rect.y0.max(top);
+        let x1 = rect.x1.min(right);
+        let y1 = rect.y1.min(bottom);
         (x1 > x0 && y1 > y0).then_some(HitRect::new(x0, y0, x1, y1))
     }
 
-    /// Record a hit target clipped against `self.clips[clip_id]` so scrolled-off buttons
+    /// Record a hit target clipped against `clip_id` so scrolled-off buttons
     /// behind the top bar or docked input card can never intercept mouse clicks.
     pub fn push_hit_clipped(&mut self, rect: HitRect, clip_id: u32, action: HitAction) {
         if let Some(rect) = self.clipped_rect(rect, clip_id) {
@@ -1197,7 +1204,7 @@ impl Scene {
         self.hit_regions.iter().rev().find(|r| r.rect.contains(x, y)).map(|region| region.action.clone())
     }
 
-    /// Record a hoverable region clipped against `self.clips[clip_id]`.
+    /// Record a hoverable region clipped against `clip_id`.
     pub fn push_hover_clipped(&mut self, rect: HitRect, clip_id: u32, kind: HoverKind) {
         if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.hover_regions.push(HoverRegion { rect, kind });
@@ -1209,7 +1216,7 @@ impl Scene {
         self.hover_regions.iter().rev().find(|r| r.rect.contains(x, y))
     }
 
-    /// Record a scrollable table viewport clipped against `self.clips[clip_id]`.
+    /// Record a scrollable table viewport clipped against `clip_id`.
     pub fn push_scroll_region(
         &mut self,
         rect: HitRect,
@@ -1228,7 +1235,7 @@ impl Scene {
         self.scroll_regions.iter().rev().find(|r| r.rect.contains(x, y)).copied()
     }
 
-    /// Record a draggable item clipped against `self.clips[clip_id]`.
+    /// Record a draggable item clipped against `clip_id`.
     pub fn push_drag_source_clipped(&mut self, rect: HitRect, clip_id: u32, payload: DragPayload) {
         if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.drag_sources.push(DragSource { rect, payload });
@@ -1280,19 +1287,21 @@ impl Scene {
                 clip_map.push(pane_clip);
                 overlay_clip_map.push(0);
             } else {
-                let cx0 = (c.rect[0] + dx).max(pane_rect.x0);
-                let cy0 = (c.rect[1] + dy).max(pane_rect.y0);
-                let cx1 = (c.rect[2] + dx).min(pane_rect.x1).max(cx0);
-                let cy1 = (c.rect[3] + dy).min(pane_rect.y1).max(cy0);
-                let id = self.push_clip(cx0, cy0, cx1, cy1, c.params[0]);
+                let [left, top, right, bottom] = c.rect;
+                let [clip_radius, ..] = c.params;
+                let cx0 = (left + dx).max(pane_rect.x0);
+                let cy0 = (top + dy).max(pane_rect.y0);
+                let cx1 = (right + dx).min(pane_rect.x1).max(cx0);
+                let cy1 = (bottom + dy).min(pane_rect.y1).max(cy0);
+                let id = self.push_clip(cx0, cy0, cx1, cy1, clip_radius);
                 clip_map.push(id);
 
                 if is_focused {
-                    let ox0 = (c.rect[0] + dx).max(0.0);
-                    let oy0 = (c.rect[1] + dy).max(0.0);
-                    let ox1 = (c.rect[2] + dx).min(win_w).max(ox0);
-                    let oy1 = (c.rect[3] + dy).min(win_h).max(oy0);
-                    overlay_clip_map.push(self.push_clip(ox0, oy0, ox1, oy1, c.params[0]));
+                    let ox0 = (left + dx).max(0.0);
+                    let oy0 = (top + dy).max(0.0);
+                    let ox1 = (right + dx).min(win_w).max(ox0);
+                    let oy1 = (bottom + dy).min(win_h).max(oy0);
+                    overlay_clip_map.push(self.push_clip(ox0, oy0, ox1, oy1, clip_radius));
                 } else {
                     overlay_clip_map.push(0);
                 }
@@ -1304,19 +1313,17 @@ impl Scene {
         let map_ov_clip = |cid: u32| -> u32 {
             overlay_clip_map.get(cid as usize).copied().unwrap_or(0)
         };
-        let xlat_rect = |mut r: RectInst, cid: u32| -> RectInst {
-            r.rect[0] += dx;
-            r.rect[1] += dy;
-            r.rect[2] += dx;
-            r.rect[3] += dy;
-            r.clip_info[0] = cid;
+        let translate_bounds = |[x0, y0, x1, y1]: [f32; 4]| [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
+        let xlat_rect = |mut r: RectInst, overlay: bool| -> RectInst {
+            r.rect = translate_bounds(r.rect);
+            let [cid, ..] = &mut r.clip_info;
+            *cid = if overlay { map_ov_clip(*cid) } else { map_clip(*cid) };
             r
         };
         let translate = |r: HitRect| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy);
 
         for r in sub.rects {
-            let cid = map_clip(r.clip_info[0]);
-            self.rects.push(xlat_rect(r, cid));
+            self.rects.push(xlat_rect(r, false));
         }
         for mut t in sub.text_runs {
             t.font = font;
@@ -1339,8 +1346,7 @@ impl Scene {
         }
         translate_quads!(map_clip, icon_quads, emoji_quads, custom_symbols, image_quads);
         for r in sub.over_rects {
-            let cid = map_clip(r.clip_info[0]);
-            self.over_rects.push(xlat_rect(r, cid));
+            self.over_rects.push(xlat_rect(r, false));
         }
 
         macro_rules! translate_regions {
@@ -1362,8 +1368,7 @@ impl Scene {
                 self.anchors.push((slug, ay + dy));
             }
             for r in sub.overlay_rects {
-                let cid = map_ov_clip(r.clip_info[0]);
-                self.overlay_rects.push(xlat_rect(r, cid));
+                self.overlay_rects.push(xlat_rect(r, true));
             }
             translate_quads!(map_ov_clip, overlay_icons, overlay_images);
             for mut t in sub.overlay_text {
@@ -1375,11 +1380,9 @@ impl Scene {
             }
             self.composer_rect = translate(sub.composer_rect);
             self.inline_pty_rect = sub.inline_pty_rect.map(translate);
-            self.composer_text_origin = [
-                sub.composer_text_origin[0] + dx,
-                sub.composer_text_origin[1] + dy,
-            ];
-            self.cursor_rect = sub.cursor_rect.map(|c| [c[0] + dx, c[1] + dy, c[2] + dx, c[3] + dy]);
+            let [x, y] = sub.composer_text_origin;
+            self.composer_text_origin = [x + dx, y + dy];
+            self.cursor_rect = sub.cursor_rect.map(translate_bounds);
             self.popover_rect = sub.popover_rect.map(translate);
             self.total_content_height = sub.total_content_height;
             self.scroll_viewport_height = sub.scroll_viewport_height;
@@ -1486,7 +1489,7 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
     out.extend(s.chars().take(keep_head));
     out.push('…');
     if let Some((tail, _)) = s.char_indices().rev().nth(keep_tail - 1) {
-        out.push_str(&s[tail..]);
+        out.push_str(s.get(tail..).unwrap_or_default());
     }
     out
 }
