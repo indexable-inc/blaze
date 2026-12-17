@@ -28,32 +28,6 @@ pub(crate) enum Exp {
     Kw(crate::span::Symbol),
 }
 
-/// rustc's `exp!`: the expected token or keyword of that name.
-macro_rules! exp {
-    (If) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::If)
-    };
-    (Else) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Else)
-    };
-    (Static) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Static)
-    };
-    (Ref) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Ref)
-    };
-    (Unsafe) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Unsafe)
-    };
-    (Underscore) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Underscore)
-    };
-    ($tok:ident) => {
-        $crate::parse::stream::Exp::Tok($crate::ast::token::TokenKind::$tok)
-    };
-}
-pub(crate) use exp;
-
 /// A macro argument that did not parse as what rustfmt tried; rustfmt cancels it and tries the
 /// next kind of argument.
 #[derive(Debug)]
@@ -406,7 +380,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
                 let path = self.parse_mod_path()?;
-                self.expect(exp!(CloseParen))?;
+                self.expect(Exp::Tok(TokenKind::CloseParen))?;
                 let kind = ast::VisibilityKind::Restricted {
                     path: Box::new(path),
                     id: ast::DUMMY_NODE_ID,
@@ -428,7 +402,7 @@ impl<'a> Parser<'a> {
     fn parse_mod_path(&mut self) -> PResult<ast::Path> {
         let lo = self.token.span;
         let mut segments = ThinVec::new();
-        if self.eat(exp!(PathSep)) {
+        if self.eat(Exp::Tok(TokenKind::PathSep)) {
             segments.push(ast::PathSegment::path_root(lo.shrink_to_lo()));
         }
         loop {
@@ -439,7 +413,7 @@ impl<'a> Parser<'a> {
                 }
                 None => return Err(self.err("expected a path segment")),
             }
-            if !self.eat(exp!(PathSep)) {
+            if !self.eat(Exp::Tok(TokenKind::PathSep)) {
                 break;
             }
         }
@@ -451,10 +425,10 @@ impl<'a> Parser<'a> {
 
     /// Steps over `#[..]` or `#![..]`; rustfmt only needs to get past it.
     pub(crate) fn parse_attribute(&mut self, _: InnerAttrPolicy) -> PResult<()> {
-        if !self.eat(exp!(Pound)) {
+        if !self.eat(Exp::Tok(TokenKind::Pound)) {
             return Err(self.err("expected `#`"));
         }
-        self.eat(exp!(Bang));
+        self.eat(Exp::Tok(TokenKind::Bang));
         if self.token.kind != TokenKind::OpenBracket {
             return Err(self.err("expected `[`"));
         }
@@ -464,14 +438,14 @@ impl<'a> Parser<'a> {
 
     /// Steps over a `cfg` predicate: a path and its arguments, delimited or `= expr`.
     pub(crate) fn parse_attr_item(&mut self, _: ForceCollect) -> PResult<()> {
-        self.eat(exp!(Unsafe));
+        self.eat(Exp::Kw(kw::Unsafe));
         self.parse_mod_path()?;
         if matches!(
             self.token.kind,
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
         ) {
             self.skip_delimited();
-        } else if self.eat(exp!(Eq)) {
+        } else if self.eat(Exp::Tok(TokenKind::Eq)) {
             self.parse_expr()?;
         }
         Ok(())
@@ -506,7 +480,7 @@ impl<'a> Parser<'a> {
         }
         let lo = self.token.span;
         let path = self.parse_mod_path()?;
-        let kind = if self.eat(exp!(Eq)) {
+        let kind = if self.eat(Exp::Tok(TokenKind::Eq)) {
             let TokenKind::Literal(lit) = self.token.kind else {
                 return Err(self.err("expected a literal"));
             };
@@ -516,15 +490,15 @@ impl<'a> Parser<'a> {
                 ast::MetaItemLit::from_token_lit(lit, span)
                     .map_err(|cause| PErr { span, message: format!("invalid literal: {cause:?}").into() })?,
             )
-        } else if self.eat(exp!(OpenParen)) {
+        } else if self.eat(Exp::Tok(TokenKind::OpenParen)) {
             let mut items = ThinVec::new();
             while self.token.kind != TokenKind::CloseParen {
                 items.push(self.parse_meta_item_inner()?);
-                if !self.eat(exp!(Comma)) {
+                if !self.eat(Exp::Tok(TokenKind::Comma)) {
                     break;
                 }
             }
-            self.expect(exp!(CloseParen))?;
+            self.expect(Exp::Tok(TokenKind::CloseParen))?;
             ast::MetaItemKind::List(items)
         } else {
             ast::MetaItemKind::Word

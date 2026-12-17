@@ -149,7 +149,7 @@ const TAG: Tag = Tag(1);
 const KEYS: u32 = 48;
 /// A fill commits this many segments of one fresh key each: tiny segments all of tier 0, past
 /// its `K` ([`TIER_SEGMENTS_MOST`]), so the next compaction merges.
-const FILL: u32 = TIER_SEGMENTS_MOST as u32 + 1;
+const FILL: u32 = blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST) + 1;
 /// At most this many fills a history; the fills' keys are `KEYS..ALL`.
 const FILLS_MOST: u32 = 2;
 /// Every key a history may put is below `ALL`; `ALL` itself is never put (an absent key).
@@ -201,7 +201,7 @@ fn key(n: u32) -> Key {
 /// 303 bytes, some ending inside a block.
 fn value(n: u32) -> Vec<u8> {
     let mut bytes = n.to_le_bytes().to_vec();
-    bytes.extend((0..(n as usize * 37) % 300).map(|i| (n as usize).wrapping_mul(29).wrapping_add(i) as u8));
+    bytes.extend((0..(blaze_int::idx(n) * 37) % 300).map(|i| blaze_int::idx(n).wrapping_mul(29).wrapping_add(i).to_le_bytes()[0]));
     bytes
 }
 
@@ -231,7 +231,7 @@ enum Op {
 }
 
 fn draw_key(tape: &Tape) -> u32 {
-    tape.below(u64::from(KEYS), "key") as u32
+    u32::try_from(tape.below(u64::from(KEYS), "key")).unwrap()
 }
 
 fn op(tape: &Tape) -> Op {

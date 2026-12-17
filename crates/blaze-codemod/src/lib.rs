@@ -178,20 +178,17 @@ impl<A: Allocator> Drop for MatchHunks<A> {
     }
 }
 
-impl<A: Allocator> core::ops::Deref for MatchHunks<A> {
-    type Target = [MatchHunk<A>];
-
-    fn deref(&self) -> &Self::Target {
+impl<A: Allocator> MatchHunks<A> {
+    /// Borrow the matches in source order without copying their replacements.
+    pub fn as_slice(&self) -> &[MatchHunk<A>] {
         self.entries.as_slice()
     }
-}
 
-impl<A: Allocator> MatchHunks<A> {
     /// Iterate over each match with its original lines and the three parts of its
     /// rewritten preview (prefix, replacement, suffix), excluding the line ending.
     pub fn previews(&self) -> impl Iterator<Item = (&MatchHunk<A>, &str, [&str; 3])> {
         let src = self.source.as_str();
-        self.iter().filter_map(move |hunk| {
+        self.as_slice().iter().filter_map(move |hunk| {
             let original = src.get(hunk.lines.clone())?;
             let prefix = src.get(hunk.lines.start..hunk.byte_start)?;
             let suffix = src.get(hunk.byte_end..hunk.lines.end)?;
@@ -216,7 +213,7 @@ impl<A: Allocator> fmt::Debug for FilePlan<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FilePlan")
             .field("path", &self.path.as_str())
-            .field("matches", &self.matches.entries.as_slice())
+            .field("matches", &self.matches.as_slice())
             .field("rewritten", &self.rewritten.as_str())
             .field("added_use", &self.added_use)
             .finish()
@@ -226,7 +223,7 @@ impl<A: Allocator> fmt::Debug for FilePlan<A> {
 impl<A: Allocator> PartialEq for FilePlan<A> {
     fn eq(&self, other: &Self) -> bool {
         self.path.as_str() == other.path.as_str()
-            && self.matches.entries.as_slice() == other.matches.entries.as_slice()
+            && self.matches.as_slice() == other.matches.as_slice()
             && self.matches.source.as_str() == other.matches.source.as_str()
             && self.rewritten.as_str() == other.rewritten.as_str()
             && self.added_use == other.added_use
@@ -449,7 +446,7 @@ pub fn format_plan_text_into<A: Allocator>(
     let mut total_uses = 0usize;
 
     for plan in plans {
-        total_matches = total_matches.saturating_add(plan.matches.len());
+        total_matches = total_matches.saturating_add(plan.matches.as_slice().len());
         if plan.added_use {
             total_uses = total_uses.saturating_add(1);
         }
@@ -499,7 +496,7 @@ pub fn format_plan_json_into<A: Allocator>(
     let mut total_matches = 0usize;
     let mut uses_added = 0usize;
     for plan in plans {
-        total_matches = total_matches.saturating_add(plan.matches.len());
+        total_matches = total_matches.saturating_add(plan.matches.as_slice().len());
         if plan.added_use {
             uses_added = uses_added.saturating_add(1);
         }
@@ -521,7 +518,7 @@ pub fn format_plan_json_into<A: Allocator>(
             out,
             ",\"added_use\":{},\"match_count\":{},\"hunks\":[",
             plan.added_use,
-            plan.matches.len()
+            plan.matches.as_slice().len()
         )?;
         for (hunk_idx, (hunk, original, rewritten)) in plan.matches.previews().enumerate() {
             if hunk_idx > 0 {
@@ -3307,7 +3304,7 @@ mod tests {
         };
         let plan = apply_rule_to_file_in("script.rs", src.as_str(), &rule, None, a)
             .expect("rewrite").expect("one match");
-        assert_eq!(plan.matches.len(), 1);
+        assert_eq!(plan.matches.as_slice().len(), 1);
         assert_eq!(plan.rewritten.as_str().strip_prefix(header), Some("const V: &str = VALUE;"));
     }
 
@@ -3396,7 +3393,7 @@ fn demo(alloc: Alloc) {
             .expect("rule succeeds")
             .expect("matches found");
 
-        assert_eq!(plan.matches.len(), 3);
+        assert_eq!(plan.matches.as_slice().len(), 3);
         assert!(!plan.added_use);
         assert!(plan.rewritten.as_str().contains("// Csr::new(ignored)"));
         assert!(plan.rewritten.as_str().contains("/* Csr::new(also_ignored) */"));
@@ -3421,7 +3418,7 @@ fn demo(alloc: Alloc) {
             .expect("variadic rule succeeds")
             .expect("variadic matches found");
 
-        assert_eq!(plan_var.matches.len(), 2);
+        assert_eq!(plan_var.matches.as_slice().len(), 2);
         assert!(plan_var.rewritten.as_str().contains("// foo(1, 2)"));
         assert!(plan_var.rewritten.as_str().contains("\"foo(3, 4)\""));
         assert!(plan_var.rewritten.as_str().contains("bar(ctx, 1, baz(2, 3));"));
@@ -3436,7 +3433,7 @@ fn demo(alloc: Alloc) {
         let plan_lit = apply_rule_to_file_in("src/lit.rs", src_lit, &rule_lit, None, a)
             .expect("lit rule succeeds")
             .expect("lit match");
-        assert_eq!(plan_lit.matches.len(), 1);
+        assert_eq!(plan_lit.matches.as_slice().len(), 1);
         assert_eq!(plan_lit.rewritten.as_str(), "fn f() { take_const(42); take(var); }\n");
     }
 
@@ -3462,7 +3459,7 @@ fn f() {
             .expect("rename succeeds")
             .expect("matches found");
 
-        assert_eq!(plan.matches.len(), 3);
+        assert_eq!(plan.matches.as_slice().len(), 3);
         let out = plan.rewritten.as_str();
         assert!(out.contains("// blaze_own::Csr in comment"));
         assert!(out.contains("use blaze_own::Lists;"));
@@ -3502,7 +3499,7 @@ fn f() {
         };
         let plan = apply_rule_to_file_in("demo.rs", src, &rule, None, a)
             .expect("rewrite").expect("match");
-        assert_eq!(plan.matches.len(), 1);
+        assert_eq!(plan.matches.as_slice().len(), 1);
         assert_eq!(
             plan.rewritten.as_str(),
             r##"f(g("β\"#\\end", "β\"#\\end", "$rest_more"), b"dir/x", "dir/y"suffix)"##
@@ -3532,7 +3529,7 @@ fn paths() {
         let exact_plan = apply_rule_to_file_in("src/paths.rs", src, &exact_rule, None, a)
             .expect("exact rule succeeds")
             .expect("exact match");
-        assert_eq!(exact_plan.matches.len(), 1);
+        assert_eq!(exact_plan.matches.as_slice().len(), 1);
         let exact_out = exact_plan.rewritten.as_str();
         assert!(exact_out.contains("#![doc = \".acme/v2/toolchain\"]"));
         assert!(exact_out.contains("#[doc = \".acme/v2/toolchain\"]"));
@@ -3548,7 +3545,7 @@ fn paths() {
         let prefix_plan = apply_rule_to_file_in("src/paths.rs", src, &prefix_rule, None, a)
             .expect("prefix rule succeeds")
             .expect("prefix matches");
-        assert_eq!(prefix_plan.matches.len(), 3);
+        assert_eq!(prefix_plan.matches.as_slice().len(), 3);
         let prefix_out = prefix_plan.rewritten.as_str();
         assert!(prefix_out.contains("#![doc = \".acme/v2/toolchain\"]"));
         assert!(prefix_out.contains("#[doc = \".acme/v2/toolchain\"]"));
@@ -3720,8 +3717,8 @@ fn paths() {
             replacement: String::try_from_str_in("baz(9)", a).expect("str"),
         }];
         let outcome = splice_span_edits(call_src, &owned_edits, a).expect("splice owned");
-        assert_eq!(outcome.hunks.len(), 1);
-        assert_eq!(outcome.hunks[0].line, 1);
+        assert_eq!(outcome.hunks.as_slice().len(), 1);
+        assert_eq!(outcome.hunks.as_slice().first().map(|hunk| hunk.line), Some(1));
         assert!(outcome.rewritten.as_str().contains("baz(9)"));
 
         // Overlapping edits are refused loudly.
@@ -3795,7 +3792,7 @@ fn paths() {
                         assert!(plan.is_none());
                     } else {
                         let plan = plan.expect("known allocator prefix");
-                        assert_eq!(plan.matches.len(), 1);
+                        assert_eq!(plan.matches.as_slice().len(), 1);
                         let rewritten = plan.rewritten.as_str()
                             .strip_prefix("type Items = ")
                             .and_then(|text| text.strip_suffix(';'));

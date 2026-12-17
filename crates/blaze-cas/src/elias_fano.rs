@@ -474,7 +474,7 @@ mod tests {
             let mut values = [0; 257];
             for (i, value) in values[..n].iter_mut().enumerate() {
                 *value = if n < 2 { u64::MAX } else {
-                    (i as u128 * u128::from(u64::MAX) / (n - 1) as u128) as u64
+                    u64::try_from(blaze_int::Cast::<usize, u128>::widen(i) * u128::from(u64::MAX) / blaze_int::Cast::<usize, u128>::widen(n - 1)).unwrap()
                 };
             }
             let encoded = EliasFano::encode(&values[..n], &alloc).unwrap();
@@ -490,7 +490,7 @@ mod tests {
         let encoded = EliasFano::encode(&values, &alloc).unwrap();
         elias_fano_oracle(&values, EliasFanoView::new(encoded.as_bytes()).unwrap());
 
-        let uniform: [u64; 259] = core::array::from_fn(|i| (i as u64) << 54);
+        let uniform: [u64; 259] = core::array::from_fn(|i| (u64::try_from(i).unwrap()) << 54);
         let encoded = EliasFano::encode(&uniform, &alloc).unwrap();
         assert_eq!(encoded.as_bytes().len(), HEADER + 3 * DIRECTORY);
         elias_fano_oracle(&uniform, EliasFanoView::new(encoded.as_bytes()).unwrap());
@@ -500,7 +500,7 @@ mod tests {
     fn elias_fano_property_select_and_successor_match_slice() {
         let alloc = crate::plain::test_root();
         blaze_sim::check(Config::cases(128), |tape| {
-            let n = tape.below(514, "elias_fano length") as usize;
+            let n = usize::try_from(tape.below(514, "elias_fano length")).unwrap();
             let shape = tape.below(5, "elias_fano distribution");
             let mut values = [0u64; 513];
             let mut previous = tape.next_u64("elias_fano base") & 0x0000_ffff_ffff_ffff;
@@ -535,7 +535,7 @@ mod tests {
         let cx = erased.handle();
         let mut units = crate::scratch_vec(8193, cx);
         for i in 0..8192 {
-            offset += (i % 4 + 1) as u64;
+            offset += u64::try_from(i % 4 + 1).unwrap();
             with (alloc = cx) { units.push(offset); }
         }
         let encoded = EliasFano::encode(&units, &alloc).unwrap();
@@ -574,7 +574,7 @@ mod tests {
     fn elias_fano_u32_single_allocation_and_borrowed_queries() {
         let root = crate::plain::test_root();
         let alloc = FailAt::never(&root);
-        let small: [u32; 257] = core::array::from_fn(|i| (i / 3) as u32);
+        let small: [u32; 257] = core::array::from_fn(|i| u32::try_from(i / 3).unwrap());
         let encoded = EliasFano::encode_u32(&small, &alloc).unwrap();
         assert_eq!(alloc.seen(), 1);
         let wide = small.map(u64::from);
@@ -610,7 +610,7 @@ mod tests {
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
         let cx = erased.handle();
-        let values: [u64; 129] = core::array::from_fn(|i| i as u64 * 3);
+        let values: [u64; 129] = core::array::from_fn(|i| u64::try_from(i).unwrap() * 3);
         let encoded = EliasFano::encode(&values, &alloc).unwrap();
         for end in 0..encoded.as_bytes().len() {
             assert!(EliasFanoView::new(&encoded.as_bytes()[..end]).is_err());
@@ -675,7 +675,7 @@ mod tests {
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
         let cx = erased.handle();
-        let values: [u64; BLOCK + 1] = core::array::from_fn(|i| i as u64 * 5);
+        let values: [u64; BLOCK + 1] = core::array::from_fn(|i| u64::try_from(i).unwrap() * 5);
         let encoded = EliasFano::encode(&values, &alloc).unwrap();
         let mut extended = copy_image(encoded.as_bytes(), cx);
         extended[8] ^= 2;
@@ -685,7 +685,7 @@ mod tests {
 
         blaze_sim::check(Config::cases(128), |tape| {
             let mut bytes = copy_image(encoded.as_bytes(), cx);
-            let at = tape.below(bytes.len() as u64, "elias_fano corrupt byte") as usize;
+            let at = usize::try_from(tape.below(blaze_int::Cast::<usize, u64>::widen(bytes.len()), "elias_fano corrupt byte")).unwrap();
             bytes[at] ^= 1 << tape.below(8, "elias_fano corrupt bit");
             // Some mutations encode another valid monotone sequence. Every
             // accepted image must have exactly the canonical re-encoding.

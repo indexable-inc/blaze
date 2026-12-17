@@ -24,8 +24,8 @@ use core::hash::{Hash, Hasher as CoreHasher};
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
 use blaze_ids::extent::{ExtentGraphManifest, ExtentKind, ExtentRef};
 use blaze_own::{
-    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedBitCol, cap::{CompactVec, String},
-    replace_linear, swap_linear,
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard,
+    cap::{BitCol, CompactVec, String}, replace_linear, swap_linear,
 };
 
 use crate::dedup::{AppHash, GenerationHash, ProfileError, validate_identifier};
@@ -643,9 +643,11 @@ impl<'id> GenerationLog<'id> {
         retain: impl Fn(GenerationId) -> bool,
         mut visit: impl FnMut(AppHash) -> Result<(), ProfileError>,
     ) -> Result<(), ProfileError> {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut seen = LinearGuard::new(
-            UnmanagedBitCol::try_from_elem_in(alloc, false, self.nodes.len())?,
-            |bits| bits.free(alloc),
+            with alloc = handle { BitCol::try_from_elem(false, self.nodes.len())? },
+            |bits| bits.drop_with(handle),
         );
         let mut stack = Frontier::new(None);
         for snapshot in self.generations.as_slice() {

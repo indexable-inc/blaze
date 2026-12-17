@@ -9,7 +9,7 @@
 //!   exactly once on install or wire decode. Subsequent launches read a [`VerifiedCodePage`]
 //!   directly from the read-only slab in O(1) with zero re-hashing.
 //! - **Single-slab SoA layout (Rule 95):** page metadata lives in one alignment-sorted
-//!   [`Soa`] paired with a 1-bit-per-page [`UnmanagedBitCol`] liveness mask, a slot
+//!   [`Soa`] paired with a 1-bit-per-page [`BitCol`] liveness mask, a slot
 //!   free-list for bounded reuse across GC churn, and contiguous payload/key byte slabs compacted
 //!   atomically during GC.
 //! - The branded store supplies the allocator capability for its slabs and manifests.
@@ -24,7 +24,7 @@ use blaze_hash::{BuildKeyHasher, UnmanagedMap};
 use blaze_ids::extent::{ExtentEntry, ExtentGraphManifest, ExtentId, ExtentKind, ExtentRef, ManifestError, STORE_EXTENT_ALIGNMENT};
 use blaze_own::{
     Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, Refused,
-    UnmanagedBitCol, cap::{CompactVec, Soa, String}, swap_linear,
+    cap::{BitCol, CompactVec, Soa, String}, swap_linear,
 };
 
 use crate::generation::GenerationId;
@@ -666,7 +666,7 @@ pub type PageColumns = (CodeRecordHash, ExtentId, DefHash, PageMeta);
 #[blaze::linear]
 pub struct SharedCodeRegistry<'id> {
     pages: Soa<PageColumns>,
-    live: UnmanagedBitCol<'id>,
+    live: BitCol,
     free_slots: CompactVec<SharedPageId>,
     payload_slab: CompactVec<u8>,
     key_slab: CompactVec<u8>,
@@ -684,7 +684,7 @@ impl<'id> SharedCodeRegistry<'id> {
     pub const fn new() -> Self {
         Self {
             pages: Soa::new(),
-            live: UnmanagedBitCol::new(),
+            live: BitCol::new(),
             free_slots: CompactVec::new(),
             payload_slab: CompactVec::new(),
             key_slab: CompactVec::new(),
@@ -1180,7 +1180,7 @@ impl<'id> SharedCodeRegistry<'id> {
                     };
                     let page_id = SharedPageId::new(raw_id, 1);
                     if let Err(cause) = self.pages.try_push(make_row(page_id.epoch())).map_err(|e| e.why)
-                        .and_then(|()| self.live.try_push(brand, true))
+                        .and_then(|()| self.live.try_push(true))
                         .and_then(|()| self.by_hash.try_insert(brand, rec_ref.record_hash, page_id).map_err(|e| e.why))
                     {
                         self.rollback_partial_install(
@@ -1360,7 +1360,7 @@ impl<'id> SharedCodeRegistry<'id> {
             .and_then(|()| self.key_slab.try_extend_from_slice(mono_args))
             .and_then(|()| self.key_slab.try_extend_from_slice(target_chip.as_bytes()))
             .and_then(|()| self.pages.try_push(row).map_err(|e| e.why))
-            .and_then(|()| self.live.try_push(brand, true))
+            .and_then(|()| self.live.try_push(true))
             .and_then(|()| self.by_hash.try_insert(brand, record_hash, page_id).map_err(|e| e.why))
         {
             let _ = self.by_hash.remove(&record_hash);
@@ -1793,7 +1793,7 @@ impl<'id> SharedCodeRegistry<'id> {
         self.key_slab.drop_with(handle);
         self.payload_slab.drop_with(handle);
         self.free_slots.drop_with(handle);
-        self.live.free(alloc);
+        self.live.drop_with(handle);
         self.pages.drop_with(handle);
     }
 }

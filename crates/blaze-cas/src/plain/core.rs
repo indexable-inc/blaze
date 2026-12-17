@@ -4650,7 +4650,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Records a newly built framed Sidecar record for `digest`, awaiting the next flip.
     fn record_pending_sidecar(&mut self, digest: ContentId, record: SidecarRecord) {
-        if record.is_empty() {
+        if record.as_slice().is_empty() {
             return;
         }
         if let Some((_, existing)) = self.pending_sidecar.iter_mut().find(|(d, _)| *d == digest) {
@@ -4685,7 +4685,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
         self.sidecar.drain_corrupt(|id| self.by_id.contains_key(&id));
         let backfill = matches!(change, Change::Commit { .. } | Change::Compact { .. } | Change::Seal { .. });
-        let mut pending_bytes: u64 = self.pending_sidecar.iter().map(|(_, rec)| rec.len().widen_to::<u64>()).sum();
+        let mut pending_bytes: u64 = self.pending_sidecar.iter().map(|(_, rec)| rec.as_slice().len().widen_to::<u64>()).sum();
         let rewrite = self.sidecar.has_torn_tail() || self.sidecar.needs_compact(pending_bytes, !compact_sidecar);
         if !rewrite && (!backfill || !self.sidecar.has_missing()) {
             return None;
@@ -4727,8 +4727,8 @@ impl<A: Allocator + Clone> Plain<A> {
                     } else {
                         SidecarBuilder::build_ribbon_from_run(mapped.run(), &digest)
                     };
-                    if !rec.is_empty() {
-                        pending_bytes = pending_bytes.saturating_add(rec.len().widen_to::<u64>());
+                    if !rec.as_slice().is_empty() {
+                        pending_bytes = pending_bytes.saturating_add(rec.as_slice().len().widen_to::<u64>());
                         let idx = self.pending_sidecar.len();
                         with (alloc = SIDECAR_OWNER.handle()) {
                             self.pending_sidecar.push((digest, rec));
@@ -4820,7 +4820,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut bytes = effect_bytes(estimated);
         for want in proj_segs.iter().chain(proj_root_digests.iter()) {
             if let Some(&idx) = pending_idx.get(&want.0) {
-                bytes.extend_from_slice(&self.pending_sidecar.get(idx)?.1);
+                bytes.extend_from_slice(self.pending_sidecar.get(idx)?.1.as_slice());
             } else if let Some(raw) = self.sidecar.raw_record_digest(want) {
                 bytes.extend_from_slice(raw);
             }
@@ -4870,9 +4870,9 @@ impl<A: Allocator + Clone> Plain<A> {
             bytes
         } else {
             let records = self.pending_sidecar.get(..live_pending)?;
-            let mut bytes = effect_bytes(records.iter().map(|(_, rec)| rec.len()).sum());
+            let mut bytes = effect_bytes(records.iter().map(|(_, rec)| rec.as_slice().len()).sum());
             for (_, record) in records {
-                bytes.extend_from_slice(record);
+                bytes.extend_from_slice(record.as_slice());
             }
             bytes
         };
@@ -11162,7 +11162,7 @@ impl<A: Allocator + Clone> Plain<A> {
             // Append consumes a Global buffer. Keep the independently owned index
             // frame for readers and prepare the one required copy outside the lock.
             single_append: match self.pending_sidecar.as_slice() {
-                [(_, record)] if !sidecar_staging && !self.sidecar.has_torn_tail() => Some(record.to_vec()),
+                [(_, record)] if !sidecar_staging && !self.sidecar.has_torn_tail() => Some(record.as_slice().to_vec()),
                 _ => None,
             },
             sidecar_written: None,

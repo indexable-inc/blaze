@@ -63,23 +63,6 @@ pub(crate) struct Matches {
     pub(crate) free: Vec<String>,
 }
 
-macro_rules! argument_options {
-    ($($name:ident($mode:ident, $occur:ident)),+ $(,)?) => {
-        $(
-            pub(crate) fn $name(
-                &mut self,
-                short: &'static str,
-                long: &'static str,
-                desc: &str,
-                hint: &str,
-            ) -> &mut Options {
-                self.push(short, long, desc, hint, HasArg::$mode, Occur::$occur);
-                self
-            }
-        )+
-    };
-}
-
 impl Options {
     fn push(
         &mut self,
@@ -110,11 +93,38 @@ impl Options {
         self
     }
 
-    argument_options!(
-        optopt(Yes, Optional),
-        optmulti(Yes, Multi),
-        optflagopt(Maybe, Optional),
-    );
+    pub(crate) fn optopt(
+        &mut self,
+        short: &'static str,
+        long: &'static str,
+        desc: &str,
+        hint: &str,
+    ) -> &mut Self {
+        self.push(short, long, desc, hint, HasArg::Yes, Occur::Optional);
+        self
+    }
+
+    pub(crate) fn optmulti(
+        &mut self,
+        short: &'static str,
+        long: &'static str,
+        desc: &str,
+        hint: &str,
+    ) -> &mut Self {
+        self.push(short, long, desc, hint, HasArg::Yes, Occur::Multi);
+        self
+    }
+
+    pub(crate) fn optflagopt(
+        &mut self,
+        short: &'static str,
+        long: &'static str,
+        desc: &str,
+        hint: &str,
+    ) -> &mut Self {
+        self.push(short, long, desc, hint, HasArg::Maybe, Occur::Optional);
+        self
+    }
 
     fn find(&self, name: &str) -> Option<usize> {
         self.opts

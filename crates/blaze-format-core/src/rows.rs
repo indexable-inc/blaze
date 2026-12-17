@@ -250,7 +250,7 @@ mod tests {
         let mut rows = Vec::with_capacity(keys.len() * WIDTH);
         for (i, key) in keys.iter().enumerate() {
             let mut row = [0xa5u8; WIDTH];
-            row[..AT].copy_from_slice(&(i as u32).to_le_bytes());
+            row[..AT].copy_from_slice(&u32::try_from(i).expect("small test table").to_le_bytes());
             row[AT..AT + KEY].copy_from_slice(key);
             rows.extend_from_slice(&row);
         }
@@ -352,7 +352,7 @@ mod tests {
             .map(|i| {
                 let mut key = [0u8; 32];
                 for w in 0..4 {
-                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(w as u64, i).to_be_bytes());
+                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(crate::wire_size(w), i).to_be_bytes());
                 }
                 key
             })
@@ -365,7 +365,8 @@ mod tests {
         }
         let count = keys.len();
         let measure = |sought: &mut dyn Iterator<Item = [u8; 32]>, held: bool| {
-            let (mut probes, mut pages, mut lookups) = (0u64, 0u64, 0u64);
+            // Each batch has 20,000 lookups, each bounded by most_probes(1_000_000).
+            let (mut probes, mut pages, mut lookups) = (0u32, 0u32, 0u32);
             for key in sought {
                 let mut touched = BTreeSet::new();
                 let mut here = 0u32;
@@ -376,18 +377,18 @@ mod tests {
                 });
                 assert_eq!(got.is_ok(), held, "{key:x?}");
                 assert!(here <= most_probes(count), "{here} probes");
-                probes += u64::from(here);
-                pages += touched.len() as u64;
+                probes += here;
+                pages += u32::try_from(touched.len()).expect("pages bounded by probes");
                 lookups += 1;
             }
-            (probes as f64 / lookups as f64, pages as f64 / lookups as f64)
+            (f64::from(probes) / f64::from(lookups), f64::from(pages) / f64::from(lookups))
         };
         let (held_probes, held_pages) = measure(&mut keys.iter().step_by(50).copied(), true);
         let (absent_probes, absent_pages) = measure(
             &mut (0..20_000u64).map(|i| {
                 let mut key = [0u8; 32];
                 for w in 0..4 {
-                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(100 + w as u64, i).to_be_bytes());
+                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(100 + crate::wire_size(w), i).to_be_bytes());
                 }
                 key
             }),

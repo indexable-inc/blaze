@@ -35,7 +35,7 @@ fn key(n: u32) -> Key {
 /// Every length mod 16 among any 16 consecutive `n`, so no payload but one in sixteen ends where
 /// the next would start aligned without padding.
 fn value(n: u32) -> Vec<u8> {
-    (0..1 + n as usize % 97).map(|i| (n as usize).wrapping_mul(31).wrapping_add(i) as u8).collect()
+    (0..1 + blaze_int::idx(n) % 97).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 fn process(sim: Sim, n: u64, core: Plant, root: &Frame) -> Store<'_> {
@@ -46,7 +46,7 @@ fn process_planted(sim: Sim, n: u64, core: Plant, lent: LentPlant, root: &Frame)
     Lent::planted(Driven::planted(sim, Path::new("/sim"), durable_local(n, 1100, root), root, core).expect("the store opens"), root, lent)
 }
 
-fn command(lent: &Store<'_>, range: std::ops::Range<u32>) -> Result<(), super::lent::LentError> {
+fn command(lent: &Store<'_>, range: core::ops::Range<u32>) -> Result<(), super::lent::LentError> {
     for n in range {
         lent.put(&key(n), Namespace::LOCAL, TAG, &value(n))?;
     }

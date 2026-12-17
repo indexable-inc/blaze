@@ -361,7 +361,7 @@ const ITEMS: &[&str] = &["enum", "fn", "impl", "macro_rules", "mod", "static", "
 fn headers_follow_nested_items_and_tables() {
     with alloc = blaze_own::testing::heap().alloc() {
         let source = "impl Thing { #[attr] fn inner() { { x } } y } z";
-        let byte = |word| source.find(word).expect("test token") as u32;
+        let byte = |word| frame_size(source.find(word).expect("test token"));
         let classes = Classes::of(&Rust, source.as_bytes());
         assert_eq!(classes.enclosing(None, byte("x")), Some(byte("fn")));
         assert_eq!(classes.enclosing(None, byte("y")), Some(0));
@@ -369,7 +369,7 @@ fn headers_follow_nested_items_and_tables() {
         classes.free();
 
         let source = "[table]\na.b.c = { x = [1,2], y = true }\n[next]\nvalue = 2";
-        let byte = |word| source.find(word).expect("test token") as u32;
+        let byte = |word| frame_size(source.find(word).expect("test token"));
         let classes = Classes::of(&Toml, source.as_bytes());
         assert_eq!(classes.at(byte("y")), Class::Function);
         assert_eq!(classes.at(byte("true")), Class::Keyword);

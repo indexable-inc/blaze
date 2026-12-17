@@ -2351,19 +2351,23 @@ pub struct Ty {
     pub span: Span,
 }
 
-macro_rules! unbox_nodes {
-    ($($node:ty),+) => {
-        $(
-            impl From<Box<$node>> for $node {
-                fn from(value: Box<$node>) -> Self {
-                    *value
-                }
-            }
-        )+
-    };
+impl From<Box<Pat>> for Pat {
+    fn from(value: Box<Pat>) -> Self {
+        *value
+    }
 }
 
-unbox_nodes!(Pat, Expr, Ty);
+impl From<Box<Expr>> for Expr {
+    fn from(value: Box<Expr>) -> Self {
+        *value
+    }
+}
+
+impl From<Box<Ty>> for Ty {
+    fn from(value: Box<Ty>) -> Self {
+        *value
+    }
+}
 
 impl Ty {
     pub fn peel_refs(&self) -> &Self {

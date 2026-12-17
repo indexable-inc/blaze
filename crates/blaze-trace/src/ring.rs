@@ -569,7 +569,7 @@ impl<A: Allocator, const W: usize> Drop for Emitter<A, W> {
     }
 }
 
-impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
+impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// `lanes` rings of `len` entries from `alloc`, under the shipped caps.
     pub fn new_in(lanes: usize, len: u64, alloc: A) -> Result<Emitter<A, W>, EmitterError> {
         Emitter::new_limited_in(lanes, len, EmitterLimits::SHIPPED, alloc)
@@ -598,9 +598,7 @@ impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
         };
         Ok(emitter)
     }
-}
 
-impl<A: Allocator, const W: usize> Emitter<A, W> {
     pub fn lanes(&self) -> usize {
         self.states.len()
     }

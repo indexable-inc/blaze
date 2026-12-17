@@ -11,8 +11,7 @@ use blaze_own::{Alloc, DropWith, replace_linear};
 // Only reserve a bounded initial buffer. Further growth follows actual writes.
 const INITIAL_BYTES: usize = 64 * 1024;
 
-// An empty container owns no allocation. Replacing the live value with one
-// keeps dereference total even during teardown, without storing a fn(T).
+// An empty container owns no allocation and can replace the live value at teardown.
 pub(crate) trait Container<'a>: DropWith<Alloc<'a>> {
     fn empty() -> Self;
 }
@@ -31,41 +30,29 @@ impl<'a, K, V> Container<'a> for blaze_own::cap::BTreeMap<K, V> {
 }
 
 // A typed destructor keeps T covariant for short borrows such as Env::vars.
-pub(crate) struct Guarded<'a, T: Container<'a>> {
-    inner: (T, Alloc<'a>),
-}
+pub(crate) struct Guarded<'a, T: Container<'a>>(pub(crate) T, Alloc<'a>);
 
 pub(crate) fn guard<'a, T: Container<'a>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    Guarded { inner: (value, alloc) }
+    Guarded(value, alloc)
 }
 
 #[cfg(feature = "runner")]
 impl<'a, T: Container<'a>> Guarded<'a, T> {
+    pub(crate) fn allocator(&self) -> Alloc<'a> {
+        self.1
+    }
+
     pub(crate) fn dismiss(#[blaze::consumes] mut self) -> (T, Alloc<'a>) {
-        (replace_linear(&mut self.inner.0, T::empty()), self.inner.1)
+        (replace_linear(&mut self.0, T::empty()), self.1)
     }
 }
 
 impl<'a, T: Container<'a>> Drop for Guarded<'a, T> {
     fn drop(&mut self) {
-        replace_linear(&mut self.inner.0, T::empty()).drop_with(self.inner.1);
-    }
-}
-
-impl<'a, T: Container<'a>> Deref for Guarded<'a, T> {
-    type Target = (T, Alloc<'a>);
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<'a, T: Container<'a>> DerefMut for Guarded<'a, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+        replace_linear(&mut self.0, T::empty()).drop_with(self.1);
     }
 }
 

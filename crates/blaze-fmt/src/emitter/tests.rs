@@ -39,7 +39,7 @@ struct BackupDir(PathBuf);
 
 impl BackupDir {
     fn new() -> Self {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use core::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);

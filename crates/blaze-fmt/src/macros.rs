@@ -13,7 +13,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use crate::ast;
 use crate::ast::token::{Delimiter, Token, TokenKind};

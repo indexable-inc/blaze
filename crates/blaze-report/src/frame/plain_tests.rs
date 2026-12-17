@@ -14,12 +14,12 @@ const SYNTAX: &str = "fn ok() {}\n\nfn f() { let x = ; }\n";
 const IMPORT: &str = "mod a;\nuse crate::nope;\n";
 
 fn at(text: &str, needle: &str) -> u32 {
-    text.find(needle).expect("the needle is in the text") as u32
+    super::frame_size(text.find(needle).expect("the needle is in the text"))
 }
 
 fn owners() -> Plain<'static> {
     let c = at(OWNERS, "c }");
-    let b = at(OWNERS, "b:");
+    let b = super::index_of(at(OWNERS, "b:"));
     Plain {
         id: "e7k2q",
         severity: Severity::Error,
@@ -29,7 +29,7 @@ fn owners() -> Plain<'static> {
         start: c,
         end: c + 1,
         message: "cannot find value `c` in this scope",
-        fix: Some((Edit { start: c, end: c + 1, insert: &OWNERS[b as usize..b as usize + 1] }, "`b` is in scope, is a `u32`, and is never used")),
+        fix: Some((Edit { start: c, end: c + 1, insert: &OWNERS[b..b + 1] }, "`b` is in scope, is a `u32`, and is never used")),
     }
 }
 
@@ -144,9 +144,9 @@ fn a_deleted_line_and_an_escaped_quote() {
         path: "Cargo.toml",
         text: Some(text.as_bytes()),
         start,
-        end: text.len() as u32,
+        end: super::frame_size(text.len()),
         message: "names \"bstd\"",
-        fix: Some((Edit { start, end: text.len() as u32, insert: "" }, "the crate is `std` with no line")),
+        fix: Some((Edit { start, end: super::frame_size(text.len()), insert: "" }, "the crate is `std` with no line")),
     };
     assert_eq!(
         agent_of(&plain),

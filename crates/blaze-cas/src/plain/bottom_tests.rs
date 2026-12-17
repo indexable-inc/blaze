@@ -111,8 +111,8 @@ fn key(n: u32) -> Key {
 }
 
 fn value(n: u32) -> Vec<u8> {
-    let len = 1 + (n as usize * 37) % 700;
-    (0..len).map(|i| (n as usize).wrapping_mul(31).wrapping_add(i) as u8).collect()
+    let len = 1 + (blaze_int::idx(n) * 37) % 700;
+    (0..len).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 fn cfg(opens: u64) -> PlainConfig<System> {
@@ -157,7 +157,7 @@ fn plan(tape: &Tape, cuts: bool) -> Plan {
     let seed = tape.next_u64("sim seed");
     let rounds = (0..1 + tape.below(6, "rounds"))
         .map(|_| Round {
-            puts: 1 + tape.below(5, "puts") as u32,
+            puts: 1 + u32::try_from(tape.below(5, "puts")).unwrap(),
             compact: tape.below(4, "compact") == 0,
             cut: (cuts && tape.below(3, "cut") == 0).then(|| tape.int_in(0..=200u32, "cut after")),
             crash: cuts && tape.coin("crash"),
@@ -351,9 +351,9 @@ impl Driver for Cutter {
         if let Some(left) = &mut self.left {
             // An effect past the last handed back happened or not; its completion is lost
             // with the power, which is a cut the device allows.
-            let keep = (*left as usize).min(got.len());
+            let keep = (usize::try_from(*left).unwrap()).min(got.len());
             got.truncate(keep);
-            *left -= keep as u32;
+            *left -= u32::try_from(keep).unwrap();
             if *left == 0 {
                 self.cut = true;
             }
@@ -392,7 +392,7 @@ fn file_n(n: u32) -> FileName {
 }
 
 fn bytes_n(n: u32, len: usize) -> Vec<u8> {
-    (0..len).map(|i| (n as usize * 131 + i * 7 + 1) as u8).collect()
+    (0..len).map(|i| (blaze_int::idx(n) * 131 + i * 7 + 1).to_le_bytes()[0]).collect()
 }
 
 /// `effect` asked of `bottom` and polled to its completion; `None` when the cut stopped it.
@@ -473,7 +473,7 @@ fn crash_stepped(bottom: Stepped, plant: BottomPlant) -> Result<Stepped, Broken<
 ///    run to file 1.
 fn stepped(tape: &Tape, plant: BottomPlant) -> Result<(), Broken<Bottomed>> {
     let seed = tape.next_u64("sim seed");
-    let len = tape.int_in(1..=4096u32, "file length") as usize;
+    let len = blaze_int::idx(tape.int_in(1..=4096u32, "file length"));
 
     // 1. Both slots in one step.
     let mut bottom = open_stepped(Sim::new(seed, Faults::default()), plant)?;
@@ -534,7 +534,7 @@ fn the_simulated_limits_hold_what_the_cases_draw() {
         let mut store = store(<Block as Rig>::open(sim, BottomPlant::None).expect("the device opens"), opens).expect("the store opens");
         for (r, round) in plan.rounds.iter().enumerate() {
             for n in 0..round.puts {
-                let n = r as u32 * 5 + n;
+                let n = u32::try_from(r).unwrap() * 5 + n;
                 store.put(key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put");
             }
             store.commit_with(&[]).expect("a commit");

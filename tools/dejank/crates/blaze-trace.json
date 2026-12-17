@@ -1,9 +1,29 @@
 {
   "crate": "blaze-trace",
+  "lane": "H460",
+  "zero_as_cast": true,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/macros.rs exports macro_rules! tracing entry points (info_span!, info!, span!, event!) and their expansion helpers used across the workspace.",
+    "src/capture.rs uses unsafe chunk publication, snapshot reads and Capture::drop. src/record.rs uses unsafe site lookup, Once, counter assembly and thread exit hooks. src/lib.rs Span::edge_out calls unsafe record::exit.",
+    "src/tests.rs on_thread and src/record.rs tests use Rust std::thread for concurrent registration and capture."
+  ],
   "status": "clean",
   "wave": 2,
   "last_pr": 3895,
   "fixed": [
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove implicit span dereferencing and the obsolete emitter allocator clone bound",
+      "mechanism": "Workspace callers only retain the entered guard. The concurrent capture test clones the contained span explicitly. Emitter now accepts a single allocator without requiring Clone since both buffers use the same owner.",
+      "files": [
+        "crates/blaze-trace/src/lib.rs",
+        "crates/blaze-trace/src/ring.rs",
+        "crates/blaze-trace/src/tests.rs"
+      ]
+    },
     {
       "pr": 3895,
       "lane": "H29",
@@ -74,6 +94,7 @@
     "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
+    "H460 static audit and edits only. No local builds, checks or tests ran. No external NotEnded patterns needed the observed field added in #4292. No as casts remain in src.",
     "Ring bounds/wraparound, TLS/allocator reentrancy, capture identity reuse, atomic site registration, span handle refcounting, sequence-ordered cross-thread field updates, and macro hygiene are hardened (#3895).",
     "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
   ]

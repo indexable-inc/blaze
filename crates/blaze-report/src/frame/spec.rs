@@ -56,8 +56,8 @@ fn draw_fixes(shown: &str, absolute: &str, text: &str, finding: Finding<'_>, cap
 }
 
 fn span(text: &str, needle: &str, label: &'static str) -> Mark<'static> {
-    let start = text.find(needle).expect("the needle is in the text") as u32;
-    Mark { start, end: start + needle.len() as u32, label }
+    let start = super::frame_size(text.find(needle).expect("the needle is in the text"));
+    Mark { start, end: start + super::frame_size(needle.len()), label }
 }
 
 fn finding<'a>(severity: Severity, rule: &'a str, message: &'a str, primary: Mark<'a>) -> Finding<'a> {
@@ -69,7 +69,7 @@ fn his(caps: Caps) -> String {
     let mut headline = Buffer::new(blaze_own::testing::heap().alloc());
     let mut label = Buffer::new(blaze_own::testing::heap().alloc());
     let rule = say_into(Area::Cli, 2, &["bstd"], &mut headline, &mut label).expect("rule 2 has words");
-    let start = MANIFEST.find("bstd").expect("bstd is in the manifest") as u32;
+    let start = super::frame_size(MANIFEST.find("bstd").expect("bstd is in the manifest"));
     let primary = Mark { start, end: start + 4, label: label.as_str() };
     let mut dependency = finding(Severity::Error, rule, headline.as_str(), primary);
     dependency.item = None;
@@ -316,8 +316,8 @@ fn a_warning_and_a_note_take_their_own_colour() {
 const RUN: &str = "fn run() {\n    let task = spawn(async {\n        let a = fetch().await;\n        let b = parse(a);\n    });\n    task.wait();\n}\n";
 
 fn run(caps: Caps) -> String {
-    let start = RUN.find("async {").expect("the block is in the text") as u32;
-    let end = RUN.find("    });").expect("the block's end is in the text") as u32 + 5;
+    let start = super::frame_size(RUN.find("async {").expect("the block is in the text"));
+    let end = super::frame_size(RUN.find("    });").expect("the block's end is in the text")) + 5;
     let block = finding(
         Severity::Error,
         "ladder:async",

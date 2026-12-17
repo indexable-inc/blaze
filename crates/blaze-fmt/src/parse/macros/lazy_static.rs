@@ -3,8 +3,8 @@
 use crate::ast;
 use crate::ast::token;
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{FollowedByType, PErr, Parser, exp};
-use crate::span::symbol;
+use crate::parse::stream::{Exp, FollowedByType, PErr, Parser};
+use crate::span::{kw, symbol};
 
 use crate::rewrite::RewriteContext;
 
@@ -19,22 +19,22 @@ pub(crate) fn parse_lazy_static(
             .parse_visibility(FollowedByType::No)
             .map_err(PErr::cancel)
             .ok()?;
-        if !parser.eat_keyword(exp!(Static)) || !parser.eat_keyword(exp!(Ref)) {
+        if !parser.eat_keyword(Exp::Kw(kw::Static)) || !parser.eat_keyword(Exp::Kw(kw::Ref)) {
             return None;
         }
         let id = parser.parse_ident().map_err(PErr::cancel).ok()?;
         // The rewriter prints the identifier via Display, which guesses rawness.
         if context.snippet_provider.span_to_snippet(id.span)? != id.to_string()
-            || !parser.eat(exp!(Colon))
+            || !parser.eat(Exp::Tok(token::Colon))
         {
             return None;
         }
         let ty = parser.parse_ty().map_err(PErr::cancel).ok()?;
-        if !parser.eat(exp!(Eq)) {
+        if !parser.eat(Exp::Tok(token::Eq)) {
             return None;
         }
         let expr = parser.parse_expr().map_err(PErr::cancel).ok()?;
-        if !parser.eat(exp!(Semi)) {
+        if !parser.eat(Exp::Tok(token::Semi)) {
             return None;
         }
         result.push((vis, id, ty, expr));

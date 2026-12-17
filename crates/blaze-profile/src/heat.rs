@@ -4,8 +4,8 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    AThinArcSlice, Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard,
-    cap::CompactVec,
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard,
+    cap::{CompactVec, ThinArcSlice, Vec as CapVec}, replace_linear,
 };
 
 #[cfg(test)]
@@ -73,7 +73,6 @@ pub enum HeatError {
     Allocation(blaze_own::AllocFailure),
     IndexOverflow(core::num::TryFromIntError),
     TraversalOverflow(blaze_own::Full<u32>),
-    SharedOutput,
 }
 
 impl HeatError {
@@ -84,7 +83,6 @@ impl HeatError {
             Self::TooManySymbols | Self::IndexOverflow(_) => "PGO symbol count exceeds Patricia index capacity",
             Self::Allocation(_) => "PGO hot set allocation failed",
             Self::TraversalOverflow(_) => "PGO traversal exceeds the rank width",
-            Self::SharedOutput => "PGO hot set output is already shared",
         }
     }
 }
@@ -315,8 +313,7 @@ impl<'id> WeightedPatriciaTree<'id> {
         Ok((count + 1, weight + u128::from(last), last))
     }
 
-    // One pending right sibling per split bit. Write directly into the
-    // exact-size output allocation, without an intermediate growable vector.
+    // One pending right sibling per split bit. Fill the exact-size sorting buffer.
     fn write_prefix(&self, symbols: &mut [SymbolKey]) -> Result<(), HeatError> {
         let mut pending = FixedVec::<u32, 320>::new();
         let mut next = self.root;
@@ -350,14 +347,25 @@ impl<'id> WeightedPatriciaTree<'id> {
             Some(node) => self.prefix(node, target_weight, cap)?,
             None => (0, 0, 0),
         };
+        // Finish fallible validation before acquiring the linear output slice.
+        let root_digest = self.checked_digest()?;
         let symbols = if selected_count == 0 {
             None
         } else {
-            let mut keys = AThinArcSlice::try_from_iter_in((0..selected_count).map(|_| [0u8; 32]), alloc)
-                .map_err(HeatError::Allocation)?;
-            let slice = keys.get_mut_slice().ok_or(HeatError::SharedOutput)?;
-            self.write_prefix(slice)?;
-            slice.sort_unstable();
+            let handle = alloc;
+            let mut scratch = LinearGuard::new(
+                with alloc = handle {
+                    CapVec::try_from_elem([0u8; 32], selected_count)
+                        .map_err(HeatError::Allocation)?
+                },
+                |buf| buf.drop_with(handle),
+            );
+            self.write_prefix(scratch.as_mut_slice())?;
+            scratch.as_mut_slice().sort_unstable();
+            let keys = with alloc = handle {
+                ThinArcSlice::try_from_header_and_slice((), scratch.as_slice())
+                    .map_err(HeatError::Allocation)?
+            };
             Some(keys)
         };
         let stats = ParetoStats {
@@ -368,9 +376,9 @@ impl<'id> WeightedPatriciaTree<'id> {
             selected_weight,
             cutoff_weight,
             budget_capped: selected_weight < target_weight,
-            root_digest: self.checked_digest()?,
+            root_digest,
         };
-        Ok(ParetoHotSet { symbols, stats })
+        Ok(ParetoHotSet { symbols, alloc, stats })
     }
 
     #[blaze::consumes]
@@ -388,11 +396,21 @@ impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for WeightedPatriciaTree
     }
 }
 
-/// Compact membership index. The slice stores its allocator in its allocation
-/// header, so ordinary drop of an enclosing policy releases it.
+/// Compact membership index backed by a zero-stored-allocator [`ThinArcSlice`].
+/// Stores the owning [`Alloc`] alongside the slice so ordinary drop of an
+/// enclosing policy releases it cleanly.
 pub struct ParetoHotSet<'a> {
-    symbols: Option<AThinArcSlice<'a, SymbolKey>>,
+    symbols: Option<ThinArcSlice<SymbolKey>>,
+    alloc: Alloc<'a>,
     stats: ParetoStats,
+}
+
+impl Drop for ParetoHotSet<'_> {
+    fn drop(&mut self) {
+        if let Some(symbols) = replace_linear(&mut self.symbols, None) {
+            symbols.drop_with(self.alloc);
+        }
+    }
 }
 
 impl<'a> ParetoHotSet<'a> {

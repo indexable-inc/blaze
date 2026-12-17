@@ -893,7 +893,7 @@ pub mod fake {
             if let Some((_, held)) = self.rows.0.iter().find(|(have, _)| have == key) {
                 return if held.as_slice() == bytes { Ok(()) } else { Err(Twice(*key)) };
             }
-            let alloc = self.rows.1;
+            let alloc = self.rows.allocator();
             with alloc = alloc {
                 let mut held = Scratch::with_capacity(bytes.len());
                 held.extend_from_slice(bytes);

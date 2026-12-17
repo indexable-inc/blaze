@@ -36,17 +36,6 @@ pub(crate) struct ListFormatting<'a> {
     config: &'a Config,
 }
 
-macro_rules! list_options {
-    ($($field:ident: $ty:ty),* $(,)?) => {
-        $(
-            pub(crate) fn $field(mut self, $field: $ty) -> Self {
-                self.$field = $field;
-                self
-            }
-        )*
-    };
-}
-
 impl<'a> ListFormatting<'a> {
     pub(crate) fn new(shape: Shape, config: &'a Config) -> Self {
         ListFormatting {
@@ -63,15 +52,44 @@ impl<'a> ListFormatting<'a> {
         }
     }
 
-    list_options! {
-        tactic: DefinitiveListTactic,
-        separator: &'a str,
-        trailing_separator: SeparatorTactic,
-        separator_place: SeparatorPlace,
-        ends_with_newline: bool,
-        preserve_newline: bool,
-        nested: bool,
-        align_comments: bool,
+    pub(crate) fn tactic(mut self, tactic: DefinitiveListTactic) -> Self {
+        self.tactic = tactic;
+        self
+    }
+
+    pub(crate) fn separator(mut self, separator: &'a str) -> Self {
+        self.separator = separator;
+        self
+    }
+
+    pub(crate) fn trailing_separator(mut self, trailing_separator: SeparatorTactic) -> Self {
+        self.trailing_separator = trailing_separator;
+        self
+    }
+
+    pub(crate) fn separator_place(mut self, separator_place: SeparatorPlace) -> Self {
+        self.separator_place = separator_place;
+        self
+    }
+
+    pub(crate) fn ends_with_newline(mut self, ends_with_newline: bool) -> Self {
+        self.ends_with_newline = ends_with_newline;
+        self
+    }
+
+    pub(crate) fn preserve_newline(mut self, preserve_newline: bool) -> Self {
+        self.preserve_newline = preserve_newline;
+        self
+    }
+
+    pub(crate) fn nested(mut self, nested: bool) -> Self {
+        self.nested = nested;
+        self
+    }
+
+    pub(crate) fn align_comments(mut self, align_comments: bool) -> Self {
+        self.align_comments = align_comments;
+        self
     }
 
     pub(crate) fn needs_trailing_separator(&self) -> bool {

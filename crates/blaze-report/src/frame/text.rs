@@ -366,14 +366,6 @@ impl core::fmt::Debug for Buffer<'_> {
     }
 }
 
-impl core::ops::Deref for Buffer<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
 impl core::fmt::Display for Buffer<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.as_str())
@@ -548,10 +540,10 @@ impl<'o, 'a> Pen<'o, 'a> {
         let width = usize::from(self.caps.width.max(1));
         let indent = index_of(self.cols.saturating_add(padding));
         let room = width.saturating_sub(indent);
-        let rest = word_room(&rendered, room, width);
+        let rest = word_room(rendered.as_str(), room, width);
         let mut first = true;
         let first_room = if self.cols == 0 { rest } else { room };
-        styled_rows(&rendered, first_room, rest, |line, cols| {
+        styled_rows(rendered.as_str(), first_room, rest, |line, cols| {
             if !first {
                 self.end();
             }

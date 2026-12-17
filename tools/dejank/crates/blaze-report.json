@@ -1,9 +1,34 @@
 {
   "crate": "blaze-report",
+  "lane": "H460",
+  "zero_as_cast": true,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/say.rs exports the public say! macro via macro_rules!.",
+    "src/lib.rs Report and Text own Rust String and Vec values. src/data.rs Report::to_value uses allocator-bearing blaze_own::Vec for Value::List.",
+    "src/lib.rs Report::flat_into, src/render.rs render_into and src/ui.rs visible_width and wrap_words use std::alloc::Global. src/render.rs safe and src/ui.rs decorated and Theme::cell use std::borrow::Cow.",
+    "src/frame/mod.rs Counts::of uses std::collections::BTreeSet. src/frame/tests.rs golden relies on std environment, filesystem, I/O and process APIs."
+  ],
   "status": "clean",
   "wave": 2,
   "last_pr": 3895,
   "fixed": [
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove frame buffer auto-deref and numeric casts from report tests",
+      "mechanism": "Read frame text with Buffer::as_str, compare CauseKind wire tags directly, use frame offset conversions and checked tape draws, and compare display widths in usize. Preserve diagnostic source strings that demonstrate casts.",
+      "files": [
+        "crates/blaze-report/src/finding_tests.rs",
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/lex.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/frame/spec.rs",
+        "crates/blaze-report/src/frame/tests.rs",
+        "crates/blaze-report/src/frame/text.rs"
+      ]
+    },
     {
       "pr": 3895,
       "lane": "H29",
@@ -104,6 +129,7 @@
     "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
+    "H460 static audit and edits only. No local builds, checks or tests ran. No #4292 caller mismatch found for the private traversal changes or the new UTF-8 error variants.",
     "Diagnostic frame rendering, lexing, ANSI replay, UTF-8/grapheme slicing, CRLF previews, JSON/control escaping, zero-width terminals, and cause-chain decoding are linear and overflow/panic safe (#3895).",
     "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
   ]

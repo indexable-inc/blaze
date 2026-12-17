@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn re_pgm_edge_ranks_and_malformed_images() {
         for n in [0, 1, 2, 3, 16, 64] {
-            let keys: std::vec::Vec<_> = (0..n as u64).map(|i| u64::MAX - (n as u64 - 1 - i) * 3).collect();
+            let keys: std::vec::Vec<_> = (0..u64::try_from(n).unwrap()).map(|i| u64::MAX - (u64::try_from(n).unwrap() - 1 - i) * 3).collect();
             for epsilon in [0, 1, 8, u16::MAX] {
                 check_keys(&keys, epsilon);
             }
@@ -702,7 +702,7 @@ mod tests {
         for (i, &left) in keys.iter().enumerate() {
             for (j, &right) in keys.iter().enumerate().skip(i + 1) {
                 let run = i128::from(right - left);
-                let rise = (j - i) as i128;
+                let rise = blaze_int::Cast::<usize, i128>::widen(j - i);
                 let lower = Slope { rise: rise - width, run };
                 let upper = Slope { rise: rise + width, run };
                 if lower.cmp(min).is_gt() {
@@ -725,13 +725,13 @@ mod tests {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 keys[i] = keys[i - 1] + 1 + ((state >> 60) << (state >> 57 & 7));
             }
-            let epsilon = (seed % 5) as u16;
+            let epsilon = u16::try_from(seed % 5).unwrap();
             let index = RePgm::build(&keys, epsilon, Kept(Tag::Store)).expect("fit keys");
             let view = RePgmView::from_bytes(index.as_bytes()).expect("validate model");
-            let count = u32_at(view.directory, 0) as usize;
+            let count = blaze_int::idx(u32_at(view.directory, 0));
             let layer = Layer { records: &view.records[..count * SEGMENT] };
             for i in 0..count {
-                let start = layer.line(i).rank as usize;
+                let start = blaze_int::idx(layer.line(i).rank);
                 let end = layer.end(i, keys.len());
                 assert!(feasible(&keys[start..end], epsilon));
                 if end < keys.len() {
@@ -746,13 +746,13 @@ mod tests {
     fn re_pgm_metrics_100k() {
         const N: usize = 100_000;
         const EPSILON: u16 = 16;
-        let uniform: std::vec::Vec<_> = (0..N as u64).map(|i| 11 + i * 4096).collect();
-        let skewed: std::vec::Vec<_> = (0..N as u64)
-            .map(|i| (u128::from(i).pow(4) / 8) as u64 + i + 13)
+        let uniform: std::vec::Vec<_> = (0..blaze_int::Cast::<usize, u64>::widen(N)).map(|i| 11 + i * 4096).collect();
+        let skewed: std::vec::Vec<_> = (0..blaze_int::Cast::<usize, u64>::widen(N))
+            .map(|i| u64::try_from(u128::from(i).pow(4) / 8).unwrap() + i + 13)
             .collect();
         let mut clustered = std::vec::Vec::with_capacity(N);
         let mut key = 17u64;
-        for i in 0..N as u64 {
+        for i in 0..blaze_int::Cast::<usize, u64>::widen(N) {
             let group = i / 73;
             key += if i % 73 == 0 { 1 << (20 + group % 20) } else { 1 + group % 7 };
             clustered.push(key);
@@ -767,9 +767,9 @@ mod tests {
                 let index = RePgm::build(keys, EPSILON, Kept(Tag::Store)).expect("fit keys");
                 let view = index.as_view();
                 for entries in view.directory.windows(2 * DIRECTORY).step_by(DIRECTORY) {
-                    let child = u32_at(entries, 0) as usize;
-                    let parent = u32_at(entries, DIRECTORY) as usize;
-                    let step = u32_at(entries, DIRECTORY + 4) as usize;
+                    let child = blaze_int::idx(u32_at(entries, 0));
+                    let parent = blaze_int::idx(u32_at(entries, DIRECTORY));
+                    let step = blaze_int::idx(u32_at(entries, DIRECTORY + 4));
                     assert_eq!(step, stride(child));
                     assert!(step > 1 && parent <= crate::ceil_ratio(child, step));
                 }
@@ -780,9 +780,9 @@ mod tests {
         let window_limit = 2 * usize::from(EPSILON) + 1;
         std::eprintln!(
             "RE_PGM_METRICS: {N} keys per distribution, window <= {window_limit}; uniform {u} bytes ({:.5} B/key) height={uh}; skewed {s} bytes ({:.5} B/key) height={sh}; clustered {c} bytes ({:.5} B/key) height={ch}",
-            u as f64 / N as f64,
-            s as f64 / N as f64,
-            c as f64 / N as f64,
+            f64::from(u32::try_from(u).unwrap()) / f64::from(u32::try_from(N).unwrap()),
+            f64::from(u32::try_from(s).unwrap()) / f64::from(u32::try_from(N).unwrap()),
+            f64::from(u32::try_from(c).unwrap()) / f64::from(u32::try_from(N).unwrap()),
         );
     }
 }

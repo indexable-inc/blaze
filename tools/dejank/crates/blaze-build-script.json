@@ -1,5 +1,12 @@
 {
   "crate": "blaze-build-script",
+  "lane": "H460",
+  "zero_as_cast": true,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/guarded.rs still implements Deref and DerefMut for Scratch and GuardedVec and Deref for GuardedString. The runner depends on Scratch coercions and blaze-proc-macro consumes the public owners.",
+    "Runner tests still require Rust std, including filesystem walks in src/served_ban_tests.rs::sources, BTreeMap and catch_unwind in src/git_tests.rs, and owned collections and formatting in src/host_tools.rs and src/toolchain/tests.rs."
+  ],
   "status": "clean",
   "wave": 3,
   "last_pr": 3973,
@@ -195,6 +202,23 @@
         "crates/blaze-build-script/src/toolchain.rs",
         "crates/blaze-build-script/src/toolchain/tests.rs"
       ]
+    },
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove numeric casts in fixtures and implicit tuple dereferencing in the internal allocation guard",
+      "mechanism": "Use checked fixture widths, wire_len, idx and little-endian delta bytes. Keep the allocator private on Guarded, expose a read-only accessor to MemRecords and retain DropWith teardown.",
+      "files": [
+        "crates/blaze-build-script/src/git_attributes_tests.rs",
+        "crates/blaze-build-script/src/git_link_tests.rs",
+        "crates/blaze-build-script/src/git_tests.rs",
+        "crates/blaze-build-script/src/guarded.rs",
+        "crates/blaze-build-script/src/host_tools.rs",
+        "crates/blaze-build-script/src/probe_check.rs",
+        "crates/blaze-build-script/src/safety.rs",
+        "crates/blaze-build-script/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -214,6 +238,7 @@
     "notes": "Clean sans-IO #![no_std] crate split between minimal default surface (instr, outputs, cx) and opt-in runner feature; native FileArea rehashing and direct directory runner workspace read tracking belong to crates/blaze-proc-macro. H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
+    "H460 static audit and edits only. No local builds, checks or tests ran. No stale #4292 caller found. The unsafe tokens in safety.rs and probe sources in pinned.rs are data.",
     "Hardcoded 32-slot C compile cache was replaced with content-keyed dependency branches (#3881).",
     "Full 48-file sweep completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], both default and runner feature sets, and Stage-0 compatibility (#3941).",
     "Native FileArea content rehashing, native directory listing subtrees, direct directory runner workspace read tracking, and CMode::Built base-key wiring live in crates/blaze-proc-macro (native_c.rs, native_script.rs, script.rs, native_unit.rs), outside blaze-build-script (#3941).",

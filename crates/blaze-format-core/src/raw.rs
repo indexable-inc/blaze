@@ -198,8 +198,6 @@ unsafe fn initialize_blocks(
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
-
     use super::*;
 
     /// 64 bytes at an address aligned to 16, as a buffer is.
@@ -214,31 +212,27 @@ mod tests {
         }
     }
 
-    /// The safe reference for each view: the values decoded a byte at a time.
-    fn words(bytes: &[u8]) -> Vec<u32> {
-        bytes.chunks_exact(4).map(|it| u32::from_le_bytes([it[0], it[1], it[2], it[3]])).collect()
-    }
-
     #[test]
-    fn views_read_what_a_byte_at_a_time_decode_reads() {
-        let values: Vec<u32> = (0..16u32).map(|n| n.wrapping_mul(2_654_435_761)).collect();
+    fn views_read_the_words_stored_in_little_endian_order() {
+        let values: [u32; 16] = core::array::from_fn(|n| {
+            u32::try_from(n).expect("16 words").wrapping_mul(2_654_435_761)
+        });
         let bytes = bytes_of(&values);
-        let le: Vec<u8> = values.iter().flat_map(|it| it.to_le_bytes()).collect();
-        assert_eq!(bytes, &le[..]);
+        assert!(bytes.iter().copied().eq(values.iter().flat_map(|it| it.to_le_bytes())));
         let buffer = Buffer::of(bytes);
         let buffer = &buffer.0[..];
         for len in [0, 1, 7, 16] {
             assert_eq!(
                 view_slice::<u32, true>(&buffer[..4 * len], len, buffer).unwrap(),
-                &words(&buffer[..4 * len])[..]
+                &values[..len]
             );
             assert_eq!(
                 view_slice::<u32, false>(&buffer[..4 * len], len, buffer).unwrap(),
-                &words(&buffer[..4 * len])[..]
+                &values[..len]
             );
         }
-        assert_eq!(*view::<u32, true>(&buffer[8..12], buffer).unwrap(), words(&buffer[8..12])[0]);
-        assert_eq!(*view::<u32, false>(&buffer[8..12], buffer).unwrap(), words(&buffer[8..12])[0]);
+        assert_eq!(*view::<u32, true>(&buffer[8..12], buffer).unwrap(), values[2]);
+        assert_eq!(*view::<u32, false>(&buffer[8..12], buffer).unwrap(), values[2]);
         assert_eq!(
             *view::<u64, true>(&buffer[8..16], buffer).unwrap(),
             u64::from_le_bytes(buffer[8..16].try_into().unwrap())
@@ -246,7 +240,7 @@ mod tests {
         let slice = in_place::<Slice<u32>>(&buffer[16..24], buffer).unwrap();
         assert_eq!(
             (slice.offset, slice.len),
-            (i32::from_le_bytes(buffer[16..20].try_into().unwrap()), words(&buffer[20..24])[0])
+            (i32::from_le_bytes(buffer[16..20].try_into().unwrap()), values[5])
         );
     }
 
@@ -318,7 +312,7 @@ mod tests {
 
     #[test]
     fn blocks_give_their_first_bytes() {
-        let bytes: Vec<u8> = (0..=255).collect();
+        let bytes: [u8; 256] = core::array::from_fn(|n| u8::try_from(n).expect("byte index"));
         let alloc = blaze_own::testing::heap().alloc();
         for len in [0, 1, 15, 16, 17, 255] {
             let aligned = crate::AlignedIn::try_copy_from(&bytes[..len], alloc).unwrap();

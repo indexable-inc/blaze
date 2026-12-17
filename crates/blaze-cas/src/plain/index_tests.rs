@@ -84,7 +84,7 @@ pub(super) fn key(n: u32) -> Key {
 /// Record `n`'s one value: 40 to 440 bytes; a dead one ([`dead`]) 2,000 more.
 pub(super) fn value(n: u32) -> Vec<u8> {
     let long = if (DEAD_FROM..DEAD_FROM + DEAD).contains(&n) { 2000 } else { 0 };
-    (0..40 + long + (n as usize * 37) % 400).map(|i| (n as usize).wrapping_mul(29).wrapping_add(i) as u8).collect()
+    (0..40 + long + (blaze_int::idx(n) * 37) % 400).map(|i| blaze_int::idx(n).wrapping_mul(29).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 const PLAIN_FROM: u32 = 10_000;
@@ -181,8 +181,8 @@ impl<'f> World<'f> {
             self.sim.poll(&mut done, Deadline::after(self.sim.now(), Duration::from_secs(1)));
         }
         let Some(Completion { done: Done::Listed(listed), .. }) = done.pop() else { panic!("a listing") };
-        let sizes: Vec<u64> = listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| self.sim.contents(&name).len() as u64).collect();
-        (sizes.iter().sum(), sizes.len() as u64)
+        let sizes: Vec<u64> = listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| blaze_int::Cast::<usize, u64>::widen(self.sim.contents(&name).len())).collect();
+        (sizes.iter().sum(), blaze_int::Cast::<usize, u64>::widen(sizes.len()))
     }
 }
 
@@ -205,11 +205,11 @@ fn live_bytes(w: &mut World<'_>, records: impl Iterator<Item = u32>, extra: &[Ke
     let mut live = 0u64;
     for k in records.map(key).chain(extra.iter().copied()) {
         let Some(got) = r.get(&k) else { return Err(format!("a live record {:?} does not read", k.0)) };
-        live += aligned(got.bytes.len() as u64) + ENTRY as u64;
+        live += aligned(blaze_int::Cast::<usize, u64>::widen(got.bytes.len())) + blaze_int::Cast::<usize, u64>::widen(ENTRY);
     }
     for (_, root) in r.roots() {
         let Some(got) = r.get(&root) else { return Err("a root's record does not read".to_owned()) };
-        live += aligned(got.bytes.len() as u64) + ENTRY as u64;
+        live += aligned(blaze_int::Cast::<usize, u64>::widen(got.bytes.len())) + blaze_int::Cast::<usize, u64>::widen(ENTRY);
     }
     Ok(live)
 }
@@ -241,7 +241,7 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
     {
         let r = w.open(Plant::None)?;
         match r.get(&index) {
-            Some(got) if ReservedTag::Index.is(got.tag) && got.bytes.len() == PROGRAM as usize * 32 => {}
+            Some(got) if ReservedTag::Index.is(got.tag) && got.bytes.len() == blaze_int::idx(PROGRAM) * 32 => {}
             other => problems.push(format!("the index does not read as an index of {PROGRAM} keys: {:?}", other.map(|it| (it.tag, it.bytes.len())))),
         }
         let indexed = r.roots().into_iter().filter(|(name, _)| name == "program" || name == "toolchain").filter(|(_, root)| r.get(root).is_some_and(|it| ReservedTag::IndexedRoot.is(it.tag))).count();
@@ -278,7 +278,7 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
     if problems.is_empty() {
         let live = live_bytes(&mut w, program().chain(plain()), &[index])?;
         let (disk, segments) = w.disk();
-        let slack = segments * (HEADER + FOOTER) as u64;
+        let slack = segments * blaze_int::Cast::<usize, u64>::widen(HEADER + FOOTER);
         if disk > 2 * live + slack {
             problems.push(format!("the segments hold {disk} bytes, past twice the live {live} plus {slack} of headers and footers"));
         }

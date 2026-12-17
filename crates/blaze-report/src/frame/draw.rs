@@ -1185,7 +1185,7 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
     let mut head = Pen::new(&mut heading, caps);
     head.field(title, title_style, Some(title_style));
     head.style(Style::PLAIN);
-    let heading_width = super::text::columns(&heading);
+    let heading_width = super::text::columns(heading.as_str());
     let on_border = boxed && heading_width + 4 <= max_inner;
     let mut inner = if on_border { heading_width + 4 } else { 0 };
 
@@ -1204,7 +1204,7 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
         });
     };
     if !on_border {
-        add(pad, &heading);
+        add(pad, heading.as_str());
     }
     let mut scratch = Buffer::new(alloc);
     for (idx, opt) in fix.options.iter().enumerate() {
@@ -1220,7 +1220,7 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
                 header.put(label_style, box_ch.dot, 3);
             }
             header.field(opt.file_hint, accent, None);
-            add(pad, &scratch);
+            add(pad, scratch.as_str());
         }
         let lead = if has_header && width >= 20 { pad + 2 } else { pad };
         let command = (!opt.command.is_empty()).then_some(opt.command);
@@ -1229,7 +1229,7 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
             let trimmed = line.trim();
             let section = trimmed.starts_with('[') && trimmed.ends_with(']');
             Pen::new(&mut scratch, caps).field(line, if section { accent } else { cmd_style }, None);
-            add(lead, &scratch);
+            add(lead, scratch.as_str());
         }
     }
 
@@ -1241,7 +1241,7 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
         if title {
             pen.put(border, box_ch.h, 1);
             pen.spaces(1);
-            pen.put(Style::PLAIN, &heading, frame_size(heading_width));
+            pen.put(Style::PLAIN, heading.as_str(), frame_size(heading_width));
             pen.spaces(1);
             fill -= heading_width + 3;
         }

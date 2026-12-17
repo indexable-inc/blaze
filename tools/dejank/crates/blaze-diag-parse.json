@@ -1,5 +1,8 @@
 {
   "crate": "blaze-diag-parse",
+  "lane": "H460",
+  "edition_2026_11_ready": true,
+  "zero_as_cast": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3895,
@@ -32,6 +35,7 @@
     "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. No listed Stage-0 calls or source changes. No builds or tests ran."
   },
   "conclusions": [
+    "H460 static audit only. No local builds, checks or tests ran. The #4292 delimiter and summary parser changes preserve the API used by blaze-shell. No source edits needed.",
     "Markdown delimiter/URL parsing uses bounded storage, diagnostic line classification handles location-first/Windows/badge/note formats, and summary counts are overflow-safe (#3895).",
     "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906).",
     "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed.",

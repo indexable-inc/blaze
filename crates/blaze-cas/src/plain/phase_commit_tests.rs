@@ -105,7 +105,7 @@ fn completion_indices_are_relative_to_the_entire_tag_base() {
 
 /// A record's bytes: some larger than a block, one empty.
 fn value(n: u32) -> Vec<u8> {
-    (0..(n as usize * 37) % 300).map(|i| (n as usize).wrapping_mul(13).wrapping_add(i) as u8).collect()
+    (0..(blaze_int::idx(n) * 37) % 300).map(|i| blaze_int::idx(n).wrapping_mul(13).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 fn answer_name() -> Key {
@@ -2186,7 +2186,7 @@ fn bounded_tier_slices_drain_284_segment_backlog_without_multi_gb_amplification(
     );
 
     // Part 2: Foreground commits past `SEGMENTS_MOST` (284 > 276) NEVER synchronously merge.
-    const PAST_BOUND: u32 = (SEGMENTS_MOST as u32) + 8;
+    const PAST_BOUND: u32 = (blaze_int::Cast::<usize, u32>::narrow_or_stop(SEGMENTS_MOST)) + 8;
     let sim = {
         let mut w = Driven::with(Sim::new(701, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root).expect("seed 284 open");
         for i in 0..PAST_BOUND {
@@ -2195,7 +2195,7 @@ fn bounded_tier_slices_drain_284_segment_backlog_without_multi_gb_amplification(
             w.put(k, Namespace::LOCAL, TAG, &value(n)).expect("put");
             w.commit_with(&[]).expect("commit");
         }
-        assert_eq!(w.core().segments().len(), PAST_BOUND as usize);
+        assert_eq!(w.core().segments().len(), blaze_int::idx(PAST_BOUND));
         assert_eq!(
             w.core().put_path().merged_bytes,
             0,

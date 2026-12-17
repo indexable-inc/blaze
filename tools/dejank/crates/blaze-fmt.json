@@ -1,9 +1,40 @@
 {
   "crate": "blaze-fmt",
+  "lane": "H460",
+  "zero_as_cast": true,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/config/style_edition.rs and src/config/options.rs export macro_rules! defaults. src/config/config_type.rs and config_type_macro.rs generate the configuration API.",
+    "src/ast/{ast_traits,attr,ir,token}.rs, src/span/symbol.rs, src/spanned.rs and src/overflow.rs still generate AST traits, tokens, symbols and dispatch with macro_rules!.",
+    "src/lib.rs uses host std I/O, Rc and panic catching. src/emitter.rs stages files through std::fs, src/config/file_lines.rs uses Global, and src/imports.rs uses HashMap indexes."
+  ],
   "status": "clean",
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H460",
+      "severity": "P2",
+      "summary": "Remove six private formatter macros and use core for portable imports",
+      "mechanism": "Use explicit token and keyword variants, share speculative parsing in a typed function, and spell out AST and error conversions, argument options and list setters. Import Allocator, AssertUnwindSafe and atomics from core.",
+      "files": [
+        "crates/blaze-fmt/src/ast/mod.rs",
+        "crates/blaze-fmt/src/cli.rs",
+        "crates/blaze-fmt/src/config/file_lines.rs",
+        "crates/blaze-fmt/src/emitter.rs",
+        "crates/blaze-fmt/src/emitter/tests.rs",
+        "crates/blaze-fmt/src/getopts.rs",
+        "crates/blaze-fmt/src/lists.rs",
+        "crates/blaze-fmt/src/macros.rs",
+        "crates/blaze-fmt/src/parse/macros/cfg_if.rs",
+        "crates/blaze-fmt/src/parse/macros/cfg_select.rs",
+        "crates/blaze-fmt/src/parse/macros/lazy_static.rs",
+        "crates/blaze-fmt/src/parse/macros/mod.rs",
+        "crates/blaze-fmt/src/parse/parser.rs",
+        "crates/blaze-fmt/src/parse/stream.rs"
+      ]
+    },
     {
       "pr": 3881,
       "lane": "H18",
@@ -246,6 +277,7 @@
     "notes": "Self-contained rustfmt-compatible formatter crate over rust-analyzer syntax trees. H282 reviewed workspace API parity against origin/main and replaced seven unsupported Stage-0 calls. Static review only."
   },
   "conclusions": [
+    "H460 static audit and edits only. No local builds, checks or tests ran. No external Rust users of the changed #4292 API found. Regenerate src/parse/lower/lowered.txt with every_source_file_lowers_as_recorded when tests are permitted.",
     "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",
     "Full-crate sweep across parse/ast/span/source-map and formatter/CLI/config/emitter/modules completed with zero remaining in-crate P0/P1 findings and Stage-0 compatibility verified statically (#3941).",
     "JSON emitter escaping uses blaze_json directly. The test-only parse/lower/lowered.txt source fingerprints still require regeneration in a test-enabled run.",

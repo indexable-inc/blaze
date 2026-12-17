@@ -171,7 +171,7 @@ fn push_leaves(out: &mut Out, leaves: &[LeafModel]) -> u64 {
 fn aim<O: Offset>(aims: &mut Aims, field_at: u64, slice: bool) {
     aims.words.push((field_at, size_of::<O>()));
     if slice {
-        aims.words.push((field_at + size_of::<O>() as u64, size_of::<O>()));
+        aims.words.push((field_at + crate::wire_size(size_of::<O>()), size_of::<O>()));
     }
 }
 
@@ -185,7 +185,7 @@ fn write_node(out: &mut Out, aims: &mut Aims, node: &NodeModel) -> u64 {
     let tiny = out.push_slice(&node.tiny);
     let small = out.push_str(&node.small);
     let at = out.next::<Node>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + crate::wire_size(offset);
     fn rel_to<O: Offset>(field_at: u64, target: Option<u64>) -> Result<Rel<Leaf, O>, Unfit> {
         match target {
             Some(target) => Rel::between_as(field_at, target),
@@ -234,7 +234,7 @@ fn write(model: &RootModel) -> (Aligned, Aims) {
         .iter()
         .enumerate()
         .map(|(index, node)| {
-            let field_at = rels_at + (index * size_of::<Rel<Node>>()) as u64;
+            let field_at = rels_at + crate::wire_size(index * size_of::<Rel<Node>>());
             aims.words.push((field_at, 4));
             match node {
                 Some(node) => Rel::between_as(field_at, *node).expect(fit),
@@ -246,7 +246,7 @@ fn write(model: &RootModel) -> (Aligned, Aims) {
     assert!(rels.is_empty() || rels_written == rels_at);
     let title = out.push_str(&model.title);
     let at = out.next::<Root>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + crate::wire_size(offset);
     let first = match model.first {
         Some(_) => Rel::between_as(field(offset_of!(Root, first)), nodes[0].expect(fit)).expect(fit),
         None => Rel::NONE,
@@ -262,7 +262,7 @@ fn write(model: &RootModel) -> (Aligned, Aims) {
     aim::<i32>(&mut aims, field(offset_of!(Root, title)), true);
     out.push(&root);
     let bytes = out.finish(at);
-    (Aligned::of(&bytes), aims)
+    (Aligned::of(bytes.as_slice()), aims)
 }
 
 /// Bytes at an address aligned to 16, as a buffer is, that a test may change.
@@ -309,10 +309,10 @@ fn a_zero_sized_root_still_needs_a_position_inside_the_buffer() {
     type Empty = [u64; 0];
     let mut out = out_of(Empty::SCHEMA);
     let at = out.push(&[0u64; 0]);
-    let mut buffer = Aligned::of(&out.finish(at));
-    let end = buffer.len as i64;
+    let mut buffer = Aligned::of(out.finish(at).as_slice());
+    let end = i64::try_from(buffer.len).expect("small test buffer");
     buffer.set_int(offset_of!(crate::Header, root), 8, end);
-    assert_eq!(crate::header(buffer.bytes()), Err(FormatError::OutOfBounds { at: end as u64 }));
+    assert_eq!(crate::header(buffer.bytes()), Err(FormatError::OutOfBounds { at: crate::wire_size(buffer.len) }));
 }
 
 #[test]
@@ -333,11 +333,11 @@ fn a_zero_sized_slice_checks_and_follows_at_maximum_count() {
     type EmptyRows = Slice<[bool; 0]>;
     let mut out = out_of(EmptyRows::SCHEMA);
     let at = out.next::<EmptyRows>();
-    let count = u32::MAX as usize;
+    let count = usize::try_from(u32::MAX).expect("at least 32-bit target");
     out.push(&EmptyRows::between(at, at, count));
-    let buffer = Aligned::of(&out.finish(at));
+    let buffer = Aligned::of(out.finish(at).as_slice());
     let opened = open::<EmptyRows>(buffer.bytes());
-    if count > isize::MAX as usize {
+    if isize::try_from(count).is_err() {
         assert_eq!(opened.err(), Some(FormatError::OutOfBounds { at }));
     } else {
         let rows = opened.expect("zero-sized elements occupy no bytes");
@@ -357,11 +357,11 @@ fn distinct_overlapping_slices_share_one_visit_budget() {
     }
     let at = out.next::<Slice<Slice<bool>>>();
     out.push(&Slice::<Slice<bool>>::between(at, slices, 256));
-    let buffer = Aligned::of(&out.finish(at));
+    let buffer = Aligned::of(out.finish(at).as_slice());
     // The root charges 256 visits. Exactly 170 of the distinct slices fit after that.
     let bytes = buffer.bytes();
     let expected = Some(FormatError::Invalid {
-        at: slices + 170 * size_of::<Slice<bool>>() as u64,
+        at: slices + 170 * crate::wire_size(size_of::<Slice<bool>>()),
         what: "record reference graph exceeds check budget",
     });
     let _scope = crate::check_ctx::enter(bytes, at).expect("outer walk");
@@ -386,11 +386,11 @@ fn shifted_text_windows_share_validation_and_forget_it_after_open() {
     }
     let at = out.next::<Slice<Text>>();
     out.push(&Slice::<Text>::between(at, texts, 4096));
-    let mut buffer = Aligned::of(&out.finish(at));
+    let mut buffer = Aligned::of(out.finish(at).as_slice());
     let root = open::<Slice<Text>>(buffer.bytes()).expect("overlapping UTF-8 windows");
     assert_eq!(root.items().len(), 4096);
     // Reuse the allocation. The last byte belongs only to the final window.
-    buffer.set(start as usize + payload.len() - 1, 0xff);
+    buffer.set(usize::try_from(start).expect("test buffer offset") + payload.len() - 1, 0xff);
     assert_eq!(
         open::<Slice<Text>>(buffer.bytes()).err(),
         Some(FormatError::Invalid {
@@ -410,11 +410,11 @@ fn cached_text_still_requires_both_utf8_boundaries() {
         let texts = out.next::<Text>();
         out.push(&Text::between(texts, start + 1, 3));
         let at = out.next::<Text>();
-        let target = start + begin as u64;
+        let target = start + crate::wire_size(begin);
         out.push(&Text::between(at, target, end - begin));
         let at = out.next::<Slice<Text>>();
         out.push(&Slice::<Text>::between(at, texts, 2));
-        let buffer = Aligned::of(&out.finish(at));
+        let buffer = Aligned::of(out.finish(at).as_slice());
         let expected = payload.get(begin..end).ok_or(FormatError::Invalid {
             at: target,
             what: "text that is not UTF-8",
@@ -455,7 +455,7 @@ fn a_long_reference_chain_exhausts_depth_before_the_stack() {
             pad: [0; 3],
         });
     }
-    let buffer = Aligned::of(&out.finish(child));
+    let buffer = Aligned::of(out.finish(child).as_slice());
     assert!(matches!(
         open::<DagNode>(buffer.bytes()),
         Err(FormatError::Invalid { what: "too many active record checks on one buffer", .. })
@@ -496,7 +496,7 @@ fn inline_arrays_do_not_double_reference_depth_in_columns() {
         let at = out.next::<ArrayNode>();
         child = out.push(&ArrayNode { next: [Rel::between(at, child)] });
     }
-    let buffer = Aligned::of(&out.finish(child));
+    let buffer = Aligned::of(out.finish(child).as_slice());
     let root = open::<ArrayNode>(buffer.bytes()).expect("65 reference edges");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(root)));
     let alloc = blaze_own::testing::heap().alloc();
@@ -510,13 +510,13 @@ fn shared_dag(levels: usize) -> (Aligned, u64) {
     for _ in 0..levels {
         let at = out.next::<DagNode>();
         child = out.push(&DagNode {
-            left: Rel::between(at + offset_of!(DagNode, left) as u64, child),
-            right: Rel::between(at + offset_of!(DagNode, right) as u64, child),
+            left: Rel::between(at + crate::wire_size(offset_of!(DagNode, left)), child),
+            right: Rel::between(at + crate::wire_size(offset_of!(DagNode, right)), child),
             ok: true,
             pad: [0; 3],
         });
     }
-    (Aligned::of(&out.finish(child)), leaf)
+    (Aligned::of(out.finish(child).as_slice()), leaf)
 }
 
 #[test]
@@ -547,8 +547,8 @@ fn shared_dag_targets_are_checked_once_per_open() {
             what: "record reference graph exceeds column budget", ..
         }))
     ));
-    let at = leaf + offset_of!(DagNode, ok) as u64;
-    buffer.set(at as usize, 2);
+    let at = leaf + crate::wire_size(offset_of!(DagNode, ok));
+    buffer.set(usize::try_from(at).expect("test buffer offset"), 2);
     assert_eq!(
         open::<DagNode>(buffer.bytes()).err(),
         Some(FormatError::Invalid { at, what: "a bool that is neither 0 nor 1" })
@@ -563,9 +563,9 @@ fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
     let at = out.next::<Pair>();
     let root = out.push(&[
         Slice::<u32>::between(at, words, 2),
-        Slice::<u32>::between(at + size_of::<Slice<u32>>() as u64, words, 2),
+        Slice::<u32>::between(at + crate::wire_size(size_of::<Slice<u32>>()), words, 2),
     ]);
-    let buffer = Aligned::of(&out.finish(root));
+    let buffer = Aligned::of(out.finish(root).as_slice());
     let pair = open::<Pair>(buffer.bytes()).expect("two aliases of the same words");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(pair)));
     let tiny = blaze_own::Inline::<1>::new();
@@ -575,7 +575,7 @@ fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
         Err(ColumnError::Alloc(blaze_own::AllocFailure::Refused { .. }))
     ));
     let alloc = blaze_own::testing::heap().alloc();
-    let expected = WordTable { at: words as usize, rows: 2, stride: 1 };
+    let expected = WordTable { at: usize::try_from(words).expect("test buffer offset"), rows: 2, stride: 1 };
     assert_eq!(check_columns::<Pair>(bytes, buffer.bytes(), alloc, &[expected, expected]), Ok(()));
 }
 
@@ -667,28 +667,30 @@ mod reference {
 
         fn signed(&self, at: usize, width: usize) -> Read<i64> {
             let word = self.int(at, width)?;
-            let shift = 64 - 8 * width as u32;
-            Ok(((word << shift) as i64) >> shift)
+            let shift = 64 - 8 * width;
+            Ok(i64::from_le_bytes((word << shift).to_le_bytes()) >> shift)
         }
 
         /// The `count` items of `size` and `align` a reference at `field` with offset `offset`
         /// reaches: where the first is.
-        fn target(&self, field: usize, offset: i64, count: u64, size: usize, align: usize) -> Read<usize> {
-            let target = field as i64 + offset;
-            if target < HEADER_LEN as i64 {
+        fn target(&self, field: usize, offset: i64, count: usize, size: usize, align: usize) -> Read<usize> {
+            let offset = isize::try_from(offset).map_err(|_| format!("offset {offset} out of range"))?;
+            let target = field.checked_add_signed(offset)
+                .ok_or_else(|| format!("a reference at {field} offset by {offset} overflows"))?;
+            if target < HEADER_LEN {
                 return Err(format!("a reference at {field} to {target}, in the header"));
             }
-            let end = (size as u64)
+            let end = size
                 .checked_mul(count)
-                .and_then(|len| len.checked_add(target as u64))
+                .and_then(|len| len.checked_add(target))
                 .ok_or(format!("a reference at {field} of {count} items: too long"))?;
-            if end > field as u64 {
+            if end > field {
                 return Err(format!("a reference at {field} reaching {end}, past itself"));
             }
-            if (self.buffer.as_ptr() as usize + target as usize) % align != 0 {
+            if self.buffer.as_ptr().wrapping_add(target).addr() % align != 0 {
                 return Err(format!("a reference at {field} to {target}, misaligned"));
             }
-            Ok(target as usize)
+            Ok(target)
         }
 
         fn rel(&self, field: usize, width: usize, size: usize, align: usize) -> Read<Option<usize>> {
@@ -700,11 +702,16 @@ mod reference {
 
         fn slice(&self, field: usize, width: usize, size: usize, align: usize) -> Read<(usize, usize)> {
             let offset = self.signed(field, width)?;
-            let count = self.int(field + width, width)?;
+            let count = usize::try_from(self.int(field + width, width)?)
+                .map_err(|_| format!("count at {field} out of range"))?;
             match count {
                 0 => Ok((0, 0)),
-                count => Ok((self.target(field, offset, count, size, align)?, count as usize)),
+                count => Ok((self.target(field, offset, count, size, align)?, count)),
             }
+        }
+
+        fn word(&self, at: usize) -> Read<u32> {
+            u32::try_from(self.int(at, 4)?).map_err(|_| format!("word at {at} out of range"))
         }
 
         fn text(&self, field: usize, width: usize) -> Read<String> {
@@ -715,7 +722,7 @@ mod reference {
 
         fn words(&self, field: usize, width: usize) -> Read<Vec<u32>> {
             let (at, len) = self.slice(field, width, 4, 4)?;
-            (0..len).map(|index| self.int(at + 4 * index, 4).map(|word| word as u32)).collect()
+            (0..len).map(|index| self.word(at + 4 * index)).collect()
         }
 
         fn leaf(&self, at: usize) -> Read<LeafModel> {
@@ -730,7 +737,7 @@ mod reference {
                 5 => Kind::C,
                 other => return Err(format!("a Kind at {} of {other}", at + 5)),
             };
-            Ok(LeafModel { value: self.int(at, 4)? as u32, flag, kind })
+            Ok(LeafModel { value: self.word(at)?, flag, kind })
         }
 
         fn leaves(&self, field: usize, width: usize) -> Read<Vec<LeafModel>> {
@@ -763,7 +770,7 @@ mod reference {
 
         /// The root the header names: nodes 0, first 8, title 12.
         pub(super) fn root(&self) -> Read<RootModel> {
-            let at = self.int(48, 8)? as usize;
+            let at = usize::try_from(self.int(48, 8)?).map_err(|_| String::from("root offset out of range"))?;
             if at < HEADER_LEN || at.checked_add(20).map_or(true, |end| end > self.buffer.len()) || at % 4 != 0 {
                 return Err(format!("a root at {at}"));
             }
@@ -818,7 +825,7 @@ fn fuzz(tape: &Tape) -> Result<bool, Broke> {
             false => {
                 let &(at, width) = tape.one_of(&aims.words, "aim");
                 let value = tape.int_in(-96i64..=96, "value");
-                buffer.set_int(at as usize, width, value);
+                buffer.set_int(usize::try_from(at).expect("test buffer offset"), width, value);
             }
         }
     }
@@ -872,12 +879,13 @@ fn the_oracle_catches_text_that_is_not_utf8() {
 fn fits_back<O: Offset>(distance: u64) -> Result<(), Broke> {
     let field_at = 1 << 40;
     let target_at = field_at - distance;
-    let fits = i64::try_from(distance).is_ok_and(|distance| O::of_distance(-distance).is_some());
+    let delta = -i64::try_from(distance).map_err(|_| Broke::Oracle(format!("distance {distance} out of range")))?;
+    let fits = O::of_distance(delta).is_some();
     let rel = Rel::<u32, O>::between_as(field_at, target_at);
     let slice = Slice::<u32, O>::between_as(field_at, target_at, 1);
     let far = Unfit::Far { field_at, target_at, offset: O::NAME };
     match (fits, rel, slice) {
-        (true, Ok(rel), Ok(slice)) if rel.offset.distance() == -(distance as i64)
+        (true, Ok(rel), Ok(slice)) if rel.offset.distance() == delta
             && slice.offset == rel.offset =>
         {
             Ok(())
@@ -938,7 +946,7 @@ fn a_narrow_reference_at_its_edge_opens_and_reads() {
     assert_eq!(at - word, 128);
     let root = Edge { word: Rel::between_as(at, word).expect("128 bytes back fits an i8") };
     out.push(&root);
-    let buffer = Aligned::of(&out.finish(at));
+    let buffer = Aligned::of(out.finish(at).as_slice());
     let root = open::<Edge>(buffer.bytes()).expect("a buffer just written");
     assert_eq!(field!(root, Edge, word).target().map(|it| *Verified::get(it)), Some(0xfeed));
     assert_eq!(Rel::<u32, i8>::between_as(at + 1, word), Err(Unfit::Far { field_at: at + 1, target_at: word, offset: "i8" }));

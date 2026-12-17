@@ -7,10 +7,10 @@
 //! - each bound refuses an archive past it, and only such an archive: the bounds are drawn down
 //!   to their least legal values (D165) and each refusal is reached.
 
+use alloc::{borrow::ToOwned, format, string::String, vec::Vec as StdVec};
 use core::fmt;
-use std::{borrow::ToOwned, format, string::String, vec::Vec as StdVec};
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Int as _, Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls, points};
 
 use crate::{
@@ -218,16 +218,19 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
         return Err(Broken::Oracle(TripBroken::Differs { read: got.len(), written: want.len() }));
     }
     // The reference reads ours the same.
-    let reference = |e: std::io::Error| Broken::Oracle(TripBroken::Reference { error: format!("{e}") });
+    let reference = |e| Broken::Oracle(TripBroken::Reference { error: format!("{e}") });
     let mut theirs = tar::Archive::new(&archive[..]);
     let mut n = 0;
     for entry in theirs.entries().map_err(reference)? {
-        let mut entry = entry.map_err(reference)?;
+        let entry = entry.map_err(reference)?;
         let path = entry.path().map_err(reference)?;
         let path = path.to_str().unwrap_or("").trim_end_matches('/').to_owned();
-        let mut bytes = StdVec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(reference)?;
-        if want.get(n).map_or(true, |w| w.path != path || w.bytes != bytes) {
+        // The generator emits only contiguous files and directories. Use the
+        // reference reader's payload boundaries, including any PAX overrides.
+        let start = usize::try_from(entry.raw_file_position()).expect("offset in the generated archive");
+        let len = usize::try_from(entry.size()).expect("generated entry size");
+        let bytes = archive.get(start..).and_then(|tail| tail.get(..len));
+        if want.get(n).map_or(true, |w| w.path != path || Some(w.bytes.as_slice()) != bytes) {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers { entry: n, path }));
         }
         n += 1;
@@ -255,7 +258,7 @@ fn reads_what_the_reference_writes() {
     let mut builder = tar::Builder::new(StdVec::new());
     for (path, data) in [("pkg-1.0.0/Cargo.toml", &b"[package]"[..]), (&long[..], &b"fn f() {}"[..])] {
         let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
+        header.set_size(data.len().widen_to::<u64>());
         header.set_mode(0o644);
         header.set_entry_type(tar::EntryType::Regular);
         builder.append_data(&mut header, path, data).expect("the reference writes");
@@ -491,7 +494,7 @@ fn binary_size_preserves_the_full_unsigned_range_and_rejects_negative_or_wide_va
 fn signed_legacy_checksum_counts_non_ascii_bytes_as_i8() {
     let mut file = raw(b'0', "é".as_bytes(), b"", b"x");
     file[148..156].fill(b' ');
-    let sum: i32 = file[..512].iter().map(|&b| i32::from(b as i8)).sum();
+    let sum: i32 = file[..512].iter().map(|&b| i32::from(i8::from_ne_bytes([b]))).sum();
     file[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
     let got = read_all(&archive(&[file]), LIMITS, &[], NoPlant).expect("signed legacy checksum");
     assert_eq!(got[0].path, "é");
@@ -748,7 +751,7 @@ fn headers(archive: &[u8]) -> StdVec<(u8, u64)> {
         }
         let size = crate::read::number(&block[124..136], Field::Size).expect("our writer's size field");
         out.push((block[156], size));
-        let len = size as usize;
+        let len = usize::try_from(size).expect("generated entry fits in memory");
         let blocks = len / 512 + if len % 512 == 0 { 0 } else { 1 };
         at += 512 + blocks * 512;
     }
@@ -770,10 +773,10 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
     match read_all(&archive, limits, &[], NoPlant) {
         Ok(got) => {
             let passed = |bound| Err(Broken::Oracle(BoundBroken::Passed { bound, limits }));
-            if hs.len() > limits.most_entries as usize {
+            if hs.len() > limits.most_entries.widen_to::<usize>() {
                 return passed("most entries");
             }
-            if longest > limits.most_path as usize {
+            if longest > limits.most_path.widen_to::<usize>() {
                 return passed("most path");
             }
             if hs.iter().any(|h| h.0 == b'x' && h.1 > u64::from(limits.most_meta)) {
@@ -792,12 +795,12 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
             Ok(())
         }
         Err(e) => {
-            let at = e.entry as usize;
+            let at = e.entry.widen_to::<usize>();
             let header = hs.get(at).copied();
             let legal = match e.why {
                 Why::EntriesOver { most } => {
                     tape.reach(BoundPoint::EntriesOver);
-                    most == limits.most_entries && hs.len() > most as usize && at == most as usize
+                    most == limits.most_entries && e.entry == most && at < hs.len()
                 }
                 Why::Path(PathWhy::TooLong { len, most }) => {
                     tape.reach(BoundPoint::PathOver);

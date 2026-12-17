@@ -1011,7 +1011,7 @@ mod tests {
                 record_buf,
             });
             let outcome = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
-            assert_eq!(outcome, Ok(CasPublished { key, bytes: payload.len() as u64 }));
+            assert_eq!(outcome, Ok(CasPublished { key, bytes: blaze_int::Cast::<usize, u64>::widen(payload.len()) }));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
 
@@ -1040,7 +1040,7 @@ mod tests {
                     CasPublishPlant::SkipFlushBeforeRename,
                 );
                 let outcome = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
-                assert_eq!(outcome, Ok(CasPublished { key, bytes: payload.len() as u64 }));
+                assert_eq!(outcome, Ok(CasPublished { key, bytes: blaze_int::Cast::<usize, u64>::widen(payload.len()) }));
                 assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
             });
             planted_sim.crash();

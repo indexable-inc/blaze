@@ -1,5 +1,8 @@
 {
   "crate": "blaze-tar",
+  "lane": "H460",
+  "edition_2026_11_ready": true,
+  "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3973,
@@ -102,6 +105,17 @@
         "crates/blaze-tar/src/tests.rs",
         "crates/blaze-tar/src/write.rs"
       ]
+    },
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove numeric casts and direct Rust std use in tar tests.",
+      "mechanism": "Widen sizes and bounds through Int, check archive offsets and sizes, and reinterpret signed checksum bytes explicitly. Use alloc for test fixtures and compare contiguous payloads at the reference reader's file offsets and sizes.",
+      "files": [
+        "crates/blaze-tar/src/lib.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -111,6 +125,7 @@
     "notes": "Self-contained #![no_std] sans-IO tar reader/writer crate with clean separation from destination filesystem unpacking. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H460 static audit and edits only. No local builds, checks or tests ran. Found no stale #4292 PathWhy::NotUtf8 patterns or reader and writer signature mismatches in workspace callers.",
     "Tar extraction path/symlink/hardlink validation is O(N log N) with terminal refusals and overflow-safe counters (#3881).",
     "All 7 source files audited (including plant.rs, which required no changes); root-stripping symlink escapes, ASCII case-alias symlink bypasses, PAX/GNU metadata handling, and writer safety hardened with zero remaining in-crate P0/P1 findings (#3941).",
     "Destination-specific Unicode normalization remains an explicit caller responsibility under the reader's documented path contract (#3941).",

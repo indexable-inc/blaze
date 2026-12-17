@@ -230,7 +230,7 @@ mod tests {
                     state ^= state << 13;
                     state ^= state >> 17;
                     state ^= state << 5;
-                    (state >> 24) as u8
+                    state.to_be_bytes()[0]
                 }).collect();
                 round_trip(&input);
                 round_trip(&input.iter().map(|byte| byte & 7).collect::<alloc::vec::Vec<_>>());
@@ -242,10 +242,10 @@ mod tests {
     #[test]
     fn rans_property_round_trips_varying_alphabets_and_lane_tails() {
         blaze_sim::check(Config::cases(128), |tape| {
-            let len = tape.below(1025, "rANS input length") as usize;
+            let len = usize::try_from(tape.below(1025, "rANS input length")).unwrap();
             let alphabet = 1 + tape.below(256, "rANS alphabet size");
             let input: alloc::vec::Vec<_> = (0..len)
-                .map(|_| tape.below(alphabet, "rANS symbol") as u8)
+                .map(|_| u8::try_from(tape.below(alphabet, "rANS symbol")).unwrap())
                 .collect();
             round_trip(&input);
         });
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn rans_reports_allocation_refusal_at_header_and_renormalization() {
         let root = crate::plain::test_root();
-        let input: [u8; 1024] = core::array::from_fn(|i| (i % 7) as u8);
+        let input: [u8; 1024] = core::array::from_fn(|i| u8::try_from(i % 7).unwrap());
         for at in [0, 1] {
             let alloc = FailAt::at(&root, at);
             let erased = Erased::new(&alloc);
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn rans_rejects_bad_models_states_and_stream_lengths() {
-        let input: alloc::vec::Vec<_> = (0..1025).map(|i| (i % 7) as u8).collect();
+        let input: alloc::vec::Vec<_> = (0..1025).map(|i| u8::try_from(i % 7).unwrap()).collect();
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
         let cx = erased.handle();

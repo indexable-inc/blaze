@@ -1270,6 +1270,7 @@ impl TokenScan {
 #[cfg(test)]
 mod tests {
     use blaze_own::Alloc;
+    use blaze_own::blaze_int::idx;
     use blaze_own::cap::{String, Vec};
     use blaze_sim::Config;
 
@@ -1413,13 +1414,13 @@ mod tests {
             let mut got = with alloc = alloc { Scratch::with_capacity(hits.0.len()) };
             for h in hits.0.iter() {
                 assert!(
-                    h.byte_start < h.byte_end && (h.byte_end as usize) <= src.len(),
+                    h.byte_start < h.byte_end && idx(h.byte_end) <= src.len(),
                     "invalid byte span {:?} for source {src:?}",
                     h
                 );
                 assert!(
-                    src.is_char_boundary(h.byte_start as usize)
-                        && src.is_char_boundary(h.byte_end as usize),
+                    src.is_char_boundary(idx(h.byte_start))
+                        && src.is_char_boundary(idx(h.byte_end)),
                     "non-UTF8 boundary span {:?} for source {src:?}",
                     h
                 );
@@ -1432,11 +1433,11 @@ mod tests {
         let mut covered = [false; 13];
         for &(_, expected) in cases {
             for &(_, _, kind) in expected {
-                covered[kind.tag() as usize] = true;
+                covered[usize::from(kind.tag())] = true;
             }
         }
         for kind in UnsafeConstruct::ALL {
-            assert!(covered[kind.tag() as usize], "missing test case for {kind:?}");
+            assert!(covered[usize::from(kind.tag())], "missing test case for {kind:?}");
         }
     }
 
@@ -1499,7 +1500,7 @@ mod tests {
         let hits = hits.0.as_slice();
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].line, hits[0].col, hits[0].kind), (1, 27, UnsafeConstruct::UnsafeBlock));
-        assert_eq!(&src1[hits[0].byte_start as usize..hits[0].byte_end as usize], "unsafe");
+        assert_eq!(&src1[idx(hits[0].byte_start)..idx(hits[0].byte_end)], "unsafe");
 
         // Raw strings have no backslash escapes, so `r"foo\"` closes before `unsafe {}`.
         let src2 = "fn f() { let _ = r\"foo\\\"; unsafe {} }";
@@ -1507,7 +1508,7 @@ mod tests {
         let hits = hits.0.as_slice();
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].line, hits[0].col, hits[0].kind), (1, 27, UnsafeConstruct::UnsafeBlock));
-        assert_eq!(&src2[hits[0].byte_start as usize..hits[0].byte_end as usize], "unsafe");
+        assert_eq!(&src2[idx(hits[0].byte_start)..idx(hits[0].byte_end)], "unsafe");
     }
 
     #[test]

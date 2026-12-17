@@ -926,14 +926,6 @@ impl EnteredSpan {
     }
 }
 
-impl core::ops::Deref for EnteredSpan {
-    type Target = Span;
-
-    fn deref(&self) -> &Span {
-        &self.span
-    }
-}
-
 impl Drop for EnteredSpan {
     #[inline(always)]
     fn drop(&mut self) {

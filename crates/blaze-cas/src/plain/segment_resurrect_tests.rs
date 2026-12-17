@@ -85,7 +85,7 @@ fn key_of(id: u32) -> Key {
 fn payload_of(id: u32, len: usize) -> std::vec::Vec<u8> {
     let mut out = std::vec::Vec::with_capacity(len);
     for i in 0..len {
-        out.push(((id as usize).wrapping_mul(41).wrapping_add(i).wrapping_mul(17) ^ 0x5a) as u8);
+        out.push((blaze_int::idx(id).wrapping_mul(41).wrapping_add(i).wrapping_mul(17) ^ 0x5a).to_le_bytes()[0]);
     }
     out
 }
@@ -272,7 +272,7 @@ fn verify_reader_oracle(
             return Err(broke_r(ResurrectBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
         let bytes = sim.contents(&path);
-        if bytes.len() as u64 != row.file_len() || format::check_segment(&bytes).is_err() {
+        if blaze_int::Cast::<usize, u64>::widen(bytes.len()) != row.file_len() || format::check_segment(&bytes).is_err() {
             return Err(broke_r(ResurrectBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
     }
@@ -351,7 +351,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
 
             // Age `seg-X` past `WINDOW` so `Liveness::Reached` pruning will sweep it once unrooted.
             let mut last_kg = key_of(1000);
-            for g in 0..(WINDOW as u32 + 2) {
+            for g in 0..(u32::try_from(WINDOW).unwrap() + 2) {
                 let mut w = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
                 let kg = key_of(1000 + g);
                 last_kg = kg;
@@ -443,7 +443,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             proc_a.set_stream_commits(stream_commits);
 
             // Add enough tier-0 segments so Process B merges and retires `seg-X`, then unlink past `GRACE_NS`.
-            for i in 0..TIER_SEGMENTS_MOST as u32 {
+            for i in 0..blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST) {
                 let mut w = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
                 w.put(key_of(600 + i), Namespace::LOCAL, TAG, &payload_of(600 + i, 64))
                     .map_err(|e| broke_r(ResurrectBroken::Store { doing: "put fill", why: e.into_store(TAG) }))?;
@@ -532,7 +532,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             assert_ne!(seg_same4, seg_sparse4);
 
             // Age past `WINDOW` using root-only renewals (zero new segments!).
-            for g in 0..(WINDOW as u32 + 2) {
+            for g in 0..(u32::try_from(WINDOW).unwrap() + 2) {
                 let mut w = open_r(&mut d4_sim, d4, &mut n4, boot, durable, liveness, Plant::None, &root)?;
                 w.root_for("r.same", &[k_same, k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
                     .map_err(|why| broke_r(ResurrectBroken::Store { doing: "age renew", why }))?;
@@ -581,7 +581,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             // Now B commits `TIER_SEGMENTS_MOST` (`4`) tiny tier-0 segments and merges tier 0 under
             // `small_tiers` (`<= 2048 B`), retiring `seg_same4` WITHOUT touching tier-1 `seg_sparse4`!
             let mut keep_expected = std::vec![(k_same, p_same)];
-            for i in 0..TIER_SEGMENTS_MOST as u32 {
+            for i in 0..blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST) {
                 let mut wt = open_r(&mut d4_sim, d4, &mut n4, boot, durable, liveness, Plant::None, &root)?;
                 let kt = key_of(6000 + i);
                 let pt = payload_of(6000 + i, 64);
@@ -735,7 +735,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     let boot = 1u64;
 
     let (records_data, piece_cap): (std::vec::Vec<(Key, std::vec::Vec<u8>)>, Option<usize>) = if real_over_2mib {
-        let pay_len = (SMALL_SEGMENT_COALESCE_BYTES as usize / 2) + 64 * 1024; // 2 records => > 2.1 MiB!
+        let pay_len = (usize::try_from(SMALL_SEGMENT_COALESCE_BYTES).unwrap() / 2) + 64 * 1024; // 2 records => > 2.1 MiB!
         (
             std::vec![
                 (key_of(7001), payload_of(7001, pay_len)),
@@ -761,7 +761,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
         .collect();
     let mut expected_bytes = Default::default();
     let expected_desc = format::seal_segment(Namespace::LOCAL, &refs, &mut expected_bytes).expect("seal_segment");
-    let expected_len = expected_bytes.len() as u64;
+    let expected_len = blaze_int::Cast::<usize, u64>::widen(expected_bytes.len());
     let expected_id = format::Segment::of(&expected_desc, expected_len).id;
     let canonical = seg_file(d, expected_id);
 
@@ -950,7 +950,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
                 len: on_disk.len(),
             }));
         }
-        if on_disk.len() as u64 != expected_len {
+        if blaze_int::Cast::<usize, u64>::widen(on_disk.len()) != expected_len {
             return Err(broke_l(LargeWriteBroken::PartialOrZeroCanonicalSegment {
                 step,
                 got_len: on_disk.len(),
@@ -1089,7 +1089,7 @@ fn check_canonical_on_disk(
     step: u32,
 ) -> RematResult<()> {
     let on_disk = sim.contents(canonical);
-    if on_disk.len() as u64 != expected_len {
+    if blaze_int::Cast::<usize, u64>::widen(on_disk.len()) != expected_len {
         return Err(broke_m(RematBroken::PartialOrZeroCanonicalSegment {
             step,
             got_len: on_disk.len(),
@@ -1140,7 +1140,7 @@ fn open_and_check_durable_oracle(
             return Err(broke_m(RematBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
         let bytes = sim.contents(&path);
-        if bytes.len() as u64 != row.file_len() || format::check_segment(&bytes).is_err() {
+        if blaze_int::Cast::<usize, u64>::widen(bytes.len()) != row.file_len() || format::check_segment(&bytes).is_err() {
             return Err(broke_m(RematBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
     }
@@ -1211,7 +1211,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         ];
         let mut expected_x_bytes = Default::default();
         let expected_x_desc = format::seal_segment(Namespace::LOCAL, &refs_x, &mut expected_x_bytes).expect("seal seg-X");
-        let expected_x_len = expected_x_bytes.len() as u64;
+        let expected_x_len = blaze_int::Cast::<usize, u64>::widen(expected_x_bytes.len());
 
         // Durable setup: commit `seg-X` (`k1, k2`), durable anchor `k_anchor`, and age past `WINDOW`.
         let seg_x_id = {
@@ -1231,7 +1231,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
             map_r(commit_r(&mut sim, &mut w_anchor, "commit root r.anchor"))?;
             seg_id
         };
-        for g in 0..(WINDOW as u32 + 2) {
+        for g in 0..(u32::try_from(WINDOW).unwrap() + 2) {
             let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
             w.root_for("r.anchor", &[k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
                 .map_err(|why| broke_m(RematBroken::Store { doing: "age renew", why }))?;
@@ -1475,7 +1475,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         let refs_same = [(RecordRef { key: k_same.0, tag: TAG }, p_same.as_slice())];
         let mut expected_same_bytes = Default::default();
         let expected_same_desc = format::seal_segment(Namespace::LOCAL, &refs_same, &mut expected_same_bytes).expect("seal seg_same");
-        let expected_same_len = expected_same_bytes.len() as u64;
+        let expected_same_len = blaze_int::Cast::<usize, u64>::widen(expected_same_bytes.len());
 
         let d = "plain-unsynced-rename-cut";
         let mut sim = Sim::new(seed ^ 0x55aa_1357, Faults::default());
@@ -1502,7 +1502,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         let seg_sparse = map_r(commit_r(&mut sim, &mut w2, "w2 durable commit"))?.expect("seg_sparse committed");
         assert_ne!(seg_same, seg_sparse);
 
-        for g in 0..(WINDOW as u32 + 2) {
+        for g in 0..(u32::try_from(WINDOW).unwrap() + 2) {
             let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
             w.root_for("r.same", &[k_same, k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
                 .map_err(|why| broke_m(RematBroken::Store { doing: "age renew", why }))?;

@@ -378,7 +378,7 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     let text: &'static [u8] = b"pub const BINDINGS: u8 = 7;";
     let sha256 = [7u8; 32];
     let mut out = Outputs::new_in(OUT, alloc);
-    out.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    out.add_stored("bindings.rs", crate::wire_len(text.len()), FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(out.add_file("bindings.rs", b"", FileLimits::DEFAULT, alloc), Err(FileError::Twice));
     assert_eq!(out.add_stored("bindings.rs", 1, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc), Err(FileError::Twice));
     // Only the count of files is limited: a stored file of any length is taken.
@@ -405,9 +405,9 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     assert_eq!(read.with_area(&area).bytes_of(archive).err().map(|e| e.why), Some(StoredWhy::NotThere));
     // The crate's digest covers the stored entry (control: one byte of its digest moved).
     let mut other = Outputs::new_in(OUT, alloc);
-    other.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, [8u8; 32], FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    other.add_stored("bindings.rs", crate::wire_len(text.len()), FileMode::Plain, [8u8; 32], FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let mut same = Outputs::new_in(OUT, alloc);
-    same.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    same.add_stored("bindings.rs", crate::wire_len(text.len()), FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let digest = |o: &Outputs<'_>| {
         let mut b = GuardedVec::new_in(alloc);
         o.encode_into(&mut b);

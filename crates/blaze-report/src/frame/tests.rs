@@ -25,12 +25,12 @@ fn at(text: &str, needle: &str, nth: usize) -> u32 {
     for _ in 0..nth {
         from += text[from..].find(needle).expect("the needle is in the case's text") + needle.len();
     }
-    (from + text[from..].find(needle).expect("the needle is in the case's text")) as u32
+    super::frame_size(from + text[from..].find(needle).expect("the needle is in the case's text"))
 }
 
 fn mark(text: &str, needle: &str, nth: usize, label: &'static str) -> Mark<'static> {
     let start = at(text, needle, nth);
-    Mark { start, end: start + needle.len() as u32, label }
+    Mark { start, end: start + super::frame_size(needle.len()), label }
 }
 
 fn leak<T>(items: Vec<T>) -> &'static [T] {
@@ -69,8 +69,8 @@ fn cases() -> Vec<Case> {
     let mut headline = Buffer::new(blaze_own::testing::heap().alloc());
     let mut label = Buffer::new(blaze_own::testing::heap().alloc());
     let name = say(Area::Cli, 2, &["bstd"], &mut headline, &mut label).expect("rule 2 has words");
-    let headline = source(&headline);
-    let label = source(&label);
+    let headline = source(headline.as_str());
+    let label = source(label.as_str());
     let dependency = finding(Severity::Error, name, headline, mark(MANIFEST, "bstd", 0, label));
     cases.push(Case { name: "manifest", path: "Cargo.toml", text: MANIFEST.as_bytes(), findings: vec![dependency] });
 
@@ -150,7 +150,7 @@ fn cases() -> Vec<Case> {
     hostile.extend_from_slice("\u{202e}desrever\n    let u = b\"".as_bytes());
     hostile.extend_from_slice(b"\xff\xfe\";\n}\n");
     let hostile = Vec::leak(hostile);
-    let link_at = hostile.windows(4).position(|w| w == b"\x1b]8;").expect("the link is in the hostile file") as u32;
+    let link_at = super::frame_size(hostile.windows(4).position(|w| w == b"\x1b]8;").expect("the link is in the hostile file"));
     let mut bad = finding(
         Severity::Error,
         "evil\x1b[31m",
@@ -195,7 +195,7 @@ fn overlapping_and_unsorted_edits_fail_before_output() {
             let mut out = Buffer::new(alloc);
             assert_eq!(render(&mut out, &input, caps, alloc),
                 Err(super::FrameError::OutOfRange { finding: 1, start: 3, end: start, len: 4 }));
-            assert!(out.is_empty());
+            assert!(out.as_str().is_empty());
         }
     }
 }
@@ -211,12 +211,12 @@ fn locations_count_bad_bytes_and_encode_unicode_link_templates() {
     let input = Input { findings: &findings, sources: &sources, link: "file://é{path}:{line}:{col}", fixes: Fixes::ByHand, ids: &[] };
     let mut out = Buffer::new(alloc);
     render(&mut out, &input, Caps::LINES, alloc).expect("lines");
-    assert_eq!(out.matches("a:4294967295:3: ").count(), 2);
-    assert!(out.contains("a:4294967295:6: "));
+    assert_eq!(out.as_str().matches("a:4294967295:3: ").count(), 2);
+    assert!(out.as_str().contains("a:4294967295:6: "));
     out.clear();
     render(&mut out, &input, Caps { width: 20, ..Caps::RICH }, alloc).expect("frames");
-    assert!(out.contains("file://%C3%A9/a:4294967295:3"));
-    assert!(out.lines().all(|line| crate::ui::visible_width(line) <= 20), "{out}");
+    assert!(out.as_str().contains("file://%C3%A9/a:4294967295:3"));
+    assert!(out.as_str().lines().all(|line| crate::ui::visible_width(line) <= 20), "{out}");
 }
 
 #[test]
@@ -232,9 +232,9 @@ fn coincident_points_share_one_caret_and_nested_spans_keep_their_labels() {
     let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
     let mut out = Buffer::new(alloc);
     render(&mut out, &input, Caps::FRAMES, alloc).expect("nested");
-    assert_eq!(out.matches('^').count(), 5, "{out}");
+    assert_eq!(out.as_str().matches('^').count(), 5, "{out}");
     for label in ["outer", "inner", "end"] {
-        assert_eq!(out.matches(label).count(), 1, "{out}");
+        assert_eq!(out.as_str().matches(label).count(), 1, "{out}");
     }
 }
 
@@ -249,9 +249,9 @@ fn coincident_labels_keep_their_shared_column() {
     let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
     let mut out = Buffer::new(alloc);
     render(&mut out, &input, Caps::FRAMES, alloc).expect("coincident labels");
-    assert_eq!(out.matches('^').count(), 1, "{out}");
+    assert_eq!(out.as_str().matches('^').count(), 1, "{out}");
     for label in ["first", "second"] {
-        assert!(out.contains(&format!("│   ╰─ {label}")), "{out}");
+        assert!(out.as_str().contains(&format!("│   ╰─ {label}")), "{out}");
     }
 }
 
@@ -260,8 +260,8 @@ fn maximum_counters_never_claim_success_or_wrap_time() {
     let mut counts = Counts { errors: u32::MAX, warnings: 1, fixable: u32::MAX, ..Counts::default() };
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     closing(&mut out, &Closing { counts, nanos: u64::MAX, ..Closing::default() }, Caps::LINES);
-    assert!(!out.contains("ok"), "{out}");
-    assert!(out.contains("18446744073 s"), "{out}");
+    assert!(!out.as_str().contains("ok"), "{out}");
+    assert!(out.as_str().contains("18446744073 s"), "{out}");
     counts.add(Severity::Error, true);
     assert_eq!((counts.errors, counts.fixable), (u32::MAX, u32::MAX));
 }
@@ -277,12 +277,12 @@ fn rendering_releases_scratch_and_output_on_success_and_error() {
     for caps in [Caps::RICH, Caps::LINES] {
         let mut out = Buffer::new(alloc);
         render(&mut out, &input, caps, alloc).expect("valid finding");
-        assert!(!out.is_empty());
+        assert!(!out.as_str().is_empty());
         assert_eq!(counting.live(), 1, "only the output buffer should remain");
         out.clear();
         let missing = Input { sources: &[], ..input };
         assert!(matches!(render(&mut out, &missing, caps, alloc), Err(super::FrameError::NoSource { .. })));
-        assert!(out.is_empty());
+        assert!(out.as_str().is_empty());
         drop(out);
         counting.check().expect("all frame allocations released");
     }
@@ -355,9 +355,9 @@ fn every_wording_is_whole() {
         let mut both = Buffer::new(blaze_own::testing::heap().alloc());
         fill(&mut both, wording.headline, &args);
         fill(&mut both, wording.label, &args);
-        assert!(!both.contains('{'), "{}: a placeholder past its arguments", wording.name);
+        assert!(!both.as_str().contains('{'), "{}: a placeholder past its arguments", wording.name);
         for n in 0..wording.args {
-            assert!(both.contains(&format!("<{n}>")), "{}: argument {n} is never said", wording.name);
+            assert!(both.as_str().contains(&format!("<{n}>")), "{}: argument {n} is never said", wording.name);
         }
         let same = WORDINGS.iter().filter(|it| it.area == wording.area && it.number == wording.number).count();
         assert_eq!(same, 1, "{}: two rows for one rule", wording.name);
@@ -446,11 +446,11 @@ fn draw_case(tape: &Tape, with_fix: bool) -> Drawn {
         }
     }
     let text = with_qq;
-    let qq = text.find("QQ").expect("QQ was placed") as u32;
-    let len = text.len() as u32;
+    let qq = super::frame_size(text.find("QQ").expect("QQ was placed"));
+    let len = super::frame_size(text.len());
     let boundary = |tape: &Tape, label: &'static str| {
-        let mut at = tape.below(u64::from(len) + 1, label) as u32;
-        while !text.is_char_boundary(at as usize) {
+        let mut at = u32::try_from(tape.below(u64::from(len) + 1, label)).expect("bounded by len");
+        while !text.is_char_boundary(super::index_of(at)) {
             at -= 1;
         }
         at
@@ -496,7 +496,7 @@ fn draw_case(tape: &Tape, with_fix: bool) -> Drawn {
         underline_colour: curly,
         hyperlinks: curly && tape.coin("links"),
         unicode: tape.coin("unicode"),
-        width: 20 + tape.below(181, "width") as u16,
+        width: 20 + u16::try_from(tape.below(181, "width")).expect("below 181"),
         background: *tape.one_of(&[Background::Unknown, Background::Dark, Background::Light], "background"),
     };
     Drawn { text, findings, caps }
@@ -511,9 +511,9 @@ fn render_drawn(drawn: &Drawn, caps: Caps, plant: Plant) -> String {
 fn properties(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let drawn = draw_case(tape, true);
     let out = render_drawn(&drawn, drawn.caps, plant);
-    let width = u32::from(drawn.caps.width);
+    let width = usize::from(drawn.caps.width);
     for line in strip(&out).lines() {
-        let w = blaze_unicode::str_width(line) as u32;
+        let w = blaze_unicode::str_width(line);
         if w > width {
             return Err(Broke::Oracle(format!("a line {w} columns wide in {width}: {line:?}")));
         }
@@ -716,7 +716,7 @@ fn the_owners_case_says_why_b_and_draws_the_line_before_and_after() {
     use super::words::{HelpKind, help_words_into as help_words};
     let text = "fn add(a: u32, b: u32) -> u32 { a + c }\n";
     let hole = at(text, "c }", 0);
-    let b = at(text, "b:", 0) as usize;
+    let b = super::index_of(at(text, "b:", 0));
     let mut words = Buffer::new(blaze_own::testing::heap().alloc());
     help_words(&mut words, HelpKind::NeverUsed, &["b", "u32"]).expect("two arguments");
     let fix = Edit { start: hole, end: hole + 1, insert: &text[b..b + 1] };
@@ -732,7 +732,7 @@ fn the_owners_case_says_why_b_and_draws_the_line_before_and_after() {
 fn source_first_line_offsets_gutter_and_location() {
     let alloc = blaze_own::testing::heap().alloc();
     let snippet = "pub fn begin(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}";
-    let start = snippet.find("unsafe").unwrap() as u32;
+    let start = super::frame_size(snippet.find("unsafe").unwrap());
     let end = start + 6;
     let sources = [Source {
         shown: "syn v2.0.100 · src/buffer.rs",
@@ -1153,7 +1153,8 @@ fn edition_gate_remedies_render_in_every_view() {
         ] {
             let mut out = Buffer::new(alloc);
             render(&mut out, &input, caps, alloc).expect("frame");
-            let shown = strip(out.as_str());
+            let out = out.as_str();
+            let shown = strip(out);
             match (caps.form, caps.unicode) {
                 (Form::Frames, true) => {
                     assert!(shown.contains("╭─ fix ─") && shown.contains('╯'), "{rule}: {shown}");
@@ -1198,6 +1199,7 @@ fn edition_gate_remedies_render_in_every_view() {
                 View::Person => unreachable!("machine view"),
             }
             .expect("machine view");
+            let out = out.as_str();
             assert!(!out.contains('\x1b') && !out.contains('╭') && !out.contains('│'), "{rule}: {out}");
             assert!(out.contains(rule), "{rule}: {out}");
             if view == View::Agent {
@@ -1206,8 +1208,8 @@ fn edition_gate_remedies_render_in_every_view() {
                     assert!(out.contains(fragment), "{rule}: missing {fragment} in {out}");
                 }
             } else {
-                assert_eq!(out.as_str().lines().count(), 1, "{rule}: {out}");
-                let parsed = blaze_json::read_in(out.as_str().as_bytes(), blaze_json::Limits::DEFAULT, alloc).expect("JSON");
+                assert_eq!(out.lines().count(), 1, "{rule}: {out}");
+                let parsed = blaze_json::read_in(out.as_bytes(), blaze_json::Limits::DEFAULT, alloc).expect("JSON");
                 let options = parsed.get("guidance").and_then(|it| it.as_list()).expect("remedy options");
                 for &fragment in fragments {
                     assert!(options.iter().any(|option| {
@@ -1340,7 +1342,8 @@ fn fix_rows_close_at_the_same_column_for_every_terminal_width() {
             let mut out = Buffer::new(alloc);
             let title = if width < 32 { "Long title 界 for a narrow terminal" } else { "fix" };
             fix_box(&mut out, &FixBox { title, options: &options }, caps);
-            let plain = strip(&out);
+            let out = out.as_str();
+            let plain = strip(out);
             let count = plain.lines().count();
             assert!(count >= 4);
             assert!(!plain.contains('\x1b') && !plain.contains("file:///"));
@@ -1377,14 +1380,14 @@ fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
     }];
     let mut out = Buffer::new(alloc);
     fix_box(&mut out, &FixBox { title: "fix", options: &options }, Caps { width: 20, ..Caps::RICH });
-    let plain = strip(&out);
+    let plain = strip(out.as_str());
     let body: Vec<_> = plain
         .lines()
         .filter_map(|line| line.trim().strip_prefix('│')?.strip_suffix('│'))
         .map(str::trim)
         .collect();
     assert_eq!(body, ["Run once", "with fs-read", "enabled", "0123456789abcdef"]);
-    for row in looks(&out).iter().skip(1).take(3) {
+    for row in looks(out.as_str()).iter().skip(1).take(3) {
         for &(glyph, look, _) in row {
             if glyph == '│' {
                 assert_eq!(look.rgb, Some([63, 185, 80]));
@@ -1398,7 +1401,7 @@ fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
     let short = [FixOption { label: "", command: "rg 界", ..options[0] }];
     out.clear();
     fix_box(&mut out, &FixBox { title: "fix", options: &short }, Caps::ANSI);
-    assert!(strip(&out).lines().all(|line| blaze_unicode::str_width(line) == 13));
+    assert!(strip(out.as_str()).lines().all(|line| blaze_unicode::str_width(line) == 13));
 }
 
 #[test]
@@ -1415,18 +1418,18 @@ fn command_messages_wrap_rich_spans_but_machine_lines_stay_whole() {
         &["Try `blaze run` again"],
         Caps { width: 20, ..Caps::ANSI },
     );
-    assert_eq!(strip(&out), "error: Run once with\n       fs-read\n       enabled\n  Try blaze run\n  again\n");
-    assert!(out.lines().all(|line| visible_width(line) <= 20));
+    assert_eq!(strip(out.as_str()), "error: Run once with\n       fs-read\n       enabled\n  Try blaze run\n  again\n");
+    assert!(out.as_str().lines().all(|line| visible_width(line) <= 20));
     out.clear();
     message(&mut out, Severity::Error, "run `0123456789abcdef`", &[], Caps { width: 20, ..Caps::ANSI });
-    assert_eq!(strip(&out), "error: run\n    0123456789abcdef\n");
+    assert_eq!(strip(out.as_str()), "error: run\n    0123456789abcdef\n");
     out.clear();
     message(&mut out, Severity::Error, "`0123456789abcdef`", &["0123456789abcdefghij"], Caps { width: 20, ..Caps::ANSI });
-    assert_eq!(strip(&out), "error:\n    0123456789abcdef\n0123456789abcdefghij\n");
+    assert_eq!(strip(out.as_str()), "error:\n    0123456789abcdef\n0123456789abcdefghij\n");
     out.clear();
     code(&mut out, "rg \"ends up underfull\"", Caps::RICH);
-    assert_eq!(strip(&out), "rg \"ends up underfull\"");
-    assert!(out.ends_with("\x1b[0m"));
+    assert_eq!(strip(out.as_str()), "rg \"ends up underfull\"");
+    assert!(out.as_str().ends_with("\x1b[0m"));
     out.clear();
     message(&mut out, Severity::Error, "Run once with `fs-read` enabled", &[], Caps { width: 20, ..Caps::LINES });
     assert_eq!(out.as_str(), "error: Run once with `fs-read` enabled\n");
@@ -1451,11 +1454,11 @@ fn tiny_terminals_fit_labels_and_graphemes_wider_than_the_row() {
         out.clear();
         message(&mut out, Severity::Warning, "run \u{17d8}", &["界"], caps);
         fix_box(&mut out, &FixBox { title: "fix", options: &options }, caps);
-        assert!(out.lines().all(|line| visible_width(line) <= usize::from(width)), "width={width}\n{out}");
-        assert_eq!(out.contains('╭'), width >= 5);
+        assert!(out.as_str().lines().all(|line| visible_width(line) <= usize::from(width)), "width={width}\n{out}");
+        assert_eq!(out.as_str().contains('╭'), width >= 5);
     }
     out.clear();
     let guidance = lint_fix_box("unproven-unsafe").expect("proof guidance");
     fix_box(&mut out, &guidance, Caps::RICH);
-    assert!(!out.contains('`'), "{out}");
+    assert!(!out.as_str().contains('`'), "{out}");
 }

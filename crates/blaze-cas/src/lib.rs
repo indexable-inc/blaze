@@ -86,6 +86,14 @@ use blaze_format::SchemaHash;
 use blaze_ids::{ContentId, Hasher};
 use blaze_int::Int;
 
+/// Split byte counters into exact halves so only the final sum rounds to binary64.
+#[cfg(test)]
+fn metric_count(count: u64) -> f64 {
+    let high = (count >> 32).truncate_to::<u32>();
+    let low = count.truncate_to::<u32>();
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
 /// What a value was made from, hashed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Key(pub ContentId);
