@@ -107,7 +107,8 @@ test-engines:
 	    trap 'rm -r "$$dir"' EXIT; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/mono.c tests/test_mono.c -o "$$dir/mono"; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/drop_match.c tests/test_drop_match.c -o "$$dir/drop_match"; \
-	    (cd "$$dir"; ./mono; ./drop_match)
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/core_prelude.c tests/test_core_prelude.c -o "$$dir/core_prelude"; \
+	    (cd "$$dir"; ./mono; ./drop_match; ./core_prelude)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
 	$(CC) $(CFLAGS) $(SANFLAGS) -D_POSIX_C_SOURCE=200809L -DMBLAZE_PTHREADS -pthread -I runtime runtime/mblaze_std_shim.c tests/test_std_shim.c -o "$(OUT)_test_std_shim" && "$(abspath $(OUT))_test_std_shim"
 	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" "$(OUT)_test_std_shim"

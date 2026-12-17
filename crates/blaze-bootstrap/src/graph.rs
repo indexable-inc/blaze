@@ -574,7 +574,9 @@ pub fn join_script<'a>(
             }
             "rustc-cfg" => {
                 let (name, val) = blaze_manifest::rustflags::cfg_spec(value, alloc)
-                    .map_err(|_| invalid("invalid cfg atom"))?;
+                    .map_err(|err| BootstrapError::Units(fmt_msg(
+                        format_args!("{} build.rs output line {}: invalid cfg atom {value}: {err:?}", krate.name, i + 1), alloc,
+                    )))?;
                 let value: Option<&'a str> = match val {
                     Some(v) => Some(bump.alloc_str(v.as_str())),
                     None => None,
@@ -1017,7 +1019,9 @@ fn read_manifest<'a>(
     inherited: &StageMap<'a, &'a str, &'a str>,
     bump: Bump<'a>,
 ) -> Result<Manifest<'a>, BootstrapError<'a>> {
-    let text = core::str::from_utf8(bytes).map_err(|_| invalid_manifest(path, bump))?;
+    let text = core::str::from_utf8(bytes).map_err(|err| BootstrapError::Layout(fmt_msg(
+        format_args!("invalid CLI stage manifest {path}: {err:?}"), bump.alloc(),
+    )))?;
     manifest(bump.alloc_str(text), inherited, bump).ok_or_else(|| invalid_manifest(path, bump))
 }
 
@@ -1146,9 +1150,11 @@ fn crate_digest<'a>(
     files.dedup();
     for &file in files.iter() {
         if file.contains('\\') {
-            let mut text = blaze_own::String::new_in(bump);
-            for ch in file.chars() {
-                text.push(if ch == '\\' { '/' } else { ch });
+            let mut text = LinearGuard::new(cap::String::new(), |s| s.drop_in_bump());
+            with alloc = alloc {
+                for ch in file.chars() {
+                    text.push(if ch == '\\' { '/' } else { ch });
+                }
             }
             hash.part(text.as_bytes());
         } else {

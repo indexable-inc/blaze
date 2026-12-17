@@ -4025,6 +4025,10 @@ static bool eval_integer_from_bytes(
     return true;
 }
 
+static bool ce_ascii_whitespace(uint64_t ch) {
+    return ch == 9u || ch == 10u || ch == 12u || ch == 13u || ch == 32u;
+}
+
 static bool eval_integer_builtin_method(
     MbConstEnv *env, const MbConstVal *recv, MbStr method, const MbConstVal *args,
     size_t arg_count, MbSpan span, MbConstVal *out, bool *handled
@@ -4092,7 +4096,7 @@ static bool eval_integer_builtin_method(
         else if (mb_str_eq_cstr(method, "is_ascii_hexdigit")) result = digit || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
         else if (mb_str_eq_cstr(method, "is_ascii_alphabetic")) result = lower || upper;
         else if (mb_str_eq_cstr(method, "is_ascii_alphanumeric")) result = lower || upper || digit;
-        else if (mb_str_eq_cstr(method, "is_ascii_whitespace")) result = ch == 9u || ch == 10u || ch == 12u || ch == 13u || ch == 32u;
+        else if (mb_str_eq_cstr(method, "is_ascii_whitespace")) result = ce_ascii_whitespace(ch);
         else if (mb_str_eq_cstr(method, "is_ascii_lowercase")) result = lower;
         else if (mb_str_eq_cstr(method, "is_ascii_uppercase")) result = upper;
         else if (mb_str_eq_cstr(method, "is_ascii_control")) result = ch < 32u || ch == 127u;
@@ -4421,9 +4425,12 @@ static bool eval_integer_builtin_method(
 }
 
 static bool is_mut_slice_method(MbStr method) {
-    return mb_str_eq_cstr(method, "as_mut_slice") || mb_str_eq_cstr(method, "split_at_mut") ||
+    return mb_str_eq_cstr(method, "each_mut") ||
+           mb_str_eq_cstr(method, "as_mut_slice") || mb_str_eq_cstr(method, "split_at_mut") ||
            mb_str_eq_cstr(method, "split_at_mut_checked") || mb_str_eq_cstr(method, "first_chunk_mut") ||
-           mb_str_eq_cstr(method, "as_chunks_mut") ||
+           mb_str_eq_cstr(method, "last_chunk_mut") || mb_str_eq_cstr(method, "split_first_chunk_mut") ||
+           mb_str_eq_cstr(method, "split_last_chunk_mut") ||
+           mb_str_eq_cstr(method, "as_chunks_mut") || mb_str_eq_cstr(method, "as_rchunks_mut") ||
            mb_str_eq_cstr(method, "first_mut") || mb_str_eq_cstr(method, "last_mut") ||
            mb_str_eq_cstr(method, "get_mut") || mb_str_eq_cstr(method, "split_first_mut") ||
            mb_str_eq_cstr(method, "split_last_mut") || mb_str_eq_cstr(method, "copy_from_slice") ||
@@ -4456,7 +4463,8 @@ static MbConstVal cval_subseq(
 }
 
 static bool utf8_boundary(MbStr value, size_t idx) {
-    return idx == 0u || idx == value.len || ((unsigned char)value.ptr[idx] & 0xC0u) != 0x80u;
+    return idx == 0u || idx == value.len ||
+           (idx < value.len && ((unsigned char)value.ptr[idx] & 0xC0u) != 0x80u);
 }
 
 static MbConstVal cval_pair(MbArena *arena, MbConstVal a, MbConstVal b) {
@@ -4562,16 +4570,41 @@ static bool eval_sequence_method(
     if (mut && recv->kind != MB_CVAL_MUT_SLICE) {
         return false;
     }
+    if (!is_str && arg_count == 0u && expr->type_arg_count == 0u &&
+        (mb_str_eq_cstr(method, "each_ref") || mb_str_eq_cstr(method, "each_mut"))) {
+        if (len > env->max_array_elems) {
+            ce_set_err(env, MB_CERR_LIMIT_EXCEEDED, span, "const reference array length exceeds limit");
+            return false;
+        }
+        *out = mb_cval_array(env->arena, NULL, len);
+        for (size_t i = 0u; i < len; ++i) {
+            if (!ce_tick(env, span)) { return false; }
+            if (mut) {
+                out->v.arr.elems[i] = mb_cval_mut_ref_ptr(&recv->v.arr.elems[i]);
+            } else {
+                MbConstVal elem = cval_slice_elem(recv, i);
+                out->v.arr.elems[i] = cval_deep_clone(env->arena, &elem);
+            }
+        }
+        return true;
+    }
     if (arg_count == 0u) {
-        bool first_chunk = mb_str_eq_cstr(method, "first_chunk") || mb_str_eq_cstr(method, "first_chunk_mut");
-        if (!is_str && (first_chunk || mb_str_eq_cstr(method, "as_chunks") || mb_str_eq_cstr(method, "as_chunks_mut"))) {
+        bool split_first = mb_str_eq_cstr(method, "split_first_chunk") || mb_str_eq_cstr(method, "split_first_chunk_mut");
+        bool split_last = mb_str_eq_cstr(method, "split_last_chunk") || mb_str_eq_cstr(method, "split_last_chunk_mut");
+        bool first_chunk = split_first || mb_str_eq_cstr(method, "first_chunk") || mb_str_eq_cstr(method, "first_chunk_mut");
+        bool last_chunk = split_last || mb_str_eq_cstr(method, "last_chunk") || mb_str_eq_cstr(method, "last_chunk_mut");
+        bool as_rchunks = mb_str_eq_cstr(method, "as_rchunks") || mb_str_eq_cstr(method, "as_rchunks_mut");
+        if (!is_str && (first_chunk || last_chunk || as_rchunks ||
+                        mb_str_eq_cstr(method, "as_chunks") || mb_str_eq_cstr(method, "as_chunks_mut"))) {
             uint64_t width;
-            if (expr->rt_method == MB_RT_SLICE_FIRST_CHUNK || expr->rt_method == MB_RT_SLICE_AS_CHUNKS) {
+            if (expr->rt_method == MB_RT_SLICE_FIRST_CHUNK || expr->rt_method == MB_RT_SLICE_LAST_CHUNK ||
+                expr->rt_method == MB_RT_SLICE_SPLIT_FIRST_CHUNK || expr->rt_method == MB_RT_SLICE_SPLIT_LAST_CHUNK ||
+                expr->rt_method == MB_RT_SLICE_AS_CHUNKS) {
                 width = expr->resolved_array_len;
             } else {
                 /* A const fn template may be evaluated before method resolution. */
                 MbConstVal arg;
-                if (expr->type_arg_count != 1u || expr->type_args[0] == NULL) {
+                if (expr->type_arg_count != 1u || expr->type_args == NULL || expr->type_args[0] == NULL) {
                     ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "missing const chunk length");
                     return false;
                 }
@@ -4582,29 +4615,44 @@ static bool eval_sequence_method(
                     return false;
                 }
             }
-            if (first_chunk) {
+            if (first_chunk || last_chunk) {
                 if (width > (uint64_t)len) {
                     *out = cval_option(env->arena, NULL);
                 } else {
-                    MbConstVal head = cval_subseq(env->arena, recv, 0u, (size_t)width, mut);
-                    *out = cval_option(env->arena, &head);
+                    size_t cut = last_chunk ? len - (size_t)width : (size_t)width;
+                    MbConstVal payload;
+                    if (split_first || split_last) {
+                        payload = cval_pair(env->arena, cval_subseq(env->arena, recv, 0u, cut, mut),
+                                            cval_subseq(env->arena, recv, cut, len, mut));
+                    } else {
+                        payload = cval_subseq(env->arena, recv, last_chunk ? cut : 0u, last_chunk ? len : cut, mut);
+                    }
+                    *out = cval_option(env->arena, &payload);
                 }
                 return true;
             }
             if (width == 0u) {
-                ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, span, "as_chunks requires a nonzero chunk length");
+                ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, span, as_rchunks
+                           ? "as_rchunks requires a nonzero chunk length" : "as_chunks requires a nonzero chunk length");
                 return false;
             }
             size_t count = (size_t)((uint64_t)len / width);
+            if (count > env->max_array_elems) {
+                ce_set_err(env, MB_CERR_LIMIT_EXCEEDED, span, "const chunk count exceeds limit");
+                return false;
+            }
             MbConstVal chunks = mb_cval_array(env->arena, NULL, count);
-            size_t start = 0u;
+            size_t prefix = as_rchunks ? (size_t)((uint64_t)len % width) : 0u;
+            size_t start = prefix;
             for (size_t i = 0u; i < count; ++i) {
                 if (!ce_tick(env, span)) { return false; }
                 chunks.v.arr.elems[i] = cval_subseq(env->arena, recv, start, start + (size_t)width, mut);
                 start += (size_t)width;
             }
             if (mut) { chunks.kind = MB_CVAL_MUT_SLICE; }
-            *out = cval_pair(env->arena, chunks, cval_subseq(env->arena, recv, start, len, mut));
+            *out = as_rchunks
+                ? cval_pair(env->arena, cval_subseq(env->arena, recv, 0u, prefix, mut), chunks)
+                : cval_pair(env->arena, chunks, cval_subseq(env->arena, recv, start, len, mut));
             return true;
         }
         if (mb_str_eq_cstr(method, "len")) {
@@ -4613,6 +4661,33 @@ static bool eval_sequence_method(
         }
         if (mb_str_eq_cstr(method, "is_empty")) {
             *out = mb_cval_bool(len == 0u);
+            return true;
+        }
+        if (mb_str_eq_cstr(method, "trim_ascii") || mb_str_eq_cstr(method, "trim_ascii_start") ||
+            mb_str_eq_cstr(method, "trim_ascii_end")) {
+            size_t lo = 0u, hi = len;
+            for (unsigned side = 0u; side < 2u; ++side) {
+                bool front = side == 0u;
+                if (mb_str_eq_cstr(method, front ? "trim_ascii_end" : "trim_ascii_start")) { continue; }
+                while (lo < hi) {
+                    size_t at = front ? lo : hi - 1u;
+                    uint64_t byte;
+                    if (!ce_tick(env, span)) { return false; }
+                    if (is_str || recv->kind == MB_CVAL_BYTES) {
+                        byte = (unsigned char)recv->v.str.ptr[at];
+                    } else {
+                        const MbConstVal *elem = &recv->v.arr.elems[at];
+                        if ((elem->int_prim != MB_PRIM_U8 && elem->int_prim != MB_PRIM_NONE) ||
+                            !mb_cval_as_u64(elem, &byte) || byte > UINT8_MAX) {
+                            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "trim_ascii requires str or [u8]");
+                            return false;
+                        }
+                    }
+                    if (!ce_ascii_whitespace(byte)) { break; }
+                    if (front) { ++lo; } else { --hi; }
+                }
+            }
+            *out = cval_subseq(env->arena, recv, lo, hi, false);
             return true;
         }
         if (is_str && mb_str_eq_cstr(method, "as_bytes")) {
@@ -4633,12 +4708,30 @@ static bool eval_sequence_method(
             return true;
         }
     }
+    bool boundary = is_str && (mb_str_eq_cstr(method, "is_char_boundary") ||
+                               mb_str_eq_cstr(method, "floor_char_boundary") ||
+                               mb_str_eq_cstr(method, "ceil_char_boundary"));
     if (arg_count == 1u &&
-        (checked_split || mb_str_eq_cstr(method, "split_at") || mb_str_eq_cstr(method, "split_at_mut"))) {
+        (boundary || checked_split || mb_str_eq_cstr(method, "split_at") || mb_str_eq_cstr(method, "split_at_mut"))) {
         if ((args[0].int_prim != MB_PRIM_NONE && args[0].int_prim != MB_PRIM_USIZE) ||
             !mb_cval_as_u64(&args[0], &idx) || (env->ptr_size == 4u && idx > UINT32_MAX)) {
-            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "split_at requires a usize index");
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, boundary ? "character boundary requires a usize index" :
+                                                                  "split_at requires a usize index");
             return false;
+        }
+        if (boundary) {
+            if (mb_str_eq_cstr(method, "is_char_boundary")) {
+                *out = mb_cval_bool(idx <= len && utf8_boundary(recv->v.str, (size_t)idx));
+            } else {
+                bool floor = mb_str_eq_cstr(method, "floor_char_boundary");
+                size_t at = idx < len ? (size_t)idx : len;
+                while (!utf8_boundary(recv->v.str, at)) {
+                    if (!ce_tick(env, span)) { return false; }
+                    if (floor) { --at; } else { ++at; }
+                }
+                *out = mb_cval_u64(at, MB_PRIM_USIZE);
+            }
+            return true;
         }
         if (idx > (uint64_t)len || (is_str && !utf8_boundary(recv->v.str, (size_t)idx))) {
             if (checked_split) { *out = cval_option(env->arena, NULL); return true; }

@@ -4877,8 +4877,10 @@ static bool format_offset_field(MbBuf *buf, const MbTok *toks, size_t start, siz
             size_t j;
             /* The lexer can combine two adjacent tuple indices as a float token. */
             for (j = 0u; j < tok->text_len; j += 1u) {
-                if (!ch_is_digit((unsigned char)tok->text[j]) &&
-                    !(tok->text[j] == '.' && j + 1u < tok->text_len)) {
+                if (tok->text[j] == '.' && j > 0u && j + 1u < tok->text_len) { continue; }
+                if (!ch_is_digit((unsigned char)tok->text[j]) ||
+                    (tok->text[j] == '0' && (j == 0u || tok->text[j - 1u] == '.') &&
+                     j + 1u < tok->text_len && tok->text[j + 1u] != '.')) {
                     return false;
                 }
             }
@@ -6779,6 +6781,12 @@ static bool expand_slice(
             } else if (call.crate_prefix != NULL) {
                 def = lookup_macro_def(me, call.crate_prefix, call.crate_prefix_len,
                                        call.macro_name, call.macro_name_len);
+                /* The imported module spelling mem::offset_of! has no crate prefix. */
+                if (def == NULL && call.bang_pos == i + 3u &&
+                    str_eq_cstr(call.crate_prefix, call.crate_prefix_len, "mem") &&
+                    str_eq_cstr(call.macro_name, call.macro_name_len, "offset_of")) {
+                    bi = MB_BI_OFFSET_OF;
+                }
             } else {
                 def = lookup_macro_def(me, NULL, 0u, call.macro_name, call.macro_name_len);
                 if (def == NULL) {

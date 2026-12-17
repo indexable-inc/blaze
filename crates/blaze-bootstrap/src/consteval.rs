@@ -193,7 +193,7 @@ impl<'a> CheckedBodyEntry<'a> {
 
         let mut coroutines = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         {
-            use blaze_typeck::{CheckError, CoroutineWitness, InteriorIs};
+            use blaze_typeck::{CoroutineWitness, InteriorIs};
 
             let exec = with alloc = scratch { blaze_typeck::project_exec(&bv, &checked) }
                 .map_err(BuildError::Erasure)?;
@@ -211,18 +211,12 @@ impl<'a> CheckedBodyEntry<'a> {
                     };
                     let world = if let Some(is) = is {
                         let (_, w_output, w_interior) = exec.checked().coroutine_at(&exec_body, expr)
-                            .map_err(|_: CheckError| BuildError::Malformed {
-                                what: "invalid checked coroutine facts",
-                            })?
+                            .map_err(BuildError::Erasure)?
                             .ok_or(BuildError::Malformed { what: "missing checked coroutine facts" })?;
                         let w_output = capture_tys.copy_from(exec_types, w_output, None)
-                            .map_err(|_: CheckError| BuildError::Malformed {
-                                what: "cannot copy the checked coroutine output",
-                            })?;
+                            .map_err(BuildError::Erasure)?;
                         let w_interior = capture_tys.copy_from(exec_types, w_interior, None)
-                            .map_err(|_: CheckError| BuildError::Malformed {
-                                what: "cannot copy the checked coroutine interior",
-                            })?;
+                            .map_err(BuildError::Erasure)?;
                         Some((w_output, w_interior, is))
                     } else {
                         None

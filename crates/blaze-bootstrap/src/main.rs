@@ -17,7 +17,6 @@ mod workers;
 use core::cell::Cell;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 #[cfg(not(mblaze))]
@@ -61,10 +60,16 @@ fn main() -> ExitCode {
 
     // Stage 0 exposes only UTF-8 arguments. Native args() panics on raw OS bytes.
     #[cfg(mblaze)]
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args = {
+        let mut args: Buffer<'_, String> = Buffer::new_in(alloc);
+        for arg in std::env::args().skip(1) {
+            args.push(arg);
+        }
+        args
+    };
     #[cfg(not(mblaze))]
     let raw_args = {
-        let mut args = Vec::new();
+        let mut args: Buffer<'_, String> = Buffer::new_in(alloc);
         for arg in std::env::args_os().skip(1) {
             let Ok(text) = arg.into_string() else {
                 drop(write_err("blaze-bootstrap: expected UTF-8 arguments\n"));
@@ -74,9 +79,12 @@ fn main() -> ExitCode {
         }
         args
     };
-    let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let mut arg_refs: Buffer<'_, &str> = Buffer::with_capacity_in(raw_args.len(), alloc);
+    for arg in raw_args.iter() {
+        arg_refs.push(arg.as_str());
+    }
 
-    let action = match parse_args(&arg_refs, alloc) {
+    let action = match parse_args(arg_refs.as_slice(), alloc) {
         Ok(action) => action,
         Err(err) => {
             drop(write_err(&format!("{err}\n")));
@@ -187,7 +195,7 @@ fn drive<'a>(
             if candidate.starts_with("/") != requested.starts_with("/") {
                 return false;
             }
-            let mut parts: Vec<&str> = Vec::new();
+            let mut parts: Buffer<'_, &str> = Buffer::new_in(alloc);
             for part in requested.split('/') {
                 if !part.is_empty() && part != "." {
                     parts.push(part);
@@ -264,8 +272,11 @@ fn drive<'a>(
     let host_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(host.target_desc(alloc));
 
     let mut res = Resolution::new(lock, target_desc, host_desc, ask, resolver, alloc);
-    let mut members: Vec<Member<'a>> = Vec::new();
-    let mut member_dirs: Vec<Option<&'a str>> = vec![None; lock.packages.len()];
+    let mut members: Buffer<'a, Member<'a>> = Buffer::new_in(alloc);
+    let mut member_dirs = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<Option<&'a str>>::from_elem(None, lock.packages.len()) },
+        |v| v.drop_in_bump(),
+    );
 
     for m in ws.members.iter().chain(ws.path_packages.iter()) {
         let id = find_path_lock_id(
@@ -295,7 +306,7 @@ fn drive<'a>(
     }
 
     let out_dir = args.out_dir.as_deref();
-    let folder = OfflineRecords { dirs: offline_records_dirs(out_dir), bump, unread: None };
+    let folder = OfflineRecords { dirs: offline_records_dirs(out_dir, alloc), bump, unread: None };
     let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc)
         .map_err(|err| BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc)))?;
 
@@ -359,22 +370,28 @@ fn drive<'a>(
         BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
     })?;
 
-    let mut unit_crates_val = bootstrap_crates(graph, lock, &members, tc_view, target.triple(), bump)?;
+    let mut unit_crates_val = bootstrap_crates(graph, lock, members.as_slice(), tc_view, target.triple(), bump)?;
     // The scope include resolver derives a member's workspace by stripping its directory
     // from the package folder. UnitCrates initially gives every package a numbered root.
     let workspace = StageWorkspace { root: &workspace_root, bump };
     let mut cli: Option<StageEnvTable<'a>> = None;
     let empty: &'a [(&'a str, &'a str)] = &[];
-    let mut vars: Vec<&'a [(&'a str, &'a str)]> = vec![empty; unit_crates_val.crates.len()];
-    let mut generated: Vec<Option<(String, Generated<'a>)>> = vec![None; unit_crates_val.crates.len()];
-    let mut captures: BTreeMap<(String, ContentId), Capture<'a>> = BTreeMap::new();
+    let mut vars = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<&'a [(&'a str, &'a str)]>::from_elem(empty, unit_crates_val.crates.len()) },
+        |v| v.drop_in_bump(),
+    );
+    let mut generated: Buffer<'a, Option<(String, Generated<'a>)>> =
+        Buffer::from_elem_in(None, unit_crates_val.crates.len(), alloc);
+    let mut captures = LinearGuard::new(
+        cap::BTreeMap::<(String, ContentId), Capture<'a>>::new(), |m| m.drop_in_bump(),
+    );
     let build_root = Path::new(out_dir.unwrap_or("target/blaze-bootstrap"));
     let out_path = match args.out.as_ref() {
         Some(explicit) => PathBuf::from(explicit.as_str()),
         None => build_root.join(bin_name),
     };
     let inputs = script_inputs(
-        graph, &topo, lock, &member_dirs, &workspace, build_root, &out_path, cache_dir, &mut sources,
+        graph, &topo, lock, member_dirs.as_slice(), &workspace, build_root, &out_path, cache_dir, &mut sources,
     )?;
     for (index, vars_slot) in vars.iter_mut().enumerate() {
         let macro_side = unit_crates_val.macro_side(index);
@@ -425,7 +442,7 @@ fn drive<'a>(
                 stored
             } else {
                 let stored = read_capture(build_root, dir.as_str(), script_key, bump)?;
-                captures.insert(locator, stored);
+                with alloc = alloc { captures.insert(locator, stored); }
                 stored
             };
             *vars_slot = join_script(c, capture.output, capture.digest, native, bump)?;
@@ -439,12 +456,14 @@ fn drive<'a>(
             BootstrapError::Units(fmt_msg(format_args!("{}: uncounted build script", c.name), alloc))
         })?;
     }
-    let extra_envs = ExtraCrateEnvs { by_crate: bump.alloc_slice_copy(&vars) };
+    let extra_envs = ExtraCrateEnvs { by_crate: bump.alloc_slice_copy(vars.as_slice()) };
     let crates: &'a blaze_scope::units::UnitCrates<'a> = bump.alloc_val(unit_crates_val);
 
-    let mut places: Vec<(String, SourcePlace<'a>)> = Vec::with_capacity(crates.crates.len());
-    let mut envs: Vec<CrateEnv<'a>> = Vec::with_capacity(crates.crates.len());
-    let mut loaded_packs: BTreeMap<u32, PackView<'a>> = BTreeMap::new();
+    let mut places: Buffer<'a, (String, SourcePlace<'a>)> = Buffer::with_capacity_in(crates.crates.len(), alloc);
+    let mut envs: Buffer<'a, CrateEnv<'a>> = Buffer::with_capacity_in(crates.crates.len(), alloc);
+    let mut loaded_packs = LinearGuard::new(
+        cap::BTreeMap::<u32, PackView<'a>>::new(), |m| m.drop_in_bump(),
+    );
     for (index, c) in crates.crates.iter().enumerate() {
         let env = crates.env_of(index, graph, bump).map_err(|err| {
             BootstrapError::Units(fmt_msg(format_args!("environment of {}: {err}", c.name), alloc))
@@ -478,7 +497,7 @@ fn drive<'a>(
                             alloc,
                         ))
                     })?;
-                    loaded_packs.insert(krate, pv);
+                    with alloc = alloc { loaded_packs.insert(krate, pv); }
                     pv
                 };
                 SourcePlace::Pack(pack_view, String::new())
@@ -666,8 +685,8 @@ fn capture_exclusion<'a>(
 ) -> Result<Option<&'a str>, BootstrapError<'a>> {
     #[cfg(mblaze)]
     {
-        let components = |path: &str| -> Vec<&'a str> {
-            let mut parts: Vec<&'a str> = Vec::new();
+        let components = |path: &str| -> Buffer<'a, &'a str> {
+            let mut parts: Buffer<'a, &'a str> = Buffer::new_in(bump.alloc());
             for part in path.split('/') {
                 match part {
                     "" | "." => {}
@@ -687,12 +706,15 @@ fn capture_exclusion<'a>(
         if !path_parts_start_with(output.as_slice(), base.as_slice()) {
             return Ok(None);
         }
-        let mut rel = String::new();
-        for part in output.iter().skip(base.len()) {
-            if !rel.is_empty() { rel.push('/'); }
-            rel.push_str(part);
+        let mut rel = LinearGuard::new(cap::String::new(), |s| s.drop_in_bump());
+        let alloc = bump.alloc();
+        with alloc = alloc {
+            for part in output.iter().skip(base.len()) {
+                if !rel.is_empty() { rel.push('/'); }
+                rel.push_str(part);
+            }
         }
-        Ok(Some(bump.alloc_str(&rel)))
+        Ok(Some(bump.alloc_str(rel.as_str())))
     }
     #[cfg(not(mblaze))]
     {
@@ -739,19 +761,23 @@ fn capture_tree<'a>(
     tree: &StageWorkspace<'_, 'a>, outputs: Option<&[PathBuf]>,
 ) -> Result<(ScriptInputs<'a>, Generated<'a>), BootstrapError<'a>> {
     let bump = tree.bump;
-    let mut exclusions: Vec<&'a str> = Vec::new();
+    let alloc = bump.alloc();
+    let mut exclusions = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
     if let Some(paths) = outputs {
-        exclusions.push(".git");
-        exclusions.push("target");
+        with alloc = alloc {
+            exclusions.push(".git");
+            exclusions.push("target");
+        }
         for output in paths.iter() {
             if let Some(relative) = capture_exclusion(tree.root, output, bump)? {
-                exclusions.push(relative);
+                with alloc = alloc { exclusions.push(relative); }
             }
         }
     }
-    let excluded: &'a [&'a str] = bump.alloc_slice_copy(&exclusions);
-    let mut pending: Vec<&'a str> = vec![""];
-    let mut rows: Vec<(&'a str, bool)> = Vec::new();
+    let excluded: &'a [&'a str] = bump.alloc_slice_copy(exclusions.as_slice());
+    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    with alloc = alloc { pending.push(""); }
+    let mut rows = LinearGuard::new(cap::Vec::<(&'a str, bool)>::new(), |v| v.drop_in_bump());
     while let Some(dir) = pending.pop() {
         for &(name, directory) in tree.list_dir(dir)? {
             let path: &'a str = if dir.is_empty() { name } else { bump.alloc_str(&format!("{dir}/{name}")) };
@@ -761,27 +787,27 @@ fn capture_tree<'a>(
             // Creating parents of --out must not change the tree. Still walk
             // them so every sibling of the executable contributes its bytes.
             if !directory || !excluded.iter().any(|&output| overlaps_output(path, output)) {
-                rows.push((path, directory));
+                with alloc = alloc { rows.push((path, directory)); }
             }
             if directory {
-                pending.push(path);
+                with alloc = alloc { pending.push(path); }
             }
         }
     }
     rows.sort_unstable();
     let mut key = Hasher::new("blaze-bootstrap capture tree 1");
-    let mut files: Vec<(&'a str, &'a [u8])> = Vec::new();
+    let mut files = LinearGuard::new(cap::Vec::<(&'a str, &'a [u8])>::new(), |v| v.drop_in_bump());
     for &(path, directory) in rows.iter() {
         key.part(path.as_bytes()).part(&[u8::from(directory)]);
         if !directory {
             let bytes = tree.read_file(path)?;
             key.part(&bytes);
             if outputs.is_none() {
-                files.push((path, bump.alloc_slice_copy(&bytes)));
+                with alloc = alloc { files.push((path, bump.alloc_slice_copy(&bytes))); }
             }
         }
     }
-    Ok((ScriptInputs { digest: key.finish(), excluded }, bump.alloc_slice_copy(&files)))
+    Ok((ScriptInputs { digest: key.finish(), excluded }, bump.alloc_slice_copy(files.as_slice())))
 }
 
 fn graph_unit<'g, 'a>(
@@ -799,10 +825,13 @@ fn script_inputs<'a, R: Records<'a>>(
     lock: &Lock<'a>, members: &[Option<&str>], workspace: &StageWorkspace<'_, 'a>,
     build_root: &Path, out_path: &Path, cache_dir: Option<&str>,
     sources: &mut StoreSources<'_, 'a, 'a, R>,
-) -> Result<Vec<Option<ScriptInputs<'a>>>, BootstrapError<'a>> {
+) -> Result<Buffer<'a, Option<ScriptInputs<'a>>>, BootstrapError<'a>> {
     let bump = workspace.bump;
     let alloc = bump.alloc();
-    let mut needed = vec![false; graph.units.len()];
+    let mut needed = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<bool>::from_elem(false, graph.units.len()) },
+        |v| v.drop_in_bump(),
+    );
     let invalid_unit = |id: UnitId| BootstrapError::UnitGraph(fmt_msg(
         format_args!("invalid script input unit u{}", id.0), alloc,
     ));
@@ -824,19 +853,24 @@ fn script_inputs<'a, R: Records<'a>>(
             }
         }
     }
-    let mut units: Vec<Option<ScriptInputs<'a>>> = vec![None; graph.units.len()];
+    let mut units: Buffer<'a, Option<ScriptInputs<'a>>> = Buffer::from_elem_in(None, graph.units.len(), alloc);
     if !needed.iter().any(|&yes| yes) {
         return Ok(units);
     }
     let cwd = std::env::current_dir().map_err(|err| BootstrapError::Io(fmt_msg(
         format_args!("script inputs current_dir: {err}"), alloc,
     )))?;
-    let mut outputs: Vec<PathBuf> = vec![cwd.join(build_root), cwd.join(out_path)];
+    let mut outputs: Buffer<'_, PathBuf> = Buffer::with_capacity_in(3, alloc);
+    outputs.push(cwd.join(build_root));
+    outputs.push(cwd.join(out_path));
     if let Some(dir) = cache_dir {
         outputs.push(cwd.join(dir));
     }
     let manifest = ContentId::of("blaze-bootstrap workspace manifest 1", &workspace.read_file("Cargo.toml")?);
-    let mut trees: Vec<Option<ScriptInputs<'a>>> = vec![None; members.len()];
+    let mut trees = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<Option<ScriptInputs<'a>>>::from_elem(None, members.len()) },
+        |v| v.drop_in_bump(),
+    );
     for &id in topo {
         if !*needed.get(id.index()).ok_or_else(|| invalid_unit(id))? {
             continue;
@@ -1117,7 +1151,8 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
         let listing = stage_directory(&full).map_err(|err| BootstrapError::Io(fmt_msg(
             format_args!("stage directory {}: {err}", full.display()), self.bump.alloc(),
         )))?;
-        let mut rows: Vec<(&'a str, bool)> = Vec::new();
+        let alloc = self.bump.alloc();
+        let mut rows = LinearGuard::new(cap::Vec::<(&'a str, bool)>::new(), |v| v.drop_in_bump());
         // Stage 0 exposes only the entries returned by the host's directory read.
         #[cfg(mblaze)]
         let listing = listing.flatten();
@@ -1154,9 +1189,9 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
             }
             #[cfg(not(mblaze))]
             let directory = kind.is_dir();
-            rows.push((self.bump.alloc_str(name), directory));
+            with alloc = alloc { rows.push((self.bump.alloc_str(name), directory)); }
         }
-        Ok(self.bump.alloc_slice_copy(&rows))
+        Ok(self.bump.alloc_slice_copy(rows.as_slice()))
     }
 }
 
@@ -1250,7 +1285,7 @@ fn read_workspace_layout<'a>(
                             format_args!("{}: {err}", path.display()), alloc,
                         ))),
                     };
-                    let mut rows: Vec<(String, bool)> = Vec::new();
+                    let mut rows: Buffer<'_, (String, bool)> = Buffer::new_in(alloc);
                     // Stage 0 returns the host's directory entries directly.
                     #[cfg(mblaze)]
                     let listing = listing.flatten();
@@ -1270,10 +1305,11 @@ fn read_workspace_layout<'a>(
                         )))?;
                         rows.push((name, kind.is_dir()));
                     }
-                    let entries: Vec<LayoutEntry<'_>> = rows.iter()
-                        .map(|(name, is_dir)| LayoutEntry { name, is_dir: *is_dir })
-                        .collect();
-                    reader.listing(dir.as_str(), Some(&entries));
+                    let mut entries: Buffer<'_, LayoutEntry<'_>> = Buffer::with_capacity_in(rows.len(), alloc);
+                    for (name, is_dir) in rows.iter() {
+                        entries.push(LayoutEntry { name: name.as_str(), is_dir: *is_dir });
+                    }
+                    reader.listing(dir.as_str(), Some(entries.as_slice()));
                 }
             }
         }
@@ -1325,8 +1361,8 @@ fn resolve_unit_graph<'l, 'a>(
     )))
 }
 
-fn offline_records_dirs(out_dir: Option<&str>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+fn offline_records_dirs<'a>(out_dir: Option<&str>, alloc: Alloc<'a>) -> Buffer<'a, PathBuf> {
+    let mut dirs: Buffer<'a, PathBuf> = Buffer::new_in(alloc);
     if let Some(out) = out_dir {
         dirs.push(Path::new(out).join("records"));
     }
@@ -1475,7 +1511,7 @@ impl FnCodeCache for DiskFnCache {
 }
 
 struct OfflineRecords<'a> {
-    dirs: Vec<PathBuf>,
+    dirs: Buffer<'a, PathBuf>,
     bump: Bump<'a>,
     // Records::record can report absence only. Preserve other failures for resolution.
     unread: Option<&'a str>,
@@ -1484,7 +1520,7 @@ struct OfflineRecords<'a> {
 impl<'a> Records<'a> for OfflineRecords<'a> {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'a [u8]> {
         let hex_name = format!("{}", blaze_hex::Hex(&source.key().0));
-        for dir in &self.dirs {
+        for dir in self.dirs.iter() {
             let path = dir.join(&hex_name);
             match fs::read(&path) {
                 Ok(bytes) => return Some(self.bump.alloc_slice_copy(&bytes)),
@@ -1541,9 +1577,9 @@ impl fmt::Display for ReadFailure<'_> {
 }
 
 struct OfflineTexts<'a> {
-    places: Vec<(String, SourcePlace<'a>)>,
-    generated: Vec<Option<(String, Generated<'a>)>>,
-    envs: Vec<CrateEnv<'a>>,
+    places: Buffer<'a, (String, SourcePlace<'a>)>,
+    generated: Buffer<'a, Option<(String, Generated<'a>)>>,
+    envs: Buffer<'a, CrateEnv<'a>>,
     // Item expansion still asks for Option. Keep the original I/O error for the driver.
     unread: Cell<Option<Unread<'a>>>,
     bump: Bump<'a>,
