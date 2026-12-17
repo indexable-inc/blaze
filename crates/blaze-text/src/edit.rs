@@ -31,12 +31,7 @@ pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, all
 /// a limit of 3 and keeps the first of the nearest.
 ///
 /// Lowercasing is core's `char::to_lowercase` plus std's one context rule, a capital sigma at the
-/// end of a word as `ς`. std decides "end of a word" by Unicode's Cased and Case_Ignorable
-/// properties, which core does not expose; here a cased letter is one core calls lower- or
-/// upper-case, and a case-ignorable one is the ASCII five (`'` `.` `:` `^` `` ` ``) or a combining
-/// mark of U+0300..U+036F. So the one divergence from cargo is a capital sigma next to a titlecase
-/// letter or another case-ignorable character, which no crate or feature name has been seen to
-/// hold.
+/// end of a word as `ς`. Use core's Cased and Case_Ignorable properties for that context.
 pub fn cargo_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
     let plain = |text: &str| text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase());
     if plain(a) && plain(b) {
@@ -79,17 +74,15 @@ fn distance_chars_in<A: Allocator>(
     })
 }
 
-/// std's `map_uppercase_sigma` test, with the properties core lacks approximated (the doc of
-/// [`cargo_distance_in`]): a cased letter before `at` and none after the sigma, skipping
+/// std's `map_uppercase_sigma` test: a cased letter before `at` and none after the sigma, skipping
 /// case-ignorable characters on each side.
 fn word_final(text: &str, at: usize) -> bool {
     let after = at + 'Σ'.len_utf8();
     cased_first(text[..at].chars().rev()) && !cased_first(text[after..].chars())
 }
 
-fn cased_first(chars: impl Iterator<Item = char>) -> bool {
-    let ignorable = |ch: char| matches!(ch, '\'' | '.' | ':' | '^' | '`' | '\u{300}'..='\u{36f}');
-    matches!(chars.skip_while(|&ch| ignorable(ch)).next(), Some(ch) if ch.is_lowercase() || ch.is_uppercase())
+fn cased_first(mut chars: impl Iterator<Item = char>) -> bool {
+    matches!(chars.find(|ch| !ch.is_case_ignorable()), Some(ch) if ch.is_cased())
 }
 
 /// The distance over code units (bytes when both are ASCII, else `char`s): stdx's
@@ -247,6 +240,9 @@ mod tests {
         // A capital sigma at a word's end lowercases as std's does.
         assert_eq!(cargo("ΑΣ", "ας", 0), Some(0));
         assert_eq!(cargo("ΣΑ", "σα", 0), Some(0));
+        assert_eq!(cargo("ǅΣ", "ǆς", 0), Some(0));
+        assert_eq!(cargo("Α\u{200d}Σ", "α\u{200d}ς", 0), Some(0));
+        assert_eq!(cargo("ΑΣ\u{200d}Α", "ασ\u{200d}α", 0), Some(0));
     }
 
     /// A refused allocation is the caller's error, not a distance.

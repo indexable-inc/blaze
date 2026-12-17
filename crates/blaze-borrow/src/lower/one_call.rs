@@ -2166,27 +2166,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let Some(const_tys_extra) = const_tys.get(..extra) else {
             return Ok(false);
         };
-        // Peel at most 15 parentheses before the expression and, for a
-        // negated integer literal, again before the operand.
-        let unparen = |mut id: ExprId| -> Result<Option<(ExprId, blaze_typeck::Expr)>, Refusal> {
-            for _ in 0..16 {
-                let expr = self.expr(id)?;
-                if let blaze_typeck::Expr::Paren(inner) = expr {
-                    id = inner;
-                } else {
-                    return Ok(Some((id, expr)));
-                }
-            }
-            Ok(None)
-        };
         let is_const_form = |arg_expr: ExprId| -> Result<bool, Refusal> {
             use blaze_typeck::{Def, Expr, Lit, UnOp};
             if self.body.legacy_args.binary_search_by_key(&arg_expr, |&(id, _)| id).is_ok() {
                 return Ok(true);
             }
-            let Some((id, expr)) = unparen(arg_expr)? else { return Ok(false) };
+            let (id, expr) = self.unparen(arg_expr)?;
             if let Expr::Unary { op: UnOp::Neg, operand } = expr {
-                return Ok(matches!(unparen(operand)?, Some((_, Expr::Lit(Lit::Int(_))))));
+                return Ok(matches!(self.unparen(operand)?.1, Expr::Lit(Lit::Int(_))));
             }
             Ok(matches!(expr, Expr::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Char))
                 || (matches!(expr, Expr::Path(_)) && matches!(self.expr_def(id), Some(Def::Const(_) | Def::TyParam(_)))))

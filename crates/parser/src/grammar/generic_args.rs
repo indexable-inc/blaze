@@ -163,7 +163,9 @@ pub(super) fn const_arg_expr<S: Sink>(p: &mut Parser<'_, S>) {
         // type T = S<-92>;
         let lm = p.start();
         p.bump(T![-]);
-        expressions::literal(p);
+        if expressions::literal(p).is_none() {
+            p.error("expected a literal after `-`");
+        }
         lm.complete(p, PREFIX_EXPR);
     } else if paths::is_path_start(p) {
         let lm = p.start();

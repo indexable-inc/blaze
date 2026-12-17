@@ -35,7 +35,8 @@ use crate::{
 /// an error union (`Result<(), A | B>`), which was a syntax error.
 /// 5: verification qualifiers and ghost bindings, with optional verification blocks.
 /// 6: lowercase `type` in type position forms a path type.
-pub const TREE_VERSION: u32 = 6;
+/// 7: CRLF blank lines detach comments and unfinished literals use checked delimiters.
+pub const TREE_VERSION: u32 = 7;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"bzp1");
 const HEAD: usize = 12;

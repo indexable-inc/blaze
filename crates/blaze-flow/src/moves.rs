@@ -1822,6 +1822,27 @@ fn check_stmt<A: Allocator>(
         Operand::Const => {}
     };
 
+    // Forming an address loads the pointers along its path. A move at a
+    // different index can invalidate a pointer without killing its exact bit.
+    let check_address = |place: Place, found: &mut dyn FnMut(Place, MoveFindingKind)| {
+        let mut bad_prefix = false;
+        st.out_targets.for_each_pointer_prefix(flow, stmt, place, |parent| {
+            if st.place_state_at(flow, blk, stmt, parent).1 {
+                bad_prefix = true;
+                found(parent, MoveFindingKind::UseOfMoved);
+            }
+        });
+        if !bad_prefix {
+            for pointer in flow.deref_pointers(place) {
+                if st.out_targets.read_uninit(flow, stmt, pointer,
+                    |root| st.place_state_at(flow, blk, stmt, root).1,
+                    |q| storage_uninit_at(flow, st, blk, stmt, q, false))
+                {
+                    found(pointer, MoveFindingKind::UseOfMoved);
+                }
+            }
+        }
+    };
     let dest = match flow.stmt(stmt).kind {
         StmtKind::Assign { dest, value } => {
             if let Some((place, mutable)) = flow.raw_address(stmt) {
@@ -1832,25 +1853,7 @@ fn check_stmt<A: Allocator>(
                 {
                     found(place, MoveFindingKind::UseOfMoved);
                 }
-                // Check the original and rebased paths just as for other addresses.
-                // Only actual pointer loads need the additional overlap search.
-                let mut bad_prefix = false;
-                st.out_targets.for_each_pointer_prefix(flow, stmt, place, |parent| {
-                    if st.place_state_at(flow, blk, stmt, parent).1 {
-                        bad_prefix = true;
-                        found(parent, MoveFindingKind::UseOfMoved);
-                    }
-                });
-                if !bad_prefix {
-                    for pointer in flow.deref_pointers(place) {
-                        if st.out_targets.read_uninit(flow, stmt, pointer,
-                            |root| st.place_state_at(flow, blk, stmt, root).1,
-                            |q| storage_uninit_at(flow, st, blk, stmt, q, false))
-                        {
-                            found(pointer, MoveFindingKind::UseOfMoved);
-                        }
-                    }
-                }
+                check_address(place, &mut found);
             } else {
                 for_each_operand(flow, value, |o| operand(o, &mut found));
             }
@@ -1873,11 +1876,7 @@ fn check_stmt<A: Allocator>(
                     if invalid {
                         found(place, MoveFindingKind::UseOfMoved);
                     }
-                    st.out_targets.for_each_pointer_prefix(flow, stmt, place, |parent| {
-                        if st.place_state_at(flow, blk, stmt, parent).1 {
-                            found(parent, MoveFindingKind::UseOfMoved);
-                        }
-                    });
+                    check_address(place, &mut found);
                 }
             }
             Some(dest)
@@ -1919,11 +1918,7 @@ fn check_stmt<A: Allocator>(
             None
         }
         StmtKind::Drop(p) => {
-            st.out_targets.for_each_pointer_prefix(flow, stmt, p, |parent| {
-                if st.place_state_at(flow, blk, stmt, parent).1 {
-                    found(parent, MoveFindingKind::UseOfMoved);
-                }
-            });
+            check_address(p, &mut found);
             if st.out_targets.alias_target(flow, stmt, p).is_err() {
                 found(p, MoveFindingKind::UseOfMoved);
             }
@@ -1950,15 +1945,28 @@ fn check_stmt<A: Allocator>(
         }
         let (mut cur, mut through, mut part) = (dest, false, false);
         while let Some(parent) = flow.place(cur).parent {
-            through |= matches!(flow.place(cur).proj, Some(Proj::Deref | Proj::DerefBox));
+            let load = matches!(flow.place(cur).proj, Some(Proj::Deref | Proj::DerefBox));
+            through |= load;
             cur = parent;
             let moved = if use_epoch {
                 moved_epoch[cur.index()] == *epoch
             } else {
                 moved_in_stmt.iter().any(|&mp| st.subtrees.is_prefix(mp, cur))
             };
-            let cur_uninit = moved || st.place_state_at(flow, blk, stmt, cur).1
-                || (through && moved_index_sibling(flow, st, blk, stmt, cur, false));
+            let moved_sibling = load && has_index_or_slice_proj(flow, cur) && {
+                let overlaps = |mp| flow.last_deref_depth(mp) <= flow.place(cur).depth
+                    && index_slice_sibling_overlap(flow, mp, cur);
+                if use_epoch {
+                    let root = flow.local_place(flow.place(cur).local);
+                    st.subtrees.subtree(root).iter().any(|&r| {
+                        moved_epoch[crate::wide(r)] == *epoch && overlaps(Place(r))
+                    })
+                } else {
+                    moved_in_stmt.iter().copied().any(overlaps)
+                }
+            };
+            let cur_uninit = moved || moved_sibling || st.place_state_at(flow, blk, stmt, cur).1
+                || (load && moved_index_sibling(flow, st, blk, stmt, cur, false));
             if cur_uninit {
                 if through {
                     found(cur, MoveFindingKind::UseOfMoved);

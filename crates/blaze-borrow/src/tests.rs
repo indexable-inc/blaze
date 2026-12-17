@@ -5086,7 +5086,7 @@ fn wave22c_winnow_unbound_unbound_impl_header_bridges_existentially() {
 }
 
 /// Wave 22C (`group@0.14.0` `mul_by_generator`): supertrait elaboration visited set MUST include
-/// the trait arguments (`erased_side_hash(cur_trait)`) so visiting `ScalarMul<Self::Scalar>` does
+/// the full trait arguments so visiting `ScalarMul<Self::Scalar>` does
 /// NOT skip `ScalarMulOwned<Self::Scalar> -> for<'r> ScalarMul<&'r Self::Scalar>`.
 #[test]
 fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
@@ -5111,6 +5111,10 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
     let smul_to_mul = t.extrait(T_MUL, &[p0, p1]);
     let self_group = t.extrait(T_GROUP, &[p0]);
     let callee_mul = t.extrait(T_MUL, &[p0, p1]);
+    let one = t.t.array_n(unit, 1).expect("array of length one");
+    let two = t.t.array_n(unit, 2).expect("array of length two");
+    let g_one = t.extrait(T_SMUL, &[p0, one]);
+    let g_two = t.extrait(T_SMUL, &[p0, two]);
 
     let facts = Facts::default()
         .trait_(T_GROUP, 0)
@@ -5216,6 +5220,29 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
         matches!(res_bad, Err(Refused::Unselected { trait_, .. }) if trait_ == T_MUL),
         "NEGATIVE CONTROL (group): without ScalarMulOwned, Mul<&Scalar> must refuse Unselected: {res_bad:?}"
     );
+
+    // Array lengths do not appear in region children. Only the second path
+    // proves Mul<[(); 2]>, even though their erased region trees coincide.
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+    let c_one = regions::RegionCol::lay(&t.t.view(), g_one, &facts, NONE, alloc()).expect("lay one");
+    let c_two = regions::RegionCol::lay(&t.t.view(), g_two, &facts, NONE, alloc()).expect("lay two");
+    let arrays = [
+        ClauseView { nth: 0, binders: 0, col: ColView::of(&c_one), outlives: None },
+        ClauseView { nth: 1, binders: 0, col: ColView::of(&c_two), outlives: None },
+    ];
+    let prove = |group_views: &[ClauseView<'_>]| {
+        let sel = GroupSel { group_views, owned_views: &[], smul_views: &smul_views };
+        run(
+            &cols, &sel, &GroupOwn(&owner_views), 0, Callee::Fn(sig),
+            GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(two, 0, 0)] },
+            &[], arg(unit, 0, 0),
+        ).0
+    };
+    assert_eq!(prove(&arrays), Ok(()));
+    assert!(matches!(prove(&arrays[..1]), Err(Refused::Unselected { trait_, .. }) if trait_ == T_MUL));
+    // A pending frontier larger than the worklist must refuse explicitly.
+    let wide = [arrays[0]; 513];
+    assert!(matches!(prove(&wide), Err(Refused::Malformed { what: Bad::StepBound, .. })));
 }
 
 /// Wave 22C (`indicatif@0.18.6` `wrap_iter`): `impl<S, T: Iterator<Item = S>> ProgressIterator for T`

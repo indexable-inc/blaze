@@ -525,15 +525,13 @@ impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
         }
         let leading_trivias = self.pos..self.pos + n_trivias;
         let end = self.offset + trivia_bytes;
-        let n_attached_trivias = n_attached_trivias(
-            kind,
-            leading_trivias.rev().scan(end, |end, it| {
+        let n_attached_trivias =
+            n_attached_trivias(leading_trivias.rev().scan(end, |end, it| {
                 let len = lexed.token_len(it);
                 let stop = *end;
                 *end = stop.checked_sub(len)?;
                 Some((lexed.kind(it), lexed.as_str().get(*end..stop)?))
-            }),
-        );
+            }));
         self.eat_n_trivias(n_trivias - n_attached_trivias);
         self.sink.start_node(kind);
         self.eat_n_trivias(n_attached_trivias);
@@ -607,40 +605,42 @@ fn can_attach_trivias(kind: SyntaxKind) -> bool {
     )
 }
 
-fn n_attached_trivias<'a>(
-    kind: SyntaxKind,
-    trivias: impl Iterator<Item = (SyntaxKind, &'a str)>,
-) -> usize {
-    if !can_attach_trivias(kind) {
-        return 0;
-    }
-    let mut res = 0;
-    let mut trivias = trivias.enumerate().peekable();
+/// Whether whitespace separates a comment from an item by two adjacent line breaks.
+/// Both LF and CRLF end in LF. The second break may have its own CR.
+pub fn has_blank_line(text: &str) -> bool {
+    text.contains("\n\n") || text.contains("\n\r\n")
+}
 
-    while let Some((i, (kind, text))) = trivias.next() {
-        if kind == WHITESPACE && text.contains("\n\n") {
-            // A blank line may still separate two outer doc comments.
-            let outer = trivias.peek().map_or(false, |(_, (k, t))| *k == COMMENT && is_outer(t));
-            if !outer {
-                break;
-            }
+fn n_attached_trivias<'a>(trivias: impl Iterator<Item = (SyntaxKind, &'a str)>) -> usize {
+    let mut res = 0;
+    // Doc comments have their own non-trivia kinds. Even `/**/` here is plain.
+    for (i, (kind, text)) in trivias.enumerate() {
+        if kind == WHITESPACE && has_blank_line(text) {
+            break;
         } else if kind == COMMENT {
-            if is_inner(text) {
-                break;
-            }
             res = i + 1;
         }
     }
     res
 }
 
-fn is_outer(text: &str) -> bool {
-    if text.starts_with("////") || text.starts_with("/***") {
-        return false;
+#[test]
+fn plain_comments_attach_until_a_blank_line_in_either_line_ending() {
+    for comment in ["// plain", "/**/"] {
+        for gap in ["\n", "\r\n", "\n\n", "\r\n\n", "\n\r\n", "\r\n\r\n"] {
+            let text = format!("{comment}{gap}fn f() {{}}");
+            let lexed = LexedStr::new(Edition::CURRENT, &text);
+            let output = crate::TopEntryPoint::SourceFile.parse(&lexed.to_input(Edition::CURRENT));
+            let mut entered_fn = false;
+            let mut attached = None;
+            assert!(lexed.intersperse_trivia(&output, &mut |step| match step {
+                StrStep::Enter { kind: FN } => entered_fn = true,
+                StrStep::Token { kind: COMMENT, .. } => attached = Some(entered_fn),
+                StrStep::Enter { .. } | StrStep::Token { .. } | StrStep::Exit => {}
+                StrStep::Error { msg, .. } => panic!("{msg}"),
+            }));
+            assert!(entered_fn);
+            assert_eq!(attached, Some(matches!(gap, "\n" | "\r\n")), "{text:?}");
+        }
     }
-    text.starts_with("///") || text.starts_with("/**")
-}
-
-fn is_inner(text: &str) -> bool {
-    text.starts_with("//!") || text.starts_with("/*!")
 }

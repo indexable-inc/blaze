@@ -1261,10 +1261,9 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         self.flow.local_origins.push(row);
     }
 
-    /// The type of `local` mentions `origin`, but dropping `local` cannot touch `origin`
-    /// (trivial-drop position such as `&mut U` inside `Result<&mut U, E>`).
+    /// This position in `local` mentions `origin` without touching it on drop
+    /// (e.g. `&mut U` inside `Result<&mut U, E>`). Other positions may still touch it.
     pub fn mentions_no_drop(&mut self, local: u32, origin: Origin) {
-        self.mentions(local, origin);
         self.flow.local_no_drop_origins.push((Local(local), origin));
     }
 
@@ -1470,8 +1469,26 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             self.flow.local_origins.dedup();
         }
         if !self.flow.local_no_drop_origins.is_empty() {
-            self.flow.local_no_drop_origins.sort_unstable();
-            self.flow.local_no_drop_origins.dedup();
+            let origins = &mut self.flow.local_origins;
+            let no_drop = &mut self.flow.local_no_drop_origins;
+            no_drop.sort_unstable();
+            no_drop.dedup();
+            // A destructor can observe an origin if *any* position uses it on drop.
+            // Subtract those pairs before combining the two sets for ordinary uses.
+            let mut full = origins.iter().copied().peekable();
+            no_drop.retain(|pair| {
+                while full.peek().is_some_and(|row| row < pair) {
+                    let _ = full.next();
+                }
+                full.peek() != Some(pair)
+            });
+            if !no_drop.is_empty() {
+                let interleaved = origins.last() > no_drop.first();
+                origins.extend_from_slice(no_drop);
+                if interleaved {
+                    origins.sort_unstable();
+                }
+            }
         }
         if let Some(e) = self.error {
             return Err(e);
@@ -1484,6 +1501,42 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropping_position_keeps_a_shared_origin_live_in_either_order() {
+        use crate::loans::BorrowFinding;
+
+        let alloc = crate::test_alloc();
+        let span = Span::default();
+        for (full_first, full_last) in [(true, false), (false, true), (false, false)] {
+            let mut b = FlowBuilder::new_in(3, 1, alloc);
+            let held = b.origin(false);
+            if full_first {
+                b.mentions(2, held);
+            }
+            b.mentions_no_drop(2, held);
+            if full_last {
+                b.mentions(2, held);
+            }
+            let entry = b.block();
+            b.start(entry);
+            let loan = b.borrow(Place(2), BorrowKind::Shared, Place(1), held, span);
+            let write = b.assign(Place(1), Operand::Const, span);
+            b.stmt(StmtKind::Drop(Place(2)), span);
+            b.assign(Place(0), Operand::Const, span);
+            b.ret(span);
+            let flow = b.finish().unwrap();
+            assert_eq!(&flow.local_origins[..], &[(Local(2), held)]);
+            let record = crate::record::check(&flow, alloc).unwrap();
+            assert!(record.moves.is_empty());
+            let conflict = record.borrows.iter().any(|finding| matches!(
+                *finding,
+                BorrowFinding::Invalidated { at, loan: borrowed, .. }
+                    if at == Point::start(write) && borrowed == loan
+            ));
+            assert_eq!(conflict, full_first || full_last);
+        }
+    }
 
     #[test]
     fn builder_interns_places_and_records_block_edges() {

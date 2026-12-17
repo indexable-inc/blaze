@@ -364,12 +364,6 @@ pub(crate) fn check_word(word: u32, edition: Edition) -> Result<SyntaxKind, &'st
     if kind == SyntaxKind::EOF {
         return Err("an EOF word among the tokens");
     }
-    if kind == SyntaxKind::TOMBSTONE
-        || kind.is_trivia()
-        || u16::from(kind) > u16::from(SyntaxKind::WHITESPACE)
-    {
-        return Err("a parser placeholder, trivia or syntax node among the tokens");
-    }
     // TOMBSTONE and EOF have discriminants 0 and 1. Derive the position of
     // the contextual field from the parser's packing, after checking both kinds.
     const CONTEXTUAL_SHIFT: u32 = parser::word(
@@ -387,10 +381,20 @@ pub(crate) fn check_word(word: u32, edition: Edition) -> Result<SyntaxKind, &'st
     if fields != parser::word(kind, contextual, expected) {
         return Err("the parser word and hygiene context name different editions");
     }
-    if contextual != SyntaxKind::EOF
-        && (kind != SyntaxKind::IDENT || !contextual.is_any_identifier())
+    // Match blaze-expand's words_range. The parser builds composite punctuation
+    // from joint single characters and recognizes weak keywords on IDENT only.
+    if !matches!(kind, SyntaxKind::IDENT | SyntaxKind::LIFETIME_IDENT | SyntaxKind::ERROR)
+        && !kind.is_literal()
+        && !kind.is_strict_keyword(expected)
+        && !(kind.is_punct() && matches!(kind.fixed_text(), Some(text) if text.len() == 1))
     {
-        return Err("a contextual kind other than an identifier or keyword on an identifier");
+        return Err("a kind that cannot be a single expansion input token");
+    }
+    if contextual != SyntaxKind::EOF
+        && (kind != SyntaxKind::IDENT
+            || (contextual != SyntaxKind::IDENT && !contextual.is_contextual_keyword(expected)))
+    {
+        return Err("an invalid contextual kind for this token and edition");
     }
     Ok(kind)
 }

@@ -456,16 +456,13 @@ impl Edit<'_> {
         {
             return None;
         }
-        // Which comments an item takes (`n_attached_trivias`) depends on their style and on the
-        // blank lines between them.
-        if kind == COMMENT && comment_style(old_text) != comment_style(new_text) {
-            return None;
-        }
+        // Doc comments have distinct token kinds. For ordinary comments, changing
+        // the blank lines around them can change which item takes the trivia.
         let prev = (0..at).rev().find(|&it| self.is_leaf(it));
         let next = (at + 1..tree.len()).find(|&it| self.is_leaf(it));
         [prev, next].into_iter().flatten().for_each(|it| self.reads(tree.range(it)));
         if kind == WHITESPACE
-            && old_text.contains("\n\n") != new_text.contains("\n\n")
+            && parser::has_blank_line(old_text) != parser::has_blank_line(new_text)
             && [prev, next].into_iter().flatten().any(|it| self.kind(it) == COMMENT)
         {
             return None;
@@ -760,13 +757,6 @@ impl Edit<'_> {
         }
         errors.next().is_none()
     }
-}
-
-/// Whether a comment reads as outer and as inner to `parser`'s attaching of comments to items.
-fn comment_style(text: &str) -> (bool, bool) {
-    let outer = !(text.starts_with("////") || text.starts_with("/***"))
-        && (text.starts_with("///") || text.starts_with("/**"));
-    (outer, text.starts_with("//!") || text.starts_with("/*!"))
 }
 
 fn token_signatures<'a>(
@@ -1502,6 +1492,33 @@ enum Foo {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn reparse_to_shares_a_distinct_source_with_equal_bytes() {
+        let code = "fn f() { let x = 1; }";
+        let old = Text::from_static(code);
+        let new = Text::from(code);
+        assert!(!old.ptr_eq(&new));
+        for parse in [
+            SourceFile::parse_shared(old.clone(), Edition::CURRENT),
+            SourceFile::parse_outline(old, Edition::CURRENT),
+        ] {
+            let reparsed = parse.reparse_to(new.clone(), Edition::CURRENT);
+            assert!(reparsed.tree.as_ref().unwrap().flat().source().ptr_eq(&new));
+            check_same(&reparsed, &parse);
+        }
+    }
+
+    #[test]
+    fn inserting_a_crlf_blank_line_detaches_the_comment() {
+        let before = "// comment\r\nfn f() {}";
+        let after = "// comment\r\n\r\nfn f() {}";
+        let parse = SourceFile::parse(before, Edition::CURRENT);
+        check_same(
+            &parse.reparse_to(after, Edition::CURRENT),
+            &SourceFile::parse(after, Edition::CURRENT),
+        );
     }
 
     /// The edit between two texts is the one that makes the first the second, at character

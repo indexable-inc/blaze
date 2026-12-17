@@ -39,7 +39,7 @@ use core::alloc::Allocator;
 use core::any::TypeId;
 use core::marker::PhantomData;
 use core::mem::type_info::{self, TypeKind};
-use core::ops::{Range, RangeInclusive};
+use core::ops::{Bound, Range, RangeBounds, RangeInclusive};
 use core::ptr::{self, DynMetadata, NonNull};
 
 use blaze_own::planted::{NoPlant, Planted};
@@ -694,6 +694,15 @@ impl Put for Indent<'_> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn repeated_newlines_leave_indent_pending() {
+    let mut count = Count::new();
+    Indent::new(&mut count).repeat('\n', 2).repeat('中', 0).repeat('é', 3);
+    let expected = "    \n    \n    ééé";
+    assert_eq!((count.bytes, count.chars), (expected.len(), expected.chars().count()));
+}
+
 /// The sink of [`Writes::debug_pretty`] and a `{:#?}` bridge: what it wraps, made pretty.
 pub(crate) struct Pretty<'a> {
     pub(crate) inner: &'a mut dyn Put,
@@ -1167,13 +1176,18 @@ impl<T> DebugForm for Range<T> {
 impl<T> DebugForm for RangeInclusive<T> {
     fn debug_form(&self, out: &mut dyn Put) {
         out.debug(self.start()).str("..=").debug(self.end());
+        // An exhausted iterator exposes an excluded end even for equal endpoints.
+        if let Bound::Excluded(_) = RangeBounds::<T>::end_bound(self) {
+            out.put_str(" (exhausted)");
+        }
     }
 }
 
-/// The address, as `{:?}` writes it.
+/// Let core preserve the metadata of wide pointers as well as the address.
 impl<T: ?Sized> DebugForm for NonNull<T> {
     fn debug_form(&self, out: &mut dyn Put) {
-        address(self.as_ptr().cast::<()>(), out);
+        let pretty = out.pretty();
+        crate::adapt::put_debug(out, self, pretty);
     }
 }
 

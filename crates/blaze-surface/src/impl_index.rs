@@ -1108,6 +1108,24 @@ mod reuse_tests {
     }
 
     #[test]
+    fn blind_bucket_does_not_prove_a_parameter_self() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let key = BucketKey::Blind;
+        let stored = StoredRow {
+            impl_: item_in(krate, 1).0,
+            header: ContentId([3; 32]),
+            flags: ImplFlags::BLIND.with_why(7).bits(),
+        };
+        let bytes = write_bucket(key.hash(), key, &[stored], alloc);
+        let row = BucketView::read(&bytes).unwrap().row(0).unwrap().unwrap();
+        assert!(row.is_blanket());
+        assert!(!row.is_param_self());
+        // A failed trait lookup alone does not erase a known type parameter.
+        assert!(ImplRow { flags: ImplFlags::TRAIT_UNREAD, ..row }.is_param_self());
+    }
+
+    #[test]
     fn bucket_rejects_invalid_keys_rows_and_flags_on_open() {
         let alloc = blaze_own::testing::heap().alloc();
         let krate = CrateItemKey(ContentId([1; 32]));

@@ -132,6 +132,8 @@
 #![feature(register_tool, custom_inner_attributes)]
 // `core::simd`: digit runs, escape scanning and hex encoding (`simd`).
 #![feature(portable_simd)]
+// The same Unicode properties as alloc's context-sensitive final sigma rule.
+#![feature(case_ignorable, titlecase)]
 // The debug form read by reflection (`debug`): `type_info` to read a type and find its own
 // form, `core_intrinsics` for the reflection intrinsic
 // `type_name`, `rustc_attrs` for `#[rustc_comptime]` on what calls reflection's

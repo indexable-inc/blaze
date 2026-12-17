@@ -495,6 +495,28 @@ fn integer_parse_matches_core_on_random_text() {
 // Parsing.
 
 #[test]
+fn integer_prefix_limits_and_utf8_tails() {
+    let min = "-170141183460469231731687303715884105728";
+    let max = "340282366920938463463374607431768211455";
+    assert_eq!(parse_all::<i128>(min), Ok(i128::MIN));
+    assert_eq!(parse_all::<u128>(max), Ok(u128::MAX));
+    assert_eq!(i128::parse(&format!("{min}é")), Ok((i128::MIN, "é")));
+    assert_eq!(u128::parse(&format!("000{max}_1")), Ok((u128::MAX, "_1")));
+    assert!(i128::parse("-170141183460469231731687303715884105729").is_err());
+    assert!(i128::parse("170141183460469231731687303715884105728").is_err());
+    assert!(u128::parse("340282366920938463463374607431768211456").is_err());
+    assert_eq!(parse_int::<i128>("-80000000000000000000000000000000", IntSyntax::HEX), Ok((i128::MIN, "")));
+    assert_eq!(parse_int::<u8>("+Zé", IntSyntax { radix: 36, plus: true }), Ok((35, "é")));
+    for radix in [0, 1, 37, u8::MAX] {
+        assert!(parse_int::<u128>("1", IntSyntax { radix, plus: false }).is_err());
+    }
+    let zeros = "0".repeat(4096);
+    assert_eq!(u64::parse(&format!("{zeros}18446744073709551615é")), Ok((u64::MAX, "é")));
+    assert!(u64::parse(&format!("{zeros}18446744073709551616")).is_err());
+    assert_eq!(parse_all::<u64>("12_34"), Err(ParseError { at: 2, expected: "the end of the text" }));
+}
+
+#[test]
 fn parse_stops_and_refuses_at_the_right_offset() {
     assert_eq!(u32::parse("12abc"), Ok((12, "abc")));
     assert_eq!(u32::parse("-5"), Err(ParseError { at: 0, expected: "a digit" }));
@@ -555,14 +577,32 @@ fn quoted_strings_borrow_unless_escaped() {
             Ok((Unquoted::Borrowed(_), _)) => panic!("expected owned"),
             Err(_) => panic!("not unescaped"),
         }
-        for (input, at) in [("\"a\\q\"", 2), ("\"a\\u{z}\"", 5), ("\"a\\u{12z}\"", 7)] {
+        match parse_quoted("\"é\\u{10_FF__FF_}\\x7f\"尾") {
+            Ok((unquoted, rest)) => {
+                assert_eq!((unquoted.as_str(), rest), ("é\u{10ffff}\x7f", "尾"));
+                unquoted.free();
+            }
+            Err(_) => panic!("valid Unicode escape refused"),
+        }
+        for (input, at) in [
+            ("\"a\\q\"", 2),
+            ("\"a\\u{z}\"", 5),
+            ("\"a\\u{12z}\"", 7),
+            ("\"é\\u{_1}\"", 6),
+            ("\"é\\u{1__é}\"", 9),
+            ("\"é\\u{0_000000}\"", 3),
+            ("\"é\\u{D800}\"", 3),
+            ("\"é\\u{110000}\"", 3),
+            ("\"é\\x80\"", 3),
+            ("\"é\\x1é\"", 3),
+        ] {
             match parse_quoted(input) {
                 Err(ParseIn::Invalid(error)) => assert_eq!(error.at, at),
                 Ok((u, _)) => {
                     u.free();
                     panic!("a bad escape read");
                 }
-                Err(_) => panic!("wrong error"),
+                Err(ParseIn::Refused(_)) => panic!("allocation refused"),
             }
         }
         // What `escaped` writes reads back.
@@ -868,6 +908,7 @@ fn debug_reborrows_mutable_slices_and_preserves_pointer_metadata() {
     debug_oracle(&thin.cast_const()).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&wide).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&wide.cast_const()).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::ptr::NonNull::from(&*slice)).unwrap_or_else(|broke| panic!("{broke:?}"));
     slice[0] += 1;
     assert_eq!(values[1], 21);
     debug_oracle(&[(); 3]).unwrap_or_else(|broke| panic!("{broke:?}"));
@@ -1077,6 +1118,9 @@ fn pretty_debug_matches_core_on_every_shape() {
     debug_oracle(&core::ptr::null::<u8>()).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&core::ptr::NonNull::from(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&(3..7, 1u8..=2)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    let mut range = 1u8..=1;
+    assert_eq!(range.next(), Some(1));
+    debug_oracle(&range).unwrap_or_else(|broke| panic!("{broke:?}"));
     // `{:#?}` of a `Debug` bridged through `Shown`: the forms inside are pretty, and a width
     // still pads the whole.
     let p = Point { x: 4, y: 0.25 };

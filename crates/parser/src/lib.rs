@@ -49,7 +49,7 @@ pub use crate::{
     lexed_str::LexedStr,
     outline::lazy_block_len,
     output::{OutlineStep, Output, Step},
-    shortcuts::{Joiner, Joins, OutlineStrStep, StrStep, TreeSink},
+    shortcuts::{Joiner, Joins, OutlineStrStep, StrStep, TreeSink, has_blank_line},
     sink::{Done, Message, Sink},
     split::{ChunkPar, SerialChunkPar, split_top_level_chunks},
     syntax_kind::SyntaxKind,

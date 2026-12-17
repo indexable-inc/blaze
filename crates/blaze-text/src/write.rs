@@ -3,7 +3,7 @@
 use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple, column_padding};
 use crate::float::Float;
 use crate::int::{Digits, Integer, decimal, nibbles, radix_pow2_into, table};
-use crate::put::Put;
+use crate::put::{Count, Put};
 use crate::show::Show;
 
 /// The writers. Each appends to the sink and returns it, so a line reads left to right:
@@ -320,6 +320,12 @@ pub trait Writes: Put {
     /// `fill` `n` times.
     #[inline]
     fn repeat(&mut self, fill: char, n: usize) -> &mut Self {
+        // A counting sink can measure even a full-width run without replaying it.
+        let count = Count { bytes: n.saturating_mul(fill.len_utf8()), chars: n };
+        let newlines = if fill == '\n' { n } else { 0 };
+        if n == 0 || self.put_count(count, newlines, newlines != 0) {
+            return self;
+        }
         let mut one = [0u8; 4];
         let one = fill.encode_utf8(&mut one);
         if one.len() == 1 && n > 1 {
@@ -399,3 +405,18 @@ pub trait Writes: Put {
 }
 
 impl<P: Put + ?Sized> Writes for P {}
+
+#[cfg(test)]
+#[test]
+fn repeated_fill_counts_bytes_and_scalars_independently() {
+    let mut count = Count::new();
+    count.repeat('🦀', usize::MAX / 4 + 1);
+    assert_eq!(count.bytes, usize::MAX);
+    assert_eq!(count.chars, usize::MAX / 4 + 1);
+    count.repeat('\n', usize::MAX);
+    assert_eq!(count.chars, usize::MAX);
+
+    let mut width = Count::new();
+    width.int_zeros(i128::MIN, usize::MAX);
+    assert_eq!(width, Count { bytes: usize::MAX, chars: usize::MAX });
+}

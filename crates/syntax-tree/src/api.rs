@@ -292,7 +292,8 @@ impl<L: Language> SyntaxNode<L> {
     /// The first node of `kind` at `range` that stepping down from this node by
     /// [`Self::child_or_token_at_range`] finds. In a flat tree it is found from the bottom
     /// up, in steps as many as the nodes around the range that are no larger than it, rather
-    /// than as many as it is deep below this node.
+    /// than as many as it is deep below this node. If descent misses an empty range,
+    /// also search the other subtrees touching that offset.
     pub fn descendant_at_range(&self, range: TextRange, kind: L::Kind) -> Option<SyntaxNode<L>> {
         if let Some(found) = self.flat_node_at_range(range, L::kind_to_raw(kind)) {
             return found;
@@ -300,6 +301,15 @@ impl<L: Language> SyntaxNode<L> {
         // clone: the walk's owned first cursor, for an empty range only; a count bump
         iter::successors(Some(self.clone()), |it| it.child_or_token_at_range(range)?.into_node())
             .find(|it| it.text_range() == range && it.kind() == kind)
+            .or_else(|| {
+                WalkEvent::find_empty(
+                    self.preorder(),
+                    range,
+                    Preorder::skip_subtree,
+                    Self::text_range,
+                    |node| node.kind() == kind,
+                )
+            })
     }
 
     /// Returns an independent copy of the subtree rooted at this node.

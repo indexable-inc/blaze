@@ -200,14 +200,18 @@ fn validate_literal(literal: ast::Literal<'_>, acc: &mut Vec<SyntaxError>) {
         | LiteralKind::Bool(_) => return,
     };
 
-    // The lexer diagnoses missing quotes. Use the same byte origin for slicing and
-    // reporting, including the prefix and any raw delimiter hashes.
+    // Use the value decoder's delimiters. An escaped quote or a partial raw
+    // terminator is still content, and the lexer already reports the missing end.
     let text = token.text();
-    let quote = if mode.in_double_quotes() { '"' } else { '\'' };
-    let Some(open) = text.find(quote) else { return };
-    let start = open + 1;
-    let Some(end) = text.rfind(quote) else { return };
-    let Some(contents) = text.get(start..end) else { return };
+    let (start, contents) = if mode.in_double_quotes() {
+        let Some(offsets) = crate::ast::QuoteOffsets::new(text) else { return };
+        let Some(contents) = offsets.contents.checked_slice(text) else { return };
+        (usize::from(offsets.contents.start()), contents)
+    } else {
+        let prefix = if mode == Mode::Byte { "b'" } else { "'" };
+        let Ok(contents) = crate::ast::token_ext::character_contents(text, prefix) else { return };
+        (prefix.len(), contents)
+    };
     check_for_errors(contents, mode, |range, err| {
         let (message, is_err) = rustc_unescape_error_to_string(&err);
         if is_err {

@@ -176,7 +176,12 @@ impl ImplRow {
     /// Whether its self type is one of its own parameters: [`SelfShape::BLANKET`] read as
     /// such, not for a self type that was not read to a shape.
     pub fn is_param_self(&self) -> bool {
-        self.shape.is_blanket() && !self.flags.contains(ImplFlags::SELF_UNREAD) && !self.flags.contains(ImplFlags::SELF_NO_TYPE)
+        // Blind headers need no separate SELF_UNREAD bit. Their blanket
+        // bucket says nothing about whether the self type was a parameter.
+        self.shape.is_blanket()
+            && !self.flags.contains(ImplFlags::BLIND)
+            && !self.flags.contains(ImplFlags::SELF_UNREAD)
+            && !self.flags.contains(ImplFlags::SELF_NO_TYPE)
     }
 }
 

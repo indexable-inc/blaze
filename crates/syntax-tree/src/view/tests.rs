@@ -51,6 +51,47 @@ const CLOSE: SyntaxKind = SyntaxKind(13);
 const FAR: SyntaxKind = SyntaxKind(1500);
 
 #[test]
+fn cloning_a_sourced_prefix_excludes_the_file_suffix() {
+    let range = TextRange::new(0.into(), 2.into());
+    let mut builder = FlatTreeBuilder::sourced_range("éz".into(), range);
+    builder.start_node(ROOT);
+    builder.token(WORD, "é");
+    builder.finish_node();
+    let tree = Arc::new(builder.finish());
+    let copy = Cursor::new_flat_root(Arc::clone(&tree)).clone_subtree();
+    let copied = copy.flat_tree().unwrap();
+    assert_eq!(copied.text(), "é");
+    assert_eq!(&**copied, &View::root(&tree).subtree());
+}
+
+#[test]
+fn empty_siblings_at_a_token_boundary_resolve_by_kind() {
+    let mut builder = FlatTreeBuilder::new();
+    builder.start_node(ROOT);
+    builder.token(WORD, "é");
+    for kind in [GROUP, FAR] {
+        builder.start_node(kind);
+        builder.finish_node();
+    }
+    builder.token(WORD, "z");
+    builder.finish_node();
+    let tree = Arc::new(builder.finish());
+    let cursor = Cursor::new_flat_root(Arc::clone(&tree));
+    let view = View::root(&tree);
+    assert_eq!(cursor.children().count(), 2);
+    for child in cursor.children() {
+        let ptr = crate::ast::SyntaxNodePtr::new(&child);
+        let range = ptr.text_range();
+        assert_eq!(range, TextRange::new(2.into(), 2.into()));
+        assert_eq!(ptr.try_to_node(&cursor), Some(child.clone()));
+        assert_eq!(cursor.descendant_at_range(range, ptr.kind()), Some(child));
+        let found = view.descendant_at_range(range, ptr.kind()).unwrap();
+        assert_eq!((found.text_range(), found.kind()), (range, ptr.kind()));
+    }
+    assert!(view.descendant_at_range(TextRange::new(2.into(), 2.into()), OPEN).is_none());
+}
+
+#[test]
 fn deep_debug_keeps_depth_without_quadratic_padding() {
     let mut builder = FlatTreeBuilder::new();
     for _ in 0..512 {

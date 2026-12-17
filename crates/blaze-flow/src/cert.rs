@@ -831,7 +831,11 @@ pub fn verify_safety_witness<F: Allocator>(
         let check_address = |p: Place| -> Result<(), FlowCertError> {
             let mut bad = false;
             out_targets.for_each_pointer_prefix(flow, s, p, |q| bad |= bit_get(uninit_row, q.index()));
-            if bad {
+            if bad || flow.deref_pointers(p).any(|pointer| {
+                out_targets.read_uninit(flow, s, pointer,
+                    |root| bit_get(uninit_row, root.index()),
+                    |q| any_uninit_overlap(flow, uninit_row, q, false))
+            }) {
                 return Err(FlowCertError::UseAfterMoveOrUninit { point: su, local: flow.place(p).local.0 });
             }
             Ok(())
@@ -900,14 +904,6 @@ pub fn verify_safety_witness<F: Allocator>(
                         });
                     }
                     for pointer in flow.deref_pointers(place) {
-                        let uninit = out_targets.read_uninit(flow, s, pointer,
-                            |root| bit_get(uninit_row, root.index()),
-                            |q| any_uninit_overlap(flow, uninit_row, q, false));
-                        if uninit {
-                            return Err(FlowCertError::UseAfterMoveOrUninit {
-                                point: su, local: flow.place(pointer).local.0,
-                            });
-                        }
                         check_live_loans(flow, witness, s, pointer, false, false, false, None, &mut loans_checked)?;
                     }
                 }
@@ -950,13 +946,8 @@ pub fn verify_safety_witness<F: Allocator>(
             StmtKind::Call { dest, .. } => {
                 check_dest(flow, &out_targets, witness, s, uninit_row, ops_slice, dest, &mut loans_checked)?;
             }
-            StmtKind::StorageDead(l) => {
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
                 check_live_loans(flow, witness, s, flow.local_place(l), true, false, false, None, &mut loans_checked)?;
-                if witness.is_linear_local(l) && witness.is_linear_live(s, l) {
-                    return Err(FlowCertError::LinearLeakAtExit { point: su, local: l.0 });
-                }
-            }
-            StmtKind::StorageLive(l) => {
                 if witness.is_linear_local(l) && witness.is_linear_live(s, l) {
                     return Err(FlowCertError::LinearLeakAtExit { point: su, local: l.0 });
                 }
@@ -1058,9 +1049,13 @@ fn check_dest<F: Allocator, A: Allocator>(
     }
     let mut cur = dest;
     while let Some(parent) = flow.place(cur).parent {
+        let load = matches!(flow.place(cur).proj, Some(Proj::Deref | Proj::DerefBox));
         cur = parent;
         if bit_get(uninit_row, cur.index())
-            || ops.iter().any(|&op| matches!(op, Operand::Move(mp) if flow.is_prefix(mp, cur)))
+            || (load && any_uninit_overlap(flow, uninit_row, cur, false))
+            || ops.iter().any(|&op| matches!(op, Operand::Move(mp) if flow.is_prefix(mp, cur)
+                || (load && flow.last_deref_depth(mp) <= flow.place(cur).depth
+                    && places_overlap(flow, mp, false, cur, false))))
         {
             return Err(FlowCertError::UseAfterMoveOrUninit { point: s.0, local: flow.place(cur).local.0 });
         }

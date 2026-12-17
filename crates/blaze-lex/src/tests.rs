@@ -990,6 +990,24 @@ fn advance_token_by_first_byte_is_the_char_match() {
     blaze_sim::check(Config::cases(2000), |tape: &Tape| same_as_the_char_match("a first-byte soup", &first_byte_soup(tape)));
 }
 
+#[test]
+fn nested_comments_hide_braces_until_the_last_close() {
+    // Cross a 64-byte boundary at the first opener and exceed u16 nesting.
+    let pad = " ".repeat(62);
+    let opens = "/*".repeat(65_536);
+    let closes = "*/".repeat(65_535);
+    let unfinished = format!("{{{pad}{opens}é}}{closes}}}");
+    let finished = format!("{unfinished}*/}}");
+    for cpu in cpus() {
+        for text in [&unfinished, &finished] {
+            same_tokens("deep comment", text, FrontmatterAllowed::No, cpu, Plant::Clean)
+                .expect("comment span and termination match rustc_lexer");
+        }
+        assert_eq!(skip_body(cpu, &unfinished), Err(SkipError::Unclosed));
+        assert_eq!(skip_body(cpu, &finished), Ok(finished.len() - 1));
+    }
+}
+
 /// SWAR/SIMD hexadecimal digit scanning and raw string hash matching produce 100% bit-identical
 /// token streams to both `Cpu::SCALAR` and `rustc_lexer` across all chunk lengths (0..=80),
 /// hash counts (0..=270), embedded quotes, partial closing hashes, and non-ASCII boundaries.
@@ -1017,6 +1035,9 @@ fn hex_and_raw_strings_match_scalar_and_rustc_lexer() {
             cases.push(format!("{prefix}{hashes}\"hello\"{hashes}"));
             cases.push(format!("{prefix}{hashes}\"a\"\"b{fewer}\"c\"{hashes}#tail"));
             cases.push(format!("{prefix}{hashes}\"unterminated{fewer}"));
+            if n > 0 {
+                cases.push(format!("{prefix}{hashes}\"é\"{fewer}}}"));
+            }
             cases.push(format!("{prefix}{hashes}x"));
             cases.push(format!("{prefix}{hashes}é"));
             cases.push(format!("{prefix}{hashes}"));

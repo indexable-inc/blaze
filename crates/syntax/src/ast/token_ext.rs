@@ -175,6 +175,10 @@ pub struct QuoteOffsets {
     pub contents: TextRange,
 }
 
+fn escaped_closing_quote(body: &str) -> bool {
+    body.as_bytes().iter().rev().take_while(|&&b| b == b'\\').count() % 2 != 0
+}
+
 impl QuoteOffsets {
     pub(crate) fn new(literal: &str) -> Option<QuoteOffsets> {
         let left = literal.find('"')?;
@@ -188,12 +192,8 @@ impl QuoteOffsets {
         if hashes.len() > usize::from(u8::MAX) || !literal.get(right + 1..)?.starts_with(hashes) {
             return None;
         }
-        if !prefix.contains('r') {
-            let body = literal.get(left + 1..right)?;
-            let slashes = body.as_bytes().iter().rev().take_while(|&&b| b == b'\\').count();
-            if slashes % 2 != 0 {
-                return None;
-            }
+        if !prefix.contains('r') && escaped_closing_quote(literal.get(left + 1..right)?) {
+            return None;
         }
         // A literal suffix belongs to the token, but is outside the closing delimiter.
         let close_end = TextSize::try_from(right + 1 + hashes.len()).ok()?;
@@ -527,6 +527,9 @@ impl Radix {
 pub(crate) fn character_contents<'a>(text: &'a str, prefix: &str) -> Result<&'a str, EscapeError> {
     let text = text.strip_prefix(prefix).ok_or(EscapeError::ZeroChars)?;
     let (contents, _) = text.rsplit_once('\'').ok_or(EscapeError::ZeroChars)?;
+    if escaped_closing_quote(contents) {
+        return Err(EscapeError::LoneSlash);
+    }
     Ok(contents)
 }
 
@@ -652,6 +655,13 @@ mod tests {
         let float = FloatNumber { syntax: literal("1.25e-2µs") };
         assert_eq!(float.split_into_parts(), ("1.25e-2", "µs"));
         check_int_suffix("123東京", "東京");
+    }
+
+    #[test]
+    fn escaped_character_quote_requires_a_closing_delimiter() {
+        assert!(super::character_contents(r"b'\'", "b'").is_err());
+        assert_eq!(super::character_contents(r"b'\''", "b'"), Ok(r"\'"));
+        assert_eq!(super::character_contents(r"'\\'λ", "'"), Ok(r"\\"));
     }
 
     #[test]

@@ -470,10 +470,8 @@ impl Parse<SourceFile> {
         if tree.source().ptr_eq(&text) {
             return self.clone();
         }
-        let (delete, inserted) = parsing::edit_between(tree.source(), &text);
-        if delete.is_empty() && inserted == 0 {
-            return self.clone();
-        }
+        // Equal bytes in a different allocation must still bind the tree to the new source.
+        let (delete, _) = parsing::edit_between(tree.source(), &text);
         self.reparse_onto(delete, text, edition)
     }
 

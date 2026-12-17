@@ -219,6 +219,58 @@ fn raw_address_at_an_overlapping_index_requires_the_box_but_not_its_contents() {
 }
 
 #[test]
+fn indexed_pointer_loads_observe_moves_before_and_within_the_statement() {
+    use crate::cert::{FlowCertError, certify_flow};
+
+    #[derive(Clone, Copy)]
+    enum Access { Drop, Out, Call(u32) }
+    let alloc = crate::test_alloc();
+    for dynamic in [false, true] {
+        // The wide call also exercises the epoch-based intra-statement move set.
+        for access in [Access::Drop, Access::Out, Access::Call(1), Access::Call(18)] {
+            let mut b = FlowBuilder::new_in(21, 19, alloc);
+            let first = b.project(Place(1), Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+            let pointer = b.project(Place(1), if dynamic {
+                Proj::Index
+            } else {
+                Proj::ConstantIndex { offset: 1, min_length: 2, from_end: false }
+            });
+            let dest = b.project(pointer, Proj::DerefBox);
+            let entry = b.block();
+            b.start(entry);
+            b.assign(Place(0), Operand::Const, S);
+            let at = match access {
+                Access::Drop => {
+                    b.assign(Place(20), Operand::Move(first), S);
+                    b.stmt(StmtKind::Drop(dest), S)
+                }
+                Access::Out => {
+                    let moved = b.assign(Place(20), Operand::Move(first), S);
+                    let origin = b.origin(false);
+                    b.borrow(Place(20), BorrowKind::Out, dest, origin, S);
+                    Stmt(moved.0 + 1)
+                }
+                Access::Call(width) => {
+                    let mut args = std::vec![Operand::Move(first)];
+                    args.extend((2..=width).map(|i| Operand::Move(Place(i))));
+                    b.call(&args, dest, S)
+                }
+            };
+            b.ret(S);
+            let flow = finish(b);
+            let cert = with alloc = alloc { certify_flow(&flow) };
+            if dynamic {
+                assert_eq!(kinds(&flow), [(at, pointer, MoveFindingKind::UseOfMoved)]);
+                assert_eq!(cert.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: at.0, local: 1 }));
+            } else {
+                assert!(kinds(&flow).is_empty());
+                assert!(cert.is_ok());
+            }
+        }
+    }
+}
+
+#[test]
 fn raw_address_at_an_overlapping_index_conflicts_only_with_a_mutable_loan_of_the_box() {
     use crate::cert::{FlowCertError, certify_flow};
 
@@ -2206,20 +2258,10 @@ fn block_grain_facts_equals_statement_level_oracle() {
     b.switch(Place(1), &[bb_left, bb_right], S);
 
     // Left branch: moves _5 (so _5 is NOT drop-live along left after the move!), activates `l_tp`,
-    // reads _2 (conflicts because active!), then re-borrows `l_tp` (resets active to false) and
-    // reads _2 again (no conflict!).
+    // and reads _2 (conflicts because active!).
     b.start(bb_left);
     b.assign(Place(0), Operand::Move(Place(5)), S);
     b.stmt(StmtKind::Activate(l_tp), S);
-    b.assign(Place(0), Operand::Copy(Place(2)), S);
-    // Re-issue the same two-phase loan inside the same block to test intra-block reset.
-    b.stmt(
-        StmtKind::Assign {
-            dest: Place(6),
-            value: Value::Borrow { kind: BorrowKind::TwoPhase, place: Place(2), loan: l_tp },
-        },
-        S,
-    );
     b.assign(Place(0), Operand::Copy(Place(2)), S);
     b.goto(bb_mid, S);
 
@@ -2227,7 +2269,8 @@ fn block_grain_facts_equals_statement_level_oracle() {
     b.start(bb_right);
     b.stmt(StmtKind::Activate(l_tp), S);
     b.call(&[Operand::Copy(Place(4))], Place(0), S);
-    b.switch(Place(1), &[bb_mid, bb_right], S);
+    // Revisit the unique issue site so its reservation resets activation before the read.
+    b.switch(Place(1), &[bb_mid, bb_entry], S);
 
     // Middle block: never touches _7 (so _7 is constant drop-live across `bb_mid`!),
     // re-inits _5 on one statement after reading, exercises `block_d_const` and Case-3 transitions.

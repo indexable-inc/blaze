@@ -1595,18 +1595,7 @@ fn explore<'a, A: Allocator>(
                     ));
                 }
             }
-            StmtKind::StorageLive(l) => {
-                let li = l.index();
-                if li < MAX_TRACKED_LOCALS {
-                    for br in frontier.iter_mut() {
-                        br.state.init_mask[li] = 0;
-                        br.state.live_pointers[li] = [0; CELLS_PER_LOCAL];
-                        br.state.moved_mask[li] = 0;
-                        br.state.local_loans[li] = 0;
-                    }
-                }
-            }
-            StmtKind::StorageDead(l) => {
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
                 let li = l.index();
                 if li < MAX_TRACKED_LOCALS {
                     let full_mask = ctx.layouts[li].full_mask();

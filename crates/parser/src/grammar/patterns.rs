@@ -674,7 +674,7 @@ fn pat_list<S: Sink>(p: &mut Parser<'_, S>, ket: SyntaxKind) {
 fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool) -> CompletedMarker {
     assert!(matches!(p.current(), T![ref] | T![mut] | IDENT));
     let m = p.start();
-    if p.eat(T![ref]) && !p.eat(T![mut]) && uniq::at_ref_binding(p) {
+    if p.eat(T![ref]) && uniq::at_ref_binding(p) {
         // `ref uniq x` (`#![blaze::uniq]`): the `mut` of `ref mut x`, spelled `uniq`.
         p.bump_remap(T![mut]);
     } else {

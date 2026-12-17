@@ -88,6 +88,31 @@ pub enum WalkEvent<T> {
 }
 
 impl<T> WalkEvent<T> {
+    /// An empty range can belong to either side of a boundary or several empty siblings.
+    /// Keep the usual descent's tie break, then search only subtrees touching the offset.
+    pub(crate) fn find_empty<I: Iterator<Item = Self>>(
+        mut walk: I,
+        range: TextRange,
+        skip: impl Fn(&mut I),
+        range_of: impl Fn(&T) -> TextRange,
+        matches_kind: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        while let Some(event) = walk.next() {
+            if let Self::Enter(node) = event {
+                let span = range_of(&node);
+                if span.start() > range.start() {
+                    break;
+                }
+                if !span.contains_range(range) {
+                    skip(&mut walk);
+                } else if span == range && matches_kind(&node) {
+                    return Some(node);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn entered(self) -> Option<T> {
         match self {
             Self::Enter(it) => Some(it),

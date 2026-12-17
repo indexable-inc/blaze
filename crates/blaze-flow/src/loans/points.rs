@@ -4,6 +4,7 @@
 
 use core::alloc::Allocator;
 
+use super::Facts;
 use super::solver::{Exhausted, Meter};
 use crate::ScratchVec;
 use crate::flow::{Flow, Point, Stmt};
@@ -93,7 +94,7 @@ impl<A: Allocator + Copy> Ready<A> {
 }
 
 impl<A: Allocator + Copy> Points<A> {
-    pub(super) fn new(flow: &Flow<A>, meter: &mut Meter, alloc: A) -> Result<Self, Exhausted> {
+    pub(super) fn new(flow: &Flow<A>, facts: &Facts<A>, meter: &mut Meter, alloc: A) -> Result<Self, Exhausted> {
         let points = flow.stmts.len().checked_mul(2).ok_or(Exhausted)?;
         // Count and fill the CSR rows, initialise marks, and enter and finish each
         // point once. The edges are charged for counting, filling and DFS separately.
@@ -103,18 +104,29 @@ impl<A: Allocator + Copy> Points<A> {
         let mut edge_count = 0usize;
         for s in 0..flow.stmts.len() {
             let stmt = Stmt(crate::low32(s));
-            let before = edge_count;
-            edge_count += 1;
+            let mut scanned = 1usize;
+            edge_count = edge_count.checked_add(1).ok_or(Exhausted)?;
             offsets.push(edge_count);
-            flow.for_each_succ(stmt, |_| edge_count = edge_count.saturating_add(1));
-            meter.charge((edge_count - before).saturating_mul(3))?;
+            let mut kept = 0usize;
+            flow.for_each_succ(stmt, |to| {
+                scanned = scanned.saturating_add(1);
+                if facts.same_reachability(flow, stmt, to) {
+                    kept += 1;
+                }
+            });
+            meter.charge(scanned.saturating_mul(3))?;
+            edge_count = edge_count.checked_add(kept).ok_or(Exhausted)?;
             offsets.push(edge_count);
         }
         let mut edges = ScratchVec::with_capacity_in(edge_count, alloc);
         for s in 0..flow.stmts.len() {
             let stmt = Stmt(crate::low32(s));
             edges.push(Point::mid(stmt).index());
-            flow.for_each_succ(stmt, |to| edges.push(Point::start(to).index()));
+            flow.for_each_succ(stmt, |to| {
+                if facts.same_reachability(flow, stmt, to) {
+                    edges.push(Point::start(to).index());
+                }
+            });
         }
 
         // An explicit DFS frame holds the next outgoing edge. An edge to a point

@@ -323,13 +323,20 @@ pub(crate) fn range_details<N, T>(
     })
 }
 
+// Missing bounds alone are insufficient: a recovered `..=` or an error
+// child in place of a bound must not become a full range.
+pub(crate) fn is_full_range(kinds: impl Iterator<Item = SyntaxKind>) -> bool {
+    let mut parts = kinds.filter(|&kind| !kind.is_trivia() && !ast::AnyAttr::can_cast(kind));
+    parts.next() == Some(T![..]) && parts.next().is_none()
+}
+
 impl ast::RangeExpr {
     fn op_details(&self) -> Option<(usize, SyntaxToken, RangeOp)> {
         range_details(self.syntax().children_with_tokens(), SyntaxToken::kind)
     }
 
     pub fn is_range_full(&self) -> bool {
-        support::children::<Expr>(&self.syntax).next().is_none()
+        is_full_range(self.syntax.children_with_tokens().map(|it| it.kind()))
     }
 }
 

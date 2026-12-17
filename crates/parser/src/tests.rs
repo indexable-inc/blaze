@@ -748,6 +748,49 @@ fn parse_errors_only(entry: TopEntryPoint, text: &str) -> Vec<String> {
     errors
 }
 
+#[test]
+fn array_repeat_requires_a_count() {
+    for valid in ["[]", "[1,]", "[1; 0]"] {
+        assert!(parse_errors_only(TopEntryPoint::Expr, valid).is_empty());
+    }
+    let errors = parse_errors_only(TopEntryPoint::Expr, "[1;]");
+    assert!(errors.iter().any(|e| e == "expected expression"));
+}
+
+#[test]
+fn negative_const_argument_requires_a_literal() {
+    assert!(parse_errors_only(TopEntryPoint::Type, "S<-1>").is_empty());
+    for text in ["S<->", "S<-, T>"] {
+        let errors = parse_errors_only(TopEntryPoint::Type, text);
+        assert!(errors.iter().any(|e| e == "expected a literal after `-`"));
+    }
+}
+
+#[test]
+fn incomplete_builtin_expr_reports_an_error() {
+    for text in ["builtin #", "builtin # unknown"] {
+        let errors = parse_errors_only(TopEntryPoint::Expr, text);
+        assert!(errors.iter().any(|e| e.contains("expected a builtin expression")));
+    }
+}
+
+#[test]
+fn missing_view_field_preserves_the_closing_brace() {
+    for fields in ["mut", "-", ".. -", ".. -, a"] {
+        let text = format!("fn f(s: &S.{{{fields}}}, t: u8) {{}}");
+        let errors = parse_errors_only(TopEntryPoint::SourceFile, &text);
+        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("expected a field name")));
+    }
+}
+
+#[test]
+fn ref_binding_consumes_at_most_one_mut() {
+    assert!(parse_errors_only(TopEntryPoint::Pattern, "ref mut x").is_empty());
+    let errors = parse_errors_only(TopEntryPoint::Pattern, "ref mut mut x");
+    assert!(errors.iter().any(|e| e == "expected a name"));
+}
+
 /// Long `else if` chains and deeply nested macro token trees parse iteratively in O(1) call
 /// stack without hitting the recursion depth limit or overflowing a 2 MiB thread stack.
 #[test]
@@ -794,7 +837,11 @@ fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let binders = format!("{}Copy{}", "for<U: ".repeat(600), "> ".repeat(600));
-            let cases: [(&str, String); 12] = [
+            let cases = [
+                (
+                    "array_expr",
+                    format!("fn f() {{ {}1{} }}", "[".repeat(2_000), "]".repeat(2_000)),
+                ),
                 (
                     "paren_expr",
                     format!("fn f() {{ {}1{} }}", "(".repeat(2_000), ")".repeat(2_000)),

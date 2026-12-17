@@ -339,11 +339,14 @@ impl TextRange {
         Some(TextRange { start: self.start.checked_sub(offset)?, end: self.end.checked_sub(offset)? })
     }
 
-    /// `Less` when `self` ends at or before `other` starts, `Greater` the other way round, and
-    /// `Equal` when they overlap: the order a binary search over disjoint ranges needs.
+    /// Identical ranges (including empty ones) compare equal. Otherwise `Less` when
+    /// `self` ends at or before `other` starts, `Greater` the other way round, and
+    /// `Equal` when they overlap, for binary search over disjoint ranges.
     #[inline]
     pub fn ordering(self, other: TextRange) -> Ordering {
-        if self.end <= other.start {
+        if self == other {
+            Ordering::Equal
+        } else if self.end <= other.start {
             Ordering::Less
         } else if other.end <= self.start {
             Ordering::Greater
@@ -482,7 +485,58 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::{
+        cmp::Ordering,
+        ops::{Index, IndexMut},
+    };
+
+    use alloc::string::String;
+
     use super::{TextRange, TextSize};
+
+    #[test]
+    fn empty_ranges_compare_equal_to_themselves_even_at_the_limit() {
+        let max = TextSize::new(u32::MAX);
+        let full = TextRange::up_to(max);
+        let end = TextRange::empty(max);
+        assert_eq!(end.ordering(end), Ordering::Equal);
+        assert_eq!(full.ordering(end), Ordering::Less);
+        assert_eq!(end.ordering(full), Ordering::Greater);
+        assert_eq!(full.intersect(end), Some(end));
+        assert_eq!(TextRange::empty(TextSize::new(0)).cover(end), full);
+        assert_eq!(full.len(), max);
+    }
+
+    #[test]
+    fn offsets_preserve_both_halves_and_reject_wraparound() {
+        let max = TextSize::new(u32::MAX);
+        let one = TextSize::new(1);
+        assert_eq!(usize::from(TextSize::new(0x89ab_cdef)), 0x89ab_cdef_usize);
+        assert_eq!(TextSize::try_from(usize::from(max)), Ok(max));
+        assert_eq!((max - one) + one, max);
+        assert_eq!(max.checked_add(one), None);
+        assert_eq!(TextSize::new(0).checked_sub(one), None);
+    }
+
+    #[test]
+    fn mutable_and_shared_slices_require_utf8_boundaries() {
+        let mut text = String::from("🦀a");
+        let split = TextSize::new(1);
+        let end = TextSize::of(&text).unwrap();
+        for invalid in [
+            TextRange::up_to(split),
+            TextRange::new(split, end),
+            TextRange::empty(split),
+            TextRange::empty(TextSize::new(u32::MAX)),
+        ] {
+            assert!(invalid.checked_slice(&text).is_none());
+            assert!(invalid.checked_slice_mut(&mut text).is_none());
+        }
+        let tail = TextRange::new(TextSize::of('🦀').unwrap(), end);
+        text.index_mut(tail).make_ascii_uppercase();
+        assert_eq!(text.index(tail), "A");
+        assert_eq!(TextRange::empty(end).checked_slice(&text), Some(""));
+    }
 
     #[test]
     fn utf8_range_round_trips_at_the_last_byte_offset() {

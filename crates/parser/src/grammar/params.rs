@@ -382,23 +382,18 @@ pub(super) fn field_view<S: Sink>(p: &mut Parser<'_, S>) {
 /// Parses the `{a, mut b}` / `{.. - b}` / `{}` field-view list shared by postfix (`.{...}`)
 /// and prefix (`&{pos} self`, `&mut {pos} Body`) view syntax.
 pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
+    const MISSING_EXCLUSION: &str = "expected a field name after `-` in view type";
     p.bump(T!['{']);
     while !p.at(EOF) && !p.at(T!['}']) {
         if p.at(T![..]) {
             p.bump(T![..]);
             // Support `&self.{.. - b}` and chained `&self.{.. - a - b}`.
             while p.eat(T![-]) {
-                if !bump_view_field_name(p) {
-                    p.err_and_bump("expected a field name after `-` in view type");
-                    break;
-                }
+                bump_view_field_name(p, MISSING_EXCLUSION);
             }
         } else if p.eat(T![-]) {
             // Support comma-separated exclusions `&self.{.. - a, - b}`.
-            if !bump_view_field_name(p) {
-                p.err_and_bump("expected a field name after `-` in view type");
-                continue;
-            }
+            bump_view_field_name(p, MISSING_EXCLUSION);
         } else {
             // Support per-field `mut` (or `uniq` under `#![blaze::uniq]`): `&self.{a, mut b}`.
             if !p.eat(T![mut])
@@ -408,10 +403,7 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
             {
                 p.bump_remap(T![mut]);
             }
-            if !bump_view_field_name(p) {
-                p.err_and_bump("expected a field name in view type");
-                continue;
-            }
+            bump_view_field_name(p, "expected a field name in view type");
         }
         if !p.at(T!['}']) && !p.expect(T![,]) {
             break;
@@ -420,14 +412,16 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
     p.expect(T!['}']);
 }
 
-fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
     if p.at(IDENT) || p.at(INT_NUMBER) {
         let m = p.start();
         p.bump_any();
         m.complete(p, NAME_REF);
-        true
+    } else if matches!(p.current(), T!['}'] | T![,] | EOF) {
+        // Leave separators and the closer to the field list, even after a modifier.
+        p.error(message);
     } else {
-        false
+        p.err_and_bump(message);
     }
 }
 
