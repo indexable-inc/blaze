@@ -112,6 +112,62 @@ fn spanned<'t>(units: &Units<'_>, tree: &Tree<'t>, span: super::Span) -> &'t str
 const EDITIONS: [&str; 6] = ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"];
 
 #[test]
+fn written_and_inherited_editions_preserve_package_policy() -> Result<(), LayoutError<'static>> {
+    use edition::{BlazeEdition, Edition, PackageEdition};
+
+    for (written, syntax, blaze) in [
+        ("2015", Edition::Edition2015, None),
+        ("2018", Edition::Edition2018, None),
+        ("2021", Edition::Edition2021, None),
+        ("2024", Edition::Edition2024, None),
+        ("blaze-2026.11", Edition::Edition2024, Some(BlazeEdition::Blaze2026_11)),
+        ("blaze-2027", Edition::Edition2024, Some(BlazeEdition::Blaze2027)),
+    ] {
+        let root = format!(
+            "[package]\nname = 'root'\nedition = '{written}'\n[workspace]\nmembers = ['app']\n[workspace.package]\nedition = '{written}'\n"
+        );
+        let tree = Tree {
+            files: &[
+                ("Cargo.toml", root.as_str()),
+                ("src/lib.rs", ""),
+                ("app/Cargo.toml", "[package]\nname = 'app'\nedition.workspace = true\n"),
+                ("app/src/lib.rs", ""),
+            ],
+        };
+        let (units, _) = tree.read("")?;
+        let expected = PackageEdition { syntax, blaze };
+        assert_eq!(units.root_edition, Some(expected), "{written}");
+        assert_eq!(units.members.len(), 2);
+        for member in units.members.iter() {
+            let edition = member.edition;
+            assert_eq!(edition, expected, "{written}");
+            assert_eq!(edition.std_crate(), if blaze.is_some() { "bstd" } else { "std" });
+            let policy = [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+            ];
+            assert_eq!(policy, [blaze.is_some(); 6], "{written}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_editions_preserve_the_policy_parser_error() {
+    use edition::NoEdition;
+
+    for (written, expected) in [("future", NoEdition::Unknown), ("blaze-2028", NoEdition::UnknownBlaze)] {
+        let manifest = format!("[package]\nname = 'app'\nedition = '{written}'\n");
+        let tree = Tree { files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] };
+        assert!(matches!(tree.read(""), Err(LayoutError::Edition { why, .. }) if why == expected), "{written}");
+    }
+}
+
+#[test]
 fn build_scripts_and_proc_macros_are_refused_only_in_blaze_editions() {
     let cases = [
         ("", Some("build.rs"), false, "[package]"),

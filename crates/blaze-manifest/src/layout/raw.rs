@@ -259,7 +259,7 @@ pub struct ArtifactSpec<'a> {
 
 impl<'a> ArtifactSpec<'a> {
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> ArtifactSpec<'b> {
-        let mut kinds = Vec::with_capacity_in(self.kinds.len(), alloc);
+        let mut kinds = Vec::with_capacity_in(self.kinds.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for kind in self.kinds.iter() {
             kinds.push(kind.clone_in(alloc));
         }

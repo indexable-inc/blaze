@@ -580,7 +580,7 @@ impl<'a> Layout<'a> {
             return;
         };
         let entries = entries.map(|entries| {
-            let mut out = Vec::with_capacity_in(entries.len(), self.alloc);
+            let mut out = Vec::with_capacity_in(entries.len().min(crate::MAX_INITIAL_CAPACITY), self.alloc);
             for entry in entries {
                 // Every inferred target and glob appends a name as one component.
                 if matches!(entry.name, "" | "." | "..") || entry.name.contains('/') || !relative_path(entry.name) {
@@ -1011,14 +1011,14 @@ impl<'l, 'a> Passing<'l, 'a> {
         for (found, ws, _) in path_found.iter() {
             locals.insert(found.dir.as_str(), found.local(None, *ws)?);
         }
-        let mut out = Vec::with_capacity_in(members.len(), alloc);
+        let mut out = Vec::with_capacity_in(members.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for found in members.iter() {
             match self.member(found, &locals, root_ws, &root_dir, MemberRole::Workspace)? {
                 Some(member) => out.push(member),
                 None => complete = false,
             }
         }
-        let mut path_packages = Vec::with_capacity_in(path_found.len(), alloc);
+        let mut path_packages = Vec::with_capacity_in(path_found.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for (found, pkg_ws, pkg_root_dir) in path_found.iter() {
             match self.member(found, &locals, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
                 Some(pkg) => path_packages.push(pkg),
@@ -1045,7 +1045,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             (a.source.as_str(), a.package.as_str(), a.path.as_str())
                 .cmp(&(b.source.as_str(), b.package.as_str(), b.path.as_str()))
         });
-        let mut manifests = Vec::with_capacity_in(self.layout.manifests.len(), alloc);
+        let mut manifests = Vec::with_capacity_in(self.layout.manifests.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for (path, _) in self.layout.manifests.iter() {
             manifests.push(path.clone_in(alloc));
         }
@@ -1307,7 +1307,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             };
         }
         let meta = PackageMeta::new(values);
-        let mut dependencies = Vec::with_capacity_in(package.dependencies.len(), alloc);
+        let mut dependencies = Vec::with_capacity_in(package.dependencies.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for dep in package.dependencies.iter() {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
                 continue;
@@ -1319,7 +1319,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         // Cargo Book, "Features", "Optional dependencies"). Every edition has them: the
         // proposed 2024 removal did not ship, and tempo (edition 2024) asks for one
         // (`tempo-dkg-onchain-artifacts`'s `commonware-consensus`).
-        let mut features = Vec::with_capacity_in(package.features.len(), alloc);
+        let mut features = Vec::with_capacity_in(package.features.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         {
             // A suppressed implicit name is unavailable unless explicitly declared.
             let mut available = BTreeMap::new_in(alloc);
@@ -1768,7 +1768,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         let artifact = match artifact_kinds {
             Some(raw_kinds) => {
-                let mut kinds = Vec::with_capacity_in(raw_kinds.len(), alloc);
+                let mut kinds = Vec::with_capacity_in(raw_kinds.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
                 for k in raw_kinds.iter() {
                     kinds.push(k.clone_in(alloc));
                 }

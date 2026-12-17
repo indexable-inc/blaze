@@ -1032,7 +1032,7 @@ pub(super) fn emit_sim_test(
 }
 
 fn to_snake_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
     for (idx, c) in s.chars().enumerate() {
         if c.is_ascii_uppercase() {
             if idx > 0 {

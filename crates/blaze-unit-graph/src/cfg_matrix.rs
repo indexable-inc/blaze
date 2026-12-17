@@ -600,7 +600,7 @@ enum SatOutcome {
 
 #[inline]
 fn eval_lit(vals: &[i8], lit: Lit) -> Result<i8, CfgMatrixError> {
-    let v = vals[lit.var(vals.len())?];
+    let v = *vals.get(lit.var(vals.len())?).ok_or(CfgMatrixError::SolverInvariant)?;
     Ok(if lit.is_neg() { -v } else { v })
 }
 
@@ -698,9 +698,10 @@ using alloc: Alloc<'_>
                 if unassigned == 1 {
                     let cur_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
                     let v = unit_lit.var(nvars)?;
-                    vals.as_mut_slice()[v] = if unit_lit.is_neg() { -1 } else { 1 };
-                    levels.as_mut_slice()[v] = cur_level;
-                    reasons.as_mut_slice()[v] = u32::try_from(ci).map_err(|_| CfgMatrixError::SolverInvariant)?;
+                    *vals.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = if unit_lit.is_neg() { -1 } else { 1 };
+                    *levels.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = cur_level;
+                    *reasons.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? =
+                        u32::try_from(ci).map_err(|_| CfgMatrixError::SolverInvariant)?;
                     trail.try_push(unit_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
                 }
             }
@@ -736,9 +737,11 @@ using alloc: Alloc<'_>
                         continue;
                     }
                     let v = q.var(nvars)?;
-                    if seen.as_slice()[v] == 0 && levels.as_slice()[v] > 0 {
-                        seen.as_mut_slice()[v] = 1;
-                        if levels.as_slice()[v] == cur_level {
+                    let mark = seen.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)?;
+                    let level = *levels.as_slice().get(v).ok_or(CfgMatrixError::SolverInvariant)?;
+                    if *mark == 0 && level > 0 {
+                        *mark = 1;
+                        if level == cur_level {
                             counter += 1;
                         } else {
                             learnt.try_push(q).map_err(|_| CfgMatrixError::AllocFailed)?;
@@ -746,20 +749,22 @@ using alloc: Alloc<'_>
                     }
                 }
                 // Walk backwards along trail to the next seen literal.
-                let next_lit = loop {
+                let (next_lit, next_var) = loop {
                     let &lit = trail_rev.next().ok_or(CfgMatrixError::SolverInvariant)?;
-                    if seen.as_slice()[lit.var(nvars)?] != 0 {
-                        break lit;
+                    let v = lit.var(nvars)?;
+                    let mark = seen.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)?;
+                    if *mark != 0 {
+                        *mark = 0;
+                        break (lit, v);
                     }
                 };
-                seen.as_mut_slice()[next_lit.var(nvars)?] = 0;
                 counter = counter.checked_sub(1).ok_or(CfgMatrixError::SolverInvariant)?;
                 pivot = Some(next_lit);
                 if counter == 0 {
                     *learnt.as_mut_slice().first_mut().ok_or(CfgMatrixError::SolverInvariant)? = next_lit.negate();
                     break;
                 }
-                confl_ci = reasons.as_slice()[next_lit.var(nvars)?];
+                confl_ci = *reasons.as_slice().get(next_var).ok_or(CfgMatrixError::SolverInvariant)?;
                 if confl_ci == NO_REASON {
                     return Err(CfgMatrixError::SolverInvariant);
                 }
@@ -770,8 +775,8 @@ using alloc: Alloc<'_>
             let mut bt_level = 0u32;
             for &l in remaining {
                 let v = l.var(nvars)?;
-                seen.as_mut_slice()[v] = 0;
-                bt_level = bt_level.max(levels.as_slice()[v]);
+                *seen.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = 0;
+                bt_level = bt_level.max(*levels.as_slice().get(v).ok_or(CfgMatrixError::SolverInvariant)?);
             }
 
             // Backtrack trail to `bt_level`.
@@ -780,10 +785,10 @@ using alloc: Alloc<'_>
             while trail.len() > keep_len {
                 if let Some(lit) = trail.pop() {
                     let v = lit.var(nvars)?;
-                    vals.as_mut_slice()[v] = 0;
+                    *vals.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = 0;
                     first_free = first_free.min(v);
-                    levels.as_mut_slice()[v] = 0;
-                    reasons.as_mut_slice()[v] = NO_REASON;
+                    *levels.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = 0;
+                    *reasons.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = NO_REASON;
                 }
             }
             trail_lim.truncate(bt_usize);
@@ -800,9 +805,9 @@ using alloc: Alloc<'_>
             learned_count += 1;
 
             let av = asserting.var(nvars)?;
-            vals.as_mut_slice()[av] = if asserting.is_neg() { -1 } else { 1 };
-            levels.as_mut_slice()[av] = bt_level;
-            reasons.as_mut_slice()[av] = reason_ci;
+            *vals.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = if asserting.is_neg() { -1 } else { 1 };
+            *levels.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = bt_level;
+            *reasons.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = reason_ci;
             trail.try_push(asserting).map_err(|_| CfgMatrixError::AllocFailed)?;
             qhead = trail.len().saturating_sub(1);
             need_propagate = true;
@@ -811,7 +816,7 @@ using alloc: Alloc<'_>
 
         // 3. Deterministic decision: pick the lowest unassigned variable, defaulting to `false`
         //    so slices keep optional features minimal unless required by constraints/obligations.
-        while first_free < nvars && vals.as_slice()[first_free] != 0 {
+        while first_free < nvars && *vals.as_slice().get(first_free).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
             first_free += 1;
         }
         if first_free == nvars {
@@ -832,9 +837,9 @@ using alloc: Alloc<'_>
         trail_lim.try_push(trail.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
         let new_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
         let decision = Lit::neg(u32::try_from(var).map_err(|_| CfgMatrixError::SolverInvariant)?);
-        vals.as_mut_slice()[var] = -1;
-        levels.as_mut_slice()[var] = new_level;
-        reasons.as_mut_slice()[var] = NO_REASON;
+        *vals.as_mut_slice().get_mut(var).ok_or(CfgMatrixError::SolverInvariant)? = -1;
+        *levels.as_mut_slice().get_mut(var).ok_or(CfgMatrixError::SolverInvariant)? = new_level;
+        *reasons.as_mut_slice().get_mut(var).ok_or(CfgMatrixError::SolverInvariant)? = NO_REASON;
         trail.try_push(decision).map_err(|_| CfgMatrixError::AllocFailed)?;
         qhead = trail.len().saturating_sub(1);
         need_propagate = true;
@@ -936,7 +941,7 @@ using alloc: Alloc<'_>
                 let base = stack.len().checked_sub(n).ok_or(CfgMatrixError::SolverInvariant)?;
                 operand_lits.clear();
                 let mut any_false = false;
-                for &item in &stack.as_slice()[base..] {
+                for &item in stack.as_slice().get(base..).ok_or(CfgMatrixError::SolverInvariant)? {
                     match item {
                         TseitinVal::Const(false) => any_false = true,
                         TseitinVal::Const(true) => {}
@@ -970,7 +975,7 @@ using alloc: Alloc<'_>
                 let base = stack.len().checked_sub(n).ok_or(CfgMatrixError::SolverInvariant)?;
                 operand_lits.clear();
                 let mut any_true = false;
-                for &item in &stack.as_slice()[base..] {
+                for &item in stack.as_slice().get(base..).ok_or(CfgMatrixError::SolverInvariant)? {
                     match item {
                         TseitinVal::Const(true) => any_true = true,
                         TseitinVal::Const(false) => {}
@@ -1167,9 +1172,10 @@ using alloc: Alloc<'_>
         // slot so the guard owns exactly the atoms still awaiting transfer.
         let mut order = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
         order.try_extend_from_iter(0..raw.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
-        order.as_mut_slice().sort_unstable_by(|&a, &b| raw.as_slice()[a].cmp(&raw.as_slice()[b]));
+        order.as_mut_slice().sort_unstable_by(|&a, &b| raw.as_slice().get(a).cmp(&raw.as_slice().get(b)));
         for &index in order.as_slice() {
-            let Some(atom) = blaze_own::take_option(&mut raw.as_mut_slice()[index]) else {
+            let slot = raw.as_mut_slice().get_mut(index).ok_or(CfgMatrixError::SolverInvariant)?;
+            let Some(atom) = blaze_own::take_option(slot) else {
                 return Err(CfgMatrixError::SolverInvariant);
             };
             if universe.as_slice().last() == Some(&atom) {
@@ -1302,8 +1308,8 @@ using alloc: Alloc<'_>
         }
     } else {
         let drop_model = move |m: CapVec<u8>| m.drop_with(alloc);
-        for seed_idx in 0..ob_count {
-            if covered.as_slice()[seed_idx] != 0 {
+        for (seed_idx, &seed_lit) in obligations.as_slice().iter().enumerate() {
+            if *covered.as_slice().get(seed_idx).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                 continue;
             }
             if fuel == 0 {
@@ -1311,7 +1317,6 @@ using alloc: Alloc<'_>
             }
             fuel -= 1;
             cube.clear();
-            let seed_lit = obligations.as_slice()[seed_idx];
             cube.try_push(seed_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
 
             // Start with a valid model for `seed_lit`.
@@ -1321,15 +1326,14 @@ using alloc: Alloc<'_>
             let mut best_model = LinearGuard::new(initial_model, drop_model);
 
             // Greedily pack every compatible uncovered obligation into `cube`.
-            for cand_idx in (seed_idx + 1)..ob_count {
-                if covered.as_slice()[cand_idx] != 0 {
+            for (cand_idx, &cand_lit) in obligations.as_slice().iter().enumerate().skip(seed_idx + 1) {
+                if *covered.as_slice().get(cand_idx).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                     continue;
                 }
                 if fuel == 0 {
                     return Err(CfgMatrixError::FuelExhausted);
                 }
                 fuel -= 1;
-                let cand_lit = obligations.as_slice()[cand_idx];
                 if cube.as_slice().contains(&cand_lit) {
                     continue;
                 }
@@ -1356,7 +1360,7 @@ using alloc: Alloc<'_>
             // Mark every obligation satisfied by `best_model` as covered.
             for (oi, &lit) in obligations.as_slice().iter().enumerate() {
                 if model_satisfies_lit(best_model.as_slice(), lit)? {
-                    let count = &mut covered.as_mut_slice()[oi];
+                    let count = covered.as_mut_slice().get_mut(oi).ok_or(CfgMatrixError::SolverInvariant)?;
                     *count = count.checked_add(1).ok_or(CfgMatrixError::SolverInvariant)?;
                 }
             }
@@ -1376,26 +1380,27 @@ using alloc: Alloc<'_>
         keep.try_push(1).map_err(|_| CfgMatrixError::AllocFailed)?;
     }
     if raw_models.len() > 1 && ob_count > 0 {
-        for candidate in 0..raw_models.len() {
+        for (candidate, raw_model) in raw_models.as_slice().iter().enumerate() {
             if fuel == 0 {
                 return Err(CfgMatrixError::FuelExhausted);
             }
             fuel -= 1;
             // Count only retained witnesses, avoiding a scan of all other
             // models for every obligation and candidate.
-            let model = raw_models.as_slice()[candidate].as_slice();
+            let model = raw_model.as_slice();
             let mut required = false;
             for (oi, &lit) in obligations.as_slice().iter().enumerate() {
-                if covered.as_slice()[oi] == 1 && model_satisfies_lit(model, lit)? {
+                let count = *covered.as_slice().get(oi).ok_or(CfgMatrixError::SolverInvariant)?;
+                if count == 1 && model_satisfies_lit(model, lit)? {
                     required = true;
                     break;
                 }
             }
             if !required {
-                keep.as_mut_slice()[candidate] = 0;
+                *keep.as_mut_slice().get_mut(candidate).ok_or(CfgMatrixError::SolverInvariant)? = 0;
                 for (oi, &lit) in obligations.as_slice().iter().enumerate() {
                     if model_satisfies_lit(model, lit)? {
-                        let count = &mut covered.as_mut_slice()[oi];
+                        let count = covered.as_mut_slice().get_mut(oi).ok_or(CfgMatrixError::SolverInvariant)?;
                         *count = count.checked_sub(1).ok_or(CfgMatrixError::SolverInvariant)?;
                     }
                 }
@@ -1409,7 +1414,7 @@ using alloc: Alloc<'_>
         move |v: CapVec<CfgSlice>| v.drop_with_alloc_elems(alloc),
     );
     for (mi, model) in raw_models.as_slice().iter().enumerate() {
-        if keep.as_slice()[mi] == 0 {
+        if *keep.as_slice().get(mi).ok_or(CfgMatrixError::SolverInvariant)? == 0 {
             continue;
         }
         let mut active_atoms = LinearGuard::new(
@@ -1488,7 +1493,7 @@ using alloc: Alloc<'_>
 
 #[inline]
 fn model_satisfies_lit(model: &[u8], lit: Lit) -> Result<bool, CfgMatrixError> {
-    let val = model[lit.var(model.len())?] != 0;
+    let val = *model.get(lit.var(model.len())?).ok_or(CfgMatrixError::SolverInvariant)? != 0;
     Ok(if lit.is_neg() { !val } else { val })
 }
 

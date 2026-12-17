@@ -30,13 +30,13 @@ pub const BATTERY_REPORT_VERSION: u32 = 1;
 /// Exact stack-buffer bound derived at compile time from [`BATTERY_REPLACEMENTS`].
 const MAX_BATTERY_NAME_LEN: usize = {
     let mut max = 0usize;
-    let mut i = 0usize;
-    while i < BATTERY_REPLACEMENTS.len() {
-        let len = BATTERY_REPLACEMENTS[i].external_crate.len();
+    let mut remaining = BATTERY_REPLACEMENTS;
+    while let Some((first, rest)) = remaining.split_first() {
+        let len = first.external_crate.len();
         if len > max {
             max = len;
         }
-        i += 1;
+        remaining = rest;
     }
     max
 };
@@ -125,7 +125,7 @@ fn reachable_from(
     skip_node: Option<usize>,
     skip_root_targets: Option<&[bool]>,
 ) -> Vec<bool, Global> {
-    let mut visited: Vec<bool, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
+    let mut visited: Vec<bool, Global> = Vec::new_in(Global);
     visited.resize(lock.packages.len(), false);
     let mut queue: VecDeque<usize, Global> = VecDeque::new_in(Global);
 
@@ -175,7 +175,7 @@ fn reachable_from(
 pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport {
     let pkg_count = lock.packages.len();
 
-    let mut is_root_mask: Vec<bool, Global> = Vec::with_capacity_in(pkg_count, Global);
+    let mut is_root_mask: Vec<bool, Global> = Vec::new_in(Global);
     is_root_mask.resize(pkg_count, false);
     let mut roots: Vec<usize, Global> = Vec::new_in(Global);
 
@@ -191,9 +191,9 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
     let reachable_all = reachable_from(lock, &roots, &is_root_mask, None, None);
 
     // Direct dependency mask (edges out of any workspace root) and reverse-dependent adjacency.
-    let mut is_direct_mask: Vec<bool, Global> = Vec::with_capacity_in(pkg_count, Global);
+    let mut is_direct_mask: Vec<bool, Global> = Vec::new_in(Global);
     is_direct_mask.resize(pkg_count, false);
-    let mut reverse_deps: Vec<Vec<usize, Global>, Global> = Vec::with_capacity_in(pkg_count, Global);
+    let mut reverse_deps: Vec<Vec<usize, Global>, Global> = Vec::new_in(Global);
     reverse_deps.resize_with(pkg_count, || Vec::new_in(Global));
 
     for ((idx, pkg), (&is_reachable, &is_root)) in
@@ -222,7 +222,7 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
         .filter(|&(pkg, &is_reachable)| is_reachable && is_third_party(pkg))
         .count();
 
-    let mut matched_direct_mask: Vec<bool, Global> = Vec::with_capacity_in(pkg_count, Global);
+    let mut matched_direct_mask: Vec<bool, Global> = Vec::new_in(Global);
     matched_direct_mask.resize(pkg_count, false);
     let mut findings: Vec<BatteryFinding, Global> = Vec::new_in(Global);
     let mut replaceable_direct = 0usize;
@@ -367,7 +367,7 @@ impl ToValue<Global> for BatteryAuditReport {
 
 impl BatteryAuditReport {
     /// Formats the report in LLM-first `blaze-tab` format (compact tabular rows, zero ANSI
-    /// escapes, 100% lossless round-trip via `blaze_tab::read`).
+    /// escapes, lossless round-trip via `blaze_tab::read`). A depth refusal returns an error map.
     pub fn format_tab(&self) -> String {
         let alloc = Erased::new(Global);
         let options = blaze_tab::WriteOptions {
@@ -376,21 +376,14 @@ impl BatteryAuditReport {
         };
         match blaze_tab::write_with(&self.to_value(Global), options, alloc.handle()) {
             Ok(rendered) => rendered.as_str().to_owned(),
-            Err(why) => unreachable!("a battery audit report fits within blaze-tab depth limits: {why}"),
+            Err(why) => format!("{{ok: false error: {:?}}}", why.to_string()),
         }
     }
 
     /// Formats the report as deterministic, single-line compact JSON (zero ANSI escapes,
-    /// insertion-ordered keys matching declaration order).
+    /// insertion-ordered keys matching declaration order), or an `ok: false` error object.
     pub fn format_json(&self) -> String {
-        let options = blaze_json::WriteOptions {
-            keys: blaze_json::KeyOrder::Insertion,
-            ..blaze_json::WriteOptions::COMPACT
-        };
-        match blaze_json::to_string_in(&self.to_value(Global), options, Global) {
-            Ok(json) => json.as_str().to_owned(),
-            Err(why) => unreachable!("a battery audit report of strings, bools, and numbers has a JSON form: {why}"),
-        }
+        crate::report::report_json(&self.to_value(Global))
     }
 
     /// Formats a concise, zero-ANSI human summary showing direct replaceable crates, exact

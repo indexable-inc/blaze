@@ -39,3 +39,6 @@ pub mod names;
 pub mod native;
 // cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.
 pub mod rustflags;
+
+// Limit speculative reservations from external lengths. Grow with actual entries after that.
+const MAX_INITIAL_CAPACITY: usize = 1024;

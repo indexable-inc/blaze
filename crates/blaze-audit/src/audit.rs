@@ -101,9 +101,9 @@ fn parents<'a>(
     members: &[String],
     not_checked: &mut Vec<String>,
 ) -> Vec<Option<usize>, Global> {
-    let mut parent: Vec<Option<usize>, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
+    let mut parent: Vec<Option<usize>, Global> = Vec::new_in(Global);
     parent.resize(lock.packages.len(), None);
-    let mut seen: Vec<bool, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
+    let mut seen: Vec<bool, Global> = Vec::new_in(Global);
     seen.resize(lock.packages.len(), false);
     let mut queue = VecDeque::new_in(Global);
     for &(at, it) in packages {

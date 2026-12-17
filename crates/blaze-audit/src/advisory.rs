@@ -228,7 +228,7 @@ impl<'a, 'd, 't, 'id> Fields<'a, 'd, 't, 'id> {
 }
 
 fn reqs(file: &str, part: &str, ranges: &[String]) -> Result<Vec<VersionReq<Global>, Global>, AdvisoryRefused> {
-    let mut out = Vec::with_capacity_in(ranges.len(), Global);
+    let mut out = Vec::new_in(Global);
     for range in ranges {
         let req = VersionReq::parse_in(range, blaze_semver::Limits::CARGO, Global).map_err(|why| AdvisoryRefused::Bad {
             file: file.to_owned(),
@@ -245,7 +245,7 @@ fn text_value(text: &str) -> Value<Global> {
 
 /// A TOML list of `items`.
 fn strings(items: &[String]) -> Value<Global> {
-    let mut out = blaze_own::Vec::with_capacity_in(items.len(), Global);
+    let mut out = blaze_own::Vec::new_in(Global);
     for item in items {
         out.push(text_value(item));
     }
@@ -405,7 +405,8 @@ impl Advisory {
     }
 
     /// The advisory as a file of the format, with sorted keys: [`Advisory::parse`] of it is
-    /// this advisory.
+    /// this advisory. A writer refusal produces a diagnostic without an advisory fence
+    /// so that consumers cannot mistake partial front matter for a valid advisory.
     pub fn render(&self) -> String {
         // Every table's keys are put in sorted order: the writer keeps insertion order, and
         // a render is the same bytes for the same advisory.
@@ -452,7 +453,7 @@ impl Advisory {
         let layout = blaze_toml::DocumentOptions { inline_from_depth: usize::MAX };
         let mut front = blaze_own::String::new_in(Global);
         if let Err(why) = blaze_toml::write_document(&doc, &mut front, layout) {
-            unreachable!("a table of strings and lists has a TOML form: {why}");
+            return format!("Cannot render advisory {} as TOML: {why}", self.id);
         }
         let mut out = format!("{FENCE}{}", front.as_str());
         if !out.ends_with('\n') {
