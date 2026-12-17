@@ -89,7 +89,7 @@ pub struct StrChoice {
 fn offset_count(rows: usize) -> Result<usize, EncError> {
     let what = "a string column's offset count";
     let count = rows.checked_add(1).ok_or(EncError::TooLong { what, len: rows })?;
-    len32(count, what)?;
+    let _ = len32(count, what)?;
     Ok(count)
 }
 
@@ -207,7 +207,7 @@ using alloc: Alloc<'_> {
     let mut dict = Dict::<u32, &[u8], Alloc<'_>>::new_in(alloc);
     if wants_dict {
         for &s in strs {
-            dict.try_push(s).map_err(|refused| EncError::Alloc(refused.why))?;
+            let _ = dict.try_push(s).map_err(|refused| EncError::Alloc(refused.why))?;
         }
     }
     // The tables the estimates built, kept for the write.
@@ -269,7 +269,7 @@ using alloc: Alloc<'_> {
             for &c in dict.codes() {
                 codes.push(u64::from(c));
             }
-            encode_ints(&codes, codes_policy, out)?;
+            let _ = encode_ints(&codes, codes_policy, out)?;
         }
     }
     Ok(StrChoice { scheme, bytes: out.len() - start, symbols })
@@ -311,7 +311,7 @@ impl<'a> Flat<'a> {
         }
         let data_at = offsets_at + size;
         let past_end = || corrupt("strings past the column's end", data_at);
-        let data_len = usize::try_from(offsets.get(n)).map_err(|_| past_end())?;
+        let Ok(data_len) = usize::try_from(offsets.get(n)) else { return Err(past_end()) };
         let end = data_at.checked_add(data_len).ok_or_else(past_end)?;
         let data = bytes.get(data_at..end).ok_or_else(past_end)?;
         Ok((Flat { offsets, bytes: data, fsst }, end))

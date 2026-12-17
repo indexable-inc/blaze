@@ -72,11 +72,14 @@ impl Layout {
         let buckets = if n == 0 {
             0
         } else {
-            (universe >> width).narrow::<usize>().map_err(|_| too_long())?
-                .checked_add(1).ok_or_else(too_long)?
+            let size = universe >> width;
+            let Ok(high) = usize::try_from(size) else {
+                return Err(EncError::AddressSpace { what: "Elias-Fano upper bucket", size });
+            };
+            high.checked_add(1).ok_or_else(too_long)?
         };
         let high_bits = n.checked_add(buckets).ok_or_else(too_long)?;
-        len32(high_bits, "Elias-Fano high bits")?;
+        let _ = len32(high_bits, "Elias-Fano high bits")?;
         let low_bits = n.checked_mul(usize::from(width)).ok_or_else(too_long)?;
         // Both bit lengths fit usize. The two rounded word sections and
         // both sample arrays together use less than a third of usize::MAX.

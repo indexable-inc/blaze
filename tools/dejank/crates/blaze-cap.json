@@ -1,5 +1,7 @@
 {
   "crate": "blaze-cap",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -98,6 +100,7 @@
     "H278 source review, 7 files. Ownership, text, BLAKE3 and simulation APIs match. CIDR addr is a field. No Stage-0 changes needed.",
     "H317 source-only sign-off. All six safe-by-default rules reviewed across six production files. No remaining violations found.",
     "H368 source review. Path, host and name denial diagnostics stop at the first character that exceeds the fixed UTF-8 buffer.",
-    "H407 source review. Policy, attenuation, manifest and Landlock storage already use cap collections with branded teardown. No stored-allocator containers or public panic sites found."
+    "H407 source review. Policy, attenuation, manifest and Landlock storage already use cap collections with branded teardown. No stored-allocator containers or public panic sites found.",
+    "H428 source-only review. Replaced PolicyRules Deref with inherent slice queries, preserving len and is_empty calls in blaze-effects/src/marks.rs. Preserved host validation, storage capacity, UTF-8 and wire length details in errors. Explicit trait sets on public records keep Rust 2024 and Blaze behavior aligned. No builds or tests run."
   ]
 }

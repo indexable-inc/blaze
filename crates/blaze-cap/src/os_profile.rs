@@ -264,6 +264,7 @@ fn write_sbpl_escaped<P: Put + ?Sized>(text: &str, out: &mut P) {
 }
 
 /// One Linux Landlock `LANDLOCK_RULE_PATH_BENEATH` rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LandlockPathRule {
     pub path: FixedPath,
@@ -271,6 +272,7 @@ pub struct LandlockPathRule {
 }
 
 /// One Linux Landlock `LANDLOCK_RULE_NET_PORT` rule (ABI v4).
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LandlockNetPortRule {
     pub port: u16,

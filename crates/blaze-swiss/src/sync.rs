@@ -226,10 +226,11 @@ mod own {
     impl<'a, T> Claim<'a, T> {
         fn fill(self, value: T) -> &'a T {
             let cell = self.cell;
-            core::mem::forget(self);
+            // Disarm rollback before writing. Dropping a live claim would reset READY to EMPTY.
+            let _ = core::mem::ManuallyDrop::new(self);
             // SAFETY: this thread moved `state` from `EMPTY` to `WRITING`, so no other thread
             // writes `value` and none reads it until the `READY` release store below.
-            unsafe { (*cell.value.get()).write(value) };
+            let _ = unsafe { (*cell.value.get()).write(value) };
             // Release: a reader that loads `READY` sees the value written.
             cell.state.store(READY, Ordering::Release);
             // SAFETY: `value` was just initialized above and is never mutated or dropped while
@@ -280,7 +281,7 @@ mod own {
         pub fn set(&self, value: T) -> Result<(), T> {
             match self.claim() {
                 Ok(claim) => {
-                    claim.fill(value);
+                    let _ = claim.fill(value);
                     Ok(())
                 }
                 Err(_) => Err(value),
@@ -445,7 +446,7 @@ mod tests {
 
     impl Drop for Counted<'_> {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Relaxed);
+            let _ = self.0.fetch_add(1, Relaxed);
         }
     }
 
@@ -457,9 +458,9 @@ mod tests {
         let cell = Once::new();
         thread::scope(|scope| {
             for _ in 0..THREADS {
-                scope.spawn(|| {
+                let _ = scope.spawn(|| {
                     let value = cell.get_or_init(|| {
-                        made.fetch_add(1, Relaxed);
+                        let _ = made.fetch_add(1, Relaxed);
                         Counted(&dropped)
                     });
                     assert!(core::ptr::eq(value.0, &dropped));
@@ -479,7 +480,7 @@ mod tests {
     fn a_panicking_initializer_leaves_the_cell_empty() {
         let cell: Once<Vec<u8>> = Once::new();
         let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            cell.get_or_init(|| panic!("the initializer fails"));
+            let _ = cell.get_or_init(|| panic!("the initializer fails"));
         }));
         assert!(caught.is_err());
         assert!(cell.get().is_none());
@@ -513,7 +514,7 @@ mod tests {
         let lock = Spin::new("swiss.test.count", 0usize);
         thread::scope(|scope| {
             for _ in 0..THREADS {
-                scope.spawn(|| {
+                let _ = scope.spawn(|| {
                     for _ in 0..ROUNDS {
                         *lock.lock() += 1;
                     }

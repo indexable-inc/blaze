@@ -1,5 +1,14 @@
 {
   "crate": "test-utils",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Blaze binds std to bstd. expect.rs reads UPDATE_EXPECT with std::env::var_os and diff.rs and lib.rs use std::io::stderr().lock() without an output grant.",
+    "Exported macro_rules! assert_eq_text! has 4 external calls, all in syntax/src/parsing/reparsing.rs.",
+    "Exported macro_rules! expect! has 35 external calls, 26 in parser/src/tests/top_entries.rs and 9 in rustc_lexer/src/tests.rs.",
+    "Exported macro_rules! expect_file! has 8 external calls, 6 in parser/src/tests.rs, 1 in syntax/src/tests.rs and 1 in blaze-fmt/src/parse/lower/tests.rs.",
+    "The dev-dependency compiles its test failures outside cfg(test). assert_eq_text!, extract_range and project_root in lib.rs and ExpectFile::assert_eq, publish and update_inline in expect.rs panic on mismatches, invalid fixtures or snapshot errors. Changing these failure contracts requires migrating callers in syntax, parser, rustc_lexer and blaze-fmt.",
+    "Best-effort stderr output discards writeln! errors in diff.rs (diff fallback) and lib.rs (Bencher::drop during possible unwinding)."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -77,6 +86,7 @@
     "H278 source review, 4 files. Text ranges, paths, lock re-exports and simulation APIs match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules across four production files. Test assertions, invalid fixtures and failed snapshot updates still fail the calling test by design. Public signatures are unchanged.",
     "H368 source review. Retained the exported assertion and snapshot macros. The invalid-range diff still returns both inputs when stderr is unavailable.",
-    "H407 source review. repo_root and ExpectFile::data return io::Result, expect::locate returns a diagnostic and Patchwork::patch returns PatchError before mutation. Patchwork::as_str replaces mutable public text access to protect edit offsets. Updated snapshot paths, assertions and tests, including rejection of overlapping and split UTF-8 edits. No external callers of the changed APIs or stored blaze-own containers found. syntax uses extract_range and project_root. parser, syntax, rustc_lexer and blaze-fmt use the assertion interfaces, which retain test failure semantics."
+    "H407 source review. repo_root and ExpectFile::data return io::Result, expect::locate returns a diagnostic and Patchwork::patch returns PatchError before mutation. Patchwork::as_str replaces mutable public text access to protect edit offsets. Updated snapshot paths, assertions and tests, including rejection of overlapping and split UTF-8 edits. No external callers of the changed APIs or stored blaze-own containers found. syntax uses extract_range and project_root. parser, syntax, rustc_lexer and blaze-fmt use the assertion interfaces, which retain test failure semantics.",
+    "H428 source audit found 47 external macro invocations and no private macros, casts, Deref impls, mem::forget or allow attributes. RedundantAutoDerive applies to Expect, ExpectFile, Position and Location. Retained these public derives for Stage-0, including Position's Copy for locate and Location's Debug and PartialEq in the delimiter assertion. This host test crate uses std and has no stored-allocator Blaze vectors. No build or tests run."
   ]
 }

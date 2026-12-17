@@ -23,10 +23,8 @@
 //! Memory: each queue is generic over its allocator `A` with no default (D170 C1), named at
 //! construction (`ArrayQueue::try_new_in(cap, alloc)`, `SegQueue::new_in(alloc)`); a queue shared
 //! between threads takes an allocator that is `Send + Sync` (a `SharedAlloc`). The forms that
-//! took the global heap (`ArrayQueue::new`, `SegQueue::new`, `SegQueue::default`) stay for the
-//! callers of this wave only, on the `Global` instantiation, and are deprecated: their
-//! replacements take explicit allocators. Their callers (2026-11-20): blaze-core chan.rs, cgroup.rs
-//! and host.rs; blaze-graph par.rs, arena.rs and pump/table.rs; blaze-launch-rt table.rs.
+//! take the global heap (`ArrayQueue::new`, `SegQueue::new`) remain for blaze-core's
+//! chan.rs, cgroup.rs and host.rs. New callers should pass explicit allocators.
 //!
 //! Under `--cfg blaze_check` the atomics are the model checker's and every slot's value is a
 //! tracked place, so a race on it, or a read of it after its block is freed, is a finding;
@@ -43,7 +41,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 // Not yet `blaze::std_use`: `extern crate alloc` stays for the deprecated `Global` constructors
-// (`ArrayQueue::new`, `SegQueue::new`, `SegQueue::default`) while their callers across the
+// (`ArrayQueue::new`, `SegQueue::new`) while their callers across the
 // workspace (listed above) port to explicit allocators.
 #![blaze::trust(
     unsafe,
@@ -56,7 +54,7 @@
 
 // The deprecated `Global` forms alone (the module doc); nothing else names `alloc`.
 extern crate alloc;
-#[cfg(test)]
+#[cfg(all(test, not(blaze_check)))]
 extern crate std;
 
 mod array;
@@ -123,7 +121,7 @@ impl Drop for Snapshot<'_> {
     fn drop(&mut self) {
         // Also reopens admission if the bounded wait unwinds.
         #[cfg(not(blaze_check))]
-        self.state.fetch_sub(self.release, Ordering::Release);
+        let _ = self.state.fetch_sub(self.release, Ordering::Release);
         #[cfg(blaze_check)]
         {
             let mut count = self.state.load(Ordering::Relaxed);
@@ -154,25 +152,12 @@ fn drain_on_unwind(mut drain: impl FnMut()) {
 
     let guard = Resume(&mut drain);
     (guard.0)();
-    core::mem::forget(guard);
+    let _ = core::mem::ManuallyDrop::new(guard);
 }
 
 /// The owning iterators, as crossbeam's queues have them.
 pub mod iter {
     pub use crate::{array::IntoIter as ArrayIntoIter, seg::IntoIter as SegIntoIter};
-}
-
-/// A value padded to 128 bytes, the pair of lines arm64 and x86 prefetch together: the head
-/// and the tail are written by different threads and must not share a line.
-#[repr(align(128))]
-struct Padded<T>(T);
-
-impl<T> core::ops::Deref for Padded<T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.0
-    }
 }
 
 /// The safeguards a model test removes, to see the model catch the removal: the plants of the

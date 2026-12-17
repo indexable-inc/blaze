@@ -1,5 +1,13 @@
 {
   "crate": "blaze-radix",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Production code uses std panic recovery (catch_unwind and resume_unwind), OnceLock for ambient workers and parallel results, and std Vec for scratch buffers and CSR storage.",
+    "Production panic in sort_by_key called by crates/blaze-ids/src/names.rs:56.",
+    "Production panic in sort_copy_by_key called by crates/blaze-core/src/uring/flight.rs:676.",
+    "Production panic in sort_copy_by_key_in called by crates/syntax-tree/src/flat.rs:638,1471,1693,1829,1830,2337.",
+    "Production panics in Csr::rebuild and Csr::row called by crates/blaze-ids/src/many.rs:116 and :123,135 respectively."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -110,6 +118,7 @@
     "H368 source review. Reviewed explicit conversions for CSR offsets and radix digits. The public CSR parts and scratch APIs retain allocator-generic vectors.",
     "H407 source review. Free sort and sort_pairs and all five Radix sort methods return Result with RadixError for reserve failures or incomplete surveys, counts and scatters. Scratch, key pairs, counters and surveys reserve fallibly. Failed scatters restore the previous permutation before returning or unwinding.",
     "H407 made Csr::build_in, from_parts, graph_in, rebuild_graph and csr::group_into return Result with CsrError. Csr::range returns Option and now serves get directly. Updated local callers and regression cases for invalid parts, endpoints, bounds, allocation, changed walks and worker failures.",
-    "H407 retained Csr::rebuild and row for blaze-ids/src/many.rs and the ambient free functions sort_by_key for blaze-ids, sort_copy_by_key for blaze-core and sort_copy_by_key_in for syntax-tree. blaze-ids re-exports the crate and blaze-std re-exports Csr and Radix. Vectors here are std vectors. This dependency leaf has no blaze-own or blaze-std dependency."
+    "H407 retained Csr::rebuild and row for blaze-ids/src/many.rs and the ambient free functions sort_by_key for blaze-ids, sort_copy_by_key for blaze-core and sort_copy_by_key_in for syntax-tree. blaze-ids re-exports the crate and blaze-std re-exports Csr and Radix. Vectors here are std vectors. This dependency leaf has no blaze-own or blaze-std dependency.",
+    "H428 source review replaced key! with six explicit Key implementations, made Count fallible, and disarmed Pending with ManuallyDrop only after publication. Unsafe sites have documented opt-ins. This is a std crate using OnceLock, unwinding and standard Vec storage. Tests use scoped threads and System. Kept the five externally called panicking APIs. Stage-0 bootstrap.c includes blaze_radix. Surveys use OnceLock::get().copied() and the copy failure flag uses AtomicBool with relaxed access across the Workers::run join. No builds or tests run."
   ]
 }

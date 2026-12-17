@@ -75,7 +75,9 @@ pub enum ManifestError {
     /// Invalid enum tag (`FsAccess`, `NetKind`, or `HostPattern`).
     InvalidTag(u8),
     /// Embedded string was not valid UTF-8.
-    InvalidUtf8,
+    InvalidUtf8(core::str::Utf8Error),
+    /// A count or byte length exceeded its 16-bit wire field.
+    WireLength { value: usize, source: core::num::TryFromIntError },
     /// Embedded path, host, CIDR, port range, or name failed canonical validation.
     InvalidRule(PathError),
     /// Unexpected extra bytes remained between end of payload and BLAKE3 trailer.
@@ -136,8 +138,11 @@ impl Show for ManifestError {
             Self::InvalidTag(t) => {
                 let _ = out.str(".blzcap invalid discriminant tag ").int(*t);
             }
-            Self::InvalidUtf8 => {
-                let _ = out.str(".blzcap contains invalid UTF-8");
+            Self::InvalidUtf8(error) => {
+                let _ = out.str(".blzcap invalid UTF-8 at string byte ").int(error.valid_up_to());
+            }
+            Self::WireLength { value, .. } => {
+                let _ = out.str(".blzcap length exceeds u16: ").int(*value);
             }
             Self::InvalidRule(e) => {
                 let _ = out.str(".blzcap invalid rule: ").show(e);
@@ -285,7 +290,8 @@ using alloc: Alloc<'_> {
         fs_allow.len(), fs_deny.len(), net_allow.len(), net_deny.len(),
         env_allow.len(), env_deny.len(), proc_allow.len(), proc_deny.len(),
     ] {
-        let count = u16::try_from(count).map_err(|_| ManifestError::TooManyRules)?;
+        let count = u16::try_from(count)
+            .map_err(|source| ManifestError::WireLength { value: count, source })?;
         emit(&count.to_le_bytes())?;
     }
     for rule in fs_allow.iter().chain(fs_deny.iter()) {
@@ -449,7 +455,8 @@ fn encode_len_str(
     emit: &mut impl FnMut(&[u8]) -> Result<(), ManifestError>,
     s: &str,
 ) -> Result<(), ManifestError> {
-    let len = u16::try_from(s.len()).map_err(|_| ManifestError::TooLarge)?;
+    let len = u16::try_from(s.len())
+        .map_err(|source| ManifestError::WireLength { value: s.len(), source })?;
     emit(&len.to_le_bytes())?;
     emit(s.as_bytes())
 }
@@ -461,10 +468,10 @@ pub(crate) fn validate_export_rules(policy: &CapabilityPolicy<'_>) -> Result<(),
         crate::policy::validate_canonical_path(rule.canonical_prefix.as_str())?;
     }
     for rule in policy.env_allow.iter().chain(policy.env_deny.iter()) {
-        FixedName::from_env_name(rule.var_name.as_str())?;
+        let _ = FixedName::from_env_name(rule.var_name.as_str())?;
     }
     for rule in policy.proc_allow.iter().chain(policy.proc_deny.iter()) {
-        FixedName::from_executable(rule.executable.as_str())?;
+        let _ = FixedName::from_executable(rule.executable.as_str())?;
     }
     for rule in policy.net_allow.iter().chain(policy.net_deny.iter()) {
         rule.validate()?;
@@ -559,7 +566,7 @@ impl<'a> Reader<'a> {
     fn read_str(&mut self) -> Result<&'a str, ManifestError> {
         let len = usize::from(self.read_u16()?);
         let raw = self.read_slice(len)?;
-        core::str::from_utf8(raw).map_err(|_| ManifestError::InvalidUtf8)
+        core::str::from_utf8(raw).map_err(ManifestError::InvalidUtf8)
     }
 }
 

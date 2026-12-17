@@ -124,7 +124,7 @@ fn encode<E, C: FactoredColumns<N>, const N: usize>(
 ) -> Result<(), TreeError> using alloc: Alloc<'_> {
     inline for arm in value {
         // Construction checks the variant count before the first append.
-        let tag = u8::try_from(arm.index).map_err(|_| TreeError::Variants)?;
+        let Ok(tag) = u8::try_from(arm.index) else { return Err(TreeError::Variants) };
         let payload = arm.payload;
         let node = tree.tags.len();
         let branch = tree.skips.len();

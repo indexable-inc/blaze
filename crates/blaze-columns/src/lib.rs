@@ -24,7 +24,7 @@
 // The simulation oracles exchange alloc collections with blaze_sim.
 #[cfg(test)]
 extern crate alloc;
-// Only the test harness needs stdout and per-thread fault injection.
+// Test-only fault injection uses thread-local state. Benchmarks print and write timed reports.
 #[cfg(test)]
 #[macro_use(println, thread_local)]
 extern crate std;
@@ -326,7 +326,7 @@ impl<A: Allocator> Texts<A> {
     pub fn try_push(&mut self, value: &str) -> Result<(), ColumnError> {
         let bytes = self.text.len().checked_add(value.len())
             .ok_or(ColumnError::TextTooLarge { bytes: usize::MAX })?;
-        let end = u32::try_from(bytes).map_err(|_| ColumnError::TextTooLarge { bytes })?;
+        let Ok(end) = u32::try_from(bytes) else { return Err(ColumnError::TextTooLarge { bytes }) };
         // Reserve the offset first so a failed append leaves both lengths intact.
         self.offsets.try_reserve(1).map_err(offset_failure)?;
         self.text.try_push_str(value).map_err(|error| ColumnError::Offsets {
@@ -558,34 +558,116 @@ pub trait Native: Copy + PartialOrd + fmt::Debug + Send + Sync + 'static + seale
     fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]>;
 }
 
-macro_rules! native {
-    ($($t:ty => $v:ident, $zero:expr;)*) => {$(
-        impl sealed::Sealed for $t {}
+impl sealed::Sealed for bool {}
 
-        impl Native for $t {
-            const SCALAR: Scalar = Scalar::$v;
-            const ZERO: $t = $zero;
+impl Native for bool {
+    const SCALAR: Scalar = Scalar::Bool;
+    const ZERO: Self = false;
 
-            fn wrap<A: Allocator>(values: Vec<$t, A>) -> Values<A> {
-                Values::$v(values)
-            }
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::Bool(values)
+    }
 
-            fn slice<A: Allocator>(values: &Values<A>) -> Option<&[$t]> {
-                let Values::$v(it) = values else { return None };
-                Some(it.as_slice())
-            }
-        }
-    )*};
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::Bool(it) = values else { return None };
+        Some(it.as_slice())
+    }
 }
 
-native! {
-    bool => Bool, false;
-    i32 => I32, 0;
-    i64 => I64, 0;
-    u16 => U16, 0;
-    u32 => U32, 0;
-    u64 => U64, 0;
-    f64 => F64, 0.0;
+impl sealed::Sealed for i32 {}
+
+impl Native for i32 {
+    const SCALAR: Scalar = Scalar::I32;
+    const ZERO: Self = 0;
+
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::I32(values)
+    }
+
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::I32(it) = values else { return None };
+        Some(it.as_slice())
+    }
+}
+
+impl sealed::Sealed for i64 {}
+
+impl Native for i64 {
+    const SCALAR: Scalar = Scalar::I64;
+    const ZERO: Self = 0;
+
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::I64(values)
+    }
+
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::I64(it) = values else { return None };
+        Some(it.as_slice())
+    }
+}
+
+impl sealed::Sealed for u16 {}
+
+impl Native for u16 {
+    const SCALAR: Scalar = Scalar::U16;
+    const ZERO: Self = 0;
+
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::U16(values)
+    }
+
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::U16(it) = values else { return None };
+        Some(it.as_slice())
+    }
+}
+
+impl sealed::Sealed for u32 {}
+
+impl Native for u32 {
+    const SCALAR: Scalar = Scalar::U32;
+    const ZERO: Self = 0;
+
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::U32(values)
+    }
+
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::U32(it) = values else { return None };
+        Some(it.as_slice())
+    }
+}
+
+impl sealed::Sealed for u64 {}
+
+impl Native for u64 {
+    const SCALAR: Scalar = Scalar::U64;
+    const ZERO: Self = 0;
+
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::U64(values)
+    }
+
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::U64(it) = values else { return None };
+        Some(it.as_slice())
+    }
+}
+
+impl sealed::Sealed for f64 {}
+
+impl Native for f64 {
+    const SCALAR: Scalar = Scalar::F64;
+    const ZERO: Self = 0.0;
+
+    fn wrap<A: Allocator>(values: Vec<Self, A>) -> Values<A> {
+        Values::F64(values)
+    }
+
+    fn slice<A: Allocator>(values: &Values<A>) -> Option<&[Self]> {
+        let Values::F64(it) = values else { return None };
+        Some(it.as_slice())
+    }
 }
 
 /// One column: its values, which rows are null, and for a list column each row's elements.

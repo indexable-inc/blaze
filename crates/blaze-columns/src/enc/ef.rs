@@ -361,7 +361,13 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Resul
     // Every id is below the universe and `n` at most `MOST_IDS`, so a high part is below `2n`
     // and fits a `usize`; one that does not is refused as too long, never cut.
     let too_long = || BuildError::Enc(EncError::TooLong { what: "a sorted id list's upper bits", len: n });
-    let high = |id: u64| (id >> w).narrow::<usize>().map_err(|_| too_long());
+    let high = |id: u64| {
+        let size = id >> w;
+        let Ok(value) = usize::try_from(size) else {
+            return Err(BuildError::Enc(EncError::AddressSpace { what: "a sorted id list's upper bits", size }));
+        };
+        Ok(value)
+    };
     let upper_bits = match ids.last() {
         None => 0,
         Some(&last) => n.checked_add(high(last)?).and_then(|b| b.checked_add(1)).ok_or_else(too_long)?,
@@ -471,7 +477,10 @@ impl<'a> SortedIds<'a> {
         let w = low_width_for(n, universe);
         let upper_bits = match n {
             0 => 0,
-            _ => n.checked_add((((universe - 1) >> w) + 1).narrow::<usize>().ok()?)?,
+            _ => {
+                let Ok(buckets) = usize::try_from(((universe - 1) >> w) + 1) else { return None };
+                n.checked_add(buckets)?
+            }
         };
         Layout::of(n, w, upper_bits).map(|layout| layout.total)
     }
@@ -525,8 +534,7 @@ impl<'a> SortedIds<'a> {
             ] {
                 let mut seen = 0;
                 samples(|w| self.word(w), self.upper_bits, bit, |rank, position| {
-                    let want = position.narrow::<u32>().ok();
-                    if want.is_none() || u32_at(stored, 4 * rank) != want {
+                    if u32_at(stored, 4 * rank).map(idx) != Some(position) {
                         return Err(corrupt(HINT, at + 4 * rank));
                     }
                     seen += 1;
@@ -609,7 +617,7 @@ impl<'a> SortedIds<'a> {
             return None;
         }
         // Below `buckets`, a `usize`.
-        let high = high.narrow::<usize>().ok()?;
+        let Ok(high) = usize::try_from(high) else { return None };
         let start = match high {
             0 => 0,
             _ => self.select(Bit::Zero, high - 1)? + 1,

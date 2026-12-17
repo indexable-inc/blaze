@@ -17,11 +17,12 @@ use blaze_text::{Put, Show, Writes};
 use crate::plant::CapPlant;
 use crate::policy::{
     CapError, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
-    FsDenyCause, FsRule, NetDenyCause, NetKind, NetRule, ProcDenyCause, ResourceLimits,
+    FsDenyCause, FsRule, NetDenyCause, NetKind, NetRule, PathError, ProcDenyCause, ResourceLimits,
     SensitivePathKind, push_unique,
 };
 
 /// Dense typed crate identifier passed from Lean-4 SFI `x23` PAL hostcalls.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct CrateId(pub u32);
@@ -115,7 +116,7 @@ pub enum DenyReason {
     /// Path was relative, contained `..`/`.` segments, `//`, trailing `/`, or control bytes.
     NonCanonicalPath,
     /// Host literal failed canonical validation.
-    InvalidHost,
+    InvalidHost(PathError),
     /// Blocked by built-in cloud metadata endpoint protection (`169.254.169.254`,
     /// `fd00:ec2::254`, `metadata.google.internal`).
     CloudMetadataIpDenied,
@@ -142,8 +143,8 @@ impl Show for DenyReason {
             Self::NonCanonicalPath => {
                 let _ = out.str("path is non-canonical or contains traversal ('..'/'.')");
             }
-            Self::InvalidHost => {
-                let _ = out.str("host is empty or malformed");
+            Self::InvalidHost(cause) => {
+                let _ = out.str("host is empty or malformed: ").show(cause);
             }
             Self::CloudMetadataIpDenied => {
                 let _ = out.str("blocked by built-in cloud metadata endpoint protection");
@@ -161,6 +162,7 @@ impl Show for DenyReason {
 /// Actionable structured capability denial returned by [`CapabilityBroker`].
 ///
 /// Formats with zero `core::fmt` via [`write_cap_denied`] or [`Show`].
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CapDenied {
     pub crate_id: CrateId,
@@ -804,7 +806,7 @@ impl<'id> CapabilityBroker<'id> {
             Err(cause) => {
                 self.denials_recorded = self.denials_recorded.saturating_add(1);
                 let reason = match cause {
-                    NetDenyCause::InvalidHost => DenyReason::InvalidHost,
+                    NetDenyCause::InvalidHost(cause) => DenyReason::InvalidHost(cause),
                     NetDenyCause::CloudMetadataIp => DenyReason::CloudMetadataIpDenied,
                     NetDenyCause::ExplicitDeny => DenyReason::ExplicitDenyRule,
                     NetDenyCause::NotAllowed => {

@@ -200,7 +200,7 @@ impl<H: Eq + Sync + 'static, S: Eq + Copy + Sync + 'static> Slices<H, S> {
             // SAFETY: `at` is a published value of this store (`Store::entry`'s contract), and
             // every value of it is a `Pointee<H, S>` that `intern` wrote whole before publishing.
             let other = unsafe { pointee::<H, S>(at) };
-            other.header.header == header && other.slice == *slice
+            other.header().header == header && other.slice == *slice
         };
         let at = match self.store.entry(hash, same) {
             Entry::Found(at) => at,

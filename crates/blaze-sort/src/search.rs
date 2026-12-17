@@ -152,17 +152,15 @@ where
     for (b, block) in blocks.enumerate() {
         // chunks_exact guarantees four complete vectors. Both search
         // orders below are permutations of their four valid indices.
-        let hits = [
-            Simd::<T, N>::from_slice(block).simd_eq(splat),
-            Simd::<T, N>::from_slice(&block[N..]).simd_eq(splat),
-            Simd::<T, N>::from_slice(&block[2 * N..]).simd_eq(splat),
-            Simd::<T, N>::from_slice(&block[3 * N..]).simd_eq(splat),
-        ];
-        if (hits[0] | hits[1] | hits[2] | hits[3]).any() {
+        let mut vectors = block.chunks_exact(N)
+            .map(|lanes| Simd::<T, N>::from_slice(lanes).simd_eq(splat));
+        let hits = [vectors.next()?, vectors.next()?, vectors.next()?, vectors.next()?];
+        let [first, second, third, fourth] = hits;
+        if (first | second | third | fourth).any() {
             let order: [usize; 4] =
                 if plant::on(Plant::FindSecondVectorFirst) { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
             for k in order {
-                if let Some(lane) = hits[k].first_set() {
+                if let Some(lane) = hits.get(k)?.first_set() {
                     return Some(b * 4 * N + k * N + lane);
                 }
             }

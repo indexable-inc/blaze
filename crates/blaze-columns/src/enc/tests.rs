@@ -363,22 +363,22 @@ fn read_all(bytes: &[u8]) {
     if let Ok(view) = IntView::open(bytes) {
         let mut out = [0u64; BLOCK];
         for b in 0..view.blocks() {
-            view.decode_block(b, &mut out);
+            let _ = view.decode_block(b, &mut out);
         }
         for i in 0..view.len() {
-            core::hint::black_box(view.get(i));
+            let _ = core::hint::black_box(view.get(i));
         }
     }
     if let Ok(view) = StrView::open(bytes) {
         let mut buf = Vec::new();
         for i in 0..view.len() {
             buf.resize(view.need(i), 0);
-            core::hint::black_box(view.get(i, &mut buf).ok());
+            let _ = core::hint::black_box(view.get(i, &mut buf)).is_ok();
         }
     }
     if let Ok(view) = IdView::<4>::open(bytes) {
         for i in 0..view.len() {
-            core::hint::black_box(view.get(i));
+            let _ = core::hint::black_box(view.get(i));
         }
     }
 }

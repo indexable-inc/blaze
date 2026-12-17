@@ -266,10 +266,10 @@ mod tests {
         let held: Vec<_> = (0..64).map(|i| Interned::new(Name(i))).collect();
         std::thread::scope(|scope| {
             for _ in 0..16 {
-                scope.spawn(|| {
+                let _ = scope.spawn(|| {
                     for round in 0..20_000u32 {
                         let found = Interned::new(Name(round % 64));
-                        assert!(found == held[(round % 64) as usize]);
+                        assert!(found == held[usize::try_from(round % 64).unwrap()]);
                         let churned = Interned::new(Name(1000 + round % 7));
                         let again = Interned::new(Name(1000 + round % 7));
                         assert!(churned == again);
@@ -305,12 +305,12 @@ mod tests {
                 .collect();
             workers.into_iter().map(|it| it.join().unwrap()).collect()
         });
-        assert_eq!(<Racing as Internable>::storage().get().len(), VALUES as usize);
+        assert_eq!(<Racing as Internable>::storage().get().len(), usize::try_from(VALUES).unwrap());
         for (worker, handles) in seen.iter().enumerate() {
             for (i, handle) in handles.iter().enumerate() {
-                let n = (i as u64 + worker as u64 * 1_237) % VALUES;
-                assert!(ptr::eq(&**handle, &*Interned::new(Racing(n))));
-                assert_eq!(handle.0, n);
+                let n = (u64::try_from(i).unwrap() + u64::try_from(worker).unwrap() * 1_237) % VALUES;
+                assert!(ptr::eq(handle.ptr, Interned::new(Racing(n)).ptr));
+                assert_eq!(handle.ptr.0, n);
             }
         }
     }
@@ -327,13 +327,13 @@ mod tests {
     #[test]
     fn handles_stay_valid() {
         let early: Vec<_> = (0..256).map(|n| Interned::new(Text(format!("early {n}")))).collect();
-        let addresses: Vec<_> = early.iter().map(|it| ptr::from_ref(&**it)).collect();
+        let addresses: Vec<_> = early.iter().map(|it| ptr::from_ref(it.ptr)).collect();
         for n in 0..200_000 {
-            Interned::new(Text(format!("later {n}")));
+            let _ = Interned::new(Text(format!("later {n}")));
         }
         for (n, (handle, &at)) in early.iter().zip(&addresses).enumerate() {
-            assert_eq!(handle.0, format!("early {n}"));
-            assert!(ptr::eq(&**handle, at));
+            assert_eq!(handle.ptr.0, format!("early {n}"));
+            assert!(ptr::eq(handle.ptr, at));
             assert_eq!(Interned::new(Text(format!("early {n}"))), *handle);
         }
     }
@@ -396,9 +396,9 @@ mod tests {
             let len = rng.index(24);
             let bytes: Vec<u8> = (0..len).map(|_| b"ab\0"[rng.index(3)]).collect();
             let handle = Interned::new(Keyed(bytes.clone()));
-            assert_eq!(handle.0, bytes);
-            let first = *model.entry(bytes).or_insert(&*handle);
-            assert!(ptr::eq(first, &*handle), "one handle a value");
+            assert_eq!(handle.ptr.0, bytes);
+            let first = *model.entry(bytes).or_insert(handle.ptr);
+            assert!(ptr::eq(first, handle.ptr), "one handle a value");
         }
         let mut addresses: Vec<_> = model.values().map(|&at| at.addr()).collect();
         addresses.sort_unstable();
@@ -420,11 +420,11 @@ mod tests {
         let held = Interned::new(Counted(u64::MAX));
         blaze_alloc_count::assert_at_most(0, "an interned hit and a read", || {
             assert!(Interned::new(Counted(u64::MAX)) == held);
-            assert_eq!(held.0, u64::MAX);
+            assert_eq!(held.ptr.0, u64::MAX);
         });
         blaze_alloc_count::assert_at_most(0, "interning new values, tables growing", || {
             for n in 0..100_000 {
-                assert_eq!(Interned::new(Counted(n)).0, n);
+                assert_eq!(Interned::new(Counted(n)).ptr.0, n);
             }
         });
     }
@@ -510,7 +510,7 @@ mod model {
         history.record(value, |&value| {
             let (copy, dropped) = Counted::new(value);
             let interned = Interned::new_in(storage, copy);
-            assert_eq!(interned.value, value, "a handle reads its value whole");
+            assert_eq!(interned.ptr.value, value, "a handle reads its value whole");
             handle = Some(interned);
             !dropped.load(Relaxed)
         });

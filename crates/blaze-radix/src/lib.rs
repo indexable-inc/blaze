@@ -35,6 +35,10 @@
     unsafe,
     reason = "a parallel scatter: jobs write disjoint ranges of one buffer at once (`Parts`), which the `unsafe trait Workers` promises run exactly once each before `run` returns; and a CSR's items set to their length once every place is written"
 )]
+#![expect(
+    unsafe_code,
+    reason = "Workers provide disjoint parallel writes and join before scratch publication"
+)]
 
 // Not yet `#![no_std]`: the scratch of `sort`, `sort_pairs`, `sort_by_key` and the parallel
 // counters are `Vec`s on the global heap (`Vec::new()`, `try_reserve_exact`), the public scratch
@@ -43,6 +47,7 @@
 // Each goes as one port with this crate's thirteen users (wave-1124-sansio, W1 group a's
 // report).
 use core::{ops::Range, panic::AssertUnwindSafe};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::{
     panic::{catch_unwind, resume_unwind},
     sync::OnceLock,
@@ -98,34 +103,137 @@ fn low_word<const N: usize>(bytes: [u8; N]) -> usize {
     usize::from_le_bytes(word)
 }
 
-macro_rules! key {
-    ($($t:ty),*) => {$(
-        impl Key for $t {
-            const BITS: u32 = <$t>::BITS;
-            const ZERO: $t = 0;
-            #[inline(always)]
-            fn and(self, other: $t) -> $t {
-                self & other
-            }
-            #[inline(always)]
-            fn or(self, other: $t) -> $t {
-                self | other
-            }
-            #[inline(always)]
-            fn xor(self, other: $t) -> $t {
-                self ^ other
-            }
-            #[inline(always)]
-            fn digit(self, shift: u32, mask: usize) -> usize {
-                // Only the masked low bits are requested, even for keys wider than usize.
-                let shifted = self.checked_shr(shift).unwrap_or(0);
-                low_word(shifted.to_le_bytes()) & mask
-            }
-        }
-    )*};
+impl Key for u8 {
+    const BITS: u32 = u8::BITS;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32, mask: usize) -> usize {
+        low_word(self.checked_shr(shift).unwrap_or(0).to_le_bytes()) & mask
+    }
 }
 
-key!(u8, u16, u32, u64, u128, usize);
+impl Key for u16 {
+    const BITS: u32 = u16::BITS;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32, mask: usize) -> usize {
+        low_word(self.checked_shr(shift).unwrap_or(0).to_le_bytes()) & mask
+    }
+}
+
+impl Key for u32 {
+    const BITS: u32 = u32::BITS;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32, mask: usize) -> usize {
+        low_word(self.checked_shr(shift).unwrap_or(0).to_le_bytes()) & mask
+    }
+}
+
+impl Key for u64 {
+    const BITS: u32 = u64::BITS;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32, mask: usize) -> usize {
+        low_word(self.checked_shr(shift).unwrap_or(0).to_le_bytes()) & mask
+    }
+}
+
+impl Key for u128 {
+    const BITS: u32 = u128::BITS;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32, mask: usize) -> usize {
+        low_word(self.checked_shr(shift).unwrap_or(0).to_le_bytes()) & mask
+    }
+}
+
+impl Key for usize {
+    const BITS: u32 = usize::BITS;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+    #[inline(always)]
+    fn digit(self, shift: u32, mask: usize) -> usize {
+        low_word(self.checked_shr(shift).unwrap_or(0).to_le_bytes()) & mask
+    }
+}
 
 /// An `i32` as a `u32` of the same order.
 pub const fn signed_32(value: i32) -> u32 {
@@ -202,7 +310,8 @@ static HOOK: OnceLock<Ambient> = OnceLock::new();
 /// [`Radix::SERIAL`]). Goes with its last caller, blaze-graph's pool.rs:982, once the ambient
 /// sorts' callers name their workers.
 pub fn set_ambient(hook: Ambient) {
-    _ = HOOK.set(hook);
+    // Installation is idempotent. Keep the first hook on later calls.
+    let _installed = HOOK.get_or_init(|| hook);
 }
 
 /// Sorts with the given workers, or the calling thread's ([`Radix::AMBIENT`]).
@@ -300,8 +409,7 @@ impl Radix<'_> {
             return Ok(());
         }
         if n <= SMALL && core::mem::size_of::<(K, u32)>() <= 32 {
-            small_cached(items, key);
-            return Ok(());
+            return small_cached(items, key);
         }
         if u32::try_from(n - 1).is_ok() {
             self.cached::<_, _, u32>(items, key)
@@ -320,11 +428,10 @@ impl Radix<'_> {
         let mut pairs = Vec::<(K, I)>::new();
         pairs.try_reserve_exact(items.len()).map_err(RadixError::Reserve)?;
         for (at, item) in items.iter().enumerate() {
-            pairs.push((key(item), I::of(at)));
+            pairs.push((key(item), I::of(at)?));
         }
         self.run(&mut pairs, &|it: &(K, I)| it.0, &mut Vec::new())?;
-        permute(items, &mut pairs);
-        Ok(())
+        permute(items, &mut pairs)
     }
 
     pub fn sort_copy_by_key<T: Copy + Send + Sync, K: Key>(
@@ -356,8 +463,7 @@ impl Radix<'_> {
             return Ok(());
         }
         if n <= SMALL {
-            insertion(items, key);
-            return Ok(());
+            return insertion(items, key);
         }
         // Custom keys can exceed the fixed plan. Stable byte sorts compose
         // least significant first, reusing the same scratch and workers.
@@ -397,7 +503,7 @@ impl Radix<'_> {
                 Some(workers) => go(workers),
                 None => {
                     if let Some(hook) = HOOK.get() {
-                        hook(&mut go);
+                        let _has_pool = hook(&mut go);
                     }
                 }
             }
@@ -411,44 +517,52 @@ impl Radix<'_> {
 
 // Keep the array out of the caller's frame. Only tuples up to 32 bytes use this path.
 #[inline(never)]
-fn small_cached<T, K: Key>(items: &mut [T], mut key: impl FnMut(&T) -> K) {
+fn small_cached<T, K: Key>(
+    items: &mut [T],
+    mut key: impl FnMut(&T) -> K,
+) -> Result<(), RadixError> {
     let mut small = [(K::ZERO, 0u32); SMALL];
     // sort_by_key checks items.len() <= SMALL before selecting this path.
-    let small = &mut small[..items.len()];
+    let small = small.get_mut(..items.len()).ok_or(RadixError::IncompleteCount)?;
     for (at, (slot, item)) in small.iter_mut().zip(items.iter()).enumerate() {
-        *slot = (key(item), u32::of(at));
+        *slot = (key(item), u32::of(at)?);
     }
-    insertion(small, &|it: &(K, u32)| it.0);
-    permute(items, small);
+    insertion(small, &|it: &(K, u32)| it.0)?;
+    permute(items, small)
 }
 
 /// Stable: an item moves left only past greater keys. Each place is found before anything
 /// moves, so a panicking key leaves a permutation.
-fn insertion<E, K: Key>(items: &mut [E], mut key: impl FnMut(&E) -> K) {
+fn insertion<E, K: Key>(
+    items: &mut [E],
+    mut key: impl FnMut(&E) -> K,
+) -> Result<(), RadixError> {
     for at in 1..items.len() {
-        // to only decreases from at < len, with a guard before subtracting.
-        let mine = key(&items[at]);
-        let mut to = at;
-        while to > 0 && key(&items[to - 1]) > mine {
-            to -= 1;
-        }
+        let prefix = items.get_mut(..=at).ok_or(RadixError::IncompleteCount)?;
+        let (last, earlier) = prefix.split_last().ok_or(RadixError::IncompleteCount)?;
+        let mine = key(last);
+        let to = earlier.iter().rposition(|item| key(item) <= mine).map_or(0, |i| i + 1);
         if to < at {
-            items[to..=at].rotate_right(1);
+            prefix.get_mut(to..).ok_or(RadixError::IncompleteScatter)?.rotate_right(1);
         }
     }
+    Ok(())
 }
 
 /// Puts the item at `order[at].1` at `at`, for each `at`, by following each cycle of the
 /// permutation once; `order`'s indices are spent as it goes (each set to its own place).
-fn permute<T, K, I: Count>(items: &mut [T], order: &mut [(K, I)]) {
+fn permute<T, K, I: Count>(
+    items: &mut [T],
+    order: &mut [(K, I)],
+) -> Result<(), RadixError> {
     for start in 0..items.len() {
         let mut at = start;
         loop {
             // Both cached paths enumerate items once. The sort only permutes
             // those indices, and every replacement is another in-range index.
-            let (_, index) = &mut order[at];
+            let (_, index) = order.get_mut(at).ok_or(RadixError::IncompleteScatter)?;
             let from = index.get();
-            *index = I::of(at);
+            *index = I::of(at)?;
             if from == start {
                 break;
             }
@@ -456,6 +570,7 @@ fn permute<T, K, I: Count>(items: &mut [T], order: &mut [(K, I)]) {
             at = from;
         }
     }
+    Ok(())
 }
 
 /// What one read of some keys says: the bits they all have and any has, their first and last,
@@ -513,9 +628,8 @@ impl Plan {
         key.digit(shift, self.mask) & self.mask
     }
 
-    fn shifts(&self) -> &[u32] {
-        // Only plan() grows len, once per slot filled below.
-        &self.shifts[..self.len]
+    fn shifts(&self) -> impl Iterator<Item = &u32> {
+        self.shifts.iter().take(self.len)
     }
 
     fn buckets(&self) -> usize {
@@ -535,15 +649,14 @@ fn plan<K: Key>(diff: K, n: usize, counters: usize) -> Plan {
     let digits = |bits: u32| {
         let mask = (1usize << bits) - 1;
         let mut plan = Plan { shifts: [0; MAX_DIGITS], len: 0, mask };
-        let mut shift = 0;
-        while shift < K::BITS {
-            if diff.digit(shift, mask) != 0 {
-                // run() splits wider keys first. At most 128 bits in groups
-                // of at least eight require no more than MAX_DIGITS slots.
-                plan.shifts[plan.len] = shift;
-                plan.len += 1;
-            }
-            shift = next_shift(shift, bits);
+        // run() splits wider keys first. At most 128 bits in groups
+        // of at least eight require no more than MAX_DIGITS slots.
+        let varying = core::iter::successors(Some(0u32), |&shift| shift.checked_add(bits))
+            .take_while(|&shift| shift < K::BITS)
+            .filter(|&shift| diff.digit(shift, mask) != 0);
+        for (slot, shift) in plan.shifts.iter_mut().zip(varying) {
+            *slot = shift;
+            plan.len += 1;
         }
         plan
     };
@@ -563,19 +676,17 @@ const STACK_COUNTERS: usize = 7 << 11;
 
 /// A pass's counter: `u32` on the stack, `usize` past 2^32 items.
 trait Count: Copy {
-    fn of(n: usize) -> Self;
+    fn of(n: usize) -> Result<Self, RadixError>;
     fn get(self) -> usize;
 }
 
 impl Count for u32 {
     #[inline(always)]
-    fn of(n: usize) -> u32 {
-        // serial bounds every prefix by the checked length. cached and permute
-        // use u32 only when the last index fits.
+    fn of(n: usize) -> Result<u32, RadixError> {
         let Ok(count) = u32::try_from(n) else {
-            panic!("radix count {n} exceeds u32");
+            return Err(RadixError::IncompleteCount);
         };
-        count
+        Ok(count)
     }
     #[inline(always)]
     fn get(self) -> usize {
@@ -585,8 +696,8 @@ impl Count for u32 {
 
 impl Count for usize {
     #[inline(always)]
-    fn of(n: usize) -> usize {
-        n
+    fn of(n: usize) -> Result<usize, RadixError> {
+        Ok(n)
     }
     #[inline(always)]
     fn get(self) -> usize {
@@ -654,8 +765,8 @@ fn passes<E: Copy, K: Key, C: Count>(
         let mine = key(item);
         for (row, &shift) in counts.chunks_exact_mut(buckets).zip(plan.shifts()) {
             // The masked digit is below buckets, the exact row width.
-            let at = &mut row[plan.bucket(mine, shift)];
-            *at = C::of(at.get() + 1);
+            let at = row.get_mut(plan.bucket(mine, shift)).ok_or(RadixError::IncompleteCount)?;
+            *at = C::of(at.get() + 1)?;
         }
     }
     scratch.clear();
@@ -667,32 +778,34 @@ fn passes<E: Copy, K: Key, C: Count>(
         let mut sum = 0;
         for (start, end) in starts.iter_mut().zip(ends.iter_mut()) {
             let count = start.get();
-            *start = C::of(sum);
+            *start = C::of(sum)?;
             sum += count;
-            *end = C::of(sum);
+            *end = C::of(sum)?;
         }
         let scattered = catch_unwind(AssertUnwindSafe(|| {
             for item in src.iter() {
                 let digit = plan.bucket(key(item), shift);
                 // Both rows hold at least buckets entries. Their prefix sums
                 // end at src.len() == dst.len(), even for inconsistent keys.
-                let at = starts[digit].get();
-                if at >= ends[digit].get() {
-                    return false;
+                let start = starts.get_mut(digit).ok_or(RadixError::IncompleteScatter)?;
+                let end = ends.get(digit).ok_or(RadixError::IncompleteScatter)?;
+                let at = start.get();
+                if at >= end.get() {
+                    return Err(RadixError::IncompleteScatter);
                 }
-                dst[at] = *item;
-                starts[digit] = C::of(at + 1);
+                *dst.get_mut(at).ok_or(RadixError::IncompleteScatter)? = *item;
+                *start = C::of(at + 1)?;
             }
-            true
+            Ok(())
         }));
-        if !matches!(scattered, Ok(true)) {
+        if !matches!(scattered, Ok(Ok(()))) {
             if pass % 2 == 1 {
                 dst.copy_from_slice(src);
             }
-            if let Err(panic) = scattered {
-                resume_unwind(panic);
-            }
-            return Err(RadixError::IncompleteScatter);
+            return match scattered {
+                Err(panic) => resume_unwind(panic),
+                Ok(result) => result,
+            };
         }
         core::mem::swap(&mut src, &mut dst);
     }
@@ -717,22 +830,28 @@ impl<T: Copy> Parts<T> {
         Parts { len: of.len(), at: of.as_mut_ptr() }
     }
 
-    fn part(&self, range: Range<usize>) -> *mut [T] {
-        assert!(range.start <= range.end && range.end <= self.len);
+    fn part(&self, range: Range<usize>) -> Option<*mut [T]> {
+        if range.end > self.len {
+            return None;
+        }
+        let len = range.end.checked_sub(range.start)?;
         let start = self.at.wrapping_add(range.start);
-        core::ptr::slice_from_raw_parts_mut(start, range.end - range.start)
+        Some(core::ptr::slice_from_raw_parts_mut(start, len))
     }
 
     /// # Safety
     ///
     /// The original buffer must still be live and exclusively writable through
     /// this pointer at index `at`, with no concurrent access to that element.
-    unsafe fn write(&self, at: usize, value: T) {
-        assert!(at < self.len);
+    unsafe fn write(&self, at: usize, value: T) -> bool {
+        if at >= self.len {
+            return false;
+        }
         let slot = self.at.wrapping_add(at);
         // SAFETY: the checked index selects a live, aligned slot (also for ZSTs)
         // exclusively owned by this job per the caller. Copy values need no drop.
-        unsafe { slot.write(value) }
+        unsafe { slot.write(value) };
+        true
     }
 }
 
@@ -755,14 +874,15 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     let chunk = n / jobs + usize::from(n % jobs != 0);
     let range = move |job: usize| chunk_range(n, chunk, job);
 
-    let mut surveys = Vec::new();
+    let mut surveys: Vec<OnceLock<Survey<K>>> = Vec::new();
     surveys.try_reserve_exact(jobs).map_err(RadixError::Reserve)?;
-    surveys.resize_with(jobs, OnceLock::new);
+    surveys.resize_with(jobs, || OnceLock::<Survey<K>>::new());
     // Workers guarantees job < jobs, and chunk_range clamps both ends to n.
     workers.run(jobs, &|job| {
-        if let Some(it) = survey(&items[range(job)], key) {
-            // Workers::run invokes each job at most once.
-            surveys[job].get_or_init(|| it);
+        if let (Some(chunk), Some(slot)) = (items.get(range(job)), surveys.get(job)) {
+            if let Some(it) = survey(chunk, key) {
+                let _survey = slot.get_or_init(|| it);
+            }
         }
     });
     // Each chunk is nonempty: rounding up costs fewer than MAX_JOBS
@@ -770,7 +890,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     if surveys.iter().any(|it| it.get().is_none()) {
         return Err(RadixError::IncompleteSurvey);
     }
-    let Some(all) = surveys.into_iter().map(OnceLock::into_inner).fold(None, merge) else {
+    let Some(all) = surveys.into_iter().map(|slot| slot.get().copied()).fold(None, merge) else {
         return Err(RadixError::IncompleteSurvey);
     };
     if all.sorted {
@@ -785,7 +905,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     let mut ends = counters(jobs * buckets)?;
     scratch.clear();
     scratch.try_reserve_exact(n).map_err(RadixError::Reserve)?;
-    for (pass, &shift) in plan.shifts().iter().enumerate() {
+    for (pass, &shift) in plan.shifts().enumerate() {
         let (src, to) = if pass % 2 == 0 {
             (&*items, scratch.as_mut_ptr())
         } else {
@@ -795,13 +915,20 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
         {
             let counts = Parts::new(&mut starts);
             workers.run(jobs, &|job| {
+                let Some(row) = counts.part(job * buckets..(job + 1) * buckets) else {
+                    return;
+                };
                 // SAFETY: row `job` of `starts` is this job's alone and initialized, and
                 // `starts` outlives the run.
-                let row = unsafe { &mut *counts.part(job * buckets..(job + 1) * buckets) };
+                let row = unsafe { &mut *row };
                 row.fill(0);
-                // chunk_range clamps to src.len(), bucket masks to row.len() - 1.
-                for item in &src[range(job)] {
-                    row[plan.bucket(key(item), shift)] += 1;
+                // An early return leaves the joined count short of n.
+                let Some(chunk) = src.get(range(job)) else { return };
+                for item in chunk {
+                    let Some(count) = row.get_mut(plan.bucket(key(item), shift)) else {
+                        return;
+                    };
+                    *count += 1;
                 }
             });
         }
@@ -828,24 +955,28 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                 let rows = Parts::new(&mut starts);
                 workers.run(jobs, &|job| {
                     let row = job * buckets..(job + 1) * buckets;
+                    let Some(starts) = rows.part(row.clone()) else { return };
+                    let Some(ends) = ends.get(row) else { return };
+                    let Some(chunk) = src.get(range(job)) else { return };
                     // SAFETY: the prefix sum initialized this row. Each job owns
                     // its row exclusively until the pool joins, before starts is reused.
-                    let starts = unsafe { &mut *rows.part(row.clone()) };
-                    // job < jobs bounds the row in both columns. chunk_range
-                    // bounds the input and the mask bounds both digit lookups.
-                    let ends = &ends[row];
-                    for item in &src[range(job)] {
+                    let starts = unsafe { &mut *starts };
+                    for item in chunk {
                         let digit = plan.bucket(key(item), shift);
-                        let at = starts[digit];
-                        if at >= ends[digit] {
+                        let Some(start) = starts.get_mut(digit) else { return };
+                        let Some(&end) = ends.get(digit) else { return };
+                        let at = *start;
+                        if at >= end {
                             return;
                         }
-                        starts[digit] = at + 1;
                         // SAFETY: `at` is in `starts[digit]..ends[digit]` as the prefix sum set
                         // them, a range of this job's alone (the sums give each job and bucket its
                         // own) within `0..n`, the length of `to`'s buffer, which outlives the run
                         // and which nothing reads this pass.
-                        unsafe { to.write(at, *item) };
+                        if !unsafe { to.write(at, *item) } {
+                            return;
+                        }
+                        *start = at + 1;
                     }
                 });
             }
@@ -871,12 +1002,18 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     }
     if plan.len % 2 == 1 {
         let (out, src) = (Parts::new(items), scratch.as_slice());
+        // Workers::run joins every job before the flag is read.
+        let invalid = AtomicBool::new(false);
         let copied = catch_unwind(AssertUnwindSafe(|| {
             workers.run(jobs, &|job| {
                 let range = range(job);
+                let (Some(dst), Some(chunk)) = (out.part(range.clone()), src.get(range)) else {
+                    invalid.store(true, Ordering::Relaxed);
+                    return;
+                };
                 // SAFETY: these chunks partition initialized `items`. Each job
                 // gets its own chunk once, with no other access until join.
-                unsafe { &mut *out.part(range.clone()) }.copy_from_slice(&src[range]);
+                unsafe { &mut *dst }.copy_from_slice(chunk);
             });
         }));
         if let Err(panic) = copied {
@@ -884,6 +1021,10 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             // stopped, so restore the complete permutation before unwinding.
             items.copy_from_slice(src);
             resume_unwind(panic);
+        }
+        if invalid.load(Ordering::Relaxed) {
+            items.copy_from_slice(src);
+            return Err(RadixError::IncompleteScatter);
         }
     }
     Ok(())

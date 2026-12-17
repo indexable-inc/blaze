@@ -14,6 +14,9 @@
 //! - [`os_profile`]: Tier-2 native C FFI OS confinement synthesizers (macOS Seatbelt SBPL text &
 //!   Linux Landlock ABI v4 path/port rule plan).
 //! - [`plant`]: typed planted-bug seam (`CapPlant`) for `blaze-sim` oracle controls.
+//!
+//! Public records use `#[blaze::no_auto]` with explicit derives to expose the same traits
+//! under Rust 2024 and Blaze, including the absence of automatic debug output for policy data.
 
 #![no_std]
 #![forbid(unsafe_code)]

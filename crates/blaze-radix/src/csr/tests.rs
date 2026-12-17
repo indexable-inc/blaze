@@ -1,3 +1,5 @@
+#![expect(unsafe_code, reason = "Scratch forwards allocations and deallocations to System")]
+
 use std::{
     alloc::Global,
     cell::Cell,
@@ -31,15 +33,15 @@ where
 fn reference(rows: usize, pairs: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
     let mut at = vec![0u32; rows + 1];
     for (row, _) in pairs {
-        at[*row as usize + 1] += 1;
+        at[usize::try_from(*row).expect("valid test row") + 1] += 1;
     }
     for row in 0..rows {
         at[row + 1] += at[row];
     }
     let mut items = vec![0; pairs.len()];
     for (row, item) in pairs {
-        let slot = &mut at[*row as usize];
-        items[*slot as usize] = *item;
+        let slot = &mut at[usize::try_from(*row).expect("valid test row")];
+        items[usize::try_from(*slot).expect("valid test slot")] = *item;
         *slot += 1;
     }
     for row in (1..=rows).rev() {
@@ -52,8 +54,9 @@ fn reference(rows: usize, pairs: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
 /// Rows and pairs with every row below them, some rows empty and some with many pairs.
 fn rows_and_pairs(tape: &Tape) -> (usize, Vec<(u32, u32)>) {
     let rows: usize = tape.int_in(1..=79, "rows");
+    let last = u32::try_from(rows - 1).expect("at most 79 rows");
     let pairs = tape.vec(0..=399, "pairs", |tape| {
-        (tape.int_in(0..=rows as u32 - 1, "row"), tape.int::<u32>("item"))
+        (tape.int_in(0..=last, "row"), tape.int::<u32>("item"))
     });
     (rows, pairs)
 }
@@ -69,7 +72,7 @@ fn build_is_the_reference_counting_sort() {
         assert_eq!(csr.rows(), rows);
         for row in 0..rows {
             let want: Vec<u32> =
-                pairs.iter().filter(|it| it.0 as usize == row).map(|it| it.1).collect();
+                pairs.iter().filter(|it| usize::try_from(it.0) == Ok(row)).map(|it| it.1).collect();
             assert_eq!(csr.row(row), &want[..]);
             assert_eq!(csr.get(row), Some(&want[..]));
         }
@@ -93,7 +96,8 @@ fn a_rebuild_is_a_build() {
 fn a_graph_is_its_edges_sorted() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let (nodes, pairs) = rows_and_pairs(tape);
-        let edges: Vec<(u32, u32)> = pairs.iter().map(|&(s, t)| (s, t % nodes as u32)).collect();
+        let bound = u32::try_from(nodes).expect("at most 79 nodes");
+        let edges: Vec<(u32, u32)> = pairs.iter().map(|&(s, t)| (s, t % bound)).collect();
         let graph = graph(nodes, edges.iter().copied());
         let mut sorted = edges.clone();
         sorted.sort_unstable();
@@ -119,7 +123,7 @@ fn no_rows_and_no_pairs() {
     assert_eq!((empty.rows(), empty.starts()), (0, &[0][..]));
     let blank = build::<u8, _>(3, std::iter::empty());
     assert_eq!(blank.starts(), &[0, 0, 0, 0]);
-    assert_eq!(blank.row(2), &[] as &[u8]);
+    assert!(blank.row(2).is_empty());
     let (starts, items) = blank.into_parts();
     let restored = Csr::from_parts(starts, items).expect("valid empty rows");
     assert_eq!(restored.rows(), 3);
@@ -131,8 +135,7 @@ fn no_rows_and_no_pairs() {
 #[test]
 fn items_that_are_not_copy_are_placed_once() {
     let words = ["b", "a", "c", "d"];
-    let csr =
-        build(2, words.iter().enumerate().map(|(at, it)| ((at % 2) as u32, it.to_string())));
+    let csr = build(2, (0u32..).zip(words).map(|(at, it)| (at % 2, it.to_string())));
     assert_eq!(csr.row(0), ["b", "c"]);
     assert_eq!(csr.row(1), ["a", "d"]);
 }
@@ -241,7 +244,7 @@ fn rejects_overflowing_boundary_count_before_allocating() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn a_full_u32_graph_still_visits_targets() {
-    assert_eq!(targets(u32::MAX as usize + 1).next(), Some(0));
+    assert_eq!(targets(usize::try_from(u32::MAX).expect("64-bit usize") + 1).next(), Some(0));
 }
 
 #[test]
@@ -268,7 +271,7 @@ fn dedup_keeps_each_rows_first_of_a_run() {
     let mut csr = build(3, [(0, 1u32), (0, 1), (0, 2), (2, 2), (2, 2), (0, 1)]);
     csr.dedup_rows();
     assert_eq!(csr.row(0), [1, 2, 1]);
-    assert_eq!(csr.row(1), [] as [u32; 0]);
+    assert!(csr.row(1).is_empty());
     assert_eq!(csr.row(2), [2]);
     assert_eq!(csr.len(), 4);
 }

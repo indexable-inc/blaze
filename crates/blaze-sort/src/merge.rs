@@ -26,7 +26,11 @@ pub(crate) fn insertion<T>(v: &mut [T], is_less: &mut impl FnMut(&T, &T) -> bool
     // j starts below len and decreases only when positive, keeping both neighbors in range.
     for i in 1..v.len() {
         let mut j = i;
-        while j > 0 && is_less(&v[j], &v[j - 1]) {
+        while j > 0 {
+            let Some([left, right]) = v.get(j - 1..=j) else { break };
+            if !is_less(right, left) {
+                break;
+            }
             v.swap(j, j - 1);
             j -= 1;
         }
@@ -55,21 +59,16 @@ pub(crate) fn sort<T>(
         }
         let mut width = RUN;
         while width < n {
-            let mut start = 0;
-            // width is positive and start <= n. The guard gives 0 < mid < n,
-            // and the clamped end keeps both complete and short final runs inside v.
-            while width < n - start {
-                let mid = start + width;
-                let end = (mid + width).min(n);
-                if is_less(&v[mid], &v[mid - 1]) {
-                    // SAFETY: `scratch` holds `n / 2` values, at least the shorter run's length
-                    // (`min(width, end - mid) <= (end - start) / 2 <= n / 2`), and is apart from
-                    // `v`. Both runs are nonempty and the ZST path returned above.
-                    unsafe { merge(&mut v[start..end], width, scratch.as_mut_ptr(), is_less) };
+            let span = width.saturating_mul(2);
+            for runs in v.chunks_mut(span) {
+                let Some([left, right]) = runs.get(width - 1..=width) else { break };
+                if is_less(right, left) {
+                    // SAFETY: both runs are nonempty and disjoint from scratch.
+                    // The shorter run is at most half of runs.len(), hence at most n / 2.
+                    unsafe { merge(runs, width, scratch.as_mut_ptr(), is_less) };
                 }
-                start = end;
             }
-            width = width.saturating_mul(2);
+            width = span;
         }
         Ok(())
     })

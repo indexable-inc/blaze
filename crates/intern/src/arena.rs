@@ -38,7 +38,7 @@
 use core::{alloc::Layout, ptr::NonNull};
 use std::sync::OnceLock;
 
-use self::lock::{InsertLock, Locked};
+use self::lock::InsertLock;
 use crate::{
     space::{self, GROUP, Group, Published},
     swiss::{self, Ctrl},
@@ -205,7 +205,7 @@ pub(crate) enum Entry<'a> {
 
 pub(crate) struct Vacant<'a> {
     table: &'a Published<Table>,
-    state: Locked<'a>,
+    state: crate::sync::LockGuard<'a, State>,
     hash: u64,
 }
 
@@ -347,8 +347,6 @@ impl Vacant<'_> {
 }
 
 mod lock {
-    use core::ops::{Deref, DerefMut};
-
     use super::State;
     use crate::sync::{Lock, LockGuard};
 
@@ -362,34 +360,18 @@ mod lock {
     #[repr(align(128))]
     pub(super) struct InsertLock(Lock<State>);
 
-    pub(super) struct Locked<'a>(LockGuard<'a, State>);
-
     impl InsertLock {
         pub(super) fn new(state: State) -> InsertLock {
             InsertLock(Lock::new("intern.arena.insert", state))
         }
 
-        pub(super) fn lock(&self) -> Locked<'_> {
-            Locked(self.0.lock())
+        pub(super) fn lock(&self) -> LockGuard<'_, State> {
+            self.0.lock()
         }
 
         #[cfg(all(test, not(blaze_check)))]
         pub(super) fn is_unlocked(&self) -> bool {
             self.0.try_lock().is_some()
-        }
-    }
-
-    impl Deref for Locked<'_> {
-        type Target = State;
-
-        fn deref(&self) -> &State {
-            &self.0
-        }
-    }
-
-    impl DerefMut for Locked<'_> {
-        fn deref_mut(&mut self) -> &mut State {
-            &mut self.0
         }
     }
 }
@@ -602,7 +584,8 @@ mod model {
             assert_eq!(all.len(), 9, "nine values, nine addresses");
             assert_eq!(store.len(), 9);
             for (value, &at) in before.iter().enumerate() {
-                assert_eq!(find(&store, value as u64), Some(at), "kept across the growth");
+                let value = u64::try_from(value).unwrap();
+                assert_eq!(find(&store, value), Some(at), "kept across the growth");
             }
         });
     }
@@ -670,8 +653,8 @@ mod tests {
             let Entry::Vacant(vacant) = store.entry(7, |_| false) else {
                 panic!("expected a miss");
             };
-            let oversized = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
-            vacant.insert(oversized, move |_| drop(value));
+            let oversized = Layout::from_size_align(usize::try_from(isize::MAX).unwrap(), 1).unwrap();
+            let _ = vacant.insert(oversized, move |_| drop(value));
         }));
         assert!(result.is_err());
         assert!(unlocked.get());
@@ -723,8 +706,9 @@ mod tests {
         let first: Vec<_> = (0..5_000).map(|n| intern(&store, 7, n)).collect();
         assert_eq!(store.len(), 5_000);
         for (n, &at) in first.iter().enumerate() {
-            assert_eq!(intern(&store, 7, n as u64), at);
-            assert_eq!(read(at), n as u64);
+            let n = u64::try_from(n).unwrap();
+            assert_eq!(intern(&store, 7, n), at);
+            assert_eq!(read(at), n);
         }
         assert_eq!(store.len(), 5_000);
     }

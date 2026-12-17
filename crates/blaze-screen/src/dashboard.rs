@@ -601,7 +601,7 @@ fn write_spark_levels(
         } else {
             // Map `1..=max_val` monotonically across `1..=last` so non-zero buckets stay
             // visually distinct from idle zero buckets.
-            let span = u64::try_from(last - 1).map_err(|_| fmt::Error)?;
+            let Ok(span) = u64::try_from(last - 1) else { return Err(fmt::Error) };
             let scaled = u64::from(v).saturating_mul(span) / u64::from(max_val);
             let idx = 1usize.saturating_add(usize::try_from(scaled).unwrap_or(0)).min(last);
             *levels.get(idx).unwrap_or(&zero_ch)

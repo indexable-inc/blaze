@@ -9,6 +9,11 @@
 //! Cost: two reads of each pair, one write of each item and two of each row's counter; it is
 //! the radix sort's single pass with the digit as wide as the rows.
 
+#![expect(
+    unsafe_code,
+    reason = "CSR publishes only fully initialized rows and drops only completed prefixes on error"
+)]
+
 use core::{alloc::Allocator, fmt};
 
 use super::Count;
@@ -167,13 +172,15 @@ impl<T, A: Allocator> Csr<T, A> {
     where
         T: PartialEq,
     {
-        let rows = self.rows();
         let mut compact = Compact { csr: self, read: 0, write: 0, next: 0 };
-        for row in 0..rows {
-            compact.next = row + 1;
-            // rows() excludes the final boundary, so both row and next exist.
-            let end = compact.csr.starts[compact.next];
-            compact.csr.starts[row] = compact.write;
+        let Some((mut start_offset, rest)) = compact.csr.starts.split_first_mut() else {
+            return;
+        };
+        for boundary in rest {
+            compact.next += 1;
+            let end = *boundary;
+            *start_offset = compact.write;
+            start_offset = boundary;
             let start = compact.read;
             let items = &mut compact.csr.items;
             while compact.read < end {
@@ -181,7 +188,7 @@ impl<T, A: Allocator> Csr<T, A> {
                 // of this row there is always a retained predecessor.
                 let read = compact.read.get();
                 let write = compact.write.get();
-                if compact.read == start || items[read] != items[write - 1] {
+                if compact.read == start || items.get(read) != items.get(write - 1) {
                     items.swap(write, read);
                     compact.write += 1;
                 }
@@ -296,12 +303,16 @@ where
     cursors.resize(rows, 0);
     let mut total = 0u32;
     for (row, _) in pairs.clone() {
-        let at = usize::try_from(row).map_err(|_| CsrError::InvalidRow { row, rows })?;
+        let Ok(at) = usize::try_from(row) else {
+            return Err(CsrError::InvalidRow { row, rows });
+        };
         let count = cursors.get_mut(at).ok_or(CsrError::InvalidRow { row, rows })?;
         total = total.checked_add(1).ok_or(CsrError::ItemCountOverflow)?;
         *count += 1;
     }
-    let total = usize::try_from(total).map_err(|_| CsrError::ItemCountOverflow)?;
+    let Ok(total) = usize::try_from(total) else {
+        return Err(CsrError::ItemCountOverflow);
+    };
     items.try_reserve_exact(total.saturating_sub(items.len())).map_err(CsrError::Reserve)?;
     starts.clear();
     items.clear();
@@ -316,15 +327,18 @@ where
     let room = pending.items.spare_capacity_mut();
     let mut placed = 0usize;
     for (row, item) in pairs {
-        let row = usize::try_from(row).map_err(|_| CsrError::ChangedRows)?;
+        let Ok(row) = usize::try_from(row) else {
+            return Err(CsrError::ChangedRows);
+        };
         let cursor = pending.cursors.get_mut(row).ok_or(CsrError::ChangedRows)?;
         let at = *cursor;
         // The cursor lookup proves row < rows and starts has rows + 1 entries.
-        if at >= pending.starts[row + 1] {
+        let end = pending.starts.get(row + 1).ok_or(CsrError::ChangedRows)?;
+        if at >= *end {
             return Err(CsrError::ChangedRows);
         }
         let slot = room.get_mut(at.get()).ok_or(CsrError::ChangedRows)?;
-        slot.write(item);
+        let _initialized = slot.write(item);
         *cursor = at + 1;
         placed += 1;
     }
@@ -335,7 +349,8 @@ where
     // moved up from its row's start, so the writes were at distinct places of `0..total`;
     // `placed == total` of them means every place holds an initialised item.
     unsafe { pending.items.set_len(total) };
-    core::mem::forget(pending);
+    // Ownership passed to the vector. Only a failed walk drops row prefixes.
+    let _published = core::mem::ManuallyDrop::new(pending);
     Ok(())
 }
 
@@ -353,7 +368,7 @@ impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
             // Drain before dropping values so even a panicking destructor leaves no rows.
             for (start, &end) in self.starts.drain(..).zip(self.cursors.iter()) {
                 // Only successful writes advance end, so start <= end <= room.len().
-                for slot in &mut room[start.get()..end.get()] {
+                for slot in room.iter_mut().skip(start.get()).take((end - start).get()) {
                     // SAFETY: each cursor advances only after a write. Row ranges are disjoint
                     // and the vector's length is still zero, so this is the only drop.
                     unsafe { slot.assume_init_drop() };

@@ -1,3 +1,5 @@
+#![expect(unsafe_code, reason = "Test pools implement the Workers join and exclusivity contract")]
+
 use std::{
     mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -55,18 +57,20 @@ unsafe impl Workers for Threads {
 /// The shapes of input a sort meets: random, few distinct keys (where stability shows), only
 /// some high bits set (skipped low digits), constant, in order, reversed, nearly in order.
 fn keys(rng: &mut Rng, n: usize, shape: u64) -> Vec<u64> {
+    let limit = u64::try_from(n).expect("test length fits u64");
     let mut keys: Vec<u64> = match shape {
         0 => (0..n).map(|_| rng.next_u64()).collect(),
         1 => (0..n).map(|_| rng.below(7)).collect(),
         2 => (0..n).map(|_| rng.below(1 << 12) << 40).collect(),
         3 => vec![rng.next_u64(); n],
-        4 => (0..n as u64).map(|it| it * 3).collect(),
-        5 => (0..n as u64).rev().collect(),
+        4 => (0..limit).map(|it| it * 3).collect(),
+        5 => (0..limit).rev().collect(),
         6 => (0..n).map(|_| rng.below(1 << 20) | (rng.below(4) << 62)).collect(),
         _ => {
-            let mut it: Vec<u64> = (0..n as u64).collect();
+            let mut it: Vec<u64> = (0..limit).collect();
             for _ in 0..(n / 50 + 1).min(n) {
-                let (a, b) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+                let a = usize::try_from(rng.below(limit)).expect("index below n");
+                let b = usize::try_from(rng.below(limit)).expect("index below n");
                 it.swap(a, b);
             }
             it
@@ -85,7 +89,10 @@ fn sizes() -> Vec<usize> {
 }
 
 fn pairs_of(keys: &[u64]) -> Vec<(u64, u32)> {
-    keys.iter().enumerate().map(|(at, &key)| (key, at as u32)).collect()
+    keys.iter()
+        .enumerate()
+        .map(|(at, &key)| (key, u32::try_from(at).expect("test index fits u32")))
+        .collect()
 }
 
 fn stable(pairs: &[(u64, u32)]) -> Vec<(u64, u32)> {
@@ -179,7 +186,12 @@ fn copy_by_key_sorts_by_a_packed_tuple() {
     let mut rng = Rng::new(4);
     for n in [3, 100, 5000] {
         let items: Vec<(u32, i32, u16)> = (0..n)
-            .map(|_| (rng.below(5) as u32, rng.next_u64() as i32 % 9, rng.next_u64() as u16))
+            .map(|_| {
+                let group = u32::try_from(rng.below(5)).expect("group below five");
+                let [a, b, c, d, ..] = rng.next_u64().to_le_bytes();
+                let [e, f, ..] = rng.next_u64().to_le_bytes();
+                (group, i32::from_le_bytes([a, b, c, d]) % 9, u16::from_le_bytes([e, f]))
+            })
             .collect();
         let mut want = items.clone();
         want.sort_by_key(|it| (it.0, it.1));
@@ -196,9 +208,9 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
         for shape in [0, 1, 2, 5, 6, 7] {
             let pairs = pairs_of(&keys(&mut rng, n, shape));
             let want = stable(&pairs);
-            for workers in
-                [&Pretend(2) as &dyn Workers, &Pretend(7), &Pretend(64), &Threads(3), &Threads(8)]
-            {
+            let pools: [&dyn Workers; 5] =
+                [&Pretend(2), &Pretend(7), &Pretend(64), &Threads(3), &Threads(8)];
+            for workers in pools {
                 let mut got = pairs.clone();
                 on(workers).sort_pairs(&mut got).expect("radix sort");
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
@@ -245,10 +257,10 @@ fn a_key_with_seventeen_varying_bytes_orders_the_high_byte_last() {
         }
         fn digit(self, shift: u32, mask: usize) -> usize {
             if shift >= 128 {
-                return (self.0 as usize >> (shift - 128)) & mask;
+                return (usize::from(self.0) >> (shift - 128)) & mask;
             }
-            let low = (self.1 >> shift) as usize;
-            let high = (self.0 as usize).checked_shl(128 - shift).unwrap_or(0);
+            let low = low_word((self.1 >> shift).to_le_bytes());
+            let high = usize::from(self.0).checked_shl(128 - shift).unwrap_or(0);
             (low | high) & mask
         }
     }
@@ -372,7 +384,7 @@ fn a_large_sort_runs_on_the_ambient_workers() {
 
 #[test]
 fn digits_every_key_shares_are_skipped() {
-    let shifts = |plan: Plan| plan.shifts().to_vec();
+    let shifts = |plan: Plan| plan.shifts().copied().collect::<Vec<_>>();
     let all = usize::MAX;
     assert_eq!(shifts(plan(0u64, 1000, all)), Vec::<u32>::new());
     assert_eq!(shifts(plan(0xFFu64 << 40, 1000, all)), [40]);
@@ -406,8 +418,8 @@ fn sorting_in_a_given_scratch_is_the_same_sort() {
             assert_eq!(got, want, "n {n}, shape {shape}");
         }
     }
-    let wide: Vec<(u128, u32)> = (0..WIDE as u32 + 7)
-        .map(|at| (((rng.next_u64() as u128) << 64) | rng.next_u64() as u128, at))
+    let wide: Vec<(u128, u32)> = (0..u32::try_from(WIDE).expect("test width fits u32") + 7)
+        .map(|at| (pack_64(rng.next_u64(), rng.next_u64()), at))
         .collect();
     let mut want = wide.clone();
     want.sort_by_key(|it| it.0);
@@ -427,7 +439,8 @@ fn a_reused_scratch_sorts_the_same_on_workers() {
         for shape in [0, 1, 6] {
             let pairs = pairs_of(&keys(&mut rng, n, shape));
             let want = stable(&pairs);
-            for workers in [&Serial as &dyn Workers, &Pretend(5), &Threads(4)] {
+            let pools: [&dyn Workers; 3] = [&Serial, &Pretend(5), &Threads(4)];
+            for workers in pools {
                 let mut got = pairs.clone();
                 on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch).expect("radix sort");
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
@@ -459,20 +472,21 @@ fn a_sort_in_a_scratch_with_room_allocates_nothing() {
 fn order_helpers_keep_order() {
     let mut rng = Rng::new(7);
     for _ in 0..10_000 {
-        let (a, b) = (rng.next_u64() as i64, rng.next_u64() as i64);
+        let (x, y) = (rng.next_u64(), rng.next_u64());
+        let (a, b) = (i64::from_ne_bytes(x.to_ne_bytes()), i64::from_ne_bytes(y.to_ne_bytes()));
         assert_eq!(a.cmp(&b), signed_64(a).cmp(&signed_64(b)));
-        let (c, d) = (a as i32, b as i32);
+        let low = |value: u64| {
+            let [a, b, c, d, ..] = value.to_le_bytes();
+            i32::from_le_bytes([a, b, c, d])
+        };
+        let (c, d) = (low(x), low(y));
         assert_eq!(c.cmp(&d), signed_32(c).cmp(&signed_32(d)));
-        let (e, f) = (rng.below(3) as u32, rng.below(3) as u32);
-        assert_eq!(
-            (e, c as u32).cmp(&(f, d as u32)),
-            pack_32(e, c as u32).cmp(&pack_32(f, d as u32))
-        );
+        let (c, d) = (u32::from_ne_bytes(c.to_ne_bytes()), u32::from_ne_bytes(d.to_ne_bytes()));
+        let e = u32::try_from(rng.below(3)).expect("group below three");
+        let f = u32::try_from(rng.below(3)).expect("group below three");
+        assert_eq!((e, c).cmp(&(f, d)), pack_32(e, c).cmp(&pack_32(f, d)));
         let (g, h) = (rng.below(3), rng.below(3));
-        assert_eq!(
-            (g, a as u64).cmp(&(h, b as u64)),
-            pack_64(g, a as u64).cmp(&pack_64(h, b as u64))
-        );
+        assert_eq!((g, x).cmp(&(h, y)), pack_64(g, x).cmp(&pack_64(h, y)));
     }
     for edge in [i64::MIN, -1, 0, 1, i64::MAX] {
         assert!(signed_64(edge) <= signed_64(i64::MAX) && signed_64(edge) >= signed_64(i64::MIN));
@@ -483,10 +497,10 @@ fn order_helpers_keep_order() {
 /// must remain a permutation.
 #[test]
 fn a_key_that_changes_between_reads_preserves_the_permutation() {
-    for (n, workers) in
-        [(5000, &Serial as &dyn Workers), (PARALLEL + 1, &Serial), (PARALLEL + 1, &Pretend(4))]
-    {
-        let items: Vec<u64> = (0..n as u64).rev().collect();
+    let cases: [(usize, &dyn Workers); 3] =
+        [(5000, &Serial), (PARALLEL + 1, &Serial), (PARALLEL + 1, &Pretend(4))];
+    for (n, workers) in cases {
+        let items: Vec<u64> = (0..u64::try_from(n).expect("test length fits u64")).rev().collect();
         let calls = AtomicU64::new(0);
         let mut got = items.clone();
         let result = on(workers).sort_copy_by_key(&mut got, |it| {

@@ -1,5 +1,10 @@
 {
   "crate": "blaze-sort",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/key.rs exports radix_key! via macro_rules!. The separate example target crates/blaze-sort/examples/cost.rs:80 uses it for Short and is outside the allowed edits. The Wide test also exercises it. No other crate calls it.",
+    "The no_std library imports std under cfg(test). src/plant.rs uses std::thread_local! for isolated planted bugs. src/tests.rs uses catch_unwind and AssertUnwindSafe for panic safety, std::alloc::System for allocation accounting, and Vec, vec!, String, ToString and format! for oracle inputs and diagnostics."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -118,6 +123,7 @@
     "H278 source review, 9 files. Allocator, hash, byte search, RNG and simulation APIs match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed key widths, SIMD lanes, deterministic ordering and scratch bounds.",
     "H368 source review. Replaced both SIMD lane macros with functions and migrated six scratch buffers to cap::BrandedVec.",
-    "H407 source audit. Scratch uses cap::BrandedVec under LinearGuard and allocation errors already propagate through the public _in APIs. The internal MSD depth assertion covers at most eight u64 digits or sixteen u128 digits, bounded by varying. No stored blaze-own allocator containers or public signature changes. blaze-std re-exports the sort and search APIs."
+    "H407 source audit. Scratch uses cap::BrandedVec under LinearGuard and allocation errors already propagate through the public _in APIs. The internal MSD depth assertion covers at most eight u64 digits or sixteen u128 digits, bounded by varying. No stored blaze-own allocator containers or public signature changes. blaze-std re-exports the sort and search APIs.",
+    "H428 source audit removed seven internal macros, production bracket indexing and numeric casts in test data. Explicit RadixKey implementations retain signed offsets, total float ordering and wide tuple comparisons. Wide dedup compares by reference and moves displaced keys within the slice. Added an unsafe_code expectation alongside blaze::trust. Public signatures used by blaze-engine and re-exported by blaze-std are unchanged. No builds or tests run."
   ]
 }
