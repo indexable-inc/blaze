@@ -314,10 +314,10 @@ impl<'a> StagedDiff<'a> {
     }
 
     /// Collect all tree OIDs needed by currently queued directories.
-    pub fn needed_trees(&self, out: &mut Vec<Oid>) using alloc: Alloc<'_> {
+    pub fn needed_trees(&self, out: &mut Vec<Oid>) -> Result<(), GitError> using alloc: Alloc<'_> {
         out.clear();
         let mut seen = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
-        self.append_missing_trees(out, &mut seen.0, |_| false);
+        self.append_missing_trees(out, &mut seen.0, |_| false)
     }
 
     /// Preserve queue order across repeated subtrees, sharing the request set with
@@ -327,15 +327,19 @@ impl<'a> StagedDiff<'a> {
         out: &mut Vec<Oid>,
         seen: &mut Set<Oid, BuildKeyHasher>,
         cached: impl Fn(&Oid) -> bool,
-    ) using alloc: Alloc<'_> {
+    ) -> Result<(), GitError> using alloc: Alloc<'_> {
         if self.is_done() {
-            return;
+            return Ok(());
         }
         for item in self.queue.0.iter() {
-            if !cached(&item.tree_oid) && seen.insert(item.tree_oid) {
+            if !cached(&item.tree_oid) && !seen.contains(&item.tree_oid) {
+                let file = GitFile::TreeObject(item.tree_oid);
+                out.try_reserve(1).map_err(|why| GitError::allocation(file, out.len(), why))?;
+                seen.try_insert(item.tree_oid).map_err(|err| GitError::allocation(file, out.len(), err.why))?;
                 out.push(item.tree_oid);
             }
         }
+        Ok(())
     }
 
     /// Advance all currently queued directories using `resolve_tree` (which returns the raw tree
@@ -676,23 +680,24 @@ impl CommitInfo {
         }
     }
 
-    pub fn from_graph(graph: &CommitGraph<'_, '_>, oid: &Oid, scratch: &mut Vec<u32>) -> Option<CommitInfo>
-        using alloc: Alloc<'_>
-    {
+    pub fn from_graph(graph: &CommitGraph<'_, '_>, oid: &Oid) -> Option<CommitInfo> {
         let gc = graph.lookup(oid)?;
-        let (layer_idx, _) = graph.get(gc.graph_pos)?;
-        scratch.clear();
-        graph.parents_into(layer_idx, &gc, scratch);
+        let (_, layer, _) = graph.locate(gc.graph_pos)?;
         let mut parents = [Oid([0u8; 20]); 8];
         let mut count = 0u8;
-        for &p_pos in scratch.iter() {
-            let Some(slot) = parents.get_mut(usize::from(count)) else {
-                count += 1;
-                break;
-            };
-            *slot = graph.oid_of(p_pos)?;
-            count += 1;
-        }
+        let mut valid = Some(());
+        layer.visit_parents(&gc, |pos| {
+            if let Some(slot) = parents.get_mut(usize::from(count)) {
+                if let Some(parent) = graph.oid_of(pos) {
+                    *slot = parent;
+                } else {
+                    valid = None;
+                }
+            }
+            // Nine marks an octopus merge beyond the walker's inline limit.
+            count = (count + 1).min(9);
+        });
+        valid?;
         Some(CommitInfo {
             generation: gc.generation,
             commit_time: gc.commit_time,
@@ -728,7 +733,6 @@ pub struct AheadBehindWalker<'a> {
     explored: u32,
     most_commits: u32,
     done: Option<Divergence>,
-    scratch_parents: Scratch<'a, u32>,
 }
 
 impl<'a> AheadBehindWalker<'a> {
@@ -744,7 +748,6 @@ impl<'a> AheadBehindWalker<'a> {
         let heap = guard(Heap4::new(), alloc);
         let pending_lookup = Scratch::new();
         let mut pending_push = Scratch::new();
-        let scratch_parents = Scratch::new();
 
         let done = if head == upstream {
             Some(Divergence::Equal)
@@ -768,7 +771,6 @@ impl<'a> AheadBehindWalker<'a> {
             explored: 0,
             most_commits: limits.most_commits.min(crate::merge::MergeLimits::SHIPPED.most_commits),
             done,
-            scratch_parents,
         }
     }
 
@@ -921,7 +923,7 @@ impl<'a> AheadBehindWalker<'a> {
             return Some(info);
         }
         if let Some(g) = graph {
-            if let Some(info) = CommitInfo::from_graph(g, &oid, &mut self.scratch_parents) {
+            if let Some(info) = CommitInfo::from_graph(g, &oid) {
                 self.info_cache.0.insert(oid, info);
                 return Some(info);
             }

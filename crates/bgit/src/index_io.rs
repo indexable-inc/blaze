@@ -1040,15 +1040,13 @@ fn pathspec_preserves_root_and_rejects_ambiguous_components() {
 }
 
 /// Minimal, lossless-preserving INI reader/writer for `.git/config`, `.bgit/config`, `~/.gitconfig`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GitConfig {
+pub(crate) struct GitConfig<'a> {
     /// Ordered entries `(section, subsection, key, value)` with lowercase section & key.
-    pub entries: Vec<(String, Option<String>, String, String)>,
+    entries: Scratch<'a, (String, Option<String>, String, String)>,
 }
 
-impl GitConfig {
-    fn parse(text: &str) -> io::Result<Self> {
-        let mut cfg = GitConfig::default();
+impl<'a> GitConfig<'a> {
+    fn parse_into(&mut self, text: &str, alloc: Alloc<'a>) -> io::Result<()> {
         // Section and subsection are cloned per key, even on very short lines.
         let mut remaining = 64usize << 20;
         let mut cur_sec = String::new();
@@ -1078,18 +1076,26 @@ impl GitConfig {
                 })?;
                 let key = k.trim().to_ascii_lowercase();
                 let val = strip_inline_comment(v.trim());
-                cfg.entries.push((cur_sec.clone(), cur_sub.clone(), key, val));
+                with alloc = alloc {
+                    self.entries.try_push((cur_sec.clone(), cur_sub.clone(), key, val))
+                }.map_err(|failure| io::Error::other(failure.why))?;
             }
         }
-        Ok(cfg)
+        Ok(())
     }
 
     /// Reads and parses the config at `path`. An absent file is an empty config (git's own
     /// answer); a file that exists but cannot be read, or is not UTF-8, is an error naming it.
-    pub(crate) fn load_file(path: &Path) -> io::Result<Self> {
+    pub(crate) fn load_file(path: &Path, alloc: Alloc<'a>) -> io::Result<Self> {
+        let mut cfg = Self { entries: Scratch::new_in(alloc) };
+        cfg.append_file(path, alloc)?;
+        Ok(cfg)
+    }
+
+    fn append_file(&mut self, path: &Path, alloc: Alloc<'a>) -> io::Result<()> {
         match crate::read_bounded_text(path, MAX_CONFIG_BYTES) {
-            Ok(s) => Self::parse(&s).map_err(fs_err(FsOp::ReadConfig, path)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(s) => self.parse_into(&s, alloc).map_err(fs_err(FsOp::ReadConfig, path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(fs_err(FsOp::ReadConfig, path)(e)),
         }
     }
@@ -1109,14 +1115,13 @@ impl GitConfig {
     }
 
     /// Loads merged config (global `~/.gitconfig` overridden by repo-local config).
-    pub(crate) fn load_merged(repo_root: &Path) -> io::Result<Self> {
+    pub(crate) fn load_merged(repo_root: &Path, alloc: Alloc<'a>) -> io::Result<Self> {
         // No `HOME` means no global config to merge (there is no file to read), not an error.
         let mut merged = match Self::global_config_path() {
-            Some(p) => Self::load_file(&p)?,
-            None => Self::default(),
+            Some(p) => Self::load_file(&p, alloc)?,
+            None => Self { entries: Scratch::new_in(alloc) },
         };
-        let local = Self::load_file(&Self::config_path_for(repo_root)?)?;
-        merged.entries.extend(local.entries);
+        merged.append_file(&Self::config_path_for(repo_root)?, alloc)?;
         Ok(merged)
     }
 
@@ -1148,7 +1153,7 @@ impl GitConfig {
         {
             entry.3 = value.to_owned();
         } else {
-            self.entries.push((sec, sub, key, value.to_owned()));
+            self.entries.push_in((sec, sub, key, value.to_owned()));
         }
         Ok(())
     }
@@ -1160,7 +1165,7 @@ impl GitConfig {
         })?;
         let before = self.entries.len();
         self.entries
-            .retain(|(s, sb, k, _)| !(s == &sec && sb.as_deref() == sub.as_deref() && k == &key));
+            .retain_mut(|(s, sb, k, _)| !(s == &sec && sb.as_deref() == sub.as_deref() && k == &key));
         Ok(self.entries.len() != before)
     }
 
@@ -1168,7 +1173,7 @@ impl GitConfig {
     pub(crate) fn remove_section(&mut self, sec: &str, sub: Option<&str>) -> bool {
         let sec_l = sec.to_ascii_lowercase();
         let before = self.entries.len();
-        self.entries.retain(|(s, sb, _, _)| !(s == &sec_l && sb.as_deref() == sub));
+        self.entries.retain_mut(|(s, sb, _, _)| !(s == &sec_l && sb.as_deref() == sub));
         self.entries.len() != before
     }
 
@@ -1176,7 +1181,7 @@ impl GitConfig {
     pub(crate) fn rename_subsection(&mut self, sec: &str, old: &str, new: &str) -> bool {
         let sec_l = sec.to_ascii_lowercase();
         let mut changed = false;
-        for (s, sb, _, _) in &mut self.entries {
+        for (s, sb, _, _) in self.entries.iter_mut() {
             if s == &sec_l && sb.as_deref() == Some(old) {
                 *sb = Some(new.to_owned());
                 changed = true;
@@ -1186,15 +1191,15 @@ impl GitConfig {
     }
 
     /// Lists all named remotes `(name, url)`.
-    pub(crate) fn remotes(&self) -> Vec<(String, String)> {
-        let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    pub(crate) fn remotes(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut by_name = BTreeMap::new();
         for (s, sb, k, v) in &self.entries {
             if s == "remote" && k == "url" {
                 let Some(name) = sb else { continue };
-                by_name.insert(name.clone(), v.clone());
+                by_name.insert(name.as_str(), v.as_str());
             }
         }
-        by_name.into_iter().collect()
+        by_name.into_iter()
     }
 
     /// Serializes cleanly back to Git INI format grouped by section header.
@@ -1236,7 +1241,7 @@ impl GitConfig {
     }
 
     /// Formats all key=value pairs in `git config --list` format.
-    pub(crate) fn format_list(&self) -> Vec<(String, String)> {
+    pub(crate) fn format_list(&self) -> impl Iterator<Item = (String, &str)> {
         self.entries
             .iter()
             .map(|(s, sb, k, v)| {
@@ -1244,17 +1249,20 @@ impl GitConfig {
                     Some(sub) => format!("{s}.{sub}.{k}"),
                     None => format!("{s}.{k}"),
                 };
-                (full, v.clone())
+                (full, v.as_str())
             })
-            .collect()
     }
 }
 
 #[cfg(test)]
 #[test]
 fn config_preserves_first_seen_sections_and_repeated_keys() -> io::Result<()> {
-    let config = GitConfig::parse(
+    let erased = Erased::new(Global);
+    let alloc = erased.handle();
+    let mut config = GitConfig { entries: Scratch::new_in(alloc) };
+    config.parse_into(
         "[remote \"z\"]\nurl = first\n[core]\nbare = false\n[remote \"a\"]\nurl = a\n[remote \"z\"]\nurl = last\n",
+        alloc,
     )?;
     assert_eq!(
         config.to_ini(),
@@ -1296,7 +1304,8 @@ fn strip_inline_comment(v: &str) -> String {
 
 /// Resolves author/committer name, email, and current Unix timestamp from env / config.
 pub(crate) fn resolve_identity(repo_root: &Path) -> io::Result<(String, String, i64)> {
-    let cfg = GitConfig::load_merged(repo_root)?;
+    let erased = Erased::new(Global);
+    let cfg = GitConfig::load_merged(repo_root, erased.handle())?;
     let name = std::env::var("GIT_AUTHOR_NAME")
         .ok()
         .filter(|s| !s.is_empty())

@@ -873,22 +873,28 @@ pub struct B3TagInput<'b> {
 }
 
 /// Encodes a canonical `B3Tag` record into `out` (cleared first) and returns its [`DualId`].
-/// If the record exceeds the object size limit, leaves `out` empty and returns [`DualId::ZERO`].
-pub fn encode_b3_tag(input: &B3TagInput<'_>, out: &mut CapVec<u8>) -> DualId using alloc: Alloc<'_> {
+pub fn encode_b3_tag(input: &B3TagInput<'_>, out: &mut CapVec<u8>) -> Result<DualId, GitError>
+using alloc: Alloc<'_> {
     out.clear();
+    let file = GitFile::TagObject(ZERO_OID);
     if input.raw_git_tag.len() > MAX_OBJECT_BYTES - B3_TAG_PREFIX_LEN {
-        return DualId::ZERO;
+        return Err(GitError { file, at: 0, kind: ErrorKind::BudgetExceeded });
     }
+    if input.target_b3.is_zero() {
+        return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
+    }
+    crate::storage::parse_tag_body(ZERO_OID, input.raw_git_tag)?;
     let mut b3_h = blaze_blake3::Hasher::new_derive_key(TAG_DOMAIN);
     b3_h.update(&input.target_b3.0);
     b3_h.update(input.raw_git_tag);
     let b3 = B3Id(b3_h.finalize());
     let sha1 = oid_of(ObjectKind::Tag, input.raw_git_tag);
 
-    out.reserve(B3_TAG_PREFIX_LEN + input.raw_git_tag.len());
+    out.try_reserve(B3_TAG_PREFIX_LEN + input.raw_git_tag.len())
+        .map_err(|why| GitError::allocation(file, 0, why))?;
     out.extend_from_slice(&input.target_b3.0);
     out.extend_from_slice(input.raw_git_tag);
-    DualId { b3, sha1 }
+    Ok(DualId { b3, sha1 })
 }
 
 /// Zero-copy view over a canonical `B3Tag` binary record.
@@ -1130,16 +1136,9 @@ pub trait DualObjectStore<'a> {
 
     /// Encodes and stores a canonical `B3Tag`.
     fn write_tag(&mut self, tag: &B3TagInput<'_>, alloc: Alloc<'a>) -> Result<DualId, GitError> {
-        if tag.raw_git_tag.len() > MAX_OBJECT_BYTES - B3_TAG_PREFIX_LEN {
-            return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
-        }
-        if tag.target_b3.is_zero() {
-            return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed });
-        }
-        crate::storage::parse_tag_body(ZERO_OID, tag.raw_git_tag)?;
         with alloc = alloc {
             let mut buf = Scratch::new();
-            let id = encode_b3_tag(tag, &mut buf);
+            let id = encode_b3_tag(tag, &mut buf)?;
             if !already_stored(self, id)? {
                 self.write_raw_dual(id, ObjectKind::Tag, &buf)?;
             }

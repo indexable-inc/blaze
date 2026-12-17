@@ -109,7 +109,7 @@ fn records<'a>(tape: &Tape, n: usize, alloc: Alloc<'a>) -> Records<'a> {
         }
         let mut payload = vec_in![alloc; 0u8; 1 + tape.index(200, "payload len")];
         tape.fill(&mut payload, "payload");
-        out.insert(key, (Tag(tape.index(64, "tag") as u16), payload));
+        out.insert(key, (Tag(u16::try_from(tape.index(64, "tag")).expect("tag below 64")), payload));
     }
     out
 }
@@ -143,7 +143,7 @@ fn slices<'s, 'a>(segs: &'s [Seg<'_>], alloc: Alloc<'a>) -> Vec<&'s [u8], Alloc<
 }
 
 /// The plan of a push by the world's builder; what it borrows is the caller's.
-fn plan<'p, 'a>(w: &'p World, namespace: Namespace, key_list: &'p [u8], segments: &'p [&'p [u8]], bundles: Vec<BundleOut<'a>, Alloc<'a>>, cas: bool, ledger: &'p Ledger<'a>, alloc: Alloc<'a>) -> Plan<'p, 'a> {
+fn plan<'p, 'a>(w: &'p World, namespace: Namespace, key_list: &'p [u8], segments: &'p [&'p [u8]], bundles: &'p [BundleOut<'p>], cas: bool, ledger: &'p Ledger<'a>, alloc: Alloc<'a>) -> Plan<'p, 'a> {
     Plan {
         namespace,
         root_name: "main",
@@ -168,7 +168,7 @@ fn push_with<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, segs: &[Se
     let ledger = Ledger::new(alloc);
     let key_list = w.key_list(namespace, alloc);
     let segments = slices(segs, alloc);
-    let mut machine = Push::new(plan(w, namespace, &key_list, &segments, Vec::new_in(alloc), cas, &ledger, alloc))?;
+    let mut machine = Push::new(plan(w, namespace, &key_list, &segments, &[], cas, &ledger, alloc))?;
     let mut bucket = Fake::new(store, tape, faults);
     let out = drive(&mut machine, &mut bucket, &mut |()| Ok(()), alloc);
     assert_eq!(ledger.checks().twice, 0, "a pusher checked one object twice: {:?}", ledger.checks());
@@ -188,7 +188,7 @@ fn pull_all<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, keys: &[[u8
     let mut bucket = Fake::new(store, &Tape::seeded(7), Faults::default());
     let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
     let mut got = BTreeMap::new_in(alloc);
-    let pulled = remote.pull(namespace, Vec::from_slice_in(keys, alloc), &mut |proven: Proven<'a>| {
+    let pulled = remote.pull(namespace, keys, &mut |proven: Proven<'a>| {
         if let Some(record) = proven.records().first() {
             let foreign = segment::Rec { at: u64::MAX, ..*record };
             assert!(proven.payload(&foreign).is_none());
@@ -342,8 +342,8 @@ fn held<'a>(w: &World, segs: &'a [Seg<'_>], alloc: Alloc<'a>) -> Held<'a> {
 fn runner<'p, 'a>(w: &'p World, store: &Shared<'a>, held: &'p Held<'p>, ledger: &'p Ledger<'a>, tape: &Tape, cas: bool) -> Runner<'p, 'a> {
     let alloc = store.borrow().alloc();
     // `Push::new` checks the plan's segments: those checks are this client's, in its ledger.
-    let machine = Push::new(plan(w, Namespace::PUBLIC, &held.key_list, &held.segments, Vec::new_in(alloc), cas, ledger, alloc)).expect("a plan");
-    Runner { alloc, ledger, machine, bucket: Fake::new(store, tape, Faults { latency_ms: 40, ..Faults::default() }), replies: Vec::new_in(alloc), done: None }
+    let machine = Push::new(plan(w, Namespace::PUBLIC, &held.key_list, &held.segments, &[], cas, ledger, alloc)).expect("a plan");
+    Runner { alloc, ledger, machine, bucket: Fake::new(store, tape, Faults { latency_ms: 40, ..Faults::default() }), replies: Replies::new(alloc), done: None }
 }
 
 impl Runner<'_, '_> {
@@ -353,7 +353,7 @@ impl Runner<'_, '_> {
             return;
         }
         let now = self.bucket.now_ms();
-        let replies = core::mem::replace(&mut self.replies, Vec::new_in(self.alloc));
+        let replies = core::mem::replace(&mut self.replies, Replies::new(self.alloc));
         match self.machine.step(now, replies) {
             Step::Done(out) => {
                 while self.bucket.in_flight() > 0 {
@@ -512,10 +512,10 @@ fn the_oracle_catches_a_segment_taken_without_its_digest() {
         let mut it = store.borrow_mut();
         let bytes = &mut it.objects.get_mut(name.as_str()).expect("found").bytes;
         // Change the payload and repair its CRC. Only the signed digest catches this.
-        let index = plain::check_segment(bytes).expect("original segment").index_at as usize;
+        let index = usize::try_from(plain::check_segment(bytes).expect("original segment").index_at).expect("index inside input");
         let mut entry = plain::Entry::decode(&bytes[index..]).expect("first entry");
         bytes[HEADER] ^= 0x80;
-        entry.crc = plain::record_crc(&entry.key, entry.tag, &bytes[HEADER..HEADER + entry.len as usize]);
+        entry.crc = plain::record_crc(&entry.key, entry.tag, &bytes[HEADER..HEADER + crate::index(entry.len)]);
         bytes[index..index + ENTRY].copy_from_slice(&entry.encode_array());
     }
     assert!(uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys).expect("refused without the plant").is_some());
@@ -624,7 +624,7 @@ fn a_private_segment_is_never_pushed_to_public() {
     let ledger = Ledger::new(alloc);
     let key_list = w.key_list(Namespace::PUBLIC, alloc);
     let segments = slices(&segs, alloc);
-    let refused = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, Vec::new_in(alloc), true, &ledger, alloc)).err().expect("refused");
+    let refused = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, &[], true, &ledger, alloc)).err().expect("refused");
     assert!(matches!(refused, Failure::Refused(ref it) if matches!(it.why, Why::Private { .. })), "{refused}");
     assert_eq!(store.borrow().requests, 0);
     planted(Plant::SkipPrivacy, || push_with(&w, &store, Namespace::PUBLIC, &segs, &Tape::seeded(1), Faults::default(), true)).expect("pushed with the plant");
@@ -639,7 +639,7 @@ fn the_fast_tier_never_goes_to_public() {
     let ledger = Ledger::new(alloc);
     let key_list = w.key_list(Namespace::PUBLIC, alloc);
     let segments = slices(&segs, alloc);
-    let mut it = plan(&w, Namespace::PUBLIC, &key_list, &segments, Vec::new_in(alloc), true, &ledger, alloc);
+    let mut it = plan(&w, Namespace::PUBLIC, &key_list, &segments, &[], true, &ledger, alloc);
     it.tier = Tier::Fast;
     let refused = Push::new(it).err().expect("refused");
     assert!(matches!(refused, Failure::Refused(ref it) if it.why == Why::Tier), "{refused}");
@@ -663,7 +663,7 @@ fn a_different_value_under_a_pushed_key_is_refused() {
 
 /// A segment of one record: header, a 16-byte payload, index, footer.
 fn one_record_segment() -> SegmentRef {
-    SegmentRef::new(SegmentId(ContentId([2; 32])), (HEADER + 16 + ENTRY + FOOTER) as u64, (HEADER + 16) as u64, 1).expect("a segment's shape")
+    SegmentRef::new(SegmentId(ContentId([2; 32])), crate::wide(HEADER + 16 + ENTRY + FOOTER), crate::wide(HEADER + 16), 1).expect("a segment's shape")
 }
 
 /// The invariant: an index entry places its payload inside its segment's payloads. One that
@@ -673,25 +673,27 @@ fn an_index_entry_outside_its_segment_is_refused() {
     let alloc = alloc();
     let ledger = Ledger::new(alloc);
     let segment = one_record_segment();
-    assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 32), Err(Why::OutsideSegment));
-    assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64 - 1, 1), Err(Why::OutsideSegment));
-    let inside = Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 16).expect("inside");
-    assert!(shard::encode(Namespace::PUBLIC, 1, &[], alloc).is_err());
-    assert!(shard::encode(Namespace::PUBLIC, 1, &[inside, inside], alloc).is_err());
+    assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, crate::wide(HEADER), 32), Err(Why::OutsideSegment));
+    assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, crate::wide(HEADER) - 1, 1), Err(Why::OutsideSegment));
+    let inside = Entry::new([3; 32], ContentId([1; 32]), segment, crate::wide(HEADER), 16).expect("inside");
+    assert!(shard::encode(Namespace::PUBLIC, 1, &[], alloc).map(|(_, bytes)| blaze_own::DropWith::drop_with(bytes, alloc)).is_err());
+    assert!(shard::encode(Namespace::PUBLIC, 1, &[inside, inside], alloc).map(|(_, bytes)| blaze_own::DropWith::drop_with(bytes, alloc)).is_err());
     let (digest, bytes) = shard::encode(Namespace::PUBLIC, 1, &[inside], alloc).expect("valid shard");
+    let bytes = blaze_own::LinearGuard::new(bytes, |v| blaze_own::DropWith::drop_with(v, alloc));
     let shard_ref = ShardRef { first: inside.key, digest, count: 1 };
     let mut cache = Cache::new(alloc);
     let entries = shard::decode_whole("a shard", &bytes, &shard_ref, Namespace::PUBLIC, &mut cache, alloc, &ledger).expect("inside");
+    let entries = blaze_own::LinearGuard::new(entries, |v| blaze_own::DropWith::drop_with(v, alloc));
     assert_eq!(entries.as_slice(), &[inside]);
     let changed = ShardRef { first: [4; 32], ..shard_ref };
-    assert!(shard::decode_whole("a shard", &bytes, &changed, Namespace::PUBLIC, &mut cache, alloc, &ledger).is_err());
-    assert!(shard::decode_whole("a shard", &bytes, &shard_ref, org(), &mut cache, alloc, &ledger).is_err());
+    assert!(shard::decode_whole("a shard", &bytes, &changed, Namespace::PUBLIC, &mut cache, alloc, &ledger).map(|entries| blaze_own::DropWith::drop_with(entries, alloc)).is_err());
+    assert!(shard::decode_whole("a shard", &bytes, &shard_ref, org(), &mut cache, alloc, &ledger).map(|entries| blaze_own::DropWith::drop_with(entries, alloc)).is_err());
     let empty = ShardRef { count: 0, ..shard_ref };
-    assert!(shard::decode_whole("a shard", &bytes[..shard::shard_len(0)], &empty, Namespace::PUBLIC, &mut cache, alloc, &ledger).is_err());
+    assert!(shard::decode_whole("a shard", &bytes[..shard::shard_len(0)], &empty, Namespace::PUBLIC, &mut cache, alloc, &ledger).map(|entries| blaze_own::DropWith::drop_with(entries, alloc)).is_err());
     assert!(cache.head(&shard_ref, Namespace::PUBLIC, Some(2)).is_none());
-    assert!(shard::decode_whole_for("a shard", &bytes, &shard_ref, Namespace::PUBLIC, Some(2), &mut cache, alloc, &ledger).is_err());
+    assert!(shard::decode_whole_for("a shard", &bytes, &shard_ref, Namespace::PUBLIC, Some(2), &mut cache, alloc, &ledger).map(|entries| blaze_own::DropWith::drop_with(entries, alloc)).is_err());
     let head = cache.head(&shard_ref, Namespace::PUBLIC, Some(1)).expect("cached head");
-    assert!(shard::decode_block("a shard", head, usize::MAX, &[], alloc, &ledger).is_err());
+    assert!(shard::decode_block("a shard", head, usize::MAX, &[], alloc, &ledger).map(|entries| blaze_own::DropWith::drop_with(entries, alloc)).is_err());
 }
 
 /// The invariant: every limited field is limited by its type, so nothing past a limit can be
@@ -708,12 +710,12 @@ fn nothing_past_a_limit_can_be_built() {
     let zero = SegmentId(ContentId([0; 32]));
     // The minimal case of round 1's property failure: every field zero, or the length one past the limit.
     assert!(SegmentRef::new(zero, 0, 0, 0).is_err());
-    assert!(SegmentRef::new(zero, SEGMENT_MOST + 1, SEGMENT_MOST + 1 - (ENTRY + FOOTER) as u64, 1).is_err());
+    assert!(SegmentRef::new(zero, SEGMENT_MOST + 1, SEGMENT_MOST + 1 - crate::wide(ENTRY + FOOTER), 1).is_err());
     // An index not aligned, or inside the header, or not ending at the footer.
-    let len = (HEADER + 16 + ENTRY + FOOTER) as u64;
-    assert!(matches!(SegmentRef::new(zero, len + 1, (HEADER + 17) as u64, 1), Err(WireError::Index { .. })));
-    assert!(SegmentRef::new(zero, len, (HEADER + 16) as u64, 2).is_err());
-    assert!(SegmentRef::new(zero, (HEADER - 16 + ENTRY + FOOTER) as u64, (HEADER - 16) as u64, 1).is_err());
+    let len = crate::wide(HEADER + 16 + ENTRY + FOOTER);
+    assert!(matches!(SegmentRef::new(zero, len + 1, crate::wide(HEADER + 17), 1), Err(WireError::Index { .. })));
+    assert!(SegmentRef::new(zero, len, crate::wide(HEADER + 16), 2).is_err());
+    assert!(SegmentRef::new(zero, crate::wide(HEADER - 16 + ENTRY + FOOTER), crate::wide(HEADER - 16), 1).is_err());
     // A reference's row is refused on decode by the same constructor: one past the limit.
     let mut row = one_record_segment().encode();
     row[32..40].copy_from_slice(&(SEGMENT_MOST + 1).to_le_bytes());
@@ -724,27 +726,27 @@ fn nothing_past_a_limit_can_be_built() {
     let no_key = KeyEntry { key: PublicKey([0; 32]), roles: Roles(0), revoked: false, from: 0, until: 0 };
     assert!(Bounded::<KeyEntry, { trust::KEYS_MOST }, Alloc<'_>>::new(vec_in![alloc; no_key; trust::KEYS_MOST + 1]).is_err());
     let shard = |first: u8| ShardRef { first: [first; 32], digest: ContentId([1; 32]), count: 1 };
-    assert!(Run::new(1, Vec::new_in(alloc)).is_err());
-    assert!(Run::new(1, vec_in![alloc; shard(2), shard(1)]).is_err());
-    assert!(Run::new(1, vec_in![alloc; ShardRef { count: 0, ..shard(1) }]).is_err());
-    let too_many = (0..=shard::SHARDS_MOST)
+    assert!(Run::new(1, &[], alloc).is_err());
+    assert!(Run::new(1, &[shard(2), shard(1)], alloc).is_err());
+    assert!(Run::new(1, &[ShardRef { count: 0, ..shard(1) }], alloc).is_err());
+    let too_many: Vec<ShardRef, Alloc<'_>> = (0..=shard::SHARDS_MOST)
         .map(|i| ShardRef {
             first: {
                 let mut it = [0; 32];
-                it[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                it[..8].copy_from_slice(&crate::wide(i).to_be_bytes());
                 it
             },
             ..shard(0)
         })
         .collect_in(alloc);
-    assert!(Run::new(1, too_many).is_err());
-    let run = Run::new(1, vec_in![alloc; shard(1)]).expect("a run");
+    assert!(Run::new(1, &too_many, alloc).is_err());
+    let run = Run::new(1, &[shard(1)], alloc).expect("a run");
     assert!(Bounded::<Run<'_>, { shard::RUNS_MOST }, Alloc<'_>>::new(vec_in![alloc; run; shard::RUNS_MOST + 1]).is_err());
     let too_many_inputs = Bounded::<RecordRef, { exec::INPUTS_MOST }, Alloc<'_>>::new(vec_in![alloc; rref(1, 0); exec::INPUTS_MOST + 1]);
     assert!(too_many_inputs.is_err());
     // A batch past its count. (Past its bytes takes 1.9 million inputs, 70 MB held: not run.)
     let empty = Sent { made: rref(2, 0), inputs: Bounded::empty(alloc) };
-    assert_eq!(Batch::new(Namespace::PUBLIC, ContentId([0; 32]), vec_in![alloc; empty; exec::ACTIONS_MOST + 1]), Err(ExecRefused::TooManyActions));
+    assert_eq!(Batch::new(Namespace::PUBLIC, ContentId([0; 32]), core::iter::repeat(empty).take(exec::ACTIONS_MOST + 1), alloc), Err(ExecRefused::TooManyActions));
 }
 
 #[test]
@@ -752,7 +754,7 @@ fn an_oversized_object_is_refused_before_it_is_read() {
     let alloc = alloc();
     let (w, store, recs) = pushed_world(12, alloc);
     let root = name::root(Namespace::PUBLIC, &w.toolchain, "main").expect("a root name");
-    store.borrow_mut().objects.get_mut(root.as_str()).expect("pushed").bytes = vec_in![alloc; 0; shard::ROOT_MOST as usize + 1];
+    store.borrow_mut().objects.get_mut(root.as_str()).expect("pushed").bytes = vec_in![alloc; 0; usize::try_from(shard::ROOT_MOST).expect("bounded root") + 1];
     let keys = keys_of(&recs, alloc);
     assert!(uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys).expect("not used").is_some());
 }
@@ -809,7 +811,7 @@ fn only_current_unambiguous_authority_can_verify_a_segment() {
     assert!(trusted.verifier(ns, &ledger).verify(&statement, &segment).is_err());
     trusted.anchor(ns, &[w.anchor.public()]);
     trusted.take_list("keys", ns, &bytes, &ledger).expect("restored authority");
-    trusted.saw(ns, 2);
+    trusted.saw(ns, 2).expect("remember serial");
     assert!(trusted.verifier(ns, &ledger).verify(&statement, &segment).is_err());
 }
 
@@ -838,7 +840,7 @@ fn a_stale_key_list_is_refused() {
     let ledger = Ledger::new(alloc);
     let w = World::new(1);
     let mut trusted = w.trusted(alloc);
-    trusted.saw(Namespace::PUBLIC, 2);
+    trusted.saw(Namespace::PUBLIC, 2).expect("remember serial");
     let refused = trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC, alloc), &ledger).expect_err("stale");
     assert!(matches!(refused.why, Why::StaleKeyList { serial: 1, seen: 2 }));
 }
@@ -861,9 +863,9 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     let key_list = w.key_list(Namespace::PUBLIC, alloc);
     let segments = slices(&segs, alloc);
     // A copy pushed: `id` itself names the bundle in both pulls below.
-    let bundles = vec_in![alloc; BundleOut { id: id.clone(), segments: digests }];
+    let bundles = [BundleOut { id: id.clone(), segments: &digests }];
     pusher.reset();
-    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, bundles, true, &pusher, alloc)).expect("a plan");
+    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, &bundles, true, &pusher, alloc)).expect("a plan");
     drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults::default()), &mut |()| Ok(()), alloc).expect("pushed");
 
     let ledger = Ledger::new(alloc);
@@ -883,15 +885,16 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     assert_eq!(ledger.checks().twice, 0, "{:?}", ledger.checks());
     let requests = remote.report.counts.requests;
     // A manifest, the key list, then a segment and a statement each.
-    assert_eq!(requests, 2 + 2 * segs.len() as u64, "{requests} requests");
+    assert_eq!(requests, 2 + 2 * crate::wide(segs.len()), "{requests} requests");
 
     let ledger = Ledger::new(alloc);
     let mut bucket = Fake::new(&store, &Tape::seeded(3), Faults::default());
     let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
-    let (_, wanted) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("ahead");
+    let ahead = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("ahead");
+    let wanted: &[SegmentRef] = &ahead.segments;
     let before = bucket_requests(&remote);
-    let (_, warm) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("warm bundle");
-    assert_eq!(warm, wanted);
+    let warm = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("warm bundle");
+    assert_eq!(&*warm.segments, wanted);
     let metrics = remote.reconciliation_metrics().expect("the warm pull reconciled the held segments");
     assert_eq!(metrics.symbols_exchanged, 1);
     assert_eq!(metrics.local_only_count, 0);
@@ -911,8 +914,8 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     };
     flip_sketch_byte();
     let before = bucket_requests(&remote);
-    let (_, recovered) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("repair an erased systematic packet");
-    assert_eq!(recovered, wanted);
+    let recovered = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("repair an erased systematic packet");
+    assert_eq!(&*recovered.segments, wanted);
     assert_eq!(bucket_requests(&remote) - before, 2);
     assert_eq!(remote.reconciliation_metrics().expect("reconciled after repair").symbols_exchanged, 1);
 
@@ -929,7 +932,7 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     flip_sketch_byte();
 
     let first = wanted[0];
-    let mut consumed = vec_in![alloc; 0u8; first.size() as usize];
+    let mut consumed = vec_in![alloc; 0u8; usize::try_from(first.size()).expect("small test segment")];
     remote.fetch_into(&first, 0..first.size(), &mut consumed).expect("consume one held segment");
     assert_eq!(consumed.as_slice(), segs[0].as_slice());
 
@@ -946,8 +949,11 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     let fabricated = encoder.next_symbol().expect("first symbol");
     let mut batch = Vec::new_in(alloc);
     blaze_cas::iblt::encode_batch(&[fabricated], &mut batch).expect("well-formed forged IBLT batch");
-    let mut frame = Vec::new_in(alloc);
-    crate::bundle_sketch::encode_frame(&batch, &mut frame).expect("well-formed forged RLNC frame");
+    let mut frame = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<u8>::new(), |v| {
+        with alloc = alloc { v.free() }
+    });
+    crate::bundle_sketch::encode_frame(&batch, |chunk| with alloc = alloc { frame.try_extend_from_slice(chunk) })
+        .expect("well-formed forged RLNC frame");
     let original = {
         let mut store = store.borrow_mut();
         let bytes = &mut store.objects.get_mut(sketch.as_str()).expect("published sketch").bytes;
@@ -962,8 +968,8 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     store.borrow_mut().objects.get_mut(sketch.as_str()).expect("published sketch").bytes[..original.len()].copy_from_slice(&original);
 
     let before = bucket_requests(&remote);
-    let (_, warm) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("warm bundle missing one segment");
-    assert_eq!(warm, wanted);
+    let warm = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("warm bundle missing one segment");
+    assert_eq!(&*warm.segments, wanted);
     let metrics = remote.reconciliation_metrics().expect("the warm pull reconciled the held segments");
     assert_eq!(metrics.symbols_exchanged, 1);
     assert_eq!(metrics.local_only_count, 0);
@@ -976,14 +982,14 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     for (it, bytes) in wanted.iter().zip(segs.iter()) {
         let statement = remote.statement(it).expect("held");
         verifier.verify(&statement, it).expect("trusted");
-        let mut out = vec_in![alloc; 0u8; it.size() as usize];
+        let mut out = vec_in![alloc; 0u8; usize::try_from(it.size()).expect("small test segment")];
         remote.fetch_into(it, 0..it.size(), &mut out).expect("held");
         assert_eq!(out.as_slice(), bytes.as_slice());
     }
     // Held bytes are let go once read whole: the same segment again is a ranged GET.
     let before = bucket_requests(&remote);
     let mut head = vec_in![alloc; 0u8; HEADER];
-    remote.fetch_into(&first, 0..HEADER as u64, &mut head).expect("a ranged read");
+    remote.fetch_into(&first, 0..crate::wide(HEADER), &mut head).expect("a ranged read");
     assert_eq!(head.as_slice(), &segs[0][..HEADER]);
     assert_eq!(bucket_requests(&remote), before + 1);
 
@@ -1029,7 +1035,7 @@ fn the_store_takes_the_segments_this_crate_hands_on() {
         trusted.verifier(Namespace::PUBLIC, &ledger).verify(&statement, &read.segment).expect("as a push signs it");
         let id = LocalDir::new(&dir).put(bytes, &statement).expect("the store's check");
         assert_eq!(id, read.segment.digest());
-        assert_eq!(read.segment.size(), bytes.len() as u64);
+        assert_eq!(read.segment.size(), crate::wide(bytes.len()));
     }
     std::fs::remove_dir_all(&dir).expect("the test's directory");
 }
@@ -1236,7 +1242,7 @@ fn settings_never_show_a_secret() {
     }
     let text = |it: &str| Some(String::from_str_in(it, alloc));
     let access = crate::http::Access { endpoint: text("https://bucket.invalid"), bucket: text("b"), public_url: text("https://public.invalid"), credentials: settings.credentials.clone() };
-    let put = Op::Put { name: ObjectName::cut("public/x"), bytes: vec_in![alloc; 1], cond: crate::bucket::Cond::Absent };
+    let put = Op::Put { name: ObjectName::cut("public/x"), bytes: crate::bucket::Payload::from_slice(&[1], alloc).expect("put body"), cond: crate::bucket::Cond::Absent };
     let signed = crate::http::request(&access, &put, 0, alloc, heap.shared()).expect("signed");
     assert!(signed.0.headers.iter().any(|(k, _)| k == "authorization") && signed.0.headers.iter().all(|(_, v)| !v.contains(secret_hex.as_str())));
     let public = crate::http::Access { endpoint: None, bucket: None, public_url: text("https://public.invalid"), credentials: None };
@@ -1252,12 +1258,12 @@ fn settings_never_show_a_secret() {
 #[test]
 fn sigv4_dates_are_civil() {
     let alloc = alloc();
-    assert_eq!(crate::s3::amz_date(0, alloc), "19700101T000000Z");
-    assert_eq!(crate::s3::amz_date(951_782_400, alloc), "20000229T000000Z");
-    assert_eq!(crate::s3::amz_date(1_794_571_199, alloc), "20261113T115959Z");
-    assert_eq!(crate::s3::encode("a b/c~", true, alloc), "a%20b/c~");
-    assert_eq!(crate::s3::upload_id(b"<InitiateMultipartUploadResult><UploadId>abc-1</UploadId></InitiateMultipartUploadResult>", alloc).as_deref(), Some("abc-1"));
-    assert!(crate::s3::upload_id(b"<Error><UploadId>x</UploadId></Error>", alloc).is_none());
+    assert_eq!(crate::s3::amz_date(0).as_str(), "19700101T000000Z");
+    assert_eq!(crate::s3::amz_date(951_782_400).as_str(), "20000229T000000Z");
+    assert_eq!(crate::s3::amz_date(1_794_571_199).as_str(), "20261113T115959Z");
+    assert_eq!(crate::s3::encode("a b/c~", true, alloc).unwrap(), "a%20b/c~");
+    assert_eq!(crate::s3::upload_id(b"<InitiateMultipartUploadResult><UploadId>abc-1</UploadId></InitiateMultipartUploadResult>"), Some("abc-1"));
+    assert!(crate::s3::upload_id(b"<Error><UploadId>x</UploadId></Error>").is_none());
     assert!(crate::s3::is_error(b"<Error xmlns='s3'><Code>Failure</Code></Error>"));
     assert!(crate::s3::is_error(b"<CompleteMultipartUploadResult><ETag>x</ETag>"));
     assert!(!crate::s3::is_error(b" \n<CompleteMultipartUploadResult xmlns='s3'><ETag>x</ETag></CompleteMultipartUploadResult>"));
@@ -1274,7 +1280,7 @@ fn multipart_success_requires_one_direct_field() {
         "<UploadId>x</UploadId><!--",
     ] {
         let xml = format_in!(alloc, "<InitiateMultipartUploadResult>{body}</InitiateMultipartUploadResult>");
-        assert!(crate::s3::upload_id(xml.as_bytes(), alloc).is_none(), "{body}");
+        assert!(crate::s3::upload_id(xml.as_bytes()).is_none(), "{body}");
     }
     for body in [
         "<!-- <ETag>x</ETag> -->",
@@ -1289,7 +1295,7 @@ fn multipart_success_requires_one_direct_field() {
     }
     let xml = b"<?xml version='1.0'?><!-- ok --><InitiateMultipartUploadResult xmlns='s3'>\
         <Bucket>b</Bucket><!-- <UploadId>fake</UploadId> --><UploadId>real</UploadId></InitiateMultipartUploadResult>";
-    assert_eq!(crate::s3::upload_id(xml, alloc).as_deref(), Some("real"));
+    assert_eq!(crate::s3::upload_id(xml), Some("real"));
     assert!(!crate::s3::is_error(b"<CompleteMultipartUploadResult><![CDATA[<ETag>fake</ETag>]]>\
         <ETag>real</ETag><Key>k</Key></CompleteMultipartUploadResult>"));
 }
@@ -1343,14 +1349,14 @@ fn sigv4_signs_as_the_algorithm_defines() {
     // A fn, not a closure: the header answers in the signed request's allocator `'a`, which a
     // closure's `&Signed<'_>` would make a lifetime of each call.
     fn header<'a>(signed: &crate::s3::Signed<'a>, name: &str) -> String<Alloc<'a>> {
-        signed.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect("the header")
+        signed.headers().iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect("the header")
     }
     assert_eq!(
         header(&signed, "authorization"),
         format_in!(alloc, "AWS4-HMAC-SHA256 Credential=test-id/20261113/auto/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature={signature}")
     );
-    assert_eq!(signed.url, "https://bucket.invalid/b/public/x%20y?partNumber=1&uploadId=u-1");
-    assert!(signed.headers.iter().all(|(_, v)| !v.contains(secret.as_str())), "the secret in a header");
+    assert_eq!(signed.url(), "https://bucket.invalid/b/public/x%20y?partNumber=1&uploadId=u-1");
+    assert!(signed.headers().iter().all(|(_, v)| !v.contains(secret.as_str())), "the secret in a header");
 
     let other = crate::settings::Credentials { secret: crate::settings::Secret::new(sha(b"another label")), ..credentials.clone() };
     let moved = [
@@ -1378,11 +1384,11 @@ fn a_large_segment_goes_up_in_parts() {
     let ledger = Ledger::new(alloc);
     let key_list = w.key_list(Namespace::PUBLIC, alloc);
     let segments = slices(&segs, alloc);
-    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, Vec::new_in(alloc), true, &ledger, alloc)).expect("a plan").with_parts(1024, 700);
+    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, &[], true, &ledger, alloc)).expect("a plan").with_parts(1024, 700);
     drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults { latency_ms: 30, ..Faults::default() }), &mut |()| Ok(()), alloc).expect("pushed");
     let (parts, multipart) = (store.borrow().parts, store.borrow().multipart);
-    assert!(largest > 1024 && multipart as usize == segs.iter().filter(|it| it.len() > 1024).count(), "{multipart} multipart uploads for segments of up to {largest} bytes");
-    assert_eq!(parts as usize, segs.iter().filter(|it| it.len() > 1024).map(|it| it.chunks(700).len()).sum::<usize>());
+    assert!(largest > 1024 && multipart == crate::wide(segs.iter().filter(|it| it.len() > 1024).count()), "{multipart} multipart uploads for segments of up to {largest} bytes");
+    assert_eq!(parts, segs.iter().filter(|it| it.len() > 1024).map(|it| crate::wide(it.chunks(700).len())).sum::<u64>());
     for bytes in segs.iter() {
         let digest = segment::read(bytes, alloc, &ledger).expect("a segment").segment.digest();
         let object = name::segment(Namespace::PUBLIC, &w.toolchain, &digest.0).expect("a name");
@@ -1447,9 +1453,9 @@ fn expiry_never_takes_the_current_toolchain() {
     let repeated = [expire::Seen { toolchain: tc(2), last_push: 0 }, expire::Seen { toolchain: tc(2), last_push: now }];
     let policy = expire::Policy { keep: 1, ..expire::POLICY };
     assert!(expire::toolchains(Namespace::PUBLIC, &tc(1), &repeated, now, policy, alloc).expect("named").is_empty());
-    let run = Run::new(10, vec_in![alloc; ShardRef { first: [0; 32], digest: ContentId([1; 32]), count: 1 }]).expect("a run");
+    let run = Run::new(10, &[ShardRef { first: [0; 32], digest: ContentId([1; 32]), count: 1 }], alloc).expect("a run");
     let root = Root { namespace: Namespace::PUBLIC, generation: 100, keys_serial: 1, issued: 0, previous: ContentId([0; 32]), runs: Bounded::new(vec_in![alloc; run]).expect("one run") };
-    assert_eq!(expire::generations(&root, &[5, 10, 36, 50, 99], expire::POLICY, alloc), [5]);
+    assert_eq!(expire::generations(&root, &[5, 10, 36, 50, 99], expire::POLICY, alloc).expect("plan").as_slice(), &[5]);
 }
 
 // ---- remote execution ----
@@ -1464,43 +1470,48 @@ fn rref(tag: u16, n: u8) -> RecordRef {
 fn a_remote_action_is_byte_identical_to_a_local_one() {
     let alloc = alloc();
     let mut records: exec::Records<'_> = BTreeMap::new_in(alloc);
-    for n in 0..8u8 {
-        records.insert(rref(1, n), vec_in![alloc; n; 1 + usize::from(n)]);
+    const DATA: [&[u8]; 8] = [&[0], &[1; 2], &[2; 3], &[3; 4], &[4; 5], &[5; 6], &[6; 7], &[7; 8]];
+    for (n, payload) in (0..8u8).zip(DATA) {
+        records.insert(rref(1, n), payload);
     }
-    fn run_task<'a>(inputs: &exec::Inputs<'_, 'a>, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, exec::NotAnInput> {
-        let mut out = Vec::new_in(alloc);
-        for n in 0..3u8 {
-            out.extend_from_slice(inputs.read(rref(1, n))?);
+    fn run_task<'a>(inputs: &exec::Inputs<'_, 'a>, out: &mut blaze_own::cap::Vec<u8>, alloc: Alloc<'a>) -> Result<(), exec::TaskError> {
+        with alloc = alloc {
+            for n in 0..3u8 {
+                let bytes = inputs.read(rref(1, n)).map_err(exec::TaskError::Denied)?;
+                out.try_extend_from_slice(bytes).map_err(exec::TaskError::Allocate)?;
+            }
         }
-        Ok(out)
+        Ok(())
     }
     let task: exec::Task<'_, '_> = &run_task;
     let sent_of = |made: RecordRef, inputs: Vec<RecordRef, Alloc<'static>>| Sent { made, inputs: Bounded::new(inputs).expect("within") };
     let batch = Batch::new(
         Namespace::PUBLIC,
         Toolchain::new(TOOLCHAIN).expect("a name").digest(),
-        vec_in![alloc; sent_of(rref(2, 100), vec_in![alloc; rref(1, 0), rref(1, 1), rref(1, 2)]), sent_of(rref(2, 101), vec_in![alloc; rref(1, 0), rref(1, 1)])],
+        [sent_of(rref(2, 100), vec_in![alloc; rref(1, 0), rref(1, 1), rref(1, 2)]), sent_of(rref(2, 101), vec_in![alloc; rref(1, 0), rref(1, 1)])],
+        alloc,
     )
     .expect("a batch");
     let (local, local_outcomes) = exec::run(&batch, &records, task, alloc).expect("sealed");
-    let sent = Batch::decode(&batch.encode(alloc), alloc).expect("a batch");
+    let sent = Batch::decode(&batch.encode(alloc).expect("encoded"), alloc).expect("a batch");
     assert_eq!(sent, batch);
     let mut worker: exec::Records<'_> = BTreeMap::new_in(alloc);
-    worker.extend(sent.actions().iter().flat_map(|it| it.inputs.iter()).map(|it| (*it, records[it].clone())));
+    worker.extend(sent.actions().iter().flat_map(|it| it.inputs.iter()).map(|it| (*it, records[it])));
     let (remote, remote_outcomes) = exec::run(&sent, &worker, task, alloc).expect("sealed");
-    assert_eq!(remote, local);
-    assert_eq!(remote_outcomes, local_outcomes);
+    assert_eq!(remote.as_slice(), local.as_slice());
+    assert_eq!(remote_outcomes.as_slice(), local_outcomes.as_slice());
     assert!(matches!(&remote_outcomes[1].status, Status::NotAnInput(it) if it.asked == rref(1, 2)));
     // Each record made is filed under its own kind and key: the action's `made`.
     let ledger = Ledger::new(alloc);
     let read = segment::read(&remote, alloc, &ledger).expect("a segment");
-    assert_eq!(read.records.iter().map(segment::Rec::record).collect_in(alloc), [rref(2, 100)]);
+    assert_eq!(read.records().iter().map(segment::Rec::record).collect_in(alloc), [rref(2, 100)]);
     let tool = ToolId { tool: ContentId([7; 32]), target: ContentId([8; 32]), namespace: Namespace::PUBLIC };
     for (outcome, action) in remote_outcomes.iter().zip(sent.actions()) {
-        assert_eq!(&Outcome::decode(&outcome.encode(alloc), action.made, alloc).expect("an outcome"), outcome);
+        let encoded = outcome.encode(alloc).expect("encoded");
+        assert_eq!(&Outcome::decode(&encoded, action.made, alloc).expect("an outcome"), outcome);
         // The outcome itself is a record of the core's `ActionResult` kind.
-        let (record, bytes) = outcome.record(tool, action, alloc);
-        assert_eq!((record.tag, bytes), (ActionResult::TAG, outcome.encode(alloc)));
+        let (record, bytes) = outcome.record(tool, action, alloc).expect("record");
+        assert_eq!((record.tag, bytes.as_slice()), (ActionResult::TAG, encoded.as_slice()));
     }
 }
 
@@ -1522,9 +1533,9 @@ fn segment_len(tape: &Tape) -> SegmentLen {
 /// anywhere aligned past the header, its length up to [`SEGMENT_MOST`].
 fn segment_ref(tape: &Tape) -> SegmentRef {
     let count = tape.int_in(0u32..=1 << 20, "record count");
-    let tail = u64::from(count) * ENTRY as u64 + FOOTER as u64;
-    let slots = (SEGMENT_MOST - tail - HEADER as u64) / 16;
-    let index_at = HEADER as u64 + 16 * tape.int_in(0u64..=slots, "index slot");
+    let tail = u64::from(count) * crate::wide(ENTRY) + crate::wide(FOOTER);
+    let slots = (SEGMENT_MOST - tail - crate::wide(HEADER)) / 16;
+    let index_at = crate::wide(HEADER) + 16 * tape.int_in(0u64..=slots, "index slot");
     SegmentRef::new(SegmentId(id(tape)), index_at + tail, index_at, count).expect("drawn in shape")
 }
 
@@ -1654,11 +1665,11 @@ fn roots_round_trip() {
             for _ in 0..n {
                 firsts.insert(id(tape).0);
             }
-            let shards = firsts
+            let shards: Vec<ShardRef, Alloc<'_>> = firsts
                 .into_iter()
-                .map(|first| ShardRef { first, digest: id(tape), count: 1 + tape.int_in(0u32..=shard::SHARD_MOST as u32 - 1, "shard count") })
+                .map(|first| ShardRef { first, digest: id(tape), count: 1 + tape.int_in(0u32..=u32::try_from(shard::SHARD_MOST).expect("bounded shard") - 1, "shard count") })
                 .collect_in(alloc);
-            runs.push(Run::new(g as u64, shards).expect("drawn sorted, each within"));
+            runs.push(Run::new(crate::wide(g), &shards, alloc).expect("drawn sorted, each within"));
         }
         let runs = Bounded::new(runs).expect("drawn within");
         let ns = Namespace(tape.int::<u64>("namespace"));
@@ -1670,7 +1681,8 @@ fn roots_round_trip() {
             previous: id(tape),
             runs,
         };
-        let (back, by) = Root::decode("r", &it.encode(&signer, alloc), ns, alloc, &ledger).expect("decodes");
+        let bytes = blaze_own::LinearGuard::new(it.encode(&signer, alloc).expect("encode root"), |v| blaze_own::DropWith::drop_with(v, alloc));
+        let (back, by) = Root::decode("r", &bytes, ns, alloc, &ledger).expect("decodes");
         assert_eq!((back, by), (it, signer.public()));
     });
 }
@@ -1686,13 +1698,14 @@ fn duplicate_bundle_segments_are_refused_on_both_paths() {
     let segment = segment::read(&bytes, alloc, &ledger).expect("sealed").segment;
     let segments = Bounded::new(vec_in![alloc; segment, segment]).expect("within count limit");
     let bundle = Bundle { namespace: ns, id: id.clone(), issued: 1000, keys_serial: 1, segments };
-    let signed = bundle.encode(&world.builder, alloc);
+    let signed = blaze_own::LinearGuard::new(bundle.encode(&world.builder, alloc).expect("encode bundle"), |v| blaze_own::DropWith::drop_with(v, alloc));
     let error = Bundle::decode("manifest", &signed, ns, &id, alloc, &ledger).expect_err("duplicate");
     assert_eq!(error.why, Why::Malformed("a bundle names one segment twice"));
-    let out = BundleOut { id, segments: vec_in![alloc; segment.digest(), segment.digest()] };
+    let digests = [segment.digest(), segment.digest()];
+    let bundles = [BundleOut { id, segments: &digests }];
     let keys = world.key_list(ns, alloc);
     let refs = [bytes.as_slice()];
-    let result = Push::new(plan(&world, ns, &keys, &refs, vec_in![alloc; out], true, &ledger, alloc));
+    let result = Push::new(plan(&world, ns, &keys, &refs, &bundles, true, &ledger, alloc));
     assert!(matches!(result, Err(Failure::Refused(ref it)) if it.why == error.why));
 }
 
@@ -1711,7 +1724,7 @@ fn bundles_round_trip() {
         let ns = Namespace(tape.int::<u64>("namespace"));
         let ns = if ns == Namespace::LOCAL { Namespace::PUBLIC } else { ns };
         let it = Bundle { namespace: ns, id: id_, issued: tape.int::<u64>("issued"), keys_serial: tape.int::<u64>("keys serial"), segments };
-        let bytes = it.encode(&signer, alloc);
+        let bytes = blaze_own::LinearGuard::new(it.encode(&signer, alloc).expect("encode bundle"), |v| blaze_own::DropWith::drop_with(v, alloc));
         let (back, by) = Bundle::decode("b", &bytes, ns, &it.id, alloc, &ledger).expect("decodes");
         assert_eq!((back, by), (it, signer.public()));
         // A manifest is only ever the one its name asks for.
@@ -1735,12 +1748,13 @@ fn segments_round_trip() {
         let bytes = segment_of(ns, &all, alloc);
         let read = segment::read(&bytes, alloc, &ledger).expect("reads");
         assert_eq!(read.namespace, ns);
-        assert_eq!((read.segment.size(), read.segment.count() as usize), (bytes.len() as u64, recs.len()));
+        assert_eq!((read.segment.size(), crate::index(read.segment.count())), (crate::wide(bytes.len()), recs.len()));
         assert_eq!(SegmentRef::decode(&read.segment.encode()), Ok(read.segment));
-        assert_eq!(read.records.len(), recs.len());
-        for (rec, (key, (tag, payload))) in read.records.iter().zip(recs.iter()) {
+        assert_eq!(read.records().len(), recs.len());
+        for (rec, (key, (tag, payload))) in read.records().iter().zip(recs.iter()) {
             assert_eq!((rec.key, rec.tag), (*key, *tag));
-            assert_eq!(&bytes[rec.at as usize..rec.at as usize + rec.len as usize], payload.as_slice());
+            let at = usize::try_from(rec.at).expect("offset inside segment");
+            assert_eq!(&bytes[at..at + crate::index(rec.len)], payload.as_slice());
             assert_eq!(rec.value, segment::value_digest(*tag, payload));
         }
     });
@@ -1760,16 +1774,19 @@ fn shards_round_trip() {
             .into_iter()
             .map(|key| {
                 let segment = segment_ref(tape);
-                let room = segment.index_at() - HEADER as u64;
-                let at = HEADER as u64 + tape.int_in(0u64..=room, "entry at");
-                let len = tape.int_in(0u64..=(segment.index_at() - at).min(u64::from(u32::MAX)), "entry len") as u32;
+                let room = segment.index_at() - crate::wide(HEADER);
+                let at = crate::wide(HEADER) + tape.int_in(0u64..=room, "entry at");
+                let len = u32::try_from(tape.int_in(0u64..=(segment.index_at() - at).min(u64::from(u32::MAX)), "entry len")).expect("bounded entry length");
                 Entry::new(key, id(tape), segment, at, len).expect("drawn inside")
             })
             .collect_in(alloc);
         let ns = Namespace(tape.int::<u64>("namespace"));
         let (digest, bytes) = shard::encode(ns, 3, &entries, alloc).expect("sorted shard");
-        let shard_ref = ShardRef { first: entries[0].key, digest, count: entries.len() as u32 };
-        assert_eq!(shard::decode_whole("s", &bytes, &shard_ref, ns, &mut Cache::new(alloc), alloc, &ledger).expect("decodes"), entries);
+        let bytes = blaze_own::LinearGuard::new(bytes, |v| blaze_own::DropWith::drop_with(v, alloc));
+        let shard_ref = ShardRef { first: entries[0].key, digest, count: u32::try_from(entries.len()).expect("bounded shard") };
+        let decoded = shard::decode_whole("s", &bytes, &shard_ref, ns, &mut Cache::new(alloc), alloc, &ledger).expect("decodes");
+        let decoded = blaze_own::LinearGuard::new(decoded, |v| blaze_own::DropWith::drop_with(v, alloc));
+        assert_eq!(decoded.as_slice(), entries.as_slice());
         assert_eq!(ledger.checks().twice, 0);
     });
 }
@@ -1779,14 +1796,12 @@ fn batches_and_outcomes_round_trip() {
     let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
         let n = tape.int_in(0usize..=10, "actions");
-        let actions = (0..n)
-            .map(|_| {
-                let inputs = (0..tape.int_in(0usize..=5, "inputs")).map(|_| RecordRef { tag: Tag(tape.int::<u16>("input tag")), key: id(tape) }).collect_in(alloc);
-                Sent { made: RecordRef { tag: Tag(tape.int::<u16>("made tag")), key: id(tape) }, inputs: Bounded::new(inputs).expect("drawn within") }
-            })
-            .collect_in(alloc);
-        let batch = Batch::new(Namespace(tape.int::<u64>("namespace")), id(tape), actions).expect("drawn within");
-        assert_eq!(Batch::decode(&batch.encode(alloc), alloc).expect("decodes"), batch);
+        let actions = (0..n).map(|_| {
+            let inputs = (0..tape.int_in(0usize..=5, "inputs")).map(|_| RecordRef { tag: Tag(tape.int::<u16>("input tag")), key: id(tape) }).collect_in(alloc);
+            Sent { made: RecordRef { tag: Tag(tape.int::<u16>("made tag")), key: id(tape) }, inputs: Bounded::new(inputs).expect("drawn within") }
+        });
+        let batch = Batch::new(Namespace(tape.int::<u64>("namespace")), id(tape), actions, alloc).expect("drawn within");
+        assert_eq!(Batch::decode(&batch.encode(alloc).expect("encoded"), alloc).expect("decodes"), batch);
         let made = RecordRef { tag: Tag(1), key: id(tape) };
         let status = match tape.int_in(0u8..=2, "status") {
             0 => Status::Made(Bounded::new((0..tape.int_in(0usize..=4, "segments")).map(|_| segment_ref(tape)).collect_in(alloc)).expect("drawn within")),
@@ -1795,7 +1810,7 @@ fn batches_and_outcomes_round_trip() {
         };
         let logs = Bounded::new(drawn_bytes(tape, 64, "logs", alloc)).expect("drawn within");
         let outcome = Outcome { action: made.key, status, logs, usage: Usage { cpu_ns: tape.int::<u64>("cpu ns"), peak_bytes: tape.int::<u64>("peak bytes") } };
-        assert_eq!(Outcome::decode(&outcome.encode(alloc), made, alloc).expect("decodes"), outcome);
+        assert_eq!(Outcome::decode(&outcome.encode(alloc).expect("encoded"), made, alloc).expect("decodes"), outcome);
     });
 }
 
@@ -1807,10 +1822,10 @@ fn find_cache_trim_evicts_lru_and_preserves_hot_blocks() {
     let shard = ContentId([7u8; 32]);
     // Insert BLOCKS_CACHED + 4 blocks (0..BLOCKS_CACHED+4).
     for i in 0..(BLOCKS_CACHED + 4) {
-        cache.keep_block(shard, i, blaze_own::cap::Vec::new());
+        cache.keep_block(shard, i, blaze_own::cap::Vec::new()).expect("cache block");
     }
     // Re-touch block 0 so it becomes the most recently used and survives LRU eviction.
-    cache.keep_block(shard, 0, blaze_own::cap::Vec::new());
+    cache.keep_block(shard, 0, blaze_own::cap::Vec::new()).expect("cache block");
     cache.trim_blocks();
     assert!(cache.block(&shard, 0).is_some(), "re-touched hot block 0 must stay cached");
     assert!(cache.block(&shard, 1).is_none(), "oldest cold block 1 must be evicted");

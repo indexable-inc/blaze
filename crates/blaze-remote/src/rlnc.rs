@@ -459,7 +459,7 @@ mod tests {
                 product ^= 0x11d << (bit - 8);
             }
         }
-        product as u8
+        u8::try_from(product).expect("reduced GF(256) polynomial")
     }
 
     #[test]
@@ -493,13 +493,13 @@ mod tests {
         let encoder = Encoder::new(shape, &original).unwrap();
         let mut decoder = Decoder::new(shape, alloc()).unwrap();
 
-        for (arrived, index) in [3, 0, 2, 1].into_iter().enumerate() {
-            let packet = encoder.packet(Sequence { seed: 42, packet_id: index }, PacketBuffer {
+        for (arrived, index) in [3u16, 0, 2, 1].into_iter().enumerate() {
+            let packet = encoder.packet(Sequence { seed: 42, packet_id: u64::from(index) }, PacketBuffer {
                 row: &mut [], payload: &mut [],
             }).unwrap();
-            let offset = index as usize * shape.width;
+            let offset = usize::from(index) * shape.width;
             assert_eq!(packet.payload.as_ptr(), original[offset..].as_ptr());
-            assert_eq!(packet.coefficients, Coefficients::Systematic(index as u16));
+            assert_eq!(packet.coefficients, Coefficients::Systematic(index));
             assert_eq!(decoder.push(packet).unwrap(), if arrived == 3 { Progress::Complete } else { Progress::Independent });
             assert_eq!(decoder.rank(), arrived + 1);
             assert_eq!(decoder.push(packet).unwrap(), Progress::Dependent);
@@ -513,7 +513,7 @@ mod tests {
     fn rlnc_recovers_every_byte_under_thirty_percent_loss() {
         const WIDTH: usize = 71;
         for k in [1, 2, 4, 9, 16, 33, 64] {
-            let shape = Shape::new(k, WIDTH as u16).unwrap();
+            let shape = Shape::new(k, u16::try_from(WIDTH).expect("small packet width")).unwrap();
             for seed in 0..24 {
                 let mut original = [0; 64 * WIDTH];
                 let original = &mut original[..usize::from(k) * WIDTH];
@@ -569,7 +569,7 @@ mod tests {
         for (peer, (encoder, (row, payload))) in peers.iter().zip(rows.iter_mut().zip(&mut payloads)).enumerate() {
             let rank = decoder.rank();
             for id in 6..22 {
-                let repair = encoder.packet(Sequence { seed: 13 + peer as u64, packet_id: id }, PacketBuffer {
+                let repair = encoder.packet(Sequence { seed: 13 + crate::wide(peer), packet_id: id }, PacketBuffer {
                     row, payload,
                 }).unwrap();
                 let systematic = encoder.systematic(3).unwrap();
@@ -660,22 +660,22 @@ mod tests {
     #[test]
     fn rlnc_bundle_frame_repairs_a_middle_packet_and_checks_the_tail() {
         use blaze_cas::iblt::{Batch, Encoder as IbltEncoder, batch_len, encode_batch};
-        use blaze_own::Vec;
+        use blaze_own::{DropWith, LinearGuard, Vec, cap};
 
         use crate::bundle_sketch::{decode_frame, encode_frame, frame_len};
 
         let alloc = alloc();
         let mut iblt = IbltEncoder::new(&[[42; 32]], alloc).unwrap();
         let symbols = 256;
-        let mut source = Vec::new_in(alloc);
+        let mut source = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for _ in 0..symbols {
-            source.push(iblt.next_symbol().unwrap());
+            with alloc = alloc { source.push(iblt.next_symbol().unwrap()) };
         }
         let mut batch = Vec::new_in(alloc);
         encode_batch(&source, &mut batch).unwrap();
         assert_eq!(batch.len(), batch_len(symbols).unwrap());
-        let mut encoded = Vec::new_in(alloc);
-        encode_frame(&batch, &mut encoded).unwrap();
+        let mut encoded = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+        encode_frame(&batch, |chunk| with alloc = alloc { encoded.try_extend_from_slice(chunk) }).unwrap();
         assert_eq!(encoded.len(), frame_len(symbols).unwrap());
         // This frame spans multiple generations. Damage an interior packet of the first.
         let damaged = encoded.len() / 4;

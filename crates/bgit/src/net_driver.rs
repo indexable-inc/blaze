@@ -27,7 +27,7 @@ use blaze_git::{
     },
 };
 use blaze_git_fetch::{Kind as ObjectKind, Lines, Oid, Pkt, store::Commit};
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::Alloc;
 use bstd::safety::ScopeGuard;
 
 use crate::{
@@ -35,7 +35,7 @@ use crate::{
     disk::{BgitDiskStore, open_or_infect, worktree_target},
     remote_transport::{
         RemoteUrl, Replay, SOCKET_TIMEOUT, SmartHttpSession, SshSession, parse_remote_url,
-        read_pkt_request, read_transfer,
+        read_pkt_request, read_transfer, remote_label,
     },
 };
 
@@ -141,21 +141,21 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
 
     match service {
         "upload-pack" | "git-upload-pack" => {
-            let mut advert = OwnVec::new_in(alloc);
-            UploadPackServer::advertise(Transport::Stream, &mut advert)
+            let mut advert = Scratch::new_in(alloc);
+            UploadPackServer::advertise(Transport::Stream, alloc, &mut advert)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             stdout.write_all(&advert)?;
             stdout.flush()?;
 
             // Read pkt-line requests in a loop until client closes or sends flush.
             loop {
-                let Some(req_bytes) = read_pkt_request(&mut stdin)? else {
+                let Some(req_bytes) = read_pkt_request(&mut stdin, alloc)? else {
                     break;
                 };
-                if req_bytes == b"0000" {
+                if req_bytes.as_slice() == b"0000" {
                     break;
                 }
-                let mut resp = OwnVec::new_in(alloc);
+                let mut resp = Scratch::new_in(alloc);
                 UploadPackServer::handle_request(
                     &req_bytes,
                     &store,
@@ -171,17 +171,17 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
             Ok(())
         }
         "receive-pack" | "git-receive-pack" => {
-            let mut advert = OwnVec::new_in(alloc);
+            let mut advert = Scratch::new_in(alloc);
             ReceivePackServer::advertise(Transport::Stream, &store, alloc, &mut advert)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             stdout.write_all(&advert)?;
             stdout.flush()?;
 
-            let req_all = read_transfer(&mut stdin)?;
-            if req_all.is_empty() || req_all == b"0000" {
+            let req_all = read_transfer(&mut stdin, alloc)?;
+            if req_all.is_empty() || req_all.as_slice() == b"0000" {
                 return Ok(());
             }
-            let mut resp = OwnVec::new_in(alloc);
+            let mut resp = Scratch::new_in(alloc);
             let handled = ReceivePackServer::handle_push(
                 &req_all,
                 &mut store,
@@ -263,7 +263,7 @@ impl<'a> UploadPackClient<'a> {
             }
             RemoteUrl::Ssh(target) => {
                 let mut ssh = SshSession::connect(&target, "git-upload-pack", true)?;
-                let result = ssh.read_pkt_until_flush().and_then(|advert| {
+                let result = ssh.read_pkt_until_flush(alloc).and_then(|advert| {
                     blaze_git_fetch::check_advertisement(&advert).map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh v2 advert: {e:?}"))
                     })
@@ -297,8 +297,8 @@ impl<'a> UploadPackClient<'a> {
     // `upload-pack` requests (`ls-refs`, `fetch`) only read the remote, so they are
     // `Replay::Idempotent`.
     fn ls_refs(&mut self, prefixes: &[&str], alloc: Alloc<'a>) -> io::Result<Scratch<'a, RemoteRef<'a>>> {
-        let mut req = OwnVec::new_in(alloc);
-        WireClient::encode_ls_refs(prefixes, &mut req)
+        let mut req = Scratch::new_in(alloc);
+        WireClient::encode_ls_refs(prefixes, alloc, &mut req)
             .map_err(|e| io::Error::other(format!("{e}")))?;
         let resp = match self {
             UploadPackClient::Http(sess) => sess.exchange(
@@ -311,7 +311,7 @@ impl<'a> UploadPackClient<'a> {
             )?,
             UploadPackClient::Ssh(ssh) => {
                 ssh.write_all(&req)?;
-                ssh.read_pkt_until_flush()?
+                ssh.read_pkt_until_flush(alloc)?
             }
         };
         with alloc = alloc { WireClient::parse_ls_refs(&resp) }
@@ -341,7 +341,7 @@ impl<'a> UploadPackClient<'a> {
         if wants.is_empty() {
             return Ok(0);
         }
-        let mut fetch_req = OwnVec::new_in(alloc);
+        let mut fetch_req = Scratch::new_in(alloc);
         // Use `thin-pack` when we already have base objects (`!haves.is_empty()`), or always on
         // remote fetches? `unpack_pack_into_store` resolves OFS/REF deltas against `store`, so
         // `thin-pack` works whenever `haves` exist in `store`!
@@ -352,6 +352,7 @@ impl<'a> UploadPackClient<'a> {
             params.depth,
             params.filter,
             thin_pack,
+            alloc,
             &mut fetch_req,
         )
         .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -366,7 +367,7 @@ impl<'a> UploadPackClient<'a> {
             )?,
             UploadPackClient::Ssh(ssh) => {
                 ssh.write_all(&fetch_req)?;
-                ssh.read_pkt_until_flush()?
+                ssh.read_pkt_until_flush(alloc)?
             }
         };
         let stats = WireClient::parse_fetch_and_unpack(&resp, store, WireLimits::SHIPPED, alloc)
@@ -545,6 +546,7 @@ pub(crate) fn remote_clone<'a>(
             // Skip GitHub's internal pull-request refs on clone.
             let tips = remote_refs.iter().filter(|r| !r.name.starts_with("refs/pull/")).filter_map(|r| r.oid);
             with alloc = alloc { WireClient::unique_tips(tips) }
+                .map_err(|e| io::Error::other(format!("clone tips: {e}")))?
         };
 
         let mut store = BgitDiskStore::init(dest_dir, alloc)?;
@@ -627,14 +629,14 @@ pub(crate) fn remote_clone<'a>(
 
         // Record `origin` URL in `.bgit/config` so `bgit fetch` / `bgit pull` / `bgit push` work immediately.
         let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir)?;
-        let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path)?;
+        let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path, alloc)?;
         cfg.set("remote.origin.url", url)?;
         cfg.save_file(&cfg_path)?;
 
         writeln!(
             out,
             "cloned {} into {} (proto={}{}, objects={}, refs={}, files={})",
-            url,
+            remote_label(url),
             dest_dir.display(),
             proto,
             ReconnectsNote(reconnects),
@@ -671,10 +673,10 @@ pub(crate) fn remote_fetch<'a>(
                 RefTarget::Direct(oid) => Some(*oid),
                 RefTarget::Symbolic(_) => None,
             }))
-        };
+        }.map_err(|e| io::Error::other(format!("local tips: {e}")))?;
         let wants = with alloc = alloc {
             WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid))
-        };
+        }.map_err(|e| io::Error::other(format!("remote tips: {e}")))?;
 
         let unpacked_count = session.fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
         let reconnects = session.reconnects();
@@ -710,7 +712,8 @@ pub(crate) fn remote_fetch<'a>(
 
         writeln!(
             out,
-            "From {url} (proto={proto}{})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
+            "From {} (proto={proto}{})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
+            remote_label(url),
             ReconnectsNote(reconnects),
             updates.len()
         )?;
@@ -777,7 +780,7 @@ pub(crate) fn remote_push<'a>(
                 old: Some(remote_old),
                 new: local_oid,
             }];
-            let mut push_req = OwnVec::new_in(alloc);
+            let mut push_req = Scratch::new_in(alloc);
             WireClient::encode_push_request(
                 &store,
                 &advert,
@@ -805,7 +808,7 @@ pub(crate) fn remote_push<'a>(
             let ssh = SshSession::connect(&target, "git-receive-pack", false)?;
             with_session(ssh, "receive-pack", |s| s.finish(false), |ssh| {
                 let session = ssh.as_mut().ok_or_else(|| io::Error::other("SSH session closed"))?;
-                let advert_bytes = session.read_pkt_until_flush()?;
+                let advert_bytes = session.read_pkt_until_flush(alloc)?;
                 let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
 
@@ -828,7 +831,7 @@ pub(crate) fn remote_push<'a>(
                     old: Some(remote_old),
                     new: local_oid,
                 }];
-                let mut push_req = OwnVec::new_in(alloc);
+                let mut push_req = Scratch::new_in(alloc);
                 WireClient::encode_push_request(
                     &store,
                     &advert,
@@ -842,7 +845,7 @@ pub(crate) fn remote_push<'a>(
                 .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
 
                 session.write_all(&push_req)?;
-                let push_resp = session.read_to_end()?;
+                let push_resp = session.read_to_end(alloc)?;
                 if let Some(s) = ssh.take() {
                     s.finish(false)?;
                 }

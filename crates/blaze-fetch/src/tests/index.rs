@@ -135,7 +135,7 @@ fn different_lines_cannot_choose_different_outcomes_for_one_exact_version() {
     let record = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).unwrap();
     assert_eq!(IndexView::open(record.as_slice()).unwrap().len(), 3);
     with alloc = alloc() { file.extend_from_slice(yanked); }
-    let error = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).unwrap_err();
+    let error = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).err().expect("invalid index");
     assert_eq!((error.line, error.field, error.bad), (4, Field::Vers, Bad::Twice));
 }
 
@@ -201,7 +201,7 @@ fn an_index_file_parses_into_a_record_in_version_order_with_cargos_statuses() {
 #[test]
 fn a_malformed_line_is_a_typed_error_naming_its_line_and_field() {
     let good = format!(r#"{{"name":"demo","vers":"1.0.0","deps":[],"cksum":"{SUM}","features":{{}}}}"#);
-    let refused = |text: &str| parse_in("demo", text.as_bytes(), Validator::None, IndexLimits::REAL, alloc()).unwrap_err();
+    let refused = |text: &str| parse_in("demo", text.as_bytes(), Validator::None, IndexLimits::REAL, alloc()).err().expect("invalid index");
 
     let torn = refused(&format!("{good}\n{{\"name\":\"demo\",\"vers\":"));
     assert_eq!((torn.line, torn.field), (2, Field::Json));
@@ -220,7 +220,7 @@ fn a_malformed_line_is_a_typed_error_naming_its_line_and_field() {
     let not_object = refused("[1]");
     assert_eq!((not_object.line, not_object.bad), (1, Bad::NotAnObject));
     let tight = IndexLimits { most_bytes: 8, most_lines: 1 };
-    let big = parse_in("demo", good.as_bytes(), Validator::None, tight, alloc()).unwrap_err();
+    let big = parse_in("demo", good.as_bytes(), Validator::None, tight, alloc()).err().expect("invalid index");
     assert_eq!((big.line, big.field), (0, Field::File));
 }
 
@@ -341,7 +341,9 @@ fn case_inner(tape: &Tape) -> Result<(), Broke> {
     for (at, name) in NAMES.iter().enumerate() {
         let versions = match tape.one_in(4, "absent") {
             true => None,
-            false => Some((0..1 + tape.below(4, "versions") as u32).map(|_| tape.below(40, "minor") as u32).collect()),
+            false => Some((0..1 + tape.below(4, "versions"))
+                .map(|_| u32::try_from(tape.below(40, "minor")).expect("minor below 40"))
+                .collect()),
         };
         krates.push(Krate { name: *name, versions, etag: format!("\"e{at}-{}\"", tape.below(1000, "etag")) });
     }
@@ -415,7 +417,7 @@ fn case_inner(tape: &Tape) -> Result<(), Broke> {
                 cold.spelling(*file) == wanted.name.to_ascii_lowercase()
             }
         };
-        if !cold.files_of(ask as u32).iter().all(own) {
+        if !cold.files_of(u32::try_from(ask).expect("query index")).iter().all(own) {
             return Err(Broke::Oracle(format!("ask {ask} answered by another crate's file")));
         }
     }

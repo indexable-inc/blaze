@@ -755,7 +755,7 @@ mod tests {
             auth_token_hash: AUTH_TOKEN_HASH,
             op: RemoteCacheOp::Push {
                 content_hash: blaze_ids::b3::hash(VALID_BUNDLE),
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             },
             timeout_ns: 15_000_000_000,
         }
@@ -774,7 +774,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             })),
         );
         inner.expect_answer(
@@ -795,7 +795,7 @@ mod tests {
                 namespace_hash: ORG_NS,
                 key: KEY,
                 content_hash: expected_hash,
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::CommitLocal(Ok(()))),
         );
@@ -804,7 +804,7 @@ mod tests {
         let mut recorder = RecordHandler::new(&mut inner);
         let live_res =
             drive(&mut recorder, &mut (), RemoteCacheMachine::new(spec), DriveOpts { max_steps: 8 });
-        assert_eq!(live_res, Ok(RemoteCacheOutcome::Pulled { bytes_len: VALID_BUNDLE.len() as u64 }));
+        assert_eq!(live_res, Ok(RemoteCacheOutcome::Pulled { bytes_len: crate::wide(VALID_BUNDLE.len()) }));
         assert_eq!(recorder.entries().len(), 3);
         assert!(matches!(
             recorder.entries().get(0),
@@ -822,7 +822,7 @@ mod tests {
             drive(&mut replay, &mut (), RemoteCacheMachine::new(spec), DriveOpts { max_steps: 8 });
         assert_eq!(
             replay_res,
-            Ok(RemoteCacheOutcome::Pulled { bytes_len: VALID_BUNDLE.len() as u64 })
+            Ok(RemoteCacheOutcome::Pulled { bytes_len: crate::wide(VALID_BUNDLE.len()) })
         );
         assert_eq!(replay.finish(), Ok(()));
     }
@@ -862,7 +862,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: CORRUPT_BUNDLE.len() as u64,
+                bytes_len: crate::wide(CORRUPT_BUNDLE.len()),
             })),
         );
         script.expect_answer(
@@ -905,7 +905,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: CORRUPT_BUNDLE.len() as u64,
+                bytes_len: crate::wide(CORRUPT_BUNDLE.len()),
             })),
         );
         planted_script.expect_answer(
@@ -936,7 +936,7 @@ mod tests {
                     namespace_hash: ORG_NS,
                     key: KEY,
                     content_hash: corrupt_hash,
-                    bytes_len: CORRUPT_BUNDLE.len() as u64,
+                    bytes_len: crate::wide(CORRUPT_BUNDLE.len()),
                 },
             }))
         );
@@ -989,7 +989,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             })),
         );
         rx_script.expect_answer(
@@ -1049,7 +1049,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             })),
         );
         let dedup_res = drive(
@@ -1078,7 +1078,7 @@ mod tests {
                 key: KEY,
                 auth_token_hash: AUTH_TOKEN_HASH,
                 content_hash,
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
                 timeout_ns: spec.timeout_ns,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::UploadBundle(Ok(()))),
@@ -1091,7 +1091,7 @@ mod tests {
         );
         assert_eq!(
             upload_res,
-            Ok(RemoteCacheOutcome::Pushed { bytes_len: VALID_BUNDLE.len() as u64 })
+            Ok(RemoteCacheOutcome::Pushed { bytes_len: crate::wide(VALID_BUNDLE.len()) })
         );
         assert_eq!(upload_script.finish(), Ok(()));
     }

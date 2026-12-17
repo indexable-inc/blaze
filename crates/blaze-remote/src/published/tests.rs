@@ -19,7 +19,7 @@
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::Tag;
-use blaze_own::{Alloc, Erased, Inline, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap, Erased, Inline, Vec};
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::published::{Candidate, Class, Laid, Layout, LayOutError, Unpublishable, lay_out, publishable};
@@ -64,15 +64,15 @@ fn truly_publishable(rec: &Rec<'_>) -> bool {
 }
 
 fn records<'a>(tape: &Tape, alloc: Alloc<'a>) -> Vec<Rec<'a>, Alloc<'a>> {
-    let n = 1 + tape.below(40, "records") as usize;
+    let n = 1 + tape.index(40, "records");
     let mut out = Vec::with_capacity_in(n, alloc);
     for i in 0..n {
         let mut key = [0u8; 32];
         tape.fill(&mut key, "key");
         // Distinct keys, even on a calm tape.
         key[30] = 0xa5;
-        key[31] = i as u8;
-        let len = if tape.below(8, "long") == 0 { tape.below(700, "long len") } else { tape.below(90, "len") } as usize;
+        key[31] = u8::try_from(i).expect("at most 40 records");
+        let len = if tape.below(8, "long") == 0 { tape.index(700, "long len") } else { tape.index(90, "len") };
         let mut bytes = Vec::with_capacity_in(len, alloc);
         bytes.resize(len, 0u8);
         tape.fill(&mut bytes[..], "payload");
@@ -84,10 +84,10 @@ fn records<'a>(tape: &Tape, alloc: Alloc<'a>) -> Vec<Rec<'a>, Alloc<'a>> {
         let class = match tape.below(8, "class") {
             5 => Class::Answer,
             6 => Class::Program,
-            3 | 4 => Class::Registry { checksum: ContentId([i as u8; 32]) },
+            3 | 4 => Class::Registry { checksum: ContentId([key[31]; 32]) },
             _ => Class::Toolchain,
         };
-        let tag = Tag(3 + tape.below(2, "tag") as u16);
+        let tag = Tag(3 + u16::try_from(tape.below(2, "tag")).expect("draw below 2"));
         out.push(Rec { key: ContentId(key), tag, namespace, class, bytes });
     }
     out
@@ -202,7 +202,7 @@ fn bound(ask: &Ask, limits: &Limits) -> Option<u64> {
     match ask.object {
         Object::Prefix => Some(u64::from(limits.prefix_most)),
         Object::Segment(_) => Some(u64::from(limits.range_most.max(limits.record_most))),
-        Object::Index(_) => Some(u64::from(PAGE_ENTRIES_MOST) * REMOTE_ENTRY as u64),
+        Object::Index(_) => Some(u64::from(PAGE_ENTRIES_MOST) * crate::wide(REMOTE_ENTRY)),
         Object::Head | Object::Manifest(_) | Object::SegmentWire(_) | Object::Summary(_) | Object::PackIndex(_) => None,
     }
 }
@@ -211,13 +211,13 @@ fn bound(ask: &Ask, limits: &Limits) -> Option<u64> {
 /// tape says so) and handed back in an order the tape picks. Returns the waves it took.
 fn batch(tape: &Tape, reader: &mut Reader<'_>, origin: &Origin<'_>, keys: &[ContentId], short: bool, now: &mut u64, alloc: Alloc<'_>) -> Result<u32, Broke> {
     let limits = *reader.limits();
-    reader.begin(keys, *now).map_err(|_| Broke::Harness("a batch was not begun".into()))?;
+    reader.begin(keys, *now).map_err(|error| Broke::Harness(std::format!("a batch was not begun: {error}")))?;
     let before = reader.report().waves;
-    let mut asks: Vec<Ask, Alloc<'_>> = Vec::new_in(alloc);
+    let mut asks = LinearGuard::new(cap::Vec::<Ask>::new(), |v| v.drop_with(alloc));
     let mut replies: Vec<(u32, Result<usize, OriginError>), Alloc<'_>> = Vec::new_in(alloc);
     for _ in 0..10_000 {
         asks.clear();
-        if let Poll::Done = reader.poll(*now, &mut asks) {
+        if let Poll::Done = reader.poll(*now, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }) {
             return Ok(reader.report().waves - before);
         }
         replies.clear();
@@ -231,10 +231,10 @@ fn batch(tape: &Tape, reader: &mut Reader<'_>, origin: &Origin<'_>, keys: &[Cont
             let result = match origin.file(&ask.object) {
                 None => Err(OriginError::Missing),
                 Some(bytes) => {
-                    let from = (ask.at as usize).min(bytes.len());
+                    let from = usize::try_from(ask.at).unwrap_or(bytes.len()).min(bytes.len());
                     let mut n = (bytes.len() - from).min(into.len());
                     if short && n > 0 && tape.below(3, "short") == 0 {
-                        n = tape.below(n as u64, "short to") as usize;
+                        n = tape.index(n, "short to");
                     }
                     into[..n].copy_from_slice(&bytes[from..from + n]);
                     Ok(n)
@@ -263,7 +263,7 @@ fn case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
     let recs = records(tape, alloc);
     let trusted = signer(tape, "seed");
-    let layout = Layout { segment_bytes: 64 + tape.below(2048, "segment bytes"), page_entries: 1 + tape.below(8, "page entries") as u32, generation: 2 };
+    let layout = Layout { segment_bytes: 64 + tape.below(2048, "segment bytes"), page_entries: 1 + u32::try_from(tape.below(8, "page entries")).expect("draw below 8"), generation: 2 };
 
     // Two publishers, one set (a record may be given twice), two orders.
     let mut given: Vec<Candidate<'_>, Alloc<'_>> = Vec::new_in(alloc);
@@ -276,14 +276,14 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
     let mut reordered: Vec<Candidate<'_>, Alloc<'_>> = Vec::with_capacity_in(given.len(), alloc);
     reordered.extend_from_slice(&given[..]);
     shuffle(tape, &mut reordered[..]);
-    let laid = lay_out(&given[..], layout, &trusted, alloc).map_err(|_| Broke::Harness("a set was not laid out".into()))?;
-    let again = lay_out(&reordered[..], layout, &trusted, alloc).map_err(|_| Broke::Harness("a set was not laid out".into()))?;
+    let laid = lay_out(&given[..], layout, &trusted, alloc).map_err(|error| Broke::Harness(std::format!("a set was not laid out: {error}")))?;
+    let again = lay_out(&reordered[..], layout, &trusted, alloc).map_err(|error| Broke::Harness(std::format!("a set was not laid out: {error}")))?;
     let equal = laid.objects.len() == again.objects.len()
         && laid.objects.iter().zip(again.objects.iter()).all(|(a, b)| a.object == b.object && a.bytes[..] == b.bytes[..]);
     if !equal {
         return Err(broke("two publishers of one set wrote different origins"));
     }
-    let publishable_count = recs.iter().filter(|rec| truly_publishable(rec)).count() as u32;
+    let publishable_count = u32::try_from(recs.iter().filter(|rec| truly_publishable(rec)).count()).expect("at most 40 records");
     if laid.published != publishable_count {
         return Err(broke("an unpublishable record was published"));
     }
@@ -325,7 +325,7 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
                     served[i] = false;
                 }
             }
-            let old = lay_out(&older[..], Layout { generation: 1, ..layout }, &trusted, alloc).map_err(|_| Broke::Harness("the older set was not laid out".into()))?;
+            let old = lay_out(&older[..], Layout { generation: 1, ..layout }, &trusted, alloc).map_err(|error| Broke::Harness(std::format!("the older set was not laid out: {error}")))?;
             origin.put_all(&old);
             origin.put_all(&laid);
             let old_prefix = old.objects.iter().find(|sealed| sealed.object == Object::Prefix).ok_or_else(|| Broke::Harness("no prefix".into()))?;
@@ -335,7 +335,7 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
             origin.put_all(&laid);
             let forger = signer(tape, "forger");
             if forger.public() != trusted.public() {
-                let lie = lay_out(&given[..], layout, &forger, alloc).map_err(|_| Broke::Harness("the forged set was not laid out".into()))?;
+                let lie = lay_out(&given[..], layout, &forger, alloc).map_err(|error| Broke::Harness(std::format!("the forged set was not laid out: {error}")))?;
                 let prefix = lie.objects.iter().find(|sealed| sealed.object == Object::Prefix).ok_or_else(|| Broke::Harness("no prefix".into()))?;
                 origin.put(Object::Prefix, &prefix.bytes[..]);
                 forged = true;
@@ -349,7 +349,7 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
             let at = tape.index(origin.files.len(), "file cut");
             let len = origin.files[at].1.len();
             if len > 0 {
-                let keep = tape.below(len as u64, "cut to") as usize;
+                let keep = tape.index(len, "cut to");
                 origin.files[at].1.truncate(keep);
             }
         }
@@ -399,23 +399,23 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
     if small {
         limits.record_most = 100;
         limits.range_most = 64;
-        limits.gap_most = tape.below(64, "gap") as u32;
-        limits.in_flight_most = 1 + tape.below(4, "in flight") as u32;
+        limits.gap_most = u32::try_from(tape.below(64, "gap")).expect("draw below 64");
+        limits.in_flight_most = 1 + u32::try_from(tape.below(4, "in flight")).expect("draw below 4");
     }
-    let prefix_len = origin.file(&Object::Prefix).map_or(0, |bytes| bytes.len());
+    let prefix_len = u32::try_from(origin.file(&Object::Prefix).map_or(0, |bytes| bytes.len())).expect("prefix fits the arena");
     let mut prefix_fits = true;
     match tape.below(8, "prefix limit") {
         // At the prefix's length: taken. One less: refused. (0 would be a reader without a
         // prefix, which this test does not drive.)
-        0 if prefix_len > 0 => limits.prefix_most = prefix_len as u32,
+        0 if prefix_len > 0 => limits.prefix_most = prefix_len,
         1 if prefix_len > 1 => {
-            limits.prefix_most = prefix_len as u32 - 1;
+            limits.prefix_most = prefix_len - 1;
             prefix_fits = false;
         }
         _ => {}
     }
     if tape.below(6, "record limit at a record") == 0 && !recs.is_empty() {
-        limits.record_most = recs[tape.index(recs.len(), "record at the limit")].bytes.len() as u32;
+        limits.record_most = u32::try_from(recs[tape.index(recs.len(), "record at the limit")].bytes.len()).expect("small test record");
     }
     let short = tape.below(4, "short answers") == 0;
     let calm = fault == Fault::None && !short && prefix_fits;
@@ -464,7 +464,7 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
                     }
                 }
                 Answer::Unfetched(_) => {
-                    if calm && rec.is_some_and(|at| served[at] && recs[at].bytes.len() <= limits.record_most as usize) {
+                    if calm && rec.is_some_and(|at| served[at] && recs[at].bytes.len() <= crate::index(limits.record_most)) {
                         return Err(broke("a published record was not found on a calm origin"));
                     }
                 }
@@ -545,13 +545,13 @@ fn a_small_set_is_three_waves_from_a_fresh_home() {
         let alloc = erased.handle();
         let signer = Signer::from_seed(&[5; 32]);
         let mut recs: Vec<Rec<'_>, Alloc<'_>> = Vec::new_in(alloc);
-        for i in 0..64u32 {
+        for i in 0..64u8 {
             let mut key = [0u8; 32];
-            key[0] = (i * 37) as u8;
-            key[1] = i as u8;
-            let len = 200 + (i as usize * 311) % 2000;
+            key[0] = i.wrapping_mul(37);
+            key[1] = i;
+            let len = 200 + (usize::from(i) * 311) % 2000;
             let mut bytes = Vec::with_capacity_in(len, alloc);
-            bytes.resize(len, (i % 251) as u8);
+            bytes.resize(len, i);
             recs.push(Rec { key: ContentId(key), tag: Tag(3), namespace: Namespace::PUBLIC, class: Class::Toolchain, bytes });
         }
         let mut given: Vec<Candidate<'_>, Alloc<'_>> = Vec::new_in(alloc);

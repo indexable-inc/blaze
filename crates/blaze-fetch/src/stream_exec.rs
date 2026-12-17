@@ -4761,7 +4761,7 @@ mod tests {
                         slot_id: u32::try_from(1000 + si).unwrap_or(1000),
                         bytes: shared_bufs[si].as_slice(),
                         shared_dep: true,
-                    }).map_err(|_| oracle("payloads capacity exceeded"))?;
+                    }).map_err(|cause| Broke::Oracle(format!("payloads capacity exceeded for slot {}", cause.slot_id)))?;
                     si += 1;
                 }
                 let mut ui = 0usize;
@@ -4770,7 +4770,7 @@ mod tests {
                         slot_id: u32::try_from(ui).unwrap_or(0),
                         bytes: uniq_bufs[ui].as_slice(),
                         shared_dep: false,
-                    }).map_err(|_| oracle("payloads capacity exceeded"))?;
+                    }).map_err(|cause| Broke::Oracle(format!("payloads capacity exceeded for slot {}", cause.slot_id)))?;
                     ui += 1;
                 }
 
@@ -4778,10 +4778,10 @@ mod tests {
                 let startup = [1000u32, 0u32];
                 let mut pgo = FixedVec::<PgoSlotWeight, 4>::new();
                 if num_unique >= 2 {
-                    pgo.try_push(PgoSlotWeight { slot_id: 1, weight: 500 }).map_err(|_| oracle("pgo capacity exceeded"))?;
+                    pgo.try_push(PgoSlotWeight { slot_id: 1, weight: 500 }).map_err(|cause| Broke::Oracle(format!("pgo capacity exceeded for slot {}", cause.slot_id)))?;
                 }
                 if num_shared >= 2 {
-                    pgo.try_push(PgoSlotWeight { slot_id: 1001, weight: 400 }).map_err(|_| oracle("pgo capacity exceeded"))?;
+                    pgo.try_push(PgoSlotWeight { slot_id: 1001, weight: 400 }).map_err(|cause| Broke::Oracle(format!("pgo capacity exceeded for slot {}", cause.slot_id)))?;
                 }
 
                 let bundle = LinearGuard::new(
@@ -4797,15 +4797,15 @@ mod tests {
                         48,
                         alloc,
                     )
-                    .map_err(|_| oracle("pack_stream_bundle failed on valid DST input"))?,
+                    .map_err(|cause| Broke::Oracle(format!("pack_stream_bundle failed on valid DST input because {}", blaze_text::Shown(cause))))?,
                     |b| b.free(alloc),
                 );
                 let bref = bundle
                     .binary_ref(url.as_str())
-                    .map_err(|_| oracle("binary_ref failed"))?;
+                    .map_err(|cause| Broke::Oracle(format!("binary_ref failed because {}", blaze_text::Shown(cause))))?;
                 index
                     .register(pkg.as_str(), bin.as_str(), TEST_TARGET, bref, alloc)
-                    .map_err(|_| oracle("MonorepoIndex::register failed"))?;
+                    .map_err(|cause| Broke::Oracle(format!("MonorepoIndex::register failed because {}", blaze_text::Shown(cause))))?;
                 if bidx == target_idx {
                     if let Some(old) = blaze_own::replace_linear(
                         &mut *target_bundle_guard,
@@ -4831,7 +4831,7 @@ mod tests {
                         plant,
                         alloc,
                     )
-                    .map_err(|_| oracle("plan_fetch failed"))?,
+                    .map_err(|cause| Broke::Oracle(format!("plan_fetch failed because {}", blaze_text::Shown(cause))))?,
                 |p| p.free(alloc),
             );
             let mut sibling_bytes_downloaded = 0u64;
@@ -4881,7 +4881,7 @@ mod tests {
             let cache_mode = tape.below(4, "local_cache_mode");
             let mut pre_cached = LinearGuard::new(
                 with alloc = erased.handle() { CapVec::try_from_elem(false, chunk_count) }
-                    .map_err(|_| oracle("alloc pre_cached"))?,
+                    .map_err(|cause| Broke::Oracle(format!("alloc pre_cached because {}", cause)))?,
                 |v: CapVec<bool>| v.drop_with(erased.handle()),
             );
             let mut any_shared_cached = false;
@@ -4906,12 +4906,12 @@ mod tests {
             // Track ground-truth verified chunks (locally pre-cached OR cryptographically verified).
             let mut oracle_verified = LinearGuard::new(
                 with alloc = erased.handle() { CapVec::try_from_slice(pre_cached.as_slice()) }
-                    .map_err(|_| oracle("alloc oracle_verified"))?,
+                    .map_err(|cause| Broke::Oracle(format!("alloc oracle_verified because {}", cause)))?,
                 |v: CapVec<bool>| v.drop_with(erased.handle()),
             );
             let mut oracle_mapped = LinearGuard::new(
                 with alloc = erased.handle() { CapVec::try_from_elem(false, chunk_count) }
-                    .map_err(|_| oracle("alloc oracle_mapped"))?,
+                    .map_err(|cause| Broke::Oracle(format!("alloc oracle_mapped because {}", cause)))?,
                 |v: CapVec<bool>| v.drop_with(erased.handle()),
             );
 
@@ -4922,7 +4922,7 @@ mod tests {
             for (ci, desc) in verified_hdr.chunks().iter().enumerate() {
                 if pre_cached.as_slice()[ci] {
                     with alloc = erased.handle() { pre_digests.try_push(desc.digest) }
-                        .map_err(|_| oracle("push pre_digest"))?;
+                        .map_err(|cause| Broke::Oracle(format!("push pre_digest because {}", cause.why)))?;
                 }
             }
 
@@ -4933,7 +4933,7 @@ mod tests {
                     plant,
                     alloc,
                 )
-                .map_err(|_| oracle("StreamExecMachine::start failed"))?,
+                .map_err(|cause| Broke::Oracle(format!("StreamExecMachine::start failed because {}", blaze_text::Shown(cause))))?,
                 |s| s.free(alloc),
             );
 
@@ -4990,11 +4990,11 @@ mod tests {
             // Build a random permutation of chunk IDs for out-of-order delivery.
             let mut order = LinearGuard::new(
                 with alloc = erased.handle() { CapVec::try_with_capacity(chunk_count) }
-                    .map_err(|_| oracle("alloc order"))?,
+                    .map_err(|cause| Broke::Oracle(format!("alloc order because {}", cause)))?,
                 |v: CapVec<u32>| v.drop_with(erased.handle()),
             );
             for cid in 0..start.machine.header().chunk_count() {
-                with alloc = erased.handle() { order.try_push(cid) }.map_err(|_| oracle("push cid"))?;
+                with alloc = erased.handle() { order.try_push(cid) }.map_err(|cause| Broke::Oracle(format!("push cid because {}", cause.why)))?;
             }
             let mut fi = order.len();
             while fi > 1 {
@@ -5037,9 +5037,9 @@ mod tests {
                     let res = start
                         .machine
                         .on_lazy_slot_fault(sid, alloc)
-                        .map_err(|_| oracle("on_lazy_slot_fault failed on valid slot"))?;
+                        .map_err(|cause| Broke::Oracle(format!("on_lazy_slot_fault failed on valid slot because {}", blaze_text::Shown(cause))))?;
                     with alloc = erased.handle() { faulted_slots.try_push(sid) }
-                        .map_err(|_| oracle("push faulted_slot"))?;
+                        .map_err(|cause| Broke::Oracle(format!("push faulted_slot because {}", cause.why)))?;
                     match res {
                         FaultResolution::PreemptAndPark {
                             action: StreamAction::PriorityRangeFetch { chunk_id, .. },
@@ -5048,7 +5048,7 @@ mod tests {
                                 return Err(oracle("duplicate PriorityRangeFetch emitted for same chunk"));
                             }
                             with alloc = erased.handle() { preempted_chunks.try_push(chunk_id) }
-                                .map_err(|_| oracle("push preempted"))?;
+                                .map_err(|cause| Broke::Oracle(format!("push preempted because {}", cause.why)))?;
                             tape.reached("cold_preemption");
                         }
                         FaultResolution::AlreadyMapped { chunk_id } => {
@@ -5093,7 +5093,7 @@ mod tests {
                     } else {
                         let mut bad_bytes = FixedVec::<u8, 128>::new();
                         for &b in orig_bytes {
-                            bad_bytes.try_push(b).map_err(|_| oracle("bad_bytes capacity exceeded"))?;
+                            bad_bytes.try_push(b).map_err(|cause| Broke::Oracle(format!("bad_bytes capacity exceeded because {}", cause)))?;
                         }
                         bad_bytes.as_mut_slice()[0] ^= 0x01;
                         start.machine.on_chunk_received(
@@ -5126,7 +5126,7 @@ mod tests {
                     start
                         .machine
                         .on_chunk_received(cid, orig_bytes, &orig_proof, &mut actions, alloc)
-                        .map_err(|_| oracle("honest chunk with valid Merkle proof was rejected"))?;
+                        .map_err(|cause| Broke::Oracle(format!("honest chunk with valid Merkle proof was rejected because {}", blaze_text::Shown(cause))))?;
                     if !was_mapped {
                         oracle_verified.as_mut_slice()[ci] = true;
                     }
@@ -5181,7 +5181,7 @@ mod tests {
                     let after = start
                         .machine
                         .on_lazy_slot_fault(sid, alloc)
-                        .map_err(|_| oracle("post-completion slot lookup failed"))?;
+                        .map_err(|cause| Broke::Oracle(format!("post-completion slot lookup failed because {}", blaze_text::Shown(cause))))?;
                     if !matches!(after, FaultResolution::AlreadyMapped { .. }) {
                         return Err(oracle("faulted slot did not resolve to AlreadyMapped"));
                     }

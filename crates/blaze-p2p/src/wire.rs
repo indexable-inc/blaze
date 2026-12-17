@@ -514,6 +514,20 @@ fn validate_bloom_frame(f: &RecordHaveBloomFrame<'_>) -> Result<(), WireError> {
     Ok(())
 }
 
+pub(crate) fn validate_fec_max_k(k: u16) -> Result<(), WireError> {
+    if k == 0 || usize::from(k) > MAX_STRIPE_DATA_SLICES {
+        return Err(WireError::InvalidFieldValue { field: "fec_max_k", value: u64::from(k) });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_max_slice_bytes(len: u16) -> Result<(), WireError> {
+    if len == 0 || usize::from(len) > MAX_SLICE_DATA_BYTES {
+        return Err(WireError::InvalidFieldValue { field: "max_slice_bytes", value: u64::from(len) });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_want_batch(f: &RecordWantBatchFrame<'_>) -> Result<(), WireError> {
     let count = usize::from(f.count);
     if count == 0 || count > MAX_WANT_BATCH_KEYS {
@@ -629,20 +643,8 @@ pub fn encode_frame(
             if f.subproto != BZP2P_MAGIC {
                 return Err(WireError::BadSubprotocol);
             }
-            let k = usize::from(f.fec_max_k);
-            if k == 0 || k > MAX_STRIPE_DATA_SLICES {
-                return Err(WireError::InvalidFieldValue {
-                    field: "fec_max_k",
-                    value: u64::from(f.fec_max_k),
-                });
-            }
-            let sl = usize::from(f.max_slice_bytes);
-            if sl == 0 || sl > MAX_SLICE_DATA_BYTES {
-                return Err(WireError::InvalidFieldValue {
-                    field: "max_slice_bytes",
-                    value: u64::from(f.max_slice_bytes),
-                });
-            }
+            validate_fec_max_k(f.fec_max_k)?;
+            validate_max_slice_bytes(f.max_slice_bytes)?;
             w.put_u64(f.peer_id)?;
             w.put_slice(&f.subproto)?;
             w.put_u16(f.fec_max_k)?;
@@ -779,21 +781,9 @@ pub fn decode_frame(packet: &[u8]) -> Result<(FrameHeader, Frame<'_>), WireError
                 return Err(WireError::BadSubprotocol);
             }
             let fec_max_k = r.take_u16()?;
-            let k = usize::from(fec_max_k);
-            if k == 0 || k > MAX_STRIPE_DATA_SLICES {
-                return Err(WireError::InvalidFieldValue {
-                    field: "fec_max_k",
-                    value: u64::from(fec_max_k),
-                });
-            }
+            validate_fec_max_k(fec_max_k)?;
             let max_slice_bytes = r.take_u16()?;
-            let sl = usize::from(max_slice_bytes);
-            if sl == 0 || sl > MAX_SLICE_DATA_BYTES {
-                return Err(WireError::InvalidFieldValue {
-                    field: "max_slice_bytes",
-                    value: u64::from(max_slice_bytes),
-                });
-            }
+            validate_max_slice_bytes(max_slice_bytes)?;
             let advertised_records = r.take_u32()?;
             let namespace_hash = r.take_array::<32>()?;
             let sent_at_us = r.take_u64()?;

@@ -19,10 +19,10 @@ use blaze_http::h3::{
     Endpoint, Event, Identity, Range, ServerConfig, Ticket as Kept, Transmit, Transport, Trust,
     Waited, Wire,
 };
-use blaze_own::{Alloc, BTreeMap, CollectIn, FixedVec, SharedAlloc, String, Vec, format_in, testing::heap, vec_in};
+use blaze_own::{Alloc, BTreeMap, CollectIn, DropWith, FixedVec, LinearGuard, SharedAlloc, String, Vec, cap, format_in, testing::heap, vec_in};
 
 use crate::{
-    bucket::{Asked, Bucket, Cond, Op, Reply, Ticket},
+    bucket::{Asked, Bucket, Cond, Op, Payload, Reply, Ticket},
     http3::{
         H3Bucket, H3BucketOpts, Origin, TICKETS_KEPT, TICKETS_LAYOUT, TICKETS_MAGIC, TicketsRefused,
         decode_tickets, encode_tickets, origin,
@@ -68,9 +68,12 @@ fn tlv(tag: u8, body: &[u8]) -> Vec<u8, Alloc<'static>> {
     let mut out = Vec::new_in(alloc());
     out.push(tag);
     match body.len() {
-        len @ 0..=127 => out.push(len as u8),
-        len @ 128..=255 => out.extend_from_slice(&[0x81, len as u8]),
-        len => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+        len @ 0..=127 => out.push(u8::try_from(len).unwrap()),
+        len @ 128..=255 => out.extend_from_slice(&[0x81, u8::try_from(len).unwrap()]),
+        len => {
+            out.push(0x82);
+            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+        }
     }
     out.extend_from_slice(body);
     out
@@ -86,7 +89,7 @@ fn seq(parts: &[&[u8]]) -> Vec<u8, Alloc<'static>> {
 
 /// `unix_s` as an X.509 UTCTime (`YYMMDDHHMMSSZ`), by the civil-from-days rule.
 fn utc_time(unix_s: u64) -> Vec<u8, Alloc<'static>> {
-    let (days, secs) = ((unix_s / 86_400) as i64, unix_s % 86_400);
+    let (days, secs) = (i64::try_from(unix_s / 86_400).unwrap(), unix_s % 86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -224,8 +227,8 @@ impl Sim {
             }
             match served.range.as_deref().map(|it| Range::parse(it).expect("one closed range")) {
                 Some(range) => {
-                    let end = (range.at + range.len).min(object.len() as u64) as usize;
-                    let body = &object[range.at as usize..end];
+                    let end = usize::try_from((range.at + range.len).min(crate::wide(object.len()))).unwrap();
+                    let body = &object[usize::try_from(range.at).unwrap()..end];
                     let length = format_in!(alloc(), "{}", body.len());
                     let span = format_in!(alloc(), "bytes {}-{}/{}", range.at, end - 1, object.len());
                     let field = if let Server::RangeField(value) = self.mode { value } else { span.as_str() };
@@ -327,13 +330,13 @@ fn bucket(sim: Sim, pin: [u8; 32], kept: &[Kept<'static>]) -> H3Bucket<'static, 
 /// Sends `ops` and waits for every answer, by ticket.
 fn ask_all(
     bucket: &mut H3Bucket<'static, 'static, Sim>,
-    ops: Vec<Op<'static>, Alloc<'static>>,
+    ops: impl IntoIterator<Item = Op<'static>>,
     allowed_ms: u64,
 ) -> BTreeMap<Ticket, Reply<'static>, Alloc<'static>> {
     let now = bucket.now_ms();
-    let mut asked = Vec::new_in(alloc());
+    let mut asked = crate::bucket::Asks::new(alloc());
     for (i, op) in ops.into_iter().enumerate() {
-        asked.push(Asked { ticket: Ticket(i as u64), op, deadline_ms: now + allowed_ms });
+        asked.push(Asked { ticket: Ticket(crate::wide(i)), op, deadline_ms: now + allowed_ms });
     }
     let count = asked.len();
     bucket.send(asked);
@@ -345,14 +348,14 @@ fn ask_all(
     out
 }
 
-fn objects() -> Vec<(&'static str, Vec<u8, Alloc<'static>>), Alloc<'static>> {
-    let segment = (0..100_000u32).map(|it| (it * 31 % 251) as u8).collect_in(alloc());
-    vec_in![alloc(); ("public/t/tc/segments/aa", segment), ("public/t/tc/roots/main", Vec::from_slice_in(b"root", alloc()))]
+fn objects() -> [(&'static str, Vec<u8, Alloc<'static>>); 2] {
+    let segment = (0..100_000u32).map(|it| u8::try_from(it * 31 % 251).unwrap()).collect_in(alloc());
+    [("public/t/tc/segments/aa", segment), ("public/t/tc/roots/main", Vec::from_slice_in(b"root", alloc()))]
 }
 
 /// What a read answered with `bytes` and `etag` is, in the test heap.
 fn got(bytes: &[u8], etag: &str) -> Reply<'static> {
-    Reply::Got { bytes: Vec::from_slice_in(bytes, alloc()), etag: String::from_str_in(etag, alloc()) }
+    Reply::Got { bytes: Payload::from_slice(bytes, alloc()).unwrap(), etag: String::from_str_in(etag, alloc()) }
 }
 
 #[test]
@@ -363,8 +366,7 @@ fn reads_over_http3_are_answered_as_over_http1() {
     let segment = &objects[0].1;
     let replies = ask_all(
         &mut bucket,
-        vec_in![
-            alloc();
+        [
             Op::Get { name: name(objects[0].0), range: Some((1_000, 70_000)), most: 1 << 20 },
             Op::Get { name: name(objects[0].0), range: None, most: 1 << 20 },
             Op::Head { name: name(objects[1].0) },
@@ -378,7 +380,7 @@ fn reads_over_http3_are_answered_as_over_http1() {
     assert_eq!(replies[&Ticket(2)], Reply::Exists { len: 4 });
     assert_eq!(replies[&Ticket(3)], Reply::Missing);
     let counts = bucket.counts();
-    assert_eq!((counts.requests, counts.received), (4, 70_000 + segment.len() as u64));
+    assert_eq!((counts.requests, counts.received), (4, 70_000 + crate::wide(segment.len())));
 }
 
 #[test]
@@ -389,7 +391,7 @@ fn http3_refuses_shifted_and_combined_ranges_even_when_the_body_length_matches()
     for field in ["bytes 1-3/4", "bytes 0-2/4, bytes 1-3/4"] {
         bucket.wire().mode = Server::RangeField(field);
         let read = Op::Get { name: name(objects[1].0), range: Some((0, 3)), most: 3 };
-        let replies = ask_all(&mut bucket, vec_in![alloc(); read], ALLOWED_MS);
+        let replies = ask_all(&mut bucket, [read], ALLOWED_MS);
         assert!(matches!(&replies[&Ticket(0)], Reply::Failed { .. }), "{field}");
     }
 }
@@ -402,8 +404,7 @@ fn a_body_past_what_was_asked_is_a_failure_naming_the_object() {
     let object = objects[1].0;
     let replies = ask_all(
         &mut bucket,
-        vec_in![
-            alloc();
+        [
             Op::Get { name: name(object), range: None, most: 3 },
             Op::Get { name: name(objects[0].0), range: None, most: 100_000 },
         ],
@@ -419,18 +420,20 @@ fn a_second_process_reads_in_0rtt_with_the_tickets_the_first_kept() {
     let objects = objects();
     let (sim, pin) = Sim::new(&objects);
     let mut first = bucket(sim, pin, &[]);
-    ask_all(&mut first, vec_in![alloc(); Op::Head { name: name(objects[1].0) }], ALLOWED_MS);
+    ask_all(&mut first, [Op::Head { name: name(objects[1].0) }], ALLOWED_MS);
     let tickets = first.take_tickets();
     assert!(!tickets.is_empty(), "the server sent a ticket");
-    let file = encode_tickets(&tickets, alloc());
-    let kept = decode_tickets(&file, wall_unix_s(), shared()).unwrap();
+    let scratch = alloc();
+    let mut file = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(scratch));
+    encode_tickets(&tickets, &mut file, scratch).unwrap();
+    let kept = decode_tickets(file.as_slice(), wall_unix_s(), shared()).unwrap();
     assert_eq!(kept.as_slice(), tickets.as_slice(), "the tickets file round-trips");
 
     let mut sim = first.into_wire();
     sim.served.clear();
     let mut second = bucket(sim, pin, &kept);
     let range = Some((0, 4));
-    let replies = ask_all(&mut second, vec_in![alloc(); Op::Get { name: name(objects[1].0), range, most: 4 }], ALLOWED_MS);
+    let replies = ask_all(&mut second, [Op::Get { name: name(objects[1].0), range, most: 4 }], ALLOWED_MS);
     assert_eq!(replies[&Ticket(0)], got(b"root", "\"v4\""));
     let served = &second.wire().served;
     assert_eq!(served.len(), 1, "{served:?}");
@@ -444,7 +447,7 @@ fn a_read_not_answered_by_its_deadline_is_timed_out() {
     sim.mode = Server::Holding;
     let mut bucket = bucket(sim, pin, &[]);
     let allowed_ms = 500;
-    let replies = ask_all(&mut bucket, vec_in![alloc(); Op::Head { name: name(objects[1].0) }], allowed_ms);
+    let replies = ask_all(&mut bucket, [Op::Head { name: name(objects[1].0) }], allowed_ms);
     assert_eq!(replies[&Ticket(0)], Reply::TimedOut);
     let now = bucket.wire().now;
     assert!(now >= Duration::from_millis(allowed_ms), "answered at {now:?}, before its deadline");
@@ -458,7 +461,7 @@ fn a_host_that_does_not_answer_over_udp_fails_naming_the_host_how_and_the_settin
     let mut bucket = bucket(sim, pin, &[]);
     let object = objects[1].0;
     // Past the QUIC idle timeout, so the handshake's failure answers it, not its deadline.
-    let replies = ask_all(&mut bucket, vec_in![alloc(); Op::Head { name: name(object) }], 60_000);
+    let replies = ask_all(&mut bucket, [Op::Head { name: name(object) }], 60_000);
     let Reply::Failed { why } = &replies[&Ticket(0)] else { panic!("{replies:?}") };
     for part in [object, "localhost", "handshake timed out", "bucket.transport (BLAZE_CACHE_TRANSPORT)", "\"h1\""] {
         assert!(why.contains(part), "{part:?} not in {why}");
@@ -470,9 +473,9 @@ fn a_signed_request_is_never_sent_over_http3() {
     let objects = objects();
     let (sim, pin) = Sim::new(&objects);
     let mut bucket = bucket(sim, pin, &[]);
-    let put = Op::Put { name: name("public/t/tc/roots/main"), bytes: Vec::from_slice_in(b"x", alloc()), cond: Cond::Any };
+    let put = Op::Put { name: name("public/t/tc/roots/main"), bytes: Payload::from_slice(b"x", alloc()).unwrap(), cond: Cond::Any };
     let private = Op::Get { name: name("0123456789abcdef/t/tc/roots/main"), range: None, most: 10 };
-    let replies = ask_all(&mut bucket, vec_in![alloc(); put, private], ALLOWED_MS);
+    let replies = ask_all(&mut bucket, [put, private], ALLOWED_MS);
     for reply in replies.values() {
         let Reply::Failed { why } = reply else { panic!("{replies:?}") };
         assert!(why.contains("HTTP/1.1"), "{why}");
@@ -489,30 +492,31 @@ fn the_tickets_file_round_trips_and_refuses_what_it_is_not() {
         server_name: String::from_str_in("localhost", shared()),
         issued_unix_s: 1_000 + i,
         lifetime_s,
-        bytes: Vec::from_elem_in(i as u8, 40, shared()),
+        bytes: Vec::from_elem_in(u8::try_from(i).unwrap(), 40, shared()),
     };
-    let tickets: Vec<Kept<'static>, SharedAlloc<'static>> =
-        (0..TICKETS_KEPT as u64 + 2).map(|i| ticket(i, 3_600)).collect_in(shared());
-    let file = encode_tickets(&tickets, alloc());
-    assert!(decode_tickets(&file, 1_000, shared()).unwrap().is_empty(), "future tickets");
-    let kept = decode_tickets(&file, 1_000 + TICKETS_KEPT as u64 + 2, shared()).unwrap();
+    let tickets: [Kept<'static>; TICKETS_KEPT + 2] = core::array::from_fn(|i| ticket(crate::wide(i), 3_600));
+    let scratch = alloc();
+    let mut file = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(scratch));
+    encode_tickets(&tickets, &mut file, scratch).unwrap();
+    assert!(decode_tickets(file.as_slice(), 1_000, shared()).unwrap().is_empty(), "future tickets");
+    let now = 1_000 + crate::wide(tickets.len());
+    let kept = decode_tickets(file.as_slice(), now, shared()).unwrap();
     assert_eq!(kept.as_slice(), &tickets[2..], "the newest are kept");
-    let past = decode_tickets(&file, 1_000 + 3_600 + TICKETS_KEPT as u64 + 2, shared()).unwrap();
+    let past = decode_tickets(file.as_slice(), now + 3_600, shared()).unwrap();
     assert!(past.is_empty(), "all are past their lifetime");
 
-    let mut other = Vec::from_slice_in(&file, alloc());
-    other[TICKETS_MAGIC.len()] = TICKETS_LAYOUT + 1;
-    let why = decode_tickets(&other, 1_000, shared()).unwrap_err();
+    file.as_mut_slice()[TICKETS_MAGIC.len()] = TICKETS_LAYOUT + 1;
+    let why = decode_tickets(file.as_slice(), 1_000, shared()).unwrap_err();
+    file.as_mut_slice()[TICKETS_MAGIC.len()] = TICKETS_LAYOUT;
     assert_eq!(why, TicketsRefused::Layout { layout: TICKETS_LAYOUT + 1 });
     let said = format_in!(alloc(), "{why}");
     let layout = format_in!(alloc(), "layout {}", TICKETS_LAYOUT + 1);
     assert!(said.contains("remote-tickets.bin") && said.contains(layout.as_str()), "{said}");
-    let cut = decode_tickets(&file[..file.len() - 1], 1_000, shared()).unwrap_err();
+    let cut = decode_tickets(&file.as_slice()[..file.len() - 1], 1_000, shared()).unwrap_err();
     assert_eq!(cut, TicketsRefused::Cut { ticket: TICKETS_KEPT - 1 });
     assert!(format_in!(alloc(), "{cut}").contains("cut short"));
-    let mut longer = Vec::from_slice_in(&file, alloc());
-    longer.push(0);
-    let trailing = decode_tickets(&longer, 1_000, shared()).unwrap_err();
+    with alloc = scratch { file.push(0) };
+    let trailing = decode_tickets(file.as_slice(), 1_000, shared()).unwrap_err();
     assert_eq!(trailing, TicketsRefused::Trailing { bytes: 1 });
     assert!(format_in!(alloc(), "{trailing}").contains("past its last ticket"));
     assert_eq!(decode_tickets(b"not a tickets file", 1_000, shared()).unwrap_err(), TicketsRefused::NotATicketsFile);
@@ -533,7 +537,7 @@ fn invalid_reads_never_reach_the_wire() {
     let objects = objects();
     let (sim, pin) = Sim::new(&objects);
     let mut bucket = bucket(sim, pin, &[]);
-    let reads = vec_in![alloc();
+    let reads = [
         Op::Get { name: name(objects[0].0), range: Some((u64::MAX, 1)), most: 1 },
         Op::Get { name: name(objects[0].0), range: Some((0, 0)), most: 1 },
         Op::Head { name: name("public/../other") }
@@ -555,7 +559,7 @@ fn ambiguous_response_headers_are_refused() {
         [("ETag", "\"bad\"\r\nX: 1"), ("Content-Length", "0")],
         [("Content-Length", "0"), ("content-length", "1")],
     ] {
-        let got = reply("public/x", Want::Get { ranged: false }, 200, &headers, Vec::new_in(alloc()), alloc());
+        let got = reply("public/x", Want::Get { ranged: false }, 200, &headers, Payload::new(alloc()), alloc()).unwrap();
         assert!(matches!(got, Reply::Failed { .. }));
     }
 }

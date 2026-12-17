@@ -694,6 +694,18 @@ pub struct GitError {
     pub kind: ErrorKind,
 }
 
+impl GitError {
+    fn allocation(file: GitFile, at: usize, why: blaze_own::AllocFailure) -> Self {
+        Self {
+            file,
+            at: offset(at),
+            kind: ErrorKind::ObjectStore(blaze_git_fetch::store::StoreWhy::Entry(
+                blaze_git_fetch::PackWhy::Alloc(why),
+            )),
+        }
+    }
+}
+
 /// Which git metadata or repository file an error refers to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GitFile {

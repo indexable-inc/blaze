@@ -559,7 +559,7 @@ fn wire_all_frames_roundtrip_under_1200_mtu_and_adversarial_rejection() {
     }
 
     // Two slices cannot fit into a record only one slice long.
-    let responder = P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 16);
+    let responder = P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 16).expect("valid geometry");
     let n = responder.encode_data_slice(1, &digest, &[0; 17], 0, 0, &mut pkt).expect("data");
     let total_offset = FRAME_HEADER_LEN + 8 + 32 + 4 + 2 + 2;
     pkt[total_offset..total_offset + 4].copy_from_slice(&16u32.to_le_bytes());
@@ -921,7 +921,8 @@ impl<'a> SimPeer<'a> {
             bloom.insert(&art.digest);
         }
         Self {
-            responder: P2pPeerResponder::new(peer_id, SIM_SESSION_ID, stripe_k, slice_len),
+            responder: P2pPeerResponder::new(peer_id, SIM_SESSION_ID, stripe_k, slice_len)
+                .expect("valid geometry"),
             one_way_latency_us,
             behavior,
             slices_transmitted: 0,
@@ -982,7 +983,7 @@ impl<'a> SimPeer<'a> {
         }
         match frame {
             Frame::RecordWantBatch(batch) => {
-                let registered = self.responder.register_want_batch(&batch);
+                let registered = self.responder.register_want_batch(&batch).expect("decoded batch");
                 assert!(registered > 0, "responder must have capacity to register want batch");
                 for idx in 0..batch.len() {
                     let Some(digest) = batch.digest(idx) else {
@@ -1586,8 +1587,8 @@ fn dst_straggler_hedging_cancel_before_ack_and_multi_seed_lossy_sweep() {
 
         let mut bloom = RecordBloom::new(1024, BLOOM_DEFAULT_HASH_K, 77, 1, ns_hash).expect("bloom");
         bloom.insert(&art.digest);
-        let r1 = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024);
-        let r2 = P2pPeerResponder::new(2, SIM_SESSION_ID, 4, 1024);
+        let r1 = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024).expect("valid geometry");
+        let r2 = P2pPeerResponder::new(2, SIM_SESSION_ID, 4, 1024).expect("valid geometry");
         let mut pkt = [0u8; MAX_UDP_PACKET_BYTES];
         let mut scratch = [0u8; MAX_SLOT_RECORD_BYTES];
         let l1 = r1.encode_bloom_fragment(&bloom, 0, &mut pkt).expect("b1");
@@ -1733,6 +1734,33 @@ fn dst_straggler_hedging_cancel_before_ack_and_multi_seed_lossy_sweep() {
 }
 
 #[test]
+fn responder_rejects_bad_geometry_and_distinguishes_invalid_batches_from_duplicates() {
+    assert!(matches!(
+        P2pPeerResponder::new(9, SIM_SESSION_ID, 0, 16),
+        Err(WireError::InvalidFieldValue { field: "fec_max_k", value: 0 })
+    ));
+    assert!(matches!(
+        P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 1025),
+        Err(WireError::InvalidFieldValue { field: "max_slice_bytes", value: 1025 })
+    ));
+    let mut peer = P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 16).expect("valid geometry");
+    let mut batch = RecordWantBatchFrame {
+        transfer_id: 1,
+        sent_at_us: 0,
+        want_parity: 0,
+        count: 2,
+        digests_bytes: &[1; 32],
+    };
+    assert_eq!(
+        peer.register_want_batch(&batch),
+        Err(WireError::InvalidFieldValue { field: "digests_bytes_len", value: 32 })
+    );
+    batch.count = 1;
+    assert_eq!(peer.register_want_batch(&batch), Ok(1));
+    assert_eq!(peer.register_want_batch(&batch), Ok(0));
+}
+
+#[test]
 fn fec_bad_last_destination_leaves_all_parity_untouched() {
     let mut p0 = [9; 2];
     let mut p1 = [9; 2];
@@ -1752,8 +1780,8 @@ fn mesh_rejects_conflicting_duplicates_early_parity_and_bad_recovered_padding() 
     let payload = [1, 2, 3];
     let stmt = make_signed_statement(&key, "test", &payload);
     let digest = stmt.record_digest;
-    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2);
-    let wide = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024);
+    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2).expect("valid geometry");
+    let wide = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024).expect("valid geometry");
     assert_eq!(peer.stripe_geometry(32, 3), Some((4, 4)));
     assert_eq!(peer.stripe_geometry(33, 0), None);
     assert_eq!(wide.stripe_geometry(MAX_SLOT_RECORD_BYTES, 1), Some((2, 4)));
@@ -1862,7 +1890,7 @@ fn mesh_replaces_quarantined_racer_without_recycling_timed_out_peers() {
     bloom.insert(&digest);
     let mut pkt = [0; MAX_UDP_PACKET_BYTES];
     for id in 1..=3 {
-        let peer = P2pPeerResponder::new(id, SIM_SESSION_ID, 4, 2);
+        let peer = P2pPeerResponder::new(id, SIM_SESSION_ID, 4, 2).expect("valid geometry");
         let n = peer.encode_bloom_fragment(&bloom, 0, &mut pkt).expect("bloom frame");
         assert!(matches!(mesh.on_packet(id, &pkt[..n], 0, &mut []), Ok(None)));
     }
@@ -1872,7 +1900,7 @@ fn mesh_replaces_quarantined_racer_without_recycling_timed_out_peers() {
     };
     assert!(matches!(mesh.pop_outbound(), Some(OutboundAction::SendWantBatch { to_peer: 2, .. })));
     stmt.ed25519_sig[0] ^= 1;
-    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2);
+    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2).expect("valid geometry");
     let n = peer.encode_record_statement(transfer_id, &stmt, &mut pkt).expect("statement");
     assert!(matches!(
         mesh.on_packet(1, &pkt[..n], 2, &mut []),
@@ -1900,7 +1928,7 @@ fn mesh_pins_active_peer_and_reserves_timeout_capacity() {
     config.estimated_record_bytes = 0;
     config.transfer_timeout_us = 1;
     let mut mesh = P2pMeshCore::new(&policy, config);
-    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2);
+    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2).expect("valid geometry");
     let mut bloom = RecordBloom::new(
         BLOOM_FRAGMENT_MAX_BYTES, BLOOM_DEFAULT_HASH_K, 1, 1, *policy.namespace_hash(),
     ).expect("bloom");

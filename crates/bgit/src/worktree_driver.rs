@@ -114,8 +114,9 @@ fn save_worktrees<'a>(
     records: &[WorktreeRecord<'a>],
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
-    let buf = with alloc = alloc { encode_worktrees(records) };
-    if buf.is_empty() || buf.len().widen_to::<u64>() > MAX_REGISTRY_BYTES {
+    let buf = with alloc = alloc { encode_worktrees(records) }
+        .map_err(|e| io::Error::other(format!("encode worktree registry: {e}")))?;
+    if buf.len().widen_to::<u64>() > MAX_REGISTRY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "worktree registry too large"));
     }
     let path = bgit_dir.join(WORKTREES_FILE);
@@ -157,7 +158,8 @@ pub(crate) fn query_worktrees_in_repo<'a>(
         return Ok(None);
     }
     let records = load_worktrees(&bgit_dir, alloc)?;
-    let mut out = Vec::with_capacity(records.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(records.len()).map_err(io::Error::other)?;
     for r in records.iter() {
         out.push(WorktreeInfo {
             path: r.path.as_str().to_string(),

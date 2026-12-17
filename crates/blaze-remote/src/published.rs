@@ -254,7 +254,10 @@ mod lay {
             refs.extend_from_iter(segments.iter().map(|segment| segment.as_slice()));
         }
         // 4. Sealed into the origin's objects.
-        let objects = publish_bound(Namespace::PUBLIC, layout.generation, signer, bound, refs.as_slice(), layout.page_entries, alloc).map_err(LayOutError::Publish)?;
+        let mut objects = Vec::new_in(alloc);
+        publish_bound(Namespace::PUBLIC, layout.generation, signer, bound, refs.as_slice(), layout.page_entries, alloc, |sealed| {
+            objects.try_push(sealed).map_err(|error| error.why)
+        }).map_err(LayOutError::Publish)?;
         let Ok(published) = u32::try_from(kept.len()) else {
             return Err(LayOutError::TooMany { records: crate::wide(kept.len()) });
         };

@@ -15,7 +15,7 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::Oid;
-use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap::Vec as CapVec};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, cap::Vec as CapVec};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::pack::{Mode, PackRefused, PackView};
@@ -29,17 +29,17 @@ pub const MOST_GITMODULES: u64 = 1 << 20;
 /// One submodule of a git commit: its path in the commit's tree, the commit its gitlink pins,
 /// and the URL it is fetched from.
 #[derive(Clone, Debug)]
-pub struct Submodule<'v, 'a> {
+pub struct Submodule<'v> {
     pub path: &'v str,
     pub commit: Oid,
-    pub url: String<Alloc<'a>>,
+    pub url: FixedString<520>,
 }
 
-impl<'a> Submodule<'_, 'a> {
+impl Submodule<'_> {
     /// The unit that fetches it: its commit's record (key `SourceId::Git { commit }`, so a
     /// commit held by the lock or by another submodule is fetched once). It holds no package
     /// of the lock.
-    pub fn unit(&self) -> Unit<'_, 'a> {
+    pub fn unit(&self) -> Unit<'_, '_> {
         Unit::Git { repo: self.url.as_str(), commit: self.commit, packages: 0 }
     }
 }
@@ -99,8 +99,10 @@ impl Show for SubmoduleRefused<'_> {
 
 /// The submodules of `view`, a git commit's record fetched from `parent` (the superproject's
 /// URL, the lock's or a parent submodule's), sorted by path.
-pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -> Result<Vec<Submodule<'v, 'a>, Alloc<'a>>, SubmoduleRefused<'v>> {
-    let mut out = Vec::new_in(alloc);
+pub fn submodules<'v, 'a>(
+    view: &PackView<'v>, parent: &str, alloc: Alloc<'a>,
+) -> Result<LinearGuard<CapVec<Submodule<'v>>, impl FnOnce(CapVec<Submodule<'v>>) + use<'v, 'a>>, SubmoduleRefused<'v>> {
+    let mut out = LinearGuard::new(CapVec::new(), move |v: CapVec<Submodule<'v>>| v.drop_with(alloc));
     if !view.entries().any(|entry| entry.mode == Mode::Submodule) {
         return Ok(out);
     }
@@ -118,10 +120,7 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
     let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
         return Err(SubmoduleRefused::NotUtf8);
     };
-    let mut entries = LinearGuard::new(CapVec::new(), move |v: CapVec<(&str, &str)>| v.drop_with(alloc));
-    read_gitmodules(text, |pair| {
-        with alloc = alloc { entries.try_push(pair) }.map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))
-    })?;
+    let mut entries = gitmodules(text, alloc)?;
     // Index the declarations once. Only paths with a gitlink participate in resolution.
     entries.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(b.0));
     let entries = entries.as_slice();
@@ -136,11 +135,11 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
             return Err(SubmoduleRefused::TwoEntries { path });
         }
         let commit = Oid(entry.submodule_commit().ok_or(SubmoduleRefused::Row { path })?);
-        let url = resolve_url(parent, written, alloc).ok_or(SubmoduleRefused::Url { path })?;
+        let url = resolve_url(parent, written).ok_or(SubmoduleRefused::Url { path })?;
         if out.len() == MOST_SUBMODULES {
             return Err(SubmoduleRefused::TooMany);
         }
-        out.try_push(Submodule { path, commit, url })
+        with alloc = alloc { out.try_push(Submodule { path, commit, url }) }
             .map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))?;
     }
     Ok(out)
@@ -149,9 +148,13 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
 /// `.gitmodules`'s `(path, url)` pairs, one a `[submodule "<name>"]` section that gives both
 /// (git-config's form, the subset `.gitmodules` uses: sections, `key = value`, `#`/`;`
 /// comments, a value in double quotes); a key of another section, or another key, is not read.
-pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t str, &'t str), Alloc<'a>>, SubmoduleRefused<'static>> {
-    let mut out = Vec::new_in(alloc);
-    read_gitmodules(text, |pair| out.try_push(pair).map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why))))?;
+pub fn gitmodules<'t, 'a>(
+    text: &'t str, alloc: Alloc<'a>,
+) -> Result<LinearGuard<CapVec<(&'t str, &'t str)>, impl FnOnce(CapVec<(&'t str, &'t str)>) + use<'t, 'a>>, SubmoduleRefused<'static>> {
+    let mut out = LinearGuard::new(CapVec::new(), move |v: CapVec<(&'t str, &'t str)>| v.drop_with(alloc));
+    read_gitmodules(text, |pair| {
+        with alloc = alloc { out.try_push(pair) }.map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))
+    })?;
     Ok(out)
 }
 
@@ -244,13 +247,14 @@ fn value_of(raw: &str) -> Option<&str> {
 /// a relative one (`./x`, `../x`, git's `resolve_relative_url`) against `parent` with its
 /// trailing `/` dropped, each `../` taking one path part off (never the host). `None` when the
 /// result is not a repository URL [`crate::plan`] takes.
-pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
-    let mut url = String::new_in(alloc);
+pub fn resolve_url(parent: &str, written: &str) -> Option<FixedString<520>> {
+    // repo_url accepts at most 512 bytes after the eight-byte https:// prefix.
+    let mut url = FixedString::new();
     if !(written.starts_with("./") || written.starts_with("../")) {
         if !repo_url(written) {
             return None;
         }
-        url.push_str(written);
+        if url.try_push_str(written).is_err() { return None; }
         return Some(url);
     }
     let host_end = "https://".len() + parent.strip_prefix("https://")?.find('/')?;
@@ -270,12 +274,8 @@ pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<
             break;
         }
     }
-    // Match repo_url's bound before growing the output.
-    if base.len().checked_add(1)?.checked_add(rest.len())? > "https://".len() + 512 {
+    if url.try_push_str(base).is_err() || url.try_push_str("/").is_err() || url.try_push_str(rest).is_err() {
         return None;
     }
-    url.push_str(base);
-    url.push_str("/");
-    url.push_str(rest);
-    repo_url(&url).then_some(url)
+    repo_url(url.as_str()).then_some(url)
 }

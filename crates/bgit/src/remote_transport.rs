@@ -28,12 +28,14 @@ use blaze_h2::{
     Connection as H2Conn, Event as H2Event, Field as H2Field, Instant as H2Instant,
     Limits as H2Limits, RequestHead as H2RequestHead,
 };
-use blaze_own::{Alloc, Erased, Vec as OwnVec};
+use blaze_own::{Alloc, Vec as OwnVec};
 use blaze_tls::{
     ClientEntropy, RootStore, ServerName, TlsClientConfig, TlsClientConnection, TrustAnchor,
     X509Error, parse_trust_anchor,
 };
 use bstd::int::Cast;
+use bstd::safety::{SafeUrl, ScopeGuard, truncate_utf8};
+use bstd::secret::{Secret, zeroize_slice_volatile};
 
 use crate::error::{BgitError, FsOp, SocketOp, fs_err};
 
@@ -59,18 +61,28 @@ fn bound_transfer(current: usize, additional: usize) -> io::Result<usize> {
     Ok(end)
 }
 
-pub(crate) fn read_transfer(r: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let max_len = Cast::<usize, u64>::widen(isize::MAX.unsigned_abs());
-    let count = r.take(MAX_TRANSFER.min(max_len - 1) + 1).read_to_end(&mut bytes)?;
-    bound_transfer(0, count)?;
-    Ok(bytes)
+pub(crate) fn read_transfer<'a>(r: &mut impl Read, alloc: Alloc<'a>) -> io::Result<Scratch<'a, u8>> {
+    let mut bytes = Scratch::new_in(alloc);
+    let mut chunk = [0u8; 16 << 10];
+    loop {
+        let count = bstd::safety::eintr_retry(
+            64,
+            || r.read(&mut chunk),
+            |e| e.kind() == io::ErrorKind::Interrupted,
+        )?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        bound_transfer(bytes.len(), count)?;
+        let data = io_prefix(&chunk, count)?;
+        with alloc = alloc { bytes.try_extend_from_slice(data) }.map_err(io::Error::other)?;
+    }
 }
 
 /// A clean EOF is possible only between requests. Once a header starts, require the
 /// complete pkt-line sequence, including the final flush.
-pub(crate) fn read_pkt_request(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
+pub(crate) fn read_pkt_request<'a>(r: &mut impl Read, alloc: Alloc<'a>) -> io::Result<Option<Scratch<'a, u8>>> {
+    let mut out = Scratch::new_in(alloc);
     let mut first = [0u8; 1];
     match r.read_exact(&mut first) {
         Ok(()) => {}
@@ -92,31 +104,29 @@ pub(crate) fn read_pkt_request(r: &mut impl Read) -> io::Result<Option<Vec<u8>>>
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid pkt-line length"));
         }
         bound_transfer(out.len(), len.max(4))?;
-        out.extend_from_slice(&hdr);
+        with alloc = alloc { out.try_extend_from_slice(&hdr) }.map_err(io::Error::other)?;
         if len == 0 {
             return Ok(Some(out));
         }
         if len > 4 {
-            append_exact(r, len - 4, &mut out)?;
+            append_exact(r, len - 4, &mut out, alloc)?;
         }
         r.read_exact(&mut hdr)?;
     }
 }
 
 /// Parsed remote repository URL (`https://`, `http://`, `git@host:path`, `ssh://`, `github:o/r`).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RemoteUrl {
     Http(HttpTarget),
     Ssh(SshTarget),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HttpTarget {
     pub tls: bool,
     pub host: String,
     pub port: u16,
     pub base_path: String,
-    pub creds: Option<(String, String)>,
+    creds: Option<Credential>,
 }
 
 impl HttpTarget {
@@ -153,6 +163,7 @@ pub(crate) fn parse_remote_url(raw: &str) -> io::Result<RemoteUrl> {
         } else {
             format!("/{clean}.git")
         };
+        SafeUrl::parse(&base_path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         return Ok(RemoteUrl::Http(HttpTarget {
             tls: true,
             host: "github.com".to_owned(),
@@ -162,15 +173,15 @@ pub(crate) fn parse_remote_url(raw: &str) -> io::Result<RemoteUrl> {
         }));
     }
 
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        return Ok(RemoteUrl::Http(parse_http_target(rest, true)?));
-    }
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        return Ok(RemoteUrl::Http(parse_http_target(rest, false)?));
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let url = SafeUrl::parse(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let (scheme, rest) = url.as_str().split_once("://")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing HTTP scheme"))?;
+        return Ok(RemoteUrl::Http(parse_http_target(rest, scheme == "https")?));
     }
     if let Some(rest) = trimmed.strip_prefix("ssh://") {
         let (auth_host, path_part) = rest.split_once('/').ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid ssh:// URL: {raw}"))
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid ssh:// URL")
         })?;
         let (destination, port) = match auth_host.rsplit_once(':') {
             Some((h, p_str)) => match p_str.parse::<u16>() {
@@ -196,9 +207,7 @@ pub(crate) fn parse_remote_url(raw: &str) -> io::Result<RemoteUrl> {
 
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!(
-            "unsupported remote URL `{raw}` (expected https://, http://, git@host:org/repo.git, ssh://, or github:org/repo)"
-        ),
+        "unsupported remote URL (expected https://, http://, git@host:org/repo.git, ssh://, or github:org/repo)",
     ))
 }
 
@@ -211,9 +220,24 @@ pub(crate) fn looks_like_remote_url(s: &str) -> bool {
         || (!s.contains("://") && s.contains('@') && s.contains(':'))
 }
 
+/// Keep userinfo and query tokens out of progress messages and verbose listings.
+pub(crate) fn remote_label(url: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let public = url.trim().split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = public.split_once("://") else { return Cow::Borrowed(public) };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if path.is_empty() {
+        Cow::Owned(format!("{scheme}://{host}"))
+    } else {
+        Cow::Owned(format!("{scheme}://{host}/{path}"))
+    }
+}
+
 /// Derives a default destination folder name from a clone URL (e.g. `https://github.com/org/foo.git` -> `foo`).
 pub(crate) fn default_clone_dir_name(url: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
+    let label = remote_label(url);
+    let trimmed = label.trim().trim_end_matches('/');
     let tail = trimmed
         .rsplit(['/', ':'])
         .next()
@@ -224,18 +248,15 @@ pub(crate) fn default_clone_dir_name(url: &str) -> String {
 }
 
 fn parse_http_target(rest: &str, tls: bool) -> io::Result<HttpTarget> {
-    let boundary = rest.find('/').unwrap_or(rest.len());
+    let boundary = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (Some(authority_raw), Some(path_raw)) = (rest.get(..boundary), rest.get(boundary..)) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP path boundary"));
     };
+    if path_raw.starts_with(['?', '#']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing HTTP repository path"));
+    }
     let (creds, host_port) = match authority_raw.rsplit_once('@') {
-        Some((user_info, hp)) => {
-            let pair = match user_info.split_once(':') {
-                Some((u, p)) => (u.to_owned(), p.to_owned()),
-                None => (user_info.to_owned(), String::new()),
-            };
-            (Some(pair), hp)
-        }
+        Some((user_info, hp)) => (Some(credential(user_info.to_owned())), hp),
         None => (None, authority_raw),
     };
     let default_port = if tls { 443 } else { 80 };
@@ -533,10 +554,35 @@ fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<BlazeTlsConfig>> {
     Ok(Arc::clone(CONFIG.get_or_init(|| Arc::new(BlazeTlsConfig { client, roots }))))
 }
 
-fn encode_basic_auth(user: &str, pass: &str, alloc: Alloc<'_>) -> String {
-    let raw = format!("{user}:{pass}");
-    let encoded = BASE64_STD.encode_in(raw.as_bytes(), alloc);
-    format!("Basic {}", encoded.as_str())
+// Secret wipes the inline owner. Its guard wipes the heap allocation before releasing it.
+type WipedText = ScopeGuard<String, fn(String)>;
+type Credential = Secret<WipedText>;
+
+fn wiped_text(value: String) -> WipedText {
+    fn wipe(value: String) {
+        zeroize_slice_volatile(&mut value.into_bytes());
+    }
+    let cleanup: fn(String) = wipe;
+    ScopeGuard::new(value, cleanup)
+}
+
+fn credential(value: String) -> Credential {
+    Secret::new(wiped_text(value))
+}
+
+fn encode_basic_auth(user: &str, pass: &str, alloc: Alloc<'_>) -> Credential {
+    let raw = credential(format!("{user}:{pass}"));
+    let encoded = raw.expose_with(|value| BASE64_STD.encode_in(value.as_bytes(), alloc));
+    let header = credential(format!("Basic {}", encoded.as_str()));
+    zeroize_slice_volatile(encoded.into_bytes().as_mut_slice());
+    header
+}
+
+fn encode_user_info(info: &Credential, alloc: Alloc<'_>) -> Credential {
+    info.expose_with(|text| {
+        let (user, pass) = text.split_once(':').unwrap_or((text.as_str(), ""));
+        encode_basic_auth(user, pass, alloc)
+    })
 }
 
 /// Resolves credentials for `target` without touching external `git`:
@@ -546,21 +592,22 @@ fn encode_basic_auth(user: &str, pass: &str, alloc: Alloc<'_>) -> String {
 /// 4. `~/.config/gh/hosts.yml` (`oauth_token:` for `github.com`)
 /// A credential file that does not exist is "no credentials there"; one that exists but cannot be
 /// read is an error naming it.
-fn read_credential_file(path: &Path) -> io::Result<Option<String>> {
+fn read_credential_file(path: &Path) -> io::Result<Option<WipedText>> {
     match fs::read_to_string(path) {
-        Ok(raw) => Ok(Some(raw)),
+        Ok(raw) => Ok(Some(wiped_text(raw))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(fs_err(FsOp::ReadCredentials, path)(e)),
     }
 }
 
-fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Option<String>> {
-    if let Some((u, p)) = &target.creds {
-        return Ok(Some(encode_basic_auth(u, p, alloc)));
+fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Option<Credential>> {
+    if let Some(info) = &target.creds {
+        return Ok(Some(encode_user_info(info, alloc)));
     }
-    let is_github = target.host.eq_ignore_ascii_case("github.com");
+    let is_github = target.tls && target.port == 443 && target.host.eq_ignore_ascii_case("github.com");
     if is_github {
         if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+            let tok = wiped_text(tok);
             if !tok.trim().is_empty() {
                 return Ok(Some(encode_basic_auth("x-access-token", tok.trim(), alloc)));
             }
@@ -576,9 +623,11 @@ fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Opt
                 // Lines for other schemes (ssh, a typo) are not credentials for this target,
                 // as in git's credential-store; only an `http(s)://` line for this host matches.
                 if let Ok(RemoteUrl::Http(cred_t)) = parse_remote_url(line) {
-                    if cred_t.host.eq_ignore_ascii_case(&target.host) {
-                        if let Some((u, p)) = cred_t.creds {
-                            return Ok(Some(encode_basic_auth(&u, &p, alloc)));
+                    if cred_t.tls == target.tls && cred_t.port == target.port
+                        && cred_t.host.eq_ignore_ascii_case(&target.host)
+                    {
+                        if let Some(info) = cred_t.creds {
+                            return Ok(Some(encode_user_info(&info, alloc)));
                         }
                     }
                 }
@@ -612,8 +661,8 @@ fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Opt
 /// On HTTP 401 from `github.com`, queries `gh auth token` (reads macOS Keychain token if user is
 /// signed into `gh`). `Ok(None)`: not GitHub, `gh` not installed, or `gh` has no token (it exits
 /// non-zero). Any other failure to run `gh` is an error.
-fn resolve_gh_cli_auth(host: &str, alloc: Alloc<'_>) -> io::Result<Option<String>> {
-    if !host.eq_ignore_ascii_case("github.com") {
+fn resolve_gh_cli_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Option<Credential>> {
+    if !target.tls || target.port != 443 || !target.host.eq_ignore_ascii_case("github.com") {
         return Ok(None);
     }
     let out = match Command::new("gh")
@@ -626,14 +675,15 @@ fn resolve_gh_cli_auth(host: &str, alloc: Alloc<'_>) -> io::Result<Option<String
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io::Error::new(e.kind(), format!("run `gh auth token`: {e}"))),
     };
+    let bytes = ScopeGuard::new(out.stdout, |mut bytes| zeroize_slice_volatile(&mut bytes));
     if !out.status.success() {
         return Ok(None);
     }
-    let tok = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let tok = core::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?.trim();
     Ok(if tok.is_empty() {
         None
     } else {
-        Some(encode_basic_auth("x-access-token", &tok, alloc))
+        Some(encode_basic_auth("x-access-token", tok, alloc))
     })
 }
 
@@ -641,11 +691,11 @@ fn resolve_gh_cli_auth(host: &str, alloc: Alloc<'_>) -> io::Result<Option<String
 // Persistent Smart HTTP/2 (blaze-h2) + TLS 1.3 + HTTP/1.1 Keep-Alive Session
 // ---------------------------------------------------------------------------
 
-struct HttpReply {
+struct HttpReply<'a> {
     status: u16,
     location: Option<String>,
     content_encoding: Option<String>,
-    body: Vec<u8>,
+    body: Scratch<'a, u8>,
 }
 
 enum LiveConn<'a> {
@@ -674,7 +724,7 @@ pub(crate) enum Replay {
 /// the entire Git Protocol v2 handshake (`info/refs` → `ls-refs` → `fetch` / `receive-pack`).
 pub(crate) struct SmartHttpSession<'a> {
     pub target: HttpTarget,
-    auth: Option<String>,
+    auth: Option<Credential>,
     tried_gh_cli_auth: bool,
     conn: Option<LiveConn<'a>>,
     negotiated_proto: &'static str,
@@ -772,7 +822,7 @@ impl<'a> SmartHttpSession<'a> {
         git_v2: bool,
         body: &[u8],
         replay: Replay,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<Scratch<'a, u8>> {
         let mut redirects = 0u8;
         loop {
             let full_path = format!("{}{}", self.target.base_path, suffix_path_and_query);
@@ -792,7 +842,10 @@ impl<'a> SmartHttpSession<'a> {
                         };
                         gunzip(&reply.body, limits, self.alloc, &mut inflated)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("gzip decode: {e}")))?;
-                        return Ok(inflated.as_slice().to_vec());
+                        let mut decoded = Scratch::new_in(self.alloc);
+                        with alloc = self.alloc { decoded.try_extend_from_slice(inflated.as_slice()) }
+                            .map_err(io::Error::other)?;
+                        return Ok(decoded);
                     }
                     return Ok(reply.body);
                 }
@@ -801,7 +854,7 @@ impl<'a> SmartHttpSession<'a> {
                     let loc = reply.location.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "HTTP redirect missing Location header")
                     })?;
-                    if let Ok(RemoteUrl::Http(mut next_target)) = parse_remote_url(&loc) {
+                    if let RemoteUrl::Http(mut next_target) = parse_remote_url(&loc)? {
                         // Strip the suffix from redirected full URL to get the new `base_path`.
                         if let Some(stripped) = next_target.base_path.strip_suffix(suffix_path_and_query) {
                             next_target.base_path = stripped.to_owned();
@@ -819,12 +872,12 @@ impl<'a> SmartHttpSession<'a> {
                         }
                         self.target = next_target;
                     } else {
-                        return Err(io::Error::other(format!("unsupported redirect target: {loc}")));
+                        return Err(io::Error::other("unsupported non-HTTP redirect target"));
                     }
                 }
                 401 if !self.tried_gh_cli_auth => {
                     self.tried_gh_cli_auth = true;
-                    if let Some(gh_auth) = resolve_gh_cli_auth(&self.target.host, self.alloc)? {
+                    if let Some(gh_auth) = resolve_gh_cli_auth(&self.target, self.alloc)? {
                         self.auth = Some(gh_auth);
                         continue;
                     }
@@ -837,10 +890,13 @@ impl<'a> SmartHttpSession<'a> {
                     ));
                 }
                 status => {
-                    let snippet = String::from_utf8_lossy(io_prefix(&reply.body, reply.body.len().min(200))?);
+                    // Include up to three continuation bytes before applying the display budget.
+                    let text = String::from_utf8_lossy(io_prefix(&reply.body, reply.body.len().min(203))?);
+                    let snippet = truncate_utf8(&text, 200);
                     return Err(io::Error::other(format!(
-                        "HTTP {status} from {}{full_path}: {}",
+                        "HTTP {status} from {}{}: {}",
                         self.target.authority(),
+                        remote_label(&full_path),
                         snippet.trim()
                     )));
                 }
@@ -856,7 +912,7 @@ impl<'a> SmartHttpSession<'a> {
         git_v2: bool,
         body: &[u8],
         replay: Replay,
-    ) -> io::Result<HttpReply> {
+    ) -> io::Result<HttpReply<'a>> {
         let was_reused = self.conn.is_some();
         let first = self.send_once(method, full_path, content_type, git_v2, body);
         let err = match first {
@@ -876,7 +932,8 @@ impl<'a> SmartHttpSession<'a> {
             io::Error::new(
                 again.kind(),
                 format!(
-                    "{method} {full_path} on {}: failed on the reused connection ({err}) and again on a fresh one: {again}",
+                    "{method} {} on {}: failed on the reused connection ({err}) and again on a fresh one: {again}",
+                    remote_label(full_path),
                     self.target.authority()
                 ),
             )
@@ -892,15 +949,14 @@ impl<'a> SmartHttpSession<'a> {
         content_type: Option<&str>,
         git_v2: bool,
         body: &[u8],
-    ) -> io::Result<HttpReply> {
+    ) -> io::Result<HttpReply<'a>> {
         self.ensure_connected()?;
         {
             let authority = self.target.authority();
-            let auth_hdr = self.auth.as_deref();
             let Some(conn) = self.conn.as_mut() else {
                 return Err(io::Error::other("bgit http: no connection after connecting"));
             };
-            let res = match conn {
+            let mut send = |auth_hdr: Option<&str>| match &mut *conn {
                 LiveConn::H2 { tls, h2, epoch } => h2_exchange(
                     self.alloc,
                     tls,
@@ -937,6 +993,10 @@ impl<'a> SmartHttpSession<'a> {
                     body,
                 ),
             };
+            let res = match &self.auth {
+                Some(auth) => auth.expose_with(|text| send(Some(text.as_str()))),
+                None => send(None),
+            };
             match res {
                 Ok((reply, keep_alive)) => {
                     if !keep_alive {
@@ -961,8 +1021,8 @@ fn peer_label(sock: &TcpStream) -> String {
     }
 }
 
-fn h2_exchange(
-    alloc: Alloc<'_>,
+fn h2_exchange<'a>(
+    alloc: Alloc<'a>,
     tls: &mut BlazeTlsStream,
     h2: &mut H2Conn<'_>,
     epoch: StdInstant,
@@ -973,7 +1033,7 @@ fn h2_exchange(
     git_v2: bool,
     auth: Option<&str>,
     body: &[u8],
-) -> io::Result<(HttpReply, bool)> {
+) -> io::Result<(HttpReply<'a>, bool)> {
     let mut fields = Scratch::with_capacity_in(6, alloc);
     fields.push_in(H2Field::new(b"user-agent", b"git/2.47.0 blaze-git/1"));
     fields.push_in(H2Field::new(b"accept", b"*/*"));
@@ -1004,7 +1064,7 @@ fn h2_exchange(
     let mut status = 0u16;
     let mut location: Option<String> = None;
     let mut content_encoding: Option<String> = None;
-    let mut resp_body: Vec<u8> = Vec::new();
+    let mut resp_body = Scratch::new_in(alloc);
     let mut stream_done = false;
     let mut keep_alive = true;
     let mut tx_buf = [0u8; 32_768];
@@ -1098,7 +1158,8 @@ fn h2_exchange(
                             break;
                         }
                         bound_transfer(resp_body.len(), r)?;
-                        resp_body.extend_from_slice(io_prefix(&data_buf, r)?);
+                        let bytes = io_prefix(&data_buf, r)?;
+                        with alloc = alloc { resp_body.try_extend_from_slice(bytes) }.map_err(io::Error::other)?;
                     }
                 }
                 H2Event::End { stream } if stream == stream_id => {
@@ -1110,7 +1171,8 @@ fn h2_exchange(
                             break;
                         }
                         bound_transfer(resp_body.len(), r)?;
-                        resp_body.extend_from_slice(io_prefix(&data_buf, r)?);
+                        let bytes = io_prefix(&data_buf, r)?;
+                        with alloc = alloc { resp_body.try_extend_from_slice(bytes) }.map_err(io::Error::other)?;
                     }
                     stream_done = true;
                 }
@@ -1156,8 +1218,8 @@ fn h2_exchange(
     ))
 }
 
-fn h1_exchange<S: Read + Write>(
-    alloc: Alloc<'_>,
+fn h1_exchange<'a, S: Read + Write>(
+    alloc: Alloc<'a>,
     stream: &mut S,
     method: &str,
     authority: &str,
@@ -1166,8 +1228,8 @@ fn h1_exchange<S: Read + Write>(
     git_v2: bool,
     auth: Option<&str>,
     body: &[u8],
-) -> io::Result<(HttpReply, bool)> {
-    let mut req = Vec::with_capacity(320);
+) -> io::Result<(HttpReply<'a>, bool)> {
+    let mut req = ScopeGuard::new(Vec::with_capacity(320), |mut bytes| zeroize_slice_volatile(&mut bytes));
     write!(
         req,
         "{method} {full_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: git/2.47.0 blaze-git/1\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n"
@@ -1178,11 +1240,15 @@ fn h1_exchange<S: Read + Write>(
     if let Some(ct) = content_type {
         write!(req, "Content-Type: {ct}\r\n")?;
     }
-    if let Some(a) = auth {
-        write!(req, "Authorization: {a}\r\n")?;
-    }
     if !body.is_empty() || method == "POST" {
         write!(req, "Content-Length: {}\r\n", body.len())?;
+    }
+    if let Some(a) = auth {
+        // Reserve through the final CRLF before copying the secret. Growth would
+        // otherwise release an unwiped previous allocation.
+        req.try_reserve(a.len().saturating_add(b"Authorization: \r\n\r\n".len()))
+            .map_err(io::Error::other)?;
+        write!(req, "Authorization: {a}\r\n")?;
     }
     req.extend_from_slice(b"\r\n");
     stream.write_all(&req)?;
@@ -1258,14 +1324,14 @@ fn h1_exchange<S: Read + Write>(
         if content_length.is_some() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked response with Content-Length"));
         }
-        read_chunked_body(stream)?
+        read_chunked_body(stream, alloc)?
     } else if let Some(len) = content_length {
-        let mut buf = Vec::new();
-        append_exact(stream, len, &mut buf)?;
+        let mut buf = Scratch::new_in(alloc);
+        append_exact(stream, len, &mut buf, alloc)?;
         buf
     } else {
         close_conn = true;
-        read_transfer(stream)?
+        read_transfer(stream, alloc)?
     };
 
     Ok((
@@ -1275,18 +1341,21 @@ fn h1_exchange<S: Read + Write>(
 }
 
 // Grow only as bytes arrive, even when the declared length is within budget.
-fn append_exact(r: &mut impl Read, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
-    bound_transfer(out.len(), n)?;
-    if r.take(Cast::<usize, u64>::widen(n)).read_to_end(out)? != n {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short transfer payload"));
+fn append_exact<'a>(r: &mut impl Read, n: usize, out: &mut Scratch<'a, u8>, alloc: Alloc<'a>) -> io::Result<()> {
+    let end = bound_transfer(out.len(), n)?;
+    while out.len() < end {
+        let start = out.len();
+        let next = start.saturating_add(64 << 10).min(end);
+        with alloc = alloc { out.try_resize(next, 0) }.map_err(io::Error::other)?;
+        let chunk = out.as_mut_slice().get_mut(start..).ok_or_else(transfer_limit)?;
+        r.read_exact(chunk)?;
     }
     Ok(())
 }
 
-pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let erased = Erased::new(std::alloc::Global);
-    let mut line = Scratch::with_capacity_in(32, erased.handle());
+pub(crate) fn read_chunked_body<'a, R: Read>(r: &mut R, alloc: Alloc<'a>) -> io::Result<Scratch<'a, u8>> {
+    let mut out = Scratch::new_in(alloc);
+    let mut line = Scratch::new_in(alloc);
     let mut b = [0u8; 1];
     let mut trailers = false;
     let mut trailer_bytes = 0usize;
@@ -1295,7 +1364,7 @@ pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
         let size_line = loop {
             r.read_exact(&mut b)?;
             let [byte] = b;
-            line.push_in(byte);
+            with alloc = alloc { line.try_push(byte) }.map_err(|failure| io::Error::other(failure.why))?;
             if line.len() + trailer_bytes > 64 << 10 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk header or trailers exceed 64 KiB"));
             }
@@ -1325,7 +1394,7 @@ pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
             trailers = true;
             continue;
         }
-        append_exact(r, n, &mut out)?;
+        append_exact(r, n, &mut out, alloc)?;
         let mut crlf = [0u8; 2];
         r.read_exact(&mut crlf)?;
         if crlf != *b"\r\n" {
@@ -1375,8 +1444,8 @@ impl SshSession {
     }
 
     /// Reads raw Git pkt-line stream until `0000` flush (preserving `0001` delim & `0002` end).
-    pub(crate) fn read_pkt_until_flush(&mut self) -> io::Result<Vec<u8>> {
-        read_pkt_request(&mut self.stdout)?.ok_or_else(|| {
+    pub(crate) fn read_pkt_until_flush<'a>(&mut self, alloc: Alloc<'a>) -> io::Result<Scratch<'a, u8>> {
+        read_pkt_request(&mut self.stdout, alloc)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "SSH closed before pkt-line response")
         })
     }
@@ -1389,10 +1458,10 @@ impl SshSession {
         stdin.flush()
     }
 
-    pub(crate) fn read_to_end(&mut self) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_to_end<'a>(&mut self, alloc: Alloc<'a>) -> io::Result<Scratch<'a, u8>> {
         // receive-pack waits for the last request byte before reporting ref status.
         drop(self.child.stdin.take());
-        read_transfer(&mut self.stdout)
+        read_transfer(&mut self.stdout, alloc)
     }
 
     /// Gracefully terminates the Protocol v2 SSH session with a final flush packet.

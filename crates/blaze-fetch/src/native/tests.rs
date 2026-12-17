@@ -58,7 +58,7 @@ fn pin_of(bytes: &[u8], tree: TreePin) -> Archive<'static> {
 fn named_pin(name: &str, bytes: &[u8], tree: TreePin) -> Archive<'static> {
     Archive {
         name: String::from_str_in(name, alloc()),
-        size: bytes.len() as u64,
+        size: u64::try_from(bytes.len()).expect("fixture size"),
         sha256: blaze_sha256::digest(bytes),
         top: Some(String::from_str_in(TOP, alloc())),
         tree,
@@ -138,7 +138,10 @@ fn an_escaping_entry_is_refused() {
 #[test]
 fn a_tar_bz2_makes_the_same_tree_as_the_same_tar_gzipped() {
     // Over level 1's 100k block, so the tar crosses a block (and a piece) boundary.
-    let big: std::vec::Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let big: std::vec::Vec<u8> = (0..150_000u32).map(|i| {
+        let [high, ..] = i.wrapping_mul(2_654_435_761).to_be_bytes();
+        high
+    }).collect();
     let include = std::format!("{TOP}/include/cef.h");
     let lib = std::format!("{TOP}/lib/libcef.bin");
     let entries: [(&str, Option<&[u8]>); 3] = [(TOP, None), (&include, Some(b"#define CEF 1\n")), (&lib, Some(&big))];

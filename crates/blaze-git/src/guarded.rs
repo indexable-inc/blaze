@@ -16,12 +16,6 @@ pub(crate) struct Guarded<'a, T> {
     inner: Cleanup<'a, T>,
 }
 
-impl<'a, T> Guarded<'a, T> {
-    pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
-        LinearGuard::dismiss(self.inner)
-    }
-}
-
 impl<'a, T> Deref for Guarded<'a, T> {
     type Target = (T, Alloc<'a>);
 

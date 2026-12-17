@@ -24,7 +24,7 @@
 
 use blaze_json::{Event, Expected, Reader, Str, What};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec};
+use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 use super::record::{
@@ -222,6 +222,7 @@ impl Field {
 /// What is wrong with a field.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bad {
+    Alloc(blaze_own::AllocFailure),
     /// Not JSON, at this column (in bytes, from 1).
     Json { what: What, column: u32 },
     NotAnObject,
@@ -252,6 +253,7 @@ impl Show for IndexRefused {
         }
         out.str("`").str(self.field.name()).str("`: ");
         match self.bad {
+            Bad::Alloc(why) => out.put_display(&why),
             Bad::Json { what, column } => out.str("not JSON at column ").int(column).str(": ").put_display(&what),
             Bad::NotAnObject => out.str("not a JSON object"),
             Bad::Missing => out.str("missing"),
@@ -282,7 +284,7 @@ pub fn parse_in<'a>(
     validator: Validator<'_>,
     limits: IndexLimits,
     alloc: Alloc<'a>,
-) -> Result<Vec<u8, Alloc<'a>>, IndexRefused> {
+) -> Result<LinearGuard<CapVec<u8>, impl FnOnce(CapVec<u8>) + use<'a>>, IndexRefused> {
     let most = limits.most_bytes.min(IndexLimits::REAL.most_bytes);
     if bytes.len().widen_to::<u64>() > most {
         return Err(refused(0, Field::File, Bad::TooLarge { len: bytes.len().widen_to::<u64>(), most }));
@@ -308,10 +310,12 @@ pub fn parse_in<'a>(
             return Err(refused(no, Field::File, Bad::TooManyLines { most: most_lines }));
         }
         let version = Line { table: &mut table, scratch: &mut scratch, no, len: line.len(), alloc }.read(name, line)?;
-        with alloc = alloc { parsed.push((version, row, line)); }
+        with alloc = alloc { parsed.try_push((version, row, line)) }
+            .map_err(|error| refused(no, Field::File, Bad::Alloc(error.why)))?;
     }
     let mut order = LinearGuard::new(
-        with alloc = alloc { CapVec::<u32>::with_capacity(parsed.len()) },
+        with alloc = alloc { CapVec::<u32>::try_with_capacity(parsed.len()) }
+            .map_err(|why| refused(0, Field::File, Bad::Alloc(why)))?,
         |indices| indices.drop_with(alloc),
     );
     {
@@ -340,9 +344,8 @@ pub fn parse_in<'a>(
         }
     }
     drop(parsed);
-    table.into_record_in(order.as_slice(), name, validator, alloc).map_err(|too| {
-        refused(0, Field::File, Bad::TooLarge { len: too.len, most: too.most })
-    })
+    table.into_record_in(order.as_slice(), name, validator, alloc)
+        .map_err(|bad| refused(0, Field::File, bad))
 }
 
 /// One line being read into the table.
@@ -389,10 +392,11 @@ impl<'a> Line<'_, '_, 'a> {
     }
 
     /// A key's text, decoded into the scratch buffer.
-    fn word(&mut self, key: &Str<'_>) -> &str {
+    fn word(&mut self, key: &Str<'_>) -> Result<&str, IndexRefused> {
         self.scratch.clear();
+        self.scratch.try_reserve(key.raw().len()).map_err(|why| self.refused(Field::Json, Bad::Alloc(why)))?;
         key.decode_into(self.scratch);
-        self.scratch.as_str()
+        Ok(self.scratch.as_str())
     }
 
     /// The line read into one row; its version, parsed, for the file's order.
@@ -423,7 +427,7 @@ impl<'a> Line<'_, '_, 'a> {
                 // In an object the reader gives a key or its end, nothing else.
                 break;
             };
-            let Some(field) = Field::top(self.word(&key)) else {
+            let Some(field) = Field::top(self.word(&key)?) else {
                 let value = self.next(&mut reader)?;
                 self.skip(&mut reader, value)?;
                 continue;
@@ -434,8 +438,8 @@ impl<'a> Line<'_, '_, 'a> {
             seen |= field.bit();
             let value = self.next(&mut reader)?;
             match (field, value) {
-                (Field::Name, Event::Text(text)) => row.name = self.table.text(&text),
-                (Field::Vers, Event::Text(text)) => row.vers = self.table.text(&text),
+                (Field::Name, Event::Text(text)) => row.name = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
+                (Field::Vers, Event::Text(text)) => row.vers = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
                 (
                     Field::Name | Field::Vers,
                     Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
@@ -450,10 +454,10 @@ impl<'a> Line<'_, '_, 'a> {
                 },
                 (Field::Features | Field::Features2, Event::StartMap) => self.features(&mut reader, field, &mut invalid)?,
                 (Field::Yanked, Event::Bool(it)) => yanked = it,
-                (Field::Links, Event::Text(text)) => row.links = self.table.text(&text),
-                (Field::RustVersion, Event::Text(text)) => row.rust_version = self.table.text(&text),
+                (Field::Links, Event::Text(text)) => row.links = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
+                (Field::RustVersion, Event::Text(text)) => row.rust_version = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
                 (Field::Pubtime, Event::Text(text)) => {
-                    let span = self.table.text(&text);
+                    let span = self.table.text(&text).map_err(|bad| self.refused(field, bad))?;
                     match is_pubtime(self.table.str(span)) {
                         true => row.pubtime = span,
                         false => {
@@ -528,7 +532,8 @@ impl<'a> Line<'_, '_, 'a> {
                 None => Status::Candidate,
             }
         };
-        with alloc = self.alloc { self.table.versions.push(row); }
+        with alloc = self.alloc { self.table.versions.try_push(row) }
+            .map_err(|error| self.refused(Field::File, Bad::Alloc(error.why)))?;
         Ok(version)
     }
 
@@ -563,7 +568,7 @@ impl<'a> Line<'_, '_, 'a> {
         let mut whole = true;
         loop {
             let Event::Key(key) = self.next(reader)? else { break };
-            let Some(field) = Field::dep(self.word(&key)) else {
+            let Some(field) = Field::dep(self.word(&key)?) else {
                 let value = self.next(reader)?;
                 self.skip(reader, value)?;
                 continue;
@@ -578,9 +583,9 @@ impl<'a> Line<'_, '_, 'a> {
                 false => *flags &= !flag,
             };
             match (field, value) {
-                (Field::DepName, Event::Text(text)) => dep.name = self.table.text(&text),
+                (Field::DepName, Event::Text(text)) => dep.name = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
                 (Field::DepReq, Event::Text(text)) => {
-                    dep.req = self.table.text(&text);
+                    dep.req = self.table.text(&text).map_err(|bad| self.refused(field, bad))?;
                     let req = self.table.str(dep.req);
                     if blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, self.alloc).is_err() {
                         invalid.get_or_insert(Field::DepReq);
@@ -595,11 +600,11 @@ impl<'a> Line<'_, '_, 'a> {
                 (Field::DepOptional, Event::Bool(on)) => set(&mut dep.flags, FLAG_OPTIONAL, on),
                 (Field::DepDefaultFeatures, Event::Bool(on)) => set(&mut dep.flags, FLAG_DEFAULT_FEATURES, on),
                 (Field::DepPublic, Event::Bool(on)) => set(&mut dep.flags, FLAG_PUBLIC, on),
-                (Field::DepTarget, Event::Text(text)) => dep.target = self.table.text(&text),
-                (Field::DepRegistry, Event::Text(text)) => dep.registry = self.table.text(&text),
-                (Field::DepPackage, Event::Text(text)) => dep.package = self.table.text(&text),
+                (Field::DepTarget, Event::Text(text)) => dep.target = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
+                (Field::DepRegistry, Event::Text(text)) => dep.registry = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
+                (Field::DepPackage, Event::Text(text)) => dep.package = self.table.text(&text).map_err(|bad| self.refused(field, bad))?,
                 (Field::DepKind, Event::Text(text)) => {
-                    dep.kind = match self.word(&text) {
+                    dep.kind = match self.word(&text)? {
                         "dev" => DepKind::Development,
                         "build" => DepKind::Build,
                         _ => DepKind::Normal,
@@ -634,7 +639,8 @@ impl<'a> Line<'_, '_, 'a> {
             whole = false;
         }
         if whole {
-            with alloc = self.alloc { self.table.deps.push(dep); }
+            with alloc = self.alloc { self.table.deps.try_push(dep) }
+                .map_err(|error| self.refused(Field::Deps, Bad::Alloc(error.why)))?;
         }
         Ok(())
     }
@@ -653,8 +659,9 @@ impl<'a> Line<'_, '_, 'a> {
                 // Only dependency lists omit empty features written by older registries.
                 Event::Text(text) if field == Field::DepFeatures && text.raw().is_empty() => {}
                 Event::Text(text) => {
-                    let span = self.table.text(&text);
-                    with alloc = self.alloc { self.table.values.push(span); }
+                    let span = self.table.text(&text).map_err(|bad| self.refused(field, bad))?;
+                    with alloc = self.alloc { self.table.values.try_push(span) }
+                        .map_err(|error| self.refused(field, Bad::Alloc(error.why)))?;
                 }
                 other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
                     | Event::StartList | Event::StartMap | Event::EndMap) => {
@@ -671,11 +678,12 @@ impl<'a> Line<'_, '_, 'a> {
     fn features<'j>(&mut self, reader: &mut Reader<'j, Alloc<'a>>, field: Field, invalid: &mut Option<Field>) -> Result<(), IndexRefused> {
         loop {
             let Event::Key(key) = self.next(reader)? else { return Ok(()) };
-            let name = self.table.text(&key);
+            let name = self.table.text(&key).map_err(|bad| self.refused(field, bad))?;
             match self.next(reader)? {
                 Event::StartList => {
                     let (values, _) = self.feature_values(reader, field, invalid)?;
-                    with alloc = self.alloc { self.table.features.push(FRow { name, values }); }
+                    with alloc = self.alloc { self.table.features.try_push(FRow { name, values }) }
+                        .map_err(|error| self.refused(field, Bad::Alloc(error.why)))?;
                 }
                 other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
                     | Event::Key(_) | Event::EndList | Event::StartMap | Event::EndMap) => {

@@ -8,7 +8,7 @@
 //!   only inside, sizes bounded) into the record, so no whole tar is ever held. Every entry
 //!   must lie under `name-version/`, which is stripped. A hard link is refused; a symbolic link
 //!   is kept when its target stays inside the folder.
-//! - [`git_record`]: the answer to a git `fetch` of one commit: the pack taken out of its
+//! - [`git_record_in`]: the answer to a git `fetch` of one commit: the pack taken out of its
 //!   side band and indexed in place (each object's id computed from its bytes, the trailer's
 //!   SHA-1 checked, sizes and the base cache bounded), the tree of the pinned commit walked, so
 //!   every file is bound to the commit id the lock names, and each blob read straight into its
@@ -888,17 +888,7 @@ fn git_listing_rejects_offsets_that_would_alias_earlier_paths() {
 
 /// The record of `commit` read on demand from a bare git repository's object database (loose
 /// objects and all indexed packfiles, reading only objects reachable from `commit`).
-pub fn git_db_record<'a, D: ObjectSource<Alloc<'a>>>(
-    commit: Oid,
-    packs: &[(&[u8], u64)],
-    source: &mut D,
-    limits: &Limits,
-    alloc: Alloc<'a>,
-) -> Result<(Vec<u8, Alloc<'a>>, Made), UnpackError> {
-    git_db_record_in(commit, packs, source, limits, Vec::new_in(alloc), alloc)
-}
-
-/// [`git_db_record`], written into `out`: a reservation's bytes ([`pack::Fixed`]) or the heap.
+/// Written into `out`: a reservation's bytes ([`pack::Fixed`]) or the heap.
 /// Produces bytes identical to [`git_record_in`] for the same commit (rule 25).
 pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     commit: Oid,
@@ -1138,17 +1128,7 @@ pub fn git_pack_record_in<'a, S: Sink>(
 }
 
 /// The record of `commit` from `answer`, the body of git's `fetch` answer for it.
-pub fn git_record<'a>(
-    commit: Oid,
-    answer: &[u8],
-    most_pack: u64,
-    limits: &Limits,
-    alloc: Alloc<'a>,
-) -> Result<(Vec<u8, Alloc<'a>>, Made), UnpackError> {
-    git_record_in(commit, answer, most_pack, limits, Vec::new_in(alloc), alloc)
-}
-
-/// [`git_record`], written into `out`: a reservation's bytes ([`pack::Fixed`]) or the heap.
+/// Written into `out`: a reservation's bytes ([`pack::Fixed`]) or the heap.
 pub fn git_record_in<'a, S: Sink>(
     commit: Oid,
     answer: &[u8],

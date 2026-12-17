@@ -1078,11 +1078,14 @@ impl NativeGitDriver {
                     io::Error::new(io::ErrorKind::InvalidData, "pack read offset overflow")
                 })?;
                 let remaining = buf.get_mut(n..).ok_or_else(|| io::Error::other("invalid pack read position"))?;
-                match file.read_at(remaining, off) {
+                match bstd::safety::eintr_retry(
+                    64,
+                    || file.read_at(remaining, off),
+                    |e| e.kind() == io::ErrorKind::Interrupted,
+                ) {
                     Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
                         format!("short pack read at {off} in {}", full.display()))),
                     Ok(read) => n += read,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(fs_err(FsOp::ReadStateFile, &full)(e)),
                 }
             }

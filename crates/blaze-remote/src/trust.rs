@@ -256,6 +256,8 @@ impl fmt::Debug for Ledger<'_> {
 /// Why an object was refused.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Why {
+    /// The allocator refused storage for the object.
+    Allocation(blaze_own::AllocFailure),
     /// Its signature does not verify under the key it names: blaze-ed25519's reason.
     Signature(blaze_ed25519::Refused),
     /// Its signer is not in the namespace's key list (or, for a key list, not an anchor).
@@ -370,6 +372,7 @@ impl fmt::Display for Why {
             Why::Statement(why) => write!(f, "{why}"),
             Why::Wire(why) => write!(f, "{why}"),
             Why::Length { len, wanted } => write!(f, "it is {len} bytes, {wanted} named"),
+            Why::Allocation(error) => write!(f, "{error}"),
             Why::Malformed(what) => write!(f, "{what}"),
             Why::OutsideSegment => write!(f, "an index entry places a record outside its segment"),
             Why::StaleKeyList { serial, seen } => write!(f, "key list serial {serial} is older than serial {seen} already seen"),
@@ -488,11 +491,11 @@ impl<'a> KeyList<'a> {
             return Err(refuse(Why::Malformed("nonzero key list padding")));
         }
         let mut unique = BTreeSet::new_in(alloc);
-        let mut keys = Vec::with_capacity_in(count, alloc);
+        let mut keys = Vec::try_with_capacity_in(count, alloc).map_err(|error| refuse(Why::Allocation(error)))?;
         for i in 0..count {
             let at = KEYS_HEADER + i * KEY_ENTRY;
             let key = PublicKey(key_at(bytes, at).ok_or_else(truncated)?);
-            if !unique.insert(key) {
+            if !unique.try_insert(key).map_err(|failure| refuse(Why::Allocation(failure.why)))? {
                 return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("duplicate builder key")));
             }
             let revoked = match u32_at(bytes, at + 36).ok_or_else(truncated)? {
@@ -616,7 +619,7 @@ impl Verifier for Bound<'_, '_> {
             Err(Why::Revoked) => return Err(Refused::Revoked { signer }),
             Err(Why::Role { .. }) => return Err(Refused::Role { signer }),
             Err(
-                Why::UnknownSigner | Why::Signature(_) | Why::Namespace { .. } | Why::Toolchain | Why::Digest
+                Why::Allocation(_) | Why::UnknownSigner | Why::Signature(_) | Why::Namespace { .. } | Why::Toolchain | Why::Digest
                 | Why::TooLarge { .. } | Why::TooMany { .. } | Why::Segment(_) | Why::Statement(_) | Why::Wire(_)
                 | Why::Length { .. } | Why::Malformed(_) | Why::OutsideSegment | Why::StaleKeyList { .. }
                 | Why::NotDeterministic { .. } | Why::Private { .. } | Why::Tier | Why::Name(_),
@@ -694,12 +697,16 @@ impl<'a> Trusted<'a> {
     }
 
     /// Records a serial already seen (persisted by the caller between processes).
-    pub fn saw(&mut self, namespace: Namespace, serial: u64) {
-        let seen = self.seen.entry(namespace.0).or_insert(0);
+    pub fn saw(&mut self, namespace: Namespace, serial: u64) -> Result<(), blaze_own::AllocFailure> {
+        let seen = match self.seen.entry(namespace.0) {
+            Entry::Vacant(slot) => slot.try_insert(serial).map_err(|failure| failure.why)?,
+            Entry::Occupied(slot) => slot.into_mut(),
+        };
         *seen = (*seen).max(serial);
         if self.lists.get(&namespace.0).is_some_and(|list| list.serial < *seen) {
             self.lists.remove(&namespace.0);
         }
+        Ok(())
     }
 
     pub fn seen(&self, namespace: Namespace) -> u64 {
@@ -735,9 +742,10 @@ impl<'a> Trusted<'a> {
         if self.list(namespace).is_some_and(|old| old.serial == list.serial && old != &list) {
             return Err(Refusal::new(object, None, Why::Malformed("conflicting key lists under one serial")));
         }
-        self.saw(namespace, list.serial);
+        let allocation = |error| Refusal::new(object, None, Why::Allocation(error));
+        self.saw(namespace, list.serial).map_err(allocation)?;
         match self.lists.entry(namespace.0) {
-            Entry::Vacant(slot) => Ok(slot.insert(list)),
+            Entry::Vacant(slot) => Ok(slot.try_insert(list).map_err(|failure| allocation(failure.why))?),
             Entry::Occupied(slot) => {
                 let current = slot.into_mut();
                 *current = list;

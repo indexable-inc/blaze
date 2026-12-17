@@ -19,7 +19,7 @@ use blaze_git::{
     merkle::{B3Id, DualId, DualObjectStore, encode_b3_tree},
     pack_write::{
         DualUnpackStats, PackWriteOpts, WrittenPackEntry, assemble_pack_from_chunks,
-        encode_pack_chunk, export_pack_from_dual_store, unpack_pack_into_dual_store,
+        encode_pack_chunk, unpack_pack_into_dual_store,
         write_pack_from_store_planted, write_pack_index_v2,
     },
     refs::parse_gitdir_file,
@@ -587,7 +587,7 @@ impl<'a> BgitDiskStore<'a> {
         &self,
         oids: &[Oid],
         opts: PackWriteOpts,
-        out: &mut OwnVec<u8, Alloc<'_>>,
+        out: &mut CapVec<u8>,
     ) -> io::Result<Scratch<'a, WrittenPackEntry>> {
         let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         if oids.len() < 64 || workers <= 1 || self.overlay.object_count() > 0 {
@@ -662,7 +662,8 @@ impl<'a> BgitDiskStore<'a> {
             let mut new_commits = Scratch::new_in(self.alloc);
             if !new_oids.is_empty() {
                 let next_id = next_slab_id(&self.slabs)?;
-                let mut writer = SlabWriter::new(next_id, self.compression, self.alloc);
+                let mut writer = SlabWriter::new(next_id, self.compression, self.alloc)
+                    .map_err(|e| io::Error::other(format!("start slab {next_id}: {e}")))?;
                 let mut buf = Scratch::new_in(self.alloc);
                 for oid in &new_oids {
                     let kind = with alloc = self.alloc { self.read_object_into(oid, &mut buf) }
@@ -1036,7 +1037,7 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
     let mut oids = Scratch::new_in(alloc);
     with alloc = alloc { store.overlay_oids(&mut oids) }.map_err(git_err(GitOp::ListOverlayObjects))?;
     let mut body = Scratch::new_in(alloc);
-    let mut loose = OwnVec::new_in(alloc);
+    let mut loose = Scratch::new_in(alloc);
     for &oid in &oids {
         let hex = oid.hex();
         let hex_str = core::str::from_utf8(&hex).map_err(io::Error::other)?;
@@ -1554,7 +1555,8 @@ pub(crate) fn infect_repo_on_disk<'a>(
     // 4. Parallel Zstd compression + BGOB record encoding across all cores (byte-for-byte
     // deterministic because chunks are concatenated in sorted OID order!).
     let mut slab_bytes = Scratch::new_in(alloc);
-    write_slab_header(&mut slab_bytes);
+    write_slab_header(&mut slab_bytes)
+        .map_err(|e| io::Error::other(format!("write slab header: {e}")))?;
     let mut index_entries = Scratch::with_capacity_in(all_objects.len(), alloc);
     let mut raw_object_bytes = 0u64;
     let mut stored_slab_bytes = 0u64;
@@ -1944,7 +1946,7 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
     with alloc = alloc { store.list_oids_into(&mut oids) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
-    let mut pack_bytes = OwnVec::new_in(alloc);
+    let mut pack_bytes = Scratch::new_in(alloc);
     let written = store.write_pack_parallel(&oids, PackWriteOpts::FAST, &mut pack_bytes)?;
     let mut idx_bytes = Scratch::new_in(alloc);
     write_pack_index_v2(&pack_bytes, &written, &mut idx_bytes)
@@ -2045,7 +2047,7 @@ pub(crate) fn valid_ref_name(name: &str) -> bool {
 /// All checkout and diff paths must agree on which tree names can be represented.
 pub(crate) fn tree_entry_name(tree: Oid, bytes: &[u8]) -> io::Result<&str> {
     let name = core::str::from_utf8(bytes).map_err(|source| {
-        BgitError::NonUtf8TreeEntry { tree, name: bytes.to_vec() }.with_utf8_source(source)
+        BgitError::NonUtf8TreeEntry { tree, name: Box::from(bytes) }.with_utf8_source(source)
     })?;
     if !valid_component(name) {
         return Err(BgitError::UnsafeTreeEntry { tree, name: name.to_owned() }.into());
@@ -2178,7 +2180,8 @@ impl<'a> BgitVfsDiskStore<'a> {
         ensure_directory(&bgit_dir.join("workspaces"))?;
 
         let mut wal_buf = Scratch::new_in(alloc);
-        write_wal_header(0, &mut wal_buf);
+        write_wal_header(0, &mut wal_buf)
+            .map_err(|e| io::Error::other(format!("write WAL header: {e}")))?;
 
         let mut refs_store = MemStore::new(alloc);
         refs_store
@@ -2509,15 +2512,6 @@ impl<'a> BgitVfsDiskStore<'a> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))
     }
 
-    /// Git PACK v2 export directly from this dual-hash VFS store.
-    pub(crate) fn export_pack_bytes(&self, oids: &[Oid]) -> io::Result<Vec<u8>> {
-        let mut out = OwnVec::new_in(self.alloc);
-        export_pack_from_dual_store(self, oids, PackWriteOpts::FAST, self.alloc, &mut out)
-            .map_err(|e| io::Error::other(format!("{e}")))?;
-        Ok(out.as_slice().to_vec())
-    }
-
-
 }
 
 impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
@@ -2727,21 +2721,25 @@ mod tests {
     #[test]
     fn pkt_stream_requires_flush() {
         use crate::remote_transport::read_pkt_request;
-        assert_eq!(read_pkt_request(&mut &b""[..]).unwrap(), None);
+        let erased = super::Erased::new(super::Global);
+        let alloc = erased.handle();
+        assert!(read_pkt_request(&mut &b""[..], alloc).unwrap().is_none());
         for mut bytes in [&b"00"[..], &b"0005x"[..], &b"0006x"[..]] {
-            assert_eq!(read_pkt_request(&mut bytes).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(read_pkt_request(&mut bytes, alloc).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         }
-        assert_eq!(read_pkt_request(&mut &b"0005x0000"[..]).unwrap().unwrap(), b"0005x0000");
+        assert_eq!(read_pkt_request(&mut &b"0005x0000"[..], alloc).unwrap().unwrap().as_slice(), b"0005x0000");
     }
 
     #[test]
     fn chunked_transfer_requires_delimiters_and_consumes_trailers() {
         use crate::remote_transport::read_chunked_body;
         let mut body = &b"1\r\na\r\n0\r\nName: value\r\n\r\nnext"[..];
-        assert_eq!(read_chunked_body(&mut body).unwrap(), b"a");
+        let erased = super::Erased::new(super::Global);
+        let alloc = erased.handle();
+        assert_eq!(read_chunked_body(&mut body, alloc).unwrap().as_slice(), b"a");
         assert_eq!(body, b"next");
         for mut bad in [&b"1\r\naXX0\r\n\r\n"[..], &b"2\r\na"[..], &b"ffffffffffffffff\r\n"[..]] {
-            assert!(read_chunked_body(&mut bad).is_err());
+            assert!(read_chunked_body(&mut bad, alloc).is_err());
         }
     }
 
@@ -2803,7 +2801,7 @@ mod tests {
         assert!(matches!(
             bgit_error(&err),
             Some(BgitError::NonUtf8TreeEntry { tree, name })
-                if *tree == oid && name.as_slice() == b"a\xff"
+                if *tree == oid && name.as_ref() == b"a\xff"
         ));
         for invalid in ["", ".", "..", ".git", ".bgit", "a/b"] {
             let err = tree_entry_name(oid, invalid.as_bytes()).unwrap_err();

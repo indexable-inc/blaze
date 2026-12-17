@@ -154,6 +154,59 @@
         "crates/bgit/src/vfs_driver.rs",
         "crates/bgit/src/worktree_driver.rs"
       ]
+    },
+    {
+      "lane": "H404",
+      "severity": "P1",
+      "summary": "Ported pack and wire sinks, transport bodies and config storage to guarded cap vectors. Retained six public Vec items with callers in blaze-shell or the interop suite. Static review only.",
+      "counts": {
+        "external_public_apis_broken": 0,
+        "external_public_vec_items_retained": 6,
+        "crate_local_vec_items_migrated_or_removed": 12,
+        "own_vec_constructors_migrated": 12,
+        "own_vec_constructors_deleted": 1,
+        "own_vec_constructors_retained": 3,
+        "std_vec_storage_roles_migrated_to_cap": 7,
+        "std_vec_collections_replaced_with_iterators": 2,
+        "std_vec_error_payloads_replaced_with_boxed_slices": 1,
+        "std_vec_copies_deleted_with_dead_export": 1,
+        "query_result_vectors_with_fallible_growth": 4,
+        "pack_3_4_helper_families_adopted": 5,
+        "production_macro_rules_allow_wildcard_map_err_numeric_cast_or_explicit_panic_sites_found": 0
+      },
+      "mechanism": "blaze_git::guarded::Scratch owns cap::Vec through LinearGuard and DropWith. Of 16 OwnVec constructors, 8 wire sinks in net_driver, 2 pack/loose sinks in disk, 1 benchmark sink and 1 VFS import sink migrated. Removed 1 dead pack export with its std copy. Two git_store::loose and one gunzip sink require dependency-owned Vec. The 7 std storage roles are config entries, EOF transfer, pkt request, HTTP/2 body, decompressed body, HTTP/1 fixed-length body and chunked body. Native std I/O, long-lived caches, cross-thread transfers and externally consumed outputs still use std vectors.",
+      "migrated_public_apis": [],
+      "crate_local_vec_items": [
+        "disk::BgitDiskStore::write_pack_parallel output to &mut cap::Vec<u8>",
+        "disk::BgitVfsDiskStore::export_pack_bytes removed with no callers",
+        "index_io::GitConfig::entries to private Scratch with allocator passed to load_file and load_merged",
+        "index_io::GitConfig::remotes to sorted borrowed iterator",
+        "index_io::GitConfig::format_list to iterator borrowing values",
+        "error::BgitError::NonUtf8TreeEntry.name to Box<[u8]> for Send + Sync + 'static diagnostics",
+        "remote_transport::read_transfer to Scratch",
+        "remote_transport::read_pkt_request to Option<Scratch>",
+        "remote_transport::read_chunked_body to Scratch",
+        "remote_transport::SmartHttpSession::exchange to Scratch",
+        "remote_transport::SshSession::read_pkt_until_flush to Scratch",
+        "remote_transport::SshSession::read_to_end to Scratch"
+      ],
+      "pack_3_4": {
+        "bstd::safety::SafeRelPath": "valid_path parses UTF-8 portable relative names and separately excludes .git and .bgit. Non-UTF-8, controls and device names are rejected.",
+        "bstd::safety::SafeUrl": "parse_remote_url validates HTTP(S) and the expanded github: path. SSH and SCP syntax remain separate. Reject queries or fragments in place of a repository path. Clone and fetch progress, verbose listings and HTTP path diagnostics omit userinfo and query tokens.",
+        "bstd::secret::Secret and SecretBytes": "HttpTarget credentials and session auth use Secret with heap-wiping ScopeGuard. Restrict implicit GitHub tokens to HTTPS port 443 and match credential-file origins. SecretBytes<32> guards the signing seed. Wipe temporary key, token, credential and HTTP/1 request buffers. Reserve the entire HTTP/1 authorization line and final delimiter before writing the credential.",
+        "bstd::safety::eintr_retry": "Three sites with a 64-attempt bound in status pack reads, VFS client reads and EOF transfers. Nonblocking writes retain their timeout and TLS writes preserve partial progress.",
+        "bstd::safety::truncate_utf8": "HTTP error body preview capped at a UTF-8 boundary within 200 bytes.",
+        "bstd::fs::write_atomic": "Blocked at disk::publish_file (write_file_atomic and write_file_atomic_mode). Native std::fs paths lack &Cx and &bstd::fs::Dir<ReadWrite>. The machine uses blaze_core capabilities. Mode-specific writes, no-replace slab links and index_io::write_symlink_atomic also need semantics absent from write_atomic(cx, dir, path, data)."
+      },
+      "external_caller_blocked": [
+        {"item": "bgit::ExecOutput::stdout", "legacy": "std::vec::Vec<u8>", "callers": ["crates/blaze-shell/src/host.rs", "crates/bgit/tests/real_git_interop.rs"]},
+        {"item": "bgit::ExecOutput::stderr", "legacy": "std::vec::Vec<u8>", "callers": ["crates/blaze-shell/src/host.rs", "crates/bgit/tests/real_git_interop.rs"]},
+        {"item": "bgit::query_branches", "legacy": "fn(&Path, bool, bool, Alloc<'a>) -> io::Result<Option<Vec<BranchInfo>>>", "callers": ["crates/blaze-shell/src/prompt.rs", "crates/bgit/tests/real_git_interop.rs"]},
+        {"item": "bgit::query_diff_stat", "legacy": "fn(&Path, bool, Alloc<'a>) -> io::Result<Option<Vec<DiffStatEntry>>>", "callers": ["crates/blaze-shell/src/prompt.rs", "crates/bgit/tests/real_git_interop.rs"]},
+        {"item": "bgit::query_log_entries", "legacy": "fn(&Path, &str, usize, Alloc<'a>) -> io::Result<Option<Vec<LogEntry>>>", "callers": ["crates/blaze-shell/src/prompt.rs", "crates/bgit/tests/real_git_interop.rs"]},
+        {"item": "bgit::query_worktrees", "legacy": "fn(&Path, Alloc<'a>) -> io::Result<Option<Vec<WorktreeInfo>>>", "callers": ["crates/blaze-shell/src/prompt.rs"]}
+      ],
+      "output_producers": "bgit::run_bgit_in_process(&[&str], &Path, bool, Alloc<'a>) -> ExecOutput and bgit::try_run_git_via_bgit(&[&str], &Path, bool, Alloc<'a>) -> Option<ExecOutput> are both consumed in crates/blaze-shell/src/host.rs and crates/bgit/tests/real_git_interop.rs."
     }
   ],
   "open": [],

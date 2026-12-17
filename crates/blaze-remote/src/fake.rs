@@ -102,12 +102,12 @@ impl<'a> Store<'a> {
                         part
                     },
                 };
-                if bytes.len() as u64 > *most {
+                if crate::wide(bytes.len()) > *most {
                     return Reply::Failed { why: format_in!(alloc, "{name}: {} bytes, more than the {most} asked at most", bytes.len()) };
                 }
-                Reply::Got { bytes: Vec::from_slice_in(bytes, alloc), etag: it.etag(alloc) }
+                Reply::Got { bytes: crate::bucket::Payload::from_slice(bytes, alloc).expect("fake reply"), etag: it.etag(alloc) }
             }
-            Op::Head { .. } => self.objects.get(name).map_or(Reply::Missing, |it| Reply::Exists { len: it.bytes.len() as u64 }),
+            Op::Head { .. } => self.objects.get(name).map_or(Reply::Missing, |it| Reply::Exists { len: crate::wide(it.bytes.len()) }),
             Op::Put { bytes, cond, .. } => {
                 if !self.holds(name, cond) {
                     return Reply::Precondition;
@@ -248,7 +248,7 @@ impl<'a> Fake<'a> {
             return (it.ticket, Reply::Failed { why: format_in!(alloc, "{}: injected failure after it took effect", it.op.name()) });
         }
         if let Reply::Got { bytes, .. } = &reply {
-            self.counts.received += bytes.len() as u64;
+            self.counts.received += crate::wide(bytes.len());
         }
         (it.ticket, reply)
     }
@@ -257,7 +257,7 @@ impl<'a> Fake<'a> {
     pub(crate) fn deliver_next(&mut self) -> Option<Replies<'a>> {
         let first = self.flying.iter().map(Flying::due).min()?;
         self.now = self.now.max(first);
-        let mut out = Vec::new_in(self.alloc);
+        let mut out = Replies::new(self.alloc);
         let mut i = 0;
         while i < self.flying.len() {
             if self.flying[i].due() <= self.now {
@@ -294,7 +294,7 @@ impl<'a> Bucket<'a> for Fake<'a> {
 
     fn wait(&mut self) -> Replies<'a> {
         let alloc = self.alloc;
-        self.deliver_next().unwrap_or_else(|| Vec::new_in(alloc))
+        self.deliver_next().unwrap_or_else(|| Replies::new(alloc))
     }
 
     fn counts(&self) -> Counts {

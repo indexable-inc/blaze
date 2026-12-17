@@ -99,7 +99,7 @@ fn run_race<'p, 'l>(
                 }
                 Effect::PeerProbe { nonce, hashes } => {
                     if !matches!(peer_mode, PeerMode::DeadUdp) {
-                        let mask = (1u32 << hashes.len()) - 1;
+                        let mask = if hashes.len() == 32 { u32::MAX } else { (1u32 << hashes.len()) - 1 };
                         schedule(&mut events, SimEvent {
                             at_ns: now + 1_000_000, // 1 ms LAN RTT
                             kind: SimEventKind::UdpHas {

@@ -97,8 +97,9 @@ pub struct EncodedRecordV2 {
 }
 
 /// Writes the 16-byte `BGOB` v2 file header into `out`.
-pub fn write_slab_v2_header(out: &mut cap::Vec<u8>) using alloc: Alloc<'_> {
-    out.extend_from_slice(&slab_header(2));
+pub fn write_slab_v2_header(out: &mut cap::Vec<u8>) -> Result<(), GitError> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(&slab_header(2))
+        .map_err(|why| GitError::allocation(GitFile::Slab, out.len(), why))
 }
 
 /// Appends one 8-byte-aligned `BGOB` v2 68-byte record into `out`.
@@ -199,16 +200,11 @@ pub struct SlabV2Writer<'a> {
 }
 
 impl<'a> SlabV2Writer<'a> {
-    pub fn new(slab_id: u16, compression: SlabCompression) -> SlabV2Writer<'a>
+    pub fn new(slab_id: u16, compression: SlabCompression) -> Result<SlabV2Writer<'a>, GitError>
     using alloc: Alloc<'a> {
-        let mut buf = Scratch::with_capacity(SLAB_V2_HEADER_LEN);
-        write_slab_v2_header(&mut buf);
-        SlabV2Writer {
-            slab_id,
-            compression,
-            buf,
-            entries: Scratch::new(),
-        }
+        let mut buf = Scratch::new();
+        write_slab_v2_header(&mut buf)?;
+        Ok(SlabV2Writer { slab_id, compression, buf, entries: Scratch::new() })
     }
 
     pub fn append(
@@ -221,6 +217,8 @@ impl<'a> SlabV2Writer<'a> {
             return Err(GitError { file: GitFile::Slab, at: crate::offset(self.buf.len()), kind: ErrorKind::BudgetExceeded });
         }
         with alloc = self.buf.alloc() {
+            self.entries.try_reserve(1)
+                .map_err(|why| GitError::allocation(GitFile::SlabIndex, self.entries.len(), why))?;
             let rec =
                 encode_record_v2(id, kind, body, self.compression, GitFile::Slab, &mut self.buf)?;
             let entry = DualIndexEntry {
@@ -267,7 +265,10 @@ impl<'a> SlabV2Writer<'a> {
         }
         let entry = DualIndexEntry { id, slab_id: self.slab_id, offset, raw_len };
         with alloc = self.buf.alloc() {
-            self.buf.extend_from_slice(record_bytes_aligned);
+            self.entries.try_reserve(1)
+                .map_err(|why| GitError::allocation(GitFile::SlabIndex, self.entries.len(), why))?;
+            self.buf.try_extend_from_slice(record_bytes_aligned)
+                .map_err(|why| GitError::allocation(GitFile::Slab, self.buf.len(), why))?;
             self.entries.push(entry);
         }
         Ok(entry)
@@ -718,9 +719,10 @@ impl<'b> DualIndex<'b> {
 // ---------------------------------------------------------------------------
 
 /// Writes the 16-byte `BGWL` v1 WAL header into `out`.
-pub fn write_wal_header(base_index_crc: u32, out: &mut Scratch<'_, u8>) {
+pub fn write_wal_header(base_index_crc: u32, out: &mut Scratch<'_, u8>) -> Result<(), GitError> {
     with alloc = out.alloc() {
-        out.extend_from_slice(&wal_header(base_index_crc));
+        out.try_extend_from_slice(&wal_header(base_index_crc))
+            .map_err(|why| GitError::allocation(GitFile::Wal, out.len(), why))
     }
 }
 
@@ -951,7 +953,7 @@ fn compact_wal<'a>(
     let mut wal_entries = Scratch::new();
     wal.scan_records_planted(&mut wal_entries, NoPlant)?;
 
-    let mut slab_writer = SlabV2Writer::new(new_slab_id, SlabCompression::RawOnly);
+    let mut slab_writer = SlabV2Writer::new(new_slab_id, SlabCompression::RawOnly)?;
     let mut all_entries = Scratch::new();
 
     if let Some(idx) = existing_index {
@@ -1003,8 +1005,8 @@ fn compact_wal<'a>(
     let mut index_bytes = Scratch::new();
     let total_indexed = encode_dual_index(&all_entries, &mut index_bytes)?;
     let new_index_crc = u32_le(&index_bytes, index_bytes.len() - 4);
-    let mut fresh_wal_bytes = Scratch::with_capacity(WAL_HEADER_LEN);
-    write_wal_header(new_index_crc, &mut fresh_wal_bytes);
+    let mut fresh_wal_bytes = Scratch::new();
+    write_wal_header(new_index_crc, &mut fresh_wal_bytes)?;
 
     Ok(CompactedWal {
         new_slab_id,

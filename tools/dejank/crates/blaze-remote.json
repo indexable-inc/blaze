@@ -216,6 +216,250 @@
         "crates/blaze-remote/src/wire.rs",
         "crates/blaze-remote/src/wire_segment.rs"
       ]
+    },
+    {
+      "lane": "H404",
+      "severity": "P1",
+      "summary": "Migrated or removed 53 direct public vector interfaces. Preserved 17 externally used vector interfaces.",
+      "counts": {
+        "public_vec_migrated_or_removed": 53,
+        "public_vec_external": 17,
+        "additional_public_functions_or_fields": 11,
+        "stage0_unsupported_calls_removed": 4,
+        "casts_removed": 195,
+        "wildcard_map_err_removed": 20,
+        "remaining_macro_rules": 0,
+        "remaining_allow_attributes": 0
+      },
+      "mechanism": "Slice inputs, fallible sinks, guarded cap vectors, fixed protocol bounds and owner teardown with DropWith. Bucket message queues retain the first allocation refusal through the step boundary. Bounded::into_vec was unused and removed. PackFetchMachine now reserves work before dispatch. Publishing emits summaries in manifest order before the manifest, head and prefix. Trust diagnostics handle allocation refusals. Shard and wire codecs use Stage-0-compatible slice operations.",
+      "migrated_public_apis": [
+        "blaze_remote::bucket::Asks",
+        "blaze_remote::bucket::Replies",
+        "blaze_remote::bucket::Op::Put.bytes",
+        "blaze_remote::bucket::Op::Part.bytes",
+        "blaze_remote::bucket::Op::Finish.parts",
+        "blaze_remote::bucket::Reply::Got.bytes",
+        "blaze_remote::bucket::Failure::NotConfigured.missing",
+        "blaze_remote::segment::Read::records",
+        "blaze_remote::Bounded::into_vec",
+        "blaze_remote::exec::Batch::new",
+        "blaze_remote::exec::Batch::encode",
+        "blaze_remote::exec::Outcome::encode",
+        "blaze_remote::exec::Outcome::record",
+        "blaze_remote::exec::Records",
+        "blaze_remote::exec::Task",
+        "blaze_remote::exec::run",
+        "blaze_remote::find::Find::new",
+        "blaze_remote::find::Answer::found",
+        "blaze_remote::pull::Remote::find_entries",
+        "blaze_remote::pull::Remote::pull",
+        "blaze_remote::pull::Remote::bundle_ahead",
+        "blaze_remote::expire::toolchains",
+        "blaze_remote::expire::generations",
+        "blaze_remote::cmd::doctor",
+        "blaze_remote::cmd::CmdError::NotRead.reads",
+        "blaze_remote::cmd::CmdError::NotWritten.writes",
+        "blaze_remote::settings::NamespaceSettings::anchors",
+        "blaze_remote::settings::Settings::namespaces",
+        "blaze_remote::settings::Settings::from",
+        "blaze_remote::shard::encode",
+        "blaze_remote::shard::decode_block",
+        "blaze_remote::shard::decode_whole",
+        "blaze_remote::shard::Root::encode",
+        "blaze_remote::shard::Run::new",
+        "blaze_remote::shard::Head::blocks",
+        "blaze_remote::bundle::Bundle::encode",
+        "blaze_remote::push::BundleOut::segments",
+        "blaze_remote::push::Plan::bundles",
+        "blaze_remote::read::form::encode_manifest",
+        "blaze_remote::read::form::decode_manifest",
+        "blaze_remote::read::form::encode_summary",
+        "blaze_remote::read::form::Prefixed::summaries",
+        "blaze_remote::read::Reader::poll",
+        "blaze_remote::read::publish::publish_bound",
+        "blaze_remote::pack::encode_pack_index",
+        "blaze_remote::wire_segment::WireSegmentEncoder::encode",
+        "blaze_remote::s3::Signed::headers",
+        "blaze_remote::s3::complete_body",
+        "blaze_remote::http::reply",
+        "blaze_remote::http::load_tickets",
+        "blaze_remote::http3::H3Bucket::take_tickets",
+        "blaze_remote::http3::decode_tickets",
+        "blaze_remote::http3::encode_tickets"
+      ],
+      "other_public_changes": [
+        "pull::Fetch::new",
+        "trust::Trusted::saw",
+        "read::Reader::with_pending_buffers",
+        "http::Unsigned::detail",
+        "s3::Signed::url",
+        "s3::encode",
+        "s3::sign",
+        "s3::public",
+        "s3::amz_date",
+        "s3::upload_id",
+        "settings::NamespaceSettings::name"
+      ],
+      "external_caller_blocked": [
+        {
+          "item": "blaze_remote::Bounded::new",
+          "legacy": "(items: Vec<T, A>) -> Result<Bounded<T, MOST, A>, Why>",
+          "callers": [
+            "crates/blaze-remote/tests/signed.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::trust::KeyList::encode",
+          "legacy": "(&self, anchor: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>>",
+          "callers": [
+            "crates/blaze-remote/tests/signed.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::segment::make",
+          "legacy": "-> Result<std::vec::Vec<u8, Alloc<'a>>, StoreError>",
+          "callers": [
+            "crates/blaze-cli/src/own_process.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::published::Laid::objects",
+          "legacy": "Vec<Sealed<'a>, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/store/published.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::read::form::Prefixed::rows",
+          "legacy": "Vec<Row, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/store/take.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::read::publish::Sealed::bytes",
+          "legacy": "Vec<u8, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/own_process.rs",
+            "crates/blaze-cli/src/store_http_tests.rs",
+            "crates/blaze-remote/examples/seal_origin.rs",
+            "crates/blaze-cli/src/store/published.rs",
+            "crates/blaze-cli/src/store/take.rs",
+            "crates/blaze-cli/src/store/take_tests.rs",
+            "crates/blaze-cli/src/store/published_e2e_tests.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::read::publish::publish",
+          "legacy": "-> Result<Vec<Sealed<'a>, Alloc<'a>>, PublishError>",
+          "callers": [
+            "crates/blaze-cli/src/own_process.rs",
+            "crates/blaze-cli/src/store_http_tests.rs",
+            "crates/blaze-remote/examples/seal_origin.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::pack::PackFetchMachine::poll",
+          "legacy": "out: &mut Vec<PackAction, Alloc<'_>>",
+          "callers": [
+            "crates/blaze-cli/src/store/take.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::wire_segment::encode_wire_segment",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "crates/blaze-cli/src/peer.rs",
+            "crates/blaze-cli/src/store/take.rs",
+            "crates/blaze-cli/src/store/take_tests.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::wire_segment::decode_wire_segment",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "crates/blaze-cli/src/store/take.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::pack_store_bundle",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "scripts-release/src/bin/r2_put.rs",
+            "crates/blaze-launcher/src/bootstrap.rs",
+            "crates/blaze-launcher/src/bootstrap_stream.rs",
+            "crates/blaze-cli/src/profile_cmd/range_tests.rs",
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::pack_startup_store_bundle",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/prebuilt_run/streaming_tests.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::BundleDirEntry::decode_raw",
+          "legacy": "-> Result<Vec<u8, A>, StoreBundleError>",
+          "callers": [
+            "crates/blaze-launcher/src/bootstrap_stream.rs",
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/prebuilt_run/range_race.rs",
+            "crates/blaze-cli/src/profile_cmd.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::StreamBundleDecoder::feed_raw_segments",
+          "legacy": "F: FnMut(BundleDirEntry, Vec<u8, A>) -> Result<(), &'static str>",
+          "callers": [
+            "crates/blaze-launcher/src/bootstrap_stream.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs",
+            "crates/blaze-cli/src/remote_shards.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::BundlePrefix::entries",
+          "legacy": "Vec<BundleDirEntry, A>",
+          "callers": [
+            "crates/blaze-cli/src/profile_cmd.rs",
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/prebuilt_run/streaming_tests.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::RangePullPlan::ranges",
+          "legacy": "Vec<CoalescedSegmentRange<A>, A>",
+          "callers": [
+            "crates/blaze-cli/src/profile_cmd.rs",
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::CoalescedSegmentRange::segment_indices",
+          "legacy": "Vec<usize, A>",
+          "callers": [
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        }
+      ],
+      "other_blockers": [
+        {
+          "item": "blaze_remote::trust::Trusted::anchor",
+          "legacy": "(&mut self, namespace: Namespace, keys: &[PublicKey]) -> ()",
+          "callers": [
+            "crates/blaze-remote/tests/signed.rs"
+          ]
+        }
+      ],
+      "limitations": "Vec denotes blaze_own::Vec unless qualified. Bounded storage still feeds the external constructor. HTTP request and ticket fields, the store segment writer, Fuse8 and codec scratch require dependency-owned buffers. Infallible formatting, cache growth, cloning and dependency allocations remain. Additive allocation error variants and changes to derived traits require compilation to confirm.",
+      "verification": "Static source and diff review only, including feature-gated and test callers. No builds, checks or tests."
     }
   ],
   "open": [],

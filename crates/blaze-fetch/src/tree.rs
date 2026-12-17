@@ -17,7 +17,7 @@
 use alloc::{alloc::Global, collections::TryReserveError, string::String, vec::Vec};
 use core::fmt;
 
-use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, blaze_int::Cast, cap::Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, blaze_int::Cast, cap::Vec as CapVec};
 pub use blaze_pack::tree::Kind;
 use blaze_pack::tree::{self, ParseProblem, TreeEntry, TreeProblem};
 
@@ -229,8 +229,10 @@ pub fn listing(entries: &mut [Entry]) -> Result<Vec<u8>, TreeRefused> {
     Ok(bytes)
 }
 
-/// The entries of a listing [`listing`] wrote, in its order; anything else is refused.
-pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, TreeRefused> {
+/// Entries in listing order. Paths borrow the input and the guard releases the rows in `alloc`.
+pub fn parse<'p, 'a>(
+    bytes: &'p [u8], alloc: Alloc<'a>,
+) -> Result<LinearGuard<CapVec<TreeEntry<'p>>, impl FnOnce(CapVec<TreeEntry<'p>>) + use<'p, 'a>>, TreeRefused> {
     // At most 97 non-path bytes per row (kind, hex, length, spaces and newline).
     if bytes.len() > tree::HEADER.len() + MAX_PATH_BYTES + 97 * MAX_ENTRIES {
         return Err(TreeRefused::Line { line: 0, why: "exceeds the tree listing limit" });
@@ -243,13 +245,8 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, TreeRefused> {
     // A malformed row without three separators cannot yield an entry in parse_in.
     let paths = text.split_terminator('\n').map(|row| row.splitn(4, ' ').nth(3).unwrap_or(""));
     check_paths(paths, |at, _, why| TreeRefused::Line { line: at + 2, why })?;
-    let erased = Erased::new(Global);
-    let parsed = tree::parse_in(bytes, erased.handle())?;
-    let mut entries = tree_buffer::<Entry>("tree entries", parsed.len())?;
-    for entry in parsed.iter() {
-        let mut path = path_buffer(entry.path.len()).map_err(TreeRefused::Alloc)?;
-        path.push_str(entry.path);
-        entries.push(Entry { path, kind: entry.kind, blake3: entry.blake3, len: entry.len });
-    }
-    Ok(entries)
+    let parsed = tree::parse_in(bytes, alloc)?;
+    let entries = with alloc = alloc { CapVec::try_from_slice(parsed.as_slice()) }
+        .map_err(TreeRefused::Alloc)?;
+    Ok(LinearGuard::new(entries, move |values| values.drop_with(alloc)))
 }

@@ -12,7 +12,7 @@
 use blaze_cas::plain::{Namespace, seal_segment};
 use blaze_ids::ContentId;
 use blaze_keyed::{exec::RecordRef, kind::Tag};
-use blaze_own::{Alloc, BTreeMap, CollectIn, Erased, String, Vec, vec_in};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap, BTreeMap, CollectIn, Erased, String, Vec, vec_in};
 use blaze_sim::{Broke, Config, Flight, Nanos, Tape};
 
 use super::form::{self, HEAD_LEN, Head, Object, Refused, Row, SignatureWhy, Summary};
@@ -55,24 +55,24 @@ fn objects_of<'a>(sealed: Vec<super::Sealed<'a>, Alloc<'a>>, alloc: Alloc<'a>) -
 /// Records spread over one to four segments (a record may sit in two, equal bytes), sealed into
 /// an origin by `signer` with pages of 1 to 8 entries.
 fn world<'a>(tape: &Tape, signer: &Signer, alloc: Alloc<'a>) -> World<'a> {
-    let n = tape.below(40, "records") as usize;
+    let n = tape.index(40, "records");
     let mut truth = BTreeMap::new_in(alloc);
     for i in 0..n {
         let mut k = key(tape);
-        k.0[31] = i as u8; // distinct even on a calm tape
+        k.0[31] = u8::try_from(i).expect("below 40 records"); // distinct even on a calm tape
         k.0[30] = 0x5a;
-        let len = if tape.below(8, "long") == 0 { tape.below(600, "len") } else { tape.below(80, "len") } as usize;
+        let len = if tape.below(8, "long") == 0 { tape.index(600, "len") } else { tape.index(80, "len") };
         let mut payload = vec_in![alloc; 0u8; len];
         tape.fill(&mut payload, "payload");
         truth.insert(k, payload);
     }
-    let segments = 1 + tape.below(4, "segments") as usize;
+    let segments = 1 + tape.index(4, "segments");
     let mut parts: Vec<Vec<(RecordRef, &[u8]), Alloc<'_>>, Alloc<'_>> = (0..segments).map(|_| Vec::new_in(alloc)).collect_in(alloc);
     for (k, v) in &truth {
-        let s = tape.below(segments as u64, "segment of") as usize;
+        let s = tape.index(segments, "segment of");
         parts[s].push((RecordRef { tag: TAG, key: *k }, v.as_slice()));
         if tape.below(6, "twice") == 0 {
-            let t = tape.below(segments as u64, "second segment") as usize;
+            let t = tape.index(segments, "second segment");
             parts[t].push((RecordRef { tag: TAG, key: *k }, v.as_slice()));
         }
     }
@@ -84,7 +84,7 @@ fn world<'a>(tape: &Tape, signer: &Signer, alloc: Alloc<'a>) -> World<'a> {
         sealed.push(out);
     }
     let refs: Vec<&[u8], Alloc<'_>> = sealed.iter().map(|s| s.as_slice()).collect_in(alloc);
-    let page_entries = 1 + tape.below(8, "page entries") as u32;
+    let page_entries = 1 + u32::try_from(tape.below(8, "page entries")).expect("draw below 8");
     let objects = objects_of(publish(NS, 1, signer, &refs, page_entries, alloc).expect("publish"), alloc);
     World { objects, truth, gone: 0 }
 }
@@ -123,11 +123,11 @@ struct Ran<'a> {
 /// deadline. The oracle's per-ask rule is checked as each ask is made.
 fn run<'a>(tape: &Tape, reader: &mut Reader<'_>, world: &World<'_>, keys: &[ContentId], mood: Mood, start_ns: u64, alloc: Alloc<'a>) -> Result<Ran<'a>, Broke> {
     let limits = *reader.limits();
-    let most_ask = limits.range_most.max(limits.record_most).max(form::MANIFEST_MOST as u32).max(form::SUMMARY_MOST as u32);
+    let most_ask = u64::from(limits.range_most.max(limits.record_most)).max(form::MANIFEST_MOST).max(form::SUMMARY_MOST);
     let mut now = start_ns;
     reader.begin(keys, now).map_err(|e| Broke::Harness(std::format!("begin: {e}")))?;
     let mut flight: Flight<(u32, Result<Vec<u8, Alloc<'a>>, OriginError>)> = Flight::new();
-    let mut asks: Vec<Ask, Alloc<'_>> = Vec::new_in(alloc);
+    let mut asks = LinearGuard::new(cap::Vec::<Ask>::new(), |v| v.drop_with(alloc));
     let mut steps = 0u32;
     loop {
         steps += 1;
@@ -135,24 +135,24 @@ fn run<'a>(tape: &Tape, reader: &mut Reader<'_>, world: &World<'_>, keys: &[Cont
             return Err(Broke::Oracle("a hang: the batch did not end in 100,000 steps".into()));
         }
         asks.clear();
-        let until = match reader.poll(now, &mut asks) {
+        let until = match reader.poll(now, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }) {
             Poll::Done => break,
             Poll::Waiting { until } => until,
         };
         for ask in asks.iter() {
             let bound = match ask.object {
-                Object::Segment(_) => limits.range_most.max(limits.record_most),
+                Object::Segment(_) => u64::from(limits.range_most.max(limits.record_most)),
                 Object::Head | Object::Prefix | Object::Manifest(_) | Object::SegmentWire(_)
                 | Object::Summary(_) | Object::Index(_) | Object::PackIndex(_) => most_ask,
             };
-            if ask.len > bound {
+            if u64::from(ask.len) > bound {
                 return Err(Broke::Oracle(std::format!("an ask past its limit: {} bytes of {} (bound {bound})", ask.len, ask.object)));
             }
             let mut reply = match world.objects.get(ask.object.name().as_str()) {
                 None => Err(OriginError::Missing),
                 Some(bytes) => {
-                    let from = (ask.at as usize).min(bytes.len());
-                    let to = (from + ask.len as usize).min(bytes.len());
+                    let from = usize::try_from(ask.at).unwrap_or(bytes.len()).min(bytes.len());
+                    let to = from.saturating_add(crate::index(ask.len)).min(bytes.len());
                     Ok(Vec::from_slice_in(&bytes[from..to], alloc))
                 }
             };
@@ -172,7 +172,7 @@ fn run<'a>(tape: &Tape, reader: &mut Reader<'_>, world: &World<'_>, keys: &[Cont
                     3 => {
                         if let Ok(bytes) = &mut reply {
                             if !bytes.is_empty() {
-                                let keep = tape.below(bytes.len() as u64, "short") as usize;
+                                let keep = tape.index(bytes.len(), "short");
                                 bytes.truncate(keep);
                             }
                         }
@@ -233,7 +233,7 @@ fn judge(ran: &Ran<'_>, world: &World<'_>, calm_and_whole: bool, start_ns: u64, 
                 }
             }
             Answer::Unfetched(why) => {
-                if calm_and_whole && held.is_some_and(|v| v.len() <= limits.record_most as usize) {
+                if calm_and_whole && held.is_some_and(|v| v.len() <= crate::index(limits.record_most)) {
                     return Err(Broke::Oracle(std::format!("a key the origin holds was not found: {why}")));
                 }
                 if calm_and_whole && held.is_none() {
@@ -298,13 +298,13 @@ fn case_inner(tape: &Tape) -> Result<(), Broke> {
     if tape.below(5, "take away") == 0 {
         take_away(tape, &mut world);
     }
-    let mood = if tape.below(2, "mood") == 0 { Mood::Calm } else { Mood::Hostile(tape.below(6, "target") as u8) };
+    let mood = if tape.below(2, "mood") == 0 { Mood::Calm } else { Mood::Hostile(u8::try_from(tape.below(6, "target")).expect("draw below 6")) };
     let mut limits = Limits::DEFAULT;
     if tape.below(4, "small limits") == 0 {
         limits.record_most = 100;
         limits.range_most = 64;
-        limits.gap_most = tape.below(64, "gap") as u32;
-        limits.in_flight_most = 1 + tape.below(4, "in flight") as u32;
+        limits.gap_most = u32::try_from(tape.below(64, "gap")).expect("draw below 64");
+        limits.in_flight_most = 1 + u32::try_from(tape.below(4, "in flight")).expect("draw below 4");
     }
     let mut reader = Reader::new_in(NS, &check, limits, alloc);
     let mut now = 0;
@@ -379,7 +379,7 @@ fn a_crash_at_any_write_through_leaves_the_local_store_true() {
         let check = Ed25519Keys { namespace: NS, keys: &keys, ledger: &ledger };
         let world = world(tape, &trusted, alloc);
         let wanted = batch(tape, &world, alloc);
-        let crash_at = tape.below(wanted.len() as u64 + 1, "crash at") as usize;
+        let crash_at = tape.index(wanted.len() + 1, "crash at");
         let mut local: Truth<'_> = BTreeMap::new_in(alloc);
         let mut puts = 0;
         // Boot one: a get per key, as the binary's store asks, until the crash.
@@ -389,7 +389,7 @@ fn a_crash_at_any_write_through_leaves_the_local_store_true() {
             if local.contains_key(k) {
                 continue;
             }
-            let ran = run(tape, &mut reader, &world, core::slice::from_ref(k), Mood::Hostile(tape.below(6, "target") as u8), now, alloc)?;
+            let ran = run(tape, &mut reader, &world, core::slice::from_ref(k), Mood::Hostile(u8::try_from(tape.below(6, "target")).expect("draw below 6")), now, alloc)?;
             now = ran.ended_ns + 1;
             if let Some(bytes) = &ran.answers[0].2 {
                 if puts == crash_at {
@@ -425,7 +425,7 @@ fn trusted_world(seed: u8, records: usize) -> (Signer, Objects<'static>, Truth<'
     let signer = Signer::from_seed(&[seed; 32]);
     let mut truth = BTreeMap::new_in(alloc);
     for i in 0..records {
-        truth.insert(ContentId::of("test key", &(i as u64).to_le_bytes()), vec_in![alloc; i as u8; 1 + i % 50]);
+        truth.insert(ContentId::of("test key", &crate::wide(i).to_le_bytes()), vec_in![alloc; i.to_le_bytes()[0]; 1 + i % 50]);
     }
     let w = world_from(&truth, &signer, alloc);
     (signer, w.objects, truth)
@@ -438,12 +438,12 @@ fn head_bytes<'a>(objects: &Objects<'a>) -> Vec<u8, Alloc<'a>> {
 #[test]
 fn a_manifest_needs_a_full_header_and_the_signed_generation() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut bytes = Vec::new_in(alloc);
-    assert!(form::encode_manifest(NS, 1, &[], &mut bytes).is_ok());
+    let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+    assert!(form::encode_manifest(NS, 1, &[], |chunk| with alloc = alloc { bytes.try_extend_from_slice(chunk) }).is_ok());
     for len in [0, form::MANIFEST_HEADER - 1, form::MANIFEST_HEADER] {
         let manifest = ContentId::of(form::MANIFEST_DOMAIN, &bytes[..len]);
-        let head = Head { namespace: NS, generation: 2, manifest, manifest_len: len as u64, signer: PublicKey([0; 32]) };
-        assert!(matches!(form::decode_manifest(&bytes[..len], &head, &mut Vec::new_in(alloc)), Err(Refused::Malformed { .. })));
+        let head = Head { namespace: NS, generation: 2, manifest, manifest_len: crate::wide(len), signer: PublicKey([0; 32]) };
+        assert!(matches!(form::decode_manifest(&bytes[..len], &head, |_| Ok(())), Err(Refused::Malformed { .. })));
     }
 }
 
@@ -453,28 +453,28 @@ fn a_batch_cannot_be_replaced_or_dispatch_after_its_deadline() {
     let ledger = Ledger::new(alloc);
     let check = Ed25519Keys { namespace: NS, keys: &[], ledger: &ledger };
     let mut reader = Reader::new_in(NS, &check, Limits::DEFAULT, alloc);
-    let mut asks = Vec::new_in(alloc);
+    let mut asks = LinearGuard::new(cap::Vec::<Ask>::new(), |v| v.drop_with(alloc));
     reader.begin(&[ContentId([1; 32])], 0).expect("first batch");
     assert_eq!(reader.begin(&[], 0), Err(super::BatchError::Busy));
-    assert_eq!(reader.poll(Limits::DEFAULT.batch_ns, &mut asks), Poll::Done);
+    assert_eq!(reader.poll(Limits::DEFAULT.batch_ns, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }), Poll::Done);
     assert!(asks.is_empty());
     assert!(matches!(reader.answer(0), Answer::Unfetched(super::Unfetched::Late { .. })));
     reader.begin(&[ContentId([2; 32])], Limits::DEFAULT.batch_ns).expect("next batch");
-    assert!(matches!(reader.poll(Limits::DEFAULT.batch_ns, &mut asks), Poll::Waiting { .. }));
-    let ask = asks[0];
+    assert!(matches!(reader.poll(Limits::DEFAULT.batch_ns, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }), Poll::Waiting { .. }));
+    let ask = asks.as_slice()[0];
     asks.clear();
-    assert_eq!(reader.poll(ask.deadline_ns - 1, &mut asks), Poll::Waiting { until: ask.deadline_ns });
+    assert_eq!(reader.poll(ask.deadline_ns - 1, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }), Poll::Waiting { until: ask.deadline_ns });
     assert!(asks.is_empty());
     reader.with_pending_buffers(&[ask.id.wrapping_add(1), ask.id, ask.id], alloc, |batch| {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].id, ask.id);
-    });
+    }).expect("rank live slots");
     reader.replied(ask.id, Ok(0), ask.deadline_ns);
-    assert_eq!(reader.poll(ask.deadline_ns, &mut asks), Poll::Done);
+    assert_eq!(reader.poll(ask.deadline_ns, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }), Poll::Done);
     assert!(matches!(reader.answer(0), Answer::Unfetched(super::Unfetched::Late { .. })));
     let mut reader = Reader::new_in(NS, &check, Limits { asks_most: 0, ..Limits::DEFAULT }, alloc);
     reader.begin(&[ContentId([2; 32])], 0).expect("no requests");
-    assert_eq!(reader.poll(0, &mut asks), Poll::Done);
+    assert_eq!(reader.poll(0, |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }), Poll::Done);
     assert!(matches!(reader.answer(0), Answer::Unfetched(super::Unfetched::Limit { .. })));
 }
 
@@ -536,12 +536,11 @@ fn a_manifest_claiming_too_many_rows_is_refused() {
     bytes.extend_from_slice(&NS.0.to_le_bytes());
     bytes.extend_from_slice(&u32::MAX.to_le_bytes());
     bytes.extend_from_slice(&[0; 12]);
-    let head = Head { namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, &bytes), manifest_len: bytes.len() as u64, signer: PublicKey([0; 32]) };
-    let mut rows = Vec::new_in(alloc);
-    assert!(matches!(form::decode_manifest(&bytes, &head, &mut rows), Err(Refused::TooLarge { what: "its rows", .. })));
+    let head = Head { namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, &bytes), manifest_len: crate::wide(bytes.len()), signer: PublicKey([0; 32]) };
+    assert!(matches!(form::decode_manifest(&bytes, &head, |_| Ok(())), Err(Refused::TooLarge { what: "its rows", .. })));
     // And one byte changed under the same head is refused by its digest first.
     bytes[20] = 1;
-    assert!(matches!(form::decode_manifest(&bytes, &head, &mut rows), Err(Refused::Digest { .. })));
+    assert!(matches!(form::decode_manifest(&bytes, &head, |_| Ok(())), Err(Refused::Digest { .. })));
 }
 
 #[test]
@@ -552,13 +551,13 @@ fn summaries_fetched_separately_still_share_one_prefix_budget() {
         page_entries: 8, summary: ContentId([0; 32]), summary_len: form::SUMMARY_MOST,
         wire_len: crate::wire_segment::WIRE_MIN_LEN,
     });
-    let mut bytes = Vec::new_in(alloc);
-    assert!(form::encode_manifest(NS, 1, &rows, &mut bytes).is_ok());
+    let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+    assert!(form::encode_manifest(NS, 1, &rows, |chunk| with alloc = alloc { bytes.try_extend_from_slice(chunk) }).is_ok());
     let head = Head {
         namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, &bytes),
-        manifest_len: bytes.len() as u64, signer: PublicKey([0; 32]),
+        manifest_len: crate::wide(bytes.len()), signer: PublicKey([0; 32]),
     };
-    assert!(matches!(form::decode_manifest(&bytes, &head, &mut Vec::new_in(alloc)),
+    assert!(matches!(form::decode_manifest(&bytes, &head, |_| Ok(())),
         Err(Refused::TooLarge { most: form::PREFIX_MOST, .. })));
 }
 
@@ -569,21 +568,20 @@ fn a_summary_whose_lengths_disagree_is_refused() {
     let mut keys: Vec<ContentId, Alloc<'_>> = (0..20u64).map(|i| ContentId::of("k", &i.to_le_bytes())).collect_in(alloc);
     keys.sort_unstable();
     let digests = [ContentId([1; 32]), ContentId([2; 32]), ContentId([3; 32])];
-    let mut bytes = Vec::new_in(alloc);
-    assert!(form::encode_summary(ContentId([5; 32]), &keys, 0, &digests, &mut bytes).is_err());
-    assert!(form::encode_summary(ContentId([5; 32]), &keys, 8, &digests[..2], &mut bytes).is_err());
-    assert!(form::encode_summary(ContentId([5; 32]), &keys, 8, &digests, &mut bytes).is_ok());
+    assert!(form::encode_summary(ContentId([5; 32]), &keys, 0, &digests, alloc).is_err());
+    assert!(form::encode_summary(ContentId([5; 32]), &keys, 8, &digests[..2], alloc).is_err());
+    let bytes = form::encode_summary(ContentId([5; 32]), &keys, 8, &digests, alloc).expect("valid summary").bytes;
     let mut bad = Vec::from_slice_in(bytes.as_slice(), alloc);
     bad[52..56].copy_from_slice(&u32::MAX.to_le_bytes());
-    let row = Row { segment: ContentId([5; 32]), len: 0, index_at: 0, count: 20, pages: 3, page_entries: 8, summary: ContentId::of(form::SUMMARY_DOMAIN, &bad), summary_len: bad.len() as u64, wire_len: 0 };
+    let row = Row { segment: ContentId([5; 32]), len: 0, index_at: 0, count: 20, pages: 3, page_entries: 8, summary: ContentId::of(form::SUMMARY_DOMAIN, &bad), summary_len: crate::wide(bad.len()), wire_len: 0 };
     assert!(matches!(Summary::decode(&bad, &row, alloc), Err(Refused::Malformed { .. })));
-    let row = Row { summary: ContentId::of(form::SUMMARY_DOMAIN, &bytes), summary_len: bytes.len() as u64, ..row };
+    let row = Row { summary: ContentId::of(form::SUMMARY_DOMAIN, &bytes), summary_len: crate::wide(bytes.len()), ..row };
     let summary = Summary::decode(&bytes, &row, alloc).expect("the honest summary");
     assert_eq!(summary.page_digest(u32::MAX), None);
     assert_eq!(summary.page_digest(2), Some(digests[2]));
     for (i, k) in keys.iter().enumerate() {
         assert!(summary.may_hold(k));
-        assert_eq!(summary.page_of(k), Some((i / 8) as u32));
+        assert_eq!(summary.page_of(k), Some(u32::try_from(i / 8).expect("small page number")));
     }
 }
 
@@ -610,7 +608,7 @@ fn previous_format_is_refused() {
     let signer = Signer::from_seed(&[3; 32]);
     let keys = [signer.public()];
     let check = Ed25519Keys { namespace: NS, keys: &keys, ledger: &ledger };
-    let head = Head { namespace: NS, generation: 1, manifest: ContentId([9; 32]), manifest_len: form::MANIFEST_HEADER as u64, signer: signer.public() };
+    let head = Head { namespace: NS, generation: 1, manifest: ContentId([9; 32]), manifest_len: crate::wide(form::MANIFEST_HEADER), signer: signer.public() };
     let mut head_v1 = head.encode(|domain, body| signer.sign(domain, body, heap));
     head_v1[4..8].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(Head::decode(&head_v1, NS, &check), Err(Refused::Format { found: 1, wanted: form::FORMAT, .. })));
@@ -618,15 +616,13 @@ fn previous_format_is_refused() {
     let arena = blaze_own::Inline::<65536>::new();
     let erased = Erased::new(&arena);
     let alloc = erased.handle();
-    let mut manifest_v1 = Vec::new_in(alloc);
-    assert!(form::encode_manifest(NS, 1, &[], &mut manifest_v1).is_ok());
+    let mut manifest_v1 = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+    assert!(form::encode_manifest(NS, 1, &[], |chunk| with alloc = alloc { manifest_v1.try_extend_from_slice(chunk) }).is_ok());
     manifest_v1.as_mut_slice()[4..8].copy_from_slice(&1u32.to_le_bytes());
-    let mhead = Head { namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, manifest_v1.as_slice()), manifest_len: manifest_v1.len() as u64, signer: signer.public() };
-    let mut rows = Vec::new_in(alloc);
-    assert!(matches!(form::decode_manifest(manifest_v1.as_slice(), &mhead, &mut rows), Err(Refused::Format { found: 1, wanted: form::FORMAT, .. })));
+    let mhead = Head { namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, manifest_v1.as_slice()), manifest_len: crate::wide(manifest_v1.len()), signer: signer.public() };
+    assert!(matches!(form::decode_manifest(manifest_v1.as_slice(), &mhead, |_| Ok(())), Err(Refused::Format { found: 1, wanted: form::FORMAT, .. })));
 
-    let mut summary_v1 = Vec::new_in(alloc);
-    assert!(form::encode_summary(ContentId([5; 32]), &[], 8, &[], &mut summary_v1).is_ok());
+    let mut summary_v1 = form::encode_summary(ContentId([5; 32]), &[], 8, &[], alloc).expect("empty summary").bytes;
     summary_v1.as_mut_slice()[4..8].copy_from_slice(&1u32.to_le_bytes());
     let row = Row {
         segment: ContentId([5; 32]),
@@ -636,7 +632,7 @@ fn previous_format_is_refused() {
         pages: 0,
         page_entries: 8,
         summary: ContentId::of(form::SUMMARY_DOMAIN, summary_v1.as_slice()),
-        summary_len: summary_v1.len() as u64,
+        summary_len: crate::wide(summary_v1.len()),
         wire_len: crate::wire_segment::WIRE_MIN_LEN,
     };
     assert!(matches!(Summary::decode(summary_v1.as_slice(), &row, alloc), Err(Refused::Format { found: 1, wanted: form::FORMAT, .. })));
@@ -686,7 +682,7 @@ fn absent_keys_cost_no_page_request_and_held_ones_one_page_and_one_range() {
     std::println!("1 held key after: {} more asks ({} page, {} payload)", r.asks - before.asks, r.page_asks - before.page_asks, r.payload_asks - before.payload_asks);
     assert_eq!((r.found, r.asks - before.asks), (1, 2), "a held key: one index page and one payload range");
     let summary_bytes: usize = world.objects.iter().filter(|(n, _)| n.starts_with("sum-")).map(|(_, b)| b.len()).sum();
-    std::println!("summary of 2000 records: {summary_bytes} bytes ({:.1} bits a key)", summary_bytes as f64 * 8.0 / 2000.0);
+    std::println!("summary of 2000 records: {summary_bytes} bytes ({:.1} bits a key)", f64::from(u32::try_from(summary_bytes).expect("small test summary")) * 8.0 / 2000.0);
 }
 
 struct MapOrigin<'o, 'a> {
@@ -696,8 +692,8 @@ struct MapOrigin<'o, 'a> {
 impl super::Origin for MapOrigin<'_, '_> {
     fn read(&mut self, object: &Object, at: u64, into: &mut [u8], _deadline_ns: u64) -> Result<usize, OriginError> {
         let bytes = self.objects.get(object.name().as_str()).ok_or(OriginError::Missing)?;
-        let from = (at as usize).min(bytes.len());
-        let to = (from + into.len()).min(bytes.len());
+        let from = usize::try_from(at).unwrap_or(bytes.len()).min(bytes.len());
+        let to = from.saturating_add(into.len()).min(bytes.len());
         into[..to - from].copy_from_slice(&bytes[from..to]);
         Ok(to - from)
     }
@@ -784,7 +780,7 @@ fn fetch_dispatches_multi_ask_waves_through_read_batch() {
 
     assert!(par_origin.batch_calls >= 1, "expected multi-ask wave to dispatch through read_batch");
     assert!(par_origin.max_batch >= 2, "expected batch size >= 2, got {}", par_origin.max_batch);
-    assert_eq!(par_reader.report().found, all.len() as u32);
+    assert_eq!(par_reader.report().found, u32::try_from(all.len()).expect("small test batch"));
     for (i, k) in all.iter().enumerate() {
         assert_eq!(par_reader.found(i), serial_reader.found(i), "key {i} differs between serial and batch");
         assert_eq!(par_reader.found(i), Some(truth[k].as_slice()));

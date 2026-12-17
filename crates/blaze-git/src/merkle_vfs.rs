@@ -1111,7 +1111,10 @@ fn write_signed_or_unsigned_commit<'a>(
     let mut signed_commit = Scratch::new();
     let final_body: &[u8] = if let Some(key) = signing_key {
         sign_git_commit_ssh(&raw_commit, key, &mut signed_commit).map_err(|error| match error {
-            SshKeyError::Malformed => VfsError::Io(GitError {
+            SshKeyError::Allocation(why) => VfsError::Io(GitError::allocation(
+                GitFile::CommitObject(tree.sha1), 0, why,
+            )),
+            SshKeyError::Encoding(_) | SshKeyError::Malformed => VfsError::Io(GitError {
                 file: GitFile::CommitObject(tree.sha1),
                 at: 0,
                 kind: ErrorKind::Malformed,

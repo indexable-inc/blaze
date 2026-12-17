@@ -99,9 +99,10 @@ pub struct EncodedSlabRecord {
 }
 
 /// Writes the 16-byte `BGOB` v1 file header into `out`.
-pub fn write_slab_header(out: &mut Scratch<'_, u8>) {
+pub fn write_slab_header(out: &mut Scratch<'_, u8>) -> Result<(), GitError> {
     with alloc = out.alloc() {
-        out.extend_from_slice(&slab_header(1));
+        out.try_extend_from_slice(&slab_header(1))
+            .map_err(|why| GitError::allocation(GitFile::Slab, out.len(), why))
     }
 }
 
@@ -249,20 +250,17 @@ pub struct SlabWriter<'a> {
 }
 
 impl<'a> SlabWriter<'a> {
-    pub fn new(slab_id: u16, compression: SlabCompression, alloc: Alloc<'a>) -> SlabWriter<'a> {
-        let (buf, entries) = with alloc = alloc {
-            let mut buf = Scratch::with_capacity(SLAB_HEADER_LEN);
-            write_slab_header(&mut buf);
-            (buf, Scratch::new())
-        };
-        SlabWriter {
+    pub fn new(slab_id: u16, compression: SlabCompression, alloc: Alloc<'a>) -> Result<SlabWriter<'a>, GitError> {
+        let mut buf = Scratch::new_in(alloc);
+        write_slab_header(&mut buf)?;
+        Ok(SlabWriter {
             slab_id,
             compression,
             buf,
-            entries,
+            entries: Scratch::new_in(alloc),
             raw_bytes_total: 0,
             stored_bytes_total: 0,
-        }
+        })
     }
 
     /// Appends `(kind, body)` to the slab and returns its [`SlabIndexEntry`].
@@ -303,6 +301,8 @@ impl<'a> SlabWriter<'a> {
             });
         }
         let rec = with alloc = self.buf.alloc() {
+            self.entries.try_reserve(1)
+                .map_err(|why| GitError::allocation(GitFile::SlabIndex, self.entries.len(), why))?;
             encode_slab_record(oid, kind, body, self.compression, &mut self.buf)?
         };
         self.raw_bytes_total = self.raw_bytes_total.saturating_add(u64::from(rec.raw_len));
