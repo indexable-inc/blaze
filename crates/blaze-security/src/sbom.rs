@@ -469,7 +469,7 @@ using alloc: Alloc<'_>
     }
     for (new_idx, &(old_idx, _)) in (0..fn_count).zip(fn_order.as_slice()) {
         // old_idx comes directly from enumerating fns, with one slot per function.
-        old_to_new.as_mut_slice()[old_idx] = new_idx;
+        *old_to_new.as_mut_slice().get_mut(old_idx).ok_or(too_many_fns)? = new_idx;
     }
 
     let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
@@ -760,7 +760,9 @@ using alloc: Alloc<'_>
     }
 }
 
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+fn hex_digit(nibble: u8, alpha: u8) -> char {
+    char::from(if nibble < 10 { b'0' + nibble } else { alpha + (nibble - 10) })
+}
 
 /// Percent-encode a PURL component (RFC 3986 unreserved bytes pass through verbatim;
 /// delimiters, whitespace, and control bytes are encoded as `%XX`).
@@ -770,18 +772,16 @@ fn push_purl_component(out: &mut String, s: &str) using alloc: Alloc<'_> {
             out.push(char::from(b));
         } else {
             out.push('%');
-            out.push(char::from(HEX_UPPER[usize::from(b >> 4)]));
-            out.push(char::from(HEX_UPPER[usize::from(b & 0x0f)]));
+            out.push(hex_digit(b >> 4, b'A'));
+            out.push(hex_digit(b & 0x0f, b'A'));
         }
     }
 }
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
 fn push_hex_lower(out: &mut String, bytes: &[u8]) using alloc: Alloc<'_> {
     for &b in bytes {
-        out.push(char::from(HEX_LOWER[usize::from(b >> 4)]));
-        out.push(char::from(HEX_LOWER[usize::from(b & 0x0f)]));
+        out.push(hex_digit(b >> 4, b'a'));
+        out.push(hex_digit(b & 0x0f, b'a'));
     }
 }
 

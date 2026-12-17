@@ -314,7 +314,7 @@ pub fn prove_refinement<'a>(
         refines_body
     };
     let mut req_storage = with alloc = alloc {
-        guard(Vec::with_capacity(before.requires.len()), alloc)
+        guard(Vec::with_capacity(before.requires.len().min(1024)), alloc)
     };
     let req_props = &mut req_storage.0;
     for &req in before.requires.as_slice() {
@@ -429,7 +429,8 @@ pub fn prove_param_refinement<'a>(
     opts: ProveOpts,
     alloc: Alloc<'a>,
 ) -> ProveVerdict<'a> {
-    if idx(param_idx) >= func.params.len() {
+    let index = idx(param_idx);
+    let Some(param) = func.params.as_slice().get(index) else {
         return ProveVerdict::Refused {
             reason: format_scratch(
                 alloc,
@@ -441,11 +442,11 @@ pub fn prove_param_refinement<'a>(
                 ),
             ),
         };
-    }
+    };
 
     // Pred.InRange compares unsigned naturals. Do not truncate a bound
     // in the concrete theorem while proving the original bound in CIC.
-    let ty = func.params.as_slice()[idx(param_idx)].ty;
+    let ty = param.ty;
     let valid = match kind {
         ParamFactKind::NonZero => ty.is_word() || ty == CicTy::Nat,
         ParamFactKind::InRange { lo, hi } => ty.is_unsigned() && lo <= hi
@@ -498,8 +499,15 @@ pub fn prove_param_refinement<'a>(
             reason: format_scratch(alloc, format_args!("failed to bind predicate parameters: {e}")),
         },
     };
-    let target_fv = params.exprs()[idx(param_idx)];
-    let (_, target_ty) = params.binders()[idx(param_idx)];
+    let (Some(&target_fv), Some(&(_, target_ty))) =
+        (params.exprs().get(index), params.binders().get(index))
+    else {
+        return ProveVerdict::Refused {
+            reason: format_scratch(alloc, format_args!(
+                "missing lowered binding for parameter {param_idx} of `{}`", func.name.as_str()
+            )),
+        };
+    };
     let conclusion = match build_param_pred_prop(&mut env, &prelude, target_fv, target_ty, kind) {
         Ok(c) => c,
         Err(e) => {
@@ -760,7 +768,7 @@ pub(crate) fn finalize_verified_theorem<'a>(
 
     let fingerprint = compute_cert_fingerprint(thm_str, export_text.as_str());
     let (theorem_name, axioms) = with alloc = alloc {
-        let mut axioms = guard(Vec::with_capacity(vt.used_axioms.0.len()), alloc);
+        let mut axioms = guard(Vec::with_capacity(vt.used_axioms.0.len().min(1024)), alloc);
         for &ax in vt.used_axioms.0.as_slice() {
             axioms.0.push(Guarded::from_str(env.name_str(ax)));
         }

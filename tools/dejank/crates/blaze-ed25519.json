@@ -46,6 +46,20 @@
         "crates/blaze-ed25519/src/sha512.rs",
         "crates/blaze-ed25519/src/tests/algebra.rs"
       ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Remove panic paths and unchecked access from point, scalar and digest operations",
+      "mechanism": "Construct the base point from fixed coordinates and compare it against the decoded point in vectors.rs. Use checked table access, limb iteration and a rotating SHA-512 schedule. Test length wrap at and beyond the first unrepresentable bit count.",
+      "files": [
+        "crates/blaze-ed25519/src/field.rs",
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/point.rs",
+        "crates/blaze-ed25519/src/scalar.rs",
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-ed25519/src/tests/vectors.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,13 +69,14 @@
     "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] Ed25519 verification + SHA-384/512 primitive crate; optional future split could extract sha512 as a standalone hash crate since blaze-tls/blaze-pqc/blaze-security import it; clean after H46 (#3912), H78 (#3936), and H187."
   },
   "conclusions": [
-    "SHA-512 and SHA-384 streaming byte accounting enforces checked pre-mutation bit-length bounds (u128::MAX / 8) with regression vectors (#3912).",
+    "H304 supersedes the #3912 overflow panic for SHA-512 and SHA-384. The infallible streaming API retains the low 128 bits of the bit count.",
     "Cross-crate crypto seam verified (#3936): verify enforces exact 32-byte public keys and 64-byte signatures returning Result<(), Refused>, consumed cleanly by blaze-tls, blaze-pqc, and blaze-security, while public sha512 serves SHA-384/512 to all three.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and typed-chunk signature/block parsing across all 8 files while preserving #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
     "H223 static audit verified strict RFC 8032 decoding/verification, constant-time field comparison, Sha512 Drop erasure, #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int, blaze-own and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
-    "H277 static Stage-0 sweep of all src files including test code found no unsupported methods. The single unsigned_abs call in point.rs is supported for signed integers by tools/mblaze/src/resolve.c. Unconditional forbid(unsafe_code), full-width field byte comparison, signature checks and Sha512 Drop scrubbing are unchanged."
+    "H277 static Stage-0 sweep of all src files including test code found no unsupported methods. The single unsigned_abs call in point.rs is supported for signed integers by tools/mblaze/src/resolve.c. Unconditional forbid(unsafe_code), full-width field byte comparison, signature checks and Sha512 Drop scrubbing are unchanged.",
+    "H304 static review found no remaining violations of the six production safety rules. Updated the SHA-512 length test to check modulo behavior and added a base point coordinate regression assertion. No compilation or tests run."
   ]
 }

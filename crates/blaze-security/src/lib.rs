@@ -103,13 +103,17 @@ impl ProofHash {
     }
 
     fn length(&mut self, len: usize) {
+        // Callers preflight the entire transcript before selecting its domain.
+        // Zero-extend the pointer-sized length for 32-bit targets.
+        let mut bytes = [0u8; 8];
+        for (out, &byte) in bytes.iter_mut().zip(len.to_le_bytes().iter()) {
+            *out = byte;
+        }
         if self.wide {
-            let n = u64::try_from(len).expect("supported pointer widths fit u64");
-            self.inner.update(&n.to_le_bytes());
+            self.inner.update(&bytes);
         } else {
-            // A missed preflight must never mix prefix widths under the v1 domain.
-            let n = u32::try_from(len).expect("narrow proof length was not preflighted");
-            self.inner.update(&n.to_le_bytes());
+            let [a, b, c, d, ..] = bytes;
+            self.inner.update(&[a, b, c, d]);
         }
     }
 

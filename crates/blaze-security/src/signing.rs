@@ -20,8 +20,8 @@ pub use blaze_ed25519::{Encoding, Refused, VerifyingKey, verify, verify_parts};
 
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= core::hint::black_box(a[i] ^ b[i]);
+    for (&left, &right) in a.iter().zip(b) {
+        diff |= core::hint::black_box(left ^ right);
     }
     core::hint::black_box(diff) == 0
 }
@@ -43,20 +43,6 @@ const fn lo64(x: u128) -> u64 {
 const fn wide(x: u64) -> u128 {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = x.to_le_bytes();
     u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
-}
-
-#[inline]
-const fn load8_le(b: &[u8; 32], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
 }
 
 #[derive(Clone, Copy)]
@@ -84,12 +70,13 @@ impl Fe {
     const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
     const fn from_bytes(bytes: &[u8; 32]) -> Fe {
+        let [a, b, c, d] = scalar_from_32(bytes);
         Fe([
-            load8_le(bytes, 0) & MASK51,
-            (load8_le(bytes, 6) >> 3) & MASK51,
-            (load8_le(bytes, 12) >> 6) & MASK51,
-            (load8_le(bytes, 19) >> 1) & MASK51,
-            (load8_le(bytes, 24) >> 12) & MASK51,
+            a & MASK51,
+            ((a >> 51) | (b << 13)) & MASK51,
+            ((b >> 38) | (c << 26)) & MASK51,
+            ((c >> 25) | (d << 39)) & MASK51,
+            (d >> 12) & MASK51,
         ])
     }
 
@@ -110,7 +97,7 @@ impl Fe {
         Fe(l)
     }
 
-    const fn to_bytes(&self) -> [u8; 32] {
+    fn to_bytes(&self) -> [u8; 32] {
         let mut l = self.carried().0;
         let mut q = (l[0] + 19) >> 51;
         q = (l[1] + q) >> 51;
@@ -133,21 +120,7 @@ impl Fe {
             (l[2] >> 26) | (l[3] << 25),
             (l[3] >> 39) | (l[4] << 12),
         ];
-        let mut out = [0u8; 32];
-        let mut i = 0;
-        while i < 4 {
-            let b = words[i].to_le_bytes();
-            out[8 * i] = b[0];
-            out[8 * i + 1] = b[1];
-            out[8 * i + 2] = b[2];
-            out[8 * i + 3] = b[3];
-            out[8 * i + 4] = b[4];
-            out[8 * i + 5] = b[5];
-            out[8 * i + 6] = b[6];
-            out[8 * i + 7] = b[7];
-            i += 1;
-        }
-        out
+        scalar_to_32(&words)
     }
 
     const fn add(&self, rhs: &Fe) -> Fe {
@@ -315,14 +288,14 @@ impl ExtPoint {
     fn encoded_base_multiple(scalar: &[u8; 32]) -> [u8; 32] {
         let base = ExtPoint::basepoint();
         let mut acc = ExtPoint::IDENTITY;
-        let mut bit = 256usize;
-        while bit > 0 {
-            bit -= 1;
-            acc = acc.add(&acc);
-            let added = acc.add(&base);
-            let b = u64::from((scalar[bit / 8] >> (bit % 8)) & 1);
-            let mask = core::hint::black_box(0u64.wrapping_sub(b));
-            acc = ExtPoint::ct_select(mask, &acc, &added);
+        for &byte in scalar.iter().rev() {
+            for bit in (0..8).rev() {
+                acc = acc.add(&acc);
+                let added = acc.add(&base);
+                let b = u64::from((byte >> bit) & 1);
+                let mask = core::hint::black_box(0u64.wrapping_sub(b));
+                acc = ExtPoint::ct_select(mask, &acc, &added);
+            }
         }
         // Only the affine encoding is public. Clear the projective scale and coordinates.
         let mut z_inv = acc.z.invert();
@@ -354,48 +327,46 @@ impl Drop for SecretScalar {
 fn sub_4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     let mut out = [0u64; 4];
     let mut borrow = false;
-    let mut i = 0;
-    while i < 4 {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
+    for ((slot, &left), &right) in out.iter_mut().zip(a).zip(b) {
+        let (d1, b1) = left.overflowing_sub(right);
         let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
-        out[i] = d2;
+        *slot = d2;
         borrow = b1 | b2;
-        i += 1;
     }
     (out, borrow)
 }
 
 fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
     let mut rem = [0u64; 4];
-    let mut bit = 512usize;
-    while bit > 0 {
-        bit -= 1;
-        let incoming = u64::from((bytes[bit / 8] >> (bit % 8)) & 1);
-        rem = [
-            (rem[0] << 1) | incoming,
-            (rem[1] << 1) | (rem[0] >> 63),
-            (rem[2] << 1) | (rem[1] >> 63),
-            (rem[3] << 1) | (rem[2] >> 63),
-        ];
-        let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
-        let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(!borrow)));
-        rem = [
-            (rem[0] & !mask) | (subbed[0] & mask),
-            (rem[1] & !mask) | (subbed[1] & mask),
-            (rem[2] & !mask) | (subbed[2] & mask),
-            (rem[3] & !mask) | (subbed[3] & mask),
-        ];
+    for &byte in bytes.iter().rev() {
+        for bit in (0..8).rev() {
+            let incoming = u64::from((byte >> bit) & 1);
+            rem = [
+                (rem[0] << 1) | incoming,
+                (rem[1] << 1) | (rem[0] >> 63),
+                (rem[2] << 1) | (rem[1] >> 63),
+                (rem[3] << 1) | (rem[2] >> 63),
+            ];
+            let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
+            let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(!borrow)));
+            rem = [
+                (rem[0] & !mask) | (subbed[0] & mask),
+                (rem[1] & !mask) | (subbed[1] & mask),
+                (rem[2] & !mask) | (subbed[2] & mask),
+                (rem[3] & !mask) | (subbed[3] & mask),
+            ];
+        }
     }
     rem
 }
 
 #[inline]
-fn scalar_from_32(bytes: &[u8; 32]) -> [u64; 4] {
+const fn scalar_from_32(b: &[u8; 32]) -> [u64; 4] {
     [
-        load8_le(bytes, 0),
-        load8_le(bytes, 8),
-        load8_le(bytes, 16),
-        load8_le(bytes, 24),
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+        u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
     ]
 }
 
@@ -410,23 +381,19 @@ fn scalar_to_32(limbs: &[u64; 4]) -> [u8; 32] {
 
 fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
     let mut wide_sum = [0u64; 8];
-    for i in 0..4 {
+    for (i, &ki) in k.iter().enumerate() {
         let mut carry = 0u128;
-        for j in 0..4 {
-            let acc = wide(wide_sum[i + j]) + wide(k[i]) * wide(a[j]) + carry;
-            wide_sum[i + j] = lo64(acc);
+        // Four product limbs and one carry fit in every row of the 8-limb sum.
+        let row = wide_sum.iter_mut().skip(i);
+        for (slot, aj) in row.zip(a.iter().copied().chain([0u64])) {
+            let acc = wide(*slot) + wide(ki) * wide(aj) + carry;
+            *slot = lo64(acc);
             carry = acc >> 64;
         }
-        wide_sum[i + 4] = lo64(wide(wide_sum[i + 4]) + carry);
     }
     let mut carry = 0u128;
-    for i in 0..4 {
-        let acc = wide(wide_sum[i]) + wide(r[i]) + carry;
-        wide_sum[i] = lo64(acc);
-        carry = acc >> 64;
-    }
-    for slot in &mut wide_sum[4..8] {
-        let acc = wide(*slot) + carry;
+    for (slot, addend) in wide_sum.iter_mut().zip(r.iter().copied().chain([0u64; 4])) {
+        let acc = wide(*slot) + wide(addend) + carry;
         *slot = lo64(acc);
         carry = acc >> 64;
     }
@@ -481,11 +448,13 @@ impl Ed25519SigningKey {
             clamped_scalar: [0; 32],
             nonce_prefix: [0; 32],
         };
-        key.clamped_scalar.copy_from_slice(&digest[..32]);
+        let expanded = key.clamped_scalar.iter_mut().chain(key.nonce_prefix.iter_mut());
+        for (slot, byte) in expanded.zip(&digest) {
+            *slot = *byte;
+        }
         key.clamped_scalar[0] &= 248;
         key.clamped_scalar[31] &= 127;
         key.clamped_scalar[31] |= 64;
-        key.nonce_prefix.copy_from_slice(&digest[32..]);
         scrub_bytes(&mut digest);
         key.public_key = ExtPoint::encoded_base_multiple(&key.clamped_scalar);
         key
@@ -531,8 +500,9 @@ impl Ed25519SigningKey {
         let s_bytes = mul_add_mod_l(&r_limbs.0, &k_limbs, &a_limbs.0);
 
         let mut sig = [0u8; 64];
-        sig[0..32].copy_from_slice(&r_point);
-        sig[32..64].copy_from_slice(&s_bytes);
+        for (slot, &byte) in sig.iter_mut().zip(r_point.iter().chain(&s_bytes)) {
+            *slot = byte;
+        }
         sig
     }
 }

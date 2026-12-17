@@ -157,11 +157,14 @@ impl<'a, const N: usize> Many<'a, N> {
 
     /// Adds `input`, its digest to go to `slot`; hashes the batch if this fills it.
     pub fn push(&mut self, input: &'a [u8], slot: &'a mut [u8; OUT_LEN]) {
-        self.inputs[self.len] = input;
-        self.slots[self.len] = Some(slot);
-        self.len += 1;
-        if self.len == N {
-            self.flush();
+        // Both arrays have N entries and flush resets len on the Nth push.
+        if let Some((source, dest)) = self.inputs.get_mut(self.len).zip(self.slots.get_mut(self.len)) {
+            *source = input;
+            *dest = Some(slot);
+            self.len += 1;
+            if self.len == N {
+                self.flush();
+            }
         }
     }
 
@@ -182,20 +185,19 @@ impl<'a, const N: usize> Many<'a, N> {
             return;
         }
         let mut digests = [[0u8; OUT_LEN]; N];
-        let (inputs, _) = self.inputs.split_at_mut(len);
-        let (batch, _) = digests.split_at_mut(len);
-        many(&self.key.0, self.flags, inputs, batch);
-        for (slot, digest) in self.slots.iter_mut().zip(batch.iter()) {
-            let Some(dest) = slot.take() else {
-                panic!("missing BLAKE3 output slot for a pushed input");
-            };
-            *dest = *digest;
+        if let Some((inputs, batch)) = self.inputs.get_mut(..len).zip(digests.get_mut(..len)) {
+            many(&self.key.0, self.flags, inputs, batch);
+            for (slot, digest) in self.slots.iter_mut().zip(batch.iter()) {
+                if let Some(dest) = slot.take() {
+                    *dest = *digest;
+                }
+            }
+            if self.flags != 0 {
+                scrub(batch, [0; OUT_LEN]);
+            }
+            inputs.fill(&[]);
+            self.len = 0;
         }
-        if self.flags != 0 {
-            scrub(batch, [0; OUT_LEN]);
-        }
-        inputs.fill(&[]);
-        self.len = 0;
     }
 }
 

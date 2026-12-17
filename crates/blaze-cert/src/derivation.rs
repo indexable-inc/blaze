@@ -153,9 +153,7 @@ impl<'d> Words<'d> {
     /// Appends every word to `out` (the decoder takes `&[u32]`; the bytes need not be aligned).
     pub fn copy_into(&self, out: &mut CapVec<u32>) using alloc: Alloc<'_> {
         // The view's offsets are in whole words, even for an empty range.
-        out.extend_from_iter(self.bytes.chunks_exact(4).map(|b| {
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        }));
+        out.extend_from_iter(self.bytes.chunks_exact(4).map_while(|b| le32(b, 0)));
     }
 }
 
@@ -371,10 +369,8 @@ impl<'a> Builder<'a> {
         for &t in args {
             self.canon.term(tys, &mut self.scratch, t).map_err(BuildError::Canon)?;
         }
-        if split > self.scratch.len() {
-            return Err(BuildError::Empty);
-        }
-        let (goal_words, arg_words) = self.scratch.split_at(split);
+        let goal_words = self.scratch.get(..split).ok_or(BuildError::Empty)?;
+        let arg_words = self.scratch.get(split..).ok_or(BuildError::Empty)?;
         grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
         grow(self.arg_words.0.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
         grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
@@ -490,7 +486,7 @@ impl<'d> View<'d> {
         if bytes.len() < HEADER {
             return Err(FormatError::Short { have: bytes.len() });
         }
-        if bytes.get(0..4) != Some(&MAGIC[..]) {
+        if !bytes.starts_with(&MAGIC) {
             return Err(FormatError::Magic);
         }
         let h = |i: usize| le32(bytes, 4 + 4 * i).ok_or(FormatError::Short { have: bytes.len() });
@@ -540,17 +536,18 @@ impl<'d> View<'d> {
 
     /// Element `i` of the `u32` column at `at`. In bounds for every `i` below the column's
     /// count: `read` checked the length the counts give, so an index past it is a bug here.
-    fn col(&self, at: usize, i: u32) -> u32 {
-        let o = at + 4 * idx(i);
-        let b = self.bytes;
-        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    fn col(&self, at: usize, i: u32) -> Option<u32> {
+        le32(self.bytes, at.checked_add(idx(i).checked_mul(4)?)?)
     }
 
     fn check_rows(&self, goals: u32, args: u32, nested: u32, defs: u32) -> Result<(), FormatError> {
         let (mut g0, mut a0, mut n0) = (0u32, 0u32, 0u32);
         let mut next_def = 0u32;
+        let short = FormatError::Short { have: self.bytes.len() };
         for row in 0..self.rows {
-            let (g, a, n) = (self.col(self.goal_end, row), self.col(self.arg_end, row), self.col(self.nested_end, row));
+            let g = self.col(self.goal_end, row).ok_or(short)?;
+            let a = self.col(self.arg_end, row).ok_or(short)?;
+            let n = self.col(self.nested_end, row).ok_or(short)?;
             if g <= g0 || g > goals {
                 return Err(FormatError::Ends { column: Column::Goal, row });
             }
@@ -560,8 +557,8 @@ impl<'d> View<'d> {
             if n < n0 || n > nested {
                 return Err(FormatError::Ends { column: Column::Nested, row });
             }
-            let tag = self.bytes[self.tag + idx(row)];
-            let p = self.col(self.payload, row);
+            let &tag = self.bytes.get(self.tag + idx(row)).ok_or(short)?;
+            let p = self.col(self.payload, row).ok_or(short)?;
             let takes_args = matches!(tag, TAG_IMPL | TAG_NORMALIZE);
             match tag {
                 TAG_IMPL | TAG_NORMALIZE => {
@@ -592,7 +589,7 @@ impl<'d> View<'d> {
                 return Err(FormatError::Payload { row });
             }
             for k in n0..n {
-                let child = self.col(self.nested, k);
+                let child = self.col(self.nested, k).ok_or(short)?;
                 if child >= row {
                     return Err(FormatError::NestedForward { row, child });
                 }
@@ -624,36 +621,38 @@ impl<'d> View<'d> {
     }
 
     /// `[start, end)` of row `i` in an end-offset column.
-    fn range(&self, at: usize, i: u32) -> (u32, u32) {
+    fn range(&self, at: usize, i: u32) -> Option<(u32, u32)> {
         // A StepId can be supplied by a caller independently of this view.
         if i >= self.rows {
-            return (0, 0);
+            return None;
         }
-        let end = self.col(at, i);
-        let start = if i == 0 { 0 } else { self.col(at, i - 1) };
-        (start, end)
+        let end = self.col(at, i)?;
+        let start = if i == 0 { 0 } else { self.col(at, i - 1)? };
+        Some((start, end))
     }
 
-    fn words(&self, base: usize, (s, e): (u32, u32)) -> Words<'d> {
+    fn words(&self, base: usize, (s, e): (u32, u32)) -> Option<Words<'d>> {
         // In bounds and ordered: `read` checked every end offset.
         let (s, e) = (base + 4 * idx(s), base + 4 * idx(e));
-        Words { bytes: &self.bytes[s..e] }
+        Some(Words { bytes: self.bytes.get(s..e)? })
     }
 
     /// Row `i`'s goal words, empty for an out-of-range row.
     pub fn goal(&self, i: StepId) -> Words<'d> {
-        self.words(self.goal_words, self.range(self.goal_end, i.0))
+        self.range(self.goal_end, i.0)
+            .and_then(|range| self.words(self.goal_words, range))
+            .unwrap_or(Words { bytes: &[] })
     }
 
     /// Row `i`'s nested steps, in order, empty for an out-of-range row.
     pub fn nested(&self, i: StepId) -> impl Iterator<Item = StepId> + '_ {
-        let (s, e) = self.range(self.nested_end, i.0);
-        (s..e).map(move |k| StepId(self.col(self.nested, k)))
+        let (s, e) = self.range(self.nested_end, i.0).unwrap_or((0, 0));
+        (s..e).map(move |k| StepId(self.col(self.nested, k).unwrap_or(UNSET)))
     }
 
     /// How many nested steps row `i` has.
     pub fn nested_len(&self, i: StepId) -> u32 {
-        let (s, e) = self.range(self.nested_end, i.0);
+        let (s, e) = self.range(self.nested_end, i.0).unwrap_or((0, 0));
         e - s
     }
 
@@ -664,9 +663,11 @@ impl<'d> View<'d> {
         if i.0 >= self.rows {
             return invalid;
         }
-        let p = self.col(self.payload, i.0);
-        let args = self.words(self.arg_words, self.range(self.arg_end, i.0));
-        match self.bytes[self.tag + idx(i.0)] {
+        let Some(p) = self.col(self.payload, i.0) else { return invalid };
+        let Some(range) = self.range(self.arg_end, i.0) else { return invalid };
+        let Some(args) = self.words(self.arg_words, range) else { return invalid };
+        let Some(&tag) = self.bytes.get(self.tag + idx(i.0)) else { return invalid };
+        match tag {
             tag @ (TAG_IMPL | TAG_NORMALIZE) => {
                 // Only these tags have a payload bounded by the key count.
                 let o = self.defs + 16 * idx(p);

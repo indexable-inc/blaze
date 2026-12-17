@@ -371,9 +371,9 @@ struct Budget {
 }
 
 impl Budget {
-    fn type_slot(&mut self, ty: ExprId) -> &mut Option<ExprId> {
+    fn type_slot(&mut self, ty: ExprId) -> Result<&mut Option<ExprId>, KernelError> {
         let slot = idx(ty.0) % self.checked_types.len();
-        &mut self.checked_types[slot]
+        self.checked_types.get_mut(slot).ok_or(KernelError::DepthExceeded)
     }
 
     #[inline]
@@ -694,7 +694,7 @@ impl<'a> KernelEnv<'a> {
         let result = self.transform_level_rec(l, depth, subst, &mut touched.0);
         // Clear only visited entries, including on depth exhaustion.
         for &id in touched.0.iter() {
-            self.level_memo.0[idx(id.0)] = None;
+            *self.level_memo.0.get_mut(idx(id.0)).ok_or(KernelError::DepthExceeded)? = None;
         }
         result.map(|(value, _)| value)
     }
@@ -765,7 +765,7 @@ impl<'a> KernelEnv<'a> {
         with alloc = self.alloc {
             touched.push(l);
         }
-        self.level_memo.0[idx(l.0)] = Some((value, peak - depth));
+        *self.level_memo.0.get_mut(idx(l.0)).ok_or(KernelError::DepthExceeded)? = Some((value, peak - depth));
         Ok((value, peak))
     }
 
@@ -910,7 +910,7 @@ impl<'a> KernelEnv<'a> {
                 memo.resize(i + 1, None);
             }
         }
-        if let Some((param, required)) = memo[i] {
+        if let Some((param, required)) = *memo.get(i).ok_or(KernelError::DepthExceeded)? {
             if required > self.max_depth - depth {
                 return Err(KernelError::DepthExceeded);
             }
@@ -938,7 +938,7 @@ impl<'a> KernelEnv<'a> {
                 }
             }
         };
-        memo[i] = Some((param, local_peak - depth));
+        *memo.get_mut(i).ok_or(KernelError::DepthExceeded)? = Some((param, local_peak - depth));
         *peak = (*peak).max(local_peak);
         Ok(param)
     }
@@ -1117,15 +1117,17 @@ impl<'a> KernelEnv<'a> {
     #[inline]
     fn name_slice(&self, range: NameRange) -> &[NameId] {
         let start = idx(range.start);
-        let end = start + idx(range.len);
-        &self.name_lists.0[start..end]
+        // Only the append-only pool creates ranges, with checked u32 ends.
+        let end = start.saturating_add(idx(range.len));
+        self.name_lists.0.as_slice().get(start..end).unwrap_or(&[])
     }
 
     #[inline]
     fn rule_slice(&self, range: RuleRange) -> &[RecRule] {
         let start = idx(range.start);
-        let end = start + idx(range.len);
-        &self.rec_rules.0[start..end]
+        // Only the append-only pool creates ranges, with checked u32 ends.
+        let end = start.saturating_add(idx(range.len));
+        self.rec_rules.0.as_slice().get(start..end).unwrap_or(&[])
     }
 
     fn push_level_range(&mut self, lvls: &[LevelId]) -> Option<LevelRange> {
@@ -1512,7 +1514,7 @@ impl<'a> KernelEnv<'a> {
                     return Err(KernelError::FuelExhausted);
                 }
                 with alloc = self.alloc {
-                    let mut new_lvls = guard(Vec::with_capacity(idx(levels.len)), alloc);
+                    let mut new_lvls = guard(Vec::with_capacity(idx(levels.len).min(1024)), alloc);
                     let mut changed = false;
                     for i in 0..levels.len {
                         budget.tick(depth + 1)?;
@@ -2380,7 +2382,7 @@ impl<'a> KernelEnv<'a> {
         };
         let level = self.normalize_level_rec_checked(lvl, 0)?;
         if !infer_only {
-            *budget.type_slot(e) = Some(e);
+            *budget.type_slot(e)? = Some(e);
         }
         Ok(level)
     }
@@ -2396,7 +2398,7 @@ impl<'a> KernelEnv<'a> {
         let result: Result<ExprId, KernelError> = match self.expr(e) {
             Expr::BVar(i) => Err(KernelError::LooseBVar(i)),
             Expr::FVar { ty, .. } => {
-                if !infer_only && *budget.type_slot(ty) != Some(ty) {
+                if !infer_only && *budget.type_slot(ty)? != Some(ty) {
                     self.infer_sort_impl(ty, false, depth + 1, budget)?;
                 }
                 Ok(ty)
@@ -2684,7 +2686,8 @@ impl<'a> KernelEnv<'a> {
             for &level in levels {
                 universes.0.push(self.mk_level_param(level));
             }
-            let ind_levels = &universes.0[levels.len() - idx(level_params.len)..];
+            let start = levels.len().checked_sub(idx(level_params.len)).ok_or(invalid)?;
+            let ind_levels = universes.0.as_slice().get(start..).ok_or(invalid)?;
             let family_head = self.mk_const(ind, ind_levels);
             let mut major_ty = family_head;
             let mut prefix = guard(Vec::new(), alloc);
@@ -4192,7 +4195,8 @@ impl<'a> KernelEnv<'a> {
             }
         }
 
-        for &name in &self.decl_order.0.as_slice()[start..] {
+        let added = self.decl_order.0.as_slice().get(start..).ok_or(KernelError::DepthExceeded)?;
+        for &name in added {
             if let Some(ctors) = self.inductive_ctors(name) {
                 self.check_export_ctors(name, ctors)?;
             }
@@ -4492,7 +4496,7 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
                     }
                     Expr::Const { name, levels } => {
                         let n_id = self.emit_name(name)?;
-                        let mut lvl_ids = guard(Vec::with_capacity(idx(levels.len)), alloc);
+                        let mut lvl_ids = guard(Vec::with_capacity(idx(levels.len).min(1024)), alloc);
                         for &l in self.env.const_levels(levels) {
                             lvl_ids.0.push(self.emit_level(l, 0)?);
                         }
@@ -4607,7 +4611,7 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
 
     fn emit_name_list(&mut self, range: NameRange) -> Result<Guarded<'a, Vec<u32>>, KernelError> {
         with alloc = self.env.alloc {
-            let mut ids = guard(Vec::with_capacity(idx(range.len)), alloc);
+            let mut ids = guard(Vec::with_capacity(idx(range.len).min(1024)), alloc);
             for &n in self.env.name_slice(range) {
                 ids.0.push(self.emit_name(n)?);
             }
@@ -4717,7 +4721,7 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
                     let n_id = self.emit_name(name)?;
                     let ind_id = self.emit_name(ind_name)?;
                     let ty_id = self.emit_expr(ty)?;
-                    let mut rule_ids = guard(Vec::with_capacity(idx(rules.len)), alloc);
+                    let mut rule_ids = guard(Vec::with_capacity(idx(rules.len).min(1024)), alloc);
                     for &r in self.env.rule_slice(rules) {
                         let c_id = self.emit_name(r.ctor_name)?;
                         let rhs_id = self.emit_expr(r.rhs)?;
@@ -4778,11 +4782,10 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
     }
 
     fn push_hex_byte(&mut self, b: u8) {
-        const HEX: [u8; 16] = *b"0123456789abcdef";
-        let hi = HEX[usize::from(b >> 4)];
-        let lo = HEX[usize::from(b & 0x0f)];
-        self.push(char::from(hi));
-        self.push(char::from(lo));
+        for nibble in [b >> 4, b & 0x0f] {
+            let digit = if nibble < 10 { b'0' + nibble } else { b'a' + (nibble - 10) };
+            self.push(char::from(digit));
+        }
     }
 }
 

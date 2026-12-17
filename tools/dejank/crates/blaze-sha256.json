@@ -43,6 +43,16 @@
         "crates/blaze-sha256/src/lib.rs",
         "crates/blaze-sha256/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Remove unchecked SHA-256 and HMAC accesses and the length assertion",
+      "mechanism": "Use bounded iteration for input, padding, keys and schedule words. Pass exact-width arrays to the NEON and SHA-NI load and store helpers.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -59,6 +69,7 @@
     "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
     "H223 static audit verified pre-mutation length overflow guard, HMAC buffer and portable and SHA-NI schedule array clearing, conditional #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count, blaze-ids, blaze-sim and blaze-hex). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
-    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. deny(unsafe_code), conditional forbid(unsafe_code), portable and SHA-NI schedule array clearing and HmacSha256 cleanup are unchanged. The NEON path does not explicitly clear w0 through w3."
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. deny(unsafe_code), conditional forbid(unsafe_code), portable and SHA-NI schedule array clearing and HmacSha256 cleanup are unchanged. The NEON path does not explicitly clear w0 through w3.",
+    "H304 static review of all six production safety rules found no remaining violations. Out-of-domain bit lengths are encoded modulo 2^64. The boundary regression checks that crossing into 2^64 bits consumes the full block and encodes a zero bit count. No compilation or tests run."
   ]
 }

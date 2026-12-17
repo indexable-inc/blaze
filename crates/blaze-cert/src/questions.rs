@@ -79,14 +79,22 @@ impl<'a> Questions<'a> {
     using alloc: Alloc<'a>
     {
         let mut reads = guard(CapVec::new(), alloc);
-        reads.0.extend_from_iter(recorded);
-        reads.0.sort_unstable();
-        reads.0.dedup();
-        Self::check_sorted(reads.0.as_slice())?;
+        // Ignore the iterator's size hint. Compact in batches so duplicates do
+        // not count against the limit or force a sort after every push.
+        for read in recorded {
+            reads.0.push(read);
+            if reads.0.len() == idx(MAX_QUESTIONS * 2) {
+                Self::normalize(&mut reads.0)?;
+            }
+        }
+        Self::normalize(&mut reads.0)?;
         Ok(Self { reads })
     }
 
-    fn check_sorted(reads: &[Read]) -> Result<(), StandError> {
+    fn normalize(reads: &mut CapVec<Read>) -> Result<(), StandError> {
+        reads.sort_unstable();
+        reads.dedup();
+        let reads = reads.as_slice();
         if reads.len() > idx(MAX_QUESTIONS) {
             return Err(StandError::TooMany { n: reads.len(), cap: MAX_QUESTIONS });
         }

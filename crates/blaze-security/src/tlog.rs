@@ -503,34 +503,32 @@ const fn largest_power_of_two_less_than(n: usize) -> usize {
 /// allocation and zero recursion.
 #[must_use]
 pub fn compute_merkle_root(leaf_hashes: &[[u8; 32]]) -> [u8; 32] {
-    if leaf_hashes.is_empty() {
-        return hash_empty_tree();
-    }
-    // One slot per set bit of the processed count, plus the next leaf.
-    // A slice of 32-byte leaves has strictly fewer than 2^63 elements.
-    let mut stack = [[0u8; 32]; MAX_MERKLE_PROOF_HASHES];
-    let mut heights = [0u8; MAX_MERKLE_PROOF_HASHES];
-    let mut len = 0usize;
-
-    for leaf in leaf_hashes {
-        stack[len] = *leaf;
-        heights[len] = 0;
-        len += 1;
-        while len >= 2 && heights[len - 2] == heights[len - 1] {
-            let right = stack[len - 1];
-            let left = stack[len - 2];
-            stack[len - 2] = hash_children(&left, &right);
-            heights[len - 2] += 1;
-            len -= 1;
+    // One peak per set bit of the number of leaves processed. Each occupied
+    // slot carries a complete left subtree into the next level. A slice of
+    // 32-byte leaves cannot fill all 64 levels on any supported target.
+    let mut peaks: [Option<[u8; 32]>; MAX_MERKLE_PROOF_HASHES] = [None; MAX_MERKLE_PROOF_HASHES];
+    for &leaf in leaf_hashes {
+        let mut node = leaf;
+        for peak in &mut peaks {
+            match peak.take() {
+                Some(left) => node = hash_children(&left, &node),
+                None => {
+                    *peak = Some(node);
+                    break;
+                }
+            }
         }
     }
 
-    let mut root = stack[len - 1];
-    while len > 1 {
-        len -= 1;
-        root = hash_children(&stack[len - 1], &root);
+    // The smallest peak is the rightmost subtree.
+    let mut root = None;
+    for left in peaks.iter().flatten() {
+        root = Some(match root {
+            Some(right) => hash_children(left, &right),
+            None => *left,
+        });
     }
-    root
+    root.unwrap_or_else(hash_empty_tree)
 }
 
 /// Generates an RFC 6962 Merkle [`InclusionProof`] for `leaf_idx` in `leaf_hashes` iteratively
