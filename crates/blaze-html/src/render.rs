@@ -656,12 +656,8 @@ fn trim_span_edges(spans: &mut Vec<RenderSpan>) using alloc: Alloc<'_> {
         !span.style.code && !span.style.kbd && span.text.as_str().trim_start().is_empty()
     }).count();
     if leading > 0 {
-        for i in leading..spans.len() {
-            let [blank, .., kept] = &mut spans[i - leading..=i] else {
-                unreachable!("a nonempty whitespace prefix separates the two spans");
-            };
-            blaze_own::swap_linear(blank, kept);
-        }
+        // The prefix was counted on this same, unchanged slice.
+        spans.as_mut_slice().rotate_left(leading);
         for _ in 0..leading {
             spans.pop().drop_with(alloc);
         }

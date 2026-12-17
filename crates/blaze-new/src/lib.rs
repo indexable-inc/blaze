@@ -679,21 +679,19 @@ pub fn init(
     let has_bin = kind.is_bin();
     if src_paths_types.is_empty() {
         src_paths_types.push(plan_new_source_file(has_bin));
-    } else if src_paths_types.len() == 1 && !src_paths_types.iter().any(|x| x.bin == has_bin) {
-        // The only file found is not the type the user wants: change the type and warn.
-        let file_type =
-            if src_paths_types[0].bin { NewProjectKind::Bin } else { NewProjectKind::Lib };
-        shell.warn(&format!(
-            "file `{}` seems to be a {file_type} file",
-            src_paths_types[0].relative_path
-        ));
-        src_paths_types[0].bin = has_bin
-    } else if src_paths_types.len() > 1 && !has_bin {
-        // Both lib and bin files were found and the user would like both treated as libs.
-        return Err(NewError::TwoLibraries {
-            first: src_paths_types[0].relative_path.clone(),
-            second: src_paths_types[1].relative_path.clone(),
-        });
+    } else if let [file] = src_paths_types.as_mut_slice() {
+        if file.bin != has_bin {
+            let file_type = if file.bin { NewProjectKind::Bin } else { NewProjectKind::Lib };
+            shell.warn(&format!("file `{}` seems to be a {file_type} file", file.relative_path));
+            file.bin = has_bin;
+        }
+    } else if let [first, second, ..] = src_paths_types.as_slice() {
+        if !has_bin {
+            return Err(NewError::TwoLibraries {
+                first: first.relative_path.clone(),
+                second: second.relative_path.clone(),
+            });
+        }
     }
 
     check_name(name, opts.name.is_none(), has_bin, shell)?;
@@ -1265,7 +1263,11 @@ fn text_value(text: &str) -> Value<Global> {
 
 /// The text of `item` as `doc` writes it, for a message.
 fn written(doc: &Document<'_, '_>, item: Item<'_, '_, '_>) -> String {
-    doc.text()[item.span()].to_owned()
+    let span = item.span();
+    match doc.text().get(span.clone()) {
+        Some(text) => text.to_owned(),
+        None => format!("<invalid TOML span {span:?}>"),
+    }
 }
 
 /// Prepare the edit now, publish it only after the package exists.

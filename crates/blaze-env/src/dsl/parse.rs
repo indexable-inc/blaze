@@ -97,39 +97,18 @@ impl<'a> PureBlazeEval<'a> {
         }
 
         // Audit forbidden path/macro patterns like `include_str!` or `env!`.
-        let slice = tokens.as_slice();
-        let mut i = 0;
-        while i + 1 < slice.len() {
-            if slice[i].kind == TokenKind::Ident && slice[i + 1].kind == TokenKind::Bang {
-                match slice[i].text {
-                    "env" => {
-                        return Err(EnvError::PureEvalDisallowedEffect {
-                            line: slice[i].line,
-                            token: "env!",
-                        });
-                    }
-                    "option_env" => {
-                        return Err(EnvError::PureEvalDisallowedEffect {
-                            line: slice[i].line,
-                            token: "option_env!",
-                        });
-                    }
-                    "include_str" => {
-                        return Err(EnvError::PureEvalDisallowedEffect {
-                            line: slice[i].line,
-                            token: "include_str!",
-                        });
-                    }
-                    "include_bytes" => {
-                        return Err(EnvError::PureEvalDisallowedEffect {
-                            line: slice[i].line,
-                            token: "include_bytes!",
-                        });
-                    }
-                    _ => {}
-                }
+        let tokens_iter = tokens.as_slice().iter();
+        for (ident, next) in tokens_iter.clone().zip(tokens_iter.skip(1)) {
+            if ident.kind == TokenKind::Ident && next.kind == TokenKind::Bang {
+                let token = match ident.text {
+                    "env" => "env!",
+                    "option_env" => "option_env!",
+                    "include_str" => "include_str!",
+                    "include_bytes" => "include_bytes!",
+                    _ => continue,
+                };
+                return Err(EnvError::PureEvalDisallowedEffect { line: ident.line, token });
             }
-            i += 1;
         }
 
         Ok(PureBlazeEval {
@@ -450,37 +429,31 @@ fn unescape_str_literal<'a>(
         return Ok(inner);
     }
     let mut out = LinearGuard::new(String::new(), String::drop_in_bump);
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 1;
-            let Some(&esc) = bytes.get(i) else {
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        let decoded = if ch == '\\' {
+            let Some(esc) = chars.next() else {
                 return Err(EnvError::PureEvalSyntax { line, what: "trailing backslash in string" });
             };
-            let ch = match esc {
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'\\' => '\\',
-                b'"' => '"',
-                b'\'' => '\'',
-                b'0' => '\0',
+            match esc {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                '0' => '\0',
                 _ => {
                     return Err(EnvError::PureEvalSyntax {
                         line,
                         what: "unsupported string escape sequence",
                     });
                 }
-            };
-            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
-            i += 1;
+            }
         } else {
-            let ch = inner.get(i..).and_then(|tail| tail.chars().next())
-                .ok_or(EnvError::PureEvalSyntax { line, what: "invalid string character boundary" })?;
-            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
-            i += ch.len_utf8();
-        }
+            ch
+        };
+        with alloc = arena.alloc() { out.try_push(decoded) }.map_err(|_| EnvError::AllocFailed)?;
     }
     arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
 }

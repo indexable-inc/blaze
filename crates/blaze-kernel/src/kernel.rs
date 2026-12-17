@@ -1430,21 +1430,15 @@ impl ProofKernel {
         for (i, node) in terms.iter().enumerate() {
             let i_u32 = u32::try_from(i).map_err(|_| KernelError::InvalidEqTerm { term: u32::MAX })?;
             let arity = usize::from(node.arity);
-            if arity > MAX_ENODE_ARITY {
-                return Err(KernelError::InvalidEqTerm { term: i_u32 });
-            }
             let mut ch = [DefHash::ZERO; MAX_ENODE_ARITY];
-            let mut a = 0usize;
-            while a < arity {
-                let child = node.args[a];
-                if child >= i_u32 {
-                    return Err(KernelError::InvalidEqTerm { term: i_u32 });
-                }
-                let c_idx = usize::try_from(child).unwrap_or(usize::MAX);
-                ch[a] = guard_hashes.as_slice()[c_idx];
-                a += 1;
+            // Only preceding nodes have hashes, so a successful lookup also proves acyclicity.
+            let invalid = KernelError::InvalidEqTerm { term: i_u32 };
+            let children = ch.get_mut(..arity).ok_or(invalid)?;
+            for (dst, &child) in children.iter_mut().zip(node.args.iter()) {
+                let index = usize::try_from(child).map_err(|_| invalid)?;
+                *dst = *guard_hashes.as_slice().get(index).ok_or(invalid)?;
             }
-            let h = hash_eq_term(node.op, &ch[..arity]);
+            let h = hash_eq_term(node.op, children);
             if guard_hashes.try_push(h).is_err() {
                 return Err(KernelError::AllocFailed);
             }
@@ -1461,9 +1455,20 @@ impl ProofKernel {
         // Single linear pass over steps recording each step's proven `(lhs, rhs)` pair.
         let proven = CompactVec::<(u32, u32)>::try_with_capacity(steps.len())?;
         let mut guard_proven = blaze_own::LinearGuard::new(proven, |v| v.drop_with(alloc));
+        let term_hash = |term: u32| {
+            let invalid = KernelError::InvalidEqTerm { term };
+            let index = usize::try_from(term).map_err(|_| invalid)?;
+            guard_hashes.as_slice().get(index).copied().ok_or(invalid)
+        };
 
         for (idx, &step) in steps.iter().enumerate() {
             let idx_u32 = u32::try_from(idx).map_err(|_| KernelError::InvalidEqStep { step: u32::MAX })?;
+            let invalid = KernelError::InvalidEqStep { step: idx_u32 };
+            let prior = |referenced: u32| {
+                let error = KernelError::NonTopologicalStep { step: idx_u32, referenced };
+                let index = usize::try_from(referenced).map_err(|_| error)?;
+                guard_proven.as_slice().get(index).copied().ok_or(error)
+            };
             let pair = match step {
                 EqStep::Refl { term } => {
                     if usize::try_from(term).unwrap_or(usize::MAX) >= term_count {
@@ -1472,78 +1477,35 @@ impl ProofKernel {
                     (term, term)
                 }
                 EqStep::Sym { step: prev } => {
-                    if prev >= idx_u32 {
-                        return Err(KernelError::NonTopologicalStep {
-                            step: idx_u32,
-                            referenced: prev,
-                        });
-                    }
-                    let (a, b) = guard_proven.as_slice()[usize::try_from(prev).unwrap_or(0)];
+                    let (a, b) = prior(prev)?;
                     (b, a)
                 }
                 EqStep::Trans { left, right } => {
-                    if left >= idx_u32 {
-                        return Err(KernelError::NonTopologicalStep {
-                            step: idx_u32,
-                            referenced: left,
-                        });
-                    }
-                    if right >= idx_u32 {
-                        return Err(KernelError::NonTopologicalStep {
-                            step: idx_u32,
-                            referenced: right,
-                        });
-                    }
-                    let (a, b1) = guard_proven.as_slice()[usize::try_from(left).unwrap_or(0)];
-                    let (b2, c) = guard_proven.as_slice()[usize::try_from(right).unwrap_or(0)];
-                    let b1_hash = guard_hashes.as_slice()[usize::try_from(b1).unwrap_or(0)];
-                    let b2_hash = guard_hashes.as_slice()[usize::try_from(b2).unwrap_or(0)];
-                    if b1_hash != b2_hash {
+                    let (a, b1) = prior(left)?;
+                    let (b2, c) = prior(right)?;
+                    if term_hash(b1)? != term_hash(b2)? {
                         return Err(KernelError::InvalidEqStep { step: idx_u32 });
                     }
                     (a, c)
                 }
                 EqStep::Cong { lhs, rhs, arity, arg_steps } => {
-                    let l_usize = usize::try_from(lhs).unwrap_or(usize::MAX);
-                    let r_usize = usize::try_from(rhs).unwrap_or(usize::MAX);
-                    if l_usize >= term_count || r_usize >= term_count {
-                        return Err(KernelError::InvalidEqStep { step: idx_u32 });
-                    }
-                    let lt = terms[l_usize];
-                    let rt = terms[r_usize];
+                    let lt = terms.get(usize::try_from(lhs).map_err(|_| invalid)?).ok_or(invalid)?;
+                    let rt = terms.get(usize::try_from(rhs).map_err(|_| invalid)?).ok_or(invalid)?;
                     if lt.op != rt.op || lt.arity != arity || rt.arity != arity {
                         return Err(KernelError::InvalidEqStep { step: idx_u32 });
                     }
-                    let n = usize::from(arity).min(MAX_ENODE_ARITY);
-                    let mut a = 0usize;
-                    while a < n {
-                        let s = arg_steps[a];
-                        if s >= idx_u32 {
-                            return Err(KernelError::NonTopologicalStep {
-                                step: idx_u32,
-                                referenced: s,
-                            });
-                        }
-                        let (pl, pr) = guard_proven.as_slice()[usize::try_from(s).unwrap_or(0)];
-                        let want_l = guard_hashes.as_slice()[usize::try_from(lt.args[a]).unwrap_or(0)];
-                        let want_r = guard_hashes.as_slice()[usize::try_from(rt.args[a]).unwrap_or(0)];
-                        let got_l = guard_hashes.as_slice()[usize::try_from(pl).unwrap_or(0)];
-                        let got_r = guard_hashes.as_slice()[usize::try_from(pr).unwrap_or(0)];
-                        if got_l != want_l || got_r != want_r {
+                    let args = lt.args.iter().zip(rt.args.iter());
+                    for (&s, (&l, &r)) in arg_steps.iter().zip(args).take(usize::from(arity)) {
+                        let (pl, pr) = prior(s)?;
+                        if term_hash(pl)? != term_hash(l)? || term_hash(pr)? != term_hash(r)? {
                             return Err(KernelError::InvalidEqStep { step: idx_u32 });
                         }
-                        a += 1;
                     }
                     (lhs, rhs)
                 }
                 EqStep::Axiom { rule_id, lhs, rhs } => {
-                    let l_usize = usize::try_from(lhs).unwrap_or(usize::MAX);
-                    let r_usize = usize::try_from(rhs).unwrap_or(usize::MAX);
-                    if l_usize >= term_count || r_usize >= term_count {
-                        return Err(KernelError::InvalidEqStep { step: idx_u32 });
-                    }
-                    let lh = guard_hashes.as_slice()[l_usize];
-                    let rh = guard_hashes.as_slice()[r_usize];
+                    let lh = term_hash(lhs).map_err(|_| invalid)?;
+                    let rh = term_hash(rhs).map_err(|_| invalid)?;
                     if !trusted.contains(&(rule_id, lh, rh))
                         && !trusted.contains(&(rule_id, rh, lh))
                     {
@@ -1558,10 +1520,10 @@ impl ProofKernel {
         }
 
         let &(final_l, final_r) = guard_proven.as_slice().last().ok_or(KernelError::EmptyProof)?;
-        let lhs_hash = guard_hashes.as_slice()[lhs_idx];
-        let rhs_hash = guard_hashes.as_slice()[rhs_idx];
-        let got_l = guard_hashes.as_slice()[usize::try_from(final_l).unwrap_or(0)];
-        let got_r = guard_hashes.as_slice()[usize::try_from(final_r).unwrap_or(0)];
+        let lhs_hash = term_hash(proof.lhs_term)?;
+        let rhs_hash = term_hash(proof.rhs_term)?;
+        let got_l = term_hash(final_l)?;
+        let got_r = term_hash(final_r)?;
         if got_l != lhs_hash || got_r != rhs_hash {
             return Err(KernelError::GoalMismatch);
         }

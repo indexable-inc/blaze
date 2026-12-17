@@ -55,7 +55,7 @@ use blaze_int::Int;
 use blaze_own::{AllocFailure, Vec};
 
 use crate::{
-    error::fail,
+    error::{fail, overflow},
     id::Id,
     plant::{self, Plant},
 };
@@ -85,12 +85,12 @@ pub struct SparseSet<I: Id, A: Allocator> {
 }
 
 impl<I: Id, A: Allocator + Clone> SparseSet<I, A> {
-    /// An empty set of ids below `domain` (at most [`MOST_DOMAIN`]; more is a bug and panics):
+    /// An empty set of ids below `domain` (refused above [`MOST_DOMAIN`]):
     /// `4.125 * domain` bytes zeroed now, the members' room as they come.
     #[track_caller]
     pub fn try_new_in(domain: u32, alloc: A) -> Result<SparseSet<I, A>, AllocFailure> {
         if domain > MOST_DOMAIN {
-            panic!("blaze_kit: a `{}` of {domain} ids; at most {MOST_DOMAIN}", type_name::<Self>());
+            return Err(overflow(type_name::<Self>(), 0, blaze_int::idx(domain)));
         }
         let ids = blaze_int::idx(domain);
         let mut bits = Vec::try_with_capacity_in(ids.div_ceil(64), alloc.clone())?;
@@ -100,9 +100,10 @@ impl<I: Id, A: Allocator + Clone> SparseSet<I, A> {
         Ok(SparseSet { dense: Vec::new_in(alloc), bits, pos, head: 0, live: 0, _id: PhantomData })
     }
 
-    /// [`SparseSet::try_new_in`], panicking with the refusal.
+    /// Panics on a domain above [`MOST_DOMAIN`] or allocation failure.
     #[track_caller]
     pub fn new_in(domain: u32, alloc: A) -> SparseSet<I, A> {
+        assert!(domain <= MOST_DOMAIN, "blaze_kit: domain {domain} exceeds {MOST_DOMAIN}");
         match SparseSet::try_new_in(domain, alloc) {
             Ok(set) => set,
             Err(failure) => fail(failure),
@@ -142,17 +143,14 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
         self.bit(blaze_int::idx(id.to_u32()))
     }
 
-    /// Adds `id`; whether it was new. An id outside the domain is a bug and panics; refused
+    /// Adds `id`; false if already present or outside the domain. Refused
     /// with nothing changed when `dense` cannot grow.
     #[inline]
     #[track_caller]
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
         let raw = id.to_u32();
         let at = blaze_int::idx(raw);
-        if at >= self.pos.len() {
-            panic!("blaze_kit: id {at} is outside the domain of `{}`, {}", type_name::<Self>(), self.pos.len());
-        }
-        if self.bit(at) {
+        if at >= self.pos.len() || self.bit(at) {
             return Ok(false);
         }
         let tombs = self.dense.len() - self.live;
@@ -169,10 +167,11 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
         Ok(true)
     }
 
-    /// [`SparseSet::try_insert`], panicking with the refusal.
+    /// Panics on an id outside the domain or allocation failure.
     #[inline]
     #[track_caller]
     pub fn insert(&mut self, id: I) -> bool {
+        assert!(blaze_int::idx(id.to_u32()) < self.domain(), "blaze_kit: id outside sparse set domain");
         match self.try_insert(id) {
             Ok(new) => new,
             Err(failure) => fail(failure),
@@ -186,9 +185,10 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
         if !self.bit(at) {
             return false;
         }
+        let Some(&slot) = self.pos.get(at) else { return false };
+        let Some(entry) = self.dense.get_mut(blaze_int::idx(slot)) else { return false };
+        *entry = TOMB;
         self.set_bit(at, false);
-        let slot = blaze_int::idx(self.pos[at]);
-        self.dense[slot] = TOMB;
         self.taken();
         true
     }
@@ -206,9 +206,8 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// The oldest member out (a FIFO worklist).
     #[inline]
     pub fn pop_front(&mut self) -> Option<I> {
-        while self.head < self.dense.len() {
-            let raw = self.dense[self.head];
-            self.dense[self.head] = TOMB;
+        while let Some(entry) = self.dense.get_mut(self.head) {
+            let raw = core::mem::replace(entry, TOMB);
             self.head += 1;
             if raw != TOMB {
                 self.set_bit(blaze_int::idx(raw), false);
@@ -256,7 +255,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
 
     /// The members in insertion order.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = I> + '_ {
-        self.dense[self.head..].iter().filter(|&&raw| raw != TOMB).map(|&raw| I::from_u32(raw))
+        self.dense.iter().skip(self.head).filter(|&&raw| raw != TOMB).map(|&raw| I::from_u32(raw))
     }
 
     /// Squeezes the tombstones out, the order kept.

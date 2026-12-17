@@ -73,10 +73,12 @@ impl TextBuffer for OwnedBuf<'_> {
                 return;
             }
             let old = self.storage.0.as_str();
-            let mut next = String::with_capacity(old.len() - (e - s) + insert.len());
-            next.push_str(&old[..s]);
+            let Some(head) = old.get(..s) else { return };
+            let Some(tail) = old.get(e..) else { return };
+            let mut next = String::with_capacity(head.len() + tail.len() + insert.len());
+            next.push_str(head);
             next.push_str(insert);
-            next.push_str(&old[e..]);
+            next.push_str(tail);
             replace_linear(&mut self.storage.0, next).free();
         }
     }
@@ -106,13 +108,8 @@ pub fn prev_char(s: &str, idx: usize) -> usize {
 
 #[inline]
 pub fn next_char(s: &str, idx: usize) -> usize {
-    let len = s.len();
     let i = clamp_boundary(s, idx);
-    if i >= len {
-        return len;
-    }
-    let ch = s[i..].chars().next().unwrap();
-    i + ch.len_utf8()
+    s.get(i..).and_then(|tail| tail.chars().next()).map_or(s.len(), |ch| i + ch.len_utf8())
 }
 
 #[inline]
@@ -124,17 +121,17 @@ pub fn char_at(s: &str, idx: usize) -> Option<char> {
 /// Byte span `[start, end)` of the line containing `idx` (excluding trailing `\n`).
 pub fn line_bounds(s: &str, idx: usize) -> Span {
     let i = clamp_boundary(s, idx);
-    let start = s[..i].rfind('\n').map_or(0, |p| p + 1);
-    let end = s[i..].find('\n').map_or(s.len(), |r| i + r);
+    let start = s.get(..i).and_then(|head| head.rfind('\n')).map_or(0, |p| p + 1);
+    let end = s.get(i..).and_then(|tail| tail.find('\n')).map_or(s.len(), |r| i + r);
     Span::new(start, end)
 }
 
 /// Byte span `[start, end)` of the full line including its trailing `\n` (or preceding `\n` on the last line).
 pub fn line_bounds_with_newline(s: &str, idx: usize) -> Span {
     let lb = line_bounds(s, idx);
-    if lb.end < s.len() && s.as_bytes()[lb.end] == b'\n' {
+    if lb.end < s.len() && s.as_bytes().get(lb.end) == Some(&b'\n') {
         Span::new(lb.start, lb.end + 1)
-    } else if lb.start > 0 && s.as_bytes()[lb.start - 1] == b'\n' {
+    } else if lb.start > 0 && s.as_bytes().get(lb.start - 1) == Some(&b'\n') {
         Span::new(lb.start - 1, lb.end)
     } else {
         lb
@@ -144,7 +141,8 @@ pub fn line_bounds_with_newline(s: &str, idx: usize) -> Span {
 /// Byte offset of first non-blank character on the line containing `idx` (or line end if blank).
 pub fn first_non_blank(s: &str, idx: usize) -> usize {
     let lb = line_bounds(s, idx);
-    for (rel, ch) in s[lb.start..lb.end].char_indices() {
+    let Some(line) = s.get(lb.start..lb.end) else { return lb.start };
+    for (rel, ch) in line.char_indices() {
         if !matches!(ch, ' ' | '\t') {
             return lb.start + rel;
         }
@@ -162,8 +160,8 @@ pub fn normal_line_last_char(s: &str, idx: usize) -> usize {
 /// unless the line is empty, and never at `s.len()` unless the line is empty).
 pub fn clamp_normal_cursor(s: &str, idx: usize) -> usize {
     let i = clamp_boundary(s, idx);
-    let at_end = i == s.len() || s.as_bytes()[i] == b'\n';
-    if at_end && i > 0 && s.as_bytes()[i - 1] != b'\n' {
+    let at_end = i == s.len() || s.as_bytes().get(i) == Some(&b'\n');
+    if at_end && i > 0 && s.as_bytes().get(i - 1) != Some(&b'\n') {
         prev_char(s, i)
     } else {
         i
@@ -178,16 +176,14 @@ pub fn nth_char_offset(line: &str, col: usize) -> usize {
 /// 0-based `(line, col_chars)` of byte offset `idx`.
 pub fn line_col(s: &str, idx: usize) -> (usize, usize) {
     let i = clamp_boundary(s, idx);
-    let before = &s[..i];
-    let line = before.bytes().filter(|&b| b == b'\n').count();
+    let line = s.bytes().take(i).filter(|&b| b == b'\n').count();
     (line, line_column(s, i))
 }
 
 /// Vertical motions need only the column, independent of the number of preceding lines.
 pub(crate) fn line_column(s: &str, idx: usize) -> usize {
-    let before = &s[..clamp_boundary(s, idx)];
-    let start = before.rfind('\n').map_or(0, |p| p + 1);
-    before[start..].chars().count()
+    let Some(before) = s.get(..clamp_boundary(s, idx)) else { return 0 };
+    before.rsplit('\n').next().map_or(0, |line| line.chars().count())
 }
 
 /// Move up or down `delta` lines while attempting to preserve `target_col`.
@@ -206,7 +202,8 @@ pub fn move_vertical(s: &str, idx: usize, delta: isize, target_col: usize, norma
             line = line_bounds(s, line.end + 1);
         }
     }
-    let raw = line.start + nth_char_offset(&s[line.start..line.end], target_col);
+    let Some(content) = s.get(line.start..line.end) else { return line.start };
+    let raw = line.start + nth_char_offset(content, target_col);
     if normal_clamp { clamp_normal_cursor(s, raw) } else { raw }
 }
 
@@ -236,24 +233,17 @@ pub fn classify(ch: char, big_word: bool) -> CharClass {
 pub fn motion_word_forward(s: &str, idx: usize, big_word: bool) -> usize {
     let len = s.len();
     let mut i = clamp_boundary(s, idx);
-    if i >= len {
-        return len;
-    }
-    let start_cls = classify(char_at(s, i).unwrap(), big_word);
+    let Some(first) = char_at(s, i) else { return len };
+    let start_cls = classify(first, big_word);
     if start_cls != CharClass::Whitespace {
-        while i < len {
-            let c = char_at(s, i).unwrap();
+        while let Some(c) = char_at(s, i) {
             if classify(c, big_word) != start_cls {
                 break;
             }
             i = next_char(s, i);
         }
     }
-    while i < len {
-        let c = char_at(s, i).unwrap();
-        if !c.is_whitespace() {
-            break;
-        }
+    while char_at(s, i).is_some_and(char::is_whitespace) {
         i = next_char(s, i);
     }
     i
@@ -298,10 +288,8 @@ pub fn motion_word_end(s: &str, idx: usize, big_word: bool) -> usize {
     while i < len && char_at(s, i).is_some_and(char::is_whitespace) {
         i = next_char(s, i);
     }
-    if i >= len {
-        return prev_char(s, len);
-    }
-    let cls = classify(char_at(s, i).unwrap(), big_word);
+    let Some(first) = char_at(s, i) else { return prev_char(s, len) };
+    let cls = classify(first, big_word);
     loop {
         let n = next_char(s, i);
         if n >= len || char_at(s, n).map(|c| classify(c, big_word)) != Some(cls) {
@@ -426,11 +414,11 @@ pub fn motion_paragraph(s: &str, idx: usize, forward: bool) -> usize {
     if forward {
         let mut lb = line_bounds(s, idx);
         // Skip current blank lines, then skip non-blank lines until next blank line or EOF.
-        let mut seen_non_blank = !s[lb.start..lb.end].trim().is_empty();
+        let mut seen_non_blank = !s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
         while lb.end < s.len() {
             let next_start = lb.end + 1;
             lb = line_bounds(s, next_start);
-            let is_blank = s[lb.start..lb.end].trim().is_empty();
+            let is_blank = s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
             if is_blank && seen_non_blank {
                 return lb.start;
             }
@@ -441,11 +429,11 @@ pub fn motion_paragraph(s: &str, idx: usize, forward: bool) -> usize {
         s.len()
     } else {
         let mut lb = line_bounds(s, idx);
-        let mut seen_non_blank = !s[lb.start..lb.end].trim().is_empty();
+        let mut seen_non_blank = !s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
         while lb.start > 0 {
             let prev_end = lb.start - 1;
             lb = line_bounds(s, prev_end);
-            let is_blank = s[lb.start..lb.end].trim().is_empty();
+            let is_blank = s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
             if is_blank && seen_non_blank {
                 return lb.start;
             }

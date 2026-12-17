@@ -127,7 +127,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
 
     /// [`InlineVec::try_with_capacity_in`], panicking with the refusal.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> InlineVec<T, N, A> {
-        match InlineVec::try_with_capacity_in(capacity, alloc) {
+        match Self::try_with_capacity_in(capacity, alloc) {
             Ok(vec) => vec,
             Err(failure) => fail(failure),
         }
@@ -222,7 +222,9 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
 
     /// Resize a live spill, preserving the old block on refusal.
     fn try_resize_block(&mut self, new_cap: usize) -> Result<(), AllocFailure> {
-        assert!(self.spilled() && new_cap > N && new_cap >= self.len());
+        if !self.spilled() || new_cap <= N || new_cap < self.len() {
+            return Err(overflow(type_name::<Self>(), self.len(), 0));
+        }
         // SAFETY: spilled, so the heap pair describes our unique live block.
         let (block, len) = unsafe { self.data.heap };
         let what = type_name::<Self>();
@@ -264,7 +266,9 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         }
         let len = self.capacity;
         let what = type_name::<Self>();
-        assert!(new_cap > Self::INLINE_CAPACITY);
+        if new_cap <= Self::INLINE_CAPACITY {
+            return Ok(());
+        }
         let new_layout = Layout::array::<T>(new_cap).map_err(|_| overflow(what, len, new_cap - len))?;
         let kept = if plant::on(Plant::SpillDropsLast) && len > 0 { len - 1 } else { len };
         let block = self.alloc.allocate(new_layout).map_err(|_| refused(what, new_layout))?;
@@ -403,12 +407,12 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     }
 
     /// Inserts `value` at `index`, shifting the rest right; refused with the value back and
-    /// nothing changed. An index past the length panics.
+    /// nothing changed. An index beyond the initialized prefix is refused.
     #[track_caller]
     pub fn try_insert(&mut self, index: usize, value: T) -> Result<(), Refused<T>> {
         let len = self.len();
         if index > len {
-            out_of_bounds(type_name::<Self>(), index, len);
+            return Err(Refused { value, why: overflow(type_name::<Self>(), index, 1) });
         }
         if let Err(why) = self.try_grow_for(1) {
             return Err(Refused { value, why });
@@ -425,9 +429,12 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         Ok(())
     }
 
-    /// [`InlineVec::try_insert`], panicking with the refusal.
+    /// Panics if `index` exceeds the length or the vector cannot grow.
     #[track_caller]
     pub fn insert(&mut self, index: usize, value: T) {
+        if index > self.len() {
+            out_of_bounds(type_name::<Self>(), index, self.len());
+        }
         if let Err(refused) = self.try_insert(index, value) {
             fail(refused.why);
         }
@@ -490,12 +497,13 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         self.truncate(0);
     }
 
-    /// Drops the values in `range` and shifts the rest left. A range past the length panics;
-    /// the tail is restored even if a drop panics.
+    /// Drops the values in `range` and shifts the rest left. Invalid ranges panic.
+    /// The tail is restored even if a drop panics.
     #[track_caller]
     pub fn remove_range(&mut self, range: Range<usize>) {
         let len = self.len();
-        if range.start > range.end || range.end > len {
+        assert!(range.start <= range.end, "blaze_kit: reversed removal range");
+        if range.end > len {
             out_of_bounds(type_name::<Self>(), range.end, len);
         }
         let (first, count) = self.parts_mut();
@@ -608,7 +616,9 @@ impl<T: Clone, const N: usize, A: Allocator + Clone> Clone for InlineVec<T, N, A
 impl<T, const N: usize, A: Allocator> Extend<T> for InlineVec<T, N, A> {
     fn extend<It: IntoIterator<Item = T>>(&mut self, values: It) {
         let values = values.into_iter();
-        self.reserve(values.size_hint().0);
+        if let Err(failure) = self.try_reserve(values.size_hint().0) {
+            fail(failure);
+        }
         for value in values {
             self.push(value);
         }

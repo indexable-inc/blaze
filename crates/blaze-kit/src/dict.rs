@@ -109,15 +109,15 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// The code of `value`, when it was pushed.
     pub fn code_of(&self, value: &K) -> Option<C> {
         match self.find(hash32(value), value) {
-            Ok(slot) => Some(C::from_u32((self.slots[slot] & 0xffff_ffff).truncate_to::<u32>())),
+            Ok(code) => Some(code),
             Err(_) => None,
         }
     }
 
-    /// The slot holding `value` (`Ok`), or the empty slot it would go in (`Err`); with no
+    /// The code of `value` (`Ok`), or the empty slot it would go in (`Err`); with no
     /// table, `Err(0)`.
     #[inline]
-    fn find<Q: Eq + ?Sized>(&self, hash: u32, value: &Q) -> Result<usize, usize>
+    fn find<Q: Eq + ?Sized>(&self, hash: u32, value: &Q) -> Result<C, usize>
     where
         K: core::borrow::Borrow<Q>,
     {
@@ -132,9 +132,11 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
                 return Err(at);
             }
             if (slot >> 32).truncate_to::<u32>() == hash {
-                let code = blaze_int::idx((slot & 0xffff_ffff).truncate_to::<u32>());
-                if self.values[code].borrow() == value {
-                    return Ok(at);
+                let raw = slot.truncate_to::<u32>();
+                if let Some(stored) = self.values.get(blaze_int::idx(raw)) {
+                    if stored.borrow() == value {
+                        return Ok(C::from_u32(raw));
+                    }
                 }
             }
             at = (at + 1) & mask;
@@ -163,8 +165,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         if let Err(why) = self.codes.try_reserve(1) {
             return Err(Refused { value, why });
         }
-        if let Ok(slot) = self.find(hash, &value) {
-            let code = C::from_u32((self.slots[slot] & 0xffff_ffff).truncate_to::<u32>());
+        if let Ok(code) = self.find(hash, &value) {
             self.codes.push(code);
             return Ok(code);
         }
@@ -186,7 +187,11 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         }
         let at = match self.find(hash, &value) {
             Err(at) => at,
-            Ok(_) => unreachable!("the value was not in the table"),
+            Ok(code) => {
+                // Equality can change between probes for keys with interior mutability.
+                self.codes.push(code);
+                return Ok(code);
+            }
         };
         let raw = if plant::on(Plant::DictReusesCode) && raw > 0 { raw - 1 } else { raw };
         let code = C::from_u32(raw);
@@ -201,7 +206,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// Pushes a row of the value `key` names, made by `own` only when it is new: a text
     /// column's `&str` against `String` values, with nothing made for a row already seen. `K`'s
     /// hash and equality are `Q`'s (what `Borrow` promises). Refused with nothing changed.
-    /// Panics before publishing a code if `own` returns a different key.
+    /// Panics if `own` returns a different key.
     pub fn try_push_by<Q: Hash + Eq + ?Sized>(
         &mut self,
         key: &Q,
@@ -212,8 +217,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     {
         let hash = hash32(key);
         self.codes.try_reserve(1)?;
-        if let Ok(slot) = self.find(hash, key) {
-            let code = C::from_u32((self.slots[slot] & 0xffff_ffff).truncate_to::<u32>());
+        if let Ok(code) = self.find(hash, key) {
             self.codes.push(code);
             return Ok(code);
         }
@@ -228,11 +232,17 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
             self.slots = self.try_rehash(slots)?;
         }
         let value = own(key)?;
-        assert!(<K as core::borrow::Borrow<Q>>::borrow(&value) == key, "blaze_kit: Dict::try_push_by constructed a different key");
+        assert!(
+            <K as core::borrow::Borrow<Q>>::borrow(&value) == key,
+            "Dict::try_push_by constructed a different key"
+        );
         let code = C::from_u32(raw);
         let at = match self.find(hash, key) {
             Err(at) => at,
-            Ok(_) => unreachable!("the value was not in the table"),
+            Ok(existing) => {
+                self.codes.push(existing);
+                return Ok(existing);
+            }
         };
         self.slots[at] = (u64::from(hash) << 32) | u64::from(raw);
         self.values.push(value);

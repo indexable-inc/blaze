@@ -510,10 +510,10 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         let z = self.zoom();
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll(z));
         let mp = self.max_pan(z);
-        if mp <= 0.0 {
-            self.pan_x = 0.0;
-        } else {
+        if mp > 0.0 {
             self.pan_x = self.pan_x.clamp(-mp, mp);
+        } else {
+            self.pan_x = 0.0;
         }
     }
 
@@ -2738,7 +2738,12 @@ fn hypot2(dx: f32, dy: f32) -> f32 {
 
 #[inline]
 fn dist_to_handle(sx: f32, sy: f32, hx: f32, knob_y: f32, stem_top: f32, stem_bot: f32) -> f32 {
-    let clamped_y = sy.clamp(stem_top.min(knob_y), stem_bot.max(knob_y));
+    let low = stem_top.min(knob_y);
+    let high = stem_bot.max(knob_y);
+    if low.is_nan() || high.is_nan() || low > high {
+        return f32::INFINITY;
+    }
+    let clamped_y = sy.clamp(low, high);
     hypot2(sx - hx, sy - clamped_y)
 }
 

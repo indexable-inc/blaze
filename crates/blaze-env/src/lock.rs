@@ -130,8 +130,6 @@ impl<'a> ArenaGuard<'a, LockedPkg<'a>> {
     pub fn try_reserve_exact(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), EnvError> {
         with alloc = arena.alloc() {
             self.rows
-                .as_mut()
-                .expect("live arena result")
                 .try_reserve_exact(additional)
                 .map_err(|_| EnvError::AllocFailed)
         }
@@ -206,8 +204,14 @@ impl<'a> VerifiedEnvLock<'a> {
                 (pkg.name, pkg.target).cmp(&(spec.name, spec.target))
             }).map_err(|_| EnvError::MissingAttestation { what: "manifest package and target" })?;
             let bit = 1u64 << (index % 64);
-            let word = &mut matched[index / 64];
-            let digest = rows[index].cap_manifest_digest;
+            let word = matched.get_mut(index / 64).ok_or(EnvError::BoundsExceeded {
+                what: "lockfile packages",
+                limit: MAX_LOCK_PACKAGES,
+            })?;
+            let row = rows.get(index).ok_or(EnvError::MissingAttestation {
+                what: "manifest package and target",
+            })?;
+            let digest = row.cap_manifest_digest;
             let profile_matches = match spec.cap_profile {
                 // Sealing already rejected zero. Custom has no default digest.
                 CapProfile::Custom => [
@@ -217,7 +221,7 @@ impl<'a> VerifiedEnvLock<'a> {
                     digest == spec.cap_profile.default_manifest_digest()
                 }
             };
-            if *word & bit != 0 || rows[index].exact_version != spec.version_req
+            if *word & bit != 0 || row.exact_version != spec.version_req
                 || !profile_matches
             {
                 return Err(EnvError::MalformedWireLine {
@@ -264,11 +268,11 @@ impl<'a> VerifiedEnvLock<'a> {
         }
         lock.canonicalize();
         if lock.packages.as_slice().windows(2).any(|pair| {
-            pair[0].name == pair[1].name && pair[0].target == pair[1].target
+            matches!(pair, [a, b] if a.name == b.name && a.target == b.target)
         }) {
             return Err(EnvError::MalformedWireLine { line: 0, what: "duplicate package and target" });
         }
-        if lock.vars.as_slice().windows(2).any(|pair| pair[0].key == pair[1].key) {
+        if lock.vars.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a.key == b.key)) {
             return Err(EnvError::MalformedWireLine { line: 0, what: "duplicate environment key" });
         }
         let digest = compute_lock_body_digest(|out| write_lock_body(&lock, out));
@@ -404,16 +408,17 @@ pub fn verify_and_decode_lock<'a>(
     arena: Arena<'a>,
 ) -> Result<VerifiedEnvLock<'a>, EnvError> {
     // Split body before the trailing `lock_digest=<64-hex>\n` seal line.
-    let marker = "\nlock_digest=";
-    let Some(split_idx) = text.rfind(marker) else {
+    let Some((prefix, tail)) = text.rsplit_once("\nlock_digest=") else {
         // Check if magic is invalid first for the clearest diagnostic.
         if !text.starts_with(LOCK_MAGIC) {
             return Err(EnvError::InvalidLockMagic);
         }
         return Err(EnvError::MalformedWireLine { line: 0, what: "missing trailing `lock_digest=` seal" });
     };
-    let body = &text[..split_idx + 1];
-    let tail = &text[split_idx + marker.len()..];
+    let body = text.get(..prefix.len() + 1).ok_or(EnvError::MalformedWireLine {
+        line: 0,
+        what: "missing trailing `lock_digest=` seal",
+    })?;
     let seal_line = tail.strip_suffix('\n').unwrap_or(tail);
     let expected_digest = LockDigest::decode_hex(seal_line).ok_or(EnvError::MalformedWireLine {
         line: 0,

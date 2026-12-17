@@ -93,7 +93,7 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
 
     /// [`Table::try_with_capacity_in`], panicking with the refusal.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Table<I, T, A> {
-        match Table::try_with_capacity_in(capacity, alloc) {
+        match Self::try_with_capacity_in(capacity, alloc) {
             Ok(table) => table,
             Err(failure) => fail(failure),
         }
@@ -387,7 +387,9 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
             self.words.resize(word + 1, 0);
         }
         let bit = 1u64 << (at % 64);
-        let slot = &mut self.words[word];
+        let Some(slot) = self.words.get_mut(word) else {
+            return Err(overflow(type_name::<Self>(), at, 1));
+        };
         let new = *slot & bit == 0;
         *slot |= bit;
         Ok(new)
@@ -514,7 +516,10 @@ impl<I: Id, V, A: Allocator> TableMap<I, V, A> {
             }
             self.slots.resize_with(needed, || None);
         }
-        let before = self.slots[at].replace(value);
+        let Some(slot) = self.slots.get_mut(at) else {
+            return Err(Refused { value, why: overflow(type_name::<Self>(), at, 1) });
+        };
+        let before = slot.replace(value);
         if before.is_none() {
             self.len += 1;
         }

@@ -91,6 +91,17 @@ pub const fn name_hash_finish(mut h: u64) -> u64 {
     h ^ (h >> 33)
 }
 
+/// The remaining zero to seven bytes, padded with high zeroes.
+#[inline(always)]
+const fn tail_word(mut rest: &[u8]) -> u64 {
+    let mut word = 0u64;
+    while let Some((&byte, prefix)) = rest.split_last() {
+        word = (word << 8) | byte as u64;
+        rest = prefix;
+    }
+    word
+}
+
 /// The hash a [`Phf`] made with [`name_phf_table!`](crate::name_phf_table) keys its names by,
 /// which the lexer computes while a name's bytes are in registers: FxHash's multiply-rotate over
 /// 8-byte words, the length first, then [`name_hash_finish`]. A name of 1 to 8 bytes is one
@@ -109,13 +120,7 @@ pub const fn name_hash(bytes: &[u8]) -> u64 {
         rest = tail;
     }
     if !rest.is_empty() {
-        let mut last = 0u64;
-        let mut i = 0;
-        while i < rest.len() {
-            last |= (rest[i] as u64) << (8 * i);
-            i += 1;
-        }
-        h = name_hash_word(h, last);
+        h = name_hash_word(h, tail_word(rest));
     }
     name_hash_finish(h)
 }
@@ -129,13 +134,7 @@ pub const fn hash(bytes: &[u8], seed: u64) -> u64 {
         h = fold(h ^ u64::from_le_bytes(*chunk), K1);
         rest = tail;
     }
-    let mut last = 0u64;
-    let mut i = 0;
-    while i < rest.len() {
-        last |= (rest[i] as u64) << (8 * i);
-        i += 1;
-    }
-    fold(fold(h ^ last, K1) ^ bytes.len() as u64, K2)
+    fold(fold(h ^ tail_word(rest), K1) ^ bytes.len() as u64, K2)
 }
 
 #[inline(always)]
@@ -148,17 +147,31 @@ const fn slot(h: u64, pilot: u16, slots: usize) -> usize {
     fold(h ^ pilot as u64, K2) as usize & (slots - 1)
 }
 
+/// Checked element lookup for const contexts where slice::get is unavailable.
+#[inline(always)]
+const fn element<T>(items: &[T], index: usize) -> Option<&T> {
+    if index < items.len() {
+        Some(&items[index])
+    } else {
+        None
+    }
+}
+
 /// `a == b`, callable in a `const`, where slices' `==` is not.
 pub const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
+    let (mut left, mut right) = (a, b);
+    while let Some((&x, xs)) = left.split_first() {
+        let Some((&y, ys)) = right.split_first() else {
+            return false;
+        };
+        if x != y {
             return false;
         }
-        i += 1;
+        left = xs;
+        right = ys;
     }
     true
 }
@@ -320,13 +333,19 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
     }
 
     #[inline(always)]
-    const fn candidate(&self, bytes: &[u8]) -> usize {
+    const fn candidate(&self, bytes: &[u8]) -> Option<usize> {
         self.candidate_of(Self::key_hash(bytes, self.seed))
     }
 
     #[inline(always)]
-    const fn candidate_of(&self, h: u64) -> usize {
-        self.slots[slot(h, self.pilots[bucket(h, BUCKETS)], SLOTS)] as usize
+    const fn candidate_of(&self, h: u64) -> Option<usize> {
+        let Some(&pilot) = element(&self.pilots, bucket(h, BUCKETS)) else {
+            return None;
+        };
+        match element(&self.slots, slot(h, pilot, SLOTS)) {
+            Some(&at) => Some(at as usize),
+            None => None,
+        }
     }
 
     /// [`Phf::index`] of `bytes` whose [`name_hash`] is `name_hash`, for a table keyed by it:
@@ -334,7 +353,7 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
     #[inline]
     pub fn index_by_name_hash(&self, name_hash: u64, bytes: &[u8]) -> Option<usize> {
         const { assert!(BY_NAME, "a table keyed by name_hash (name_phf_table!)") };
-        let at = self.candidate_of(seeded(name_hash, self.seed));
+        let at = self.candidate_of(seeded(name_hash, self.seed))?;
         let key = self.keys.get(at)?;
         (key.as_bytes() == bytes).then_some(at)
     }
@@ -342,7 +361,7 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
     /// The index in the keys of `bytes`, if it is one.
     #[inline]
     pub fn index(&self, bytes: &[u8]) -> Option<usize> {
-        let at = self.candidate(bytes);
+        let at = self.candidate(bytes)?;
         let key = self.keys.get(at)?;
         (key.as_bytes() == bytes).then_some(at)
     }
@@ -355,8 +374,13 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
 
     /// [`Phf::index`] in a `const`: for building other tables from this one.
     pub const fn index_const(&self, bytes: &[u8]) -> Option<usize> {
-        let at = self.candidate(bytes);
-        if at < self.keys.len() && bytes_eq(self.keys[at].as_bytes(), bytes) {
+        let Some(at) = self.candidate(bytes) else {
+            return None;
+        };
+        let Some(key) = element(self.keys, at) else {
+            return None;
+        };
+        if bytes_eq(key.as_bytes(), bytes) {
             Some(at)
         } else {
             None

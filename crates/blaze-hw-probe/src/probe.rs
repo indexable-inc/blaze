@@ -220,6 +220,7 @@ pub fn calibrate_profile_with_threshold(
     let mut scalar_peak_gflops: u32 = 0;
     let mut compute_len = 0usize;
 
+    let too_many = ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND };
     for (index, m) in measurements.iter().enumerate() {
         if m.elapsed_ns == 0 {
             return Err(ProbeError::InvalidMeasurement { index });
@@ -229,33 +230,24 @@ pub fn calibrate_profile_with_threshold(
                 if working_set_bytes == 0 {
                     return Err(ProbeError::InvalidMeasurement { index });
                 }
-                if lat_len >= MAX_SAMPLES_PER_KIND {
-                    return Err(ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND });
-                }
                 let ps = access_latency_ps(m, 8);
-                lat_raw[lat_len] = (working_set_bytes, ps);
+                *lat_raw.get_mut(lat_len).ok_or(too_many)? = (working_set_bytes, ps);
                 lat_len += 1;
             }
             ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes } => {
                 if working_set_bytes == 0 || stride_bytes == 0 || m.bytes_moved == 0 {
                     return Err(ProbeError::InvalidMeasurement { index });
                 }
-                if bw_len >= MAX_SAMPLES_PER_KIND {
-                    return Err(ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND });
-                }
                 let gb_s = measured_giga_rate(m.bytes_moved, m.elapsed_ns);
-                bw_raw[bw_len] = (working_set_bytes, gb_s);
+                *bw_raw.get_mut(bw_len).ok_or(too_many)? = (working_set_bytes, gb_s);
                 bw_len += 1;
             }
             ProbeKind::BankStrideSweep { stride_words, lanes } => {
                 if stride_words == 0 || lanes == 0 {
                     return Err(ProbeError::InvalidMeasurement { index });
                 }
-                if bank_len >= MAX_SAMPLES_PER_KIND {
-                    return Err(ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND });
-                }
                 let ps = access_latency_ps(m, u64::from(meta.sram_word_bytes));
-                bank_raw[bank_len] = (stride_words, ps);
+                *bank_raw.get_mut(bank_len).ok_or(too_many)? = (stride_words, ps);
                 bank_len += 1;
             }
             ProbeKind::ComputeRoofline { flops_per_elem } => {
@@ -272,10 +264,7 @@ pub fn calibrate_profile_with_threshold(
                 }
             }
             ProbeKind::LaunchOverhead => {
-                if launch_len >= MAX_SAMPLES_PER_KIND {
-                    return Err(ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND });
-                }
-                launch_raw[launch_len] = m.elapsed_ns;
+                *launch_raw.get_mut(launch_len).ok_or(too_many)? = m.elapsed_ns;
                 launch_len += 1;
             }
         }
@@ -289,34 +278,39 @@ pub fn calibrate_profile_with_threshold(
     }
 
     // Sort and collapse duplicate working sets by minimum observed latency.
-    let lat_slice = &mut lat_raw[..lat_len];
+    let lat_slice = lat_raw.get_mut(..lat_len).ok_or(too_many)?;
     lat_slice.sort_unstable_by_key(|&(ws, ps)| (ws, ps));
     let unique_lat_len = dedup_by_first_min(lat_slice);
-    let lat_points = &lat_slice[..unique_lat_len];
+    let lat_points = lat_slice.get(..unique_lat_len).ok_or(too_many)?;
 
     // Detect memory-hierarchy capacity cliffs from latency jumps.
     let (tiers, tier_count) = detect_latency_tiers(lat_points, latency_jump_ratio_pct)?;
 
     // Detect SRAM bank count from bank-stride latency peak.
-    let bank_count = detect_bank_count(&mut bank_raw[..bank_len]);
+    let bank_count = detect_bank_count(bank_raw.get_mut(..bank_len).ok_or(too_many)?);
 
     // Assign bandwidth measurements to detected tiers.
     let mut tier_bw = [0u32; MAX_MEM_LEVELS];
-    for &(ws, gb_s) in &bw_raw[..bw_len] {
-        let t = classify_tier_for_ws(ws, &tiers[..tier_count]);
-        if gb_s > tier_bw[t] {
-            tier_bw[t] = gb_s;
-        }
+    let excess_levels = ProbeError::TooManyMemoryLevels {
+        detected: tier_count,
+        max: MAX_MEM_LEVELS,
+    };
+    let tiers = tiers.get(..tier_count).ok_or(excess_levels)?;
+    let bandwidths = bw_raw.get(..bw_len).ok_or(too_many)?;
+    for &(ws, gb_s) in bandwidths {
+        let t = classify_tier_for_ws(ws, tiers);
+        let slot = tier_bw.get_mut(t).ok_or(excess_levels)?;
+        *slot = (*slot).max(gb_s);
     }
     // For any tier without a direct bandwidth sample inside its window, pick the closest
     // measured bandwidth sample in log working-set distance.
-    for (bw_slot, tier) in tier_bw[..tier_count].iter_mut().zip(tiers[..tier_count].iter()) {
+    for (bw_slot, tier) in tier_bw.iter_mut().zip(tiers.iter()) {
         if *bw_slot == 0 {
             let target_ws = tier.max_ws;
             let mut best_hi = u64::MAX;
             let mut best_lo = 1u64;
             let mut best_bw = 0u32;
-            for &(ws, gb_s) in &bw_raw[..bw_len] {
+            for &(ws, gb_s) in bandwidths {
                 let hi = ws.max(target_ws);
                 let lo = ws.min(target_ws);
                 let lhs = u128::from(hi) * u128::from(best_lo);
@@ -335,9 +329,9 @@ pub fn calibrate_profile_with_threshold(
     let launch_overhead_ns = if launch_len == 0 {
         0
     } else {
-        let slice = &mut launch_raw[..launch_len];
+        let slice = launch_raw.get_mut(..launch_len).ok_or(too_many)?;
         slice.sort_unstable();
-        slice[launch_len / 2]
+        *slice.get(launch_len / 2).ok_or(too_many)?
     };
 
     // If a matrix unit was declared with `peak_tflops == 0`, populate from measured compute.
@@ -362,7 +356,7 @@ pub fn calibrate_profile_with_threshold(
         scalar_peak_gflops,
     };
 
-    for (t, tier) in tiers[..tier_count].iter().enumerate() {
+    for (t, (tier, &bandwidth_gb_s)) in tiers.iter().zip(tier_bw.iter()).enumerate() {
         let kind = tier_kind(t, tier_count, meta.has_explicit_sram, meta.unified_memory);
         let is_last = t + 1 == tier_count;
         let capacity_bytes = if is_last {
@@ -379,7 +373,7 @@ pub fn calibrate_profile_with_threshold(
         let level = MemLevel {
             kind,
             capacity_bytes,
-            bandwidth_gb_s: tier_bw[t],
+            bandwidth_gb_s,
             latency_ns,
             bank_count: level_banks,
             word_bytes: meta.sram_word_bytes,
@@ -410,11 +404,12 @@ fn detect_latency_tiers(
     let mut tier_count: usize = 0;
 
     let mut cur_start: usize = 0;
-    let mut cur_max_ws: u64 = points[0].0;
+    let missing = ProbeError::MissingLatencyMeasurements;
+    let mut cur_max_ws = points.first().ok_or(missing)?.0;
 
-    for i in 1..points.len() {
-        let (ws, ps) = points[i];
-        let baseline_ps = median_ps(&points[cur_start..i]);
+    for (i, &(ws, ps)) in points.iter().enumerate().skip(1) {
+        let current = points.get(cur_start..i).ok_or(missing)?;
+        let baseline_ps = median_ps(current);
         let is_jump = u128::from(ps).saturating_mul(100)
             >= u128::from(baseline_ps).saturating_mul(u128::from(jump_ratio_pct));
 
@@ -423,24 +418,24 @@ fn detect_latency_tiers(
             // if the current open tier has only 1 sample that sits strictly between the previous
             // tier's boundary and the next 2x working set (with another jump immediately after),
             // treat that single point as the transition ramp rather than a separate cache level.
-            let is_partial_hit_ramp = tier_count > 0
-                && (i - cur_start) == 1
-                && points[cur_start].0 <= tiers[tier_count - 1].max_ws.saturating_mul(2)
-                && ws <= points[cur_start].0.saturating_mul(2)
-                && u128::from(points[cur_start].1).saturating_mul(3)
-                    < u128::from(ps).saturating_mul(2);
+            let previous = tiers.get(..tier_count).and_then(|prefix| prefix.last());
+            let is_partial_hit_ramp = if let (Some(prev), &[(start_ws, start_ps)]) = (previous, current) {
+                start_ws <= prev.max_ws.saturating_mul(2)
+                    && ws <= start_ws.saturating_mul(2)
+                    && u128::from(start_ps).saturating_mul(3) < u128::from(ps).saturating_mul(2)
+            } else {
+                false
+            };
 
             if is_partial_hit_ramp {
                 cur_start = i;
                 cur_max_ws = ws;
             } else {
-                if tier_count >= MAX_MEM_LEVELS {
-                    return Err(ProbeError::TooManyMemoryLevels {
-                        detected: tier_count + 1,
-                        max: MAX_MEM_LEVELS,
-                    });
-                }
-                tiers[tier_count] = DetectedTier { max_ws: cur_max_ws, median_ps: baseline_ps };
+                let slot = tiers.get_mut(tier_count).ok_or(ProbeError::TooManyMemoryLevels {
+                    detected: tier_count + 1,
+                    max: MAX_MEM_LEVELS,
+                })?;
+                *slot = DetectedTier { max_ws: cur_max_ws, median_ps: baseline_ps };
                 tier_count += 1;
                 cur_start = i;
                 cur_max_ws = ws;
@@ -450,14 +445,14 @@ fn detect_latency_tiers(
         }
     }
 
-    if tier_count >= MAX_MEM_LEVELS {
-        return Err(ProbeError::TooManyMemoryLevels {
-            detected: tier_count + 1,
-            max: MAX_MEM_LEVELS,
-        });
-    }
-    tiers[tier_count] =
-        DetectedTier { max_ws: cur_max_ws, median_ps: median_ps(&points[cur_start..]) };
+    let slot = tiers.get_mut(tier_count).ok_or(ProbeError::TooManyMemoryLevels {
+        detected: tier_count + 1,
+        max: MAX_MEM_LEVELS,
+    })?;
+    *slot = DetectedTier {
+        max_ws: cur_max_ws,
+        median_ps: median_ps(points.get(cur_start..).ok_or(missing)?),
+    };
     tier_count += 1;
 
     Ok((tiers, tier_count))
@@ -493,11 +488,11 @@ fn detect_bank_count(samples: &mut [(u16, u64)]) -> u16 {
     }
     samples.sort_unstable_by_key(|&(stride, ps)| (stride, ps));
     let unique_len = dedup_by_first_min(samples);
-    let pts = &samples[..unique_len];
+    let pts = samples.iter().take(unique_len);
 
     let mut min_ps = u64::MAX;
     let mut max_ps = 0u64;
-    for &(_, ps) in pts {
+    for &(_, ps) in pts.clone() {
         if ps < min_ps {
             min_ps = ps;
         }
@@ -564,27 +559,25 @@ fn ps_to_ns_u32(ps: u64) -> u32 {
 fn median_ps(slice: &[(u64, u64)]) -> u64 {
     let mut vals = [0u64; MAX_SAMPLES_PER_KIND];
     let n = slice.len().min(MAX_SAMPLES_PER_KIND);
-    for (dst, &(_, ps)) in vals[..n].iter_mut().zip(slice[..n].iter()) {
+    let Some(vals) = vals.get_mut(..n) else { return 1 };
+    for (dst, &(_, ps)) in vals.iter_mut().zip(slice.iter()) {
         *dst = ps;
     }
-    vals[..n].sort_unstable();
-    if n == 0 {
-        1
-    } else if n & 1 == 1 {
-        vals[n / 2]
-    } else {
-        vals[n / 2 - 1].midpoint(vals[n / 2])
-    }
+    vals.sort_unstable();
+    let Some(&upper) = vals.get(n / 2) else { return 1 };
+    let lower = vals.get(n.saturating_sub(1) / 2).copied().unwrap_or(upper);
+    lower.midpoint(upper)
 }
 
 fn dedup_by_first_min<K: Copy + Eq>(sorted: &mut [(K, u64)]) -> usize {
-    if sorted.is_empty() {
-        return 0;
-    }
+    let Some(&(mut previous, _)) = sorted.first() else { return 0 };
     let mut write = 1usize;
     for read in 1..sorted.len() {
-        if sorted[read].0 != sorted[write - 1].0 {
-            sorted[write] = sorted[read];
+        let Some(&sample) = sorted.get(read) else { break };
+        if sample.0 != previous {
+            let Some(dst) = sorted.get_mut(write) else { break };
+            *dst = sample;
+            previous = sample.0;
             write += 1;
         }
     }

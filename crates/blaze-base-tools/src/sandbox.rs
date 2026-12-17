@@ -186,7 +186,9 @@ pub fn profile_lines(root: &HostRoot<'_>) -> String using alloc: Alloc<'_> {
     line(&mut out, "process-exec", "subpath", path);
     line(&mut out, "file-read*", "subpath", path);
     for (at, _) in path.match_indices('/').filter(|(at, _)| *at > 0) {
-        line(&mut out, "file-read-metadata", "literal", &path[..at]);
+        if let Some(parent) = path.get(..at) {
+            line(&mut out, "file-read-metadata", "literal", parent);
+        }
     }
     LinearGuard::dismiss(out)
 }

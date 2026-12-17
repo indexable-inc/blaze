@@ -67,10 +67,8 @@ impl JsDigest {
 
 impl Show for JsDigest {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        let mut i = 0usize;
-        while i < self.0.len() {
-            let _ = out.hex_fixed(self.0[i], 2);
-            i += 1;
+        for &byte in &self.0 {
+            let _ = out.hex_fixed(byte, 2);
         }
     }
 }

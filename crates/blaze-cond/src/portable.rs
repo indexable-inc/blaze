@@ -60,16 +60,8 @@ pub fn export<'a>(
     Ok(())
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    let mut w = [0u8; 4];
-    w.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(w)
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    let mut w = [0u8; 8];
-    w.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(w)
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?))
 }
 
 /// Takes a portable form back into `bdd`, whose variables are `space`'s.
@@ -80,13 +72,13 @@ pub fn import<'a>(
     bytes: &[u8],
 ) -> Result<Cond, ImportError> {
     let len = bytes.len();
-    if len < HEADER || (len - HEADER) % ROW != 0 {
-        return Err(ImportError::Length { len });
-    }
-    let rows = (len - HEADER) / ROW;
-    let root = u32_at(bytes, 0);
-    if idx(u32_at(bytes, 4)) != rows {
-        return Err(ImportError::Length { len });
+    let bad_len = ImportError::Length { len };
+    let (header, data) = bytes.split_at_checked(HEADER).ok_or(bad_len)?;
+    let records = data.chunks_exact(ROW);
+    let rows = records.len();
+    let root = u32_at(header, 0).ok_or(bad_len)?;
+    if !records.remainder().is_empty() || idx(u32_at(header, 4).ok_or(bad_len)?) != rows {
+        return Err(bad_len);
     }
     let Ok(rows32) = u32::try_from(rows) else { return Err(ImportError::Length { len }) };
     if root >> 1 != rows32 {
@@ -100,10 +92,9 @@ pub fn import<'a>(
         move |v: CompactVec<(Cond, u16)>| v.drop_with(alloc),
     );
     with alloc = alloc { made.push((Cond::TRUE, u16::MAX)) };
-    for i in 1..=rows32 {
-        let at = HEADER + idx(i - 1) * ROW;
-        let key = u64_at(bytes, at);
-        let (low, high) = (u32_at(bytes, at + 8), u32_at(bytes, at + 12));
+    for (i, record) in (1..=rows32).zip(records) {
+        let key = u64::from_le_bytes(*record.first_chunk::<8>().ok_or(bad_len)?);
+        let (low, high) = (u32_at(record, 8).ok_or(bad_len)?, u32_at(record, 12).ok_or(bad_len)?);
         for r in [low, high] {
             if r >> 1 >= i {
                 return Err(ImportError::Bounds { row: i, refers: r >> 1 });
@@ -116,8 +107,8 @@ pub fn import<'a>(
             return Err(ImportError::Redundant { row: i });
         }
         let Some(var) = space.by_key(VarKey(key)) else { return Err(ImportError::UnknownVariable { row: i, key }) };
-        let (lc, lv) = made[idx(low >> 1)];
-        let (hc, hv) = made[idx(high >> 1)];
+        let &(lc, lv) = made.get(idx(low >> 1)).ok_or(ImportError::Bounds { row: i, refers: low >> 1 })?;
+        let &(hc, hv) = made.get(idx(high >> 1)).ok_or(ImportError::Bounds { row: i, refers: high >> 1 })?;
         if lv <= var.index() || hv <= var.index() {
             return Err(ImportError::Order { row: i });
         }
@@ -125,16 +116,16 @@ pub fn import<'a>(
         let node = bdd.mk(arena, var.index(), lo, hc)?;
         with alloc = alloc { made.push((node, var.index())) };
     }
-    let (rc, _) = made[idx(root >> 1)];
+    let &(rc, _) = made.last().ok_or(bad_len)?;
     let cond = if root & 1 == 1 { rc.not() } else { rc };
     // The canonical order: the arena's walk from the root visits exactly the rows, in order.
     bdd.post_order(arena, cond)?;
     let order_len = bdd.order.len();
-    for i in 1..=rows {
-        let expect = Bdd::node_raw(made[i].0);
+    for (i, &(node, _)) in made.iter().enumerate().skip(1) {
+        let expect = Bdd::node_raw(node);
         if bdd.order.get(i - 1).copied() != Some(expect) {
             let row = i.narrow_or_stop::<u32>();
-            if made[1..i].iter().any(|(c, _)| Bdd::node_raw(*c) == expect) {
+            if made.iter().take(i).skip(1).any(|(c, _)| Bdd::node_raw(*c) == expect) {
                 return Err(ImportError::Duplicate { row });
             }
             return Err(ImportError::NotCanonical { row });

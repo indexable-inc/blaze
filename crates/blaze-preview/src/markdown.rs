@@ -310,7 +310,7 @@ pub fn parse_markdown_with_scheme(
         }
 
         // 5. GFM Pipe Table (`| H1 | H2 |` followed by `|---|---:|`)
-        if let Some((header_cells, aligns)) = table_header(trimmed, raw_lines.get(idx + 1).copied()) {
+        if let Some((header_cells, aligns)) = table_header(trimmed, raw_lines.get(idx.saturating_add(1)).copied()) {
             let mut headers = Vec::with_capacity(header_cells.len());
             for cell in header_cells.iter() {
                 headers.push(parse_pipe_cell(cell));
@@ -466,7 +466,7 @@ pub fn parse_markdown_with_scheme(
                 break;
             }
             // Don't swallow a GFM pipe table starting on the next line.
-            if let Some((header_cells, alignments)) = table_header(nxt, raw_lines.get(idx + 1).copied()) {
+            if let Some((header_cells, alignments)) = table_header(nxt, raw_lines.get(idx.saturating_add(1)).copied()) {
                 header_cells.free();
                 alignments.free();
                 break;
@@ -719,7 +719,7 @@ fn is_void_block_tag(tag: &str) -> bool {
 // closing bracket, so only search a new suffix after passing the last one.
 fn next_tag_end(text: &str, at: usize, end: &mut usize) -> Option<usize> {
     if at >= *end {
-        *end = text.get(at..)?.find('>').map_or(text.len(), |offset| at + offset);
+        *end = text.get(at..)?.find('>').map_or(text.len(), |offset| at.saturating_add(offset));
     }
     (*end < text.len()).then_some(*end)
 }
@@ -755,7 +755,7 @@ fn tag_balance_delta(line: &str, tag: &str) -> i32 {
                 {
                     // Check if self-closing `/>` before next `>`
                     let self_close = next_tag_end(line, ne, &mut tag_end)
-                        .is_some_and(|gt| gt > ne && bytes.get(gt - 1) == Some(&b'/'));
+                        .is_some_and(|gt| gt > ne && bytes.get(gt.saturating_sub(1)) == Some(&b'/'));
                     if !self_close {
                         delta = delta.saturating_add(1);
                     }
@@ -818,18 +818,23 @@ fn split_pipe_row<'s>(line: &'s str) -> Vec<&'s str> using alloc: Alloc<'_> {
     let mut backslashes = 0usize;
     for (i, b) in trimmed.bytes().enumerate() {
         if b == b'\\' {
-            backslashes += 1;
+            backslashes = backslashes.saturating_add(1);
             continue;
         }
         if b == b'|' && backslashes % 2 == 0 {
             // Keep one literal backslash per pair at the end of the borrowed cell.
-            out.push(trimmed[start..i - backslashes / 2].trim());
-            start = i + 1;
+            let end = i.saturating_sub(backslashes / 2);
+            if let Some(cell) = trimmed.get(start..end) {
+                out.push(cell.trim());
+            }
+            start = i.saturating_add(1);
         }
         backslashes = 0;
     }
     if start < trimmed.len() {
-        out.push(trimmed[start..].trim());
+        if let Some(cell) = trimmed.get(start..) {
+            out.push(cell.trim());
+        }
     } else if out.is_empty() && line.trim() == "|" {
         out.push("");
     }
@@ -845,8 +850,9 @@ fn parse_pipe_cell(cell: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
     let mut rest = cell;
     while let Some((before, after)) = rest.split_once('|') {
         let prefix = before.trim_end_matches('\\');
-        let pairs = (before.len() - prefix.len()) / 2;
-        decoded.push_str(&before[..prefix.len() + pairs]);
+        let pairs = before.len().saturating_sub(prefix.len()) / 2;
+        let end = prefix.len().saturating_add(pairs);
+        decoded.push_str(before.get(..end).unwrap_or(before));
         decoded.push('|');
         rest = after;
     }
@@ -957,7 +963,7 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
 
         // Each branch advances over complete ASCII delimiters or falls through
         // to one scalar. Keep failed searches memoized across the paragraph.
-        let rest = &text[i..];
+        let Some(rest) = text.get(i..) else { break };
         if b == b'<' {
             if let Some(end) = next_tag_end(text, i, &mut tag_end) {
                 if let Some((span_text, style, href, advance)) =
@@ -966,16 +972,16 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
                     push_md_span(&mut out, span_text.as_str(), style, href.as_deref());
                     span_text.free();
                     href.drop_with(alloc);
-                    i += advance;
+                    i = i.saturating_add(advance);
                     continue;
                 }
             }
         }
 
         if b == b'`' {
-            if let Some((content, remaining)) = rest[1..].split_once('`') {
+            if let Some((content, remaining)) = rest.strip_prefix('`').and_then(|s| s.split_once('`')) {
                 push_md_span(&mut out, content, MdStyle::Code, None);
-                i = len - remaining.len();
+                i = len.saturating_sub(remaining.len());
                 continue;
             }
         }
@@ -994,19 +1000,19 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
                     let inner = decode_entities(content);
                     push_md_span(&mut out, inner.as_str(), style, None);
                     inner.free();
-                    i = len - remaining.len();
+                    i = len.saturating_sub(remaining.len());
                     continue;
                 }
             }
         }
 
         if b == b'[' && links_possible {
-            if let Some((raw_label, after_url)) = rest[1..].split_once("](") {
+            if let Some((raw_label, after_url)) = rest.strip_prefix('[').and_then(|s| s.split_once("](")) {
                 if let Some((url, remaining)) = after_url.split_once(')') {
                     let label = decode_entities(raw_label);
                     push_md_span(&mut out, label.as_str(), MdStyle::Link, Some(url));
                     label.free();
-                    i = len - remaining.len();
+                    i = len.saturating_sub(remaining.len());
                     continue;
                 }
             }
@@ -1014,11 +1020,12 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
         }
 
         if b == b'&' {
-            if let Some(semi) = rest.bytes().take(32).position(|c| c == b';') {
-                let decoded = decode_entities(&rest[..=semi]);
+            let entity = rest.bytes().take(32).position(|c| c == b';').and_then(|semi| rest.get(..=semi));
+            if let Some(raw) = entity {
+                let decoded = decode_entities(raw);
                 push_md_span(&mut out, decoded.as_str(), MdStyle::Plain, None);
                 decoded.free();
-                i += semi + 1;
+                i = i.saturating_add(raw.len());
                 continue;
             }
         }
@@ -1044,7 +1051,7 @@ fn try_parse_inline_html(
     if !rest.starts_with('<') || rest.starts_with("</") || rest.starts_with("<!") {
         return None;
     }
-    let gt = end - at;
+    let gt = end.checked_sub(at)?;
     let open_inner = rest.get(1..gt)?.trim_start();
     let tag_len = open_inner
         .bytes()
@@ -1055,17 +1062,18 @@ fn try_parse_inline_html(
     }
     let tag = open_inner.get(..tag_len)?;
     let slot = INLINE_TAGS.iter().position(|(name, _)| tag.eq_ignore_ascii_case(name))?;
-    if missing_close[slot] {
+    let missing = missing_close.get_mut(slot)?;
+    if *missing {
         return None;
     }
-    let style = INLINE_TAGS[slot].1;
+    let style = INLINE_TAGS.get(slot)?.1;
     let after_open = rest.get(gt.saturating_add(1)..)?;
     let Some(close_pos) = find_closing_tag(after_open, tag) else {
-        missing_close[slot] = true;
+        *missing = true;
         return None;
     };
     let Some(close_end_rel) = after_open.get(close_pos..)?.find('>') else {
-        missing_close[slot] = true;
+        *missing = true;
         return None;
     };
     let body = after_open.get(..close_pos)?;

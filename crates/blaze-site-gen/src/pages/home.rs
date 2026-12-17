@@ -75,13 +75,13 @@ fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[
         for (y, row) in rows.iter().enumerate() {
             let bytes = row.as_bytes();
             let mut x = 0usize;
-            while x < bytes.len() {
-                if bytes[x] != ch {
+            while let Some(&pixel) = bytes.get(x) {
+                if pixel != ch {
                     x += 1;
                     continue;
                 }
                 let mut w = 1usize;
-                while x + w < bytes.len() && bytes[x + w] == ch {
+                while bytes.get(x + w) == Some(&ch) {
                     w += 1;
                 }
                 let _ = write!(out, "M{x} {y}h{w}v1h-{w}z");
@@ -99,8 +99,7 @@ fn write_dither_pattern<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, cls: &str)
     out.push_str("\" width=\"4\" height=\"8\" patternUnits=\"userSpaceOnUse\" patternTransform=\"scale(2)\"><path class=\"");
     out.push_str(cls);
     out.push_str("\" d=\"");
-    for (y, &lv) in levels.iter().enumerate() {
-        let row = BAYER[y % 4];
+    for (y, (&lv, row)) in levels.iter().zip(BAYER.iter().cycle()).enumerate() {
         for (x, &t) in row.iter().enumerate() {
             if t < lv {
                 let _ = write!(out, "M{x} {y}h1v1h-1z");

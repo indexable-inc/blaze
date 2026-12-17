@@ -37,7 +37,9 @@ fn formatted(args: fmt::Arguments<'_>) -> String using alloc: Alloc<'_> {
         }
     }
     let mut out = LinearGuard::new(String::new(), |s| s.drop_with(alloc));
-    fmt::write(&mut Sink(&mut out, alloc), args).expect("writing to a growable string");
+    if fmt::write(&mut Sink(&mut out, alloc), args).is_err() {
+        return String::from_str("terminal API diagnostic formatting failed");
+    }
     LinearGuard::dismiss(out)
 }
 
@@ -127,8 +129,11 @@ impl EntityId {
     /// Construct a `File` entity id formatted canonically as `"{dev}:{ino}"`.
     pub fn file(dev: u64, ino: u64) -> Self using alloc: Alloc<'_> {
         let mut buf = [0u8; 48];
-        let formatted = format_u64_pair(dev, ino, &mut buf);
-        Self { kind: EntityKind::File, id: String::from_str(formatted) }
+        let id = match format_u64_pair(dev, ino, &mut buf) {
+            Some(key) => String::from_str(key),
+            None => formatted(format_args!("{dev}:{ino}")),
+        };
+        Self { kind: EntityKind::File, id }
     }
 
     /// Parse `(dev, ino)` if this is a `File` entity formatted as `"{dev}:{ino}"`.
@@ -521,9 +526,12 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
 pub fn format_hex_color(rgba: [u8; 4]) -> String using alloc: Alloc<'_> {
     let mut out = String::with_capacity(9);
     out.push('#');
-    let mut buf = [0; 8];
-    let digits = blaze_hex::encode_array_str(&rgba, &mut buf);
-    out.push_str(if rgba[3] == 0xff { &digits[..6] } else { digits });
+    let [r, g, b, alpha] = rgba;
+    if alpha == 0xff {
+        out.push_str(blaze_hex::encode_array_str(&[r, g, b], &mut [0; 6]));
+    } else {
+        out.push_str(blaze_hex::encode_array_str(&rgba, &mut [0; 8]));
+    }
     out
 }
 
@@ -533,15 +541,17 @@ pub fn encode_osc_7770_json(json: &str) -> String using alloc: Alloc<'_> {
     out.push_str("\x1b]7770;");
     // Keep the body ASCII so even a byte-oriented terminal cannot see a
     // UTF-8 continuation byte as an 8-bit ST. JSON escapes use UTF-16 units.
-    let hex = b"0123456789abcdef";
     for unit in json.encode_utf16() {
         match unit {
             9 | 10 | 13 => out.push(' '), // JSON whitespace outside strings
-            32..=126 => out.push(char::from(unit.to_le_bytes()[0])),
+            32..=126 => {
+                let [ascii, _] = unit.to_le_bytes();
+                out.push(char::from(ascii));
+            }
             _ => {
                 out.push_str("\\u");
-                for shift in [12, 8, 4, 0] {
-                    out.push(char::from(hex[usize::from((unit >> shift) & 15)]));
+                for digit in blaze_hex::encode_u16(unit) {
+                    out.push(char::from(digit));
                 }
             }
         }
@@ -584,35 +594,21 @@ pub(crate) fn is_valid_symbol_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-pub(crate) fn format_u64_pair<'b>(a: u64, b: u64, buf: &'b mut [u8; 48]) -> &'b str {
-    let mut pos = write_u64_decimal(a, buf, 0);
-    buf[pos] = b':';
-    pos += 1;
-    pos = write_u64_decimal(b, buf, pos);
-    match core::str::from_utf8(&buf[..pos]) {
-        Ok(s) => s,
-        Err(_) => unreachable!("ASCII digits and ':' are always valid UTF-8"),
+pub(crate) fn format_u64_pair<'b>(a: u64, b: u64, buf: &'b mut [u8; 48]) -> Option<&'b str> {
+    // Two u64s need at most 20 decimal digits each, plus the separator.
+    let mut slots = buf.iter_mut().rev();
+    for (i, mut n) in [b, a].into_iter().enumerate() {
+        if i != 0 {
+            *slots.next()? = b':';
+        }
+        loop {
+            *slots.next()? = b'0' + u8::try_from(n % 10).ok()?;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
     }
-}
-
-fn write_u64_decimal(mut n: u64, buf: &mut [u8; 48], start: usize) -> usize {
-    if n == 0 {
-        buf[start] = b'0';
-        return start + 1;
-    }
-    let mut tmp = [0u8; 20];
-    let mut len = 0usize;
-    while n > 0 {
-        let digit = (n % 10).to_le_bytes()[0];
-        tmp[len] = b'0' + digit;
-        n /= 10;
-        len += 1;
-    }
-    let mut pos = start;
-    while len > 0 {
-        len -= 1;
-        buf[pos] = tmp[len];
-        pos += 1;
-    }
-    pos
+    let start = slots.len();
+    core::str::from_utf8(buf.get(start..)?).ok()
 }

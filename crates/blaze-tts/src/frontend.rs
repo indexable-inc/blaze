@@ -486,7 +486,9 @@ fn expand_under_1000(
             push_word(out, tw)?;
         }
         if one > 0 {
-            push_word(out, ONES[one])?;
+            if let Some(&word) = ONES.get(one) {
+                push_word(out, word)?;
+            }
         }
     } else if rem > 0 {
         let idx = u32_to_usize(rem).unwrap_or(0);
@@ -560,61 +562,36 @@ fn expand_numeric_token(
     token: &str,
     out: &mut CompactString,
 ) -> Result<bool, TtsError> using alloc: Alloc<'_> {
-    let bytes = token.as_bytes();
-    if bytes.is_empty() {
+    let signless = token.strip_prefix('-');
+    let body = signless.unwrap_or(token);
+    let number = body.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let Some(suffix_str) = body.strip_prefix(number) else {
         return Ok(false);
-    }
-    let (neg, body) = if bytes[0] == b'-' && bytes.len() > 1 && bytes[1].is_ascii_digit() {
-        (true, &bytes[1..])
-    } else {
-        (false, bytes)
     };
-    if !body[0].is_ascii_digit() {
-        return Ok(false);
-    }
-    // Split optional decimal point and optional trailing unit letters (e.g. "24kHz", "10.5ms").
-    let mut split = 0usize;
-    let mut dot_pos: Option<usize> = None;
-    while split < body.len() {
-        let b = body[split];
-        if b.is_ascii_digit() {
-            split += 1;
-        } else if b == b'.' && dot_pos.is_none() && split + 1 < body.len() && body[split + 1].is_ascii_digit() {
-            dot_pos = Some(split);
-            split += 1;
-        } else {
-            break;
-        }
-    }
-    let num_part = &body[..split];
-    let suffix_part = &body[split..];
-    // Suffix must be empty or ASCII letters (e.g., "kHz", "ms", "Hz", "MB").
-    if !suffix_part.is_empty() && !suffix_part.iter().all(|b| b.is_ascii_alphabetic()) {
+    let (integer, fraction) = match number.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (number, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(integer) || fraction.is_some_and(|frac| !digits(frac)) {
         return Ok(false);
     }
 
-    if neg {
+    if signless.is_some() {
         push_word(out, "minus")?;
     }
-    if let Some(dp) = dot_pos {
-        let int_part = &num_part[..dp];
-        let frac_part = &num_part[dp + 1..];
-        if let Some(val) = parse_u32_ascii(int_part) {
-            expand_u32_words(val, out)?;
-        } else {
-            expand_digit_by_digit(int_part, out)?;
-        }
-        push_word(out, "point")?;
-        expand_digit_by_digit(frac_part, out)?;
-    } else if let Some(val) = parse_u32_ascii(num_part) {
+    let int_part = integer.as_bytes();
+    if let Some(val) = parse_u32_ascii(int_part) {
         expand_u32_words(val, out)?;
     } else {
-        expand_digit_by_digit(num_part, out)?;
+        expand_digit_by_digit(int_part, out)?;
+    }
+    if let Some(frac) = fraction {
+        push_word(out, "point")?;
+        expand_digit_by_digit(frac.as_bytes(), out)?;
     }
 
-    if !suffix_part.is_empty() {
-        // The suffix starts after an ASCII sign and decimal digits.
-        let suffix_str = &token[token.len() - suffix_part.len()..];
+    if !suffix_str.is_empty() {
         if let Some(expanded) = expand_abbreviation(suffix_str) {
             push_word(out, expanded)?;
         } else {
@@ -680,8 +657,8 @@ fn push_lowercase_word(
     Ok(())
 }
 
-fn is_punct_byte(b: u8) -> bool {
-    matches!(b, b',' | b';' | b':' | b'.' | b'?' | b'!')
+fn is_clause_punct(c: char) -> bool {
+    matches!(c, ',' | ';' | ':' | '.' | '?' | '!')
 }
 
 /// Normalizes raw English text into lowercase speakable words + preserved clause punctuation.
@@ -699,54 +676,13 @@ pub fn normalize_text(input: &str) -> Result<CompactString, TtsError> using allo
         });
     }
     let mut out = LinearGuard::new(CompactString::new(), |s| s.drop_with(alloc));
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        // Skip whitespace.
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-
-        // Capture a whitespace-delimited raw token.
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let raw = &input[start..i];
-
-        // Strip leading non-word wrappers like quotes/parens.
-        let raw_bytes = raw.as_bytes();
-        let mut lo = 0usize;
-        while lo < raw_bytes.len()
-            && !raw_bytes[lo].is_ascii_alphanumeric()
-            && raw_bytes[lo] != b'-'
-            && !is_punct_byte(raw_bytes[lo])
-        {
-            lo += 1;
-        }
-
-        // Peel trailing clause punctuation.
-        let mut hi = raw_bytes.len();
-        let mut trailing_punct: Option<u8> = None;
-        while hi > lo {
-            let b = raw_bytes[hi - 1];
-            if is_punct_byte(b) {
-                if trailing_punct.is_none() {
-                    trailing_punct = Some(b);
-                }
-                hi -= 1;
-            } else if !b.is_ascii_alphanumeric() && b != b'\'' {
-                hi -= 1;
-            } else {
-                break;
-            }
-        }
-
-        let core_tok = &raw[lo..hi];
+    for raw in input.split_ascii_whitespace() {
+        let token = raw.trim_start_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '-' && !is_clause_punct(c)
+        });
+        let core_tok = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'');
+        let trailing_punct = token.strip_prefix(core_tok)
+            .and_then(|tail| tail.chars().rfind(|&c| is_clause_punct(c)));
         if !core_tok.is_empty() {
             if let Some(expanded) = expand_abbreviation(core_tok) {
                 push_word(&mut out, expanded)?;
@@ -768,7 +704,7 @@ pub fn normalize_text(input: &str) -> Result<CompactString, TtsError> using allo
 
         if let Some(p) = trailing_punct {
             let mut buf = [0u8; 4];
-            push_bounded_str(&mut out, char::from(p).encode_utf8(&mut buf))?;
+            push_bounded_str(&mut out, p.encode_utf8(&mut buf))?;
         }
     }
 
@@ -976,11 +912,13 @@ pub fn word_to_phonemes(
 
     // Detect silent final 'e' on CVCe patterns (e.g., "make", "time", "code", "tune").
     let has_silent_e = len >= 4
-        && bytes[len - 1] == b'e'
-        && !matches!(bytes[len - 2], b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'l');
+        && bytes.ends_with(b"e")
+        && !matches!(bytes.iter().rev().nth(1).copied(), Some(b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'l'));
 
-    while i < len {
-        let rest = &bytes[i..];
+    while let Some(rest) = bytes.get(i..) {
+        let Some(&b) = rest.first() else {
+            break;
+        };
         // 4-letter suffixes
         if rest == b"tion" {
             push_ph(SH, out)?;
@@ -1111,9 +1049,8 @@ pub fn word_to_phonemes(
             continue;
         }
 
-        let b = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        let is_penultimate_vowel = has_silent_e && i + 3 == len;
+        let next = rest.get(1).copied();
+        let is_penultimate_vowel = has_silent_e && rest.len() == 3;
 
         // Skip silent final 'e'.
         if has_silent_e && i + 1 == len && b == b'e' {
@@ -1155,8 +1092,8 @@ pub fn word_to_phonemes(
             b'r' => push_ph(R, out)?,
             b's' => {
                 // Word-final 's' after a voiced phoneme becomes /z/.
-                let voiced_prev = out.as_slice()[start_idx..]
-                    .last()
+                let voiced_prev = out.as_slice().get(start_idx..)
+                    .and_then(|phones| phones.last())
                     .is_some_and(|&(prev, _)| prev.is_voiced());
                 let ph = if i + 1 == len && voiced_prev { Z } else { S };
                 push_ph(ph, out)?;
@@ -1175,7 +1112,7 @@ pub fn word_to_phonemes(
     }
 
     // Assign primary stress to the first vowel of an OOV word.
-    for (ph, st) in &mut out.as_mut_slice()[start_idx..] {
+    for (ph, st) in out.as_mut_slice().iter_mut().skip(start_idx) {
         if ph.is_vowel() {
             *st = Stress::Primary;
             break;
@@ -1232,8 +1169,7 @@ pub fn plan_utterance(
 
     // Parse normalized text into clauses delimited by punctuation.
     let norm = normalized_text.as_str();
-    let bytes = norm.as_bytes();
-    let mut cursor = 0usize;
+    let mut tokens = norm.split_ascii_whitespace().peekable();
 
     // Leading brief silence for clean attack.
     push_planned(&mut planned, PlannedPhoneme {
@@ -1247,27 +1183,17 @@ pub fn plan_utterance(
 
     let mut clause_start_idx = planned.len();
 
-    while cursor < bytes.len() {
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() {
-            break;
-        }
-        let tok_start = cursor;
-        while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        let tok = &norm[tok_start..cursor];
-        let tok_bytes = tok.as_bytes();
-        let (word_part, pause_opt) = match tok_bytes.last().copied() {
-            Some(b',') => (&tok[..tok.len() - 1], Some(PauseKind::Comma)),
-            Some(b';') | Some(b':') => (&tok[..tok.len() - 1], Some(PauseKind::Clause)),
-            Some(b'.') => (&tok[..tok.len() - 1], Some(PauseKind::Period)),
-            Some(b'?') => (&tok[..tok.len() - 1], Some(PauseKind::Question)),
-            Some(b'!') => (&tok[..tok.len() - 1], Some(PauseKind::Exclamation)),
-            Some(_) | None => (tok, None),
+    while let Some(tok) = tokens.next() {
+        let mut chars = tok.chars();
+        let pause_opt = match chars.next_back() {
+            Some(',') => Some(PauseKind::Comma),
+            Some(';') | Some(':') => Some(PauseKind::Clause),
+            Some('.') => Some(PauseKind::Period),
+            Some('?') => Some(PauseKind::Question),
+            Some('!') => Some(PauseKind::Exclamation),
+            Some(_) | None => None,
         };
+        let word_part = if pause_opt.is_some() { chars.as_str() } else { tok };
 
         if !word_part.is_empty() {
             raw_phonemes.clear();
@@ -1299,7 +1225,7 @@ pub fn plan_utterance(
         if let Some(pause) = pause_opt {
             let tone = pause.tone();
             shape_clause_intonation(
-                &mut planned.as_mut_slice()[clause_start_idx..],
+                planned.as_mut_slice().get_mut(clause_start_idx..).ok_or(TtsError::EmptyInput)?,
                 base_f0,
                 pitch_range,
                 speech_rate,
@@ -1315,7 +1241,7 @@ pub fn plan_utterance(
                 tone,
             })?;
             clause_start_idx = planned.len();
-        } else if cursor < bytes.len() {
+        } else if tokens.peek().is_some() {
             // Brief inter-word micro-gap for crisp word boundaries.
             push_planned(&mut planned, PlannedPhoneme {
                 phoneme: Phoneme::Sil,
@@ -1336,7 +1262,7 @@ pub fn plan_utterance(
     // Shape any remaining trailing clause without terminal punctuation as a statement fall.
     if clause_start_idx < planned.len() {
         shape_clause_intonation(
-            &mut planned.as_mut_slice()[clause_start_idx..],
+            planned.as_mut_slice().get_mut(clause_start_idx..).ok_or(TtsError::EmptyInput)?,
             base_f0,
             pitch_range,
             speech_rate,
@@ -1355,14 +1281,16 @@ pub fn plan_utterance(
     // Expand planned phonemes into per-10ms ProsodyFrames.
     let mut frames = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
     let ph_slice = planned.as_slice();
-    for idx in 0..ph_slice.len() {
-        let cur = ph_slice[idx];
-        let next = ph_slice.get(idx + 1).copied().unwrap_or(cur);
-        let prev_f0 = if idx > 0 && ph_slice[idx - 1].target_f0_hz > 0.0 {
-            ph_slice[idx - 1].target_f0_hz
+    let mut phones = ph_slice.iter().copied().peekable();
+    let mut previous_pitch = 0.0;
+    while let Some(cur) = phones.next() {
+        let next = phones.peek().copied().unwrap_or(cur);
+        let prev_f0 = if previous_pitch > 0.0 {
+            previous_pitch
         } else {
             cur.target_f0_hz
         };
+        previous_pitch = cur.target_f0_hz;
         let next_f0 = if next.target_f0_hz > 0.0 {
             next.target_f0_hz
         } else {

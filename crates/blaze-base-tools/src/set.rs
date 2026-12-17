@@ -187,8 +187,10 @@ impl<'t> BaseSet<'t> {
             }
         }
         let programs = guard(row.programs(), alloc);
-        if let Some(pair) = programs.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(BaseSetError::TwoPrograms { platform, program: pair[0] });
+        for (&program, &next) in programs.iter().zip(programs.iter().skip(1)) {
+            if program == next {
+                return Err(BaseSetError::TwoPrograms { platform, program });
+            }
         }
         Ok(BaseSet {
             platform,
@@ -210,7 +212,7 @@ impl<'t> BaseSet<'t> {
     /// only through [`StepTools::program`], which marks the set used.
     fn lookup(&self, name: &str) -> Option<&'t str> {
         let Ok(at) = self.programs.binary_search_by(|have| str::cmp(have, name)) else { return None };
-        Some(self.programs[at])
+        self.programs.get(at).copied()
     }
 
     pub fn platform(&self) -> Platform {
@@ -343,10 +345,11 @@ impl<'s> StepTools<'s, '_> {
     pub fn finish(self) -> ToolsPart {
         let StepTools { set, os, ran, sdk } = self;
         // In tag order (FromMachine::tag): the SDK, then the system libraries.
-        let mut machine: [Option<FromMachine<'_>>; 2] = [sdk.map(FromMachine::AppleSdk), None];
-        if let (true, MachineOs::Apple(build)) = (ran, os) {
-            machine[1] = Some(FromMachine::SystemLibraries(build));
-        }
+        let libraries = match (ran, os) {
+            (true, MachineOs::Apple(build)) => Some(FromMachine::SystemLibraries(build)),
+            (false, MachineOs::Apple(_)) | (true, MachineOs::Linux) | (false, MachineOs::Linux) => None,
+        };
+        let machine = [sdk.map(FromMachine::AppleSdk), libraries];
         if !ran && sdk.is_none() {
             return ToolsPart { id: None };
         }

@@ -774,7 +774,9 @@ impl QuantizedWeightTable {
         let conv_w_elems = config.conv_elements()?;
         // One byte per convolution weight and three f32 vectors of hidden width.
         tensors.try_reserve_exact(4).map_err(TtsError::Allocation)?;
-        payload.try_reserve_exact(conv_w_elems + 3 * hid_c * 4).map_err(TtsError::Allocation)?;
+        let payload_len = hid_c.checked_mul(12).and_then(|n| n.checked_add(conv_w_elems))
+            .ok_or(TtsError::InvalidVocoderConfig)?;
+        payload.try_reserve_exact(payload_len).map_err(TtsError::Allocation)?;
         let conv_w_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         let mut idx_seq: u32 = 0;
         for oc in 0..hid_c {
@@ -786,7 +788,8 @@ impl QuantizedWeightTable {
                     let q_i32 = (diag + i32::from(crate::num::f32_to_i16_pcm(wave * 0.001_2)))
                         .clamp(-120, 120);
                     let q_i8 = i8::try_from(q_i32).map_err(|_| TtsError::InvalidVocoderConfig)?;
-                    payload.push(q_i8.to_le_bytes()[0]);
+                    let [byte] = q_i8.to_le_bytes();
+                    payload.push(byte);
                     idx_seq += 1;
                 }
             }
@@ -970,7 +973,7 @@ impl QuantizedWeightTable {
             }
             QuantFormat::Int4Group32 => {
                 for i in 0..count {
-                    let byte = raw[i / 2];
+                    let &byte = raw.get(i / 2).ok_or(TtsError::InvalidVocoderConfig)?;
                     let nib = if i % 2 == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
                     let signed = if nib >= 8 { i32::from(nib) - 16 } else { i32::from(nib) };
                     let val = i32_to_f32(
@@ -983,10 +986,9 @@ impl QuantizedWeightTable {
                 }
             }
             QuantFormat::Fp32 => {
-                for i in 0..count {
-                    let pos = i * 4;
-                    let chunk = raw.get(pos..pos + 4).ok_or(TtsError::InvalidVocoderConfig)?;
-                    let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for chunk in raw.chunks_exact(4) {
+                    let bytes = <[u8; 4]>::try_from(chunk).map_err(|_| TtsError::InvalidVocoderConfig)?;
+                    let val = f32::from_le_bytes(bytes);
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
@@ -1038,18 +1040,20 @@ pub fn kernel_conv1d_exec(
         return Err(TtsError::InvalidVocoderConfig);
     }
     let pad = ksz / 2;
-    for t in 0..seq {
-        for oc in 0..out_c {
-            let mut acc = bias[oc];
+    for (t, dst_row) in output.chunks_exact_mut(out_c).enumerate() {
+        for (oc, (dst, &initial)) in dst_row.iter_mut().zip(bias).enumerate() {
+            let mut acc = initial;
             // Only visit taps whose source frame lies inside the input.
             for k in pad.saturating_sub(t)..ksz.min(pad + (seq - t)) {
                 let in_base = (t + k - pad) * in_c;
                 for ic in 0..in_c {
                     let w_idx = (oc * in_c + ic) * ksz + k;
-                    acc += input[in_base + ic] * weights[w_idx];
+                    let &x = input.get(in_base + ic).ok_or(TtsError::InvalidVocoderConfig)?;
+                    let &w = weights.get(w_idx).ok_or(TtsError::InvalidVocoderConfig)?;
+                    acc += x * w;
                 }
             }
-            output[t * out_c + oc] = f32_sanitize(acc);
+            *dst = f32_sanitize(acc);
         }
     }
     Ok(())
@@ -1076,11 +1080,9 @@ pub fn kernel_layer_norm_exec(
         return Err(TtsError::InvalidVocoderConfig);
     }
     let inv_c = 1.0 / usize_to_f32(ch);
-    for t in 0..seq {
-        let base = t * ch;
+    for (row, dst_row) in input.chunks_exact(ch).zip(output.chunks_exact_mut(ch)) {
         // Scale unusually large rows before either reduction. Even u32::MAX
         // squared deviations of magnitude 2e12 fit in f32.
-        let row = &input[base..base + ch];
         let mut peak = 0.0_f32;
         for &x in row {
             peak = peak.max(f32_sanitize(x).abs());
@@ -1098,9 +1100,9 @@ pub fn kernel_layer_norm_exec(
         }
         let denom = sqrtf(var * inv_c + (eps / scale) / scale);
         let inv_std = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-        for c in 0..ch {
-            let x = f32_sanitize(row[c]) / scale;
-            output[base + c] = f32_sanitize((x - mean) * inv_std * gamma[c] + beta[c]);
+        for (((dst, &value), &gain), &offset) in dst_row.iter_mut().zip(row).zip(gamma).zip(beta) {
+            let x = f32_sanitize(value) / scale;
+            *dst = f32_sanitize((x - mean) * inv_std * gain + offset);
         }
     }
     Ok(())
@@ -1117,8 +1119,8 @@ pub fn kernel_gelu_exec(input: &[f32], residual: &[f32], output: &mut [f32], u: 
     if !res_scale.is_finite() {
         return Err(TtsError::InvalidVocoderConfig);
     }
-    for i in 0..n {
-        output[i] = f32_sanitize(gelu_f32(input[i]) + res_scale * residual[i]);
+    for ((dst, &x), &r) in output.iter_mut().zip(input).zip(residual) {
+        *dst = f32_sanitize(gelu_f32(x) + res_scale * r);
     }
     Ok(())
 }
@@ -1147,21 +1149,21 @@ pub fn kernel_harmonic_osc_exec(
     // frame's pitch jumps at every pitch change and loses low bits on long runs.
     let mut phase = 0.0_f32;
     let mut correction = 0.0_f32;
-    for t in 0..seq {
-        let f0 = f32_sanitize(frame_f0[t]);
-        let amp_base = t * nh;
+    for ((&pitch, amps), samples) in frame_f0.iter().zip(harmonic_amps.chunks_exact(nh))
+        .zip(output.chunks_exact_mut(hop))
+    {
+        let f0 = f32_sanitize(pitch);
         let step = if f0 > 40.0 && f0 < nyq { f0 / fs } else { 0.0 };
-        for s in 0..hop {
-            let global_s = t * hop + s;
+        for dst in samples {
             let mut sum = 0.0_f32;
             if step > 0.0 {
-                for h in 0..nh {
+                for (h, &amplitude) in amps.iter().enumerate() {
                     let h_mul = usize_to_f32(h + 1);
                     let freq = f0 * h_mul;
                     if freq >= nyq {
                         break;
                     }
-                    let a = f32_sanitize(harmonic_amps[amp_base + h]);
+                    let a = f32_sanitize(amplitude);
                     sum += (a / h_mul) * sinf(TAU_F32 * (phase * h_mul));
                 }
                 // Compensate rounding even for a step smaller than one phase ulp.
@@ -1170,7 +1172,7 @@ pub fn kernel_harmonic_osc_exec(
                 correction = (next - phase) - delta;
                 phase = if next >= 1.0 { next - 1.0 } else { next };
             }
-            output[global_s] = f32_sanitize(sum * inv_nh * 2.0);
+            *dst = f32_sanitize(sum * inv_nh * 2.0);
         }
     }
     Ok(())
@@ -1209,23 +1211,23 @@ pub fn kernel_overlap_add_istft_exec(
     let inv_n_fft = 1.0 / usize_to_f32(n_fft);
     let shift = usize::BITS - n_fft.trailing_zeros();
     let mut scratch = [[0.0_f32; 2]; MAX_ISTFT_SIZE];
-    let spectrum = &mut scratch[..n_fft];
+    let spectrum = scratch.get_mut(..n_fft).ok_or(TtsError::InvalidVocoderConfig)?;
 
-    for t in 0..seq {
-        let bin_base = t * n_bins;
+    for (t, (magnitudes, phases)) in log_mag.chunks_exact(n_bins).zip(phase.chunks_exact(n_bins)).enumerate() {
         // Load directly in bit-reversed order. The interior bins have a
         // conjugate partner; DC and Nyquist contribute only their real part.
-        for k in 0..n_bins {
-            let mag = expf(f32_clamp(log_mag[bin_base + k], -8.0, 2.0));
-            let ph = f32_sanitize(phase[bin_base + k]) % TAU_F32;
+        for (k, (&m, &p)) in magnitudes.iter().zip(phases).enumerate() {
+            let mag = expf(f32_clamp(m, -8.0, 2.0));
+            let ph = f32_sanitize(p) % TAU_F32;
             let re = mag * cosf(ph);
             let index = k.reverse_bits() >> shift;
             if k == 0 || k == n_fft / 2 {
-                spectrum[index] = [re, 0.0];
+                *spectrum.get_mut(index).ok_or(TtsError::InvalidVocoderConfig)? = [re, 0.0];
             } else {
                 let im = mag * sinf(ph);
-                spectrum[index] = [re, im];
-                spectrum[(n_fft - k).reverse_bits() >> shift] = [re, -im];
+                *spectrum.get_mut(index).ok_or(TtsError::InvalidVocoderConfig)? = [re, im];
+                let mirror = (n_fft - k).reverse_bits() >> shift;
+                *spectrum.get_mut(mirror).ok_or(TtsError::InvalidVocoderConfig)? = [re, -im];
             }
         }
 
@@ -1238,27 +1240,31 @@ pub fn kernel_overlap_add_istft_exec(
                 let c = cosf(angle);
                 let s = sinf(angle);
                 for block in spectrum.chunks_exact_mut(2 * half) {
-                    let [ar, ai] = block[j];
-                    let [br, bi] = block[j + half];
+                    let (left, right) = block.split_at_mut_checked(half).ok_or(TtsError::InvalidVocoderConfig)?;
+                    let a = left.get_mut(j).ok_or(TtsError::InvalidVocoderConfig)?;
+                    let b = right.get_mut(j).ok_or(TtsError::InvalidVocoderConfig)?;
+                    let [ar, ai] = *a;
+                    let [br, bi] = *b;
                     let re = br * c - bi * s;
                     let im = br * s + bi * c;
-                    block[j] = [ar + re, ai + im];
-                    block[j + half] = [ar - re, ai - im];
+                    *a = [ar + re, ai + im];
+                    *b = [ar - re, ai - im];
                 }
             }
             half *= 2;
         }
         let out_base = t * hop;
-        for (n, pair) in spectrum.iter().enumerate() {
+        let window = output.get_mut(out_base..out_base + n_fft).ok_or(TtsError::InvalidVocoderConfig)?;
+        for (n, (dst, &[real, _])) in window.iter_mut().zip(spectrum.iter()).enumerate() {
             let win = 0.5 * (1.0 - cosf(TAU_F32 * usize_to_f32(n) * inv_n_fft));
-            output[out_base + n] += pair[0] * inv_n_fft * win;
+            *dst += real * inv_n_fft * win;
         }
     }
 
     // Blend harmonic excitation and apply deterministic soft limiter (`|y| <= 0.98`).
     for (i, dst) in output.iter_mut().enumerate() {
         // The trailing window extends past the final excitation hop.
-        let exc = if i < harmonic_exc.len() { f32_sanitize(harmonic_exc[i]) } else { 0.0 };
+        let exc = harmonic_exc.get(i).copied().map_or(0.0, f32_sanitize);
         let mixed = (*dst * 0.65) + (exc * 0.35);
         *dst = f32_sanitize(0.98 * tanh_f32(mixed));
     }
@@ -1316,15 +1322,15 @@ impl BackendState {
         }
     }
 
-    fn find_buf(&self, id: GpuBufId) -> Option<usize> {
-        self.buffers.iter().position(|slot| matches!(slot, Some(s) if s.id == id))
+    fn find_buf(&self, id: GpuBufId) -> Option<BufSlot> {
+        self.buffers.iter().flatten().find(|s| s.id == id).copied()
     }
 
     // Validate the complete binding against the live allocation before exposing
     // a slice. A successful dispatch cannot truncate to the scratch capacity.
     fn binding(&self, need: &GpuDispatchNeed, slot: u8, access: BindingAccess) -> Option<BufSlot> {
         let b = need.bindings.iter().flatten().find(|b| b.slot == slot && b.access == access)?;
-        let live = self.buffers[self.find_buf(b.buf_id)?]?;
+        let live = self.find_buf(b.buf_id)?;
         if live.byte_len != b.byte_len || live.len == 0 || live.len % 4 != 0 {
             return None;
         }
@@ -1339,7 +1345,7 @@ impl BackendState {
     ) -> Option<&'a [f32]> {
         let src = self.binding(need, slot, BindingAccess::ReadOnly)?;
         let dst = scratch.get_mut(..src.len / 4)?;
-        let raw = &self.pool[src.offset..src.offset + src.len];
+        let raw = self.pool.get(src.offset..)?.get(..src.len)?;
         for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
             let Ok(val) = try_pod_read_unaligned::<f32>(chunk) else { return None };
             *out = val;
@@ -1517,7 +1523,7 @@ impl VocoderComputeBackend {
         if result.is_err() {
             return None;
         }
-        let raw = &mut st.pool[dst.offset..dst.offset + dst.len];
+        let raw = st.pool.get_mut(dst.offset..)?.get_mut(..dst.len)?;
         for (chunk, val) in raw.chunks_exact_mut(4).zip(out.iter()) {
             chunk.copy_from_slice(bytes_of(val));
         }
@@ -1549,48 +1555,50 @@ impl GpuBackend for VocoderComputeBackend {
                 asked: byte_len,
             });
         }
-        let free_idx =
-            st.buffers.iter().position(|s| s.is_none()).ok_or(GpuError::BackendTableFull {
-                table: "vocoder_buffers",
-                capacity: MAX_VOCODER_BUFFERS,
-            })?;
+        let state = &mut *st;
+        let free = state.buffers.iter_mut().find(|s| s.is_none()).ok_or(GpuError::BackendTableFull {
+            table: "vocoder_buffers",
+            capacity: MAX_VOCODER_BUFFERS,
+        })?;
         let len_usize =
             usize::try_from(byte_len).map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
-        if len_usize > VOCODER_VRAM_POOL_BYTES.saturating_sub(st.pool_used) {
+        if len_usize > VOCODER_VRAM_POOL_BYTES.saturating_sub(state.pool_used) {
             return Err(GpuError::OutOfMemory { asked: byte_len });
         }
 
-        let next_id = st.next_buf_id.checked_add(1).ok_or(GpuError::BackendTableFull {
+        let next_id = state.next_buf_id.checked_add(1).ok_or(GpuError::BackendTableFull {
             table: "vocoder_buffer_ids",
             capacity: MAX_VOCODER_BUFFERS,
         })?;
-        let start = st.pool_used;
-        let end = start + len_usize;
-        st.pool[start..end].fill(0);
-        st.pool_used = end;
-
-        let id = GpuBufId::from_raw(st.next_buf_id);
-        st.next_buf_id = next_id;
-        st.buffers[free_idx] = Some(BufSlot { id, byte_len, offset: start, len: len_usize });
-        st.vram_bytes = next_vram;
-        st.live_buffers = st.live_buffers.saturating_add(1);
+        let start = state.pool_used;
+        let end = start.checked_add(len_usize).ok_or(GpuError::OutOfMemory { asked: byte_len })?;
+        let id = GpuBufId::from_raw(state.next_buf_id);
+        state.pool.get_mut(start..end).ok_or(GpuError::OutOfMemory { asked: byte_len })?.fill(0);
+        *free = Some(BufSlot { id, byte_len, offset: start, len: len_usize });
+        state.pool_used = end;
+        state.next_buf_id = next_id;
+        state.vram_bytes = next_vram;
+        state.live_buffers = state.live_buffers.saturating_add(1);
         Ok(id)
     }
 
     fn free_vram(&self, id: GpuBufId, byte_len: u64) -> Result<(), GpuError> {
         let mut st = self.state_guard();
-        let idx = st.find_buf(id).ok_or(GpuError::UnknownBuffer { buf_id: id })?;
-        let slot = st.buffers[idx].ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        let used = st.pool_used;
+        let entry = st.buffers.iter_mut().find(|s| matches!(s, Some(buf) if buf.id == id))
+            .ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        let slot = (*entry).ok_or(GpuError::UnknownBuffer { buf_id: id })?;
         if byte_len != slot.byte_len {
             return Err(GpuError::LengthMismatch {
                 expected: slot.len,
                 actual: usize::try_from(byte_len).unwrap_or(usize::MAX),
             });
         }
-        st.buffers[idx] = None;
+        let end = slot.offset.checked_add(slot.len)
+            .filter(|&end| end <= used && used <= VOCODER_VRAM_POOL_BYTES)
+            .ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        *entry = None;
         if slot.len > 0 {
-            let end = slot.offset + slot.len;
-            let used = st.pool_used;
             st.pool.copy_within(end..used, slot.offset);
             st.pool_used -= slot.len;
             for other in st.buffers.iter_mut().flatten() {
@@ -1609,12 +1617,12 @@ impl GpuBackend for VocoderComputeBackend {
             .state
             .try_lock()
             .ok_or(GpuError::BackendTableFull { table: "vocoder_backend_lock", capacity: 1 })?;
-        let idx = st.find_buf(id).ok_or(GpuError::UnknownBuffer { buf_id: id })?;
-        let slot = st.buffers[idx].ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        let slot = st.find_buf(id).ok_or(GpuError::UnknownBuffer { buf_id: id })?;
         if bytes.len() != slot.len {
             return Err(GpuError::LengthMismatch { expected: slot.len, actual: bytes.len() });
         }
-        st.pool[slot.offset..slot.offset + slot.len].copy_from_slice(bytes);
+        st.pool.get_mut(slot.offset..).and_then(|tail| tail.get_mut(..slot.len))
+            .ok_or(GpuError::UnknownBuffer { buf_id: id })?.copy_from_slice(bytes);
         Ok(())
     }
 
@@ -1623,12 +1631,13 @@ impl GpuBackend for VocoderComputeBackend {
             .state
             .try_lock()
             .ok_or(GpuError::BackendTableFull { table: "vocoder_backend_lock", capacity: 1 })?;
-        let idx = st.find_buf(id).ok_or(GpuError::UnknownBuffer { buf_id: id })?;
-        let slot = st.buffers[idx].ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        let slot = st.find_buf(id).ok_or(GpuError::UnknownBuffer { buf_id: id })?;
         if dst.len() != slot.len {
             return Err(GpuError::LengthMismatch { expected: slot.len, actual: dst.len() });
         }
-        dst.copy_from_slice(&st.pool[slot.offset..slot.offset + slot.len]);
+        let src = st.pool.get(slot.offset..).and_then(|tail| tail.get(..slot.len))
+            .ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        dst.copy_from_slice(src);
         Ok(())
     }
 
@@ -1654,29 +1663,30 @@ impl GpuBackend for VocoderComputeBackend {
             .state
             .try_lock()
             .ok_or(GpuError::BackendTableFull { table: "vocoder_backend_lock", capacity: 1 })?;
-        let free_idx =
-            st.submissions.iter().position(|s| s.is_none()).ok_or(GpuError::BackendTableFull {
-                table: "vocoder_submissions",
-                capacity: MAX_VOCODER_SUBMISSIONS,
-            })?;
-        let id = SubmissionId::from_raw(st.next_sub_id);
-        st.next_sub_id = st.next_sub_id.checked_add(1).ok_or(GpuError::BackendTableFull {
+        let state = &mut *st;
+        let free = state.submissions.iter_mut().find(|s| s.is_none()).ok_or(GpuError::BackendTableFull {
+            table: "vocoder_submissions",
+            capacity: MAX_VOCODER_SUBMISSIONS,
+        })?;
+        let id = SubmissionId::from_raw(state.next_sub_id);
+        let next_id = state.next_sub_id.checked_add(1).ok_or(GpuError::BackendTableFull {
             table: "vocoder_submission_ids",
             capacity: MAX_VOCODER_SUBMISSIONS,
         })?;
-        st.submissions[free_idx] = Some(SubSlot { id, need });
-        st.in_flight_dma = st.in_flight_dma.saturating_add(1);
+        *free = Some(SubSlot { id, need });
+        state.next_sub_id = next_id;
+        state.in_flight_dma = state.in_flight_dma.saturating_add(1);
         Ok(id)
     }
 
     fn complete_submission(&self, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError> {
         let mut st = self.state_guard();
-        let idx = st
+        let slot = st
             .submissions
-            .iter()
-            .position(|s| matches!(s, Some(slot) if slot.id == id))
+            .iter_mut()
+            .find(|s| matches!(s, Some(slot) if slot.id == id))
+            .and_then(|entry| entry.take())
             .ok_or(GpuError::UnknownSubmission { sub_id: id })?;
-        let slot = st.submissions[idx].take().ok_or(GpuError::UnknownSubmission { sub_id: id })?;
         let outcome = self.run_need_locked(&mut st, &slot.need);
         st.in_flight_dma = st.in_flight_dma.saturating_sub(1);
         Ok(outcome)
@@ -1783,6 +1793,9 @@ fn project_vocoder_heads(
 ) -> Result<(CompactVec<f32>, CompactVec<f32>, CompactVec<f32>), TtsError> using alloc: Alloc<'_> {
     let hid_c = VOCODER_IN_CHANNELS;
     let seq_len = layout.hidden_len / hid_c;
+    if seq_len == 0 || hidden.len() != layout.hidden_len || hidden.len() % hid_c != 0 {
+        return Err(TtsError::InvalidVocoderConfig);
+    }
     let nh = layout.harmonic_len / seq_len;
     let n_bins = layout.spectral_len / seq_len;
 
@@ -1792,16 +1805,13 @@ fn project_vocoder_heads(
     log_mag.try_reserve_exact(layout.spectral_len).map_err(TtsError::Allocation)?;
     let mut phase = CompactVec::try_with_capacity(layout.spectral_len).map_err(TtsError::Allocation)?;
 
-    for t in 0..seq_len {
-        let base = t * hid_c;
-        for h in 0..nh {
-            let v = hidden[base + (h % hid_c)];
+    for row in hidden.chunks_exact(hid_c) {
+        for &v in row.iter().cycle().take(nh) {
             let amp = f32_clamp(0.5 + 0.45 * tanh_f32(v), 0.0, 1.0);
             harm_amps.push(amp);
         }
-        for k in 0..n_bins {
-            let v0 = hidden[base + (k % hid_c)];
-            let v1 = hidden[base + ((k + 3) % hid_c)];
+        let pairs = row.iter().cycle().zip(row.iter().cycle().skip(3));
+        for (k, (&v0, &v1)) in pairs.take(n_bins).enumerate() {
             let rolloff = -0.14 * usize_to_f32(k);
             let lm = f32_clamp(-1.8 + 0.85 * tanh_f32(v0) + rolloff, -6.0, 0.5);
             let ph = PI_F32 * tanh_f32(v1 * 0.75);

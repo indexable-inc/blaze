@@ -252,7 +252,10 @@ pub fn verify_tile_swizzle(
     let cols = (row_bytes / vec_bytes).max(1);
 
     let mut max_ways: u16 = 1;
-    let mut bank_hits = [0u16; 128];
+    let mut hits = [0u16; 128];
+    let Some(bank_hits) = hits.get_mut(..banks) else {
+        return u16::MAX;
+    };
 
     // Pattern 1: column-major / transposed MMA fragment loads across rows at fixed column.
     let col_samples = cols.min(8);
@@ -260,7 +263,7 @@ pub fn verify_tile_swizzle(
     for col_idx in 0..col_samples {
         let mut phase_start = 0u32;
         while phase_start < row_limit {
-            bank_hits[..banks].fill(0);
+            bank_hits.fill(0);
             for lane in 0..phase_lanes {
                 let row = phase_start + lane;
                 if row >= tile_rows {
@@ -271,10 +274,9 @@ pub fn verify_tile_swizzle(
                 let base_word = phys / u64::from(word_bytes);
                 for w in 0..words_per_vec {
                     let bank = ((base_word + u64::from(w)) as usize) & (banks - 1);
-                    bank_hits[bank] = bank_hits[bank].saturating_add(1);
-                    if bank_hits[bank] > max_ways {
-                        max_ways = bank_hits[bank];
-                    }
+                    let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
+                    *hit = (*hit).saturating_add(1);
+                    max_ways = max_ways.max(*hit);
                 }
             }
             phase_start = phase_start.saturating_add(phase_lanes);
@@ -285,17 +287,16 @@ pub fn verify_tile_swizzle(
     let row_phase_lanes = phase_lanes.min(cols);
     let row_samples = tile_rows.min(8);
     for row in 0..row_samples {
-        bank_hits[..banks].fill(0);
+        bank_hits.fill(0);
         for lane in 0..row_phase_lanes {
             let addr = u64::from(row) * u64::from(row_bytes) + u64::from(lane * vec_bytes);
             let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
             let base_word = phys / u64::from(word_bytes);
             for w in 0..words_per_vec {
                 let bank = ((base_word + u64::from(w)) as usize) & (banks - 1);
-                bank_hits[bank] = bank_hits[bank].saturating_add(1);
-                if bank_hits[bank] > max_ways {
-                    max_ways = bank_hits[bank];
-                }
+                let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
+                *hit = (*hit).saturating_add(1);
+                max_ways = max_ways.max(*hit);
             }
         }
     }
@@ -415,24 +416,15 @@ fn build_tile_candidates(align: u32, is_k: bool, preferred: Option<u32>) -> ([u3
     let mut out = [0u32; 10];
     let mut len = 0usize;
 
-    // Always include the native hardware alignment tile itself.
-    if align > 0 {
-        out[len] = align;
-        len += 1;
-    }
-
     let pool: &[u32] = if is_k { &K_POOL } else { &MN_POOL };
-    for &c in pool {
-        if c >= align && c.is_multiple_of(align) && !out[..len].contains(&c) {
-            out[len] = c;
-            len += 1;
-        }
-    }
-
-    if let Some(pref) = preferred {
-        if !is_k && pref >= align && pref.is_multiple_of(align) && !out[..len].contains(&pref) {
-            // At most one alignment, six pool entries and one preferred tile.
-            out[len] = pref;
+    // At most one alignment, six pool entries and one preferred tile.
+    let candidates = core::iter::once(align)
+        .chain(pool.iter().copied())
+        .chain(preferred.filter(|_| !is_k));
+    for c in candidates {
+        if align != 0 && c >= align && c.is_multiple_of(align) && !out.contains(&c) {
+            let Some(slot) = out.get_mut(len) else { break };
+            *slot = c;
             len += 1;
         }
     }
@@ -541,9 +533,9 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
         (ctx.profile.max_threads_per_group / ctx.profile.warp_lanes).clamp(1, 32) as u8;
     let eb = u64::from(ctx.problem.elem_bytes);
 
-    for &tm in &m_cands[..m_len] {
-        for &tn in &n_cands[..n_len] {
-            for &tk in &k_cands[..k_len] {
+    for &tm in m_cands.iter().take(m_len) {
+        for &tn in n_cands.iter().take(n_len) {
+            for &tk in k_cands.iter().take(k_len) {
                 let vector_width = choose_vector_width(tk, tn, ctx.problem.elem_bytes, ctx.sram);
                 let vec_bytes = u32::from(vector_width).saturating_mul(u32::from(ctx.problem.elem_bytes));
 

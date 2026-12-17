@@ -74,7 +74,7 @@ pub struct DustProgress {
     /// Most recent `mtime` (Unix nanoseconds) across all visited descendants (0 if empty).
     pub max_mtime_ns: i64,
     pub done: bool,
-    /// A traversal bound, invalid directory component or byte overflow limited the result.
+    /// A traversal bound, invalid component, allocation failure or byte overflow limited the result.
     pub capped: bool,
 }
 
@@ -140,8 +140,16 @@ impl DustMachine {
             progress: DustProgress::default(),
         };
         let mut scan = LinearGuard::new(machine, move |m| m.drop_with(alloc));
-        scan.queue.reserve(1);
-        scan.queue.push(QueuedDir { path: String::from_str(root_path), depth: 0 });
+        let Ok(path) = String::try_from_str(root_path) else {
+            scan.progress.capped = true;
+            scan.progress.done = true;
+            return scan;
+        };
+        if let Err(refused) = scan.queue.try_push(QueuedDir { path, depth: 0 }) {
+            refused.value.drop_with(alloc);
+            scan.progress.capped = true;
+            scan.progress.done = true;
+        }
         scan
     }
 
@@ -156,17 +164,12 @@ impl DustMachine {
             return DustNeed::Done(self.progress);
         }
         if self.active_dir.is_none() {
-            match self.queue.pop() {
-                Some(next) => {
-                    replace_linear(&mut self.active_dir, Some(next)).drop_with(alloc);
-                }
-                None => {
-                    self.progress.done = true;
-                    return DustNeed::Done(self.progress);
-                }
-            }
+            replace_linear(&mut self.active_dir, self.queue.pop()).drop_with(alloc);
         }
-        let cur = self.active_dir.as_ref().expect("active_dir populated above");
+        let Some(cur) = self.active_dir.as_ref() else {
+            self.progress.done = true;
+            return DustNeed::Done(self.progress);
+        };
         DustNeed::ReadDir {
             path: cur.path.as_str(),
             depth: cur.depth,
@@ -196,8 +199,13 @@ impl DustMachine {
                 // The entry budget bounds the inode set too. Never follow a link.
                 if entry.nlink > 1 {
                     if let Some(ino) = entry.inode {
-                        if !self.seen_inodes.insert(ino) {
-                            return true;
+                        match self.seen_inodes.try_insert(ino) {
+                            Ok(true) => {}
+                            Ok(false) => return true,
+                            Err(_) => {
+                                self.progress.capped = true;
+                                return true;
+                            }
                         }
                     }
                 }
@@ -232,14 +240,19 @@ impl DustMachine {
                     self.progress.capped = true;
                     return true;
                 }
-                self.queue.reserve(1);
-                let mut child = String::with_capacity(len);
+                let Ok(mut child) = String::try_with_capacity(len) else {
+                    self.progress.capped = true;
+                    return true;
+                };
                 child.push_str(cur.path.as_str());
                 if separator {
                     child.push('/');
                 }
                 child.push_str(entry.name);
-                self.queue.push(QueuedDir { path: child, depth: cur.depth + 1 });
+                if let Err(refused) = self.queue.try_push(QueuedDir { path: child, depth: cur.depth + 1 }) {
+                    refused.value.drop_with(alloc);
+                    self.progress.capped = true;
+                }
             }
             EntryKind::Other => {}
         }
@@ -343,6 +356,7 @@ pub fn recency_heat(age_secs: u64) -> f32 {
 }
 
 /// Format `bytes` in IEC binary units (`8 B`, `44.9 KiB`, `43.9 MiB`, `2.1 GiB`, `1.4 TiB`) into `alloc`.
+/// Returns an empty string if the allocator refuses the result.
 pub fn format_iec_bytes_in<'a>(
     bytes: u64,
 ) -> LinearGuard<String, impl FnOnce(String) + 'a> using alloc: Alloc<'a> {
@@ -367,13 +381,17 @@ pub fn format_iec_bytes_in<'a>(
     let tenths = ((bytes as u128 * 10 + (unit as u128 / 2)) / unit as u128) as u64;
     let whole = tenths / 10;
     let frac = tenths % 10;
-    if unit == 1 || (frac == 0 && whole >= 100) {
+    let written = if unit == 1 || (frac == 0 && whole >= 100) {
         write!(out, "{whole} {suffix}")
     } else {
         write!(out, "{whole}.{frac} {suffix}")
-    }
-    .expect("bounded IEC byte count");
-    LinearGuard::new(String::from_str(out.as_str()), move |s| s.drop_with(alloc))
+    };
+    let text = if written.is_ok() { out.as_str() } else { "?" };
+    let result = match String::try_from_str(text) {
+        Ok(formatted) => formatted,
+        Err(_) => String::new(),
+    };
+    LinearGuard::new(result, move |s| s.drop_with(alloc))
 }
 
 #[cfg(test)]

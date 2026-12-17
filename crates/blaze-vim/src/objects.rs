@@ -195,10 +195,8 @@ fn word_object(
 
     // Extend for `count > 1`.
     for _ in 1..count {
-        if end >= text.len() {
-            break;
-        }
-        let next_cls = classify(char_at(text, end).unwrap(), big_word);
+        let Some(first) = char_at(text, end) else { break };
+        let next_cls = classify(first, big_word);
         while end < text.len() && char_at(text, end).map(|c| classify(c, big_word)) == Some(next_cls) {
             end = next_char(text, end);
         }
@@ -227,7 +225,7 @@ fn word_object(
 fn quote_object(text: &str, cursor: usize, scope: ObjectScope, quote: char) -> Option<Span> {
     let lb = line_bounds(text, cursor);
     let cur = clamp_boundary(text, cursor).clamp(lb.start, lb.end);
-    let line = &text[lb.start..lb.end];
+    let line = text.get(lb.start..lb.end)?;
     let rel_cur = cur - lb.start;
 
     // The first pair ending at or beyond the cursor encloses it or follows it.
@@ -342,12 +340,12 @@ fn pair_object(
 
 fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize) -> Option<Span> {
     let lb = line_bounds(text, cursor);
-    let on_blank = text[lb.start..lb.end].trim().is_empty();
+    let on_blank = text.get(lb.start..lb.end)?.trim().is_empty();
 
     let mut start = lb.start;
     while start > 0 {
         let prev = line_bounds(text, start - 1);
-        let prev_blank = text[prev.start..prev.end].trim().is_empty();
+        let prev_blank = text.get(prev.start..prev.end)?.trim().is_empty();
         if prev_blank != on_blank {
             break;
         }
@@ -359,7 +357,7 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
     let mut groups = 0usize;
     while end < text.len() {
         let next = line_bounds(text, end + 1);
-        let nb = text[next.start..next.end].trim().is_empty();
+        let nb = text.get(next.start..next.end)?.trim().is_empty();
         if nb != cur_blank {
             groups += 1;
             let target_groups = match scope {
@@ -373,7 +371,7 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
         }
         end = next.end;
     }
-    if end < text.len() && text.as_bytes()[end] == b'\n' {
+    if end < text.len() && text.as_bytes().get(end) == Some(&b'\n') {
         end += 1;
     }
     Some(Span::new(start, end))
@@ -394,8 +392,7 @@ fn sentence_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<Span
     }
 
     let mut end = cur;
-    while end < text.len() {
-        let ch = char_at(text, end).unwrap();
+    while let Some(ch) = char_at(text, end) {
         end = next_char(text, end);
         if matches!(ch, '.' | '!' | '?') {
             break;
@@ -428,7 +425,7 @@ fn line_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<(Span, M
             Some((Span::new(s, e), MotionKind::Charwise))
         }
         ObjectScope::Around => {
-            let end = if lb.end < text.len() && text.as_bytes()[lb.end] == b'\n' {
+            let end = if lb.end < text.len() && text.as_bytes().get(lb.end) == Some(&b'\n') {
                 lb.end + 1
             } else {
                 lb.end
@@ -446,7 +443,7 @@ fn segment_around_delim(
     scope: ObjectScope,
     trim_ws: bool,
 ) -> Option<Span> {
-    let line = &text[lb.start..lb.end];
+    let line = text.get(lb.start..lb.end)?;
     let rel_cur = cur.saturating_sub(lb.start);
     let d_len = delim.len_utf8();
 

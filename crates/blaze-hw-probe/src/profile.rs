@@ -141,21 +141,22 @@ impl HardwareProfile {
         } else {
             MAX_MEM_LEVELS
         };
-        if idx >= limit {
-            return Err(ProfileFullError { max_levels: limit });
-        }
-        self.levels[idx] = Some(level);
+        let slot = self.levels.get_mut(idx).filter(|_| idx < limit)
+            .ok_or(ProfileFullError { max_levels: limit })?;
+        *slot = Some(level);
         self.level_count += 1;
         Ok(())
     }
 
     /// Attaches a dedicated per-core GPU [`NeuralAccelerator`] capability to this profile.
     ///
-    /// Panics if all slots hold memory levels. Use [`Self::try_set_neural_accelerator`]
-    /// when the number of levels is unknown.
+    /// Leaves a full profile unchanged. Use [`Self::try_set_neural_accelerator`]
+    /// to detect a full profile.
     #[inline]
     pub fn set_neural_accelerator(&mut self, na: NeuralAccelerator) {
-        self.try_set_neural_accelerator(na).expect("no free slot for neural accelerator");
+        if let Err(ProfileFullError { .. }) = self.try_set_neural_accelerator(na) {
+            return;
+        }
     }
 
     /// Reserve the metadata slot without evicting a measured memory level.
@@ -175,7 +176,7 @@ impl HardwareProfile {
         Ok(())
     }
 
-    /// Builder helper returning `self` with `na` attached.
+    /// Returns `self` with `na` attached if there is room.
     #[inline]
     pub fn with_neural_accelerator(mut self, na: NeuralAccelerator) -> Self {
         self.set_neural_accelerator(na);
@@ -204,9 +205,8 @@ impl HardwareProfile {
 
     /// Iterates over populated memory levels in hierarchy order.
     pub fn iter_levels(&self) -> impl Iterator<Item = &MemLevel> {
-        let count = usize::from(self.level_count).min(MAX_MEM_LEVELS);
-        self.levels[..count]
-            .iter()
+        self.levels.iter()
+            .take(usize::from(self.level_count))
             .filter_map(Option::as_ref)
             .filter(|lvl| lvl.kind != MemKind::NeuralAccelerator)
     }

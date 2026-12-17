@@ -731,10 +731,8 @@ pub const BASEPOINT_BYTES: [u8; ELEMENT_LEN] = [
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
 
-const BASEPOINT_POINT: Point = match Point::decode_canonical(&BASEPOINT_BYTES) {
-    Ok(point) => point,
-    Err(_) => panic!("RFC 8032 Edwards25519 basepoint must decode"),
-};
+const BASEPOINT_POINT: Point = GroupElement::BASEPOINT.to_point();
+const _: () = assert!(Point::decode_canonical(&BASEPOINT_BYTES).is_ok());
 
 /// Compile-time 4-bit fixed-window table `[0*B, 1*B, ..., 15*B]` for constant-time basepoint mul.
 const BASE_RADIX16: [Cached; 16] = BASEPOINT_POINT.radix16_table();
@@ -763,7 +761,16 @@ impl Point {
         if !ct_bytes_eq(&y.to_bytes(), &low_bytes) {
             return Err(FrostError::InvalidPointEncoding);
         }
-        let x_odd = (bytes[31] >> 7) == 1;
+        let (point, valid) = Self::recover_point(y, (bytes[31] >> 7) == 1);
+        if !valid {
+            return Err(FrostError::InvalidPointEncoding);
+        }
+        Ok(point)
+    }
+
+    // RFC 8032 x recovery. Only a validated GroupElement can use the candidate
+    // directly. Decoding external bytes also requires a square root and no -0.
+    const fn recover_point(y: Fe, x_odd: bool) -> (Point, bool) {
         let yy = y.square();
         let u = yy.sub(&Fe::ONE);
         let v = D.mul(&yy).add(&Fe::ONE);
@@ -771,20 +778,16 @@ impl Point {
         let v7 = v3.square().mul(&v);
         let mut x = u.mul(&v3).mul(&u.mul(&v7).pow_p58());
         let vxx = v.mul(&x.square());
-        if vxx.equals(&u) {
-            // x is a square root of u / v.
-        } else if vxx.equals(&u.neg()) {
+        let square = vxx.equals(&u);
+        let rotated = !square && vxx.equals(&u.neg());
+        if rotated {
             x = x.mul(&SQRT_M1);
-        } else {
-            return Err(FrostError::InvalidPointEncoding);
         }
-        if x.is_zero() && x_odd {
-            return Err(FrostError::InvalidPointEncoding);
-        }
+        let valid = (square || rotated) && !(x.is_zero() && x_odd);
         if x.is_negative() != x_odd {
             x = x.neg();
         }
-        Ok(Point { x, y, z: Fe::ONE, t: x.mul(&y) })
+        (Point { x, y, z: Fe::ONE, t: x.mul(&y) }, valid)
     }
 
     /// Encodes this point to its canonical 32-byte RFC 8032 representation (branchless sign bit).
@@ -1047,10 +1050,7 @@ impl GroupElement {
     /// Decompresses this validated element into extended coordinates.
     #[must_use]
     pub const fn to_point(&self) -> Point {
-        match Point::decode_canonical(&self.0) {
-            Ok(point) => point,
-            Err(_) => unreachable!(),
-        }
+        Point::recover_point(Fe::from_bytes(&self.0), (self.0[31] >> 7) == 1).0
     }
 }
 
@@ -1073,11 +1073,12 @@ pub fn lagrange_coefficient(
     }
     // Check uniqueness and membership.
     let mut found = false;
-    for (idx, &id_a) in participants.iter().enumerate() {
+    let mut remaining = participants.iter();
+    while let Some(&id_a) = remaining.next() {
         if id_a == participant {
             found = true;
         }
-        for &id_b in &participants[idx + 1..] {
+        for &id_b in remaining.as_slice() {
             if id_a == id_b {
                 return Err(FrostError::DuplicateParticipant(id_a));
             }

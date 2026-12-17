@@ -16,13 +16,16 @@ use crate::{BuildInputs, GeneratedFile, SiteGenError};
 
 /// Format the first `hex_len` lowercase hex characters of a SHA-256 digest.
 pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = blaze_sha256::digest(bytes);
-    let pairs = (hex_len / 2).min(digest.len());
-    let mut out = OwnString::with_capacity_in(pairs * 2, alloc);
-    for &b in &digest[..pairs] {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    let len = hex_len.min(64);
+    let mut out = OwnString::with_capacity_in(len, alloc);
+    for &b in digest.iter().take(len.div_ceil(2)) {
+        for digit in [b >> 4, b & 0x0f] {
+            if out.len() == len {
+                break;
+            }
+            out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }));
+        }
     }
     out
 }
@@ -254,7 +257,7 @@ fn append_search_entries<'a>(
     }
     *count += 1;
     out.push_str("{\"u\":");
-    let mut full_url = OwnString::with_capacity_in(base.len() + url.len(), alloc);
+    let mut full_url = OwnString::with_capacity_in(base.len().saturating_add(url.len()), alloc);
     full_url.push_str(base);
     full_url.push_str(url);
     push_json_str(out, crate::href::safe_href(full_url.as_str()));
@@ -262,8 +265,9 @@ fn append_search_entries<'a>(
     push_json_str(out, title);
     out.push_str(",\"h\":\"\",\"x\":");
     let body = html
-        .find("<main")
-        .and_then(|start| html[start..].find('>').map(|gt| &html[start + gt + 1..]))
+        .split_once("<main")
+        .and_then(|(_, main)| main.split_once('>'))
+        .map(|(_, body)| body)
         .unwrap_or(html);
     let mut snippet = OwnString::with_capacity_in(512, alloc);
     strip_html_snippet(body, 600, &mut snippet);

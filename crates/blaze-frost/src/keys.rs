@@ -123,14 +123,8 @@ impl VerifiableSecretSharingCommitment {
                 actual: slice.len(),
             });
         }
-        if slice.len() > MAX_PARTICIPANTS {
-            return Err(FrostError::TooManyParticipants {
-                max: MAX_PARTICIPANTS,
-                actual: slice.len(),
-            });
-        }
         let mut commitments = [GroupElement::BASEPOINT; MAX_PARTICIPANTS];
-        commitments[..slice.len()].copy_from_slice(slice);
+        participant_slots(&mut commitments, slice.len())?.copy_from_slice(slice);
         Ok(Self { commitments, len: slice.len() })
     }
 
@@ -161,14 +155,9 @@ impl VerifiableSecretSharingCommitment {
     /// Evaluates `sum_{k=0}^{t-1} [id^k] C_k` using Horner's method on Edwards points.
     #[must_use]
     pub fn evaluate_at(&self, id: ParticipantId) -> Point {
-        let slice = self.as_slice();
-        let mut acc = slice[slice.len() - 1].to_point();
-        let mut k = slice.len() - 1;
-        while k > 0 {
-            k -= 1;
-            acc = acc.mul_u16(id.get()).add(&slice[k].to_point());
-        }
-        acc
+        self.as_slice().iter().rev().map(GroupElement::to_point)
+            .reduce(|acc, point| acc.mul_u16(id.get()).add(&point))
+            .unwrap_or(Point::IDENTITY)
     }
 
     /// Feldman VSS verification: returns `true` iff `[share]G == sum_{k=0}^{t-1} [id^k] C_k`.
@@ -307,12 +296,12 @@ impl PublicKeyPackage {
                 max_signers: blaze_int::Cast::<usize, u16>::saturate(shares.len()),
             });
         }
-        if shares.len() > MAX_PARTICIPANTS {
-            return Err(FrostError::TooManyParticipants {
-                max: MAX_PARTICIPANTS,
-                actual: shares.len(),
-            });
-        }
+        let placeholder = VerifyingShareEntry {
+            identifier: ParticipantId::from_non_zero(NonZeroU16::MIN),
+            verifying_share: VerifyingShare::from_element(GroupElement::BASEPOINT),
+        };
+        let mut buf = [placeholder; MAX_PARTICIPANTS];
+        let entries = participant_slots(&mut buf, shares.len())?;
         if shares.len() < usize::from(min_signers) {
             return Err(FrostError::InsufficientSigners {
                 required: min_signers,
@@ -320,16 +309,11 @@ impl PublicKeyPackage {
             });
         }
 
-        let placeholder = VerifyingShareEntry {
-            identifier: ParticipantId::from_non_zero(NonZeroU16::MIN),
-            verifying_share: VerifyingShare::from_element(GroupElement::BASEPOINT),
-        };
-        let mut buf = [placeholder; MAX_PARTICIPANTS];
-        buf[..shares.len()].copy_from_slice(shares);
-        buf[..shares.len()].sort_unstable_by_key(|entry| entry.identifier);
-        for pair in buf[..shares.len()].windows(2) {
-            if pair[0].identifier == pair[1].identifier {
-                return Err(FrostError::DuplicateParticipant(pair[0].identifier));
+        entries.copy_from_slice(shares);
+        entries.sort_unstable_by_key(|entry| entry.identifier);
+        for (a, b) in entries.iter().zip(entries.iter().skip(1)) {
+            if a.identifier == b.identifier {
+                return Err(FrostError::DuplicateParticipant(a.identifier));
             }
         }
         Ok(Self { group_public_key, verifying_shares: buf, len: shares.len(), min_signers })
@@ -360,8 +344,19 @@ impl PublicKeyPackage {
         slice
             .binary_search_by_key(&id, |entry| entry.identifier)
             .ok()
-            .map(|idx| slice[idx].verifying_share)
+            .and_then(|idx| slice.get(idx))
+            .map(|entry| entry.verifying_share)
     }
+}
+
+pub(crate) fn participant_slots<T>(
+    slots: &mut [T; MAX_PARTICIPANTS],
+    count: usize,
+) -> Result<&mut [T], FrostError> {
+    slots.get_mut(..count).ok_or(FrostError::TooManyParticipants {
+        max: MAX_PARTICIPANTS,
+        actual: count,
+    })
 }
 
 /// Validates threshold parameters (`MIN_THRESHOLD <= min_signers <= max_signers <= MAX_PARTICIPANTS`).

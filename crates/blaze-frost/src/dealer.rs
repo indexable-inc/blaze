@@ -2,13 +2,11 @@
 //!
 //! For zero-single-owner distributed key generation, use [`crate::dkg`].
 
-use blaze_int::Cast;
-
 use crate::group::{GroupElement, Scalar, SecretScalar};
 use crate::hash::derive_nonzero_scalar;
 use crate::keys::{
     KeyPackage, PublicKeyPackage, SecretPolynomial, SigningShare, VerifiableSecretSharingCommitment,
-    VerifyingShareEntry, eval_polynomial, validate_threshold_params,
+    VerifyingShareEntry, eval_polynomial, participant_slots, validate_threshold_params,
 };
 use crate::{FrostError, MAX_PARTICIPANTS, ParticipantId};
 
@@ -37,13 +35,13 @@ impl DealerKeygenOutput {
     /// Returns the key package at index `idx` (`0..self.len()`).
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<&KeyPackage> {
-        if idx < self.len { self.key_packages[idx].as_ref() } else { None }
+        self.key_packages.get(idx)?.as_ref()
     }
 
     /// Looks up the key package belonging to `id`.
     #[must_use]
     pub fn for_participant(&self, id: ParticipantId) -> Option<&KeyPackage> {
-        self.get(usize::from(id.get() - 1))
+        self.get(usize::from(id.get().checked_sub(1)?))
     }
 
     /// Public verification package shared with all participants and the coordinator.
@@ -93,19 +91,21 @@ pub fn trusted_dealer_split(
     let n = usize::from(max_signers);
 
     let mut polynomial = SecretPolynomial([Scalar::ZERO; MAX_PARTICIPANTS]);
-    let coeffs = &mut polynomial.0[..t];
-    coeffs[0] = *secret;
-    for (k, slot) in coeffs[1..].iter_mut().enumerate() {
-        let idx = Cast::<usize, u32>::narrow_or_stop(k + 1);
+    let coeffs = participant_slots(&mut polynomial.0, t)?;
+    let (constant, higher) = coeffs.split_first_mut()
+        .ok_or(FrostError::InvalidParameters { min_signers, max_signers })?;
+    *constant = *secret;
+    for (idx, slot) in (1..u32::from(min_signers)).zip(higher) {
         *slot = derive_nonzero_scalar(b"dealer-poly", seed, Some(secret), 0, idx);
     }
 
     let mut commit_elems = [GroupElement::BASEPOINT; MAX_PARTICIPANTS];
-    for (dst, coeff) in commit_elems[..t].iter_mut().zip(coeffs.iter()) {
+    let commit_elems = participant_slots(&mut commit_elems, t)?;
+    for (dst, coeff) in commit_elems.iter_mut().zip(coeffs.iter()) {
         *dst = GroupElement::mul_base(coeff)?;
     }
 
-    let commitment = VerifiableSecretSharingCommitment::new(&commit_elems[..t])?;
+    let commitment = VerifiableSecretSharingCommitment::new(commit_elems)?;
     let group_public_key = commitment.group_public_key();
 
     let mut key_packages: [Option<KeyPackage>; MAX_PARTICIPANTS] = [const { None }; MAX_PARTICIPANTS];
@@ -115,8 +115,8 @@ pub fn trusted_dealer_split(
         verifying_share: crate::keys::VerifyingShare::from_element(GroupElement::BASEPOINT),
     }; MAX_PARTICIPANTS];
 
-    for idx in 0..n {
-        let raw_id = Cast::<usize, u16>::narrow_or_stop(idx + 1);
+    let entries = participant_slots(&mut verifying_entries, n)?;
+    for ((entry, package), raw_id) in entries.iter_mut().zip(&mut key_packages).zip(1..=max_signers) {
         let id = ParticipantId::new(raw_id)?;
         let share_scalar = eval_polynomial(coeffs, id);
         if !commitment.verify_share(id, share_scalar.as_scalar()) {
@@ -124,13 +124,13 @@ pub fn trusted_dealer_split(
         }
         let signing_share = SigningShare::from_scalar(*share_scalar.as_scalar())?;
         let key_pkg = KeyPackage::new(id, signing_share, group_public_key, min_signers, max_signers)?;
-        verifying_entries[idx] =
+        *entry =
             VerifyingShareEntry { identifier: id, verifying_share: key_pkg.verifying_share() };
-        key_packages[idx] = Some(key_pkg);
+        *package = Some(key_pkg);
     }
 
     let public_key_package =
-        PublicKeyPackage::new(group_public_key, &verifying_entries[..n], min_signers)?;
+        PublicKeyPackage::new(group_public_key, entries, min_signers)?;
 
     Ok(DealerKeygenOutput { key_packages, len: n, public_key_package, commitment })
 }

@@ -34,6 +34,7 @@ use core::fmt;
 
 use blaze_own::{AllocFailure, Vec};
 
+use crate::error::overflow;
 use crate::plant::{self, Plant};
 
 /// Why bytes did not decode.
@@ -90,7 +91,8 @@ fn uleb128(value: u64, buf: &mut [u8; 10]) -> usize {
 pub fn write_uleb128<A: core::alloc::Allocator>(value: u64, out: &mut Vec<u8, A>) -> Result<(), AllocFailure> {
     let mut buf = [0u8; 10];
     let n = uleb128(value, &mut buf);
-    out.try_extend_from_slice(&buf[..n])
+    let encoded = buf.get(..n).ok_or_else(|| overflow("blaze_kit::codec LEB128 buffer", 0, n))?;
+    out.try_extend_from_slice(encoded)
 }
 
 /// The LEB128 value at `*at` in `bytes`, moving `*at` past it; `index` names the value in an
@@ -110,16 +112,18 @@ pub fn delta_encode<A: core::alloc::Allocator>(values: &[i64], out: &mut Vec<u8,
     let mut size = 0usize;
     let mut last = 0i64;
     for &value in values {
-        size += blaze_leb128::len_u64(zigzag(value.wrapping_sub(last)));
+        let width = blaze_leb128::len_u64(zigzag(value.wrapping_sub(last)));
+        size = size.checked_add(width).ok_or_else(|| overflow("blaze_kit::codec delta", size, width))?;
         last = value;
     }
     out.try_reserve(size)?;
-    let mut buf = [0u8; 10];
+    let start = out.len();
     let mut last = 0i64;
     for &value in values {
-        let n = uleb128(zigzag(value.wrapping_sub(last)), &mut buf);
-        // Room was reserved above: this does not allocate.
-        out.extend_from_slice(&buf[..n]);
+        if let Err(failure) = write_uleb128(zigzag(value.wrapping_sub(last)), out) {
+            out.truncate(start);
+            return Err(CodecError::Alloc(failure));
+        }
         last = value;
     }
     Ok(())

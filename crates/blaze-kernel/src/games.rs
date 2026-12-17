@@ -507,8 +507,9 @@ impl BorrowGame {
                         base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
                     }
                 }
-                let mut pos = points.partition_point(|&pt| pt < start);
-                while let Some(&pt) = points.get(pos) {
+                let pos = points.partition_point(|&pt| pt < start);
+                let mut remaining = points.get(pos..).ok_or(GameError::SafetyNotDerivable)?;
+                while let Some(&pt) = remaining.first() {
                     if pt >= end {
                         break;
                     }
@@ -525,7 +526,8 @@ impl BorrowGame {
                     let f = Fact::new2(NOT_KILLED, loan, pt);
                     let _ = engine.add_base_fact(f)?;
                     base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
-                    pos += points[pos..].partition_point(|&other| other == pt);
+                    let run = remaining.partition_point(|&other| other == pt);
+                    remaining = remaining.get(run..).ok_or(GameError::SafetyNotDerivable)?;
                 }
             }
         }
@@ -577,10 +579,10 @@ impl BorrowGame {
         });
         let _ = qtt.ops.push(QttCheckOp::EraseGhost { binding: 0 });
 
-        for (i, &slot) in prog.boundary_slots.iter().enumerate() {
+        for &slot in prog.boundary_slots {
             let lo = stride;
-            let hi = stride + 64;
-            stride += 64;
+            let hi = stride.checked_add(64).ok_or(ArithError::ArithmeticOverflow)?;
+            stride = hi;
             solver.alloc_resource(
                 slot.res,
                 slot.mode,
@@ -591,7 +593,7 @@ impl BorrowGame {
                 hi,
             )?;
             boundary.slots.push(slot).map_err(|_| ResourceError::CapacityExceeded)?;
-            let bid = u16::try_from(i + 1).map_err(|_| ResourceError::CapacityExceeded)?;
+            let bid = u16::try_from(boundary.slots.len()).map_err(|_| ResourceError::CapacityExceeded)?;
             let _ = qtt.bindings.push(QttBindingDecl {
                 id: bid,
                 qty: slot.qty,
@@ -877,8 +879,11 @@ impl RegionGame {
         // propagates the earliest end, independent of fact insertion order.
         for fact in engine.facts() {
             if fact.rel == region_rel::REGION_STRICTLY_OUTLIVES {
-                let outer = ScopeId(fact.args[0]);
-                let inner = ScopeId(fact.args[1]);
+                let &[outer_id, inner_id] = fact.args_slice() else {
+                    return Err(GameError::RegionEscapeViolation);
+                };
+                let outer = ScopeId(outer_id);
+                let inner = ScopeId(inner_id);
                 if outer == inner {
                     return Err(GameError::RegionEscapeViolation);
                 }
@@ -920,7 +925,7 @@ impl RegionGame {
         });
         let _ = qtt.ops.push(QttCheckOp::EraseGhost { binding: 0 });
 
-        for (i, &slot) in prog.boundary_slots.iter().enumerate() {
+        for &slot in prog.boundary_slots {
             if !engine.contains_fact(&Fact::new1(REGION_DECL, slot.scope.0))
                 || closed.contains(&slot.scope)
                 || ends.contains_key(&slot.scope)
@@ -928,8 +933,8 @@ impl RegionGame {
                 return Err(GameError::RegionEscapeViolation);
             }
             let lo = stride;
-            let hi = stride + 64;
-            stride += 64;
+            let hi = stride.checked_add(64).ok_or(ArithError::ArithmeticOverflow)?;
+            stride = hi;
             solver.alloc_resource(
                 slot.res,
                 slot.mode,
@@ -940,7 +945,7 @@ impl RegionGame {
                 hi,
             )?;
             boundary.slots.push(slot).map_err(|_| ResourceError::CapacityExceeded)?;
-            let bid = u16::try_from(i + 1).map_err(|_| ResourceError::CapacityExceeded)?;
+            let bid = u16::try_from(boundary.slots.len()).map_err(|_| ResourceError::CapacityExceeded)?;
             let _ = qtt.bindings.push(QttBindingDecl {
                 id: bid,
                 qty: slot.qty,
@@ -966,10 +971,10 @@ impl RegionGame {
                 while prog.boundary_slots.iter().any(|slot| {
                     slot.res == ResourceId(next_local) || slot.disjoint_group == DisjointClass(next_local)
                 }) {
-                    next_local += 1;
+                    next_local = next_local.checked_add(1).ok_or(ResourceError::CapacityExceeded)?;
                 }
                 let raw_id = next_local;
-                next_local += 1;
+                next_local = next_local.checked_add(1).ok_or(ResourceError::CapacityExceeded)?;
                 let res = ResourceId(raw_id);
                 let lo = stride;
                 let hi = stride.checked_add(32).ok_or(ArithError::ArithmeticOverflow)?;
@@ -1202,7 +1207,7 @@ impl SepLogicGame {
             stride = end.checked_add(64).ok_or(ArithError::ArithmeticOverflow)?;
         }
 
-        for (i, &slot) in prog.boundary_slots.iter().enumerate() {
+        for &slot in prog.boundary_slots {
             let already_split_child = prog
                 .frame_split
                 .is_some_and(|s| s.left == slot.res || s.right == slot.res);
@@ -1221,7 +1226,7 @@ impl SepLogicGame {
                 )?;
             }
             boundary.slots.push(slot).map_err(|_| ResourceError::CapacityExceeded)?;
-            let bid = u16::try_from(i + 1).map_err(|_| ResourceError::CapacityExceeded)?;
+            let bid = u16::try_from(boundary.slots.len()).map_err(|_| ResourceError::CapacityExceeded)?;
             let _ = qtt.bindings.push(QttBindingDecl {
                 id: bid,
                 qty: slot.qty,

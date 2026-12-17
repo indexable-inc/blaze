@@ -180,12 +180,16 @@ fn diff_services<'a>(
     let after = sorted_rows(next)?;
     for &svc in next.iter().filter(|svc| svc.auto_start) {
         let old = before.as_slice();
-        match old.binary_search_by_key(&svc.name, |s| s.name) {
-            Ok(i) if old[i] == svc => {}
-            Ok(i) if old[i].auto_start => {
+        let prior = match old.binary_search_by_key(&svc.name, |s| s.name) {
+            Ok(i) => old.get(i),
+            Err(_) => None,
+        };
+        match prior {
+            Some(previous) if *previous == svc => {}
+            Some(previous) if previous.auto_start => {
                 out.append(ServiceChange::Reload { name: svc.name, exec_path: svc.exec_path })?;
             }
-            Ok(_) | Err(_) => {
+            Some(_) | None => {
                 out.append(ServiceChange::Start { name: svc.name, exec_path: svc.exec_path })?;
             }
         }
@@ -193,7 +197,7 @@ fn diff_services<'a>(
     for &old in prev.iter().filter(|svc| svc.auto_start) {
         let new = after.as_slice();
         let kept = new.binary_search_by_key(&old.name, |s| s.name)
-            .is_ok_and(|i| new[i].auto_start);
+            .is_ok_and(|i| new.get(i).is_some_and(|svc| svc.auto_start));
         if !kept {
             out.append(ServiceChange::Stop { name: old.name })?;
         }
@@ -208,7 +212,7 @@ fn layer_packages<'a>(
     let mut packages = ArenaGuard::try_from_slice(rows)?;
     packages.as_mut_slice().sort_unstable_by_key(|pkg| (pkg.name, pkg.target));
     if packages.as_slice().windows(2).any(|pair| {
-        pair[0].name == pair[1].name && pair[0].target == pair[1].target
+        matches!(pair, [a, b] if a.name == b.name && a.target == b.target)
     }) {
         return Err(EnvError::InvalidLedger { what: "duplicate package and target in one layer" });
     }
@@ -266,9 +270,10 @@ pub fn diff_system_specs<'a>(
         // the same name and target remain distinct and fail validation.
         let system_len = packages.len();
         for &pkg in home_packages.as_slice() {
-            let system = &packages.as_slice()[..system_len];
+            let system = packages.as_slice().get(..system_len)
+                .ok_or(EnvError::InvalidLedger { what: "missing system package rows" })?;
             let shared = system.binary_search_by_key(&(pkg.name, pkg.target), |p| (p.name, p.target))
-                .is_ok_and(|i| system[i] == pkg);
+                .is_ok_and(|i| system.get(i) == Some(&pkg));
             if !shared {
                 with alloc = arena.alloc() { packages.append(pkg) }?;
             }
@@ -603,12 +608,12 @@ pub fn decode_ledger<'a>(
     text: &str,
     arena: Arena<'a>,
 ) -> Result<GenerationLedger<'a>, EnvError> {
-    let marker = "\nledger_digest=";
-    let Some(split_idx) = text.rfind(marker) else {
+    let Some((prefix, tail)) = text.rsplit_once("\nledger_digest=") else {
         return Err(EnvError::InvalidLedger { what: "missing `ledger_digest=` seal" });
     };
-    let body = &text[..split_idx + 1];
-    let seal_raw = text[split_idx + marker.len()..].trim_end_matches(['\r', '\n']);
+    let body = text.get(..prefix.len() + 1)
+        .ok_or(EnvError::InvalidLedger { what: "missing `ledger_digest=` seal" })?;
+    let seal_raw = tail.trim_end_matches(['\r', '\n']);
     let expected = Digest32::decode_hex(seal_raw)
         .ok_or(EnvError::InvalidLedger { what: "invalid 64-hex `ledger_digest`" })?;
     let actual = ledger_seal(body);

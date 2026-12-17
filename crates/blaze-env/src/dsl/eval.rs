@@ -77,7 +77,7 @@ impl<'a> PureBlazeEval<'a> {
                 self.expect_kind(TokenKind::OpenBrace, "expected `{` opening function body")?;
                 let outer = self.bindings.len();
                 evaluate(self)?;
-                self.bindings.rows.as_mut().expect("live bindings").truncate(outer);
+                self.bindings.rows.truncate(outer);
             } else {
                 self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
             }
@@ -159,13 +159,13 @@ impl<'a> PureBlazeEval<'a> {
             self.tick()?;
             if tok.kind == TokenKind::CloseBrace {
                 self.bump();
-                let Some(scope) = scopes.rows.as_mut().expect("live scopes").pop() else {
+                let Some(scope) = scopes.rows.pop() else {
                     if !initialized {
                         return Err(EnvError::PureEvalSyntax { line: tok.line, what: "missing builder constructor" });
                     }
                     return Ok(());
                 };
-                self.bindings.rows.as_mut().expect("live bindings").truncate(scope.bindings);
+                self.bindings.rows.truncate(scope.bindings);
                 builder = scope.builder;
                 if scope.skip_else && self.peek().is_some_and(|t| t.text == "else") {
                     self.bump();
