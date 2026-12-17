@@ -80,7 +80,7 @@ use crate::front2::index::Index;
 use crate::front2::receiver::Pointers;
 use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError, HeadRef};
 use crate::front2::heads::{HeadError, HeadFrame, SeedFailed, Seeded, Store, Want};
-use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
+use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of, member_kind};
 use crate::front2::project::head_digest::{digest_of_heads, want_heads};
 use crate::front2::keys::Origin;
 use crate::front2::project::head_digest::opaque_origin;
@@ -1637,65 +1637,30 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(
                 },
             );
         }
-        Want::Impl(_) => {
+        Want::Impl(_) | Want::Head(_) | Want::Members(_) => {
+            let is_impl = matches!(cell, Want::Impl(_));
+            let signatures = matches!(cell, Want::Members(_));
             names.each_member_matching(
                 cell.key(),
-                &mut |kind, name| match (kind, name) {
-                    (ItemKind::Const, Some(_)) => MemberWant::WithText,
-                    (ItemKind::Function, Some(_)) => MemberWant::NameOnly,
-                    _ => MemberWant::Skip,
+                &mut |kind, name| {
+                    if name.is_none() {
+                        return MemberWant::Skip;
+                    }
+                    match member_kind(kind) {
+                        Some(MemberKind::Const) if is_impl || signatures => MemberWant::WithText,
+                        Some(MemberKind::Fn) if signatures => MemberWant::WithText,
+                        Some(MemberKind::Type) if is_impl => MemberWant::Skip,
+                        Some(MemberKind::Fn | MemberKind::Const | MemberKind::Type) => MemberWant::NameOnly,
+                        Some(MemberKind::Ctor | MemberKind::Anon) | None => MemberWant::Skip,
+                    }
                 },
                 &mut |m| {
-                    let kind = match m.kind {
-                        ItemKind::Function => MemberKind::Fn,
-                        ItemKind::Const => MemberKind::Const,
-                        _ => return,
-                    };
-                    let Some(name) = m.name else { return };
+                    let (Some(kind), Some(name)) = (member_kind(m.kind), m.name) else { return };
                     out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
                 },
             );
         }
-        Want::Head(lib) => {
-            names.each_member_matching(
-                lib,
-                &mut |kind, name| match (kind, name) {
-                    (ItemKind::Function | ItemKind::Const | ItemKind::TypeAlias, Some(_)) => MemberWant::NameOnly,
-                    _ => MemberWant::Skip,
-                },
-                &mut |m| {
-                    let kind = match m.kind {
-                        ItemKind::Function => MemberKind::Fn,
-                        ItemKind::Const => MemberKind::Const,
-                        ItemKind::TypeAlias => MemberKind::Type,
-                        _ => return,
-                    };
-                    let Some(name) = m.name else { return };
-                    out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
-                },
-            );
-        }
-        Want::Members(_) => {
-            names.each_member_matching(
-                cell.key(),
-                &mut |kind, name| match (kind, name) {
-                    (ItemKind::Function | ItemKind::Const, Some(_)) => MemberWant::WithText,
-                    (ItemKind::TypeAlias, Some(_)) => MemberWant::NameOnly,
-                    _ => MemberWant::Skip,
-                },
-                &mut |m| {
-                    let kind = match m.kind {
-                        ItemKind::Function => MemberKind::Fn,
-                        ItemKind::Const => MemberKind::Const,
-                        ItemKind::TypeAlias => MemberKind::Type,
-                        _ => return,
-                    };
-                    let Some(name) = m.name else { return };
-                    out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
-                },
-            );
-        }
-        Want::Adt(_) | Want::Fn(_) => unreachable!("only a trait or impl has a member list"),
+        Want::Adt(_) | Want::Fn(_) => {}
     }
     out
 }
@@ -1973,8 +1938,7 @@ fn file_named_items<'n>(
     // PortableTys deduplicates against the receiving store. Only its own new
     // nodes require filing, independent of the first worker's type numbering.
     use blaze_typeck::PNode;
-    for i in from..view.len() {
-        let node = view.get(blaze_typeck::PTy(u32::try_from(i).expect("portable type index"))).expect("node in snapshot");
+    for node in view.nodes().skip(from) {
         let k = match *node {
             PNode::Adt(k, _)
             | PNode::FnDef(k, _)
@@ -2205,7 +2169,8 @@ pub fn import<'n, 'a>(
     for e in frozen.heads() {
         let text = match e.at {
             HeadAt::Fn(_) => text_of(e.at),
-            _ => None,
+            HeadAt::Adt(_) | HeadAt::Ctor(_) | HeadAt::Trait(_) | HeadAt::Impl(_)
+            | HeadAt::Alias(_) | HeadAt::TraitAlias(_) | HeadAt::Opaque(_) => None,
         };
         let head = head_record::decode(e.record, text, tys, alloc).map_err(|error| FreezeError::failed(FreezeFailure::Record { want, at: e.at, error }))?;
         with alloc = out { heads.push((e.at, head)); }

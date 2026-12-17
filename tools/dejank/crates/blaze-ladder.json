@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ladder",
-  "status": "clean",
-  "wave": 4,
+  "status": "dirty",
+  "wave": 5,
   "last_pr": 4000,
   "fixed": [
     {
@@ -137,22 +137,11 @@
   ],
   "open": [
     {
-      "severity": "P2",
-      "summary": "Remove deprecated NamesSource::traits_exported method and update stub test impls (ModuleOnlySource, CfgOnlySource, DecodeLangSource) once blaze-bootstrap finishes migrating to traits_exported_for",
+      "severity": "P1",
+      "summary": "Safe hosted runs accept an arbitrary NonNull<c_void> with no proof that the host table and its backing state remain live. Migrate the hosted caller and run APIs together to a borrowed host capability.",
       "files": [
-        "crates/blaze-ladder/src/front2/source.rs",
-        "crates/blaze-ladder/src/front2/item_shown.rs",
-        "crates/blaze-ladder/src/front2/types.rs",
-        "crates/blaze-ladder/src/front2/tables/task.rs"
-      ],
-      "blocked_by": "H33"
-    },
-    {
-      "severity": "P2",
-      "summary": "Tighten pre-existing unsafe API boundaries identified during H130 unsafe audit: make tls_index::create_key unsafe (or take typed placement proof) instead of raw u64 addresses, and tie front2/locals.rs arena slice lifetimes to the arena borrow",
-      "files": [
-        "crates/blaze-ladder/src/tls_index.rs",
-        "crates/blaze-ladder/src/front2/locals.rs"
+        "crates/blaze-ladder/src/run.rs",
+        "crates/blaze-ladder/tests/ladder_rungs/hosted.rs"
       ],
       "blocked_by": null
     }
@@ -162,13 +151,15 @@
     "split_candidates": [
       "crates/blaze-ladder/src/toolchain_image.rs (self-contained #![blaze::sans_io] #![forbid(unsafe_code)] BZTI01 pre-compiled toolchain image codec candidate for a dedicated blaze-toolchain-image sub-crate)"
     ],
-    "notes": "Wave-4 cross-crate follow-ups (#3967 H82, #4000 H130) are closed with zero P0/P1 items remaining. toolchain_image.rs is a clean standalone BZTI01 sans-IO codec candidate for future sub-crate extraction."
+    "notes": "H169 closes the two remaining P2 follow-ups in their existing modules. The BZTI01 codec remains a candidate for extraction. The H169 PR number is pending."
   },
   "conclusions": [
     "body_ids::record_key and code_records::code_key share KEY_DOMAIN v4 hash_builder_with_producer (#3874).",
     "Union DropNodeClass, StaticSubstEnv UnsafeCell detection, inline_for v2 key, and effects_driver fail-closed behavior are verified (#3874).",
     "Wave-2 front2 (#3886), non-front2 (#3889), H56 (#3917), and H82 (#3967) soundness/LTO/comptime/repr/BrandedAlloc fixes landed.",
     "front2 calls caller-aware traits_exported_for, HeldBody::cut body_macro_path, explicit ModuleOrigin::AnonBlock, cfg-aware Wasm import attrs (#3928), and threads ScopedBy::with_owner with block-local macro preservation for anonymous constants and signature/member type macros (#4000).",
-    "export_lto_all::has_wide_abi_args shares blaze_emit::opt::abi::count_sig_arg_classes (i128/u128 = 2 GPRs), vtable slot indexing/placement uses canonical blaze_lir::VtableSlotOffset/VtableMethodOffset, and front2/consts::int_of validates ConstRecord::init_masks (#4000)."
+    "export_lto_all::has_wide_abi_args shares blaze_emit::opt::abi::count_sig_arg_classes (i128/u128 = 2 GPRs), vtable slot indexing/placement uses canonical blaze_lir::VtableSlotOffset/VtableMethodOffset, and front2/consts::int_of validates ConstRecord::init_masks (#4000).",
+    "H169 (P2, PR pending). Require caller-aware trait exports, protect TLS key creation and retain local-item borrows in the command frame. Removed NamesSource::traits_exported and the default lookup. All six implementations supply traits_exported_for. Made raw placement, trap arming, stub entry and TLS registration unsafe with explicit caller obligations. Replaced the local-item raw arena with frame-backed copies. Checked layout and row bounds, protected column teardown, and made member and effect classifications exhaustive at the audited dispatch sites.",
+    "H169 source audit found no external NamesSource implementations or calls to the removed method or tls_index::create_key. Local-item data can outlive scratch maps and is retained until the command frame is released. The four precise capture sites still exclude shorter borrows. Compilation and runtime tests were outside this lane."
   ]
 }

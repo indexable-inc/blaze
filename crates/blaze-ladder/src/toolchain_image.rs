@@ -306,7 +306,7 @@ impl<'id> ToolchainImageBuilder<'id> {
         let payload_offset_u32 = HEADER_LEN_U32
             .checked_add(dir_bytes_u32)
             .ok_or(ToolchainImageError::SizeOverflow { what: "payload offset" })?;
-        let pad_len_u32 = (8u32.wrapping_sub(payload_len_u32 % 8)) % 8;
+        let pad_len_u32 = (8 - payload_len_u32 % 8) % 8;
         let body_len_u32 = payload_offset_u32
             .checked_add(payload_len_u32)
             .and_then(|n| n.checked_add(pad_len_u32))
@@ -517,7 +517,7 @@ impl<'b> VerifiedToolchainImage<'b> {
         let payload_end = payload_offset_usize
             .checked_add(payload_len_usize)
             .ok_or(ToolchainImageError::SizeOverflow { what: "payload end" })?;
-        let pad_len = (8usize.wrapping_sub(payload_len_usize % 8)) % 8;
+        let pad_len = (8 - payload_len_usize % 8) % 8;
         let expected_body_len = payload_end
             .checked_add(pad_len)
             .ok_or(ToolchainImageError::SizeOverflow { what: "body length" })?;
@@ -563,9 +563,7 @@ impl<'b> VerifiedToolchainImage<'b> {
             }
             let key = ItemKey(read_u128(row, 8, "directory key")?);
             let pair = (kind, key);
-            if let Some(before) = prev
-                && before >= pair
-            {
+            if prev.is_some_and(|before| before >= pair) {
                 return Err(ToolchainImageError::UnsortedDirectory { index: idx });
             }
             prev = Some(pair);

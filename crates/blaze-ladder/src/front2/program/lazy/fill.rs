@@ -394,7 +394,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     fn push_specialized_row(&mut self, orig_i: usize, spec_key: ItemKey, function: &str) -> Result<usize, LazyRefusal> {
         let i = self.rows.len();
-        let idx = u32::try_from(i).map_err(|_| LazyRefusal::Table { function: function.into() })?;
+        let idx = self.rows.next_index(function)?;
         let missing = || LazyRefusal::Table { function: function.into() };
         let orig = self.rows.cols.get(orig_i).ok_or_else(missing)?;
         let row = FnRow {
@@ -606,7 +606,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let names = self.front.names;
             let ensured = if let Some(ref shared) = shared {
                 let cache = self.shared_import_cache.borrow();
-                let cache = cache.as_ref().expect("shared head lookup initialized the import cache");
+                let cache = cache.as_ref().ok_or_else(|| LazyRefusal::Head {
+                    item: self.refused_shown(item),
+                    why: format!("{asker} asked {want:?}: shared head lookup lost its import cache").into_boxed_str(),
+                })?;
                 let alloc = self.store.tys.alloc();
                 let mut failed = None;
                 let result = self.store.ensure_seeded(names, &mut self.front.keys, want, &mut |_| {}, &mut |store, keys, need| {
@@ -634,8 +637,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 self.store.ensure(names, &mut self.front.keys, want)
             };
             match ensured {
-                Err(error) if lens < MOST_ADT_LENS && error.need_const().is_some() => {
-                    let c = error.need_const().expect("matched a missing constant");
+                Err(e) => {
+                    let Some(c) = e.need_const().filter(|_| lens < MOST_ADT_LENS) else {
+                        let shown = crate::front2::item_shown::head_error_shown(names, &e);
+                        let mut why = blaze_own::String::new_in(self.alloc);
+                        let _ = core::fmt::write(&mut why, format_args!("{asker} (lazy/fill.rs) asked {want:?}: {shown}"));
+                        return Err(LazyRefusal::Head { item: self.refused_shown(item), why: why.as_str().into() });
+                    };
                     lens += 1;
                     let cacheable = self.store.maps.const_proofs.is_none()
                         && !self.store.maps.qpaths.borrow().is_leaf(c)
@@ -660,12 +668,6 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         let ty = self.store.maps.const_tys.get(&c).copied();
                         shared.put_const_bit(c, bits, ty);
                     }
-                }
-                Err(e) => {
-                    let shown = crate::front2::item_shown::head_error_shown(names, &e);
-                    let mut why = blaze_own::String::new_in(self.alloc);
-                    let _ = core::fmt::write(&mut why, format_args!("{asker} (lazy/fill.rs) asked {want:?}: {shown}"));
-                    return Err(LazyRefusal::Head { item: self.refused_shown(item), why: why.as_str().into() });
                 }
                 Ok(()) => {
                     if let Some(ref shared) = shared {
@@ -767,7 +769,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if facts.kind == FnKind::Ctor {
                 if self.store.ctors.contains_key(&key) {
                     let build = BuildAbi { abi: facts.abi, nounwind: facts.nounwind };
-                    return Ok(self.push(
+                    return self.push(
                         key,
                         facts.kind,
                         build,
@@ -778,7 +780,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         facts.symbol.as_str(),
                         facts.export.as_ref().map(|e| e.as_str()),
                         facts.intrinsic,
-                    ));
+                    );
                 }
             } else {
                 if !self.store.fns.contains_key(&key) {
@@ -788,7 +790,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 self.ensure_impl_trait_members(key)?;
                 if self.store.fns.contains_key(&key) {
                     let build = BuildAbi { abi: facts.abi, nounwind: facts.nounwind };
-                    return Ok(self.push(
+                    return self.push(
                         key,
                         facts.kind,
                         build,
@@ -799,7 +801,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         facts.symbol.as_str(),
                         facts.export.as_ref().map(|e| e.as_str()),
                         facts.intrinsic,
-                    ));
+                    );
                 }
             }
         }
@@ -833,7 +835,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     None,
                 );
             }
-            return Ok(self.push(key, FnKind::Ctor, ctor, false, blaze_lir::func::FnAttrs::default(), at, &path, "", None, None));
+            return self.push(key, FnKind::Ctor, ctor, false, blaze_lir::func::FnAttrs::default(), at, &path, "", None, None);
         }
         if !self.store.fns.contains_key(&key) {
             let (_, want) = self.located_target(key)?;
@@ -879,7 +881,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     Some(llvm.intrinsic),
                 );
             }
-            return Ok(self.push(key, llvm.kind, llvm.build, llvm.track_caller, symbols.fn_attrs, at, &path, llvm.symbol, symbols.export.as_deref(), Some(llvm.intrinsic)));
+            return self.push(key, llvm.kind, llvm.build, llvm.track_caller, symbols.fn_attrs, at, &path, llvm.symbol, symbols.export.as_deref(), Some(llvm.intrinsic));
         }
         let declared_name = crate::front2::panic_entry::local_name(&self.store, key).map_err(local).map_err(&refuse)?;
         let alloc = self.store.tys.alloc();
@@ -972,14 +974,31 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 intrinsic,
             );
         }
-        Ok(self.push(key, kind, build, symbols.track_caller, symbols.fn_attrs, at, &path, symbol, symbols.export.as_deref(), intrinsic))
+        self.push(key, kind, build, symbols.track_caller, symbols.fn_attrs, at, &path, symbol, symbols.export.as_deref(), intrinsic)
     }
 
-    fn push(&mut self, key: ItemKey, kind: FnKind, build: BuildAbi, track_caller: bool, fn_attrs: blaze_lir::func::FnAttrs, at: At, path: &str, symbol: &str, export: Option<&str>, intrinsic: Option<Intrinsic>) -> usize {
+    fn push(&mut self, key: ItemKey, kind: FnKind, build: BuildAbi, track_caller: bool, fn_attrs: blaze_lir::func::FnAttrs, at: At, path: &str, symbol: &str, export: Option<&str>, intrinsic: Option<Intrinsic>) -> Result<usize, LazyRefusal> {
         let i = self.rows.len();
-        let path = self.rows.put(path);
-        let symbol = self.rows.put(symbol);
-        let export = export.map(|e| self.rows.put(e));
+        let idx = self.rows.next_index(path)?;
+        // Check the entire row before appending any bytes. All boundaries are
+        // ends of whole strings and remain valid as later rows append text.
+        let too_long = || LazyRefusal::Head { item: path.into(), why: "function row text exceeds u32 offsets".into() };
+        let mut end = u32::try_from(self.rows.text.len()).map_err(|_| too_long())?;
+        let mut span = |s: &str| -> Result<Span, LazyRefusal> {
+            let at = end;
+            end = at.checked_add(u32::try_from(s.len()).map_err(|_| too_long())?).ok_or_else(too_long)?;
+            Ok(Span { at, end })
+        };
+        let path_span = span(path)?;
+        let symbol_span = span(symbol)?;
+        let export_span = export.map(span).transpose()?;
+        with alloc = self.rows.text.get().1 {
+            self.rows.text.push_str(path);
+            self.rows.text.push_str(symbol);
+            if let Some(name) = export {
+                self.rows.text.push_str(name);
+            }
+        }
         self.rows.cols.push(FnRow {
             key,
             kind,
@@ -987,15 +1006,15 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             flags: Rows::flags_of(build.nounwind, track_caller, false),
             fn_attrs,
             at,
-            path,
-            symbol,
-            export,
+            path: path_span,
+            symbol: symbol_span,
+            export: export_span,
             intrinsic,
             live: None,
         });
-        with alloc = self.rows.by_key.get().1 { self.rows.by_key.insert(key, i as u32); }
+        with alloc = self.rows.by_key.get().1 { self.rows.by_key.insert(key, idx); }
         self.counts.rows += 1;
-        i
+        Ok(i)
     }
 
     /// `placed` over this program's names source; an unanswered `extern_abi` is refused by

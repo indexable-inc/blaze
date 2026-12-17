@@ -1485,14 +1485,17 @@ fn coherence_wants<'s, 'n, S: NamesSource<'n>>(
             }
         }
     }
-    // An ADT's field length can itself name one of its associated constants.
-    // The declaration supplies its marks before those fields have types.
-    let nominal = if let (Shape::Adt(k), _) | (Shape::Dynamic(Some(k)), Ask::Inherent(_)) = (shape, ask) {
+    Ok(DisciplinePlan::GlobalRust([trait_.map(Want::Head), nominal_want(facts, keys, ask)]))
+}
+
+// An ADT's field length can itself name one of its associated constants.
+// The declaration supplies its marks before those fields have types.
+fn nominal_want<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, keys: &Keys, ask: Ask) -> Option<Want> {
+    if let Ask::Trait(_, Shape::Adt(k)) | Ask::Inherent(Shape::Adt(k) | Shape::Dynamic(Some(k))) = ask {
         facts.library(keys, k).map(Want::Head)
     } else {
         None
-    };
-    Ok(DisciplinePlan::GlobalRust([trait_.map(Want::Head), nominal]))
+    }
 }
 
 pub(super) fn prepare_coherence<'n, S: NamesSource<'n>, H: super::check::ImplHeads<'n>>(
@@ -1617,10 +1620,7 @@ fn trait_crates(home: Option<usize>, shape: Shape, local_type: Local, parameters
 /// [`Homes::local`] is the shape's alone ([`inherent_local`]).
 pub fn inherent_home<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'s>, shape: Shape) -> Result<Homes, HeadError> {
     let facts = BodyHeadFacts::new(store, names);
-    let nominal = match coherence_wants(names, facts, keys, Ask::Inherent(shape))? {
-        DisciplinePlan::GlobalRust([_, nominal]) => nominal,
-        DisciplinePlan::CanonicalTypeOwned(_) | DisciplinePlan::ScopedWitness => unreachable!("inherent question has no trait"),
-    };
+    let nominal = nominal_want(facts, keys, Ask::Inherent(shape));
     let marks = nominal.map(|w| adt_marks(facts, w, shape)).transpose()?;
     Ok(Homes { local: inherent_local(facts, keys, shape), ..inherent_crates(facts, keys, shape, marks) })
 }

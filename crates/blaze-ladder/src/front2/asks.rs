@@ -199,6 +199,8 @@ impl core::fmt::Write for Feed<'_> {
 /// and no map order, rule 25). An impl question at one shape is a cell of the trait's bucket
 /// (its detail non-zero), so it is late by design and never a gate's gap.
 pub fn need_of_question(q: tc::Question) -> Need {
+    use tc::Question;
+
     let fact = super::tables::cost::fact_of_kind(tc::question_kind(q));
     let mut h = blaze_ids::Hasher::new(QUESTION_DOMAIN);
     // `Feed` never fails and a derived `Debug` fails only when its writer does.
@@ -207,13 +209,20 @@ pub fn need_of_question(q: tc::Question) -> Need {
     }
     let subject = h.finish();
     let detail = match q {
-        tc::Question::ImplsOf(..) => {
+        Question::ImplsOf(..) => {
             let mut d = [0u8; 16];
             d.copy_from_slice(&subject.0[..16]);
             d[0] |= 1;
             Detail(d)
         }
-        _ => Detail::WHOLE,
+        Question::FnSig(_) | Question::Predicates(_) | Question::Adt(_) | Question::ImplHeader(_)
+        | Question::Inherent(..) | Question::AssocItem(..) | Question::TraitsInScope(_)
+        | Question::Path(..) | Question::Lang(_) | Question::LangPath(_) | Question::Const(_)
+        | Question::Opaque(_) | Question::Attrs(_) | Question::TraitDef(_) | Question::AssocParent(_)
+        | Question::ConstHolds(..) | Question::ConstParams(_) | Question::Closure(..)
+        | Question::Coroutine(..) | Question::AssocGenerics(..) | Question::TypeAlias(_)
+        | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
+        | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => Detail::WHOLE,
     };
     Need::new(fact, Subject(subject), detail)
 }

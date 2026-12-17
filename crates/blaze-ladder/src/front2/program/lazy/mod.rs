@@ -178,7 +178,7 @@ impl core::fmt::Display for LazyRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
     at: u32,
-    len: u32,
+    end: u32,
 }
 
 const ROW_NOUNWIND: u8 = 1 << 0;
@@ -265,14 +265,16 @@ impl<'n> Rows<'n> {
         self.cols.flags().get(i).map(|&f| (f & ROW_TRACK_CALLER) != 0)
     }
 
-    fn put(&mut self, s: &str) -> Span {
-        let at = self.text.len() as u32;
-        with alloc = self.text.get().1 { self.text.push_str(s); }
-        Span { at, len: s.len() as u32 }
+    fn next_index(&self, function: &str) -> Result<u32, LazyRefusal> {
+        // Both the row index and the count after insertion must fit.
+        match u32::try_from(self.len()) {
+            Ok(i) if i < u32::MAX => Ok(i),
+            Ok(_) | Err(_) => Err(LazyRefusal::Head { item: function.into(), why: "function row count exceeds u32".into() }),
+        }
     }
 
     fn str(&self, s: Span) -> &str {
-        &self.text[s.at as usize..(s.at + s.len) as usize]
+        &self.text[s.at as usize..s.end as usize]
     }
 }
 

@@ -378,7 +378,15 @@ impl Watch {
 
     /// Installs the handler (once per process) and puts this watch in the table for this
     /// thread.
-    pub fn arm(&self) -> Result<Armed<'_>, TrapError> {
+    ///
+    /// # Safety
+    /// Arm on the thread that constructed this watch. The code range must
+    /// be readable executable memory and may trap on this thread only under
+    /// the active `enter` that initialized this watch's jump buffer. Keep
+    /// the mapping and buffer live, and drop or disarm the guard before
+    /// moving or dropping the watch. Forgetting the guard would leave a
+    /// dangling pointer in the signal handler's table.
+    pub unsafe fn arm(&self) -> Result<Armed<'_>, TrapError> {
         if !cfg!(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))) {
             return Err(TrapError::NotThisSystem);
         }
@@ -402,7 +410,7 @@ impl Watch {
     /// handler on the run's own thread.
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
     fn catch(&self, regs: &Regs) -> Option<Caught> {
-        if !self.code.holds(regs.pc) || regs.pc % 4 != 0 {
+        if regs.pc < self.code.lo || self.code.hi.checked_sub(regs.pc)? < 4 || regs.pc % 4 != 0 {
             return None;
         }
         // SAFETY: `pc` is 4-aligned inside the placed code, which the launcher maps readable
@@ -761,7 +769,7 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
     // Another thread of some run's program: it cannot be returned to its runner.
     for index in 0..MOST_RUNS {
         let (lo, hi) = (CODE_LO[index].load(Ordering::Acquire), CODE_HI[index].load(Ordering::Acquire));
-        if lo == 0 || !(Bounds { lo, hi }).holds(regs.pc) || regs.pc % 4 != 0 {
+        if lo == 0 || regs.pc < lo || hi.saturating_sub(regs.pc) < 4 || regs.pc % 4 != 0 {
             continue;
         }
         // SAFETY: the thread was executing this word, inside a run's placed code (readable,

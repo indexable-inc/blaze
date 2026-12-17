@@ -657,8 +657,8 @@ impl SharedDataRecord {
 pub(super) struct SharedMemberRow {
     pub container: LibKey,
     pub kind: MemberKind,
-    name_at: u32,
-    name_len: u32,
+    name_start: usize,
+    name_end: usize,
 }
 
 /// Immutable per-crate member index shared via `Arc` across all workers and worker epochs,
@@ -693,10 +693,11 @@ impl SharedMemberIndex {
             }
             return;
         }
-        let name_at = u32::try_from(self.names.len()).expect("shared member name offset exceeds u32");
-        let name_len = u32::try_from(name.len()).expect("shared member name length exceeds u32");
+        // Record both UTF-8 boundaries directly. Only append to the shared name buffer.
+        let name_start = self.names.len();
         self.names.push_str(name);
-        self.rows.insert(key, Some(SharedMemberRow { container, kind, name_at, name_len }));
+        let name_end = self.names.len();
+        self.rows.insert(key, Some(SharedMemberRow { container, kind, name_start, name_end }));
     }
 
     pub(super) fn get(&self, key: ItemKey) -> Option<Option<(LibKey, MemberKind, &str)>> {
@@ -719,9 +720,7 @@ impl SharedMemberIndex {
 
     #[inline]
     fn name_of(&self, row: SharedMemberRow) -> &str {
-        let start = row.name_at as usize;
-        let end = start + row.name_len as usize;
-        &self.names.as_str()[start..end]
+        &self.names.as_str()[row.name_start..row.name_end]
     }
 }
 

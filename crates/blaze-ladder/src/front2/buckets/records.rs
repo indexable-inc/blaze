@@ -741,10 +741,10 @@ impl<'a> ImplTables<'a> {
             let aligned = align_16(&b.bytes, &mut scratch);
             let Ok(view) = surface::BucketView::read(aligned) else { continue };
             for i in 0..view.len() {
-                if let Some(Ok(srow)) = view.row(i)
-                    && let Ok(at) = mods.binary_search_by_key(&srow.impl_, |&(k, _)| k)
-                {
-                    with alloc = alloc { out.push((srow.impl_, srow.header, b.hash, mods[at].1)); }
+                if let Some(Ok(srow)) = view.row(i) {
+                    if let Ok(at) = mods.binary_search_by_key(&srow.impl_, |&(k, _)| k) {
+                        with alloc = alloc { out.push((srow.impl_, srow.header, b.hash, mods[at].1)); }
+                    }
                 }
             }
         }
@@ -1684,9 +1684,9 @@ fn framed_with_rows<A: core::alloc::Allocator>(
 ) -> std::vec::Vec<u8, A> {
     let mut out = std::vec::Vec::new_in(alloc);
     blaze_mem::frame::task(blaze_mem::Tag::Infer, |frame| {
-        let mut order: blaze_own::Vec<usize, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(records.buckets.len(), frame);
-        order.extend(0..records.buckets.len());
-        order.sort_unstable_by_key(|at| records.buckets.get(*at).map(|b| b.id));
+        let mut order: blaze_own::Vec<&surface::Bucket<'_>, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(records.buckets.len(), frame);
+        order.extend(records.buckets.iter());
+        order.sort_unstable_by_key(|bucket| bucket.id);
 
         let mut rows: blaze_own::Vec<(LibKey, ContentId, surface::BucketHash, LibKey), &blaze_mem::Frame> =
             blaze_own::Vec::with_capacity_in(row_index.len(), frame);
@@ -1696,44 +1696,47 @@ fn framed_with_rows<A: core::alloc::Allocator>(
 
         let bucket_count = order.len();
         let row_count = rows.len();
-        let prefix = prefix_index(bucket_count, |i| records.buckets.get(order[i]).map_or(0, |b| b.id.0[0]));
+        let prefix = prefix_index(bucket_count, |i| order[i].id.0[0]);
 
-        let ids_len = bucket_count * 32;
-        let u32_arr_padded = (bucket_count * 4).next_multiple_of(FRAMED_ALIGN);
-        let row_index_off = FRAMED_TOC_OFF + ids_len + u32_arr_padded * 2;
-        let payloads_off = row_index_off + row_count * (32 + 32 + 16 + 32);
+        // The public writer returns bytes directly. Reject unrepresentable
+        // sections before reserving output or emitting a truncated offset.
+        let field = |value: usize| u32::try_from(value).expect("bzimpl3 field exceeds u32");
+        let section_end = |base: usize, count: usize, width: usize| {
+            count.checked_mul(width)
+                .and_then(|size| base.checked_add(size))
+                .and_then(|end| end.checked_next_multiple_of(FRAMED_ALIGN))
+                .expect("bzimpl3 aligned section exceeds address space")
+        };
+        let ids_end = section_end(FRAMED_TOC_OFF, bucket_count, 32);
+        let u32_arr_padded = section_end(0, bucket_count, 4);
+        let row_index_off = section_end(ids_end, 2, u32_arr_padded);
+        let payloads_off = section_end(row_index_off, row_count, 32 + 32 + 16 + 32);
 
         let dir_off = payloads_off;
         let dir_len = records.directory.len();
-        let no_impls_off = (dir_off + dir_len).next_multiple_of(FRAMED_ALIGN);
+        let no_impls_off = section_end(dir_off, dir_len, 1);
         let no_impls_len = records.no_impls_of.len();
-        let mut cursor = (no_impls_off + no_impls_len).next_multiple_of(FRAMED_ALIGN);
+        let mut cursor = section_end(no_impls_off, no_impls_len, 1);
 
         let mut offsets: blaze_own::Vec<u32, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(bucket_count, frame);
         let mut lens: blaze_own::Vec<u32, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(bucket_count, frame);
-        for &at in order.iter() {
-            let blen = records.buckets.get(at).map_or(0, |b| b.bytes.len());
-            offsets.push(u32::try_from(cursor).expect("bzimpl3 offset fits u32"));
-            lens.push(u32::try_from(blen).expect("bzimpl3 bucket len fits u32"));
-            cursor = (cursor + blen).next_multiple_of(FRAMED_ALIGN);
+        for &bucket in order.iter() {
+            let blen = bucket.bytes.len();
+            offsets.push(field(cursor));
+            lens.push(field(blen));
+            cursor = section_end(cursor, blen, 1);
         }
         let total_len = cursor;
+        let header = [
+            field(dir_off), field(dir_len), field(no_impls_off), field(no_impls_len),
+            field(bucket_count), field(FRAMED_TOC_OFF), field(row_count),
+            field(row_index_off), field(payloads_off), field(total_len),
+        ];
         out.reserve_exact(total_len);
 
         // 1. Fixed 64-byte header.
         out.extend_from_slice(FRAMED_MAGIC);
-        for w in [
-            u32::try_from(dir_off).expect("u32"),
-            u32::try_from(dir_len).expect("u32"),
-            u32::try_from(no_impls_off).expect("u32"),
-            u32::try_from(no_impls_len).expect("u32"),
-            u32::try_from(bucket_count).expect("u32"),
-            u32::try_from(FRAMED_TOC_OFF).expect("u32"),
-            u32::try_from(row_count).expect("u32"),
-            u32::try_from(row_index_off).expect("u32"),
-            u32::try_from(payloads_off).expect("u32"),
-            u32::try_from(total_len).expect("u32"),
-        ] {
+        for w in header {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out.resize(FRAMED_HEADER_LEN, 0);
@@ -1745,10 +1748,8 @@ fn framed_with_rows<A: core::alloc::Allocator>(
         out.resize(FRAMED_TOC_OFF, 0);
 
         // 3. Sorted `buckets_toc` SoA: `ids`, aligned `offsets`, aligned `lens`.
-        for &at in order.iter() {
-            if let Some(b) = records.buckets.get(at) {
-                out.extend_from_slice(&b.id.0);
-            }
+        for &bucket in order.iter() {
+            out.extend_from_slice(&bucket.id.0);
         }
         let off_start = out.len();
         for &off in offsets.iter() {
@@ -1779,16 +1780,13 @@ fn framed_with_rows<A: core::alloc::Allocator>(
 
         // 5. Aligned payloads: `directory`, `no_impls_of`, and buckets in sorted `id` order.
         out.extend_from_slice(&records.directory[..]);
-        out.resize(out.len().next_multiple_of(FRAMED_ALIGN), 0);
-        debug_assert_eq!(out.len(), no_impls_off);
+        out.resize(no_impls_off, 0);
         out.extend_from_slice(&records.no_impls_of[..]);
-        out.resize(out.len().next_multiple_of(FRAMED_ALIGN), 0);
-        for &at in order.iter() {
-            if let Some(b) = records.buckets.get(at) {
-                out.extend_from_slice(&b.bytes[..]);
-                out.resize(out.len().next_multiple_of(FRAMED_ALIGN), 0);
-            }
+        for (&bucket, &offset) in order.iter().zip(offsets.iter()) {
+            out.resize(offset as usize, 0);
+            out.extend_from_slice(&bucket.bytes[..]);
         }
+        out.resize(total_len, 0);
         debug_assert_eq!(out.len(), total_len, "bzimpl3 size matches planned total_len");
     });
     out
@@ -1951,7 +1949,7 @@ enum Held<'a> {
         /// Sorted by crate key.
         tables: Covariant<'a, CapVec<ImplTables<'a>>>,
         /// Per table, its buckets' content ids with their places, sorted.
-        ids: Covariant<'a, CapVec<(Covariant<'a, CapVec<(ContentId, u32)>>, OnceCell<ContentId>)>>,
+        ids: Covariant<'a, CapVec<(Covariant<'a, CapVec<(ContentId, usize)>>, OnceCell<ContentId>)>>,
     },
     /// A request's shelf, shared read-only by every reader ([`TableSet::lent`]).
     Lent(&'a ImplShelf),
@@ -2523,7 +2521,7 @@ impl<'a> TableSet<'a> {
         *self.any_cache.borrow_mut() = None;
         self.local_checks.get_mut().clear();
         let mut ids = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(tables.records.buckets.len()), self.alloc) };
-        with alloc = self.alloc { ids.extend_from_iter(tables.records.buckets.iter().enumerate().map(|(at, b)| (b.id, at as u32))); }
+        with alloc = self.alloc { ids.extend_from_iter(tables.records.buckets.iter().enumerate().map(|(at, b)| (b.id, at))); }
         ids.sort_unstable();
         match held.binary_search_by_key(&tables.krate, |t| t.krate) {
             Ok(at) => {
@@ -2560,16 +2558,23 @@ impl<'a> TableSet<'a> {
         check: impl FnOnce(&'s [u8]) -> Result<V, blaze_format::FormatError>,
         verified: impl FnOnce(&'s [u8]) -> Result<V, blaze_format::FormatError>,
     ) -> Result<V, ImplLookupError<NoTables>> {
-        let record = match part {
-            ImplPart::Filter => RecordKind::NoImplsOf,
-            ImplPart::Directory => RecordKind::Directory,
-            ImplPart::Bucket(_) => RecordKind::Bucket,
+        // Never derive a validation slot by truncating a foreign discriminant.
+        let (record, tag) = match part {
+            ImplPart::Filter => (RecordKind::NoImplsOf, 0u8),
+            ImplPart::Directory => (RecordKind::Directory, 1u8),
+            ImplPart::Bucket(_) => (RecordKind::Bucket, 2u8),
         };
         let missing = |error| ImplLookupError::Records { krate, record, error };
         let invalid = |error| ImplLookupError::Format { krate, record, error };
-        if let Held::Lent(shelf) | Held::Paged { shelf, .. } = &self.held
-            && let Ok(one) = shelf.of(krate, record)
-        {
+        let shelved = match &self.held {
+            Held::Own { .. } => None,
+            Held::Lent(shelf) => Some(shelf.of(krate, record).map_err(missing)?),
+            Held::Paged { shelf, .. } => match shelf.of(krate, record) {
+                Ok(one) => Some(one),
+                Err(_) => None, // Look up the unshelved crate in its pinned page below.
+            },
+        };
+        if let Some(one) = shelved {
             let table = one.table;
             let (bytes, proof) = match part {
                 ImplPart::Filter => (one.no_impls_of(), &table.filter),
@@ -2591,7 +2596,7 @@ impl<'a> TableSet<'a> {
             ImplPart::Directory => self.directory(krate),
             ImplPart::Bucket(id) => self.bucket(krate, id),
         }.map_err(missing)?;
-        let key = (bytes.as_ptr().addr(), bytes.len(), record as u8);
+        let key = (bytes.as_ptr().addr(), bytes.len(), tag);
         if self.local_checks.borrow().contains_key(&key) {
             return verified(bytes).map_err(invalid);
         }
@@ -2688,7 +2693,7 @@ impl<'a> ImplRecords for TableSet<'a> {
                 let at = tables.binary_search_by_key(&krate, |t| t.krate).map_err(|_| missing)?;
                 let ids = &ids[at].0;
                 let place = ids.binary_search_by_key(&bucket, |it| it.0).map_err(|_| missing)?;
-                Ok(&tables[at].records.buckets[ids[place].1 as usize].bytes)
+                Ok(&tables[at].records.buckets[ids[place].1].bytes)
             }
             Held::Lent(shelf) => shelf.of(krate, RecordKind::Bucket)?.bucket(bucket).ok_or(missing),
             Held::Paged { shelf, source, opened } => match shelf.of(krate, RecordKind::Bucket) {
@@ -3233,10 +3238,7 @@ impl BucketIndex {
                 true
             }
         });
-        if need_unread
-            && let Some(cache) = self.tables_cache.as_ref()
-            && cache.initialized
-        {
+        if let Some(cache) = self.tables_cache.as_ref().filter(|cache| need_unread && cache.initialized) {
             let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(work_alloc));
             let unread_id = probes.id(u128::from_be_bytes(ProbeName::UNREAD.cell));
             for (&(_, krate), &krate_bytes) in cache.linked_crates.iter().zip(cache.krate_bytes.iter()) {
@@ -3295,9 +3297,7 @@ impl BucketIndex {
         if used_incoherent {
             self.replay_incoherent(names);
         }
-        if uses_any_filter
-            && let Some(t) = trait_for_filter
-        {
+        if let (true, Some(t)) = (uses_any_filter, trait_for_filter) {
             self.replay_trait_any_filter_reads(names, t, work_alloc);
         }
         let replay = match ask {
@@ -3527,9 +3527,7 @@ impl BucketIndex {
                             *slot = a;
                             len += 1;
                         }
-                        if let Some(b) = b
-                            && let Some(slot) = cand.get_mut(len)
-                        {
+                        if let (Some(b), Some(slot)) = (b, cand.get_mut(len)) {
                             *slot = b;
                             len += 1;
                         }
@@ -3681,7 +3679,8 @@ impl BucketIndex {
             }
         }
         self.indexed.asks += 1;
-        self.indexed.from_index += filed as u32;
+        // This diagnostic counter saturates. The exact count is returned below.
+        self.indexed.from_index = self.indexed.from_index.saturating_add(u32::try_from(filed).unwrap_or(u32::MAX));
         reads.sort_unstable();
         dedup_sorted(&mut reads);
         let (own, replay) = if record_replay {

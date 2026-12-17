@@ -263,11 +263,15 @@ impl CompiledComptime {
         let rec_view = read(&bytes).map_err(DirectExecError::Read)?;
         let code_bytes = rec_view.code().len();
         let relro_len = rec_view.relro().len();
+        // The record reader checked the exponent against MOST_PART_ALIGN
+        // (12). Even a maximal slice plus this padding fits usize on AArch64.
         let align = 1usize << rec_view.relro_align();
         let sym = Symbol::of_name("blaze direct comptime");
 
         let mut place_res: Result<(), PlaceError> = Ok(());
-        let exec = Executable::written(code_bytes, relro_len + align, |code, data| {
+        let exec = Executable::written(code_bytes, relro_len + align - 1, |code, data| {
+            // written supplies exactly the requested data length, and the
+            // distance to the first aligned byte is at most align - 1.
             let skip = (align - data.as_ptr() as usize % align) % align;
             let relro = &mut data[skip..skip + relro_len];
             let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };

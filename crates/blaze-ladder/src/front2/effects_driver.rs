@@ -599,7 +599,8 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
             // carry a trait item even though neither was written with a method receiver.
             Callee::Method { .. } => EffectCallee::Method { key, args },
             Callee::FnItem { .. } if self.provider.is_trait_method(key) => EffectCallee::Method { key, args },
-            _ => EffectCallee::FnItem { key, args },
+            Callee::FnItem { .. } => EffectCallee::FnItem { key, args },
+            Callee::Value(_) | Callee::WitnessMethod { .. } => return Err(EffectDriverError::ValueCalleeDirectly),
         })
     }
 
@@ -727,7 +728,11 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 }
                 Ok(Answer::Have(true))
             }
-            _ => Ok(Answer::Have(false)),
+            PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+            | PNode::Slice(..) | PNode::Pat(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+            | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+            | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::Dynamic(..) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => Ok(Answer::Have(false)),
         }
     }
 
@@ -801,7 +806,10 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 }
                 Ok(Answer::Have(false))
             }
-            _ => Ok(Answer::Have(true)),
+            PNode::Record(..) | PNode::Union(..) | PNode::OutRef(..) | PNode::Pat(..)
+            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::Dynamic(..)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) => Ok(Answer::Have(true)),
         }
     }
 
@@ -1076,7 +1084,13 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                     };
                 }
                 PNode::Dynamic(_) => return Ok(Answer::Have(Target::Unseen(Unseen::Dyn))),
-                _ => return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr))),
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+                | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+                | PNode::Pat(..) | PNode::Adt(..) | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr))),
             }
         }
         Err(EffectDriverError::TypeCycle(ty))
@@ -1257,7 +1271,10 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                 }
                 PNode::Array(elem, _) | PNode::Slice(elem) => cur = elem,
                 PNode::Adt(adt, args) => return self.provider.drop_glue(adt, args),
-                _ => return self.provider.drop_glue_compound(resolved_ty),
+                PNode::Record(..) | PNode::Union(..) | PNode::OutRef(..) | PNode::Pat(..)
+                | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) => return self.provider.drop_glue_compound(resolved_ty),
             }
         }
         Err(EffectDriverError::TypeCycle(ground))
