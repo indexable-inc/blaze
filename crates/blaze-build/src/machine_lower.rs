@@ -449,68 +449,43 @@ fn append(
 #[cfg(test)]
 mod tests {
     use super::{
-        Adts, AirBodyBuilder, AirTy, Alloc, BlockDecl, BlockKind, BuildError, Callee, CapVec,
+        AirBodyBuilder, AirTy, Alloc, BlockDecl, BlockKind, BuildError, Callee, CapVec,
         DirectAirLowering, DropWith, Instance, LinearGuard, Local, LocalKind, Mutbl, Operand,
         Place, PlaceId, PolyWitnessBound, PortableTy, Range, Span, Statement, StmtKind, Subst,
         Vec, add_witness_params, append, prepare, push_place,
     };
-    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use crate::test_fixtures::Fixture;
     use crate::vtable::{MethodDispatch, ObjectMethod, ObjectTrait};
-    use crate::{Abi, OverflowChecks, Panic, UbChecks};
+    use crate::Abi;
     use blaze_typeck::typed_body::{Block, CalleeId, ItemId, LocalDecl, Unwind};
     use blaze_ids::ContentId;
-    use blaze_typeck::{Adt, ItemKey, List, PNode, PTy, PTys, PortableTys, ResolveError};
+    use blaze_typeck::{ItemKey, List, PNode, PTy, PTys, PortableTys, ResolveError};
 
-    struct WitnessOnlyAdts {
+    struct Witness {
         trait_key: ItemKey,
-        method_key: ItemKey,
-        methods: [ObjectMethod; 1],
+        method: ObjectMethod,
         item_tracked: Option<bool>,
     }
 
-    impl LayoutFacts for WitnessOnlyAdts {
-        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
-
-        fn repr(&self, item: ItemKey) -> Result<ReprAttrs, Missing> {
-            Err(Missing { item })
-        }
-
-        fn discriminant(&self, item: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-            Err(Missing { item })
-        }
-
-        fn valid_range(&self, item: ItemKey) -> Result<ValidRange, Missing> {
-            Err(Missing { item })
-        }
-    }
-
-    impl Adts for WitnessOnlyAdts {
-        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
-        fn facts(&self) -> &dyn LayoutFacts { self }
-        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
-        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
-        fn panic(&self) -> Panic { Panic::Abort }
-        fn int_lit(&self, _: ItemKey, _: blaze_typeck::ExprId) -> Option<u128> { None }
-        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
-        fn abi(&self, item: ItemKey) -> Option<Abi> {
-            (item == self.method_key).then_some(Abi::Rust)
-        }
-        fn object_trait(&self, trait_: ItemKey) -> Option<ObjectTrait<'_>> {
-            (trait_ == self.trait_key).then_some(ObjectTrait {
+    fn witness(trait_key: ItemKey, item: ItemKey, item_tracked: Option<bool>) -> Fixture<Witness> {
+        Fixture::<Witness> {
+            abi: |f, item| (item == f.data.method.item).then_some(Abi::Rust),
+            object_trait: |f, trait_| (trait_ == f.data.trait_key).then_some(ObjectTrait {
                 supers: &[],
                 tys: PTys::EMPTY,
-                methods: &self.methods,
+                methods: core::slice::from_ref(&f.data.method),
                 shape: ContentId([0; 32]),
-            })
-        }
-        fn track_caller(&self, instance: Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-            Err(BuildError::Select(ResolveError::NoImpl {
-                trait_: self.trait_key,
+            }),
+            track_caller: |f, instance, _| Err(BuildError::Select(ResolveError::NoImpl {
+                trait_: f.data.trait_key,
                 item: instance.item,
-            }))
-        }
-        fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
-            (item == self.method_key).then_some(self.item_tracked).flatten()
+            })),
+            item_track_caller: |f, item| (item == f.data.method.item).then_some(f.data.item_tracked).flatten(),
+            ..Fixture::missing(Witness {
+                trait_key,
+                method: ObjectMethod { item, dispatch: MethodDispatch::Direct },
+                item_tracked,
+            })
         }
     }
 
@@ -615,12 +590,7 @@ mod tests {
             Err(err) => panic!("bool: {err:?}"),
         };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let adts = WitnessOnlyAdts {
-            trait_key: ItemKey(101),
-            method_key: ItemKey(102),
-            methods: [ObjectMethod { item: ItemKey(102), dispatch: MethodDispatch::Direct }],
-            item_tracked: None,
-        };
+        let adts = witness(ItemKey(101), ItemKey(102), None);
         let air = test_air(unit, param, PortableTy::Bool, alloc);
         let mut air = LinearGuard::new(air, |air| air.drop_with(alloc));
         let span = Span { lo: 2, hi: 3 };
@@ -712,12 +682,7 @@ mod tests {
             Err(err) => panic!("call args: {err:?}"),
         };
         let bounds = [PolyWitnessBound { param_index: 0, principal: trait_key, args: bound_args }];
-        let adts = WitnessOnlyAdts {
-            trait_key,
-            method_key,
-            methods: [ObjectMethod { item: method_key, dispatch: MethodDispatch::Direct }],
-            item_tracked: Some(false),
-        };
+        let adts = witness(trait_key, method_key, Some(false));
         let subst_args = [erased];
         let mut subst = Subst { args: &subst_args, ground: &mut ground, scratch: alloc };
         let air = witness_air(method_key, call_args, unit, receiver, alloc);
@@ -771,7 +736,7 @@ mod tests {
             assert!(stage.statics.is_empty() && stage.statics.thread_locals().is_empty());
         }
 
-        let tracked_adts = WitnessOnlyAdts { item_tracked: Some(true), ..adts };
+        let tracked_adts = witness(trait_key, method_key, Some(true));
         let air2 = witness_air(method_key, call_args, unit, receiver, alloc);
         let mut tracked = LinearGuard::new(air2, |air| air.drop_with(alloc));
         assert!(matches!(

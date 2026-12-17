@@ -8,12 +8,12 @@ use alloc::vec::Vec as StdVec;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
 use blaze_typeck::fixture::{Bb, Fx};
-use blaze_typeck::{Adt, ExprId, InferCtx, ItemKey, LangItem, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, UintTy};
+use blaze_typeck::{ExprId, InferCtx, ItemKey, LangItem, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, UintTy};
 
 use super::{Tables, run_native_vt};
-use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+use crate::test_fixtures::Fixture;
 use crate::vtable::{MethodDispatch, ObjectMethod, ObjectSuper, ObjectTrait};
-use crate::{Abi, Adts, Built, Intrinsic, Subst};
+use crate::{Abi, BuildError, Built, Intrinsic, Subst};
 
 mod boxed_slice;
 mod deref_dyn;
@@ -352,81 +352,35 @@ impl World {
     }
 }
 
-struct FxAdts<'a> {
-    w: &'a World,
-    lits: &'a [(ExprId, u128)],
-}
+type ObjectFixture<'a, T> = Fixture<(&'a World, &'a [(ExprId, u128)], T)>;
 
-impl LayoutFacts for FxAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
+fn object_facts<'a, T>(w: &'a World, lits: &'a [(ExprId, u128)], extra: T) -> ObjectFixture<'a, T> {
+    Fixture {
+        adt: |f, key| f.data.0.fx.adt_of(key),
+        int_lit: |f, _, expr| f.data.1.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v),
+        intrinsic: |f, item| f.data.0.intrinsics.iter().find(|(k, _)| *k == item).map(|&(_, i)| i),
+        lang_fn: |f, name| (name == "drop_in_place").then_some(f.data.0.boxes.dip),
+        lang_adt: |f, item| (item == LangItem::OwnedBox).then_some(f.data.0.boxes.box_k),
+        object_trait: |f, t| f.data.0.object_trait(t),
+        ..Fixture::new((w, lits, extra))
     }
 }
 
-impl Adts for FxAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    /// The fixture's bodies do no arithmetic that overflows: the release setting.
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        crate::OverflowChecks::Off
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        crate::UbChecks::Off
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self
-    }
-
-    fn int_lit(&self, _: ItemKey, expr: ExprId) -> Option<u128> {
-        self.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn int_pat(&self, _: ItemKey, _: PatId) -> Option<u128> {
-        None
-    }
-
-    fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
-        self.w.intrinsics.iter().find(|(k, _)| *k == item).map(|&(_, i)| i)
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.w.fx.sig_of(item).map(|_| if self.w.rust_call.contains(&item) { Abi::RustCall } else { Abi::Rust })
-    }
-
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, crate::BuildError> {
-        Ok(if let Ok(PNode::Adt(k, _)) = ground.view().node(ty) {
-            self.w.boxes.drops.iter().find(|(a, _)| *a == k).map(|&(_, d)| d)
-        } else {
-            None
-        })
-    }
-
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        (name == "drop_in_place").then_some(self.w.boxes.dip)
-    }
-
-    fn lang_adt(&self, item: LangItem) -> Option<ItemKey> {
-        (item == LangItem::OwnedBox).then_some(self.w.boxes.box_k)
-    }
-
-    fn object_trait(&self, t: ItemKey) -> Option<ObjectTrait<'_>> {
-        self.w.object_trait(t)
+fn object_adts<'a>(w: &'a World, lits: &'a [(ExprId, u128)]) -> ObjectFixture<'a, ()> {
+    Fixture {
+        abi: |f, item| {
+            let world = f.data.0;
+            world.fx.sig_of(item).map(|_| if world.rust_call.contains(&item) { Abi::RustCall } else { Abi::Rust })
+        },
+        drop_impl: |f, ty, ground| {
+            let node = ground.view().node(ty).map_err(BuildError::Erasure)?;
+            Ok(if let PNode::Adt(k, _) = node {
+                f.data.0.boxes.drops.iter().find(|(a, _)| *a == k).map(|&(_, d)| d)
+            } else {
+                None
+            })
+        },
+        ..object_facts(w, lits, ())
     }
 }
 
@@ -442,7 +396,7 @@ fn build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).unwrap_or_else(|e| panic!("the build of {owner:?} failed: {e}"));
+    let built = crate::build(&view, &checked, &sig, &mut subst, &object_adts(w, lits), Global).unwrap_or_else(|e| panic!("the build of {owner:?} failed: {e}"));
     super::emits(&built, &[]);
     built
 }
@@ -513,7 +467,7 @@ fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, St
     for &t in glue_tys.iter() {
         let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
         let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
         super::emits(&built, &[]);
         glues.push((args, built));
@@ -801,7 +755,7 @@ fn records(w: &World, obj: ItemKey, method: &str) -> Records {
         Ok(value) => value,
         Err(err) => panic!("the key: {err:?}"),
     };
-    let adts = FxAdts { w, lits: &[] };
+    let adts = object_adts(w, &[]);
     let shape = match crate::vtable::Shape::of(obj, |t| w.object_trait(t), alloc) {
         Ok(value) => value,
         Err(err) => panic!("the shape: {err:?}"),
@@ -828,7 +782,7 @@ fn record_key_of(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprI
     };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     let reads = with alloc = Alloc::global() {
-        let reads = match crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }) {
+        let reads = match crate::object_reads(&view, &checked, &mut subst, &object_adts(w, lits)) {
             Ok(reads) => reads,
             Err(err) => panic!("the object reads: {err:?}"),
         };
@@ -982,7 +936,7 @@ fn a_slotless_method_on_an_object_is_refused_not_called_directly() {
         let Some(sig) = w.fx.sig_of(w.main) else { panic!("main's signature") };
         let mut ground = PortableTys::new_in(Alloc::global());
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-        match crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w: &w, lits: &lits }, Global) {
+        match crate::build(&view, &checked, &sig, &mut subst, &object_adts(&w, &lits), Global) {
             Err(crate::BuildError::Unsupported { what, .. }) => {
                 assert!(what.contains("no vtable slot"), "refused for another reason: {what}");
             }

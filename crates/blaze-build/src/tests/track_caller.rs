@@ -14,7 +14,7 @@
 
 use super::{
     Alloc, BodyBuf, Built, DROP_IN_PLACE, Expr, G_DROP, Global, InferCtx, Instance, ItemKey, List, MAIN, Mutbl,
-    Needs, Outcome, PNode, PortableTys, Range, SigId, Stmt, String, Subst, TRACK_SITE, TestAdts, TestWorld, Ty,
+    Needs, Outcome, PNode, PortableTys, Range, SigId, Stmt, String, Subst, TRACK_SITE, test_adts, TestWorld, Ty,
     U32, UNIT, UintTy, build, format, g_world, has_call_sig, own_sig, vec_of,
 };
 
@@ -114,7 +114,7 @@ fn build_shim(tracked: bool, site: bool) -> Result<Built<Global>, String> {
     let sig = w.sig(CALLEE).ok_or_else(|| String::from("callee's signature"))?;
     let body = BodyBuf::new();
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build_fn_shim(callee, tuple, crate::FnTrait::FnMut, Some(&sig), &mut subst, &TestAdts { world: &w, body: &body }, Global)
+    let built = crate::build_fn_shim(callee, tuple, crate::FnTrait::FnMut, Some(&sig), &mut subst, &test_adts(&w, &body), Global)
         .map_err(|error| format!("{error}"))?;
     blaze_lir::verify(built.func.view()).map_err(|error| format!("does not verify: {error}"))?;
     Ok(built)
@@ -183,7 +183,7 @@ fn build_reify(tracked: bool, site: bool) -> Result<Built<blaze_own::Alloc<'stat
     let Some(sig) = w.sig(CALLEE) else { panic!("callee's signature") };
     let body = BodyBuf::new();
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built = crate::build_reify_shim(CALLEE, &sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)?;
+    let built = crate::build_reify_shim(CALLEE, &sig, &mut subst, &test_adts(&w, &body), alloc)?;
     blaze_lir::verify(built.func.view()).unwrap_or_else(|error| panic!("does not verify: {error}"));
     Ok(built)
 }
@@ -242,7 +242,7 @@ fn reifying_a_tracked_fn_references_its_reify_shim() {
         let Some(sig) = w.sig(MAIN) else { panic!("main sig") };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, alloc)
+        let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         if let Err(err) = blaze_lir::verify(built.func.view()) {
             panic!("verifies: {err:?}");
@@ -342,7 +342,7 @@ fn a_reify_shim_passes_its_fns_own_definition_site() {
     let Some(sig) = w.sig(CALLEE) else { panic!("gen_callee sig") };
     let body = BodyBuf::new();
     let mut subst = Subst { args: &[pair_g], ground: &mut ground, scratch: alloc };
-    let gen_shim = crate::build_reify_shim(CALLEE, &sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
+    let gen_shim = crate::build_reify_shim(CALLEE, &sig, &mut subst, &test_adts(&w, &body), alloc)
         .unwrap_or_else(|e| panic!("generic agg reify shim failed: {e}"));
     if let Err(err) = blaze_lir::verify(gen_shim.func.view()) {
         panic!("generic agg reify shim verifies: {err:?}");
@@ -392,7 +392,7 @@ fn test_report_shim_builds_for_exit_code_sret_and_never() {
     let mut ground = PortableTys::new_in(alloc);
     let Some(exit_sig) = w.sig(test_exit) else { panic!("test_exit sig") };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built_exit = crate::build_test_report_shim(test_exit, &exit_sig, report_item, &report_sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
+    let built_exit = crate::build_test_report_shim(test_exit, &exit_sig, report_item, &report_sig, &mut subst, &test_adts(&w, &body), alloc)
         .unwrap_or_else(|e| panic!("test_exit report shim failed: {e}"));
     if let Err(err) = blaze_lir::verify(built_exit.func.view()) {
         panic!("test_exit report shim verifies: {err:?}");
@@ -407,7 +407,7 @@ fn test_report_shim_builds_for_exit_code_sret_and_never() {
     let mut ground = PortableTys::new_in(alloc);
     let Some(big_sig) = w.sig(test_big) else { panic!("test_big sig") };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built_big = crate::build_test_report_shim(test_big, &big_sig, report_item, &report_sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
+    let built_big = crate::build_test_report_shim(test_big, &big_sig, report_item, &report_sig, &mut subst, &test_adts(&w, &body), alloc)
         .unwrap_or_else(|e| panic!("test_big report shim failed: {e}"));
     if let Err(err) = blaze_lir::verify(built_big.func.view()) {
         panic!("test_big report shim verifies: {err:?}");
@@ -422,7 +422,7 @@ fn test_report_shim_builds_for_exit_code_sret_and_never() {
     let mut ground = PortableTys::new_in(alloc);
     let Some(never_sig) = w.sig(test_never) else { panic!("test_never sig") };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built_never = crate::build_test_report_shim(test_never, &never_sig, report_item, &report_sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
+    let built_never = crate::build_test_report_shim(test_never, &never_sig, report_item, &report_sig, &mut subst, &test_adts(&w, &body), alloc)
         .unwrap_or_else(|e| panic!("test_never report shim failed: {e}"));
     if let Err(err) = blaze_lir::verify(built_never.func.view()) {
         panic!("test_never report shim verifies: {err:?}");
@@ -474,7 +474,7 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
             Err(err) => panic!("intern G: {err:?}"),
         };
         let mut subst = Subst { args: &[g], ground: &mut ground, scratch: alloc };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, alloc)?;
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), alloc)?;
         blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
         Ok(built)
     };
@@ -555,7 +555,7 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
         Err(err) => panic!("intern Wrap: {err:?}"),
     };
     let mut subst = Subst { args: &[wrap_g], ground: &mut ground, scratch: alloc };
-    let wrap_glue = crate::build_drop_glue(&gview, &gchecked, &dip_sig, &mut subst, &TestAdts { world: &w, body: &gb }, alloc)
+    let wrap_glue = crate::build_drop_glue(&gview, &gchecked, &dip_sig, &mut subst, &test_adts(&w, &gb), alloc)
         .unwrap_or_else(|e| panic!("Wrap drop_glue failed: {e}"));
     if let Err(err) = blaze_lir::verify(wrap_glue.func.view()) {
         panic!("Wrap drop_glue verifies: {err:?}");
@@ -583,7 +583,7 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
     let Some(main_sig) = w.sig(MAIN) else { panic!("main sig") };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built_main = crate::build(&mview, &mchecked, &main_sig, &mut subst, &TestAdts { world: &w, body: &mb }, alloc)
+    let built_main = crate::build(&mview, &mchecked, &main_sig, &mut subst, &test_adts(&w, &mb), alloc)
         .unwrap_or_else(|e| panic!("main drop failed: {e}"));
     if let Err(err) = blaze_lir::verify(built_main.func.view()) {
         panic!("main verifies: {err:?}");
@@ -599,7 +599,7 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
         Err(err) => panic!("intern G: {err:?}"),
     };
     let mut subst = Subst { args: &[g_ty], ground: &mut ground, scratch: alloc };
-    let g_glue = crate::build_drop_glue(&gview, &gchecked, &dip_sig, &mut subst, &TestAdts { world: &w, body: &gb }, alloc)
+    let g_glue = crate::build_drop_glue(&gview, &gchecked, &dip_sig, &mut subst, &test_adts(&w, &gb), alloc)
         .unwrap_or_else(|e| panic!("G drop_glue failed: {e}"));
     if let Err(err) = blaze_lir::verify(g_glue.func.view()) {
         panic!("G drop_glue verifies: {err:?}");

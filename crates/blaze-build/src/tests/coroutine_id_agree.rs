@@ -252,7 +252,9 @@ fn facts_and_build_lookup_skip_async_closure_witnesses() {
 
     // This fixture provides no Poll/Pin items. The error names the exact
     // expression selected by build_coroutine before lowering starts.
-    let adts = super::TestAdts { world: &super::TestWorld::new(), body: &super::BodyBuf::new() };
+    let world = super::TestWorld::new();
+    let inputs = super::BodyBuf::new();
+    let adts = super::test_adts(&world, &inputs);
     let mut subst = crate::Subst { args: &[], ground: &mut ground, scratch: alloc };
     assert!(matches!(
         crate::build_coroutine(&body, &checked, 0, &mut subst, &adts, None, alloc::alloc::Global),

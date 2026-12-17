@@ -2,7 +2,7 @@
 
 use super::{
     Arm, BinOp, BodyBuf, CapVec, Expr, Global, Guarded, I32, InferCtx, ItemKey, List, MAIN, Name, Needs, Outcome,
-    PNode, PTy, PTys, Pat, PortableTys, Stmt, Struct, Subst, TestAdts, TestWorld, emits, fixture_ok, guard, one,
+    PNode, PTy, PTys, Pat, PortableTys, Stmt, Struct, Subst, test_adts, TestWorld, emits, fixture_ok, guard, one,
     p_lit, variant_pat,
 };
 use blaze_ids::ContentId;
@@ -86,7 +86,7 @@ fn evaluated_alias_is_read_by_typeck_and_lowered_to_lir() {
         blaze_typeck::Replay::Holds,
     );
 
-    let inner = TestAdts { world: &world, body: &body };
+    let inner = test_adts(&world, &body);
     let Some(alias) = world.nominal.as_ref() else { panic!("published alias") };
     let adts = ComptimeAdts::new(&inner, &alias.types.0);
     let Some(sig) = world.sig(MAIN) else { panic!("main signature") };
@@ -193,7 +193,7 @@ fn checked_synthesized_struct_and_enum_reach_verified_lir() {
 
     // Force both ADT and layout lookups through the production overlay.
     world.structs.0.clear();
-    let inner = TestAdts { world: &world, body: &body };
+    let inner = test_adts(&world, &body);
     let adts = ComptimeAdts::new(&inner, &types.0);
     let Some(sig) = world.sig(MAIN) else { panic!("main signature") };
     let mut ground = PortableTys::new_in(alloc);

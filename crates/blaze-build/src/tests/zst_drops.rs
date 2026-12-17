@@ -16,7 +16,7 @@
 
 use super::{
     Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, I32, InferCtx, ItemKey,
-    List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PortableTys, Stmt, Subst, T, TestAdts, TestWorld, UNIT,
+    List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PortableTys, Stmt, Subst, T, test_adts, TestWorld, UNIT,
     build_instance, host_address, run_native_with,
 };
 
@@ -87,7 +87,7 @@ fn glue_of(w: &TestWorld, ground: &mut PortableTys<'_>, t: PNode) -> (List, Buil
     let Ok(ty) = ground.intern(t) else { panic!("intern") };
     let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
     let mut subst = Subst { args: &[ty], ground: &mut *ground, scratch: Alloc::global() };
-    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
         .unwrap_or_else(|e| panic!("{e}"));
     (args, built)
 }

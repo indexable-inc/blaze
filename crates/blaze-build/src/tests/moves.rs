@@ -4,7 +4,7 @@
 
 use super::{
     Alloc, Arm, BinOp, BindAnn, BodyBuf, CtorKind, Expr, Global, InferCtx, ItemKey, List, MAIN, Name, Needs,
-    Outcome, PNode, Pat, PortableTys, Stmt, Subst, TestAdts, TestWorld, UNIT, build_instance, g_lit, g_world,
+    Outcome, PNode, Pat, PortableTys, Stmt, Subst, test_adts, TestWorld, UNIT, build_instance, g_lit, g_world,
     variant_pat,
 };
 #[cfg(target_arch = "aarch64")]
@@ -108,7 +108,7 @@ fn a_field_moved_out_then_assigned_drops_by_its_bit() {
             let Ok(ty) = ground.intern(g) else { panic!("intern") };
             let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-            let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+            let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
             run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
@@ -223,12 +223,12 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
             let Ok(g_ty) = ground.intern(g) else { panic!("intern g") };
             let Ok(g_args) = ground.intern_list(&[g_ty]) else { panic!("intern g args") };
             let mut subst_g = Subst { args: &[g_ty], ground: &mut ground, scratch: Alloc::global() };
-            let glue_g = crate::build_drop_glue(&view, &checked, &sig, &mut subst_g, &TestAdts { world: &w, body: &gb }, Global)
+            let glue_g = crate::build_drop_glue(&view, &checked, &sig, &mut subst_g, &test_adts(&w, &gb), Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             let Ok(e_pt) = ground.intern(e_ty) else { panic!("intern e") };
             let Ok(e_args) = ground.intern_list(&[e_pt]) else { panic!("intern e args") };
             let mut subst_e = Subst { args: &[e_pt], ground: &mut ground, scratch: Alloc::global() };
-            let glue_e = crate::build_drop_glue(&view, &checked, &sig, &mut subst_e, &TestAdts { world: &w, body: &gb }, Global)
+            let glue_e = crate::build_drop_glue(&view, &checked, &sig, &mut subst_e, &test_adts(&w, &gb), Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
             run_native_with(
@@ -317,7 +317,7 @@ fn whole_local_scrutinee_or_pattern_unwind_verifies_with_flag_guard() {
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("the build failed: {e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     let ir = blaze_lir::print(built.func.view());

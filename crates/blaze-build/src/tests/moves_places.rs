@@ -12,7 +12,7 @@ use super::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::{
-    DROPPED, DROP_IN_PLACE, G_DROP, I32, InferCtx, Needs, Outcome, Subst, TestAdts, host_address, host_g_drop,
+    DROPPED, DROP_IN_PLACE, G_DROP, I32, InferCtx, Needs, Outcome, Subst, test_adts, host_address, host_g_drop,
     run_native_with,
 };
 
@@ -88,10 +88,10 @@ fn drops_of(
         let Ok(tuple_ty) = ground.intern(PNode::Tuple(elems)) else { panic!("intern") };
         let Ok(tuple_args) = ground.intern_list(&[tuple_ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[g_ty], ground: &mut ground, scratch: Alloc::global() };
-        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         let mut subst = Subst { args: &[tuple_ty], ground: &mut ground, scratch: Alloc::global() };
-        let tuple_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let tuple_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         match &extra_built {

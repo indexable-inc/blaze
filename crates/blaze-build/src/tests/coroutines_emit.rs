@@ -43,13 +43,14 @@ use blaze_lir::{Builder, Flags, Full, Ty};
 use blaze_own::Alloc;
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{
-    Adt, BinOp, BodyView, Capture, Def, Expr, ExprId, InferCtx, ItemKey, LangItem, List, Mutbl, Name, Needs, Outcome, PNode, PTy, PTys, PatId,
+    BinOp, BodyView, Capture, Def, Expr, ExprId, InferCtx, ItemKey, LangItem, List, Mutbl, Name, Needs, Outcome, PNode, PTy, PTys, PatId,
     PortableTys, StmtId, UintTy,
 };
 
 use super::run_native_with;
-use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
-use crate::{Abi, Adts, AsyncItems, BuildError, Built, CoroutineFacts, Instance, StateShape, Subst};
+use crate::layout::{LayoutCx, Layouts, Missing};
+use crate::test_fixtures::Fixture;
+use crate::{Abi, AsyncItems, BuildError, Built, CoroutineFacts, Instance, StateShape, Subst};
 
 struct World {
     fx: Fx,
@@ -437,7 +438,7 @@ struct Prog<'a> {
     lits: &'a [(ExprId, u128)],
 }
 
-struct FxAdts<'a> {
+struct CoroutineRows<'a> {
     w: &'a World,
     progs: &'a [Prog<'a>],
     /// Each coroutine's facts, (owner, ordinal, env, output) of `table`: the seam's answer
@@ -446,106 +447,61 @@ struct FxAdts<'a> {
     table: PTys<'a>,
     /// Each coroutine built and split so far: (owner, ordinal, its state).
     states: &'a RefCell<StdVec<(ItemKey, u32, StateShape)>>,
+    panic: crate::Panic,
+    extra_lang_fn: &'a dyn Fn(&str) -> Option<ItemKey>,
 }
 
-impl LayoutFacts for FxAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-
-    /// The blanket impl, read by hand: `<F as IntoFuture>::IntoFuture` is `F`; every future
-    /// of this world has `Output = u64`.
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
-        if trait_ == self.w.into_future_tr && name == Name::of("IntoFuture") {
-            return args
-                .first()
-                .copied()
-                .map(crate::NormStep::Reduced)
-                .ok_or(BuildError::Projection { trait_, name });
-        }
-        if name == Name::of("Output") && (trait_ == self.w.into_future_tr || trait_ == self.w.future) {
-            return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
-        }
-        Err(BuildError::Projection { trait_, name })
-    }
-
-    fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<CoroutineFacts<'_>> {
-        let &(_, _, env, output) = self.rows.iter().find(|r| r.0 == owner && r.1 == ordinal)?;
-        Some(CoroutineFacts { types: self.table, env, output })
-    }
-
-    fn coroutine_state(&self, owner: ItemKey, ordinal: u32, args: &[PTy], _: PTys<'_>) -> Result<Option<StateShape>, Missing> {
-        if !args.is_empty() || !self.rows.iter().any(|r| r.0 == owner && r.1 == ordinal) {
-            return Ok(None);
-        }
-        self.states.borrow().iter().find(|s| s.0 == owner && s.1 == ordinal).map(|s| Some(s.2)).ok_or(Missing { item: owner })
-    }
-
-    /// An `async fn`'s opaque type is its coroutine: the one block of its body.
-    fn opaque_hidden(&self, opaque: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
-        let full = |_| BuildError::Malformed { what: "the ground table is full" };
-        let found = self.w.fns.iter().find(|f| f.1 == opaque).and_then(|f| self.rows.iter().find(|r| r.0 == f.0));
-        let Some(&(item, ordinal, _, _)) = found else {
-            return Err(BuildError::UnsupportedSig { what: "an opaque type that is no `async fn`'s of this test" });
-        };
-        let list = ground.intern_list(args).map_err(full)?;
-        crate::coroutine_identity(ground, item, ordinal, list)
-    }
-}
-
-impl Adts for FxAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    /// The fixture's bodies do no arithmetic that overflows: the release setting.
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        crate::OverflowChecks::Off
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        crate::UbChecks::Off
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self
-    }
-
-    fn int_lit(&self, item: ItemKey, expr: ExprId) -> Option<u128> {
-        let p = self.progs.iter().find(|p| p.item == item)?;
-        p.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn abi(&self, _: ItemKey) -> Option<Abi> {
-        Some(Abi::Rust)
-    }
-
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        Ok(matches!(ground.view().node(ty), Ok(PNode::Adt(k, _)) if k == self.w.d).then_some(self.w.drop_d))
-    }
-
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        (name == "drop_in_place").then_some(self.w.dip)
-    }
-
-    fn future_poll(&self) -> Option<ItemKey> {
-        Some(self.w.poll_fn)
-    }
-
-    fn async_items(&self) -> Option<AsyncItems> {
-        Some(AsyncItems { into_future: self.w.into_future_tr, poll: self.w.poll, ready: 0, pending: 1, pin: self.w.pin, resume: self.w.resume })
+fn coroutine_fixture(rows: CoroutineRows<'_>) -> Fixture<CoroutineRows<'_>> {
+    Fixture {
+        adt: |f, key| f.data.w.fx.adt_of(key),
+        // The blanket impl gives F for IntoFuture and all futures here output u64.
+        normalize: |f, trait_, name, args, ground| {
+            let w = f.data.w;
+            if trait_ == w.into_future_tr && name == Name::of("IntoFuture") {
+                return args.first().copied().map(crate::NormStep::Reduced).ok_or(BuildError::Projection { trait_, name });
+            }
+            if name == Name::of("Output") && (trait_ == w.into_future_tr || trait_ == w.future) {
+                return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
+            }
+            Err(BuildError::Projection { trait_, name })
+        },
+        coroutine: |f, owner, ordinal| {
+            let &(_, _, env, output) = f.data.rows.iter().find(|r| r.0 == owner && r.1 == ordinal)?;
+            Some(CoroutineFacts { types: f.data.table, env, output })
+        },
+        coroutine_state: |f, owner, ordinal, args, _| {
+            if !args.is_empty() || !f.data.rows.iter().any(|r| r.0 == owner && r.1 == ordinal) {
+                return Ok(None);
+            }
+            f.data.states.borrow().iter().find(|s| s.0 == owner && s.1 == ordinal).map(|s| Some(s.2)).ok_or(Missing { item: owner })
+        },
+        // An async fn's opaque type is its one coroutine.
+        opaque_hidden: |f, opaque, args, ground| {
+            let found = f.data.w.fns.iter().find(|row| row.1 == opaque)
+                .and_then(|row| f.data.rows.iter().find(|r| r.0 == row.0));
+            let Some(&(item, ordinal, _, _)) = found else {
+                return Err(BuildError::UnsupportedSig { what: "an opaque type that is no `async fn`'s of this test" });
+            };
+            let list = ground.intern_list(args).map_err(BuildError::Erasure)?;
+            crate::coroutine_identity(ground, item, ordinal, list)
+        },
+        int_lit: |f, item, expr| {
+            let p = f.data.progs.iter().find(|p| p.item == item)?;
+            p.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
+        },
+        abi: |_, _| Some(Abi::Rust),
+        drop_impl: |f, ty, ground| {
+            let node = ground.view().node(ty).map_err(BuildError::Erasure)?;
+            Ok(matches!(node, PNode::Adt(k, _) if k == f.data.w.d).then_some(f.data.w.drop_d))
+        },
+        lang_fn: |f, name| (f.data.extra_lang_fn)(name).or_else(|| (name == "drop_in_place").then_some(f.data.w.dip)),
+        future_poll: |f| Some(f.data.w.poll_fn),
+        async_items: |f| {
+            let w = f.data.w;
+            Some(AsyncItems { into_future: w.into_future_tr, poll: w.poll, ready: 0, pending: 1, pin: w.pin, resume: w.resume })
+        },
+        panic: |f| f.data.panic,
+        ..Fixture::new(rows)
     }
 }
 
@@ -698,7 +654,10 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
         }
     }
     let states = RefCell::new(StdVec::new());
-    let adts = FxAdts { w, progs, rows: &rows, table: table.view(), states: &states };
+    let adts = coroutine_fixture(CoroutineRows {
+        w, progs, rows: &rows, table: table.view(), states: &states,
+        panic: crate::Panic::Abort, extra_lang_fn: &|_| None,
+    });
     let mut ground = PortableTys::new_in(Alloc::global());
     let none = fixture_ok(ground.intern_list(&[]), "the empty list");
     let u64g = fixture_ok(ground.intern(PNode::Uint(UintTy::U64)), "u64");

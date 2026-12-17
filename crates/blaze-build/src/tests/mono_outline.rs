@@ -21,7 +21,7 @@ use blaze_typeck::{
 use blaze_typeck::{FieldInit, Name, PTy, StructBase};
 
 use super::{
-    BodyBuf, Built, Global, I32, MAIN, TestAdts, TestWorld, UNIT, build_instance,
+    BodyBuf, Built, Global, I32, MAIN, test_adts, TestWorld, UNIT, build_instance,
     direct_lir::compare_outline, emits, g_lit, g_world,
 };
 #[cfg(target_arch = "aarch64")]
@@ -120,7 +120,7 @@ fn tracked_generic_outline_forwards_the_inherited_location() {
         panic!("valid mono_outline target");
     };
     assert_eq!(target.caps, crate::UsingCapList::CALLER_LOCATION);
-    let adts = TestAdts { world: &w, body: &b };
+    let adts = test_adts(&w, &b);
     let caps = match crate::Adts::using_caps(&adts, instance, &mut ground) {
         Ok(caps) => caps,
         Err(err) => panic!("outline capabilities: {err:?}"),
@@ -363,7 +363,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
         &checked,
         &proc_sig,
         &mut sym_subst,
-        &TestAdts { world: &w, body: &b },
+        &test_adts(&w, &b),
         alloc,
     ) {
         Ok(air) => air,
@@ -385,7 +385,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
 
     let shared_mono = compare_outline(
         &b.view(PROCESS_FN, proc_root), &checked, &proc_sig, shared_inst, &mut ground,
-        &TestAdts { world: &w, body: &b },
+        &test_adts(&w, &b),
     );
     emits(&shared_mono, &[]);
 
@@ -456,7 +456,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
                 Err(err) => panic!("unexpected error: {err:?}"),
             };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-            let built = match crate::build_drop_glue(&gb.view(DROP_IN_PLACE, groot), &g_checked, &dsig, &mut subst, &TestAdts { world: &w, body: &gb }, Global) {
+            let built = match crate::build_drop_glue(&gb.view(DROP_IN_PLACE, groot), &g_checked, &dsig, &mut subst, &test_adts(&w, &gb), Global) {
                 Ok(value) => value,
                 Err(err) => panic!("unexpected error: {err:?}"),
             };
@@ -610,7 +610,7 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     // Build the ONE shared cold helper with empty substs.
     let cold_helper = compare_outline(
         &b.view(COLD_CHECK_FN, root), &checked, &sig, shared_inst, &mut ground,
-        &TestAdts { world: &w, body: &b },
+        &test_adts(&w, &b),
     );
     let lir = cold_helper.func.view();
     assert!((0..lir.len()).any(|i| matches!(lir.op(i), blaze_lir::Op::Br | blaze_lir::Op::Switch)));

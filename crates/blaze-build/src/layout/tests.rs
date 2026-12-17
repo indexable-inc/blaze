@@ -2,6 +2,7 @@
 //! guarantees by name, and one property test over random types.
 
 use alloc::alloc::Global;
+use crate::test_fixtures::Fixture;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -17,16 +18,16 @@ pub(crate) struct Def {
     key: ItemKey,
     kind: AdtKind,
     generics: u32,
-    variants: Vec<Variant>,
-    fields: Vec<Field>,
-    types: PortableTys<'static>,
+    pub(crate) variants: Vec<Variant>,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) types: PortableTys<'static>,
     repr: ReprAttrs,
     pub(crate) discrs: Vec<Option<i128>>,
-    valid: ValidRange,
+    pub(super) valid: ValidRange,
 }
 
 #[derive(Default)]
-pub(crate) struct World {
+pub(crate) struct Definitions {
     defs: Vec<Def>,
     adt_reads: core::cell::Cell<usize>,
     /// An enum whose explicit discriminants' records are not made yet.
@@ -36,54 +37,37 @@ pub(crate) struct World {
     unmade: core::cell::Cell<Option<ItemKey>>,
 }
 
-impl LayoutFacts for World {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.adt_reads.set(self.adt_reads.get() + 1);
-        let d = self.defs.iter().find(|d| d.key == key)?;
-        Some(Adt { kind: d.kind, generics: d.generics, variants: &d.variants, fields: &d.fields, types: d.types.view() })
-    }
-    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, super::Missing> {
-        if self.unmade.get() == Some(key) {
-            return Err(super::Missing { item: key });
-        }
-        Ok(self.defs.iter().find(|d| d.key == key).map_or(ReprAttrs::RUST, |d| d.repr))
-    }
-    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, super::Missing> {
-        if self.missing.get() == Some(key) || self.unmade.get() == Some(key) {
-            return Err(super::Missing { item: key });
-        }
-        Ok(self.defs.iter().find(|d| d.key == key).and_then(|d| d.discrs.get(crate::u32_to_usize(variant)).copied().flatten()))
-    }
-    fn valid_range(&self, key: ItemKey) -> Result<ValidRange, super::Missing> {
-        if self.unmade.get() == Some(key) {
-            return Err(super::Missing { item: key });
-        }
-        Ok(self.defs.iter().find(|d| d.key == key).map_or(ValidRange::default(), |d| d.valid))
-    }
-}
+pub(crate) type World = Fixture<Definitions>;
 
-/// The planted control of `a_repr_asked_before_its_head_caches_nothing`: the old answer to a
-/// `repr` asked before the ADT's head, a default `repr(Rust)` where the head is unmade.
-struct DefaultsRepr<'w>(&'w World);
-
-impl LayoutFacts for DefaultsRepr<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.0.adt(key)
-    }
-    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, super::Missing> {
-        if self.0.unmade.get() == Some(key) {
-            return Ok(ReprAttrs::RUST);
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            adt: |w, key| {
+                w.data.adt_reads.set(w.data.adt_reads.get() + 1);
+                let d = w.data.defs.iter().find(|d| d.key == key)?;
+                Some(Adt { kind: d.kind, generics: d.generics, variants: &d.variants, fields: &d.fields, types: d.types.view() })
+            },
+            repr: |w, key| {
+                if w.data.unmade.get() == Some(key) {
+                    return Err(super::Missing { item: key });
+                }
+                Ok(w.data.defs.iter().find(|d| d.key == key).map_or(ReprAttrs::RUST, |d| d.repr))
+            },
+            discriminant: |w, key, variant| {
+                if w.data.missing.get() == Some(key) || w.data.unmade.get() == Some(key) {
+                    return Err(super::Missing { item: key });
+                }
+                Ok(w.data.defs.iter().find(|d| d.key == key)
+                    .and_then(|d| d.discrs.get(crate::u32_to_usize(variant)).copied().flatten()))
+            },
+            valid_range: |w, key| {
+                if w.data.unmade.get() == Some(key) {
+                    return Err(super::Missing { item: key });
+                }
+                Ok(w.data.defs.iter().find(|d| d.key == key).map_or(ValidRange::default(), |d| d.valid))
+            },
+            ..Fixture::new(Definitions::default())
         }
-        self.0.repr(key)
-    }
-    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, super::Missing> {
-        self.0.discriminant(key, variant)
-    }
-    fn valid_range(&self, key: ItemKey) -> Result<ValidRange, super::Missing> {
-        if self.0.unmade.get() == Some(key) {
-            return Ok(ValidRange::default());
-        }
-        self.0.valid_range(key)
     }
 }
 
@@ -105,7 +89,7 @@ pub(crate) enum F {
 impl World {
     /// Defines an ADT: `variants` lists each variant's field types.
     pub(crate) fn def(&mut self, kind: AdtKind, generics: u32, variants: &[&[F]], repr: ReprAttrs) -> ItemKey {
-        let Ok(index) = u128::try_from(self.defs.len()) else { panic!("definition index out of range") };
+        let Ok(index) = u128::try_from(self.data.defs.len()) else { panic!("definition index out of range") };
         let key = ItemKey(0x1000 + index);
         let mut types = PortableTys::new_in(Alloc::global());
         let mut vs = Vec::new();
@@ -142,7 +126,7 @@ impl World {
             });
         }
         let discrs = vec![None; variants.len()];
-        self.defs.push(Def { key, kind, generics, variants: vs, fields, types, repr, discrs, valid: ValidRange::default() });
+        self.data.defs.push(Def { key, kind, generics, variants: vs, fields, types, repr, discrs, valid: ValidRange::default() });
         key
     }
 
@@ -151,7 +135,7 @@ impl World {
     }
 
     pub(crate) fn def_mut(&mut self, key: ItemKey) -> &mut Def {
-        let Some(def) = self.defs.iter_mut().find(|d| d.key == key) else { panic!("missing definition for {key:?}") };
+        let Some(def) = self.data.defs.iter_mut().find(|d| d.key == key) else { panic!("missing definition for {key:?}") };
         def
     }
 
@@ -230,7 +214,7 @@ fn layout_resumes_at_each_unseen_field_without_regrounding_siblings() {
     let t = g.adt(key, &[]);
     let mut ls = Layouts::new_in(Global);
     let Ok(id) = lay(&w, &mut g, &mut ls, t) else { panic!("expected valid layout") };
-    assert_eq!(w.adt_reads.get(), 2, "one parts lookup and one layout lookup");
+    assert_eq!(w.data.adt_reads.get(), 2, "one parts lookup and one layout lookup");
     assert_eq!(size_align(&ls, id), (24, 8));
     assert_eq!(ls.field_offset(id, 4), Some(16));
 }
@@ -1346,10 +1330,10 @@ fn a_missing_discriminant_caches_nothing() {
     let holder = w.def(AdtKind::Struct, 1, &[&[F::P(0)]], ReprAttrs::RUST);
     let ht = g.adt(holder, &[et]);
     let mut ls = Layouts::new_in(Global);
-    w.missing.set(Some(e));
+    w.data.missing.set(Some(e));
     let Err(err) = lay(&w, &mut g, &mut ls, ht) else { panic!("expected layout refusal") };
     assert!(matches!(err.why, super::Refusal::Missing(super::Missing { item }) if item == e), "{err}");
-    w.missing.set(None);
+    w.data.missing.set(None);
     let Ok(id) = lay(&w, &mut g, &mut ls, ht) else { panic!("laid out once the record exists") };
     assert_eq!(size_align(&ls, id), (2, 2), "300 and 301 need a 2-byte tag");
     let Ok(eid) = lay(&w, &mut g, &mut ls, et) else { panic!("expected valid layout") };
@@ -1373,11 +1357,11 @@ fn a_repr_asked_before_its_head_caches_nothing() {
 
     // Asked first, before the head: refused by name, nothing kept.
     let mut ls = Layouts::new_in(heap.alloc());
-    w.unmade.set(Some(packed));
+    w.data.unmade.set(Some(packed));
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
     let Err(err) = ls.of(ht, &mut cx) else { panic!("expected layout refusal") };
     assert!(matches!(err.why, Refusal::NoAdt(item) if item == packed), "{err}");
-    w.unmade.set(None);
+    w.data.unmade.set(None);
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
     let Ok(id) = ls.of(ht, &mut cx) else { panic!("laid out once the head exists") };
     let asked_first = size_align(&ls, id);
@@ -1390,8 +1374,24 @@ fn a_repr_asked_before_its_head_caches_nothing() {
     assert_eq!(size_align(&fresh, id), asked_first, "the order of asking changes nothing");
 
     // Planted: the unmade head read as `repr(Rust)` lays the holder out padded.
-    w.unmade.set(Some(packed));
-    let planted = DefaultsRepr(&w);
+    w.data.unmade.set(Some(packed));
+    let planted = Fixture::<&World> {
+        adt: |f, key| f.data.adt(key),
+        repr: |f, key| {
+            if f.data.data.unmade.get() == Some(key) {
+                return Ok(ReprAttrs::RUST);
+            }
+            f.data.repr(key)
+        },
+        discriminant: |f, key, variant| f.data.discriminant(key, variant),
+        valid_range: |f, key| {
+            if f.data.data.unmade.get() == Some(key) {
+                return Ok(ValidRange::default());
+            }
+            f.data.valid_range(key)
+        },
+        ..Fixture::new(&w)
+    };
     let mut wrong = Layouts::new_in(heap.alloc());
     let mut cx = LayoutCx { ground: &mut g.t, facts: &planted, scratch: heap.alloc() };
     let Ok(id) = wrong.of(ht, &mut cx) else { panic!("the planted reading answers") };

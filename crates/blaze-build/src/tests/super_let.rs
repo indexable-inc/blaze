@@ -3,7 +3,7 @@
 
 use super::{
     Alloc, BodyBuf, BodyView, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, InferCtx, ItemKey, MAIN,
-    Mutbl, Needs, Outcome, PatId, PortableTys, Stmt, StmtId, Subst, TestAdts, TestWorld, UNIT, g_lit, g_world,
+    Mutbl, Needs, Outcome, PatId, PortableTys, Stmt, StmtId, Subst, test_adts, TestWorld, UNIT, g_lit, g_world,
     host_address, host_g_drop, run_native_with,
 };
 
@@ -98,7 +98,7 @@ fn pin_macro_value_lives_past_its_block() {
     let mut ground = PortableTys::new_in(Alloc::global());
     let main = {
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-        crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+        crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
             .unwrap_or_else(|e| panic!("the build failed: {e}"))
     };
     blaze_lir::verify(main.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
@@ -121,7 +121,7 @@ fn pin_macro_value_lives_past_its_block() {
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-        let glue = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let glue = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(

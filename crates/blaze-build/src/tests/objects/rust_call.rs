@@ -198,7 +198,7 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     let Some(shim_sig) = w.fx.sig_of(call_once_a) else { panic!("call_once_a sig") };
     let shim_built = {
         let mut subst = crate::Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let adts = super::FxAdts { w: &w, lits: &[] };
+        let adts = super::object_adts(&w, &[]);
         let target = crate::Instance { item: call_once_a, args: List::EMPTY };
         let built = match crate::build_vtable_shim(target, Some(&shim_sig), &mut subst, &adts, Default::default()) {
             Ok(value) => value,
@@ -273,7 +273,7 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     let mut make_glue = |t| {
         let Ok(args) = ground.intern_list(&[t]) else { panic!("intern") };
         let mut subst = crate::Subst { args: &[t], ground: &mut ground, scratch: alloc };
-        let built = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &super::FxAdts { w: &w, lits: &[] }, Default::default())
+        let built = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &super::object_adts(&w, &[]), Default::default())
             .unwrap_or_else(|e| panic!("glue at {t:?}: {e}"));
         (args, built)
     };

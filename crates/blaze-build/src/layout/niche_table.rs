@@ -29,10 +29,10 @@
 use core::alloc::Allocator;
 
 use blaze_own::{Alloc, Erased, Inline};
-use blaze_typeck::{Adt, AdtKind, IntTy, ItemKey, Mutbl, PNode, PTy, UintTy};
+use blaze_typeck::{AdtKind, IntTy, Mutbl, PNode, PTy, UintTy};
 
 use super::tests::{F, G, World};
-use super::{IntRepr, LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, Missing, ReprAttrs, ValidRange};
+use super::{IntRepr, LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, ReprAttrs, ValidRange};
 
 const U8: PNode = PNode::Uint(UintTy::U8);
 const U16: PNode = PNode::Uint(UintTy::U16);
@@ -41,33 +41,6 @@ const U64: PNode = PNode::Uint(UintTy::U64);
 const USIZE: PNode = PNode::Uint(UintTy::Usize);
 const MAX64: u128 = (1u128 << 64) - 1;
 const HIGH: u128 = 1 << 63;
-
-/// The test world with `rustc_layout_scalar_valid_range_*` bounds on some of its structs.
-struct Ranged<'w> {
-    world: &'w World,
-    ranges: &'w [(ItemKey, ValidRange)],
-}
-
-impl LayoutFacts for Ranged<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.world.adt(key)
-    }
-    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-        self.world.repr(key)
-    }
-    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
-        self.world.discriminant(key, variant)
-    }
-    fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, Missing> {
-        self.world.discriminant_for_target(key, variant, ptr_bytes)
-    }
-    fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
-        match self.ranges.iter().find(|(k, _)| *k == key) {
-            Some((_, r)) => Ok(*r),
-            None => self.world.valid_range(key),
-        }
-    }
-}
 
 /// What a row's layout must be.
 #[derive(Clone, Copy)]
@@ -207,8 +180,8 @@ fn table(niche_off: bool) -> (Vec<String>, bool) {
     let layout = w.strukt(0, &[F::Leaf(USIZE), F::Adt0(alignment)], rust);
     let nonzero_attr = w.strukt(0, &[F::Leaf(USIZE)], rust);
     let below_attr = w.strukt(0, &[F::Leaf(U8)], rust);
-    let ranges = [(nonzero_attr, ValidRange { start: Some(1), end: None }), (below_attr, ValidRange { start: None, end: Some(254) })];
-    let facts = Ranged { world: &w, ranges: &ranges };
+    w.def_mut(nonzero_attr).valid = ValidRange { start: Some(1), end: None };
+    w.def_mut(below_attr).valid = ValidRange { start: None, end: Some(254) };
 
     let mut g = G::new();
     let u8_ = g.n(U8);
@@ -447,7 +420,7 @@ fn table(niche_off: bool) -> (Vec<String>, bool) {
     let mut failures = Vec::new();
     let mut transmute_row_failed = false;
     for (name, t, want) in rows {
-        let found = match lay_in(&facts, &mut g, &mut ls, erased.handle(), t) {
+        let found = match lay_in(&w, &mut g, &mut ls, erased.handle(), t) {
             Ok(id) => wrong(name, &ls, id, &want),
             Err(e) => vec![format!("{name}: refused: {e}")],
         };

@@ -9,7 +9,7 @@ use super::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::{
-    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, TestAdts, host_address, host_bounds,
+    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, test_adts, host_address, host_bounds,
     host_g_drop, run_native, run_native_with,
 };
 
@@ -494,7 +494,7 @@ fn a_match_by_tests_moves_a_part_out_and_drops_the_rest_once() {
             let Ok(ty) = ground.intern(g) else { panic!("intern") };
             let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-            let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+            let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
             run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);

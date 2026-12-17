@@ -12,7 +12,7 @@
 
 use super::{
     Alloc, BodyBuf, DROP_IN_PLACE, Global, H_DROP, InferCtx, ItemKey, List, MAIN, Needs, Outcome, PNode,
-    PortableTys, Stmt, String, Subst, TestAdts, TestWorld, UNIT, format, g_lit, g_world,
+    PortableTys, Stmt, String, Subst, test_adts, TestWorld, UNIT, format, g_lit, g_world,
 };
 
 /// The landing blocks of `text` (a printed LIR function) of kind `cleanup`: each block's lines,
@@ -89,7 +89,7 @@ fn two_locals(panic: crate::Panic) -> String {
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("the build failed: {e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     blaze_lir::print(built.func.view())
@@ -155,7 +155,7 @@ fn glue_of_p(panic: crate::Panic, own_drop: bool) -> String {
     let Ok(pt) = ground.intern(PNode::Adt(ItemKey(10), List::EMPTY)) else { panic!("intern") };
     let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let mut subst = Subst { args: &[pt], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("{e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     blaze_lir::print(built.func.view())

@@ -4370,15 +4370,15 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 #[cfg(test)]
 mod record_multi_spread_tests {
     use super::{
-        AggregateKind, BinOp, BuildError, Callee, CapVec, Expr, ExprId, ItemKey, PNode, PTy,
+        AggregateKind, BinOp, BuildError, Callee, CapVec, Expr, PNode,
         StmtKind, StructBase, StructField, UintTy, Value, shift_upper_bound, signed_shift_count,
         wrapping_shift_reduction,
     };
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::fixture::{Bb, Fx};
     use blaze_typeck::{InferCtx, IntSuffix, IntTy, Needs, Outcome, PortableTys};
-    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-    use crate::{Adt, Adts, OverflowChecks, Subst, UbChecks};
+    use crate::test_fixtures::Fixture;
+    use crate::Subst;
 
     #[test]
     fn shift_bounds_fit_the_count_type_and_wrapping_preserves_valid_counts() {
@@ -4438,55 +4438,11 @@ mod record_multi_spread_tests {
         Ok(())
     }
 
-    struct RecordFacts<'a> {
-        world: &'a Fx,
-    }
-
-    impl LayoutFacts for RecordFacts<'_> {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            self.world.adt_of(key)
-        }
-
-        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-            Ok(ReprAttrs::RUST)
-        }
-
-        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-            Ok(None)
-        }
-
-        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-            Ok(ValidRange::default())
-        }
-    }
-
-    impl Adts for RecordFacts<'_> {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            self.world.adt_of(key)
-        }
-
-        fn overflow_checks(&self) -> OverflowChecks {
-            OverflowChecks::Off
-        }
-
-        fn ub_checks(&self) -> UbChecks {
-            UbChecks::Off
-        }
-
-        fn drop_impl(
-            &self,
-            _: PTy,
-            _: &mut PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> {
-            Ok(None)
-        }
-
-        fn facts(&self) -> &dyn LayoutFacts {
-            self
-        }
-
-        fn int_lit(&self, _: ItemKey, _: ExprId) -> Option<u128> {
-            Some(3)
+    fn record_facts(world: &Fx) -> Fixture<&Fx> {
+        Fixture::<&Fx> {
+            adt: |f, key| f.data.adt_of(key),
+            int_lit: |_, _, _| Some(3),
+            ..Fixture::new(world)
         }
     }
 
@@ -4543,7 +4499,7 @@ mod record_multi_spread_tests {
             };
             assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
-            let facts = RecordFacts { world: &world };
+            let facts = record_facts(&world);
             let Some(sig) = world.sig_of(owner) else { panic!("missing record fixture signature") };
             let mut ground = PortableTys::new_in(alloc);
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
@@ -4610,7 +4566,7 @@ mod record_multi_spread_tests {
             };
             assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
-            let facts = RecordFacts { world: &world };
+            let facts = record_facts(&world);
             let Some(sig) = world.sig_of(owner_overridden) else { panic!("missing record fixture signature") };
             let mut ground = PortableTys::new_in(alloc);
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };

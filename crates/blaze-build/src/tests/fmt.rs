@@ -19,12 +19,13 @@
 //! texts and `FmtPiece::Arg` specs), which the checker's body form does not keep.
 
 use super::{
-    Abi, Adt, Adts, Alloc, AssocItem, BinOp, BodyBuf, BuildError, Built, Def, Expr, ExprId, Fetch, FieldInit,
-    FnSig, Global, Hidden, ImplHeader, InferCtx, IntSuffix, Intrinsic, ItemKey, LangItem, LayoutFacts, List, MAIN,
+    Adt, Adts, Alloc, AssocItem, BinOp, BodyBuf, Built, Def, Expr, ExprId, Fetch, FieldInit,
+    FnSig, Global, Hidden, ImplHeader, InferCtx, IntSuffix, Intrinsic, ItemKey, LangItem, List, MAIN,
     Mutbl, Name, Needs, Outcome, PNode, PTy, PTys, PatId, PathIdx, PortableTys, Predicates, ScopeId, Seal, Shape,
     Stmt, String, Subst, TestAdts, TestWorld, TypeAttrs, U32, U8, USIZE, UintTy, World, build_instance, emits,
-    format,
+    format, test_adts,
 };
+use crate::test_fixtures::Fixture;
 #[cfg(target_arch = "aarch64")]
 use super::{host_bounds, run_native_with};
 
@@ -161,65 +162,31 @@ impl World for FmtWorld {
 }
 
 /// The test world's answers, and the three `format_args!` hooks: the template `"a{}b"`.
-struct FmtAdts<'a> {
+fn fmt_adts<'a>(
     inner: TestAdts<'a>,
     template: &'a [crate::FmtPiece<'a>],
-}
-
-impl Adts for FmtAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.inner.adt(key)
-    }
-
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        self.inner.overflow_checks()
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        self.inner.ub_checks()
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self.inner.facts()
-    }
-
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        self.inner.drop_impl(ty, ground)
-    }
-
-    fn int_lit(&self, owner: ItemKey, expr: ExprId) -> Option<u128> {
-        self.inner.int_lit(owner, expr)
-    }
-
-    fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
-        self.inner.intrinsic(item)
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.inner.abi(item)
-    }
-
-    /// The test indexes the template's bytes: `panic_bounds_check`.
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        self.inner.lang_fn(name)
-    }
-
-    fn format_template(&self, _: ItemKey, _: ExprId) -> Option<&[crate::FmtPiece<'_>]> {
-        Some(self.template)
-    }
-
-    fn fmt_argument_new(&self, trait_: blaze_typeck::FmtTrait) -> Option<ItemKey> {
-        use blaze_typeck::FmtTrait;
-        match trait_ {
+) -> Fixture<(TestAdts<'a>, &'a [crate::FmtPiece<'a>])> {
+    use blaze_typeck::FmtTrait;
+    Fixture {
+        adt: |f, key| f.data.0.adt(key),
+        overflow_checks: |f| f.data.0.overflow_checks(),
+        ub_checks: |f| f.data.0.ub_checks(),
+        facts: |f| f.data.0.facts(),
+        drop_impl: |f, ty, ground| f.data.0.drop_impl(ty, ground),
+        int_lit: |f, owner, expr| f.data.0.int_lit(owner, expr),
+        intrinsic: |f, item| f.data.0.intrinsic(item),
+        abi: |f, item| f.data.0.abi(item),
+        // The test indexes the template's bytes and needs panic_bounds_check.
+        lang_fn: |f, name| f.data.0.lang_fn(name),
+        format_template: |f, _, _| Some(f.data.1),
+        fmt_argument_new: |_, trait_| match trait_ {
             FmtTrait::Display => Some(NEW_DISPLAY),
             FmtTrait::Count => Some(FROM_USIZE),
             FmtTrait::Debug | FmtTrait::LowerHex | FmtTrait::UpperHex | FmtTrait::Octal | FmtTrait::Binary
             | FmtTrait::LowerExp | FmtTrait::UpperExp | FmtTrait::Pointer => None,
-        }
-    }
-
-    fn fmt_argument_adt(&self) -> Option<ItemKey> {
-        Some(ARGUMENT)
+        },
+        fmt_argument_adt: |_| Some(ARGUMENT),
+        ..Fixture::new((inner, template))
     }
 }
 
@@ -684,7 +651,7 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
     let _ = (display, count);
 }
 
-/// `build_instance` for `MAIN` against [`FmtWorld`] and [`FmtAdts`], with the body's
+/// `build_instance` for `MAIN` against [`FmtWorld`] and [`fmt_adts`], with the body's
 /// `fmt_uses`, which `BodyBuf::view` leaves empty.
 fn build_fmt(
     world: &FmtWorld,
@@ -707,7 +674,7 @@ fn build_fmt(
     }
     let sig = world.w.sig(MAIN).ok_or_else(|| String::from("no signature for main"))?;
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    let adts = FmtAdts { inner: TestAdts { world: &world.w, body }, template };
+    let adts = fmt_adts(test_adts(&world.w, body), template);
     let built = crate::build(&view, &checked, &sig, &mut subst, &adts, Global).map_err(|error| format!("the build failed: {error}"))?;
     blaze_lir::verify(built.func.view()).map_err(|error| format!("does not verify: {error}"))?;
     emits(&built, &[]);

@@ -893,15 +893,15 @@ pub(crate) fn lower<R, P: Allocator>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Abi, AdtKind, Alloc, Block, BlockDecl, BlockKind, BuildError, Builder, Callee, CalleeId,
+        Abi, AdtKind, Alloc, Block, BlockDecl, BlockKind, Builder, Callee, CalleeId,
         ColdVariantReason, Flags, Instance, IntCond, LayoutArch, LayoutCx, Layouts, Local, LocalKind,
         MONO_OUTLINE_ITEM, MemAttrs, Name, Op, Operand, PNode, PTy, Param, PlaceId, PortableTy,
         PortableTys, Range, SlotKind, SplitColdVariantAbi, SplitColdVariantPlan, Statement, StmtKind,
-        Ty, Unwind, Variant, VariantColdness, local, root,
+        Ty, Unwind, VariantColdness, local, root,
     };
     use crate::layout::tests::{F, G, World};
-    use crate::layout::{LayoutFacts, ReprAttrs};
-    use crate::{Adts, CalleeTarget, LoweredAir, MonoOutlineTarget, Subst, UsingCapList};
+    use crate::layout::ReprAttrs;
+    use crate::{CalleeTarget, LoweredAir, MonoOutlineTarget, Subst, UsingCapList};
     use blaze_lir::body::{Bodies, BodyId};
     use blaze_lir::builder::Variadic;
     use blaze_lir::eval::{Outcome, Val, run_calls_in};
@@ -911,7 +911,7 @@ mod tests {
         AggregateKind, AirBodyBuilder, ConstDecl, ConstId, ConstKind, ItemId, RefEntry, Span,
         Value as AirValue, ref_kind,
     };
-    use blaze_typeck::{Adt, ItemKey, List, UintTy};
+    use blaze_typeck::{ItemKey, List, UintTy};
 
     const OWNER: ItemKey = ItemKey(123);
     const BYTE: PNode = PNode::Uint(UintTy::U8);
@@ -925,52 +925,30 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct Facts {
-        world: World,
-        variants: Vec<Vec<Variant>>,
-    }
-
-    impl Facts {
-        fn define(&mut self, fields: &[&[F]], names: &[&str]) -> ItemKey {
-            let key = self.world.def(AdtKind::Enum, 2, fields, ReprAttrs::RUST);
-            let Some(adt) = self.world.adt(key) else { panic!("missing enum definition") };
-            let mut variants = adt.variants.to_vec();
-            assert_eq!(names.len(), variants.len());
-            for (variant, name) in variants.iter_mut().zip(names) {
-                variant.name = Name::of(name);
-            }
-            self.variants.push(variants);
-            key
+    fn split_world() -> World {
+        World {
+            abi: |_, _| Some(Abi::Rust),
+            fn_attrs: |_, _| blaze_lir::func::FnAttrs(blaze_lir::func::FnAttrs::PURE),
+            ..World::default()
         }
     }
 
-    impl LayoutFacts for Facts {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            let adt = self.world.adt(key)?;
-            let variants = self.variants.iter().find(|v| v[0].key == adt.variants[0].key)?;
-            Some(Adt { variants, ..adt })
+    fn define(world: &mut World, fields: &[&[F]], names: &[&str]) -> ItemKey {
+        let key = world.def(AdtKind::Enum, 2, fields, ReprAttrs::RUST);
+        let variants = &mut world.def_mut(key).variants;
+        assert_eq!(names.len(), variants.len());
+        for (variant, name) in variants.iter_mut().zip(names) {
+            variant.name = Name::of(name);
         }
-
-        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, crate::layout::Missing> {
-            self.world.repr(key)
-        }
-
-        fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, crate::layout::Missing> {
-            self.world.discriminant(key, variant)
-        }
-
-        fn valid_range(&self, key: ItemKey) -> Result<crate::layout::ValidRange, crate::layout::Missing> {
-            self.world.valid_range(key)
-        }
+        key
     }
 
-    fn result_type(world: &mut Facts) -> ItemKey {
-        world.define(&[&[F::P(0)], &[F::P(1)]], &["Ok", "Err"])
+    fn result_type(world: &mut World) -> ItemKey {
+        define(world, &[&[F::P(0)], &[F::P(1)]], &["Ok", "Err"])
     }
 
     fn plan(
-        abi: SplitColdVariantAbi, world: &Facts, g: &mut G, result: PTy,
+        abi: SplitColdVariantAbi, world: &World, g: &mut G, result: PTy,
     ) -> Option<SplitColdVariantPlan<Alloc<'static>>> {
         let entry = outline(g);
         let scratch = Alloc::global();
@@ -988,7 +966,7 @@ mod tests {
 
     #[test]
     fn split_only_a_closed_rust_outline_with_two_live_payloads() {
-        let mut world = Facts::default();
+        let mut world = split_world();
         let key = result_type(&mut world);
         let mut g = G::new();
         let byte = g.n(BYTE);
@@ -1037,7 +1015,7 @@ mod tests {
         };
         assert_eq!(padded_plan.arms[0].initialized.count_ones(), 9);
         verify_leaf(&padded_plan, 1);
-        let three = world.define(&[&[F::P(0)], &[F::P(1)], &[]], &["Small", "LargeHot", "Empty"]);
+        let three = define(&mut world, &[&[F::P(0)], &[F::P(1)], &[]], &["Small", "LargeHot", "Empty"]);
         for ty in [
             g.adt(key, &[too_big, large]), g.adt(key, &[byte, small]),
             g.adt(three, &[byte, large]), g.tuple(&[]),
@@ -1048,9 +1026,9 @@ mod tests {
 
     #[test]
     fn physical_discriminants_and_niches_are_separate_from_wire_tags() {
-        let mut world = Facts::default();
+        let mut world = split_world();
         let key = result_type(&mut world);
-        world.world.def_mut(key).discrs = vec![Some(7), Some(91)];
+        world.def_mut(key).discrs = vec![Some(7), Some(91)];
         let mut g = G::new();
         let byte = g.n(BYTE);
         let large = g.array(byte, 400);
@@ -1077,8 +1055,8 @@ mod tests {
 
     #[test]
     fn control_flow_uses_variant_order_not_generic_order() {
-        let mut facts = Facts::default();
-        let key = facts.define(&[&[F::P(1)], &[F::P(0)]], &["Continue", "Break"]);
+        let mut facts = split_world();
+        let key = define(&mut facts, &[&[F::P(1)], &[F::P(0)]], &["Continue", "Break"]);
         let mut g = G::new();
         let byte = g.n(BYTE);
         let large = g.array(byte, 400);
@@ -1099,20 +1077,20 @@ mod tests {
 
     #[test]
     fn large_variants_require_positive_cold_evidence() {
-        let mut facts = Facts::default();
+        let mut facts = split_world();
         let mut g = G::new();
         let byte = g.n(BYTE);
         let word = g.n(PNode::Uint(UintTy::U64));
         let large = g.array(byte, 400);
-        let pair = facts.define(&[&[F::P(0)], &[F::P(1)]], &["Small", "LargeHot"]);
+        let pair = define(&mut facts, &[&[F::P(0)], &[F::P(1)]], &["Small", "LargeHot"]);
         for first in [byte, large] {
             let ty = g.adt(pair, &[first, large]);
             assert!(plan(SplitColdVariantAbi::Aarch64Fast, &facts, &mut g, ty).is_none());
         }
-        let key = facts.define(&[&[F::P(0)], &[], &[F::P(1)]], &["Hit", "Empty", "Diagnostic"]);
+        let key = define(&mut facts, &[&[F::P(0)], &[], &[F::P(1)]], &["Hit", "Empty", "Diagnostic"]);
         let ty = g.adt(key, &[word, large]);
         assert!(plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).is_none());
-        facts.variants[1][2].is_cold = true;
+        facts.def_mut(key).variants[2].is_cold = true;
         let Some(p) = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty) else {
             panic!("expected three-variant split")
         };
@@ -1120,18 +1098,18 @@ mod tests {
         assert_eq!(p.arms[1].payload.size, 0);
         assert_eq!(p.arms[2].coldness, VariantColdness::Cold(ColdVariantReason::ColdAttr));
         round_trip(&p, 1);
-        let four = facts.define(&[&[F::P(1)], &[], &[F::P(0)], &[F::P(1)]],
+        let four = define(&mut facts, &[&[F::P(1)], &[], &[F::P(0)], &[F::P(1)]],
             &["Error", "Empty", "Hit", "Diagnostic"]);
-        facts.variants[2][0].is_cold = true;
-        facts.variants[2][3].is_cold = true;
+        facts.def_mut(four).variants[0].is_cold = true;
+        facts.def_mut(four).variants[3].is_cold = true;
         let ty = g.adt(four, &[word, large]);
         let Some(p) = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty) else {
             panic!("expected four-variant split")
         };
         round_trip(&p, 2);
 
-        let niche_key = facts.define(&[&[F::P(1)], &[F::P(0)], &[]], &["Diagnostic", "Hit", "Empty"]);
-        facts.variants[3][0].is_cold = true;
+        let niche_key = define(&mut facts, &[&[F::P(1)], &[F::P(0)], &[]], &["Diagnostic", "Hit", "Empty"]);
+        facts.def_mut(niche_key).variants[0].is_cold = true;
         let boolean = g.n(PNode::Bool);
         let carrier = g.tuple(&[large, boolean]);
         let ty = g.adt(niche_key, &[byte, carrier]);
@@ -1186,7 +1164,7 @@ mod tests {
 
     #[test]
     fn dynamic_return_round_trips_every_width_and_writes_error_only_when_cold() {
-        let mut world = Facts::default();
+        let mut world = split_world();
         let key = result_type(&mut world);
         let mut g = G::new();
         let byte = g.n(BYTE);
@@ -1327,24 +1305,8 @@ mod tests {
         }
     }
 
-    impl Adts for Facts {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
-        fn facts(&self) -> &dyn LayoutFacts { self }
-        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
-        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
-        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
-        fn fn_attrs(&self, _: ItemKey) -> blaze_lir::func::FnAttrs {
-            blaze_lir::func::FnAttrs(blaze_lir::func::FnAttrs::PURE)
-        }
-        fn drop_impl(
-            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> {
-            Ok(None)
-        }
-    }
-
     fn stage(
-        facts: &Facts, g: &mut G, key: ItemKey, entry: Instance, caller: bool, zst: bool,
+        facts: &World, g: &mut G, key: ItemKey, entry: Instance, caller: bool, zst: bool,
         hot_index: u32,
     ) -> VerifiedFunc<Alloc<'static>> {
         let alloc = Alloc::global();
@@ -1431,11 +1393,11 @@ mod tests {
     #[test]
     fn stage_b_splits_custom_cold_variants_in_either_order() {
         for cold in [0usize, 1] {
-            let mut facts = Facts::default();
+            let mut facts = split_world();
             let key = if cold == 0 {
-                facts.define(&[&[F::P(1)], &[F::P(0)]], &["Err", "Ok"])
+                define(&mut facts, &[&[F::P(1)], &[F::P(0)]], &["Err", "Ok"])
             } else {
-                facts.define(&[&[F::P(0)], &[F::P(1)]], &["Fast", "Slow"])
+                define(&mut facts, &[&[F::P(0)], &[F::P(1)]], &["Fast", "Slow"])
             };
             let mut g = G::new();
             let word = g.n(PNode::Uint(UintTy::U64));
@@ -1443,7 +1405,7 @@ mod tests {
             let result = g.adt(key, &[word, large]);
             let abi = SplitColdVariantAbi::NativePair;
             assert!(plan(abi, &facts, &mut g, result).is_none());
-            facts.variants[0][cold].is_cold = true;
+            facts.def_mut(key).variants[cold].is_cold = true;
             let Some(p) = plan(abi, &facts, &mut g, result) else {
                 panic!("expected split for cold variant {cold}")
             };
@@ -1466,7 +1428,7 @@ mod tests {
 
     #[test]
     fn stage_b_keeps_the_source_entry_indirect_and_splits_the_private_edge() {
-        let mut facts = Facts::default();
+        let mut facts = split_world();
         let key = result_type(&mut facts);
         let mut g = G::new();
         let entry = outline(&mut g);

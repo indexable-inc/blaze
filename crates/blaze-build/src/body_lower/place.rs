@@ -606,14 +606,13 @@ mod tests {
     use blaze_typeck::typed_body::{ConstKind, Operand, Proj, StmtKind, Value};
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{
-        Adt, AdjustKind, InferCtx, ItemKey, Name, Needs, Outcome, PatId, PathIdx,
+        AdjustKind, InferCtx, ItemKey, Name, Needs, Outcome, PatId, PathIdx,
         fixture::{Bb, Fx},
     };
 
-    use crate::{
-        Adts, OverflowChecks, StaticItem, Subst, UbChecks,
-        layout::{LayoutFacts, Missing, ReprAttrs, ValidRange},
-    };
+    use crate::layout::ReprAttrs;
+    use crate::test_fixtures::Fixture;
+    use crate::{StaticItem, Subst};
 
     #[test]
     fn classifies_all_place_kinds() {
@@ -669,61 +668,10 @@ mod tests {
         Ok(())
     }
 
-    struct CellFacts<'a> {
+    struct CellStorage<'a> {
         world: &'a Fx,
         cell: ItemKey,
         statics: [ItemKey; 2],
-    }
-
-    impl LayoutFacts for CellFacts<'_> {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            self.world.adt_of(key)
-        }
-
-        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-            let cell = key == self.cell;
-            Ok(ReprAttrs { transparent: cell, hide_niche: cell, ..ReprAttrs::RUST })
-        }
-
-        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-            Ok(None)
-        }
-
-        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-            Ok(ValidRange::default())
-        }
-    }
-
-    impl Adts for CellFacts<'_> {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            self.world.adt_of(key)
-        }
-
-        fn facts(&self) -> &dyn LayoutFacts {
-            self
-        }
-
-        fn overflow_checks(&self) -> OverflowChecks {
-            OverflowChecks::Off
-        }
-
-        fn ub_checks(&self) -> UbChecks {
-            UbChecks::Off
-        }
-
-        fn drop_impl(
-            &self,
-            _: PTy,
-            _: &mut PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> {
-            Ok(None)
-        }
-
-        fn static_item(&self, item: ItemKey) -> Option<StaticItem> {
-            self.statics.contains(&item).then_some(StaticItem {
-                thread_local: false, mutable: false, extern_weak: false,
-            })
-        }
     }
 
     #[test]
@@ -772,7 +720,17 @@ mod tests {
         assert!(checked.adjusts.column::<0>().iter().zip(checked.adjusts.column::<1>())
             .any(|(&expr, &adjustment)| expr == receiver && matches!(adjustment, AdjustKind::Borrow { .. })));
 
-        let facts = CellFacts { world: &world, cell, statics: [storage, word_storage] };
+        let facts = Fixture::<CellStorage<'_>> {
+            adt: |f, key| f.data.world.adt_of(key),
+            repr: |f, key| {
+                let cell = key == f.data.cell;
+                Ok(ReprAttrs { transparent: cell, hide_niche: cell, ..ReprAttrs::RUST })
+            },
+            static_item: |f, item| f.data.statics.contains(&item).then_some(StaticItem {
+                thread_local: false, mutable: false, extern_weak: false,
+            }),
+            ..Fixture::new(CellStorage { world: &world, cell, statics: [storage, word_storage] })
+        };
         let Some(sig) = world.sig_of(owner) else { panic!("missing static borrow fixture signature") };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };

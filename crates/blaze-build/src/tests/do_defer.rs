@@ -10,13 +10,13 @@ use blaze_lir::func::RefId;
 use blaze_lir::{Op, View};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{
-    Adt, BinOp, BodyView, Expr, ExprId, InferCtx, IntSuffix, ItemKey, LangItem, Mutbl, Name, Needs, Outcome, PNode,
-    PTy, PortableTys, Stmt, UintTy, UnOp,
+    BinOp, BodyView, Expr, ExprId, InferCtx, IntSuffix, ItemKey, LangItem, Mutbl, Name, Needs, Outcome, PNode,
+    PortableTys, Stmt, UintTy, UnOp,
 };
 
 use super::{BodyBuf, Built, MAIN, TestWorld, build, one};
-use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-use crate::{Abi, Adts, BuildError, Subst, split_do_machine_body};
+use crate::test_fixtures::Fixture;
+use crate::{Abi, BuildError, Subst, split_do_machine_body};
 
 const U64: PNode = PNode::Uint(UintTy::U64);
 
@@ -378,67 +378,18 @@ fn do_world() -> DoWorld {
     DoWorld { fx, request_tr, workflow, ask_agg_fn }
 }
 
-struct DoAdts<'a> {
-    w: &'a DoWorld,
-    lits: &'a [(ExprId, u128)],
-}
-
-impl LayoutFacts for DoAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-
-    fn normalize(&self, trait_: ItemKey, name: Name, _: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
-        if trait_ == self.w.request_tr && name == Name::of("Answer") {
-            return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
-        }
-        Err(BuildError::Projection { trait_, name })
-    }
-}
-
-impl Adts for DoAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self
-    }
-
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        crate::OverflowChecks::Off
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        crate::UbChecks::Off
-    }
-
-    fn panic(&self) -> crate::Panic {
-        crate::Panic::Abort
-    }
-
-    fn int_lit(&self, _: ItemKey, expr: ExprId) -> Option<u128> {
-        self.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        Ok(None)
-    }
-
-    fn abi(&self, _: ItemKey) -> Option<Abi> {
-        Some(Abi::Rust)
+fn do_fixture<'a>(world: &'a DoWorld, lits: &'a [(ExprId, u128)]) -> Fixture<(&'a DoWorld, &'a [(ExprId, u128)])> {
+    Fixture {
+        adt: |f, key| f.data.0.fx.adt_of(key),
+        normalize: |f, trait_, name, _, ground| {
+            if trait_ == f.data.0.request_tr && name == Name::of("Answer") {
+                return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
+            }
+            Err(BuildError::Projection { trait_, name })
+        },
+        int_lit: |f, _, expr| f.data.1.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v),
+        abi: |_, _| Some(Abi::Rust),
+        ..Fixture::new((world, lits))
     }
 }
 
@@ -480,7 +431,7 @@ fn do_suspension_outside_machine_harness_returns_typed_error() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let adts = DoAdts { w: &w, lits: &[] };
+    let adts = do_fixture(&w, &[]);
     let Err(err) = crate::build(&view, &checked, &sig, &mut subst, &adts, alloc) else {
         panic!("plain build without machine harness must reject `.do`");
     };
@@ -540,7 +491,7 @@ fn do_suspension_lowers_to_lir_suspend_and_splits_with_zero_pin_proven() {
     let checked = check_fx(&w.fx, &view);
     assert!(checked.suspends, "`.do` workflow must set checked.suspends");
     let Some(sig) = w.fx.sig_of(w.workflow) else { panic!("workflow sig") };
-    let adts = DoAdts { w: &w, lits: &lits };
+    let adts = do_fixture(&w, &lits);
 
     // 1. Pre-split LIR contains 2 `Op::Suspend` instructions and passes `blaze_lir::verify_in`.
     let (pre_func, shape) = super::direct_lir::compare_machine(&view, &checked, &sig, &adts, alloc);
@@ -601,7 +552,7 @@ fn do_suspension_with_aggregate_request_kills_temp_slot_for_zero_pin() {
     let checked = check_fx(&w.fx, &view);
     assert!(checked.suspends);
     let Some(sig) = w.fx.sig_of(w.ask_agg_fn) else { panic!("ask_agg sig") };
-    let adts = DoAdts { w: &w, lits: &[] };
+    let adts = do_fixture(&w, &[]);
 
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };

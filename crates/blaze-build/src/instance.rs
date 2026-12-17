@@ -1490,11 +1490,12 @@ mod digest_tests {
     //! count of nodes hashed (never wall time), with the tree walk it replaced as the control.
 
     use super::{
-        Alloc, BuildError, CapVec, ContentId, Digests, ItemKey, LayoutFacts, List, Name, PNode, PTy,
+        Alloc, BuildError, CapVec, ContentId, Digests, ItemKey, List, Name, PNode, PTy,
         PTys, PortableTys, RPITIT_BAD_EDGE, Vec, each_child_cap, ground, instance_key, rpitit_opaques,
         rpitit_place, scratch_vec, type_id_hash,
     };
     use blaze_typeck::UintTy;
+    use crate::test_fixtures::Fixture;
 
     #[test]
     fn digest_rejects_self_edges_and_forward_edges() {
@@ -1671,33 +1672,18 @@ mod digest_tests {
         assert_eq!(small_digests.hashed, 11, "and the digest linear at the same depth");
     }
 
-    struct SparseFacts {
-        trait_: ItemKey,
-        assoc: blaze_typeck::Name,
-    }
-
-    impl LayoutFacts for SparseFacts {
-        fn adt(&self, _: ItemKey) -> Option<blaze_typeck::Adt<'_>> {
-            None
-        }
-        fn repr(&self, _: ItemKey) -> Result<crate::layout::ReprAttrs, crate::layout::Missing> {
-            Ok(crate::layout::ReprAttrs::RUST)
-        }
-        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, crate::layout::Missing> {
-            Ok(None)
-        }
-        fn valid_range(&self, _: ItemKey) -> Result<crate::layout::ValidRange, crate::layout::Missing> {
-            Ok(crate::layout::ValidRange { start: None, end: None })
-        }
-        fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
-            if trait_ == self.trait_ && name == self.assoc {
-                return args
-                    .first()
+    fn sparse_facts(trait_: ItemKey, assoc: Name) -> Fixture<(ItemKey, Name)> {
+        Fixture {
+            normalize: |f, trait_, name, args, _| {
+                if (trait_, name) != f.data {
+                    return Err(BuildError::Projection { trait_, name });
+                }
+                args.first()
                     .copied()
                     .map(crate::NormStep::Reduced)
-                    .ok_or(BuildError::Malformed { what: "missing Self arg" });
-            }
-            Err(BuildError::Projection { trait_, name })
+                    .ok_or(BuildError::Malformed { what: "missing Self arg" })
+            },
+            ..Fixture::new((trait_, assoc))
         }
     }
 
@@ -1733,7 +1719,7 @@ mod digest_tests {
         let mut g = PortableTys::new_in(alloc);
         let Ok(g_u8) = g.intern(PNode::Uint(UintTy::U8)) else { panic!("u8") };
         let Ok(g_u32) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("u32") };
-        let facts = SparseFacts { trait_: ItemKey(1), assoc: blaze_typeck::Name(1) };
+        let facts = sparse_facts(ItemKey(1), Name(1));
 
         // Bounded bump arena strictly under 1 MiB (512 KiB); refuses if full, never falls back.
         let arena = alloc::boxed::Box::new(blaze_own::Inline::<{ 512 << 10 }>::new());
@@ -1780,7 +1766,7 @@ mod digest_tests {
         let Ok(proj_tuple) = g.intern(PNode::Tuple(tup_list)) else { panic!("proj tuple") };
         assert!(proj_tuple.0 >= 100_000);
 
-        let facts = SparseFacts { trait_, assoc };
+        let facts = sparse_facts(trait_, assoc);
         let arena = alloc::boxed::Box::new(blaze_own::Inline::<{ 512 << 10 }>::new());
         let erased = blaze_own::Erased::new(&*arena);
         let scratch = erased.handle();
@@ -1821,7 +1807,7 @@ mod digest_tests {
         let mut from = PortableTys::new_in(alloc);
         let dag = doubling(&mut from, 40, 3);
         let mut g = PortableTys::new_in(alloc);
-        let facts = SparseFacts { trait_: ItemKey(1), assoc: blaze_typeck::Name(1) };
+        let facts = sparse_facts(ItemKey(1), Name(1));
 
         let arena = alloc::boxed::Box::new(blaze_own::Inline::<{ 64 << 10 }>::new());
         let erased = blaze_own::Erased::new(&*arena);

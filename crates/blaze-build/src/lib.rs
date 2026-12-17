@@ -64,6 +64,8 @@ mod using_cap;
 pub mod vtable;
 
 #[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
 mod tests;
 
 /// Keep counts per test thread so other bodies lowered in parallel cannot affect an assertion.
@@ -416,17 +418,7 @@ pub trait Adts {
         context: Option<PTy>,
         ground: &mut PortableTys<'_>,
     ) -> Result<bool, BuildError> {
-        if context.is_none() {
-            return body_layout::library_alloc_drop(self.type_names(), ty, ground.view());
-        }
-        let decision = body_layout::resolve_contextual_drop(
-            self, ty, context, ground, &mut Default::default(),
-            |canonical, ground| match canonical {
-                Some(provider) => body_layout::implements_drop_with(self, ty, provider, ground),
-                None => body_layout::library_alloc_drop(self.type_names(), ty, ground.view()),
-            },
-        )?;
-        Ok(decision != body_layout::ContextualDrop::None)
+        default_drop_with_alloc(self, ty, context, ground)
     }
 
     /// Whether this particular context reclaims its storage in bulk. A region
@@ -756,6 +748,25 @@ pub trait Adts {
     fn planted(&self) -> Planted {
         Planted::Nothing
     }
+}
+
+fn default_drop_with_alloc<W: Adts + ?Sized>(
+    world: &W,
+    ty: PTy,
+    context: Option<PTy>,
+    ground: &mut PortableTys<'_>,
+) -> Result<bool, BuildError> {
+    if context.is_none() {
+        return body_layout::library_alloc_drop(world.type_names(), ty, ground.view());
+    }
+    let decision = body_layout::resolve_contextual_drop(
+        world, ty, context, ground, &mut Default::default(),
+        |canonical, ground| match canonical {
+            Some(provider) => body_layout::implements_drop_with(world, ty, provider, ground),
+            None => body_layout::library_alloc_drop(world.type_names(), ty, ground.view()),
+        },
+    )?;
+    Ok(decision != body_layout::ContextualDrop::None)
 }
 
 /// A bug planted in the walk by a test's control ([`Adts::planted`]).

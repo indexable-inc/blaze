@@ -45,11 +45,11 @@ use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{
-    Adt, BinOp, BodyView, Checked, Expr, ExprId, InferCtx, IntTy, ItemKey, LangItem, Needs, Outcome, PNode, PTy, PortableTys, UintTy, UnOp,
+    BinOp, BodyView, Checked, Expr, ExprId, InferCtx, IntTy, ItemKey, LangItem, Needs, Outcome, PNode, PortableTys, UintTy, UnOp,
 };
 
-use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-use crate::{Abi, Adts, Built, PanicConst, Planted, Subst};
+use crate::test_fixtures::Fixture;
+use crate::{Abi, Built, PanicConst, Planted, Subst};
 
 struct World {
     fx: Fx,
@@ -68,72 +68,6 @@ fn world() -> World {
     let panics = PanicConst::ALL.iter().map(|p| fx.func(p.lang(), 0, &[], never, StdVec::new())).collect();
     fx.finish();
     World { fx, main, panics }
-}
-
-struct ArithAdts<'a> {
-    w: &'a World,
-    lits: &'a [(ExprId, u128)],
-    checks: bool,
-    planted: Planted,
-}
-
-impl LayoutFacts for ArithAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-}
-
-impl Adts for ArithAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self
-    }
-
-    fn int_lit(&self, item: ItemKey, expr: ExprId) -> Option<u128> {
-        if item != self.w.main {
-            return None;
-        }
-        self.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.w.fx.sig_of(item).map(|_| Abi::Rust)
-    }
-
-    fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, crate::BuildError> {
-        Ok(None)
-    }
-
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        PanicConst::ALL.iter().position(|p| p.lang() == name).map(|at| self.w.panics[at])
-    }
-
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        if self.checks { crate::OverflowChecks::On } else { crate::OverflowChecks::Off }
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        crate::UbChecks::Off
-    }
-
-    fn planted(&self) -> Planted {
-        self.planted
-    }
 }
 
 /// An integer type of the table: its width, signedness, and whether it is `isize`/`usize`
@@ -392,9 +326,24 @@ struct Setting {
 /// Builds `main` and runs it in a forked child: how it ended.
 #[expect(unsafe_code, reason = "execute the mapped arithmetic fixture in a child and collect its result via pipe")]
 fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<End, String> {
-    let Setting { checks, planted, pad } = s;
-    let (mb, root, lits) = main_body(form, t, a, b, pad);
-    let adts = ArithAdts { w, lits: &lits, checks, planted };
+    let (mb, root, lits) = main_body(form, t, a, b, s.pad);
+    let adts: Fixture<(&World, &[(ExprId, u128)], Setting)> = Fixture {
+        adt: |f, key| f.data.0.fx.adt_of(key),
+        int_lit: |f, item, expr| {
+            let (world, lits, _) = f.data;
+            if item != world.main {
+                return None;
+            }
+            lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
+        },
+        abi: |f, item| f.data.0.fx.sig_of(item).map(|_| Abi::Rust),
+        lang_fn: |f, name| {
+            PanicConst::ALL.iter().position(|p| p.lang() == name).map(|at| f.data.0.panics[at])
+        },
+        overflow_checks: |f| if f.data.2.checks { crate::OverflowChecks::On } else { crate::OverflowChecks::Off },
+        planted: |f| f.data.2.planted,
+        ..Fixture::new((w, &lits, s))
+    };
     let view = mb.view(w.main, root);
     let checked = checked_of(w, &view)?;
     let sig = w.fx.sig_of(w.main).ok_or_else(|| String::from("no signature for main"))?;

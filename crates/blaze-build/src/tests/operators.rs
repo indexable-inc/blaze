@@ -55,13 +55,13 @@ use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{
-    Adt, BinOp, BodyView, Checked, Expr, ExprId, InferCtx, IntTy, ItemKey, LangItem, List, Mutbl, Needs, Outcome, PNode, PTy, PortableTys,
+    BinOp, BodyView, Checked, Expr, ExprId, InferCtx, IntTy, ItemKey, LangItem, List, Mutbl, Needs, Outcome, PNode, PortableTys,
     UnOp,
 };
 
 use super::run_native_with;
-use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-use crate::{Abi, Adts, Built, Planted, Subst};
+use crate::test_fixtures::Fixture;
+use crate::{Abi, Built, Planted, Subst};
 
 /// One impl fn of the library: its item and its written body.
 struct ImplFn {
@@ -210,69 +210,6 @@ fn world() -> World {
     World { fx, main, impls }
 }
 
-struct OpAdts<'a> {
-    w: &'a World,
-    /// `main`'s literals.
-    lits: &'a [(ExprId, u128)],
-    planted: Planted,
-}
-
-impl LayoutFacts for OpAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-}
-
-impl Adts for OpAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    /// The operator fixtures were written for wrapping arithmetic: the release setting.
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        crate::OverflowChecks::Off
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        crate::UbChecks::Off
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self
-    }
-
-    fn int_lit(&self, item: ItemKey, expr: ExprId) -> Option<u128> {
-        if item != self.w.main {
-            return None;
-        }
-        self.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.w.fx.sig_of(item).map(|_| Abi::Rust)
-    }
-
-    fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, crate::BuildError> {
-        Ok(None)
-    }
-
-    fn planted(&self) -> Planted {
-        self.planted
-    }
-}
-
 fn checked_of(w: &World, view: &BodyView<'_>, what: &str) -> Result<Checked<'static>, String> {
     let mut ty = InferCtx::new_in(Alloc::global());
     let c = match blaze_typeck::check(view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
@@ -290,7 +227,19 @@ fn checked_of(w: &World, view: &BodyView<'_>, what: &str) -> Result<Checked<'sta
 /// each reference's impl fn as `blaze_typeck::resolve_instance` selects it (the driver's
 /// resolver), built at the impl's arguments. Runs `main` natively and returns its value.
 fn run_main(w: &World, mb: &Bb, root: ExprId, lits: &[(ExprId, u128)], planted: Planted) -> Result<i64, String> {
-    let adts = OpAdts { w, lits, planted };
+    let adts: Fixture<(&World, &[(ExprId, u128)], Planted)> = Fixture {
+        adt: |f, key| f.data.0.fx.adt_of(key),
+        int_lit: |f, item, expr| {
+            let (world, lits, _) = f.data;
+            if item != world.main {
+                return None;
+            }
+            lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
+        },
+        abi: |f, item| f.data.0.fx.sig_of(item).map(|_| Abi::Rust),
+        planted: |f| f.data.2,
+        ..Fixture::new((w, lits, planted))
+    };
     let mut ground = PortableTys::new_in(Alloc::global());
     let finish = |built: &Built<Global>, what: &str| -> Result<(), String> {
         blaze_lir::verify(built.func.view()).map_err(|error| format!("{what} does not verify: {error}"))?;

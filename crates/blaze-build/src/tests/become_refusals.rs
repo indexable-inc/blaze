@@ -4,7 +4,7 @@
 
 use super::{
     BodyBuf, BuildError, Built, Expr, ExprId, Global, I32, InferCtx, ItemKey, MAIN, Needs, Outcome, PNode,
-    PortableTys, Subst, TestAdts, TestWorld, U32, UintTy, fixture_ok,
+    PortableTys, Subst, test_adts, TestWorld, U32, UintTy, fixture_ok,
 };
 use crate::BecomeRefusal;
 
@@ -37,7 +37,7 @@ fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Gl
     let Some(sig) = w.sig(MAIN) else { panic!("a signature for main") };
     let mut ground = PortableTys::new_in(heap);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
-    crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
+    crate::build(&view, &checked, &sig, &mut subst, &test_adts(w, b), Global)
 }
 
 /// `fn f(x: i32) -> i32;` `fn main() -> i32 { become f(41) }`: one register argument and the

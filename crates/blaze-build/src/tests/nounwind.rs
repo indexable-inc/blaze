@@ -12,7 +12,7 @@
 
 use super::{
     Alloc, BodyBuf, Built, Global, InferCtx, ItemKey, MAIN, Needs, Outcome, PNode, PortableTys, Stmt, String,
-    Subst, TestAdts, TestWorld, UNIT, format, g_lit, g_world,
+    Subst, test_adts, TestWorld, UNIT, format, g_lit, g_world,
 };
 
 /// The `panic_cannot_unwind` lang fn of this world.
@@ -53,7 +53,7 @@ fn one_call(panic: crate::Panic, c_abi: bool, local: bool) -> (String, Built<Glo
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("the build failed: {e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     (blaze_lir::print(built.func.view()), built)

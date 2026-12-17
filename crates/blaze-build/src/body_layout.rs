@@ -3282,7 +3282,8 @@ pub(super) fn cached_drop_answer<A: Allocator + Copy>(
 #[cfg(test)]
 #[test]
 fn contextual_drop_uses_defining_paths_and_arena_backing() {
-    use crate::layout::{LayoutFacts, ReprAttrs, tests::{F, G, World}};
+    use crate::layout::{ReprAttrs, tests::{F, G, World}};
+    use crate::test_fixtures::Fixture;
 
     struct Names;
     impl crate::type_name::TypeNames for Names {
@@ -3320,32 +3321,27 @@ fn contextual_drop_uses_defining_paths_and_arena_backing() {
 
     // The only Alloc row is in the declaration table, at a different ordinal
     // from the ground table. A lexical app::Alloc must not hide this impl.
-    struct Decl(World, ItemKey);
-    impl Adts for Decl {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
-        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
-        fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> { Some(&Names) }
-        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
-        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
-        fn drop_impl(
-            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
-        fn drop_with_impl(
-            &self, ty: PTy, context: PTy, ground: &mut blaze_typeck::PortableTys<'_>,
-        ) -> Result<Instance, BuildError> {
-            if matches!(ground.view().get(ty), Some(PNode::Adt(key, _)) if *key == self.1)
-                && matches!(ground.view().get(context), Some(PNode::Adt(ItemKey(1 | 3), _)))
-            {
-                return Ok(Instance { item: ItemKey(7), args: List::EMPTY });
-            }
-            Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
-                trait_: ItemKey(6), item: ItemKey(7),
-            }))
+    fn declaration(world: World, custom: ItemKey) -> Fixture<(World, ItemKey)> {
+        Fixture {
+            adt: |f, key| f.data.0.adt(key),
+            facts: |f| &f.data.0,
+            type_names: |_| Some(&Names),
+            drop_with_impl: |f, ty, context, ground| {
+                if matches!(ground.view().get(ty), Some(PNode::Adt(key, _)) if *key == f.data.1)
+                    && matches!(ground.view().get(context), Some(PNode::Adt(ItemKey(1 | 3), _)))
+                {
+                    return Ok(Instance { item: ItemKey(7), args: List::EMPTY });
+                }
+                Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
+                    trait_: ItemKey(6), item: ItemKey(7),
+                }))
+            },
+            ..Fixture::new((world, custom))
         }
     }
     let mut world = World::default();
     let custom = world.strukt(0, &[F::Adt0(ItemKey(3))], ReprAttrs::RUST);
-    let adts = Decl(world, custom);
+    let adts = declaration(world, custom);
     let mut ground = G::new();
     let value = ground.adt(custom, &[]);
     let shadow = ground.adt(ItemKey(8), &[]);
@@ -3360,7 +3356,7 @@ fn contextual_drop_uses_defining_paths_and_arena_backing() {
     // but does not establish a DropWith<Alloc> obligation.
     let mut world = World::default();
     let custom = world.strukt(0, &[], ReprAttrs::RUST);
-    let adts = Decl(world, custom);
+    let adts = declaration(world, custom);
     let mut ground = G::new();
     let value = ground.adt(custom, &[]);
     let provider = ground.adt(ItemKey(1), &[]);
@@ -3378,35 +3374,26 @@ fn contextual_drop_uses_defining_paths_and_arena_backing() {
 #[cfg(test)]
 #[test]
 fn contextual_drop_queries_named_impl_index_without_alloc_row() {
-    use crate::layout::{LayoutFacts, tests::{G, World}};
+    use crate::layout::tests::{G, World};
 
-    struct Indexed(World);
-    impl crate::type_name::TypeNames for Indexed {
+    struct Names;
+    impl crate::type_name::TypeNames for Names {
         fn item_path(&self, _: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
             out("app::Owner");
             true
         }
     }
-    impl Adts for Indexed {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
-        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
-        fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> { Some(self) }
-        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
-        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
-        fn drop_impl(
-            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
-        fn drop_with_alloc(
-            &self, ty: PTy, context: Option<PTy>, ground: &mut blaze_typeck::PortableTys<'_>,
-        ) -> Result<bool, BuildError> {
-            assert_eq!(context, None);
-            Ok(matches!(ground.view().get(ty), Some(PNode::Adt(ItemKey(1), _))))
-        }
-    }
 
     let mut ground = G::new();
     let value = ground.adt(ItemKey(1), &[]);
-    let adts = Indexed(World::default());
+    let adts = World {
+        type_names: |_| Some(&Names),
+        drop_with_alloc: |_, ty, context, ground| {
+            assert_eq!(context, None);
+            Ok(matches!(ground.view().get(ty), Some(PNode::Adt(ItemKey(1), _))))
+        },
+        ..World::default()
+    };
     assert!(matches!(
         contextual_drop(&adts, value, None, &mut ground.t, &mut AllocLookup::default()),
         Ok(ContextualDrop::Missing)
@@ -3420,22 +3407,8 @@ fn wide_tuple_projections_leave_field_directories_empty() {
     use blaze_typeck::typed_body::{
         AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, LocalKind, Place, Range, Span, Statement,
     };
-    use crate::layout::{LayoutFacts, tests::{G, World}};
-    use crate::{OverflowChecks, UbChecks, UsingCapList};
-
-    struct Facts(World);
-
-    impl Adts for Facts {
-        fn adt(&self, item: ItemKey) -> Option<Adt<'_>> { self.0.adt(item) }
-        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
-        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
-        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
-        fn drop_impl(
-            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> {
-            Ok(None)
-        }
-    }
+    use crate::layout::tests::{G, World};
+    use crate::UsingCapList;
 
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
@@ -3470,7 +3443,7 @@ fn wide_tuple_projections_leave_field_directories_empty() {
             ground_types: &ground_types, refs: &[], callees: &[],
         };
         let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
-        let facts = Facts(World::default());
+        let facts = World::default();
         let mut cx = match LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc) {
             Ok(cx) => cx,
             Err(err) => panic!("prepare tuple fixture: {err:?}"),
